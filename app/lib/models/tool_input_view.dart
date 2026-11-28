@@ -11,14 +11,30 @@
 // app/test/tool_input_view_test.dart mirror tests/test-chat-history-view.js so
 // a drift on either side fails its own suite.
 
-import 'dart:convert' show JsonEncoder;
+import 'dart:convert' show JsonEncoder, jsonDecode;
 
 import '../utils/format.dart';
 
 /// Coerce any JSON field to a display string, like the web's asText.
 String _s(dynamic v) => v == null ? '' : v.toString();
 
-const Set<String> kStepToolNames = {'update_steps', 'TodoWrite'};
+const Set<String> kStepToolNames = {
+  'update_steps',
+  'TodoWrite',
+  'todowrite',
+  'update_plan',
+  'todo_list',
+  'TaskCreate',
+  'TaskUpdate',
+};
+
+const Set<String> _kStepListToolKeys = {
+  'update_steps',
+  'todowrite',
+  'todo_write',
+  'update_plan',
+  'todo_list',
+};
 
 const Map<String, String> kStepStatusIcons = {
   'done': '✓',
@@ -28,42 +44,209 @@ const Map<String, String> kStepStatusIcons = {
   'pending': '○',
 };
 
+String canonicalStepToolKey(String? name) {
+  final raw = _s(name).trim();
+  if (raw.isEmpty) return '';
+  final parts = raw.split('__');
+  final base = (raw.startsWith('mcp__') && parts.length >= 3)
+      ? parts.sublist(2).join('__')
+      : raw;
+  return base.toLowerCase();
+}
+
+bool isStepListToolName(String? name) =>
+    _kStepListToolKeys.contains(canonicalStepToolKey(name));
+
+bool isTaskStepToolName(String? name) {
+  final k = canonicalStepToolKey(name);
+  return k == 'taskcreate' || k == 'taskupdate';
+}
+
+bool isStepToolName(String? name) =>
+    isStepListToolName(name) || isTaskStepToolName(name);
+
 class ToolStepItem {
   const ToolStepItem({required this.title, required this.status});
   final String title;
   final String status;
 }
 
-String _normalizeStepStatus(dynamic raw) {
+typedef StepToolSnapshot = ({
+  String name,
+  Map<String, dynamic>? input,
+  String? result,
+});
+
+class _MutableTaskEntry {
+  _MutableTaskEntry({
+    required this.subject,
+    required this.activeForm,
+    required this.status,
+  });
+  String subject;
+  String activeForm;
+  String status;
+}
+
+String _normalizeStepStatus(dynamic raw, [dynamic completedBool]) {
   final s = _s(raw).trim().toLowerCase();
   if (s == 'done' || s == 'completed') return 'done';
-  if (s == 'in_progress' || s == 'running') return 'in_progress';
+  if (s == 'in_progress' ||
+      s == 'inprogress' ||
+      s == 'running' ||
+      s == 'active') {
+    return 'in_progress';
+  }
   if (s == 'failed' || s == 'error') return 'failed';
-  if (s == 'skipped' || s == 'cancelled') return 'skipped';
+  if (s == 'skipped' || s == 'cancelled' || s == 'canceled') return 'skipped';
+  if (s.isEmpty && completedBool == true) return 'done';
   return 'pending';
 }
 
-/// Extract normalized step items from `update_steps` (`steps`) or `TodoWrite`
-/// (`todos`). Mirrors `normalizeStepItems` in `public/chat-history-view.js`.
+/// Extract normalized step items from `update_steps` (`steps`), `TodoWrite`
+/// (`todos`), Codex `update_plan` (`plan`), or `todo_list` (`items`).
+/// Mirrors `normalizeStepItems` in `public/chat-history-view.js`.
 List<ToolStepItem>? normalizeStepItems(Map<String, dynamic>? parsed) {
   if (parsed == null) return null;
   final raw = parsed['steps'] is List
       ? parsed['steps'] as List
-      : (parsed['todos'] is List ? parsed['todos'] as List : null);
+      : parsed['todos'] is List
+          ? parsed['todos'] as List
+          : parsed['plan'] is List
+              ? parsed['plan'] as List
+              : parsed['items'] is List
+                  ? parsed['items'] as List
+                  : null;
   if (raw == null || raw.isEmpty) return null;
   final items = <ToolStepItem>[];
   for (final item in raw) {
     if (item is! Map) continue;
-    final status = _normalizeStepStatus(item['status']);
+    final status = _normalizeStepStatus(item['status'], item['completed']);
     final activeForm = item['activeForm'];
-    final titleRaw = (status == 'in_progress' && activeForm != null && _s(activeForm).trim().isNotEmpty)
-        ? activeForm
-        : (item['title'] ?? item['content'] ?? activeForm ?? '');
+    final titleRaw =
+        (status == 'in_progress' &&
+                activeForm != null &&
+                _s(activeForm).trim().isNotEmpty)
+            ? activeForm
+            : (item['title'] ??
+                item['content'] ??
+                item['step'] ??
+                item['text'] ??
+                item['subject'] ??
+                activeForm ??
+                '');
     final title = _s(titleRaw).replaceAll(RegExp(r'\s+'), ' ').trim();
     if (title.isEmpty) continue;
     items.add(ToolStepItem(title: title, status: status));
   }
   return items.isEmpty ? null : items;
+}
+
+String _parseCreatedTaskId(String? rawResult, int fallbackSeq) {
+  final text = _s(rawResult).trim();
+  if (text.isNotEmpty) {
+    final m = RegExp(
+      r'Task\s*#\s*([A-Za-z0-9_-]+)',
+      caseSensitive: false,
+    ).firstMatch(text);
+    if (m != null && m.group(1) != null) return m.group(1)!;
+    if (text.startsWith('{')) {
+      try {
+        final obj = jsonDecode(text);
+        if (obj is Map) {
+          final task = obj['task'];
+          final id = (task is Map ? task['id'] : null) ??
+              obj['id'] ??
+              obj['taskId'];
+          if (id != null && _s(id).trim().isNotEmpty) return _s(id).trim();
+        }
+      } catch (_) {}
+    }
+  }
+  return '$fallbackSeq';
+}
+
+/// Resolve the latest step checklist across full-list step tools and
+/// incremental `TaskCreate` / `TaskUpdate` calls in chronological order.
+List<ToolStepItem>? extractLatestStepsFromSnapshots(
+  Iterable<StepToolSnapshot> snapshots,
+) {
+  List<ToolStepItem>? latestListSteps;
+  var lastListIdx = -1;
+  final taskMap = <String, _MutableTaskEntry>{};
+  var lastTaskIdx = -1;
+  var nextSeq = 1;
+  var i = 0;
+  for (final snap in snapshots) {
+    final idx = i++;
+    final key = canonicalStepToolKey(snap.name);
+    final input = snap.input;
+    if (key.isEmpty || input == null) continue;
+    if (_kStepListToolKeys.contains(key)) {
+      final steps = normalizeStepItems(input);
+      if (steps != null) {
+        latestListSteps = steps;
+        lastListIdx = idx;
+      }
+    } else if (key == 'taskcreate') {
+      final seq = nextSeq++;
+      final id = _parseCreatedTaskId(snap.result, seq);
+      final subject = _s(input['subject'] ?? input['title'] ?? input['content'])
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      final activeForm =
+          _s(input['activeForm']).replaceAll(RegExp(r'\s+'), ' ').trim();
+      final status = _normalizeStepStatus(input['status'], input['completed']);
+      if (subject.isNotEmpty || activeForm.isNotEmpty) {
+        taskMap[id] = _MutableTaskEntry(
+          subject: subject,
+          activeForm: activeForm,
+          status: status,
+        );
+        lastTaskIdx = idx;
+      }
+    } else if (key == 'taskupdate') {
+      final id = _s(input['taskId'] ?? input['id']).trim();
+      if (id.isEmpty) continue;
+      final rawStatus = _s(input['status']).trim().toLowerCase();
+      if (rawStatus == 'deleted' || rawStatus == 'removed') {
+        if (taskMap.remove(id) != null) lastTaskIdx = idx;
+        continue;
+      }
+      final existing = taskMap[id];
+      final subject = _s(
+        input['subject'] ??
+            input['title'] ??
+            input['content'] ??
+            existing?.subject,
+      ).replaceAll(RegExp(r'\s+'), ' ').trim();
+      final activeForm = _s(
+        input['activeForm'] ?? existing?.activeForm,
+      ).replaceAll(RegExp(r'\s+'), ' ').trim();
+      final status = rawStatus.isNotEmpty
+          ? _normalizeStepStatus(rawStatus, input['completed'])
+          : (existing?.status ?? 'pending');
+      if (subject.isNotEmpty || activeForm.isNotEmpty) {
+        taskMap[id] = _MutableTaskEntry(
+          subject: subject,
+          activeForm: activeForm,
+          status: status,
+        );
+        lastTaskIdx = idx;
+      }
+    }
+  }
+  if (lastListIdx >= lastTaskIdx) return latestListSteps;
+  final taskSteps = <ToolStepItem>[];
+  for (final t in taskMap.values) {
+    final title = (t.status == 'in_progress' && t.activeForm.isNotEmpty)
+        ? t.activeForm
+        : (t.subject.isNotEmpty ? t.subject : t.activeForm);
+    if (title.isNotEmpty) {
+      taskSteps.add(ToolStepItem(title: title, status: t.status));
+    }
+  }
+  return taskSteps.isEmpty ? null : taskSteps;
 }
 
 String _formatStepsSummary(List<ToolStepItem> steps) {
@@ -83,9 +266,23 @@ String _formatStepsSummary(List<ToolStepItem> steps) {
 /// lowercase keys and Antigravity (`agy`) PascalCase keys.
 String extractToolSummary(String? name, Map<String, dynamic>? parsed) {
   final p = parsed ?? const {};
-  if (kStepToolNames.contains(name ?? '')) {
+  if (isStepListToolName(name)) {
     final steps = normalizeStepItems(p);
     if (steps != null) return _formatStepsSummary(steps);
+  }
+  final stepKey = canonicalStepToolKey(name);
+  if (stepKey == 'taskcreate') {
+    return _s(
+      p['subject'] ?? p['title'] ?? p['activeForm'] ?? p['description'],
+    ).replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+  if (stepKey == 'taskupdate') {
+    final id = _s(p['taskId'] ?? p['id']).trim();
+    final label = _s(p['subject'] ?? p['activeForm'] ?? p['status'])
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (id.isNotEmpty && label.isNotEmpty) return '#$id · $label';
+    return id.isNotEmpty ? '#$id' : label;
   }
   const keys = [
     'description',
@@ -206,14 +403,34 @@ String renderToolInput(String? name, Map<String, dynamic>? parsed) {
       final prompt = p['prompt'] ?? p['Prompt'];
       return _s(p['description'] ?? p['Role']) +
           (prompt != null ? '\n${_s(prompt)}' : '');
-    case 'update_steps':
-    case 'TodoWrite':
-      final steps = normalizeStepItems(p);
-      if (steps == null) return const JsonEncoder.withIndent('  ').convert(p);
-      return steps
-          .map((s) => '[${kStepStatusIcons[s.status] ?? '○'}] ${s.title}')
-          .join('\n');
     default:
+      if (isStepListToolName(name)) {
+        final steps = normalizeStepItems(p);
+        if (steps == null) return const JsonEncoder.withIndent('  ').convert(p);
+        return steps
+            .map((s) => '[${kStepStatusIcons[s.status] ?? '○'}] ${s.title}')
+            .join('\n');
+      }
+      final stepKey = canonicalStepToolKey(name);
+      if (stepKey == 'taskcreate') {
+        final subject = _s(p['subject'] ?? p['title']).trim();
+        final desc = _s(p['description']).trim();
+        if (subject.isNotEmpty || desc.isNotEmpty) {
+          return subject +
+              (desc.isNotEmpty ? '${subject.isNotEmpty ? '\n' : ''}$desc' : '');
+        }
+      }
+      if (stepKey == 'taskupdate') {
+        final id = _s(p['taskId'] ?? p['id']).trim();
+        final st = _s(p['status']).trim();
+        final subject = _s(p['subject'] ?? p['activeForm']).trim();
+        final parts = [
+          if (id.isNotEmpty) '#$id',
+          if (st.isNotEmpty) '[$st]',
+          if (subject.isNotEmpty) subject,
+        ];
+        if (parts.isNotEmpty) return parts.join(' ');
+      }
       return const JsonEncoder.withIndent('  ').convert(p);
   }
 }

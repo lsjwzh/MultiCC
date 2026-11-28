@@ -1069,15 +1069,19 @@
       attachLiveRouteAttribution(bubble);
       const tools = state.currentToolCards ? Array.from(state.currentToolCards.values()) : [];
       let activeTool = null;
-      let latestSteps = null;
+      const extractSteps = global.MultiCCChatHistoryView?.extractLatestStepsFromTools;
+      let latestSteps = typeof extractSteps === 'function' ? extractSteps(tools) : null;
       for (const tool of tools) {
         if (!tool) continue;
-        if ((tool.name === 'update_steps' || tool.name === 'TodoWrite') && tool.inputJson) {
-          try {
-            const parsed = JSON.parse(tool.inputJson);
-            const steps = normalizeStepsForLive(parsed);
-            if (steps) latestSteps = steps;
-          } catch (_) {}
+        if (!extractSteps && tool.inputJson) {
+          const rawName = String(tool.name || '').toLowerCase();
+          if (rawName === 'update_steps' || rawName === 'todowrite' || rawName === 'update_plan' || rawName === 'todo_list') {
+            try {
+              const parsed = JSON.parse(tool.inputJson);
+              const steps = normalizeStepsForLive(parsed);
+              if (steps) latestSteps = steps;
+            } catch (_) {}
+          }
         }
         if (tool.name === 'Thinking') continue;
         const stillRunning = !Number.isFinite(tool.endedAt)
@@ -1226,7 +1230,8 @@
       const helper = global.MultiCCChatHistoryView?.extractToolSummary;
       if (typeof helper === 'function') return helper(name, parsed);
       const p = parsed && typeof parsed === 'object' ? parsed : {};
-      if (name === 'update_steps' || name === 'TodoWrite') {
+      const key = String(name || '').trim().toLowerCase();
+      if (key === 'update_steps' || key === 'todowrite' || key === 'update_plan' || key === 'todo_list') {
         const steps = normalizeStepsForLive(p);
         if (steps) {
           const done = steps.filter(step => step.status === 'done').length;
@@ -1240,7 +1245,7 @@
         || p.pattern || p.Query || p.query
         || p.file_path || p.path || p.Path || p.TargetFile || p.AbsolutePath
         || p.DirectoryPath || p.SearchPath
-        || p.url || p.prompt || p.Prompt || p.Role || '';
+        || p.url || p.prompt || p.Prompt || p.Role || p.subject || '';
       return String(pick == null ? '' : pick).replace(/\s+/g, ' ').trim();
     }
 

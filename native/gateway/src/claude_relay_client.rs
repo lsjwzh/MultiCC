@@ -464,7 +464,7 @@ SAW_SKILL_GUIDE=0
 SAW_MCP_DEMO=0
 PREV=""
 for arg in "$@"; do
-  if [ "$PREV" = "--tools" ] && [ "$arg" = "WebSearch,WebFetch,Agent,TodoWrite" ]; then SAW_TOOLS_WEB=1; fi
+  if [ "$PREV" = "--tools" ] && [ "$arg" = "WebSearch,WebFetch,Agent,TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet" ]; then SAW_TOOLS_WEB=1; fi
   if [ "$PREV" = "--setting-sources" ] && [ -z "$arg" ]; then SAW_SETTING_EMPTY=1; fi
   if [ "$PREV" = "--input-format" ] && [ "$arg" = "stream-json" ]; then SAW_STREAM_INPUT=1; fi
   if [ "$PREV" = "--append-system-prompt" ]; then

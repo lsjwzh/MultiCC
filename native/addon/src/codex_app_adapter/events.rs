@@ -594,5 +594,32 @@ pub(super) fn decode<'a>(owner: &RustCodexAppAdapter, event: L<'a>, ports: L<'a>
             ],
         )?);
     }
+    if method.is_string("turn/plan/updated")? {
+        if let Some(steps) = decode_plan_steps(event, params.optional(c"plan")?, false)? {
+            let id = if params.optional(c"turnId")?.truthy()? {
+                concat(
+                    event,
+                    &[text(event, "codex_plan_")?, params.get(c"turnId")?],
+                )?
+            } else {
+                text(event, "codex_plan")?
+            };
+            return steps_tool_update(event, id, steps, params.optional(c"explanation")?);
+        }
+        return array(event);
+    }
+    if method.is_string("item/updated")? {
+        let item = property(params, c"item", || object(event, &[]))?;
+        if item.optional(c"items")?.is_array()?
+            && (item.get(c"type")?.is_string("todo_list")?
+                || item.get(c"type")?.is_string("todoList")?)
+        {
+            if let Some(steps) = decode_plan_steps(event, item.get(c"items")?, true)? {
+                let id = property(item, c"id", || text(event, "codex_todo_list"))?;
+                return steps_tool_update(event, id, steps, event.from_value(&V::Undefined)?);
+            }
+        }
+        return array(event);
+    }
     array(event)
 }

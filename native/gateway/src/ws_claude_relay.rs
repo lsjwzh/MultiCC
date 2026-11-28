@@ -44,7 +44,8 @@ use crate::cli_relay_mcp_tunnel::parse_start_mcp_servers;
 use crate::cli_relay_skills::{format_skills_guidance, parse_start_skills};
 
 /// 远程 CLI 模式下允许的 Claude 内置工具（联网检索 + 进程内子代理/任务跟踪，绝不触碰 Host 磁盘或 Shell）。
-pub const CLAUDE_RELAY_BUILTIN_TOOLS: &str = "WebSearch,WebFetch,Agent,TodoWrite";
+pub const CLAUDE_RELAY_BUILTIN_TOOLS: &str =
+    "WebSearch,WebFetch,Agent,TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet";
 use crate::app::express::{self, RequestCtx};
 use crate::app::provider_relay;
 use crate::host_port;
@@ -503,6 +504,7 @@ pub async fn serve_claude_relay_session<S>(
         .env("ANTHROPIC_API_KEY", "multicc-cli-relay")
         .env("ANTHROPIC_AUTH_TOKEN", "")
         .env("CLAUDE_CODE_OAUTH_TOKEN", "")
+        .env("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")
         .env("NO_PROXY", LOOPBACK_NO_PROXY)
         .env("no_proxy", LOOPBACK_NO_PROXY)
         .env_remove("MULTICC_CLAUDE_CLI_RELAY_JSON");

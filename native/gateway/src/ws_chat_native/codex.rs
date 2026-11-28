@@ -45,6 +45,7 @@ pub(super) struct Managed {
 pub(super) enum Event {
     Thread(String),
     Frame(Value),
+    Frames(Vec<Value>),
 }
 
 pub(super) fn binary() -> OsString {
@@ -444,6 +445,39 @@ impl Decoder {
             "item/completed" if item["type"] == "commandExecution" => {
                 command_result(item, "aggregatedOutput", "exitCode")
             }
+            "item/started" | "item/updated" | "item/completed"
+                if matches!(item["type"].as_str(), Some("todo_list" | "todoList")) =>
+            {
+                let active_next = method != "item/completed";
+                let Some(steps) = normalize_plan_steps(&item["items"], active_next) else {
+                    return Ok(None);
+                };
+                let id = item["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("codex_todo_list");
+                return Ok(Some(Event::Frames(steps_frames(id, steps, None))));
+            }
+            "turn/plan/updated"
+                if self
+                    .turn_id
+                    .as_deref()
+                    .is_none_or(|id| params["turnId"].as_str().is_none_or(|src| src == id)) =>
+            {
+                let Some(steps) = normalize_plan_steps(&params["plan"], false) else {
+                    return Ok(None);
+                };
+                let id = params["turnId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!("codex_plan_{t}"))
+                    .unwrap_or_else(|| "codex_plan".into());
+                return Ok(Some(Event::Frames(steps_frames(
+                    &id,
+                    steps,
+                    params["explanation"].as_str(),
+                ))));
+            }
             "thread/tokenUsage/updated"
                 if self
                     .turn_id
@@ -535,6 +569,36 @@ impl Decoder {
             "item.completed" if self.ready && item["type"] == "command_execution" => {
                 command_result(item, "aggregated_output", "exit_code")
             }
+            "item.started" | "item.updated" | "item.completed"
+                if self.ready && item["type"] == "todo_list" =>
+            {
+                let active_next = frame["type"] != "item.completed";
+                let Some(steps) = normalize_plan_steps(&item["items"], active_next) else {
+                    return Ok(None);
+                };
+                let id = item["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("codex_todo_list");
+                return Ok(Some(Event::Frames(steps_frames(id, steps, None))));
+            }
+            "turn/plan/updated" | "turn.plan.updated" if self.ready => {
+                let source = frame.get("params").unwrap_or(&frame);
+                let Some(steps) = normalize_plan_steps(&source["plan"], false) else {
+                    return Ok(None);
+                };
+                let id = source["turnId"]
+                    .as_str()
+                    .or_else(|| source["turn_id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!("codex_plan_{t}"))
+                    .unwrap_or_else(|| "codex_plan".into());
+                return Ok(Some(Event::Frames(steps_frames(
+                    &id,
+                    steps,
+                    source["explanation"].as_str(),
+                ))));
+            }
             "turn.completed" if self.ready => {
                 let usage = &frame["usage"];
                 let cached = usage["cached_input_tokens"].as_u64().unwrap_or(0);
@@ -610,4 +674,175 @@ fn command_result(item: &Value, output: &str, exit: &str) -> Value {
         "type":"tool_result","tool_use_id":item["id"],"content":item[output],
         "is_error":item["status"]=="failed" || item[exit].as_i64().is_some_and(|code| code != 0)
     }]}})
+}
+
+fn normalize_plan_status(raw: &str) -> &'static str {
+    if raw.eq_ignore_ascii_case("done") || raw.eq_ignore_ascii_case("completed") {
+        "done"
+    } else if raw.eq_ignore_ascii_case("in_progress")
+        || raw.eq_ignore_ascii_case("inprogress")
+        || raw.eq_ignore_ascii_case("running")
+        || raw.eq_ignore_ascii_case("active")
+    {
+        "in_progress"
+    } else if raw.eq_ignore_ascii_case("failed") || raw.eq_ignore_ascii_case("error") {
+        "failed"
+    } else if raw.eq_ignore_ascii_case("skipped")
+        || raw.eq_ignore_ascii_case("cancelled")
+        || raw.eq_ignore_ascii_case("canceled")
+    {
+        "skipped"
+    } else {
+        "pending"
+    }
+}
+
+fn normalize_plan_steps(raw: &Value, mark_first_uncompleted_active: bool) -> Option<Vec<Value>> {
+    let entries = raw.as_array()?;
+    let mut steps = Vec::new();
+    let mut saw_active = false;
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let title = obj
+            .get("step")
+            .or_else(|| obj.get("title"))
+            .or_else(|| obj.get("text"))
+            .or_else(|| obj.get("content"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if title.is_empty() {
+            continue;
+        }
+        let status = if let Some(st_raw) = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let st = normalize_plan_status(st_raw);
+            if st == "in_progress" {
+                saw_active = true;
+            }
+            st
+        } else if obj.get("completed") == Some(&Value::Bool(true)) {
+            "done"
+        } else if mark_first_uncompleted_active && !saw_active {
+            saw_active = true;
+            "in_progress"
+        } else {
+            "pending"
+        };
+        steps.push(json!({ "title": title, "status": status }));
+    }
+    (!steps.is_empty()).then_some(steps)
+}
+
+fn steps_frames(id: &str, steps: Vec<Value>, explanation: Option<&str>) -> Vec<Value> {
+    let mut input = json!({ "steps": steps });
+    if let Some(exp) = explanation.map(str::trim).filter(|s| !s.is_empty()) {
+        input["explanation"] = json!(exp);
+    }
+    vec![
+        json!({"type":"assistant","message":{"content":[{
+            "type":"tool_use","id":id,"name":"update_steps","input":input
+        }]}}),
+        json!({"type":"user","message":{"content":[{
+            "type":"tool_result","tool_use_id":id,"content":"OK","is_error":false
+        }]}}),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_server_plan_update_translates_to_update_steps_frames() {
+        let mut decoder = Decoder::default();
+        assert!(decoder
+            .decode(json!({"method":"turn/started","params":{"turn":{"id":"turn_42"}}}))
+            .ok()
+            .expect("turn/started ok")
+            .is_none());
+        let event = decoder
+            .decode(json!({
+                "method": "turn/plan/updated",
+                "params": {
+                    "threadId": "th_1",
+                    "turnId": "turn_42",
+                    "explanation": "按三步推进",
+                    "plan": [
+                        { "step": "分析日志", "status": "completed" },
+                        { "step": "修改适配器", "status": "inProgress" },
+                        { "step": "运行测试", "status": "pending" }
+                    ]
+                }
+            }))
+            .ok()
+            .expect("turn/plan/updated ok")
+            .expect("expected plan frames");
+        let Event::Frames(frames) = event else {
+            panic!("expected Event::Frames");
+        };
+        assert_eq!(frames.len(), 2);
+        let block = &frames[0]["message"]["content"][0];
+        assert_eq!(block["type"], "tool_use");
+        assert_eq!(block["id"], "codex_plan_turn_42");
+        assert_eq!(block["name"], "update_steps");
+        assert_eq!(block["input"]["explanation"], "按三步推进");
+        assert_eq!(
+            block["input"]["steps"],
+            json!([
+                { "title": "分析日志", "status": "done" },
+                { "title": "修改适配器", "status": "in_progress" },
+                { "title": "运行测试", "status": "pending" }
+            ])
+        );
+        assert_eq!(
+            frames[1]["message"]["content"][0]["tool_use_id"],
+            "codex_plan_turn_42"
+        );
+    }
+
+    #[test]
+    fn exec_todo_list_translates_active_and_completed_steps() {
+        let mut decoder = Decoder::default();
+        let _ = decoder
+            .decode_exec(json!({"type":"thread.started","thread_id":"th_exec"}), None)
+            .ok()
+            .expect("thread.started ok");
+        let updated = decoder
+            .decode_exec(
+                json!({
+                    "type": "item.updated",
+                    "item": {
+                        "id": "todo_1",
+                        "type": "todo_list",
+                        "items": [
+                            { "text": "读取配置", "completed": true },
+                            { "text": "修复问题", "completed": false },
+                            { "text": "回归验证", "completed": false }
+                        ]
+                    }
+                }),
+                None,
+            )
+            .ok()
+            .expect("item.updated ok")
+            .expect("expected todo_list frames");
+        let Event::Frames(frames) = updated else {
+            panic!("expected Event::Frames");
+        };
+        assert_eq!(
+            frames[0]["message"]["content"][0]["input"]["steps"],
+            json!([
+                { "title": "读取配置", "status": "done" },
+                { "title": "修复问题", "status": "in_progress" },
+                { "title": "回归验证", "status": "pending" }
+            ])
+        );
+    }
 }

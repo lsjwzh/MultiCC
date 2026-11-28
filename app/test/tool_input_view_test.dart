@@ -224,5 +224,61 @@ void main() {
       );
       expect(stepsTool.description, '1/2 · 修复');
     });
+
+    test('Codex update_plan, OpenCode todowrite, and Claude TaskCreate/TaskUpdate normalize identically', () {
+      final codexSteps = extractLatestStepsFromSnapshots([
+        (
+          name: 'update_plan',
+          input: {
+            'plan': [
+              {'step': '读取协议', 'status': 'completed'},
+              {'step': '补齐事件', 'status': 'inProgress'},
+              {'step': '运行验证', 'status': 'pending'},
+            ],
+          },
+          result: 'OK',
+        ),
+      ]);
+      expect(codexSteps?.length, 3);
+      expect(codexSteps?[0].status, 'done');
+      expect(codexSteps?[1].status, 'in_progress');
+      expect(codexSteps?[1].title, '补齐事件');
+
+      final claudeSteps = extractLatestStepsFromSnapshots([
+        (
+          name: 'TaskCreate',
+          input: {'subject': '排查原因', 'activeForm': '正在排查原因'},
+          result: 'Task #1 created successfully: 排查原因',
+        ),
+        (
+          name: 'TaskCreate',
+          input: {'subject': '编写单测', 'activeForm': '正在编写单测'},
+          result: 'Task #2 created successfully: 编写单测',
+        ),
+        (
+          name: 'TaskUpdate',
+          input: {'taskId': '1', 'status': 'completed'},
+          result: 'Updated task #1',
+        ),
+        (
+          name: 'TaskUpdate',
+          input: {'taskId': '2', 'status': 'in_progress'},
+          result: 'Updated task #2',
+        ),
+      ]);
+      expect(claudeSteps?.length, 2);
+      expect(claudeSteps?[0].title, '排查原因');
+      expect(claudeSteps?[0].status, 'done');
+      expect(claudeSteps?[1].title, '正在编写单测');
+      expect(claudeSteps?[1].status, 'in_progress');
+
+      final lowerTodo = ToolCall(
+        id: 'oc_1',
+        name: 'todowrite',
+        inputJson:
+            '{"todos":[{"content":"检查","status":"completed"},{"content":"重构","activeForm":"正在重构","status":"in_progress"}]}',
+      );
+      expect(lowerTodo.description, '1/2 · 正在重构');
+    });
   });
 }

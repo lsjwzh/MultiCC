@@ -23,9 +23,12 @@
     Grep: '🔎', grep_search: '🔎',
     WebFetch: '🌐', WebSearch: '🌐', search_web: '🌐',
     Agent: '🤖', Task: '🤖', invoke_subagent: '🤖',
-    update_steps: '☑', TodoWrite: '☑',
+    update_steps: '☑', TodoWrite: '☑', todowrite: '☑', update_plan: '☑',
+    TaskCreate: '☑', TaskUpdate: '☑',
   });
-  const STEP_TOOL_NAMES = new Set(['update_steps', 'TodoWrite']);
+  const STEP_LIST_TOOL_KEYS = new Set([
+    'update_steps', 'todowrite', 'todo_write', 'update_plan', 'todo_list',
+  ]);
   const STEP_STATUS_ICONS = Object.freeze({
     done: '✓',
     in_progress: '▶',
@@ -33,6 +36,29 @@
     skipped: '–',
     pending: '○',
   });
+
+  function canonicalToolKey(name) {
+    const raw = asText(name).trim();
+    if (!raw) return '';
+    const parts = raw.split('__');
+    const base = (raw.startsWith('mcp__') && parts.length >= 3)
+      ? parts.slice(2).join('__')
+      : raw;
+    return base.toLowerCase();
+  }
+
+  function isStepListToolName(name) {
+    return STEP_LIST_TOOL_KEYS.has(canonicalToolKey(name));
+  }
+
+  function isTaskStepToolName(name) {
+    const k = canonicalToolKey(name);
+    return k === 'taskcreate' || k === 'taskupdate';
+  }
+
+  function isStepToolName(name) {
+    return isStepListToolName(name) || isTaskStepToolName(name);
+  }
 
   function asText(value) {
     if (typeof value === 'string') return value;
@@ -96,33 +122,131 @@
     return FMT.formatDuration(ms);
   }
 
-  function normalizeStepStatus(raw) {
+  function normalizeStepStatus(raw, completedBool) {
     const s = asText(raw).trim().toLowerCase();
     if (s === 'done' || s === 'completed') return 'done';
-    if (s === 'in_progress' || s === 'running') return 'in_progress';
+    if (s === 'in_progress' || s === 'inprogress' || s === 'running' || s === 'active') return 'in_progress';
     if (s === 'failed' || s === 'error') return 'failed';
-    if (s === 'skipped' || s === 'cancelled') return 'skipped';
+    if (s === 'skipped' || s === 'cancelled' || s === 'canceled') return 'skipped';
+    if (!s && completedBool === true) return 'done';
     return 'pending';
   }
 
   function normalizeStepItems(parsed) {
     const p = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
     if (!p) return null;
-    const raw = Array.isArray(p.steps) ? p.steps : (Array.isArray(p.todos) ? p.todos : null);
+    const raw = Array.isArray(p.steps) ? p.steps
+      : Array.isArray(p.todos) ? p.todos
+      : Array.isArray(p.plan) ? p.plan
+      : Array.isArray(p.items) ? p.items
+      : null;
     if (!raw || !raw.length) return null;
     const items = [];
     for (const item of raw) {
       if (!item || typeof item !== 'object') continue;
-      const status = normalizeStepStatus(item.status);
+      const status = normalizeStepStatus(item.status, item.completed);
       const title = asText(
         (status === 'in_progress' && item.activeForm)
           ? item.activeForm
-          : (item.title || item.content || item.activeForm || '')
+          : (item.title || item.content || item.step || item.text || item.subject || item.activeForm || '')
       ).replace(/\s+/g, ' ').trim();
       if (!title) continue;
       items.push({ title, status });
     }
     return items.length ? items : null;
+  }
+
+  function parseCreatedTaskId(rawResult, fallbackSeq) {
+    const text = asText(rawResult).trim();
+    if (text) {
+      const m = /Task\s*#\s*([A-Za-z0-9_-]+)/i.exec(text);
+      if (m && m[1]) return m[1];
+      if (text.startsWith('{')) {
+        try {
+          const obj = JSON.parse(text);
+          const id = obj?.task?.id ?? obj?.id ?? obj?.taskId;
+          if (id != null && String(id).trim()) return String(id).trim();
+        } catch (_) {}
+      }
+    }
+    return String(fallbackSeq);
+  }
+
+  function parseToolInputObject(tool) {
+    if (!tool || typeof tool !== 'object') return null;
+    if (tool.input && typeof tool.input === 'object' && !Array.isArray(tool.input)) return tool.input;
+    if (typeof tool.inputJson === 'string' && tool.inputJson.trim()) {
+      try {
+        const parsed = JSON.parse(tool.inputJson);
+        return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : null;
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function extractLatestStepsFromTools(tools) {
+    if (!Array.isArray(tools) || !tools.length) return null;
+    let latestListSteps = null;
+    let lastListIdx = -1;
+    const taskMap = new Map();
+    let lastTaskIdx = -1;
+    let nextSeq = 1;
+    for (let i = 0; i < tools.length; i += 1) {
+      const tool = tools[i];
+      if (!tool) continue;
+      const key = canonicalToolKey(tool.name);
+      if (!key) continue;
+      const input = parseToolInputObject(tool);
+      if (!input) continue;
+      if (STEP_LIST_TOOL_KEYS.has(key)) {
+        const steps = normalizeStepItems(input);
+        if (steps) {
+          latestListSteps = steps;
+          lastListIdx = i;
+        }
+      } else if (key === 'taskcreate') {
+        const seq = nextSeq++;
+        const id = parseCreatedTaskId(tool.result !== undefined ? tool.result : tool.resultText, seq);
+        const subject = asText(input.subject || input.title || input.content || '').replace(/\s+/g, ' ').trim();
+        const activeForm = asText(input.activeForm || '').replace(/\s+/g, ' ').trim();
+        const status = normalizeStepStatus(input.status, input.completed);
+        if (subject || activeForm) {
+          taskMap.set(id, { subject, activeForm, status });
+          lastTaskIdx = i;
+        }
+      } else if (key === 'taskupdate') {
+        const id = asText(input.taskId != null ? input.taskId : input.id).trim();
+        if (!id) continue;
+        const rawStatus = asText(input.status || '').trim().toLowerCase();
+        if (rawStatus === 'deleted' || rawStatus === 'removed') {
+          if (taskMap.delete(id)) lastTaskIdx = i;
+          continue;
+        }
+        const existing = taskMap.get(id);
+        const subject = asText(
+          input.subject || input.title || input.content || (existing ? existing.subject : '')
+        ).replace(/\s+/g, ' ').trim();
+        const activeForm = asText(
+          input.activeForm != null ? input.activeForm : (existing ? existing.activeForm : '')
+        ).replace(/\s+/g, ' ').trim();
+        const status = rawStatus
+          ? normalizeStepStatus(rawStatus, input.completed)
+          : (existing ? existing.status : 'pending');
+        if (subject || activeForm) {
+          taskMap.set(id, { subject, activeForm, status });
+          lastTaskIdx = i;
+        }
+      }
+    }
+    if (lastListIdx >= lastTaskIdx) return latestListSteps;
+    const taskSteps = [];
+    for (const t of taskMap.values()) {
+      const title = (t.status === 'in_progress' && t.activeForm) ? t.activeForm : (t.subject || t.activeForm);
+      if (title) taskSteps.push({ title, status: t.status });
+    }
+    return taskSteps.length ? taskSteps : null;
   }
 
   function formatStepsSummary(steps) {
@@ -138,15 +262,25 @@
 
   function extractToolSummary(name, parsed) {
     const p = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-    if (STEP_TOOL_NAMES.has(name)) {
+    if (isStepListToolName(name)) {
       const steps = normalizeStepItems(p);
       if (steps) return formatStepsSummary(steps);
+    }
+    const key = canonicalToolKey(name);
+    if (key === 'taskcreate') {
+      return asText(p.subject || p.title || p.activeForm || p.description || '').replace(/\s+/g, ' ').trim();
+    }
+    if (key === 'taskupdate') {
+      const id = asText(p.taskId != null ? p.taskId : p.id).trim();
+      const label = asText(p.subject || p.activeForm || p.status || '').replace(/\s+/g, ' ').trim();
+      if (id && label) return `#${id} · ${label}`;
+      return id ? `#${id}` : label;
     }
     const pick = p.description || p.toolSummary || p.command || p.CommandLine || p.cmd
       || p.pattern || p.Query || p.query
       || p.file_path || p.path || p.Path || p.TargetFile || p.AbsolutePath
       || p.DirectoryPath || p.SearchPath
-      || p.url || p.prompt || p.Prompt || p.Role || '';
+      || p.url || p.prompt || p.Prompt || p.Role || p.subject || '';
     return asText(pick).replace(/\s+/g, ' ').trim();
   }
 
@@ -204,14 +338,28 @@
         const prompt = p.prompt != null ? p.prompt : p.Prompt;
         return desc + (prompt != null ? '\n' + asText(prompt) : '');
       }
-      case 'update_steps':
-      case 'TodoWrite': {
-        const steps = normalizeStepItems(p);
-        if (!steps) return JSON.stringify(parsed, null, 2);
-        return steps.map(step => `[${STEP_STATUS_ICONS[step.status] || '○'}] ${step.title}`).join('\n');
-      }
-      default:
+      default: {
+        if (isStepListToolName(name)) {
+          const steps = normalizeStepItems(p);
+          if (!steps) return JSON.stringify(parsed, null, 2);
+          return steps.map(step => `[${STEP_STATUS_ICONS[step.status] || '○'}] ${step.title}`).join('\n');
+        }
+        const key = canonicalToolKey(name);
+        if (key === 'taskcreate') {
+          const subject = asText(p.subject || p.title || '').trim();
+          const desc = asText(p.description || '').trim();
+          if (subject || desc) return subject + (desc ? (subject ? '\n' : '') + desc : '');
+        }
+        if (key === 'taskupdate') {
+          const id = asText(p.taskId != null ? p.taskId : p.id).trim();
+          const st = asText(p.status || '').trim();
+          const subject = asText(p.subject || p.activeForm || '').trim();
+          if (id || st || subject) {
+            return [id ? `#${id}` : '', st ? `[${st}]` : '', subject].filter(Boolean).join(' ');
+          }
+        }
         return JSON.stringify(parsed, null, 2);
+      }
     }
   }
 
@@ -397,7 +545,7 @@
       header.className = 'tool-header';
       const icon = document.createElement('span');
       icon.className = 'tool-icon';
-      icon.textContent = TOOL_ICONS[toolName] || '⚙';
+      icon.textContent = TOOL_ICONS[toolName] || (isStepToolName(toolName) ? '☑' : '⚙');
       const nameEl = document.createElement('span');
       nameEl.className = 'tool-name';
       nameEl.textContent = toolName;
@@ -479,6 +627,16 @@
       return panel;
     }
 
+    function refreshLiveStepsFromContent(contentEl) {
+      if (!contentEl || typeof contentEl.querySelectorAll !== 'function') return;
+      const cards = Array.from(contentEl.querySelectorAll('.tool-card'));
+      const snapshots = cards.map(c => c && c._multiccToolSnapshot).filter(Boolean);
+      if (!snapshots.length) return;
+      const steps = extractLatestStepsFromTools(snapshots);
+      if (steps) renderStepsProgress(contentEl, steps);
+      else removeStepsProgress(contentEl);
+    }
+
     function updateToolInput(toolState) {
       if (!toolState || !toolState.card) return;
       const input = toolState.card.querySelector('.tool-input');
@@ -487,6 +645,11 @@
       const settled = !toolState.card.classList.contains('tool-running') || Number.isFinite(toolState.endedAt);
       try {
         const parsed = JSON.parse(toolState.inputJson || '{}');
+        toolState.card._multiccToolSnapshot = {
+          name: toolState.name,
+          input: parsed,
+          result: toolState.resultText,
+        };
         // Thinking (reasoning) is prose, not a tool invocation — show its text
         // verbatim instead of a {"text":"…"} JSON blob, and preview it in the desc.
         const nameEl = toolState.card.querySelector('.tool-name');
@@ -498,10 +661,13 @@
         const summary = extractToolSummary(toolState.name, parsed);
         if (summary && description && !settled) description.textContent = truncate(summary, 60);
         input.textContent = renderToolInput(toolState.name, parsed);
-        if (STEP_TOOL_NAMES.has(toolState.name)) {
+        if (isStepListToolName(toolState.name)) {
           const steps = normalizeStepItems(parsed);
           const contentEl = findMsgContent(toolState.card);
           if (steps && contentEl) renderStepsProgress(contentEl, steps);
+        } else if (isTaskStepToolName(toolState.name)) {
+          const contentEl = findMsgContent(toolState.card);
+          if (contentEl) refreshLiveStepsFromContent(contentEl);
         }
       } catch (_) {
         input.textContent = asText(toolState.inputJson);
@@ -521,9 +687,17 @@
 
     function addToolResult(toolState, value, isError) {
       if (!toolState || !toolState.card) return;
+      toolState.resultText = asText(value);
+      if (toolState.card._multiccToolSnapshot) {
+        toolState.card._multiccToolSnapshot.result = toolState.resultText;
+      }
       toolState.card.classList.remove('tool-running');
       toolState.card.dataset.toolError = isError ? '1' : '0';
       updateToolSummary(toolState.card.parentNode);
+      if (isTaskStepToolName(toolState.name)) {
+        const contentEl = findMsgContent(toolState.card);
+        if (contentEl) refreshLiveStepsFromContent(contentEl);
+      }
       const body = toolState.card.querySelector('.tool-body');
       if (!body) return;
       // A repeated tool_result is an upsert, not a second result block.
@@ -757,12 +931,8 @@
       const tools = Array.isArray(message.tools) ? message.tools : [];
       for (const tool of tools) hydrateTool(tool, contentEl);
       if (message.streaming || !asText(message.content).trim()) {
-        for (let i = tools.length - 1; i >= 0; i -= 1) {
-          const tool = tools[i];
-          if (!tool || !STEP_TOOL_NAMES.has(tool.name)) continue;
-          const steps = normalizeStepItems(tool.input);
-          if (steps) { renderStepsProgress(contentEl, steps); break; }
-        }
+        const steps = extractLatestStepsFromTools(tools);
+        if (steps) renderStepsProgress(contentEl, steps);
       }
       if (message.cancelled) {
         const tag = document.createElement('div');
@@ -1395,6 +1565,6 @@
   return Object.freeze({
     createHistoryView, parseSystemInject,
     parseUnattendedMarker, stripUnattendedMarker, isUnattendedTrace, UNATTENDED_MARKER,
-    extractToolSummary, normalizeStepItems, renderToolInput,
+    extractToolSummary, normalizeStepItems, extractLatestStepsFromTools, isStepToolName, renderToolInput,
   });
 });

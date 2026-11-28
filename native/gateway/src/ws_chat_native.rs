@@ -1210,6 +1210,12 @@ async fn run_turn(
                             observe(host, id, session, turn_id, frame).await;
                             Ok(())
                         }
+                        codex::Event::Frames(frames) => {
+                            for frame in frames {
+                                observe(host, id, session, turn_id, frame).await;
+                            }
+                            Ok(())
+                        }
                     }
                 },
             )
@@ -1395,12 +1401,32 @@ async fn observe(host: &Host, id: &str, session: &Mutex<Session>, turn_id: &str,
                     Some("text") => {
                         append_text(&mut turn.content, block["text"].as_str().unwrap_or(""))
                     }
-                    Some("tool_use") if turn.tools.len() < 128 => {
-                        let tool = json!({"name":block["name"],"input":block["input"],"id":block["id"],"startedAt":auth_runtime::now_ms()});
-                        let bytes = tool.to_string().len();
-                        if bytes <= MAX_OUTPUT_BYTES.saturating_sub(turn.tools_bytes) {
-                            turn.tools_bytes += bytes;
-                            turn.tools.push(tool);
+                    Some("tool_use") => {
+                        let block_id = block["id"].as_str().unwrap_or("");
+                        if let Some(existing) = (!block_id.is_empty())
+                            .then(|| {
+                                turn.tools
+                                    .iter_mut()
+                                    .find(|entry| entry["id"].as_str() == Some(block_id))
+                            })
+                            .flatten()
+                        {
+                            let old_bytes = existing.to_string().len();
+                            let mut updated = existing.clone();
+                            updated["input"] = block["input"].clone();
+                            let new_bytes = updated.to_string().len();
+                            let base_bytes = turn.tools_bytes.saturating_sub(old_bytes);
+                            if new_bytes <= MAX_OUTPUT_BYTES.saturating_sub(base_bytes) {
+                                turn.tools_bytes = base_bytes + new_bytes;
+                                *existing = updated;
+                            }
+                        } else if turn.tools.len() < 128 {
+                            let tool = json!({"name":block["name"],"input":block["input"],"id":block["id"],"startedAt":auth_runtime::now_ms()});
+                            let bytes = tool.to_string().len();
+                            if bytes <= MAX_OUTPUT_BYTES.saturating_sub(turn.tools_bytes) {
+                                turn.tools_bytes += bytes;
+                                turn.tools.push(tool);
+                            }
                         }
                     }
                     _ => {}

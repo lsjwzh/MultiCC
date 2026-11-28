@@ -93,4 +93,57 @@ void main() {
       expect(find.text('run_command · 运行 agy 测试'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'streaming bubble aggregates Claude TaskCreate and TaskUpdate into live-steps-card',
+    (tester) async {
+      final message = ChatMessage(
+        role: MessageRole.assistant,
+        content: '正在执行多步修改…',
+        isStreaming: true,
+        toolCalls: [
+          ToolCall(
+            id: 'tc_1',
+            name: 'TaskCreate',
+            inputJson: '{"subject":"定位配置","activeForm":"正在定位配置"}',
+            result: 'Task #1 created successfully: 定位配置',
+            isDone: true,
+          ),
+          ToolCall(
+            id: 'tc_2',
+            name: 'TaskCreate',
+            inputJson: '{"subject":"验证步骤卡片","activeForm":"正在验证步骤卡片"}',
+            result: 'Task #2 created successfully: 验证步骤卡片',
+            isDone: true,
+          ),
+          ToolCall(
+            id: 'tu_1',
+            name: 'TaskUpdate',
+            inputJson: '{"taskId":"1","status":"completed"}',
+            result: 'ok',
+            isDone: true,
+          ),
+          ToolCall(
+            id: 'tu_2',
+            name: 'TaskUpdate',
+            inputJson: '{"taskId":"2","status":"in_progress"}',
+            result: 'ok',
+            isDone: true,
+          ),
+        ],
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(width: 390, child: MessageBubble(message: message)),
+          ),
+        ),
+      );
+
+      expect(find.byKey(const ValueKey('live-steps-card')), findsOneWidget);
+      expect(find.text('执行进度 · 1/2'), findsOneWidget);
+      expect(find.text('定位配置'), findsOneWidget);
+      expect(find.text('正在验证步骤卡片'), findsOneWidget);
+    },
+  );
 }
