@@ -423,6 +423,12 @@ pub(super) fn decode<'a>(event: L<'a>, ports: L<'a>) -> Result<L<'a>> {
             )?);
         }
         if !item.get(c"type")?.is_string("command_execution")? {
+            if item.get(c"type")?.is_string("todo_list")? {
+                if let Some(steps) = decode_plan_steps(event, item.optional(c"items")?, true)? {
+                    let id = property(item, c"id", || text(event, "codex_todo_list"))?;
+                    return steps_tool_update(event, id, steps, event.from_value(&V::Undefined)?);
+                }
+            }
             return array(event);
         }
         return row(object(
@@ -552,6 +558,12 @@ pub(super) fn decode<'a>(event: L<'a>, ports: L<'a>) -> Result<L<'a>> {
                 ],
             )?);
         }
+        if item.get(c"type")?.is_string("todo_list")? {
+            if let Some(steps) = decode_plan_steps(event, item.optional(c"items")?, false)? {
+                let id = property(item, c"id", || text(event, "codex_todo_list"))?;
+                return steps_tool_update(event, id, steps, event.from_value(&V::Undefined)?);
+            }
+        }
         return array(event);
     }
     if event.get(c"type")?.is_string("turn.completed")? {
@@ -566,6 +578,31 @@ pub(super) fn decode<'a>(event: L<'a>, ports: L<'a>) -> Result<L<'a>> {
     }
     if event.get(c"type")?.is_string("error")? || event.get(c"type")?.is_string("turn.failed")? {
         return error(event, ports);
+    }
+    if event.get(c"type")?.is_string("item.updated")? {
+        let item = property(event, c"item", || object(event, &[]))?;
+        if item.get(c"type")?.is_string("todo_list")? {
+            if let Some(steps) = decode_plan_steps(event, item.optional(c"items")?, true)? {
+                let id = property(item, c"id", || text(event, "codex_todo_list"))?;
+                return steps_tool_update(event, id, steps, event.from_value(&V::Undefined)?);
+            }
+        }
+        return array(event);
+    }
+    if event.get(c"type")?.is_string("turn/plan/updated")?
+        || event.get(c"type")?.is_string("turn.plan.updated")?
+    {
+        let source = or(event.optional(c"params")?, || Ok(event))?;
+        if let Some(steps) = decode_plan_steps(event, source.optional(c"plan")?, false)? {
+            let raw_turn = or(source.optional(c"turnId")?, || source.optional(c"turn_id"))?;
+            let id = if raw_turn.truthy()? {
+                concat(event, &[text(event, "codex_plan_")?, raw_turn])?
+            } else {
+                text(event, "codex_plan")?
+            };
+            return steps_tool_update(event, id, steps, source.optional(c"explanation")?);
+        }
+        return array(event);
     }
     array(event)
 }

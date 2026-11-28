@@ -29,9 +29,14 @@ const Map<String, String> _kToolIcons = {
   'search_web': '🌐',
   'update_steps': '☑️',
   'TodoWrite': '☑️',
+  'todowrite': '☑️',
+  'update_plan': '☑️',
+  'TaskCreate': '☑️',
+  'TaskUpdate': '☑️',
 };
 
-String toolIconFor(String name) => _kToolIcons[name] ?? '⚙️';
+String toolIconFor(String name) =>
+    _kToolIcons[name] ?? (isStepToolName(name) ? '☑️' : '⚙️');
 
 /// Short status/description line for a tool call, shared by the card and the
 /// compact rows in [ToolCallGroup]. Mirrors the web tool-desc lifecycle: while

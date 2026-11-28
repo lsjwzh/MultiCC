@@ -203,6 +203,9 @@ pub fn launch(input: &LaunchInput) -> Launch {
     {
         set_var(&mut env, "CLAUDE_CODE_SDK_READS_SESSION_STATE", "1");
     }
+    if !has_var(&env, "CLAUDE_CODE_ENABLE_TODO_TOOLS") {
+        set_var(&mut env, "CLAUDE_CODE_ENABLE_TODO_TOOLS", "1");
+    }
     remove_var(&mut env, "NODE_OPTIONS");
     if sdk_debug_enabled(get_var(&env, "DEBUG_CLAUDE_AGENT_SDK")) {
         set_var(&mut env, "DEBUG", "1");
@@ -821,6 +824,7 @@ mod tests {
         assert_eq!(env.get("CLAUDE_CODE_ENTRYPOINT").unwrap(), "sdk-ts");
         assert_eq!(env.get("CLAUDE_AGENT_SDK_VERSION").unwrap(), SDK_VERSION);
         assert_eq!(env.get("CLAUDE_CODE_SDK_READS_SESSION_STATE").unwrap(), "1");
+        assert_eq!(env.get("CLAUDE_CODE_ENABLE_TODO_TOOLS").unwrap(), "1");
         assert_eq!(env.get("CLAUDE_AGENT_SDK_CLIENT_APP").unwrap(), CLIENT_APP);
         assert_eq!(env.get("CLAUDE_CODE_STARTUP_FAILURE_RESULTS").unwrap(), "1");
         assert!(!env.contains_key("NODE_OPTIONS"));

@@ -1358,3 +1358,76 @@ test('反重力工具参数（PascalCase）与 update_steps 能正确提取摘�
   });
   assert.equal(completed.querySelector('.tool-steps-live'), null);
 });
+
+test('步骤进度卡片兼容 Claude TaskCreate/TaskUpdate、Codex update_plan 与 OpenCode todowrite', () => {
+  const { view } = fixture();
+
+  // 1) OpenCode 小写 todowrite
+  const opencodeMsg = view.renderMessage({
+    id: 'oc-live', role: 'assistant', content: '', streaming: true,
+    tools: [
+      {
+        id: 'oc_1', name: 'todowrite',
+        input: { todos: [
+          { content: '读取文件', status: 'completed' },
+          { content: '修改逻辑', activeForm: '正在修改逻辑', status: 'in_progress' },
+        ] },
+        result: 'OK',
+      },
+    ],
+  });
+  const ocPanel = opencodeMsg.querySelector('.tool-steps-live');
+  assert.ok(ocPanel, '小写 todowrite 应渲染步骤卡片');
+  assert.equal(ocPanel.querySelector('.tool-steps-header').textContent, '执行进度 · 1/2');
+  assert.equal(ocPanel.querySelectorAll('.tool-step-title')[1].textContent, '正在修改逻辑');
+
+  // 2) Codex 原生 update_plan ({ plan: [{ step, status: "inProgress" }] })
+  const codexMsg = view.renderMessage({
+    id: 'cx-live', role: 'assistant', content: '', streaming: true,
+    tools: [
+      {
+        id: 'cx_1', name: 'update_plan',
+        input: { plan: [
+          { step: '核查协议', status: 'completed' },
+          { step: '转换事件', status: 'inProgress' },
+          { step: '回归测试', status: 'pending' },
+        ] },
+        result: 'OK',
+      },
+    ],
+  });
+  const cxPanel = codexMsg.querySelector('.tool-steps-live');
+  assert.ok(cxPanel, 'Codex update_plan 应渲染步骤卡片');
+  assert.equal(cxPanel.querySelector('.tool-steps-header').textContent, '执行进度 · 1/3');
+  assert.equal(cxPanel.querySelectorAll('.tool-step-row')[1].classList.contains('step-in_progress'), true);
+
+  // 3) Claude Code 2.1+ TaskCreate + TaskUpdate 增量聚合（含直播流式更新与删除）
+  const claudeLive = view.createAssistantBubble(true);
+  const contentEl = claudeLive.querySelector('.msg-content');
+  const tc1 = view.createToolCard('TaskCreate', 'tc_1');
+  view.appendToolCard(contentEl, tc1);
+  const st1 = { card: tc1, id: 'tc_1', name: 'TaskCreate', inputJson: JSON.stringify({ subject: '检查环境', activeForm: '正在检查环境' }) };
+  view.updateToolInput(st1);
+  view.addToolResult(st1, 'Task #1 created successfully: 检查环境', false);
+
+  const tc2 = view.createToolCard('TaskCreate', 'tc_2');
+  view.appendToolCard(contentEl, tc2);
+  const st2 = { card: tc2, id: 'tc_2', name: 'TaskCreate', inputJson: JSON.stringify({ subject: '执行修改', activeForm: '正在执行修改' }) };
+  view.updateToolInput(st2);
+  view.addToolResult(st2, 'Task #2 created successfully: 执行修改', false);
+
+  const tu1 = view.createToolCard('TaskUpdate', 'tu_1');
+  view.appendToolCard(contentEl, tu1);
+  view.updateToolInput({ card: tu1, id: 'tu_1', name: 'TaskUpdate', inputJson: JSON.stringify({ taskId: '1', status: 'completed' }) });
+
+  const tu2 = view.createToolCard('TaskUpdate', 'tu_2');
+  view.appendToolCard(contentEl, tu2);
+  view.updateToolInput({ card: tu2, id: 'tu_2', name: 'TaskUpdate', inputJson: JSON.stringify({ taskId: '2', status: 'in_progress' }) });
+
+  const claudePanel = contentEl.querySelector('.tool-steps-live');
+  assert.ok(claudePanel, 'Claude TaskCreate + TaskUpdate 应聚合成实时步骤卡片');
+  assert.equal(claudePanel.querySelector('.tool-steps-header').textContent, '执行进度 · 1/2');
+  const rows = claudePanel.querySelectorAll('.tool-step-title');
+  assert.equal(rows[0].textContent, '检查环境');
+  assert.equal(rows[1].textContent, '正在执行修改');
+});

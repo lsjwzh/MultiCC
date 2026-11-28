@@ -77,6 +77,99 @@ pub(super) fn matches(value: L<'_>, pattern: &str, flags: &str) -> Result<bool> 
     regex.get(c"test")?.call(regex, &[value])?.truthy()
 }
 
+pub(crate) fn normalize_step_status(raw: L<'_>) -> Result<&'static str> {
+    let trimmed = raw.clean_text()?;
+    if matches(trimmed, "^(done|completed)$", "i")? {
+        Ok("done")
+    } else if matches(trimmed, "^(in_progress|inprogress|running|active)$", "i")? {
+        Ok("in_progress")
+    } else if matches(trimmed, "^(failed|error)$", "i")? {
+        Ok("failed")
+    } else if matches(trimmed, "^(skipped|cancelled|canceled)$", "i")? {
+        Ok("skipped")
+    } else {
+        Ok("pending")
+    }
+}
+
+pub(crate) fn decode_plan_steps<'a>(
+    anchor: L<'a>,
+    raw_list: L<'a>,
+    mark_first_uncompleted_active: bool,
+) -> Result<Option<L<'a>>> {
+    if !raw_list.is_array()? {
+        return Ok(None);
+    }
+    let steps = array(anchor)?;
+    let mut saw_active = false;
+    let mut count = 0usize;
+    raw_list.for_each(|entry| {
+        if !entry.truthy()? || entry.kind()? != sys::ValueType::napi_object {
+            return Ok(());
+        }
+        let raw_title = or(entry.optional(c"step")?, || {
+            or(entry.optional(c"title")?, || {
+                or(entry.optional(c"text")?, || entry.optional(c"content"))
+            })
+        })?
+        .clean_text()?;
+        if !raw_title.truthy()? {
+            return Ok(());
+        }
+        let status = if entry.optional(c"status")?.truthy()? {
+            let st = normalize_step_status(entry.get(c"status")?)?;
+            if st == "in_progress" {
+                saw_active = true;
+            }
+            st
+        } else if entry.optional(c"completed")?.is_true()? {
+            "done"
+        } else if mark_first_uncompleted_active && !saw_active {
+            saw_active = true;
+            "in_progress"
+        } else {
+            "pending"
+        };
+        let step_obj = object(
+            anchor,
+            &[(c"title", raw_title), (c"status", text(anchor, status)?)],
+        )?;
+        push(steps, &[step_obj])?;
+        count += 1;
+        Ok(())
+    })?;
+    if count == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(steps))
+    }
+}
+
+pub(crate) fn steps_tool_update<'a>(
+    anchor: L<'a>,
+    id: L<'a>,
+    steps: L<'a>,
+    explanation: L<'a>,
+) -> Result<L<'a>> {
+    let input = object(anchor, &[(c"steps", steps)])?;
+    let clean_exp = explanation.clean_text()?;
+    if clean_exp.truthy()? {
+        input.set(c"explanation", clean_exp)?;
+    }
+    row(object(
+        anchor,
+        &[
+            (c"type", text(anchor, "tool_update")?),
+            (c"id", id),
+            (c"name", text(anchor, "update_steps")?),
+            (c"input", input),
+            (c"completed", boolean(anchor, true)?),
+            (c"content", text(anchor, "OK")?),
+            (c"isError", boolean(anchor, false)?),
+        ],
+    )?)
+}
+
 pub(super) fn usage(input: L<'_>) -> Result<L<'_>> {
     let source = or(input, || object(input, &[]))?;
     let cached = property(source, c"cached_input_tokens", || {

@@ -25,7 +25,7 @@ const EXECUTION_EFFICIENCY: &str = "\
 const PLAN_FULL: &str = "\
 [Plan the work and report the outcome - every turn] The status system reads THIS conversation only; unreported results count as unfinished:
   (1) Decompose before you act. For multi-step work, first give 2-6 concrete steps, each with a verifiable outcome (file changed, command output, observed behaviour) covering every part of the request.
-  (2) Keep one plan, do not re-plan: tick steps off as they land and add newly discovered steps without restating the full plan each turn.
+  (2) Keep one plan, do not re-plan: tick steps off as they land and add newly discovered steps without restating the full plan each turn. When a native checklist/plan tool is available (`update_plan`, `TodoWrite`, `TaskCreate`/`TaskUpdate`, `update_steps`), call it alongside your work so the live UI step card stays synced.
   (3) Before ending a turn with progress, report status in the conversation's language as ordinary prose (no machine format or English boilerplate in a Chinese reply): completed steps with evidence and progress count (e.g. \"3/5 done\"), open steps, and who acts next.
   (4) Never present an unfinished step as complete; if partial or handing back to the user, say so explicitly.
   (5) One-step or chat-only requests need no plan — just answer.\n\n";

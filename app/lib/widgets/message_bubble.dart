@@ -955,15 +955,11 @@ class _LiveStepsCard extends StatelessWidget {
   const _LiveStepsCard({required this.toolCalls});
   final List<ToolCall> toolCalls;
 
-  List<ToolStepItem>? _latestSteps() {
-    for (var i = toolCalls.length - 1; i >= 0; i--) {
-      final tc = toolCalls[i];
-      if (!kStepToolNames.contains(tc.name)) continue;
-      final steps = normalizeStepItems(tc.parsedInput);
-      if (steps != null) return steps;
-    }
-    return null;
-  }
+  List<ToolStepItem>? _latestSteps() => extractLatestStepsFromSnapshots(
+        toolCalls.map(
+          (tc) => (name: tc.name, input: tc.parsedInput, result: tc.result),
+        ),
+      );
 
   @override
   Widget build(BuildContext context) {

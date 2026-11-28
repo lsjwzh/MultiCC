@@ -455,3 +455,63 @@ test('Rust 进程桥与冻结 Node 桥的通知原始字节及 RPC 副作用一�
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('Codex app-server turn/plan/updated 与 exec todo_list 归一化为 update_steps 工具事件', () => {
+  const exp = createCodexExpAdapter();
+  assert.deepEqual(exp.decodeEvent({
+    method: 'turn/plan/updated',
+    params: {
+      threadId: 'th-1',
+      turnId: 'turn-9',
+      explanation: '分步执行',
+      plan: [
+        { step: '检查现状', status: 'completed' },
+        { step: '补齐映射', status: 'inProgress' },
+        { step: '跑通单测', status: 'pending' },
+      ],
+    },
+  }), [{
+    type: 'tool_update',
+    id: 'codex_plan_turn-9',
+    name: 'update_steps',
+    input: {
+      explanation: '分步执行',
+      steps: [
+        { title: '检查现状', status: 'done' },
+        { title: '补齐映射', status: 'in_progress' },
+        { title: '跑通单测', status: 'pending' },
+      ],
+    },
+    completed: true,
+    content: 'OK',
+    isError: false,
+  }]);
+
+  const execAdapter = require('../src/native/binding').codexAdapter.createCodexAdapter({ cmd: 'codex' });
+  assert.deepEqual(execAdapter.decodeEvent({
+    type: 'item.updated',
+    item: {
+      id: 'todo_item_1',
+      type: 'todo_list',
+      items: [
+        { text: '排查根因', completed: true },
+        { text: '实现修复', completed: false },
+        { text: '执行验证', completed: false },
+      ],
+    },
+  }), [{
+    type: 'tool_update',
+    id: 'todo_item_1',
+    name: 'update_steps',
+    input: {
+      steps: [
+        { title: '排查根因', status: 'done' },
+        { title: '实现修复', status: 'in_progress' },
+        { title: '执行验证', status: 'pending' },
+      ],
+    },
+    completed: true,
+    content: 'OK',
+    isError: false,
+  }]);
+});
