@@ -40,7 +40,7 @@ class FakeElement {
   appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
   addEventListener(name, listener) { this.listeners.set(name, listener); }
   removeEventListener(name) { this.listeners.delete(name); }
-  dispatch(name) { this.listeners.get(name)?.({ type: name }); }
+  dispatch(name, data = {}) { this.listeners.get(name)?.({ type: name, ...data }); }
   setAttribute() {}
   remove() {
     if (!this.parentNode) return;
@@ -178,4 +178,59 @@ test('classic chat wires image and viewport growth into the controller', () => {
   assert.match(chat, /createScrollController\(\{[\s\S]*?translate:\s*tt/);
   assert.match(chat, /querySelectorAll\('img'\)[\s\S]*?addEventListener\('load', \(\) => chatScrollController\?\.handleLayoutChange\(\)/);
   assert.doesNotMatch(chat, /!_userPinnedAway\s*&&\s*isAtBottom\(\)/);
+});
+
+test('layout scrolls after opening do not take scroll ownership from the tail', () => {
+  const f = fixture();
+  f.controller.forceToBottom();
+  f.runTimers();
+  f.advance(5000);
+
+  // A composer sibling grows without a window resize. A resulting native
+  // scroll event may arrive before the layout observer gets to run.
+  f.messagesEl.clientHeight -= 160;
+  f.messagesEl.dispatch('scroll');
+  f.controller.handleLayoutChange();
+  assert.equal(f.controller.snapshot().userPinnedAway, false);
+  assert.equal(f.messagesEl.scrollTop, 860);
+  assert.equal(f.controller.snapshot().pillVisible, false);
+});
+
+test('a parked scroller retains reading or following state across zero geometry', () => {
+  const f = fixture();
+  const { controller, messagesEl } = f;
+  controller.forceToBottom();
+  for (const reading of [true, false]) {
+    if (reading) {
+      messagesEl.scrollTop = 250;
+      controller.handleScroll({ userInitiated: true });
+    } else {
+      controller.forceToBottom();
+    }
+    controller.setActive(false);
+    messagesEl.clientHeight = 0;
+    messagesEl.scrollTop = 0;
+    messagesEl.dispatch('scroll');
+    controller.forceToBottom(); // a history refresh in the background
+    controller.maybeFollow();
+    f.runTimers();
+    assert.equal(messagesEl.scrollTop, 0);
+    messagesEl.scrollHeight += 500;
+    messagesEl.clientHeight = 300;
+    controller.setActive(true);
+    assert.equal(controller.snapshot().userPinnedAway, reading);
+    assert.equal(messagesEl.scrollTop, reading ? 250 : messagesEl.scrollHeight - messagesEl.clientHeight);
+  }
+});
+
+test('a passive wheel can arrive after the compositor moved the viewport', () => {
+  const f = fixture();
+  f.controller.forceToBottom();
+  f.runTimers();
+  f.messagesEl.scrollTop -= 180;
+  f.messagesEl.dispatch('wheel', { deltaY: -180 });
+  f.messagesEl.dispatch('scroll');
+  f.controller.handleLayoutChange();
+  assert.equal(f.controller.snapshot().userPinnedAway, true);
+  assert.equal(f.messagesEl.scrollTop, 520);
 });

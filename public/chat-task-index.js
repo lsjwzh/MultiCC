@@ -217,6 +217,7 @@
       clearHighlight();
       highlighted = node;
       highlighted.classList.add('task-index-target');
+      options.onLocate?.();
       highlighted.scrollIntoView?.({ block: 'center', inline: 'nearest', behavior: 'smooth' });
       timer = setTimeout(clearHighlight, 3200);
       if (timer && typeof timer.unref === 'function') timer.unref();

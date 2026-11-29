@@ -549,6 +549,7 @@ const jumpToIndexAnchor = window.MultiCCTaskIndex?.createAnchorJump?.({
 });
 const chatTaskIndex = window.MultiCCTaskIndex?.createController({
   document, messagesEl, translate: tt, navigate: jumpToIndexAnchor,
+  onLocate: () => chatScrollController?.preserveMessagePosition(),
   onMissing: entry => addSystemMsg(tt('taskIndexAnchorMissing').replace('{code}', entry?.code || '')),
   loadIndex: () => shellChatView.shellId
     ? chatApi.json(withToken(`/api/task-shells/${encodeURIComponent(shellChatView.shellId)}/task-index`)) : null,
@@ -559,6 +560,7 @@ const chatTaskIndex = window.MultiCCTaskIndex?.createController({
 });
 const chatMessageFocus = window.MultiCCChatMessageFocus.createMessageFocusController({
   targetId: _targetMessageId,
+  onLocate: () => chatScrollController?.preserveMessagePosition(),
   findById: id => chatHistoryView.findById(id),
   fetchAround: fetchAroundPage,
   mergeMessages: mergeAroundPage,
@@ -1015,7 +1017,7 @@ function addUserMsg(text, clientMsgId) {
   if (!div.classList.contains('system-inject')) {
     _lastUserBubble = div;
   }
-  forceScrollToBottom();
+  maybeScrollToBottom();
   return div;
 }
 
@@ -1134,12 +1136,12 @@ function applyHistoryPlan(plan) {
   if (chatMessageFocus.shouldHoldBottom()) {
     chatMessageFocus.ensureFocused().then(found => {
       if (found) return;
-      forceScrollToBottom();
+      scrollToBottom();
       setTimeout(() => autofillHistory(4), 0);
     });
     return;
   }
-  forceScrollToBottom();
+  if (!chatScrollController.isPinnedAway()) forceScrollToBottom();
   setTimeout(() => autofillHistory(4), 0);
 }
 /* ── Thinking bubble ── */
@@ -1286,10 +1288,12 @@ function updateContextBar(usage, modelUsage) {
 }
 
 /* ── Mobile-safe scroll controller ── */
+let _chatFrameActive = !window.frameElement?.hidden;
 chatScrollController = window.MultiCCChatScrollController.createScrollController({
   window,
   document,
   messagesEl,
+  active: _chatFrameActive,
   translate: tt,
 });
 
@@ -1308,6 +1312,7 @@ function _renderHistoryPageBefore(messages) {
 }
 
 async function loadOlderHistory() {
+  if (!chatScrollController.isVisible()) return 0;
   const request = chatHistoryStore.beginOlder();
   if (!request) return 0;
   // Show a loading hint at the very top.
@@ -1322,6 +1327,10 @@ async function loadOlderHistory() {
   try {
     const url = withToken(`${shellChatView.historyUrl()}?historyScope=${HISTORY_ARCHIVE ? 'archive' : 'display'}&before=${encodeURIComponent(request.before)}&limit=${request.limit}`);
     const d = await chatApi.json(url);
+    if (!chatScrollController.isVisible()) {
+      chatHistoryStore.rejectOlder(request);
+      return 0;
+    }
     // Validate generation/request identity before touching DOM. A response
     // that raced a reconnect, clear or cursor deletion is discarded.
     const pagePlan = chatHistoryStore.completeOlder(request, d);
@@ -1336,7 +1345,7 @@ async function loadOlderHistory() {
     if (_loadingOlderSentinel && _loadingOlderSentinel.parentNode) {
       _loadingOlderSentinel.remove();
     }
-    if (chatHistoryStore.snapshot().exhausted && !messagesEl.querySelector('.history-start-hint')) {
+    if (chatScrollController.isVisible() && chatHistoryStore.snapshot().exhausted && !messagesEl.querySelector('.history-start-hint')) {
       const hint = document.createElement('div');
       hint.className = 'msg system-msg history-start-hint';
       hint.textContent = '— 已是最早消息 —';
@@ -1348,6 +1357,7 @@ async function loadOlderHistory() {
 async function autofillHistory(maxPages = 4) {
   const startingGeneration = chatHistoryStore.snapshot().generation;
   for (let page = 0; page < maxPages; page += 1) {
+    if (!chatScrollController.isVisible()) return;
     const state = chatHistoryStore.snapshot();
     if (state.generation !== startingGeneration || state.exhausted || !state.hasMore) return;
     if (messagesEl.scrollHeight > messagesEl.clientHeight + HISTORY_LOAD_THRESHOLD) return;
@@ -1357,7 +1367,7 @@ async function autofillHistory(maxPages = 4) {
 }
 
 messagesEl.addEventListener('scroll', () => {
-  if (messagesEl.scrollTop <= HISTORY_LOAD_THRESHOLD) {
+  if (chatScrollController.isVisible() && chatScrollController.isPinnedAway() && messagesEl.scrollTop <= HISTORY_LOAD_THRESHOLD) {
     loadOlderHistory();
   }
 }, { passive: true });
@@ -1386,8 +1396,18 @@ const worktreeSyncRequest = window.MultiCCWorktreeSync.create({ document,
    liveness 轮询、每 5s 一次的 merge-status 轮询（看 A 的时候 B 也在打这两个接口），还有
    收尾时叮一声再念出来（声音从一个看不见的帧里出来，用户会以为出事的是 A）。所以帧进
    池子时 Air 调这个开关。iframe 里的 document.hidden 跟随顶层页面，指望不上它。 */
-let _chatFrameActive = true;
-window.__multiccChatSetActive = (active) => { _chatFrameActive = active !== false; return _chatFrameActive; };
+window.__multiccChatSetActive = (active) => {
+  const next = active !== false;
+  if (_chatFrameActive !== next) {
+    _chatFrameActive = next;
+    chatScrollController.setActive(next);
+    if (next) {
+      window.dispatchEvent(new Event('multicc-chat-active'));
+      if (!chatScrollController.isPinnedAway()) void autofillHistory(4);
+    }
+  }
+  return _chatFrameActive;
+};
 
 const worktreeStatus = window.MultiCCWorktreeStatus.create({ document, tt, withToken,
   sessionId: () => _sessionName, mergeButton: mergeBtn, mergeHint,
@@ -2579,6 +2599,7 @@ chatComposer = window.MultiCCChatComposer.createComposer({
     if (!text) return;
     if (clientMsgId && chatHistoryView.findByClientMsgId?.(clientMsgId)) return;
     addUserMsg(text, clientMsgId);
+    forceScrollToBottom();
   },
   addUserMessage: addUserMsg,
   resetHistory: () => {

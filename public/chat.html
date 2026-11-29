@@ -178,6 +178,7 @@
     #messages {
       flex: 1;
       overflow-y: auto;
+      overflow-anchor: none;
       display: flex;
       flex-direction: column;
       position: relative;
@@ -2479,7 +2480,7 @@
   </button>
 
   <!-- Messages -->
-  <div id="messages">
+  <div id="messages" tabindex="0">
     <div class="msg system-msg chat-placeholder">Chat mode — structured output rendering</div>
   </div>
 

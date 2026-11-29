@@ -61,6 +61,7 @@
       highlighted = element;
       if (element.classList) element.classList.add(className);
       if (typeof element.scrollIntoView === 'function') {
+        options.onLocate?.();
         element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
       }
       state = 'focused';

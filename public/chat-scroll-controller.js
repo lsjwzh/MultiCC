@@ -31,8 +31,12 @@
     let userPinnedAway = false;
     let unreadCount = 0;
     let unreadArmed = true;
-    let userIntentUntil = 0;
-    let settlingUntil = 0;
+    let active = options.active !== false;
+    let parkedPosition = null;
+    let intent = null;
+    let lastOwnedTop = messagesEl.scrollTop;
+    let draggingScrollbar = false;
+    let touchY = null;
     let pill = null;
     let pillText = null;
     let followFrame = null;
@@ -46,14 +50,23 @@
       return distanceFromBottom() <= threshold;
     }
 
+    function isVisible() {
+      return active && messagesEl.clientHeight > 0 && !win.frameElement?.hidden;
+    }
+
     function writeBottom() {
-      messagesEl.scrollTop = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
+      if (!isVisible()) return;
+      const bottom = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
+      if (messagesEl.scrollTop !== bottom) messagesEl.scrollTop = bottom;
+      lastOwnedTop = messagesEl.scrollTop;
+      if (intent) intent.top = lastOwnedTop;
     }
 
     function scheduleFrameFollow() {
       if (followFrame !== null) return;
       followFrame = requestFrame(() => {
         followFrame = null;
+        handleScroll();
         if (!userPinnedAway) writeBottom();
       });
     }
@@ -61,6 +74,8 @@
     // Write synchronously first. Mobile WebViews can delay animation frames
     // during navigation/visibility transitions, so rAF is only a layout retry.
     function scrollToBottom() {
+      if (!isVisible()) return;
+      handleScroll();
       if (userPinnedAway) return;
       writeBottom();
       scheduleFrameFollow();
@@ -119,23 +134,17 @@
     }
 
     function forceToBottom() {
+      if (!isVisible()) return;
+      intent = null;
       userPinnedAway = false;
       unreadCount = 0;
       unreadArmed = true;
       hidePill();
       clearRetries();
-      settlingUntil = now() + 420;
       scrollToBottom();
       // Re-run after layout, font and mobile viewport settling. Every retry
       // checks pinned state so an intentional touch/wheel immediately wins.
-      retryTimers = [0, 80, 320].map((delay, index, delays) => setTimer(() => {
-        if (userPinnedAway) return;
-        scrollToBottom();
-        if (index === delays.length - 1 && !isAtBottom()) {
-          userPinnedAway = true;
-          showPill();
-        }
-      }, delay));
+      retryTimers = [0, 80, 320].map(delay => setTimer(scrollToBottom, delay));
     }
 
     function bumpUnread() {
@@ -154,6 +163,8 @@
     }
 
     function handleLayoutChange() {
+      if (!isVisible()) return;
+      if (parkedPosition) restorePosition();
       if (!userPinnedAway) scrollToBottom();
       else showPill();
     }
@@ -162,11 +173,24 @@
       unreadArmed = true;
     }
 
-    function markUserIntent() {
-      userIntentUntil = now() + 1500;
+    function markUserIntent(direction = 0) {
+      if (!isVisible()) return;
+      handleScroll();
+      // A passive wheel/touch event can arrive after the compositor already
+      // moved the viewport. Compare with the last owned position first.
+      intent = { top: lastOwnedTop, direction, until: now() + 1000 };
+      handleScroll();
     }
 
     function handleScroll({ userInitiated = false } = {}) {
+      if (!isVisible()) return;
+      if (!userInitiated) {
+        if (!intent || (!draggingScrollbar && now() > intent.until)) return;
+        const movement = Math.sign(messagesEl.scrollTop - intent.top);
+        if (!movement || (intent.direction && movement !== intent.direction)) return;
+        intent.top = messagesEl.scrollTop;
+      }
+      lastOwnedTop = messagesEl.scrollTop;
       if (isAtBottom()) {
         userPinnedAway = false;
         unreadCount = 0;
@@ -174,24 +198,112 @@
         hidePill();
         return;
       }
-      const intentional = userInitiated || now() <= userIntentUntil;
-      if (!intentional && now() < settlingUntil) return;
       userPinnedAway = true;
       showPill();
     }
 
+    function preserveMessagePosition() {
+      // A message permalink or an explicit index selection owns the scroll
+      // just like a gesture, including while scrollIntoView is animating.
+      userPinnedAway = true;
+      intent = null;
+      if (isVisible()) showPill();
+    }
+
+    function savePosition() {
+      const top = messagesEl.scrollTop;
+      const viewport = messagesEl.getBoundingClientRect();
+      for (const node of messagesEl.children) {
+        const box = node.getBoundingClientRect();
+        if (box.bottom > viewport.top && box.top < viewport.bottom) {
+          return { top, node, id: node.dataset?.msgId, offset: box.top - viewport.top };
+        }
+      }
+      return { top };
+    }
+
+    function restorePosition() {
+      const saved = parkedPosition;
+      parkedPosition = null;
+      messagesEl.scrollTop = saved.top;
+      let node = saved.node;
+      if (node?.parentNode !== messagesEl && saved.id) {
+        node = Array.from(messagesEl.children).find(child => child.dataset?.msgId === saved.id);
+      }
+      if (node?.parentNode === messagesEl) {
+        const offset = node.getBoundingClientRect().top - messagesEl.getBoundingClientRect().top;
+        messagesEl.scrollTop += offset - saved.offset;
+      }
+      lastOwnedTop = messagesEl.scrollTop;
+    }
+
+    function setActive(next) {
+      if (active === next) return;
+      if (!next) {
+        handleScroll();
+        if (isVisible() && userPinnedAway) parkedPosition = savePosition();
+        intent = null;
+        draggingScrollbar = false;
+        touchY = null;
+        clearRetries();
+      }
+      active = next;
+      if (active) handleLayoutChange();
+    }
+
     const onScroll = () => handleScroll();
-    const onUserIntent = () => markUserIntent();
-    const onViewportChange = () => {
-      positionPill();
-      handleLayoutChange();
+    const onScrollEnd = () => { if (!draggingScrollbar) intent = null; };
+    const onWheel = event => { if (event.deltaY) markUserIntent(Math.sign(event.deltaY)); };
+    const onTouchStart = event => { touchY = event.touches[0]?.clientY; };
+    const onTouchMove = event => {
+      const next = event.touches[0]?.clientY;
+      if (Number.isFinite(touchY) && Number.isFinite(next) && next !== touchY) markUserIntent(Math.sign(touchY - next));
+      touchY = next;
     };
+    const onPointerDown = event => {
+      if (event.target !== messagesEl || event.button !== 0) return;
+      const box = messagesEl.getBoundingClientRect();
+      const gutter = Math.max(8, messagesEl.offsetWidth - messagesEl.clientWidth);
+      if (event.clientX < box.right - gutter && event.clientX > box.left + gutter) return;
+      draggingScrollbar = true;
+      markUserIntent();
+    };
+    const onPointerUp = () => { if (draggingScrollbar) { handleScroll(); draggingScrollbar = false; } };
+    const onKey = event => {
+      if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey ||
+          event.target?.closest?.('input, textarea, select, button, [contenteditable="true"]')) return;
+      if (event.target && event.target !== doc.body && event.target !== doc.documentElement &&
+          !messagesEl.contains?.(event.target)) return;
+      const key = event.key;
+      if (['ArrowUp', 'PageUp', 'Home'].includes(key) || (key === ' ' && event.shiftKey)) markUserIntent(-1);
+      else if (['ArrowDown', 'PageDown', 'End', ' '].includes(key)) markUserIntent(1);
+    };
+    const onViewportChange = handleLayoutChange;
     messagesEl.addEventListener?.('scroll', onScroll, { passive: true });
-    messagesEl.addEventListener?.('wheel', onUserIntent, { passive: true });
-    messagesEl.addEventListener?.('touchstart', onUserIntent, { passive: true });
-    messagesEl.addEventListener?.('pointerdown', onUserIntent, { passive: true });
+    messagesEl.addEventListener?.('scrollend', onScrollEnd);
+    messagesEl.addEventListener?.('wheel', onWheel, { passive: true });
+    messagesEl.addEventListener?.('touchstart', onTouchStart, { passive: true });
+    messagesEl.addEventListener?.('touchmove', onTouchMove, { passive: true });
+    messagesEl.addEventListener?.('pointerdown', onPointerDown, { passive: true });
+    win.addEventListener?.('pointerup', onPointerUp);
+    win.addEventListener?.('pointercancel', onPointerUp);
+    win.addEventListener?.('keydown', onKey);
     win.addEventListener?.('resize', onViewportChange, { passive: true });
     win.visualViewport?.addEventListener?.('resize', onViewportChange, { passive: true });
+
+    // Flex siblings resize the viewport. Message children resize independently
+    // as images, streaming markdown, annotations and usage details arrive.
+    const sizes = win.ResizeObserver && new win.ResizeObserver(handleLayoutChange);
+    sizes?.observe(messagesEl);
+    for (const child of messagesEl.children) sizes?.observe(child);
+    const children = win.MutationObserver && new win.MutationObserver(records => {
+      for (const record of records) {
+        for (const node of record.removedNodes) if (node.nodeType === 1) sizes?.unobserve(node);
+        for (const node of record.addedNodes) if (node.nodeType === 1) sizes?.observe(node);
+      }
+      handleLayoutChange();
+    });
+    children?.observe(messagesEl, { childList: true });
 
     function snapshot() {
       return Object.freeze({
@@ -207,9 +319,16 @@
       clearRetries();
       if (followFrame !== null) cancelFrame(followFrame);
       messagesEl.removeEventListener?.('scroll', onScroll);
-      messagesEl.removeEventListener?.('wheel', onUserIntent);
-      messagesEl.removeEventListener?.('touchstart', onUserIntent);
-      messagesEl.removeEventListener?.('pointerdown', onUserIntent);
+      messagesEl.removeEventListener?.('scrollend', onScrollEnd);
+      sizes?.disconnect();
+      children?.disconnect();
+      messagesEl.removeEventListener?.('wheel', onWheel);
+      messagesEl.removeEventListener?.('touchstart', onTouchStart);
+      messagesEl.removeEventListener?.('touchmove', onTouchMove);
+      messagesEl.removeEventListener?.('pointerdown', onPointerDown);
+      win.removeEventListener?.('pointerup', onPointerUp);
+      win.removeEventListener?.('pointercancel', onPointerUp);
+      win.removeEventListener?.('keydown', onKey);
       win.removeEventListener?.('resize', onViewportChange);
       win.visualViewport?.removeEventListener?.('resize', onViewportChange);
       pill?.remove?.();
@@ -222,11 +341,15 @@
       handleLayoutChange,
       handleScroll,
       isAtBottom,
+      isVisible,
+      isPinnedAway: () => userPinnedAway,
       markUserIntent,
       maybeFollow,
+      preserveMessagePosition,
       positionPill,
       rearmUnread,
       scrollToBottom,
+      setActive,
       snapshot,
     });
   }

@@ -215,10 +215,11 @@ class _ChatViewState extends State<ChatView> {
 
   // ── Deep-link focus (task-board "jump to message") ───────────────────────
   // Resolved at most once, after the initial history page is applied. The fade
-  // is owned by _FocusHighlight; _highlightId only tells _MessageList which
+  // is owned by _FocusHighlight; _highlightId only tells ChatMessageList which
   // bubble to wrap + hand the focus GlobalKey to. When focusMessageId is null
   // none of this ever arms (see the guard in build).
   bool _focusAttempted = false;
+  bool _focusResolved = false;
   String? _highlightId;
   final GlobalKey _focusKey = GlobalKey();
 
@@ -718,9 +719,7 @@ class _ChatViewState extends State<ChatView> {
   // Called once (post-frame) after the initial history page is applied. If the
   // target is already in the loaded transcript we just scroll+highlight;
   // otherwise we fetch the around-window and replace the transcript, then
-  // scroll+highlight. Not-found / fetch-failure falls back to the normal bottom
-  // - the existing _scrollToBottom / streaming-append / _userScrolled logic in
-  // _MessageList is untouched and keeps working in every branch.
+  // scroll+highlight. If the target is missing, resume following the latest row.
   Future<void> _resolveFocus(ChatProvider provider) async {
     final focusId = widget.focusMessageId;
     if (focusId == null || focusId.isEmpty) return;
@@ -742,6 +741,7 @@ class _ChatViewState extends State<ChatView> {
       }
       if (!found) {
         if (!mounted) return;
+        setState(() => _focusResolved = true);
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(t('messageNotFound'))));
@@ -749,8 +749,9 @@ class _ChatViewState extends State<ChatView> {
       }
     }
     if (!mounted) return;
-    setState(
-      () => _highlightId = provider.messages
+    setState(() {
+      _focusResolved = true;
+      _highlightId = provider.messages
           .firstWhere(
             (m) =>
                 m.id == focusId ||
@@ -760,8 +761,8 @@ class _ChatViewState extends State<ChatView> {
                     ).messageId ==
                     focusId,
           )
-          .id,
-    );
+          .id;
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final ctx = _focusKey.currentContext;
@@ -1115,8 +1116,13 @@ class _ChatViewState extends State<ChatView> {
                           // 第 4 步「第一份结果已经完成」圈的整块消息区。
                           messageList: TourAnchor(
                             step: 4,
-                            child: _MessageList(
+                            child: ChatMessageList(
                               scrollCtrl: _scrollCtrl,
+                              loadOlder: provider.loadOlderHistory,
+                              focusPending:
+                                  (widget.focusMessageId?.isNotEmpty ??
+                                      false) &&
+                                  !_focusResolved,
                               highlightId: _highlightId,
                               focusKey: _focusKey,
                               onHighlightDone: _clearHighlight,
@@ -2186,8 +2192,10 @@ class _TimeSeparator extends StatelessWidget {
   }
 }
 
-class _MessageList extends StatefulWidget {
+class ChatMessageList extends StatefulWidget {
   final ScrollController scrollCtrl;
+  final Future<int> Function() loadOlder;
+  final bool focusPending;
 
   /// Message id to deep-link highlight (null = no highlight). Drives
   /// _maybeHighlight in the itemBuilder.
@@ -2201,65 +2209,97 @@ class _MessageList extends StatefulWidget {
   /// (the wrapper then unmounts, returning the bubble to its normal state).
   final VoidCallback? onHighlightDone;
 
-  const _MessageList({
+  const ChatMessageList({
+    super.key,
     required this.scrollCtrl,
+    required this.loadOlder,
+    this.focusPending = false,
     this.highlightId,
     this.focusKey,
     this.onHighlightDone,
   });
 
   @override
-  State<_MessageList> createState() => _MessageListState();
+  State<ChatMessageList> createState() => _ChatMessageListState();
 }
 
-class _MessageListState extends State<_MessageList> {
+class _ChatMessageListState extends State<ChatMessageList> {
   bool _userScrolled = false;
   bool _loadingOlder = false;
-  String? _lastAutoScrollSignature;
+  bool _followQueued = false;
+  String? _focusAnchorId;
+  bool _readingFocus = false;
+  final _focusSliver = GlobalKey();
+
+  @override
+  void initState() {
+    super.initState();
+    _selectFocus();
+  }
+
+  @override
+  void didUpdateWidget(ChatMessageList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.highlightId != oldWidget.highlightId) _selectFocus();
+  }
+
+  void _selectFocus() {
+    if (widget.highlightId != null) {
+      _focusAnchorId = widget.highlightId;
+      _readingFocus = true;
+    }
+  }
+
+  bool get _canFollow =>
+      !_userScrolled && !_readingFocus && !widget.focusPending;
+
+  ScrollDirection _userDirection = ScrollDirection.idle;
 
   bool get _isUserInteracting {
     final ctrl = widget.scrollCtrl;
     return ctrl is ChatComposerScrollController && ctrl.isUserActive;
   }
 
-  @override
-  void initState() {
-    super.initState();
-    widget.scrollCtrl.addListener(_onScroll);
-  }
-
-  @override
-  void dispose() {
-    widget.scrollCtrl.removeListener(_onScroll);
-    super.dispose();
-  }
-
-  void _onScroll() {
-    if (!widget.scrollCtrl.hasClients) return;
-    final pos = widget.scrollCtrl.position;
-    final atBottom = pos.pixels >= pos.maxScrollExtent - 60;
-    final strictlyAtBottom = pos.pixels >= pos.maxScrollExtent - 20;
-    final settling =
-        _scrollSettlingUntil != null &&
-        DateTime.now().isBefore(_scrollSettlingUntil!);
-    final draggingToHistory =
-        pos.userScrollDirection == ScrollDirection.forward;
-    if (strictlyAtBottom && _userScrolled && !draggingToHistory) {
-      setState(() => _userScrolled = false);
-    } else if (!atBottom && !_userScrolled && !settling) {
-      // Ignore "scrolled away" during a programmatic scroll-to-bottom.
-      setState(() => _userScrolled = true);
-    }
-    // Sync pinned/unread state to the provider (drives the "↓ N new" pill),
-    // but skip while settling so initial positioning doesn't arm the pill.
-    if (!settling) {
-      final provider = context.read<ChatProvider>();
-      provider.onUserScroll(atBottom: !_userScrolled && atBottom);
-    }
-    // Scroll near the top -> fetch one older page of history.
-    if (pos.pixels <= 80) {
+  bool _onScroll(ScrollNotification notice) {
+    if (notice.depth != 0) return false;
+    if (notice is UserScrollNotification) {
+      _userDirection = notice.direction;
+    } else if (notice is ScrollUpdateNotification) {
+      // Drag and wheel inputs announce their direction before moving pixels.
+      // Keep ballistic scrolls from that gesture, but ignore jumps and layout.
+      if (_userDirection == ScrollDirection.idle &&
+          notice.dragDetails == null) {
+        return false;
+      }
+      final delta = notice.scrollDelta ?? 0;
+      final pos = notice.metrics;
+      if (delta < 0 && pos.extentAfter > 1) {
+        if (!_userScrolled) {
+          setState(() => _userScrolled = true);
+          context.read<ChatProvider>().onUserScroll(atBottom: false);
+        }
+        if (pos.extentBefore <= 80) _maybeLoadOlder();
+      } else if (delta > 0 &&
+          pos.extentAfter <= 2 &&
+          (_userScrolled || _readingFocus)) {
+        setState(() {
+          _userScrolled = false;
+          _readingFocus = false;
+        });
+        context.read<ChatProvider>().onUserScroll(atBottom: true);
+      }
+    } else if (notice is OverscrollNotification &&
+        notice.overscroll < 0 &&
+        (notice.dragDetails != null ||
+            _userDirection == ScrollDirection.forward)) {
+      // A user already at the first row can pull for older history without
+      // any accepted scroll delta on clamping platforms.
       _maybeLoadOlder();
+    } else if (notice is ScrollEndNotification) {
+      _userDirection = ScrollDirection.idle;
+      _followLatest();
     }
+    return false;
   }
 
   Future<void> _maybeLoadOlder() async {
@@ -2267,66 +2307,51 @@ class _MessageListState extends State<_MessageList> {
     final provider = context.read<ChatProvider>();
     if (provider.historyExhausted || provider.historyLoading) return;
     setState(() => _loadingOlder = true);
-    // Capture scroll geometry BEFORE the prepend so we can re-anchor.
-    double? beforePixels;
-    double? beforeMax;
-    if (widget.scrollCtrl.hasClients) {
-      beforePixels = widget.scrollCtrl.position.pixels;
-      beforeMax = widget.scrollCtrl.position.maxScrollExtent;
-    }
-    final inserted = await provider.loadOlderHistory();
-    if (inserted > 0 && beforePixels != null && beforeMax != null) {
-      // Re-anchor: keep the message that was at the top of the viewport in place.
+    final inserted = await widget.loadOlder();
+    if (!mounted) return;
+    if (inserted > 0 &&
+        _userScrolled &&
+        _focusAnchorId == null &&
+        widget.scrollCtrl.hasClients) {
+      // The provider has prepended the rows; the viewport still has the old
+      // geometry until layout. Keep any movement made while the page loaded.
+      final pos = widget.scrollCtrl.position;
+      final previousMax = pos.maxScrollExtent;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!widget.scrollCtrl.hasClients) return;
-        final newMax = widget.scrollCtrl.position.maxScrollExtent;
-        final delta = newMax - beforeMax!;
-        widget.scrollCtrl.jumpTo(beforePixels! + delta);
+        if (!mounted || !_userScrolled || !widget.scrollCtrl.hasClients) return;
+        final current = widget.scrollCtrl.position;
+        if (!identical(current, pos)) return;
+        final added = current.maxScrollExtent - previousMax;
+        if (added > 0) current.jumpTo(current.pixels + added);
       });
     }
-    if (mounted) setState(() => _loadingOlder = false);
+    setState(() => _loadingOlder = false);
   }
 
-  // Brief window after a programmatic scroll-to-bottom during which _onScroll
-  // should NOT mark the user as scrolled-away (the animateTo fires intermediate
-  // scroll positions that would otherwise falsely arm the unread pill).
-  DateTime? _scrollSettlingUntil;
-
-  String _autoScrollSignature(
-    List<ChatMessage> messages,
-    bool showThinking,
-    String? admissionProgress,
-    bool historyApplied,
-  ) {
-    final last = messages.isEmpty ? null : messages.last;
-    return '$historyApplied|${messages.length}|${last?.id ?? ''}|'
-        '${last?.content.length ?? 0}|${last?.isStreaming ?? false}|'
-        '${last?.toolCalls.length ?? 0}|$showThinking|'
-        '${admissionProgress ?? ''}';
-  }
-
-  void _scrollToBottom({bool force = false}) {
-    // While a deep-link focus highlight is active, the focus owns the scroll
-    // position (Scrollable.ensureVisible on the target message) - don't fight
-    // it by yanking back to the bottom. No-op for the normal path, where
-    // highlightId is always null.
-    if (widget.highlightId != null) return;
-    if (!widget.scrollCtrl.hasClients || (!force && _userScrolled)) return;
-    if (!force && _isUserInteracting) return;
-    _scrollSettlingUntil = DateTime.now().add(
-      const Duration(milliseconds: 350),
-    );
+  // A lazy list revises maxScrollExtent as variable-height rows are built.
+  // Follow the measured end after layout, including first attachment, until
+  // the last row is actually visible. No intermediate animation or time limit.
+  void _followLatest() {
+    if (_followQueued || !_canFollow) return;
+    _followQueued = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !widget.scrollCtrl.hasClients) return;
-      if (!force && (_userScrolled || _isUserInteracting)) return;
+      _followQueued = false;
+      if (!mounted ||
+          !_canFollow ||
+          _isUserInteracting ||
+          !widget.scrollCtrl.hasClients)
+        return;
       final pos = widget.scrollCtrl.position;
-      if ((pos.maxScrollExtent - pos.pixels) <= 1.0) return;
-      widget.scrollCtrl.animateTo(
-        pos.maxScrollExtent,
-        duration: const Duration(milliseconds: 150),
-        curve: Curves.easeOut,
-      );
+      if (!pos.hasContentDimensions || pos.viewportDimension <= 0) return;
+      if ((pos.maxScrollExtent - pos.pixels).abs() > 0.5) {
+        pos.jumpTo(pos.maxScrollExtent);
+        _followLatest();
+      } else {
+        // Cached providers retain their unread state across sheet instances.
+        context.read<ChatProvider>().onUserScroll(atBottom: true);
+      }
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   /// Wrap a bubble with the focus highlight (yellow, fading out over ~3.2s) and
@@ -2364,16 +2389,7 @@ class _MessageListState extends State<_MessageList> {
     // 迟早会漂移，而漂移正好会让这个面板失去意义。
     final showThinking = provider.thinkingIndicatorVisible;
 
-    final sig = _autoScrollSignature(
-      messages,
-      showThinking,
-      admissionProgress,
-      provider.historyApplied,
-    );
-    if (sig != _lastAutoScrollSignature) {
-      _lastAutoScrollSignature = sig;
-      _scrollToBottom();
-    }
+    _followLatest();
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -2386,56 +2402,92 @@ class _MessageListState extends State<_MessageList> {
             ((viewportWidth - contentWidth) / 2) +
             (desktop ? _chatDesktopSidePadding : _chatMobileSidePadding);
 
+        final count = messages.length + (showThinking ? 1 : 0);
+        // A lazy list may never build an offscreen search result. For explicit
+        // deep links only, put the target sliver at the viewport anchor. Keep
+        // the same scroll origin after its highlight fades.
+        final focusIndex = _focusAnchorId == null
+            ? -1
+            : messages.indexWhere((message) => message.id == _focusAnchorId);
+        Widget row(int i) {
+          if (i == messages.length) {
+            return ThinkingIndicator(
+              label: admissionProgress ?? t('admissionProcessing'),
+            );
+          }
+          final msg = messages[i];
+          // WeChat-style time separator: show a centered time label only when
+          // this message is the first, or its gap from the previous message
+          // exceeds the threshold — so back-to-back turns stay uncluttered.
+          final prev = i > 0 ? messages[i - 1] : null;
+          final showTime =
+              prev == null ||
+              msg.timestamp.difference(prev.timestamp).inMinutes.abs() >=
+                  _timeSeparatorGapMinutes;
+          final bubble = _maybeHighlight(MessageBubble(message: msg), msg.id);
+          if (!showTime) return bubble;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _TimeSeparator(time: msg.timestamp),
+              bubble,
+            ],
+          );
+        }
+
         return Stack(
           children: [
-            NotificationListener<UserScrollNotification>(
-              onNotification: (notification) {
-                if (notification.direction == ScrollDirection.forward) {
-                  // 用户往历史方向拖动时立刻交出贴底控制权，不被折叠视口变化或
-                  // settling 窗口吞掉，也不再被自动滚底取消手势。
-                  _scrollSettlingUntil = null;
-                  if (!_userScrolled) {
-                    setState(() => _userScrolled = true);
-                  }
-                  context.read<ChatProvider>().onUserScroll(atBottom: false);
-                }
+            NotificationListener<ScrollMetricsNotification>(
+              onNotification: (notice) {
+                if (notice.depth == 0) _followLatest();
                 return false;
               },
-              child: ListView.builder(
-                controller: widget.scrollCtrl,
-                padding: EdgeInsets.fromLTRB(sidePadding, 12, sidePadding, 12),
-                itemCount: messages.length + (showThinking ? 1 : 0),
-                itemBuilder: (_, i) {
-                  if (i == messages.length) {
-                    return ThinkingIndicator(
-                      label: admissionProgress ?? t('admissionProcessing'),
-                    );
-                  }
-                  final msg = messages[i];
-                  // WeChat-style time separator: show a centered time label only when
-                  // this message is the first, or its gap from the previous message
-                  // exceeds the threshold — so back-to-back turns stay uncluttered.
-                  final prev = i > 0 ? messages[i - 1] : null;
-                  final showTime =
-                      prev == null ||
-                      msg.timestamp
-                              .difference(prev.timestamp)
-                              .inMinutes
-                              .abs() >=
-                          _timeSeparatorGapMinutes;
-                  final bubble = _maybeHighlight(
-                    MessageBubble(message: msg),
-                    msg.id,
-                  );
-                  if (!showTime) return bubble;
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      _TimeSeparator(time: msg.timestamp),
-                      bubble,
-                    ],
-                  );
-                },
+              child: NotificationListener<ScrollNotification>(
+                onNotification: _onScroll,
+                child: focusIndex < 0
+                    ? ListView.builder(
+                        controller: widget.scrollCtrl,
+                        padding: EdgeInsets.fromLTRB(
+                          sidePadding,
+                          12,
+                          sidePadding,
+                          12,
+                        ),
+                        itemCount: count,
+                        itemBuilder: (_, i) => row(i),
+                      )
+                    : CustomScrollView(
+                        controller: widget.scrollCtrl,
+                        center: _focusSliver,
+                        anchor: 0.4,
+                        slivers: [
+                          SliverPadding(
+                            padding: EdgeInsets.fromLTRB(
+                              sidePadding,
+                              12,
+                              sidePadding,
+                              0,
+                            ),
+                            sliver: SliverList.builder(
+                              itemCount: focusIndex,
+                              itemBuilder: (_, i) => row(focusIndex - 1 - i),
+                            ),
+                          ),
+                          SliverPadding(
+                            key: _focusSliver,
+                            padding: EdgeInsets.fromLTRB(
+                              sidePadding,
+                              0,
+                              sidePadding,
+                              12,
+                            ),
+                            sliver: SliverList.builder(
+                              itemCount: count - focusIndex,
+                              itemBuilder: (_, i) => row(focusIndex + i),
+                            ),
+                          ),
+                        ],
+                      ),
               ),
             ),
             // Lazy-history top hint: "loading older…" while fetching, or a
@@ -2506,7 +2558,7 @@ class _MessageListState extends State<_MessageList> {
                   ),
                 ),
               ),
-            if (_userScrolled)
+            if (_userScrolled || _readingFocus)
               Positioned(
                 bottom: 10,
                 left: 0,
@@ -2515,8 +2567,11 @@ class _MessageListState extends State<_MessageList> {
                   child: GestureDetector(
                     onTap: () {
                       provider.jumpToBottom();
-                      setState(() => _userScrolled = false);
-                      _scrollToBottom(force: true);
+                      setState(() {
+                        _userScrolled = false;
+                        _readingFocus = false;
+                      });
+                      _followLatest();
                     },
                     child: Container(
                       padding: const EdgeInsets.symmetric(

@@ -1607,9 +1607,9 @@
 
   function parkFrame(frame) {
     if (!frame) return;
+    setFrameActive(frame, false);
     frame.removeAttribute('id');
     frame.hidden = true;
-    setFrameActive(frame, false);
   }
 
   /* 帧永远住在 #chat-layer 里（#chat-bar 下面那一格），而 #chat-layer 又只在

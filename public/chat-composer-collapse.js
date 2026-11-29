@@ -104,8 +104,17 @@
     return Math.max(0, d) + slack() * p;
   }
 
+  function scrollOwner() {
+    return typeof chatScrollController === 'undefined' ? null : chatScrollController;
+  }
+
+  function isViewportVisible() {
+    return messages.clientHeight > 0 && (scrollOwner()?.isVisible() ?? true);
+  }
+
   function wanted() {
     if (pinned()) return 0;
+    if (scrollOwner() && !scrollOwner().isPinnedAway()) { bottomLock = true; return 0; }
     if (messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 2) bottomLock = true;
     if (bottomLock) return 0;
     if (snapTo !== null) return snapTo;
@@ -149,7 +158,7 @@
   }
 
   function render() {
-    if (!live) return;
+    if (!live || !isViewportVisible()) return;
     if (dirty) measure();
     var total = geo.band + geo.card;
     if (!total) return;
@@ -178,11 +187,12 @@
     pill.classList.toggle('show', folded);
     if (folded) syncPill();
     // Opening removes room from the transcript; keep the bottom in view.
-    if (bottomLock && p > 0) messages.scrollTop = messages.scrollHeight;
+    if (!scrollOwner() && bottomLock) messages.scrollTop = messages.scrollHeight;
   }
 
   function tick() {
     frame = null;
+    if (!isViewportVisible()) return;
     var to = wanted();
     if (CALM.matches) { p = to; render(); return; }
     p += (to - p) * EASE;
@@ -203,18 +213,19 @@
     // time those differ, and it is the resting place that matters.
     clearTimeout(settleTimer);
     settleTimer = setTimeout(function () {
-      if (!live || pinned()) return;
+      if (!live || !isViewportVisible() || pinned()) return;
       var at = clamp(walked() / FOLD_AT, 0, 1);
       if (at > 0.18 && at < 0.82) { snapTo = at > 0.5 ? 1 : 0; kick(); }
     }, SETTLE_MS);
   }
 
   function onScroll() {
-    if (!live) return;
+    if (!live || !isViewportVisible()) return;
     var top = messages.scrollTop;
     // Layout-driven clamping during expansion moves the bottom down; an
     // upward scroll is a fresh request to leave it and may fold again.
-    if (bottomLock && top < lastTop - 1) bottomLock = false;
+    if (scrollOwner()) bottomLock = !scrollOwner().isPinnedAway();
+    else if (bottomLock && top < lastTop - 1) bottomLock = false;
     lastTop = top;
     if (bottomLock) return;
     snapTo = null;
@@ -250,11 +261,13 @@
   }
 
   function adopt() {
+    if (!isViewportVisible()) return;
     if (!PHONE.matches || !card.offsetHeight) { release(); return; }
     if (!live) { live = true; body.classList.add('air-composer-fold'); }
     fitPillBox();
     dirty = true;
     render();
+    kick();
   }
 
   // ── Wiring ────────────────────────────────────────────────────────────────
@@ -280,6 +293,7 @@
     if (PHONE.matches) adopt(); else release();
   });
   if (PHONE.addEventListener) PHONE.addEventListener('change', adopt);
+  window.addEventListener('multicc-chat-active', adopt);
 
   // air.js only creates the band once a task is configured, and hides it again
   // for a task that has neither an AI route nor roles. Both change how much

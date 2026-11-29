@@ -50,7 +50,9 @@ class _ComposerScrollPosition extends ScrollPositionWithSingleContext {
       isUserActive =
           newActivity is HoldScrollActivity ||
           newActivity is DragScrollActivity ||
-          newActivity is BallisticScrollActivity;
+          // Extent corrections and jumpTo can also start a ballistic rebound.
+          // Only inertia continuing a gesture owns the user's scroll position.
+          (newActivity is BallisticScrollActivity && isUserActive);
     }
     super.beginActivity(newActivity);
   }

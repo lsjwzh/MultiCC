@@ -301,3 +301,117 @@ test('Air mounts a brand new conversation frame inside the content area, never o
     await page.screenshot('02-air-new-frame-homing');
   });
 });
+
+test('Air follows the visible chat tail and resumes the reading position saved before parking', async t => {
+  if (!findChromeBinary()) return t.skip('Chrome required');
+  const routes = buildAirRoutes();
+  // Route chat events through the production socket handler. The parent Air
+  // page still uses its normal fixture transport and owns all iframe switches.
+  const chatSocketFixture = `
+    if (location.pathname === '/chat.html') {
+      window.WebSocket = class {
+        static OPEN = 1;
+        constructor() {
+          queueMicrotask(() => {
+            this.readyState = 1;
+            this.onopen?.({});
+            window.deliver = event => this.onmessage({ data: JSON.stringify(event) });
+          });
+        }
+        send() {}
+        close() {}
+      };
+    }
+  `;
+  await withCdpHarness({ routes, locale: 'zh-CN' }, async page => {
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1366, height: 900, deviceScaleFactor: 1, mobile: false });
+    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: chatSocketFixture +
+      `localStorage.getItem('air:recent-tasks') || localStorage.setItem('air:recent-tasks', '${JSON.stringify(TASKS.map(task => task.id))}');` });
+    await page.navigate('/air.html?dir=d1&task=tsk_a');
+    assert.ok(await page.waitFor(frameReady('task-a')));
+    await page.evaluate(`
+      window.frameA = document.querySelector('#conversation');
+      window.chatA = frameA.contentWindow;
+      window.scrollerA = chatA.document.getElementById('messages');
+      window.atTail = () => scrollerA.clientHeight > 0 && scrollerA.scrollTop > 100 &&
+        Math.abs(scrollerA.scrollHeight - scrollerA.clientHeight - scrollerA.scrollTop) <= 1;
+      window.historyA = n => chatA.deliver({ type: 'chat_history', hasMore: true,
+        messages: Array.from({ length: n }, (_, i) => ({
+          id: 'row-' + i, role: 'user', content: 'Scroll fixture row ' + i, ts: 1700000000000 + i,
+        })) });
+    `);
+    assert.ok(await page.waitFor('typeof chatA.deliver === "function"'), 'chat transport opened');
+    await page.evaluate('historyA(80)');
+    assert.ok(await page.waitFor("scrollerA.textContent.includes('Scroll fixture row 79') && atTail()"), 'new history opens at the last row');
+
+    // Let navigation retries expire. Only the flex sibling changes size.
+    await page.evaluate('new Promise(resolve => setTimeout(resolve, 500))');
+    const height = await page.evaluate(`(() => {
+      const before = scrollerA.clientHeight;
+      const sibling = chatA.document.createElement('div');
+      sibling.style.flex = '0 0 130px';
+      scrollerA.after(sibling);
+      return before;
+    })()`);
+    assert.ok(await page.waitFor(`scrollerA.clientHeight < ${height - 80} && atTail()`), 'the late composer sibling shrinks the viewport and the chat remains at the tail');
+
+    const heightBeforeImage = await page.evaluate(`(() => {
+      const image = chatA.document.createElement('img');
+      image.id = 'late-fixture-image';
+      scrollerA.lastElementChild.appendChild(image);
+      const height = scrollerA.scrollHeight;
+      image.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="180"></svg>');
+      return height;
+    })()`);
+    assert.ok(await page.waitFor(`chatA.document.getElementById('late-fixture-image').naturalHeight === 180 &&
+      scrollerA.scrollHeight > ${heightBeforeImage} + 80 && atTail()`), 'an image decoded inside an existing message keeps the tail visible');
+    await page.evaluate("chatA.document.getElementById('late-fixture-image').remove()");
+
+    await page.evaluate(`(() => {
+      const stream = event => chatA.deliver({ type: 'stream_event', event });
+      stream({ type: 'message_start', message: { role: 'assistant' } });
+      stream({ type: 'content_block_start', index: 0, content_block: { type: 'text' } });
+      stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta',
+        text: 'long streamed line\\n\\n'.repeat(25) + 'end-of-stream-fixture' } });
+    })()`);
+    assert.ok(await page.waitFor("scrollerA.textContent.includes('end-of-stream-fixture') && atTail()"), 'the deferred streaming render follows');
+    await page.evaluate(`chatA.deliver({ type: 'result', durationMs: 1000, usage: { input_tokens: 2, output_tokens: 1 } })`);
+    assert.ok(await page.waitFor("scrollerA.querySelector('.msg.assistant .msg-timing') && scrollerA.querySelector('.msg.assistant .msg-usage') && atTail()"), 'the result footer follows');
+
+    const show = async task => {
+      assert.equal(await page.evaluate(clickTask(task.title)), true);
+      assert.ok(await page.waitFor(frameReady(task.session)));
+    };
+    const beforeRequests = () => page.requests.filter(r => r.path.endsWith('/history') && new URL(r.url, page.baseUrl).searchParams.has('before')).length;
+    const wheelAt = await page.evaluate(`(() => {
+      const f = frameA.getBoundingClientRect(), m = scrollerA.getBoundingClientRect();
+      return { x: Math.round(f.x + m.x + m.width/2), y: Math.round(f.y + m.y + m.height/2) };
+    })()`);
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...wheelAt });
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...wheelAt, deltaX: 0, deltaY: -480 });
+    assert.ok(await page.waitFor("chatA.document.querySelector('#new-msg-pill.show') && !atTail()"), 'a real wheel scroll pins the reader away');
+    const readingTop = await page.evaluate('scrollerA.scrollTop');
+    await show(TASKS[1]);
+    assert.equal(await page.evaluate('frameA.hidden'), true);
+    const requestsAtPark = beforeRequests();
+    await page.evaluate(`(async () => {
+      scrollerA.scrollTop = 0;
+      scrollerA.dispatchEvent(new chatA.Event('scroll'));
+      historyA(90);
+      await chatA.autofillHistory(4);
+      await chatA.loadOlderHistory();
+    })()`);
+    assert.equal(beforeRequests(), requestsAtPark, 'a hidden history update does not fetch older pages');
+    await show(TASKS[0]);
+    assert.ok(await page.waitFor(`frameA === document.querySelector('#conversation') && Math.abs(scrollerA.scrollTop - ${readingTop}) <= 1`), 'the pooled reader returns to the exact offset');
+
+    await page.evaluate("chatA.document.querySelector('#new-msg-pill').click()");
+    assert.ok(await page.waitFor('atTail()'));
+    await show(TASKS[1]);
+    await page.evaluate('historyA(110)');
+    await show(TASKS[0]);
+    assert.ok(await page.waitFor("scrollerA.textContent.includes('Scroll fixture row 109') && atTail()"), 'the pooled follower returns to the latest background message');
+    await page.evaluate('chatA.loadOlderHistory()');
+    assert.equal(beforeRequests(), requestsAtPark + 1, 'the same cursor can fetch older history once the frame is active');
+  });
+});

@@ -1313,7 +1313,7 @@ test('Flutter keeps the pending answer card above the message lane, not in the b
   // The expanded card guards on !collapsed (a collapsed turn renders the
   // floating-ball variant instead); either way it must precede the lane.
   const pending = screen.indexOf('if (provider.pendingUserInput != null &&');
-  const messages = screen.indexOf('child: _MessageList(');
+  const messages = screen.indexOf('child: ChatMessageList(');
   assert.ok(pending >= 0 && pending < messages);
   assert.match(screen, /maxHeight:\s*(?:MediaQuery\.sizeOf\(context\)\.height|constraints\.maxHeight)\s*\*\s*0\.38/);
   assert.doesNotMatch(inputBar, /PendingUserInputPanel\s*\(/);

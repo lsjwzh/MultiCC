@@ -290,6 +290,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/chat_message_scroll_test.dart",
+      "tier": "flow",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/chat_notice_scroller_test.dart",
       "tier": "other",
       "lane": "flutter"
