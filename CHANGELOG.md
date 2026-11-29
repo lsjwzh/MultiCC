@@ -4,6 +4,8 @@ All notable changes to MultiCC are documented in this file.
 
 ## Unreleased
 
+- Stop stale detached-task completion notices from piling up in the FIFO of helper sessions (`__aux__` / `__gateway__`): a detached result addressed to an HTTP-driven session no longer creates a wake-up that can never be consumed. Such notices used to freeze the session's schedule slot (`classify_running`) and block every entry behind it forever; the result stays readable through `detached_result`.
+
 ## v2.26.0 - Cross-machine dispatch, resident agy sessions, paginated Air transcripts, Flutter multi-computer spaces, and broad Rust runtime consolidation (2026-11-29)
 
 - Add cross-machine task orchestration (`dispatch_master`, `route_task`, `dispatch_slave`) with direct SSE receipt push, hardened gateway authentication and public-origin resolution for cross-host wait callbacks, and Step-1 local SSH / macOS Remote Login setup guidance in the tunnel wizard.
