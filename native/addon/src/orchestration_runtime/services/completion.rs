@@ -7,18 +7,6 @@ fn or<'a>(v: L<'a>, other: impl FnOnce() -> Result<L<'a>>) -> Result<L<'a>> {
         other()
     }
 }
-/// Helper sessions append history directly over HTTP and never run a managed
-/// turn, so a completion notice addressed to one can never be consumed: it
-/// parks the session's schedule slot (observed as `frozen` /
-/// `classify_running`) and blocks every entry behind it in the FIFO forever.
-/// The result itself stays readable through `detached_result`, it just does not
-/// create a wake-up nobody will get.
-fn synthetic_session(session: L<'_>) -> Result<bool> {
-    if !session.truthy()? {
-        return Ok(false);
-    }
-    Ok(session.is_string("__aux__")? || session.is_string("__gateway__")?)
-}
 fn detached_delivery<'a>(op: L<'a>, result: L<'a>, label: L<'a>) -> Result<L<'a>> {
     let exit = result.get(c"exitCode")?;
     let marker = if exit.nullish()? {
@@ -231,11 +219,7 @@ pub(super) fn complete<'a>(p: L<'a>, a: &mut [L<'a>], detached: bool) -> Result<
                         .throw_error());
                 }
                 let payload = if detached {
-                    if synthetic_session(op.get(c"resultSessionId")?)? {
-                        undef(f)?
-                    } else {
-                        detached_delivery(op, result, label)?
-                    }
+                    detached_delivery(op, result, label)?
                 } else {
                     dispatch_delivery(op, result, opts, status)?
                 };

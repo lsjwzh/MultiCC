@@ -4,7 +4,7 @@ All notable changes to MultiCC are documented in this file.
 
 ## Unreleased
 
-- Stop stale detached-task completion notices from piling up in the FIFO of helper sessions (`__aux__` / `__gateway__`): a detached result addressed to an HTTP-driven session no longer creates a wake-up that can never be consumed. Such notices used to freeze the session's schedule slot (`classify_running`) and block every entry behind it forever; the result stays readable through `detached_result`.
+- Detached jobs return completion notices to the session registered at launch. Once the caller handles the result and acknowledges its version, MultiCC withdraws the pending notice. An unacknowledged notice remains available to resume that session.
 
 ## v2.26.0 - Cross-machine dispatch, resident agy sessions, paginated Air transcripts, Flutter multi-computer spaces, and broad Rust runtime consolidation (2026-11-29)
 

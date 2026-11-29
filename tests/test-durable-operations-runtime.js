@@ -114,32 +114,29 @@ test('detached completion after service crash is reconciled once and delivered a
   await rebuilt.stop();
 });
 
-test('detached result for a helper session never queues a wake-up', async t => {
-  // `__aux__` is HTTP-driven: it appends history directly and never runs a
-  // managed turn. A completion notice addressed to it used to sit in the FIFO
-  // forever (the schedule froze with `classify_running`) and blocked every
-  // entry behind it. The result stays readable via detached_result.
+test('detached receipts follow their registered session and exact result acknowledgement', async t => {
   const shared = dataFixture(t);
   const detached = fakeDetached();
-  const runtime = buildRuntime(shared, { detachedAdapter: detached });
-  try {
-    const started = await runtime.startDetached({
-      sessionId: '__aux__',
-      spec: { command: 'probe', cwd: '/work', label: 'probe' },
+  const runtime = buildRuntime(shared, { detachedAdapter: detached, isBusy: () => true });
+  t.after(() => runtime.dispose());
+  for (const owner of ['__aux__', '__gateway__', 'caller']) {
+    const { operation } = await runtime.startDetached({
+      sessionId: owner, spec: { command: 'probe', label: 'probe' },
     });
-    detached.states.set(started.operation.externalId, {
-      ...detached.states.get(started.operation.externalId),
+    detached.states.set(operation.externalId, {
+      ...detached.states.get(operation.externalId),
       running: false, done: true, exitCode: 0, logTail: 'probe ok',
     });
     await runtime.tick();
 
-    const operation = await runtime.operations.get(started.operation.id);
-    assert.equal(operation.status, 'completed');
-    assert.equal(operation.resultOutboxId ?? null, null);
-    assert.equal((await runtime.sessionScheduler.status('__aux__')).queued.length, 0);
-    assert.equal(shared.deliveries.length, 0);
-  } finally {
-    await runtime.dispose();
+    const receipt = await runtime.sessionScheduler.detachedResult(owner, operation.id);
+    assert.equal(receipt.result.logTail, 'probe ok');
+    assert.equal((await runtime.sessionScheduler.status(owner)).queued.length, 1);
+    const wrongOwner = await runtime.sessionScheduler.detachedResult('other', operation.id, receipt.result_version);
+    assert.equal(wrongOwner.code, 'detached_operation_not_found');
+    const ack = await runtime.sessionScheduler.detachedResult(owner, operation.id, receipt.result_version);
+    assert.equal(ack.notification, 'withdrawn');
+    assert.equal((await runtime.sessionScheduler.status(owner)).queued.length, 0);
   }
 });
 

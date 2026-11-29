@@ -5,8 +5,6 @@ const readline = require('readline');
 
 const SERVER_NAME = 'multicc-router';
 const SERVER_VERSION = '1.6.0';
-const BASE_URL = String(process.env.MULTICC_BASE_URL || '').replace(/\/+$/, '');
-const CAPABILITY = String(process.env.MULTICC_ROUTER_CAPABILITY || '');
 
 const TARGET_SCHEMA = {
   type: 'object',
@@ -597,12 +595,14 @@ async function readNdjson(response, onProgress) {
 }
 
 async function callBridge(name, args, signal, onProgress) {
-  if (!BASE_URL || !CAPABILITY) throw new Error('MultiCC router environment is unavailable');
-  const response = await fetch(`${BASE_URL}/api/internal/router-tools/${encodeURIComponent(name)}`, {
+  const baseUrl = String(process.env.MULTICC_BASE_URL || '').replace(/\/+$/, '');
+  const capability = process.env.MULTICC_ROUTER_CAPABILITY;
+  if (!baseUrl || !capability) throw new Error('MultiCC router environment is unavailable');
+  const response = await fetch(`${baseUrl}/api/internal/router-tools/${encodeURIComponent(name)}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'x-multicc-router-capability': CAPABILITY,
+      'x-multicc-router-capability': capability,
     },
     body: JSON.stringify({ arguments: args || {} }),
     signal,
@@ -712,13 +712,17 @@ async function handle(message) {
   rpcError(id, -32601, 'Method not found');
 }
 
-const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-lines.on('line', line => {
-  let message;
-  try { message = JSON.parse(line); } catch (_) { return; }
-  // Do not serialize calls: dispatch_master may legitimately remain pending
-  // while Codex sends cancellation or other protocol traffic.
-  handle(message).catch(() => {
-    if (message && message.id != null) rpcError(message.id, -32603, 'Internal error');
+if (require.main === module) {
+  const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  lines.on('line', line => {
+    let message;
+    try { message = JSON.parse(line); } catch (_) { return; }
+    // Do not serialize calls: dispatch_master may legitimately remain pending
+    // while Codex sends cancellation or other protocol traffic.
+    handle(message).catch(() => {
+      if (message && message.id != null) rpcError(message.id, -32603, 'Internal error');
+    });
   });
-});
+}
+
+module.exports = { callBridge };
