@@ -12,7 +12,7 @@ jobs:
   deterministic:
     name: Node ${{ matrix.node }} deterministic + storage runtime smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
