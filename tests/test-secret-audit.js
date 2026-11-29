@@ -9,8 +9,8 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-secret-audit-test-')
 process.env.MULTICC_DATA_DIR = root;
 const audit = require('../src/native/binding').secretAudit;
 const vault = require('../src/native/binding').secretsVault;
-const { createSecretTools } = require('../src/secret-tools');
-const { createRouterToolRuntime } = require('../src/router-tool-runtime');
+const { createSecretTools } = require('../src/native/binding').secretTools;
+const { createRouterToolRuntime } = require('../src/native/binding').routerToolRuntime;
 const file = path.join(root, 'logs', 'secret-audit.jsonl');
 const value = 'test-only-vault-value-M42-audit';
 const rows = () => fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));

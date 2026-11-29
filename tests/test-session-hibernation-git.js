@@ -11,7 +11,7 @@ const {
   gitWorktreeDetach,
   gitWorktreeValidate,
 } = require('../src/git/service');
-const { initializeSessionWorktrees } = require('../src/session/hibernation');
+const { initializeSessionWorktrees } = require('../src/native/binding').sessionHibernation;
 const { createSessionHibernation } = require('../src/session/hibernation-composition');
 const { recordsOf, resetTaskState } = require('./helpers/session-records');
 

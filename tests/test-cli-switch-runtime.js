@@ -14,7 +14,7 @@ const {
   activateCliState,
   stateSummary,
   buildHandoffCheckpoint,
-} = require('../src/cli-switch');
+} = require('../src/native/binding').cliSwitchState;
 const { cliHandoffSummary, createCliSwitchRuntime } = require('../src/native/binding').cliSwitch;
 const { synchronizeCodexProfileRoute } = require('../src/native/binding');
 const { getNative } = require('../src/native/binding');

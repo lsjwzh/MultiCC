@@ -576,7 +576,7 @@ test('every CLI the server accepts has a display entry', () => {
   // on every surface (that is the fallback, on purpose) — this turns "someone
   // forgot the display table" into a red test instead of a mystery on screen.
   const { SUPPORTED_CLIS } = require('../src/native/binding').getSessionDto();
-  const { SUPPORTED_CHAT_CLIS } = require('../src/cli-switch');
+  const { SUPPORTED_CHAT_CLIS } = require('../src/native/binding').cliSwitchState;
   const schema = JSON.parse(read('contracts/v1/schemas/session.schema.json'));
   const sets = [
     ['src/session-dto SUPPORTED_CLIS', SUPPORTED_CLIS],
@@ -733,9 +733,9 @@ test('a bundled lane says its engine rides with MultiCC, not with the CLI', () =
 test('PROVIDERLESS_CLIS and NATIVE_ROUTE_LABELS are not written out again', () => {
   // Names that used to be spelled out: the five ids in cli-switch.js, the
   // four-entry NATIVE_ROUTE_LABELS copies in chat.js / air.js.
-  const srcSwitch = read('src/cli-switch.js');
-  assert.match(srcSwitch, /providerlessClis\(\)/, 'src/cli-switch.js must derive PROVIDERLESS_CLIS from the table');
-  assert.doesNotMatch(srcSwitch, /new Set\(\[[^\]]*'qoder'[^\]]*\]\)/, 'src/cli-switch.js re-lists the providerless ids');
+  const srcSwitch = read('native/addon/src/cli_switch_state.rs');
+  assert.match(srcSwitch, /call\(ports, c"providerlessClis"/, 'CLI state facade must derive PROVIDERLESS_CLIS from the table');
+  assert.doesNotMatch(srcSwitch, /["']qoder["']/, 'CLI state facade re-lists the providerless ids');
   for (const file of ['public/chat.js', 'public/air.js', 'public/air-task-settings.js']) {
     assert.doesNotMatch(read(file), /NATIVE_ROUTE_LABELS/, `${file} still defines NATIVE_ROUTE_LABELS`);
   }

@@ -10,7 +10,7 @@ const {
   clearAllNativeCliStates,
   buildHandoffCheckpoint,
   renderHandoffPrompt,
-} = require('../src/cli-switch');
+} = require('../src/native/binding').cliSwitchState;
 
 let passed = 0;
 function test(name, fn) {
@@ -42,6 +42,33 @@ test('legacy active fields migrate into the current CLI state', () => {
     subagent: { providerId: 'sub', model: 'mini' },
     agent: null, reportedModel: null, updatedAt: 100,
   });
+});
+
+test('fresh switch stops before mutating the target if removal is refused', () => {
+  const saved = { cliSessionId: 'keep-me' };
+  const session = { kind: 'chat', cli: 'codex', cliStates: {} };
+  Object.defineProperty(session.cliStates, 'claude', { value: saved, enumerable: true, writable: true });
+  assert.throws(() => activateCliState(session, 'claude', { now: 10, fresh: true }), TypeError);
+  assert.strictEqual(session.cli, 'codex');
+  assert.strictEqual(session.cliStates.claude, saved);
+});
+
+test('switch probes only remembered IDs and treats a throwing probe as unknown', () => {
+  for (const [entry, fresh] of [[null, false], [{ model: 'old' }, false], [{ cliSessionId: 'old' }, true]]) {
+    const session = { kind: 'chat', cli: 'codex', cliStates: { claude: entry } };
+    activateCliState(session, 'claude', { now: 10, fresh,
+      get nativeSessionExists() { throw Error('unused probe accessed'); },
+    });
+    assert.strictEqual(session.cli, 'claude');
+  }
+  let reads = 0;
+  const session = { kind: 'chat', cli: 'codex', cliStates: { claude: { cliSessionId: 'remembered' } } };
+  activateCliState(session, 'claude', { now: 10, get nativeSessionExists() {
+    if (++reads === 1) return () => false;
+    throw Error('probe unavailable');
+  } });
+  assert.strictEqual(reads, 2);
+  assert.strictEqual(session.cliSessionId, 'remembered');
 });
 
 test('switching saves the source and restores an existing target native session', () => {

@@ -254,7 +254,8 @@ process.stdin.on('error', () => process.exit(0));
 process.stdin.resume();
 
 const express = require(require.resolve('express', { paths: [REPO] }));
-const { createCliSwitchWorld } = require(path.join(REPO, 'tests/helpers/legacy-cli-switch-routes'));
+const { createCliSwitchWorld } = require(path.join(REPO, 'tests/helpers/load-frozen-cli-switch'))
+  .load('switchRoutes', require(path.join(REPO, 'src/native/binding')).cliSwitchState);
 const { createCliSwitchRuntime } = require(path.join(REPO, 'src/native/binding')).cliSwitch;
 const { createWsHost, createChatReplayHub } = require(path.join(REPO, 'src/native/binding')).wsHost;
 const { asyncHandler } = require(path.join(REPO, 'src/native/binding')).httpErrors;
@@ -348,7 +349,7 @@ main({
     fs.writeFileSync(effectsPath, '');
     fs.writeFileSync(hostCallsPath, '');
     fs.writeFileSync(worldPath, JSON.stringify({ case: 'initial', session: null }));
-    const helper = require(path.join(repo, 'tests/helpers/legacy-cli-switch-routes'));
+    const helper = require(path.join(repo, 'tests/helpers/load-frozen-cli-switch')).load('switchRoutes');
     const { asyncHandler } = require(path.join(repo, 'tests/helpers/frozen-da8f52ee/http-errors'));
     const { mountPublicSessionAccessGuard } = require(path.join(repo, 'tests/helpers/legacy-public-session-access'));
     nodeWorld = helper.createCliSwitchWorld();

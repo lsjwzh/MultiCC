@@ -16,7 +16,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { createMemoFilePort, createMemoModule, MEMO_MAX_BYTES } = require('../src/memo');
+const { createMemoFilePort, createMemoModule, MEMO_MAX_BYTES } = require('../src/native/binding').memoRuntime;
 const { createDocsMemoryHost } = require('../src/native/binding').docsMemoryHost;
 const { assertTestDir, createPaths } = require('../src/paths');
 

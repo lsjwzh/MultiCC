@@ -208,7 +208,7 @@ test('server.js gates session worktree destruction on slot ownership (loaned tas
   assert.ok(guardAt >= 0 && removeAt > guardAt, 'ownership guard evaluated before worktree removal');
 });
 
-const { createSessionHibernationRuntime } = require('../src/session/hibernation');
+const { createSessionHibernationRuntime } = require('../src/native/binding').sessionHibernation;
 const { createSessionPersistence } = require('../src/native/binding');
 const { createTaskLifecycleHost } = require('../src/task-board/lifecycle-host');
 const { mkRuntime } = require('./helpers/task-board-runtime');

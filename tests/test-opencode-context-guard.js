@@ -244,7 +244,8 @@ test('OpenCode 轮换与冻结实现保持目标复核、交接引用和宿主�
     };
     const crypto = { randomBytes(size) { trace.push(['random', size]); return Buffer.alloc(size, 25); } };
     compileFunction(body.toString(), ['module', 'require'], {filename:file})(module, id =>
-      id === '../cli-switch' ? cliSwitch : id === 'node:crypto' ? crypto : local(id));
+      id === '../cli-switch' ? cliSwitch : id === '../native/binding'
+        ? { getNative: local(id).getNative, cliSwitchState: cliSwitch } : id === 'node:crypto' ? crypto : local(id));
     return module.exports;
   }
   const oldPath = path.resolve(__dirname, '../src/chat/opencode-context-guard.js');

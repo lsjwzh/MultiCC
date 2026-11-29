@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { createZcodeAdapter } = require('../src/native/binding').cliAdapters;
-const { ensureCliStates } = require('../src/cli-switch');
+const { ensureCliStates } = require('../src/native/binding').cliSwitchState;
 const { captureNativeSessionId } = require('./helpers/legacy-native-session-state');
 
 const BRIDGE = path.join(__dirname, '..', 'src', 'cli-adapters', 'zcode-bridge.cjs');

@@ -1,77 +1,26 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const test = require('node:test');
-const vm = require('node:vm');
-const { createSandboxConsole } = require('./helpers/sandbox-console');
-// The VM below pins host-lifecycle's require set to `./shutdown`, so the lane
-// predicate is only reachable through `deps` — pass the production one.
+const { createHostLifecycle } = require('../src/native/binding').lifecycle;
 const { isResidentSession } = require('../src/cli/cli-capability');
 
-const HOST_LIFECYCLE_FILE = path.join(__dirname, '..', 'src', 'host-lifecycle.js');
-
 function loadHostLifecycle() {
-  const source = fs.readFileSync(HOST_LIFECYCLE_FILE, 'utf8');
-  let coordinator = null;
-  function createShutdownCoordinator({ logger }) {
-    let started = false;
-    const checkpoints = [];
-    const drains = [];
-    const finalFlushes = [];
-    const closers = [];
-    coordinator = {
-      checkpoints,
-      drains,
-      finalFlushes,
-      closers,
-      finished: false,
-      onCheckpoint(fn) { checkpoints.push(fn); },
-      onDrain(fn) { drains.push(fn); },
-      onFinalFlush(fn) { finalFlushes.push(fn); },
-      onClose(fn) { closers.push(fn); },
-      isShuttingDown() { return started; },
-      async shutdown({ graceMs = 0 } = {}) {
-        if (started) return;
-        started = true;
-        for (const fn of checkpoints) {
-          try { await fn(); } catch (error) { logger.error(`checkpoint: ${error.message}`); }
-        }
-        for (const fn of drains) {
-          try { await fn({ graceMs, deadline: Date.now() + graceMs }); }
-          catch (error) { logger.error(`drain: ${error.message}`); }
-        }
-        for (const fn of finalFlushes) {
-          try { await fn({ deadline: Date.now() + 10_000, timeoutMs: 10_000 }); }
-          catch (error) { logger.error(`final flush: ${error.message}`); }
-        }
-        for (const fn of closers) {
-          try { await fn(); } catch (error) { logger.error(`closer: ${error.message}`); }
-        }
-        coordinator.finished = true;
-      },
-    };
-    return coordinator;
-  }
-  const fakeProcess = { on() {}, exit() {} };
-  const commonJsModule = { exports: {} };
-  const wrapper = vm.runInNewContext(`(function(require, module, exports) {\n${source}\n})`, {
-    console: createSandboxConsole(),
-    global: {},
-    process: fakeProcess,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    Date,
-    Promise,
-  }, { filename: HOST_LIFECYCLE_FILE });
-  wrapper((request) => {
-    if (request === './shutdown') return { createShutdownCoordinator };
-    throw new Error(`unexpected require: ${request}`);
-  }, commonJsModule, commonJsModule.exports);
-  return { ...commonJsModule.exports, getCoordinator: () => coordinator };
+  let coordinator;
+  let finished = false;
+  return {
+    createHostLifecycle(deps) {
+      const host = createHostLifecycle({
+        ...deps, global: {},
+        process: { on() {}, exit(code) { assert.equal(code, 0); finished = true; } },
+      });
+      coordinator = host.shutdownCoordinator;
+      return host;
+    },
+    getCoordinator() {
+      return { shutdown: coordinator.shutdown, get finished() { return finished; } };
+    },
+  };
 }
 
 function createDeps({ timeline = [], errors = [], sessionPersistenceStop } = {}) {

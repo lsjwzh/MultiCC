@@ -11,7 +11,7 @@ const { addUsage, appServerUsage, createCodexExpAdapter, isReconnectProgress, re
 const { appendAdapterAssistantText } = require('../src/chat/turn-engine-host');
 const createSessionRecordFactory = deps => require('../src/native/binding').getNative().sessionCreateRecordFactory(deps, require('node:path'));
 const { isResidentSession } = require('../src/cli/cli-capability');
-const { SUPPORTED_CHAT_CLIS } = require('../src/cli-switch');
+const { SUPPORTED_CHAT_CLIS } = require('../src/native/binding').cliSwitchState;
 
 function envelope({ first = true, threadId = null } = {}) {
   return {

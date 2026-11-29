@@ -590,7 +590,7 @@ main({
     // The frozen annotation module computes its config path at require time
     // from MULTICC_DATA_DIR (node-data on this side, gw-data in the child).
     process.env.MULTICC_DATA_DIR = dataRoot;
-    legacy = require(path.join(repo, 'tests/helpers/legacy-event-routes'));
+    legacy = require(path.join(repo, 'tests/helpers/load-frozen-cli-switch')).load('eventRoutes');
     const helper = require(path.join(repo, 'tests/helpers/event-scripted-world'));
     bag = helper.buildDeps(baseWorld('initial'));
 

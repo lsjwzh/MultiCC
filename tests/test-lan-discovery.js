@@ -10,7 +10,7 @@ const {
   eligibilityFailure,
   instanceName,
   serviceOptions,
-} = require('../src/lan-discovery');
+} = require('../src/native/binding').lifecycle;
 
 function eligibleState(overrides = {}) {
   return {
@@ -50,6 +50,10 @@ test('eligibility requires a listening, authenticated non-loopback remote bind',
   assert.equal(eligibilityFailure(eligibleState({ host: '127.8.9.10' })), 'loopback_bind');
   assert.equal(eligibilityFailure(eligibleState({ host: '0:0:0:0:0:0:0:1' })), 'loopback_bind');
   assert.equal(eligibilityFailure(eligibleState({ host: 'localhost' })), 'loopback_bind');
+  for (const host of ['::ffff:127.1.2.3', '::ffff:7f01:203']) {
+    assert.equal(eligibilityFailure(eligibleState({ host })), 'loopback_bind');
+  }
+  assert.equal(eligibilityFailure(eligibleState({ host: 'printer.localhost' })), null);
   assert.equal(eligibilityFailure(eligibleState({ allowRemote: false })), 'remote_not_allowed');
   assert.equal(eligibilityFailure(eligibleState({ accessToken: '' })), 'missing_access_token');
   assert.equal(eligibilityFailure(eligibleState({ listening: false })), 'not_listening');
@@ -159,10 +163,40 @@ test('shutdown failures are logged and remain best-effort', async () => {
   assert.equal(runtime.status().active, false);
 });
 
+test('queued stop waits for advertisement and a later reconcile rereads the bind', async () => {
+  let state = eligibleState();
+  let entered, release;
+  const advertising = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const seen = [];
+  const runtime = createLanDiscoveryRuntime({
+    readState: () => state,
+    responderFactory() {
+      return {
+        createService({ port }) {
+          return { async advertise() { seen.push(port); entered(); await gate; } };
+        },
+        shutdown() { seen.push('goodbye'); },
+      };
+    },
+    logger: {},
+  });
+  const first = runtime.reconcile();
+  await advertising;
+  assert.deepEqual(runtime.status(), { active: false, key: '192.168.1.23:3000' });
+  const stopping = runtime.stop();
+  const next = runtime.reconcile();
+  state = eligibleState({ port: 3001 });
+  release();
+  assert.deepEqual(await Promise.all([first, stopping, next]), [true, true, true]);
+  assert.deepEqual(seen, [3000, 'goodbye', 3001]);
+  await runtime.stop();
+});
+
 test('server composition publishes after listen and shuts discovery down with the host', () => {
   const root = path.join(__dirname, '..');
   const serverSource = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
-  const lifecycleSource = fs.readFileSync(path.join(root, 'src/host-lifecycle.js'), 'utf8');
+  const lifecycleSource = fs.readFileSync(path.join(root, 'native/addon/src/lifecycle/host.rs'), 'utf8');
   const listenIndex = serverSource.indexOf('server.listen(PORT, BIND_HOST');
   const publishIndex = serverSource.indexOf('void lanDiscovery.reconcile()', listenIndex);
 
@@ -170,5 +204,5 @@ test('server composition publishes after listen and shuts discovery down with th
   assert.ok(listenIndex >= 0 && publishIndex > listenIndex, 'discovery must publish only after HTTP listen starts');
   assert.match(serverSource, /authSecurity\.setAccessToken\(token\);\s+void lanDiscovery\.reconcile\(\);/);
   assert.match(serverSource, /\n\s+lanDiscovery,\s*\n/);
-  assert.match(lifecycleSource, /await lanDiscovery\?\.stop\?\.\(\)/);
+  assert.match(lifecycleSource, /stop_best_effort\(s, c"lanDiscovery"\)/);
 });

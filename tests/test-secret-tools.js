@@ -11,7 +11,7 @@ process.env.MULTICC_DATA_DIR = auditDir;
 test.after(() => fs.rmSync(auditDir, { recursive: true, force: true }));
 const {
   createSecretTools, createRedactor, createCollector, SecretToolError,
-} = require('../src/secret-tools');
+} = require('../src/native/binding').secretTools;
 
 const KEY = 'sk-live-Zx9Qm4Tt7Rk2Vn8Ab3Cd';
 const OTHER = 'other-secret-value-1234';
@@ -113,6 +113,19 @@ test('run_with_secrets aborts on the caller signal', async () => {
     secrets: ['ARK_API_KEY'], command: 'sleep 30',
   }, { signal: controller.signal });
   assert.equal(result.aborted, true);
+});
+
+test('redaction keeps the first name for a shared form and matches the longest value at each position', () => {
+  const redactor = createRedactor([
+    { name: 'SHORT', value: 'alpha' },
+    { name: 'LONG', value: 'alpha-🌊' },
+    { name: 'DUPLICATE', value: 'alpha-🌊' },
+    { name: 'MARKER', value: 'REDACTED' },
+  ]);
+  const encoded = encodeURIComponent('alpha-🌊');
+  assert.equal(redactor.redact(`alpha-🌊 / alpha / ${encoded}`),
+    '[REDACTED:LONG] / [REDACTED:SHORT] / [REDACTED:LONG]');
+  assert.equal(redactor.maxLength, encoded.length);
 });
 
 test('the collector drops a possible secret prefix when its hard cap cuts the text', () => {

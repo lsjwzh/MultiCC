@@ -327,7 +327,7 @@ const { jsonCompression } = require(path.join(REPO, 'src/native/binding')).jsonC
 const world = require(path.join(REPO, 'tests/helpers/docs-memory-scripted-world'));
 const { createDocsMemoryHost } = require(path.join(REPO, 'src/native/binding')).docsMemoryHost;
 const { createMemoryBrowserRoutes } = require(path.join(REPO, 'src/native/binding')).memoryBrowser;
-const { createMemoModule } = require(path.join(REPO, 'src/memo'));
+const { createMemoModule } = require(path.join(REPO, 'src/native/binding')).memoRuntime;
 const { createNotesStore } = require(path.join(REPO, 'src/native/binding')).workspaceNotes;
 
 const state = world.buildState(process.env.MULTICC_DATA_DIR);
@@ -399,7 +399,7 @@ main({
     process.env.MULTICC_MEMORY_ROOT = path.join(nodeData, 'memory-store');
     // loadDeleted() parks the rewritten source in a temp dir, so the frozen
     // memo router's bare `require('express')` resolves through the repo.
-    process.env.NODE_PATH = path.join(repo, 'node_modules');
+    process.env.NODE_PATH = path.dirname(path.dirname(require.resolve('express/package.json', { paths: [repo] })));
     require('module').Module._initPaths();
 
     const world = require(path.join(repo, 'tests/helpers/docs-memory-scripted-world'));

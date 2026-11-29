@@ -24,7 +24,7 @@ const { mountKimiAuthRoutes } = require('../src/routes/kimi-auth');
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 test('registration chain exposes kimi across every integration point', () => {
-  const { SUPPORTED_CHAT_CLIS } = require('../src/cli-switch');
+  const { SUPPORTED_CHAT_CLIS } = require('../src/native/binding').cliSwitchState;
   assert.equal(SUPPORTED_CHAT_CLIS.includes('kimi'), true);
 
   const { SUPPORTED_CLIS } = require('../src/native/binding').getSessionDto();

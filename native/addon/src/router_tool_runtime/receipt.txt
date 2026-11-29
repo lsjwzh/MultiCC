@@ -1,0 +1,8 @@
+
+---
+[Receipt required] When this task is done, you must call the dispatch_slave tool to return the result:
+dispatch_slave({operation_id:"{operationId}", result:"<summary of conclusion / changes / evidence / risks>", status:"completed"})
+Use status:"failed" on failure. Without a receipt the master never receives the result: as soon as the dispatched turn ends, the system marks the operation failed automatically;
+you can still submit a late receipt any time with the operation_id above and the system corrects the record. The operation_id is stable across turns
+and remains valid no matter how many times the task is interrupted or continued.
+This is an async receipt: do not poll, read, or wait on the master session.

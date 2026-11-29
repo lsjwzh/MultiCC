@@ -6,7 +6,7 @@ const excerptRendering = {
   user: message => message.role === 'user',
   fits: (text, budget) => estimateTokens(text) <= budget,
   renderSnapshot: snapshot => renderSnapshots([snapshot]),
-  renderHandoff: handoff => require('../cli-switch').renderHandoffPrompt(handoff),
+  renderHandoff: handoff => require('../native/binding').cliSwitchState.renderHandoffPrompt(handoff),
   clipTask(checkpoint) {
     const task = {};
     for (const [key, value] of Object.entries(checkpoint.task || {})) {

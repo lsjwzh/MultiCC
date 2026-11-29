@@ -791,7 +791,7 @@ test('managed child env declares the proxy for codex and pins the loopback bypas
 test('managed loopback routing stays bound to the claude/codex lane families', () => {
   const fs = require('node:fs');
   const path = require('node:path');
-  const { SUPPORTED_CHAT_CLIS } = require('../src/cli-switch');
+  const { SUPPORTED_CHAT_CLIS } = require('../src/native/binding').cliSwitchState;
   const managed = ['claude', 'claude-exp', 'codex', 'codex-exp'];
   for (const cli of managed) assert.ok(SUPPORTED_CHAT_CLIS.includes(cli), cli);
   const source = fs.readFileSync(path.join(__dirname, '../native/addon/src/turn_engine/process_runner.rs'), 'utf8');

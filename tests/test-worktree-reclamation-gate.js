@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { createSessionHibernationRuntime } = require('../src/session/hibernation');
+const { createSessionHibernationRuntime } = require('../src/native/binding').sessionHibernation;
 const { createWorkspaceAdmission } = require('../src/workspace/admission');
 const {
   gitWorktreeAdd,

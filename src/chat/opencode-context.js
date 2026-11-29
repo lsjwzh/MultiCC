@@ -69,7 +69,7 @@ async function enforceOpencodeContextForTurn({ guard, persisted, sessionName, hi
     return { action: 'skipped', reason: 'native_changed' };
   }
   if (verdict.action !== 'rotate') return verdict;
-  const { buildHandoffCheckpoint, clearAllNativeCliStates } = require('../cli-switch');
+  const { buildHandoffCheckpoint, clearAllNativeCliStates } = require('../native/binding').cliSwitchState;
   persisted.pendingCliHandoff = getNative().prepareOpencodeRotationHandoff(persisted,
     () => buildHandoffCheckpoint({ session: persisted, fromCli: 'opencode', toCli: 'opencode', history: history() }),
     () => `checkpoint_${crypto.randomBytes(8).toString('hex')}`);

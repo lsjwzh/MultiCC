@@ -178,9 +178,9 @@ test('only the shutdown drain reads raw liveness for a work decision', () => {
   // The drain cannot wait on classify: classify is produced by the Aux queue the
   // drain is draining, so depending on it would be circular. Every other
   // consumer goes through classify.
-  const drain = fs.readFileSync('src/host-lifecycle.js', 'utf8');
-  assert.match(drain, /shutdownCoordinator\.onDrain/);
-  assert.match(drain, /cs\.claudeProc \|\| isStreamingBusy\(name, cs\)/);
+  const drain = fs.readFileSync('native/addon/src/lifecycle/host.rs', 'utf8');
+  assert.match(drain, /\(c"onDrain", 1, drain\)/);
+  assert.match(drain, /fn in_flight[\s\S]*?c"claudeProc"[\s\S]*?c"isResidentSession"[\s\S]*?c"status"[\s\S]*?c"busy"/);
   const gateway = fs.readFileSync('src/dispatch/gateway-host.js', 'utf8');
   assert.match(gateway, /active: !!isTargetBusy\(s\.id\)/);
   assert.doesNotMatch(gateway, /activeChat\.isStreaming|clients\.size > 0/);

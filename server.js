@@ -97,7 +97,7 @@ const {
   clearAllNativeCliStates,
   buildHandoffCheckpoint,
   renderHandoffPrompt,
-} = require('./src/cli-switch');
+} = nativeBinding.cliSwitchState;
 const CLIENT_CHAT_CLIS = Object.freeze(SUPPORTED_CHAT_CLIS.filter(cli => !isAlias(cli)));
 // MULTICC_DATA_DIR owns state; stores use atomic writes.
 const stateStore = require('./src/native/binding').stateStore;
@@ -107,14 +107,14 @@ const { createChatSessions, createChatReplayRuntime } = nativeBinding.chatSessio
 const { createDirectoryTable } = nativeBinding.directoryRecords;
 const mountPublicSessionAccessGuard = (app, options) =>
   require('./src/native/binding').getNative().sessionPublicAccessApi().mountPublicSessionAccessGuard(app, options);
-const { initializeSessionWorktrees, resolveSessionCwd } = require('./src/session/hibernation');
+const { initializeSessionWorktrees, resolveSessionCwd } = nativeBinding.sessionHibernation;
 const { createOrchestrationRuntime } = require('./src/native/binding').orchestrationHost;
-const { createRouterToolHost } = require('./src/router-tool-host'); const { createSecretTools } = require('./src/secret-tools'); const { createOfficialImageBridgeRuntime } = nativeBinding.officialImageBridgeRuntime;
-const { createHostLifecycle } = require('./src/host-lifecycle');
-const { createLanDiscoveryRuntime } = require('./src/lan-discovery');
+const { createRouterToolHost } = nativeBinding.routerToolHost; const { createSecretTools } = nativeBinding.secretTools; const { createOfficialImageBridgeRuntime } = nativeBinding.officialImageBridgeRuntime;
+const { createHostLifecycle } = nativeBinding.lifecycle;
+const { createLanDiscoveryRuntime } = nativeBinding.lifecycle;
 const gatewayChild = nativeBinding.gatewayChild; gatewayChild.watchGatewayLifeline(); // behind the Rust front door: exit when it is gone
 const { requestIdMiddleware, safeErrorHandler, asyncHandler } = require('./src/native/binding').httpErrors;
-const { createMemoModule } = require('./src/memo');
+const { createMemoModule } = nativeBinding.memoRuntime;
 const { createReleaseHistoryHost } = require('./src/routes/release-history-host');
 const { createApkDistribution } = require('./src/apk-distribution');
 const { mountSystemHostRoute, mountProviderRelayHostRoute, mountHostReadHostRoute, mountScanHistoryHostRoute, mountTurnLedgerHostRoute, mountAgentResourcesHostRoute, mountTokenUsageHostRoute } = require('./src/routes/host-read-host');

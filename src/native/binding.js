@@ -2841,7 +2841,7 @@ exposeHostApi('taskShellPorts', () => getNative().taskShellPortsApi({
   native: getNative(), nativeCode, context: module.exports.taskShellContext,
   repoActor: module.exports.repoActor.defaultRepoActor, git: module.exports.gitService,
   artifacts: module.exports.artifacts, path, existsSync: require('node:fs').existsSync,
-  clearAllNativeCliStates: record => require('../cli-switch').clearAllNativeCliStates(record),
+  clearAllNativeCliStates: record => module.exports.cliSwitchState.clearAllNativeCliStates(record),
 }));
 
 // Runtime handles and the configured web-push SDK stay in Node. Rust owns
@@ -2872,3 +2872,30 @@ exposeHostApi('signalPorts', () => getNative().signalPortsApi({
 }));
 
 require('./provider-cli-ports').installProviderCliPorts(module.exports, exposeHostApi);
+
+
+exposeHostApi('memoRuntime', () => getNative().memoRuntimeApi({
+  addon: getNative(), fs: require('node:fs'), path, pid: process.pid,
+  DomainError: module.exports.httpErrors.DomainError,
+  InfrastructureError: module.exports.httpErrors.InfrastructureError,
+  gitLsFiles: (dir, name) => new Promise(resolve => {
+    require('node:child_process').execFile('git', ['-C', dir, 'ls-files', '--', name],
+      { windowsHide: true, encoding: 'utf8', timeout: 10000 },
+      (error, stdout, stderr) => resolve({ error, stdout, stderr }));
+  }),
+}));
+exposeHostApi('lifecycle', () => getNative().lifecycleApi({
+  responderFactory: () => require('@homebridge/ciao').getResponder(),
+  getHostname: require('node:os').hostname,
+}));
+exposeHostApi('cliSwitchState', () => getNative().cliSwitchStateApi({
+  repairZcodeSessionState, isResidentSession: module.exports.cliCapability.isResidentSession,
+  providerlessClis: module.exports.cliCapability.providerlessClis,
+  isDeprecated: module.exports.cliCapability.isDeprecated,
+  nativeVendorOf: module.exports.nativeVendor.nativeVendorOf,
+  nativeOpenCodeId: getNativeOpenCodeCatalog().nativeOpenCodeId,
+}));
+exposeHostApi('sessionHibernation', () => require('./hibernation-host')(getNative()));
+exposeHostApi('secretTools', () => require('./router-io').secretTools(getNative(), module.exports.secretAudit));
+exposeHostApi('routerToolHost', () => require('./router-io').routerToolHost(getNative(), module.exports));
+exposeHostApi('routerToolRuntime', () => require('./router-runtime-ports')(getNative(), module.exports.secretAudit));

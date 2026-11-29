@@ -110,7 +110,7 @@ test('automatic LAN mode accepts private and Tailscale transport peers but rejec
 test('locality checks stay limited to authentication and sensitive host controls', () => {
   const server = fs.readFileSync('server.js', 'utf8');
   const authRoutes = fs.readFileSync('src/routes/auth.js', 'utf8');
-  const routerToolHost = fs.readFileSync('src/router-tool-host.js', 'utf8');
+  const routerToolHost = fs.readFileSync('native/addon/src/router_host/mod.rs', 'utf8');
   const taskBoardRoutes = ['native/addon/src/task_board_runtime/setup.rs', 'native/addon/src/task_board_runtime/route_ports.rs',
     'native/addon/src/task_board_runtime/lifecycle/status.rs'].map(file => fs.readFileSync(file, 'utf8')).join('\n');
   const hostReadHost = fs.readFileSync('src/routes/host-read-host.js', 'utf8');
@@ -138,7 +138,6 @@ test('locality checks stay limited to authentication and sensitive host controls
   assert.deepEqual(localityUsers, [
     'server.js',
     'src/native/binding.js',
-    'src/router-tool-host.js',
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
     'src/routes/account-routes-host.js',
@@ -178,7 +177,7 @@ test('locality checks stay limited to authentication and sensitive host controls
   assert.match(authRoutes, /httpEntryAuthenticated\(req, entryPort\)/);
   const nativeEntry = fs.readFileSync('native/addon/src/http_entry.rs', 'utf8');
   assert.match(nativeEntry, /host\(port, c"isLocalRequest", &\[request\]\)/);
-  assert.match(routerToolHost, /isLocalRequest\(req\)/);
+  assert.match(routerToolHost, /get\(c"isLocalRequest"\)\?\s*\.call_plain\(&\[req\]\)/);
   assert.match(wsConnectionRouter, /isLocalRequest\(req\)/);
   assert.match(server, /mountWsConnectionRouter\(wss,/);
   assert.match(hostReadHost, /isLocalRequest/);

@@ -43,7 +43,7 @@ const managedContext = require('../native/binding').managedContext;
 const {
   rememberActiveCliState, renderHandoffPrompt, stateSummary: cliStateSummary,
   buildHandoffCheckpoint,
-} = require('../cli-switch');
+} = require('../native/binding').cliSwitchState;
 const { cliHandoffSummary } = require('../native/binding').cliSwitch;
 const { summarizeHistoryUsage } = require('../native/binding').codexUsage;
 const { buildReplayMessages } = require('../routes/chat-history/index');

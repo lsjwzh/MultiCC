@@ -174,8 +174,8 @@ test('the deliberately narrower call sites stay narrower', () => {
   assert.doesNotMatch(stoppedBody, /c"_activeRunner"/, 'the code must not read it even though the comment names it');
   // 2. shutdown drain：收尾中的轮次不该延长停机宽限。这段表达式被
   //    tests/test-architecture-boundaries.js 逐字钉住。
-  const drain = read('src/host-lifecycle.js');
-  assert.match(drain, /cs\.claudeProc \|\| isStreamingBusy\(name, cs\)/);
+  const drain = read('native/addon/src/lifecycle/host.rs');
+  assert.match(drain, /fn in_flight[\s\S]*?c"claudeProc"[\s\S]*?c"isResidentSession"[\s\S]*?c"status"[\s\S]*?c"busy"/);
   assert.doesNotMatch(drain, /isChatStateBusy/);
   // 3. liveness 的 processHandleAlive 更窄：已经发过信号（killed）对 liveness
   //    判定就等于不活着，对 runtime-busy 却仍是活着。
