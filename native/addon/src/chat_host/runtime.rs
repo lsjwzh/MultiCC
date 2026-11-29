@@ -468,7 +468,13 @@ fn create<'a>(deps: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     out.freeze()
 }
 pub(super) fn api(p: L<'_>) -> Result<L<'_>> {
-    let out = methods(
+    let out = obj(p)?;
+    let ports = array(p)?;
+    for (i, k) in PORTS.iter().enumerate() {
+        ports.set_element(i as u32, text(p, k.to_str().unwrap())?)?;
+    }
+    out.set(c"REQUIRED_PORTS", ports.freeze()?)?;
+    let fns = methods(
         p,
         &[
             ("assertHostRuntimePorts", 1, |_, a| validate(a[0])),
@@ -477,11 +483,7 @@ pub(super) fn api(p: L<'_>) -> Result<L<'_>> {
             ("modelAttributionField", 3, model_field),
         ],
     )?;
-    let ports = array(p)?;
-    for (i, k) in PORTS.iter().enumerate() {
-        ports.set_element(i as u32, text(p, k.to_str().unwrap())?)?;
-    }
-    out.set(c"REQUIRED_PORTS", ports.freeze()?)?;
+    out.spread_from(fns)?;
     p.set(c"modelField", out.get(c"modelAttributionField")?)?;
     Ok(out)
 }

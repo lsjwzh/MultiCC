@@ -176,7 +176,8 @@ async function sessionView(directoryId, sessionId) {
   assertPersistenceFailure(response, 'fixed Air cron task create');
   sessions = (await api('GET', `/api/directories/${directoryId}/sessions`)).data.sessions;
   assert.equal(sessions.some(session => session.label === '⏰ fault-cron'), false);
-  const cronTasks = JSON.parse(fs.readFileSync(path.join(dataDir, 'scheduled_tasks.json'), 'utf8'));
+  const cronFile = path.join(dataDir, 'scheduled_tasks.json');
+  const cronTasks = fs.existsSync(cronFile) ? JSON.parse(fs.readFileSync(cronFile, 'utf8')) : [];
   assert.equal(cronTasks.some(task => task.name === 'fault-cron'), false,
     'the schedule is not published when its fixed Air task cannot persist');
 
