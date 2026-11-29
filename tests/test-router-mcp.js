@@ -309,3 +309,65 @@ test('permanent admission failures retain retryable:false through JSON and strea
     assert.equal(response.result.structuredContent.retryable, false);
   }
 });
+
+test('session caller acknowledges only a handled detached result and retries a lost ACK', async t => {
+  const { startDetached } = require('../src/cli-adapters/detached-client');
+  const testEnv = {
+    MULTICC_BASE_URL: 'http://127.0.0.1:12345',
+    MULTICC_SESSION_ID: 'owner',
+    MULTICC_ROUTER_CAPABILITY: 'test-owner-capability',
+  };
+  for (const [key, value] of Object.entries(testEnv)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  let complete = false;
+  let reads = 0;
+  let confirmations = 0;
+  const version = 'a'.repeat(64);
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const body = JSON.parse(options.body);
+    if (new URL(url).pathname === '/api/sessions/owner/run-detached') {
+      assert.deepEqual(body, { command: 'verify', idempotencyKey: 'verify-once' });
+      return Response.json({ ok: true, operationId: 'op-test', taskId: 'd-test' });
+    }
+    assert.equal(new URL(url).pathname, '/api/internal/router-tools/detached_result');
+    assert.equal(options.headers['x-multicc-router-capability'], 'test-owner-capability');
+    const args = body.arguments;
+    assert.equal(args.operation_id, 'op-test');
+    if (Object.hasOwn(args, 'acknowledge_version')) {
+      assert.equal(args.acknowledge_version, version);
+      confirmations++;
+      if (confirmations === 1) throw new Error('response lost');
+      return Response.json({ ok: true, result: { ok: true, notification: 'withdrawn' } });
+    }
+    reads++;
+    return Response.json({ ok: true, result: complete
+      ? { status: 'failed', result_version: version, result: { exitCode: 1 } }
+      : { status: 'running' } });
+  });
+
+  const job = await startDetached({ command: 'verify', idempotencyKey: 'verify-once' });
+  assert.equal(await job.consume(() => assert.fail('still running')), null);
+  complete = true;
+  assert.equal((await job.read()).result_version, version);
+  await assert.rejects(job.consume(() => { throw new Error('handler failed'); }), /handler failed/);
+  assert.equal(confirmations, 0);
+  let handled = 0;
+  const handler = async (result, receipt) => {
+    handled++;
+    assert.equal(result.exitCode, 1);
+    assert.deepEqual(receipt, { operationId: 'op-test', resultVersion: version, status: 'failed' });
+  };
+  const attempt = job.consume(handler);
+  assert.equal(attempt, job.consume(handler));
+  await assert.rejects(attempt, /response lost/);
+  assert.equal((await job.consume(handler)).notification, 'withdrawn');
+  assert.equal(handled, 1);
+  assert.equal(reads, 4);
+  assert.equal(confirmations, 2);
+});

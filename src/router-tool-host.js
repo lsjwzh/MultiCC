@@ -224,6 +224,7 @@ function createRouterToolHost({
     return Object.freeze({
       env: Object.freeze({
         MULTICC_SESSION_ID: sessionId,
+        MULTICC_DETACHED_CLIENT: require.resolve('./cli-adapters/detached-client'),
         MULTICC_BASE_URL: baseUrl,
         MULTICC_TURN_ID: turnId,
         MULTICC_ORIGIN_DISPATCH_ID: originDispatchId || '',
