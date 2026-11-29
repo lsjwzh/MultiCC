@@ -4,6 +4,8 @@ All notable changes to MultiCC are documented in this file.
 
 ## Unreleased
 
+- Stop stale detached-task completion notices from piling up in the FIFO of helper sessions (`__aux__` / `__gateway__`): a detached result addressed to an HTTP-driven session no longer creates a wake-up that can never be consumed. Such notices used to freeze the session's schedule slot (`classify_running`) and block every entry behind it forever; the result stays readable through `detached_result`.
+
 ## v2.25.0 - Unified SSH tunnel endpoints, Flutter share-code import, Air UI refinements, and deep Rust runtime consolidation (2026-11-27)
 
 - Add unified SSH port 22 endpoint configuration and guided tunnel setup across Rust (`native/core/src/ssh_tunnel.rs`, `native/gateway/src/app/ssh_tunnel.rs`), Air (`public/air-tunnel.js`), and the Flutter mobile app (`tunnel_settings_screen.dart`), plus Flutter share-code parsing and import (`share_code.dart`, `import_share_code_sheet.dart`, `manage_service.dart`, `provider_screen.dart`) with unit test coverage (`share_code_test.dart`).
