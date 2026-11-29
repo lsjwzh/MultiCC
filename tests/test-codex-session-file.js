@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { createCodexSessionFinder } = require('./helpers/legacy-codex-session-file');
-const { createSessionPolicy, pollCodexSessionId } = require('../src/cli/session-policy');
+const { createSessionPolicy, pollCodexSessionId } = require('../src/native/binding').sessionPolicy;
 
 const timestamp = 1_700_000_000_000;
 

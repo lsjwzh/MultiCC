@@ -1,0 +1,27 @@
+{
+  "baseline": "a78e66eda5b529c0aebac56fd1de5fb801b46ae3",
+  "sources": {
+    "src/providers/router-runtime.js": "cc13422685ede3f79b35dcfa6ac43200c03aa2349f6753496bc6f2f7fe083f75",
+    "src/providers/router-port.js": "2679fa823027af9fe9546d1de0ecee1a8f4a4417d6690675a9652582905d2fe0",
+    "src/claude-auth/proxy-recovery.js": "7ce051d0fb078985f5ae33b942a647e1c33bb3d94bd6c6bea4ec804a735cbfc2",
+    "src/providers/proxy-guard.js": "416ca59b8a930355f3e112f005a346c6aca527b6b8d90272cbd14794fb5fea7b",
+    "src/providers/proxy-stall-watch.js": "039714761a5a02ecb23653d1703ac853e7ddad437e498dc3777332e9eadc3af9",
+    "src/cli-key-accounts.js": "398d5430349046a6cf05f7127df965ce454fa6e8e984863dccbbed907a9939ca",
+    "src/providers/rust-cpr.js": "d357926524d62e1b32a669743a13046135db48236821b4571075c89f20381b43",
+    "src/cli/session-policy.js": "9933e43cdb4777dd589f2ffaaa615e1eb162cc144573212eb136cddaa066c928",
+    "src/cli/switch-runtime.js": "a7824c7e98115068971c8b8fddb53b4ed20e05ec55d818348b11f5f8120eef1f",
+    "src/cli/native-session-exists.js": "85b982eaf01888ceb6d555a676a760be20901bee357efa8e3d6854a30fc5cc65"
+  },
+  "apis": {
+    "src/providers/router-runtime.js": "routerRuntime",
+    "src/providers/router-port.js": "routerPort",
+    "src/claude-auth/proxy-recovery.js": "oauthRecovery",
+    "src/providers/proxy-guard.js": "proxyGuard",
+    "src/providers/proxy-stall-watch.js": "stallWatch",
+    "src/cli-key-accounts.js": "keyAccounts",
+    "src/providers/rust-cpr.js": "rustCpr",
+    "src/cli/session-policy.js": "sessionPolicy",
+    "src/cli/switch-runtime.js": "cliSwitch",
+    "src/cli/native-session-exists.js": "sessionProbe"
+  }
+}

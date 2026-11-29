@@ -20,7 +20,7 @@ const {
   releaseCliAccountReferences,
   retainExistingCliAccounts,
   sharedCliKeyAccountStore,
-} = require('../cli-key-accounts');
+} = require('../native/binding').cliKeyAccounts;
 const { nativeVendorName, nativeVendorOf } = require('../native/binding').nativeVendor;
 const { nativeOpenCodeId, nativeOpenCodeName } = require('../native/binding').getNativeOpenCodeCatalog();
 

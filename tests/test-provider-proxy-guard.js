@@ -9,7 +9,7 @@ const {
   classifyProviderProxyRoute,
   createProviderProxyAdmission,
   createProviderProxyGuard,
-} = require('../src/providers/proxy-guard');
+} = require('../src/native/binding').providerProxyGuard;
 
 function responseHarness() {
   const state = { status: null, headers: null, body: '' };

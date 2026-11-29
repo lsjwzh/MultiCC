@@ -2870,3 +2870,5 @@ exposeHostApi('signalPorts', () => getNative().signalPortsApi({
   turnProgress: getTurnProgress(), taskSearch: module.exports.taskSearch,
   distill: module.exports.taskDistill, shortCodes: module.exports.taskDomainHost.taskCodeRegistryState,
 }));
+
+require('./provider-cli-ports').installProviderCliPorts(module.exports, exposeHostApi);

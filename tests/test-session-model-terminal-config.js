@@ -52,7 +52,7 @@ fs.writeFileSync(path.join(HOME, '.codex', 'config.toml'),
 // id shape is only recognized after that. Isolated temp HOME keeps this local.
 require('../src/native/binding').providersHost.enableUnifiedOfficialProviders();
 
-const { createSessionPolicy } = require('../src/cli/session-policy');
+const { createSessionPolicy } = require('../src/native/binding').sessionPolicy;
 const { createClaudeAdapter } = require('../src/native/binding');
 const { createCodexAdapter } = require('../src/native/binding').codexAdapter;
 const { createCodexExpAdapter } = require('../src/native/binding').codexAppAdapter;

@@ -12,9 +12,9 @@ const {
   createProxyStallWatch,
   isProxyStallCode,
   terminateStalledResponse,
-} = require('../src/providers/proxy-stall-watch');
+} = require('../src/native/binding').providerStallWatch;
 const { observeProxyRequest } = require('../src/native/binding').proxyOutcome;
-const { createProviderProxyAdmission, createProviderProxyGuard } = require('../src/providers/proxy-guard');
+const { createProviderProxyAdmission, createProviderProxyGuard } = require('../src/native/binding').providerProxyGuard;
 const { createProviderAttemptRuntime } = require('../src/native/binding').providerAttemptRuntime;
 const { createApiErrorPolicyRuntime } = require('../src/chat/api-error-policy');
 const { failoverSafety } = require('../src/native/binding').getAutoProviderPolicy();
@@ -710,7 +710,7 @@ const { resolveModelRequestPolicy } = require('../src/native/binding');
 // The retired `auto-stall-timeout` host entry point only forwarded here, so
 // the stall budget is read straight off the Rust-owned policy value.
 const stallBudget = (session, env) => resolveModelRequestPolicy(session, env).stallTimeoutMs;
-const { recoverModelTimeout } = require('../src/providers/proxy-stall-watch');
+const { recoverModelTimeout } = require('../src/native/binding').providerStallWatch;
 const { withModelConnectWatch } = require('../src/native/binding').modelConnectWatch;
 const { createModelStreamProgress } = require('../src/native/binding');
 
@@ -1343,7 +1343,9 @@ test('模型超时恢复按冻结版本核对尝试身份、进程定时器与�
   const blob = createHash('sha1').update('blob ' + bytes.length + '\0').update(bytes).digest('hex');
   assert.equal(blob, '00e0e2184ba600805028cc1a5f617eace55940af');
   const original = { exports: {} };
-  compileFunction(bytes.toString(), ['module', 'require'], { filename })(original, createRequire(filename));
+  const fallback = createRequire(filename);
+  compileFunction(bytes.toString(), ['module', 'require'], { filename })(original, name =>
+    name === '../providers/proxy-stall-watch' ? require('./helpers/frozen-runtime-batch22/load').load('stallWatch') : fallback(name));
 
   function exercise(recover, scenario) {
     const log = [];

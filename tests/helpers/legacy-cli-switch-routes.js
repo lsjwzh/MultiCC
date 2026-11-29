@@ -10,7 +10,7 @@ const { getNative } = require('../../src/native/runtime');
 const { isChatStateBusy } = require('./session-runtime-busy-oracle');
 const { selectionKey } = require('./frozen-b10-network/auto-provider-config');
 const capability = require('../../src/cli/cli-capability');
-const { nativeSessionExists } = require('../../src/cli/native-session-exists');
+const { nativeSessionExists } = require('./frozen-runtime-batch22/load').load('src/cli/native-session-exists.js');
 const { nativeVendorOf } = require('./frozen-catalog-inputs/native-vendor');
 const { createCliToolsHost, OFFICIAL_INSTALL_SPECS } = require('../../src/cli/tools-host');
 

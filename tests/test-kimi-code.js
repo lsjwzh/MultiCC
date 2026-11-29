@@ -43,7 +43,7 @@ test('registration chain exposes kimi across every integration point', () => {
   const chatPage = fs.readFileSync(path.join(__dirname, '..', 'public', 'chat.js'), 'utf8');
   assert.match(chatPage, /const CLI_META = _providerCatalog\.cliMetaMap\(\)/);
 
-  const { OFFICIAL_INSTALL_SPECS } = require('../src/cli/switch-runtime');
+  const { OFFICIAL_INSTALL_SPECS } = require('../src/native/binding').cliSwitch;
   assert.deepEqual(OFFICIAL_INSTALL_SPECS.kimi, {
     auto: true,
     command: 'npm install -g @moonshot-ai/kimi-code',

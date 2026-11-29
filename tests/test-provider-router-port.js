@@ -8,7 +8,7 @@ const { createCodexProxyTrace } = require('../src/native/binding').codexProxyTra
 const {
   REQUIRED_CAPABILITIES,
   createProviderRouterPort,
-} = require('../src/providers/router-port');
+} = require('../src/native/binding').providerRouterPort;
 const { createProviderBinding } = require('../src/native/binding').providerBinding;
 
 const HOST_PATHS = Object.freeze({

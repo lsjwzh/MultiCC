@@ -24,7 +24,7 @@ fs.mkdirSync(process.env.MULTICC_DATA_DIR, { recursive: true });
 fs.mkdirSync(process.env.HOME, { recursive: true });
 
 const providers = require('../src/native/binding').providersHost;
-const { createSessionPolicy } = require('../src/cli/session-policy.js');
+const { createSessionPolicy } = require('../src/native/binding').sessionPolicy;
 const { createSessionProfileRoutes } = require('../src/routes/session-profile.js');
 
 function fakeApp() {

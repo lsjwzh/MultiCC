@@ -10,7 +10,7 @@ const {
   createSessionPolicy,
   createReportedModelRuntime,
   CODEX_STREAM_DISCONNECT_CONTINUE_MAX,
-} = require('../src/cli/session-policy');
+} = require('../src/native/binding').sessionPolicy;
 const { CLAUDE_MODELS_FALLBACK, _resetCacheForTest } = require('../src/native/binding').claudeModels;
 
 // Default-model tests must see the static picker list, not a live CLI scan.
@@ -384,12 +384,12 @@ test('reported model backfill reads the newest valid Claude transcript model onc
   ]);
 });
 
-test('reported model backfill preserves legacy CLI records and stops at the first transcript file', t => {
+test('reported model backfill preserves legacy CLI records and stops at the first transcript file', async t => {
   const home = tempHome(t);
   const first = path.join(home, '.claude', 'projects', 'project-a');
   const second = path.join(home, '.claude', 'projects', 'project-b');
-  fs.mkdirSync(first, { recursive: true });
   fs.mkdirSync(second, { recursive: true });
+  fs.mkdirSync(first, { recursive: true });
   fs.writeFileSync(path.join(first, 'legacy.jsonl'), `${JSON.stringify({
     type: 'assistant', message: { model: 'legacy-model' },
   })}\n`);
@@ -414,6 +414,12 @@ test('reported model backfill preserves legacy CLI records and stops at the firs
   });
 
   assert.equal(runtime.backfill(), 1);
+  assert.equal(records.get('legacy').reportedModel, 'legacy-model');
+  assert.equal(records.get('ambiguous').reportedModel, undefined);
+  assert.deepEqual(saves, ['startup.reported-model-backfill']);
+  delete records.get('legacy').reportedModel;
+  saves.length = 0;
+  assert.equal(await runtime.backfillAsync(), 1);
   assert.equal(records.get('legacy').reportedModel, 'legacy-model');
   assert.equal(records.get('ambiguous').reportedModel, undefined);
   assert.deepEqual(saves, ['startup.reported-model-backfill']);

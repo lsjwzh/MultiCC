@@ -223,7 +223,7 @@ function createAccountRoutesHost() {
 }
 
 const { getNative } = require('../native/binding');
-const { isKeyAccountCli, releaseCliAccountReferences } = require('../cli-key-accounts');
+const { isKeyAccountCli, releaseCliAccountReferences } = require('../native/binding').cliKeyAccounts;
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');

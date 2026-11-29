@@ -1576,8 +1576,8 @@ test('a turn refreshes a stale chat cwd before spawning the CLI', () => {
   assert.equal(restored.clients, clients);
   assert.equal(restored._currentTaskId, 'task');
   // The CLI-switch path does the same before reusing the chat state.
-  const switchSource = fs.readFileSync('src/cli/switch-runtime.js', 'utf8');
-  assert.match(switchSource, /chat\.cwd = cwd/);
+  const switchSource = fs.readFileSync('native/addon/src/cli_switch_ports/effects.rs', 'utf8');
+  assert.match(switchSource, /chat\.assign\(c"cwd",\s*cwd\)/);
 });
 
 // Frozen Node implementation, used only for migration differential checks.

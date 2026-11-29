@@ -50,6 +50,7 @@ pub mod cli_catalog_host;
 pub mod cli_switch;
 pub mod cli_switch_route;
 pub mod cli_switch_runtime;
+pub mod native_session_probe;
 pub mod cli_tools_runtime;
 pub mod code_revision;
 pub mod codex_homes;

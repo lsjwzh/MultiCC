@@ -73,14 +73,14 @@ const {
   projectHistoryUsage,
   summarizeHistoryUsage,
 } = require('./src/native/binding').codexUsage;
-const { createProviderRouterRuntime } = require('./src/providers/router-runtime');
+const { createProviderRouterRuntime } = require('./src/native/binding').providerRouterRuntime;
 const { appPaths: { createPaths }, getNative, findProviderReferences, messageComposer, bootstrapState,
   synchronizeCodexProfileRoute, installAuxHealthProvider, fanOutAuxVerdictStaleness, getNetworkPolicy, createSessionPersistence, getSessionNotices } = require('./src/native/binding');
 const { createCliAdapters } = require('./src/native/binding').cliAdapters;
 
-const { createSessionPolicy, createReportedModelRuntime, pollCodexSessionId } = require('./src/cli/session-policy');
+const { createSessionPolicy, createReportedModelRuntime, pollCodexSessionId } = require('./src/native/binding').sessionPolicy;
 const { isResidentSession, displayNameOf, isAlias, bundledClaudeCodeBinary, nameOf: canonicalCli, watchEffortCatalog } = require('./src/native/binding').cliCapability;
-const { cliHandoffSummary, createCliSwitchRuntime } = require('./src/cli/switch-runtime');
+const { cliHandoffSummary, createCliSwitchRuntime } = require('./src/native/binding').cliSwitch;
 const { renderPrompt } = messageComposer;
 const {
   applyCuratedMemoryAction,
@@ -305,7 +305,7 @@ const turnProgressHeartbeat = new TurnProgressHeartbeat({
 const providerRouterRuntime = createProviderRouterRuntime({
   env: process.env,
   providers,
-  keyAccounts: require('./src/cli-key-accounts').sharedCliKeyAccountStore(), // per-session Command Code/OpenCode API-key accounts, layered onto every child env
+  keyAccounts: require('./src/native/binding').cliKeyAccounts.sharedCliKeyAccountStore(), // per-session Command Code/OpenCode API-key accounts, layered onto every child env
   dataRoot: MULTICC_PATHS.root,
   codexHomesDir: providers.CODEX_HOMES_DIR,
   onShadowDiff: getNative().createProviderShadowRecorder(metrics, logger),
@@ -649,7 +649,7 @@ const reportedModelRuntime = createReportedModelRuntime({
   log: message => console.log(message),
 });
 const noteReportedModel = reportedModelRuntime.note;
-const backfillReportedModels = reportedModelRuntime.backfill;
+const backfillReportedModels = reportedModelRuntime.backfillAsync;
 
 // Schema vNext: preserve one native session/settings snapshot per CLI. Legacy
 // records keep their active top-level fields for backward compatibility; the
@@ -1128,7 +1128,7 @@ function handleProxyUsage(event) {
     recordUsageObserved(tagged);
   }
 }
-const { recoverModelTimeout } = require('./src/providers/proxy-stall-watch');
+const { recoverModelTimeout } = require('./src/native/binding').providerStallWatch;
 function handleProxyOutcome(event) {
   const outcome = providerAttemptRuntime.observeProxyOutcome(event);
   recoverModelTimeout({ event, outcome, chatSessions, chatStream });
@@ -1965,7 +1965,7 @@ const { providerDefaults, validProviderId } = providerRoutes;
 // served by the Rust front door; Node keeps only the CLI spawns and caches.
 mountModelCatalogsHostRoute(app);
 mountProviderRelayHostRoute(app, { authRuntime, modelCatalogRuntime: providerRelayModelCatalogRuntime });
-mountCliKeyAccountRoutes(accountRoutesHost.app, { store: require('./src/cli-key-accounts').sharedCliKeyAccountStore(), sessionPersistence });
+mountCliKeyAccountRoutes(accountRoutesHost.app, { store: require('./src/native/binding').cliKeyAccounts.sharedCliKeyAccountStore(), sessionPersistence });
 mountCommandcodeAuthRoutes(accountRoutesHost.app, {
   directories, createSessionRecord, disposeLoginTerminal,
   getStatus: () => {
@@ -2843,7 +2843,7 @@ app.use(safeErrorHandler(logger));
     console.log(`  Manage sessions at http://${BIND_HOST.includes(':') ? `[${BIND_HOST}]` : BIND_HOST}:${PORT}/manage\n`);
     console.log(`  Use Tailscale / ngrok for HTTPS access from external devices.\n`);
     seedTokenUsageFromHistory();
-    backfillReportedModels();                       // recover runtime model for pre-upgrade sessions
+    void backfillReportedModels().catch(error => logger.warn('reported_model_backfill_failed', { error: error.message }));                       // recover runtime model for pre-upgrade sessions
     skillSyncRuntime.start();
     triggerRuntime.start(); eventsHost.start();
     sessionHibernationRuntime.start();

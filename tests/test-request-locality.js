@@ -137,8 +137,6 @@ test('locality checks stay limited to authentication and sensitive host controls
   // machine, and the explicitly enumerated sensitive host settings.
   assert.deepEqual(localityUsers, [
     'server.js',
-    // The runtime only forwards the injected probe to the host port.
-    'src/cli/switch-runtime.js',
     'src/native/binding.js',
     'src/router-tool-host.js',
     // One host port per migrated route group: each internal listener accepts

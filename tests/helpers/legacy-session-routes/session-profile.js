@@ -18,7 +18,7 @@ const { taskShortCode } = require('../frozen-batch10').frozen('native/task-domai
 const { auxVerdictStaleness } = require('../legacy-aux-verdict-health');
 const { isGoalState } = require('../../../src/classify/vocab');
 const { primaryProviderCandidate, providerSelectionDto, validateProviderSelection } = require('../frozen-b10-network/auto-provider-config');
-const { mergeCliAccountsPatch, retainExistingCliAccounts, sharedCliKeyAccountStore } = require('../../../src/cli-key-accounts');
+const { mergeCliAccountsPatch, retainExistingCliAccounts, sharedCliKeyAccountStore } = require('../frozen-runtime-batch22/load').load('src/cli-key-accounts.js');
 const { nativeVendorName, nativeVendorOf } = require('../frozen-catalog-inputs/native-vendor');
 const { nativeOpenCodeId, nativeOpenCodeName } = require('../frozen-native-opencode');
 

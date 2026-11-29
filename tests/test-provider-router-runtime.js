@@ -9,12 +9,12 @@ const path = require('node:path');
 const express = require('express');
 const { validateUsageObserved } = require('../src/native/binding').usageObserved;
 const { createProviderAttemptRuntime } = require('../src/native/binding').providerAttemptRuntime;
-const { REQUIRED_CAPABILITIES } = require('../src/providers/router-port');
+const { REQUIRED_CAPABILITIES } = require('../src/native/binding').providerRouterPort;
 const {
   createHostEmbeddingPaths,
   createProviderRouterRuntime,
   resolveMode,
-} = require('../src/providers/router-runtime');
+} = require('../src/native/binding').providerRouterRuntime;
 
 function capabilitySet(overrides = {}) {
   return {
@@ -914,4 +914,24 @@ test('shadow recorder forwards the original synchronous exception after earlier 
   );
   assert.throws(() => record({ equal: false, get differences() { throw thrown; } }), error => error === thrown);
   assert.deepEqual(counts, ['multicc_provider_router_shadow_comparisons_total', 'multicc_provider_router_shadow_differences_total']);
+});
+
+test('第22批所有原有导出可用，冻结基线与迁移前十个源文件逐字节一致', () => {
+  const { createHash } = require('node:crypto');
+  const fixture = './helpers/frozen-runtime-batch22';
+  const manifest = require(fixture + '/manifest.json');
+  const { load } = require(fixture + '/load');
+  const binding = require('../src/native/binding');
+  const ports = { routerRuntime: 'providerRouterRuntime', routerPort: 'providerRouterPort',
+    oauthRecovery: 'providerOAuthRecovery', proxyGuard: 'providerProxyGuard', stallWatch: 'providerStallWatch',
+    keyAccounts: 'cliKeyAccounts', rustCpr: 'rustCpr', sessionPolicy: 'sessionPolicy', cliSwitch: 'cliSwitch', sessionProbe: 'sessionProbe' };
+  assert.equal(Object.keys(manifest.sources).length, 10);
+  for (const [file, hash] of Object.entries(manifest.sources)) {
+    assert.equal(createHash('sha256').update(fs.readFileSync(path.join(__dirname, fixture, file))).digest('hex'), hash);
+    const name = manifest.apis[file], actual = binding[ports[name]], original = load(name);
+    for (const [key, value] of Object.entries(original)) {
+      assert.equal(typeof actual[key], typeof value, name + '.' + key);
+      if (typeof value === 'function') assert.equal(actual[key].length, value.length, name + '.' + key);
+    }
+  }
 });

@@ -980,7 +980,7 @@ test('packaged dependency gate checks cross-arch trees and detects transitive lo
   const { stageRustKernels } = require('../scripts/stage-rust-kernels');
   const rustFile = stageRustKernels({ repoRoot: ROOT, out: path.join(resources, 'app-server'), logger: { log() {} } });
   writeBundleFile(resources, 'app-server/src/sqlite/driver.js', fs.readFileSync(path.join(ROOT, 'src/sqlite/driver.js')));
-  writeBundleFile(resources, 'app-server/src/native/binding.js', fs.readFileSync(path.join(ROOT, 'src/native/binding.js')));
+  fs.cpSync(path.join(ROOT, 'src/native'), path.join(resources, 'app-server/src/native'), { recursive: true });
   if (process.platform === 'win32') fs.copyFileSync(process.execPath, runtime);
   else {
     // Homebrew Node relies on dylibs relative to its real executable; copying

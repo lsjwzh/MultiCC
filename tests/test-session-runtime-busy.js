@@ -116,7 +116,7 @@ test('every call site asks the one predicate', () => {
     // server.js 刻意不在列：`/metrics` 的活跃轮次遍历已随 server-core 簇迁入 Rust
     // 前门，计数走宿主端口的 owner.chatActiveTurns()，所以 server.js 既不问这个
     // 判定也不该再 require 它（下一条用例正面钉住这件事）。
-    'src/cli/switch-runtime.js',
+    'src/routes/cli-switch-host.js',
     'src/routes/session-git.js',
     'src/routes/session-lifecycle.js',
     'src/session/hibernation-composition.js',

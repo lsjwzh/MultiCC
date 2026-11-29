@@ -1,7 +1,7 @@
 'use strict';
 
 const { vendorLoginForCli } = require('../native/binding').getVendorLogin();
-const { mergeCliAccountsPatch, sharedCliKeyAccountStore } = require('../cli-key-accounts');
+const { mergeCliAccountsPatch, sharedCliKeyAccountStore } = require('../native/binding').cliKeyAccounts;
 const { mountAgyAccountRoutes } = require('./account-routes-host');
 
 function assertDependencies(deps) {

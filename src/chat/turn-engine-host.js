@@ -9,7 +9,7 @@ const { assignHostProperty } = require('../native/binding');
 const crypto = require('crypto');
 const { createTurnTimingRecorder, createDeliveryProbeRegistry, createTurnTimelinePort,
   shouldReexecutePersistedDelivery } = require('../native/binding').getTurnProgress();
-const { apiNetworkContinuePrompt, API_NETWORK_CONTINUE_MAX } = require('../cli/session-policy');
+const { apiNetworkContinuePrompt, API_NETWORK_CONTINUE_MAX } = require('../native/binding').sessionPolicy;
 const { createSessionNotices } = require('../native/binding').getSessionNotices();
 const { createAdapterCompletion } = require('../native/binding').cliCompletion;
 const { finalizeCompletionStream } = require('../native/binding').adapterCompletion;
@@ -44,7 +44,7 @@ const {
   rememberActiveCliState, renderHandoffPrompt, stateSummary: cliStateSummary,
   buildHandoffCheckpoint,
 } = require('../cli-switch');
-const { cliHandoffSummary } = require('../cli/switch-runtime');
+const { cliHandoffSummary } = require('../native/binding').cliSwitch;
 const { summarizeHistoryUsage } = require('../native/binding').codexUsage;
 const { buildReplayMessages } = require('../routes/chat-history/index');
 const chatStream = require('./chat-stream');

@@ -13,7 +13,7 @@ const {
   assertProxyConfigApplied: assertCodexProxyConfigApplied,
   proxyConfigRequired: codexProxyConfigRequired,
 } = require('../src/native/binding').codexProviderHome;
-const { createProviderRouterRuntime } = require('../src/providers/router-runtime');
+const { createProviderRouterRuntime } = require('../src/native/binding').providerRouterRuntime;
 const { createCodexSessionHomeRuntime } = require('../src/native/binding').codexSessionHome;
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-codex-attempt-home-'));

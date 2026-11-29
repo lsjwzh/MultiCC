@@ -26,13 +26,13 @@ const {
   mergeCliAccountsPatch,
   retainExistingCliAccounts,
   releaseCliAccountReferences,
-} = require('../src/cli-key-accounts');
+} = require('../src/native/binding').cliKeyAccounts;
 const { mountCliKeyAccountRoutes } = require('../src/routes/account-routes-host');
 const { readCommandcodeLogin, mountCommandcodeAuthRoutes } = require('../src/routes/account-routes-host');
-const { createProviderRouterRuntime } = require('../src/providers/router-runtime');
-const { REQUIRED_CAPABILITIES } = require('../src/providers/router-port');
+const { createProviderRouterRuntime } = require('../src/native/binding').providerRouterRuntime;
+const { REQUIRED_CAPABILITIES } = require('../src/native/binding').providerRouterPort;
 const providers = require('../src/native/binding').providersHost;
-const { createSessionPolicy } = require('../src/cli/session-policy.js');
+const { createSessionPolicy } = require('../src/native/binding').sessionPolicy;
 const { createSessionProfileRoutes } = require('../src/routes/session-profile.js');
 
 const CC_KEY = 'user_cc_test_key_0000000000000000000001';
@@ -483,4 +483,23 @@ test('agy session picks validate against Rust store, survive fork, and release o
   assert.equal(released.statusCode, 200);
   assert.deepEqual(released.body, { ok: true, releasedSessions: 1 });
   assert.equal('cliAccounts' in session, false);
+});
+
+test('账户选择和 OpenCode 配置按冻结版逐项比对，未选中的环境保留对象身份', () => {
+  const legacy = require('./helpers/frozen-runtime-batch22/load').load('keyAccounts');
+  const current = require('../src/native/binding').cliKeyAccounts;
+  const store = { has: (cli, id) => id === 'known', readKey: (cli, id) => id === 'known' ? OC_KEY : null };
+  for (const input of [null, 'null', '[]', '{', '{}', '{"provider":{"opencode":{"options":{"timeout":35}}},"other":2}']) {
+    assert.deepEqual(JSON.parse(current.mergeOpenCodeConfig(input)), JSON.parse(legacy.mergeOpenCodeConfig(input)));
+  }
+  for (const patch of [null, [], 'bad', { alien: 'id' }, { agy: '' }, { opencode: 'missing' }, { opencode: 'known' }]) {
+    const args = [{ commandcode: 'known' }, patch, store, { hasAgyAccount: () => false }];
+    assert.deepEqual(current.mergeCliAccountsPatch(...args), legacy.mergeCliAccountsPatch(...args));
+  }
+  for (const api of [current, legacy]) {
+    const env = {};
+    assert.strictEqual(api.applyCliKeyAccountEnv(env, { cli: 'opencode' }, store), env);
+    assert.throws(() => api.applyCliKeyAccountEnv(env, { cli: 'opencode', cliAccounts: { opencode: 'missing' } }, store),
+      { code: 'CLI_KEY_ACCOUNT_MISSING' });
+  }
 });

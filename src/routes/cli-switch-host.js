@@ -107,3 +107,243 @@ function mountCliSwitchHostRoute(app, options = {}) {
 }
 
 module.exports = { mountCliSwitchHostRoute, hostFailure, HOST_PATH };
+
+// These callbacks hold the live preparation Promise and run persistence
+// transactions in the isolate that owns the session and Express request.
+module.exports.createSwitchHost = function createSwitchHost(options, ops) {
+  const binding = require('../native/binding');
+  const { getNative, autoProviderConfig: { selectionKey }, nativeVendor: { nativeVendorOf },
+    sessionProbe: { nativeSessionExistsAsync } } = binding;
+  const { call, sessionFacts, configurationBusy, cliSwitchBusyState, cliSwitchDefaults,
+    followSubagentDefault, performCliSwitch, consumePendingCliHandoff, responseBody } = ops;
+  const { records, chatSessions, sessionPersistence, supportedClis } = options;
+  const preparations = new Map();
+  const prepareRoute = options.prepareCliSwitchRoute || binding.prepareCliSwitchRoute;
+  const tools = require('../cli/tools-host').createCliToolsHost(options);
+  async function cliSwitchGitSnapshot(session) {
+    try {
+      const snapshot = await options.gitWorktreeSnapshot(options.cwdForSession(session), session.branch || null);
+      return { branch: snapshot.branch, head: snapshot.head, changes: snapshot.changes };
+    } catch (_) { return { branch: session.branch || null, head: null, changes: [] }; }
+  }
+  async function prepareSwitch(session, targetCli, switchOptions = {}) {
+    const target = JSON.parse(JSON.stringify(session));
+    options.activateCliState(target, targetCli, { fresh: switchOptions.fresh === true,
+      defaults: cliSwitchDefaults(targetCli) });
+    const prepared = await prepareRoute(call('prepareRoute', { targetCli, sessionId: session.id,
+      fresh: switchOptions.fresh === true, target: { cliSessionId: target.cliSessionId, provider: target.provider },
+      providerSupplied: switchOptions.provider !== undefined, provider: switchOptions.provider }));
+    if (!prepared.probeHandled) {
+      try { prepared.nativeSessionExists = await (options.nativeSessionExists || nativeSessionExistsAsync)(targetCli, target.cliStates[targetCli]); }
+      catch (_) { prepared.nativeSessionExists = null; }
+    }
+    return prepared;
+  }
+  function queueCliSwitch(session, targetCli, fresh) {
+    const draft = JSON.parse(JSON.stringify(session));
+    const plan = call('stagePlan', { cli: session.cli, pending: session.pendingConfiguration, targetCli, fresh });
+    if (plan.action === 'desired') {
+      draft.cli = session.pendingConfiguration.cli;
+      Object.assign(draft, session.pendingConfiguration.profile);
+    } else if (plan.action === 'activate') {
+      options.activateCliState(draft, targetCli, { fresh, defaults: cliSwitchDefaults(targetCli) });
+      followSubagentDefault(draft);
+    }
+    sessionPersistence.mutate('http.stage-cli-switch', () => {
+      session.pendingConfiguration = call('stageConfiguration', { draft: { ...sessionFacts(draft),
+        subagent: draft.subagent, rolePrompt: draft.rolePrompt }, fresh, nowIso: new Date().toISOString() });
+    });
+    const event = { type: 'session_configuration_pending', sessionId: session.id, pendingConfiguration: session.pendingConfiguration };
+    options.chatBroadcast(session.id, event);
+    options.workspaceBroadcast(session.dirId, event);
+    return responseBody('staged', session);
+  }
+  function reservationFacts(sessionId) {
+    try {
+      const pending = options.pendingAutoCliSwitch?.(sessionId, records.get(sessionId)?.cli || 'claude');
+      return { reservation: !!pending };
+    } catch (error) {
+      console.warn('[cli-switch] auto provider lane reservation unavailable; turn deferred:', error?.message);
+      return { reservationFailed: true };
+    }
+  }
+  function canContinueOnCurrentCli(sessionId) { return call('currentAllowed', reservationFacts(sessionId)); }
+  function preparedAllowed(sessionId, session, signature) {
+    const changed = records.get(sessionId) !== session || JSON.stringify(session) !== signature;
+    return call('preparedGate', { changed, busy: changed ? false : configurationBusy(sessionId) });
+  }
+  function withConfigurationPreparation(sessionId, prepare) {
+    if (preparations.has(sessionId)) return null;
+    const operation = Promise.resolve().then(prepare);
+    preparations.set(sessionId, operation);
+    const clear = () => { if (preparations.get(sessionId) === operation) preparations.delete(sessionId); };
+    operation.then(clear, clear);
+    return operation;
+  }
+  function applyTurnConfiguration(sessionId, turnOptions = {}, text = '') {
+    return withConfigurationPreparation(sessionId, async () => {
+      if (await applyPendingConfiguration(sessionId, turnOptions) === false) return false;
+      try { if (await autoSwitchCli(sessionId, turnOptions, text) === false) return false; }
+      catch (error) {
+        console.warn('[cli-switch] auto provider lane switch failed:', error?.message);
+        if (!canContinueOnCurrentCli(sessionId)) return false;
+      }
+      try { await options.getChatStream()?.settle?.(sessionId); }
+      catch (error) {
+        console.warn('[cli-switch] previous CLI process has not exited yet; turn deferred:', error?.code || error?.message);
+        return false;
+      }
+      return canContinueOnCurrentCli(sessionId);
+    }) || Promise.resolve(false);
+  }
+  async function autoSwitchCli(sessionId, turnOptions, text) {
+    const session = records.get(sessionId), pool = session?.providerSelection;
+    const facts = { pool, pending: !!session?.pendingConfiguration, planner: typeof options.planAutoCliSwitch === 'function' };
+    let gate = call('autoGate', facts);
+    while (gate.action === 'observeBusy' || gate.action === 'observeReservation') {
+      if (gate.action === 'observeBusy') facts.busy = configurationBusy(sessionId);
+      else Object.assign(facts, reservationFacts(sessionId));
+      gate = call('autoGate', facts);
+    }
+    if (gate.action === 'clear') options.clearAutoProviderSession?.(sessionId);
+    if (gate.action === 'allow') return true;
+    if (gate.action !== 'plan') return canContinueOnCurrentCli(sessionId);
+    const availability = options.cliAvailabilitySummary() || {};
+    const pendingPlan = options.planAutoCliSwitch({ session, text, turnOptions });
+    const signatureBeforePlan = JSON.stringify(session);
+    const plan = pendingPlan && typeof pendingPlan.then === 'function' ? await pendingPlan : pendingPlan;
+    if (records.get(sessionId) !== session || JSON.stringify(session) !== signatureBeforePlan) return false;
+    const fromCli = session.cli || 'claude';
+    if (!call('autoPlanGate', { plan, cli: fromCli, available: !!availability[plan?.cli]?.available }).prepare) return canContinueOnCurrentCli(sessionId);
+    const signature = JSON.stringify(session);
+    const prepared = await prepareSwitch(session, plan.cli, { provider: plan.providerId });
+    if (!preparedAllowed(sessionId, session, signature)) return canContinueOnCurrentCli(sessionId);
+    const commit = call('autoCommit', { plan, fromCli, nativeVendor: nativeVendorOf(plan.providerId) !== null });
+    let switched;
+    sessionPersistence.mutate('runtime.auto-provider-cli-switch', () => {
+      switched = performCliSwitch(session, plan.cli, { deferEffects: true, prepared });
+      if (commit.restorePool) session.providerSelection = pool;
+      Object.assign(session, commit.fields);
+      session.pendingCliHandoff.reason = commit.reason;
+      options.rememberActiveCliState(session);
+    });
+    switched.publish();
+    options.chatBroadcast(sessionId, commit.event);
+    return canContinueOnCurrentCli(sessionId);
+  }
+  async function applyPendingConfiguration(sessionId, turnOptions = {}) {
+    const session = records.get(sessionId), pending = session?.pendingConfiguration;
+    const facts = { pending: !!pending, options: turnOptions };
+    let gate = call('pendingGate', facts);
+    if (gate.action === 'observe') {
+      Object.assign(facts, { observed: true, busy: configurationBusy(sessionId), chatBusy: getNative().sessionRuntimeIsChatStateBusy(chatSessions.get(sessionId)) });
+      gate = call('pendingGate', facts);
+    }
+    if (gate.action === 'observeAvailability') gate = call('pendingGate', { ...facts,
+      available: !!options.cliAvailabilitySummary()[pending?.cli]?.available });
+    if (gate.action !== 'prepare') return gate.action === 'allow';
+    const signature = JSON.stringify(session);
+    const prepared = await prepareSwitch(session, pending.cli, { fresh: pending.fresh, provider: pending.profile.provider });
+    if (!preparedAllowed(sessionId, session, signature)) return false;
+    const plan = call('pendingCommit', { pending, cli: session.cli || 'claude', nativeSessionExists: prepared.nativeSessionExists,
+      sessionId });
+    let switched;
+    sessionPersistence.mutate('runtime.apply-pending-configuration', () => {
+      const before = selectionKey(session.providerSelection);
+      if (plan.switch) switched = performCliSwitch(session, pending.cli, { fresh: pending.fresh, deferEffects: true, prepared });
+      Object.assign(session, pending.profile);
+      if (call('configurationChanged', { before, after: selectionKey(session.providerSelection) })) delete session.autoProviderLastRoute;
+      delete session.pendingConfiguration;
+      options.rememberActiveCliState(session);
+    });
+    options.clearAutoProviderSession?.(sessionId);
+    if (switched) switched.publish();
+    else if (plan.closeStream) options.getChatStream().close(session.id);
+    options.chatBroadcast(sessionId, plan.event);
+    options.workspaceBroadcast(session.dirId, plan.event);
+    options.appendEvent(session.dirId, 'session_configuration_applied', '已应用下一轮 AI 配置', sessionId);
+    return true;
+  }
+  // ── the host port behind `POST /api/sessions/:id/switch-cli` ─────────────
+  //
+  // The front door answers `manualGate`'s four refusals itself. These three ops
+  // are the only facts/side effects it may ask Node for.
+
+  function hostFacts(sessionId) {
+    const session = records.get(sessionId);
+    return {
+      ok: true,
+      exists: !!session,
+      // `publicSessionAccessGuard`'s predicate, reproduced for the front door so
+      // the 404 happens before the body is parsed and before OPTIONS.
+      internalSlot: !!(session && session.taskExecutionSlot === true),
+      session: sessionFacts(session),
+      supported: supportedClis,
+    };
+  }
+
+  function hostNoop(sessionId) {
+    const session = records.get(sessionId);
+    if (!session) return hostFailure(new Error('session not found'));
+    sessionPersistence.mutate('http.switch-cli-noop', () => options.ensureCliStates(session));
+    options.clearAutoProviderSession?.(session.id);
+    return { ok: true, body: responseBody('noop', session, { pendingCliHandoff: call('handoffSummary', { handoff: session.pendingCliHandoff }) }) };
+  }
+
+  async function hostSwitch(sessionId, targetCli, fresh) {
+    try {
+      const session = records.get(sessionId);
+      if (!session) return hostFailure(new Error('session not found'));
+      // Retired route body, verbatim: availability → ready()/observeBusy →
+      // queue → Git snapshot → ready() again → signature → prepare → commit.
+      const availability = options.cliAvailabilitySummary();
+      const ready = () => {
+        const facts = { targetCli, available: !!availability[targetCli]?.available,
+          pending: !!session.pendingConfiguration, preparing: preparations.has(session.id) };
+        const stage = call('manualReady', facts);
+        return stage.action === 'observeBusy' ? call('manualReady', { ...facts, busy: configurationBusy(session.id) }) : stage;
+      };
+      let stage = ready();
+      if (stage.action === 'respond') return { ok: true, status: stage.status, body: stage.body };
+      if (stage.action === 'queue') return { ok: true, status: 200, body: queueCliSwitch(session, targetCli, fresh) };
+      const gitSnapshot = await cliSwitchGitSnapshot(session);
+      stage = ready();
+      if (stage.action === 'queue') return { ok: true, status: 200, body: queueCliSwitch(session, targetCli, fresh) };
+      const signature = JSON.stringify(session);
+      const preparation = prepareSwitch(session, targetCli, { fresh });
+      preparations.set(session.id, preparation);
+      let prepared;
+      try { prepared = await preparation; }
+      finally { if (preparations.get(session.id) === preparation) preparations.delete(session.id); }
+      if (!preparedAllowed(session.id, session, signature)) {
+        const conflict = call('manualConflict', {});
+        return { ok: true, status: conflict.status, body: conflict.body };
+      }
+      const switched = sessionPersistence.mutate('http.switch-cli', () => performCliSwitch(session, targetCli, { fresh, gitSnapshot, prepared, deferEffects: true }));
+      switched.publish();
+      options.clearAutoProviderSession?.(session.id);
+      return { ok: true, status: 200, body: responseBody('switched', session, { fromCli: switched.result.fromCli,
+        handoffId: switched.handoff.id, reusedTarget: switched.result.reused, fresh, cliAvailability: availability }) };
+    } catch (error) {
+      return hostFailure(error);
+    }
+  }
+
+  function mountRoutes(app, asyncHandler) {
+    // The host port needs `app.post`; `tools.mountRoutes` still needs both verbs
+    // and the async wrapper below.
+    if (!app || typeof app.post !== 'function') throw new TypeError('[cli-switch-runtime] app.post is required');
+    if (typeof app.get !== 'function') throw new TypeError('[cli-switch-runtime] app.get is required');
+    if (typeof asyncHandler !== 'function') throw new TypeError('[cli-switch-runtime] asyncHandler is required');
+    mountCliSwitchHostRoute(app, {
+      facts: hostFacts,
+      noop: hostNoop,
+      switch: hostSwitch,
+      isLocal: options.isLocalRequest,
+    });
+    tools.mountRoutes(app, asyncHandler);
+  }
+  return Object.freeze({ mountRoutes, startUpdateWatch: tools.startUpdateWatch, cliSwitchDefaults, cliSwitchGitSnapshot,
+    cliSwitchBusyState, performCliSwitch, consumePendingCliHandoff, withConfigurationPreparation,
+    applyPendingConfiguration: applyTurnConfiguration });
+};

@@ -255,7 +255,7 @@ process.stdin.resume();
 
 const express = require(require.resolve('express', { paths: [REPO] }));
 const { createCliSwitchWorld } = require(path.join(REPO, 'tests/helpers/legacy-cli-switch-routes'));
-const { createCliSwitchRuntime } = require(path.join(REPO, 'src/cli/switch-runtime'));
+const { createCliSwitchRuntime } = require(path.join(REPO, 'src/native/binding')).cliSwitch;
 const { createWsHost, createChatReplayHub } = require(path.join(REPO, 'src/native/binding')).wsHost;
 const { asyncHandler } = require(path.join(REPO, 'src/native/binding')).httpErrors;
 const { mountPublicSessionAccessGuard } = require(path.join(REPO, 'src/native/binding')).getNative().sessionPublicAccessApi();

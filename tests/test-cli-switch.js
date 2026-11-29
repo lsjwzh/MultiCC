@@ -332,12 +332,12 @@ test('switch keeps the native session when it exists or existence is unknown', (
   assert.strictEqual(activateCliState(opencodeSwitchSession(), 'opencode', {}).reused, true);
 });
 
-test('opencode probe answers from the opencode session table', () => {
+test('opencode probe answers from the opencode session table', async () => {
   const fs = require('fs');
   const os = require('os');
   const path = require('path');
   const Database = require('better-sqlite3');
-  const { nativeSessionExists } = require('../src/cli/native-session-exists');
+  const { nativeSessionExists, nativeSessionExistsAsync } = require('../src/native/binding').sessionProbe;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-oc-probe-'));
   try {
     const dbPath = path.join(dir, 'opencode.db');
@@ -348,6 +348,8 @@ test('opencode probe answers from the opencode session table', () => {
     const probe = (id, opts = { dbPath }) => nativeSessionExists('opencode', { cliSessionId: id }, opts);
     assert.strictEqual(probe('ses_here'), true);
     assert.strictEqual(probe('ses_gone'), false);
+    assert.strictEqual(probe('ses_here', { dbPath: null }), null);
+    assert.strictEqual(await nativeSessionExistsAsync('opencode', { cliSessionId: 'ses_here' }, { dbPath: null }), null);
     assert.strictEqual(probe('ses_here', { dbPath: path.join(dir, 'missing.db') }), null);
     fs.writeFileSync(path.join(dir, 'broken.db'), 'not a database');
     assert.strictEqual(probe('ses_here', { dbPath: path.join(dir, 'broken.db') }), null);
@@ -361,7 +363,7 @@ test('every file-backed CLI probe finds its own store layout and only reports go
   const fs = require('fs');
   const os = require('os');
   const path = require('path');
-  const { nativeSessionExists } = require('../src/cli/native-session-exists');
+  const { nativeSessionExists } = require('../src/native/binding').sessionProbe;
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-probe-home-'));
   const put = (...parts) => {
     const p = path.join(home, ...parts);
