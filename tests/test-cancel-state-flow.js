@@ -30,7 +30,7 @@ const { createTaskStateStore } = require('../src/native/binding').sessionRecords
 const { createTaskBoardRuntime } = require('../src/native/binding').taskBoardRuntime;
 const { createOrchestrationSqliteStore } = require('../src/native/binding').orchestrationSqlite;
 const { createOutbox } = require('../src/native/binding').outboxRuntime;
-const { createOrchestrationRoutes } = require('../src/routes/orchestration');
+const { createOrchestrationRoutes } = require('../src/routes/orchestration-host');
 const { classifyDisplay } = require('../src/classify/vocab');
 const { createSessionPersistence } = require('../src/native/binding');
 const { recordsOf } = require('./helpers/session-records');
@@ -757,9 +757,10 @@ test('no module outside classify writes a cancel terminal state', () => {
     'session-work-host must not write the cancel envelope itself');
   assert.match(hostSource, /c"dispatchStateAction"/);
 
-  const routeSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'orchestration.js'), 'utf8');
-  assert.doesNotMatch(routeSource, /action === 'cancel'[\s\S]{0,400}sessionScheduler\.resolve/,
-    'the cancel branch must return before reaching resolve()');
+  const queue = fs.readFileSync(path.join(__dirname, '../native/addon/src/orchestration_routes/queue.rs'), 'utf8');
+  const manualCancel = queue.slice(queue.indexOf('"cancel" => {'), queue.indexOf('"cancel_queued" =>'));
+  assert.match(manualCancel, /c"cancelActiveTurn"/);
+  assert.doesNotMatch(manualCancel, /c"resolve"|c"tick"/);
 
   const machineSource = fs.readFileSync(path.join(__dirname, '..', 'native/addon/src/classify_machine/dispatch/settle.rs'), 'utf8');
   assert.match(machineSource, /c"cancelledAt",\s*or\(self\.cancel\.get\(c"at"/s,

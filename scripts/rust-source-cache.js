@@ -106,7 +106,8 @@ function probeAddon(file, node = process.execPath) {
     if(['secretsVaultApi','auxHttpApi','codexUsageApi','taskShellPortsApi','taskShellCodePath','eventPushPortsApi','signalPortsApi','signalLogTail','providerRouterRuntimeApi','providerRouterPortApi','providerOauthRecoveryApi','providerProxyGuardApi','providerStallWatchApi','cliKeyAccountsApi','cprHostApi','sessionPolicyApi','cliSwitchPortsApi','nativeSessionProbeAsync','lifecycleApi','sessionHibernationApi','cliSwitchStateApi','routerHostApi','routerToolRuntimeApi','secretToolsApi','memoRuntimeApi'].some(key=>typeof a[key]!=='function')) process.exit(1);
     if([
       'skillConverterApi', 'providerManagementApi', 'officialAccountRoutesApi',
-      'accountCredentialReaderApi', 'quotaRoutesHostApi', 'balanceRoutesHostApi',
+      'chatTurnDriver', 'createOrchestrationRouteHandlers', 'tuiHistoryApi', 'TuiRolloutReader', 'tuiProject',
+      'sessionGitRuntimeApi', 'capturedRoutesApi', 'cliAuthRoutesApi', 'claudeOauthRoutesApi', 'accountCredentialReaderApi', 'quotaRoutesHostApi', 'balanceRoutesHostApi',
       'agentResourcesApi', 'vaultRoutesHostApi', 'sessionCreateRoutesApi',
       'assertSessionMemoryDependencies','mountSessionMemoryRoutes','sessionMemoryRuntimeApi','memoryBrowserApi',
       'taskReadModelHostApi','macosAgentProvisionApi','airSyncHostApi','airIndexHostApi','claudeEgressHost',

@@ -1,4 +1,6 @@
 use super::*;
+pub(super) use crate::captured_response::thrown;
+use crate::captured_response::{drive, finish};
 
 fn has_charset(v: L<'_>) -> Result<bool> {
     call(regex(v, r";\s*charset\s*=", "i")?, c"test", &[v])?.truthy()
@@ -39,13 +41,6 @@ pub(super) fn mime(v: L<'_>) -> Result<L<'_>> {
         }
     }
     charset(raw)
-}
-fn finish(s: L<'_>) -> Result<L<'_>> {
-    if !s.get(c"done")?.truthy()? {
-        s.set(c"done", flag(s, true)?)?;
-        s.get(c"resolve")?.call_plain(&[s.get(c"reply")?])?;
-    }
-    s.get(c"res")
 }
 fn header<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let reply = s.get(c"reply")?;
@@ -150,62 +145,6 @@ pub(super) fn run<'a>(p: L<'a>, handler: L<'a>, req: L<'a>) -> Result<L<'a>> {
         )?,
     )?;
     let res = response(frame)?;
-    let next = function(frame, "next", 1, 1, |s, a| {
-        if a[0].truthy()? {
-            if !s.get(c"done")?.truthy()? {
-                s.set(c"done", flag(s, true)?)?;
-                s.get(c"reject")?.call_plain(&[a[0]])?;
-            }
-        } else {
-            s.get(c"reply")?.set(c"fellThrough", flag(s, true)?)?;
-            finish(s)?;
-        }
-        undef(s)
-    })?;
-    let execute = || {
-        let returned = handler.call_plain(&[req, res, next])?;
-        if returned.truthy()? && callable(returned.get(c"then")?)? {
-            call(returned, c"catch", &[next])?;
-        }
-        Ok(())
-    };
-    if let Err(e) = execute() {
-        let cause = caught_value(p, e)?;
-        if !frame.get(c"done")?.truthy()? {
-            frame.set(c"done", flag(p, true)?)?;
-            frame.get(c"reject")?.call_plain(&[cause])?;
-        }
-    }
-    frame.get(c"promise")
-}
-
-pub(super) fn thrown(v: L<'_>) -> Result<L<'_>> {
-    let val = v.optional(c"status")?;
-    let status = if integer(val)? && (400.0..600.0).contains(&val.number()?) {
-        val.number()?
-    } else {
-        500.
-    };
-    let fallback = if status >= 500. {
-        "internal_error"
-    } else {
-        "request_error"
-    };
-    let message = if status < 500.
-        && v.optional(c"safe")?.truthy()?
-        && v.optional(c"message")?.kind()? == sys::ValueType::napi_string
-    {
-        or(v.get(c"message")?, text(v, fallback)?)?
-    } else {
-        text(v, fallback)?
-    };
-    fields(
-        v,
-        &[
-            ("threw", flag(v, true)?),
-            ("status", num(v, status)?),
-            ("code", or(v.optional(c"code")?, text(v, fallback)?)?),
-            ("message", message),
-        ],
-    )
+    frame.set(c"markFallthrough", flag(p, true)?)?;
+    drive(frame, handler, req, res)
 }

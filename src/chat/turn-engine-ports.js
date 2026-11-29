@@ -238,11 +238,7 @@ function createChatTurnEngine(deps) {
   const { prepareAutoProviderAdmission, forwardProviderEvent, finishProviderAttempt,
     turnTimingsField, contextTraceFor, pruneTranscript, orchestrationChatBusy,
     persistedOrchestrationDelivery, recoverDispatchOperation } = services;
-  async function scheduleAutoProviderHandoff(sessionName, turn, preparation, supervised) {
-    const step = services.beginHandoff(sessionName, turn, preparation);
-    if (!step) return null;
-    return services.endHandoff(sessionName, turn, preparation, supervised, await step.pending);
-  }
+  function scheduleAutoProviderHandoff(...args) { return driver.handoff(...args); }
   // Pre-resume size guard: archive an oversized codex rollout before the turn
   // resumes it (`codex exec resume` hangs internally on one — no request ever
   // leaves the process). See src/chat/codex-rollout-guard.js.
@@ -331,17 +327,7 @@ function createChatTurnEngine(deps) {
     taskContextHost, persistedSessions, getSessionWorkHost, getExperimentalTuiChatRuntime,
     getSessionHibernation, getWorkspaceAdmission, logger, chatBroadcast,
   });
-  async function admitChatWork(sessionName, text, opts = {}) {
-    const state = workAdmission.start(sessionName, text, opts);
-    if (state.blocked) return state.blocked;
-    let admitted;
-    try {
-      admitted = await workAdmission.dispatch(state, sessionName, async () => workAdmission.admit(sessionName, text, opts));
-    } catch (error) {
-      return workAdmission.failed(state, sessionName, error);
-    }
-    return workAdmission.finish(sessionName, admitted);
-  }
+  function admitChatWork(sessionName, text, opts = {}) { return driver.admit(sessionName, text, opts); }
 
   const execution = getNative().chatTurnExecution({
     deps, taskContextHost, persistedSessions, getSessionHibernation, providers, checkEgressIpAllowed,
@@ -363,27 +349,7 @@ function createChatTurnEngine(deps) {
     runChatTurnStreaming, spawnProcessTurn,
   });
 
-  async function runChatTurn(sessionName, message, opts = {}) {
-    const gate = await execution.gate(sessionName, message, opts);
-    const { context, result } = execution.begin(sessionName, opts, gate);
-    if (!context) return result;
-    async function settle() {
-      try { await execution.settle(context); }
-      catch (error) { execution.settleFailed(context, error); }
-    }
-    try {
-      let step = execution.next(context);
-      while (step.waiting) step = execution.next(context, await step.pending);
-      if (step.settle) await settle();
-      return step.result;
-    } catch (error) {
-      if (execution.failed(context, error)) return true;
-      await settle();
-      return false;
-    } finally {
-      execution.release(context);
-    }
-  }
+  function runChatTurn(sessionName, message, opts = {}) { return driver.run(sessionName, message, opts); }
 
   function spawnProcessTurn(context, launch, autoTurn) {
     const { sessionName, cs, persisted, turn, opts, originDispatchId } = context;
@@ -441,11 +407,7 @@ function createChatTurnEngine(deps) {
     });
   }
 
-  async function deliverOrchestrationOutbox(input) {
-    const step = services.delivery(input);
-    if (step.turn) return step.pending;
-    return services.notifyDelivery(step, await step.pending);
-  }
+  function deliverOrchestrationOutbox(input) { return driver.deliver(input); }
 
   // ── Streaming chat turn (persistent process; see runChatTurn's streaming branch) ──
   // The persistent process uses the same adapter/persistence path. A settled
@@ -481,13 +443,9 @@ function createChatTurnEngine(deps) {
   const streamFinish = getNative().chatStreamFinishApi(streamPorts);
   const turnFinalizationExecutor = createTurnFinalizationExecutor(streamFinish.executorPorts);
   streamPorts.executor = turnFinalizationExecutor;
-  async function commitAdapterResult(provider, sessionName, cs, persisted, turn, runner, forward, envelope) {
-    const context = { provider, sessionName, cs, persisted, turn, runner, forward, envelope };
-    const pending = streamFinish.pendingInputs(runner);
-    if (pending) await pending;
-    await streamFinish.buffered(context);
-    const usage = streamFinish.commit(context);
-    if (usage) await usage.pending;
+  const driver = getNative().chatTurnDriver(workAdmission, execution, services, streamFinish);
+  function commitAdapterResult(provider, sessionName, cs, persisted, turn, runner, forward, envelope) {
+    return driver.commit({ provider, sessionName, cs, persisted, turn, runner, forward, envelope });
   }
   async function finalizeStreamingTurn(
     sessionName, cs, persisted, seq, turn, runner, prepared, provider, prepareInvocation, autoTurn,

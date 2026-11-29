@@ -19,7 +19,7 @@ delete process.env.KIMI_CODE_HOME;
 
 const providers = require('../src/native/binding').providersHost;
 const kimiAuth = require('../src/native/binding').kimiAuth;
-const { mountKimiAuthRoutes } = require('../src/routes/kimi-auth');
+const { mountKimiAuthRoutes } = require('../src/native/binding').cliAuthRoutes;
 
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 

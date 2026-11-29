@@ -183,7 +183,6 @@ fn local(j: L<'_>) -> Result<L<'_>> {
 }
 
 fn deliver<'a>(j: L<'a>, dest: L<'a>) -> Result<L<'a>> {
-    const SYNC:&str="\n---\n[Sync relay] The host is streaming the reasoning/thinking this turn emits explicitly, plus safe dialogue progress, straight back to the dispatcher.\nJust complete the task normally and give your final answer; no receipt tool call is needed.";
     let p = rt(j)?;
     let mode = j.get(c"mode")?;
     let tool = j.get(c"tool")?;
@@ -206,7 +205,7 @@ fn deliver<'a>(j: L<'a>, dest: L<'a>) -> Result<L<'a>> {
         op
     } else {
         if mode.is_string("sync")? {
-            message = cat(j, &[message, text(j, SYNC)?])?;
+            message = cat(j, &[message, text(j, super::SYNC_RELAY)?])?;
         }
         undef(j)?
     };

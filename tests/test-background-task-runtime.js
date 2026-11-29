@@ -120,7 +120,7 @@ async function test(name, fn) {
     const root = path.join(__dirname, '..');
     const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
     const source = fs.readFileSync(path.join(root, 'src/chat/background-task-runtime.js'), 'utf8');
-    const turnEngine = fs.readFileSync(path.join(root, 'src/chat/turn-engine-host.js'), 'utf8');
+    const turnEngine = fs.readFileSync(path.join(root, 'src/chat/turn-engine-ports.js'), 'utf8');
     const lifecycle = fs.readFileSync(path.join(root, 'native/addon/src/lifecycle/close.rs'), 'utf8');
     assert.match(server, /createBackgroundTaskRuntime\s*\(\s*\{/);
     const stream = fs.readFileSync(path.join(root, 'native/addon/src/turn_engine/streaming/backend.rs'), 'utf8');

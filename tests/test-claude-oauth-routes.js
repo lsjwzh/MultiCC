@@ -16,7 +16,7 @@ const {
   createLoginSessionOpener,
   createLoginSessionCloser,
   CLAUDE_AUTH_SESSION_ID,
-} = require('../src/routes/claude-oauth');
+} = require('../src/native/binding').claudeOAuthRoutes;
 
 function fakeApp() {
   const routes = { get: [], post: [] };

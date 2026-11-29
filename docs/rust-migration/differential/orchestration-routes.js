@@ -416,7 +416,7 @@ const { jsonCompression } = require(path.join(REPO, 'src/native/binding')).jsonC
 const { createPublicSessionAccessGuard } = require(path.join(REPO, 'src/native/binding')).getNative().sessionPublicAccessApi();
 const { createAuxRunRoutes, createOrchestrationHost, mountUnattendedRoutes } = require(path.join(REPO, 'src/routes/orchestration-host'));
 const { mountAuxGoalRoutes } = require(path.join(REPO, 'src/native/binding')).auxGoalHost;
-const { createOrchestrationRoutes } = require(path.join(REPO, 'src/routes/orchestration'));
+const { createOrchestrationRoutes } = require(path.join(REPO, 'src/routes/orchestration-host'));
 
 const world = createWorld({
   dir: path.join(work, 'rust-state'),

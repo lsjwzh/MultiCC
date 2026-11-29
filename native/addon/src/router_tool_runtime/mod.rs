@@ -429,3 +429,5 @@ fn must_ok<'a>(p: L<'a>, result: L<'a>, code: &str, message: &str) -> Result<L<'
     }
     Ok(result)
 }
+
+pub(crate) const SYNC_RELAY:&str="\n---\n[Sync relay] The host is streaming the reasoning/thinking this turn emits explicitly, plus safe dialogue progress, straight back to the dispatcher.\nJust complete the task normally and give your final answer; no receipt tool call is needed.";

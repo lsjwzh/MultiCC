@@ -7,6 +7,7 @@ use napi_derive::napi;
 use std::{ffi::CStr, fs, path::PathBuf};
 
 mod kimi;
+mod routes;
 mod zcode;
 
 fn process_env(p: L<'_>) -> Result<L<'_>> {

@@ -88,7 +88,7 @@ test('forget drops the per-session timeline (chat-session delete hook)', () => {
 
 test('every persist and result path carries the timeline (source guard)', () => {
   const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
-  const engine = read('src/chat/turn-engine-host.js');
+  const engine = read('src/chat/turn-engine-ports.js');
   // One Rust owner: the old per-cs timeline module is gone from production.
   assert.doesNotMatch(engine, /require\(['"]\.\/turn-timeline['"]\)/);
   assert.doesNotMatch(engine, /turnTimeline\.startTurn\(cs\)/);

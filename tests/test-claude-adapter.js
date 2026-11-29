@@ -9,7 +9,7 @@ const { pathToFileURL } = require('node:url');
 const { createAdapterCompletion } = require('../src/cli-adapters/completion');
 const { createClaudeAdapter } = require('../src/native/binding');
 const { processSpawnArgs } = require('../src/native/binding');
-const { createChatTurnEngine } = require('../src/chat/turn-engine-host');
+const { createChatTurnEngine } = require('../src/chat/turn-engine-ports');
 const hasNativeHistory = (record, options) => require('../src/native/binding').getNative().claudeExpHasNativeHistory(record, options);
 const prepareTurn = require('./helpers/claude-turn');
 const { createTestChatHub } = require('./helpers/native-chat-hub');

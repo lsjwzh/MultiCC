@@ -14,7 +14,7 @@ const { createOrchestrationStore } = require('../src/native/binding').orchestrat
 const { createOutbox } = require('../src/native/binding').outboxRuntime;
 const { createProcessProbe } = require('../src/native/binding').processProbe;
 const { createRolloutPathResolver } = require('../src/liveness/rollout-path');
-const { createSessionGitRuntime, LOADING_MERGE_STATE } = require('../src/routes/session-git');
+const { createSessionGitRuntime, LOADING_MERGE_STATE } = require('../src/native/binding').sessionGitRuntime;
 
 function temporaryState(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

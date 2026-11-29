@@ -190,6 +190,11 @@ pub fn login_terminal_record(
             "Command Code 官方账号登录",
             "http.commandcode-login",
         ),
+        "claude" => (
+            "claude-auth-login",
+            "Claude 登录",
+            "runtime.claude-auth-login",
+        ),
         "codex" => ("codex-login", "Codex 登录", "runtime.codex-login"),
         "agy" => ("agy-login", "反重力登录", "http.agy-login-terminal"),
         _ => return Err(dir.type_error("unknown login terminal")),
@@ -240,7 +245,7 @@ pub fn login_terminal_result(
         }
         out.set(c"error", message)?;
         return Ok(match cli.as_str() {
-            "codex" => out,
+            "codex" | "claude" => out,
             "agy" => send(res, Some(400), out)?,
             _ => send(res, Some(500), out)?,
         }

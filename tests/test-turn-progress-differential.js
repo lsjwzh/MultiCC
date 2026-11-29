@@ -1057,7 +1057,7 @@ test('wiring source guard: server.js creates one owner and wires every reader', 
   assert.match(server, /turnTimeline: turnProgress\.timeline/);
   assert.match(server, /deliveryProbeRegistry: turnProgress\.deliveryProbe\(\)/);
   assert.match(server, /timelineCurrentStage: turnProgress\.timeline\.currentStage/);
-  const engine = read('src/chat/turn-engine-host.js');
+  const engine = read('src/chat/turn-engine-ports.js');
   assert.match(engine, /turnTiming: injectedTurnTiming = null/);
   assert.match(engine, /turnTimeline: injectedTurnTimeline = null/);
   assert.match(engine, /deliveryProbeRegistry: injectedDeliveryProbeRegistry = null/);
@@ -1068,8 +1068,8 @@ test('wiring source guard: server.js creates one owner and wires every reader', 
       `legacy-${gone}.js frozen oracle`);
   }
   const sources = [
-    'server.js', 'src/chat/turn-engine-host.js', 'native/addon/src/chat_host/runtime.rs', 'native/addon/src/chat_finalize_host.rs',
-    'native/addon/src/codex_usage.rs', 'src/liveness/runtime.js',
+    'server.js', 'src/chat/turn-engine-ports.js', 'native/addon/src/chat_host/runtime.rs', 'native/addon/src/chat_finalize_host.rs',
+    'native/addon/src/codex_usage.rs', 'native/addon/src/signal_ports/liveness.rs',
   ].map(read).join('\n');
   assert.doesNotMatch(sources, /require\(['"]\.\/?(?:progress-heartbeat|turn-timing|turn-timeline|delivery-probe)['"]\)/);
   assert.doesNotMatch(sources, /require\(['"]\.\.\/chat\/(?:progress-heartbeat|turn-timing|turn-timeline|delivery-probe)['"]\)/);

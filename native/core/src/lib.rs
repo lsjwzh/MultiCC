@@ -272,3 +272,4 @@ pub mod codex_usage;
 pub mod cron_fanout;
 pub mod recurring;
 pub mod vault_store;
+pub mod tui_mirror;

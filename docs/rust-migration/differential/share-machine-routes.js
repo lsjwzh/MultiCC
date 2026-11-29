@@ -419,7 +419,7 @@ process.stdin.resume();
 Date.now = () => Number(process.env.FROZEN_NOW);
 
 const express = require(require.resolve('express', { paths: [REPO] }));
-const { createShareMachinesHost } = require(path.join(REPO, 'src/routes/share-machines-host'));
+const { createShareMachinesHost } = require(path.join(REPO, 'src/native/binding')).shareMachinesHost;
 const { buildWorld } = require(path.join(REPO, 'tests/helpers/legacy-share-machine-routes/world'));
 
 const worldFile = process.env.SHARE_WORLD;

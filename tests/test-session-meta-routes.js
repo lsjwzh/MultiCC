@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const frozen = require('./helpers/legacy-session-routes/session-meta');
-const current = require('../src/routes/session-routes-host');
+const current = require('../src/native/binding').sessionRoutesHost;
 
 function mount(api, override = {}) {
   let notes = [];

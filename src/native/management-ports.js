@@ -4,6 +4,31 @@
 // exported its API. Each native owner keeps the state for its mounted runtime.
 function installManagementPorts(binding, expose) {
   const native = binding.getNative;
+  const captured = family => native().capturedRoutesApi({
+    addon: native(),
+    crypto: require('node:crypto'),
+    isLocal: binding.requestLocality.isLocalRequest,
+    createCaptureApp: require('./release-history-ports').createCaptureApp,
+    mountShareRoutes: (app, deps) => require('../routes/share').mountShareRoutes(app, deps),
+    homedir: require('node:os').homedir,
+    readLoginFile: (home, suffix) => require('node:fs').readFileSync(
+      require('node:path').join(home, '.commandcode', suffix), 'utf8'),
+    ensureHome: home => require('node:fs').mkdirSync(home, { recursive: true, mode: 0o700 }),
+    get isKeyAccountCli() { return binding.cliKeyAccounts.isKeyAccountCli; },
+    get releaseCliAccountReferences() { return binding.cliKeyAccounts.releaseCliAccountReferences; },
+  }, family);
+  expose('claudeOAuthRoutes', () => native().claudeOauthRoutesApi({ addon: native() }));
+  expose('cliAuthRoutes', () => native().cliAuthRoutesApi({
+    auth: family => family === 'kimi' ? binding.kimiAuth : binding.zcodeAuth,
+    getBrowser: () => require('../quota-managed-browser').getManagedQuotaBrowser(),
+  }));
+  expose('accountRoutesHost', () => captured('account-routes'));
+  expose('sessionGitRuntime', () => native().sessionGitRuntimeApi({
+    addon: native(), join: require('node:path').join,
+    mountHost: (app, deps) => require('../routes/session-git-host').mountSessionGitHostRoute(app, deps),
+  }));
+  expose('sessionRoutesHost', () => captured('session-routes'));
+  expose('shareMachinesHost', () => captured('share-machines'));
   expose('officialAccountRoutes', () => {
     const egress = require('../network/egress-fetch');
     return native().officialAccountRoutesApi({
@@ -35,7 +60,7 @@ function installManagementPorts(binding, expose) {
     vendor: binding.getVendorLogin().vendorLoginForCli,
     mergeAccounts: binding.cliKeyAccounts.mergeCliAccountsPatch,
     sharedStore: binding.cliKeyAccounts.sharedCliKeyAccountStore,
-    mountAgy: (app, deps) => require('../routes/account-routes-host').mountAgyAccountRoutes(app, deps),
+    mountAgy: (app, deps) => binding.accountRoutesHost.mountAgyAccountRoutes(app, deps),
   }));
   expose('balanceRoutesHost', () => native().balanceRoutesHostApi({
     isLocal: binding.requestLocality.isLocalRequest,

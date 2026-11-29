@@ -41,7 +41,7 @@ const {
   normalizeClaudeToolResultContent,
   recoverDispatchFromHistory,
   deriveCloseTurnFacts,
-} = require('../src/chat/turn-engine-host');
+} = require('../src/chat/turn-engine-ports');
 const { createProviderAttemptRuntime } = require('../src/native/binding').providerAttemptRuntime;
 
 function runtimeRouteProof(sessionId, turnId) {
@@ -273,7 +273,7 @@ test('provider-cause evidence outranks the proxy generic status at turn close', 
 });
 
 test('attempt semantic DLP runs before Claude and adapter state mutation', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-host.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
   const claudeStart = source.indexOf('function applyClaudeChatEvent(');
   const claudeEnd = source.indexOf('function applyAdapterChatEvent(', claudeStart);
   const claudeBody = source.slice(claudeStart, claudeEnd);
@@ -1361,7 +1361,7 @@ test('production lifecycle uses append return, runner ownership and one guarded 
   // concatenated host + engine source so host-only negatives and engine positives
   // both resolve.
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8')
-    + '\n' + fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-host.js'), 'utf8');
+    + '\n' + fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
   assert.equal(source.includes('cs._killReason'), false, 'kill reason must not be session-global');
   assert.doesNotMatch(source, /function (?:persistFinalAssistantResult|recordDurableTurnUsage|runDurablePostTurn)\(/,
     'host lifecycle composition must live outside the God file');
@@ -1467,7 +1467,7 @@ test('chat core modules import no runtime I/O dependencies', () => {
 });
 
 test('hard turn-control paths terminalize the provider attempt before teardown or history mutation', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-host.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
   // Resume-mismatch teardown is a native decision now; the JS module only wires
   // the attempt and process effects as ports.
   const rust = fs.readFileSync(
@@ -1534,7 +1534,7 @@ test('reasoning spans are measured so think time reaches the wall-clock', () => 
   );
   assert.match(source, /tool\.assign\(c"endedAt", number\(anchor, now\(anchor\)\?\)\?\)\?;/);
 
-  const { closeOpenThinkingTool } = require(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-host.js'));
+  const { closeOpenThinkingTool } = require(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'));
 
   // A lane that never emits the closing frame still gets a measured span when
   // the turn's result lands — reasoning cannot outlive the turn.
@@ -1854,7 +1854,7 @@ test('close facts judge a recovered Codex disconnect only after the durable appe
   assert.equal(after.kind, 'normal');
   assert.equal(after.diag.resultSaved, true);
   // Structural guard: the derivation must sit after the awaited durable commit.
-  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-host.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
   const commit = source.indexOf('await commitAdapterResult(');
   const derive = source.indexOf('native.chatFinishProcessClose(closePorts, closeContext)');
   assert.ok(commit >= 0 && derive > commit, 'close facts are derived after the pending append settles');

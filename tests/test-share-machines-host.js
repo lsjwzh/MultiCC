@@ -25,14 +25,17 @@ const addonFile = path.join(tmp, 'fake-addon.js');
 const nativeAddon = require('../src/native/binding').addonPath();
 fs.writeFileSync(addonFile, `
 'use strict';
+const native = require(${JSON.stringify(nativeAddon)});
 const calls = [];
 globalThis.__shareMachineCalls = calls;
 const fail = operation => JSON.stringify({ status: 503, data: { code: 'machine_native_unavailable', error: '多电脑组件尚未就绪，请更新后手动重启服务' } });
 module.exports = {
-  workspaceOverview: require(${JSON.stringify(nativeAddon)}).workspaceOverview,
-  publicSafetyApi: require(${JSON.stringify(nativeAddon)}).publicSafetyApi,
-  apiContractApi: require(${JSON.stringify(nativeAddon)}).apiContractApi,
-  sessionDtoApi: require(${JSON.stringify(nativeAddon)}).sessionDtoApi,
+  workspaceOverview: native.workspaceOverview,
+  publicSafetyApi: native.publicSafetyApi,
+  apiContractApi: native.apiContractApi,
+  sessionDtoApi: native.sessionDtoApi,
+  requestLocalityApi: native.requestLocalityApi,
+  capturedRoutesApi: native.capturedRoutesApi,
   protocolVersion: () => 1,
   buildSearchIndex() {}, computeUsage() {}, cprClaudeQuota() {},
   machineOperation(root, operation, raw) {
@@ -61,7 +64,7 @@ module.exports = {
 `);
 process.env.MULTICC_RUST_ADDON = addonFile;
 
-const { createShareMachinesHost, HOST_PATH, OPS } = require('../src/routes/share-machines-host');
+const { createShareMachinesHost, HOST_PATH, OPS } = require('../src/native/binding').shareMachinesHost;
 const { createMachineRuntime } = require('../src/machines');
 
 const SESSION = { id: 's1', label: 'Demo', cli: 'claude', type: 'chat' };

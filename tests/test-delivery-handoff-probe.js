@@ -10,7 +10,7 @@ const test = require('node:test');
 const {
   createDeliveryProbeRegistry,
   shouldReexecutePersistedDelivery,
-} = require('../src/chat/turn-engine-host');
+} = require('../src/chat/turn-engine-ports');
 
 test('lookup reports unknown before any turn, then the recorded handoff facts', () => {
   const registry = createDeliveryProbeRegistry({ now: () => 42 });
@@ -54,4 +54,21 @@ test('re-execution requires a duplicate persisted delivery AND a known pre-hando
   assert.equal(shouldReexecutePersistedDelivery(true, true, knownHandedOff), false);
   assert.equal(shouldReexecutePersistedDelivery(true, true, null), false);
   assert.equal(shouldReexecutePersistedDelivery(true, true, { known: false }), false);
+});
+
+test('a terminal native turn releases its probe before observers in the next microtask', async () => {
+  const observed = [];
+  const native = require('../src/native/binding').getNative();
+  const exec = {
+    gate: () => true,
+    begin: () => ({ context: {} }),
+    next() {
+      queueMicrotask(() => observed.push('probe'));
+      return { result: true };
+    },
+    release() { observed.push('release'); },
+  };
+  const driver = native.chatTurnDriver({}, exec, {}, {});
+  assert.equal(await driver.run('s', 'hello', {}), true);
+  assert.deepEqual(observed, ['release', 'probe']);
 });

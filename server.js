@@ -138,15 +138,15 @@ const { mountSessionMemoryRoutes } = nativeBinding.sessionMemoryRoutes;
 const { createAgentResourcesRuntime } = nativeBinding.agentResources;
 const { mountSecretsVaultHostRoute } = nativeBinding.vaultRoutesHost;
 const { mountSessionCreateRoutes } = nativeBinding.sessionCreateRoutes;
-const { createSessionRoutesHost, createSessionMetaRuntime } = require('./src/routes/session-routes-host');
-const { createShareMachinesHost } = require('./src/routes/share-machines-host');
-const { createAccountRoutesHost, mountCliKeyAccountRoutes, mountCommandcodeAuthRoutes, readCommandcodeLogin, mountCodexOAuthRoutes } = require('./src/routes/account-routes-host');
-const { createClaudeOAuthSurface } = require('./src/routes/claude-oauth');
-const { mountZcodeAuthRoutes, mountZcodeAuthLoginRoute } = require('./src/routes/zcode-auth'); const { mountKimiAuthRoutes, mountKimiAuthLoginRoute } = require('./src/routes/kimi-auth');
-const { createOrchestrationRoutes } = require('./src/routes/orchestration');
-const { createChatTurnEngine } = require('./src/chat/turn-engine-host'); const { primaryProviderCandidate, validateProviderSelection } = require('./src/native/binding').autoProviderConfig;
-const { createTuiChatMirrorRuntime, isEnabled: tuiChatMirrorEnabled, validateExperimentalSession } = require('./src/experiments/tui-chat-mirror-runtime');
-const { createSessionGitRuntime } = require('./src/routes/session-git');
+const { createSessionRoutesHost, createSessionMetaRuntime } = require('./src/native/binding').sessionRoutesHost;
+const { createShareMachinesHost } = require('./src/native/binding').shareMachinesHost;
+const { createAccountRoutesHost, mountCliKeyAccountRoutes, mountCommandcodeAuthRoutes, readCommandcodeLogin, mountCodexOAuthRoutes } = require('./src/native/binding').accountRoutesHost;
+const { createClaudeOAuthSurface } = require('./src/native/binding').claudeOAuthRoutes;
+const { mountZcodeAuthRoutes, mountZcodeAuthLoginRoute } = require('./src/native/binding').cliAuthRoutes; const { mountKimiAuthRoutes, mountKimiAuthLoginRoute } = require('./src/native/binding').cliAuthRoutes;
+const { createOrchestrationRoutes } = require('./src/routes/orchestration-host');
+const { createChatTurnEngine } = require('./src/chat/turn-engine-ports'); const { primaryProviderCandidate, validateProviderSelection } = require('./src/native/binding').autoProviderConfig;
+const { createTuiChatMirrorRuntime, isEnabled: tuiChatMirrorEnabled, validateExperimentalSession } = require('./src/native/tui-chat-ports');
+const { createSessionGitRuntime } = require('./src/native/binding').sessionGitRuntime;
 const { createSessionProfileRoutes } = require('./src/routes/session-profile');
 const { createSessionBundleRoutes } = require('./src/routes/session-bundle');
 const { createSessionLifecycleRuntime } = require('./src/routes/session-lifecycle');
@@ -1692,7 +1692,7 @@ const share = require('./src/share');
 // Node child keeps the runtime facts — the machine registry (already
 // native/core/machines), the share store and password cookies, the workspace
 // scan/sweep runtime — behind one loopback host
-// port (`src/routes/share-machines-host.js`). The three retired modules are
+// port (`native/addon/src/captured_routes`). The three retired modules are
 // mounted on that capture app, in their original order; none of them stays on
 // the public app. Only the raw/SSE machine proxy is still a public route
 // (`machines.mountProxy`).
@@ -1993,7 +1993,7 @@ mountQuotaHostRoute(app, {
 // registered it, so it is registered explicitly here.
 nativeBinding.accountReader.registerAccountSubscriptionReader('codex', { resolveAccountAuthFile: id => officialAccounts.codexAuthFile(id) });
 mountCodexOAuthRoutes(accountRoutesHost.app, { getStatus: () => codexOAuthRefresh.status(), directories, createSessionRecord, disposeLoginTerminal }); mountCodexAccountRoutes(accountRoutesHost.app, { accounts: officialAccounts, providers, directories, createSessionRecord, persistedSessionExists: id => persistedSessions.has(id), refresherStatus: id => codexAccountRefresh.status(id), cliLogin }); mountClaudeAccountRoutes(accountRoutesHost.app, { accounts: officialAccounts, providers, credentials: claudeAccountCredentials, logger, cliLogin, recordUsage: (providerId, usage) => limitRecorder.recordOfficialWindows('claude', providerId, { windows: require('./src/native/binding').officialUsage.claudeUsageWindows(usage) }) }); require('./src/native/binding').officialUsage.createOfficialAccountUsageSweeper({ accounts: officialAccounts, recorder: limitRecorder, logger }).start(); // multi-account management under /api/{codex,claude}/accounts — see src/routes/{codex,claude}-accounts.js
-const claudeOAuthSurface = createClaudeOAuthSurface({ refresher: claudeOAuthRefresh, directories, createSessionRecord, persistedSessions, destroySessionCascade, sessionPersistence, appendEvent, disposeLoginTerminal }); claudeOAuthSurface.mountRoutes(accountRoutesHost.app); // see src/routes/claude-oauth.js header
+const claudeOAuthSurface = createClaudeOAuthSurface({ refresher: claudeOAuthRefresh, directories, createSessionRecord, persistedSessions, destroySessionCascade, sessionPersistence, appendEvent, disposeLoginTerminal }); claudeOAuthSurface.mountRoutes(accountRoutesHost.app);
 // The token-usage host port stays between the two Provider route phases: the
 // public token APIs are served by the Rust front door, accounting still lives here.
 mountTokenUsageHostRoute(app, { tracker: roleTokenTracker, logFailure: (event, error) => logger.error(event, { code: error && error.code }) });

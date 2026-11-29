@@ -14,7 +14,7 @@ const {
   projectRecord,
   readFirstLine,
   validateExperimentalSession,
-} = require('../src/experiments/tui-chat-mirror-runtime');
+} = require('../src/native/tui-chat-ports');
 
 function temporaryFixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-tui-mirror-'));
@@ -285,4 +285,46 @@ test('business input waits behind the explicit Codex worktree trust handshake', 
   ].join('\n');
   await waitFor(() => writes.length >= 4);
   assert.deepEqual(writes, ['1', '\r', 'do not inject before ready', '\r']);
+});
+
+test('rollout projection retains UTF-16 text and the original tool redaction boundary', () => {
+  const at = '2026-07-26T00:00:00.000Z';
+  const result = projectRecord({
+    type: 'response_item', timestamp: at,
+    payload: { type: 'function_call_output', output: 'x'.repeat(11999) + '😀' },
+  }, 'turn');
+  assert.equal(result.text.length, 12000);
+  assert.equal(result.text.charCodeAt(11999), 0xd83d);
+  const message = projectRecord({
+    type: 'event_msg', timestamp: at, payload: { type: 'agent_message', message: '\ud800' },
+  });
+  assert.equal(message.text, '\ud800');
+});
+
+test('stopping a mirror during startup releases concurrent attach and admission without timers', async t => {
+  const fixture = temporaryFixture();
+  t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }));
+  const { promise, resolve } = Promise.withResolvers();
+  let checking;
+  const entered = new Promise(r => { checking = r; });
+  let checks = 0;
+  let timers = 0;
+  const runtime = createTuiChatMirrorRuntime({
+    enabled: true, sessionsRoot: fixture.sessionsRoot,
+    records: new Map([['s', { id: 's', experimentalMode: EXPERIMENT_MODE }]]),
+    cwdForSession: () => fixture.cwd, providerFor: () => ({}), send() {},
+    tmux: { async tmuxHasSession() { checks++; checking(); return promise; } },
+    timers: { setInterval() { timers++; return {}; }, clearInterval() {}, setTimeout },
+  });
+  const ws = new FakeWs();
+  const attach = runtime.handleWs(ws, {}, new URL('http://localhost/ws/chat?session=s'));
+  await entered;
+  const admission = runtime.admit('s', 'hello');
+  runtime.stop();
+  resolve(true);
+  assert.equal(await attach, true);
+  assert.equal(await admission, null);
+  assert.equal(ws.closed, true);
+  assert.equal(checks, 1);
+  assert.equal(timers, 0);
 });

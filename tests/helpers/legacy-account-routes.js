@@ -60,14 +60,14 @@ function mountAccountRoutesLegacy(app, bag) {
  */
 function mountLiveComposition(expressApp, bag, options = {}) {
   const repo = path.resolve(__dirname, '..', '..');
-  const accounts = require(path.join(repo, 'src/routes/account-routes-host'));
+  const accounts = require(path.join(repo, 'src/native/binding')).accountRoutesHost;
   const live = {
     claudeAccounts: require(path.join(repo, 'src/native/binding')).officialAccountRoutes,
     codexAccounts: require(path.join(repo, 'src/native/binding')).officialAccountRoutes,
-    zcodeAuth: require(path.join(repo, 'src/routes/zcode-auth')),
+    zcodeAuth: require(path.join(repo, 'src/native/binding')).cliAuthRoutes,
     cliKeyAccounts: accounts,
-    kimiAuth: require(path.join(repo, 'src/routes/kimi-auth')),
-    claudeOAuth: require(path.join(repo, 'src/routes/claude-oauth')),
+    kimiAuth: require(path.join(repo, 'src/native/binding')).cliAuthRoutes,
+    claudeOAuth: require(path.join(repo, 'src/native/binding')).claudeOAuthRoutes,
     codexOAuth: accounts,
     commandcodeAuth: accounts,
   };

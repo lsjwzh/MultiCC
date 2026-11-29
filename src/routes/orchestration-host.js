@@ -197,4 +197,9 @@ function mountUnattendedRoutes(app, deps = {}) {
     getNative().unattendedRouteRequest(ports, true, req, res));
 }
 
-module.exports = { HOST_PATH, OPS, mountUnattendedRoutes, createOrchestrationHost, createAuxRunRoutes };
+function createOrchestrationRoutes(deps) {
+  return require('../native/binding').getNative().createOrchestrationRouteHandlers(
+    deps, OPS, ms => new Promise(resolve => setTimeout(resolve, ms)));
+}
+
+module.exports = { HOST_PATH, OPS, createOrchestrationRoutes, mountUnattendedRoutes, createOrchestrationHost, createAuxRunRoutes };

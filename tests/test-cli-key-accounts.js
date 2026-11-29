@@ -27,8 +27,8 @@ const {
   retainExistingCliAccounts,
   releaseCliAccountReferences,
 } = require('../src/native/binding').cliKeyAccounts;
-const { mountCliKeyAccountRoutes } = require('../src/routes/account-routes-host');
-const { readCommandcodeLogin, mountCommandcodeAuthRoutes } = require('../src/routes/account-routes-host');
+const { mountCliKeyAccountRoutes } = require('../src/native/binding').accountRoutesHost;
+const { readCommandcodeLogin, mountCommandcodeAuthRoutes } = require('../src/native/binding').accountRoutesHost;
 const { createProviderRouterRuntime } = require('../src/native/binding').providerRouterRuntime;
 const { REQUIRED_CAPABILITIES } = require('../src/native/binding').providerRouterPort;
 const providers = require('../src/native/binding').providersHost;
