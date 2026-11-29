@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { NEVER_SYNCED_STATUS, RETIRED_BUNDLED_SKILLS, createSkillSyncRuntime } = require('../src/skill-sync');
+const { NEVER_SYNCED_STATUS, RETIRED_BUNDLED_SKILLS, createSkillSyncRuntime } = require('../src/native/binding').skillSyncRuntime;
 const { mountSkillSyncRoutes } = require('../src/routes/host-ops-host');
 
 function createApp() {

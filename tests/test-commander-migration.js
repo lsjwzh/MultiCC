@@ -13,7 +13,7 @@ const {
   chooseCommanderRuntime,
   createCommanderMigration,
   createCommanderMigrationState,
-} = require('../src/commander-migration');
+} = require('../src/native/binding').commanderMigration;
 
 const LEGACY_PROMPT = [
   '# 🫡 Agent Commander',

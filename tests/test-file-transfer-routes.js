@@ -9,7 +9,7 @@ const {
   mountFileTransferHostRoute,
   createFileTransferHost,
   HOST_PATH,
-} = require('../src/routes/file-transfer-host');
+} = require('../src/native/binding').fileTransferHost;
 
 function createApp() {
   const routes = new Map();
@@ -185,4 +185,28 @@ test('unexpected handler rejections surface as the 500 fallback', async () => {
   assert.equal(response.statusCode, 500);
   assert.equal(response.body.error, 'file transfer failed');
   assert.match(response.body.detail, /session table exploded/);
+});
+
+test('production directory reads stay asynchronous and preserve dangling entries', async t => {
+  const { deps, home, root } = createHarness();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(home, 'ok.txt'), 'disk');
+  fs.symlinkSync(path.join(home, 'absent'), path.join(home, 'dangling'));
+
+  const handle = createFileTransferHost(deps);
+  const unexpected = () => { throw new Error('unexpected synchronous directory read'); };
+  const listing = t.mock.method(fs, 'readdirSync', unexpected);
+  const metadata = t.mock.method(fs, 'statSync', unexpected);
+  try {
+    const result = await handle({ op: 'files', path: home });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.entries.map(({ name, size }) => [name, size]), [
+      ['dangling', null], ['ok.txt', 4],
+    ]);
+    assert.equal(listing.mock.callCount(), 0);
+    assert.equal(metadata.mock.callCount(), 0);
+  } finally {
+    listing.mock.restore();
+    metadata.mock.restore();
+  }
 });

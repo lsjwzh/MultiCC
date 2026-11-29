@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const account = require('../src/routes/account-routes-host');
-const read = require('../src/routes/host-read-host');
+const read = require('../src/native/binding').hostReadRoutes;
 const frozen = file => require('./helpers/frozen-file-batch10/' + file);
 
 function app(queryParser) {

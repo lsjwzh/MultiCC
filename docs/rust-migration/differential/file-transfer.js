@@ -87,7 +87,7 @@ const os = require('node:os');
 const REPO = ${JSON.stringify(repo)};
 const { createAuthSecurity } = require(path.join(REPO, 'src/native/binding')).authSecurity;
 const { connectAuthControl } = require(path.join(REPO, 'src/native/binding')).gatewayChild;
-const { createFileTransferHost } = require(path.join(REPO, 'src/routes/file-transfer-host'));
+const { createFileTransferHost } = require(path.join(REPO, 'src/native/binding')).fileTransferHost;
 globalThis.__gatewayAuthSecurity = createAuthSecurity({ secret: process.env.ACCESS_TOKEN });
 connectAuthControl(globalThis.__gatewayAuthSecurity);
 process.stdin.on('end', () => process.exit(0));

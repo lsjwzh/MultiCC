@@ -175,7 +175,7 @@ test('wiring: manifest + IPA bypass auth, strangers’ binaries stay hidden, rou
   assert.ok(nativeStatic.includes('has_binary_suffix'));
   assert.equal(fs.existsSync(path.join(__dirname, '..', 'src', 'routes', 'static-assets.js')), false);
 
-  const { mountSystemHostRoutes } = require('../src/routes/release-history-host');
+  const { mountSystemHostRoutes } = require('../src/native/binding').releaseHistoryHost;
   const calls = [];
   const manifest = () => {};
   const app = {
@@ -197,7 +197,7 @@ test('wiring: manifest + IPA bypass auth, strangers’ binaries stay hidden, rou
   // fellThrough / 302 / 空 404）与其余三条、ios-udid 的三条都经 release-history
   // 宿主端口，本地文件由前门的 static_web_root 用同一套 send 引擎发出。
   assert.doesNotMatch(serverSource, /mountApkDownload/);
-  assert.ok(serverSource.includes("require('./src/routes/release-history-host')"));
+  assert.ok(serverSource.includes('createReleaseHistoryHost } = nativeBinding.releaseHistoryHost'));
   assert.ok(serverSource.includes('createReleaseHistoryHost({ chatHistory: chatHistoryRuntime'));
 });
 

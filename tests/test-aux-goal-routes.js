@@ -15,7 +15,7 @@ const {
   parseGoalVerdict,
   safeAuxErrorMessage,
   mountAuxGoalRoutes,
-} = require('../src/routes/aux-goal');
+} = require('../src/native/binding').auxGoalHost;
 
 function createApp() {
   const routes = new Map();
@@ -218,6 +218,13 @@ test('queue retains shutdown guard, history metadata and health accounting', asy
     stopped.runtime.auxQueue.enqueue({ type: 'manual', prompt: 'no' }),
     error => error.code === 'SERVER_SHUTTING_DOWN',
   );
+});
+
+test('Aux execute rejects with the original target resolution error', async () => {
+  const { runtime } = createHarness();
+  const reason = new Error('target unavailable');
+  runtime.auxQueue.resolveHttpTarget = () => { throw reason; };
+  await assert.rejects(runtime.auxQueue.execute({}), error => error === reason);
 });
 
 test('the Aux pool runs five direct HTTP tasks at once and keeps FIFO order', async () => {
@@ -611,9 +618,9 @@ test('an unhealthy observation never suppresses the next Aux request', async () 
 });
 
 test('Goal precheck helpers keep clamping and defensive verdict parsing', () => {
-  assert.equal(require('../src/routes/aux-goal').resolveGoalLimits, undefined,
+  assert.equal(require('../src/native/binding').auxGoalHost.resolveGoalLimits, undefined,
     'the retired goal-limit helper is gone (unattended mode owns the budget)');
-  assert.equal(require('../src/routes/aux-goal').buildGoalLimitNote, undefined,
+  assert.equal(require('../src/native/binding').auxGoalHost.buildGoalLimitNote, undefined,
     'the retired goal-limit prompt note is gone');
   assert.deepEqual(normalizeGoalConfig({ dimensions: { scope: false }, minScore: 101 }), {
     dimensions: { objective: true, criteria: true, scope: false, executable: true },
@@ -890,7 +897,7 @@ test('GET /api/aux/config attaches the persisted limit summary + freshness from 
 
 test('Goal precheck preserves the frozen prompt for every dimension mask and arbitrary task text', () => {
   const legacy = require('./helpers/legacy-orchestration-routes').auxGoal();
-  const live = require('../src/routes/aux-goal');
+  const live = require('../src/native/binding').auxGoalHost;
   const keys = Object.keys(legacy.GOAL_DIMENSIONS);
   assert.deepEqual(Object.entries(live.GOAL_DIMENSIONS), Object.entries(legacy.GOAL_DIMENSIONS));
   const task = '中\ud800\n<<< ${list} ${task} >>>';
@@ -901,7 +908,7 @@ test('Goal precheck preserves the frozen prompt for every dimension mask and arb
 });
 
 test('Goal precheck rereads the public labels after an all-disabled getter and propagates synchronous errors', () => {
-  const { buildGoalPrecheckPrompt, GOAL_DIMENSIONS } = require('../src/routes/aux-goal');
+  const { buildGoalPrecheckPrompt, GOAL_DIMENSIONS } = require('../src/native/binding').auxGoalHost;
   try {
     const dimensions = { get objective() { GOAL_DIMENSIONS.extra = 'extra criterion'; return false; } };
     assert.match(buildGoalPrecheckPrompt('task', dimensions), /5\. extra criterion\n/);

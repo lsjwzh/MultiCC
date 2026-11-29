@@ -2899,3 +2899,68 @@ exposeHostApi('sessionHibernation', () => require('./hibernation-host')(getNativ
 exposeHostApi('secretTools', () => require('./router-io').secretTools(getNative(), module.exports.secretAudit));
 exposeHostApi('routerToolHost', () => require('./router-io').routerToolHost(getNative(), module.exports));
 exposeHostApi('routerToolRuntime', () => require('./router-runtime-ports')(getNative(), module.exports.secretAudit));
+
+exposeHostApi('fileTransferHost', () => getNative().fileTransferHostApi({
+  fs: require('node:fs'), isLocal: module.exports.requestLocality.isLocalRequest,
+}));
+exposeHostApi('commanderMigration', () => getNative().commanderMigrationApi({}));
+exposeHostApi('voiceHost', () => getNative().voiceHostApi({
+  get voice() { return module.exports.voiceConfig; },
+  get asrLocal() { return module.exports.asrLocal; },
+  get runtimeEnv() { return process.env; },
+  acpAgentPath: path.join(__dirname, '../voice/multicc-acp-agent.mjs'),
+  mountVoiceRoutes: require('../routes/voice').mountVoiceRoutes,
+  installer: require('../voice/qwen-audio-installer').createQwenAudioInstaller,
+  supervisor: require('../voice/qwen-audio-supervisor').createQwenAudioSupervisor,
+  asrInstaller: module.exports.asrModelInstaller.createAsrModelInstaller,
+  gateway: module.exports.voiceGatewayHost.createVoiceGatewayHost,
+  registry: module.exports.voiceLaunchRegistry.createVoiceLaunchRegistry,
+  resolveCommander: module.exports.taskBoardCore.resolveDirectoryCommander,
+  router: module.exports.voiceRouter.createVoiceRouterProvisioner,
+  runtime: module.exports.voiceRuntimeHost.createVoiceRuntimeHost,
+  webProxy: require('../routes/voice-gateway-proxy').createVoiceGatewayWebProxy,
+  wireUpgrade: require('../routes/voice-gateway-proxy').wireUpgrade,
+  globalId: module.exports.voiceGatewayDomain.GLOBAL_VOICE_GATEWAY_ID,
+  legacyProjection: module.exports.voiceGatewayDomain.legacyGatewayProjection,
+}));
+exposeHostApi('taskSearchRoutes', () => getNative().taskSearchRoutesApi({
+  createBackend: module.exports.taskSearch.createTaskSearchBackend,
+}));
+exposeHostApi('apkDistribution', () => getNative().apkDistributionApi(require('./apk-https')));
+exposeHostApi('releaseHistoryHost', () => getNative().releaseHistoryHostApi({
+  ...require('./release-history-ports'), isLocal: module.exports.requestLocality.isLocalRequest,
+}));
+exposeHostApi('searchRuntime', () => getNative().searchRuntimeApi({
+  ...module.exports.appPaths,
+  ...require('../search/index-store'), ...require('../search/message-corpus'), ...require('../search/slice-runner'),
+  absolute: path.resolve, repository: getNative().chatHistoryFileRepositoryCreate,
+  reportFailure: module.exports.stateStore.reportFailure, rerank: rerankSearchHits,
+  resolveDirId(id) {
+    const records = module.exports.stateContainer.persistedSessions;
+    if (!records || typeof records.get !== 'function') return '';
+    const record = records.get(String(id));
+    return record && record.dirId ? String(record.dirId) : '';
+  },
+}));
+exposeHostApi('hostReadRoutes', () => getNative().hostReadRoutesApi({
+  addon: getNative(), isLocal: module.exports.requestLocality.isLocalRequest,
+  readPower: require('../routes/host-power').readPowerSettings,
+  batteryReader: module.exports.createHostBatteryReader, uptime: () => process.uptime(),
+  trace: limit => module.exports.codexProxyTrace.codexProxyTrace().snapshot(limit),
+}));
+exposeHostApi('skillSyncRuntime', () => getNative().skillSyncRuntimeApi({
+  sanitize: getPublicSafety().sanitizePublicText,
+  agent: module.exports.macosAgentProvision.sharedMacosAgentProvisioner,
+  cdpd: require('../cdpd').sharedCdpdProvisioner,
+  shebang(fs, path) {
+    const fd = fs.openSync(path, 'r');
+    try {
+      const head = Buffer.alloc(2);
+      return fs.readSync(fd, head, 0, 2, 0) === 2 && head.toString() === '#!';
+    } finally { fs.closeSync(fd); }
+  },
+}));
+exposeHostApi('auxGoalHost', () => getNative().auxGoalHostApi({
+  env: process.env, labels: getNative().goalDimensionLabels(), prompt: getNative().buildGoalPrecheckPrompt,
+  sanitize: getPublicSafety().sanitizePublicText, staleMs: module.exports.providerLimitCache.STALE_MS_DEFAULT,
+}));

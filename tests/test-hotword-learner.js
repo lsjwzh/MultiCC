@@ -189,8 +189,9 @@ test('the user\'s own spelling outranks a model spelling of the same term', asyn
 });
 
 test('the voice host only starts learning when the real server opts in', () => {
-  const src = fs.readFileSync(path.join(__dirname, '../src/voice/host.js'), 'utf8');
-  assert.match(src, /if \(autoDownloadAsrModels && voice\.autoHotwordsEnabled && voice\.autoHotwords\)/);
+  const src = fs.readFileSync(path.join(__dirname, '../native/addon/src/voice_host.rs'), 'utf8');
+  assert.match(src, /if auto\.truthy\(\)\?\s*\{\s*configure_boot/);
+  assert.match(src, /voice\.get\(c"autoHotwordsEnabled"\)\?\.truthy\(\)\?/);
   const binding = require('../src/native/binding');
   const originalTimer = global.setTimeout;
   const originalInterval = global.setInterval;

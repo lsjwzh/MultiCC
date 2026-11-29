@@ -13,7 +13,7 @@ const {
   mountTokenUsageHostRoute,
   EMPTY_ROLE_SNAPSHOT,
   TOKEN_USAGE_PATH: HOST_PATH,
-} = require('../src/routes/host-read-host');
+} = require('../src/native/binding').hostReadRoutes;
 
 function fakeTracker(overrides = {}) {
   const calls = [];

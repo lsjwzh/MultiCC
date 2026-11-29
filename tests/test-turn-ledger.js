@@ -20,7 +20,7 @@ const { getNative } = require('../src/native/binding');
 const confirmTurnEnd = input => getNative().confirmTurnEnd(input);
 const { createHookInstaller, WRAPPER_SOURCE } = require('../src/turn-ledger/hook-install');
 const { createTurnLedgerRuntime } = require('../src/turn-ledger/runtime');
-const { createTurnLedgerHost, mountTurnLedgerHostRoute, TURN_LEDGER_PATH: HOST_PATH } = require('../src/routes/host-read-host');
+const { createTurnLedgerHost, mountTurnLedgerHostRoute, TURN_LEDGER_PATH: HOST_PATH } = require('../src/native/binding').hostReadRoutes;
 const hookScript = require('../scripts/multicc-turn-hook');
 
 const HOOK_SCRIPT = path.join(__dirname, '..', 'scripts', 'multicc-turn-hook.js');

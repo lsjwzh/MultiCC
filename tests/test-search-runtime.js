@@ -23,7 +23,7 @@ const {
   getSharedSearchRuntime,
   resetSharedSearchRuntimes,
   DEFAULT_HITS,
-} = require('../src/search/runtime');
+} = require('../src/native/binding').searchRuntime;
 const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
 const { createSliceRunner } = require('../src/search/slice-runner');
 

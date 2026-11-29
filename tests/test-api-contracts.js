@@ -344,7 +344,7 @@ test('orchestration and unattended routes: host port mounted once without public
   // Both waits listings are ours now, but they stay two routes with two DTOs.
   assert.ok(hostHalf.includes("app.get('/api/sessions/:id/waits'"));
   assert.ok(hostHalf.includes("app.get('/api/v1/sessions/:id/waits'"));
-  for (const file of ['src/routes/aux-goal.js', 'src/routes/orchestration-host.js', 'native/addon/src/unattended_routes.rs']) {
+  for (const file of ['native/addon/src/aux_goal_host/mod.rs', 'src/routes/orchestration-host.js', 'native/addon/src/unattended_routes.rs']) {
     assert.equal(/\bapp\s*=\s*express\(\)/.test(fs.readFileSync(path.join(ROOT, file), 'utf8')), false);
   }
 });
@@ -355,7 +355,7 @@ test('server composition uses canonical adapters and retires legacy dispatch end
   const orchestrationRoutes = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'orchestration.js'), 'utf8');
   const workspaceRuntime = fs.readFileSync(path.join(ROOT, 'src', 'workspace', 'runtime.js'), 'utf8');
   const authRoutes = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'auth.js'), 'utf8');
-  const voiceHost = fs.readFileSync(path.join(ROOT, 'src', 'voice', 'host.js'), 'utf8');
+  const voiceHost = fs.readFileSync(path.join(ROOT, 'src', 'native', 'binding.js'), 'utf8');
   assert.ok(source.includes('getNative().chatHistoryFileRepositoryCreate({ root: MULTICC_PATHS.chatHistoryDir'));
   assert.ok(source.includes("createWorkspaceRuntime } = require('./src/workspace/runtime')"));
   assert.ok(source.includes('const workspaceRuntime = createWorkspaceRuntime({'));
@@ -399,13 +399,13 @@ test('server composition uses canonical adapters and retires legacy dispatch end
   assert.ok(authRoutes.includes("app.use(gate('auth'))"));
   assert.doesNotMatch(source, /app\.post\(['"]\/api\/(?:v1\/)?sessions\/:id\/dispatch/);
   assert.equal(fs.existsSync(path.join(ROOT, 'src', 'routes', 'dispatch-contract.js')), false);
-  assert.ok(source.includes("createVoiceHost } = require('./src/voice/host')"));
+  assert.ok(source.includes("createVoiceHost } = nativeBinding.voiceHost"));
   assert.ok(source.includes('getBaseUrl: () => `http://127.0.0.1:${PORT}`'));
   assert.doesNotMatch(source, /getBaseUrl:\s*\(\)\s*=>[^\n]*\bgetPort\(\)/);
-  assert.ok(voiceHost.includes("createVoiceGatewayHost } = require('../native/binding').voiceGatewayHost"));
+  assert.ok(voiceHost.includes("gateway: module.exports.voiceGatewayHost.createVoiceGatewayHost"));
   // The public global voice gateway / voice runtime routes are owned by the Rust
   // front door; Node keeps only the internal host port it calls back into.
-  assert.ok(voiceHost.includes("createVoiceRuntimeHost } = require('../native/binding').voiceRuntimeHost"));
+  assert.ok(voiceHost.includes("runtime: module.exports.voiceRuntimeHost.createVoiceRuntimeHost"));
   assert.doesNotMatch(voiceHost, /routes\/voice-gateway-global|routes\/qwen-audio-runtime/);
   assert.ok(source.includes('JSON.stringify(createWsEnvelope(payload))'));
   // The outward task short-code registry must be the persisted one — without
@@ -658,11 +658,13 @@ test('/api task-board, search, task-graph, mark-achieved and task-attribution ro
     'the search runtime no longer mounts public routes');
   assert.equal(source.includes('mountTaskGoalRoutes'), false,
     'mark-achieved is no longer mounted by Node');
-  for (const file of ['task-board', 'task-planning']) {
+  for (const file of ['task-board', 'task-planning', 'task-search']) {
     assert.equal(fs.existsSync(path.join(ROOT, 'src', 'routes', file + '.js')), false,
       file + ' was retired when the task board moved to Rust');
   }
-  for (const file of ['task-search', 'task-goal', 'task-graph']) {
+  const search = require('../src/native/binding').taskSearchRoutes.createTaskSearchRoutes({ getBoard() { return {}; } });
+  assert.equal(typeof search.mountRoutes, 'undefined');
+  for (const file of ['task-goal', 'task-graph']) {
     const text = fs.readFileSync(require.resolve(path.join(ROOT, 'src', 'routes', file)), 'utf8');
     assert.equal(/app\.(get|post|put|patch|delete)\(/.test(text), false, `${file}.js must not register routes`);
   }
