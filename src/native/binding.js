@@ -1362,6 +1362,8 @@ exposeHostApi('gatewayChild', () => {
     return bootstrap;
   }
   const auth = capture('AUTH'), source = capture('SOURCE'), chat = capture('CHAT');
+  const crossMachineCapability = auth ? auth.capability : '';
+  const publicGatewayPort = isGatewayChild() ? Number(process.env.PORT || 0) : 0;
   function applySourceAddonEnv(root, env = process.env) {
     if (isGatewayChild(env) && env.MULTICC_SOURCE_ROOT === root && env.MULTICC_DESKTOP !== '1') {
       env.MULTICC_RUST_ADDON = require(path.join(root, 'scripts', 'ensure-source-rust')).addonForSourceChild(root);
@@ -1372,6 +1374,17 @@ exposeHostApi('gatewayChild', () => {
     if (!auth) return;
     owner.connectGateway(auth.port, auth.capability);
     auth.capability = '';
+  }
+  function notifyCrossMachineEvent(event, port = publicGatewayPort) {
+    const gatewayPort = Number(port || publicGatewayPort || 0);
+    if (!gatewayPort || !crossMachineCapability || !event?.masterMachineId) {
+      return Promise.resolve(false);
+    }
+    return getNative().crossMachineNotifyGateway(
+      gatewayPort,
+      crossMachineCapability,
+      typeof event === 'string' ? event : JSON.stringify(event),
+    );
   }
   function connectWorkspaceControl(owner, directoryReader, contextReader, authSecurity) {
     if (!source) return;
@@ -1455,7 +1468,7 @@ exposeHostApi('gatewayChild', () => {
       close(callback) { httpServer.close(callback); }, connectionCount: () => sockets.size };
   }
   return { GATEWAY_PROTOCOL, applySourceAddonEnv, connectAuthControl, connectWorkspaceControl, startChatBridge,
-    MAX_HEADER_BYTES, HEADER_TIMEOUT_MS, isGatewayChild,
+    notifyCrossMachineEvent, MAX_HEADER_BYTES, HEADER_TIMEOUT_MS, isGatewayChild,
     internalPort: (env = process.env) => getNative().gatewayInternalPort(String(env?.MULTICC_GATEWAY_INTERNAL_PORT || '').trim()) ?? null,
     parseProxyHeader: line => getNative().gatewayProxyPeer(line.toString('latin1')),
     listenBehindGateway, watchGatewayLifeline, raiseSigint };

@@ -2512,10 +2512,8 @@ const heldTurnInjection = require('./src/chat/held-turn-injection').createHeldTu
 });
 
 const notifyRemoteEvent = event => {
-  const gatewayPort = Number(process.env.PORT || 0);
-  const gatewayCap = String(process.env.MULTICC_GATEWAY_AUTH_CAPABILITY || '');
-  if (!gatewayPort || !gatewayCap || !event?.masterMachineId) return;
-  getNative().crossMachineNotifyGateway(gatewayPort, gatewayCap, JSON.stringify(event)).catch(() => {});
+  if (!event?.masterMachineId) return;
+  gatewayChild.notifyCrossMachineEvent(event, PORT).catch(() => {});
 };
 
 orchestrationRuntime = createOrchestrationRuntime({

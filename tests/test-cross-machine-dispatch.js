@@ -665,3 +665,140 @@ test('task-shell dispatchFromSession preserves remoteMaster through reserveRecei
   assert.equal(dispatchedCalls[0].options.operationId, 'op_remote_shell_1');
   assert.equal(dispatchedCalls[0].options.resultMode, 'async');
 });
+
+test('cross-machine receipts/pending filters acked receipts using full operation record even when refs omit ack fields', async () => {
+  const { createOrchestrationRoutes } = require('../src/routes/orchestration');
+  const handlers = new Map();
+  const app = {
+    get(p, fn) { handlers.set(`GET ${p}`, fn); },
+    post(p, fn) { handlers.set(`POST ${p}`, fn); },
+    delete(p, fn) { handlers.set(`DELETE ${p}`, fn); },
+  };
+  const ops = new Map([
+    ['op_acked', {
+      id: 'op_acked',
+      kind: 'dispatch',
+      ownerSessionId: '__remote_machine__:m_master',
+      status: 'completed',
+      resultSettles: 1,
+      remoteReceiptAckedSettle: 1,
+      spec: { remoteMasterMachineId: 'm_master', chatId: 'w1', targetId: 'w1' },
+      result: { status: 'completed', text: 'already acked' },
+    }],
+    ['op_pending', {
+      id: 'op_pending',
+      kind: 'dispatch',
+      ownerSessionId: '__remote_machine__:m_master',
+      status: 'completed',
+      resultSettles: 1,
+      remoteReceiptAckedSettle: 0,
+      spec: { remoteMasterMachineId: 'm_master', chatId: 'w2', targetId: 'w2' },
+      result: { status: 'completed', text: 'needs delivery' },
+    }],
+  ]);
+  const noop = async () => ({});
+  const routes = createOrchestrationRoutes({
+    records: new Map(),
+    runtime: {
+      register: noop,
+      resolveCallback: noop,
+      listForSession: async () => [],
+      stats: () => ({}),
+      cancel: noop,
+      startDetached: noop,
+      scheduleMessage: noop,
+      listScheduledMessages: async () => [],
+      cancelScheduledMessage: noop,
+      operations: {
+        // Lightweight reference rows intentionally omit remoteReceiptAckedSettle & resultSettles
+        list: async () => [...ops.values()].map(o => ({ id: o.id, kind: o.kind, status: o.status, ownerSessionId: o.ownerSessionId })),
+        listTasks: async () => [],
+        get: async id => ops.get(id) || null,
+      },
+      sessionScheduler: { status: async () => ({ state: 'idle' }) },
+      waits: { list: async () => [] },
+    },
+    waitInjector: { listForSession: () => [], stats: () => ({}), cancel: () => false },
+    detached: { status: () => null },
+    cwdForSession: () => process.cwd(),
+    resolveCwd: () => process.cwd(),
+    toWaitDto: x => x,
+    withApiMeta: x => x,
+    requestContext: () => ({}),
+    v1Error: (res, code, msg) => res.status(code).json({ error: msg }),
+  });
+  routes.mountHostRoutes(app);
+
+  let status = 200;
+  let body = null;
+  const res = {
+    status(code) { status = code; return this; },
+    json(payload) { body = payload; return this; },
+  };
+  await handlers.get('GET /api/cross-machine/receipts/pending')(
+    { grant: { id: 'g1', ownerId: 'm_master', name: 'Master' } },
+    res,
+  );
+  assert.equal(status, 200);
+  assert.equal(body.ok, true);
+  assert.deepEqual(body.receipts.map(r => r.operationId), ['op_pending']);
+});
+
+test('gatewayChild.notifyCrossMachineEvent preserves private auth capability after env deletion and connectAuthControl', async () => {
+  const http = require('node:http');
+  const { spawn } = require('node:child_process');
+  const received = [];
+  const srv = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', c => { raw += c; });
+    req.on('end', () => {
+      received.push({
+        method: req.method,
+        url: req.url,
+        cap: req.headers['x-multicc-gateway-capability'],
+        body: raw,
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, receivers: 1 }));
+    });
+  });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const port = srv.address().port;
+  try {
+    const childScript = `
+      const binding = require('./src/native/binding');
+      const gc = binding.gatewayChild;
+      if (process.env.MULTICC_GATEWAY_AUTH_CAPABILITY) throw new Error('env cap not deleted');
+      gc.connectAuthControl({ connectGateway() {} });
+      gc.notifyCrossMachineEvent({ masterMachineId: 'm_test', event: 'receipt', payload: { operationId: 'op_cap_1' } }, ${port})
+        .then(ok => { console.log('NOTIFY_OK=' + ok); process.exit(ok ? 0 : 1); });
+    `;
+    const r = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['-e', childScript], {
+        cwd: path.resolve(__dirname, '..'),
+        env: {
+          ...process.env,
+          MULTICC_GATEWAY_CHILD: '1',
+          MULTICC_GATEWAY_PID: String(process.pid),
+          MULTICC_GATEWAY_AUTH_PORT: '1',
+          MULTICC_GATEWAY_AUTH_CAPABILITY: 'cap_secret_test_123',
+          PORT: String(port),
+        },
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', d => { stdout += d; });
+      child.stderr.on('data', d => { stderr += d; });
+      child.on('error', reject);
+      child.on('close', status => resolve({ status, stdout, stderr }));
+    });
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    assert.match(r.stdout, /NOTIFY_OK=true/);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].url, '/api/__gateway/cross-machine/event');
+    assert.equal(received[0].cap, 'cap_secret_test_123');
+    assert.equal(JSON.parse(received[0].body).masterMachineId, 'm_test');
+  } finally {
+    await new Promise(resolve => srv.close(resolve));
+  }
+});

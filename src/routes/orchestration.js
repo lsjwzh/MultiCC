@@ -963,11 +963,11 @@ function createOrchestrationRoutes(rawDeps) {
       const receipts = [];
       for (const ref of refs) {
         if (!terminalDispatchStates.has(ref.status)) continue;
-        const settles = Number(ref.resultSettles || 1);
-        const acked = Number(ref.remoteReceiptAckedSettle || 0);
-        if (acked >= settles) continue;
         const full = await deps.runtime.operations.get(ref.id);
         if (!full || full.spec?.remoteMasterMachineId !== grant.ownerId) continue;
+        const settles = Number(full.resultSettles || 1);
+        const acked = Number(full.remoteReceiptAckedSettle || 0);
+        if (acked >= settles) continue;
         receipts.push(buildRemoteReceiptPayload(full, settles > 1));
         if (receipts.length >= 100) break;
       }
