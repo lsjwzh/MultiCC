@@ -512,7 +512,7 @@ function createTaskShellRuntime(ports) {
     if (!task?.id || task.unavailable) throw failure('task_shell_state_unavailable');
     if (options.taskId && options.taskId !== task.id) throw failure('task_identity_mismatch');
     const dispatch = Object.fromEntries(['ownerSessionId', 'replyTo', 'oneWay', 'resultMode',
-      'requireIdle', 'operationId', 'idempotencyKey', 'allowCommander', 'queueIfBusy']
+      'requireIdle', 'operationId', 'idempotencyKey', 'allowCommander', 'queueIfBusy', 'remoteMaster']
       .filter(key => options[key] !== undefined).map(key => [key, options[key]]));
     return sendInput(taskActions.ownerOf(task).id, {
       text, intent: 'work', taskId: task.id,

@@ -620,3 +620,48 @@ test('cross-machine dispatch_master/route_task/dispatch_slave full E2E loop (NAT
   assert.equal(catchupWakeup.sessionId, 'master-1');
   assert.equal((await masterOrch.operations.get(opCatchup)).status, 'completed');
 });
+
+test('task-shell dispatchFromSession preserves remoteMaster through reserveReceipt and deliveryStep', async (t) => {
+  const { fixture } = require('./helpers/task-shell');
+  const dispatchedCalls = [];
+  const f = fixture(t, {
+    getDirectory: id => (id === 'd1' ? { id: 'd1' } : null),
+    dispatch: async (id, text, options) => {
+      dispatchedCalls.push({ id, text, options });
+      return {
+        ok: true,
+        operationId: options.operationId,
+        status: 'admitted',
+        chatId: id,
+        taskId: options.taskId,
+        queue: { state: 'started' },
+      };
+    },
+  });
+  const created = await f.runtime.createStandalone({ dirId: 'd1', title: 'Remote task', clientMsgId: 'cm-remote-task-1' });
+  assert.equal(created.ok, true);
+  f.records.get(created.sessionId).kind = 'chat';
+
+  const remoteMaster = {
+    machineId: 'machine_master_xyz',
+    grantId: 'grant_xyz',
+    name: 'Master MacBook',
+    ownerSessionId: 'master-session-1',
+  };
+  const result = await f.runtime.dispatchFromSession(created.sessionId, 'hello from master', {
+    ownerSessionId: '__remote_machine__:machine_master_xyz',
+    replyTo: null,
+    oneWay: false,
+    resultMode: 'async',
+    requireIdle: false,
+    operationId: 'op_remote_shell_1',
+    idempotencyKey: 'cm:machine_master_xyz:key1',
+    remoteMaster,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(dispatchedCalls.length, 1);
+  assert.deepEqual(dispatchedCalls[0].options.remoteMaster, remoteMaster);
+  assert.equal(dispatchedCalls[0].options.operationId, 'op_remote_shell_1');
+  assert.equal(dispatchedCalls[0].options.resultMode, 'async');
+});
