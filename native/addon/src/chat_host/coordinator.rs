@@ -279,11 +279,6 @@ pub(super) fn api(p: L<'_>) -> Result<L<'_>> {
     let out = defaulted_methods(
         p,
         &[
-            ("assertChatHostPorts", 1, 1, |_, a| validate(a[0])),
-            ("isCurrentTurnRunner", 3, 3, is_current),
-            ("assistantCheckpointKey", 0, 1, checkpoint),
-            ("decideRunnerFinality", 1, 2, |p, a| finality(p, a[0], a[1])),
-            ("createChatHostCoordinator", 1, 2, create),
             ("buildAdapterUserInputSignal", 0, 1, questions::signal),
             ("recordAdapterUserInput", 0, 1, questions::record),
             ("recordAdapterQuestion", 1, 1, questions::question),
@@ -306,5 +301,16 @@ pub(super) fn api(p: L<'_>) -> Result<L<'_>> {
             ],
         )?,
     )?;
+    let tail = defaulted_methods(
+        p,
+        &[
+            ("assertChatHostPorts", 1, 1, |_, a| validate(a[0])),
+            ("isCurrentTurnRunner", 3, 3, is_current),
+            ("assistantCheckpointKey", 0, 1, checkpoint),
+            ("decideRunnerFinality", 1, 2, |p, a| finality(p, a[0], a[1])),
+            ("createChatHostCoordinator", 1, 2, create),
+        ],
+    )?;
+    out.spread_from(tail)?;
     Ok(out)
 }

@@ -19,7 +19,7 @@ function parseInventory(text) {
   const routes = [];
   for (const line of lines) {
     const cells = line.split('|').map(cell => cell.trim());
-    if (cells.length >= 6 && /^[\w./-]+\.js:\d+$/.test(cells[1]) && /^[A-Z, ]+$/.test(cells[2])) {
+    if (cells.length >= 6 && /^[\w./-]+\.(?:js:\d+|rs(?::\d+)?)$/.test(cells[1]) && /^[A-Z, ]+$/.test(cells[2])) {
       routes.push({ source: cells[1].replace(/:\d+$/, ''), methods: cells[2], route: cells[3].replace(/^"|"$/g, '') });
     }
   }

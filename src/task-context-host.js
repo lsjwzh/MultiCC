@@ -1,6 +1,6 @@
 'use strict';
 
-const { scopeHostProviderEvent } = require('./native/binding').providerAttemptRuntime;
+const scopeHostProviderEvent = (...args) => require('./native/binding').providerAttemptRuntime.scopeHostProviderEvent(...args);
 const { SESSION_DELIVERY_SYSTEM_PREFIX: SYSTEM_PREFIX } = require('./native/binding');
 const unattended = require('./unattended/native-host');
 const { getNative } = require('./native/binding');

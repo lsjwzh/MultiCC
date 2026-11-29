@@ -4,6 +4,23 @@ All notable changes to MultiCC are documented in this file.
 
 ## Unreleased
 
+## v2.26.0 - Cross-machine dispatch, resident agy sessions, paginated Air transcripts, Flutter multi-computer spaces, and broad Rust runtime consolidation (2026-11-29)
+
+- Add cross-machine task orchestration (`dispatch_master`, `route_task`, `dispatch_slave`) with direct SSE receipt push, hardened gateway authentication and public-origin resolution for cross-host wait callbacks, and Step-1 local SSH / macOS Remote Login setup guidance in the tunnel wizard.
+
+- Upgrade the Flutter mobile app to **2.49.0 (build 202)** (cleanly upgrading over both `v2.25.0`'s `2.47.0+200` and `2.48.0+201` OTA builds):
+  - Introduce independent multi-computer desktop spaces (`computer_spaces_shell.dart`, `spaces_overview.dart`, `computer_pairing_dialog.dart`) with zoom switching, wide-screen bottom navigation and authorization entry, and fix input-bar bottom clipping and nested Navigator dialog dismissal.
+  - Add pre-send attachment preview with image cropping/annotation and tappable user-message media previews, plus multi-account and remote shared account switching for `agy`.
+
+- Speed up Air and chat transcript handling while eliminating scheduling deadlocks:
+  - Paginate task transcript reads directly in the Rust gateway (`message_page`) with bounded long-history responses, accelerate Air home snapshots, and add batch archiving for completed old tasks.
+  - Reuse resident `agy` processes per session (`agy_resident`), unify local `agy`/`claude`/`codex` executable resolution (`cli_bin.rs`), retry rejected `agy` reasoning effort tiers against live per-account catalogs, release scheduling slots cleanly on passive `task.interrupted` notifications to avoid `active_task_mismatch` deadlocks, and isolate WeChat bridge polling generations.
+
+- Complete major backend consolidation batches into Rust (`multicc-core`, `multicc-addon`, and `multicc-gateway`):
+  - Migrate recurring cron scheduling and calendar views, Slack/Telegram/Discord/Feishu/WeChat bridge runtimes, voice ASR/TTS/ACP bridges, Air sync and task read models, chat finalization and lifecycle hosts, wait/operation services, tunnel probes, plugin catalog/installer hosts, secrets vault, auxiliary HTTP, Git push, and Codex usage directly into Rust, retiring legacy Node compatibility entry points.
+
+- Add a manual `workflow_dispatch` Android OTA APK workflow (`.github/workflows/android-ota-apk.yml`) reusing the official `android-release` signing environment, and keep release gates green by restoring `d6430f13` shared host export order in `chat_host`, preserving planned task binding on `task-detail-scope`, lazily loading `providerAttemptRuntime` in `src/task-context-host.js`, recognizing Rust route entries in `scripts/check-node-surface-ledger.js`, handling empty cron stores in `tests/test-session-persistence-api.js`, formatting native crates, and re-auditing the core release manifest (`497` entries).
+
 ## v2.25.0 - Unified SSH tunnel endpoints, Flutter share-code import, Air UI refinements, and deep Rust runtime consolidation (2026-11-27)
 
 - Add unified SSH port 22 endpoint configuration and guided tunnel setup across Rust (`native/core/src/ssh_tunnel.rs`, `native/gateway/src/app/ssh_tunnel.rs`), Air (`public/air-tunnel.js`), and the Flutter mobile app (`tunnel_settings_screen.dart`), plus Flutter share-code parsing and import (`share_code.dart`, `import_share_code_sheet.dart`, `manage_service.dart`, `provider_screen.dart`) with unit test coverage (`share_code_test.dart`).

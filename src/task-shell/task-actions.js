@@ -105,7 +105,6 @@ function createTaskActions({ store, getRecord, getTask, getHistory, getExecution
     // shares its source conversation until the user chooses “separate shell”.
     // Merely opening its Air detail must remain a read, never materialize the
     // reserved session/worktree behind the user's back.
-    if (!existing && options.messageScope) return taskEntry(id, options);
     if (existing?.embedded === true && !existing.ready) return taskEntry(id, options);
     if ((existing?.ready && !existing.bindingPending) || lifecycle.status === 'archived' || lifecycle.deleting) return taskEntry(id, options);
     // A historical task with an existing execution cannot be rebound by a read.

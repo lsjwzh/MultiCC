@@ -420,8 +420,6 @@ pub(super) fn api(p: L<'_>) -> Result<L<'_>> {
                 )
             }),
             ("claimDurableUsage", 1, 2, claim_usage),
-            ("recordConfirmedResult", 3, 3, confirm),
-            ("confirmedResult", 1, 1, receipt),
             ("reserveResultAppend", 1, 1, |p, a| {
                 call(
                     turn_state(p, a[0])?.get(c"native")?,
@@ -437,6 +435,8 @@ pub(super) fn api(p: L<'_>) -> Result<L<'_>> {
                 )?;
                 undef(p)
             }),
+            ("recordConfirmedResult", 3, 3, confirm),
+            ("confirmedResult", 1, 1, receipt),
             ("reserveUsageWrite", 1, 1, |p, a| {
                 call(runner_state(p, a[0])?.get(c"native")?, c"beginUsage", &[])
             }),
