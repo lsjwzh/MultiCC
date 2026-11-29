@@ -301,6 +301,7 @@ test('a host-owned image bridge is advertised to a Claude chat when a direct Cod
   });
   const context = host.processContext({ sessionId: 'claude-chat', turnId: 'turn-1', baseUrl: 'http://127.0.0.1:3000' });
   assert.equal(context.env.MULTICC_IMAGE_BRIDGE, '1');
+  assert.equal(typeof require(context.env.MULTICC_DETACHED_CLIENT).startDetached, 'function');
   context.revoke();
   host.clear();
   assert.equal(stopped, 1);

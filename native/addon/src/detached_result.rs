@@ -54,41 +54,46 @@ pub fn detached_result_live(
         return error("detached_result_version_mismatch");
     }
     let outbox_id = operation.get(c"resultOutboxId")?;
-    let item = draft.get(c"outbox")?.get_key(outbox_id)?;
-    if !item.truthy()? {
-        return error("detached_notification_not_found");
-    }
-    let payload = item.get(c"payload")?;
-    if !item.get(c"sessionId")?.equals(session)?
-        || !payload.optional(c"type")?.is_string("detached.result")?
-        || !payload.optional(c"operationId")?.equals(id)?
-    {
-        return error("detached_notification_mismatch");
-    }
     let clock = L::new(&env, clock);
-    let state = item.get(c"state")?;
-    if item.get(c"acknowledgedResultHash")?.equals(version)? {
-        reply.set(c"notification", draft.from_value(&V::string("withdrawn"))?)?;
-    } else if state.is_string("pending")? {
-        let changed = cancel_pending_entry(
-            draft,
-            session,
-            outbox_id,
-            draft.from_value(&V::string("result_recipient"))?,
-            draft.from_value(&V::string(
-                "terminal result acknowledged by originating session",
-            ))?,
-            clock,
-            L::new(&env, project),
-        )?;
-        if !changed.get(c"ok")?.is_true()? {
-            return Ok(changed.raw());
-        }
-        item.assign(c"acknowledgedResultHash", version)?;
-        reply.set(c"notification", draft.from_value(&V::string("withdrawn"))?)?;
-        reply.set(c"queueChange", changed)?;
+    if outbox_id.kind()? == sys::ValueType::napi_null {
+        // Completion explicitly recorded that this result needed no delivery.
+        reply.set(c"notification", draft.from_value(&V::string("none"))?)?;
     } else {
-        reply.set(c"notification", state)?;
+        let item = draft.get(c"outbox")?.get_key(outbox_id)?;
+        if !item.truthy()? {
+            return error("detached_notification_not_found");
+        }
+        let payload = item.get(c"payload")?;
+        if !item.get(c"sessionId")?.equals(session)?
+            || !payload.optional(c"type")?.is_string("detached.result")?
+            || !payload.optional(c"operationId")?.equals(id)?
+        {
+            return error("detached_notification_mismatch");
+        }
+        let state = item.get(c"state")?;
+        if item.get(c"acknowledgedResultHash")?.equals(version)? {
+            reply.set(c"notification", draft.from_value(&V::string("withdrawn"))?)?;
+        } else if state.is_string("pending")? {
+            let changed = cancel_pending_entry(
+                draft,
+                session,
+                outbox_id,
+                draft.from_value(&V::string("result_recipient"))?,
+                draft.from_value(&V::string(
+                    "terminal result acknowledged by originating session",
+                ))?,
+                clock,
+                L::new(&env, project),
+            )?;
+            if !changed.get(c"ok")?.is_true()? {
+                return Ok(changed.raw());
+            }
+            item.assign(c"acknowledgedResultHash", version)?;
+            reply.set(c"notification", draft.from_value(&V::string("withdrawn"))?)?;
+            reply.set(c"queueChange", changed)?;
+        } else {
+            reply.set(c"notification", state)?;
+        }
     }
     let external = operation.get(c"externalId")?;
     if external.kind()? == sys::ValueType::napi_string && external.truthy()? {

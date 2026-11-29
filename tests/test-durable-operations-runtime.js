@@ -136,6 +136,10 @@ test('detached result for a helper session never queues a wake-up', async t => {
     const operation = await runtime.operations.get(started.operation.id);
     assert.equal(operation.status, 'completed');
     assert.equal(operation.resultOutboxId ?? null, null);
+    const read = await runtime.sessionScheduler.detachedResult('__aux__', operation.id);
+    assert.equal(read.result.logTail, 'probe ok');
+    const ack = await runtime.sessionScheduler.detachedResult('__aux__', operation.id, read.result_version);
+    assert.equal(ack.notification, 'none');
     assert.equal((await runtime.sessionScheduler.status('__aux__')).queued.length, 0);
     assert.equal(shared.deliveries.length, 0);
   } finally {
