@@ -368,7 +368,7 @@ fn refresh<'a>(p: L<'a>, opts: L<'a>) -> Result<L<'a>> {
         let mut groups = Vec::new();
         // PATH and Git install roots each settle as a pair. Start all four
         // registry queries synchronously before waiting for either group.
-        for group in REGISTRY.chunks_exact(2) {
+        for group in REGISTRY.as_chunks::<2>().0 {
             let mut queries = Vec::new();
             for &(key, name) in group {
                 queries.push(read_key(p, run, exe, key, name)?);

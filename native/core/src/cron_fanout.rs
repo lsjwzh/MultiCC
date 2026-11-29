@@ -169,6 +169,10 @@ pub fn evidence(pkg: &Path, data: Option<&Path>) -> V {
         ("source", V::from("unknown")),
     ])
 }
+fn read_text(path: &Path) -> std::io::Result<String> {
+    std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,8 +188,4 @@ mod tests {
         );
         assert_eq!(title_match(&JsString::from("abcdefgh"), &rule), None);
     }
-}
-
-fn read_text(path: &Path) -> std::io::Result<String> {
-    std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned())
 }

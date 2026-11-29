@@ -20,21 +20,27 @@ impl Pcm16 {
         if all.len() % 2 != 0 {
             self.tail = all.pop();
         }
-        all.chunks_exact(2)
-            .map(|s| i16::from_le_bytes([s[0], s[1]]))
+        all.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&s| i16::from_le_bytes(s))
             .collect()
     }
 }
 pub fn pcm_float(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(2)
-        .map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&s| i16::from_le_bytes(s) as f32 / 32768.)
         .collect()
 }
 pub fn floats(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(4)
-        .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&s| f32::from_le_bytes(s))
         .collect()
 }
 /// Non-PCM16 or malformed containers retain the ffmpeg fallback.
@@ -67,7 +73,9 @@ pub fn wav(bytes: &[u8]) -> Option<(Vec<f32>, u32)> {
         samples
     } else {
         samples
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|s| (s[0] + s[1]) / 2.)
             .collect()
     };
@@ -94,7 +102,12 @@ impl Stream {
         all.extend_from_slice(samples);
         let end = all.len() / 512 * 512;
         self.pending = all[end..].to_vec();
-        all[..end].chunks_exact(512).map(<[f32]>::to_vec).collect()
+        all[..end]
+            .as_chunks::<512>()
+            .0
+            .iter()
+            .map(|w| w.to_vec())
+            .collect()
     }
     pub fn slice(&self, begin: usize, end: usize) -> Option<Vec<f32>> {
         let end = end.min(self.len);
@@ -117,30 +130,6 @@ impl Stream {
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.len = 0;
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn odd_frames_and_signed_samples() {
-        let mut p = Pcm16::default();
-        assert!(p.push(&[0]).is_empty());
-        assert_eq!(p.push(&[128, 255, 127, 7]), vec![-32768, 32767]);
-        p.clear();
-        assert_eq!(p.push(&[0, 0]), vec![0]);
-    }
-    #[test]
-    fn history_retains_whole_frame_and_windows_keep_tail() {
-        let mut s = Stream::default();
-        s.len = MAX_SAMPLES - 1;
-        s.retain(&[1.; 1024]);
-        assert_eq!(s.len, MAX_SAMPLES + 1023);
-        s.retain(&[2.]);
-        assert_eq!(s.len, MAX_SAMPLES + 1023);
-        assert!(s.windows(&[0.; 511]).is_empty());
-        assert_eq!(s.windows(&[1.; 2]).len(), 1);
-        assert_eq!(s.pending, vec![1.]);
     }
 }
 
@@ -188,6 +177,33 @@ pub fn correct_vocab(input: &[u16], terms: &[Vec<u16>]) -> Vec<u16> {
         current = next;
     }
     current
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn odd_frames_and_signed_samples() {
+        let mut p = Pcm16::default();
+        assert!(p.push(&[0]).is_empty());
+        assert_eq!(p.push(&[128, 255, 127, 7]), vec![-32768, 32767]);
+        p.clear();
+        assert_eq!(p.push(&[0, 0]), vec![0]);
+    }
+    #[test]
+    fn history_retains_whole_frame_and_windows_keep_tail() {
+        let mut s = Stream {
+            len: MAX_SAMPLES - 1,
+            ..Stream::default()
+        };
+        s.retain(&[1.; 1024]);
+        assert_eq!(s.len, MAX_SAMPLES + 1023);
+        s.retain(&[2.]);
+        assert_eq!(s.len, MAX_SAMPLES + 1023);
+        assert!(s.windows(&[0.; 511]).is_empty());
+        assert_eq!(s.windows(&[1.; 2]).len(), 1);
+        assert_eq!(s.pending, vec![1.]);
+    }
 }
 
 #[cfg(test)]
