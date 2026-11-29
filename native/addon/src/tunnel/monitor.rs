@@ -165,24 +165,45 @@ fn decide<'a>(f: L<'a>, value: L<'a>) -> Result<L<'a>> {
     result.apply(st)?;
     let healthy = result.verdict == "healthy";
     if name.is_string("sakurafrp")? {
-        let diagnosis = if healthy {
-            null(s)?
+        if healthy {
+            st.set(c"diagnosis", null(s)?)?;
         } else {
             let func = f.get(c"opts")?.get(c"diagnoseFn")?;
-            let func = if func.truthy()? {
-                func
+            let pending = if func.truthy()? {
+                func.call_plain(&[])?
             } else {
-                s.get(c"diagnoseSakurafrp")?
+                // Read SakuraFrp's sandboxed container logs off the Node main thread
+                // with a bounded timeout so an unclicked macOS TCC prompt can never
+                // stall the event loop in open$NOCANCEL.
+                let home = printable(call(s.get(c"os")?, c"homedir", &[])?)?;
+                let dir = multicc_core::sakura_launcher::default_log_dir(std::path::Path::new(&home));
+                crate::sakura_launcher::diagnose_dir_async(s, dir, None)?
             };
-            let diagnosis = func.call_plain(&[])?;
-            if diagnosis.truthy()? {
-                diagnosis
-            } else {
-                fallback(st.get(c"diagnosis")?, V::Null)?
-            }
-        };
-        st.set(c"diagnosis", diagnosis)?;
+            f.set(c"probeValue", value)?;
+            return then(f, pending, finish_sakura_decide);
+        }
     }
+    finish_decide(f, result)
+}
+fn finish_sakura_decide<'a>(f: L<'a>, diagnosis: L<'a>) -> Result<L<'a>> {
+    if !current(f)? {
+        return undef(f);
+    }
+    let st = f.get(c"st")?;
+    let saved = if diagnosis.truthy()? {
+        diagnosis
+    } else {
+        fallback(st.get(c"diagnosis")?, V::Null)?
+    };
+    st.set(c"diagnosis", saved)?;
+    let result = Observation::from(f.get(c"probeValue")?)?;
+    finish_decide(f, result)
+}
+fn finish_decide<'a>(f: L<'a>, result: Observation<'a>) -> Result<L<'a>> {
+    let st = f.get(c"st")?;
+    let s = f.get(c"s")?;
+    let name = f.get(c"name")?;
+    let healthy = result.verdict == "healthy";
     if result.verdict == "indeterminate" || result.verdict == "degraded" {
         config::reset_evidence(st)?;
         return note(

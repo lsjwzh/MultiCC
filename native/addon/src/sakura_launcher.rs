@@ -1,6 +1,82 @@
 use crate::route_response::*;
 use multicc_core::sakura_launcher;
+use napi::JsValue;
 use napi_derive::napi;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[napi(object)]
+pub struct SakuraDiagnosisRecord {
+    pub code: String,
+    pub reason: String,
+    pub detail: String,
+    pub at: f64,
+}
+
+fn timeout_from_ms(timeout_ms: Option<u32>) -> Duration {
+    timeout_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| Duration::from_millis(u64::from(ms)))
+        .unwrap_or(sakura_launcher::DEFAULT_FS_PROBE_TIMEOUT)
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as f64
+}
+
+pub(crate) fn diagnose_dir_async<'a>(
+    s: L<'a>,
+    dir: PathBuf,
+    timeout_ms: Option<u32>,
+) -> Result<L<'a>> {
+    let e = crate::host_methods::env(s);
+    let timeout = timeout_from_ms(timeout_ms);
+    let promise = e.spawn_future(async move {
+        let diag = sakura_launcher::diagnose_dir_bounded(dir, timeout).await;
+        Ok(diag.map(|(code, reason, detail)| SakuraDiagnosisRecord {
+            code: code.to_owned(),
+            reason: reason.to_owned(),
+            detail,
+            at: now_ms(),
+        }))
+    })?;
+    Ok(L::from_raw(s.env(), promise.raw()))
+}
+
+pub(crate) fn read_launcher_token_async<'a>(
+    s: L<'a>,
+    file: PathBuf,
+    timeout_ms: Option<u32>,
+) -> Result<L<'a>> {
+    let e = crate::host_methods::env(s);
+    let timeout = timeout_from_ms(timeout_ms);
+    let promise = e.spawn_future(async move {
+        Ok(sakura_launcher::read_launcher_token_bounded(file, timeout).await)
+    })?;
+    Ok(L::from_raw(s.env(), promise.raw()))
+}
+
+#[napi]
+pub fn sakura_log_result_async(
+    env: Env,
+    dir: String,
+    timeout_ms: Option<u32>,
+) -> Result<sys::napi_value> {
+    let timeout = timeout_from_ms(timeout_ms);
+    let promise = env.spawn_future(async move {
+        let diag = sakura_launcher::diagnose_dir_bounded(PathBuf::from(dir), timeout).await;
+        Ok(diag.map(|(code, reason, detail)| SakuraDiagnosisRecord {
+            code: code.to_owned(),
+            reason: reason.to_owned(),
+            detail,
+            at: now_ms(),
+        }))
+    })?;
+    Ok(promise.raw())
+}
 #[napi]
 pub fn sakura_diagnosis(env: Env, input: Unknown<'_>, now: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, input);

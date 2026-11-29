@@ -953,6 +953,54 @@ test('traffic exhaustion suppresses futile auto-restarts and stays visible', wit
   assert.equal(recovered.diagnosis, null);
 }));
 
+test('sakuraLogResultAsync diagnoses latest log off the main thread and handles missing dirs', async () => {
+  const { getNative } = require('../src/native/binding');
+  const native = getNative();
+  assert.equal(await native.sakuraLogResultAsync('/nonexistent/multicc-sakura-async', 500), null);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-natfrp-async-'));
+  try {
+    writeNatfrpLog(dir, 'natfrp-service.20261129.log', [
+      '2026-11-29 06:20:00 Error Tunnel/macpro 您的流量已耗尽，无法开启隧道 [-4]',
+    ]);
+    const diagnosis = await native.sakuraLogResultAsync(dir, 500);
+    assert.equal(diagnosis?.code, 'traffic_exhausted');
+    assert.match(diagnosis?.detail || '', /流量已耗尽/);
+    assert.equal(typeof diagnosis?.at, 'number');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkProvider awaits async SakuraFrp diagnosis without blocking', withFreshTunnel(async tunnel => {
+  tunnel.applyConfig({
+    failThreshold: 1,
+    restartCooldownSec: 0,
+    sakurafrp: { enabled: true, url: 'https://tunnel.example.test/' },
+  });
+  let restartCalls = 0;
+  let timerFiredDuringDiagnosis = false;
+  const diagnoseFn = () => new Promise(resolve => {
+    setTimeout(() => {
+      resolve({
+        code: 'traffic_exhausted',
+        reason: 'SakuraFrp 流量耗尽（签到或购买流量后重启隧道）',
+        detail: '您的流量已耗尽',
+        at: Date.now(),
+      });
+    }, 30);
+  });
+  const check = tunnel.checkProvider('sakurafrp', {
+    probeFn: async () => 0,
+    restarter: async () => { restartCalls++; return 'restarted'; },
+    diagnoseFn,
+  });
+  setTimeout(() => { timerFiredDuringDiagnosis = true; }, 5);
+  await check;
+  assert.equal(timerFiredDuringDiagnosis, true, 'event loop must stay responsive while diagnosis runs');
+  assert.equal(restartCalls, 0);
+  assert.equal(tunnel.getStatus().providers.sakurafrp.diagnosis?.code, 'traffic_exhausted');
+}));
+
 test('manual restart with an explicit non-function never executes the default CLI', async t => {
   const child = require('node:child_process');
   const commands = [];

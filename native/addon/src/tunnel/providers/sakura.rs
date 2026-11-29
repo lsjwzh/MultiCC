@@ -1,15 +1,24 @@
 use super::*;
+use crate::tunnel::printable;
 
-fn token(s: L<'_>) -> Result<L<'_>> {
+fn configured_token(s: L<'_>) -> Result<L<'_>> {
     let raw = config(s, "sakurafrp")?.optional(c"authtoken")?;
-    let configured = call(fallback(raw, "".into())?, c"trim", &[])?;
+    call(fallback(raw, "".into())?, c"trim", &[])
+}
+fn resolve_token_async(s: L<'_>) -> Result<L<'_>> {
+    let configured = configured_token(s)?;
     if configured.truthy()? {
-        return Ok(configured);
+        return call(promise(s)?, c"resolve", &[configured]);
     }
-    fallback(
-        super::super::sakura_api::launcher(s.get(c"ports")?, undefined(s)?)?.optional(c"token")?,
-        V::Null,
-    )
+    let ports = s.get(c"ports")?;
+    if !ports.get(c"process")?.get(c"platform")?.is_string("darwin")? {
+        return call(promise(s)?, c"resolve", &[null(s)?]);
+    }
+    // Read SakuraFrp's sandboxed container config.json off the Node main thread
+    // with a bounded timeout so macOS App Data TCC prompts never freeze the server.
+    let home = printable(call(ports.get(c"os")?, c"homedir", &[])?)?;
+    let file = multicc_core::sakura_launcher::default_config_path(std::path::Path::new(&home));
+    crate::sakura_launcher::read_launcher_token_async(s, file, None)
 }
 fn denied<'a>(s: L<'a>, reason: &str) -> Result<L<'a>> {
     fields(s, &[("ok", flag(s, false)?), ("reason", text(s, reason)?)])
@@ -76,18 +85,12 @@ fn backfill<'a>(f: L<'a>, access: L<'a>) -> Result<L<'a>> {
     super::super::config::apply(s, update, fields(s, &[])?)?;
     fields(s, &[("ok", flag(s, true)?), ("url", url)])
 }
-pub(super) fn access<'a>(s: L<'a>, opts: L<'a>, apply: bool) -> Result<L<'a>> {
-    let bound = if apply {
-        opts.get(c"boundDomain")?
-    } else {
-        undefined(s)?
-    };
-    let fetch = opts.get(c"fetch")?;
-    let token = token(s)?;
+fn access_with_token<'a>(f: L<'a>, token: L<'a>, apply: bool) -> Result<L<'a>> {
+    let s = f.get(c"owner")?;
     if !token.truthy()? {
         return denied(s, "no_token");
     }
-    let f = frame(s, &[("boundDomain", bound)])?;
+    let fetch = f.get(c"fetch")?;
     let ports = s.get(c"ports")?;
     let auth = fields(s, &[("token", token), ("fetch", fetch)])?;
     let gather = async_result(s, || {
@@ -138,4 +141,16 @@ pub(super) fn access<'a>(s: L<'a>, opts: L<'a>, apply: bool) -> Result<L<'a>> {
     } else {
         call(gather, c"catch", &[fail])
     }
+}
+pub(super) fn access<'a>(s: L<'a>, opts: L<'a>, apply: bool) -> Result<L<'a>> {
+    let bound = if apply {
+        opts.get(c"boundDomain")?
+    } else {
+        undefined(s)?
+    };
+    let fetch = opts.get(c"fetch")?;
+    let f = frame(s, &[("boundDomain", bound), ("fetch", fetch)])?;
+    after(f, resolve_token_async(s)?, move |f, token| {
+        access_with_token(f, token, apply)
+    })
 }
