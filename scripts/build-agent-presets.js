@@ -16,7 +16,7 @@ const { execSync } = require('child_process');
 const {
   AGENT_COMMANDER_PRESET_ID,
   COMMANDER_ROUTER_PROMPT,
-} = require('../src/routes/agent-resources');
+} = require('../native/addon/src/agent_resources/commander.json');
 
 const REPO_URL = 'https://github.com/msitarzewski/agency-agents.git';
 const OUT_PATH = path.join(__dirname, '..', 'public', 'agent-presets.json');

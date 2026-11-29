@@ -18,7 +18,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { createQuotaRuntime } = require('../src/routes/quota-host');
+const { createQuotaRuntime } = require('../src/native/binding').quotaRoutesHost;
 const { createQuotaBarCache } = require('../src/native/binding').quotaBarCache;
 const Queue = require('../src/native/binding').claudeUsageQueue;
 const BarState = require('../src/native/binding').claudeBarState;

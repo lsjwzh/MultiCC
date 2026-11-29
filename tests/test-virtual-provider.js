@@ -86,7 +86,7 @@ test('virtual provider CRUD, durable quota failover and scoped sharing use real 
       assert.equal((await postJson(url, body, { 'x-access-token': ACCESS_TOKEN })).response.status, 503);
       assert.equal(requests.length, expiredStart, 'expired pools must not dial a member or the placeholder');
       let memberHandler;
-      require('../src/routes/provider-balance-host').mountProviderBalanceHost({
+      require('../src/native/binding').balanceRoutesHost.mountProviderBalanceHost({
         post(_path, handler) { memberHandler = handler; },
       }, { getProvider: core.getProvider, isLocal: () => true, lookupCached: cache.get, asyncLimitCache: true });
       let memberReply;

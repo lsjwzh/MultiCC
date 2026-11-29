@@ -205,7 +205,7 @@ test('isUnauthenticated covers both the 401 and the redirect-to-login shape', ()
 // browser-driving fetcher (and its parsers), and the host port is the one place
 // the front door can ask for them.
 test('the retired mounts are gone and the host port is the only caller left', async () => {
-  const { createQuotaRuntime } = require('../src/routes/quota-host');
+  const { createQuotaRuntime } = require('../src/native/binding').quotaRoutesHost;
   assert.equal(opencode.mountOpenCodeQuotaRoutes, undefined, 'the routes are the Rust front door\'s');
   assert.equal(qoder.mountQoderQuotaRoutes, undefined);
 

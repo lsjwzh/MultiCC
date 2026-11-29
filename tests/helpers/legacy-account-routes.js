@@ -62,8 +62,8 @@ function mountLiveComposition(expressApp, bag, options = {}) {
   const repo = path.resolve(__dirname, '..', '..');
   const accounts = require(path.join(repo, 'src/routes/account-routes-host'));
   const live = {
-    claudeAccounts: require(path.join(repo, 'src/routes/claude-accounts')),
-    codexAccounts: require(path.join(repo, 'src/routes/codex-accounts')),
+    claudeAccounts: require(path.join(repo, 'src/native/binding')).officialAccountRoutes,
+    codexAccounts: require(path.join(repo, 'src/native/binding')).officialAccountRoutes,
     zcodeAuth: require(path.join(repo, 'src/routes/zcode-auth')),
     cliKeyAccounts: accounts,
     kimiAuth: require(path.join(repo, 'src/routes/kimi-auth')),

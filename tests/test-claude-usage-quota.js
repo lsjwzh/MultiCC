@@ -254,7 +254,7 @@ test('readClaudeUsageFromPage gives up on a page that never settles', async () =
 // quota_routes.rs). What stays here is the scraper's parser/driver and the one
 // login-side fact the front door cannot see: the managed window's URL.
 test('the retired mount is gone; the login half lives in the host port', async () => {
-  const { createQuotaRuntime } = require('../src/routes/quota-host');
+  const { createQuotaRuntime } = require('../src/native/binding').quotaRoutesHost;
   assert.equal(claude.mountClaudeUsageQuotaRoutes, undefined, 'the route is the Rust front door\'s');
   const opened = [];
   const runtime = createQuotaRuntime({
@@ -723,7 +723,7 @@ test('the claude quota op reads the queue and only scrapes for force', async () 
   // Status codes and the rendered bar are the front door's; this pins the
   // queue half — first read, forced scrape, the one-minute floor that holds
   // across sessions — which the front door can only learn through this op.
-  const { createQuotaRuntime } = require('../src/routes/quota-host');
+  const { createQuotaRuntime } = require('../src/native/binding').quotaRoutesHost;
   const Queue = require('../src/native/binding').claudeUsageQueue;
   const BarState = require('../src/native/binding').claudeBarState;
   Queue.resetClaudeUsageQueue();

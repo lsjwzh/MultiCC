@@ -125,19 +125,19 @@ const { createTaskBoardRuntime } = require('./src/native/binding').taskBoardRunt
 const { createCommanderMigrationState } = nativeBinding.commanderMigration;
 const { mountFileTransferHostRoute } = nativeBinding.fileTransferHost;
 const { createSkillSyncRuntime } = nativeBinding.skillSyncRuntime;
-const skillConverter = require('./src/skill-converter');
-const { createProviderRoutes } = require('./src/routes/providers'); const { createProviderRelayShareStore } = nativeBinding.relayShares;
+const skillConverter = nativeBinding.skillConverter;
+const { createProviderRoutes } = nativeBinding.providerManagement; const { createProviderRelayShareStore } = nativeBinding.relayShares;
 const { mountModelCatalogsHostRoute } = require('./src/native/binding').modelCatalogsHost;
-const { createOfficialAccountStore, sanitizeLoginEnv, DEFAULT_ROOT: OFFICIAL_ACCOUNTS_ROOT } = require('./src/native/binding').officialAccounts; const { mountCodexAccountRoutes } = require('./src/routes/codex-accounts'); const { createCodexAccountRefreshSupervisor } = nativeBinding.codexAccountsRefresh; const { mountClaudeAccountRoutes } = require('./src/routes/claude-accounts'); const { createClaudeAccountCredentialService } = require('./src/claude-auth/account-credentials'); // multi-account official credentials (see src/official-accounts.js)
-const { mountQuotaHostRoute } = require('./src/routes/quota-host');
-const { mountProviderBalanceRoutes } = require('./src/routes/provider-balance-host');
+const { createOfficialAccountStore, sanitizeLoginEnv, DEFAULT_ROOT: OFFICIAL_ACCOUNTS_ROOT } = require('./src/native/binding').officialAccounts; const { mountCodexAccountRoutes } = nativeBinding.officialAccountRoutes; const { createCodexAccountRefreshSupervisor } = nativeBinding.codexAccountsRefresh; const { mountClaudeAccountRoutes } = nativeBinding.officialAccountRoutes; const { createClaudeAccountCredentialService } = nativeBinding.accountCredentials; // multi-account official credentials (see src/official-accounts.js)
+const { mountQuotaHostRoute } = nativeBinding.quotaRoutesHost;
+const { mountProviderBalanceRoutes } = nativeBinding.balanceRoutesHost;
 const { createProviderRelayModelCatalogRuntime } = require('./src/native/binding').relayModelCatalog;
 const { createMemoryBrowserRoutes } = nativeBinding.memoryBrowser;
 const { createDocsMemoryHost } = nativeBinding.docsMemoryHost;
 const { mountSessionMemoryRoutes } = nativeBinding.sessionMemoryRoutes;
-const { createAgentResourcesRuntime } = require('./src/routes/agent-resources');
-const { mountSecretsVaultHostRoute } = require('./src/routes/secrets-vault-host');
-const { mountSessionCreateRoutes } = require('./src/routes/session-create');
+const { createAgentResourcesRuntime } = nativeBinding.agentResources;
+const { mountSecretsVaultHostRoute } = nativeBinding.vaultRoutesHost;
+const { mountSessionCreateRoutes } = nativeBinding.sessionCreateRoutes;
 const { createSessionRoutesHost, createSessionMetaRuntime } = require('./src/routes/session-routes-host');
 const { createShareMachinesHost } = require('./src/routes/share-machines-host');
 const { createAccountRoutesHost, mountCliKeyAccountRoutes, mountCommandcodeAuthRoutes, readCommandcodeLogin, mountCodexOAuthRoutes } = require('./src/routes/account-routes-host');

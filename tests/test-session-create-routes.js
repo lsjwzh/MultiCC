@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { mountSessionCreateRoutes } = require('../src/routes/session-create');
+const { mountSessionCreateRoutes } = require('../src/native/binding').sessionCreateRoutes;
 
 function fakeApp() {
   const routes = new Map();

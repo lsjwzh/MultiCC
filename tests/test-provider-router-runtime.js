@@ -700,7 +700,7 @@ test('shadow compares only summary/model/spawn, returns legacy, redacts diffs an
 test('server is a thin runtime consumer and keeps CC-Switch import read-only', () => {
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   const providerRoutes = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'routes', 'providers.js'),
+    path.join(__dirname, '..', 'native', 'addon', 'src', 'provider_management.rs'),
     'utf8',
   );
   const providersHost = fs.readFileSync(

@@ -2964,3 +2964,20 @@ exposeHostApi('auxGoalHost', () => getNative().auxGoalHostApi({
   env: process.env, labels: getNative().goalDimensionLabels(), prompt: getNative().buildGoalPrecheckPrompt,
   sanitize: getPublicSafety().sanitizePublicText, staleMs: module.exports.providerLimitCache.STALE_MS_DEFAULT,
 }));
+
+// Node's recursive copier preserves its platform-specific symlink semantics.
+function createSkillConverter(home = require('node:os').homedir()) {
+  return getNative().skillConverterApi(home, require('node:fs'));
+}
+module.exports.createSkillConverter = createSkillConverter;
+exposeHostApi('skillConverter', createSkillConverter);
+
+exposeHostApi('providerManagement', () => getNative().providerManagementApi({
+  native: getNative(), defaults: module.exports.providerDefaults, sanitize: getPublicSafety().sanitizePublicText,
+  vendorClis: module.exports.nativeVendor.VENDOR_NATIVE_CLIS, suffix: module.exports.nativeVendor.NATIVE_VENDOR_SUFFIX,
+  prefix: module.exports.getNativeOpenCodeCatalog().NATIVE_OPENCODE_PREFIX,
+  mountProviders: require('../routes/providers-host').mountProvidersHostRoute,
+  mountSubagent: require('../routes/subagent-defaults-host').mountSubagentDefaultsHostRoute,
+}));
+
+require('./management-ports').installManagementPorts(module.exports, exposeHostApi);

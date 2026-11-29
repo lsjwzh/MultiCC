@@ -5,8 +5,8 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 let fetchImpl = async () => { throw new Error('unexpected outbound'); };
 test.mock.method(require('../src/native/binding').outbound, 'outboundFetch', (...args) => fetchImpl(...args));
-const { createProviderBalanceRuntime, mountProviderBalanceRoutes, mountProviderRelayQuotaRoutes } = require('../src/routes/provider-balance-host');
-const { HOST_PATH } = require('../src/routes/provider-balance-host');
+const { createProviderBalanceRuntime, mountProviderBalanceRoutes, mountProviderRelayQuotaRoutes } = require('../src/native/binding').balanceRoutesHost;
+const { HOST_PATH } = require('../src/native/binding').balanceRoutesHost;
 
 function hostHarness(extra = {}) {
   const routes = [];

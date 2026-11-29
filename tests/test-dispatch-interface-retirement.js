@@ -29,7 +29,7 @@ test('marker-shaped assistant prose is inert for ordinary and Commander turns', 
 });
 
 test('the only executable cross-session interface advertised to agents is MCP', () => {
-  const prompt = fs.readFileSync(path.join(ROOT, 'src/routes/agent-resources.js'), 'utf8');
+  const prompt = require('../src/native/binding').agentResources.COMMANDER_ROUTER_PROMPT;
   const mcp = fs.readFileSync(path.join(ROOT, 'scripts/multicc-router-mcp.js'), 'utf8');
   assert.match(prompt, /MCP/);
   assert.match(prompt, /dispatch_master/);

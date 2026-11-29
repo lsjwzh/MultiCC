@@ -130,6 +130,7 @@ pub mod search;
 pub mod search_diversity;
 pub mod search_tokens;
 pub mod secret_audit;
+pub mod skill_converter;
 pub mod session_create_record;
 pub mod session_delivery;
 pub mod session_git;

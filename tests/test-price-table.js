@@ -29,7 +29,7 @@ const {
   FIRST_PARTY_PROVIDERS,
   DEFAULT_REMOTE_URL,
 } = require('../src/pricing/price-table');
-const { createQuotaRuntime } = require('../src/routes/quota-host');
+const { createQuotaRuntime } = require('../src/native/binding').quotaRoutesHost;
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const SEED_FILE = path.join(REPO_ROOT, 'src', 'pricing', 'seed-prices.json');

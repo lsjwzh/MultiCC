@@ -17,7 +17,7 @@ const assert = require('node:assert/strict');
 
 const { mountSubagentDefaultsHostRoute, HOST_PATH } = require('../src/routes/subagent-defaults-host');
 const { HOST_PATH: PROVIDERS_HOST_PATH } = require('../src/routes/providers-host');
-const { createProviderRoutes } = require('../src/routes/providers');
+const { createProviderRoutes } = require('../src/native/binding').providerManagement;
 const createSessionRecordFactory = deps => require('../src/native/binding').getNative().sessionCreateRecordFactory(deps, require('node:path'));
 const { isResidentSession } = require('../src/cli/cli-capability');
 const { getNative } = require('../src/native/binding');

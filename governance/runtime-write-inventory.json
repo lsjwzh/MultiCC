@@ -420,8 +420,16 @@
       "migrationStrategy": "Continue treating provider skill roots as explicit external ports; cache-only state may move separately after installed-copy compatibility is tested.",
       "sources": [
         {
-          "file": "src/skill-converter.js",
-          "anchor": "const AGENTS_ROOT = path.join(os.homedir(), '.agents', 'skills');"
+          "file": "native/addon/src/skill_converter/mod.rs",
+          "anchor": "let agents = as_path(ports, &home.join(\".agents/skills\"))?;"
+        },
+        {
+          "file": "native/addon/src/skill_converter/storage.rs",
+          "anchor": "io(fs::write(cache.join(\".converter-version\"), \"1\"))?;"
+        },
+        {
+          "file": "native/core/src/skill_converter/files.rs",
+          "anchor": "fs::write(dest.join(\"SKILL.md\"), text)"
         }
       ]
     },

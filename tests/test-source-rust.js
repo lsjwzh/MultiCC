@@ -98,6 +98,11 @@ test('source cache lives in the primary worktree and fingerprints source/config 
   const withStatuses = sourceFingerprint(root, env);
   write(root, statusTable, '{"defaultStatus":400,"codes":{"test":409}}');
   assert.notEqual(sourceFingerprint(root, env), withStatuses, 'planning status edits must rebuild native code');
+  const commander = 'native/addon/src/agent_resources/commander.json';
+  write(root, commander, JSON.stringify({ COMMANDER_ROUTER_PROMPT: 'first' }));
+  const withCommander = sourceFingerprint(root, env);
+  write(root, commander, JSON.stringify({ COMMANDER_ROUTER_PROMPT: 'revised' }));
+  assert.notEqual(sourceFingerprint(root, env), withCommander, 'Commander prompt edits must rebuild the addon');
   const worktree = path.join(root, 'sibling');
   assert.equal(spawnSync('git', ['-C', root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
     'commit', '--allow-empty', '-qm', 'fixture']).status, 0);
@@ -121,7 +126,11 @@ test('addon preflight rejects an exported audit function that cannot write', t =
     ...require(${JSON.stringify(path.resolve(addon))}), sessionStateApi: undefined
   };`);
   assert.equal(probeAddon(staleSessionState), false, 'a stale addon cannot omit the session state service factory');
-  for (const name of ['eventPushPortsApi', 'taskShellPortsApi', 'taskShellCodePath', 'secretsVaultApi', 'auxHttpApi',  'codexUsageApi', 'handoffZipCreate', 'handoffZipRead', 'handoffZipLooksLike', 'handoffZipCrc32', 'handoffZipApi',
+  for (const name of [
+      'skillConverterApi', 'providerManagementApi', 'officialAccountRoutesApi',
+      'accountCredentialReaderApi', 'quotaRoutesHostApi', 'balanceRoutesHostApi',
+      'agentResourcesApi', 'vaultRoutesHostApi', 'sessionCreateRoutesApi',
+      'eventPushPortsApi', 'taskShellPortsApi', 'taskShellCodePath', 'secretsVaultApi', 'auxHttpApi',  'codexUsageApi', 'handoffZipCreate', 'handoffZipRead', 'handoffZipLooksLike', 'handoffZipCrc32', 'handoffZipApi',
     'voiceRankTypedHotwords', 'voiceHistoryTemplateMask', 'sessionSubagentNormalize', 'sessionSubagentWithSource', 'sessionSubagentFamilyDefault',
     'sessionForkConfiguration', 'sessionSubagentApi', 'sessionForkConfigurationApi',
     'sessionIsInternalExecutionSlot', 'sessionPublicAccessApi',

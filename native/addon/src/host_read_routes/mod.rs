@@ -10,7 +10,7 @@ const SCAN: &str = "/api/__host/scan-history";
 const LEDGER: &str = "/api/__host/turn-ledger";
 const SYSTEM: &str = "/api/__host/system";
 const RELAY: &str = "/api/__host/provider-relay";
-fn object_body(req: L<'_>) -> Result<L<'_>> {
+pub(crate) fn object_body(req: L<'_>) -> Result<L<'_>> {
     let v = req.get(c"body")?;
     if object(v)? && !v.nullish()? && !v.is_array()? {
         Ok(v)
@@ -18,13 +18,13 @@ fn object_body(req: L<'_>) -> Result<L<'_>> {
         obj(req)
     }
 }
-fn assert_post(app: L<'_>, name: &str) -> Result<()> {
+pub(crate) fn assert_post(app: L<'_>, name: &str) -> Result<()> {
     if !callable(app.optional(c"post")?)? {
         return Err(app.type_error(&format!("[{name}-host] Express-compatible app is required")));
     }
     Ok(())
 }
-fn register<'a>(app: L<'a>, path: &str, local: L<'a>, handler: L<'a>) -> Result<L<'a>> {
+pub(crate) fn register<'a>(app: L<'a>, path: &str, local: L<'a>, handler: L<'a>) -> Result<L<'a>> {
     let s = fields(app, &[("local", local), ("handler", handler)])?;
     let route = function(s, "localRoute", 2, 2, |s, a| {
         if !s.get(c"local")?.call_plain(&[a[0]])?.truthy()? {

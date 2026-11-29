@@ -138,6 +138,7 @@ test('locality checks stay limited to authentication and sensitive host controls
   assert.deepEqual(localityUsers, [
     'server.js',
     'src/native/binding.js',
+    'src/native/management-ports.js',
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
     'src/routes/account-routes-host.js',
@@ -148,12 +149,8 @@ test('locality checks stay limited to authentication and sensitive host controls
     'src/routes/host-power.js',
     'src/routes/host-write.js',
     'src/routes/orchestration-host.js',
-    'src/routes/provider-balance-host.js',
     // Passes the dependency through to the provider runtime, does not decide.
     'src/routes/providers-host.js',
-    'src/routes/providers.js',
-    'src/routes/quota-host.js',
-    'src/routes/secrets-vault-host.js',
     'src/routes/server-core-host.js',
     'src/routes/session-admin-host.js',
     'src/routes/session-git-host.js',
@@ -166,6 +163,12 @@ test('locality checks stay limited to authentication and sensitive host controls
     'src/task-shell/host.js',
     'src/ws/connection-router.js',
   ]);
+  for (const file of ['balance_routes_host.rs', 'quota_routes_host/mod.rs']) {
+    const owner = fs.readFileSync('native/addon/src/' + file, 'utf8');
+    assert.match(owner, /local\.call_plain\(&\[a\[0\]\]\)/);
+  }
+  const vault = fs.readFileSync('native/addon/src/vault_routes_host.rs', 'utf8');
+  assert.match(vault, /register\(\s*app,\s*PATH,\s*or\(opts\.get\(c"isLocal"\)\?, local\)\?/s);
   const predicates = fs.readFileSync('native/addon/src/request_locality_api.rs', 'utf8');
   const pluginHost = fs.readFileSync('native/addon/src/plugins_routes_host/internal.rs', 'utf8');
   assert.match(pluginHost, /request_locality::evaluate\("local", req\)/);

@@ -94,7 +94,7 @@ test('fetchKimiUsage is unavailable when every site fails', async () => {
 // 502) lives in native/core/src/quota_routes.rs. What stayed here is the fetch
 // plus its balance memo, which the front door reaches through these ops.
 test('the kimi host ops carry the fetch result, the memo and the raw host', async () => {
-  const { createQuotaRuntime } = require('../src/routes/quota-host');
+  const { createQuotaRuntime } = require('../src/native/binding').quotaRoutesHost;
   const { rememberKimiBalance, lastKimiBalance } = require('../src/routes/kimi-quota');
 
   const runtime = createQuotaRuntime({

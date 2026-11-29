@@ -355,7 +355,7 @@ function configureClaudeOAuthSource(source) {
 
 function defaultOAuthSource() {
   const { createOfficialAccountStore } = require('../native/binding').officialAccounts;
-  const { createClaudeAccountCredentialService } = require('../claude-auth/account-credentials');
+  const { createClaudeAccountCredentialService } = require('../native/binding').accountCredentials;
   const accounts = createOfficialAccountStore();
   return {
     accounts,

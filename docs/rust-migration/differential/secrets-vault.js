@@ -538,7 +538,7 @@ const spec = {
     fs.writeFileSync(scriptPath, JSON.stringify({ secret: {} }));
     legacy = require(path.join(repo, 'tests/helpers/legacy-secrets-vault-routes'));
     vault = require(path.join(repo, 'src/native/binding')).secretsVault;
-    const { createSecretsVaultHost } = require(path.join(repo, 'src/routes/secrets-vault-host'));
+    const { createSecretsVaultHost } = require(path.join(repo, 'src/native/binding')).vaultRoutesHost;
     handleHost = createSecretsVaultHost(vault);
     legacy.mount(app);
     upstreamText = upstreamSource(repo);

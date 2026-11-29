@@ -502,7 +502,7 @@ fs.writeFileSync(defaultsFile, ${JSON.stringify(MOUNT_DEFAULTS)});
 const native = require(path.join(REPO, 'src/native/binding')).getNative();
 const defaultsOwner = new native.RustProviderDefaultsStore(defaultsFile);
 world.deps.providerDefaultsOwner = defaultsOwner;
-const { createProviderRoutes } = require(path.join(REPO, 'src/routes/providers'));
+const { createProviderRoutes } = require(path.join(REPO, 'src/native/binding')).providerManagement;
 const routes = createProviderRoutes(world.deps);
 world.attach(routes);
 world.deps.defaultsOwner = defaultsOwner;

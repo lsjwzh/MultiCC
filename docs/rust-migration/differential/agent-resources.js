@@ -56,6 +56,7 @@ let oracleState = null;
 // Rebuilds the retired handlers around the current `oracleState`.
 let rebuildOracle = () => {};
 let legacy = null;
+let createAgentResourcesRuntime;
 let upstreamText = '';
 
 function clone(value) {
@@ -241,32 +242,16 @@ function oracleDepsFor(state) {
   };
 }
 
-// Derives the host-port answers with the frozen handler itself, so the Rust
-// side receives exactly the presets the oracle would have built.
+// Project the scripted facts through the production runtime. The independent
+// Express oracle mounts its frozen implementation on the same input below.
 function derivePresets(presetsData, providers) {
-  const routes = legacy.createAgentResourcesRoutes(
-    oracleDepsFor({ presetsData, providers }));
-  const data = presetsData || {};
-  const presets = (data.presets || []).map((raw) => {
-    const preset = routes.agentPreset(raw.id);
-    const { prompt, ...metadata } = preset;
-    return metadata;
-  });
-  const envelope = {
-    ok: true,
-    source: data.source,
-    version: data.version,
-    generatedAt: data.generatedAt,
-    categories: data.categories || [],
-    featured: data.featured || [],
-    presets,
-  };
+  const runtime = createAgentResourcesRuntime(oracleDepsFor({ presetsData, providers }));
   const lookup = {};
-  for (const raw of data.presets || []) {
-    const preset = routes.agentPreset(raw.id);
-    if (preset) lookup[raw.id] = preset;
+  for (const row of presetsData?.presets || []) {
+    const match = runtime.presetLookup(row.id);
+    if (match.found) lookup[row.id] = match.preset;
   }
-  return { data: envelope, presets: lookup };
+  return { data: runtime.presetsList(), presets: lookup };
 }
 
 // One object per case: `oracle` feeds the injected fakes, `agent` is the host
@@ -663,6 +648,7 @@ main({
   mount(app, { repo, work, express }) {
     scriptPath = path.join(work, 'agent-resources-script.json');
     legacy = require(path.join(repo, 'tests/helpers/legacy-agent-resource-routes'));
+    createAgentResourcesRuntime = require(path.join(repo, 'src/native/binding')).agentResources.createAgentResourcesRuntime;
     oracleState = baseScenario();
     fs.writeFileSync(scriptPath, JSON.stringify(oracleState));
     let current = null;

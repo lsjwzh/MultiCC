@@ -6,8 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { createOfficialCatalog, normalizeOfficialSessionReferences } = require('../src/native/binding').officialCatalog;
-const { mountCodexAccountRoutes } = require('../src/routes/codex-accounts');
-const { mountClaudeAccountRoutes } = require('../src/routes/claude-accounts');
+const { mountCodexAccountRoutes } = require('../src/native/binding').officialAccountRoutes;
+const { mountClaudeAccountRoutes } = require('../src/native/binding').officialAccountRoutes;
 const A = 'aaaaaaaaaaaaaaaa', B = 'bbbbbbbbbbbbbbbb';
 function fixture({ accounts = { claude: [A, B], codex: [A, B] }, loggedOut = [] } = {}) {
   let selection = {};

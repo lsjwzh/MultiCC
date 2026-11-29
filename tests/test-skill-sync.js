@@ -271,12 +271,8 @@ test('no bundled skill ships under a retired name', () => {
 test('real Codex and Hermes conversion copies the shared registration rule', t => {
   const h = createHarness(t);
   // Isolate the converter's OS-owned canonical directory without touching HOME.
-  const homedir = t.mock.method(os, 'homedir', () => h.tempDir);
-  const modulePath = require.resolve('../src/skill-converter');
-  delete require.cache[modulePath];
-  const converter = require(modulePath);
-  homedir.mock.restore();
-  t.after(() => { converter.stop(); delete require.cache[modulePath]; });
+  const converter = require('../src/native/binding').createSkillConverter(h.tempDir);
+  t.after(() => converter.stop());
   const source = path.join(__dirname, '../skills/multicc-artifact');
   fs.cpSync(source, path.join(converter.AGENTS_ROOT, 'multicc-artifact'), { recursive: true });
   const result = converter.ensureSkillConverted('multicc-artifact');
@@ -290,12 +286,8 @@ test('real Codex and Hermes conversion copies the shared registration rule', t =
 
 test('fresh provider conversions carry native crop scripts with executable permissions', t => {
   const h = createHarness(t);
-  const homedir = t.mock.method(os, 'homedir', () => h.tempDir);
-  const modulePath = require.resolve('../src/skill-converter');
-  delete require.cache[modulePath];
-  const converter = require(modulePath);
-  homedir.mock.restore();
-  t.after(() => { converter.stop(); delete require.cache[modulePath]; });
+  const converter = require('../src/native/binding').createSkillConverter(h.tempDir);
+  t.after(() => converter.stop());
   const source = path.join(__dirname, '../skills/multicc-computer-use');
   const installed = path.join(converter.AGENTS_ROOT, 'multicc-computer-use');
   fs.cpSync(source, installed, { recursive: true });
@@ -311,12 +303,8 @@ test('fresh provider conversions carry native crop scripts with executable permi
 
 test('converted browser executors include their runtime modules and run offline', t => {
   const h = createHarness(t);
-  const homedir = t.mock.method(os, 'homedir', () => h.tempDir);
-  const modulePath = require.resolve('../src/skill-converter');
-  delete require.cache[modulePath];
-  const converter = require(modulePath);
-  homedir.mock.restore();
-  t.after(() => { converter.stop(); delete require.cache[modulePath]; });
+  const converter = require('../src/native/binding').createSkillConverter(h.tempDir);
+  t.after(() => converter.stop());
   const source = path.join(__dirname, '../skills/multicc-browser');
   fs.cpSync(source, path.join(converter.AGENTS_ROOT, 'multicc-browser'), { recursive: true });
   converter.ensureSkillConverted('multicc-browser');

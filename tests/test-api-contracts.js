@@ -543,8 +543,8 @@ test('session DTO exposes the wall-clock unattended shape and drops the legacy r
 
 test('/api pricing and vendor-quota routes are owned by the Rust front door; Node keeps one host port', () => {
   const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
-  const host = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'quota-host.js'), 'utf8');
-  assert.ok(source.includes("require('./src/routes/quota-host')"), 'server.js requires the host port');
+  const host = fs.readFileSync(path.join(ROOT, 'native', 'addon', 'src', 'quota_routes_host', 'mod.rs'), 'utf8');
+  assert.ok(source.includes('nativeBinding.quotaRoutesHost'), 'server.js requires the host port');
   assert.ok(source.includes('mountQuotaHostRoute(app,'), 'server.js still wires it');
   // The 22 public routes live in native/gateway/src/app/quota_routes.rs. Two
   // Node modules went away with them, and the seven that remain keep only the
@@ -563,7 +563,7 @@ test('/api pricing and vendor-quota routes are owned by the Rust front door; Nod
     assert.equal(/app\.(get|post|put|delete)\(/.test(text), false, `${file}.js must not register routes`);
   }
   assert.ok(host.includes('HOST_PATH'), 'the internal host port path stays in the runtime');
-  assert.ok(host.includes("'/api/__host/quota'"), 'and it is not a public path');
+  assert.ok(host.includes('"/api/__host/quota"'), 'and it is not a public path');
 });
 
 test('/api/air registers only its private host port through the Rust front door', () => {
