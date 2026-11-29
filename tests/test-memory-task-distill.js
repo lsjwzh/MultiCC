@@ -160,7 +160,7 @@ test('attribution system prompt asks for memory_candidate', () => {
 // ── evidence：交付回执 published 后触发蒸馏钩子 ─────────────────────────────
 
 test('evidence published hook fires with the correlated task binding', async t => {
-  const { createTaskShellStore } = require('../src/task-shell/store');
+  const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-evidence-hook-'));
   t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const store = createTaskShellStore(path.join(dir, 'store.sqlite'));

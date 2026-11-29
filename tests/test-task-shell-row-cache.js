@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createTaskShellStore } = require('../src/task-shell/store');
+const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 
 function storeFixture(t, file = 'shell.sqlite') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-shell-cache-'));
@@ -113,7 +113,7 @@ test('容量判定读到的是当下的事实：别的连接改了 record 表，
 
 test('热路径必须走缓存版（防止以后悄悄退回 store.list）', () => {
   const runtime = fs.readFileSync(path.join(__dirname, '..', 'src', 'task-shell', 'runtime.js'), 'utf8');
-  const taskFirst = fs.readFileSync(path.join(__dirname, '..', 'src', 'task-shell', 'task-first.js'), 'utf8');
+  const taskFirst = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'task_shell_ports', 'first.rs'), 'utf8');
   const registry = fs.readFileSync(path.join(__dirname, '..', 'src', 'workspace', 'registry.js'), 'utf8');
   // 容量判定是逐条问的（一轮 Air 快照 251 次）：退回裸 list 就是每张卡片两遍整表
   // JSON.parse，线上实测 176ms。
@@ -121,9 +121,9 @@ test('热路径必须走缓存版（防止以后悄悄退回 store.list）', () 
   assert.doesNotMatch(registry, /const list = kind => store\.list\(/);
   // listTasks 是 /api/air 每轮都要走的读投影入口。
   assert.match(runtime, /listTasks: \(\) => store\.cachedList\('task'\)/);
-  assert.match(taskFirst, /store\.cachedList\('task'\)/);
-  assert.match(taskFirst, /store\.cachedEntries\('task-first:indexed'\)/);
-  assert.doesNotMatch(taskFirst, /store\.list\('task'\)/);
+  assert.match(taskFirst, /call\(store, c"cachedList", &\[text\(f, "task"\)\?\]\)/);
+  assert.match(taskFirst, /call\(store, c"cachedEntries", &\[text\(f, "task-first:indexed"\)\?\]\)/);
+  assert.doesNotMatch(taskFirst, /call\(store, c"list",/);
 });
 
 // 收据、投递记录每轮都在写。失效信号若不分 kind，任何一笔收据都会让 10MB 的

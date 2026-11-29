@@ -2,7 +2,7 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { createTaskShellStore } = require('../src/task-shell/store');
+const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 const { createWorkspaceAdmission } = require('../src/workspace/admission');
 const { createWriterEscalation } = require('../src/workspace/writer-escalation');
 

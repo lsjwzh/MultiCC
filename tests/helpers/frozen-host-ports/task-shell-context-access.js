@@ -1,5 +1,5 @@
 'use strict';
-const { shellRecords } = require('../../../src/task-shell/history-context');
+const { shellRecords } = require('../frozen-runtime-batch19/load').load('historyContext');
 const { getNative } = require('../../../src/native/runtime');
 const fail = (code, status = 403) => Object.assign(new Error(code), { code, status });
 

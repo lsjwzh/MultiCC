@@ -699,7 +699,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       // Only one process may own writes to the test orchestration store.
       // Seed the same durable rows for both hosts between their launches.
       await stopGateway(child);
-      const { createTaskShellStore } = require('../../../src/task-shell/store');
+      const { createTaskShellStore } = require('../../../src/native/binding').taskShellPorts.store;
       const taskStore = createTaskShellStore(path.join(dataDir, 'task-shells.sqlite'));
       try {
         const legacyHash = payload => createHash('sha256').update(JSON.stringify(payload)).digest('hex');

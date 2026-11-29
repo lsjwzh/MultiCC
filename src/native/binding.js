@@ -2834,3 +2834,12 @@ exposeHostApi('secretsVault', () => getNative().secretsVaultApi({
 }));
 exposeHostApi('auxHttp', () => getNative().auxHttpApi({ http: require('node:http'), https: require('node:https') }));
 exposeHostApi('codexUsage', () => getNative().codexUsageApi(() => getTurnProgress().field));
+
+// Rust owns task-shell composition and sequencing. These ports only expose
+// existing host owners and Node-specific path/filesystem compatibility.
+exposeHostApi('taskShellPorts', () => getNative().taskShellPortsApi({
+  native: getNative(), nativeCode, context: module.exports.taskShellContext,
+  repoActor: module.exports.repoActor.defaultRepoActor, git: module.exports.gitService,
+  artifacts: module.exports.artifacts, path, existsSync: require('node:fs').existsSync,
+  clearAllNativeCliStates: record => require('../cli-switch').clearAllNativeCliStates(record),
+}));

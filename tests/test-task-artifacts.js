@@ -1,6 +1,6 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict');
-const { collectTaskArtifacts } = require('../src/task-shell/artifacts');
+const { collectTaskArtifacts } = require('../src/native/binding').taskShellPorts.artifacts;
 const { fixture } = require('./helpers/task-shell');
 const { fakeApp, mountHost } = require('./helpers/task-shell-host');
 const entry = messages => ({ task: { id: 'tsk_a', title: 'Task A' }, sessionId: 'task-a', messages });
@@ -115,7 +115,7 @@ test('a failed artifact collect is not memoized', async () => {
 test('registry task titles are readable before the shell runtime has started', t => {
   const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
   const { createTaskShellHost } = require('../src/task-shell/host');
-  const { createTaskShellStore } = require('../src/task-shell/store');
+  const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-artifact-task-title-'));
   const file = path.join(dir, 'shell.sqlite');
   const store = createTaskShellStore(file);

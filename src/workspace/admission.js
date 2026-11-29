@@ -5,11 +5,11 @@ const { randomUUID } = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const exec = promisify(execFile);
-const { createTaskShellStore } = require('../task-shell/store');
+const { createTaskShellStore } = require('../native/binding').taskShellPorts.store;
 const { createWorkspaceRegistry } = require('./registry');
 const { createWriterEscalation } = require('./writer-escalation');
 const { WORKTREE_SUBDIR } = require('../native/binding').gitService;
-const { captureCodeRevision } = require('../task-routing/code-revision');
+const { captureCodeRevision } = require('../native/binding').taskShellPorts.codeRevision;
 const { getWriterGroup, getNative } = require('../native/binding');
 const BACKPRESSURE_CODES = new Set([
   'workspace_busy',
@@ -270,7 +270,7 @@ function createWorkspaceAdmission(deps) {
       // observation this delivery's exact starting point (thin store lookup,
       // not a filesystem scan).
       permit.startCode = lastReleasedCode.get(workspace.id) || null;
-      await require('../task-shell/role-bindings').prepareRoleContext(store, descriptor, deps);
+      await require('../native/binding').taskShellPorts.roles.prepareRoleContext(store, descriptor, deps);
       // This delivery got through, so nothing is blocked behind the workspace any
       // more: the next refusal arms a fresh window.
       blockedSince.delete(descriptor.sessionId);

@@ -2,7 +2,7 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { createTaskShellStore } = require('../src/task-shell/store');
+const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 const { createWorkspaceRegistry } = require('../src/workspace/registry');
 const { createWorkspaceAdmission } = require('../src/workspace/admission');
 function fixture(t, limits = {}) {
@@ -313,7 +313,7 @@ test('final runner evidence is captured before releasing the workspace for the n
 });
 
 test('stopped-writer capture is shared by the result and barrier, while next admission observes fresh bytes', async t => {
-  const { captureCodeRevision } = require('../src/task-routing/code-revision');
+  const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
   const calls = [];
   let hold, release;
   const f = await hostFixture(t, { captureCodeRevision: async cwd => {
@@ -366,7 +366,7 @@ test('stopped-writer capture is shared by the result and barrier, while next adm
 });
 
 test('forced cancellation without a finalizer still drains with one stopped-writer observation', async t => {
-  const { captureCodeRevision } = require('../src/task-routing/code-revision');
+  const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
   let captures = 0;
   const f = await hostFixture(t, { captureCodeRevision: cwd => { captures++; return captureCodeRevision(cwd); } });
   const d = f.descriptor('cancel'), guard = await f.host.beforeDeliver(d);
@@ -381,7 +381,7 @@ test('forced cancellation without a finalizer still drains with one stopped-writ
 });
 
 test('a writer becoming live during observation retains the lease and requires a fresh capture', async t => {
-  const { captureCodeRevision } = require('../src/task-routing/code-revision');
+  const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
   let captures = 0, entered, finish;
   const waiting = new Promise(resolve => { entered = resolve; });
   const held = new Promise(resolve => { finish = resolve; });
@@ -407,7 +407,7 @@ test('a writer becoming live during observation retains the lease and requires a
 });
 
 for (const kind of ['session', 'stream']) test(`${kind} reactivation during observation retains the lease and writes no evidence`, async t => {
-  const { captureCodeRevision } = require('../src/task-routing/code-revision');
+  const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
   let captures = 0, entered, finish;
   const waiting = new Promise(resolve => { entered = resolve; });
   const held = new Promise(resolve => { finish = resolve; });
@@ -434,7 +434,7 @@ for (const kind of ['session', 'stream']) test(`${kind} reactivation during obse
 });
 
 for (const kind of ['session', 'background', 'stream']) test(`a transient ${kind} activity during capture invalidates the SQLite fence`, async t => {
-  const { captureCodeRevision } = require('../src/task-routing/code-revision');
+  const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
   let captures = 0, entered, finish;
   const waiting = new Promise(resolve => { entered = resolve; });
   const held = new Promise(resolve => { finish = resolve; });
@@ -460,7 +460,7 @@ for (const kind of ['session', 'background', 'stream']) test(`a transient ${kind
 });
 
 test('a separately registered writer blocks actual release before any background event arrives', async t => {
-  const { captureCodeRevision } = require('../src/task-routing/code-revision');
+  const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
   let captures = 0, entered, finish;
   const waiting = new Promise(resolve => { entered = resolve; });
   const held = new Promise(resolve => { finish = resolve; });
@@ -502,11 +502,25 @@ test('a session process is leased before it writes and remains leased until clos
   f.deps.log = event => { if (event === 'workspace_release_retained') retained(); };
   const writer = f.host.acquireProcessWriter(f.record.id);
   const marker = path.join(f.record.worktreePath, 'written-before-notification');
-  const child = spawn(process.execPath, ['-e', "require('node:fs').writeFileSync(process.argv[1], 'written'); process.stdin.once('data', () => process.exit(0)); process.stdin.resume();", marker],
-    { stdio: ['pipe', 'ignore', 'ignore'] });
+  const child = spawn(process.execPath, ['-e', "require('node:fs').writeFileSync(process.argv[1], 'written'); process.stdin.once('data', () => process.exit(0)); process.stdin.resume(); process.send('written');", marker],
+    { stdio: ['pipe', 'ignore', 'pipe', 'ipc'] });
+  let childError = '';
+  child.stderr.on('data', chunk => { childError += chunk; });
   t.after(() => { if (child.exitCode === null && !child.killed) child.kill(); });
   const exited = new Promise(resolve => child.once('close', () => { f.host.finishProcessWriter(f.record.id, writer); resolve(); }));
-  for (let i = 0; i < 200 && !fs.existsSync(marker); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  // Process startup is not the lease contract: wait for the actual write, and
+  // surface early failures instead of racing a fixed two-second polling loop.
+  await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => finish(new Error('writer did not become ready: ' + childError)), 120_000);
+    const failed = code => finish(new Error(`writer exited before readiness (${code}): ${childError}`));
+    const ready = message => { if (message === 'written') finish(); };
+    function finish(error) {
+      clearTimeout(timeout);
+      child.off('error', finish); child.off('exit', failed); child.off('message', ready);
+      if (error) reject(error); else resolve();
+    }
+    child.once('error', finish); child.once('exit', failed); child.on('message', ready);
+  });
   assert.equal(fs.existsSync(marker), true);
   f.host.settled(f.record.id, { status: 'cancelled' });
   await held;
@@ -560,7 +574,7 @@ test('a failed process-lease release is retried before the workspace is freed', 
 });
 
 test('a failed writer fence update retains the lease until the update is retried', async t => {
-  const { captureCodeRevision } = require('../src/task-routing/code-revision');
+  const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
   let captures = 0, entered, finish;
   const waiting = new Promise(resolve => { entered = resolve; });
   const held = new Promise(resolve => { finish = resolve; });
@@ -624,7 +638,7 @@ test('a previously persisted result gains a barrier even when no new finalizer a
 });
 
 test('failed run-result persistence keeps the lease and retries with a fresh stopped-writer capture', async t => {
-  const { captureCodeRevision } = require('../src/task-routing/code-revision');
+  const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
   let captures = 0, failed;
   const retained = new Promise(resolve => { failed = resolve; });
   const f = await hostFixture(t, { captureCodeRevision: cwd => { captures++; return captureCodeRevision(cwd); } });
@@ -712,7 +726,7 @@ test('a lease release write failure rolls back the result and barrier', async t 
 });
 
 test('a writer detected after result preparation rolls back evidence and release', async t => {
-  const { captureCodeRevision } = require('../src/task-routing/code-revision');
+  const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
   let calls = 0, captures = 0, f, retained;
   const stopped = new Promise(resolve => { retained = resolve; });
   f = await hostFixture(t, { captureCodeRevision: async cwd => {

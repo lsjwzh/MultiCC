@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { buildTaskIndex, collectTaskIndex } = require('../src/task-shell/task-index');
+const { buildTaskIndex, collectTaskIndex } = require('../src/native/binding').taskShellPorts.index;
 const { fakeApp, mountHost } = require('./helpers/task-shell-host');
 
 function message(id, taskId, extra = {}) {

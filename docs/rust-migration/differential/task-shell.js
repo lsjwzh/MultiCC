@@ -344,7 +344,7 @@ process.stdin.resume();
 const express = require(require.resolve('express', { paths: [REPO] }));
 const world = require(path.join(REPO, 'tests/helpers/task-shell-scripted-world'));
 const { mountTaskShellHostRoute } = require(path.join(REPO, 'src/task-shell/host'));
-const { createArtifactsMemo } = require(path.join(REPO, 'src/task-shell/artifacts'));
+const { createArtifactsMemo } = require(path.join(REPO, 'src/native/binding')).taskShellPorts.artifacts;
 
 const worldPath = process.env.STUB_WORLD;
 const effectsPath = process.env.STUB_EFFECTS;

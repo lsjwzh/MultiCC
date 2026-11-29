@@ -1,7 +1,7 @@
 'use strict';
 
 const { hash } = require('../native/binding').taskShellContext;
-const { historySnapshot } = require('./history-context');
+const { historySnapshot } = require('../native/binding').taskShellPorts.historyContext;
 
 const fail = (code, message = code, status = 409) => Object.assign(new Error(message), { code, status });
 const safeCode = error => /^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(String(error?.code || ''))

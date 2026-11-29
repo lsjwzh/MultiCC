@@ -553,6 +553,14 @@
         {
           "file": "native/core/src/task_store.rs",
           "anchor": "pub struct TaskStore {"
+        },
+        {
+          "file": "native/addon/src/task_shell_ports/store.rs",
+          "anchor": "c\"RustTaskStore\""
+        },
+        {
+          "file": "native/addon/src/task_shell_ports/roles.rs",
+          "anchor": "task-role:native-archive"
         }
       ],
       "rationale": "Canonical task-shell bindings, immutable context snapshots, indexed receipts and per-kind row cache are owned by the Rust task store.",
@@ -701,6 +709,27 @@
         {
           "file": "native/addon/src/app_paths.rs",
           "anchor": "&[\"catalogs\", \"cli-efforts.json\"]"
+        }
+      ]
+    },
+    {
+      "id": "task-shell-execution-metadata",
+      "classification": "migration-required",
+      "owner": "Rust task shell compatibility ports",
+      "rationale": "Role activation and workspace separation/rebinding update the existing execution records through their durable persistence owner; retired worktrees and native handles remain recoverable.",
+      "migrationStrategy": "Keep the current records persistence port and workspace permit; once that execution owner is fully native, remove the N-API port without changing the record schema.",
+      "sources": [
+        {
+          "file": "native/addon/src/task_shell_ports/roles.rs",
+          "anchor": "task-role.activate"
+        },
+        {
+          "file": "native/addon/src/task_shell_ports/workspace.rs",
+          "anchor": "task-shell.workspace-migration"
+        },
+        {
+          "file": "native/addon/src/task_shell_ports/transfer.rs",
+          "anchor": "workspace.separation-transfer"
         }
       ]
     }

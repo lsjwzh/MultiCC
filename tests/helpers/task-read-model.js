@@ -45,7 +45,7 @@ function initialize(db, tasks, { indexed = true, journal = 'WAL' } = {}) {
 }
 
 function cachedNodeModel(file) {
-  const { createTaskShellStore } = require('../../src/task-shell/store');
+  const { createTaskShellStore } = require('../../src/native/binding').taskShellPorts.store;
   const store = createTaskShellStore(file), index = createAirReadIndex();
   const Probe = require('../../src/sqlite/driver').databaseConstructor(), probe = new Probe(':memory:');
   const sqlite = probe.prepare('SELECT sqlite_version() AS version').get().version; probe.close();
@@ -67,7 +67,7 @@ module.exports = { project, oracle, fixtures, initialize, cachedNodeModel };
 // Benchmark oracle only: give Node the same explicit input-reuse/partial-update
 // opportunity as Rust. Production business code must not import this helper.
 function reusingNodeModel(file) {
-  const { createTaskShellStore } = require('../../src/task-shell/store');
+  const { createTaskShellStore } = require('../../src/native/binding').taskShellPorts.store;
   const store = createTaskShellStore(file), index = createAirReadIndex();
   const Probe = require('../../src/sqlite/driver').databaseConstructor(), probe = new Probe(':memory:');
   const sqlite = probe.prepare('SELECT sqlite_version() AS version').get().version; probe.close();

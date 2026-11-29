@@ -16,7 +16,7 @@
 // native/gateway/tests/task_shell.rs and docs/rust-migration/differential/task-shell.js.
 const assert = require('node:assert/strict');
 const { mountTaskShellHostRoute, HOST_PATH } = require('../../src/task-shell/host');
-const { createArtifactsMemo } = require('../../src/task-shell/artifacts');
+const { createArtifactsMemo } = require('../../src/native/binding').taskShellPorts.artifacts;
 
 function fakeApp() {
   const routes = new Map();

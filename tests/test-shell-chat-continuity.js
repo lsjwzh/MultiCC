@@ -3,8 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { fixture } = require('./helpers/task-shell');
-const { handoffSnapshot, contextPage } = require('../src/task-shell/history-context');
-const { clearShellHistory, shellHistoryPage, watchShellHistory } = require('../src/task-shell/chat-history');
+const { handoffSnapshot, contextPage } = require('../src/native/binding').taskShellPorts.historyContext;
+const { clearShellHistory, shellHistoryPage, watchShellHistory } = require('../src/native/binding').taskShellPorts.history;
 const { createShellView } = require('../public/chat-shell-entry');
 
 test('X1 executes in B, classifies to C despite partial failure, then continues C with X1 evidence', async t => {

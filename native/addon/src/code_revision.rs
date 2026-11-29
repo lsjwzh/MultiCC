@@ -104,3 +104,36 @@ impl Task for WholeRevisionObservation {
 pub fn observe_code_revision(cwd: String) -> AsyncTask<WholeRevisionObservation> {
     AsyncTask::new(WholeRevisionObservation { cwd })
 }
+
+pub struct CodePathObservation {
+    operation: String,
+    path: String,
+    depth: f64,
+}
+impl Task for CodePathObservation {
+    type Output = String;
+    type JsValue = String;
+    fn compute(&mut self) -> Result<String> {
+        Ok(multicc_core::code_revision::observe_path(
+            &self.operation,
+            Path::new(&self.path),
+            self.depth,
+        )
+        .to_string())
+    }
+    fn resolve(&mut self, _: Env, value: String) -> Result<String> {
+        Ok(value)
+    }
+}
+#[napi]
+pub fn task_shell_code_path(
+    operation: String,
+    path: String,
+    depth: f64,
+) -> AsyncTask<CodePathObservation> {
+    AsyncTask::new(CodePathObservation {
+        operation,
+        path,
+        depth,
+    })
+}

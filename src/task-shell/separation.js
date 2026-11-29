@@ -1,7 +1,7 @@
 'use strict';
 const { directoryAtCapacity } = require('../native/binding').taskShellCapacity;
 const { hash } = require('../native/binding').taskShellContext;
-const { handoffSnapshot } = require('./history-context');
+const { handoffSnapshot } = require('../native/binding').taskShellPorts.historyContext;
 const fail = (code, message = code, status = 409) => Object.assign(new Error(message), { code, status });
 const safeErrorCode = error => /^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(String(error?.code || ''))
   ? String(error.code) : 'separation_failed';

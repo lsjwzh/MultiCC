@@ -71,6 +71,7 @@ const RUNTIME_SMOKE_SCRIPT = "const D=require('./src/sqlite/driver').databaseCon
   + "const c=require('./src/native/binding').getNative();"
   + "if(c.cprProtocolVersion?.()!==1||typeof c.cprCreateExchange!=='function')throw Error('Rust CPR module required');"
   + "if(['bridgeConfigApi','wechatBridgeApi','feishuBridgeApi','chatPlatformBridgeApi'].some(k=>typeof c[k]!=='function'))throw Error('Rust messaging bridges required');"
+  + "if(['taskShellPortsApi','taskShellCodePath'].some(k=>typeof c[k]!=='function'))throw Error('Rust task shell ports required');"
   + "const db=new D(':memory:');if(db.backend!=='rust')throw Error('Rust SQLite required');"
   + "db.exec('CREATE TABLE t(x); CREATE VIRTUAL TABLE f USING fts5(x)');"
   + "db.transaction(()=>db.prepare('INSERT INTO t VALUES(?)').run('rust'))();"

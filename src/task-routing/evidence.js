@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { createTaskFactsRepository } = require('../native/binding');
-const { observeCodeRevision, captureCodeRevision } = require('./code-revision');
+const { observeCodeRevision, captureCodeRevision } = require('../native/binding').taskShellPorts.codeRevision;
 const { defaultRepoActor } = require('../native/binding').repoActor;
 const fail = code => Object.assign(new Error(code), { code });
 const key = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');

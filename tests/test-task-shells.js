@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createTaskShellStore } = require('../src/task-shell/store');
+const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 const { createTaskShellRuntime } = require('../src/task-shell/runtime');
 const { MAX_TASKS_PER_DIRECTORY, directoryTaskCount } = require('../src/native/binding').taskShellCapacity;
 const { renderLazyContextPrompt, snapshotHistory, verifySnapshot, hash } = require('../src/native/binding').taskShellContext;
@@ -948,7 +948,7 @@ test('cold-cache taskContextSnapshot and handoffCheckpoint read tail from disk w
 });
 
 test('contextSnapshots preserves exact hash and counts while skipping unrelated records', async t => {
-  const { shellRecords, historySnapshot } = require('../src/task-shell/history-context');
+  const { shellRecords, historySnapshot } = require('../src/native/binding').taskShellPorts.historyContext;
   const f = fixture(t);
   const t1 = await f.runtime.send(f.a.id, input('c1', null, { newTask: true }));
   const hist = [];

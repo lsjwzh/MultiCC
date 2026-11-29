@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createSessionWorkHost, createSessionWorkScheduler, createProductionQuestionHost, createProductionWorkHost } = require('../src/session-work');
-const { createShellWorkspaceHost } = require('../src/task-shell/workspace');
+const { createShellWorkspaceHost } = require('../src/native/binding').taskShellPorts.workspace;
 const { createOrchestrationSqliteStore } = require('../src/native/binding').orchestrationSqlite;
 const { createTestChatHub } = require('./helpers/native-chat-hub');
 

@@ -4,7 +4,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
-const { defaultRepoActor } = require('../../src/repo-actor');
+const { defaultRepoActor } = require('../../src/native/binding').repoActor;
 const digest = value => createHash('sha256').update(value).digest('hex');
 
 // Read actual tracked/untracked bytes without staging, committing, or following

@@ -1230,7 +1230,7 @@ test('storage uses the Rust driver; the npm addon remains a development oracle',
   assert.match(driver, /RustDatabase/);
   assert.match(driver, /ccSwitchDatabaseApi/);
   assert.doesNotMatch(driver, /require\('node:sqlite'\)/);
-  for (const file of ['src/task-shell/store.js',
+  for (const file of ['native/addon/src/task_shell_ports/store.rs',
     'src/native/binding.js']) {
     const source = fs.readFileSync(path.join(root, file), 'utf8');
     // task-shell 仓储迁移后不再经 JS 打开 SQLite：整个 store 由原生

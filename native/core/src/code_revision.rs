@@ -1,5 +1,7 @@
 //! Content observation runs as one native job, not per-file libuv round trips.
 //! Every capture reads fresh bytes; no timestamp cache can mint a stale revision.
+mod path_observation;
+pub use path_observation::observe_path;
 use ring::digest::{digest, Context, SHA256};
 use std::{
     collections::{HashMap, HashSet},

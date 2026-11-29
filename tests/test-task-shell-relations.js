@@ -8,7 +8,7 @@ const { createTaskGraphRoutes } = require('../src/routes/task-graph');
 
 
 function setup(t) {
-  const store = require('../src/task-shell/store').createTaskShellStore(':memory:');
+  const store = require('../src/native/binding').taskShellPorts.store.createTaskShellStore(':memory:');
   t.after(() => store.close());
   store.set('shell', 'sh_1', { id: 'sh_1', dirId: 'dir_1', sourceSessionId: 'conv-1' });
   for (const id of ['tsk_a', 'tsk_b', 'tsk_c']) {

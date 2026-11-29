@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { createTaskFactsRepository } = require('../../src/task-routing/facts');
-const { observeCodeRevision, captureCodeRevision } = require('../../src/task-routing/code-revision');
+const { observeCodeRevision, captureCodeRevision } = require('./frozen-runtime-batch19/load').load('codeRevision');
 const { defaultRepoActor } = require('../../src/repo-actor');
 const fail = code => Object.assign(new Error(code), { code });
 const key = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');

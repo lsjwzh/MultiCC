@@ -4,11 +4,11 @@ const { execFile } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { promisify } = require('node:util');
 const execFileAsync = promisify(execFile);
-const { createTaskShellStore } = require('./store');
+const { createTaskShellStore } = require('../native/binding').taskShellPorts.store;
 const { createTaskShellRuntime, failure, cleanError } = require('./runtime');
 const { getNative } = require('../native/binding');
-const { createArtifactsMemo, collectTaskArtifacts, artifactFileExists } = require('./artifacts');
-const { clearShellHistory, shellHistoryPage, watchShellHistory } = require('./chat-history');
+const { createArtifactsMemo, collectTaskArtifacts, artifactFileExists } = require('../native/binding').taskShellPorts.artifacts;
+const { clearShellHistory, shellHistoryPage, watchShellHistory } = require('../native/binding').taskShellPorts.history;
 const { createAttributionSettingsFromEnv } = require('../native/binding').taskDomainHost;
 const { isTerminalLetter } = require('../native/binding').classifyVocab;
 
@@ -16,12 +16,12 @@ function createTaskShellHost(deps) {
   let runtime, store, candidates, transfer;
   // Built on first use: the transfer needs the same durable record map the rest
   // of the host writes through, which is only reachable after composition.
-  const separationTransfer = () => (transfer = transfer || require('../workspace/separation-transfer').createSeparationTransfer({
+  const separationTransfer = () => (transfer = transfer || require('../native/binding').taskShellPorts.transfer.createSeparationTransfer({
     records: deps.records, directories: deps.directories,
     persistence: { mutate: (source, fn) => deps.persistRecords(source, fn) },
     log: deps.log || console,
   }));
-  const workspace = require('./workspace').createShellWorkspaceHost(deps);
+  const workspace = require('../native/binding').taskShellPorts.workspace.createShellWorkspaceHost(deps);
   // Automatic attribution (P2) is a host policy switch, not a per-call flag:
   // it lives with the other host settings so a restart can neither widen nor
   // narrow it by accident. The host owns it because it is the only layer that
@@ -301,7 +301,7 @@ function createTaskShellHost(deps) {
     const tasks = runtime.listTasks().filter(task => scope.sessionIds.includes(task.sessionId));
     const shell = store.get('shell', id) || {};
     const currentTarget = shell.currentTaskId || shell.defaultTaskId || null;
-    return require('./task-index').collectTaskIndex(scope, deps.displayHistory || deps.loadHistory, deps.getChatState, {
+    return require('../native/binding').taskShellPorts.index.collectTaskIndex(scope, deps.displayHistory || deps.loadHistory, deps.getChatState, {
       tasks,
       codeFor: deps.taskShortCode,
       isTarget: taskId => currentTarget === taskId,

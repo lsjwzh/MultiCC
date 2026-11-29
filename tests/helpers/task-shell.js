@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createTaskShellStore } = require('../../src/task-shell/store');
+const { createTaskShellStore } = require('../../src/native/binding').taskShellPorts.store;
 const { createTaskShellRuntime } = require('../../src/task-shell/runtime');
 function fixture(t, extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-shell-test-'));

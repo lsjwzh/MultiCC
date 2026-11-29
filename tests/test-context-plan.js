@@ -228,7 +228,7 @@ test('managed execution helper prepares at actual turn, commits only successful 
 });
 
 test('separation injects only the imported exchange but explicit reads reach the source archive', async t => {
-  const { handoffSnapshot } = require('../src/task-shell/history-context');
+  const { handoffSnapshot } = require('../src/native/binding').taskShellPorts.historyContext;
   const f = fixture(t), source = await delivery(f, 'source');
   f.histories.set(source.sessionId, [
     { id: 'u-old', role: 'user', taskId: source.taskId, turnId: 'old', content: 'PRIVATE old task requirement' },
@@ -257,7 +257,7 @@ test('separation injects only the imported exchange but explicit reads reach the
 });
 
 test('oversized imported history remains parseable, verifiable and expandable with honest truncation', () => {
-  const { historySnapshot } = require('../src/task-shell/history-context');
+  const { historySnapshot } = require('../src/native/binding').taskShellPorts.historyContext;
   const { boundedSnapshot } = require('../src/task-shell/context-plan');
   const { verifySnapshot } = require('../src/native/binding').taskShellContext;
   const original = historySnapshot('task', [
@@ -574,7 +574,7 @@ test('受管上下文保留宿主异常和回执身份，重建失败后仍可�
 
 test('显式历史读取与冻结入口的端口顺序、记录和拒绝结果一致', () => {
   const old = require('./helpers/frozen-host-ports/task-shell-context-access').relatedHistory;
-  const current = require('../src/task-shell/history-context').relatedHistory;
+  const current = require('../src/native/binding').taskShellPorts.historyContext.relatedHistory;
   function run(read, mode) {
     const calls = [], record = { id: 'm', taskId: 't', content: { opaque: true }, ts: 1 };
     const target = { id: 't', sessionId: 's', historySessionIds: ['s'], refs: [{ sessionId: 's' }] };

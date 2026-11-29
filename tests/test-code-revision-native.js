@@ -5,8 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { defaultRepoActor } = require('../src/repo-actor');
-const current = require('../src/task-routing/code-revision');
+const { defaultRepoActor } = require('../src/native/binding').repoActor;
+const current = require('../src/native/binding').taskShellPorts.codeRevision;
 const legacy = require('./helpers/legacy-code-revision');
 const { getNative } = require('../src/native/binding');
 

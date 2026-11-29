@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { fixture } = require('./helpers/task-shell');
-const { createTaskShellStore } = require('../src/task-shell/store');
+const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 const { databaseConstructor } = require('../src/sqlite/driver');
 
 // v1 旧库：没有引用列。打开时迁移补齐，删除只按引用列索引找行。

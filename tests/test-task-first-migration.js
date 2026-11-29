@@ -3,8 +3,8 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path');
 const { fixture } = require('./helpers/task-shell');
 const { createTaskShellRuntime } = require('../src/task-shell/runtime');
-const { createShellWorkspaceHost } = require('../src/task-shell/workspace');
-const { createTaskFirstMigration } = require('../src/task-shell/task-first');
+const { createShellWorkspaceHost } = require('../src/native/binding').taskShellPorts.workspace;
+const { createTaskFirstMigration } = require('../src/native/binding').taskShellPorts.first;
 const { openBoardStore } = require('../src/native/binding').taskBoardStore;
 const { taskDomainAsync } = require('../src/native/binding').taskDomainHost;
 
@@ -304,5 +304,5 @@ test('migrate asks the resident board once per batch instead of once per task', 
 
 require('node:test')('67f54869 differential: task-shell/task-first', async () => {
   const { compare } = require('./helpers/compare-leaf-hosts');
-  await compare('task-shell/task-first.js', api => runDifferential('batch', api.createTaskFirstMigration));
+  await compare('task-shell/task-first.js', api => runDifferential('batch', api.createTaskFirstMigration), require('../src/native/binding').taskShellPorts.first);
 });

@@ -8,7 +8,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { Worker } = require('node:worker_threads');
-const current = require('../src/task-routing/code-revision');
+const current = require('../src/native/binding').taskShellPorts.codeRevision;
 const legacy = require('../tests/helpers/legacy-code-revision');
 const identity = { name: 'MultiCC Test', email: 'test@multicc.invalid' };
 

@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict');
 const { fixture } = require('./helpers/task-shell');
-const { createRoleBindings, prepareRoleContext } = require('../src/task-shell/role-bindings');
+const { createRoleBindings, prepareRoleContext } = require('../src/native/binding').taskShellPorts.roles;
 
 async function setup(t) {
   const f = fixture(t, { getDirectory: id => ({ id, rolePrompt: 'project role' }), unifiedAdmission: true });

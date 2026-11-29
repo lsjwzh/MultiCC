@@ -1,0 +1,27 @@
+{
+  "baseline": "8ca4c88905c52d6c67a7535ee9724711b5d2404e",
+  "sources": {
+    "src/workspace/separation-transfer.js": "308f5ced1692214e215ad4da3198cb14a5fc3e44087b0d503dc817d6cbb82ae5",
+    "src/task-shell/artifacts.js": "a8ff7e1425236650c11efb7b50efbdab096ac92167e5358602f091e03bcb9333",
+    "src/task-shell/task-first.js": "0648c7e2ee49aea51f75302479b59de32fa59bc5a5270eae253fcb4aea6766db",
+    "src/task-shell/chat-history.js": "822be51a27e6ffcd6e7358dd8d0cc3bfe2168c00123fe5127da8374f6294fdbe",
+    "src/task-routing/code-revision.js": "9994d8932afdfb27aa8c78d93aa2ecea9b68edfd417616eb2e0dc80116472c43",
+    "src/task-shell/history-context.js": "aada898ded7c1465baa3aba1f27fc7a093c942a9e495f869d9980765689e81e7",
+    "src/task-shell/role-bindings.js": "8a08415029a3a43cf423bad80b3dc2fe1a20ffb0cafc18fd628585df9385d665",
+    "src/task-shell/workspace.js": "960db908df2ee03504ce941e6754714a566d63b103efb021e7f6ad32cc31fd51",
+    "src/task-shell/store.js": "f538172570632d3b5a1c74171cd74862fd0355e61d8dcf4f42046a2e66be6db8",
+    "src/task-shell/task-index.js": "ff9ef0cc9bcdcbf125f60414877f94166eda3ef443e65cf9c95c9d1c1f2286bd"
+  },
+  "apis": {
+    "src/workspace/separation-transfer.js": "transfer",
+    "src/task-shell/artifacts.js": "artifacts",
+    "src/task-shell/task-first.js": "first",
+    "src/task-shell/chat-history.js": "history",
+    "src/task-routing/code-revision.js": "codeRevision",
+    "src/task-shell/history-context.js": "historyContext",
+    "src/task-shell/role-bindings.js": "roles",
+    "src/task-shell/workspace.js": "workspace",
+    "src/task-shell/store.js": "store",
+    "src/task-shell/task-index.js": "index"
+  }
+}

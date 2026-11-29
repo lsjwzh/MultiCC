@@ -5,7 +5,7 @@ const { randomUUID } = require('node:crypto');
 const {
   estimateTokens, snapshotHistory, renderSnapshots, hash,
 } = require('../native/binding').taskShellContext;
-const { relatedHistory, shellRecords, historySnapshot, handoffSnapshot, contextPage, pageSnapshots } = require('./history-context');
+const { relatedHistory, shellRecords, historySnapshot, handoffSnapshot, contextPage, pageSnapshots } = require('../native/binding').taskShellPorts.historyContext;
 const { getNative } = require('../native/binding');
 
 function failure(code, message = code, status = 409) {
@@ -35,7 +35,7 @@ function createTaskShellRuntime(ports) {
       `Task limit reached (${MAX_TASKS_PER_DIRECTORY} tasks/project)`, 409);
   }
   const flights = new Map();
-  const roles = require('./role-bindings').createRoleBindings(store, { getRecord, getDirectory: ports.getDirectory, assertWritable });
+  const roles = require('../native/binding').taskShellPorts.roles.createRoleBindings(store, { getRecord, getDirectory: ports.getDirectory, assertWritable });
   // Keep port reads live: host/tests may replace a callback after construction.
   const capacityPorts = Object.assign(Object.create(ports), { ensureTaskSlot });
   const taskActions = require('./task-actions').createTaskActions({ store, getRecord, getTask, getHistory, getExecution, createExecution, indexTask, ports: capacityPorts, shell, open, chatScope });
@@ -44,7 +44,7 @@ function createTaskShellRuntime(ports) {
     getExecution, createExecution, indexTask, ports, ownerOf: taskActions.ownerOf, roles, hasCapacity });
   const relations = require('../native/binding').getTaskRelations().createTaskRelations({ store, taskTitle: id => store.get('task', id)?.title || null,
     onChanged: id => ports.onRelationChanged?.(id) });
-  const taskFirst = require('./task-first').createTaskFirstMigration({ store, open, adopt, roles, indexTask, ports });
+  const taskFirst = require('../native/binding').taskShellPorts.first.createTaskFirstMigration({ store, open, adopt, roles, indexTask, ports });
   const launching = new Set();
   const maxConcurrent = Number.isInteger(ports.maxConcurrent) && ports.maxConcurrent > 0 ? ports.maxConcurrent : 4;
   async function checkCapacity(task) {

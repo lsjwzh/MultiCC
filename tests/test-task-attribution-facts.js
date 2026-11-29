@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createTaskShellStore } = require('../src/task-shell/store');
+const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 const { createTaskFactsRepository } = require('../src/task-routing/facts');
 
 const definition = () => ({id:'p1',runId:'r1',attemptId:'a1',sourceTaskId:'A',targetTaskId:'B'});

@@ -13,7 +13,7 @@ async function host() {
   const express = require('express');
   const fromSource = require('node:module').createRequire(path.join(process.env.AIR_BENCH_ROOT || path.resolve(__dirname, '..'), 'server.js'));
   const binding = fromSource('./src/native/binding');
-  const { createTaskShellStore } = fromSource('./src/task-shell/store');
+  const { createTaskShellStore } = binding.taskShellPorts.store;
   const { createTaskActions } = fromSource('./src/task-shell/task-actions');
   const app = express();
   app.locals.auth = binding.authSecurity.createAuthSecurity({ secret: process.env.ACCESS_TOKEN });
@@ -38,7 +38,7 @@ async function host() {
   const board = binding.taskBoardStore.openBoardStore({ raw: { schemaVersion: 2, revision: 1, tasks,
     modules: {}, taskGroups: {}, deletedTaskIds: [] } }).board;
   const actions = createTaskActions({ store, getRecord: id => records.get(id), getTask: id => board.tasks[id], ports: {}, shell: sid => store.get('shell', sid), open: sid => store.get('shell', sid) });
-  const migration = fromSource('./src/task-shell/task-first').createTaskFirstMigration({
+  const migration = binding.taskShellPorts.first.createTaskFirstMigration({
     store, ports: { getDirectory: () => ({ id: 'repo' }),
       deletedAmong: ids => binding.taskDomainHost.taskDomainAsync({ op: 'deletedAmong', board, ids }) },
   });

@@ -11,7 +11,7 @@ const { spawn, execFileSync } = require('node:child_process');
 const WebSocket = require('ws');
 const { createPaths, assertTestDir } = require('../src/paths');
 const { readJson } = require('../src/native/binding').stateStore;
-const { createTaskShellStore } = require('../src/task-shell/store');
+const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-shell-isolated-'));
 const dataDir = assertTestDir(path.join(root, 'data'));

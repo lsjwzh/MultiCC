@@ -2,9 +2,9 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { createTaskShellStore } = require('../src/task-shell/store');
+const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 const { createDeliveryEvidence } = require('../src/task-routing/evidence');
-const { captureCodeRevision } = require('../src/task-routing/code-revision');
+const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
 const { gitMergeBack } = require('../src/git/service');
 const { deliveryView } = require('../src/task-routing/delivery-view');
 

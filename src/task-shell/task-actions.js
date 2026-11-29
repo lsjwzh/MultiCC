@@ -1,7 +1,7 @@
 'use strict';
 
 const { hash } = require('../native/binding').taskShellContext;
-const { historySnapshot, shellRecords } = require('./history-context');
+const { historySnapshot, shellRecords } = require('../native/binding').taskShellPorts.historyContext;
 const { getNative } = require('../native/binding');
 const { directoryAtCapacity } = require('../native/binding').taskShellCapacity;
 const fail = (code, message = code, status = 409) => Object.assign(new Error(message), { code, status });

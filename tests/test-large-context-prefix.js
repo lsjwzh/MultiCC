@@ -15,7 +15,7 @@ const { fixture: shellFixture } = require('./helpers/task-shell');
 const { createFolderMemoryService } = require('../src/native/binding').folderMemoryService;
 const { readMemoryFolder } = require('../src/native/binding').curatedMemoryStore;
 const { estimateTokens, verifySnapshot } = require('../src/native/binding').taskShellContext;
-const { historySnapshot } = require('../src/task-shell/history-context');
+const { historySnapshot } = require('../src/native/binding').taskShellPorts.historyContext;
 const { boundedSnapshot, boundedHandoff } = require('../src/task-shell/context-plan');
 const { prepareManagedContext } = require('../src/native/binding').managedContext;
 const {

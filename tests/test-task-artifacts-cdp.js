@@ -2,7 +2,7 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
 const { withCdpHarness, findChromeBinary } = require('./helpers/cdp-harness');
-const { collectTaskArtifacts } = require('../src/task-shell/artifacts');
+const { collectTaskArtifacts } = require('../src/native/binding').taskShellPorts.artifacts;
 
 test('artifact sidebar: real page, scoped links, dedupe, search, copy, persistence, refresh failure and mobile', async t => {
   if (!findChromeBinary()) return t.skip('Chrome required');

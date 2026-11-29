@@ -8,7 +8,7 @@ const { execFileSync } = require('node:child_process');
 const { fixture } = require('./helpers/task-shell');
 const { createTaskShellRuntime } = require('../src/task-shell/runtime');
 const { fakeApp, mountHost } = require('./helpers/task-shell-host');
-const { createShellWorkspaceHost, sharedWorkspace } = require('../src/task-shell/workspace');
+const { createShellWorkspaceHost, sharedWorkspace } = require('../src/native/binding').taskShellPorts.workspace;
 const { verifySnapshot } = require('../src/native/binding').taskShellContext;
 const { createTaskShellHost } = require('../src/task-shell/host');
 
