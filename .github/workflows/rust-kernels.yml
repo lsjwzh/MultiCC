@@ -62,11 +62,6 @@ jobs:
       - name: 测试 CDP 网关
         shell: bash
         run: cargo test --locked --manifest-path native/Cargo.toml -p multicc-cdpd
-      # Rust 前门（native/gateway）：三个平台的启动入口都经它启动 node，集成测试全平台跑。
-      - name: 测试 Rust 前门
-        timeout-minutes: 15
-        shell: bash
-        run: cargo test --locked --manifest-path native/Cargo.toml -p multicc-gateway --no-fail-fast
       # `--no-node` 冒烟：前门在 PATH 里没有任何 node 的前提下启动，Rust 自有路由 200、
       # 落 Node 的路由 503 node_runtime_absent、SIGTERM 退出 0（docs/gateway.md §8.1）。
       # Windows 没有 SIGTERM / 退出码 0 语义（Git Bash 的 kill 走 TerminateProcess），
@@ -150,6 +145,16 @@ jobs:
           [ -n "${gateway:-}" ] && [ -f "$gateway" ] || { echo '::error::missing orchestration owner binary'; exit 1; }
           export MULTICC_TEST_ORCHESTRATION_OWNER="$gateway"
           node --test --test-name-pattern='experimental (isolated owner|owner shares)|owner death' tests/test-orchestration-sqlite-mixed-driver-race.js
+
+      # Rust 前门（native/gateway）：三个平台的启动入口都经它启动 node，集成测试全平台跑；
+      # 放在原生 addon 构建之后，让 ws_chat 等 Node 桥接夹具可直接加载本轮产物。
+      - name: 测试 Rust 前门
+        timeout-minutes: 15
+        shell: bash
+        env:
+          MULTICC_RUST_PREBUILT_DIR: ${{ runner.temp }}/multicc-rust-prebuilt
+          CARGO_TARGET_DIR: ${{ github.workspace }}/native/target
+        run: cargo test --locked --manifest-path native/Cargo.toml -p multicc-gateway --no-fail-fast
 
       - name: 验证无 AVX 和无 AVX2 的 Linux CPU
         if: runner.os == 'Linux'
