@@ -1973,7 +1973,7 @@ Future<void> confirmMergeWorktree(
 ) async {
   final ok = await showDialog<bool>(
     context: context,
-    builder: (_) => AlertDialog(
+    builder: (dialogContext) => AlertDialog(
       backgroundColor: const Color(0xFFffffff),
       title: Text(
         t('mergeTitle'),
@@ -1985,14 +1985,14 @@ Future<void> confirmMergeWorktree(
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context, false),
+          onPressed: () => Navigator.pop(dialogContext, false),
           child: Text(
             t('cancel'),
             style: const TextStyle(color: Color(0xFF6f8096)),
           ),
         ),
         TextButton(
-          onPressed: () => Navigator.pop(context, true),
+          onPressed: () => Navigator.pop(dialogContext, true),
           child: Text(
             t('merge'),
             style: const TextStyle(
@@ -2066,7 +2066,7 @@ void _showCwdDialog(BuildContext context, ChatProvider provider) {
   final ctrl = TextEditingController(text: provider.cwd);
   showDialog(
     context: context,
-    builder: (_) => AlertDialog(
+    builder: (dialogContext) => AlertDialog(
       title: Text(t('changeCwdTitle'), style: const TextStyle(fontSize: 15)),
       content: TextField(
         controller: ctrl,
@@ -2090,7 +2090,7 @@ void _showCwdDialog(BuildContext context, ChatProvider provider) {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          onPressed: () => Navigator.pop(dialogContext),
           child: Text(
             t('cancel'),
             style: const TextStyle(color: Color(0xFF6f8096)),
@@ -2099,7 +2099,7 @@ void _showCwdDialog(BuildContext context, ChatProvider provider) {
         TextButton(
           onPressed: () {
             final newCwd = ctrl.text.trim();
-            Navigator.pop(context);
+            Navigator.pop(dialogContext);
             if (newCwd.isNotEmpty && newCwd != provider.cwd) {
               provider.changeCwd(newCwd);
             }
@@ -2628,7 +2628,7 @@ class _ContextUsageBar extends StatelessWidget {
     if (rows.isEmpty && summaryTrace == null) return;
     showDialog<void>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: Text(
           t('usageDetailTitle'),
           style: const TextStyle(fontSize: 15),
@@ -2680,7 +2680,7 @@ class _ContextUsageBar extends StatelessWidget {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext),
             child: Text(t('close')),
           ),
         ],

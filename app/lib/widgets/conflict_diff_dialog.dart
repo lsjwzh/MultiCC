@@ -13,7 +13,7 @@ Future<void> showConflictDiffDialog(
 
   return showDialog<void>(
     context: context,
-    builder: (_) => Dialog(
+    builder: (dialogContext) => Dialog(
       backgroundColor: const Color(0xFFf4f8fd),
       insetPadding: const EdgeInsets.all(12),
       child: SizedBox(
@@ -52,7 +52,7 @@ Future<void> showConflictDiffDialog(
                     ),
                   ),
                   IconButton(
-                    onPressed: () => Navigator.pop(context),
+                    onPressed: () => Navigator.pop(dialogContext),
                     icon: const Icon(Icons.close, color: Color(0xFF6f8096)),
                   ),
                 ],

@@ -174,7 +174,7 @@ class _MemoScreenState extends State<MemoScreen> {
     final picked = await showModalBottomSheet<Session>(
       context: context,
       backgroundColor: const Color(0xFFffffff),
-      builder: (_) => SafeArea(
+      builder: (sheetContext) => SafeArea(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
           child: Column(
@@ -233,7 +233,7 @@ class _MemoScreenState extends State<MemoScreen> {
                               color: Color(0xFF1267b5),
                               size: 18,
                             ),
-                            onTap: () => Navigator.pop(context, s),
+                            onTap: () => Navigator.pop(sheetContext, s),
                           ))
                       .toList(),
                 ),

@@ -246,7 +246,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   Future<void> _confirmMerge() async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFFffffff),
         title: const Text(
           '合并 worktree',
@@ -258,11 +258,11 @@ class _TerminalScreenState extends State<TerminalScreen> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(dialogContext, false),
             child: const Text('取消', style: TextStyle(color: Color(0xFF6f8096))),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(dialogContext, true),
             child: const Text(
               '合并',
               style: TextStyle(

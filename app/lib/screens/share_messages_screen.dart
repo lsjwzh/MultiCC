@@ -109,7 +109,7 @@ class _ShareMessagesScreenState extends State<ShareMessagesScreen> {
   Future<void> _showResult(String url) async {
     await showDialog<void>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('分享链接已创建'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -129,12 +129,12 @@ class _ShareMessagesScreenState extends State<ShareMessagesScreen> {
               Clipboard.setData(ClipboardData(text: url));
               ScaffoldMessenger.of(context)
                   .showSnackBar(const SnackBar(content: Text('链接已复制')));
-              Navigator.pop(context);
+              Navigator.pop(dialogContext);
             },
             child: const Text('复制链接', style: TextStyle(color: AppColors.accent)),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext),
             child: const Text('关闭', style: TextStyle(color: AppColors.muted)),
           ),
         ],

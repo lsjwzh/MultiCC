@@ -137,7 +137,7 @@ class _AgentResourcesScreenState extends State<AgentResourcesScreen> {
     final ctrl = TextEditingController(text: '30');
     return showDialog<int>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('清理历史会话'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -159,13 +159,13 @@ class _AgentResourcesScreenState extends State<AgentResourcesScreen> {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context),
+              onPressed: () => Navigator.pop(dialogContext),
               child: const Text('取消', style: TextStyle(color: AppColors.muted))),
           TextButton(
               onPressed: () {
                 final n = int.tryParse(ctrl.text.trim());
                 if (n == null || n < 1) return;
-                Navigator.pop(context, n);
+                Navigator.pop(dialogContext, n);
               },
               child: const Text('清理', style: TextStyle(color: AppColors.danger))),
         ],
@@ -176,16 +176,16 @@ class _AgentResourcesScreenState extends State<AgentResourcesScreen> {
   Future<void> _cleanupUploads() async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('清理临时上传'),
         content: Text('删除服务器上全部临时上传文件（${_uploads?['count'] ?? 0} 个，'
             '${formatBytes((_uploads?['totalSize'] as num?)?.toInt() ?? 0, placeholder: '0 B')}）？'),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context, false),
+              onPressed: () => Navigator.pop(dialogContext, false),
               child: const Text('取消', style: TextStyle(color: AppColors.muted))),
           TextButton(
-              onPressed: () => Navigator.pop(context, true),
+              onPressed: () => Navigator.pop(dialogContext, true),
               child: const Text('清理', style: TextStyle(color: AppColors.danger))),
         ],
       ),

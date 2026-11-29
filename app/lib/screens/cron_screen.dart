@@ -108,16 +108,16 @@ class _CronScreenState extends State<CronScreen>
   Future<void> _delete(CronTask t) async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('删除定时任务'),
         content: Text('确定删除「${t.name}」？此操作不可撤销。'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(dialogContext, false),
             child: const Text('取消', style: TextStyle(color: AppColors.muted)),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(dialogContext, true),
             child: const Text('删除', style: TextStyle(color: AppColors.danger)),
           ),
         ],

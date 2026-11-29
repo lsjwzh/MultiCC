@@ -1234,6 +1234,171 @@ void main() {
       await _teardown(tester, store, client);
     });
 
+    testWidgets('嵌套 Navigator 子页里触发重启确认：取消与确认都关弹框且不误 pop 设置子页', (
+      tester,
+    ) async {
+      final settings = await _settings();
+      final posts = <String>[];
+      final client = MockClient((request) async {
+        if (request.method == 'POST') posts.add(request.url.path);
+        return _json(
+          const {'ok': true, 'status': 'restarting', 'activeStreaming': 0},
+          202,
+        );
+      });
+      final store = AirOpsStore(settings: settings, httpClient: client);
+      final nestedNavKey = GlobalKey<NavigatorState>();
+
+      // 模拟 ComputerSpacesShell 的嵌套 Navigator + 已 push 的设置子页：
+      // showDialog 默认挂在 root Navigator，按钮若用外层 context pop 会把子页弹掉而弹框卡死。
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Navigator(
+            key: nestedNavKey,
+            onGenerateRoute: (_) => MaterialPageRoute<void>(
+              builder: (innerContext) => Scaffold(
+                body: Center(
+                  child: TextButton(
+                    key: const ValueKey('open-nested-settings'),
+                    onPressed: () {
+                      Navigator.of(innerContext).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => Scaffold(
+                            key: const ValueKey('nested-settings-page'),
+                            body: Column(
+                              children: [
+                                AirOpsPanel(
+                                  store: store,
+                                  onOpenPush: () {},
+                                  onLogout: () {},
+                                ),
+                                AirOpsReceipt(store: store),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('打开设置'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const ValueKey('open-nested-settings')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('nested-settings-page')), findsOneWidget);
+      expect(nestedNavKey.currentState!.canPop(), isTrue);
+
+      // 第一次：打开重启确认框 → 点取消 → 弹框关闭、未发请求、设置子页仍在栈顶。
+      await tester.tap(find.byKey(const ValueKey('air-restart-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('air-ops-dialog')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('air-ops-cancel')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('air-ops-dialog')), findsNothing);
+      expect(posts, isEmpty);
+      expect(find.byKey(const ValueKey('nested-settings-page')), findsOneWidget);
+      expect(nestedNavKey.currentState!.canPop(), isTrue);
+
+      // 第二次：打开重启确认框 → 点重启 → 弹框关闭、发出 POST /api/restart、显示回执、设置子页仍在。
+      await tester.tap(find.byKey(const ValueKey('air-restart-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('air-ops-dialog')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('air-ops-restart-confirm')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('air-ops-dialog')), findsNothing);
+      expect(posts, ['/api/restart']);
+      expect(textOf(tester, 'air-ops-status'), '重启请求已发送，服务即将重启…');
+      expect(find.byKey(const ValueKey('nested-settings-page')), findsOneWidget);
+      expect(nestedNavKey.currentState!.canPop(), isTrue);
+      expect(tester.takeException(), isNull);
+      await _teardown(tester, store, client);
+    });
+
+    testWidgets('嵌套 Navigator 子页里触发退出登录确认：取消不误 pop 子页，确认关闭弹框并回调 onLogout', (
+      tester,
+    ) async {
+      final settings = await _settings();
+      final client = MockClient((_) async => _json(const {}));
+      final store = AirOpsStore(settings: settings, httpClient: client);
+      final nestedNavKey = GlobalKey<NavigatorState>();
+      var logouts = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Navigator(
+            key: nestedNavKey,
+            onGenerateRoute: (_) => MaterialPageRoute<void>(
+              builder: (innerContext) => Scaffold(
+                body: Center(
+                  child: TextButton(
+                    key: const ValueKey('open-nested-settings'),
+                    onPressed: () {
+                      Navigator.of(innerContext).push(
+                        MaterialPageRoute<void>(
+                          builder: (pageContext) => Scaffold(
+                            key: const ValueKey('nested-settings-page'),
+                            body: Column(
+                              children: [
+                                AirOpsPanel(
+                                  store: store,
+                                  onOpenPush: () {},
+                                  onLogout: () => unawaited(
+                                    confirmAirLogout(
+                                      pageContext,
+                                      onLogout: () async => logouts++,
+                                    ),
+                                  ),
+                                ),
+                                AirOpsReceipt(store: store),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('打开设置'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const ValueKey('open-nested-settings')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('nested-settings-page')), findsOneWidget);
+      expect(nestedNavKey.currentState!.canPop(), isTrue);
+
+      // 点退出登录 → 点取消：弹框关闭、未触发 onLogout、设置子页仍在栈顶。
+      await tester.tap(find.byKey(const ValueKey('air-logout-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('air-ops-dialog')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('air-ops-cancel')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('air-ops-dialog')), findsNothing);
+      expect(logouts, 0);
+      expect(find.byKey(const ValueKey('nested-settings-page')), findsOneWidget);
+      expect(nestedNavKey.currentState!.canPop(), isTrue);
+
+      // 再次点退出登录 → 点确认：弹框关闭、触发 onLogout、无异常。
+      await tester.tap(find.byKey(const ValueKey('air-logout-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('air-ops-dialog')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('air-ops-logout-confirm')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('air-ops-dialog')), findsNothing);
+      expect(logouts, 1);
+      expect(find.byKey(const ValueKey('nested-settings-page')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await _teardown(tester, store, client);
+    });
+
     testWidgets('窄屏上版本行与那一排按钮都不溢出', (tester) async {
       final settings = await _settings();
       final client = MockClient(

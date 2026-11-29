@@ -190,16 +190,16 @@ class _ProviderScreenState extends State<ProviderScreen> {
   Future<void> _deleteAgyAccount(AgyAccount account) async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('移除反重力账号'),
         content: Text('确定移除「${account.displayName}」？'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(dialogContext, false),
             child: const Text('取消', style: TextStyle(color: AppColors.muted)),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(dialogContext, true),
             child: const Text('移除', style: TextStyle(color: AppColors.danger)),
           ),
         ],
@@ -248,15 +248,15 @@ class _ProviderScreenState extends State<ProviderScreen> {
   Future<void> _delete(Map<String, dynamic> p) async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('删除 Provider'),
         content: Text('确定删除「${p['name']}」？（只从 multicc 移除，不影响 cc-switch）'),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context, false),
+              onPressed: () => Navigator.pop(dialogContext, false),
               child: const Text('取消', style: TextStyle(color: AppColors.muted))),
           TextButton(
-              onPressed: () => Navigator.pop(context, true),
+              onPressed: () => Navigator.pop(dialogContext, true),
               child: const Text('删除', style: TextStyle(color: AppColors.danger))),
         ],
       ),
@@ -360,7 +360,7 @@ class _ProviderScreenState extends State<ProviderScreen> {
     final canForce = e.forceable && !e.detachFailed;
     return showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: Text('「${p['name']}」仍在使用中（${e.references.length} 处引用）'),
         content: SingleChildScrollView(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
@@ -378,11 +378,11 @@ class _ProviderScreenState extends State<ProviderScreen> {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context, false),
+              onPressed: () => Navigator.pop(dialogContext, false),
               child: const Text('取消', style: TextStyle(color: AppColors.muted))),
           if (canForce)
             TextButton(
-                onPressed: () => Navigator.pop(context, true),
+                onPressed: () => Navigator.pop(dialogContext, true),
                 child: const Text('强制删除', style: TextStyle(color: AppColors.danger))),
         ],
       ),

@@ -226,7 +226,7 @@ class _MemoryScreenState extends State<MemoryScreen> {
     if (name == null) return;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         backgroundColor: AppColors.panel2,
         title: Text(t('memDeleteTitle'), style: const TextStyle(color: AppColors.text, fontSize: 16)),
         content: Text(
@@ -235,11 +235,11 @@ class _MemoryScreenState extends State<MemoryScreen> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(dialogContext, false),
             child: Text(t('cancel'), style: const TextStyle(color: AppColors.muted)),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(dialogContext, true),
             child: Text(t('delete'), style: const TextStyle(color: AppColors.danger)),
           ),
         ],

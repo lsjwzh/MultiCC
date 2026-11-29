@@ -119,16 +119,16 @@ class _AuxScreenState extends State<AuxScreen> {
   Future<void> _reclassifyAll() async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('重跑所有会话'),
         content: const Text('用当前 AI 助手模型，重新判定所有会话的目标与阶段。'
             'aux 服务不可用时会被拒绝。确认继续？'),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context, false),
+              onPressed: () => Navigator.pop(dialogContext, false),
               child: const Text('取消', style: TextStyle(color: AppColors.muted))),
           TextButton(
-              onPressed: () => Navigator.pop(context, true),
+              onPressed: () => Navigator.pop(dialogContext, true),
               child: const Text('重跑', style: TextStyle(color: AppColors.danger))),
         ],
       ),

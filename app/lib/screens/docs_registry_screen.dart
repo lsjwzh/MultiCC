@@ -255,16 +255,16 @@ class _DocsRegistryScreenState extends State<DocsRegistryScreen> {
   Future<void> _delete(DocsRegistryEntry e) async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: Text(t('delete')),
         content: Text(t('docsregConfirmDelete', {'title': e.title})),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(dialogContext, false),
             child: Text(t('cancel'), style: const TextStyle(color: AppColors.muted)),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(dialogContext, true),
             child: Text(t('delete'), style: const TextStyle(color: AppColors.danger)),
           ),
         ],
@@ -312,7 +312,7 @@ class _DocsRegistryScreenState extends State<DocsRegistryScreen> {
     setState(() => _busyIds.remove(e.id));
     await showDialog<void>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: Text(
           '${e.title} · ${t('docsregLog')}',
           style: const TextStyle(fontSize: 15),
@@ -333,7 +333,7 @@ class _DocsRegistryScreenState extends State<DocsRegistryScreen> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext),
             child: Text(t('close')),
           ),
         ],

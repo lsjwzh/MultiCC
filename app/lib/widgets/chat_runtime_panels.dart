@@ -382,7 +382,7 @@ class _SessionQueuePanelState extends State<SessionQueuePanel> {
     final messenger = ScaffoldMessenger.of(context);
     final next = await showDialog<String>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFFffffff),
         title: Text(
           t('queuedMessageEditTitle'),
@@ -401,7 +401,7 @@ class _SessionQueuePanelState extends State<SessionQueuePanel> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext),
             child: Text(
               t('cancel'),
               style: const TextStyle(color: Color(0xFF6f8096)),
@@ -409,7 +409,7 @@ class _SessionQueuePanelState extends State<SessionQueuePanel> {
           ),
           TextButton(
             key: const Key('queued-edit-save'),
-            onPressed: () => Navigator.pop(context, controller.text),
+            onPressed: () => Navigator.pop(dialogContext, controller.text),
             child: Text(
               t('save'),
               style: const TextStyle(

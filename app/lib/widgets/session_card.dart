@@ -561,7 +561,7 @@ class SessionCard extends StatelessWidget {
     final messenger = ScaffoldMessenger.of(context);
     final next = await showDialog<String>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFFffffff),
         title: Text(
           t('renameSessionTitle'),
@@ -580,18 +580,18 @@ class SessionCard extends StatelessWidget {
             border: OutlineInputBorder(borderRadius: BorderRadius.circular(6)),
             counterStyle: const TextStyle(color: Color(0xFF8a9aab)),
           ),
-          onSubmitted: (v) => Navigator.pop(context, v),
+          onSubmitted: (v) => Navigator.pop(dialogContext, v),
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext),
             child: Text(
               t('cancel'),
               style: const TextStyle(color: Color(0xFF6f8096)),
             ),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, ctrl.text),
+            onPressed: () => Navigator.pop(dialogContext, ctrl.text),
             child: Text(
               t('save'),
               style: const TextStyle(
@@ -720,7 +720,7 @@ class SessionCard extends StatelessWidget {
   Future<void> _mergeSession(BuildContext context) async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFFffffff),
         title: Text(
           t('mergeTitle'),
@@ -732,14 +732,14 @@ class SessionCard extends StatelessWidget {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(dialogContext, false),
             child: Text(
               t('cancel'),
               style: const TextStyle(color: Color(0xFF6f8096)),
             ),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(dialogContext, true),
             child: Text(
               t('merge'),
               style: const TextStyle(
@@ -1046,7 +1046,7 @@ class SessionCard extends StatelessWidget {
   Future<void> _confirmDelete(BuildContext context) async {
     final confirm = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFFffffff),
         title: Text(
           t('deleteSessionConfirm'),
@@ -1058,14 +1058,14 @@ class SessionCard extends StatelessWidget {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(dialogContext, false),
             child: Text(
               t('cancel'),
               style: const TextStyle(color: Color(0xFF6f8096)),
             ),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(dialogContext, true),
             child: Text(
               t('delete'),
               style: const TextStyle(color: Color(0xFFb64e43)),

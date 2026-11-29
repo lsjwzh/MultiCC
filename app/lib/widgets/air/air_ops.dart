@@ -964,18 +964,18 @@ class _PackageRow extends StatelessWidget {
 Future<void> confirmAirRestart(BuildContext context, AirOpsStore store) async {
   final agreed = await showDialog<bool>(
     context: context,
-    builder: (_) => AirOpsDialog(
+    builder: (dialogContext) => AirOpsDialog(
       title: '重启服务',
       body: '确定要重启 multicc 服务吗？\n这会短暂断开所有会话，随后自动重连（在途消息会先保存）。',
       actions: [
         TextButton(
           key: const ValueKey('air-ops-cancel'),
-          onPressed: () => Navigator.of(context).pop(false),
+          onPressed: () => Navigator.of(dialogContext).pop(false),
           child: const Text('取消'),
         ),
         FilledButton(
           key: const ValueKey('air-ops-restart-confirm'),
-          onPressed: () => Navigator.of(context).pop(true),
+          onPressed: () => Navigator.of(dialogContext).pop(true),
           child: const Text('重启'),
         ),
       ],
@@ -996,19 +996,19 @@ Future<void> confirmAirLogout(
 }) async {
   final agreed = await showDialog<bool>(
     context: context,
-    builder: (_) => AirOpsDialog(
+    builder: (dialogContext) => AirOpsDialog(
       title: '退出登录',
       body: '本机会忘掉这台主机和它的访问令牌，回到连接设置重新登录。\n主机上的任务、会话和数据都不受影响。',
       actions: [
         TextButton(
           key: const ValueKey('air-ops-cancel'),
-          onPressed: () => Navigator.of(context).pop(false),
+          onPressed: () => Navigator.of(dialogContext).pop(false),
           child: const Text('取消'),
         ),
         FilledButton(
           key: const ValueKey('air-ops-logout-confirm'),
           style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
-          onPressed: () => Navigator.of(context).pop(true),
+          onPressed: () => Navigator.of(dialogContext).pop(true),
           child: const Text('退出登录'),
         ),
       ],

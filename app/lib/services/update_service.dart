@@ -179,7 +179,7 @@ class UpdateService {
     final label = result.newVersionLabel;
     return showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFFffffff),
         title: Text(
           label.isNotEmpty ? t('updateFoundTitle', {'version': label}) : t('updateFoundPlainTitle'),
@@ -191,11 +191,11 @@ class UpdateService {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(dialogContext, false),
             child: Text(t('updateLater'), style: const TextStyle(color: Color(0xFF6f8096))),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(dialogContext, true),
             child: Text(
               t('updateAction'),
               style: const TextStyle(
@@ -212,13 +212,13 @@ class UpdateService {
   static void _info(BuildContext context, String title, String body) {
     showDialog<void>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFFffffff),
         title: Text(title, style: const TextStyle(color: Color(0xFF20364d))),
         content: Text(body, style: const TextStyle(color: Color(0xFF6f8096))),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext),
             child: Text(
               t('done'),
               style: const TextStyle(
