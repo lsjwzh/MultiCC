@@ -1768,3 +1768,71 @@ test('passive task.interrupted notice releases scheduler slot without wedging qu
   assert.notEqual(queue.active?.source, 'task');
   await h.runtime.stop();
 });
+
+test('process_outbox initializes missing session_work state before outbox.claim so orphan outbox entries cannot wedge tick', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-outbox-ensure-'));
+  const deliveries = [];
+  const history = new Map();
+  let runtime = null;
+  let owner = null;
+  t.after(async () => {
+    try { if (runtime) await runtime.stop(); }
+    finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  const { createQuestionOwner } = require('../src/native/binding').orchestrationNativeStore;
+  runtime = createOrchestrationRuntime({
+    file: path.join(dir, 'state.json'),
+    databaseFile: path.join(dir, 'state.sqlite'),
+    rustQuestionOwner: true,
+    getSessionRecoveryState: id => ({
+      pendingUserInput: owner.read(id).pendingQuestion,
+      turnId: null,
+      classifyState: null,
+      unattended: null,
+      runActive: false,
+    }),
+    ensureSessionWorkState: id => owner.readAsync(id),
+    hasPersistedDelivery: (sid, id) => !!(history.get(sid) && history.get(sid).has(id)),
+    runChatTurn: async (sid, text, opts) => {
+      deliveries.push({ sid, text });
+      if (sid.startsWith('__remote_machine__:')) {
+        throw Object.assign(new Error('session_not_found'), { permanent: true });
+      }
+      const ids = history.get(sid) || new Set();
+      ids.add(opts.deliveryId);
+      history.set(sid, ids);
+      return true;
+    },
+    outboxOptions: { maxAttempts: 1, backoff: () => 0 },
+  });
+  owner = createQuestionOwner({
+    getStore: () => runtime.store,
+    now: () => Date.now(),
+    liveTurn: () => null,
+    initialState: () => ({ pendingQuestion: null, activeTurn: null, category: null }),
+  });
+
+  // Enqueue a poison-pill receipt targeting an uninitialized synthetic session
+  // alongside a normal queued item for a real session.
+  await runtime.outbox.enqueue({
+    id: 'orphan-remote-receipt',
+    sessionId: '__remote_machine__:machine_peer_1',
+    payload: { type: 'dispatch.result', message: 'orphan receipt' },
+  });
+  await runtime.outbox.enqueue({
+    id: 'healthy-work',
+    sessionId: 'real-worker',
+    payload: { type: 'session.work', source: 'direct', message: 'hello worker' },
+  });
+
+  // Before the fix, outbox.claim entered the draft callback and threw
+  // SESSION_WORK_OWNER_UNAVAILABLE ("session work initialization is not allowed
+  // inside a draft callback"), blocking every session on the server.
+  await runtime.tick();
+
+  assert.equal((await runtime.outbox.get('healthy-work')).state, 'delivered');
+  assert.equal((await runtime.outbox.get('orphan-remote-receipt')).state, 'dead-letter');
+  assert.equal(runtime.store.sessionWorkStateSync('__remote_machine__:machine_peer_1').exists, true);
+  assert.equal(runtime.store.sessionWorkStateSync('real-worker').exists, true);
+  assert.ok(deliveries.some(d => d.sid === 'real-worker' && d.text.includes('hello worker')));
+});

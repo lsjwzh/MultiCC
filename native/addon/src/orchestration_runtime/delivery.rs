@@ -161,37 +161,66 @@ fn within_tick<'a>(s: L<'a>, it: L<'a>) -> Result<L<'a>> {
     }
     Ok(delivery)
 }
+fn claim_outbox(s: L<'_>) -> Result<L<'_>> {
+    let selector = function(s, "selectRunnableSessionItem", 3, 3, |s, a| {
+        select(s, a[0], a[1], a[2])
+    })?;
+    let policy = fields(
+        s,
+        &[
+            ("workerId", s.get(c"workerId")?),
+            ("limit", s.get(c"claimLimit")?),
+            ("selectSessionItem", selector),
+            ("sessionGroup", s.get(c"deliveryGroup")?),
+        ],
+    )?;
+    then(s, unit(s, c"outbox", c"claim", &[policy])?, |s, items| {
+        let list = array(s)?;
+        items.for_each(|it| {
+            call(list, c"push", &[within_tick(s, it)?])?;
+            Ok(())
+        })?;
+        let deliveries = call(s.global()?.get(c"Promise")?, c"all", &[list])?;
+        rescue(s, deliveries, ignore)?;
+        let j = fields(s, &[("state", s), ("items", items), ("timer", null(s)?)])?;
+        let grace = s.get(c"deliveryTickGraceMs")?;
+        let settled = if grace.number()? > 0. {
+            let t = timeout(j, grace, false)?;
+            call(race(deliveries, t)?, c"finally", &[cb(j, clear)?])?
+        } else {
+            deliveries
+        };
+        then(j, settled, |j, _| j.get(c"items")?.get(c"length"))
+    })
+}
 pub(super) fn process_outbox(s: L<'_>) -> Result<L<'_>> {
     async_result(s, || {
-        let selector = function(s, "selectRunnableSessionItem", 3, 3, |s, a| {
-            select(s, a[0], a[1], a[2])
-        })?;
-        let policy = fields(
-            s,
-            &[
-                ("workerId", s.get(c"workerId")?),
-                ("limit", s.get(c"claimLimit")?),
-                ("selectSessionItem", selector),
-                ("sessionGroup", s.get(c"deliveryGroup")?),
-            ],
-        )?;
-        then(s, unit(s, c"outbox", c"claim", &[policy])?, |s, items| {
-            let list = array(s)?;
-            items.for_each(|it| {
-                call(list, c"push", &[within_tick(s, it)?])?;
+        let ensure = s.get(c"ensureSessionWorkState")?;
+        if !is_fn(ensure)? || !is_fn(s.get(c"outbox")?.optional(c"list")?)? {
+            return claim_outbox(s);
+        }
+        let states = s.from_value(&V::Array(vec![V::string("pending"), V::string("leased")]))?;
+        let filter = fields(s, &[("states", states)])?;
+        then(s, unit(s, c"outbox", c"list", &[filter])?, |s, rows| {
+            let ensure = s.get(c"ensureSessionWorkState")?;
+            let seen = s.global()?.get(c"Set")?.construct(&[])?;
+            let promises = array(s)?;
+            rows.for_each(|row| {
+                let sid = row.get(c"sessionId")?;
+                if sid.kind()? == sys::ValueType::napi_string
+                    && sid.truthy()?
+                    && !call(seen, c"has", &[sid])?.truthy()?
+                {
+                    call(seen, c"add", &[sid])?;
+                    call(promises, c"push", &[ensure.call_plain(&[sid])?])?;
+                }
                 Ok(())
             })?;
-            let deliveries = call(s.global()?.get(c"Promise")?, c"all", &[list])?;
-            rescue(s, deliveries, ignore)?;
-            let j = fields(s, &[("state", s), ("items", items), ("timer", null(s)?)])?;
-            let grace = s.get(c"deliveryTickGraceMs")?;
-            let settled = if grace.number()? > 0. {
-                let t = timeout(j, grace, false)?;
-                call(race(deliveries, t)?, c"finally", &[cb(j, clear)?])?
-            } else {
-                deliveries
-            };
-            then(j, settled, |j, _| j.get(c"items")?.get(c"length"))
+            if promises.get(c"length")?.number()? == 0. {
+                return claim_outbox(s);
+            }
+            let all = call(s.global()?.get(c"Promise")?, c"all", &[promises])?;
+            then(s, all, |s, _| claim_outbox(s))
         })
     })
 }
