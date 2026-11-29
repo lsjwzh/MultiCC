@@ -474,7 +474,7 @@ process.stdin.resume();
 
 const express = require(require.resolve('express', { paths: [REPO] }));
 const world = require(path.join(REPO, 'tests/helpers/event-scripted-world'));
-const { createEventsRuntime } = require(path.join(REPO, 'src/routes/events-host'));
+const { createEventsRuntime } = require(path.join(REPO, 'src/native/binding')).signalPorts.eventsHost;
 
 const worldPath = process.env.STUB_WORLD;
 const effectsPath = process.env.STUB_EFFECTS;

@@ -1,6 +1,6 @@
 'use strict';
 
-const { parseTaskAttribution } = require('./task-attribution');
+const { parseTaskAttribution } = require('../native/binding').signalPorts.attribution;
 
 // A deterministic fake model for replaying historical conversations. Fixtures
 // own the raw model text, so parser/prompt/state-machine changes can be tested

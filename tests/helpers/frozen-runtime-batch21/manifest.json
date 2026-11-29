@@ -1,0 +1,27 @@
+{
+  "baseline": "e0812edcfff698f40c5ea3007b10d04f3d192f01",
+  "sources": {
+    "src/routes/push-host.js": "a3db2c04a568a4ccba4a9d66a0d9c63fa3db0bbcc3110d9cffe70e6fddc67511",
+    "src/triggers/index.js": "b629c4a6fd4a169b31b0987f9767f230f4e2f3c81222dfd757d7c46016d4d391",
+    "src/classify/task-attribution.js": "52f76d0b9e64f0dde2a97ae3a45945a0058aece2e582a97b89bb917ea26cd22a",
+    "src/classify/aux-run-log.js": "c6ad188b4e0f47c2730aae128f38b91cdf662ccb95516277784e1988a1861c9d",
+    "src/liveness/runtime.js": "ab49aae2b9c0753693d9d868ab2ca9c6888b05b644e4165bf0c04903fd9d2972",
+    "src/chat/process-watchdog.js": "805832c451baa55594d194e627e1846a536d23607f509d745ef24e49f90f3bf3",
+    "src/chat/stalled-turn-recovery.js": "a1edd6b4440df17f92ac4abe53d7f4d7b30abb5077c6a36fe33e7bd9877c90fd",
+    "src/chat/provider-log-watchdog.js": "824db264b026f2e2c752fc6430cb71ef4af697a22051ac2fb9a30b37bbf2e88a",
+    "src/routes/events-host.js": "af32cec5dbc3a2960aad8b6429cef8c23e73c49eb1b6e1eeab543db6c87d047f",
+    "src/annotation-live.js": "5bdfe22e787dcb1f64859e89d5fffe78d7873b870da1021c41a1b052a725f91c"
+  },
+  "apis": {
+    "src/routes/push-host.js": "pushHost",
+    "src/triggers/index.js": "triggers",
+    "src/classify/task-attribution.js": "attribution",
+    "src/classify/aux-run-log.js": "auxLog",
+    "src/liveness/runtime.js": "liveness",
+    "src/chat/process-watchdog.js": "processingWatchdog",
+    "src/chat/stalled-turn-recovery.js": "stalledRecovery",
+    "src/chat/provider-log-watchdog.js": "providerWatchdog",
+    "src/routes/events-host.js": "eventsHost",
+    "src/annotation-live.js": "annotation"
+  }
+}

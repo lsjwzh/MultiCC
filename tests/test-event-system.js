@@ -10,7 +10,7 @@ const { createEventHub } = require('../src/native/binding').eventPushPorts.hub;
 const { createEventRuleEngine } = require('../src/native/binding').eventPushPorts.engine;
 const { validateEventRule } = require('../src/native/binding').getEventPolicy().rules;
 const { isPrivateAddress, sign } = require('../src/native/binding').eventPushPorts.actions;
-const { createSessionTriggers } = require('../src/triggers');
+const { createSessionTriggers } = require('../src/native/binding').signalPorts.triggers;
 const { createChatHostRuntime } = require('../src/native/binding').chatHostRuntime;
 
 const base = { taskId: 't1', goal: 'ship it', phase: 'impl', startedAt: 1, classifyState: 'P', goalState: null };

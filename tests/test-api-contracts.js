@@ -579,15 +579,14 @@ test('/api/air registers only its private host port through the Rust front door'
 
 test('/api events, triggers and annotation-live routes are owned by the Rust front door', () => {
   const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
-  const triggers = fs.readFileSync(path.join(ROOT, 'src', 'triggers', 'index.js'), 'utf8');
-  const annotation = fs.readFileSync(path.join(ROOT, 'src', 'annotation-live.js'), 'utf8');
-  const host = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'events-host.js'), 'utf8');
-  assert.ok(source.includes("require('./src/routes/events-host').createEventsRuntime({"),
+  const triggers = fs.readFileSync(path.join(ROOT, 'native/addon/src/signal_ports/triggers.rs'), 'utf8');
+  const annotation = fs.readFileSync(path.join(ROOT, 'native/addon/src/signal_ports/annotation.rs'), 'utf8');
+  const host = fs.readFileSync(path.join(ROOT, 'native/addon/src/signal_ports/events_host.rs'), 'utf8');
+  assert.ok(source.includes("require('./src/native/binding').signalPorts.eventsHost.createEventsRuntime({"),
     'server.js still wires the events host port');
   assert.ok(source.includes('}).mount(app);'), 'and mounts it once');
   // The 15 public routes live in native/gateway/src/app/event_routes.rs; the
-  // retired src/events/routes.js must not come back and the two remaining files
-  // must keep only their process-local runtime.
+  // retired JS owners must not return; only the internal port remains mounted.
   assert.equal(fs.existsSync(path.join(ROOT, 'src', 'events', 'routes.js')), false,
     'src/events/routes.js must not come back');
   assert.equal(source.includes('triggerRuntime.mountRoutes(app)'), false,
@@ -598,8 +597,8 @@ test('/api events, triggers and annotation-live routes are owned by the Rust fro
       : annotation;
     assert.equal(/app\.(get|post|put|delete)\(/.test(text), false, `${file} must not register routes`);
   }
-  assert.ok(host.includes('HOST_PATH'), 'the internal host port path stays in the runtime');
-  assert.ok(host.includes("'/api/__host/events'"), 'and it is not a public path');
+  assert.ok(host.includes('const PATH:'), 'the internal host port path stays in the runtime');
+  assert.ok(host.includes('"/api/__host/events"'), 'and it is not a public path');
 });
 
 test('/api docs, memory, memo and directory-event routes are owned by the Rust front door', () => {
@@ -679,8 +678,8 @@ test('/api task-board, search, task-graph, mark-achieved and task-attribution ro
 
 test('/api push subscribe, notify, channel, fcm and bark routes are owned by the Rust front door', () => {
   const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
-  const host = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'push-host.js'), 'utf8');
-  assert.ok(source.includes("require('./src/routes/push-host')"),
+  const host = fs.readFileSync(path.join(ROOT, 'native/addon/src/signal_ports/push_host.rs'), 'utf8');
+  assert.ok(source.includes("require('./src/native/binding').signalPorts.pushHost"),
     'server.js requires the push host port');
   assert.ok(source.includes('mountPushHostRoute(app, { push, logger: console })'),
     'and mounts it once with the push service');
@@ -697,11 +696,11 @@ test('/api push subscribe, notify, channel, fcm and bark routes are owned by the
     assert.equal(/app\.(get|post|put|patch|delete)\(/.test(text), false,
       `${file} must not register routes`);
   }
-  assert.ok(host.includes('HOST_PATH'), 'the internal host port path stays in the runtime');
-  assert.ok(host.includes("'/api/__host/push'"), 'and it is not a public path');
-  assert.ok(host.includes("case 'bark-action':"),
+  assert.ok(host.includes('const PATH:'), 'the internal host port path stays in the runtime');
+  assert.ok(host.includes('"/api/__host/push"'), 'and it is not a public path');
+  assert.ok(host.includes('"bark-action" =>'),
     'the Bark action verbs stay one host operation (Rust owns the gate)');
-  assert.ok(host.includes("case 'fcm-register':"),
+  assert.ok(host.includes('"fcm-register" =>'),
     'FCM register keeps its reply object for Rust to render');
 });
 

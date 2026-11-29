@@ -25,7 +25,7 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 
 const { createProductionQuestionHost, createProductionWorkHost, createSessionWorkScheduler } = require('../src/session-work');
-const { createClassifyStateMachine } = require('../src/classify/task-attribution');
+const { createClassifyStateMachine } = require('../src/native/binding').signalPorts.attribution;
 const { createTaskStateStore } = require('../src/native/binding').sessionRecordsHost;
 const { createTaskBoardRuntime } = require('../src/native/binding').taskBoardRuntime;
 const { createOrchestrationSqliteStore } = require('../src/native/binding').orchestrationSqlite;

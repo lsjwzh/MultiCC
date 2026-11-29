@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createProcessingWatchdog } = require('../src/chat/process-watchdog');
+const { createProcessingWatchdog } = require('../src/native/binding').signalPorts.processingWatchdog;
 
 function fixture(options = {}) {
   let at = options.at ?? 100_000;

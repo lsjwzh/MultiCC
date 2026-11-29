@@ -27,7 +27,7 @@ const path = require('node:path');
 
 const { createEventHub } = require('../../src/native/binding').eventPushPorts.hub;
 const { createEventRuleEngine } = require('../../src/native/binding').eventPushPorts.engine;
-const { createSessionTriggers } = require('../../src/triggers');
+const { createSessionTriggers } = require('../../src/native/binding').signalPorts.triggers;
 
 const quiet = { warn() {}, info() {}, error() {} };
 

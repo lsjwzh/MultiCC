@@ -439,7 +439,7 @@ process.stdin.resume();
 
 const express = require(require.resolve('express', { paths: [REPO] }));
 const world = require(path.join(REPO, 'tests/helpers/push-scripted-world'));
-const { mountPushHostRoute } = require(path.join(REPO, 'src/routes/push-host'));
+const { mountPushHostRoute } = require(path.join(REPO, 'src/native/binding')).signalPorts.pushHost;
 
 const worldPath = process.env.STUB_WORLD;
 const effectsPath = process.env.STUB_EFFECTS;

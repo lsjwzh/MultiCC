@@ -8,7 +8,7 @@ const test = require('node:test');
 
 const { createChatHistoryService } = require('../src/session/chat-history-service/index');
 const { projectHistoryUsage, createCodexUsageHost } = require('../src/native/binding').codexUsage;
-const { createLivenessRuntime } = require('../src/liveness/runtime');
+const { createLivenessRuntime } = require('../src/native/binding').signalPorts.liveness;
 const { createOrchestrationRuntime } = require('../src/orchestration/host');
 const { createOrchestrationStore } = require('../src/native/binding').orchestrationJson;
 const { createOutbox } = require('../src/native/binding').outboxRuntime;

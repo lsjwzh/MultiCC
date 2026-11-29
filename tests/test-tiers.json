@@ -5643,6 +5643,15 @@
       ]
     },
     {
+      "path": "tests/test-runtime-batch21-differential.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:runtime-batch21",
+      "entrypoints": [
+        "npm:test:runtime-batch21"
+      ]
+    },
+    {
       "path": "tests/test-runtime-deps.js",
       "tier": "flow",
       "lane": "deterministic",

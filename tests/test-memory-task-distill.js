@@ -19,7 +19,7 @@ const {
 const {
   buildTaskAttributionSystemPrompt,
   parseTaskAttribution,
-} = require('../src/classify/task-attribution');
+} = require('../src/native/binding').signalPorts.attribution;
 
 // ── cleanMemoryCandidate ───────────────────────────────────────────────────
 

@@ -41,6 +41,7 @@ function load(name) {
     (_, __, rel) => {
         if (rel.endsWith('/http/public-safety')) return `require(${JSON.stringify(require.resolve('../frozen-file-batch19/public-safety'))})`;
       if (name === 'unattended-routes' && rel === './kernel') return `require(${JSON.stringify(require.resolve('../frozen-unattended/kernel'))})`;
+      if (rel === '../classify/aux-run-log') return `require(${JSON.stringify(require.resolve('../frozen-runtime-batch21/load'))}).load('auxLog')`;
       const target = path.resolve(base, rel);
       const dependency = target === path.join(SRC, 'quota', 'provider-limit-cache')
         ? path.join(FROZEN, '..', 'legacy-provider-limit-cache-entry') : target;

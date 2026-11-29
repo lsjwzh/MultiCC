@@ -5,7 +5,7 @@ const test = require('node:test');
 
 const { BusinessPushRequestError, browserPayloadOf } = require('../src/native/binding').eventPushPorts.business;
 const { createPushRuntime, redactClassifierTail, stripAnsi, CLASSIFY_PROMPT } = require('../src/native/binding').eventPushPorts.runtime;
-const { mountPushHostRoute, HOST_PATH } = require('../src/routes/push-host');
+const { mountPushHostRoute, HOST_PATH } = require('../src/native/binding').signalPorts.pushHost;
 
 // The public /api/push/* DTOs now live in Rust (native/gateway/src/app/
 // push_routes.rs, pinned by native/gateway/tests/push_routes.rs). These tests

@@ -28,10 +28,10 @@ const { createOutbox, admitOutboxItem } = require('../src/native/binding').outbo
 const { createSessionWorkScheduler, createProductionQuestionHost, createProductionWorkHost } = require('../src/session-work');
 const { createUnattendedHost } = require('../src/unattended/native-host');
 const nativeKernel = require('../src/unattended/native-host').kernel;
-const { createClassifyStateMachine } = require('../src/classify/task-attribution');
+const { createClassifyStateMachine } = require('../src/native/binding').signalPorts.attribution;
 const { createSessionDelivery } = require('../src/native/binding').getSessionDeliveryApi();
 const waitInjector = require('../src/wait/injector');
-const { createProcessingWatchdog } = require('../src/chat/process-watchdog');
+const { createProcessingWatchdog } = require('../src/native/binding').signalPorts.processingWatchdog;
 
 const TAG = '[无人值守 Unattended]';
 const SYS_PREFIX = '🔇';

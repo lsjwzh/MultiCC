@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { createClassifyStateMachine } = require('../src/classify/task-attribution');
+const { createClassifyStateMachine } = require('../src/native/binding').signalPorts.attribution;
 const { classifyDisplay } = require('../src/classify/vocab');
 const { recordsOf, appendClassifyHistory } = require('./helpers/session-records');
 

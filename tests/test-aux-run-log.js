@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { createAuxRunLog, safeSessionName } = require('../src/classify/aux-run-log');
+const { createAuxRunLog, safeSessionName } = require('../src/native/binding').signalPorts.auxLog;
 
 function tempLog(options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-aux-run-log-'));
@@ -156,5 +156,5 @@ require('node:test')('67f54869 differential: classify/aux-run-log', async () => 
       fs.appendFileSync(path.join(dir, file), '{oops');
       return [file, saved, log.get('a/🚀', 'one')];
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-  });
+  }, require('../src/native/binding').signalPorts.auxLog);
 });

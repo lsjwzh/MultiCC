@@ -16,7 +16,7 @@ const {
   buildTaskAttributionSystemPrompt,
   parseTaskAttribution,
   DIRECTORY_HINT_LIMIT,
-} = require('../src/classify/task-attribution');
+} = require('../src/native/binding').signalPorts.attribution;
 
 const DIRECTORIES = [
   { id: 'dir-web', name: 'Web 前端', path: '/repos/company/web' },

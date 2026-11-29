@@ -5,7 +5,7 @@ const test = require('node:test');
 const {
   createStalledTurnRecovery,
   STALLED_RECOVERY_CONFIRMATIONS,
-} = require('../src/chat/stalled-turn-recovery');
+} = require('../src/native/binding').signalPorts.stalledRecovery;
 
 // Isolated tests for the stalled-turn recovery executor. The liveness verdict
 // itself is covered by tests/test-liveness-runtime.js and the cancel→E→release

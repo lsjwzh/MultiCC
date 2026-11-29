@@ -147,7 +147,6 @@ test('locality checks stay limited to authentication and sensitive host controls
     'src/routes/auth.js',
     'src/routes/cli-switch-host.js',
     'src/routes/directory-host.js',
-    'src/routes/events-host.js',
     'src/routes/file-transfer-host.js',
     'src/routes/host-ops-host.js',
     'src/routes/host-power.js',
@@ -158,7 +157,6 @@ test('locality checks stay limited to authentication and sensitive host controls
     // Passes the dependency through to the provider runtime, does not decide.
     'src/routes/providers-host.js',
     'src/routes/providers.js',
-    'src/routes/push-host.js',
     'src/routes/quota-host.js',
     'src/routes/release-history-host.js',
     'src/routes/secrets-vault-host.js',

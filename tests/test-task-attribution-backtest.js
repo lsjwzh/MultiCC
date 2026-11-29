@@ -10,7 +10,7 @@ const {
   buildTaskAttributionSystemPrompt,
   parseTaskAttribution,
   recentTaskContext,
-} = require('../src/classify/task-attribution');
+} = require('../src/native/binding').signalPorts.attribution;
 const {
   corpusFromAuxRuns,
   createFakeAuxModel,

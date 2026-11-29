@@ -21,7 +21,7 @@ mod runtime_notify;
 mod runtime_text;
 mod service;
 mod service_send;
-mod util;
+pub(crate) mod util;
 
 use napi_derive::napi;
 use util::*;

@@ -179,8 +179,8 @@ test('the deliberately narrower call sites stay narrower', () => {
   assert.doesNotMatch(drain, /isChatStateBusy/);
   // 3. liveness 的 processHandleAlive 更窄：已经发过信号（killed）对 liveness
   //    判定就等于不活着，对 runtime-busy 却仍是活着。
-  const liveness = read('src/liveness/runtime.js');
-  assert.match(liveness, /child\.killed !== true/);
+  const liveness = read('native/addon/src/signal_ports/liveness.rs');
+  assert.match(liveness, /!child\.get\(c"killed"\)\?\.is_true\(\)\?/);
   assert.doesNotMatch(liveness, /isChatStateBusy/);
 });
 
@@ -190,8 +190,8 @@ test('the sites that ask a different question stay out of it, with reasons writt
   const narrow = [
     ['native/addon/src/session_work_host/transitions/questions.rs', 'c"isStreaming"'],
     ['native/addon/src/classify_machine/dispatch.rs', 'single bounded retry'],
-    ['src/chat/stalled-turn-recovery.js', 'is a STREAM in flight'],
-    ['src/triggers/index.js', 'nothing is streaming'],
+    ['native/addon/src/signal_ports/stalled.rs', 'is a STREAM in flight'],
+    ['native/addon/src/signal_ports/triggers.rs', 'nothing is streaming'],
   ];
   for (const [file, marker] of narrow) {
     const src = read(file);

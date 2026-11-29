@@ -8,7 +8,7 @@ const {
   extractErrorText,
   parseResetDelayMs,
   opencodeRateLimitInfoFromError,
-} = require('../src/chat/provider-log-watchdog');
+} = require('../src/native/binding').signalPorts.providerWatchdog;
 const { createTestChatHub } = require('./helpers/native-chat-hub');
 
 // Regression suite for the provider-log watchdog: opencode swallows provider

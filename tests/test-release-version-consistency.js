@@ -788,13 +788,15 @@ test('core runner covers every selected path and expands declared variants', () 
   assert.ok(core.some(entry => entry.path === 'tests/test-runtime-batch19-differential.js' && entry.lane === 'deterministic'));
   // B20 differential uses only isolated temporary files, injected transports and fixed clocks.
   assert.ok(core.some(entry => entry.path === 'tests/test-runtime-batch20-differential.js' && entry.lane === 'deterministic'));
-  assert.equal(core.length, 499, 'the reviewed core set changed; re-audit the release tier');
-  assert.equal(plan.entries.length, 499);
+  // B21 adds one hermetic signal-owner parity suite with injected handles and clocks.
+  assert.ok(core.some(entry => entry.path === 'tests/test-runtime-batch21-differential.js' && entry.lane === 'deterministic'));
+  assert.equal(core.length, 500, 'the reviewed core set changed; re-audit the release tier');
+  assert.equal(plan.entries.length, 500);
   assert.deepEqual(
     [...new Set(plan.entries.map(entry => entry.lane))].sort(),
     [...RELEASE_CORE_LANES].sort(),
   );
-  assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 417);
+  assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 418);
   assert.equal(core.filter(entry => entry.lane === 'isolated').length, 50);
   assert.equal(core.filter(entry => entry.lane === 'flutter').length, 32,
     'the reviewed non-UI Flutter core set changed; re-audit it before release');
@@ -804,8 +806,8 @@ test('core runner covers every selected path and expands declared variants', () 
   )).sort();
   const plannedPaths = plan.commands.flatMap(command => command.paths).sort();
   assert.deepEqual(plannedPaths, expectedPaths, 'the runner must neither skip nor add manifest paths');
-  assert.equal(plan.commands.length, 470,
-    '467 Node entries, two extra variant executions, and one batched Flutter command are expected');
+  assert.equal(plan.commands.length, 471,
+    '468 Node entries, two extra variant executions, and one batched Flutter command are expected');
 
   const presentationSuites = new Map([
     ['tests/test-chat-history-ordering.js', 'other'],

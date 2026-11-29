@@ -118,7 +118,7 @@ const { createMemoModule } = require('./src/memo');
 const { createReleaseHistoryHost } = require('./src/routes/release-history-host');
 const { createApkDistribution } = require('./src/apk-distribution');
 const { mountSystemHostRoute, mountProviderRelayHostRoute, mountHostReadHostRoute, mountScanHistoryHostRoute, mountTurnLedgerHostRoute, mountAgentResourcesHostRoute, mountTokenUsageHostRoute } = require('./src/routes/host-read-host');
-const { mountPushHostRoute } = require('./src/routes/push-host');
+const { mountPushHostRoute } = require('./src/native/binding').signalPorts.pushHost;
 const { createVoiceHost } = require('./src/voice/host');
 const { mountAuxGoalRoutes } = require('./src/routes/aux-goal');
 const { createTaskBoardRuntime } = require('./src/native/binding').taskBoardRuntime; const { createTaskSearchRoutes } = require('./src/routes/task-search'); const { getSharedSearchRuntime } = require('./src/search/runtime');
@@ -171,7 +171,7 @@ const { createChatHistoryRuntime, buildReplayMessages } = require('./src/routes/
 const { createTokenUsageRoutes } = require('./src/routes/token-usage');
 const { createFleetSharing } = require('./src/fleet-sharing');
 const { createSessionAdminRuntime } = require('./src/routes/session-admin');
-const { createSessionTriggers } = require('./src/triggers');
+const { createSessionTriggers } = require('./src/native/binding').signalPorts.triggers;
 const {
   createClaudeOAuthRefresher,
   DEFAULT_CHECK_INTERVAL_MS: CLAUDE_OAUTH_CHECK_INTERVAL_MS,
@@ -188,14 +188,14 @@ const { createHostPrompts, buildPlanProgressPrompt, markPlanContextReset } = req
 const { createDispatchTargeting } = require('./src/dispatch/targeting');
 const { createGatewayHost } = require('./src/dispatch/gateway-host');
 const { createDispatchProgressSubscription } = nativeBinding.dispatchProgress;
-const { createClassifyStateMachine } = require('./src/classify/task-attribution');
-const { createAuxRunLog } = require('./src/classify/aux-run-log');
-const { createLivenessRuntime } = require('./src/liveness/runtime');
+const { createClassifyStateMachine } = require('./src/native/binding').signalPorts.attribution;
+const { createAuxRunLog } = require('./src/native/binding').signalPorts.auxLog;
+const { createLivenessRuntime } = require('./src/native/binding').signalPorts.liveness;
 const { createSystemProcessProbe } = nativeBinding.processProbe;
 const { createRolloutPathResolver } = require('./src/native/binding').rolloutPath;
-const { createProcessingWatchdog, PROCESS_WATCHDOG_INTERVAL_MS } = require('./src/chat/process-watchdog');
-const { createStalledTurnRecovery, STALLED_RECOVERY_INTERVAL_MS } = require('./src/chat/stalled-turn-recovery');
-const { createProviderLogWatchdog } = require('./src/chat/provider-log-watchdog');
+const { createProcessingWatchdog, PROCESS_WATCHDOG_INTERVAL_MS } = require('./src/native/binding').signalPorts.processingWatchdog;
+const { createStalledTurnRecovery, STALLED_RECOVERY_INTERVAL_MS } = require('./src/native/binding').signalPorts.stalledRecovery;
+const { createProviderLogWatchdog } = require('./src/native/binding').signalPorts.providerWatchdog;
 const { createLogHousekeeping, LOG_HOUSEKEEPING_INTERVAL_MS } = require('./src/log-housekeeping');
 const { createPushRuntime } = require('./src/native/binding').eventPushPorts.runtime;
 const { createWorkspaceRuntime } = require('./src/workspace/runtime');
@@ -2707,7 +2707,7 @@ const triggerRuntime = createSessionTriggers({
 });
 const eventsHost = require('./src/native/binding').eventPushPorts.host.createEventsHost({ bus, persistedSessions, chatSessions, saveBestEffort: savePersistedSessionsBestEffort, rulesFile: MULTICC_PATHS.eventRulesFile, secretsVault, latestAssistantConclusion: (...a) => chatHistoryRuntime.latestAssistantConclusion(...a), createChatTask: i => taskShellHost.createTask(i), admit: (id, text, opts) => chatTurnEngine.admitChatWork(id, text, opts), notify: (...a) => pushRuntime.notify(...a), logger });
 // 事件/触发器/标注的公开路由由 Rust 前门独占；宿主端口只暴露进程内事实。
-require('./src/routes/events-host').createEventsRuntime({
+require('./src/native/binding').signalPorts.eventsHost.createEventsRuntime({
   hub: eventsHost.hub,
   engine: eventsHost.engine,
   persistedSessions,

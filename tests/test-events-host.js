@@ -16,7 +16,7 @@ const {
   createEventsRuntime,
   mountEventsHostRoute,
   HOST_PATH,
-} = require('../src/routes/events-host');
+} = require('../src/native/binding').signalPorts.eventsHost;
 
 function fakeDeps(overrides = {}) {
   const calls = [];

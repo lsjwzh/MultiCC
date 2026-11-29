@@ -25,7 +25,7 @@ const registry = require('../src/native/binding').channelRegistry;
 const { createPluginsRoutes } = require('../src/native/binding').pluginsRoutes;
 const { HOST_PATH: PLUGINS_HOST_PATH } = require('../src/native/binding').pluginsRoutes;
 const { createChannelSubscriptions } = require('../src/native/binding').eventPushPorts.channels;
-const { mountPushHostRoute, HOST_PATH } = require('../src/routes/push-host');
+const { mountPushHostRoute, HOST_PATH } = require('../src/native/binding').signalPorts.pushHost;
 const { createPushRuntime } = require('../src/native/binding').eventPushPorts.runtime;
 const { createEventRuleEngine } = require('../src/native/binding').eventPushPorts.engine;
 

@@ -7,7 +7,7 @@
 // webhook endpoint is contacted.
 
 const assert = require('node:assert/strict');
-const { mountPushHostRoute, HOST_PATH } = require('../../src/routes/push-host');
+const { mountPushHostRoute, HOST_PATH } = require('../../src/native/binding').signalPorts.pushHost;
 
 function basePush(overrides = {}) {
   return {

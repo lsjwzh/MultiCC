@@ -17,7 +17,7 @@ const {
   parseTaskAttribution,
   retrieveRelatedTasks,
   RETRIEVAL_RELATIVE_FLOOR,
-} = require('../src/classify/task-attribution');
+} = require('../src/native/binding').signalPorts.attribution;
 
 function task(id, overrides = {}) {
   return { id, title: `任务 ${id}`, dirId: 'dir-web', status: 'active', updatedAt: 1, areas: [], refs: [], ...overrides };

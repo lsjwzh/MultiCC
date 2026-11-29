@@ -2858,3 +2858,15 @@ exposeHostApi('eventPushPorts', () => getNative().eventPushPortsApi({
   loadWebPush: () => require('web-push'),
 }));
 exposeHostApi('pushService', () => module.exports.eventPushPorts.service.createPushService());
+
+// Node supplies SDK/process handles only; signal policies and lifecycle belong to Rust.
+exposeHostApi('signalPorts', () => getNative().signalPortsApi({
+  native: getNative(), fs: require('node:fs'), path, os: require('node:os'),
+  crypto: require('node:crypto'), process, appPaths: module.exports.appPaths,
+  registry: module.exports.channelRegistry, locality: module.exports.requestLocality,
+  eventPush: module.exports.eventPushPorts, eventPolicy: module.exports.getEventPolicy(),
+  publicSafety: module.exports.getPublicSafety(), apiError: module.exports.apiErrorPolicy,
+  vocab: module.exports.classifyVocab, quota: module.exports.getQuotaBarView(),
+  turnProgress: getTurnProgress(), taskSearch: module.exports.taskSearch,
+  distill: module.exports.taskDistill, shortCodes: module.exports.taskDomainHost.taskCodeRegistryState,
+}));

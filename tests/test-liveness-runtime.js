@@ -7,7 +7,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createLivenessRuntime } = require('../src/liveness/runtime');
+const { createLivenessRuntime } = require('../src/native/binding').signalPorts.liveness;
 
 // A controllable clock so age/silent math is exact.
 function clockFrom(start) {

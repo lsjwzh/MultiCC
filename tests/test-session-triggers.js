@@ -6,8 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
-const { DEFAULT_TRIGGER_PROMPT, createSessionTriggers } = require('../src/triggers');
-const { createEventsRuntime } = require('../src/routes/events-host');
+const { DEFAULT_TRIGGER_PROMPT, createSessionTriggers } = require('../src/native/binding').signalPorts.triggers;
+const { createEventsRuntime } = require('../src/native/binding').signalPorts.eventsHost;
 const { createChatHostRuntime } = require('../src/native/binding').chatHostRuntime;
 
 function clone(value) {
