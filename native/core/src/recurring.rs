@@ -191,40 +191,6 @@ pub fn client_id(parts: &[JsString]) -> JsString {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn legacy_grammar_and_day_union() {
-        for source in [
-            "1junk * * * *",
-            "1/2/3 * * * *",
-            "1-3-8 * * * *",
-            "*/5 * * * *",
-        ] {
-            assert!(Expression::parse(source).is_some(), "{source}");
-        }
-        for source in [
-            "* * * * 7",
-            "*/0 * * * *",
-            "1,,2 * * * *",
-            "60 * * * *",
-            "* * * *",
-        ] {
-            assert!(Expression::parse(source).is_none(), "{source}");
-        }
-        let e = Expression::parse("0 9 2 * 1").unwrap();
-        assert!(e.matches([0, 9, 3, 1, 1]));
-        assert!(e.matches([0, 9, 2, 1, 2]));
-        assert!(!e.matches([0, 9, 3, 1, 2]));
-    }
-    #[test]
-    fn identity_is_utf16_ascii_bounded() {
-        let s = client_id(&[JsString::from("cron-run"), JsString::from("😀/甲")]);
-        assert_eq!(s.to_string_lossy(), "cron-run:____");
-    }
-}
-
 pub fn calendar_month(month: &str) -> Result<(NaiveDate, NaiveDate), &'static str> {
     let b = month.as_bytes();
     if b.len() != 7 || b[4] != b'-' || !b[..4].iter().chain(&b[5..]).all(u8::is_ascii_digit) {
@@ -351,4 +317,38 @@ pub fn calendar<Z: TimeZone>(
             ),
         ]),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_grammar_and_day_union() {
+        for source in [
+            "1junk * * * *",
+            "1/2/3 * * * *",
+            "1-3-8 * * * *",
+            "*/5 * * * *",
+        ] {
+            assert!(Expression::parse(source).is_some(), "{source}");
+        }
+        for source in [
+            "* * * * 7",
+            "*/0 * * * *",
+            "1,,2 * * * *",
+            "60 * * * *",
+            "* * * *",
+        ] {
+            assert!(Expression::parse(source).is_none(), "{source}");
+        }
+        let e = Expression::parse("0 9 2 * 1").unwrap();
+        assert!(e.matches([0, 9, 3, 1, 1]));
+        assert!(e.matches([0, 9, 2, 1, 2]));
+        assert!(!e.matches([0, 9, 3, 1, 2]));
+    }
+    #[test]
+    fn identity_is_utf16_ascii_bounded() {
+        let s = client_id(&[JsString::from("cron-run"), JsString::from("😀/甲")]);
+        assert_eq!(s.to_string_lossy(), "cron-run:____");
+    }
 }

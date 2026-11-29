@@ -37,6 +37,9 @@ impl<T: Clone> Store<T> {
     pub fn len(&self) -> usize {
         self.rows.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
     pub fn insert(&mut self, name: JsString, value: T) {
         if let Some((_, existing, _)) = self.rows.iter_mut().find(|(n, _, _)| *n == name) {
             *existing = value;

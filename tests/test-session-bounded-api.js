@@ -197,7 +197,8 @@ function pick(value, fields) {
 
   const newest = await api('GET', `/api/sessions/${sessionId}/history?limit=10`);
   assert.equal(newest.status, 200);
-  assert.deepEqual(Object.keys(newest.data).sort(), ['hasMore', 'messages']);
+  assert.deepEqual(Object.keys(newest.data).sort(), ['before', 'hasMore', 'messages']);
+  assert.equal(newest.data.before, 'm26');
   assert.equal(newest.data.messages.length, 10);
   assert.equal(newest.data.messages[0].id, 'm26');
   assert.equal(newest.data.messages.at(-1).deliveryId, 'delivery-final');

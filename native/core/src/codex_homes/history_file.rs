@@ -29,6 +29,7 @@ pub(super) fn descend(root: &Dir, relative: &Path, create: bool) -> io::Result<D
         dir = match dir.open_dir_nofollow(name) {
             Ok(child) => child,
             Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut builder = DirBuilder::new();
                 #[cfg(unix)]
                 {

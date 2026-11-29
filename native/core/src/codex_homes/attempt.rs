@@ -334,6 +334,7 @@ pub fn create(
         random_hex::<8>()?
     );
     let home = root.join(name);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
