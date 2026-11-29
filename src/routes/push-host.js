@@ -30,7 +30,7 @@
 // 这不是一条公开 API：前门只在内部端口上以回环身份调用它。`isLocalRequest`
 // 拒绝任何转发自真实远端客户端的请求（docs/gateway.md 的内网端口模型）。
 
-const { BusinessPushRequestError } = require('../push/business');
+const { BusinessPushRequestError } = require('../native/binding').eventPushPorts.business;
 
 const HOST_PATH = '/api/__host/push';
 
@@ -97,14 +97,14 @@ async function channelOp(push, work) {
     const subscriptions = await work();
     return { subscriptions, otherChannels: otherChannels(push) };
   } catch (error) {
-    const { ChannelSubscriptionError } = require('../push/channel-subscriptions');
+    const { ChannelSubscriptionError } = require('../native/binding').eventPushPorts.channels;
     if (!(error instanceof ChannelSubscriptionError)) throw error;
     return { channelError: { status: error.status, message: error.message, code: error.code } };
   }
 }
 
 async function testChannelOp(push, input) {
-  const { ChannelSubscriptionError } = require('../push/channel-subscriptions');
+  const { ChannelSubscriptionError } = require('../native/binding').eventPushPorts.channels;
   try {
     return await push.channelSubscriptions.test(input || {});
   } catch (error) {
@@ -232,7 +232,7 @@ async function invoke(deps, body, extra) {
       try {
         return { devices: push.barkDevices.list() };
       } catch (error) {
-        const { BarkDeviceError } = require('../push/bark-devices');
+        const { BarkDeviceError } = require('../native/binding').eventPushPorts.bark;
         if (!(error instanceof BarkDeviceError)) throw error;
         return { status: error.status, body: { error: error.code } };
       }
@@ -246,7 +246,7 @@ async function invoke(deps, body, extra) {
 }
 
 async function barkAction(push, input) {
-  const { BarkDeviceError } = require('../push/bark-devices');
+  const { BarkDeviceError } = require('../native/binding').eventPushPorts.bark;
   try {
     if (input.action === 'add') {
       const id = push.barkDevices.add(input);

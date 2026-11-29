@@ -24,9 +24,9 @@
 // move and must not be forked here.
 
 const { sanitizePublicText } = require('../frozen-file-batch19/public-safety');
-const { BusinessPushRequestError } = require('../../../src/push/business');
-const { BarkDeviceError } = require('../../../src/push/bark-devices');
-const { ChannelSubscriptionError } = require('../../../src/push/channel-subscriptions');
+const { BusinessPushRequestError } = require('../../../src/native/binding').eventPushPorts.business;
+const { BarkDeviceError } = require('../../../src/native/binding').eventPushPorts.bark;
+const { ChannelSubscriptionError } = require('../../../src/native/binding').eventPushPorts.channels;
 const registry = require('../frozen-1f3d27cc/plugins/channel-registry');
 
 // HEAD:src/push/fcm-devices.js validators, verbatim.

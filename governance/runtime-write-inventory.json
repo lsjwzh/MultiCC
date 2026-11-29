@@ -732,6 +732,39 @@
           "anchor": "workspace.separation-transfer"
         }
       ]
+    },
+    {
+      "id": "event-push-runtime-stores",
+      "classification": "migration-required",
+      "owner": "Rust event and push runtime",
+      "rationale": "Rust owns event rule/chain persistence, push subscriptions, device registrations, plugin recipient subscriptions and successful notification receipts. Existing JSON formats and data-root paths are preserved.",
+      "migrationStrategy": "Keep createPaths data-root ownership and atomic JSON writes. Corrupt device/channel stores stay fail-closed; chains never overwrite a failed rule load. Delivery success remains authoritative if a receipt write fails.",
+      "sources": [
+        {
+          "file": "native/addon/src/event_push_ports/engine_rules.rs",
+          "anchor": "c\"write\""
+        },
+        {
+          "file": "native/addon/src/event_push_ports/service.rs",
+          "anchor": "c\"pushSubscriptionsFile\""
+        },
+        {
+          "file": "native/addon/src/event_push_ports/business_receipts.rs",
+          "anchor": "c\"receiptsFile\""
+        },
+        {
+          "file": "native/addon/src/event_push_ports/fcm.rs",
+          "anchor": "c\"write\""
+        },
+        {
+          "file": "native/addon/src/event_push_ports/bark.rs",
+          "anchor": "c\"write\""
+        },
+        {
+          "file": "native/addon/src/event_push_ports/channels.rs",
+          "anchor": "c\"writeJson\""
+        }
+      ]
     }
   ]
 }

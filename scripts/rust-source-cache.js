@@ -101,7 +101,7 @@ function probeAddon(file, node = process.execPath) {
   // The path rides an env var: the script is written to a temp file (see below),
   // so argv[1] is the script itself, not the addon.
   const script = `const a=require(process.env.MULTICC_PROBE_ADDON);
-    if(['secretsVaultApi','auxHttpApi','codexUsageApi','taskShellPortsApi','taskShellCodePath'].some(key=>typeof a[key]!=='function')) process.exit(1);
+    if(['secretsVaultApi','auxHttpApi','codexUsageApi','taskShellPortsApi','taskShellCodePath','eventPushPortsApi'].some(key=>typeof a[key]!=='function')) process.exit(1);
     if(['assertSessionMemoryDependencies','mountSessionMemoryRoutes','sessionMemoryRuntimeApi','memoryBrowserApi',
       'taskReadModelHostApi','macosAgentProvisionApi','airSyncHostApi','airIndexHostApi','claudeEgressHost',
       'claudeOauthRefreshHost','orchestrationServicesApi','chatLifecycleApi','chatCoordinatorApi','chatRuntimeApi',

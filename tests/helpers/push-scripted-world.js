@@ -30,10 +30,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { createFcmDevices } = require('../../src/push/fcm-devices');
-const { createBarkDevices } = require('../../src/push/bark-devices');
-const { createChannelSubscriptions } = require('../../src/push/channel-subscriptions');
-const { createBusinessPushService, browserPayloadOf } = require('../../src/push/business');
+const { createFcmDevices } = require('../../src/native/binding').eventPushPorts.fcm;
+const { createBarkDevices } = require('../../src/native/binding').eventPushPorts.bark;
+const { createChannelSubscriptions } = require('../../src/native/binding').eventPushPorts.channels;
+const { createBusinessPushService, browserPayloadOf } = require('../../src/native/binding').eventPushPorts.business;
 
 const NOW = 1794687600000;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;

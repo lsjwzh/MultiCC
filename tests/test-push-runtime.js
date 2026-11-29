@@ -3,8 +3,8 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { BusinessPushRequestError, browserPayloadOf } = require('../src/push/business');
-const { createPushRuntime, redactClassifierTail, stripAnsi, CLASSIFY_PROMPT } = require('../src/push/runtime');
+const { BusinessPushRequestError, browserPayloadOf } = require('../src/native/binding').eventPushPorts.business;
+const { createPushRuntime, redactClassifierTail, stripAnsi, CLASSIFY_PROMPT } = require('../src/native/binding').eventPushPorts.runtime;
 const { mountPushHostRoute, HOST_PATH } = require('../src/routes/push-host');
 
 // The public /api/push/* DTOs now live in Rust (native/gateway/src/app/

@@ -25,8 +25,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { createEventHub } = require('../../src/events/hub');
-const { createEventRuleEngine } = require('../../src/events/engine');
+const { createEventHub } = require('../../src/native/binding').eventPushPorts.hub;
+const { createEventRuleEngine } = require('../../src/native/binding').eventPushPorts.engine;
 const { createSessionTriggers } = require('../../src/triggers');
 
 const quiet = { warn() {}, info() {}, error() {} };

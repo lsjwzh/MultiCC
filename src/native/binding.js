@@ -2843,3 +2843,18 @@ exposeHostApi('taskShellPorts', () => getNative().taskShellPortsApi({
   artifacts: module.exports.artifacts, path, existsSync: require('node:fs').existsSync,
   clearAllNativeCliStates: record => require('../cli-switch').clearAllNativeCliStates(record),
 }));
+
+// Runtime handles and the configured web-push SDK stay in Node. Rust owns
+// event execution and all push stores; loading factories must not open them.
+exposeHostApi('eventPushPorts', () => getNative().eventPushPortsApi({
+  fs: require('node:fs'), crypto: require('node:crypto'), net: require('node:net'),
+  http: require('node:http'), https: require('node:https'), dns: require('node:dns'),
+  os: require('node:os'), process, registry: module.exports.channelRegistry,
+  eventPolicy: module.exports.getEventPolicy(), classifyVocab: module.exports.classifyVocab,
+  publicSafety: module.exports.getPublicSafety(), apiErrorPolicy: module.exports.apiErrorPolicy,
+  notificationCopy: module.exports.getPushNotificationCopy(), appPaths: module.exports.appPaths,
+  writeJson: module.exports.runtimeSecurity.atomicWriteJson,
+  createFcmTransport: module.exports.createFcmTransport,
+  loadWebPush: () => require('web-push'),
+}));
+exposeHostApi('pushService', () => module.exports.eventPushPorts.service.createPushService());

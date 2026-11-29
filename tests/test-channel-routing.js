@@ -24,10 +24,10 @@ const test = require('node:test');
 const registry = require('../src/native/binding').channelRegistry;
 const { createPluginsRoutes } = require('../src/native/binding').pluginsRoutes;
 const { HOST_PATH: PLUGINS_HOST_PATH } = require('../src/native/binding').pluginsRoutes;
-const { createChannelSubscriptions } = require('../src/push/channel-subscriptions');
+const { createChannelSubscriptions } = require('../src/native/binding').eventPushPorts.channels;
 const { mountPushHostRoute, HOST_PATH } = require('../src/routes/push-host');
-const { createPushRuntime } = require('../src/push/runtime');
-const { createEventRuleEngine } = require('../src/events/engine');
+const { createPushRuntime } = require('../src/native/binding').eventPushPorts.runtime;
+const { createEventRuleEngine } = require('../src/native/binding').eventPushPorts.engine;
 
 const SKIP = process.platform === 'win32' ? 'the fake plugin is a #! script' : false;
 
@@ -106,6 +106,9 @@ async function call(app, method, route, { body = {}, params = {}, local = true }
 
 function setup(t, { backoffMs = [50, 100] } = {}) {
   registry.reset();
+  const logs = [];
+  const recordLog = (...args) => { logs.push(args); if (logs.length > 30) logs.shift(); };
+  const fixtureLogger = { info: recordLog, warn: recordLog, log: recordLog };
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-channel-routing-'));
   const user = path.join(root, 'home', 'plugins');
   const dir = path.join(user, 'demo-channel');
@@ -118,7 +121,7 @@ function setup(t, { backoffMs = [50, 100] } = {}) {
   }));
   fs.writeFileSync(path.join(dir, 'bin', 'fake'), FAKE, { mode: 0o755 });
   const plugins = createPluginsRoutes({
-    pluginsDir: path.join(root, 'builtin'), userPluginsDir: user, platform: process.platform, arch: process.arch, logger: quiet,
+    pluginsDir: path.join(root, 'builtin'), userPluginsDir: user, platform: process.platform, arch: process.arch, logger: fixtureLogger,
     isLocalRequest: req => req.ip === '127.0.0.1',
     resident: { baseUrl: () => 'http://127.0.0.1:4321', overrides: { backoffMs, downAlertMs: 60_000, rescanMs: 60_000, stopGraceMs: 200 } },
   });
@@ -207,8 +210,15 @@ function setup(t, { backoffMs = [50, 100] } = {}) {
     registry.reset();
     fs.rmSync(root, { recursive: true, force: true });
   });
-  const ready = () => until(() => plugins.channelHost.status().find(item => item.ready)
-    && plugins.channelHost.checkTarget('demo-channel', 'tgt_a') === null);
+  const ready = async () => {
+    try {
+      return await until(() => plugins.channelHost.status().find(item => item.ready)
+        && plugins.channelHost.checkTarget('demo-channel', 'tgt_a') === null);
+    } catch (error) {
+      error.message += '\nPlugin startup diagnostics: ' + JSON.stringify({ status: plugins.channelHost.status(), logs });
+      throw error;
+    }
+  };
   return { root, app, plugins, subscriptions, runtime, engine, fire, delivered, bark, persistedSessions, rulesFile, ready };
 }
 

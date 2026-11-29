@@ -6,10 +6,10 @@ const test = require('node:test');
 
 const { matchesPattern, isKnownPattern, EVENT_TYPES } = require('../src/native/binding').getEventPolicy().catalog;
 const { deriveTaskEvents } = require('../src/native/binding').getEventPolicy().transitions;
-const { createEventHub } = require('../src/events/hub');
-const { createEventRuleEngine } = require('../src/events/engine');
+const { createEventHub } = require('../src/native/binding').eventPushPorts.hub;
+const { createEventRuleEngine } = require('../src/native/binding').eventPushPorts.engine;
 const { validateEventRule } = require('../src/native/binding').getEventPolicy().rules;
-const { isPrivateAddress, sign } = require('../src/events/actions');
+const { isPrivateAddress, sign } = require('../src/native/binding').eventPushPorts.actions;
 const { createSessionTriggers } = require('../src/triggers');
 const { createChatHostRuntime } = require('../src/native/binding').chatHostRuntime;
 
@@ -384,7 +384,7 @@ test('hub: a throwing conclusion reader never blocks the event', () => {
 });
 
 test('webhook: conclusion only with includeConclusion; inject uses the envelope', async () => {
-  const { webhookBody } = require('../src/events/actions');
+  const { webhookBody } = require('../src/native/binding').eventPushPorts.actions;
   const event = { eventId: 'e', seq: 1, ts: 1, type: 'task.achieved', sessionId: 's1', dirId: 'd', data: { goal: 'g', goalState: 'achieved', conclusion: 'secret-ish reply', summary: 's' } };
   assert.ok(!('conclusion' in JSON.parse(webhookBody(event)).data));
   assert.equal(JSON.parse(webhookBody(event, true)).data.conclusion, 'secret-ish reply');
@@ -467,7 +467,7 @@ test('engine: explicit workspace and cli win over the source session', async () 
 });
 
 test('engine: no workspace resolvable, or create failure, is a recorded failure with no inject', async () => {
-  const { ACTIONS } = require('../src/events/actions');
+  const { ACTIONS } = require('../src/native/binding').eventPushPorts.actions;
   const noDir = await ACTIONS['inject-prompt'](
     { eventId: 'e', type: 'task.failed', sessionId: null, dirId: null, data: {} },
     { id: 'r', action: { kind: 'inject-prompt', prompt: 'p', newSession: { dirId: '', cli: '', title: '' } } },
@@ -494,7 +494,7 @@ test('engine: a refused admission is a failed run, not ok (hook prompt silently 
 });
 
 test('events host: injectPrompt awaits admission with originTrigger and returns its result', async () => {
-  const { createEventsHost } = require('../src/events/host');
+  const { createEventsHost } = require('../src/native/binding').eventPushPorts.host;
   const { bus } = harness();
   const admitted = [];
   const host = createEventsHost({ bus, app: null, persistedSessions: new Map([['s1', { id: 's1', dirId: 'd' }]]), chatSessions: new Map(),
@@ -824,7 +824,7 @@ test('engine: an unreadable rules file is never overwritten by chain bookkeeping
 });
 
 test('events host: a streaming or missing target reports why instead of a bare false', async () => {
-  const { createEventsHost } = require('../src/events/host');
+  const { createEventsHost } = require('../src/native/binding').eventPushPorts.host;
   const { bus } = harness();
   const rulesFile = require('path').join(require('os').tmpdir(), `ev-busy-${process.pid}-${Date.now()}.json`);
   const host = createEventsHost({ bus, app: null, persistedSessions: new Map([['s1', { id: 's1', dirId: 'd' }]]),

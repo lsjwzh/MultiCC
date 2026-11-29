@@ -383,10 +383,10 @@ test('web 的各通知面都走同一张表', () => {
 });
 
 test('服务端推送的词只在一处；拿到字母时 B 才说自己的话，只剩 type 时退回 W', () => {
-  const runtime = read('src/push/runtime.js');
-  assert.ok(runtime.includes("require('../native/binding').getPushNotificationCopy()"), 'push/runtime.js 没接上文案表');
+  const runtime = read('native/addon/src/event_push_ports/runtime_notify.rs');
+  assert.ok(runtime.includes('c"notificationCopy"'), 'Rust 推送未接上统一文案表');
   assert.ok(
-    !/'(执行成功|等待操作|出现异常)'/.test(runtime),
+    !/['"](执行成功|等待操作|出现异常)['"]/.test(runtime),
     'push/runtime.js 又自己写了一份通知词',
   );
 

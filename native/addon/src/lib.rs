@@ -8,6 +8,7 @@ mod codex_official_relay;
 mod docs_memory_host;
 mod docs_registry;
 mod task_shell_ports;
+mod event_push_ports;
 mod dsh_adapter;
 mod egress_ip_monitor;
 mod folder_memory;

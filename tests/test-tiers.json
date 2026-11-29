@@ -5634,6 +5634,15 @@
       ]
     },
     {
+      "path": "tests/test-runtime-batch20-differential.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:runtime-batch20",
+      "entrypoints": [
+        "npm:test:runtime-batch20"
+      ]
+    },
+    {
       "path": "tests/test-runtime-deps.js",
       "tier": "flow",
       "lane": "deterministic",

@@ -690,8 +690,8 @@ test('/api push subscribe, notify, channel, fcm and bark routes are owned by the
   assert.equal(source.includes('pushRuntime.mountRoutes(app)'), false,
     'the push runtime no longer mounts public routes');
   for (const file of [
-    'src/push/runtime.js', 'src/push/channel-subscriptions.js',
-    'src/push/fcm-devices.js', 'src/push/bark-devices.js',
+    'native/addon/src/event_push_ports/runtime.rs', 'native/addon/src/event_push_ports/channels.rs',
+    'native/addon/src/event_push_ports/fcm.rs', 'native/addon/src/event_push_ports/bark.rs',
   ]) {
     const text = fs.readFileSync(path.join(ROOT, file), 'utf8');
     assert.equal(/app\.(get|post|put|patch|delete)\(/.test(text), false,

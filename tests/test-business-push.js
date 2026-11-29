@@ -11,7 +11,7 @@ const {
   BusinessPushRequestError,
   createBusinessPushService,
   validateBusinessPushRequest,
-} = require('../src/push/business');
+} = require('../src/native/binding').eventPushPorts.business;
 
 function validRequest(overrides = {}) {
   return {

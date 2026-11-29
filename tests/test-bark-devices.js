@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { assertTestDir } = require('../src/paths');
-const { createBarkDevices, normalizeBarkUrl, deliverBark } = require('../src/push/bark-devices');
+const { createBarkDevices, normalizeBarkUrl, deliverBark } = require('../src/native/binding').eventPushPorts.bark;
 const { basePush, createPushHost } = require('./helpers/push-host-call');
 
 function setup(t, options = {}) {
