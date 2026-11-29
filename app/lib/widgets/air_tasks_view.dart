@@ -28,7 +28,6 @@ import '../services/update_service.dart';
 import '../theme.dart';
 import '../utils/format.dart';
 import 'air/air_console.dart';
-import 'air/air_computers.dart';
 import 'air/air_directory_schedules.dart';
 import 'air/air_directory_search.dart';
 import 'air/air_directory_task_panel.dart';
@@ -1922,7 +1921,7 @@ class _AirTasksViewState extends State<AirTasksView>
           Expanded(
             child: switch (_mode) {
               _AirMode.schedules => _mobileSchedulePanel(data),
-              _AirMode.console => AirComputerConsole(settings: widget.settings, data: data, httpClient: widget.httpClient, onDirectory: _selectDirectory, onSettings: () => unawaited(_mobileSettings()), child: AirConsoleBody(
+              _AirMode.console => AirConsoleBody(
                 settings: widget.settings,
                 httpClient: widget.httpClient,
                 sync: _sync,
@@ -1940,7 +1939,7 @@ class _AirTasksViewState extends State<AirTasksView>
                 onOpenMemory: _openMemoryGraph,
                 onOpenTaskgraph: () => unawaited(_openTaskGraph()),
                 onOpenAiAssistant: _openAiAssistant,
-              )),
+              ),
               _AirMode.library => AirDirectoryLibrary(
                 directories: data?.directories ?? const [],
                 currentDirectoryId: _directoryId,
@@ -1960,6 +1959,12 @@ class _AirTasksViewState extends State<AirTasksView>
           ),
         ],
       ),
+      bottomNavigationBar: SpacesScope.maybeOf(context) != null
+          ? const SafeArea(
+              top: false,
+              child: SpaceDockHandle(key: ValueKey('air-space-dock-handle')),
+            )
+          : null,
     );
   }
 

@@ -14,6 +14,7 @@ import '../screens/settings_screen.dart';
 import '../services/air_service.dart';
 import '../services/machine_service.dart';
 import '../services/settings_service.dart';
+import 'air/air_computers.dart' show ComputerGrants;
 import 'computer_pairing_dialog.dart';
 import 'spaces_scope.dart';
 
@@ -211,6 +212,12 @@ class _ComputerSpacesShellState extends State<ComputerSpacesShell>
     Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => machine.local
       ? SettingsScreen(settings: widget.settings)
       : MachineSettingsScreen(settings: _settings(machine))));
+  }
+
+  void _openGrants() {
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => ComputerGrants(settings: widget.settings),
+    ));
   }
 
   SpacesScope _scope(Widget child, {ManagedComputer? machine}) => SpacesScope(

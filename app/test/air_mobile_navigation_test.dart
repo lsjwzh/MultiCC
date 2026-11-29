@@ -5,12 +5,14 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:multicc_app/i18n.dart';
+import 'package:multicc_app/services/machine_service.dart';
 import 'package:multicc_app/services/onboarding_store.dart';
 import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/screens/air_settings_screen.dart';
 import 'package:multicc_app/screens/settings_screen.dart';
 import 'package:multicc_app/widgets/air_tasks_view.dart';
 import 'package:multicc_app/widgets/air/air_schedules.dart';
+import 'package:multicc_app/widgets/computer_spaces_shell.dart';
 import 'package:multicc_app/widgets/lan_discovery_picker.dart';
 import 'package:multicc_app/widgets/named_back_button.dart';
 
@@ -771,5 +773,94 @@ void main() {
     expect(last, findsOneWidget);
     expect(find.byKey(const ValueKey('air-mobile-list-more')), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('首页手机端不再渲染多目录 tab，底部工作目录与顶栏项目切换器仍可用', (tester) async {
+    final config = await settings();
+    final transport = client();
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AirTasksView(settings: config, httpClient: transport),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 3; i++) {
+      expect(find.byKey(ValueKey('air-console-tab-$i')), findsNothing);
+    }
+    // 顶栏项目切换器仍可按项目筛选。
+    final picker = find.byKey(const ValueKey('air-mobile-project-picker'));
+    expect(picker, findsOneWidget);
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('air-mobile-project-two')));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: picker, matching: find.text('项目二')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('air-task-t2')), findsOneWidget);
+    // 底部导航栏「工作目录」仍可正常切到目录库。
+    final nav = find.byType(NavigationBar);
+    await tester.tap(find.descendant(of: nav, matching: find.text('工作目录')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<NavigationBar>(nav).selectedIndex, 2);
+    expect(find.byKey(const ValueKey('air-directory-one')), findsOneWidget);
+    expect(find.byKey(const ValueKey('air-directory-two')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    transport.close();
+  });
+
+  testWidgets('首页宽屏不再渲染多目录 tab，有 SpacesScope 时展示底部电脑切换条', (tester) async {
+    final config = await settings();
+    final transport = client();
+    var enteredOverview = 0;
+    const local = ManagedComputer(
+      id: 'machine_local',
+      name: '入口电脑',
+      local: true,
+    );
+    const remote = ManagedComputer(
+      id: 'machine_a',
+      name: '工作电脑',
+      origin: 'https://remote.example',
+    );
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1024, 844);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SpacesScope(
+          machines: const [local, remote],
+          activeMachine: local,
+          inOverview: false,
+          enterOverview: () => enteredOverview++,
+          exitOverview: () {},
+          switchToMachine: (_) {},
+          openAddMachineDialog: (_) async {},
+          refreshMachines: () async {},
+          setPressed: (_) {},
+          child: AirTasksView(settings: config, httpClient: transport),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(NavigationBar), findsNothing);
+    for (var i = 0; i < 3; i++) {
+      expect(find.byKey(ValueKey('air-console-tab-$i')), findsNothing);
+    }
+    final dock = find.byKey(const ValueKey('air-space-dock-handle'));
+    expect(dock, findsOneWidget);
+    await tester.tap(dock);
+    await tester.pumpAndSettle();
+    expect(enteredOverview, 1);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    transport.close();
   });
 }

@@ -110,6 +110,9 @@ extension _SpacesOverview on _ComputerSpacesShellState {
           spacing: 6, runSpacing: 2, children: [
             _overviewAction(Icons.settings_outlined, t('airMachinesSettings'),
               () => _openSettings(machine)),
+            if (machine.local)
+              _overviewAction(Icons.key_outlined, t('airMachinesEntryGrants'),
+                _openGrants, key: const ValueKey('space-overview-grants')),
             if (!machine.local) ...[
               _overviewAction(Icons.refresh, t('airMachinesReconnect'),
                 () => unawaited(openAddMachineDialog(context, existing: machine))),
@@ -120,8 +123,9 @@ extension _SpacesOverview on _ComputerSpacesShellState {
       ]));
   }
 
-  Widget _overviewAction(IconData icon, String label, VoidCallback action) =>
-    TextButton.icon(onPressed: action, icon: Icon(icon, size: 14),
+  Widget _overviewAction(IconData icon, String label, VoidCallback action,
+          {Key? key}) =>
+    TextButton.icon(key: key, onPressed: action, icon: Icon(icon, size: 14),
       label: Text(label, style: const TextStyle(fontSize: 10)),
       style: TextButton.styleFrom(foregroundColor: Colors.white,
         backgroundColor: Colors.white10, minimumSize: const Size(0, 30),

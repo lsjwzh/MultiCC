@@ -38,10 +38,11 @@ extension _AirMobileShell on _AirTasksViewState {
             confirmAirLogout(
               context,
               onLogout: () async {
+                final navigator = Navigator.of(context, rootNavigator: true);
                 await _ops.logout();
                 if (!mounted) return;
                 unawaited(
-                  Navigator.of(context).pushAndRemoveUntil(
+                  navigator.pushAndRemoveUntil(
                     MaterialPageRoute<void>(
                       builder: (_) => SetupScreen(settings: widget.settings),
                     ),
@@ -142,48 +143,41 @@ extension _AirMobileShell on _AirTasksViewState {
     );
   }
 
-  Widget _mobileWorkspace(AirSnapshot? data) => AirComputerConsole(
-    settings: widget.settings,
+  Widget _mobileWorkspace(AirSnapshot? data) => AirMobileWorkspace(
+    key: ValueKey(_mode),
     data: data,
-    httpClient: widget.httpClient,
-    onDirectory: _selectDirectory,
-    onSettings: () => unawaited(_mobileSettings()),
-    child: AirMobileWorkspace(
-      key: ValueKey(_mode),
-      data: data,
-      sync: _sync,
-      // 控制台按顶栏选的项目看（null = 全部项目），不改当前目录 [_directoryId]。
-      directoryId: _mobileConsoleDir,
-      recentTasks: _sidebarTasks(),
-      setupNotice: data == null
-          ? null
-          : AirMobileSetup(
-              key: _mobileSetup,
-              settings: widget.settings,
-              httpClient: widget.httpClient,
-              onSettings: _mobileSettings,
-            ),
-      onOpenTask: (task) => unawaited(_open(task)),
-      onTaskAction: (task) => _runTaskAction(task),
-      onRefresh: _refresh,
-      onResource: (v) {
-        switch (v) {
-          case 'docs':
-            unawaited(
-              _push(
-                (_) => DocsRegistryScreen(
-                  settings: widget.settings,
-                  httpClient: widget.httpClient,
-                ),
+    sync: _sync,
+    // 控制台按顶栏选的项目看（null = 全部项目），不改当前目录 [_directoryId]。
+    directoryId: _mobileConsoleDir,
+    recentTasks: _sidebarTasks(),
+    setupNotice: data == null
+        ? null
+        : AirMobileSetup(
+            key: _mobileSetup,
+            settings: widget.settings,
+            httpClient: widget.httpClient,
+            onSettings: _mobileSettings,
+          ),
+    onOpenTask: (task) => unawaited(_open(task)),
+    onTaskAction: (task) => _runTaskAction(task),
+    onRefresh: _refresh,
+    onResource: (v) {
+      switch (v) {
+        case 'docs':
+          unawaited(
+            _push(
+              (_) => DocsRegistryScreen(
+                settings: widget.settings,
+                httpClient: widget.httpClient,
               ),
-            );
-          case 'memory':
-            _openMemoryGraph();
-          case 'taskgraph':
-            unawaited(_openTaskGraph());
-        }
-      },
-    ),
+            ),
+          );
+        case 'memory':
+          _openMemoryGraph();
+        case 'taskgraph':
+          unawaited(_openTaskGraph());
+      }
+    },
   );
 
   Widget _mobileSchedulePanel(AirSnapshot? data) => Column(
