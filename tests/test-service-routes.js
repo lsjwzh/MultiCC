@@ -9,6 +9,7 @@ const https = require('node:https');
 const net = require('node:net');
 const { spawn, execFileSync } = require('node:child_process');
 const { once } = require('node:events');
+const { waitForGatewayFixture } = require('./helpers/gateway-fixture-ready');
 const { WebSocket, WebSocketServer } = require('ws');
 const addonPath = process.env.MULTICC_RUST_ADDON || path.join(process.env.MULTICC_RUST_PREBUILT_DIR || path.resolve(__dirname, '../native/prebuilt'), `${process.platform}-${process.arch}`, 'multicc_core.node');
 const binary = path.join(path.dirname(addonPath), process.platform === 'win32' ? 'multicc-gateway.exe' : 'multicc-gateway');
@@ -37,12 +38,11 @@ async function start(t, native, extraEnv = {}, stored) {
   let logs = ''; child.stdout.on('data', b => { logs += b; }); child.stderr.on('data', b => { logs += b; });
   async function stop() { if (child.exitCode === null && child.signalCode === null) { const done = once(child, 'exit'); const timer = setTimeout(() => child.kill('SIGKILL'), 3000); child.kill('SIGINT'); try { await done; } finally { clearTimeout(timer); } } }
   t.after(async () => { await stop(); fs.rmSync(dir, { recursive: true, force: true }); });
-  for (let n = 0; n < 150; n++) {
-    if (child.exitCode !== null) return { port, dir, child, logs, stop, failed: true };
-    try { if ((await request(port, 'GET', '/fixture/state')).status === 200) return { port, dir, child, stop }; } catch {}
-    await delay(20);
-  }
-  throw new Error(`fixture failed to start: ${logs}`);
+  const ready = await waitForGatewayFixture(
+    child, () => request(port, 'GET', '/fixture/state'), () => logs,
+  );
+  if (!ready) return { port, dir, child, logs, stop, failed: true };
+  return { port, dir, child, stop };
 }
 function normalize(result) {
   const headers = { ...result.headers };

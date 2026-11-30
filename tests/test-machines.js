@@ -8,6 +8,7 @@ const http = require('node:http');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
+const { waitForGatewayFixture } = require('./helpers/gateway-fixture-ready');
 const express = require('express');
 const { WebSocket, WebSocketServer } = require('ws');
 const { createAuthSecurity } = require('../src/native/binding').authSecurity;
@@ -87,12 +88,13 @@ async function machineGateway(t) {
     fs.rmSync(root, { recursive: true, force: true });
   });
   const origin = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 200; i++) {
-    try { if ((await fetch(origin + '/fixture/state')).ok) return { origin }; } catch (_) { /* starting */ }
-    if (child.exitCode !== null) throw new Error(`machine gateway exited: ${diagnostics}`);
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-  throw new Error(`machine gateway did not start: ${diagnostics}`);
+  const ready = await waitForGatewayFixture(child, async () => {
+    const response = await fetch(origin + '/fixture/state', { signal: AbortSignal.timeout(2000) });
+    await response.arrayBuffer();
+    return response;
+  }, () => diagnostics);
+  if (!ready) throw new Error(`machine gateway exited (${child.exitCode}): ${diagnostics}`);
+  return { origin };
 }
 
 test('two computers isolate writes, proxy raw uploads, bridge sockets and revoke access', { timeout: 30000, skip: !hasNative }, async t => {

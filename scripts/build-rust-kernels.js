@@ -140,11 +140,17 @@ function copyStaged(source, file, { executable: wantsExecutable, suffix = '.tmp'
   }
 }
 
+// The first load of a freshly copied library includes the OS loader and the full
+// interface probe. Cache hits continue to use the shorter startup deadline.
+function probeStagedAddon(file) {
+  return probeAddon(file, process.execPath, 45_000);
+}
+
 function build({ platform = process.platform, arch = process.arch,
   out = process.env.MULTICC_RUST_PREBUILT_DIR,
   targetDir = process.env.CARGO_TARGET_DIR,
   requireRemote = process.env.MULTICC_REQUIRE_RUST_BUNDLE === '1',
-  remoteOnly = false, cdpdOnly = false, gatewayOnly = false, repoRoot, run = spawnSync, probe = probeAddon, logger = console } = {}) {
+  remoteOnly = false, cdpdOnly = false, gatewayOnly = false, repoRoot, run = spawnSync, probe = probeStagedAddon, logger = console } = {}) {
   const repo = path.resolve(repoRoot || path.resolve(__dirname, '..'));
   const target = targetFor(platform, arch);
   const fingerprint = sourceFingerprint(repo, process.env);

@@ -97,7 +97,7 @@ function builtFromSource(file, fingerprint) {
   }
 }
 
-function probeAddon(file, node = process.execPath) {
+function probeAddon(file, node = process.execPath, timeoutMs = 15_000) {
   if (!fs.existsSync(file)) return false;
   // A separate process avoids require() caching and contains invalid binaries.
   // The path rides an env var: the script is written to a temp file (see below),
@@ -653,7 +653,7 @@ function probeAddon(file, node = process.execPath) {
     fs.writeFileSync(scriptFile, script);
     const result = spawnSync(node, [scriptFile], {
       encoding: 'utf8',
-      timeout: 15_000,
+      timeout: timeoutMs,
       env: { ...process.env, MULTICC_PROBE_ADDON: path.resolve(file) },
     });
     if (result.status === 0) return true;

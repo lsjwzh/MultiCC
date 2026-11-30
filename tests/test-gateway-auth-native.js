@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
+const { waitForGatewayFixture } = require('./helpers/gateway-fixture-ready');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -39,15 +40,14 @@ async function start(t, native, { testRoutes = false } = {}) {
     { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'] });
   let logs = ''; child.stdout.on('data', c => { logs += c; }); child.stderr.on('data', c => { logs += c; });
   t.after(async () => {
-    if (child.exitCode === null) { const exit = once(child, 'exit'); child.kill('SIGINT'); await exit; }
+    if (child.exitCode === null && child.signalCode === null) { const exit = once(child, 'exit'); child.kill('SIGINT'); await exit; }
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  for (let i = 0; i < 150; i++) {
-    try { if ((await request(port, 'GET', '/fixture/state')).status === 200) return { port, dir, child }; } catch {}
-    if (child.exitCode !== null) throw new Error(`fixture exited: ${logs}`);
-    await delay(20);
-  }
-  throw new Error(`fixture did not start: ${logs}`);
+  const ready = await waitForGatewayFixture(
+    child, () => request(port, 'GET', '/fixture/state'), () => logs,
+  );
+  if (!ready) throw new Error(`fixture exited (${child.exitCode}): ${logs}`);
+  return { port, dir, child };
 }
 
 test('Rust WS probe consumes a cyclic VM-held ticket from the child owner', { timeout: 30000 }, async t => {

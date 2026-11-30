@@ -15,6 +15,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
+const { waitForGatewayFixture } = require('./helpers/gateway-fixture-ready');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -33,7 +34,6 @@ const { installNativeQueue } = require('../src/ws/native-queue');
 const auth = require('../src/native/binding').authSecurity;
 const { getNative } = require('../src/native/binding');
 
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function freePort() {
   const probe = net.createServer();
@@ -139,15 +139,14 @@ async function startRustSide(t) {
   child.stdout.on('data', c => { logs += c; });
   child.stderr.on('data', c => { logs += c; });
   t.after(async () => {
-    if (child.exitCode === null) { const exit = once(child, 'exit'); child.kill('SIGINT'); await exit; }
+    if (child.exitCode === null && child.signalCode === null) { const exit = once(child, 'exit'); child.kill('SIGINT'); await exit; }
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  for (let i = 0; i < 200; i++) {
-    try { if ((await request(port, 'GET', '/fixture/state')).status === 200) return { port, logs: () => logs }; } catch {}
-    if (child.exitCode !== null) throw new Error(`gateway exited: ${logs}`);
-    await delay(20);
-  }
-  throw new Error(`gateway did not start: ${logs}`);
+  const ready = await waitForGatewayFixture(
+    child, () => request(port, 'GET', '/fixture/state'), () => logs,
+  );
+  if (!ready) throw new Error(`gateway exited (${child.exitCode}): ${logs}`);
+  return { port, logs: () => logs };
 }
 
 // ── a raw WebSocket client that records exactly what arrives ───────────────
