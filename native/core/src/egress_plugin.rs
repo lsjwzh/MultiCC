@@ -43,6 +43,10 @@ pub fn parse_egress_binding(raw: Option<&Value>) -> Result<Option<EgressBinding>
     let Some(val) = normalized else {
         return Ok(None);
     };
+    // UI 选「不使用专用出口」时会显式传 `null`：与缺省一样表示解除绑定。
+    if val.is_null() {
+        return Ok(None);
+    }
     let plugin_id = val
         .get("pluginId")
         .and_then(Value::as_str)
@@ -322,6 +326,28 @@ mod tests {
         assert_eq!(plan.ssh_forward_spec(), None);
         assert!(plan_remote_proxy("ftp://1.2.3.4:21", 43210).is_err());
         assert!(plan_remote_proxy("http://127.0.0.1:80\nrm -rf /", 43210).is_err());
+    }
+
+    #[test]
+    fn explicit_null_binding_clears_like_absent() {
+        assert_eq!(parse_egress_binding(None).unwrap(), None);
+        assert_eq!(
+            parse_egress_binding(Some(&Value::Null)).unwrap(),
+            None,
+            "UI 的「不使用专用出口」会显式传 null"
+        );
+        assert_eq!(
+            parse_egress_binding(Some(&serde_json::json!({
+                "pluginId": "chrome-proxy-launcher",
+                "profileId": "profile"
+            })))
+            .unwrap(),
+            Some(EgressBinding {
+                plugin_id: "chrome-proxy-launcher".to_string(),
+                profile_id: "profile".to_string(),
+            })
+        );
+        assert!(parse_egress_binding(Some(&serde_json::json!("x"))).is_err());
     }
 
     #[test]
