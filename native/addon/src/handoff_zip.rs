@@ -10,7 +10,7 @@ use multicc_core::{
     js::JsValue as V,
 };
 use napi::{
-    bindgen_prelude::{ToNapiValue, Unknown},
+    bindgen_prelude::{Buffer, JsValue as _, ToNapiValue, Unknown},
     check_status, sys, Env, Error, Result,
 };
 use napi_derive::napi;
@@ -122,11 +122,11 @@ fn parse_optional_mode(value: L<'_>) -> Result<Option<u16>> {
     Ok(Some(((n as i64 as u32) & 0xffff) as u16))
 }
 
-fn run_create_zip<'a>(
+fn create_inputs<'a>(
     entries_val: L<'a>,
     options_val: L<'a>,
     defaults: ZipOptions,
-) -> Result<L<'a>> {
+) -> Result<(Vec<ZipInputEntry>, ZipOptions)> {
     if !entries_val.is_array()? {
         return Err(Error::from_reason(
             "createZip requires a non-empty entries array",
@@ -174,11 +174,24 @@ fn run_create_zip<'a>(
         entries.push(ZipInputEntry { name, data, mode });
     }
 
+    Ok((entries, opts))
+}
+
+fn run_create_zip<'a>(
+    entries_val: L<'a>,
+    options_val: L<'a>,
+    defaults: ZipOptions,
+) -> Result<L<'a>> {
+    let (entries, opts) = create_inputs(entries_val, options_val, defaults)?;
     let archive = core::create_zip(&entries, opts).map_err(Error::from_reason)?;
     create_buffer(entries_val, &archive)
 }
 
-fn run_read_zip<'a>(buf_val: L<'a>, options_val: L<'a>, defaults: ZipOptions) -> Result<L<'a>> {
+fn read_inputs<'a>(
+    buf_val: L<'a>,
+    options_val: L<'a>,
+    defaults: ZipOptions,
+) -> Result<(Vec<u8>, ZipOptions)> {
     if !is_buffer(buf_val)? {
         return Err(Error::from_reason("not a zip archive (too short)"));
     }
@@ -192,8 +205,16 @@ fn run_read_zip<'a>(buf_val: L<'a>, options_val: L<'a>, defaults: ZipOptions) ->
         ));
     }
     let opts = parse_options(options_val, defaults)?;
-    let entries = core::read_zip(&bytes, opts).map_err(Error::from_reason)?;
+    Ok((bytes, opts))
+}
 
+fn run_read_zip<'a>(buf_val: L<'a>, options_val: L<'a>, defaults: ZipOptions) -> Result<L<'a>> {
+    let (bytes, opts) = read_inputs(buf_val, options_val, defaults)?;
+    let entries = core::read_zip(&bytes, opts).map_err(Error::from_reason)?;
+    render_entries(buf_val, entries)
+}
+
+fn render_entries(buf_val: L<'_>, entries: Vec<core::ZipOutputEntry>) -> Result<L<'_>> {
     let mut array_raw = ptr::null_mut();
     check_status!(unsafe {
         sys::napi_create_array_with_length(buf_val.env(), entries.len(), &mut array_raw)
@@ -213,12 +234,53 @@ fn run_read_zip<'a>(buf_val: L<'a>, options_val: L<'a>, defaults: ZipOptions) ->
     Ok(array)
 }
 
+// Bundle HTTP routes are asynchronous. Snapshot potentially mutable JS inputs
+// before dispatch; only owned bytes and ZIP options enter the blocking pool.
+pub(crate) fn create_for_bundle<'a>(input: L<'a>, options: L<'a>) -> Result<L<'a>> {
+    let (entries, opts) = create_inputs(input, options, ZipOptions::default())?;
+    let env = crate::host_methods::env(input);
+    let job = env.spawn_future(async move {
+        let bytes = tokio::task::spawn_blocking(move || core::create_zip(&entries, opts))
+            .await
+            .map_err(|e| Error::from_reason(e.to_string()))?
+            .map_err(Error::from_reason)?;
+        Ok(Buffer::from(bytes))
+    })?;
+    Ok(L::from_raw(input.env(), job.raw()))
+}
+
+pub(crate) fn read_for_bundle<'a>(input: L<'a>, options: L<'a>) -> Result<L<'a>> {
+    let (bytes, opts) = read_inputs(input, options, ZipOptions::default())?;
+    let env = crate::host_methods::env(input);
+    let job = env.spawn_future_with_callback(
+        async move {
+            tokio::task::spawn_blocking(move || core::read_zip(&bytes, opts))
+                .await
+                .map_err(|e| Error::from_reason(e.to_string()))?
+                .map_err(Error::from_reason)
+        },
+        |env, entries| Ok(render_entries(L::new(env, ().into_unknown(env)?), entries)?.raw()),
+    )?;
+    Ok(L::from_raw(input.env(), job.raw()))
+}
+
 fn run_looks_like_zip(buf_val: L<'_>) -> Result<bool> {
     if !is_buffer(buf_val)? {
         return Ok(false);
     }
-    let bytes = buffer_bytes(buf_val)?;
-    Ok(core::looks_like_zip(&bytes))
+    let mut data = ptr::null_mut();
+    let mut len = 0usize;
+    check_status!(unsafe {
+        sys::napi_get_buffer_info(buf_val.env(), buf_val.raw(), &mut data, &mut len)
+    })?;
+    if data.is_null() || len < 4 {
+        return Ok(false);
+    }
+    // The signature occupies only the first four bytes. The Buffer remains
+    // rooted by the synchronous N-API call throughout this borrow.
+    Ok(core::looks_like_zip(unsafe {
+        std::slice::from_raw_parts(data.cast::<u8>(), 4)
+    }))
 }
 
 fn run_crc32(buf_val: L<'_>) -> Result<u32> {

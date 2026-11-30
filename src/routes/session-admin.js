@@ -6,7 +6,7 @@ const { classifyDisplay } = require('../native/binding').classifyVocab;
 const { taskShortCode } = require('../native/binding').taskDomainHost;
 const { auxVerdictStaleness } = require('../native/binding');
 const { markTaskAchievedFacts, markTaskAchievedWrite } = require('./task-goal');
-const { mountUnattendedRoutes } = require('./orchestration-host');
+const { mountUnattendedRoutes } = require('../native/binding').orchestrationRoutesHost;
 const {
   assistantText,
   latestAssistant,

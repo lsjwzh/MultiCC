@@ -17,7 +17,7 @@ const { getNative } = require('./native/binding');
 //
 // Auth mirrors the APK channel: /multicc-ios.ipa (extension whitelist) and
 // /ios-ota/manifest.plist (explicit path) bypass ACCESS_TOKEN in
-// src/routes/auth.js because the itms-services fetcher cannot complete the
+// native/core/src/http_entry.rs because the itms-services fetcher cannot complete the
 // cookie login flow; /api/ios-ota-info and the /ios-ota install page stay
 // behind the normal gate.
 

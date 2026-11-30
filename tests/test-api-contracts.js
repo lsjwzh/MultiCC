@@ -25,7 +25,7 @@ const { toSessionDto } = require('../src/native/binding').getSessionDto();
 const { gatewayDto } = require('../src/native/binding').voiceGatewayDomain;
 
 function capturedOrchestration() {
-  const { createOrchestrationRoutes } = require('../src/routes/orchestration-host');
+  const { createOrchestrationRoutes } = require('../src/native/binding').orchestrationRoutesHost;
   const noop = () => {};
   const registered = new Map();
   const app = Object.fromEntries(['get', 'post', 'delete'].map(method => [
@@ -355,7 +355,7 @@ test('orchestration and unattended routes: host port mounted once without public
     'POST /api/sessions/:id/run-detached', 'GET /api/sessions/:id/detached',
     'GET /api/detached/:taskId', 'GET /api/v1/sessions/:id/waits',
   ]) assert.equal(typeof registered.get(route), 'function', route);
-  for (const file of ['native/addon/src/aux_goal_host/mod.rs', 'src/routes/orchestration-host.js', 'native/addon/src/unattended_routes.rs']) {
+  for (const file of ['native/addon/src/aux_goal_host/mod.rs', 'native/addon/src/orchestration_host.rs', 'native/addon/src/unattended_routes.rs']) {
     assert.equal(/\bapp\s*=\s*express\(\)/.test(fs.readFileSync(path.join(ROOT, file), 'utf8')), false);
   }
 });
@@ -365,7 +365,7 @@ test('server composition uses canonical adapters and retires legacy dispatch end
   const sessionAdmin = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'session-admin.js'), 'utf8');
   const { routes, registered } = capturedOrchestration();
   const workspaceRuntime = fs.readFileSync(path.join(ROOT, 'src', 'workspace', 'runtime.js'), 'utf8');
-  const authRoutes = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'auth.js'), 'utf8');
+  const authRoutes = fs.readFileSync(path.join(ROOT, 'native/addon/src/auth_runtime.rs'), 'utf8');
   const voiceHost = fs.readFileSync(path.join(ROOT, 'src', 'native', 'binding.js'), 'utf8');
   assert.ok(source.includes('getNative().chatHistoryFileRepositoryCreate({ root: MULTICC_PATHS.chatHistoryDir'));
   assert.ok(source.includes("createWorkspaceRuntime } = require('./src/workspace/runtime')"));
@@ -403,13 +403,13 @@ test('server composition uses canonical adapters and retires legacy dispatch end
   assert.equal(typeof waits, 'function');
   assert.notEqual(v1Waits, waits);
   // The auth surface (shutdown gate, login/logout, gate middleware, exchange,
-  // ws-ticket) is composed from src/routes/auth.js. The gate delegates to Rust;
+  // ws-ticket) is composed in native/addon/src/auth_runtime.rs. The gate delegates to Rust;
   // real wait-resolve method/path authorization is covered by auth-routes.
-  assert.ok(source.includes("createAuthRuntime } = require('./src/routes/auth')"));
+  assert.ok(source.includes("createAuthRuntime } = require('./src/native/binding').authRuntime"));
   assert.ok(source.includes('authRuntime.mountRoutes(app)'));
-  assert.ok(authRoutes.includes('const native = getNative()'));
-  assert.ok(authRoutes.includes('native.httpEntryGate(stage, req, res, next, entryPort)'));
-  assert.ok(authRoutes.includes("app.use(gate('auth'))"));
+  assert.ok(authRoutes.includes('fn native('));
+  assert.ok(authRoutes.includes('c"httpEntryGate"'));
+  assert.ok(authRoutes.includes('call(app, c"use", &[gate_handler(p, "auth")?])'));
   assert.doesNotMatch(source, /app\.post\(['"]\/api\/(?:v1\/)?sessions\/:id\/dispatch/);
   assert.equal(fs.existsSync(path.join(ROOT, 'src', 'routes', 'dispatch-contract.js')), false);
   assert.ok(source.includes("createVoiceHost } = nativeBinding.voiceHost"));
@@ -775,6 +775,10 @@ test('/api session memory, bundle, lifecycle, create, meta and profile routes ar
     'session creation no longer mounts public routes');
   assert.equal(/mountSessionMemoryRoutes\(app\b/.test(source), false,
     'session memory no longer mounts public routes');
+  assert.ok(source.includes("require('./src/native/binding').sessionBundleRoutes"),
+    'bundle behavior is owned by the Rust N-API runtime');
+  assert.equal(fs.existsSync(path.join(ROOT, 'src/routes/session-bundle.js')), false,
+    'the retired bundle business module must not return');
   assert.ok(source.includes('sessionBundleRuntime.mountRoutes(sessionRoutesHost.app);'),
     'the encrypted handoff handlers register on the capture app');
   // The two binary transports (bundle.zip / import-zip) deliberately stay

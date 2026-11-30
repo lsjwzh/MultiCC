@@ -334,7 +334,7 @@ test('Rust authentication: real HTTP login, cookie exchange and ticket endpoints
     return { base: `http://127.0.0.1:${http.address().port}`, auth };
   }
   const a = await server(legacy, require('./helpers/legacy-http-entry').createAuthRuntime);
-  const b = await server(native, require('../src/routes/auth').createAuthRuntime);
+  const b = await server(native, require('../src/native/binding').authRuntime.createAuthRuntime);
   const cookie = a.auth.createCookie(); assert.equal(b.auth.createCookie(), cookie);
   const cases = [
     ['GET', '/login'], ['HEAD', '/LOGIN/'], ['OPTIONS', '/login'],

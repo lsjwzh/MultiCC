@@ -237,7 +237,9 @@ function corpus() {
   return cases;
 }
 
-main({
+module.exports = { tracker, upstreamSource };
+
+if (require.main === module) main({
   name: 'token-usage-by-role',
   mount(app, { repo }) {
     const legacy = require(path.join(repo, 'tests/helpers/legacy-token-usage-route'));

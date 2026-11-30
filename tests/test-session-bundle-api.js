@@ -85,9 +85,9 @@ function decryptBundle(enc, passphrase) {
   return JSON.parse(plain.toString('utf8'));
 }
 
-function encryptBundle(payload, passphrase) {
+function encryptBundle(payload, passphrase, ivBytes = 12) {
   const salt = crypto.randomBytes(16);
-  const iv = crypto.randomBytes(12);
+  const iv = crypto.randomBytes(ivBytes);
   const cipher = crypto.createCipheriv('aes-256-gcm', bundleKey(passphrase, salt.toString('base64')), iv);
   const ct = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(payload), 'utf8')), cipher.final()]);
   return { salt: salt.toString('base64'), iv: iv.toString('base64'),
@@ -467,6 +467,22 @@ async function stopServer() {
   assert.ok(!('session' in envExport.data.meta.scopes),
     'session-private memory is context, so ?context=0 must not collect it');
   const envPayload = decryptBundle(envExport.data, PASSPHRASE);
+
+  // OpenSSL also accepted hand-built bundles with a 16-byte IV. A valid
+  // ciphertext reaches version validation; a changed tag fails before restore.
+  const historicalPassphrase = '导入-🔑-handoff';
+  const historical = encryptBundle({ v: 0, sessionMeta: {} }, historicalPassphrase, 16);
+  const importHistorical = enc => api('POST', '/api/sessions/import', {
+    ...enc, passphrase: historicalPassphrase, envOnly: true,
+  });
+  const versionError = await importHistorical(historical);
+  assert.equal(versionError.status, 400);
+  assert.equal(versionError.data.error, 'unsupported bundle version');
+  const changedTag = Buffer.from(historical.tag, 'base64');
+  changedTag[0] ^= 1;
+  const authError = await importHistorical({ ...historical, tag: changedTag.toString('base64') });
+  assert.equal(authError.status, 400);
+  assert.match(authError.data.error, /^decrypt failed \(wrong passphrase or corrupt bundle\):/);
   assert.deepEqual(envPayload.messages, []);
   assert.deepEqual(envPayload.assets.files, [], 'referenced uploads belong to the context layer');
   assert.deepEqual(envPayload.memoryFiles, {});

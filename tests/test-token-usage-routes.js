@@ -12,7 +12,7 @@ const {
   createTokenUsageRoutes,
   localDateKey,
   tokenCount,
-} = require('../src/routes/token-usage');
+} = require('../src/native/binding').tokenUsage;
 
 test('token counts preserve signed zero, decimal syntax and lazy limit conversion', () => {
   assert.ok(Object.is(tokenCount(-0), -0));

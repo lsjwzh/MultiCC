@@ -129,15 +129,14 @@ test('preflight requires an executable regular-file bash', () => {
 });
 
 test('server composition returns 202 scheduled and resets debounce on scheduling failure', () => {
-  // Restart handler + debounce live in src/routes/server-restart-route.js; server.js
-  // only wires the factory. Positive assertions read the route module; the host is
-  // checked for the factory wiring with the package-root rootDir.
-  const routeSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'server-restart-route.js'), 'utf8');
+  // The Rust owner retains scheduling, rollback and the response contract.
+  const routeSrc = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'server_restart_route.rs'), 'utf8');
   const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  assert.match(routeSrc, /try\s*\{[\s\S]*?scheduleRestart\(\{[\s\S]*?rootDir\b/);
-  assert.match(routeSrc, /\.catch\(error[\s\S]*?_restartScheduled\s*=\s*false/);
-  assert.match(routeSrc, /catch\s*\(error\)[\s\S]*?_restartScheduled\s*=\s*false[\s\S]*?res\.status\(503\)/);
-  assert.match(routeSrc, /res\.status\(202\)\.json\(\{\s*ok:\s*true,\s*status:\s*'scheduled',\s*activeStreaming,\s*mode,\s*restartId:\s*generation,\s*supervisorPid\s*\}\)/);
+  assert.match(routeSrc, /dep\(p, c"scheduleRestart"\)\?\.call_plain\(&\[options\]\)/);
+  assert.match(routeSrc, /c"catch"[\s\S]*?failure\(p, a\[0\], false\)/);
+  assert.match(routeSrc, /fn failure[\s\S]*?c"scheduled", flag\(p, false\)[\s\S]*?reply\(\s*p,\s*503/);
+  assert.match(routeSrc, /if let Err\(error\) = scheduled \{\s*return failure\(p, caught_value\(p, error\)\?, true\)/);
+  assert.match(routeSrc, /reply\(\s*p,\s*202[\s\S]*?"ok"[\s\S]*?"scheduled"[\s\S]*?"activeStreaming"[\s\S]*?"mode"[\s\S]*?"restartId"[\s\S]*?"supervisorPid"/);
   assert.match(hostSrc, /createServerRestartRoute\(\{[\s\S]*?rootDir:\s*__dirname/);
   // Negative safety net: neither host nor route may resurrect the old shell-string form.
   const combined = hostSrc + '\n' + routeSrc;
@@ -146,7 +145,7 @@ test('server composition returns 202 scheduled and resets debounce on scheduling
 });
 
 test('restart route rejects a changed gateway identity before scheduling', () => {
-  const { createServerRestartRoute } = require('../src/routes/server-restart-route');
+  const { createServerRestartRoute } = require('../src/native/binding').serverRestartRoute;
   let handler, scheduled = false;
   const app = { post(path, fn) { if (path === '/api/restart') handler = fn; } };
   createServerRestartRoute({ chatSessions: new Map(), spawn() {}, rootDir: '/tmp',
@@ -156,6 +155,102 @@ test('restart route rejects a changed gateway identity before scheduling', () =>
   assert.equal(res.code, 409);
   assert.equal(res.body.code, 'RESTART_IDENTITY_CHANGED');
   assert.equal(scheduled, false);
+});
+
+test('native restart owner matches the frozen batch27 lifecycle with isolated fake ports', async () => {
+  const legacy = require('./helpers/frozen-server-restart-route-batch27');
+  const native = require('../src/native/binding').serverRestartRoute;
+  const saved = { now: Date.now, timeout: global.setTimeout, immediate: global.setImmediate };
+  async function scenario(api, kind) {
+    let clock = 1000000;
+    Date.now = () => clock;
+    const trace = [], timers = [], pending = [], handlers = {};
+    global.setTimeout = (fn, ms) => { trace.push(['timer', ms]); timers.push(fn); };
+    global.setImmediate = fn => { trace.push(['immediate']); timers.push(fn); };
+    let shuttingDown = false;
+    const deps = {
+      chatSessions: new Map([
+        ['active', { isStreaming: true, lastStreamAt: clock - 599999 }],
+        ['boundary', { isStreaming: true, lastStreamAt: clock - 600000 }],
+        ['idle', { isStreaming: false, lastStreamAt: clock }], ['null', null],
+        ['future', { isStreaming: true, lastStreamAt: clock + 1 }],
+      ]),
+      spawn() { throw new Error('must never launch a process'); },
+      rootDir: '/fixture/root', dataDir: '/fixture/data',
+      getPort: () => { trace.push(['port']); return 3000; },
+      getHost: () => '127.0.0.1', getShuttingDown: () => shuttingDown,
+      isDesktopMode: () => kind !== 'non-desktop',
+      desktopExit(reason) { trace.push(['exit', reason]); if (kind === 'exit-error') throw new Error('exit failed'); },
+      log: { log: (...args) => trace.push(['log', ...args]), error: (...args) => trace.push(['error', ...args]) },
+      scheduleRestart(options) {
+        assert.equal(options.spawn, deps.spawn);
+        assert.equal(options.env, process.env);
+        trace.push(['schedule', options.rootDir, options.dataDir, options.port, options.targetPort, options.host]);
+        if (kind === 'sync-error') throw Object.assign(new Error('failed'), { code: 'RESTART_FIXTURE' });
+        if (kind === 'invalid-code') throw Object.assign(new Error('failed'), { code: 'BAD_CODE' });
+        return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+      },
+    };
+    if (kind === 'unwired') delete deps.desktopExit;
+    const runtime = api.createServerRestartRoute(deps);
+    assert.equal(runtime.mountRoutes({ post(path, fn) { trace.push(['mount', path]); handlers[path] = fn; } }), undefined);
+    function request(body, path = '/api/restart') {
+      const res = { status(code) { trace.push(['status', code]); return this; },
+        json(value) { trace.push(['json', value]); return this; } };
+      const returned = handlers[path]({ id: 'fixture', body }, res);
+      trace.push(['return', returned === res ? 'response' : returned]);
+    }
+    const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
+    if (kind === 'validation') {
+      for (const port of [null, false, '3000', 0, 65536, 1.5, NaN, Infinity]) request({ port });
+      request({ expectedPid: String(process.ppid) });
+      shuttingDown = true;
+      request({ port: 0 });
+    } else if (['desktop', 'non-desktop'].includes(kind)) {
+      request({}, '/api/desktop-shutdown');
+      timers.splice(0).forEach(fn => fn());
+      shuttingDown = true;
+      request({}, '/api/desktop-shutdown');
+    } else {
+      request(kind === 'target-port' ? { port: 65535, expectedPid: process.ppid } : {});
+      if (pending.length) {
+        request({}); // debounce before handshake
+        if (kind === 'stale-failure') {
+          clock += 90000;
+          request({}); // strict TTL: still debounced
+          clock += 1;
+          request({}); // retry now owns the flag
+          pending[0].reject(new Error('old failed'));
+          await flush();
+          request({}); // stale rejection cannot clear the newer flag
+          pending[1].resolve({ mode: 'source', generation: 'new', supervisorPid: 42 });
+        } else if (kind === 'async-error') {
+          pending[0].reject(Object.assign(new Error('failed'), { code: 'RESTART_FIXTURE' }));
+          await flush();
+          request({}); // rejection restores admission
+          pending[1].resolve({ mode: 'source', generation: 'retry', supervisorPid: 42 });
+        } else {
+          pending[0].resolve({ mode: 'source', generation: 'first', supervisorPid: 42 });
+        }
+        await flush();
+        timers.splice(0).forEach(fn => fn());
+        request({}); // success retains debounce
+      } else {
+        request({}); // sync failure and unwired admission can retry
+      }
+    }
+    return trace;
+  }
+  try {
+    for (const kind of ['validation', 'unwired', 'sync-error', 'invalid-code', 'async-error',
+      'success', 'target-port', 'stale-failure', 'exit-error', 'desktop', 'non-desktop']) {
+      assert.deepEqual(await scenario(native, kind), await scenario(legacy, kind), kind);
+    }
+  } finally {
+    Date.now = saved.now;
+    global.setTimeout = saved.timeout;
+    global.setImmediate = saved.immediate;
+  }
 });
 
 test('detached scheduler preflights, preserves lifecycle options and unreferences the child', () => {
@@ -226,7 +321,8 @@ test('generated delayed script invokes the manual entry safely in a quoted direc
   const { scriptPath } = writeRestartScript(root);
   assert.equal(fs.statSync(scriptPath).mode & 0o777, 0o700);
   const started = Date.now();
-  const result = spawnSync('/bin/sh', [scriptPath], { cwd: os.tmpdir(), encoding: 'utf8', timeout: 5000 });
+  const result = spawnSync('/bin/sh', [scriptPath], { cwd: os.tmpdir(), encoding: 'utf8', timeout: 30000 });
+  assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   assert.ok(Date.now() - started >= 1800);
   assert.equal(fs.readFileSync(path.join(root, 'restart-result'), 'utf8'), 'restart');

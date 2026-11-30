@@ -327,8 +327,8 @@ for (const [name, deps] of [['restart', world.restartDeps], ['update', world.upd
   };
 }
 
-const { createServerRestartRoute } = require(path.join(REPO, 'src/routes/server-restart-route'));
-const { createUpdateRoute } = require(path.join(REPO, 'src/routes/update-route'));
+const { createServerRestartRoute } = require(path.join(REPO, 'src/native/binding')).serverRestartRoute;
+const { createUpdateRoute } = require(path.join(REPO, 'src/native/binding')).updateRoute;
 const { createHostOpsHost } = require(path.join(REPO, 'src/routes/host-ops-host'));
 
 const app = express();

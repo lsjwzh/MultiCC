@@ -97,7 +97,11 @@ fn time_clip(ms: f64) -> f64 {
 /// `TimeClip(Math.round(mtime_ms))` — round half toward `+Infinity`, then
 /// truncate toward zero and clip to the `Date` range.
 pub fn node_mtime(stat: &FileStat) -> f64 {
-    time_clip(js_math_round(stat.mtime_ms))
+    stat_date_ms(stat.mtime_ms)
+}
+
+pub(crate) fn stat_date_ms(ms: f64) -> f64 {
+    time_clip(js_math_round(ms))
 }
 
 /// `etag(stat)` from etag 1.8.1 with a `Stats` argument: `W/"<size hex>-<mtime hex>"`.

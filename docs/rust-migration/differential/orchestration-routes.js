@@ -22,7 +22,7 @@
 // routes together, behind the real public-session guard) over one scripted
 // world (.../world.js). The Rust front door calls its host port
 // (/api/__host/orchestration); the stub child mounts the live
-// src/routes/orchestration-host.js over the same world. The comparison covers
+// native/addon/src/orchestration_host.rs over the same world. The comparison covers
 // path matching, parameter decoding, the
 // query subset, the Idempotency-Key header, the automatic OPTIONS union, the
 // guard in both envelopes, and -- the easiest thing to get wrong --
@@ -414,9 +414,9 @@ const express = require(require.resolve('express', { paths: [REPO] }));
 const { requestIdMiddleware, safeErrorHandler } = require(path.join(REPO, 'src/native/binding')).httpErrors;
 const { jsonCompression } = require(path.join(REPO, 'src/native/binding')).jsonCompression;
 const { createPublicSessionAccessGuard } = require(path.join(REPO, 'src/native/binding')).getNative().sessionPublicAccessApi();
-const { createAuxRunRoutes, createOrchestrationHost, mountUnattendedRoutes } = require(path.join(REPO, 'src/routes/orchestration-host'));
+const { createAuxRunRoutes, createOrchestrationHost, mountUnattendedRoutes } = require(path.join(REPO, 'src/native/binding')).orchestrationRoutesHost;
 const { mountAuxGoalRoutes } = require(path.join(REPO, 'src/native/binding')).auxGoalHost;
-const { createOrchestrationRoutes } = require(path.join(REPO, 'src/routes/orchestration-host'));
+const { createOrchestrationRoutes } = require(path.join(REPO, 'src/native/binding')).orchestrationRoutesHost;
 
 const world = createWorld({
   dir: path.join(work, 'rust-state'),

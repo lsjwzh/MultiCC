@@ -53,10 +53,10 @@ function mountLiveComposition(expressApp, bag, options = {}) {
   const { createSessionRoutesHost, createSessionMetaRuntime } = require(path.join(repo, 'src/native/binding')).sessionRoutesHost;
   const live = {
     create: require(path.join(repo, 'src/native/binding')).sessionCreateRoutes,
-    profile: require(path.join(repo, 'src/routes/session-profile')),
+    profile: require(path.join(repo, 'src/native/binding')).sessionProfileRoutes,
     memory: require(path.join(repo, 'src/native/binding')).sessionMemoryRoutes,
-    bundle: require(path.join(repo, 'src/routes/session-bundle')),
-    lifecycle: require(path.join(repo, 'src/routes/session-lifecycle')),
+    bundle: require(path.join(repo, 'src/native/binding')).sessionBundleRoutes,
+    lifecycle: require(path.join(repo, 'src/native/binding')).sessionLifecycle,
   };
   const deps = bag.deps;
   const host = createSessionRoutesHost();
@@ -69,7 +69,7 @@ function mountLiveComposition(expressApp, bag, options = {}) {
   createSessionMetaRuntime(deps.meta).mountRoutes(host.app);
   host.mountRoute(expressApp, options);
   // The zip transports remain public Node routes.
-  bundleRuntime.mountRoutes(expressApp);
+  bundleRuntime.mountBinaryRoutes(expressApp);
   return { host, bundleRuntime };
 }
 

@@ -24,7 +24,8 @@ function request(port, method, url, headers = {}, body = '', host = '127.0.0.1')
   });
 }
 async function start(t, native = true, options = {}) {
-  const probe = net.createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening');
+  const host = options.host || '127.0.0.1';
+  const probe = net.createServer(); probe.listen(0, host); await once(probe, 'listening');
   const port = probe.address().port; await new Promise(r => probe.close(r));
   const dir = options.dir || fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-external-gateway-'));
   fs.mkdirSync(dir, { recursive: true });
@@ -44,7 +45,6 @@ async function start(t, native = true, options = {}) {
     const stat = fs.statSync(source);
     fs.utimesSync(page, stat.atime, stat.mtime);
   }
-  const host = options.host || '127.0.0.1';
   const env = { ...process.env, PORT: String(port), HOST: host, MULTICC_ENV_FILE: path.join(dir, '.env'),
     MULTICC_ALLOW_REMOTE: options.allowRemote ? '1' : '0', ACCESS_TOKEN: 'fixture-token',
     MULTICC_TEST_SOURCE_ROUTES: options.source ? '1' : '0',

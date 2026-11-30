@@ -13,7 +13,8 @@ const os = require('node:os');
 const path = require('node:path');
 
 const legacy = require('./helpers/legacy-chat-history-runtime');
-const native = require('../src/routes/chat-history/index');
+const native = require('../src/native/binding').chatHistoryRuntime;
+const batch27 = require('./helpers/frozen-chat-history-entry-batch27');
 const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
 
 const tempDirs = [];
@@ -113,7 +114,7 @@ const HISTORY_METHODS = [
 ];
 
 function createHarness(kind, options = {}) {
-  const implementation = kind === 'legacy' ? legacy : native;
+  const implementation = kind === 'legacy' ? legacy : kind === 'batch27' ? batch27 : native;
   const dataDir = tempDir(kind);
   const raw = createChatHistoryFileRepository({ dataDir });
   const trace = [];
@@ -1399,4 +1400,70 @@ test('固定种子随机多会话序列（320 步）', async () => {
     await step(pair, `random ${op.kind}`, h => applyRandomOp(h, op));
   }
   await step(pair, 'random final stop', h => [h.api.stop(), h.api.stop()]);
+});
+
+// Batch27 retires the entry/driver, while the older oracle above independently
+// keeps pinning the domain rules. This oracle includes the durable FIFO API.
+test('batch27 entry: frozen surface, mounting, reentrant writes, failure recovery and deadlines', async () => {
+  const pair = [createHarness('batch27'), createHarness('native')];
+  assert.deepEqual(Object.keys(native).sort(), Object.keys(batch27).sort());
+  assert.deepEqual(Object.keys(pair[0].api), Object.keys(pair[1].api));
+  assert.equal(fs.existsSync(path.join(__dirname, '../src/routes/chat-history/index.js')), false,
+    'the production JS entry must stay retired');
+  await step(pair, 'mount order and validation before side effects', h => {
+    const mounts = [];
+    const app = { get(path, handler) { mounts.push(['get', path, typeof handler]); },
+      delete(path, handler) { mounts.push(['delete', path, typeof handler]); } };
+    assert.equal(h.api.mountRoutes(app), app);
+    assert.deepEqual(mounts.map(([method, path]) => [method, path]), [
+      ['delete', '/api/sessions/:id/messages/:msgId'],
+      ['get', '/api/sessions/:id/history'],
+      ['get', '/api/sessions/:id/context-level'],
+    ]);
+    assert.throws(() => h.api.mountRoutes({ get() { throw new Error('must not mount'); } }),
+      { name: 'TypeError', message: 'Express app.delete is required' });
+    return mounts;
+  });
+  await step(pair, 'driver is registered before storage reentry and survives rejection', async h => {
+    h.seedSession('fifo', {});
+    const write = h.history.writeAsync;
+    let nested, gate;
+    let starts = 0;
+    h.history.writeAsync = (id, json) => {
+      starts++;
+      if (starts === 1) {
+        nested = h.api.appendMessage(id, { id: 'nested', role: 'user', content: 'second' });
+        assert.equal(starts, 1, 'reentry must not advance a second driver');
+        return new Promise((resolve, reject) => { gate = { resolve, reject }; });
+      }
+      return write(id, json);
+    };
+    try {
+      const first = h.api.appendMessage('fifo', { id: 'first', role: 'user', content: 'fails' });
+      assert.equal(typeof first.then, 'function');
+      assert.equal(starts, 1);
+      assert.deepEqual(h.api.load('fifo'), []);
+      const expired = h.api.settle({ deadline: 0, timeoutMs: 60000 });
+      assert.equal(typeof expired.then, 'function');
+      assert.equal(await expired, false, 'absolute deadline overrides timeout');
+      gate.reject(new Error('disk full'));
+      assert.equal(await first, false);
+      assert.equal(await nested, true);
+      assert.equal(await h.api.settle({ timeoutMs: 1000 }), true);
+      assert.deepEqual(h.api.load('fifo').map(m => m.id), ['nested']);
+      assert.equal(starts, 2);
+      return h.api.load('fifo');
+    } finally { h.history.writeAsync = write; }
+  });
+  await step(pair, 'idle settle resolves even with expired deadline', h => h.api.settle({ deadline: 0 }));
+  await step(pair, 'rotation keeps the batch27 revalidation order', h => {
+    h.seedPersisted('rot', {});
+    return h.api.rotateNativeContext('rot', { chatTurnCount: 3 });
+  });
+  await step(pair, 'incremental timer enters the same driver', async h => {
+    h.api.scheduleIncrementalSave('fifo', { currentAssistantText: 'long enough incremental reply' });
+    await h.fireTimers();
+    return h.api.viewHistory('fifo');
+  });
+  await step(pair, 'stop preserves synchronous result', h => [h.api.stop(), h.api.stop()]);
 });

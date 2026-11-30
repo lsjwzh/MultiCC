@@ -454,8 +454,8 @@
       "migrationStrategy": "Keep OS-temp ownership, enforce private modes and lifecycle cleanup, and never treat these paths as durable API fields.",
       "sources": [
         {
-          "file": "src/routes/session-bundle.js",
-          "anchor": "const tmpBundle = path.join(os.tmpdir(), `multicc-import-${session.id}-${Date.now()}.bundle`);"
+          "file": "native/addon/src/session_bundle/restore.rs",
+          "anchor": "files::temp(p, \"multicc-import-\", receiving.get(c\"id\")?)?"
         },
         {
           "file": "src/ws/connection-router.js",

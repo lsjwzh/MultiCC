@@ -5,11 +5,12 @@
 // The 6 public routes now live in the Rust front door
 // (native/gateway/src/app/agent_resources.rs; byte-level integration tests in
 // native/gateway/tests/agent_resources.rs). What remains in Node is the presets
-// file cache, the Agent Commander override, provider enrichment and the Claude
-// history filesystem operations. This file asserts exactly that surface; the
+// host ports into Rust for the file cache, Agent Commander override, provider
+// enrichment and Claude history filesystem operations. This file asserts exactly that surface; the
 // host contract is covered by tests/test-agent-resources-host.js.
 
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const test = require('node:test');
 
 const {
@@ -234,4 +235,8 @@ test('single history delete maps protected, missing, success and thrown results'
   assert.equal(thrown.reportedErrors.length, 1);
   assert.equal(thrown.reportedErrors[0].fields.operation, 'claude_history_delete');
   assert.equal(JSON.stringify(thrown.runtime.removeClaudeSession('p', 's')).includes('cleanup failed'), false);
+});
+
+test('the resource host scans installed skills and protects linked history on disk', () => {
+  execFileSync(process.execPath, [require.resolve('./helpers/agent-resource-filesystem.cjs')], { stdio: 'inherit' });
 });

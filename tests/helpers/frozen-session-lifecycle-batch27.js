@@ -1,7 +1,8 @@
+// Frozen batch 27 behavior oracle; only import paths adjusted.
 'use strict';
 
-const { createCodexRolloutGuard } = require('../chat/codex-rollout-guard');
-const { getNative } = require('../native/binding');
+const { createCodexRolloutGuard } = require('../../src/chat/codex-rollout-guard');
+const { getNative } = require('../../src/native/binding');
 
 // Single-session lifecycle routes: DELETE /api/sessions/:id (cascades through
 // the session's worktree, tmux pane and chat process), POST .../relocate

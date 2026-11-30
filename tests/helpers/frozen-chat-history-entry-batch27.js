@@ -1,9 +1,10 @@
+// Frozen batch27 entry oracle; do not migrate its control flow.
 'use strict';
 
 const crypto = require('node:crypto');
-const { createChatHistoryServiceWithOwner } = require('../../native/binding').chatHistoryService;
-const { getNative, getPublicSafety } = require('../../native/binding');
-const { buildHandoffCheckpoint: defaultCheckpoint } = require('../../native/binding').cliSwitchState;
+const { createChatHistoryServiceWithOwner } = require('../../src/native/binding').chatHistoryService;
+const { getNative, getPublicSafety } = require('../../src/native/binding');
+const { buildHandoffCheckpoint: defaultCheckpoint } = require('../../src/native/binding').cliSwitchState;
 
 const DEFAULT_HISTORY_PAGE_SIZE = 5;
 const DEFAULT_HISTORY_LIMIT = 10000;
@@ -58,9 +59,9 @@ function createChatHistoryRuntime(rawDeps) {
   const host = native.historyHostApi({
     deps, runtime, anchor, service, now, drive, pageSize, replay: buildReplayMessages, defaultCheckpoint,
     randomBytes: typeof deps.randomBytes === 'function' ? deps.randomBytes : crypto.randomBytes,
-    pruning: () => require('../../native/binding').getTranscriptPruning(),
+    pruning: () => require('../../src/native/binding').getTranscriptPruning(),
     readOpencode(session, model) {
-      reader ||= deps.opencodeContextReader || require('../../chat/opencode-context')
+      reader ||= deps.opencodeContextReader || require('../../src/chat/opencode-context')
         .createOpencodeContextReader({ logger: deps.logger });
       return reader.read(session, model);
     },

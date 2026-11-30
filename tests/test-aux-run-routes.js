@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createAuxRunRoutes } = require('../src/routes/orchestration-host');
+const { createAuxRunRoutes } = require('../src/native/binding').orchestrationRoutesHost;
 
 function fixture(create = createAuxRunRoutes) {
   const routes = new Map();

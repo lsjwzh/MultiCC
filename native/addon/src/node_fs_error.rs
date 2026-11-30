@@ -20,7 +20,7 @@ fn number(a: L<'_>, value: f64) -> Result<L<'_>> {
     a.from_value(&J::Number(value))
 }
 
-fn message(
+pub(crate) fn message(
     error: &std::io::Error,
     syscall: &str,
     path: Option<&Path>,

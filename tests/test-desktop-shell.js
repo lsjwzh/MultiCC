@@ -1118,7 +1118,7 @@ function withEnv(vars, fn) {
 }
 
 test('restart route: desktop waits for Rust supervisor before requesting respawn', withEnv({ MULTICC_DESKTOP: '1' }, async () => {
-  const { createServerRestartRoute } = require(path.join(ROOT, 'src', 'routes', 'server-restart-route.js'));
+  const { createServerRestartRoute } = require(path.join(ROOT, 'src', 'native', 'binding.js')).serverRestartRoute;
   let exited = null;
   const spawns = [];
   const { app, handlers } = fakeApp();
@@ -1150,7 +1150,7 @@ test('restart route: desktop waits for Rust supervisor before requesting respawn
 }));
 
 test('desktop-shutdown route: 404 outside desktop mode, 409 while already shutting down', withEnv({ MULTICC_DESKTOP: undefined }, async () => {
-  const { createServerRestartRoute } = require(path.join(ROOT, 'src', 'routes', 'server-restart-route.js'));
+  const { createServerRestartRoute } = require(path.join(ROOT, 'src', 'native', 'binding.js')).serverRestartRoute;
   let shuttingDown = false;
   const { app, handlers } = fakeApp();
   createServerRestartRoute({
@@ -1181,7 +1181,7 @@ test('desktop-shutdown route: 404 outside desktop mode, 409 while already shutti
 }));
 
 test('update route: desktop installs refuse git-based self-update', withEnv({ MULTICC_DESKTOP: '1' }, async () => {
-  const { createUpdateRoute } = require(path.join(ROOT, 'src', 'routes', 'update-route.js'));
+  const { createUpdateRoute } = require(path.join(ROOT, 'src', 'native', 'binding')).updateRoute;
   const { app, handlers } = fakeApp();
   createUpdateRoute({
     chatSessions: new Map(), spawn: () => ({}), rootDir: ROOT, getShuttingDown: () => false,
@@ -1205,7 +1205,7 @@ test('update route: a desktop shell staging the standalone tree still reports ki
   fs.writeFileSync(path.join(resources, 'launcher', 'standalone-cli.js'), '');
   fs.writeFileSync(path.join(resources, 'runtime', 'bin', 'node'), '', { mode: 0o755 });
 
-  const { createUpdateRoute } = require(path.join(ROOT, 'src', 'routes', 'update-route.js'));
+  const { createUpdateRoute } = require(path.join(ROOT, 'src', 'native', 'binding')).updateRoute;
   const { app, handlers } = fakeApp();
   const spawned = [];
   createUpdateRoute({

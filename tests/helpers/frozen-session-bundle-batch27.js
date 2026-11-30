@@ -1,3 +1,4 @@
+// Frozen batch-27 session bundle oracle. Only relative imports changed.
 'use strict';
 
 const crypto = require('crypto');
@@ -8,10 +9,10 @@ const path = require('path');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 
-const { gitExportSessionBundle, gitImportSessionBundle } = require('../native/binding').gitService;
-const { createHandoffEnvService } = require('../session/handoff-env');
-const { getNative } = require('../native/binding');
-const { DOCS_REGISTRY_RULE } = require('../native/binding').builtinMemoryRules;
+const { gitExportSessionBundle, gitImportSessionBundle } = require('../../src/native/binding').gitService;
+const { createHandoffEnvService } = require('../../src/session/handoff-env');
+const { getNative } = require('../../src/native/binding');
+const { DOCS_REGISTRY_RULE } = require('../../src/native/binding').builtinMemoryRules;
 
 const execFileAsync = promisify(execFile);
 const PROJECT_DOC_FILES = ['CLAUDE.md', 'AGENTS.md'];

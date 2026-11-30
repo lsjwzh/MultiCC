@@ -109,7 +109,7 @@ test('automatic LAN mode accepts private and Tailscale transport peers but rejec
 
 test('locality checks stay limited to authentication and sensitive host controls', () => {
   const server = fs.readFileSync('server.js', 'utf8');
-  const authRoutes = fs.readFileSync('src/routes/auth.js', 'utf8');
+  const authRoutes = fs.readFileSync('native/addon/src/auth_runtime.rs', 'utf8');
   const routerToolHost = fs.readFileSync('native/addon/src/router_host/mod.rs', 'utf8');
   const taskBoardRoutes = ['native/addon/src/task_board_runtime/setup.rs', 'native/addon/src/task_board_runtime/route_ports.rs',
     'native/addon/src/task_board_runtime/lifecycle/status.rs'].map(file => fs.readFileSync(file, 'utf8')).join('\n');
@@ -141,13 +141,11 @@ test('locality checks stay limited to authentication and sensitive host controls
     'src/native/management-ports.js',
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
-    'src/routes/auth.js',
     'src/routes/cli-switch-host.js',
     'src/routes/directory-host.js',
     'src/routes/host-ops-host.js',
     'src/routes/host-power.js',
     'src/routes/host-write.js',
-    'src/routes/orchestration-host.js',
     // Passes the dependency through to the provider runtime, does not decide.
     'src/routes/providers-host.js',
     'src/routes/server-core-host.js',
@@ -168,6 +166,11 @@ test('locality checks stay limited to authentication and sensitive host controls
   const captured = fs.readFileSync('native/addon/src/captured_routes/mod.rs', 'utf8');
   assert.match(captured, /host_read_routes::register\(app,.*allow, handler\)/s);
   assert.match(captured, /ports\.get\(c"isLocal"\)/);
+  const orchestration = fs.readFileSync('native/addon/src/orchestration_host.rs', 'utf8');
+  assert.match(orchestration, /get\(c"isLocal"\)\?\.call_plain\(&\[a\[0\]\]\)/);
+  assert.match(orchestration, /error\(a\[1\], 404, "not found", false\)/);
+  const managementPorts = fs.readFileSync('src/native/management-ports.js', 'utf8');
+  assert.match(managementPorts, /orchestrationHostApi\(\{[\s\S]*?isLocal: binding\.requestLocality\.isLocalRequest/);
   const vault = fs.readFileSync('native/addon/src/vault_routes_host.rs', 'utf8');
   assert.match(vault, /register\(\s*app,\s*PATH,\s*or\(opts\.get\(c"isLocal"\)\?, local\)\?/s);
   const predicates = fs.readFileSync('native/addon/src/request_locality_api.rs', 'utf8');
@@ -175,7 +178,7 @@ test('locality checks stay limited to authentication and sensitive host controls
   assert.match(pluginHost, /request_locality::evaluate\("local", req\)/);
   assert.match(predicates, /\("isLocalRequest", "local"\)/);
   assert.doesNotMatch(taskBoardRoutes, /\bisLocalRequest\b/);
-  assert.match(authRoutes, /httpEntryAuthenticated\(req, entryPort\)/);
+  assert.match(authRoutes, /httpEntryAuthenticated", &\[a\[0\], entry\(p\)\?\]/);
   const nativeEntry = fs.readFileSync('native/addon/src/http_entry.rs', 'utf8');
   assert.match(nativeEntry, /host\(port, c"isLocalRequest", &\[request\]\)/);
   assert.match(routerToolHost, /get\(c"isLocalRequest"\)\?\s*\.call_plain\(&\[req\]\)/);

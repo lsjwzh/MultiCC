@@ -1412,15 +1412,17 @@ test('production lifecycle uses append return, runner ownership and one guarded 
   const write = usageBody.search(/call\(\s*port,\s*c"commit"/);
   const claim = usageBody.indexOf('c"claimDurableUsage"');
   assert.ok(write >= 0 && claim > write, 'main token usage must commit before the in-memory once claim');
-  const tokenSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'token-usage.js'), 'utf8');
-  const accumulateStart = tokenSource.indexOf('function accumulateTokenUsage(');
-  const accumulateEnd = tokenSource.indexOf('\n  function seedTokenUsageFromHistory(', accumulateStart);
+  const tokenSource = fs.readFileSync(path.join(__dirname, '../native/addon/src/token_usage.rs'), 'utf8');
+  const accumulateStart = tokenSource.indexOf('fn accumulate<');
+  const accumulateEnd = tokenSource.indexOf('\nfn get_usage(', accumulateStart);
   const accumulateBody = tokenSource.slice(accumulateStart, accumulateEnd);
-  assert.ok(accumulateBody.indexOf('deps.atomicWriteJson(deps.tokenUsageFile, data)')
-    < accumulateBody.indexOf('accumulateTokenDaily(sessionId, usage, attribution)'),
+  assert.ok(accumulateStart >= 0 && accumulateEnd > accumulateStart, 'Rust accounting owner must exist');
+  assert.ok(accumulateBody.indexOf('c"atomicWriteJson"') >= 0, 'durable commit must remain present');
+  assert.ok(accumulateBody.indexOf('c"atomicWriteJson"')
+    < accumulateBody.indexOf('daily(p, a)'),
   'daily aggregation must derive only after the main usage file commits');
   assert.match(accumulateBody,
-    /catch \(error\) \{[\s\S]{0,120}logFailure\('token_usage_write_failed', error\);[\s\S]{0,80}return false;/,
+    /if let Err\(e\)[\s\S]{0,240}failure\(p, "token_usage_write_failed", e\)\?;[\s\S]{0,80}return flag\(p, false\);/,
     'a failed cumulative write must release the durable usage claim for retry');
   // The planner moved into Rust; the same source-level guarantees are asserted
   // against its new home (native/core/src/chat_finalize.rs).
