@@ -24,7 +24,7 @@ const {
   readUpdateStatus,
   startDetachedUpdate,
 } = require('../src/update-runner');
-const { createUpdateRoute } = require('../src/routes/update-route');
+const { createUpdateRoute } = require('../src/native/binding').updateRoute;
 
 // The directory name contains a space and a quote on purpose: the shell command
 // is assembled as a string, so a naive concatenation would write the log
@@ -640,7 +640,7 @@ test('the status route survives an unreadable root instead of failing the page',
 
 test('server.js wires the update route with the package root and keeps it auth-gated', () => {
   const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  const authSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'auth.js'), 'utf8');
+  const authSrc = fs.readFileSync(path.join(__dirname, '..', 'native/addon/src/auth_runtime.rs'), 'utf8');
   assert.match(hostSrc, /createUpdateRoute\(\{[\s\S]*?rootDir:\s*__dirname/);
   assert.equal(authSrc.includes('/api/update'), false, 'the update route must not be in the auth bypass list');
   const nativeAuth = fs.readFileSync(path.join(__dirname, '..', 'native', 'core', 'src', 'http_entry.rs'), 'utf8');
@@ -664,4 +664,101 @@ test('代理准备失败阻止更新派生并释放路由占用', async () => {
     assert.equal(res.body.code, 'UPDATE_START_FAILED');
   }
   assert.equal(spawned, false);
+});
+
+// Batch 27: isolated route differential. All updater/HTTPS ports are fake;
+// this corpus cannot launch an updater or restart a service.
+test('native update route preserves frozen admission, TTL, async failures and version resolution', async () => {
+  const vm = require('node:vm');
+  const frozen = fs.readFileSync(path.join(__dirname, 'helpers/frozen-update-route-batch27.js'), 'utf8');
+  async function exercise(native) {
+    let clock = 1700000000000;
+    let disk = { state: 'idle', running: false, exitCode: null, tail: '' };
+    let diskError = false;
+    let versionError = false;
+    let launchError = null;
+    let standalone = false;
+    let desktop = false;
+    let down = false;
+    const calls = [], failures = [], logs = [], snapshots = [];
+    const ports = {
+      process: { env: {} }, console,
+      readUpdateStatus() { if (diskError) throw new Error('disk'); return disk; },
+      detectStandaloneUpdate() { return standalone; },
+      async resolveVersionInfo() { if (versionError) throw new Error('version'); return { latestVersion: '9.8.7', current: '1.0.0' }; },
+      async startDetachedUpdate(o) {
+        calls.push({ force: o.force, targetVersion: o.targetVersion, port: o.port, proxy: o.getChildProxyEnv === proxy });
+        failures.push(o.onFailure);
+        if (launchError) throw launchError;
+      },
+    };
+    const proxy = () => {};
+    let api;
+    if (native) api = require('../src/native/binding').getNative().updateRouteApi(ports);
+    else {
+      const module = { exports: {} };
+      vm.runInNewContext(frozen, { module, exports: module.exports, console, process: ports.process,
+        require(name) {
+          if (name === '../../src/update-runner') return ports;
+          if (name === '../../src/native/binding') return { releaseHistoryHost: ports };
+          throw new Error(`unexpected frozen dependency: ${name}`);
+        },
+      }, { filename: 'frozen-update-route-batch27.js' });
+      api = module.exports;
+    }
+    assert.equal(api.UPDATE_FLAG_TTL_MS, 20000);
+    for (const deps of [undefined, {}, { spawn() {} }]) {
+      let error;
+      try { api.createUpdateRoute(deps); } catch (e) { error = { name: e.name, message: e.message }; }
+      assert.ok(error);
+      snapshots.push(error);
+    }
+    const route = api.createUpdateRoute({ spawn() {}, rootDir: '/fake', now: () => clock,
+      isStandalone: () => standalone, isDesktopMode: () => desktop, getShuttingDown: () => down,
+      getPort: () => 4321, getChildProxyEnv: proxy, fs: {}, path: {}, https: {}, gitRun() {},
+      chatSessions: new Map([['live', { isStreaming: true, lastStreamAt: clock }],
+        ['boundary', { isStreaming: true, lastStreamAt: clock - 600000 }], ['null', null]]),
+      log: { error: (...args) => logs.push(args) },
+    });
+    const app = createFakeApp();
+    const order = [];
+    for (const method of ['get', 'post']) { const register = app[method]; app[method] = (...a) => { order.push([method, a[0]]); register(...a); }; }
+    assert.equal(route.mountRoutes(app), undefined);
+    assert.deepEqual(order, [['get', '/api/update/status'], ['post', '/api/update']]);
+    function status() {
+      const res = createRes();
+      assert.equal(app.routes.get.get('/api/update/status')({}, res), undefined);
+      assert.equal(typeof route.status().then, 'undefined');
+      snapshots.push(res.body, route.status());
+    }
+    async function post(force) {
+      const res = createRes();
+      const pending = app.routes.post.get('/api/update')({ body: { force }, id: 'r' }, res);
+      assert.equal(typeof pending.then, 'function');
+      assert.equal(await pending, res);
+      snapshots.push({ code: res.statusCode, body: res.body });
+    }
+    status();
+    down = true; await post(true); down = false;
+    desktop = true; await post(true); desktop = false;
+    await post('true'); status(); await post(false);
+    clock += 20000; status(); await post(false);
+    clock += 1; status(); await post(1);
+    failures[0](Object.assign(new Error('old'), { code: 'OLD' })); status();
+    failures[1](Object.assign(new Error('new'), { code: 'NEW' })); status();
+    launchError = Object.assign(new Error('launch'), { code: 'UPDATE_PROXY_FAILED' });
+    await post('1'); status();
+    launchError = Object.assign(new Error('launch'), { code: 'EAGAIN' });
+    await post(false); launchError = null;
+    disk = { state: 'running', running: true }; await post(true); status();
+    disk = { state: 'idle', running: false }; diskError = true; status(); diskError = false;
+    standalone = true; desktop = true; await post(false); status();
+    clock += 20001; versionError = true; await post(false); status();
+    return JSON.parse(JSON.stringify({ snapshots, calls, logs }));
+  }
+  const expected = await exercise(false);
+  const actual = await exercise(true);
+  assert.deepEqual(actual, expected);
+  assert.ok(actual.calls.some(call => call.targetVersion === '9.8.7'));
+  assert.ok(actual.snapshots.some(s => s.code === 503 && s.body.code === 'UPDATE_PROXY_FAILED'));
 });

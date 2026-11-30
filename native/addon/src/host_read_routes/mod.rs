@@ -144,13 +144,27 @@ fn mount_read<'a>(
             let handle = agent(p, o.get(c"runtime")?)?;
             function(handle, "respond", 2, 2, |h, a| {
                 let body = object_body(a[0])?;
-                match h.catch(|| send(a[1], None, h.call_plain(&[body])?))? {
-                    Some(_) => undef(h),
-                    None => {
-                        error(a[1], 500, "host operation failed", false)?;
-                        undef(h)
+                let res = a[1];
+                if h.catch(|| {
+                    let value = h.call_plain(&[body])?;
+                    let mut pending = false;
+                    napi::check_status!(unsafe {
+                        napi::sys::napi_is_promise(value.env(), value.raw(), &mut pending)
+                    })?;
+                    if pending {
+                        let sent = then(value, res, |res, values| send(res, None, values[0]))?;
+                        recover(sent, res, |res, _| {
+                            error(res, 500, "host operation failed", false)
+                        })
+                    } else {
+                        send(res, None, value)
                     }
+                })?
+                .is_none()
+                {
+                    error(res, 500, "host operation failed", false)?;
                 }
+                undef(h)
             })?
         }
         TOKEN => function(token(p, o)?, "respond", 2, 2, |h, a| {

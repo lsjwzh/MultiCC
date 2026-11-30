@@ -4,7 +4,7 @@
 //
 // 6 条公开 agent-resources 路由已由 Rust 前门独占（native/gateway/src/app/agent_resources.rs，
 // 集成测试在 native/gateway/tests/agent_resources.rs）。Node 侧只剩宿主契约：presets
-// 文件缓存与 commander 覆盖、skills 扫描、Claude 历史读写。路径匹配、olderThanDays
+// 向 Rust 文件缓存、commander 覆盖、skills 扫描与 Claude 历史读写转发。路径匹配、olderThanDays
 // 校验、purge 循环、计数与状态码都在 Rust，所以本文件只断言 op 映射与透传。
 
 const test = require('node:test');
@@ -153,4 +153,20 @@ test('资源宿主与冻结实现保留参数读取和调用顺序', () => {
     return { answers, calls };
   }
   assert.deepEqual(exercise(createAgentResourcesHost), exercise(frozen.createAgentResourcesHost));
+});
+
+test('worker scans resolve before the host wraps arrays and rejections retain failure status', async () => {
+  const { runtime } = fakeRuntime({
+    installedSkills: async () => [{ name: 'worker-skill' }],
+    claudeSessions: async () => [{ id: 'worker-session' }],
+  });
+  const handle = createAgentResourcesHost(runtime);
+  assert.deepEqual(await handle({ op: 'skills' }), { ok: true, skills: [{ name: 'worker-skill' }] });
+  assert.deepEqual(await handle({ op: 'claude-sessions' }), { ok: true, sessions: [{ id: 'worker-session' }] });
+  const response = await respond(mount({ runtime }), { op: 'skills' });
+  assert.deepEqual(response.body, { ok: true, skills: [{ name: 'worker-skill' }] });
+  runtime.installedSkills = async () => { throw new Error('scan failed'); };
+  const failed = await respond(mount({ runtime }), { op: 'skills' });
+  assert.equal(failed.statusCode, 500);
+  assert.deepEqual(failed.body, { error: 'host operation failed' });
 });

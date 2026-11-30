@@ -7,7 +7,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { mountUnattendedRoutes } = require('../src/routes/orchestration-host');
+const { mountUnattendedRoutes } = require('../src/native/binding').orchestrationRoutesHost;
 
 function createApp() {
   const routes = new Map();

@@ -1,7 +1,7 @@
 'use strict';
 
 // Session execution-environment handoff — the collect/restore layer behind
-// session bundle v2 (src/routes/session-bundle.js). A mature session is not
+// session bundle v2 (native/addon/src/session_bundle.rs). A mature session is not
 // just its chat history: it is the memory waterfall (private/shared/task/…),
 // the skills it relied on, and the context dependencies (repo, branches,
 // project instructions) a teammate needs to keep building on the result.

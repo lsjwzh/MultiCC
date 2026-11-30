@@ -7,7 +7,7 @@ const { sanitizePublicText } = require('./native/binding').getPublicSafety();
 //
 // Why this module is thin on purpose: every session is moved through the SAME
 // in-process PATCH the per-session AI-config dialog uses
-// (`applySessionPatch`, src/routes/session-profile.js). That is not just
+// (`applySessionPatch`, binding.sessionProfileRoutes). That is not just
 // convenience — it is the whole contract we want to inherit verbatim:
 //
 //   · provider ids are re-validated per session (`validProviderId`, which also

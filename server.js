@@ -143,22 +143,22 @@ const { createShareMachinesHost } = require('./src/native/binding').shareMachine
 const { createAccountRoutesHost, mountCliKeyAccountRoutes, mountCommandcodeAuthRoutes, readCommandcodeLogin, mountCodexOAuthRoutes } = require('./src/native/binding').accountRoutesHost;
 const { createClaudeOAuthSurface } = require('./src/native/binding').claudeOAuthRoutes;
 const { mountZcodeAuthRoutes, mountZcodeAuthLoginRoute } = require('./src/native/binding').cliAuthRoutes; const { mountKimiAuthRoutes, mountKimiAuthLoginRoute } = require('./src/native/binding').cliAuthRoutes;
-const { createOrchestrationRoutes } = require('./src/routes/orchestration-host');
+const { createOrchestrationRoutes } = require('./src/native/binding').orchestrationRoutesHost;
 const { createChatTurnEngine } = require('./src/chat/turn-engine-ports'); const { primaryProviderCandidate, validateProviderSelection } = require('./src/native/binding').autoProviderConfig;
 const { createTuiChatMirrorRuntime, isEnabled: tuiChatMirrorEnabled, validateExperimentalSession } = require('./src/native/tui-chat-ports');
 const { createSessionGitRuntime } = require('./src/native/binding').sessionGitRuntime;
-const { createSessionProfileRoutes } = require('./src/routes/session-profile');
-const { createSessionBundleRoutes } = require('./src/routes/session-bundle');
-const { createSessionLifecycleRuntime } = require('./src/routes/session-lifecycle');
-const { createServerRestartRoute } = require('./src/routes/server-restart-route');
-const { createUpdateRoute } = require('./src/routes/update-route');
-const { createAuthRuntime } = require('./src/routes/auth');
+const { createSessionProfileRoutes } = require('./src/native/binding').sessionProfileRoutes;
+const { createSessionBundleRoutes } = require('./src/native/binding').sessionBundleRoutes;
+const { createSessionLifecycleRuntime } = require('./src/native/binding').sessionLifecycle;
+const { createServerRestartRoute } = require('./src/native/binding').serverRestartRoute;
+const { createUpdateRoute } = require('./src/native/binding').updateRoute;
+const { createAuthRuntime } = require('./src/native/binding').authRuntime;
 const { createNotesStore } = nativeBinding.workspaceNotes;
 const {
-  listInstalledSkills,
-  listClaudeHistory,
+  listInstalledSkillsAsync: listInstalledSkills,
+  listClaudeHistoryAsync: listClaudeHistory,
   removeClaudeHistorySession,
-} = require('./src/skills');
+} = require('./src/native/binding').skills;
 const { createFolderMemoryService } = nativeBinding.folderMemoryService;
 const {
   createMemoryRuntime,
@@ -167,8 +167,8 @@ const {
 } = nativeBinding.memoryRuntime;
 const createTaskHistoryRetention = deps => require('./src/native/binding').getNative().createTaskHistoryRetention(deps);
 const taskHistoryRefusal = error => require('./src/native/binding').getNative().taskHistoryRefusal(error);
-const { createChatHistoryRuntime, buildReplayMessages } = require('./src/routes/chat-history/index');
-const { createTokenUsageRoutes } = require('./src/routes/token-usage');
+const { createChatHistoryRuntime, buildReplayMessages } = require('./src/native/binding').chatHistoryRuntime;
+const { createTokenUsageRoutes } = require('./src/native/binding').tokenUsage;
 const { createFleetSharing } = require('./src/fleet-sharing');
 const { createSessionAdminRuntime } = require('./src/routes/session-admin');
 const { createSessionTriggers } = require('./src/native/binding').signalPorts.triggers;
@@ -1295,7 +1295,7 @@ const sessionAdmin = createSessionAdminRuntime({
 });
 // 编排与无人值守 23 条公开路由已由 Rust 前门独占（native/gateway/src/app/orchestration_routes.rs）；
 // 四个退休模块只挂在这个捕获应用上，宿主端口在 createOrchestrationRoutes 之后统一暴露。
-const { createAuxRunRoutes, createOrchestrationHost } = require('./src/routes/orchestration-host');
+const { createAuxRunRoutes, createOrchestrationHost } = require('./src/native/binding').orchestrationRoutesHost;
 const orchestrationHost = createOrchestrationHost({ express });
 sessionAdmin.mountRoutes(app, { unattendedApp: orchestrationHost.app });
 const workspaceSnapshot = sessionAdmin.workspaceSnapshot;
@@ -1431,7 +1431,7 @@ cliSwitchRuntime.startUpdateWatch();
 
 // PATCH + fork profile routes: label/model/effort/agent/rolePrompt/memory/provider/
 // subagent edits, and Happier-parity transcript fork. Handler logic lives in
-// src/routes/session-profile.js; only host wiring stays here.
+// native/addon/src/session_profile.rs; only host wiring stays here.
 const { applySessionPatch, previewSessionPatch } = createSessionProfileRoutes({
   persistedSessions,
   directories,
@@ -1512,7 +1512,7 @@ const memoryBrowser = createMemoryBrowserRoutes({
 });
 
 // ── Cross-machine handoff: encrypted bundle v2 (memory scopes + skills + context deps
-// + git); lives in src/routes/session-bundle.js, host wiring here. Provider state
+// + git); lives in native/addon/src/session_bundle.rs, host wiring here. Provider state
 // deliberately does not travel — the target machine picks its own provider. ──
 const sessionBundleRuntime = createSessionBundleRoutes({
   persistedSessions,
@@ -1540,7 +1540,7 @@ sessionBundleRuntime.mountBinaryRoutes(app);
 sessionGitRuntime.mountRoutes(app);
 
 // ── Single-session lifecycle: delete / relocate / restart ──
-// Handler logic lives in src/routes/session-lifecycle.js; only host wiring
+// Handler logic lives in native/addon/src/session_lifecycle.rs; only host wiring
 // stays here. The whole-server POST /api/restart below deliberately remains
 // inline — its detached-scheduler debounce is host process state.
 const sessionLifecycleRuntime = createSessionLifecycleRuntime({ replay: chatReplay,
@@ -1568,7 +1568,7 @@ const sessionLifecycleRuntime = createSessionLifecycleRuntime({ replay: chatRepl
 }).mountRoutes(sessionRoutesHost.app); // chainable since the fix: mountRoutes returns the runtime
 
 // ── Restart the whole multicc server (graceful) ──
-// Handler + detached-scheduler debounce live in src/routes/server-restart-route.js;
+// Handler + detached-scheduler debounce live in native/addon/src/server_restart_route.rs;
 // only host wiring stays here. rootDir must be THIS file's __dirname (the package
 // root the manager script lives in), not the route module's directory. authSecurity.shuttingDown()
 // is forwarded lazily so the route reads the host's live shutdown flag at request time.
@@ -1582,7 +1582,7 @@ const serverRestartRoute = createServerRestartRoute({
 
 // ── One-click update (runs `./multicc update`, which restarts us at the end) ──
 // Run state lives in logs/update.log, not in memory: the process that starts the
-// update is not the one that reports its outcome. See src/routes/update-route.js.
+// update is not the one that reports its outcome. See native/addon/src/update_route.rs.
 const updateRoute = createUpdateRoute({
   chatSessions,
   spawn,

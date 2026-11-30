@@ -1,3 +1,4 @@
+// Frozen batch-27 composition oracle; production must never import this fixture.
 'use strict';
 
 // HTTP authentication surface: cookie/token login, the auth gate middleware,
@@ -7,8 +8,8 @@
 // body parsers and live host ports while the HTTP/WS transport migrates.
 // Credentials and shutdown state are read on each request, never snapshotted.
 
-const { getNative } = require('../native/binding');
-const { isGatewayChild } = require('../native/binding').gatewayChild;
+const { getNative } = require('../../src/native/binding');
+const { isGatewayChild } = require('../../src/native/binding').gatewayChild;
 
 function assertFunction(value, name) {
   if (typeof value !== 'function') {

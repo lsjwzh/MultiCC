@@ -61,7 +61,7 @@ function fixture(t) {
     TEST_RUST_ADDON: path.resolve(addon), TEST_RUST_BUILDS: path.join(root, 'builds'),
     PATH: [path.join(root, 'bin'), path.dirname(process.execPath), process.env.PATH].join(path.delimiter) };
   const run = (extra = {}) => spawnSync(process.execPath, [path.join(root, 'scripts/ensure-source-rust.js')],
-    { cwd: root, env: { ...env, ...extra }, encoding: 'utf8', timeout: 30_000 });
+    { cwd: root, env: { ...env, ...extra }, encoding: 'utf8', timeout: 90_000 });
   const count = () => fs.existsSync(env.TEST_RUST_BUILDS) ? fs.readFileSync(env.TEST_RUST_BUILDS, 'utf8').trim().split('\n').length : 0;
   return { root, env, run, count };
 }

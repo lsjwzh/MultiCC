@@ -38,6 +38,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { run, send } = require('./lib');
+const roleFixture = require('./token-usage-by-role');
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 const ORACLE = require(path.join(ROOT, 'tests/helpers/legacy-token-usage-global-route.js'));
@@ -263,7 +264,7 @@ function defaultCorpus(ctx) {
   addUnclaimed('GET double slash', 'GET', '/api/token-usage/global//');
   addUnclaimed('GET percent encoded', 'GET', '/api/token-us%61ge/global');
   addUnclaimed('GET sibling path', 'GET', '/api/token-usage/globals');
-  addUnclaimed('GET by-role untouched', 'GET', '/api/token-usage/by-role');
+  add('GET sibling role ledger', 'GET', '/api/token-usage/by-role', same);
   // The one documented difference in this group: Express matched routes case
   // insensitively, so the old Node route answered `/API/...`; the front door
   // only claims a case-sensitive `/api/` prefix, and once the route is deleted
@@ -433,43 +434,6 @@ function emptyCorpus() {
 
 // ── spec ───────────────────────────────────────────────────────────────────
 
-const UPSTREAM = `
-const net = require('node:net');
-const http = require('node:http');
-const path = require('node:path');
-const REPO = ${JSON.stringify(ROOT)};
-const { createAuthSecurity } = require(path.join(REPO, 'src/native/binding')).authSecurity;
-const { connectAuthControl } = require(path.join(REPO, 'src/native/binding')).gatewayChild;
-globalThis.__gatewayAuthSecurity = createAuthSecurity({ secret: process.env.ACCESS_TOKEN });
-connectAuthControl(globalThis.__gatewayAuthSecurity);
-process.stdin.resume();
-process.stdin.on('end', () => process.exit(0));
-const server = http.createServer((req, res) => {
-  res.statusCode = 599;
-  res.setHeader('content-type', 'text/plain');
-  res.end('gateway-forwarded:' + req.method + ' ' + req.url);
-});
-const listener = net.createServer({ pauseOnConnect: true }, (socket) => {
-  socket.setNoDelay(true);
-  socket.on('error', () => {});
-  let buffered = Buffer.alloc(0);
-  const onData = (chunk) => {
-    buffered = buffered.length ? Buffer.concat([buffered, chunk]) : chunk;
-    const end = buffered.indexOf('\\r\\n');
-    if (end < 0) return;
-    socket.removeListener('data', onData);
-    socket.pause();
-    const rest = buffered.subarray(end + 2);
-    if (rest.length) socket.unshift(rest);
-    server.emit('connection', socket);
-    socket.resume();
-  };
-  socket.on('data', onData);
-  socket.resume();
-});
-listener.listen(Number(process.env.MULTICC_GATEWAY_INTERNAL_PORT), '127.0.0.1');
-`;
-
 function finalize(group) {
   return async ({ views, sides }) => {
     const details = { group };
@@ -480,6 +444,8 @@ function finalize(group) {
       try { return JSON.parse(view.rust.body); } catch (_) { return null; }
     };
     if (group === 'default') {
+      const ledger = answerOf('GET sibling role ledger');
+      if (JSON.stringify(ledger) !== JSON.stringify(roleFixture.tracker().readLedger())) ok = false;
       const first = answerOf('GET first scan');
       details.first = first && {
         scannedFiles: first.scannedFiles,
@@ -548,8 +514,10 @@ function specFor(group) {
     name: `token-usage-global-${group}`,
     mount(app) {
       ORACLE.mountTokenUsageGlobalRoute(app);
+      const byRole = require(path.join(ROOT, 'tests/helpers/legacy-token-usage-route'));
+      byRole.mount(app, { roleTokenTracker: roleFixture.tracker() });
     },
-    upstream: UPSTREAM,
+    upstream: roleFixture.upstreamSource(ROOT),
     // The forwarded-request stub is a Node process that mounts the real auth
     // security module, so it needs the addon too; the gateway hands its own
     // environment down to that child.

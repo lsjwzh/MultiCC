@@ -1,7 +1,7 @@
 'use strict';
 
 // Black-box contract test for the extracted HTTP auth surface
-// (src/routes/auth.js). It mounts createAuthRuntime onto a real express app
+// (native/addon/src/auth_runtime.rs). It mounts createAuthRuntime onto a real express app
 // with fully-faked dependencies, listens on a random loopback port, and drives
 // every auth branch over real HTTP. No part of server.js is loaded, so this
 // pins the module's behaviour independently of host wiring.
@@ -9,7 +9,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const express = require('express');
-const { createAuthRuntime } = require('../src/routes/auth');
+const { createAuthRuntime } = require('../src/native/binding').authRuntime;
 
 // A controllable harness. `state` lets each test flip the mutable host inputs
 // (access token, shutdown flag, whether the peer is loopback) between requests.
@@ -751,4 +751,133 @@ test('a disconnected async relay requester cannot forward after its authorizatio
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(h.state.admitted, admitted);
   } finally { finish({ ok: true }); await h.close(); }
+});
+
+// Batch 27 composition oracle freezes the retired factory independently of the
+// new Rust factory. The earlier legacy-http-entry corpus still pins the actual
+// admission/endpoint behavior against its independent JavaScript implementation.
+function batch27AuthFactory(native, isGatewayChild = () => false, getNative) {
+  const binding = require('../src/native/binding');
+  const ports = { getNative: getNative ?? binding.getNative, isGatewayChild };
+  if (native) return binding.getNative().authRuntimeApi(ports).createAuthRuntime;
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const module = { exports: {} };
+  const source = fs.readFileSync(require('node:path').join(__dirname, 'helpers/frozen-auth-runtime-batch27.js'), 'utf8');
+  // Use this realm's intrinsics so assertions can also compare Error identity
+  // and plain object prototypes, without serializing away undefined values.
+  vm.runInThisContext('(function(require, module) {\n' + source + '\n})')(
+    name => {
+      assert.equal(name, '../../src/native/binding');
+      return { getNative: ports.getNative, gatewayChild: { isGatewayChild } };
+    }, module);
+  return module.exports.createAuthRuntime;
+}
+function batch27AuthDeps(trace = []) {
+  return {
+    express: {
+      urlencoded: options => { trace.push(['urlencoded', options]); return 'urlencoded-parser'; },
+      json: options => { trace.push(['json', options]); return 'json-parser'; },
+    },
+    authSecurity: { createCookie: () => 'cookie', verifyCookie: () => false,
+      verifyAccessToken: value => value === 'token', issueWsTicket: () => ({ ticket: 'ticket' }) },
+    isLocalRequest: () => false, parseCookies: () => ({}),
+    normalizeRedirect: value => value, escapeHtmlAttribute: value => value,
+    createErrorDto: value => ({ error: value }),
+    metrics: { inc: name => trace.push(['metric', name]) },
+    logger: { warn: (...args) => trace.push(['warn', ...args]) },
+    getAccessToken: () => 'token', getShuttingDown: () => false,
+  };
+}
+test('batch27 auth factory preserves validation order and dependency snapshots', () => {
+  const keys = Object.keys(batch27AuthDeps()).concat([
+    'authorizeProviderRelayRequest', 'authorizeProviderRelayRequestAsync',
+    'isRequestPeerAllowed', 'authorizeScopedRequest',
+  ]);
+  for (const key of keys) for (const value of [null, false, 1, {}, undefined]) {
+    const run = native => {
+      const reads = [];
+      const deps = { ...batch27AuthDeps(), [key]: value };
+      let failure;
+      try {
+        batch27AuthFactory(native)(new Proxy(deps, {
+          get(target, name) { reads.push(name); return target[name]; },
+        }));
+      } catch (error) { failure = [error.name, error.message]; }
+      return { reads, failure };
+    };
+    assert.deepEqual(run(true), run(false), key + ':' + String(value));
+  }
+  for (const native of [false, true]) {
+    const deps = batch27AuthDeps();
+    let local = false;
+    deps.isLocalRequest = () => local;
+    const runtime = batch27AuthFactory(native)(deps);
+    deps.isLocalRequest = () => { throw new Error('must use captured callback'); };
+    const req = { headers: {}, query: {} };
+    assert.equal(runtime.isAuthenticated(req), false);
+    local = true;
+    assert.equal(runtime.isAuthenticated(req), true);
+    assert.equal(runtime.authCookieHeader({ headers: {}, secure: false }, 'custom'),
+      'multicc_auth=custom; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000');
+  }
+});
+test('batch27 auth mounting preserves parser order, return value and both live gateway checks', () => {
+  for (const flags of [[false, false], [true, true], [false, true], [true, false]]) {
+    const run = native => {
+      const trace = [];
+      let index = 0;
+      const factory = batch27AuthFactory(native, () => { trace.push(['gateway', index]); return flags[index++]; });
+      const app = Object.fromEntries(['use', 'get', 'post'].map(method => [method, (...args) => {
+        trace.push([method, ...args.map(arg => typeof arg === 'function' ? ['handler', arg.length] : arg)]);
+      }]));
+      const result = factory(batch27AuthDeps(trace)).mountRoutes(app);
+      return { result, trace };
+    };
+    assert.deepEqual(run(true), run(false), JSON.stringify(flags));
+  }
+});
+test('batch27 gateway admission preserves Promise results, peer ordering and async failures', async () => {
+  for (const mode of ['peer-denied', 'peer-throws', 'allowed', 'denied', 'html',
+    'bootstrap', 'async-allowed', 'async-denied', 'async-rejected', 'async-throws']) {
+    async function run(native) {
+      const trace = [];
+      const deps = batch27AuthDeps(trace);
+      const failure = Object.assign(new Error('private failure'), { code: 'PERSISTENCE_FAILED' });
+      deps.isRequestPeerAllowed = () => {
+        trace.push(['peer']);
+        if (mode === 'peer-throws') throw failure;
+        return mode !== 'peer-denied';
+      };
+      deps.isLocalRequest = () => { trace.push(['local']); return mode === 'allowed'; };
+      const req = { method: 'POST', path: '/api/private', originalUrl: '/api/private',
+        headers: { accept: 'application/json' }, query: {}, id: 'r', correlationId: 'c' };
+      if (mode === 'html') req.headers.accept = 'text/html';
+      if (mode === 'bootstrap') Object.assign(req, {
+        method: 'GET', path: '/page', originalUrl: '/page?token=token', query: { token: 'token' },
+      });
+      if (mode.startsWith('async')) {
+        req.path = req.originalUrl = '/codex-proxy/p/responses';
+        req.headers['x-api-key'] = 'relay';
+        deps.authorizeProviderRelayRequestAsync = input => {
+          trace.push(['relay', input]);
+          if (mode === 'async-throws') throw failure;
+          if (mode === 'async-rejected') return Promise.reject(failure);
+          return Promise.resolve({ ok: mode === 'async-allowed', shareId: 'share' });
+        };
+      }
+      const addon = require('../src/native/binding').getNative();
+      const runtime = batch27AuthFactory(native, undefined, () => {
+        trace.push(['getNative']);
+        return addon;
+      })(deps);
+      const pending = runtime.admitGatewayRequest(req);
+      assert.ok(pending instanceof Promise);
+      trace.push(['returned']);
+      let result, error;
+      try { result = await pending; } catch (caught) { error = caught === failure ? 'same-error' : caught.message; }
+      return { result, error, trace, shareId: req.providerRelayShareId };
+    }
+    assert.deepEqual(await run(true), await run(false), mode);
+  }
 });

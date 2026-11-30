@@ -46,7 +46,7 @@ const {
 } = require('../native/binding').cliSwitchState;
 const { cliHandoffSummary } = require('../native/binding').cliSwitch;
 const { summarizeHistoryUsage } = require('../native/binding').codexUsage;
-const { buildReplayMessages } = require('../routes/chat-history/index');
+const { buildReplayMessages } = require('../native/binding').chatHistoryRuntime;
 const chatStream = require('./chat-stream');
 const { spawnContractOf } = require('./held-turn-injection');
 const secretsVault = require('../native/binding').secretsVault;

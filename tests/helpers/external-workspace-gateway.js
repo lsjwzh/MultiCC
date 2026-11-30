@@ -1,6 +1,7 @@
 'use strict';
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
+const { waitForGatewayFixture } = require('./gateway-fixture-ready');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -9,7 +10,6 @@ const http = require('node:http');
 const addonPath = process.env.MULTICC_RUST_ADDON || path.join(process.env.MULTICC_RUST_PREBUILT_DIR || path.resolve(__dirname, '../../native/prebuilt'), `${process.platform}-${process.arch}`, 'multicc_core.node');
 const binary = path.join(path.dirname(addonPath), process.platform === 'win32' ? 'multicc-gateway.exe' : 'multicc-gateway');
 const fixture = path.resolve(__dirname, 'gateway-auth-child.js');
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const remote = { host: 'fixture.example', 'x-request-id': 'auth-test', 'x-correlation-id': 'correlation-test' };
 function request(port, method, url, headers = {}, body = '', host = '127.0.0.1') {
   return new Promise((resolve, reject) => {
@@ -24,7 +24,8 @@ function request(port, method, url, headers = {}, body = '', host = '127.0.0.1')
   });
 }
 async function start(t, native = true, options = {}) {
-  const probe = net.createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening');
+  const host = options.host || '127.0.0.1';
+  const probe = net.createServer(); probe.listen(0, host); await once(probe, 'listening');
   const port = probe.address().port; await new Promise(r => probe.close(r));
   const dir = options.dir || fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-external-gateway-'));
   fs.mkdirSync(dir, { recursive: true });
@@ -44,7 +45,6 @@ async function start(t, native = true, options = {}) {
     const stat = fs.statSync(source);
     fs.utimesSync(page, stat.atime, stat.mtime);
   }
-  const host = options.host || '127.0.0.1';
   const env = { ...process.env, PORT: String(port), HOST: host, MULTICC_ENV_FILE: path.join(dir, '.env'),
     MULTICC_ALLOW_REMOTE: options.allowRemote ? '1' : '0', ACCESS_TOKEN: 'fixture-token',
     MULTICC_TEST_SOURCE_ROUTES: options.source ? '1' : '0',
@@ -57,15 +57,14 @@ async function start(t, native = true, options = {}) {
   let closed = false;
   const close = async () => {
     if (closed) return; closed = true;
-    if (child.exitCode === null) { const exit = once(child, 'exit'); child.kill('SIGINT'); await exit; }
+    if (child.exitCode === null && child.signalCode === null) { const exit = once(child, 'exit'); child.kill('SIGINT'); await exit; }
     if (!options.dir) fs.rmSync(dir, { recursive: true, force: true });
   };
   t.after(close);
-  for (let i = 0; i < 150; i++) {
-    try { if ((await request(port, 'GET', '/fixture/state', {}, '', host)).status === 200) return { port, dir, packageRoot, child, close, origin: `http://${host}:${port}` }; } catch {}
-    if (child.exitCode !== null) throw new Error(`fixture exited: ${logs}`);
-    await delay(20);
-  }
-  throw new Error(`fixture did not start: ${logs}`);
+  const ready = await waitForGatewayFixture(
+    child, () => request(port, 'GET', '/fixture/state', {}, '', host), () => logs,
+  );
+  if (!ready) throw new Error(`fixture exited (${child.exitCode}): ${logs}`);
+  return { port, dir, packageRoot, child, close, origin: `http://${host}:${port}` };
 }
 module.exports = { start, request };

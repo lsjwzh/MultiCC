@@ -1,7 +1,9 @@
+// Frozen pre-batch27 accounting owner; only relative dependency paths changed.
+// Keep independent from native/addon/src/token_usage.rs for differential checks.
 'use strict';
 
-const { normalizedUsageTokenCount, usageTokenComponents, advanceUsageBucket } = require('../native/binding').getNative();
-const { projectHistoryUsage } = require('../native/binding').codexUsage;
+const { normalizedUsageTokenCount, usageTokenComponents, advanceUsageBucket } = require('../../src/native/binding').getNative();
+const { projectHistoryUsage } = require('../../src/native/binding').codexUsage;
 
 const EMPTY_ROLE_SNAPSHOT = Object.freeze({
   main: null,

@@ -13,7 +13,7 @@ const providerRouter = require('cli-provider-router');
 const { assertTestDir } = require('../../src/paths');
 const { isLocalRequest, isPrivateRequestPeer } = require('../../src/request-locality');
 const { createProviderRouterRuntime } = require('../../src/native/binding').providerRouterRuntime;
-const { createAuthRuntime } = require('../../src/routes/auth');
+const { createAuthRuntime } = require('../../src/native/binding').authRuntime;
 const { mountProviderRoutes } = require('./legacy-provider-routes');
 const { createProviderRelayShareStore } = require('../../src/native/binding').relayShares;
 

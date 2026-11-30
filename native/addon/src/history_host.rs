@@ -9,6 +9,7 @@ use std::ffi::CStr;
 mod driver;
 mod rotation;
 mod routes;
+mod runtime;
 mod service;
 
 fn undefined(p: L<'_>) -> Result<L<'_>> {

@@ -3,9 +3,9 @@
 //! 定时器回调）以及消息对象本身，消息保持引擎身份（getter、原型、引用）。
 //!
 //! 端口调用前后不持有任何 RefCell 借用，因此端口可以同步重入本所有者。
-//! 历史服务（RustChatHistory）仍由 JS 适配层构造一次，这里通过它的 `run`
-//! 方法直接派发，不复制服务缓存；只有 postPersist 仍经由 JS 回调，因为
-//! RustChatHistory 的外部契约就是读取 `ports.postPersist`。
+//! 历史服务（RustChatHistory）由 history_host::runtime 构造一次，通过 `run`
+//! 派发，不复制服务缓存；postPersist 是 Rust 构造的 N-API 回调，沿用
+//! RustChatHistory 的 ports.postPersist 外部契约。
 use crate::{
     js_host_value::{Value, Values},
     js_live::LiveValue as L,

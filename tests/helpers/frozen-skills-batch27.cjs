@@ -1,3 +1,4 @@
+// Frozen batch-27 oracle; only repository-relative imports/roots were relocated.
 // Agent resources domain — enumerate installed skills (Claude/Codex) and browse
 // Claude Code's on-disk session history. Pure filesystem reads; no domain owns
 // mutable state here.
@@ -9,7 +10,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const state = require('./native/binding').stateContainer;
+const state = require('../../src/native/binding').stateContainer;
 
 const CLAUDE_HOME = path.join(os.homedir(), '.claude');
 const CLAUDE_PROJECTS_DIR = path.join(CLAUDE_HOME, 'projects');
@@ -34,7 +35,7 @@ function readFileSlice(filePath, start, length) {
 // skills (repo `skills/`, copied into ~/.agents/skills by installBundledSkills),
 // the CLI's own system skills (Codex keeps them under skills/.system), plugin
 // skills, the user's own global skills, and project-local ones.
-const BUNDLED_ROOT = path.join(__dirname, '..', 'skills');
+const BUNDLED_ROOT = path.join(__dirname, '../..', 'skills');
 let bundledNames = null;
 function bundledSkillNames() {
   if (bundledNames) return bundledNames;
@@ -105,7 +106,7 @@ function listInstalledSkills() {
 
   const projectRoots = new Set();
   projectRoots.add(process.cwd());
-  projectRoots.add(path.join(__dirname, '..'));
+  projectRoots.add(path.join(__dirname, '../..'));
   for (const d of state.directories.values()) if (d.path) projectRoots.add(d.path);
   for (const s of state.persistedSessions.values()) if (s.worktreePath) projectRoots.add(s.worktreePath);
   for (const root of projectRoots) {

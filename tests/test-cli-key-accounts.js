@@ -33,7 +33,7 @@ const { createProviderRouterRuntime } = require('../src/native/binding').provide
 const { REQUIRED_CAPABILITIES } = require('../src/native/binding').providerRouterPort;
 const providers = require('../src/native/binding').providersHost;
 const { createSessionPolicy } = require('../src/native/binding').sessionPolicy;
-const { createSessionProfileRoutes } = require('../src/routes/session-profile.js');
+const { createSessionProfileRoutes } = require('../src/native/binding').sessionProfileRoutes;
 
 const CC_KEY = 'user_cc_test_key_0000000000000000000001';
 const OC_KEY = 'sk-oc-test-key-00000000000000000000000002';

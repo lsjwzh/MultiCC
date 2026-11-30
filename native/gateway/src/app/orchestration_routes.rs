@@ -11,7 +11,7 @@
 //! the durable orchestration runtime (scheduled messages, operations, the FIFO
 //! scheduler), the Aux run log and the live chat turn engine. Node keeps exactly
 //! those behind one host port, `POST /api/__host/orchestration`
-//! (`src/routes/orchestration-host.js`), which answers `{ status, body,
+//! (`native/addon/src/orchestration_host.rs`), which answers `{ status, body,
 //! headers }` -- the status, JSON body and response headers the retired Express
 //! handler produced -- so the public contract stays byte-identical.
 //!
@@ -57,7 +57,7 @@ use crate::app::session_admin::{guard_facts, guarded_404};
 use crate::app::App;
 use crate::host_port;
 
-/// The host port the Node child serves (`src/routes/orchestration-host.js`).
+/// The host port the Node child serves (`native/addon/src/orchestration_host.rs`).
 const HOST_PATH: &str = "/api/__host/orchestration";
 
 /// How long an Aux model call may hold a request. The retired handlers waited

@@ -136,7 +136,7 @@ test('工作区概览与冻结入口的分类、审计顺序、上限和引用�
 });
 
 test('无人值守端口与冻结入口对照五种动作和拒绝分支', async () => {
-  const current = require('../src/routes/orchestration-host');
+  const current = require('../src/native/binding').orchestrationRoutesHost;
   await compare(frozen('routes'), current, async api => {
     const router = app(), events = [], host = { get: id => id };
     for (const action of ['start', 'update', 'stop', 'clear', 'resume']) {

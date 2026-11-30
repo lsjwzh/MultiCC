@@ -1,28 +1,30 @@
+// FROZEN ORACLE: batch 27 input, sha256 da6a6d55fa609fe713ffedd1833cdf60cdf9c06ca63ebbe5d06e45a60bba7eaf.
+// Only relative imports are relocated; never used by production.
 'use strict';
 
-const { nameOf } = require('../native/binding').cliCapability;
+const { nameOf } = require('../../src/native/binding').cliCapability;
 
 const crypto = require('crypto');
-const { getNative, assignHostProperty, auxVerdictStaleness } = require('../native/binding');
+const { getNative, assignHostProperty, auxVerdictStaleness } = require('../../src/native/binding');
 const normalizeSubagentInput = input => getNative().sessionSubagentNormalize(input);
 const withSubagentSource = (next, previous, inherited) => getNative().sessionSubagentWithSource(next, previous, inherited);
 const forkConfiguration = (record, deps) => getNative().sessionForkConfiguration(record, deps);
-const { selectionKey } = require('../native/binding').autoProviderConfig;
+const { selectionKey } = require('../../src/native/binding').autoProviderConfig;
 const fs = require('fs');
 const path = require('path');
 
-const { normalizeManualMemory } = require('../native/binding').memoryRuntime;
-const { taskShortCode } = require('../native/binding').taskDomainHost;
-const { isGoalState } = require('../native/binding').classifyVocab;
-const { primaryProviderCandidate, providerSelectionDto, validateProviderSelection } = require('../native/binding').autoProviderConfig;
+const { normalizeManualMemory } = require('../../src/native/binding').memoryRuntime;
+const { taskShortCode } = require('../../src/native/binding').taskDomainHost;
+const { isGoalState } = require('../../src/native/binding').classifyVocab;
+const { primaryProviderCandidate, providerSelectionDto, validateProviderSelection } = require('../../src/native/binding').autoProviderConfig;
 const {
   mergeCliAccountsPatch,
   releaseCliAccountReferences,
   retainExistingCliAccounts,
   sharedCliKeyAccountStore,
-} = require('../native/binding').cliKeyAccounts;
-const { nativeVendorName, nativeVendorOf } = require('../native/binding').nativeVendor;
-const { nativeOpenCodeId, nativeOpenCodeName } = require('../native/binding').getNativeOpenCodeCatalog();
+} = require('../../src/native/binding').cliKeyAccounts;
+const { nativeVendorName, nativeVendorOf } = require('../../src/native/binding').nativeVendor;
+const { nativeOpenCodeId, nativeOpenCodeName } = require('../../src/native/binding').getNativeOpenCodeCatalog();
 
 // Session profile routes: PATCH /api/sessions/:id (label/model/effort/agent/
 // rolePrompt/memory/auto-flags/provider/subagent/cliAccounts edits) and POST

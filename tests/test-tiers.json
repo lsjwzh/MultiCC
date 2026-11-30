@@ -5982,6 +5982,15 @@
       ]
     },
     {
+      "path": "tests/test-session-bundle-native-differential.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:architecture",
+      "entrypoints": [
+        "npm:test:architecture"
+      ]
+    },
+    {
       "path": "tests/test-session-create-record-differential.js",
       "tier": "core",
       "lane": "deterministic"
@@ -6061,6 +6070,15 @@
       "owner": "npm:test:state",
       "entrypoints": [
         "npm:test:state"
+      ]
+    },
+    {
+      "path": "tests/test-session-lifecycle-native-differential.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:core",
+      "entrypoints": [
+        "npm:test:core"
       ]
     },
     {
@@ -6150,6 +6168,15 @@
       "tier": "flow",
       "lane": "isolated",
       "owner": "npm:test:rust"
+    },
+    {
+      "path": "tests/test-session-profile-native-differential.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:architecture",
+      "entrypoints": [
+        "npm:test:architecture"
+      ]
     },
     {
       "path": "tests/test-session-records-differential.js",
@@ -6999,6 +7026,15 @@
       "owner": "npm:test:rust",
       "entrypoints": [
         "npm:test:rust"
+      ]
+    },
+    {
+      "path": "tests/test-token-usage-native-differential.js",
+      "tier": "other",
+      "lane": "deterministic",
+      "owner": "npm:test:core",
+      "entrypoints": [
+        "npm:test:core"
       ]
     },
     {

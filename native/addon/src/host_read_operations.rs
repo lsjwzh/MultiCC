@@ -30,6 +30,23 @@ fn string_field<'a>(body: L<'a>, key: &CStr, fallback: V) -> Result<L<'a>> {
     }
 }
 
+// Keep synchronous injected services synchronous; worker scans are awaited before
+// wrapping their arrays, never serialized as a Promise-valued property.
+fn resource_list<'a>(body: L<'a>, value: L<'a>, key: &str) -> Result<L<'a>> {
+    use crate::host_api::{callable, fold_string, text, then};
+    if value.truthy()? && callable(value.get(c"then")?)? {
+        let frame = fields(body, &[("body", body), ("key", text(body, key)?)])?;
+        then(value, frame, |p, a| {
+            answer(
+                p.get(c"body")?,
+                &[(fold_string(p.get(c"key")?)?.as_str(), a[0])],
+            )
+        })
+    } else {
+        answer(body, &[(key, value)])
+    }
+}
+
 #[napi]
 pub fn agent_resource_operation(
     env: Env,
@@ -43,17 +60,15 @@ pub fn agent_resource_operation(
         body.from_value(&"".into())?
     };
     let result = if op.is_string("skills")? {
-        answer(
+        resource_list(
             body,
-            &[(
-                "skills",
-                invoke(
-                    runtime,
-                    runtime.get(c"installedSkills")?,
-                    &[],
-                    "runtime.installedSkills",
-                )?,
-            )],
+            invoke(
+                runtime,
+                runtime.get(c"installedSkills")?,
+                &[],
+                "runtime.installedSkills",
+            )?,
+            "skills",
         )?
     } else if op.is_string("presets")? {
         invoke(
@@ -70,17 +85,15 @@ pub fn agent_resource_operation(
             "runtime.presetLookup",
         )?
     } else if op.is_string("claude-sessions")? {
-        answer(
+        resource_list(
             body,
-            &[(
-                "sessions",
-                invoke(
-                    runtime,
-                    runtime.get(c"claudeSessions")?,
-                    &[],
-                    "runtime.claudeSessions",
-                )?,
-            )],
+            invoke(
+                runtime,
+                runtime.get(c"claudeSessions")?,
+                &[],
+                "runtime.claudeSessions",
+            )?,
+            "sessions",
         )?
     } else if op.is_string("claude-session-delete")? {
         invoke(

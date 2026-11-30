@@ -21,12 +21,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { createOrchestrationHost, HOST_PATH, OPS } = require('../src/routes/orchestration-host');
+const { createOrchestrationHost, HOST_PATH, OPS } = require('../src/native/binding').orchestrationRoutesHost;
 const { createWorld, FROZEN_NOW } = require('./helpers/legacy-orchestration-routes/world');
-const { mountUnattendedRoutes } = require('../src/routes/orchestration-host');
+const { mountUnattendedRoutes } = require('../src/native/binding').orchestrationRoutesHost;
 const { mountAuxGoalRoutes } = require('../src/native/binding').auxGoalHost;
-const { createAuxRunRoutes } = require('../src/routes/orchestration-host');
-const { createOrchestrationRoutes } = require('../src/routes/orchestration-host');
+const { createAuxRunRoutes } = require('../src/native/binding').orchestrationRoutesHost;
+const { createOrchestrationRoutes } = require('../src/native/binding').orchestrationRoutesHost;
 
 // 第二批搬进宿主端口的 wait 注入器 / detached 集。
 const SECOND_BATCH = [

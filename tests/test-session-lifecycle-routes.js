@@ -15,7 +15,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
-const { createSessionLifecycleRuntime } = require('../src/routes/session-lifecycle');
+const { createSessionLifecycleRuntime } = require('../src/native/binding').sessionLifecycle;
 const { createTestChatHub } = require('./helpers/native-chat-hub');
 
 function fakeApp() {

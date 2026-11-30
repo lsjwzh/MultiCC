@@ -13,7 +13,7 @@
 // `_shuttingDown`: gracefulShutdown short-circuits on `_shuttingDown`, so
 // reusing it here would abort the very shutdown we want. Once a restart is
 // scheduled we never reset it on success — the process is about to be replaced.
-const { scheduleRustRestart } = require('../server-restart');
+const { scheduleRustRestart } = require('../../src/server-restart');
 
 const RESTART_FLAG_TTL_MS = 90000;
 

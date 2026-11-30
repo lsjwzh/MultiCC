@@ -1,3 +1,4 @@
+// Frozen batch 27 oracle; never used by production.
 'use strict';
 
 // ── One-click update from the web UI ──
@@ -11,8 +12,8 @@
 // answer, but it does not exist yet in the second between spawning and the
 // child's first write — `_updateScheduled` covers exactly that window, and
 // expires so a child that died before writing anything cannot 409 forever.
-const { startDetachedUpdate, readUpdateStatus, detectStandaloneUpdate } = require('../update-runner');
-const { resolveVersionInfo } = require('../native/binding').releaseHistoryHost;
+const { startDetachedUpdate, readUpdateStatus, detectStandaloneUpdate } = require('../../src/update-runner');
+const { resolveVersionInfo } = require('../../src/native/binding').releaseHistoryHost;
 
 const UPDATE_FLAG_TTL_MS = 20000;
 

@@ -22,7 +22,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { DEFAULT_MAX_BYTES, fitHistoryFrame } = require('../src/native/binding').historyFrame;
-const { createChatHistoryRuntime } = require('../src/routes/chat-history/index');
+const { createChatHistoryRuntime } = require('../src/native/binding').chatHistoryRuntime;
 const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
 
 const PROBE = path.join(__dirname, 'helpers', 'oversize-history-probe.js');

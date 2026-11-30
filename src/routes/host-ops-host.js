@@ -3,8 +3,8 @@
 // 宿主端口：宿主与系统操作 40 条公开路由（原本分散在十个文件里）已由 Rust
 // 前门独占。
 //
-//   POST                 /api/restart, /api/desktop-shutdown   (server-restart-route.js)
-//   GET|HEAD             /api/update/status                     (update-route.js)
+//   POST                 /api/restart, /api/desktop-shutdown   (native serverRestartRoute)
+//   GET|HEAD             /api/update/status                     (native updateRoute)
 //   POST                 /api/update
 //   GET|HEAD             /api/system/developer-tools            (developer-tools.js)
 //   POST                 /api/system/developer-tools/install

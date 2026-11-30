@@ -2981,3 +2981,9 @@ exposeHostApi('providerManagement', () => getNative().providerManagementApi({
 }));
 
 require('./management-ports').installManagementPorts(module.exports, exposeHostApi);
+
+// Accounting policy and synchronous sequencing live in Rust. Existing live
+// filesystem, tracker and repository ports can retire with their host owners.
+exposeHostApi('tokenUsage', () => getNative().tokenUsageApi({
+  native: getNative(), codexUsage: module.exports.codexUsage,
+}));

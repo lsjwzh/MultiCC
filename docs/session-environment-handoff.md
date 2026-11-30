@@ -259,8 +259,8 @@ codex 的 `OPENAI_API_KEY` 与整份 codex home 副本），而生成的 HANDOFF
   消息内容逐条比对一致（唯一差异是源会话当时正在进行中的那条流式消息）。
   任务归属剥离是在这次实测里发现并补上的——见上文「导入副本是任务无关的」。
 
-相关实现：`src/routes/session-bundle.js`（路由）、
+相关实现：`native/addon/src/session_bundle.rs`（路由与流程）、`native/core/src/session_bundle.rs`（加解密）、
 `src/session/handoff-env.js`（采集/恢复层）、
-`src/session/handoff-zip.js`（zip 容器层）、
+`native/core/src/handoff_zip.rs`（ZIP 容器层）、
 `tests/test-handoff-env.js`、`tests/test-handoff-zip.js`（单测）、
 `tests/test-session-bundle-api.js`（隔离 HTTP 集成测试，两种容器都覆盖）。

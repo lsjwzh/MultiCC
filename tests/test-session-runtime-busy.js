@@ -117,7 +117,6 @@ test('every call site asks the one predicate', () => {
     // 前门，计数走宿主端口的 owner.chatActiveTurns()，所以 server.js 既不问这个
     // 判定也不该再 require 它（下一条用例正面钉住这件事）。
     'src/routes/cli-switch-host.js',
-    'src/routes/session-lifecycle.js',
     'src/session/hibernation-composition.js',
     'src/workspace/admission.js',
   ];
@@ -128,6 +127,9 @@ test('every call site asks the one predicate', () => {
     assert.match(src, /getNative\(\)\.sessionRuntimeIsChatStateBusy\(/, `${file} must ask the native shared predicate`);
     assert.doesNotMatch(src, handRolled, `${file} still hand-rolls a two-trace busy test`);
   }
+  assert.equal(fs.existsSync(path.join(ROOT, 'src/routes/session-lifecycle.js')), false);
+  assert.match(read('native/addon/src/session_lifecycle/relocate.rs'), /c"sessionRuntimeIsChatStateBusy"/);
+  assert.doesNotMatch(read('native/addon/src/session_lifecycle/relocate.rs'), handRolled);
   assert.match(read('native/addon/src/session_git_runtime/mod.rs'), /c"sessionRuntimeIsChatStateBusy"/);
   assert.match(read('native/addon/src/session_pending_configuration.rs'), /session_runtime_is_chat_state_busy/);
   assert.match(read('native/addon/src/task_shell_ports/workspace.rs'), /sessionRuntimeIsChatStateBusy/);
