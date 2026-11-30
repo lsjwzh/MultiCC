@@ -673,9 +673,15 @@ pub async fn serve_relay_session_with_router<S>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .env("HOME", &account_home)
         .env_remove("MULTICC_AGY_REMOTE_ACCOUNT_JSON")
         .env_remove("MULTICC_AGY_EGRESS_JSON");
+    let iso = agy_store::account_isolation_env(&account_home);
+    for (k, v) in iso.set {
+        cmd.env(k, v);
+    }
+    for k in iso.unset {
+        cmd.env_remove(k);
+    }
     bridge.apply_child_env(
         &mut cmd,
         &local_root,

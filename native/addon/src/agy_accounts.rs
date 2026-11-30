@@ -55,11 +55,20 @@ pub fn agy_resolve_account_target(
         Some(ResolvedAgyAccount::Local {
             home: dir,
             egress_binding,
-        }) => json!({
-            "kind": store::KIND_LOCAL,
-            "home": dir.to_string_lossy(),
-            "egressBinding": egress_binding.map(|b| b.to_value()).unwrap_or(serde_json::Value::Null),
-        }),
+        }) => {
+            let iso = store::account_isolation_env(&dir);
+            let mut env_set = serde_json::Map::new();
+            for (k, v) in iso.set {
+                env_set.insert(k, serde_json::Value::String(v));
+            }
+            json!({
+                "kind": store::KIND_LOCAL,
+                "home": dir.to_string_lossy(),
+                "envSet": env_set,
+                "envUnset": iso.unset,
+                "egressBinding": egress_binding.map(|b| b.to_value()).unwrap_or(serde_json::Value::Null),
+            })
+        }
         Some(ResolvedAgyAccount::Remote { id, label, remote }) => json!({
             "kind": store::KIND_REMOTE,
             "id": id,

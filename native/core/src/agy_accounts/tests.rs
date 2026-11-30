@@ -407,16 +407,132 @@ fn remote_vps_account_crud_resolution_and_activation_work() {
     let _ = fs::remove_dir_all(&home);
 }
 
+#[test]
+fn isolation_env_covers_macos_linux_and_windows() {
+    let dir = Path::new("/tmp/agy-acct-test");
+    let mac = account_isolation_env_for_os(dir, "macos");
+    assert_eq!(mac.set, vec![("HOME".to_owned(), dir.to_string_lossy().into_owned())]);
+    assert!(mac.unset.is_empty());
+
+    let linux = account_isolation_env_for_os(dir, "linux");
+    assert!(linux.set.iter().any(|(k, v)| k == "HOME" && v == "/tmp/agy-acct-test"));
+    assert!(linux.set.iter().any(|(k, v)| k == "XDG_CONFIG_HOME" && v.ends_with(".config")));
+    assert!(linux.set.iter().any(|(k, v)| k == "XDG_DATA_HOME" && v.ends_with("share")));
+    assert!(linux.set.iter().any(|(k, v)| k == "XDG_CACHE_HOME" && v.ends_with(".cache")));
+    assert!(linux.unset.contains(&"DBUS_SESSION_BUS_ADDRESS".to_owned()));
+    assert!(linux.unset.contains(&"GNOME_KEYRING_CONTROL".to_owned()));
+
+    let win = account_isolation_env_for_os(dir, "windows");
+    assert!(win.set.iter().any(|(k, v)| k == "HOME" && v == "/tmp/agy-acct-test"));
+    assert!(win.set.iter().any(|(k, v)| k == "USERPROFILE" && v == "/tmp/agy-acct-test"));
+    assert!(win.set.iter().any(|(k, v)| k == "APPDATA" && v.contains("Roaming")));
+    assert!(win.set.iter().any(|(k, v)| k == "LOCALAPPDATA" && v.contains("Local")));
+}
+
+#[test]
+fn win_cred_owner_and_snapshot_status_detection() {
+    let home = temp_home("win-cred-state");
+    let root = account_root(&home);
+    assert_eq!(win_cred::read_owner(&root), "local");
+    let created = create_account(&home, "Win Account", "created").unwrap();
+    let id = created["id"].as_str().unwrap();
+    let dir = account_home(&home, id).unwrap();
+    assert!(!win_cred::has_snapshot(&dir));
+    assert_eq!(login_status(&home, id)["loggedIn"], json!(false));
+
+    // 模拟 Windows DPAPI 快照落盘：账号立刻判为已登录且标记 win_dpapi。
+    let snap = win_cred::snapshot_path(&dir);
+    fs::create_dir_all(snap.parent().unwrap()).unwrap();
+    fs::write(&snap, b"encrypted-dpapi-blob").unwrap();
+    win_cred::write_owner(&root, id).unwrap();
+    assert_eq!(win_cred::read_owner(&root), id);
+    assert!(win_cred::has_snapshot(&dir));
+    let st = login_status(&home, id);
+    assert_eq!(st["loggedIn"], json!(true));
+    assert_eq!(st["credential"], json!("win_dpapi"));
+
+    let _ = fs::remove_dir_all(&home);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
-fn import_account_links_macos_keychains_and_delete_preserves_target() {
-    let home = temp_home("macos-keychains");
+fn create_account_creates_isolated_macos_keychains_and_preserves_host() {
+    let home = temp_home("macos-keychains-isolated");
+    let host_kc_dir = home.join("Library").join("Keychains");
+    fs::create_dir_all(&host_kc_dir).unwrap();
+    let sentinel = host_kc_dir.join("login.keychain-db");
+    fs::write(&sentinel, b"host-sentinel").unwrap();
+
+    // 1. 新建两个本地账号各自拥有独立的 login.keychain-db（非软链），互不串号。
+    let a = create_account(&home, "账号 A", "created").unwrap();
+    let b = create_account(&home, "账号 B", "created").unwrap();
+    let id_a = a["id"].as_str().unwrap();
+    let id_b = b["id"].as_str().unwrap();
+    let dir_a = account_home(&home, id_a).unwrap();
+    let dir_b = account_home(&home, id_b).unwrap();
+    assert!(has_isolated_macos_keychain(&dir_a));
+    assert!(has_isolated_macos_keychain(&dir_b));
+    assert!(!fs::symlink_metadata(dir_a.join("Library/Keychains"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    // 新建空账号不能误判已登录。
+    assert_eq!(login_status(&home, id_a)["loggedIn"], json!(false));
+    assert_eq!(login_status(&home, id_b)["loggedIn"], json!(false));
+
+    // 2. 向账号 A 的独立钥匙串写入凭据后，只有 A 判为已登录（isolated_keychain），B 仍是未登录。
+    let status = std::process::Command::new("/usr/bin/security")
+        .args([
+            "add-generic-password",
+            "-U",
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-a",
+            KEYCHAIN_ACCOUNT,
+            "-w",
+            "dummy-token-a",
+        ])
+        .env("HOME", &dir_a)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let st_a = login_status(&home, id_a);
+    let st_b = login_status(&home, id_b);
+    assert_eq!(st_a["loggedIn"], json!(true));
+    assert_eq!(st_a["credential"], json!("isolated_keychain"));
+    assert_eq!(st_b["loggedIn"], json!(false));
+
+    // 3. 历史存量账号若仍是软链，prepare_isolated_login_storage 自动将其升级为独立钥匙串。
+    let legacy = create_account(&home, "存量软链号", "created").unwrap();
+    let legacy_id = legacy["id"].as_str().unwrap();
+    let legacy_dir = account_home(&home, legacy_id).unwrap();
+    replace_with_macos_keychain_symlink(&home, &legacy_dir).unwrap();
+    assert!(fs::symlink_metadata(legacy_dir.join("Library/Keychains"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    prepare_isolated_login_storage(&home, legacy_id).unwrap();
+    assert!(has_isolated_macos_keychain(&legacy_dir));
+
+    // 4. 删除账号后，宿主钥匙串文件毫发无损。
+    delete_account(&home, id_a).unwrap();
+    delete_account(&home, id_b).unwrap();
+    delete_account(&home, legacy_id).unwrap();
+    assert!(sentinel.is_file());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"host-sentinel");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn import_account_copies_acp_auth_state_and_stays_isolated_with_oauth_creds() {
+    let home = temp_home("macos-keychains-import");
     let keychains_dir = home.join("Library").join("Keychains");
     fs::create_dir_all(&keychains_dir).unwrap();
     let sentinel = keychains_dir.join("login.keychain-db");
     fs::write(&sentinel, b"sentinel").unwrap();
     let gemini = home.join(".gemini");
-    fs::create_dir_all(&gemini).unwrap();
+    fs::create_dir_all(gemini.join("antigravity-cli/cache")).unwrap();
     fs::write(
         gemini.join("oauth_creds.json"),
         r#"{"access_token":"tok","expiry_date":1900000000000}"#,
@@ -427,75 +543,23 @@ fn import_account_links_macos_keychains_and_delete_preserves_target() {
         r#"{"active":"mac@example.com"}"#,
     )
     .unwrap();
+    fs::write(
+        gemini.join("antigravity-cli/cache/acp-auth-state.json"),
+        r#"{"methodId":"google-oauth"}"#,
+    )
+    .unwrap();
 
-    let imported = import_account(&home, "Mac Keychain 账号").unwrap();
+    let imported = import_account(&home, "Mac OAuth 账号").unwrap();
     let id = imported["id"].as_str().unwrap();
-    let link = account_home(&home, id)
-        .unwrap()
-        .join("Library")
-        .join("Keychains");
-    let meta = fs::symlink_metadata(&link).unwrap();
-    assert!(meta.file_type().is_symlink());
-    assert_eq!(fs::read_link(&link).unwrap(), keychains_dir);
-    assert!(link.join("login.keychain-db").is_file());
+    let dir = account_home(&home, id).unwrap();
+    assert!(has_isolated_macos_keychain(&dir));
+    assert!(dir
+        .join(".gemini/antigravity-cli/cache/acp-auth-state.json")
+        .is_file());
+    assert_eq!(login_status(&home, id)["loggedIn"], json!(true));
 
-    // 删除导入账号必须只移除软链，绝不能删除真实用户的 Keychains 内容。
     delete_account(&home, id).unwrap();
     assert!(sentinel.is_file());
     assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
-    let _ = fs::remove_dir_all(&home);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn create_account_links_macos_keychains_and_backfills_legacy_homes() {
-    let home = temp_home("macos-keychains-create");
-    let keychains_dir = home.join("Library").join("Keychains");
-    fs::create_dir_all(&keychains_dir).unwrap();
-    let sentinel = keychains_dir.join("login.keychain-db");
-    fs::write(&sentinel, b"login-sentinel").unwrap();
-
-    // 1. 新建本地账号即建立 Library/Keychains 软链，避免 agy 写令牌弹「找不到钥匙串」。
-    let created = create_account(&home, "新建反重力号", "created").unwrap();
-    let id = created["id"].as_str().unwrap();
-    let acct_dir = account_home(&home, id).unwrap();
-    let link = acct_dir.join("Library").join("Keychains");
-    assert!(fs::symlink_metadata(&link)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    assert_eq!(fs::read_link(&link).unwrap(), keychains_dir);
-    assert!(link.join("login.keychain-db").is_file());
-
-    // 2. 模拟历史存量账号缺失 Library/Keychains 时，resolve_account / resolve_home / active_home 自动幂等补齐。
-    fs::remove_file(&link).unwrap();
-    assert!(fs::symlink_metadata(&link).is_err());
-    let resolved = resolve_account(&home, Some(id)).unwrap().unwrap();
-    assert!(matches!(resolved, ResolvedAgyAccount::Local { .. }));
-    assert!(fs::symlink_metadata(&link)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-
-    fs::remove_file(&link).unwrap();
-    let resolved_dir = resolve_home(&home, Some(id)).unwrap().unwrap();
-    assert_eq!(resolved_dir, acct_dir);
-    assert!(fs::symlink_metadata(&link)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-
-    fs::remove_file(&link).unwrap();
-    set_active(&home, Some(id)).unwrap();
-    assert_eq!(active_home(&home).unwrap(), acct_dir);
-    assert!(fs::symlink_metadata(&link)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-
-    // 3. 删除新建账号同样只删软链，保留真实 Keychains。
-    delete_account(&home, id).unwrap();
-    assert!(sentinel.is_file());
-    assert_eq!(fs::read(&sentinel).unwrap(), b"login-sentinel");
     let _ = fs::remove_dir_all(&home);
 }

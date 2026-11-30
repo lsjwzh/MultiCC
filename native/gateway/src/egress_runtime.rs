@@ -475,9 +475,15 @@ pub async fn serve_host_exec(args: &[String]) -> i32 {
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .env("HOME", &account_home)
         .env_remove("MULTICC_AGY_EGRESS_JSON")
         .env_remove("MULTICC_AGY_REMOTE_ACCOUNT_JSON");
+    let iso = agy_store::account_isolation_env(&account_home);
+    for (k, v) in iso.set {
+        cmd.env(k, v);
+    }
+    for k in iso.unset {
+        cmd.env_remove(k);
+    }
 
     if let Some(url) = proxy_url.as_deref() {
         cmd.env("HTTP_PROXY", url)

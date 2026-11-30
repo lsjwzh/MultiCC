@@ -159,20 +159,37 @@ class _ProviderScreenState extends State<ProviderScreen> {
     }
   }
 
-  /// 本机登录对应的可分享账号：按邮箱（有则）或已有分享副本去重，避免每次分享都复制一份。
+  /// 本机登录对应的可复用账号：按邮箱（有则）或 `source=share-local` 去重，避免每次分享都复制一份。
   AgyAccount? _findLocalShareAccount(AgyAccountsSnapshot snap) {
     final email = snap.localEmail;
+    AgyAccount? fallback;
     for (final account in snap.accounts) {
       if (account.isRemote) continue;
+      final isLocalImport = account.source == 'import' ||
+          account.source == 'import-local' ||
+          account.source == 'share-local';
+      if (!isLocalImport) continue;
       if (email != null && email.isNotEmpty && account.email == email) return account;
+      if (account.source == 'share-local' && fallback == null) fallback = account;
     }
-    return null;
+    return fallback;
+  }
+
+  /// 选取可直接分享的本地已登录账号：优先当前激活且已登录的独立账号 → 任意已登录本地账号 → 本机可复用副本。
+  AgyAccount? _findShareableLocalAccount(AgyAccountsSnapshot snap) {
+    AgyAccount? anyLoggedIn;
+    for (final account in snap.accounts) {
+      if (account.isRemote || !account.loggedIn) continue;
+      if (account.active) return account;
+      anyLoggedIn ??= account;
+    }
+    return anyLoggedIn ?? _findLocalShareAccount(snap);
   }
 
   Future<AgyAccount?> _ensureLocalShareAccount({bool announce = false}) async {
     final snap = _agySnapshot;
     if (snap == null || !snap.localLoggedIn) {
-      _snack('本机尚未登录 agy，请先完成登录再分享');
+      _snack('还没有已登录的本地 agy 账号，请先点「登录 / 添加账号」');
       return null;
     }
     final existing = _findLocalShareAccount(snap);
@@ -186,7 +203,7 @@ class _ProviderScreenState extends State<ProviderScreen> {
       if (!mounted) return null;
       setState(() => _agySnapshot = updated);
       if (snap.localCredential == 'keychain') {
-        _snack('本机登录由 macOS 钥匙串提供，导入副本仅在本机可用；跨设备分享请用网页授权登录新建账号');
+        _snack('已复用本机 agy 登录，可直接用于本机运行与跨设备分享；如需登录第二个独立账号，请点「登录 / 添加账号」新建');
       }
       final id = updated.createdId;
       if (id != null) {
@@ -274,7 +291,7 @@ class _ProviderScreenState extends State<ProviderScreen> {
     }
   }
 
-  Future<void> _importAgyCode(String kind) async {
+  Future<void> _importAgyCode([String? kind]) async {
     final done = await showImportShareCodeSheet(context, manage: _manage, expected: kind);
     if (done == null || !mounted) return;
     _snack(done);
@@ -282,9 +299,15 @@ class _ProviderScreenState extends State<ProviderScreen> {
   }
 
   Future<void> _shareOwnAgyAccount(String kind) async {
-    final account = await _ensureLocalShareAccount(announce: true);
-    if (account == null) return;
-    await _openAgyShareDialog(account, kind);
+    final snap = _agySnapshot;
+    AgyAccount? account = snap == null ? null : _findShareableLocalAccount(snap);
+    account ??= await _ensureLocalShareAccount(announce: false);
+    if (account == null || !mounted) return;
+    if (kind == 'choose') {
+      await _chooseAgyShare(account);
+    } else {
+      await _openAgyShareDialog(account, kind);
+    }
   }
 
   /// 账号行只有一个「分享」按钮：先选分享方式，Remote MCP 为默认项。
@@ -301,11 +324,11 @@ class _ProviderScreenState extends State<ProviderScreen> {
           ),
           OutlinedButton(
             onPressed: () => Navigator.pop(dialogContext, 'ssh'),
-            child: const Text('Mutagen（SSH 借用码）'),
+            child: const Text('SSH + 文件同步（Mutagen）'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, 'relay'),
-            child: const Text('Remote MCP（默认）'),
+            child: const Text('远程借道分享（Remote MCP · 推荐）'),
           ),
         ],
       ),
@@ -1200,30 +1223,6 @@ class _ProviderScreenState extends State<ProviderScreen> {
     );
   }
 
-  Widget _agyActionGroup(String title, List<Widget> actions) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: AppColors.bgSoft,
-        border: Border.all(color: AppColors.line),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(title,
-              style: const TextStyle(
-                  color: AppColors.textBright,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600)),
-          const SizedBox(height: 6),
-          Wrap(spacing: 8, runSpacing: 6, children: actions),
-        ],
-      ),
-    );
-  }
-
   Widget _agyAction(String label, String key, VoidCallback? onPressed, {bool primary = false}) {
     final style = primary
         ? FilledButton.styleFrom(visualDensity: VisualDensity.compact)
@@ -1281,18 +1280,16 @@ class _ProviderScreenState extends State<ProviderScreen> {
             style: const TextStyle(color: AppColors.faint, fontSize: 12, height: 1.45),
           ),
           const SizedBox(height: 10),
-          // Host / Client 各收敛成三个入口；登录共用同一流程。
-          _agyActionGroup('作为 Host（借出）', [
-            _agyAction('登录自己的账号', 'provider-agy-login-host', busy ? null : _loginOwnAgyAccount, primary: true),
-            _agyAction('分享 Remote MCP', 'provider-agy-share-relay', busy ? null : () => _shareOwnAgyAccount('relay')),
-            _agyAction('分享 Mutagen', 'provider-agy-share-ssh', busy ? null : () => _shareOwnAgyAccount('ssh')),
-          ]),
-          const SizedBox(height: 8),
-          _agyActionGroup('作为 Client（借用）', [
-            _agyAction('登录自己的账号', 'provider-agy-login-client', busy ? null : _loginOwnAgyAccount),
-            _agyAction('导入 Remote MCP 分享码', 'provider-agy-import-relay', busy ? null : () => _importAgyCode('relay')),
-            _agyAction('导入 Mutagen 分享码', 'provider-agy-import-ssh', busy ? null : () => _importAgyCode('ssh')),
-          ]),
+          // 顶部收敛为三个核心入口：登录/添加账号、分享给其他设备、导入分享码（自动识别 Remote MCP / Mutagen）。
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              _agyAction('登录 / 添加账号', 'provider-agy-login-host', busy ? null : _loginOwnAgyAccount, primary: true),
+              _agyAction('分享给其他设备', 'provider-agy-share-out', busy ? null : () => _shareOwnAgyAccount('choose')),
+              _agyAction('导入分享码', 'provider-agy-import-code', busy ? null : () => _importAgyCode()),
+            ],
+          ),
           const SizedBox(height: 10),
           if (snap.accounts.isEmpty)
             const Padding(

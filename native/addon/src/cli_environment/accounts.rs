@@ -2,7 +2,15 @@ use super::*;
 use crate::agy_accounts as store;
 
 fn home(v: L<'_>) -> Result<L<'_>> {
-    default(v, || env(v)?.get(c"HOME"))
+    default(v, || {
+        let e = env(v)?;
+        let h = e.get(c"HOME")?;
+        if h.truthy()? {
+            Ok(h)
+        } else {
+            e.get(c"USERPROFILE")
+        }
+    })
 }
 fn missing<'a>(s: L<'a>, reason: Option<L<'a>>) -> Result<napi::Error> {
     let err = error_value(
@@ -43,6 +51,20 @@ fn project<'a>(p: L<'a>, raw: L<'a>) -> Result<L<'a>> {
         }
         if value.get(c"kind")?.is_string("local")? && value.get(c"home")?.truthy()? {
             let out = fields(p, &[("HOME", value.get(c"home")?)])?;
+            let env_set = value.get(c"envSet")?;
+            if env_set.truthy()? {
+                out.spread_from(env_set)?;
+            }
+            let env_unset = value.get(c"envUnset")?;
+            if env_unset.is_array()? {
+                let empty = text(p, "")?;
+                env_unset.for_each(|item| {
+                    if item.truthy()? {
+                        out.set_key(item, empty)?;
+                    }
+                    Ok(())
+                })?;
+            }
             let egress = value.get(c"egressBinding")?;
             if egress.truthy()? {
                 out.set(
@@ -54,7 +76,7 @@ fn project<'a>(p: L<'a>, raw: L<'a>) -> Result<L<'a>> {
                 // `plugins-data/...` 找身份清单。若不还原真实 HOME，插件会在隔离目录
                 // 里读到空清单并 fail-closed 报「身份 xxx 不存在」。这里把真实 HOME
                 // 传给 gateway，由它只对插件子进程还原（agy 本身仍用隔离 HOME）。
-                let real_home = env(p)?.get(c"HOME")?;
+                let real_home = home(undef(p)?)?;
                 if real_home.truthy()? {
                     out.set(c"MULTICC_EGRESS_PLUGIN_HOME", real_home)?;
                 }

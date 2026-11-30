@@ -215,6 +215,7 @@ pub fn options_share(path: &str) -> Option<String> {
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
         .map(PathBuf::from)
 }
 
@@ -267,6 +268,7 @@ async fn state_with_mutagen(home: &Path) -> Value {
         "accounts": accounts,
         "active": store::active_id(home).map_or(Value::Null, |id| json!(id)),
         "local": store::local_status(home),
+        "isolationMode": store::isolation_mode(),
         "mutagen": crate::agy_remote_bridge::mutagen_status_for(Some(home)).await,
         "cli": super::agy_catalog::local_cli_status(),
     })

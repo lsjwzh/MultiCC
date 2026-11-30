@@ -601,15 +601,15 @@ function importRelayProvider(expected = '') {
   const wantSsh = expected === 'ssh';
   const wantRelay = expected === 'relay';
   const title = wantSsh ? '导入 Mutagen 分享码'
-    : wantRelay ? '导入 Remote MCP 分享码' : '使用其他设备的线路';
+    : wantRelay ? '导入 Remote MCP 分享码' : '导入分享码';
   const hint = wantSsh
     ? '粘贴 Host 生成的 Mutagen（SSH）借用码，应以 mcssh1. 开头。'
     : wantRelay
       ? '粘贴 Host 生成的 Remote MCP 借道码，应以 mcrelay1. 开头。'
-      : '粘贴另一台 MultiCC 生成的分享码（Claude / Codex / 反重力 agy 借道码，或反重力 SSH 借用码）。分享码里已经写明对方的分享方式与传输方式，导入即可直接使用。';
+      : '粘贴另一台 MultiCC 生成的分享码（自动识别 Remote MCP 借道码 mcrelay1.… 与 Mutagen/SSH 借用码 mcssh1.…），导入即可使用。';
   const placeholder = wantSsh ? 'mcssh1.…' : wantRelay ? 'mcrelay1.…' : 'mcrelay1.… 或 mcssh1.…';
-  const manualLink = wantSsh
-    ? '<button class="btn" data-act="manual-ssh" style="font-size:12px;margin-right:auto">高级：手动填写 SSH 连接信息…</button>'
+  const manualLink = (wantSsh || (!wantRelay && typeof window !== 'undefined' && typeof window.MultiCCAirAgyRemoteForm === 'function'))
+    ? '<button class="btn" data-act="manual-ssh" style="font-size:12px;margin-right:auto">高级：手动填写 SSH…</button>'
     : '';
   const { overlay, close } = _relayOverlay(`
     <div style="background:#161b22;border:1px solid #30363d;border-radius:12px;padding:18px;width:480px;max-width:92vw;">
@@ -736,12 +736,12 @@ function chooseAgyShare(accountId, accountLabel) {
       <div style="font-size:12px;color:var(--faint);line-height:1.7;margin-bottom:12px">选择分享方式。两种方式都会生成可撤销、可统计的分享码。</div>
       <div style="display:flex;flex-direction:column;gap:10px">
         <button class="btn btn-green" data-act="relay" style="text-align:left;padding:12px;line-height:1.6">
-          <strong>Remote MCP（默认）</strong><br>
-          <span style="font-size:12px;color:inherit;opacity:.8">对方免装 agy、免配 SSH，通过借道码远程使用本账号，流量锁定本机出口 IP。</span>
+          <strong>远程借道分享 · Remote MCP（推荐）</strong><br>
+          <span style="font-size:12px;color:inherit;opacity:.8">对方免装 agy、免开 SSH，只借能力不交本机登录权，流量锁定本机出口 IP。</span>
         </button>
         <button class="btn" data-act="ssh" style="text-align:left;padding:12px;line-height:1.6">
-          <strong>Mutagen（SSH 借用码）</strong><br>
-          <span style="font-size:12px;color:var(--faint)">对方用一次性私钥 SSH 登录本机，支持 Mutagen 双向同步；需要对方能连上本机 SSH 端口。</span>
+          <strong>SSH + 文件同步 · Mutagen（进阶/自用）</strong><br>
+          <span style="font-size:12px;color:var(--faint)">适合自己多台电脑直连，支持 Mutagen 双向同步；需对方能连上本机 SSH 端口。</span>
         </button>
       </div>
       <div style="display:flex;justify-content:flex-end;margin-top:12px">

@@ -227,7 +227,13 @@ async fn fetch_local_with_env(
     // `$HOME/.gemini`, so a pinned account is served by pointing HOME at its
     // mini-home. No pin leaves the real home untouched.
     if let Some(home) = home_override {
-        command.env("HOME", home);
+        let iso = agy_store::account_isolation_env(home);
+        for (k, v) in iso.set {
+            command.env(k, v);
+        }
+        for k in iso.unset {
+            command.env_remove(k);
+        }
     }
     if let Some(url) = proxy_url {
         command

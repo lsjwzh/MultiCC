@@ -14,6 +14,7 @@ class AgyAccount {
     required this.kind,
     required this.label,
     this.email,
+    this.source,
     this.loggedIn = false,
     this.expiresAt,
     this.active = false,
@@ -30,6 +31,7 @@ class AgyAccount {
       kind: (json['kind'] ?? 'local').toString(),
       label: (json['label'] ?? '').toString().trim(),
       email: _nonEmpty(json['email']),
+      source: _nonEmpty(json['source']),
       loggedIn: json['loggedIn'] == true,
       expiresAt: rawExpires is num ? rawExpires.toInt() : int.tryParse('${rawExpires ?? ''}'),
       active: json['active'] == true,
@@ -42,6 +44,7 @@ class AgyAccount {
   final String kind;
   final String label;
   final String? email;
+  final String? source;
   final bool loggedIn;
   final int? expiresAt;
   final bool active;

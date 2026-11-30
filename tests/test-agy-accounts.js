@@ -60,12 +60,35 @@ test('no pin leaves HOME untouched', () => {
   assert.equal(accountEnv(home), null);
 });
 
+function expectedAccountEnv(dir) {
+  if (process.platform === 'linux') {
+    return {
+      HOME: dir,
+      XDG_CONFIG_HOME: path.join(dir, '.config'),
+      XDG_DATA_HOME: path.join(dir, '.local', 'share'),
+      XDG_CACHE_HOME: path.join(dir, '.cache'),
+      DBUS_SESSION_BUS_ADDRESS: '',
+      GNOME_KEYRING_CONTROL: '',
+      GNOME_KEYRING_PID: '',
+    };
+  }
+  if (process.platform === 'win32') {
+    return {
+      HOME: dir,
+      USERPROFILE: dir,
+      APPDATA: path.join(dir, 'AppData', 'Roaming'),
+      LOCALAPPDATA: path.join(dir, 'AppData', 'Local'),
+    };
+  }
+  return { HOME: dir };
+}
+
 test('the active account is read through the native module', () => {
   const home = tempHome('pinned');
   const id = '0123456789abcdef';
   const dir = createAccount(home, id);
   setActive(home, id);
-  assert.deepEqual(accountEnv(home), { HOME: dir });
+  assert.deepEqual(accountEnv(home), expectedAccountEnv(dir));
 });
 
 test('a missing account directory is not a pin', () => {
@@ -105,8 +128,8 @@ test('explicit accountId overrides global active and fails closed when missing',
   assert.equal(hasAccount('ffffffffffffffff', home), false);
   assert.equal(hasAccount('../../etc', home), false);
 
-  assert.deepEqual(accountEnv(home, null), { HOME: firstDir });
-  assert.deepEqual(accountEnv(home, secondId), { HOME: secondDir });
+  assert.deepEqual(accountEnv(home, null), expectedAccountEnv(firstDir));
+  assert.deepEqual(accountEnv(home, secondId), expectedAccountEnv(secondDir));
   assert.throws(
     () => accountEnv(home, 'ffffffffffffffff'),
     error => error.code === 'AGY_ACCOUNT_MISSING' && /重新选择账户/.test(error.message),

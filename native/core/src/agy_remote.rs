@@ -454,17 +454,14 @@ pub fn render_remote_home_export(remote_home: Option<&str>) -> String {
     let Some(raw) = remote_home.map(str::trim).filter(|s| !s.is_empty()) else {
         return String::new();
     };
+    let tail = "mkdir -p \"$HOME/.config\" \"$HOME/.local/share\" \"$HOME/.cache\"; \
+export XDG_CONFIG_HOME=\"$HOME/.config\" XDG_DATA_HOME=\"$HOME/.local/share\" XDG_CACHE_HOME=\"$HOME/.cache\"; \
+unset DBUS_SESSION_BUS_ADDRESS GNOME_KEYRING_CONTROL GNOME_KEYRING_PID; ";
     if raw.starts_with('/') {
-        format!(
-            "export HOME={}; mkdir -p \"$HOME\"; ",
-            posix_shell_quote(raw)
-        )
+        format!("export HOME={}; {tail}", posix_shell_quote(raw))
     } else {
         let rel = raw.strip_prefix("~/").unwrap_or(raw);
-        format!(
-            "export HOME=\"$HOME/\"{}; mkdir -p \"$HOME\"; ",
-            posix_shell_quote(rel)
-        )
+        format!("export HOME=\"$HOME/\"{}; {tail}", posix_shell_quote(rel))
     }
 }
 
@@ -779,6 +776,9 @@ fi
 ISO_HOME="$ORIG_HOME/.multicc/official-accounts/agy/"{id_q}".home"
 if [ -d "$ISO_HOME" ]; then
   export HOME="$ISO_HOME"
+  mkdir -p "$HOME/.config" "$HOME/.local/share" "$HOME/.cache"
+  export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
+  unset DBUS_SESSION_BUS_ADDRESS GNOME_KEYRING_CONTROL GNOME_KEYRING_PID
 fi
 exec {agy_q} {args_joined}"#,
             path_export = REMOTE_COMMON_PATH_EXPORT,

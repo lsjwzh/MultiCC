@@ -368,17 +368,25 @@ pub async fn start_local_login(
         None
     };
 
-    let _ = std::fs::remove_file(account_home.join(".gemini").join("oauth_creds.json"));
+    let prepared_home = store::prepare_isolated_login_storage(home, account_id)
+        .unwrap_or_else(|_| account_home.to_path_buf());
+    let _ = std::fs::remove_file(prepared_home.join(".gemini").join("oauth_creds.json"));
     let mut cmd = Command::new(&agy_bin);
     cmd.args(["acp", "--login"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .env("HOME", account_home)
         .env("SSH_CONNECTION", "1 1 1 1")
         .env("DISPLAY", "")
         .env("BROWSER", "/bin/false");
+    let iso_env = store::account_isolation_env(&prepared_home);
+    for (k, v) in iso_env.set {
+        cmd.env(k, v);
+    }
+    for k in iso_env.unset {
+        cmd.env_remove(k);
+    }
 
     if let Some(url) = proxy_url.as_deref() {
         let no_proxy = multicc_core::egress_plugin::LOOPBACK_NO_PROXY;

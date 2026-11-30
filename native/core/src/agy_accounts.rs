@@ -29,6 +29,8 @@ use crate::egress_plugin::{parse_egress_binding, EgressBinding};
 use crate::provider_store;
 use crate::state_file;
 
+pub mod win_cred;
+
 const CLI: &str = "agy";
 const ACTIVE_FILE: &str = "active.json";
 const HOME_SUFFIX: &str = ".home";
@@ -37,15 +39,121 @@ const MAX_LABEL: usize = 64;
 const DEFAULT_LABEL: &str = "反重力账号";
 const DEFAULT_REMOTE_LABEL: &str = "远程 VPS 反重力";
 
-/// macOS 上 `agy` 的 OAuth 令牌保存在登录钥匙串里，而不是 `oauth_creds.json`。
-/// 第 0 步实测：网页授权成功后 `$HOME/.gemini/oauth_creds.json` 不会生成，
-/// 令牌写入通用密码项（service=`gemini`, account=`antigravity`）。隔离 HOME
-/// 通过 `Library/Keychains` 软链读到同一个用户钥匙串，因此这里按真实位置判活。
+/// `agy` 在 macOS / Linux / Windows 上均经 `zalando/go-keyring` 将 OAuth 令牌写入
+/// 槽位（service=`gemini`, account=`antigravity`）：
+/// - macOS：`/usr/bin/security` 遵守 `$HOME`，因此为每个新建账号创建独立的
+///   `$HOME/Library/Keychains/login.keychain-db`（无超时自动锁 + spawn 前幂等解锁），
+///   实现真正的并发多账号隔离且宿主钥匙串零污染；
+/// - Linux：隔离 `XDG_*` 并清空 `DBUS_SESSION_BUS_ADDRESS` / `GNOME_KEYRING_CONTROL`，
+///   让 `agy` 自动回落到 `$HOME/.gemini` 下的文件存储，实现并发多账号隔离；
+/// - Windows：隔离 `USERPROFILE` / `APPDATA` / `LOCALAPPDATA`，并经 `win_cred` 使用
+///   DPAPI 在切换/登录时自动备份与还原 Credential Manager 槽位。
+#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "gemini";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_ACCOUNT: &str = "antigravity";
 
 pub const KIND_LOCAL: &str = "local";
 pub const KIND_REMOTE: &str = "remote";
+
+/// 当前操作系统使用的本地 agy 多账号凭据隔离模式。
+pub fn isolation_mode() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "keychain-per-account"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "file-per-account"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "credential-swap"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        "home-only"
+    }
+}
+
+/// 启动隔离账号 `agy` 子进程时需要注入与清除的环境变量集合。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountIsolationEnv {
+    pub set: Vec<(String, String)>,
+    pub unset: Vec<String>,
+}
+
+/// 构造某个隔离账号目录对应的三端环境变量：
+/// - 所有平台：`HOME = <account_dir>`
+/// - Linux：额外隔离 `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_CACHE_HOME`，
+///   并移除 `DBUS_SESSION_BUS_ADDRESS` / `GNOME_KEYRING_CONTROL` / `GNOME_KEYRING_PID`，
+///   防止多账号共享宿主的桌面 Secret Service 槽位；
+/// - Windows：额外设置 `USERPROFILE` / `APPDATA` / `LOCALAPPDATA`。
+pub fn account_isolation_env(account_dir: &Path) -> AccountIsolationEnv {
+    account_isolation_env_for_os(account_dir, std::env::consts::OS)
+}
+
+/// 按显式 `os` 名（`"macos"` / `"linux"` / `"windows"`）生成隔离环境变量，便于跨平台单元测试。
+pub fn account_isolation_env_for_os(account_dir: &Path, os: &str) -> AccountIsolationEnv {
+    let dir_str = account_dir.to_string_lossy().into_owned();
+    let mut set = vec![("HOME".to_owned(), dir_str.clone())];
+    let mut unset = Vec::new();
+    match os {
+        "linux" => {
+            set.push((
+                "XDG_CONFIG_HOME".to_owned(),
+                account_dir.join(".config").to_string_lossy().into_owned(),
+            ));
+            set.push((
+                "XDG_DATA_HOME".to_owned(),
+                account_dir
+                    .join(".local")
+                    .join("share")
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
+            set.push((
+                "XDG_CACHE_HOME".to_owned(),
+                account_dir.join(".cache").to_string_lossy().into_owned(),
+            ));
+            unset.push("DBUS_SESSION_BUS_ADDRESS".to_owned());
+            unset.push("GNOME_KEYRING_CONTROL".to_owned());
+            unset.push("GNOME_KEYRING_PID".to_owned());
+        }
+        "windows" => {
+            set.push(("USERPROFILE".to_owned(), dir_str));
+            set.push((
+                "APPDATA".to_owned(),
+                account_dir
+                    .join("AppData")
+                    .join("Roaming")
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
+            set.push((
+                "LOCALAPPDATA".to_owned(),
+                account_dir
+                    .join("AppData")
+                    .join("Local")
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
+        }
+        _ => {}
+    }
+    AccountIsolationEnv { set, unset }
+}
+
+/// 将隔离环境变量应用到标准库 `std::process::Command`。
+pub fn apply_isolation_to_std_cmd(cmd: &mut std::process::Command, account_dir: &Path) {
+    let env = account_isolation_env(account_dir);
+    for (k, v) in env.set {
+        cmd.env(k, v);
+    }
+    for k in env.unset {
+        cmd.env_remove(k);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedAgyAccount {
@@ -80,6 +188,7 @@ const IMPORT_SUBDIRS: &[(&str, &[&str])] = &[
         "antigravity-cli",
         &["settings.json", "installation_id", "jetski_state.pbtxt"],
     ),
+    ("antigravity-cli/cache", &["acp-auth-state.json"]),
 ];
 
 /// `<home>/.multicc/official-accounts/agy`.
@@ -115,6 +224,7 @@ pub fn set_active(home: &Path, id: Option<&str>) -> Result<(), String> {
     let file = active_file(home);
     let id = id.map(str::trim).filter(|id| !id.is_empty());
     let Some(id) = id else {
+        let _ = win_cred::activate_slot(&account_root(home), None);
         return remove_if_present(&file);
     };
     if !valid_account(id) {
@@ -123,6 +233,9 @@ pub fn set_active(home: &Path, id: Option<&str>) -> Result<(), String> {
     match meta_file(home, id) {
         Some(meta) if meta.is_file() => {}
         _ => return Err("unknown account".to_owned()),
+    }
+    if get_remote_account(home, id).is_none() {
+        let _ = win_cred::activate_slot(&account_root(home), Some(id));
     }
     state_file::write_json_atomic(&file, &json!({ "id": id })).map_err(|err| err.to_string())
 }
@@ -135,7 +248,7 @@ pub fn active_home(home: &Path) -> Option<PathBuf> {
     if !dir.is_dir() {
         return None;
     }
-    ensure_macos_keychains_if_missing(home, &dir);
+    prepare_account_storage(home, &id, &dir);
     Some(dir)
 }
 
@@ -285,7 +398,7 @@ pub fn resolve_account(
     }
     match account_home(home, &id) {
         Some(dir) if dir.is_dir() => {
-            ensure_macos_keychains_if_missing(home, &dir);
+            prepare_account_storage(home, &id, &dir);
             Ok(Some(ResolvedAgyAccount::Local {
                 home: dir,
                 egress_binding,
@@ -312,17 +425,19 @@ pub fn resolve_home(home: &Path, account_id: Option<&str>) -> Result<Option<Path
     }
     match (meta_file(home, id), account_home(home, id)) {
         (Some(meta), Some(dir)) if meta.is_file() && dir.is_dir() => {
-            ensure_macos_keychains_if_missing(home, &dir);
+            prepare_account_storage(home, id, &dir);
             Ok(Some(dir))
         }
         _ => Err("unknown account".to_owned()),
     }
 }
 
-/// Whether the macOS login keychain holds agy's OAuth item. Reads keychain
-/// metadata only (`security find-generic-password`, no `-w`), never the secret.
+/// Whether the macOS login keychain under `target_home` holds agy's OAuth item.
+/// Reads keychain metadata only (`security find-generic-password`, no `-w`),
+/// never the secret. Passing `HOME=target_home` scopes the lookup to that
+/// account's own isolated `Library/Keychains/login.keychain-db`.
 #[cfg(target_os = "macos")]
-fn keychain_credential_present() -> bool {
+fn keychain_credential_present(target_home: &Path) -> bool {
     std::process::Command::new("/usr/bin/security")
         .args([
             "find-generic-password",
@@ -331,6 +446,7 @@ fn keychain_credential_present() -> bool {
             "-a",
             KEYCHAIN_ACCOUNT,
         ])
+        .env("HOME", target_home)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -339,21 +455,44 @@ fn keychain_credential_present() -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn keychain_credential_present() -> bool {
+fn keychain_credential_present(_target_home: &Path) -> bool {
     false
 }
 
-/// `{"loggedIn","email","expiresAt"}` for one `.gemini` directory.
+/// 账号目录是否拥有自己的独立 macOS `login.keychain-db`（而非指向宿主的软链）。
+#[cfg(target_os = "macos")]
+pub fn has_isolated_macos_keychain(account_dir: &Path) -> bool {
+    let keychains_dir = account_dir.join("Library").join("Keychains");
+    let Ok(meta) = fs::symlink_metadata(&keychains_dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    keychains_dir.join("login.keychain-db").is_file()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn has_isolated_macos_keychain(_account_dir: &Path) -> bool {
+    false
+}
+
+/// `{"loggedIn","email","expiresAt","credential"}` for one HOME directory.
 ///
 /// A login counts as usable when any of these holds:
-/// * `oauth_creds.json` carries an access token (Linux / older agy layouts);
+/// * `oauth_creds.json` carries an access token (file-backed layouts);
+/// * Windows DPAPI credential snapshot `.gemini/.win-cred.dpapi` is present;
 /// * metadata `loginVerifiedAt` is set — written when the web OAuth child exits 0;
-/// * the macOS keychain holds agy's item **and** this account has its own login
-///   marker (`google_accounts.json` email or `acp-auth-state.json` method), so a
+/// * on macOS, this account owns an isolated `login.keychain-db` containing the
+///   `gemini/antigravity` item;
+/// * on macOS (machine default or legacy symlinked account), the keychain under
+///   `target_home` holds agy's item **and** this HOME has its own login marker
+///   (`google_accounts.json` email or `acp-auth-state.json` method), so a
 ///   brand-new empty account never inherits the machine-wide keychain login.
 ///
 /// Never echoes a token: only presence, the address and the expiry.
-fn status_of(gemini: &Path, meta: Option<&Value>) -> Value {
+fn status_of(target_home: &Path, meta: Option<&Value>, is_account_dir: bool) -> Value {
+    let gemini = target_home.join(".gemini");
     let creds = provider_store::read(&gemini.join("oauth_creds.json"))
         .ok()
         .flatten();
@@ -396,17 +535,31 @@ fn status_of(gemini: &Path, meta: Option<&Value>) -> Value {
     .flatten()
     .and_then(|value| value.get("methodId").and_then(Value::as_str).map(str::to_owned))
     .is_some_and(|method| !method.is_empty());
-    let keychain = !has_token
+    let has_win_snapshot = is_account_dir && win_cred::has_snapshot(target_home);
+    let has_win_local = !is_account_dir
+        && !has_token
+        && (email.is_some() || auth_method)
+        && win_cred::active_slot_present();
+    let isolated_kc = is_account_dir && has_isolated_macos_keychain(target_home);
+    let isolated_keychain = !has_token
+        && isolated_kc
+        && keychain_credential_present(target_home);
+    let shared_keychain = !has_token
+        && !isolated_kc
         && !verified
         && (email.is_some() || auth_method)
-        && keychain_credential_present();
-    let logged_in = has_token || verified || keychain;
-    // 供 UI 区分“文件里带令牌”和“只有本机钥匙串登录”：后者复制/分享到别的机器不可用。
+        && keychain_credential_present(target_home);
+    let logged_in =
+        has_token || has_win_snapshot || has_win_local || isolated_keychain || verified || shared_keychain;
     let credential = if has_token {
         Some("oauth_creds")
+    } else if has_win_snapshot || has_win_local {
+        Some("win_dpapi")
+    } else if isolated_keychain {
+        Some("isolated_keychain")
     } else if verified {
         Some("verified")
-    } else if keychain {
+    } else if shared_keychain {
         Some("keychain")
     } else {
         None
@@ -424,7 +577,7 @@ pub fn login_status(home: &Path, id: &str) -> Value {
     match account_home(home, id) {
         Some(dir) => {
             let meta = read_meta(home, id);
-            status_of(&dir.join(".gemini"), meta.as_ref())
+            status_of(&dir, meta.as_ref(), true)
         }
         None => json!({ "loggedIn": false, "email": Value::Null, "expiresAt": Value::Null }),
     }
@@ -432,11 +585,13 @@ pub fn login_status(home: &Path, id: &str) -> Value {
 
 /// The machine's own `~/.gemini` login — what agy uses with no account pinned.
 pub fn local_status(home: &Path) -> Value {
-    status_of(&home.join(".gemini"), None)
+    status_of(home, None, false)
 }
 
 /// Persist that the web OAuth child for `id` exited successfully, so a later
-/// status read trusts the keychain-backed login even without `oauth_creds.json`.
+/// status read trusts the credential-backed login even without `oauth_creds.json`.
+/// On Windows, also captures the newly written Credential Manager slot into
+/// this account's DPAPI-encrypted snapshot.
 pub fn mark_login_verified(
     home: &Path,
     id: &str,
@@ -446,6 +601,7 @@ pub fn mark_login_verified(
     let Some(path) = meta_file(home, id) else {
         return Err("invalid account id".to_owned());
     };
+    let _ = win_cred::capture_current_slot(&account_root(home), id);
     let mut record = provider_store::read(&path)
         .ok()
         .flatten()
@@ -567,7 +723,7 @@ pub fn create_account_with_egress(
     let meta = meta_file(home, &id).ok_or("invalid account id")?;
     fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
     set_dir_mode(&dir);
-    if let Err(err) = link_macos_keychains_if_present(home, &dir) {
+    if let Err(err) = init_isolated_account_storage(&dir) {
         let _ = fs::remove_dir_all(&dir);
         return Err(err);
     }
@@ -834,13 +990,15 @@ pub fn import_account_with_source(
         _ => "import",
     };
     let source = home.join(".gemini");
-    // 真实登录位置可能是 macOS 钥匙串（无 oauth_creds.json），所以用与列表一致的
-    // 判活结果做前置检查，而不是只看文件。
-    let local_logged_in = local_status(home)
+    // 真实登录位置可能是 macOS 钥匙串 / Windows Credential Manager（无 oauth_creds.json），
+    // 所以用与列表一致的判活结果做前置检查，而不是只看文件。
+    let local = local_status(home);
+    let local_logged_in = local
         .get("loggedIn")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if !local_logged_in && !source.join("oauth_creds.json").is_file() {
+    let has_oauth_file = source.join("oauth_creds.json").is_file();
+    if !local_logged_in && !has_oauth_file {
         return Err("本机尚未登录 agy，请先完成登录再导入".to_owned());
     }
     let record = create_account(home, label, source_kind)?;
@@ -859,32 +1017,57 @@ pub fn import_account_with_source(
                 copy_file(&source.join(dir).join(name), &target.join(dir).join(name))?;
             }
         }
-        link_macos_keychains_if_present(home, &account_dir)?;
+        // 本机登录若仅存在 macOS 宿主钥匙串（无 oauth_creds.json），该导入副本通过
+        // 软链复用宿主钥匙串以避免首次导入弹出系统密码授权框；新建账号或对该账号重新
+        // 网页授权登录时都会切换为独立隔离的 login.keychain-db。
+        let mut shared_keychain = false;
+        if !has_oauth_file && local.get("credential").and_then(Value::as_str) == Some("keychain") {
+            replace_with_macos_keychain_symlink(home, &account_dir)?;
+            shared_keychain = true;
+        }
+        // Windows 上把当前宿主 Credential Manager 槽位立刻用 DPAPI 备份到该账号。
+        if !has_oauth_file {
+            let _ = win_cred::capture_current_slot(&account_root(home), &id);
+        }
         // The label defaults to the imported account's own Google address so
         // the list is readable without opening anything; persist it so the
         // stored metadata and the answer agree.
         let status = login_status(home, &id);
-        let email = status.get("email").and_then(Value::as_str).unwrap_or("");
-        if label.trim().is_empty() && !email.is_empty() {
-            let updated = json!({
-                "id": id,
-                "label": clean_label(email),
-                "createdAt": record["createdAt"].clone(),
-                "source": source_kind,
-            });
-            state_file::write_json_atomic(
-                &meta_file(home, &id).ok_or("invalid account id")?,
-                &updated,
-            )
-            .map_err(|err| err.to_string())?;
-            return Ok(updated);
-        }
-        Ok::<Value, String>(json!({
+        let email = status
+            .get("email")
+            .and_then(Value::as_str)
+            .filter(|mail| !mail.is_empty())
+            .or_else(|| local.get("email").and_then(Value::as_str).filter(|mail| !mail.is_empty()))
+            .unwrap_or("");
+        let resolved_label = if label.trim().is_empty() && !email.is_empty() {
+            clean_label(email)
+        } else {
+            record["label"]
+                .as_str()
+                .unwrap_or(DEFAULT_LABEL)
+                .to_owned()
+        };
+        let mut updated = json!({
             "id": id,
-            "label": record["label"].clone(),
+            "label": resolved_label,
             "createdAt": record["createdAt"].clone(),
             "source": source_kind,
-        }))
+        });
+        if shared_keychain || !has_oauth_file {
+            updated["loginVerifiedAt"] = json!(now_ms().floor() as i64);
+            if !email.is_empty() {
+                updated["loginEmail"] = json!(email);
+            }
+        }
+        if shared_keychain {
+            updated["sharedKeychain"] = json!(true);
+        }
+        state_file::write_json_atomic(
+            &meta_file(home, &id).ok_or("invalid account id")?,
+            &updated,
+        )
+        .map_err(|err| err.to_string())?;
+        Ok::<Value, String>(updated)
     })();
     // A half-copied home would look like a usable account, so roll it back.
     if result.is_err() {
@@ -896,11 +1079,152 @@ pub fn import_account_with_source(
     result
 }
 
-/// macOS 上 `agy` 的登录态保存在 `$HOME/Library/Keychains/login.keychain-db`。
-/// 新建或导入本机账号时软链该目录，隔离 HOME 仍可完成静默认证并避免弹出「找不到钥匙串」模态框，
-/// 同时保持 `.gemini` 配置与 MCP 文件完全隔离；删除账号时 `remove_dir_all` 只删软链本身，不触碰真实 Keychain。
+/// 为新建的本地隔离账号准备三端存储环境：
+/// - macOS：在 `<id>.home/Library/Keychains/login.keychain-db` 创建独立钥匙串
+///   （空密码、`no-timeout`、`0600` 权限、已解锁），每个账号完全隔离且互不覆盖；
+/// - Linux：创建 `.config` / `.local/share` / `.cache`（`0700`）；
+/// - Windows：创建 `AppData\Roaming` / `AppData\Local`。
+fn init_isolated_account_storage(account_dir: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        ensure_isolated_macos_keychain(account_dir)?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ensure_linux_xdg_dirs(account_dir)?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ensure_windows_appdata_dirs(account_dir)?;
+    }
+    let _ = account_dir;
+    Ok(())
+}
+
+/// 每次解析/启动本地隔离账号前幂等确保三端存储就绪：
+/// - macOS：若是存量软链账号保持兼容；若已有独立 `login.keychain-db` 则幂等解锁
+///   （防重启后锁定）；若缺失则补建独立钥匙串；
+/// - Linux：确保 XDG 目录存在；
+/// - Windows：确保 AppData 目录存在并切换 Credential Manager 槽位到该账号。
+fn prepare_account_storage(home: &Path, id: &str, account_dir: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = home;
+        let dst = account_dir.join("Library").join("Keychains");
+        if fs::symlink_metadata(&dst).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return;
+        }
+        let _ = ensure_isolated_macos_keychain(account_dir);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (home, id);
+        let _ = ensure_linux_xdg_dirs(account_dir);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = ensure_windows_appdata_dirs(account_dir);
+        let _ = win_cred::activate_slot(&account_root(home), Some(id));
+    }
+    let _ = (home, id, account_dir);
+}
+
+/// 在对本机账号发起网页 OAuth 登录前准备彻底隔离的凭据存储：
+/// - macOS：若该账号仍是历史软链，摘除软链并升级为独立 `login.keychain-db`，
+///   确保新一次授权只写入本账号钥匙串、绝不覆盖宿主或其他账号；
+/// - Linux：确保独立 XDG 目录存在；
+/// - Windows：先回存旧 owner 凭据并清空 Credential Manager 槽位。
+pub fn prepare_isolated_login_storage(home: &Path, id: &str) -> Result<PathBuf, String> {
+    let id = id.trim();
+    if !valid_account(id) {
+        return Err("invalid account id".to_owned());
+    }
+    let dir = account_home(home, id).ok_or("invalid account id")?;
+    fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    set_dir_mode(&dir);
+    #[cfg(target_os = "macos")]
+    {
+        let dst = dir.join("Library").join("Keychains");
+        if fs::symlink_metadata(&dst).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            fs::remove_file(&dst).map_err(|err| err.to_string())?;
+        }
+        ensure_isolated_macos_keychain(&dir)?;
+        // 若曾标记为 sharedKeychain，升级后清除该标记。
+        if let Some(meta_path) = meta_file(home, id) {
+            if let Some(mut record) = provider_store::read(&meta_path)
+                .ok()
+                .flatten()
+                .filter(Value::is_object)
+            {
+                if let Some(obj) = record.as_object_mut() {
+                    if obj.remove("sharedKeychain").is_some() {
+                        let _ = state_file::write_json_atomic(&meta_path, &record);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ensure_linux_xdg_dirs(&dir)?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ensure_windows_appdata_dirs(&dir)?;
+        win_cred::prepare_clean_login_slot(&account_root(home), id)?;
+    }
+    Ok(dir)
+}
+
 #[cfg(target_os = "macos")]
-fn link_macos_keychains_if_present(home: &Path, account_dir: &Path) -> Result<(), String> {
+fn ensure_isolated_macos_keychain(account_dir: &Path) -> Result<(), String> {
+    let keychains_dir = account_dir.join("Library").join("Keychains");
+    fs::create_dir_all(&keychains_dir).map_err(|err| err.to_string())?;
+    set_dir_mode(&account_dir.join("Library"));
+    set_dir_mode(&keychains_dir);
+    let kc = keychains_dir.join("login.keychain-db");
+    if !kc.is_file() {
+        let create = std::process::Command::new("/usr/bin/security")
+            .args(["create-keychain", "-p", ""])
+            .arg(&kc)
+            .env("HOME", account_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .map_err(|err| format!("创建隔离钥匙串失败: {err}"))?;
+        if !create.status.success() && !kc.is_file() {
+            let msg = String::from_utf8_lossy(&create.stderr);
+            return Err(format!("创建隔离钥匙串失败: {}", msg.trim()));
+        }
+        let _ = std::process::Command::new("/usr/bin/security")
+            .arg("set-keychain-settings")
+            .arg(&kc)
+            .env("HOME", account_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&kc, fs::Permissions::from_mode(state_file::FILE_MODE));
+        }
+    }
+    let _ = std::process::Command::new("/usr/bin/security")
+        .args(["unlock-keychain", "-p", ""])
+        .arg(&kc)
+        .env("HOME", account_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    Ok(())
+}
+
+/// 仅用于导入本机钥匙串登录：将副本的 `Library/Keychains` 替换为指向宿主钥匙串的软链。
+/// 删除账号时 `remove_dir_all` 只删软链本身，不触碰真实 Keychains 内容。
+#[cfg(target_os = "macos")]
+fn replace_with_macos_keychain_symlink(home: &Path, account_dir: &Path) -> Result<(), String> {
     let src = home.join("Library").join("Keychains");
     if !src.exists() {
         return Ok(());
@@ -909,29 +1233,38 @@ fn link_macos_keychains_if_present(home: &Path, account_dir: &Path) -> Result<()
     fs::create_dir_all(&dst_lib).map_err(|err| err.to_string())?;
     set_dir_mode(&dst_lib);
     let dst = dst_lib.join("Keychains");
-    if fs::symlink_metadata(&dst).is_ok() {
-        let _ = fs::remove_file(&dst);
+    if let Ok(meta) = fs::symlink_metadata(&dst) {
+        if meta.file_type().is_symlink() || meta.is_file() {
+            let _ = fs::remove_file(&dst);
+        } else if meta.is_dir() {
+            let _ = fs::remove_dir_all(&dst);
+        }
     }
     std::os::unix::fs::symlink(&src, &dst).map_err(|err| err.to_string())
 }
 
 #[cfg(not(target_os = "macos"))]
-fn link_macos_keychains_if_present(_home: &Path, _account_dir: &Path) -> Result<(), String> {
+fn replace_with_macos_keychain_symlink(_home: &Path, _account_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 幂等补齐历史存量 `<id>.home` 缺失的 `Library/Keychains` 软链接。
-#[cfg(target_os = "macos")]
-fn ensure_macos_keychains_if_missing(home: &Path, account_dir: &Path) {
-    let dst = account_dir.join("Library").join("Keychains");
-    if fs::symlink_metadata(&dst).is_ok() {
-        return;
+#[cfg(target_os = "linux")]
+fn ensure_linux_xdg_dirs(account_dir: &Path) -> Result<(), String> {
+    for rel in [".config", ".local/share", ".cache"] {
+        let dir = account_dir.join(rel);
+        fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        set_dir_mode(&dir);
     }
-    let _ = link_macos_keychains_if_present(home, account_dir);
+    Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-fn ensure_macos_keychains_if_missing(_home: &Path, _account_dir: &Path) {}
+#[cfg(target_os = "windows")]
+fn ensure_windows_appdata_dirs(account_dir: &Path) -> Result<(), String> {
+    for rel in ["AppData\\Roaming", "AppData\\Local"] {
+        fs::create_dir_all(account_dir.join(rel)).map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
 
 pub fn delete_account(home: &Path, id: &str) -> Result<(), String> {
     if !valid_account(id) {
@@ -942,6 +1275,7 @@ pub fn delete_account(home: &Path, id: &str) -> Result<(), String> {
     if !meta.is_file() && !dir.is_dir() {
         return Err("unknown account".to_owned());
     }
+    win_cred::release_deleted_owner(&account_root(home), id);
     if dir.is_dir() {
         fs::remove_dir_all(&dir).map_err(|err| err.to_string())?;
     }
