@@ -20,6 +20,10 @@ use multicc_core::state_file;
 
 const PLUGIN_TIMEOUT: Duration = Duration::from_secs(20);
 const HOST_RUNTIME_REL_PATH: &str = ".multicc/host-runtime.json";
+/// agy 隔离账号会把子进程 `HOME` 改到 `<id>.home`；出口插件的身份清单却存在
+/// 真实用户 `$HOME` 下。调用方（addon）通过这个变量把真实 HOME 带进来，解析
+/// 出口时只还原插件子进程的 `HOME`，agy 自身仍保持隔离 HOME。
+const EGRESS_PLUGIN_HOME_ENV: &str = "MULTICC_EGRESS_PLUGIN_HOME";
 
 fn candidate_plugin_roots(extra: &[PathBuf]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
@@ -125,12 +129,17 @@ pub async fn resolve_egress_proxy_url_with_roots(
         )
     })?;
 
-    let mut child = Command::new(&binary)
+    let mut command = Command::new(&binary);
+    command
         .arg("egress")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    if let Some(home) = std::env::var_os(EGRESS_PLUGIN_HOME_ENV).filter(|v| !v.is_empty()) {
+        command.env("HOME", &home).env("USERPROFILE", &home);
+    }
+    let mut child = command
         .spawn()
         .map_err(|err| format!("启动出口插件失败（{}）: {err}", binary.display()))?;
 
@@ -527,6 +536,10 @@ mod tests {
             r#"#!/bin/sh
 INPUT="$(cat)"
 case "$INPUT" in
+  *prof-home*)
+    echo "{\"ok\":true,\"data\":{\"proxyUrl\":\"http://127.0.0.1:21889/${HOME}\"}}"
+    exit 0
+    ;;
   *prof-ok*)
     echo '{"ok":true,"data":{"proxyUrl":"http://127.0.0.1:21888"}}'
     exit 0
@@ -565,6 +578,22 @@ esac
             profile_id: "prof-missing".to_string(),
         };
         assert!(resolve_egress_proxy_url(&bad_binding).await.is_err());
+
+        // 隔离账号（agy 把 HOME 指到 `<id>.home`）解析出口时，插件子进程必须看到
+        // 调用方传下来的真实 HOME，否则会去隔离目录读身份清单并报「身份不存在」。
+        let real_home = root.join("real-home");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::env::set_var(EGRESS_PLUGIN_HOME_ENV, &real_home);
+        let home_binding = EgressBinding {
+            plugin_id: "chrome-proxy-launcher".to_string(),
+            profile_id: "prof-home".to_string(),
+        };
+        let url = resolve_egress_proxy_url(&home_binding).await.unwrap();
+        assert_eq!(
+            url,
+            format!("http://127.0.0.1:21889/{}", real_home.display())
+        );
+        std::env::remove_var(EGRESS_PLUGIN_HOME_ENV);
 
         std::env::remove_var("MULTICC_PLUGINS_DIR");
         let _ = std::fs::remove_dir_all(&root);
