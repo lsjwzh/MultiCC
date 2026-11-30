@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
-const { createDispatchTargeting } = require('../src/dispatch/targeting');
+const { createDispatchTargeting } = require('../src/native/binding').dispatchTargeting;
 const { composeMessage } = require('../src/native/binding').messageComposer;
 const { recordsOf } = require('./helpers/session-records');
 

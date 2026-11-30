@@ -1,3 +1,4 @@
+// Frozen batch-28 source facade; test-only oracle. Do not update with production.
 'use strict';
 
 // Cross-instance workspace sharing. Legacy Fleet API/data names are retained
@@ -5,7 +6,7 @@
 // durable writes. Imported workspaces and uploads are owned by the gateway;
 // this facade supplies only the source workspace live directory/session ports.
 
-const { getNative } = require('./native/binding');
+const { getNative } = require('../../src/native/binding');
 
 const SCHEMA_VERSION = 1;
 const TOKEN_RE = /^fleet_share_[A-Za-z0-9_-]{24,96}$/;
@@ -92,7 +93,7 @@ function createFleetSharing({
   const owner = new (getNative().RustWorkspaceSharing)(sharesFile);
   // Native creates shares; this port only reads the authoritative live map.
   // A weak capture lets callback -> facade -> native cycles be collected.
-  require('./native/binding').gatewayChild.connectWorkspaceControl(owner, workspaceDirectoryReader(getDirectory),
+  require('../../src/native/binding').gatewayChild.connectWorkspaceControl(owner, workspaceDirectoryReader(getDirectory),
     workspaceContextReader(getDirectory, listSessions), authSecurity);
   let tail = Promise.resolve();
   const query = (operation, input = null) => unwrap(owner.query(operation, JSON.stringify(input), Number(now())));

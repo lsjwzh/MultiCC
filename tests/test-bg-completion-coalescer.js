@@ -10,7 +10,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { createBackgroundTaskRuntime } = require('../src/chat/background-task-runtime');
+const { createBackgroundTaskRuntime } = require('../src/native/binding').backgroundTaskRuntime;
 
 // Kept in sync with native/core/src/background/coalescer.rs (MERGED_SNIPPET_CAP).
 const MERGED_SNIPPET_CAP = 800;
@@ -281,10 +281,11 @@ test('Monitor completion suppresses the generic nudge and emits the 后台事件
 // the Rust owner, and server.js must not re-import the removed module.
 const ROOT = path.join(__dirname, '..');
 const SERVER = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
-const RUNTIME = fs.readFileSync(path.join(ROOT, 'src/chat/background-task-runtime.js'), 'utf8');
+const RUNTIME = fs.readFileSync(path.join(ROOT, 'src/native/runtime-ports.js'), 'utf8');
 
 test('wiring: facade delegates to RustBackgroundTasks and keeps no coalescer state', () => {
-  assert.ok(RUNTIME.includes('RustBackgroundTasks'), 'facade must construct the Rust owner');
+  const owner = fs.readFileSync(path.join(ROOT, 'native/addon/src/background_runtime.rs'), 'utf8');
+  assert.ok(RUNTIME.includes('backgroundRuntimeApi') && owner.includes('RustBackgroundTasks'), 'facade must construct the Rust owner');
   assert.ok(RUNTIME.includes('owner.tick(ports)'), 'the single timer must call the owner tick');
   assert.ok(!/classifyCompletion|coalescer\s*=|pendingCount/.test(RUNTIME), 'no coalescer bookkeeping may return to Node');
 });

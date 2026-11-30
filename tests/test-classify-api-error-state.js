@@ -11,7 +11,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 
 const { createClassifyStateMachine } = require('../src/native/binding').signalPorts.attribution;
-const { createBackgroundTaskRuntime } = require('../src/chat/background-task-runtime');
+const { createBackgroundTaskRuntime } = require('../src/native/binding').backgroundTaskRuntime;
 const { createUnattendedHost } = require('../src/unattended/native-host');
 const { recordsOf, appendClassifyHistory } = require('./helpers/session-records');
 

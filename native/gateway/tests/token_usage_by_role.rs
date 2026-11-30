@@ -147,15 +147,42 @@ impl Gateway {
             port,
             child,
         };
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !gateway.state.join("ready").exists() {
-            if let Ok(Some(status)) = gateway.child.try_wait() {
+        // The Node fixture writes this marker only after its internal listener binds.
+        // Allow the same cold-start window as the account subscription fixture.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let ready = gateway.state.join("ready");
+        while !ready
+            .try_exists()
+            .map_err(|error| (format!("read {}: {error}", ready.display()), false))?
+        {
+            if let Some(status) = gateway.child.try_wait().map_err(|error| {
+                (
+                    format!("read gateway status: {error}\n{}", gateway.log()),
+                    false,
+                )
+            })? {
                 let log = gateway.log();
                 let retryable = log.contains("EADDRINUSE") || log.contains("cannot bind");
                 return Err((format!("{log}\nchild exited: {status}"), retryable));
             }
             if Instant::now() >= deadline {
-                return Err((gateway.log(), false));
+                let marker = |name| match fs::read_to_string(gateway.state.join(name)) {
+                    Ok(value) => value.trim().to_owned(),
+                    Err(error) => error.to_string(),
+                };
+                return Err((
+                    format!(
+                        "{tag}: ready marker absent after 60s; gateway pid {}, public port {}, \
+                         fixture runs [{}], pids [{}], internal ports [{}]\n{}",
+                        gateway.child.id(),
+                        gateway.port,
+                        marker("runs"),
+                        marker("pids.log"),
+                        marker("ports.log"),
+                        gateway.log(),
+                    ),
+                    false,
+                ));
             }
             std::thread::sleep(Duration::from_millis(20));
         }

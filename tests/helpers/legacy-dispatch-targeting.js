@@ -1,10 +1,11 @@
+// Frozen batch28 baseline; test-only oracle.
 'use strict';
 
-const { nameOf } = require('../native/binding').cliCapability;
+const { nameOf } = require('../../src/native/binding').cliCapability;
 
-const { getNative } = require('../native/binding');
-const { sanitizePublicText } = require('../native/binding').getSessionDto();
-const { labelWithCode } = require('../native/binding').taskDomainHost;
+const { getNative } = require('../../src/native/binding');
+const { sanitizePublicText } = require('../../src/native/binding').getSessionDto();
+const { labelWithCode } = require('../../src/native/binding').taskDomainHost;
 
 const MAX_ROLE_SUMMARY_CHARS = 320;
 const MAX_RECENT_TASKS = 4;

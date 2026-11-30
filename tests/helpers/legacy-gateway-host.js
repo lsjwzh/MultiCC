@@ -1,6 +1,9 @@
 'use strict';
 
-const { nameOf } = require('../native/binding').cliCapability;
+// Frozen batch28 gateway behavior from 464d2510e1b7760bef9ecc8fcec403e2b1779bf7.
+// Only dependency paths are adapted; never use this fixture in production.
+
+const { nameOf } = require('../../src/native/binding').cliCapability;
 
 // Gateway/dispatch orchestration host: gateway prompts, canonical dispatch
 // admission, pending bookkeeping and result completion. Cross-session routing
@@ -13,9 +16,9 @@ const { nameOf } = require('../native/binding').cliCapability;
 // late-bound dependencies per call, and createSessionRecord / taskContextHost /
 // setSessionStatus are likewise resolved per call through getters. The
 
-const bus = require('../native/binding').eventBus;
-const { sanitizeVoiceSpeech } = require('../native/binding').voiceSpeech;
-const { recentTasksFor, routingStateFor } = require('./targeting');
+const bus = require('../../src/native/binding').eventBus;
+const { sanitizeVoiceSpeech } = require('../../src/native/binding').voiceSpeech;
+const { recentTasksFor, routingStateFor } = require('./legacy-dispatch-targeting');
 
 function assertFunction(value, name) {
   if (typeof value !== 'function') {
@@ -111,7 +114,7 @@ function createGatewayHost(rawDeps) {
   // observes the resulting durable worker admission.
   //
   // The snapshot also carries the same bounded status digest the Commander
-  // routing preamble gets (routingState + recentTasks, src/dispatch/targeting.js).
+  // routing preamble gets (routingState + recentTasks, native/addon/src/dispatch_targeting.rs).
   // Without it the router could see only labels and a busy boolean, so every
   // spoken "各会话执行情况如何" was unanswerable except by guessing — the
   // reported "语音总是查询不到会话执行情况" gap.

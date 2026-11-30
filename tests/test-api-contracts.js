@@ -362,32 +362,32 @@ test('orchestration and unattended routes: host port mounted once without public
 
 test('server composition uses canonical adapters and retires legacy dispatch endpoints', () => {
   const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
-  const sessionAdmin = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'session-admin.js'), 'utf8');
+  const sessionAdmin = fs.readFileSync(path.join(ROOT, 'native', 'addon', 'src', 'session_admin_host.rs'), 'utf8');
   const { routes, registered } = capturedOrchestration();
-  const workspaceRuntime = fs.readFileSync(path.join(ROOT, 'src', 'workspace', 'runtime.js'), 'utf8');
+  const workspaceRuntime = fs.readFileSync(path.join(ROOT, 'native', 'addon', 'src', 'workspace_runtime.rs'), 'utf8');
   const authRoutes = fs.readFileSync(path.join(ROOT, 'native/addon/src/auth_runtime.rs'), 'utf8');
   const voiceHost = fs.readFileSync(path.join(ROOT, 'src', 'native', 'binding.js'), 'utf8');
   assert.ok(source.includes('getNative().chatHistoryFileRepositoryCreate({ root: MULTICC_PATHS.chatHistoryDir'));
-  assert.ok(source.includes("createWorkspaceRuntime } = require('./src/workspace/runtime')"));
+  assert.ok(source.includes("createWorkspaceRuntime } = require('./src/native/binding').workspaceRuntime"));
   assert.ok(source.includes('const workspaceRuntime = createWorkspaceRuntime({'));
-  assert.ok(workspaceRuntime.includes('getNative().RustWorkspaceState'));
+  assert.ok(workspaceRuntime.includes('c"RustWorkspaceState"'));
   assert.ok(!workspaceRuntime.includes('const status = new Map()'));
-  assert.ok(source.includes("createSessionAdminRuntime } = require('./src/routes/session-admin')"));
+  assert.ok(source.includes("createSessionAdminRuntime } = require('./src/native/binding').sessionAdmin"));
   assert.ok(source.includes('const sessionAdmin = createSessionAdminRuntime({'));
   assert.ok(source.includes('sessionAdmin.mountRoutes(app, { unattendedApp: orchestrationHost.app })'));
-  assert.ok(sessionAdmin.includes('const sessionQuery = createSessionQueryService({'));
-  assert.ok(sessionAdmin.includes('const sessionWorkspace = createWorkspaceService({'));
+  assert.match(sessionAdmin, /call\(\s*p,\s*c"createSessionQueryService",/);
+  assert.match(sessionAdmin, /call\(\s*p,\s*c"createWorkspaceService",/);
   // The thirteen public session-admin routes are owned by the Rust front door
   // (native/gateway/src/app/session_admin.rs); Node may only expose the loopback
   // host port, never the public paths themselves.
-  assert.ok(sessionAdmin.includes('mountSessionAdminHostRoute(app, {'));
+  assert.match(sessionAdmin, /call\(\s*p,\s*c"mountSessionAdminHostRoute",/);
   assert.equal(sessionAdmin.includes("app.get('/api/v1/sessions'"), false);
   assert.equal(sessionAdmin.includes("app.get('/api/sessions'"), false);
   // Unattended mode owns the per-session goal loop (docs/unattended-mode.md); its
   // GET/POST are answered by the Rust front door (orchestration_routes.rs), so
   // they are mounted only on the orchestration host port's capture app, never on
   // the public app.
-  assert.ok(sessionAdmin.includes("mountUnattendedRoutes(unattendedApp, deps)"));
+  assert.match(sessionAdmin, /call\(\s*p,\s*c"mountUnattendedRoutes",\s*&\[unattended,\s*d\]\)/);
   assert.equal(sessionAdmin.includes("mountUnattendedRoutes(app, deps)"), false);
   // /api/v1/providers is owned by the Rust front door (providers.rs); Node must
   // not register the same path a second time.

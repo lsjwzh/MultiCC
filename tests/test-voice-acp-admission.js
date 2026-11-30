@@ -19,7 +19,7 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const test = require('node:test');
 
-const { createGatewayHost } = require('../src/dispatch/gateway-host');
+const { createGatewayHost } = require('../src/native/binding').gatewayHost;
 const { VOICE_ROUTER_ID } = require('../src/voice/router');
 const { createVoiceLaunchRegistry } = require('../src/native/binding').voiceLaunchRegistry;
 const { resolveDirectoryCommander } = require('../src/task-board/core');

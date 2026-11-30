@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createGatewayHost } = require('../src/dispatch/gateway-host');
+const { createGatewayHost } = require('../src/native/binding').gatewayHost;
 
 function hostFixture({ busy = false, tickError = null } = {}) {
   const records = new Map([

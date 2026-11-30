@@ -92,7 +92,7 @@ if (process.env.MULTICC_TEST_SOURCE_ROUTES === '1') {
   sourceSessions = new Map(context.sessions.map(s => [s.id, s]));
   const readMembers = sourceSessions.values.bind(sourceSessions);
   sourceSessions.values = () => { if (failMemberRead) throw new Error('/private/member getter failed'); return readMembers(); };
-  sourceSharing = gateway.isGatewayChild() ? require('../../src/fleet-sharing').createFleetSharing({
+  sourceSharing = gateway.isGatewayChild() ? require('../../src/native/binding').fleetSharing.createFleetSharing({
     sharesFile: path.join(process.env.MULTICC_DATA_DIR, 'fleet-shares.json'),
     getDirectory: id => directories.get(id),
     listSessions: id => [...sourceSessions.values()].filter(session => session.dirId === id && session.type !== 'aux'),

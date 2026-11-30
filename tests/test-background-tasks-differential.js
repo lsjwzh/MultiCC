@@ -30,7 +30,7 @@ const assert = require('assert');
 const { EventEmitter } = require('events');
 const legacy = require('./helpers/legacy-background-task-runtime');
 const legacyCoalescer = require('./helpers/legacy-bg-completion-coalescer');
-const { createBackgroundTaskRuntime } = require('../src/chat/background-task-runtime');
+const { createBackgroundTaskRuntime } = require('../src/native/binding').backgroundTaskRuntime;
 
 const SHADOW_POLL_MS = 500;
 const WINDOW_MS = 1500;

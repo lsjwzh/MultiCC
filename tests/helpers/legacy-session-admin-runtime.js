@@ -1,18 +1,19 @@
+// Frozen batch-28 oracle; never imported by production.
 'use strict';
 
-const { createSessionQueryService } = require('../session/query-service');
-const { createWorkspaceService } = require('../session/workspace-service');
-const { classifyDisplay } = require('../native/binding').classifyVocab;
-const { taskShortCode } = require('../native/binding').taskDomainHost;
-const { auxVerdictStaleness } = require('../native/binding');
-const { markTaskAchievedFacts, markTaskAchievedWrite } = require('./task-goal');
-const { mountUnattendedRoutes } = require('../native/binding').orchestrationRoutesHost;
+const { createSessionQueryService } = require('../../src/session/query-service');
+const { createWorkspaceService } = require('../../src/session/workspace-service');
+const { classifyDisplay } = require('../../src/native/binding').classifyVocab;
+const { taskShortCode } = require('../../src/native/binding').taskDomainHost;
+const { auxVerdictStaleness } = require('../../src/native/binding');
+const { markTaskAchievedFacts, markTaskAchievedWrite } = require('../../src/routes/task-goal');
+const { mountUnattendedRoutes } = require('../../src/native/binding').orchestrationRoutesHost;
 const {
   assistantText,
   latestAssistant,
   latestStringAssistant,
   mountSessionAdminHostRoute,
-} = require('./session-admin-host');
+} = require('../../src/routes/session-admin-host');
 
 function assertFunction(value, name) {
   if (typeof value !== 'function') throw new TypeError(`[session-admin] ${name} must be a function`);

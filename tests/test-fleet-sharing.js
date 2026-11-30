@@ -473,3 +473,115 @@ test('external legacy caches retain unknown fields and malformed session project
   assert.equal(await refreshing.removeExternal('external-1'), true);
   assert.deepEqual(reopen(h, legacySharing.createFleetSharing).listExternal(), []);
 });
+
+
+// Batch 28: the independent frozen facade checks the orchestration boundary,
+// alongside the older fully-JS store/HTTP fixtures above.
+const frozenSource = require('./helpers/legacy-source-sharing');
+const nativeSource = require('../src/native/binding').fleetSharing;
+test('source facade preserves synchronous validation, queued snapshots and failure recovery', async t => {
+  async function scenario(api) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-source-facade-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const file = path.join(root, 'shares.json');
+    let at = 1800000000000, failClock = true;
+    const trace = [];
+    const svc = api.createFleetSharing({ sharesFile: file,
+      getDirectory(id) { trace.push(['directory', id]); return { id }; },
+      listSessions() { trace.push(['members']); return [{ id: 'one' }]; },
+      now() { trace.push(['clock', at]); if (failClock) { failClock = false; throw new RangeError('clock failed'); } return at; },
+    });
+    assert.equal(Object.isFrozen(svc), true);
+    const cyclic = {}; cyclic.self = cyclic;
+    assert.throws(() => svc.createShare('source', cyclic), TypeError);
+    const first = svc.createShare('source', { password: 'password' });
+    assert.ok(first instanceof Promise);
+    const options = { password: 'password', description: 'snapshot' };
+    const second = svc.createShare('source', options);
+    options.description = 'mutated after enqueue';
+    at += 100;
+    await assert.rejects(first, { name: 'RangeError', message: 'clock failed' });
+    const created = await second;
+    assert.equal(created.createdAt, at);
+    assert.equal(created.description, 'snapshot');
+    const listed = svc.listShares('source');
+    assert.ok(Array.isArray(listed));
+    assert.equal(listed.length, 1);
+    const access = svc.accessSharedFleet(created.token, 'wrong');
+    assert.ok(access instanceof Promise);
+    await assert.rejects(access, e => e instanceof api.FleetSharingError && e.code === 'WRONG_PASSWORD');
+    const saved = fs.readFileSync(file);
+    fs.unlinkSync(file); fs.mkdirSync(file);
+    await assert.rejects(svc.revokeShare('source', created.token), e => {
+      assert.equal(e instanceof Error, true);
+      assert.equal(e instanceof api.FleetSharingError, false);
+      return true;
+    });
+    assert.equal(svc.listShares('source').length, 1);
+    fs.rmdirSync(file); fs.writeFileSync(file, saved);
+    assert.equal(await svc.revokeShare('source', created.token), true);
+    assert.deepEqual(svc.listShares('source'), []);
+    return { trace, created: { ...created, token: 'TOKEN' } };
+  }
+  assert.deepEqual(await scenario(nativeSource), await scenario(frozenSource));
+});
+
+test('source public error identity, metadata and constants match the frozen facade', () => {
+  for (const metadata of [{}, { category: 'remote', detail: 'detail', retryable: false, action: 'retry',
+    scope: 'session', causeCode: 'CAUSE', upstreamRequestId: 'up', correlationId: 'correlation' },
+    { category: '', detail: 0, retryable: 'false', scope: '', action: false }]) {
+    const old = new frozenSource.FleetSharingError('CODE', 'message', undefined, metadata);
+    const next = new nativeSource.FleetSharingError('CODE', 'message', undefined, metadata);
+    assert.ok(next instanceof Error);
+    assert.ok(next instanceof nativeSource.FleetSharingError);
+    assert.equal(next.name, old.name);
+    assert.equal(next.message, old.message);
+    assert.equal(JSON.stringify(next), JSON.stringify(old));
+  }
+  for (const key of ['SCHEMA_VERSION', 'MAX_PASSWORD_BYTES', 'MAX_REMOTE_BODY_BYTES',
+    'MAX_PROXY_BODY_BYTES', 'DEFAULT_FETCH_TIMEOUT_MS']) assert.equal(nativeSource[key], frozenSource[key]);
+  for (const key of ['TOKEN_RE', 'GRANT_RE']) {
+    assert.ok(nativeSource[key] instanceof RegExp);
+    assert.equal(String(nativeSource[key]), String(frozenSource[key]));
+  }
+  for (const options of [undefined, {}, { sharesFile: 'unused' }]) {
+    const failure = api => { try { api.createFleetSharing(options); } catch (e) { return [e.name, e.message]; } };
+    assert.deepEqual(failure(nativeSource), failure(frozenSource));
+  }
+});
+
+test('source sharing composition is Rust-owned and the retired entry is absent', () => {
+  const root = path.resolve(__dirname, '..');
+  assert.equal(fs.existsSync(path.join(root, 'src/fleet-sharing.js')), false);
+  const owner = fs.readFileSync(path.join(root, 'native/addon/src/workspace_sharing_host.rs'), 'utf8');
+  assert.match(owner, /fn create/);
+  assert.match(owner, /authorizePlan/);
+  assert.match(owner, /authorizeMembers/);
+  assert.match(owner, /WeakRef/);
+  const binding = fs.readFileSync(path.join(root, 'src/native/runtime-ports.js'), 'utf8');
+  assert.match(binding, /workspaceSharingHostApi/);
+});
+
+
+test('native source callbacks read live hosts and fail closed without inspecting private members', () => {
+  let readers, failure = false;
+  const native = require('../src/native/binding').getNative();
+  const api = native.workspaceSharingHostApi({
+    native: { RustWorkspaceSharing: class {} }, FleetSharingError: nativeSource.FleetSharingError,
+    connect(_owner, directory, context) { readers = { directory, context }; },
+  });
+  const member = { id: 'one' };
+  Object.defineProperty(member, 'private', { enumerable: true, get() { throw new Error('private'); } });
+  const getDirectory = id => { if (failure) throw new Error('directory'); return id === 'source' ? { id } : null; };
+  const listSessions = () => [member];
+  const owner = api.createFleetSharing({ sharesFile: 'unused', getDirectory, listSessions });
+  assert.ok(owner);
+  assert.equal(readers.directory(null, 'source'), true);
+  assert.equal(readers.directory(null, 'missing'), false);
+  assert.equal(readers.context(null, JSON.stringify({ id: 'source', membersOnly: true })), '{"members":[{"id":"one"}]}');
+  assert.equal(readers.context(null, JSON.stringify({ id: 'source' })), null, 'snapshot serialization failure fails closed');
+  assert.equal(readers.context(null, '{'), null, 'malformed input is caught');
+  failure = true;
+  assert.equal(readers.directory(null, 'source'), null);
+  assert.equal(readers.context(null, JSON.stringify({ id: 'source' })), null);
+});

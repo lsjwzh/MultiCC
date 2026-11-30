@@ -169,8 +169,8 @@ const createTaskHistoryRetention = deps => require('./src/native/binding').getNa
 const taskHistoryRefusal = error => require('./src/native/binding').getNative().taskHistoryRefusal(error);
 const { createChatHistoryRuntime, buildReplayMessages } = require('./src/native/binding').chatHistoryRuntime;
 const { createTokenUsageRoutes } = require('./src/native/binding').tokenUsage;
-const { createFleetSharing } = require('./src/fleet-sharing');
-const { createSessionAdminRuntime } = require('./src/routes/session-admin');
+const { createFleetSharing } = require('./src/native/binding').fleetSharing;
+const { createSessionAdminRuntime } = require('./src/native/binding').sessionAdmin;
 const { createSessionTriggers } = require('./src/native/binding').signalPorts.triggers;
 const {
   createClaudeOAuthRefresher,
@@ -185,8 +185,8 @@ const { taskShortCode, initTaskShortCodeRegistry, readStoredPinIds } = require('
 const { recordAdapterUserInput } = require('./src/native/binding').chatHostCoordinator;
 const { createProductionQuestionHost, createProductionWorkHost } = require('./src/native/binding').sessionWork;
 const { createHostPrompts, buildPlanProgressPrompt, markPlanContextReset } = require('./src/native/binding').getHostPrompts();
-const { createDispatchTargeting } = require('./src/dispatch/targeting');
-const { createGatewayHost } = require('./src/dispatch/gateway-host');
+const { createDispatchTargeting } = require('./src/native/binding').dispatchTargeting;
+const { createGatewayHost } = require('./src/native/binding').gatewayHost;
 const { createDispatchProgressSubscription } = nativeBinding.dispatchProgress;
 const { createClassifyStateMachine } = require('./src/native/binding').signalPorts.attribution;
 const { createAuxRunLog } = require('./src/native/binding').signalPorts.auxLog;
@@ -196,14 +196,14 @@ const { createRolloutPathResolver } = require('./src/native/binding').rolloutPat
 const { createProcessingWatchdog, PROCESS_WATCHDOG_INTERVAL_MS } = require('./src/native/binding').signalPorts.processingWatchdog;
 const { createStalledTurnRecovery, STALLED_RECOVERY_INTERVAL_MS } = require('./src/native/binding').signalPorts.stalledRecovery;
 const { createProviderLogWatchdog } = require('./src/native/binding').signalPorts.providerWatchdog;
-const { createLogHousekeeping, LOG_HOUSEKEEPING_INTERVAL_MS } = require('./src/log-housekeeping');
+const { createLogHousekeeping, LOG_HOUSEKEEPING_INTERVAL_MS } = require('./src/native/binding');
 const { createPushRuntime } = require('./src/native/binding').eventPushPorts.runtime;
-const { createWorkspaceRuntime } = require('./src/workspace/runtime');
+const { createWorkspaceRuntime } = require('./src/native/binding').workspaceRuntime;
 const { TurnProgressHeartbeat, createTurnProgress } = require('./src/native/binding').getTurnProgress();
-const { createBackgroundTaskRuntime } = require('./src/chat/background-task-runtime');
-const { sharedTurnEventJournal } = require('./src/chat/turn-event-journal');
-const { createTaskContextHost } = require('./src/task-context-host');
-const { createUnattendedRuntime } = require('./src/unattended/runtime');
+const { createBackgroundTaskRuntime } = require('./src/native/binding').backgroundTaskRuntime;
+const { sharedTurnEventJournal } = require('./src/native/binding').turnEventJournal;
+const { createTaskContextHost } = require('./src/native/binding').taskContextHost;
+const { createUnattendedRuntime } = require('./src/native/binding').unattendedRuntime;
 const {
   normalizeTurnRequest,
   planTurnAdmission,
@@ -818,7 +818,7 @@ const {
   buildDispatchContextPrompt,
 } = createDispatchTargeting({ records: persistedSessions, chatSessions, normalizeEffort, isTargetBusy: dispatchTargetBusy, pendingUserInput, boundTaskTitleFor: id => taskBoardRuntime?.getBoard()?.tasks?.[id]?.title || '' });
 
-// Gateway/dispatch orchestration (src/dispatch/gateway-host.js): the gateway
+// Gateway/dispatch orchestration (native/addon/src/gateway_host.rs): the gateway
 // system prompt, confirm/cancel control, dispatch admission and the turn-end
 // marker sweep live behind createGatewayHost. Composed here — right where the
 // inline block sat — so relative boot order vs every consumer is unchanged;

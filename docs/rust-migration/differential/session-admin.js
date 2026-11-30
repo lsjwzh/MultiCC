@@ -27,7 +27,7 @@
 // tests/helpers/session-admin-scripted-world.js, behind the same public-session
 // access guard frozen at tests/helpers/legacy-public-session-access.js. The Rust front door calls its host port
 // (/api/__host/session-admin); the stub Node child here is the real
-// src/routes/session-admin.js host composition (createSessionAdminRuntime →
+// native/addon/src/session_admin_host.rs composition (createSessionAdminRuntime →
 // mountSessionAdminHostRoute) over the same world, so both sides read one set
 // of facts and the comparison covers the split itself: what stayed in Node
 // (records/directories Maps, classify task state, chat runtimes, transcripts,
@@ -738,7 +738,7 @@ process.stdin.resume();
 
 const express = require(require.resolve('express', { paths: [REPO] }));
 const { buildDeps } = require(path.join(REPO, 'tests/helpers/session-admin-scripted-world'));
-const { createSessionAdminRuntime } = require(path.join(REPO, 'src/routes/session-admin'));
+const { createSessionAdminRuntime } = require(path.join(REPO, 'src/native/binding')).sessionAdmin;
 
 const worldPath = process.env.STUB_WORLD;
 const effectsPath = process.env.STUB_EFFECTS;

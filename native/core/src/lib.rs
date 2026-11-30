@@ -275,3 +275,5 @@ pub mod cron_fanout;
 pub mod recurring;
 pub mod tui_mirror;
 pub mod vault_store;
+
+pub mod log_housekeeping;

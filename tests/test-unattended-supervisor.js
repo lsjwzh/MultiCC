@@ -1214,7 +1214,7 @@ test('one in-flight evaluation coalesces a second settle', async () => {
 });
 
 test('boot migrates legacy records, clears a stale evaluating:true and re-arms active timers', () => {
-  const { createUnattendedRuntime } = require('../src/unattended/runtime');
+  const { createUnattendedRuntime } = require('../src/native/binding').unattendedRuntime;
   const records = new Map([
     ['s1', { id: 's1', type: null, unattended: {
       status: 'active', evaluating: true, maxRounds: 5, rounds: 4,
@@ -1315,7 +1315,7 @@ test('clear with no state is an ok noop (no persist, broadcast or trace)', () =>
 });
 
 test('clear through the runtime deletes record.unattended and broadcasts null', async () => {
-  const { createUnattendedRuntime } = require('../src/unattended/runtime');
+  const { createUnattendedRuntime } = require('../src/native/binding').unattendedRuntime;
   const records = new Map([['s1', { id: 's1', type: null }]]);
   const saves = [];
   const broadcasts = [];

@@ -1,7 +1,7 @@
 'use strict';
 // Test-only buffered adapter to the same external runtime hosted by Axum.
 // No network orchestration, state ownership or streaming implementation in JS.
-const source = require('../../src/fleet-sharing');
+const source = require('../../src/native/binding').fleetSharing;
 const { getNative } = require('../../src/native/binding');
 function unwrap(raw) {
   const result = JSON.parse(raw);

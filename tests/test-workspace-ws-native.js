@@ -10,7 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
-const { createWorkspaceRuntime, prepareFrame } = require('../src/workspace/runtime');
+const { createWorkspaceRuntime, prepareFrame } = require('../src/native/binding').workspaceRuntime;
 const { createWsEnvelope } = require('../src/native/binding').getApiContract();
 const { installWsBackpressure, DEFAULTS } = require('./helpers/legacy-ws-backpressure');
 const legacyWorkspace = require('./helpers/legacy-workspace-runtime').createWorkspaceRuntime;

@@ -5,8 +5,8 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { fixture } = require('./helpers/task-shell');
 const { createRouterToolRuntime } = require('../src/native/binding').routerToolRuntime;
-const { createGatewayHost } = require('../src/dispatch/gateway-host');
-const { createTaskContextHost } = require('../src/task-context-host');
+const { createGatewayHost } = require('../src/native/binding').gatewayHost;
+const { createTaskContextHost } = require('../src/native/binding').taskContextHost;
 const { createOrchestrationRuntime } = require('../src/orchestration/host');
 
 function integrated(t) {

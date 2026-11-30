@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
-const { createWorkspaceRuntime } = require('../src/workspace/runtime');
+const { createWorkspaceRuntime } = require('../src/native/binding').workspaceRuntime;
 const { createWsEnvelope } = require('../src/native/binding').getApiContract();
 
 // The native owner writes serialized WS frames through `socket.send(data,
@@ -523,9 +523,13 @@ test('queue owners are isolated and snapshots are immutable without a mirrored N
   assert.throws(() => { snapshot.depth = 999; }, TypeError);
   assert.equal(a.runtime.queueStatuses.get('plain').depth, 3);
   assert.equal(typeof a.runtime.queueStatuses.set, 'undefined');
-  const source = fs.readFileSync(path.join(__dirname, '../src/workspace/runtime.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../native/addon/src/workspace_runtime.rs'), 'utf8');
   assert.doesNotMatch(source, /queueStatuses = new Map|queueViewTime|function normalizeQueueStatus/);
   assert.match(source, /RustWorkspaceQueues/);
+  assert.match(source, /fn queue_snapshot/);
+  assert.match(source, /fn broadcast/);
+  assert.match(source, /workspace_runtime_api/);
+  assert.equal(fs.existsSync(path.join(__dirname, "../src/workspace/runtime.js")), false);
 });
 
 
@@ -690,7 +694,7 @@ test('native workspace owner releases opaque values and VM cycles', { timeout: 1
   const { execFileSync } = require('node:child_process');
   const source = `
     const assert = require('node:assert/strict');
-    const {createWorkspaceRuntime} = require(${JSON.stringify(path.resolve(__dirname, '../src/workspace/runtime'))});
+    const {createWorkspaceRuntime} = require(${JSON.stringify(path.resolve(__dirname, '../src/native/binding'))}).workspaceRuntime;
     function make() {
       return createWorkspaceRuntime({records:new Map([['s',{id:'s',dirId:'d'}]]),directories:new Map([['d',{}]]),chatSessions:new Map(),
         workspaceSnapshot:()=>[],recentEvents:()=>[],mergeState:()=>({}),send:()=>{},broadcastClients:()=>{},setTaskState:()=>{},saveBestEffort:()=>{},clock:()=>10});
@@ -792,5 +796,73 @@ test('hydration destructures iterable entries and closes them before reading the
   }
   for (const mode of ['pair', 'empty', 'short', 'next throws', 'close throws']) {
     assert.deepEqual(exercise(createWorkspaceRuntime, mode), exercise(legacyWorkspace, mode), mode);
+  }
+});
+
+
+// Exact batch-28 composition baseline; the older fully-JS fixture above remains
+// independent and continues covering the state/queue/socket domain migration.
+const batch28Workspace = require('./helpers/frozen-batch28-workspace-runtime');
+test('batch28 composition preserves API descriptors, Air drain identity and projection order', () => {
+  function trace(factory) {
+    const calls = [];
+    const h = createHarness({ factory,
+      resolveStateTarget: id => ({ executionSessionId: id === 'working' ? 'plain' : id }),
+      stateSources: () => ['working', 'working', 'missing'],
+      sessionView: id => { calls.push(['view', id]); return { stateSource: { executionSessionId: 'plain' },
+        status: 'running', goal: 'goal', auxUnhealthy: true, auxUnhealthySince: 12 }; },
+    });
+    const r = h.runtime, ws = new FakeSocket();
+    const unsub = r.subscribe((dir, value) => calls.push([dir, value]));
+    assert.equal(r.hydrateQueueStatuses([{ sessionId: 'plain', depth: 2, updatedAt: 4 }]), 1);
+    assert.deepEqual(calls, [], 'hydration must not broadcast');
+    r.broadcast('d2', { type: 'status', sessionId: 'plain', status: 'idle' });
+    assert.deepEqual(calls.filter(x => x[1]?.type).map(x => x[1].type),
+      ['status', 'task_state', 'status', 'summary', 'session_queue_status']);
+    const source = r.queueStatuses.get('plain');
+    assert.ok(Object.isFrozen(source));
+    const drained = Promise.resolve('drained');
+    const url = new URL('http://local/ws/meta?air=1');
+    r.setAirSync({ attach(socket, address) { assert.equal(socket, ws); assert.equal(address, url); calls.push('air attach'); return source; },
+      close() {
+        assert.equal(r.clients.get('d2').has(ws), true, 'Air drains before workspace subscriptions are cleared');
+        calls.push('air close');
+        return drained;
+      } });
+    assert.equal(r.ownsSocket(url), false);
+    assert.equal(r.attachMeta(ws, url), source);
+    assert.equal(r.attachWorkspace(ws, new URL('http://local/ws/workspace?dirId=d2')), true);
+    assert.equal(r.close(), drained, 'close returns the original drain Promise');
+    assert.equal(r.clients.has('d2'), false);
+    assert.equal(r.socketStats(ws), null);
+    assert.equal(ws.closed, false, 'the host lifecycle owns the transport');
+    unsub();
+    return { calls, keys: Object.keys(r), methods: Object.entries(r).filter(([, v]) => typeof v === 'function').map(([k,v]) => [k,v.length]),
+      frozen: ['status','summaries','queueStatuses','clients','metaClients','events'].map(k => Object.isFrozen(r[k])),
+      sizeGetters: ['status','summaries','queueStatuses','clients','metaClients'].map(k => {
+        const d = Object.getOwnPropertyDescriptor(r[k], 'size'); return [typeof d.get, d.enumerable, d.configurable];
+      }) };
+  }
+  assert.deepEqual(trace(createWorkspaceRuntime), trace(batch28Workspace.createWorkspaceRuntime));
+});
+
+test('batch28 frame encoding and close failure preserve exact results and ordering', () => {
+  const api = require('../src/native/binding').workspaceRuntime;
+  for (const payload of [{ type: 'status', sessionId: '中文😀', file: '\ud800' }, { type: 'event', nested: [null, 4] }]) {
+    assert.deepEqual(api.prepareFrame(payload), batch28Workspace.prepareFrame(payload));
+  }
+  assert.deepEqual(api.EMPTY_STATUS, batch28Workspace.EMPTY_STATUS);
+  assert.ok(Object.isFrozen(api.EMPTY_STATUS));
+  for (const factory of [createWorkspaceRuntime, batch28Workspace.createWorkspaceRuntime]) {
+    const h = createHarness({ factory }), ws = new FakeSocket();
+    h.runtime.attachWorkspace(ws, new URL('http://local/?dirId=d1'));
+    const error = new Error('air close failed');
+    h.runtime.setAirSync({ close() { throw error; } });
+    assert.throws(() => h.runtime.close(), e => e === error);
+    assert.equal(h.runtime.clients.get('d1').has(ws), true, 'Air failure preserves the registration');
+    h.runtime.setAirSync(null);
+    h.runtime.close();
+    assert.equal(h.runtime.clients.has('d1'), false);
+    assert.equal(ws.closed, false);
   }
 });

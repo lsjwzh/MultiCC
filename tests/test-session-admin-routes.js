@@ -20,7 +20,7 @@ const {
   latestAssistant,
   latestStringAssistant,
   createSessionAdminRuntime,
-} = require('../src/routes/session-admin');
+} = require('../src/native/binding').sessionAdmin;
 const { HOST_PATH } = require('../src/routes/session-admin-host');
 
 function createFakeApp() {
@@ -495,7 +495,7 @@ test('workspace facts read the shell cursor execution, not the historical source
 test('server delegates to the runtime and the module registers no public route', () => {
   const root = path.join(__dirname, '..');
   const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
-  const moduleSource = fs.readFileSync(path.join(root, 'src', 'routes', 'session-admin.js'), 'utf8');
+  const moduleSource = fs.readFileSync(path.join(root, 'native', 'addon', 'src', 'session_admin_host.rs'), 'utf8');
   const hostSource = fs.readFileSync(path.join(root, 'src', 'routes', 'session-admin-host.js'), 'utf8');
   assert.match(server, /const sessionAdmin = createSessionAdminRuntime\(\{/);
   assert.match(server, /sessionAdmin\.mountRoutes\(app, \{ unattendedApp: orchestrationHost\.app \}\);/);
@@ -513,4 +513,54 @@ test('server delegates to the runtime and the module registers no public route',
   assert.match(hostSource, /app\.post\(HOST_PATH/);
   assert.match(hostSource, /unknown host operation/);
   assert.match(hostSource, /if \(!isLocal\(req\)\) return res\.status\(404\)\.json\(\{ error: 'not found' \}\)/);
+});
+
+// Batch-28 in-process differential: the frozen factory is independent of the
+// native owner; keep this in the existing registered npm test entry.
+test('native runtime matches the frozen synchronous factory and live ports', async () => {
+  const legacyCreate = require('./helpers/legacy-session-admin-runtime').createSessionAdminRuntime;
+  const fixture = createFixture();
+  const native = fixture.runtime;
+  const legacy = legacyCreate(fixture.deps);
+  assert.ok(Object.isFrozen(native));
+  assert.ok(Object.isFrozen(native.taskGoalPorts));
+  for (const id of ['s1', 't1', 'missing']) {
+    assert.deepEqual(native.sessionView(id), legacy.sessionView(id));
+  }
+  assert.deepEqual(native.workspaceSnapshot('d1'), legacy.workspaceSnapshot('d1'));
+  assert.deepEqual(native.workspaceSnapshot('missing'), []);
+  assert.deepEqual(native.sessionQuery.list(), legacy.sessionQuery.list());
+  const legacyApp = createFakeApp();
+  legacy.mountRoutes(legacyApp);
+  for (const op of ['list-dto', 'detail-dto', 'workspace-dto']) {
+    const record = fixture.records.get('t1');
+    const body = { op, record, items: [{ record }] };
+    assert.deepEqual(await callHost(fixture.app, body), await callHost(legacyApp, body));
+  }
+  // Replacement Maps and callbacks are live after construction, not snapshots.
+  fixture.deps.records = new Map([['new', { id: 'new', kind: 'chat', dirId: 'd1' }]]);
+  fixture.deps.resolveStateTarget = id => ({ executionSessionId: id === 'new' ? 's1' : id });
+  assert.deepEqual(native.sessionQuery.list(), legacy.sessionQuery.list());
+  assert.deepEqual(native.workspaceSnapshot('d1'), legacy.workspaceSnapshot('d1'));
+  fixture.deps.getWorkspaceStatus = () => { throw new Error('read failed'); };
+  for (const runtime of [native, legacy]) assert.throws(() => runtime.sessionView('new'), /read failed/);
+  for (const bad of [null, {}, { ...fixture.deps, records: {} }, { ...fixture.deps, cwdForSession: null }]) {
+    let expected;
+    try { legacyCreate(bad); } catch (error) { expected = error; }
+    assert.ok(expected);
+    assert.throws(() => createSessionAdminRuntime(bad), { name: expected.name, message: expected.message });
+  }
+});
+
+test('native runtime preserves writer failure and classification rollback', async () => {
+  const fixture = createFixture();
+  const failure = new Error('persistence failed');
+  fixture.deps.setTaskState = () => { throw failure; };
+  assert.throws(() => fixture.runtime.taskGoalPorts.write('task', 's1'), error => error === failure);
+  const chat = fixture.chatSessions.get('s1');
+  chat.currentAssistantText = 'before';
+  fixture.deps.runClassifyNow = () => { throw failure; };
+  const answer = await callHost(fixture.app, { op: 'enqueue', id: 's1', reply: 'temporary' });
+  assert.equal(answer.status, 500);
+  assert.equal(chat.currentAssistantText, 'before');
 });

@@ -269,7 +269,7 @@ test('source control callback cycles are collectible and do not keep a child ali
     const assert = require('node:assert/strict');
     const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-source-gc-'));
-    const { createFleetSharing } = require('./src/fleet-sharing');
+    const { createFleetSharing } = require('./src/native/binding').fleetSharing;
     (async () => {
       let weak;
       (() => {

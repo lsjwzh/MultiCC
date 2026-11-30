@@ -2987,3 +2987,5 @@ require('./management-ports').installManagementPorts(module.exports, exposeHostA
 exposeHostApi('tokenUsage', () => getNative().tokenUsageApi({
   native: getNative(), codexUsage: module.exports.codexUsage,
 }));
+
+require('./runtime-ports')(module.exports, exposeHostApi, getNative, getSessionDto, getApiContract);

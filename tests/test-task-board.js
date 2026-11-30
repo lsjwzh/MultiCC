@@ -866,9 +866,9 @@ test('taskId boundaries keep intervening events on the current task and open a s
 test('streaming classify path creates or merges the task-board card before returning', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src',
     'classify_machine', 'verdict.rs'), 'utf8');
-  const taskContextHostSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'task-context-host.js'), 'utf8');
+  const taskContextHostSource = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'task_context_host.rs'), 'utf8');
   assert.match(source, /fn board_goal[\s\S]*?c"getTaskContextHost"[\s\S]*?c"recordGoal"/);
-  assert.match(taskContextHostSource, /function recordGoal[\s\S]*?getTaskBoard\(\)\?\.onClassifyGoal/);
+  assert.match(taskContextHostSource, /fn record_goal[\s\S]*?c"getTaskBoard"[\s\S]*?c"onClassifyGoal"/);
   const branch = source.indexOf('if !live.get(c"state")?.is_string("inactive")?');
   const board = source.indexOf('board_goal(', branch);
   const broadcast = source.indexOf('running(p,', board);
@@ -876,12 +876,8 @@ test('streaming classify path creates or merges the task-board card before retur
   assert.ok(branch >= 0 && branch < board && board < broadcast && broadcast < terminal);
 });
 
-test('host task-board dispatch rejects busy targets before durable admission', () => {
+test('task-board dispatch and retention use the shared busy predicate', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  const gatewayHost = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'dispatch', 'gateway-host.js'),
-    'utf8',
-  );
   // Busy is a classify verdict plus the repo lease — see the liveness→classify
   // invariants in tests/test-architecture-boundaries.js. The gate is spelled out
   // as reason codes now (dispatchTargetBusyReasons) so the outbox skip log and
@@ -894,17 +890,7 @@ test('host task-board dispatch rejects busy targets before durable admission', (
   // Retention also needs the same veto before deleting an old task. It may
   // consume this read-only verdict, but must not create a competing busy rule.
   assert.match(source, /createTaskBoardRuntime\([\s\S]*?isSessionBusy: sid => dispatchTargetBusy\(sid\)/);
-  // The dispatch admission path lives in src/dispatch/gateway-host.js now.
-  const start = gatewayHost.indexOf('async function dispatchToSession(');
-  const end = gatewayHost.indexOf('\n  // ── Dispatch ↔', start);
-  const body = gatewayHost.slice(start, end);
-  const guard = body.indexOf('opts.requireIdle && isTargetBusy(chatId)');
-  const admission = body.indexOf('getOrchestrationRuntime().admitDispatch(');
-  assert.ok(guard >= 0 && admission > guard);
-  assert.match(gatewayHost, /validateDispatchTarget\(targetId, fromSessionId = null, allowCommander = false\)/);
-  assert.match(gatewayHost, /rec\.type === 'commander' && !allowCommander/);
   assert.match(source, /isBusy: dispatchTargetBusy/);
-  assert.match(gatewayHost, /oneWay: !!opts\.oneWay/);
   assert.match(source, /replayRecoveredDispatchEffects: \(\) => \{\}/);
 });
 

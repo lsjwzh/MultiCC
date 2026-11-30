@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const test = require('node:test');
 
-const { createTurnEventJournal } = require('../src/chat/turn-event-journal');
+const { createTurnEventJournal } = require('../src/native/binding').turnEventJournal;
 
 // note() is fire-and-forget by contract, so tests poll read() until the disk
 // catches up instead of poking at the internal append queue.
@@ -234,5 +234,5 @@ require('node:test')('67f54869 differential: chat/turn-event-journal', async () 
       const files = fs.readdirSync(dir);
       return { files, raw: fs.readFileSync(path.join(dir, files[0]), 'utf8'), read: journal.read('s/🙂') };
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-  });
+  }, require('../src/native/binding').turnEventJournal);
 });

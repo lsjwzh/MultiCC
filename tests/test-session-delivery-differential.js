@@ -154,7 +154,7 @@ test('factory reads optional log getter twice and preserves a changing result', 
 
 test('compatibility consumers load before an addon is available', () => {
   const {spawnSync}=require('node:child_process');
-  const script="require('./src/wait/injector'); require('./src/task-context-host');";
+  const script="require('./src/wait/injector'); require('./src/native/binding').taskContextHost;";
   const result=spawnSync(process.execPath,['-e',script],{cwd:require('node:path').resolve(__dirname,'..'),env:{...process.env,MULTICC_RUST_ADDON:'/__multicc_missing__/addon.node'},encoding:'utf8',timeout:10000});
   assert.equal(result.status,0,result.stderr || String(result.error));
 });

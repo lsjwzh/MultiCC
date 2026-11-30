@@ -4,7 +4,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createBackgroundTaskRuntime } = require('../src/chat/background-task-runtime');
+const { createBackgroundTaskRuntime } = require('../src/native/binding').backgroundTaskRuntime;
 
 function makeClock() {
   let time = 0;
@@ -119,7 +119,7 @@ async function test(name, fn) {
   await test('production host delegates events, dedup marks, teardown and shutdown', () => {
     const root = path.join(__dirname, '..');
     const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
-    const source = fs.readFileSync(path.join(root, 'src/chat/background-task-runtime.js'), 'utf8');
+    const source = fs.readFileSync(path.join(root, 'src/native/runtime-ports.js'), 'utf8').split("exposeHostApi('backgroundTaskRuntime'")[1];
     const turnEngine = fs.readFileSync(path.join(root, 'src/chat/turn-engine-ports.js'), 'utf8');
     const lifecycle = fs.readFileSync(path.join(root, 'native/addon/src/lifecycle/close.rs'), 'utf8');
     assert.match(server, /createBackgroundTaskRuntime\s*\(\s*\{/);

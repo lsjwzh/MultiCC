@@ -1,13 +1,13 @@
 'use strict';
 
 // Golden tests for the extracted dispatch targeting module
-// (src/dispatch/targeting.js). Fakes the session registry / chat map / effort
+// (native/addon/src/dispatch_targeting.rs). Fakes the session registry / chat map / effort
 // normalizer so the sibling-listing filter, the hint string, and the two
 // context-prompt variants (plain vs ultracode) are pinned without a live host.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createDispatchTargeting } = require('../src/dispatch/targeting');
+const { createDispatchTargeting } = require('../src/native/binding').dispatchTargeting;
 
 function makeFactory(records, chatSessions, effort = () => 'normal', isTargetBusy = () => false, boundTaskTitleFor = null) {
   return createDispatchTargeting({
@@ -422,4 +422,78 @@ test('commander routing prompt states the task-bound rule', () => {
   // The candidate JSON in the same prompt carries the marker + title.
   assert.match(p, /"taskBoundTaskId":"#A1N3"/);
   assert.match(p, /"boundTaskTitle":"App UI 适配"/);
+});
+
+// The frozen source is intentionally independent of dispatchTargeting. Keep
+// these differential cases in this existing, registered npm test entry.
+const nativeTargeting = require('../src/native/binding').dispatchTargeting;
+const frozenTargeting = require('./helpers/legacy-dispatch-targeting');
+
+test('native public helpers match frozen Unicode, identity and pending-input behavior', () => {
+  const samples = [undefined, null, false, '', [], {},
+    { label: '  label\ntext ' },
+    { rolePrompt: '界'.repeat(319) + '😀 tail' },
+    { agent: { role: 'API\n owner', description: 'token=hidden /private/repo/x', name: '后台', label: 'team' } },
+    { taskState: { goal: 'Ａ B', taskId: 'one', taskIdentityPending: true,
+      phase: 'phase'.repeat(20), classifyState: 'P', classifyHistory: [
+        { goal: 'old name', taskId: 'one' }, { goal: 'AB', taskId: 'two' },
+        { goal: 'ab' }, { goal: 'Ａ B' }, null, { goal: '😀'.repeat(90), state: 'W' },
+      ] } },
+    ...['W', 'P', 'C', 'B', 'E', 'D', 'unknown'].map(classifyState => ({ taskState: { classifyState } })),
+  ];
+  for (const record of samples) {
+    assert.deepEqual(nativeTargeting.roleSummaryFor(record), frozenTargeting.roleSummaryFor(record));
+    assert.deepEqual(nativeTargeting.recentTasksFor(record), frozenTargeting.recentTasksFor(record));
+    for (const pending of [undefined, null, false, {}, { resolved: true }, { resolved: 1 }]) {
+      assert.deepEqual(nativeTargeting.routingStateFor(record, pending), frozenTargeting.routingStateFor(record, pending));
+    }
+  }
+});
+
+test('native factory matches frozen prompts, live state, filter passes and callback order', () => {
+  function scenario(api, commander, ultra) {
+    const trace = [];
+    const raw = [{ id: 'source', dirId: 'd', type: commander ? 'commander' : 'worker', effort: ultra ? 'ultracode' : 'normal' },
+      ...Array.from({ length: 36 }, (_, i) => ({ id: `w${i}`, dirId: 'd', kind: 'chat',
+        taskBoundTaskId: i === 1 ? 'bound' : '', rolePrompt: `worker ${i}`, taskState: { goal: `task ${i}`, classifyState: 'D' } })),
+      { id: 'system', dirId: 'd', type: 'gateway' }, { id: 'other', dirId: 'else' }];
+    const records = new Map(raw.map(r => [r.id, new Proxy(r, { get(target, key) {
+      trace.push(`${target.id}.${String(key)}`); return target[key];
+    } })]));
+    let pending;
+    const callbacks = name => function(id) {
+      assert.equal(this, undefined, 'injected callbacks retain plain-call receiver');
+      trace.push(`${name}:${id}`);
+      return name === 'busy' ? id === 'w2' : name === 'title' ? ' bound title ' : pending;
+    };
+    const deps = { records, chatSessions: new Map([['w0', { clients: { size: 0 }, isStreaming: undefined }]]),
+      normalizeEffort: () => 'normal', isTargetBusy: callbacks('busy'), boundTaskTitleFor: callbacks('title'), pendingUserInput: callbacks('pending') };
+    const runtime = api.createDispatchTargeting(deps);
+    deps.isTargetBusy = () => { throw new Error('factory must capture dependency'); };
+    const values = [runtime.dispatchableSessionsFor('source'), runtime.dispatchTargetHintFor('source'), runtime.buildDispatchContextPrompt('source')];
+    pending = { resolved: false, question: 'never expose this' };
+    values.push(runtime.dispatchableSessionsFor('source'));
+    records.delete('w0');
+    values.push(runtime.dispatchTargetHintFor('source'));
+    return { values, trace };
+  }
+  for (const commander of [false, true]) for (const ultra of [false, true]) {
+    assert.deepEqual(scenario(nativeTargeting, commander, ultra), scenario(frozenTargeting, commander, ultra));
+  }
+});
+
+test('native targeting preserves synchronous callback failures and remains usable afterwards', () => {
+  for (const api of [nativeTargeting, frozenTargeting]) {
+    const failure = new Error('owner failure');
+    let fail = true;
+    const runtime = api.createDispatchTargeting({
+      records: new Map([['cmd', { id: 'cmd', dirId: 'd', type: 'commander' }], ['w', { id: 'w', dirId: 'd' }]]),
+      chatSessions: new Map(), normalizeEffort: () => 'normal',
+      isTargetBusy: () => { if (fail) throw failure; return false; },
+    });
+    assert.throws(() => runtime.buildDispatchContextPrompt('cmd'), error => error === failure);
+    fail = false;
+    assert.equal(runtime.dispatchableSessionsFor('cmd')[0].load, 'available');
+    assert.equal(typeof runtime.buildDispatchContextPrompt('cmd'), 'string');
+  }
 });

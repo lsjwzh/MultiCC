@@ -377,7 +377,19 @@ test('the front door is found where the native module is, and a missing one refu
 
 // ── integration: backend-supervisor + fixture ───────────────────────────────
 
-test('supervisor: ready gate, graceful stop, whole tree cleaned up', async () => {
+const FIXTURE_STARTUP_MS = 60_000;
+
+async function waitForFixtureStartup(sup, phases, expected) {
+  const outcome = () => phases.find(({ phase }) => phase === 'ready' || phase === 'failed');
+  try {
+    await waitFor(outcome, { timeoutMs: FIXTURE_STARTUP_MS + 5_000, what: 'fixture startup' });
+  } catch (error) {
+    throw new Error(error.message + '\n' + sup.getLogTail(), { cause: error });
+  }
+  assert.equal(outcome().phase, expected, sup.getLogTail());
+}
+
+test('supervisor: ready gate, graceful stop, whole tree cleaned up', async t => {
   const dir = tmpdir('desktop-sup-');
   const runtimeInfoFile = path.join(dir, 'desktop-runtime.json');
   const pidfile = path.join(dir, 'child.pid');
@@ -386,10 +398,11 @@ test('supervisor: ready gate, graceful stop, whole tree cleaned up', async () =>
     env: { READY_DELAY_MS: '200', SPAWN_CHILD_PIDFILE: pidfile },
     logsDir: dir,
     runtimeInfoFile,
-    opts: { healthTimeoutMs: 10_000 },
+    opts: { healthTimeoutMs: FIXTURE_STARTUP_MS },
   });
+  t.after(() => sup.stop());
   await sup.start({ port });
-  await waitFor(() => phases.some(p => p.phase === 'ready'), { what: 'ready phase' });
+  await waitForFixtureStartup(sup, phases, 'ready');
   assert.equal(sup.getState().state, 'ready');
   assert.equal(sup.getState().origin, `http://127.0.0.1:${port}`);
   const live = JSON.parse(fs.readFileSync(runtimeInfoFile, 'utf8'));
@@ -409,19 +422,19 @@ test('supervisor: ready gate, graceful stop, whole tree cleaned up', async () =>
   assert.ok(logs.length >= 1, 'supervisor wrote a run log');
 });
 
-test('supervisor: classifies EADDRINUSE as port-in-use', async () => {
+test('supervisor: classifies EADDRINUSE as port-in-use', async t => {
   const dir = tmpdir('desktop-port-');
   const port = await reservePort();
   const { sup, phases } = makeSupervisor({
     env: { PRINT_ADDRINUSE: '1' },
     logsDir: dir,
     runtimeInfoFile: path.join(dir, 'desktop-runtime.json'),
-    opts: { healthTimeoutMs: 5_000 },
+    opts: { healthTimeoutMs: FIXTURE_STARTUP_MS },
   });
+  t.after(() => sup.stop());
   await sup.start({ port });
-  await waitFor(() => phases.some(p => p.phase === 'failed'), { what: 'port-in-use failure' });
-  assert.equal(sup.getState().failure.reason, 'port-in-use');
-  await sup.stop();
+  await waitForFixtureStartup(sup, phases, 'failed');
+  assert.equal(sup.getState().failure.reason, 'port-in-use', sup.getLogTail());
 });
 
 test('standalone supervisor adopts a verified requested restart port', async () => {

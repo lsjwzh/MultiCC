@@ -18,7 +18,7 @@ const {
   taskStateSeed,
 } = require('../src/native/binding');
 const { workspaceEntry } = require('../src/session/workspace-service');
-const { createWorkspaceRuntime } = require('../src/workspace/runtime');
+const { createWorkspaceRuntime } = require('../src/native/binding').workspaceRuntime;
 
 function withHealth(health, run) {
   installAuxHealthProvider(typeof health === 'function' ? health : () => health);

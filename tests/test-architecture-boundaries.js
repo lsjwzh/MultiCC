@@ -181,8 +181,8 @@ test('only the shutdown drain reads raw liveness for a work decision', () => {
   const drain = fs.readFileSync('native/addon/src/lifecycle/host.rs', 'utf8');
   assert.match(drain, /\(c"onDrain", 1, drain\)/);
   assert.match(drain, /fn in_flight[\s\S]*?c"claudeProc"[\s\S]*?c"isResidentSession"[\s\S]*?c"status"[\s\S]*?c"busy"/);
-  const gateway = fs.readFileSync('src/dispatch/gateway-host.js', 'utf8');
-  assert.match(gateway, /active: !!isTargetBusy\(s\.id\)/);
+  const gateway = fs.readFileSync('native/addon/src/gateway_host.rs', 'utf8');
+  assert.match(gateway, /row\.set\(\s*c"active",\s*flag\(s,\s*dep\(s,\s*c"isTargetBusy",\s*&\[r\.get\(c"id"\)/);
   assert.doesNotMatch(gateway, /activeChat\.isStreaming|clients\.size > 0/);
   for (const file of [
     'native/addon/src/task_board_runtime/core.rs', 'src/task-board/core/index.js', 'native/addon/src/board_domain_facade/normalize.rs',

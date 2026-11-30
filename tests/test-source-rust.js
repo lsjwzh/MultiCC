@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { waitForReadiness } = require('../desktop/lib/health-probe');
 const { sourcePaths, sourceFingerprint, probeAddon, writeProvenance, builtFromSource } = require('../scripts/rust-source-cache');
 const { ensureSourceRust, ensureGatewayBinary } = require('../scripts/ensure-source-rust');
 const ROOT = path.resolve(__dirname, '..');
@@ -409,7 +410,9 @@ nativeTest('source manager starts the Rust service, rejects a duplicate, and sto
   const pid = Number(fs.readFileSync(path.join(root, '.multicc.pid'), 'utf8'));
   t.after(() => { try { process.kill(pid, 'SIGTERM'); } catch {} });
   assert.ok(pid > 1);
-  assert.equal((await fetch('http://127.0.0.1:' + port + '/readyz')).status, 200);
+  // The manager reports a live PID before the gateway starts accepting HTTP.
+  const ready = await waitForReadiness({ origin: 'http://127.0.0.1:' + port, timeoutMs: 60_000 });
+  assert.equal(ready.status, 200);
   const command = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).stdout;
   assert.match(command, /multicc-gateway serve .*--no-node/);
   assert.doesNotMatch(command, /server\.js/);

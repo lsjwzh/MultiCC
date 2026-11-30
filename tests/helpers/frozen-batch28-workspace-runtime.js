@@ -1,7 +1,10 @@
+// Frozen batch-28 baseline 464d2510e1b7760bef9ecc8fcec403e2b1779bf7.
+// Original runtime SHA-256: e102f3e5979650688ba1a2bade149a0c31064a890d0d787aa679c3465d1ef8f5
+// Test-only: only the binding import path is relocated. Never a production port.
 'use strict';
 
-const { getNative } = require('../native/binding');
-const { createWsEnvelope } = require('../native/binding').getApiContract();
+const { getNative } = require('../../src/native/binding');
+const { createWsEnvelope } = require('../../src/native/binding').getApiContract();
 
 // The retry cadence and the coalescing rule come from the same Rust kernel
 // that owns the shared router's queues, so there is exactly one copy.

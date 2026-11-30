@@ -25,7 +25,7 @@ const { createQwenAudioSupervisor } = require('../src/voice/qwen-audio-superviso
 const { createVoiceLaunchRegistry } = require('../src/native/binding').voiceLaunchRegistry;
 const { VOICE_ROUTER_ID, createVoiceRouterProvisioner } = require('../src/voice/router');
 const { createVoiceRuntimeHost, HOST_PATH } = require('../src/native/binding').voiceRuntimeHost;
-const { createGatewayHost } = require('../src/dispatch/gateway-host');
+const { createGatewayHost } = require('../src/native/binding').gatewayHost;
 const { resolveDirectoryCommander } = require('../src/task-board/core');
 
 const REPO_ROOT = path.join(__dirname, '..');

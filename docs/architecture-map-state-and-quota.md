@@ -93,7 +93,7 @@ stateDiagram-v2
 **外部唤醒层**
 - 外部等待：`src/wait-injector.js:145 register`、`:195 hasWait`、`:202 resolve`、`:229 tick`、`:287 autoContinue`、`:315 resumeInterrupted`、`:344 bgCheck`；服务封装 `src/wait-service.js:19`
 - 触发器 / cron：`src/triggers/index.js:9 TRIGGER_TYPES`、`:170 fireTrigger`、`:224 firePostTurnTriggers`、`:311 buildCronTasks`、`:364 reconcileSession`
-- 跨会话派活：`src/dispatch/gateway-host.js:308 dispatchToSession` → `:359 admitDispatch`（`idempotencyKey` `:362`）→ `:457 finalizeDispatch`
+- 跨会话派活：`src/native/binding.js` 的 `gatewayHost` → `native/addon/src/gateway_host.rs` 的 `dispatch` → `admit`（保留 `idempotencyKey`）→ `finalize`
 
 **并发与竞态保护**
 - 单调序列 + 原子落盘：`src/orchestration-store.js:218 enqueue`（`:226 mutate` 串行化）、`:126 writeAtomic`（temp + `renameSync` `:148` + `fsyncDirectory` `:109`）

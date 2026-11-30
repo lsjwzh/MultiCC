@@ -9,7 +9,7 @@ const {
   createLogHousekeeping,
   LOG_HOUSEKEEPING_ACTIVE_FILES,
   LOG_HOUSEKEEPING_INTERVAL_MS,
-} = require('../src/log-housekeeping');
+} = require('../src/native/binding');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NOW = Date.parse('2026-08-08T12:00:00Z');
@@ -204,4 +204,94 @@ test('the sweep is hourly, not daily', () => {
 
 test('defaults cover the two redirect targets', () => {
   assert.deepEqual([...LOG_HOUSEKEEPING_ACTIVE_FILES].sort(), ['multicc-error.log', 'multicc.log']);
+});
+
+
+// Frozen independently from the native implementation; never used in production.
+const legacyHousekeeping = require('./helpers/legacy-log-housekeeping');
+test('frozen housekeeping oracle has not drifted', () => {
+  const crypto = require('node:crypto');
+  assert.equal(crypto.createHash('sha256').update(
+    fs.readFileSync(path.join(__dirname, 'helpers/legacy-log-housekeeping.js'))).digest('hex'),
+  'bf8a1646ce8defdccbf89fe19e2701ee980ca17debea43adad582c1451ac9d80');
+});
+
+test('Rust sweep matches frozen retention, bytes, inode, logs and errors', async () => {
+  async function exercise(factory, options, failure = false) {
+    const h = setup();
+    const emitted = [];
+    try {
+      const active = h.write('multicc.log',
+        [line(20, 'old'), 'stack trace', line(0, 'new'), 'partial'].join('\n'));
+      h.write('multicc-error.log', [line(20, 'old'), line(10, 'last'), 'stack tail'].join('\n'));
+      h.write('custom.log', '0123456789', 20);
+      h.write('expired.log', 'old', 4);
+      h.write('boundary.log', 'boundary', 3);
+      h.write('notes.txt', 'untouched', 30);
+      fs.symlinkSync('expired.log', path.join(h.dir, 'linked.log'));
+      for (const name of ['restart-stale', 'foreign']) {
+        const dir = path.join(h.dir, name);
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, 'child'), 'data');
+        const past = new Date(NOW - 10 * DAY_MS);
+        fs.utimesSync(dir, past, past);
+      }
+      if (failure) fs.mkdirSync(active + '.housekeep.tmp');
+      const before = fs.statSync(active).ino;
+      const append = fs.openSync(active, 'a');
+      try {
+        const runtime = factory({ logsDir: h.dir, now: () => NOW,
+          logger: { info: (...args) => emitted.push(args) }, ...options });
+        assert(Object.isFrozen(runtime));
+        const publicSet = runtime.ACTIVE_LOG_FILES;
+        publicSet.add('custom.log');
+        const promise = runtime.runOnce();
+        assert(promise instanceof Promise);
+        const summary = await promise;
+        assert.equal(runtime.ACTIVE_LOG_FILES, publicSet);
+        assert.equal(fs.statSync(active).ino, before);
+        fs.writeSync(append, '|external-append|');
+        assert(fs.readFileSync(active, 'utf8').endsWith('|external-append|'));
+        const snapshot = {};
+        for (const name of fs.readdirSync(h.dir)) {
+          const file = path.join(h.dir, name), stat = fs.lstatSync(file);
+          snapshot[name] = stat.isSymbolicLink() ? ['link', fs.readlinkSync(file)]
+            : stat.isDirectory() ? ['dir', fs.readdirSync(file)] : ['file', fs.readFileSync(file).toString('hex')];
+        }
+        // Only the separately allocated fixture directory differs.
+        return JSON.parse(JSON.stringify({ summary, emitted, snapshot }).split(h.dir).join('<logs>'));
+      } finally { fs.closeSync(append); }
+    } finally { h.cleanup(); }
+  }
+  for (const options of [{}, { keepTailBytes: 0 }, { keepTailBytes: 12 },
+    { retainDays: 0 }, { retainDays: '7', keepTailBytes: '20' },
+    { retainDays: -1, keepTailBytes: Infinity }, { retainDays: null, keepTailBytes: null }]) {
+    assert.deepEqual(await exercise(createLogHousekeeping, options),
+      await exercise(legacyHousekeeping.createLogHousekeeping, options));
+  }
+  assert.deepEqual(await exercise(createLogHousekeeping, { keepTailBytes: 12 }, true),
+    await exercise(legacyHousekeeping.createLogHousekeeping, { keepTailBytes: 12 }, true));
+});
+
+test('Rust factory retains validation, missing-directory silence and rejection contracts', async () => {
+  for (const factory of [legacyHousekeeping.createLogHousekeeping, createLogHousekeeping]) {
+    assert.throws(() => factory(), { name: 'TypeError', message: '[log-housekeeping] logsDir is required' });
+    const h = setup();
+    try {
+      let calls = 0;
+      const logger = { info() { calls++; } };
+      const missing = factory({ logsDir: path.join(h.dir, 'missing'), logger });
+      await missing.runOnce();
+      assert.equal(calls, 0);
+      const file = h.write('not-directory', 'content');
+      await assert.rejects(factory({ logsDir: file, logger }).runOnce(),
+        error => error.code === 'ENOTDIR' && error.syscall === 'scandir' && error.path === file);
+      assert.equal(calls, 0);
+      const thrown = new Error('clock failure');
+      const clock = factory({ logsDir: h.dir, now() { throw thrown; }, logger });
+      await assert.rejects(clock.runOnce(), error => error === thrown);
+      const log = factory({ logsDir: h.dir, logger: { info() { throw thrown; } } });
+      await assert.rejects(log.runOnce(), error => error === thrown);
+    } finally { h.cleanup(); }
+  }
 });

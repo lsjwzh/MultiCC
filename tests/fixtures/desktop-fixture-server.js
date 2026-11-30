@@ -27,9 +27,7 @@
 
 const http = require('http');
 const fs = require('fs');
-const path = require('path');
 const { spawn } = require('child_process');
-const gatewayChild = require(path.join(__dirname, '..', '..', 'src', 'native', 'binding')).gatewayChild;
 
 const PORT = Number.parseInt(process.env.PORT || '0', 10);
 const READY_DELAY_MS = Number.parseInt(process.env.READY_DELAY_MS || '0', 10);
@@ -64,8 +62,8 @@ if (PIDFILE) {
 }
 
 if (PRINT_ADDRINUSE) {
-  process.stderr.write('Error: listen EADDRINUSE: address already in use 127.0.0.1:' + PORT + '\n');
-  process.exit(3);
+  process.stderr.write('Error: listen EADDRINUSE: address already in use 127.0.0.1:' + PORT + '\n', () => process.exit(3));
+  return;
 }
 
 const server = http.createServer((req, res) => {
@@ -134,7 +132,11 @@ function onListening() {
 process.on('SIGINT', () => exitSoon(0));
 process.on('SIGTERM', () => exitSoon(0));
 
-if (gatewayChild.isGatewayChild(process.env)) {
+// Direct supervisor fixtures need only the loopback HTTP server.
+const gatewayChild = process.env.MULTICC_GATEWAY_CHILD?.trim() === '1'
+  ? require('../../src/native/binding').gatewayChild
+  : null;
+if (gatewayChild?.isGatewayChild(process.env)) {
   // The real gateway now requires a live auth snapshot even for /readyz.
   // Keep the native owner reachable until this isolated fixture exits.
   globalThis.__fixtureAuth = require('../../src/native/binding').authSecurity.createAuthSecurity({ secret: 'fixture-token' });

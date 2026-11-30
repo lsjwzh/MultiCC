@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createTaskContextHost } = require('../src/task-context-host');
+const { createTaskContextHost } = require('../src/native/binding').taskContextHost;
 
 function fixture(overrides = {}) {
   const states = new Map([['worker', { clients: new Set(['client']), _currentTaskId: null }]]);

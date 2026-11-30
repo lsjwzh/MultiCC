@@ -95,6 +95,10 @@ mod asr_local;
 mod asr_model_installer;
 mod aux_goal_host;
 mod aux_run_routes;
+mod background_runtime;
+mod turn_event_journal;
+mod task_context_host;
+mod unattended_runtime;
 pub mod background_tasks;
 mod battery_guard;
 mod board_domain_facade;
@@ -532,6 +536,7 @@ pub mod wait_canonical;
 pub mod wait_resolve_live;
 pub mod workspace_queues;
 pub mod workspace_sharing;
+mod workspace_sharing_host;
 pub mod workspace_sockets;
 mod workspace_state;
 mod worktree_orphans;
@@ -577,3 +582,13 @@ mod token_usage;
 mod tui_mirror;
 mod update_route;
 mod vault_routes_host;
+
+mod session_admin_host;
+
+mod dispatch_targeting;
+mod gateway_host;
+mod dispatch_targeting_prompt;
+
+mod log_housekeeping;
+
+mod workspace_runtime;

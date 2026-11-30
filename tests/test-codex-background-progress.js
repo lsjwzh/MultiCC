@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createCodexBackgroundEvents, safeText } = require('../src/native/binding').codexBackground;
-const { createBackgroundTaskRuntime } = require('../src/chat/background-task-runtime');
+const { createBackgroundTaskRuntime } = require('../src/native/binding').backgroundTaskRuntime;
 const { createCodexExpAdapter } = require('../src/native/binding').codexAppAdapter;
 
 function fixture(overrides = {}, create = createCodexBackgroundEvents) {
