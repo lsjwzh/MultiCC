@@ -328,7 +328,7 @@ class _ProviderScreenState extends State<ProviderScreen> {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, 'relay'),
-            child: const Text('远程借道分享（Remote MCP · 推荐）'),
+            child: const Text('通过 Remote MCP 共享（推荐）'),
           ),
         ],
       ),
