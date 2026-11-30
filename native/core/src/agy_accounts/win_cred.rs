@@ -72,8 +72,7 @@ pub fn write_owner(account_root: &Path, owner: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    state_file::write_json_atomic(&path, &json!({ "owner": owner }))
-        .map_err(|err| err.to_string())
+    state_file::write_json_atomic(&path, &json!({ "owner": owner })).map_err(|err| err.to_string())
 }
 
 /// 账号是否存在已保存的 Windows DPAPI 凭据快照（非空文件）。

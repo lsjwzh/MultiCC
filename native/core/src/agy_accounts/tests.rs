@@ -411,22 +411,49 @@ fn remote_vps_account_crud_resolution_and_activation_work() {
 fn isolation_env_covers_macos_linux_and_windows() {
     let dir = Path::new("/tmp/agy-acct-test");
     let mac = account_isolation_env_for_os(dir, "macos");
-    assert_eq!(mac.set, vec![("HOME".to_owned(), dir.to_string_lossy().into_owned())]);
+    assert_eq!(
+        mac.set,
+        vec![("HOME".to_owned(), dir.to_string_lossy().into_owned())]
+    );
     assert!(mac.unset.is_empty());
 
     let linux = account_isolation_env_for_os(dir, "linux");
-    assert!(linux.set.iter().any(|(k, v)| k == "HOME" && v == "/tmp/agy-acct-test"));
-    assert!(linux.set.iter().any(|(k, v)| k == "XDG_CONFIG_HOME" && v.ends_with(".config")));
-    assert!(linux.set.iter().any(|(k, v)| k == "XDG_DATA_HOME" && v.ends_with("share")));
-    assert!(linux.set.iter().any(|(k, v)| k == "XDG_CACHE_HOME" && v.ends_with(".cache")));
+    assert!(linux
+        .set
+        .iter()
+        .any(|(k, v)| k == "HOME" && v == "/tmp/agy-acct-test"));
+    assert!(linux
+        .set
+        .iter()
+        .any(|(k, v)| k == "XDG_CONFIG_HOME" && v.ends_with(".config")));
+    assert!(linux
+        .set
+        .iter()
+        .any(|(k, v)| k == "XDG_DATA_HOME" && v.ends_with("share")));
+    assert!(linux
+        .set
+        .iter()
+        .any(|(k, v)| k == "XDG_CACHE_HOME" && v.ends_with(".cache")));
     assert!(linux.unset.contains(&"DBUS_SESSION_BUS_ADDRESS".to_owned()));
     assert!(linux.unset.contains(&"GNOME_KEYRING_CONTROL".to_owned()));
 
     let win = account_isolation_env_for_os(dir, "windows");
-    assert!(win.set.iter().any(|(k, v)| k == "HOME" && v == "/tmp/agy-acct-test"));
-    assert!(win.set.iter().any(|(k, v)| k == "USERPROFILE" && v == "/tmp/agy-acct-test"));
-    assert!(win.set.iter().any(|(k, v)| k == "APPDATA" && v.contains("Roaming")));
-    assert!(win.set.iter().any(|(k, v)| k == "LOCALAPPDATA" && v.contains("Local")));
+    assert!(win
+        .set
+        .iter()
+        .any(|(k, v)| k == "HOME" && v == "/tmp/agy-acct-test"));
+    assert!(win
+        .set
+        .iter()
+        .any(|(k, v)| k == "USERPROFILE" && v == "/tmp/agy-acct-test"));
+    assert!(win
+        .set
+        .iter()
+        .any(|(k, v)| k == "APPDATA" && v.contains("Roaming")));
+    assert!(win
+        .set
+        .iter()
+        .any(|(k, v)| k == "LOCALAPPDATA" && v.contains("Local")));
 }
 
 #[test]
@@ -570,7 +597,11 @@ fn isolated_account_links_host_agents_skills_and_delete_preserves_host() {
     let host_skill = home.join(".agents/skills/multicc-browser");
     fs::create_dir_all(&host_skill).unwrap();
     let skill_md = host_skill.join("SKILL.md");
-    fs::write(&skill_md, "---\nname: multicc-browser\ndescription: test\n---\n").unwrap();
+    fs::write(
+        &skill_md,
+        "---\nname: multicc-browser\ndescription: test\n---\n",
+    )
+    .unwrap();
 
     // 1. 新建隔离账号时自动软链宿主 ~/.agents/skills。
     let created = create_account(&home, "技能账号", "created").unwrap();

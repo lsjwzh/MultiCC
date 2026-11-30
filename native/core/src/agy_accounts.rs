@@ -528,29 +528,35 @@ fn status_of(target_home: &Path, meta: Option<&Value>, is_account_dir: bool) -> 
         .is_some_and(|at| at > 0);
     // agy records the chosen OAuth method here during sign-in; its presence
     // plus a live keychain item means this HOME really signed in on this Mac.
-    let auth_method = provider_store::read(
-        &gemini.join("antigravity-cli/cache/acp-auth-state.json"),
-    )
-    .ok()
-    .flatten()
-    .and_then(|value| value.get("methodId").and_then(Value::as_str).map(str::to_owned))
-    .is_some_and(|method| !method.is_empty());
+    let auth_method =
+        provider_store::read(&gemini.join("antigravity-cli/cache/acp-auth-state.json"))
+            .ok()
+            .flatten()
+            .and_then(|value| {
+                value
+                    .get("methodId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .is_some_and(|method| !method.is_empty());
     let has_win_snapshot = is_account_dir && win_cred::has_snapshot(target_home);
     let has_win_local = !is_account_dir
         && !has_token
         && (email.is_some() || auth_method)
         && win_cred::active_slot_present();
     let isolated_kc = is_account_dir && has_isolated_macos_keychain(target_home);
-    let isolated_keychain = !has_token
-        && isolated_kc
-        && keychain_credential_present(target_home);
+    let isolated_keychain = !has_token && isolated_kc && keychain_credential_present(target_home);
     let shared_keychain = !has_token
         && !isolated_kc
         && !verified
         && (email.is_some() || auth_method)
         && keychain_credential_present(target_home);
-    let logged_in =
-        has_token || has_win_snapshot || has_win_local || isolated_keychain || verified || shared_keychain;
+    let logged_in = has_token
+        || has_win_snapshot
+        || has_win_local
+        || isolated_keychain
+        || verified
+        || shared_keychain;
     let credential = if has_token {
         Some("oauth_creds")
     } else if has_win_snapshot || has_win_local {
@@ -592,11 +598,7 @@ pub fn local_status(home: &Path) -> Value {
 /// status read trusts the credential-backed login even without `oauth_creds.json`.
 /// On Windows, also captures the newly written Credential Manager slot into
 /// this account's DPAPI-encrypted snapshot.
-pub fn mark_login_verified(
-    home: &Path,
-    id: &str,
-    email: Option<&str>,
-) -> Result<(), String> {
+pub fn mark_login_verified(home: &Path, id: &str, email: Option<&str>) -> Result<(), String> {
     let id = id.trim();
     let Some(path) = meta_file(home, id) else {
         return Err("invalid account id".to_owned());
@@ -1038,15 +1040,17 @@ pub fn import_account_with_source(
             .get("email")
             .and_then(Value::as_str)
             .filter(|mail| !mail.is_empty())
-            .or_else(|| local.get("email").and_then(Value::as_str).filter(|mail| !mail.is_empty()))
+            .or_else(|| {
+                local
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .filter(|mail| !mail.is_empty())
+            })
             .unwrap_or("");
         let resolved_label = if label.trim().is_empty() && !email.is_empty() {
             clean_label(email)
         } else {
-            record["label"]
-                .as_str()
-                .unwrap_or(DEFAULT_LABEL)
-                .to_owned()
+            record["label"].as_str().unwrap_or(DEFAULT_LABEL).to_owned()
         };
         let mut updated = json!({
             "id": id,
@@ -1063,11 +1067,8 @@ pub fn import_account_with_source(
         if shared_keychain {
             updated["sharedKeychain"] = json!(true);
         }
-        state_file::write_json_atomic(
-            &meta_file(home, &id).ok_or("invalid account id")?,
-            &updated,
-        )
-        .map_err(|err| err.to_string())?;
+        state_file::write_json_atomic(&meta_file(home, &id).ok_or("invalid account id")?, &updated)
+            .map_err(|err| err.to_string())?;
         Ok::<Value, String>(updated)
     })();
     // A half-copied home would look like a usable account, so roll it back.

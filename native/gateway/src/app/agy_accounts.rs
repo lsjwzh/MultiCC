@@ -635,7 +635,9 @@ pub async fn handle(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> 
         Route::ImportPost => match store::import_account_with_source(
             &home,
             &label(),
-            body.get("source").and_then(Value::as_str).unwrap_or("import"),
+            body.get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("import"),
         ) {
             Ok(created) => {
                 invalidate_spawn_caches().await;

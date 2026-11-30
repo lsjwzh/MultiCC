@@ -141,11 +141,7 @@ pub fn login_terminal_directory(
 }
 
 #[napi]
-pub fn login_terminal_record(
-    env: Env,
-    cli: String,
-    dir: Unknown<'_>,
-) -> Result<sys::napi_value> {
+pub fn login_terminal_record(env: Env, cli: String, dir: Unknown<'_>) -> Result<sys::napi_value> {
     let dir = L::new(&env, dir);
     let (id, label, source) = match cli.as_str() {
         "commandcode" => (

@@ -101,7 +101,10 @@ fn ensure<'a>(state: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
         let providers = keys(state.get(c"providers")?)?;
         providers.for_each(|provider| {
             let id = js_text(provider)?;
-            if id == "claude" || id == "agy" || cache_dir(state, skill, provider)?.join("SKILL.md").exists() {
+            if id == "claude"
+                || id == "agy"
+                || cache_dir(state, skill, provider)?.join("SKILL.md").exists()
+            {
                 return Ok(());
             }
             if let Some(files) = io(files::mechanical(&dir, &id))? {
