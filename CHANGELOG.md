@@ -2,6 +2,17 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.26.2 - Isolated browser extension re-attachment, egress plugin HOME forwarding, and Batch 27 Rust host consolidation (2026-11-30)
+
+- Improve isolated browser identity and egress proxy handling:
+  - Automatically re-attach configured local extensions (`extraExtensions`) when launching isolated browser identities in `chrome-proxy-launcher`.
+  - Forward the real user `$HOME` via `MULTICC_EGRESS_PLUGIN_HOME` to egress-plugin subprocesses when resolving egress proxies for isolated `agy` accounts while keeping `agy` itself isolated, and treat explicit `null` egress bindings from the UI as clearing the binding (`native/core/src/egress_plugin.rs`, `native/gateway/src/egress_runtime.rs`, `native/addon/src/cli_environment/accounts.rs`).
+
+- Complete Batch 27 backend host module migration into Rust (`multicc-core` and `multicc-addon`):
+  - Migrate orchestration host routes, session bundle export/restore, session lifecycle, session profile, auth runtime, chat history host, server restart route, skills, token usage, and update route directly into Rust, backed by hermetic batch-27 differential suites and gateway fixture readiness / fresh native module detection fixes (`scripts/build-rust-kernels.js`, `scripts/rust-source-cache.js`).
+
+- Re-audit the core release manifest (`503` core entries, `474` runner commands) to include the three new hermetic batch-27 session differential suites (`test-session-bundle-native-differential.js`, `test-session-lifecycle-native-differential.js`, `test-session-profile-native-differential.js`) and format native Rust crates.
+
 ## v2.26.1 - Reliable detached completion notices, Web/Flutter scroll fixes, non-blocking SakuraFrp checks, and final Rust host consolidation (2026-11-30)
 
 - Improve detached job completion and cross-machine orchestration reliability:
