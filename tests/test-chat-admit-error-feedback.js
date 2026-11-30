@@ -13,7 +13,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createChatTurnEngine, deliverAfterPendingMemory } = require('../src/chat/turn-engine-host');
+const { createChatTurnEngine, deliverAfterPendingMemory } = require('../src/chat/turn-engine-ports');
 const { createSessionNotices } = require('../src/native/binding').getSessionNotices();
 const { createQueuedTurnPreparation } = require('../src/chat/admission-progress');
 const { createTestChatHub } = require('./helpers/native-chat-hub');

@@ -37,12 +37,12 @@ connectAuthControl(globalThis.__gatewayAuthSecurity);
 process.stdin.on('end', () => process.exit(0)); process.stdin.resume();
 const app = express(); app.use(express.json());
 const policy = require(path.join(repo, 'src/native/binding')).getNetworkPolicy().resolveNetworkPolicy({ HOST: '0.0.0.0', PORT: '45123', MULTICC_ALLOW_REMOTE: '1' });
-require(path.join(repo, 'src/routes/host-read-host')).mountSystemHostRoute(app, {
+require(path.join(repo, 'src/native/binding')).hostReadRoutes.mountSystemHostRoute(app, {
  fs, path, rootDir: ${JSON.stringify(rootDir)}, networkInterfaces: () => (${JSON.stringify(INTERFACES)}),
  getPort: () => policy.port, getBindHost: () => policy.host, authRequired: () => true,
  uptimeSeconds: () => 8100, now: () => ${NOW}, gitRun: async () => ${JSON.stringify(TAGS)},
 });
-require(path.join(repo, 'src/routes/host-read-host')).mountScanHistoryHostRoute(app, {
+require(path.join(repo, 'src/native/binding')).hostReadRoutes.mountScanHistoryHostRoute(app, {
  scanHistory: { seq: 7, passes: ${JSON.stringify(PASSES)} }, maxPasses: 5,
 });
 app.get('/__health', (_req, res) => res.type('text/plain').send('ok'));

@@ -92,7 +92,7 @@ rustTest('缓存按内容失效，同一对象和同一 revision 的修改也可
   assert.deepEqual(await backend(board, '全文检索', { statuses: ['archived'] }), js.searchBoard(board, '全文检索', { statuses: ['archived'] }));
 });
 rustTest('HTTP 搜索等待原生结果，并将异步失败转换为 503', async () => {
-  const { createTaskSearchRoutes } = require('../src/routes/task-search');
+  const { createTaskSearchRoutes } = require('../src/native/binding').taskSearchRoutes;
   const board = taskBoard(10);
   const response = () => ({ statusCode: 200, status(n) { this.statusCode = n; return this; }, json(b) { this.body = b; return this; } });
   const res = response();

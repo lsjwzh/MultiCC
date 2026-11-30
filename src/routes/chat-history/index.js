@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const { createChatHistoryServiceWithOwner } = require('../../native/binding').chatHistoryService;
 const { getNative, getPublicSafety } = require('../../native/binding');
-const { buildHandoffCheckpoint: defaultCheckpoint } = require('../../cli-switch');
+const { buildHandoffCheckpoint: defaultCheckpoint } = require('../../native/binding').cliSwitchState;
 
 const DEFAULT_HISTORY_PAGE_SIZE = 5;
 const DEFAULT_HISTORY_LIMIT = 10000;

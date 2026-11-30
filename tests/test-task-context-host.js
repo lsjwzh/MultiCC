@@ -293,7 +293,7 @@ test('unattended arming rides the first message and later human input is reporte
 test('production wires task board and WebSocket chat to the same session ingress', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   const turnEngine = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'chat', 'turn-engine-host.js'),
+    path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'),
     'utf8',
   );
   assert.match(source,

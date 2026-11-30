@@ -378,7 +378,7 @@ function currentHostOptions(bag) {
   const board = require('../../src/native/binding').taskBoardRuntime
     .createTaskBoardRuntime(deps);
   bag.runtime = board;
-  const search = require('../../src/routes/task-search')
+  const search = require('../../src/native/binding').taskSearchRoutes
     .createTaskSearchRoutes({ getBoard: () => board.getBoard(), messages: deps.messages, logger: deps.logger });
   const graph = require('../../src/routes/task-graph')
     .createTaskGraphRoutes(deps.graph);

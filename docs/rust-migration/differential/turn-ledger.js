@@ -111,7 +111,7 @@ const { createAuthSecurity } = require(path.join(REPO, 'src/native/binding')).au
 const { connectAuthControl } = require(path.join(REPO, 'src/native/binding')).gatewayChild;
 const { createTurnLedger } = require(path.join(REPO, 'src/turn-ledger/ledger'));
 const { normalizeEnvelope } = require(path.join(REPO, 'src/native/binding')).getTurnLedgerContract();
-const { createTurnLedgerHost } = require(path.join(REPO, 'src/routes/host-read-host'));
+const { createTurnLedgerHost } = require(path.join(REPO, 'src/native/binding')).hostReadRoutes;
 globalThis.__gatewayAuthSecurity = createAuthSecurity({ secret: process.env.ACCESS_TOKEN });
 connectAuthControl(globalThis.__gatewayAuthSecurity);
 process.stdin.on('end', () => process.exit(0));

@@ -3,6 +3,7 @@ mod admission_finish;
 mod claim;
 pub(crate) mod events;
 mod execution;
+mod driver;
 mod invocation;
 mod persistence;
 mod preflight;

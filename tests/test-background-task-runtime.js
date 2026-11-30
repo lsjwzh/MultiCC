@@ -120,17 +120,14 @@ async function test(name, fn) {
     const root = path.join(__dirname, '..');
     const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
     const source = fs.readFileSync(path.join(root, 'src/chat/background-task-runtime.js'), 'utf8');
-    const turnEngine = fs.readFileSync(path.join(root, 'src/chat/turn-engine-host.js'), 'utf8');
-    // shutdown/lifecycle 已抽到 src/host-lifecycle.js（bea1d0d），stopAll 的调用点
-    // 随之迁移——按合并文本校验，与其他跨模块治理守卫一致。
-    const lifecycle = fs.existsSync(path.join(root, 'src/host-lifecycle.js'))
-      ? fs.readFileSync(path.join(root, 'src/host-lifecycle.js'), 'utf8') : '';
+    const turnEngine = fs.readFileSync(path.join(root, 'src/chat/turn-engine-ports.js'), 'utf8');
+    const lifecycle = fs.readFileSync(path.join(root, 'native/addon/src/lifecycle/close.rs'), 'utf8');
     assert.match(server, /createBackgroundTaskRuntime\s*\(\s*\{/);
     const stream = fs.readFileSync(path.join(root, 'native/addon/src/turn_engine/streaming/backend.rs'), 'utf8');
     assert.match(stream, /c"getBackgroundTaskRuntime"[\s\S]{0,200}c"handleEvent"/);
     assert.match(turnEngine, /getBackgroundTaskRuntime\(\)\.markTaskOutputAwaiting\(/);
     assert.match(server, /backgroundTaskRuntime\.stopSession\(/);
-    assert.match(server + lifecycle, /backgroundTaskRuntime\.stopAll\(/);
+    assert.match(lifecycle, /let background = runtime\(s, c"backgroundTaskRuntime"\)[\s\S]*call\(background, c"stopAll"/);
     // SDK 0.3.289 control channel: the host must keep wiring both so a lane that
     // has it gets the authoritative output / precise stop, and every other lane
     // still falls back (the runtime treats them as optional by design).

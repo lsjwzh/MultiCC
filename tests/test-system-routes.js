@@ -22,9 +22,9 @@ const {
   createIosOtaInfoHandler,
   mountSystemHostRoutes,
   mountApkDownload,
-} = require('../src/routes/release-history-host');
-const { mountSystemHostRoute, SYSTEM_PATH: HOST_PATH } = require('../src/routes/host-read-host');
-const { createApkDistribution } = require('../src/apk-distribution');
+} = require('../src/native/binding').releaseHistoryHost;
+const { mountSystemHostRoute, SYSTEM_PATH: HOST_PATH } = require('../src/native/binding').hostReadRoutes;
+const { createApkDistribution } = require('../src/native/binding').apkDistribution;
 
 function captureResponse(handler, req = {}) {
   let status = 200;
@@ -450,8 +450,8 @@ test('every release-asset route mounts on the release-history host port, none on
   // server.js 不再把它挂到真实 app 上。
   const serverEntry = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   assert.doesNotMatch(serverEntry, /mountApkDownload/);
-  const hostSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'release-history-host.js'), 'utf8');
-  assert.match(hostSource, /'apk-download': \{ method: 'GET', path: '\/multicc\.apk', params: \[\] \}/);
+  const { OPS } = require('../src/native/binding').releaseHistoryHost;
+  assert.deepEqual(OPS['apk-download'], { method: 'GET', path: '/multicc.apk', params: [] });
 
   // 捕获应用（release-history 宿主端口）：其余三条 + ios-udid 的三条。
   paths.length = 0;
@@ -474,7 +474,10 @@ test('every release-asset route mounts on the release-history host port, none on
   assert.doesNotMatch(serverSource, /mountSystemHostRoutes\(app/);
   assert.doesNotMatch(serverSource, /mountApkDownload\(app/);
   const hostOpsSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'host-ops-host.js'), 'utf8');
-  assert.doesNotMatch(hostSource, /createDeveloperToolsRoutes|createMacosPrivacyRoutes|createOpsTerminalRoutes/);
+  assert.deepEqual(Object.values(OPS).map(op => op.path).sort(), [
+    ...paths.map(([, route]) => route), '/multicc.apk',
+    '/api/sessions/:id/messages/:msgId', '/api/sessions/:id/context-level',
+  ].sort());
   for (const factory of ['createDeveloperToolsRoutes', 'createMacosPrivacyRoutes', 'createOpsTerminalRoutes']) {
     assert.match(hostOpsSource, new RegExp(factory));
   }

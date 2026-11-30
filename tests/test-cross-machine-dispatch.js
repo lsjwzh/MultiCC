@@ -16,8 +16,8 @@ const express = require('express');
 
 const { getNative, orchestrationHost } = require('../src/native/binding');
 const { createProductionQuestionHost } = require('../src/session-work');
-const { createRouterToolRuntime } = require('../src/router-tool-runtime');
-const { createOrchestrationRoutes } = require('../src/routes/orchestration');
+const { createRouterToolRuntime } = require('../src/native/binding').routerToolRuntime;
+const { createOrchestrationRoutes } = require('../src/routes/orchestration-host');
 const { createOrchestrationHost } = require('../src/routes/orchestration-host');
 
 function tempRoot(prefix) {
@@ -667,7 +667,7 @@ test('task-shell dispatchFromSession preserves remoteMaster through reserveRecei
 });
 
 test('cross-machine receipts/pending filters acked receipts using full operation record even when refs omit ack fields', async () => {
-  const { createOrchestrationRoutes } = require('../src/routes/orchestration');
+  const { createOrchestrationRoutes } = require('../src/routes/orchestration-host');
   const handlers = new Map();
   const app = {
     get(p, fn) { handlers.set(`GET ${p}`, fn); },

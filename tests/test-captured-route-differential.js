@@ -5,8 +5,8 @@ const test = require('node:test');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const account = require('../src/routes/account-routes-host');
-const read = require('../src/routes/host-read-host');
+const account = require('../src/native/binding').accountRoutesHost;
+const read = require('../src/native/binding').hostReadRoutes;
 const frozen = file => require('./helpers/frozen-file-batch10/' + file);
 
 function app(queryParser) {
@@ -121,7 +121,7 @@ test('CLI key 账户与冻结入口的保存错误及先释放后删除顺序一
 });
 
 test('工作区概览与冻结入口的分类、审计顺序、上限和引用一致', async () => {
-  const current = require('../src/routes/share-machines-host');
+  const current = require('../src/native/binding').shareMachinesHost;
   await compare(frozen('workspaces'), current, api => {
     const entries = [{ path: 'file' }];
     const records = Array.from({ length: 30 }, (_, i) => ({ id: i, kind: 'chat', dirId: 'd',

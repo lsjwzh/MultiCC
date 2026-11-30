@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { execFileSync } = require('node:child_process');
-const { mountZcodeAuthRoutes } = require('../src/routes/zcode-auth');
+const { mountZcodeAuthRoutes } = require('../src/native/binding').cliAuthRoutes;
 
 const BINDING = require.resolve('../src/native/binding');
 

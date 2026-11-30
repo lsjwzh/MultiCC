@@ -844,7 +844,7 @@ process.stdin.resume();
 const express = require(require.resolve('express', { paths: [REPO] }));
 const { buildDeps, asyncHandlerFrom } =
   require(path.join(REPO, 'tests/helpers/session-git-scripted-world'));
-const { createSessionGitRuntime } = require(path.join(REPO, 'src/routes/session-git'));
+const { createSessionGitRuntime } = require(path.join(REPO, 'src/native/binding')).sessionGitRuntime;
 
 const worldPath = process.env.STUB_WORLD;
 const effectsPath = process.env.STUB_EFFECTS;

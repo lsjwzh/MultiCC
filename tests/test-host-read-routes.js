@@ -14,7 +14,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { createHostReadHost, mountHostReadHostRoute, HOST_PATH } = require('../src/routes/host-read-host');
+const { createHostReadHost, mountHostReadHostRoute, HOST_PATH } = require('../src/native/binding').hostReadRoutes;
 const { resolveNotifySettingsUpdates } = require('../src/native/binding').getNative();
 
 function createDeps(overrides = {}) {

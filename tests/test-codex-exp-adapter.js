@@ -8,10 +8,10 @@ const { spawnSync } = require('node:child_process');
 const test = require('node:test');
 const { createAdapterCompletion } = require('../src/cli-adapters/completion');
 const { addUsage, appServerUsage, createCodexExpAdapter, isReconnectProgress, requestUserInputEvent } = require('../src/native/binding').codexAppAdapter;
-const { appendAdapterAssistantText } = require('../src/chat/turn-engine-host');
+const { appendAdapterAssistantText } = require('../src/chat/turn-engine-ports');
 const createSessionRecordFactory = deps => require('../src/native/binding').getNative().sessionCreateRecordFactory(deps, require('node:path'));
 const { isResidentSession } = require('../src/cli/cli-capability');
-const { SUPPORTED_CHAT_CLIS } = require('../src/cli-switch');
+const { SUPPORTED_CHAT_CLIS } = require('../src/native/binding').cliSwitchState;
 
 function envelope({ first = true, threadId = null } = {}) {
   return {

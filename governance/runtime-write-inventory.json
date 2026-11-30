@@ -36,8 +36,8 @@
       "migrationStrategy": "Create a gateway workspace port and relocate only after active-session detection plus worktree/CLI resume tests exist.",
       "sources": [
         {
-          "file": "src/session/hibernation.js",
-          "anchor": "case 'gateway': return session.cwd || path.join(homeDir(), '.multicc', 'gateway');"
+          "file": "native/addon/src/hibernation_runtime/policy.rs",
+          "anchor": "text(ports, \".multicc\")?"
         },
         {
           "file": "native/gateway/src/ws_chat_native/store.rs",
@@ -420,8 +420,16 @@
       "migrationStrategy": "Continue treating provider skill roots as explicit external ports; cache-only state may move separately after installed-copy compatibility is tested.",
       "sources": [
         {
-          "file": "src/skill-converter.js",
-          "anchor": "const AGENTS_ROOT = path.join(os.homedir(), '.agents', 'skills');"
+          "file": "native/addon/src/skill_converter/mod.rs",
+          "anchor": "let agents = as_path(ports, &home.join(\".agents/skills\"))?;"
+        },
+        {
+          "file": "native/addon/src/skill_converter/storage.rs",
+          "anchor": "io(fs::write(cache.join(\".converter-version\"), \"1\"))?;"
+        },
+        {
+          "file": "native/core/src/skill_converter/files.rs",
+          "anchor": "fs::write(dest.join(\"SKILL.md\"), text)"
         }
       ]
     },

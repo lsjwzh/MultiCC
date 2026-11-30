@@ -16,8 +16,9 @@
 // The Node side mounts the frozen retired modules (tests/helpers/
 // legacy-release-history-routes/, never `git show` at run time) in the order the
 // retired server mounted them, behind the real public-session guard. The Rust
-// front door calls its host port (/api/__host/release-history); the stub child
-// mounts the live src/routes/release-history-host.js over the SAME world
+// front door calls its host port (/api/__host/release-history) for assets,
+// deletes and context level. History pages read the transcript in the gateway.
+// The stub child mounts the live release-history host over the same world
 // (buildWorld below, shared by both sides through this file).
 //
 // Three things make this group different from the others:
@@ -140,7 +141,8 @@ function historyRepository(repo, dataDir) {
 
 function buildWorld({ repo, dataRoot, rootDir, work, side, createChatHistoryRuntime, createIosUdid }) {
   const R = rel => require(path.join(repo, rel));
-  const { createApkDistribution } = R('src/apk-distribution');
+  const { createApkDistribution } = side === 'node'
+    ? R('tests/helpers/frozen-apk-distribution.cjs') : R('src/native/binding').apkDistribution;
   const { createIosOta } = R('src/ios-ota');
   const proj = projectDir(work);
   const persistedSessions = new Map([
@@ -213,8 +215,8 @@ const net = require('node:net'); const http = require('node:http'); const path =
 const repo = ${JSON.stringify(repo)};
 const express = require(require.resolve('express', { paths: [repo] }));
 const { buildWorld } = require(${JSON.stringify(__filename)});
-const { createReleaseHistoryHost } = require(path.join(repo, 'src/routes/release-history-host'));
-const { mountApkDownload } = require(path.join(repo, 'src/routes/release-history-host'));
+const { createReleaseHistoryHost } = require(path.join(repo, 'src/native/binding')).releaseHistoryHost;
+const { mountApkDownload } = require(path.join(repo, 'src/native/binding')).releaseHistoryHost;
 const { createAuthSecurity } = require(path.join(repo, 'src/native/binding')).authSecurity;
 const { connectAuthControl } = require(path.join(repo, 'src/native/binding')).gatewayChild;
 globalThis.__gatewayAuthSecurity = createAuthSecurity({ secret: process.env.ACCESS_TOKEN });
@@ -351,6 +353,25 @@ function add(name, request, hooks = {}) {
   }]);
 }
 
+// Compare known contract changes against both wire representations, including
+// the ETag and length of the GET representation for a bodyless HEAD.
+function exactJson(status, value, head = false) {
+  const body = JSON.stringify(value);
+  const length = Buffer.byteLength(body);
+  const hash = require('node:crypto').createHash('sha1').update(body).digest('base64').slice(0, 27);
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'x-multicc-api-version': 'v1',
+    'x-multicc-request-id': HDR['X-Request-Id'],
+    'x-correlation-id': HDR['X-Request-Id'],
+    'x-powered-by': 'Express',
+    'content-length': String(length),
+    etag: `W/"${length.toString(16)}-${hash}"`,
+  };
+  if (!head) headers.vary = 'Accept-Encoding';
+  return view => require('node:util').isDeepStrictEqual(view, { status, headers, body: head ? '' : body });
+}
+
 function corpus(ctx) {
   HTTPS = { ...NO_COOKIE_HTTPS, Cookie: `multicc_auth=${ctx.cookie}` };
   const get = (url, headers = HDR) => ({ method: 'GET', url, headers });
@@ -482,27 +503,49 @@ function corpus(ctx) {
   add('external delete is gated', () => del('/api/sessions/s1/messages/m3', EXT));
   add('external context-level is gated', () => get('/api/sessions/s1/context-level', EXT));
   // ── chat history reads ────────────────────────────────────────────────────
-  add('history default page', () => get('/api/sessions/s1/history'));
-  add('HEAD history', () => head('/api/sessions/s1/history'));
-  add('history with a limit', () => get('/api/sessions/s1/history?limit=3'));
-  add('history before a message', () => get('/api/sessions/s1/history?before=m8&limit=2'));
-  add('history around a message', () => get('/api/sessions/s1/history?around=m6&limit=3'));
-  add('history around an unknown message', () => get('/api/sessions/s1/history?around=zzz'));
-  add('history archive scope', () => get('/api/sessions/s1/history?historyScope=archive&limit=20'));
-  add('history unknown scope', () => get('/api/sessions/s1/history?historyScope=other'));
-  add('history with a bad limit', () => get('/api/sessions/s1/history?limit=abc'));
-  add('history with a zero limit', () => get('/api/sessions/s1/history?limit=0'));
-  add('history with a negative limit', () => get('/api/sessions/s1/history?limit=-4'));
-  add('history with a repeated limit', () => get('/api/sessions/s1/history?limit=1&limit=2'));
-  add('history with an empty limit', () => get('/api/sessions/s1/history?limit='));
-  add('history of an empty session', () => get('/api/sessions/empty/history'));
+  // The frozen Express handler predates the gateway's messageKey and before
+  // cursor (f0d4b6e9). Pin every message and pagination flag on both sides.
+  const all = messages();
+  const latest = all.slice(-5);
+  function page(name, url, rows, hasMore, { legacyRows = rows, around = {}, headOnly = false } = {}) {
+    const legacy = { messages: legacyRows, hasMore, ...around };
+    const current = {
+      ...around, hasMore, before: hasMore ? rows[0].id : null,
+      messages: rows.map(row => ({ ...row, messageKey: row.id })),
+    };
+    add(name, () => headOnly ? head(url) : get(url), { expectedDifference: {
+      node: exactJson(200, legacy, headOnly), rust: exactJson(200, current, headOnly),
+    } });
+  }
+  page('history default page', '/api/sessions/s1/history', latest, true);
+  page('HEAD history', '/api/sessions/s1/history', latest, true, { headOnly: true });
+  page('history with a limit', '/api/sessions/s1/history?limit=3', all.slice(-3), true);
+  page('history before a message', '/api/sessions/s1/history?before=m8&limit=2', all.slice(5, 7), true);
+  page('history around a message', '/api/sessions/s1/history?around=m6&limit=3', all.slice(4, 7), true,
+    { around: { found: true, hasNewer: true } });
+  page('history around an unknown message', '/api/sessions/s1/history?around=zzz', [], false,
+    { around: { found: false, hasNewer: false } });
+  page('history archive scope', '/api/sessions/s1/history?historyScope=archive&limit=20', all, false);
+  page('history unknown scope', '/api/sessions/s1/history?historyScope=other', latest, true);
+  page('history with a bad limit', '/api/sessions/s1/history?limit=abc', latest, true);
+  page('history with a zero limit', '/api/sessions/s1/history?limit=0', latest, true);
+  page('history with a negative limit', '/api/sessions/s1/history?limit=-4', all.slice(-1), true);
+  // Express parseInt(['1', '2']) took 1. The gateway defaults a non-scalar limit.
+  page('history with a repeated limit', '/api/sessions/s1/history?limit=1&limit=2', latest, true,
+    { legacyRows: all.slice(-1) });
+  page('history with an empty limit', '/api/sessions/s1/history?limit=', latest, true);
+  page('history of an empty session', '/api/sessions/empty/history', [], false);
   add('history of an unknown session', () => get('/api/sessions/ghost/history'));
   add('history of an internal slot', () => get('/api/sessions/internal1/history'));
-  add('history with an encoded slash in the id', () => get('/api/sessions/a%2Fb/history'));
+  page('history with an encoded slash in the id', '/api/sessions/a%2Fb/history', [], false);
   add('history with a bad escape in the id', () => get('/api/sessions/%E0%A4%A/history'));
-  add('history with a trailing slash', () => get('/api/sessions/s1/history/'));
-  add('history with mixed case', () => get('/api/Sessions/s1/History'));
-  add('history of an unreadable transcript', () => get('/api/sessions/bad/history'));
+  page('history with a trailing slash', '/api/sessions/s1/history/', latest, true);
+  page('history with mixed case', '/api/Sessions/s1/History', latest, true);
+  add('history of an unreadable transcript', () => get('/api/sessions/bad/history'), { expectedDifference: {
+    node: exactJson(500, { ok: false, error: 'internal_error', code: 'internal_error', apiVersion: 'v1',
+      requestId: HDR['X-Request-Id'], correlationId: HDR['X-Request-Id'] }),
+    rust: exactJson(500, { error: 'chat history load failed' }),
+  } });
   // ── context level ─────────────────────────────────────────────────────────
   add('context-level of a claude session', () => get('/api/sessions/s1/context-level'));
   add('HEAD context-level', () => head('/api/sessions/s1/context-level'));
@@ -516,9 +559,9 @@ function corpus(ctx) {
   add('context-level of an internal slot', () => get('/api/sessions/internal1/context-level'));
   add('context-level with a bad escape in the id', () => get('/api/sessions/%E0%A4%A/context-level'));
   // ── message delete (a real write) ─────────────────────────────────────────
-  add('history before the delete', () => get('/api/sessions/s1/history?limit=20'));
+  page('history before the delete', '/api/sessions/s1/history?limit=20', all, false);
   add('delete a message', () => del('/api/sessions/s1/messages/m12'));
-  add('history after the delete', () => get('/api/sessions/s1/history?limit=20'));
+  page('history after the delete', '/api/sessions/s1/history?limit=20', all.slice(0, -1), false);
   add('delete the same message again', () => del('/api/sessions/s1/messages/m12'));
   add('delete from an unknown session', () => del('/api/sessions/ghost/messages/m1'));
   add('delete from an internal slot', () => del('/api/sessions/internal1/messages/m1'));
@@ -528,7 +571,7 @@ function corpus(ctx) {
   add('delete with a trailing slash', () => del('/api/sessions/s1/messages/m9/'));
   add('delete from an unreadable transcript', () => del('/api/sessions/bad/messages/m1'));
   add('delete by GET is not a route', () => get('/api/sessions/s1/messages/m1'));
-  add('history after every delete', () => get('/api/sessions/s1/history?limit=20&historyScope=archive'));
+  page('history after every delete', '/api/sessions/s1/history?limit=20&historyScope=archive', all, false);
   add('history by DELETE is not a route', () => del('/api/sessions/s1/history'));
   // ── the root ──────────────────────────────────────────────────────────────
   add('root redirects to air', () => get('/'));
@@ -554,13 +597,15 @@ function corpus(ctx) {
   add('OPTIONS history of an internal slot', () => options('/api/sessions/internal1/history'));
   add('OPTIONS delete of an internal slot', () => options('/api/sessions/internal1/messages/m1'));
   add('OPTIONS history with a bad escape', () => options('/api/sessions/%E0%A4%A/history'));
-  // ── the one documented difference: the front door cannot reach its host ───
+  // A failed host port affects the two host-backed reads. The transcript page remains available.
   const down = {
     node: view => view.status === 200,
     rust: view => view.status === 503 && view.body.includes('rust_backend_unavailable'),
   };
   add('apk-info with the host unreachable', () => get('/api/apk-info?down=1'), { expectedDifference: down });
-  add('history with the host unreachable', () => get('/api/sessions/s1/history?down=1'), { expectedDifference: down });
+  add('context-level with the host unreachable', () => get('/api/sessions/s1/context-level?down=1'), { expectedDifference: down });
+  const visible = all.filter(row => !['m12', 'm10', 'm9'].includes(row.id));
+  page('history with the host unreachable', '/api/sessions/s1/history?down=1', visible.slice(-5), true);
   // ── last: fill the token table so the 429 branch is reached ───────────────
   add('profile once the token table is full', {}, {
     async send(side) {
@@ -698,7 +743,7 @@ function finalize({ views, nodeData, gwData, work }) {
   expect('history around an unknown message', 200, '"found":false');
   expect('history of an unknown session', 404, '"error":"session not found"');
   expect('history with a bad escape in the id', 400, '"code":"request_error"');
-  expect('history of an unreadable transcript', 500, 'internal_error');
+  expect('history of an unreadable transcript', 500);
   expect('context-level of a claude session', 200, '"cli":"claude"');
   expect('context-level with a plan', 200, '"plan"');
   expect('context-level of a codex session', 200, 'cli-not-claude');
@@ -820,8 +865,8 @@ function finalize({ views, nodeData, gwData, work }) {
     });
   }
 
-  // The documented difference: only the Rust side may 503.
-  for (const name of ['apk-info with the host unreachable', 'history with the host unreachable']) {
+  // Both host-backed reads must exercise the front door's 503 response.
+  for (const name of ['apk-info with the host unreachable', 'context-level with the host unreachable']) {
     const view = byName.get(name);
     if (!view || view.node.status !== 200 || view.rust.status !== 503 || !view.rust.body.includes('rust_backend_unavailable')) {
       problems.push(`coverage: the 503 branch (${name}) was not exercised`);

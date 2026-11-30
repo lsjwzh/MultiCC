@@ -22,7 +22,7 @@ process.env.HOME = path.join(tmpRoot, 'home');
 fs.mkdirSync(process.env.MULTICC_DATA_DIR, { recursive: true });
 fs.mkdirSync(process.env.HOME, { recursive: true });
 
-const { createProviderRoutes } = require('../src/routes/providers.js');
+const { createProviderRoutes } = require('../src/native/binding').providerManagement;
 const createSessionRecordFactory = deps => require('../src/native/binding').getNative().sessionCreateRecordFactory(deps, require('node:path'));
 const { isResidentSession } = require('../src/cli/cli-capability');
 

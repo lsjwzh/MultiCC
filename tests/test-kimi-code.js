@@ -19,12 +19,12 @@ delete process.env.KIMI_CODE_HOME;
 
 const providers = require('../src/native/binding').providersHost;
 const kimiAuth = require('../src/native/binding').kimiAuth;
-const { mountKimiAuthRoutes } = require('../src/routes/kimi-auth');
+const { mountKimiAuthRoutes } = require('../src/native/binding').cliAuthRoutes;
 
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 test('registration chain exposes kimi across every integration point', () => {
-  const { SUPPORTED_CHAT_CLIS } = require('../src/cli-switch');
+  const { SUPPORTED_CHAT_CLIS } = require('../src/native/binding').cliSwitchState;
   assert.equal(SUPPORTED_CHAT_CLIS.includes('kimi'), true);
 
   const { SUPPORTED_CLIS } = require('../src/native/binding').getSessionDto();

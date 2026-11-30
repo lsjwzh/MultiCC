@@ -223,7 +223,7 @@ const app = express();
 app.use(express.json({ limit: '2mb' }));
 const { mountProvidersHostRoute } = require(path.join(REPO, 'src/routes/providers-host'));
 mountProvidersHostRoute(app, stubProviders());
-const { mountSecretsVaultHostRoute } = require(path.join(REPO, 'src/routes/secrets-vault-host'));
+const { mountSecretsVaultHostRoute } = require(path.join(REPO, 'src/native/binding')).vaultRoutesHost;
 mountSecretsVaultHostRoute(app, {
   vault: {
     reveal(name, options) {

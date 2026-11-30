@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
-const { createProviderRoutes } = require('../src/routes/providers');
+const { createProviderRoutes } = require('../src/native/binding').providerManagement;
 const { HOST_PATH } = require('../src/routes/providers-host');
 
 function createApp() {
@@ -950,7 +950,7 @@ test('the host port cannot reach CPR lifecycle or CC-Switch write APIs', () => {
   return host(harness.app, { op: 'defaultsGet' }).then(() => {
     assert.equal(forbiddenRuntimeRead, false);
 
-    const providerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'providers.js'), 'utf8');
+    const providerSource = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'provider_management.rs'), 'utf8');
     const hostSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'providers-host.js'), 'utf8');
     assert.match(hostSource, /providers\.importFromCcSwitch\(\)/);
     for (const source of [providerSource, hostSource]) {

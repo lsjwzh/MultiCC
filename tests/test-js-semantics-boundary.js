@@ -20,7 +20,7 @@ const {
 } = require('../src/native/binding').usageObserved;
 const {
   messageText, buildHandoffCheckpoint, renderHandoffPrompt,
-} = require('../src/cli-switch');
+} = require('../src/native/binding').cliSwitchState;
 const { redactText, clipText } = require('../src/native/binding').getEventPolicy().envelope;
 const { clipTokens, selectContext } = require('../src/native/binding').getContextSelection();
 

@@ -97,7 +97,7 @@ const {
   clearAllNativeCliStates,
   buildHandoffCheckpoint,
   renderHandoffPrompt,
-} = require('./src/cli-switch');
+} = nativeBinding.cliSwitchState;
 const CLIENT_CHAT_CLIS = Object.freeze(SUPPORTED_CHAT_CLIS.filter(cli => !isAlias(cli)));
 // MULTICC_DATA_DIR owns state; stores use atomic writes.
 const stateStore = require('./src/native/binding').stateStore;
@@ -107,46 +107,46 @@ const { createChatSessions, createChatReplayRuntime } = nativeBinding.chatSessio
 const { createDirectoryTable } = nativeBinding.directoryRecords;
 const mountPublicSessionAccessGuard = (app, options) =>
   require('./src/native/binding').getNative().sessionPublicAccessApi().mountPublicSessionAccessGuard(app, options);
-const { initializeSessionWorktrees, resolveSessionCwd } = require('./src/session/hibernation');
+const { initializeSessionWorktrees, resolveSessionCwd } = nativeBinding.sessionHibernation;
 const { createOrchestrationRuntime } = require('./src/native/binding').orchestrationHost;
-const { createRouterToolHost } = require('./src/router-tool-host'); const { createSecretTools } = require('./src/secret-tools'); const { createOfficialImageBridgeRuntime } = nativeBinding.officialImageBridgeRuntime;
-const { createHostLifecycle } = require('./src/host-lifecycle');
-const { createLanDiscoveryRuntime } = require('./src/lan-discovery');
+const { createRouterToolHost } = nativeBinding.routerToolHost; const { createSecretTools } = nativeBinding.secretTools; const { createOfficialImageBridgeRuntime } = nativeBinding.officialImageBridgeRuntime;
+const { createHostLifecycle } = nativeBinding.lifecycle;
+const { createLanDiscoveryRuntime } = nativeBinding.lifecycle;
 const gatewayChild = nativeBinding.gatewayChild; gatewayChild.watchGatewayLifeline(); // behind the Rust front door: exit when it is gone
 const { requestIdMiddleware, safeErrorHandler, asyncHandler } = require('./src/native/binding').httpErrors;
-const { createMemoModule } = require('./src/memo');
-const { createReleaseHistoryHost } = require('./src/routes/release-history-host');
-const { createApkDistribution } = require('./src/apk-distribution');
-const { mountSystemHostRoute, mountProviderRelayHostRoute, mountHostReadHostRoute, mountScanHistoryHostRoute, mountTurnLedgerHostRoute, mountAgentResourcesHostRoute, mountTokenUsageHostRoute } = require('./src/routes/host-read-host');
+const { createMemoModule } = nativeBinding.memoRuntime;
+const { createReleaseHistoryHost } = nativeBinding.releaseHistoryHost;
+const { createApkDistribution } = nativeBinding.apkDistribution;
+const { mountSystemHostRoute, mountProviderRelayHostRoute, mountHostReadHostRoute, mountScanHistoryHostRoute, mountTurnLedgerHostRoute, mountAgentResourcesHostRoute, mountTokenUsageHostRoute } = nativeBinding.hostReadRoutes;
 const { mountPushHostRoute } = require('./src/native/binding').signalPorts.pushHost;
-const { createVoiceHost } = require('./src/voice/host');
-const { mountAuxGoalRoutes } = require('./src/routes/aux-goal');
-const { createTaskBoardRuntime } = require('./src/native/binding').taskBoardRuntime; const { createTaskSearchRoutes } = require('./src/routes/task-search'); const { getSharedSearchRuntime } = require('./src/search/runtime');
-const { createCommanderMigrationState } = require('./src/commander-migration');
-const { mountFileTransferHostRoute } = require('./src/routes/file-transfer-host');
-const { createSkillSyncRuntime } = require('./src/skill-sync');
-const skillConverter = require('./src/skill-converter');
-const { createProviderRoutes } = require('./src/routes/providers'); const { createProviderRelayShareStore } = nativeBinding.relayShares;
+const { createVoiceHost } = nativeBinding.voiceHost;
+const { mountAuxGoalRoutes } = nativeBinding.auxGoalHost;
+const { createTaskBoardRuntime } = require('./src/native/binding').taskBoardRuntime; const { createTaskSearchRoutes } = nativeBinding.taskSearchRoutes; const { getSharedSearchRuntime } = nativeBinding.searchRuntime;
+const { createCommanderMigrationState } = nativeBinding.commanderMigration;
+const { mountFileTransferHostRoute } = nativeBinding.fileTransferHost;
+const { createSkillSyncRuntime } = nativeBinding.skillSyncRuntime;
+const skillConverter = nativeBinding.skillConverter;
+const { createProviderRoutes } = nativeBinding.providerManagement; const { createProviderRelayShareStore } = nativeBinding.relayShares;
 const { mountModelCatalogsHostRoute } = require('./src/native/binding').modelCatalogsHost;
-const { createOfficialAccountStore, sanitizeLoginEnv, DEFAULT_ROOT: OFFICIAL_ACCOUNTS_ROOT } = require('./src/native/binding').officialAccounts; const { mountCodexAccountRoutes } = require('./src/routes/codex-accounts'); const { createCodexAccountRefreshSupervisor } = nativeBinding.codexAccountsRefresh; const { mountClaudeAccountRoutes } = require('./src/routes/claude-accounts'); const { createClaudeAccountCredentialService } = require('./src/claude-auth/account-credentials'); // multi-account official credentials (see src/official-accounts.js)
-const { mountQuotaHostRoute } = require('./src/routes/quota-host');
-const { mountProviderBalanceRoutes } = require('./src/routes/provider-balance-host');
+const { createOfficialAccountStore, sanitizeLoginEnv, DEFAULT_ROOT: OFFICIAL_ACCOUNTS_ROOT } = require('./src/native/binding').officialAccounts; const { mountCodexAccountRoutes } = nativeBinding.officialAccountRoutes; const { createCodexAccountRefreshSupervisor } = nativeBinding.codexAccountsRefresh; const { mountClaudeAccountRoutes } = nativeBinding.officialAccountRoutes; const { createClaudeAccountCredentialService } = nativeBinding.accountCredentials; // multi-account official credentials (see src/official-accounts.js)
+const { mountQuotaHostRoute } = nativeBinding.quotaRoutesHost;
+const { mountProviderBalanceRoutes } = nativeBinding.balanceRoutesHost;
 const { createProviderRelayModelCatalogRuntime } = require('./src/native/binding').relayModelCatalog;
 const { createMemoryBrowserRoutes } = nativeBinding.memoryBrowser;
 const { createDocsMemoryHost } = nativeBinding.docsMemoryHost;
 const { mountSessionMemoryRoutes } = nativeBinding.sessionMemoryRoutes;
-const { createAgentResourcesRuntime } = require('./src/routes/agent-resources');
-const { mountSecretsVaultHostRoute } = require('./src/routes/secrets-vault-host');
-const { mountSessionCreateRoutes } = require('./src/routes/session-create');
-const { createSessionRoutesHost, createSessionMetaRuntime } = require('./src/routes/session-routes-host');
-const { createShareMachinesHost } = require('./src/routes/share-machines-host');
-const { createAccountRoutesHost, mountCliKeyAccountRoutes, mountCommandcodeAuthRoutes, readCommandcodeLogin, mountCodexOAuthRoutes } = require('./src/routes/account-routes-host');
-const { createClaudeOAuthSurface } = require('./src/routes/claude-oauth');
-const { mountZcodeAuthRoutes, mountZcodeAuthLoginRoute } = require('./src/routes/zcode-auth'); const { mountKimiAuthRoutes, mountKimiAuthLoginRoute } = require('./src/routes/kimi-auth');
-const { createOrchestrationRoutes } = require('./src/routes/orchestration');
-const { createChatTurnEngine } = require('./src/chat/turn-engine-host'); const { primaryProviderCandidate, validateProviderSelection } = require('./src/native/binding').autoProviderConfig;
-const { createTuiChatMirrorRuntime, isEnabled: tuiChatMirrorEnabled, validateExperimentalSession } = require('./src/experiments/tui-chat-mirror-runtime');
-const { createSessionGitRuntime } = require('./src/routes/session-git');
+const { createAgentResourcesRuntime } = nativeBinding.agentResources;
+const { mountSecretsVaultHostRoute } = nativeBinding.vaultRoutesHost;
+const { mountSessionCreateRoutes } = nativeBinding.sessionCreateRoutes;
+const { createSessionRoutesHost, createSessionMetaRuntime } = require('./src/native/binding').sessionRoutesHost;
+const { createShareMachinesHost } = require('./src/native/binding').shareMachinesHost;
+const { createAccountRoutesHost, mountCliKeyAccountRoutes, mountCommandcodeAuthRoutes, readCommandcodeLogin, mountCodexOAuthRoutes } = require('./src/native/binding').accountRoutesHost;
+const { createClaudeOAuthSurface } = require('./src/native/binding').claudeOAuthRoutes;
+const { mountZcodeAuthRoutes, mountZcodeAuthLoginRoute } = require('./src/native/binding').cliAuthRoutes; const { mountKimiAuthRoutes, mountKimiAuthLoginRoute } = require('./src/native/binding').cliAuthRoutes;
+const { createOrchestrationRoutes } = require('./src/routes/orchestration-host');
+const { createChatTurnEngine } = require('./src/chat/turn-engine-ports'); const { primaryProviderCandidate, validateProviderSelection } = require('./src/native/binding').autoProviderConfig;
+const { createTuiChatMirrorRuntime, isEnabled: tuiChatMirrorEnabled, validateExperimentalSession } = require('./src/native/tui-chat-ports');
+const { createSessionGitRuntime } = require('./src/native/binding').sessionGitRuntime;
 const { createSessionProfileRoutes } = require('./src/routes/session-profile');
 const { createSessionBundleRoutes } = require('./src/routes/session-bundle');
 const { createSessionLifecycleRuntime } = require('./src/routes/session-lifecycle');
@@ -1692,7 +1692,7 @@ const share = require('./src/share');
 // Node child keeps the runtime facts — the machine registry (already
 // native/core/machines), the share store and password cookies, the workspace
 // scan/sweep runtime — behind one loopback host
-// port (`src/routes/share-machines-host.js`). The three retired modules are
+// port (`native/addon/src/captured_routes`). The three retired modules are
 // mounted on that capture app, in their original order; none of them stays on
 // the public app. Only the raw/SSE machine proxy is still a public route
 // (`machines.mountProxy`).
@@ -1993,7 +1993,7 @@ mountQuotaHostRoute(app, {
 // registered it, so it is registered explicitly here.
 nativeBinding.accountReader.registerAccountSubscriptionReader('codex', { resolveAccountAuthFile: id => officialAccounts.codexAuthFile(id) });
 mountCodexOAuthRoutes(accountRoutesHost.app, { getStatus: () => codexOAuthRefresh.status(), directories, createSessionRecord, disposeLoginTerminal }); mountCodexAccountRoutes(accountRoutesHost.app, { accounts: officialAccounts, providers, directories, createSessionRecord, persistedSessionExists: id => persistedSessions.has(id), refresherStatus: id => codexAccountRefresh.status(id), cliLogin }); mountClaudeAccountRoutes(accountRoutesHost.app, { accounts: officialAccounts, providers, credentials: claudeAccountCredentials, logger, cliLogin, recordUsage: (providerId, usage) => limitRecorder.recordOfficialWindows('claude', providerId, { windows: require('./src/native/binding').officialUsage.claudeUsageWindows(usage) }) }); require('./src/native/binding').officialUsage.createOfficialAccountUsageSweeper({ accounts: officialAccounts, recorder: limitRecorder, logger }).start(); // multi-account management under /api/{codex,claude}/accounts — see src/routes/{codex,claude}-accounts.js
-const claudeOAuthSurface = createClaudeOAuthSurface({ refresher: claudeOAuthRefresh, directories, createSessionRecord, persistedSessions, destroySessionCascade, sessionPersistence, appendEvent, disposeLoginTerminal }); claudeOAuthSurface.mountRoutes(accountRoutesHost.app); // see src/routes/claude-oauth.js header
+const claudeOAuthSurface = createClaudeOAuthSurface({ refresher: claudeOAuthRefresh, directories, createSessionRecord, persistedSessions, destroySessionCascade, sessionPersistence, appendEvent, disposeLoginTerminal }); claudeOAuthSurface.mountRoutes(accountRoutesHost.app);
 // The token-usage host port stays between the two Provider route phases: the
 // public token APIs are served by the Rust front door, accounting still lives here.
 mountTokenUsageHostRoute(app, { tracker: roleTokenTracker, logFailure: (event, error) => logger.error(event, { code: error && error.code }) });

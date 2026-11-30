@@ -14,7 +14,7 @@ const {
   createAgentResourcesHost,
   mountAgentResourcesHostRoute,
   AGENT_RESOURCES_PATH: HOST_PATH,
-} = require('../src/routes/host-read-host');
+} = require('../src/native/binding').hostReadRoutes;
 
 function fakeRuntime(overrides = {}) {
   const calls = [];

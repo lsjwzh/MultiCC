@@ -12,7 +12,7 @@ const { createOperationService } = require('../src/native/binding').orchestratio
 const { createOrchestrationStore } = require('../src/native/binding').orchestrationJson;
 const { createSessionWorkScheduler } = require('../src/session-work');
 const { createOutbox } = require('../src/native/binding').outboxRuntime;
-const { createRouterToolRuntime } = require('../src/router-tool-runtime');
+const { createRouterToolRuntime } = require('../src/native/binding').routerToolRuntime;
 
 function fixture(t, overrides = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-router-tool-'));
@@ -252,7 +252,7 @@ test('list_secrets projects metadata only', async t => {
 
 test('run_with_secrets / http_request_with_secret forward only names and map secret-tool errors', async t => {
   const calls = [];
-  const { SecretToolError } = require('../src/secret-tools');
+  const { SecretToolError } = require('../src/native/binding').secretTools;
   const { runtime } = fixture(t, {
     secretTools: {
       runWithSecrets: async (context, args) => {

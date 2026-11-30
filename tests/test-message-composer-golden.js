@@ -622,7 +622,7 @@ console.log('── Suite 7: turn-plan layer ──');
   const path = require('node:path');
   const root = path.join(__dirname, '..');
   const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
-  const engine = fs.readFileSync(path.join(root, 'src', 'chat', 'turn-engine-host.js'), 'utf8');
+  const engine = fs.readFileSync(path.join(root, 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
   assert(server.includes('buildPlanPrompt: buildPlanProgressPrompt'), '7g server.js injects the builder');
   assert(/buildPlanPrompt,/.test(engine), '7g turn-engine forwards it into the composer deps');
   assert(server.includes('markPlanContextReset,'), '7g server.js injects the reset marker');
@@ -706,7 +706,7 @@ console.log('── Suite 9: opts.voice layer ──');
 
   const fs = require('node:fs');
   const path = require('node:path');
-  const engine = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-host.js'), 'utf8');
+  const engine = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
   let delivered;
   require('../src/native/binding').getNative().chatHandleSocketMessage({
     taskContextHost: { deliverSessionMessage(_session, _text, opts) { delivered = opts; } },

@@ -16,7 +16,7 @@ const path = require('path');
 const test = require('node:test');
 const { createOperationService } = require('../src/native/binding').orchestrationServices;
 const { createOrchestrationStore } = require('../src/native/binding').orchestrationJson;
-const { createRouterToolRuntime } = require('../src/router-tool-runtime');
+const { createRouterToolRuntime } = require('../src/native/binding').routerToolRuntime;
 
 function fixture(t, overrides = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-dispatch-cancel-'));

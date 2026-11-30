@@ -19,9 +19,9 @@ const {
   MESSAGE_SCOPE, messageTaskId, messageTime, sessionChunkRows,
 } = require('../src/search/message-corpus');
 const { createSearchIndex, SCHEMA_VERSION } = require('../src/search/index-store');
-const { createSearchRuntime } = require('../src/search/runtime');
+const { createSearchRuntime } = require('../src/native/binding').searchRuntime;
 const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
-const { createTaskSearchRoutes } = require('../src/routes/task-search');
+const { createTaskSearchRoutes } = require('../src/native/binding').taskSearchRoutes;
 const { databaseConstructor } = require('../src/sqlite/driver');
 
 const logger = { warn() {}, log() {} };

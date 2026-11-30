@@ -8,7 +8,7 @@ const {
   isProviderBinding,
   toLegacyProviderView,
 } = require('../src/native/binding').providerBinding;
-const { SUPPORTED_CHAT_CLIS } = require('../src/cli-switch');
+const { SUPPORTED_CHAT_CLIS } = require('../src/native/binding').cliSwitchState;
 
 test('ProviderBinding is narrow, immutable, and maps to a narrow legacy view', () => {
   const binding = createProviderBinding({

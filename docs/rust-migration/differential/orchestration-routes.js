@@ -415,8 +415,8 @@ const { requestIdMiddleware, safeErrorHandler } = require(path.join(REPO, 'src/n
 const { jsonCompression } = require(path.join(REPO, 'src/native/binding')).jsonCompression;
 const { createPublicSessionAccessGuard } = require(path.join(REPO, 'src/native/binding')).getNative().sessionPublicAccessApi();
 const { createAuxRunRoutes, createOrchestrationHost, mountUnattendedRoutes } = require(path.join(REPO, 'src/routes/orchestration-host'));
-const { mountAuxGoalRoutes } = require(path.join(REPO, 'src/routes/aux-goal'));
-const { createOrchestrationRoutes } = require(path.join(REPO, 'src/routes/orchestration'));
+const { mountAuxGoalRoutes } = require(path.join(REPO, 'src/native/binding')).auxGoalHost;
+const { createOrchestrationRoutes } = require(path.join(REPO, 'src/routes/orchestration-host'));
 
 const world = createWorld({
   dir: path.join(work, 'rust-state'),

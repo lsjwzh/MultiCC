@@ -32,7 +32,7 @@ fs.mkdirSync(process.env.HOME, { recursive: true });
 const providers = require('../src/native/binding').providersHost;
 const { createSessionPolicy } = require('../src/native/binding').sessionPolicy;
 const { createSessionProfileRoutes } = require('../src/routes/session-profile.js');
-const { createProviderRoutes } = require('../src/routes/providers.js');
+const { createProviderRoutes } = require('../src/native/binding').providerManagement;
 const { findProviderReferences } = require('../src/native/binding');
 const { reassignProviderSessions } = require('../src/provider-reassign.js');
 

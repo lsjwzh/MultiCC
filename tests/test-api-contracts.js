@@ -24,6 +24,28 @@ const {
 const { toSessionDto } = require('../src/native/binding').getSessionDto();
 const { gatewayDto } = require('../src/native/binding').voiceGatewayDomain;
 
+function capturedOrchestration() {
+  const { createOrchestrationRoutes } = require('../src/routes/orchestration-host');
+  const noop = () => {};
+  const registered = new Map();
+  const app = Object.fromEntries(['get', 'post', 'delete'].map(method => [
+    method, (path, handler) => registered.set(method.toUpperCase() + ' ' + path, handler),
+  ]));
+  const routes = createOrchestrationRoutes({
+    records: new Map(), detached: { status: noop },
+    runtime: {
+      operations: { list: noop, listTasks: noop }, cancel: noop, stats: noop, register: noop,
+      resolveCallback: noop, listForSession: noop, startDetached: noop, scheduleMessage: noop,
+      listScheduledMessages: noop, cancelScheduledMessage: noop,
+    },
+    waitInjector: { cancel: noop, stats: noop, listForSession: noop },
+    cwdForSession: noop, resolveCwd: noop, toWaitDto: noop, withApiMeta: noop,
+    requestContext: noop, v1Error: noop,
+  });
+  routes.mountHostRoutes(app);
+  return { registered, routes };
+}
+
 const ROOT = path.join(__dirname, '..');
 const CONTRACT_DIR = path.join(ROOT, 'contracts', API_VERSION);
 const SCHEMA_DIR = path.join(CONTRACT_DIR, 'schemas');
@@ -324,27 +346,16 @@ test('orchestration and unattended routes: host port mounted once without public
   // the host port. A `mountRoutes` export reappearing here means a route went
   // back onto the real app, where it would answer alongside the front door.
   assert.equal(count(source, 'orchestrationRoutes.mountRoutes(app)'), 0);
-  const orchestration = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'orchestration.js'), 'utf8');
-  assert.equal(/function mountRoutes\s*\(/.test(orchestration), false,
-    'orchestration.js must not grow a public mount back');
-  assert.ok(orchestration.includes('return Object.freeze({ mountHostRoutes });'));
-  const hostHalf = orchestration.slice(orchestration.indexOf('function mountHostRoutes(app)'));
+  const { routes, registered } = capturedOrchestration();
+  assert.deepEqual(Object.keys(routes), ['mountHostRoutes']);
+  assert.ok(Object.isFrozen(routes));
   for (const route of [
-    "app.post('/api/sessions/:id/wait'",
-    "app.post('/api/wait/:wid/resolve'",
-    "app.get('/api/sessions/:id/waits'",
-    "app.delete('/api/wait/:wid'",
-    "app.post('/api/sessions/:id/run-detached'",
-    "app.get('/api/sessions/:id/detached'",
-    "app.get('/api/detached/:taskId'",
-    "app.get('/api/v1/sessions/:id/waits'",
-  ]) {
-    assert.ok(hostHalf.includes(route), `${route} must be captured by the host port`);
-  }
-  // Both waits listings are ours now, but they stay two routes with two DTOs.
-  assert.ok(hostHalf.includes("app.get('/api/sessions/:id/waits'"));
-  assert.ok(hostHalf.includes("app.get('/api/v1/sessions/:id/waits'"));
-  for (const file of ['src/routes/aux-goal.js', 'src/routes/orchestration-host.js', 'native/addon/src/unattended_routes.rs']) {
+    'POST /api/sessions/:id/wait', 'POST /api/wait/:wid/resolve',
+    'GET /api/sessions/:id/waits', 'DELETE /api/wait/:wid',
+    'POST /api/sessions/:id/run-detached', 'GET /api/sessions/:id/detached',
+    'GET /api/detached/:taskId', 'GET /api/v1/sessions/:id/waits',
+  ]) assert.equal(typeof registered.get(route), 'function', route);
+  for (const file of ['native/addon/src/aux_goal_host/mod.rs', 'src/routes/orchestration-host.js', 'native/addon/src/unattended_routes.rs']) {
     assert.equal(/\bapp\s*=\s*express\(\)/.test(fs.readFileSync(path.join(ROOT, file), 'utf8')), false);
   }
 });
@@ -352,10 +363,10 @@ test('orchestration and unattended routes: host port mounted once without public
 test('server composition uses canonical adapters and retires legacy dispatch endpoints', () => {
   const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
   const sessionAdmin = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'session-admin.js'), 'utf8');
-  const orchestrationRoutes = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'orchestration.js'), 'utf8');
+  const { routes, registered } = capturedOrchestration();
   const workspaceRuntime = fs.readFileSync(path.join(ROOT, 'src', 'workspace', 'runtime.js'), 'utf8');
   const authRoutes = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'auth.js'), 'utf8');
-  const voiceHost = fs.readFileSync(path.join(ROOT, 'src', 'voice', 'host.js'), 'utf8');
+  const voiceHost = fs.readFileSync(path.join(ROOT, 'src', 'native', 'binding.js'), 'utf8');
   assert.ok(source.includes('getNative().chatHistoryFileRepositoryCreate({ root: MULTICC_PATHS.chatHistoryDir'));
   assert.ok(source.includes("createWorkspaceRuntime } = require('./src/workspace/runtime')"));
   assert.ok(source.includes('const workspaceRuntime = createWorkspaceRuntime({'));
@@ -385,10 +396,12 @@ test('server composition uses canonical adapters and retires legacy dispatch end
   // The v1 waits projection is one of the nine orchestration routes the front door
   // answers (mountHostRoutes, captured by the host port), and after the second
   // batch so is every wait/detached route: mountHostRoutes is the only mount.
-  assert.ok(orchestrationRoutes.includes("app.get('/api/v1/sessions/:id/waits'"));
-  assert.ok(orchestrationRoutes.includes("app.get('/api/sessions/:id/waits'"));
-  assert.ok(orchestrationRoutes.includes('function mountHostRoutes(app)'));
-  assert.equal(/function mountRoutes\s*\(/.test(orchestrationRoutes), false);
+  assert.equal(typeof routes.mountRoutes, 'undefined');
+  const v1Waits = registered.get('GET /api/v1/sessions/:id/waits');
+  const waits = registered.get('GET /api/sessions/:id/waits');
+  assert.equal(typeof v1Waits, 'function');
+  assert.equal(typeof waits, 'function');
+  assert.notEqual(v1Waits, waits);
   // The auth surface (shutdown gate, login/logout, gate middleware, exchange,
   // ws-ticket) is composed from src/routes/auth.js. The gate delegates to Rust;
   // real wait-resolve method/path authorization is covered by auth-routes.
@@ -399,13 +412,13 @@ test('server composition uses canonical adapters and retires legacy dispatch end
   assert.ok(authRoutes.includes("app.use(gate('auth'))"));
   assert.doesNotMatch(source, /app\.post\(['"]\/api\/(?:v1\/)?sessions\/:id\/dispatch/);
   assert.equal(fs.existsSync(path.join(ROOT, 'src', 'routes', 'dispatch-contract.js')), false);
-  assert.ok(source.includes("createVoiceHost } = require('./src/voice/host')"));
+  assert.ok(source.includes("createVoiceHost } = nativeBinding.voiceHost"));
   assert.ok(source.includes('getBaseUrl: () => `http://127.0.0.1:${PORT}`'));
   assert.doesNotMatch(source, /getBaseUrl:\s*\(\)\s*=>[^\n]*\bgetPort\(\)/);
-  assert.ok(voiceHost.includes("createVoiceGatewayHost } = require('../native/binding').voiceGatewayHost"));
+  assert.ok(voiceHost.includes("gateway: module.exports.voiceGatewayHost.createVoiceGatewayHost"));
   // The public global voice gateway / voice runtime routes are owned by the Rust
   // front door; Node keeps only the internal host port it calls back into.
-  assert.ok(voiceHost.includes("createVoiceRuntimeHost } = require('../native/binding').voiceRuntimeHost"));
+  assert.ok(voiceHost.includes("runtime: module.exports.voiceRuntimeHost.createVoiceRuntimeHost"));
   assert.doesNotMatch(voiceHost, /routes\/voice-gateway-global|routes\/qwen-audio-runtime/);
   assert.ok(source.includes('JSON.stringify(createWsEnvelope(payload))'));
   // The outward task short-code registry must be the persisted one — without
@@ -452,7 +465,7 @@ test('server composition uses canonical adapters and retires legacy dispatch end
   assert.match(frameHost, /"taskStateSeed"[\s\S]{0,110}task_frame\(a\[0\], true/);
   assert.match(frameHost, /"taskStatePayload"[\s\S]{0,110}task_frame\(a\[0\], false/);
   assert.ok(frameHost.includes('seed_only && !chat_task_state_should_seed'));
-  const turnEngine = fs.readFileSync(path.join(ROOT, 'src', 'chat', 'turn-engine-host.js'), 'utf8');
+  const turnEngine = fs.readFileSync(path.join(ROOT, 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
   assert.ok(turnEngine.includes("taskStateSeed } = require('../native/binding')"));
   assert.ok(turnEngine.includes('chatReplaySocket(socketPorts, ws, connection, replayGate, urlObj)'));
   const native = require('../src/native/binding').getNative();
@@ -543,8 +556,8 @@ test('session DTO exposes the wall-clock unattended shape and drops the legacy r
 
 test('/api pricing and vendor-quota routes are owned by the Rust front door; Node keeps one host port', () => {
   const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
-  const host = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'quota-host.js'), 'utf8');
-  assert.ok(source.includes("require('./src/routes/quota-host')"), 'server.js requires the host port');
+  const host = fs.readFileSync(path.join(ROOT, 'native', 'addon', 'src', 'quota_routes_host', 'mod.rs'), 'utf8');
+  assert.ok(source.includes('nativeBinding.quotaRoutesHost'), 'server.js requires the host port');
   assert.ok(source.includes('mountQuotaHostRoute(app,'), 'server.js still wires it');
   // The 22 public routes live in native/gateway/src/app/quota_routes.rs. Two
   // Node modules went away with them, and the seven that remain keep only the
@@ -563,7 +576,7 @@ test('/api pricing and vendor-quota routes are owned by the Rust front door; Nod
     assert.equal(/app\.(get|post|put|delete)\(/.test(text), false, `${file}.js must not register routes`);
   }
   assert.ok(host.includes('HOST_PATH'), 'the internal host port path stays in the runtime');
-  assert.ok(host.includes("'/api/__host/quota'"), 'and it is not a public path');
+  assert.ok(host.includes('"/api/__host/quota"'), 'and it is not a public path');
 });
 
 test('/api/air registers only its private host port through the Rust front door', () => {
@@ -658,11 +671,13 @@ test('/api task-board, search, task-graph, mark-achieved and task-attribution ro
     'the search runtime no longer mounts public routes');
   assert.equal(source.includes('mountTaskGoalRoutes'), false,
     'mark-achieved is no longer mounted by Node');
-  for (const file of ['task-board', 'task-planning']) {
+  for (const file of ['task-board', 'task-planning', 'task-search']) {
     assert.equal(fs.existsSync(path.join(ROOT, 'src', 'routes', file + '.js')), false,
       file + ' was retired when the task board moved to Rust');
   }
-  for (const file of ['task-search', 'task-goal', 'task-graph']) {
+  const search = require('../src/native/binding').taskSearchRoutes.createTaskSearchRoutes({ getBoard() { return {}; } });
+  assert.equal(typeof search.mountRoutes, 'undefined');
+  for (const file of ['task-goal', 'task-graph']) {
     const text = fs.readFileSync(require.resolve(path.join(ROOT, 'src', 'routes', file)), 'utf8');
     assert.equal(/app\.(get|post|put|patch|delete)\(/.test(text), false, `${file}.js must not register routes`);
   }
@@ -740,8 +755,8 @@ test('/api directories, fs browse, onboarding and ui-layout routes are owned by 
 
 test('/api session memory, bundle, lifecycle, create, meta and profile routes are owned by the Rust front door', () => {
   const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
-  const host = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'session-routes-host.js'), 'utf8');
-  assert.ok(source.includes("require('./src/routes/session-routes-host')"),
+  const host = fs.readFileSync(path.join(ROOT, 'native/addon/src/captured_routes/mod.rs'), 'utf8');
+  assert.ok(source.includes("require('./src/native/binding').sessionRoutesHost"),
     'server.js requires the session-routes host port');
   assert.ok(source.includes('const sessionRoutesHost = createSessionRoutesHost();'),
     'and composes the capture app once');
@@ -770,17 +785,16 @@ test('/api session memory, bundle, lifecycle, create, meta and profile routes ar
     'the zip transports stay publicly served by Node');
   assert.ok(source.includes('sessionRoutesHost.mountRoute(app);'),
     'the host port is mounted for the Rust front door');
-  assert.ok(host.includes('HOST_PATH'), 'the internal host port path lives in the runtime');
-  assert.ok(host.includes("'/api/__host/session-routes'"), 'and it is not a public path');
-  assert.ok(host.includes('runHandler'), 'the host port returns {ok,value} envelopes');
-  assert.ok(host.includes('thrownEnvelope('),
-    'handler exceptions cross the port as structured envelopes');
+  const api = require('../src/native/binding').sessionRoutesHost;
+  assert.equal(api.HOST_PATH, '/api/__host/session-routes');
+  assert.match(host, /response::run\(handler, req, share\)/);
+  assert.match(host, /recover\(task, state, \|_, a\| thrown\(a\[0\]\)\)/);
 });
 
 test('/api account and login routes are owned by the Rust front door; Node keeps one host port', () => {
   const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
-  const host = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'account-routes-host.js'), 'utf8');
-  assert.ok(source.includes("require('./src/routes/account-routes-host')"),
+  const host = fs.readFileSync(path.join(ROOT, 'native/addon/src/captured_routes/mod.rs'), 'utf8');
+  assert.ok(source.includes("require('./src/native/binding').accountRoutesHost"),
     'server.js requires the account routes host port');
   assert.ok(source.includes('createAccountRoutesHost()'), 'and builds the capture app once');
   assert.ok(source.includes('accountRoutesHost.mountRoute(app);'),
@@ -814,21 +828,19 @@ test('/api account and login routes are owned by the Rust front door; Node keeps
   // door forwards them whole, automatic OPTIONS included.
   assert.ok(source.includes('mountZcodeAuthLoginRoute(app);'), 'zcode login stays public');
   assert.ok(source.includes('mountKimiAuthLoginRoute(app);'), 'kimi login stays public');
-  assert.ok(host.includes('HOST_PATH'), 'the internal host port path stays in the runtime');
-  assert.ok(host.includes("'/api/__host/account-routes'"), 'and it is not a public path');
-  assert.ok(host.includes('runHandler'), 'the host port returns {ok,value} envelopes');
-  assert.ok(host.includes('thrownEnvelope('),
-    'handler exceptions cross the port as structured envelopes');
-  assert.ok(host.includes("'zcode-auth-login'") === false,
-    'the forwarded logins are not host operations');
-  assert.equal((host.match(/^  '[a-z0-9-]+': \{ method:/gm) || []).length, 32,
-    'the host port serves exactly the 32 migrated public routes');
+  const account = require('../src/native/binding').accountRoutesHost;
+  assert.equal(account.HOST_PATH, '/api/__host/account-routes');
+  assert.equal(Object.hasOwn(account.OPS, 'zcode-auth-login'), false);
+  assert.equal(Object.hasOwn(account.OPS, 'kimi-auth-login'), false);
+  assert.equal(Object.keys(account.OPS).length, 32);
+  assert.match(host, /response::run\(handler, req, share\)/);
+  assert.match(host, /recover\(task, state, \|_, a\| thrown\(a\[0\]\)\)/);
 });
 
 test('/api share, machine and workspace routes are owned by the Rust front door; Node keeps one host port', () => {
   const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
-  const host = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'share-machines-host.js'), 'utf8');
-  assert.ok(source.includes("require('./src/routes/share-machines-host')"),
+  const host = fs.readFileSync(path.join(ROOT, 'native/addon/src/captured_routes/mod.rs'), 'utf8');
+  assert.ok(source.includes("require('./src/native/binding').shareMachinesHost"),
     'server.js requires the share/machines host port');
   assert.ok(source.includes('createShareMachinesHost({'), 'and builds the capture app once');
   assert.ok(source.includes('shareMachinesHost.mountRoute(app);'),
@@ -846,22 +858,17 @@ test('/api share, machine and workspace routes are owned by the Rust front door;
     'the nine share routes must not mount on the public app');
   assert.equal(source.includes('mountWorkspaceRoutes(app'), false,
     'the two workspace routes must not mount on the public app');
-  assert.ok(host.includes('machines.mount(app, express);'),
-    'src/machines.js registers its ten JSON routes on the capture app');
-  assert.ok(host.includes("require('./share').mountShareRoutes(app, share);"),
-    'src/routes/share.js registers on the capture app');
-  assert.ok(host.includes("mountWorkspaceRoutes(app, workspaces);"),
-    'src/routes/share-machines-host.js registers on the capture app');
-  assert.ok(host.includes('HOST_PATH'), 'the internal host port path stays in the runtime');
-  assert.ok(host.includes("'/api/__host/share-machines'"), 'and it is not a public path');
-  assert.ok(host.includes('runHandler'), 'the host port returns {ok,value} envelopes');
-  assert.ok(host.includes('thrownEnvelope('),
-    'handler exceptions cross the port as structured envelopes');
-  assert.doesNotMatch(host, /'share-page'/);
+  const api = require('../src/native/binding').shareMachinesHost;
+  assert.equal(api.HOST_PATH, '/api/__host/share-machines');
+  assert.match(host, /response::run\(handler, req, share\)/);
+  assert.match(host, /recover\(task, state, \|_, a\| thrown\(a\[0\]\)\)/);
+  assert.match(host, /call\(machines, c"mount", &\[app, express\]\)/);
+  assert.match(host, /call\(ports, c"mountShareRoutes", &\[app,/);
+  assert.match(host, /workspace::mount\(ports, &mut \[app,/);
+  assert.equal(Object.keys(api.OPS).length, 20);
+  assert.equal(Object.hasOwn(api.OPS, 'share-page'), false);
   assert.match(fs.readFileSync(path.join(ROOT, 'native/gateway/src/app/share_machine_routes.rs'), 'utf8'),
     /HtmlPage::Share/, 'the gateway renders the share page and its empty 500 locally');
-  assert.equal((host.match(/^  '[a-z0-9-]+': \{ method:/gm) || []).length, 20,
-    'the other 20 routes use the host port');
 });
 
 // The reference is frozen before batch 20; it must never import the candidate API.

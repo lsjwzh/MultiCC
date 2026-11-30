@@ -373,7 +373,7 @@ test('combined Turn-1 MultiCC-owned prefix (host prompts + subagent hint + plan 
 });
 
 test('任务上下文的保留记录、截断标记及哈希与冻结实现一致', () => {
-  const previous = require('./helpers/frozen-file-batch8/context-snapshot');
+  const previous = require('./helpers/load-frozen-cli-switch').load('context');
   for (const count of [0, 2, 9]) {
     const messages = Array.from({ length: count }, (_, i) => ({
       role: i === 0 ? 'user' : 'assistant', content: ('a中🙂' + i).repeat(180), tools: [],

@@ -26,7 +26,7 @@ const path = require('node:path');
 const { createOfficialAccountStore } = require('../src/native/binding').officialAccounts;
 const { createCliLoginDetector } = require('../src/official-accounts-cli-login');
 const { createCodexAccountRefreshSupervisor } = require('../src/native/binding').codexAccountsRefresh;
-const { createClaudeAccountCredentialService } = require('../src/claude-auth/account-credentials');
+const { createClaudeAccountCredentialService } = require('../src/native/binding').accountCredentials;
 const { createClaudeAccountRefreshSupervisor, createCliCredentialSlot, keychainServiceFor, jitteredIntervalMs, accountPhaseMs } = require('../src/claude-auth/accounts-refresh');
 const { TOKEN_URL } = require('../src/native/binding').claudeOfficialOAuth;
 

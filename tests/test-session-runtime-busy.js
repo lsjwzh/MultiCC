@@ -117,7 +117,6 @@ test('every call site asks the one predicate', () => {
     // 前门，计数走宿主端口的 owner.chatActiveTurns()，所以 server.js 既不问这个
     // 判定也不该再 require 它（下一条用例正面钉住这件事）。
     'src/routes/cli-switch-host.js',
-    'src/routes/session-git.js',
     'src/routes/session-lifecycle.js',
     'src/session/hibernation-composition.js',
     'src/workspace/admission.js',
@@ -129,6 +128,7 @@ test('every call site asks the one predicate', () => {
     assert.match(src, /getNative\(\)\.sessionRuntimeIsChatStateBusy\(/, `${file} must ask the native shared predicate`);
     assert.doesNotMatch(src, handRolled, `${file} still hand-rolls a two-trace busy test`);
   }
+  assert.match(read('native/addon/src/session_git_runtime/mod.rs'), /c"sessionRuntimeIsChatStateBusy"/);
   assert.match(read('native/addon/src/session_pending_configuration.rs'), /session_runtime_is_chat_state_busy/);
   assert.match(read('native/addon/src/task_shell_ports/workspace.rs'), /sessionRuntimeIsChatStateBusy/);
   assert.equal(require('node:fs').existsSync(require('node:path').join(__dirname, '../src/task-shell/workspace.js')), false);
@@ -174,8 +174,8 @@ test('the deliberately narrower call sites stay narrower', () => {
   assert.doesNotMatch(stoppedBody, /c"_activeRunner"/, 'the code must not read it even though the comment names it');
   // 2. shutdown drain：收尾中的轮次不该延长停机宽限。这段表达式被
   //    tests/test-architecture-boundaries.js 逐字钉住。
-  const drain = read('src/host-lifecycle.js');
-  assert.match(drain, /cs\.claudeProc \|\| isStreamingBusy\(name, cs\)/);
+  const drain = read('native/addon/src/lifecycle/host.rs');
+  assert.match(drain, /fn in_flight[\s\S]*?c"claudeProc"[\s\S]*?c"isResidentSession"[\s\S]*?c"status"[\s\S]*?c"busy"/);
   assert.doesNotMatch(drain, /isChatStateBusy/);
   // 3. liveness 的 processHandleAlive 更窄：已经发过信号（killed）对 liveness
   //    判定就等于不活着，对 runtime-busy 却仍是活着。

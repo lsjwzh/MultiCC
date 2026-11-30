@@ -9,7 +9,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createChatTurnEngine } = require('../src/chat/turn-engine-host');
+const { createChatTurnEngine } = require('../src/chat/turn-engine-ports');
 const { createClaudeAdapter } = require('../src/native/binding');
 const { createAdapterCompletion } = require('../src/cli-adapters/completion');
 const { createBackgroundHold } = require('../src/native/binding').backgroundHold;

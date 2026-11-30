@@ -23,7 +23,7 @@ const { createCodexOfficialRelayHandler } = require('../src/native/binding').cod
 const { createCodexAccountRefreshSupervisor } = require('../src/native/binding').codexAccountsRefresh;
 const poller = require('../src/native/binding').usageLimitPoller;
 const { fetchCodexUsage } = require('../src/routes/codex-quota');
-const { createQuotaRuntime } = require('../src/routes/quota-host');
+const { createQuotaRuntime } = require('../src/native/binding').quotaRoutesHost;
 
 // Swap the outbound transport with a scripted stub for the duration of one call.
 async function withFetch(handler, fn) {

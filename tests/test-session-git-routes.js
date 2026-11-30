@@ -13,7 +13,7 @@ const test = require('node:test');
 
 const {
   createSessionGitRuntime, LOADING_MERGE_STATE, parseDiffFiles, parseCommitFiles,
-} = require('../src/routes/session-git');
+} = require('../src/native/binding').sessionGitRuntime;
 const { HOST_PATH } = require('../src/routes/session-git-host');
 
 function createFakeApp() {
@@ -136,10 +136,10 @@ test('mountRoutes installs the host port once per app', () => {
 test('production host delegates the route surface to the Rust front door', () => {
   const root = path.join(__dirname, '..');
   const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
-  const source = fs.readFileSync(path.join(root, 'src/routes/session-git.js'), 'utf8');
+  const source = fs.readFileSync(path.join(root, 'native/addon/src/session_git_runtime/mod.rs'), 'utf8');
   assert.match(server, /createSessionGitRuntime\s*\(\s*\{/);
   assert.match(server, /sessionGitRuntime\.mountRoutes\(app\)/);
-  assert.match(source, /require\('\.\/session-git-host'\)\.mountSessionGitHostRoute/);
+  assert.match(source, /call\(root\(s\)\?, c"mountHost", &\[app, ports\]\)/);
   // No Express route literals remain in the runtime module.
   assert.doesNotMatch(source, /app\.get\('\/api\//);
   assert.doesNotMatch(source, /app\.post\('\/api\//);

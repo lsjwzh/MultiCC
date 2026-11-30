@@ -21,6 +21,7 @@ function load(name) {
     if (request.startsWith('.')) {
       const target = path.relative(root, path.resolve(path.dirname(original), request.replace(/\.js$/, '') + '.js'));
       if (Object.hasOwn(manifest.sources, target)) return load(target);
+      if (target === 'src/cli-switch.js') return require('../load-frozen-cli-switch').load('state');
     }
     return fallback(request);
   };

@@ -110,10 +110,10 @@ test('automatic LAN mode accepts private and Tailscale transport peers but rejec
 test('locality checks stay limited to authentication and sensitive host controls', () => {
   const server = fs.readFileSync('server.js', 'utf8');
   const authRoutes = fs.readFileSync('src/routes/auth.js', 'utf8');
-  const routerToolHost = fs.readFileSync('src/router-tool-host.js', 'utf8');
+  const routerToolHost = fs.readFileSync('native/addon/src/router_host/mod.rs', 'utf8');
   const taskBoardRoutes = ['native/addon/src/task_board_runtime/setup.rs', 'native/addon/src/task_board_runtime/route_ports.rs',
     'native/addon/src/task_board_runtime/lifecycle/status.rs'].map(file => fs.readFileSync(file, 'utf8')).join('\n');
-  const hostReadHost = fs.readFileSync('src/routes/host-read-host.js', 'utf8');
+  const hostReadHost = fs.readFileSync('native/addon/src/host_read_routes/mod.rs', 'utf8');
   const hostWriteRoutes = fs.readFileSync('src/routes/host-write.js', 'utf8');
   const wsConnectionRouter = fs.readFileSync('src/ws/connection-router.js', 'utf8');
   const sourceFiles = ['server.js'];
@@ -138,38 +138,38 @@ test('locality checks stay limited to authentication and sensitive host controls
   assert.deepEqual(localityUsers, [
     'server.js',
     'src/native/binding.js',
-    'src/router-tool-host.js',
+    'src/native/management-ports.js',
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
-    'src/routes/account-routes-host.js',
     'src/routes/auth.js',
     'src/routes/cli-switch-host.js',
     'src/routes/directory-host.js',
-    'src/routes/file-transfer-host.js',
     'src/routes/host-ops-host.js',
     'src/routes/host-power.js',
-    'src/routes/host-read-host.js',
     'src/routes/host-write.js',
     'src/routes/orchestration-host.js',
-    'src/routes/provider-balance-host.js',
     // Passes the dependency through to the provider runtime, does not decide.
     'src/routes/providers-host.js',
-    'src/routes/providers.js',
-    'src/routes/quota-host.js',
-    'src/routes/release-history-host.js',
-    'src/routes/secrets-vault-host.js',
     'src/routes/server-core-host.js',
     'src/routes/session-admin-host.js',
     'src/routes/session-git-host.js',
-    // The runtime only forwards the injected probe to the host port.
-    'src/routes/session-git.js',
-    'src/routes/session-routes-host.js',
-    'src/routes/share-machines-host.js',
     'src/routes/subagent-defaults-host.js',
     'src/routes/task-routes-host.js',
     'src/task-shell/host.js',
     'src/ws/connection-router.js',
   ]);
+  for (const file of ['balance_routes_host.rs', 'quota_routes_host/mod.rs']) {
+    const owner = fs.readFileSync('native/addon/src/' + file, 'utf8');
+    assert.match(owner, /local\.call_plain\(&\[a\[0\]\]\)/);
+  }
+  const gitRuntime = fs.readFileSync('native/addon/src/session_git_runtime/mod.rs', 'utf8');
+  assert.match(gitRuntime, /get\(c"isLocalRequest"\)/);
+  assert.match(gitRuntime, /ports\.set\(c"isLocal", local\)/);
+  const captured = fs.readFileSync('native/addon/src/captured_routes/mod.rs', 'utf8');
+  assert.match(captured, /host_read_routes::register\(app,.*allow, handler\)/s);
+  assert.match(captured, /ports\.get\(c"isLocal"\)/);
+  const vault = fs.readFileSync('native/addon/src/vault_routes_host.rs', 'utf8');
+  assert.match(vault, /register\(\s*app,\s*PATH,\s*or\(opts\.get\(c"isLocal"\)\?, local\)\?/s);
   const predicates = fs.readFileSync('native/addon/src/request_locality_api.rs', 'utf8');
   const pluginHost = fs.readFileSync('native/addon/src/plugins_routes_host/internal.rs', 'utf8');
   assert.match(pluginHost, /request_locality::evaluate\("local", req\)/);
@@ -178,10 +178,10 @@ test('locality checks stay limited to authentication and sensitive host controls
   assert.match(authRoutes, /httpEntryAuthenticated\(req, entryPort\)/);
   const nativeEntry = fs.readFileSync('native/addon/src/http_entry.rs', 'utf8');
   assert.match(nativeEntry, /host\(port, c"isLocalRequest", &\[request\]\)/);
-  assert.match(routerToolHost, /isLocalRequest\(req\)/);
+  assert.match(routerToolHost, /get\(c"isLocalRequest"\)\?\s*\.call_plain\(&\[req\]\)/);
   assert.match(wsConnectionRouter, /isLocalRequest\(req\)/);
   assert.match(server, /mountWsConnectionRouter\(wss,/);
-  assert.match(hostReadHost, /isLocalRequest/);
+  assert.match(hostReadHost, /get\(c"local"\)\?\s*\.call_plain\(&\[a\[0\]\]\)/);
   const nativeHostRead = fs.readFileSync('native/gateway/src/app/host_read.rs', 'utf8');
   assert.match(nativeHostRead, /http_gate::is_local_request\(peer, &ctx\.headers\)/,
     'canEdit must be decided by the Rust front door on the real client peer');

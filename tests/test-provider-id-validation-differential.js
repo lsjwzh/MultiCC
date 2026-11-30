@@ -30,7 +30,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { createProviderRoutes } = require('../src/routes/providers');
+const { createProviderRoutes } = require('../src/native/binding').providerManagement;
 const legacy = require('./helpers/legacy-provider-cli-rules');
 const { fixtureDefaultsOwner } = require('./helpers/provider-defaults-owner');
 const { nativeVendorOf } = require('./helpers/frozen-catalog-inputs/native-vendor');

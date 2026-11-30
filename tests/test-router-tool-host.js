@@ -11,7 +11,7 @@ const express = require('express');
 // its STORE path: the spawnProcess env-injection test below writes entries.
 process.env.MULTICC_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'rth-test-'));
 const { isLocalRequest } = require('../src/request-locality');
-const { createRouterToolHost } = require('../src/router-tool-host');
+const { createRouterToolHost } = require('../src/native/binding').routerToolHost;
 const vault = require('../src/native/binding').secretsVault;
 
 async function listen(server) {

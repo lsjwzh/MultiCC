@@ -50,9 +50,9 @@ function mountSessionRoutesLegacy(app, bag) {
  */
 function mountLiveComposition(expressApp, bag, options = {}) {
   const repo = path.resolve(__dirname, '..', '..');
-  const { createSessionRoutesHost, createSessionMetaRuntime } = require(path.join(repo, 'src/routes/session-routes-host'));
+  const { createSessionRoutesHost, createSessionMetaRuntime } = require(path.join(repo, 'src/native/binding')).sessionRoutesHost;
   const live = {
-    create: require(path.join(repo, 'src/routes/session-create')),
+    create: require(path.join(repo, 'src/native/binding')).sessionCreateRoutes,
     profile: require(path.join(repo, 'src/routes/session-profile')),
     memory: require(path.join(repo, 'src/native/binding')).sessionMemoryRoutes,
     bundle: require(path.join(repo, 'src/routes/session-bundle')),

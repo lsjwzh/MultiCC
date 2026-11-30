@@ -146,7 +146,7 @@ test('deriveOpenTasks is robust to repeats, orphans, and empty input', () => {
 });
 
 test('turn-engine replays journal open tasks on reconnect only when the live set is empty', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-host.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
   assert.match(source, /chatReplaySocket\(socketPorts, ws, connection, replayGate, urlObj\)/);
   const owner = fs.readFileSync(path.join(__dirname, '..', 'native/addon/src/turn_chat_socket/connection.rs'), 'utf8');
   assert.match(owner, /if !active.get\(c"length"\)\?\.is_number\(0.0\)\?/);

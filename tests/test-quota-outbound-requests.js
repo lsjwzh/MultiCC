@@ -14,8 +14,8 @@ const { fetchKimiBalance } = require('../src/routes/kimi-quota');
 const { fetchWithCookies } = require('../src/routes/qoder-quota');
 const { fetchCliUsage } = require('../src/native/binding').claudeCliUsage;
 const { fetchZenGoUsage } = require('../src/quota/opencode-zen');
-const { createProviderBalanceRuntime } = require('../src/routes/provider-balance-host');
-const { mountProviderBalanceHost } = require('../src/routes/provider-balance-host');
+const { createProviderBalanceRuntime } = require('../src/native/binding').balanceRoutesHost;
+const { mountProviderBalanceHost } = require('../src/native/binding').balanceRoutesHost;
 const { createCliLoginDetector } = require('../src/official-accounts-cli-login');
 
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers });
@@ -177,8 +177,8 @@ test('Qoder 代理请求保留手动重定向和登录失效语义', async () =>
 
 test('余量和账户请求不能重新绕过统一网络入口', () => {
   const files = [
-    'src/routes/codex-quota.js', 'src/routes/claude-accounts.js',
-    'src/routes/claude-usage-quota.js', 'src/routes/provider-balance-host.js', 'src/routes/qoder-quota.js',
+    'src/routes/codex-quota.js', 'src/native/management-ports.js',
+    'src/routes/claude-usage-quota.js', 'src/routes/qoder-quota.js',
     'src/routes/kimi-quota.js', 'src/quota/opencode-zen.js',
     'src/official-accounts-cli-login.js',
   ];
@@ -194,6 +194,12 @@ test('余量和账户请求不能重新绕过统一网络入口', () => {
     assert.doesNotMatch(source, /globalThis\.fetch|global\.fetch|\bhttps?\.(request|get)\s*\(/, file);
     // Relative fetch inside browser-evaluated scripts belongs to Chrome.
     assert.doesNotMatch(source, /\bfetch\(\s*(?!['"]\/)[A-Za-z_$'"`]/, file);
+  }
+  const ports = fs.readFileSync(path.join(__dirname, '..', 'src/native/management-ports.js'), 'utf8');
+  assert.match(ports, /fetch: binding\.outbound\.outboundFetch/);
+  assert.match(ports, /outboundFetch: binding\.outbound\.outboundFetch/);
+  for (const file of ['balance_routes_host.rs', 'official_account_routes/login.rs', 'official_account_routes/quota.rs']) {
+    assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '../native/addon/src', file), 'utf8'), /reqwest::|hyper::|TcpStream::connect/);
   }
   const poller = binding.match(/exposeHostApi\('usageLimitPoller'[\s\S]*?(?=\nexposeHostApi\(|$)/)?.[0] || '';
   assert.match(poller, /outboundFetch: module\.exports\.outbound\.outboundFetch/);

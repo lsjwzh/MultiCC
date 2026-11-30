@@ -16,7 +16,7 @@ const {
   AGENT_COMMANDER_PRESET_ID,
   COMMANDER_ROUTER_PROMPT,
   createAgentResourcesRuntime,
-} = require('../src/routes/agent-resources');
+} = require('../src/native/binding').agentResources;
 
 function fixture(options = {}) {
   const presets = options.presets || {
@@ -96,9 +96,9 @@ test('the runtime fails closed and exposes only the host-port operations', () =>
   assert.equal(Object.isFrozen(runtime), true);
 });
 
-test('no http route surface is left in the Node module', () => {
+test('the preset runtime leaves HTTP routes to the gateway', () => {
   const source = require('node:fs').readFileSync(
-    require('node:path').join(__dirname, '..', 'src', 'routes', 'agent-resources.js'), 'utf8');
+    require('node:path').join(__dirname, '..', 'native', 'addon', 'src', 'agent_resources', 'mod.rs'), 'utf8');
   const code = source.split('\n').filter(line => !line.trim().startsWith('//')).join('\n');
   assert.doesNotMatch(code, /app\.(?:get|delete|post)\(/);
   assert.doesNotMatch(code, /\/api\/agent-(?:presets|resources)/);

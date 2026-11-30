@@ -21,7 +21,7 @@ const {
 } = require('../src/native/binding').voiceGatewayDomain;
 const { createQwenAudioSupervisor } = require('../src/voice/qwen-audio-supervisor');
 const { VOICE_ROUTER_ID } = require('../src/voice/router');
-const { createVoiceHost } = require('../src/voice/host');
+const { createVoiceHost } = require('../src/native/binding').voiceHost;
 
 function tempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

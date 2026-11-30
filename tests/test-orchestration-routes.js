@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { createOrchestrationRoutes } = require('../src/routes/orchestration');
+const { createOrchestrationRoutes } = require('../src/routes/orchestration-host');
 
 function fakeApp() {
   const routes = new Map();

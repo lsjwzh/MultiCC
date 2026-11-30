@@ -75,7 +75,7 @@ fn cut<'a>(v: L<'a>, max: usize, trim: bool) -> Result<L<'a>> {
     let s = if trim { s.trim() } else { s };
     v.from_value(&V::String(s.truncate_units(max)))
 }
-fn meta(v: L<'_>) -> Result<L<'_>> {
+pub(crate) fn meta(v: L<'_>) -> Result<L<'_>> {
     let out = fields(
         v,
         &[

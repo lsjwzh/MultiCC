@@ -2,9 +2,20 @@
 
 All notable changes to MultiCC are documented in this file.
 
-## Unreleased
+## v2.26.1 - Reliable detached completion notices, Web/Flutter scroll fixes, non-blocking SakuraFrp checks, and final Rust host consolidation (2026-11-30)
 
-- Detached jobs return completion notices to the session registered at launch. Once the caller handles the result and acknowledges its version, MultiCC withdraws the pending notice. An unacknowledged notice remains available to resume that session.
+- Improve detached job completion and cross-machine orchestration reliability:
+  - Detached jobs return completion notices to the session registered at launch; once the caller handles the result and acknowledges its version, MultiCC withdraws the pending notice while retaining unacknowledged notices to resume the session.
+  - Retain gateway capability for live SSE receipt push and filter already-acknowledged pending receipts, preserve `remoteMaster` in task-shell dispatch with slimmer router MCP tool schemas, and ensure `session_work` state exists before claiming outbox items.
+
+- Upgrade the Flutter mobile app to **2.49.1 (build 203)** (cleanly upgrading over `v2.26.0`'s `2.49.0+202`):
+  - Fix initial open and session-restore chat scroll positioning across Web (`chat-scroll-controller.js`, `chat-composer-collapse.js`, `chat.js`) and Flutter (`chat_screen.dart`, `chat_composer_fold.dart`), backed by new scroll regression tests.
+
+- Avoid synchronous main-thread macOS TCC blocking when reading SakuraFrp container logs and configuration (`native/core/src/sakura_launcher.rs`, `native/addon/src/tunnel/`).
+
+- Complete sweeping backend host consolidation batches into Rust (`multicc-core` and `multicc-addon`), migrating task-shell orchestration and code watchers, event and push notification runtimes, triggers/watchdogs/liveness monitors, provider routing/CLI switching/session probes, host lifecycle/router tools/hibernation/memo runtime, APK distribution/search/skill sync, official accounts/quota/balance/skill converter, and session creation/login/orchestration/turn-engine host modules while retiring legacy Node host entry points.
+
+- Fix `tests/helpers/frozen-file-batch9/aux-runs.js` to load the frozen batch-21 `auxLog` module after `src/classify/aux-run-log.js` migrated into Rust, restoring the `npm run test:contracts` CI gate.
 
 ## v2.26.0 - Cross-machine dispatch, resident agy sessions, paginated Air transcripts, Flutter multi-computer spaces, and broad Rust runtime consolidation (2026-11-29)
 

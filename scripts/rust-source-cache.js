@@ -9,6 +9,8 @@ const { spawnSync } = require('node:child_process');
 
 // include_str! inputs are executable source dependencies, not test fixtures.
 const COMPILED_ASSETS = new Set([
+  'native/addon/src/agent_resources/commander.json',
+  'native/addon/src/router_tool_runtime/receipt.txt',
   'native/core/src/quota_bar_view/messages.json',
   'native/core/src/cli_efforts.json',
   'native/core/src/task_planning_status.json',
@@ -101,8 +103,13 @@ function probeAddon(file, node = process.execPath) {
   // The path rides an env var: the script is written to a temp file (see below),
   // so argv[1] is the script itself, not the addon.
   const script = `const a=require(process.env.MULTICC_PROBE_ADDON);
-    if(['secretsVaultApi','auxHttpApi','codexUsageApi','taskShellPortsApi','taskShellCodePath','eventPushPortsApi','signalPortsApi','signalLogTail','providerRouterRuntimeApi','providerRouterPortApi','providerOauthRecoveryApi','providerProxyGuardApi','providerStallWatchApi','cliKeyAccountsApi','cprHostApi','sessionPolicyApi','cliSwitchPortsApi','nativeSessionProbeAsync'].some(key=>typeof a[key]!=='function')) process.exit(1);
-    if(['assertSessionMemoryDependencies','mountSessionMemoryRoutes','sessionMemoryRuntimeApi','memoryBrowserApi',
+    if(['secretsVaultApi','auxHttpApi','codexUsageApi','taskShellPortsApi','taskShellCodePath','eventPushPortsApi','signalPortsApi','signalLogTail','providerRouterRuntimeApi','providerRouterPortApi','providerOauthRecoveryApi','providerProxyGuardApi','providerStallWatchApi','cliKeyAccountsApi','cprHostApi','sessionPolicyApi','cliSwitchPortsApi','nativeSessionProbeAsync','lifecycleApi','sessionHibernationApi','cliSwitchStateApi','routerHostApi','routerToolRuntimeApi','secretToolsApi','memoRuntimeApi'].some(key=>typeof a[key]!=='function')) process.exit(1);
+    if([
+      'skillConverterApi', 'providerManagementApi', 'officialAccountRoutesApi',
+      'chatTurnDriver', 'createOrchestrationRouteHandlers', 'tuiHistoryApi', 'TuiRolloutReader', 'tuiProject',
+      'sessionGitRuntimeApi', 'capturedRoutesApi', 'cliAuthRoutesApi', 'claudeOauthRoutesApi', 'accountCredentialReaderApi', 'quotaRoutesHostApi', 'balanceRoutesHostApi',
+      'agentResourcesApi', 'vaultRoutesHostApi', 'sessionCreateRoutesApi',
+      'assertSessionMemoryDependencies','mountSessionMemoryRoutes','sessionMemoryRuntimeApi','memoryBrowserApi',
       'taskReadModelHostApi','macosAgentProvisionApi','airSyncHostApi','airIndexHostApi','claudeEgressHost',
       'claudeOauthRefreshHost','orchestrationServicesApi','chatLifecycleApi','chatCoordinatorApi','chatRuntimeApi',
       'tailscaleFunnelHealthApi','sakuraFrpApi','apiErrorHostApi','channelHostApi','channelRegistryApi','pluginsRoutesApi','pluginCatalogApi','pluginInstallerApi',

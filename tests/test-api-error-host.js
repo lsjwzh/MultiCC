@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createApiErrorHost } = require('../src/native/binding').chatApi;
 const { createApiErrorPolicyRuntime, detectErrorEnvelope, decideApiErrorPolicy } = require('../src/chat/api-error-policy');
-const { createChatTurnEngine } = require('../src/chat/turn-engine-host');
+const { createChatTurnEngine } = require('../src/chat/turn-engine-ports');
 const { createProviderAttemptRuntime } = require('../src/native/binding').providerAttemptRuntime;
 const { createTestChatHub } = require('./helpers/native-chat-hub');
 

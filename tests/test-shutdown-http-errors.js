@@ -1,7 +1,7 @@
 'use strict';
-// Unit tests for src/shutdown.js and src/http-errors.js.
+// Unit tests for the native shutdown coordinator and src/http-errors.js.
 
-const { createShutdownCoordinator } = require('../src/shutdown');
+const { createShutdownCoordinator } = require('../src/native/binding').lifecycle;
 const { requestIdMiddleware, safeErrorHandler, asyncHandler, safeError, makeRequestId } = require('../src/native/binding').httpErrors;
 
 let pass = 0, fail = 0;
@@ -120,7 +120,7 @@ function fakeLogger() {
     const killTimeout = service.kill_timeout;
     const {
       DEFAULT_TOTAL_BUDGET_MS, FINAL_FLUSH_RESERVE_MS, CLOSER_RESERVE_MS,
-    } = require('../src/shutdown');
+    } = require('../src/native/binding').lifecycle;
     ok(Number.isFinite(killTimeout) && killTimeout > 0, 'ecosystem.config.js declares kill_timeout');
     ok(service.script === 'native/target/release/multicc-gateway' && service.interpreter === 'none',
       'PM2 runs the release binary directly');

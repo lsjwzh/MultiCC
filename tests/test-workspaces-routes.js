@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { buildOverview, mountWorkspaceRoutes } = require('../src/routes/share-machines-host');
+const { buildOverview, mountWorkspaceRoutes } = require('../src/native/binding').shareMachinesHost;
 
 function fixture() {
   const records = new Map([

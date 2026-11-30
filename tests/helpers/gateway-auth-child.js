@@ -120,7 +120,7 @@ if (process.env.MULTICC_TEST_SOURCE_ROUTES === '1') {
     // The public Rust front door owns these routes. Supply the same local-only
     // host contracts that the real Node child provides, rather than relying on
     // the public fixture routes that the front door no longer forwards to.
-    const sessionRoutes = require('../../src/routes/session-routes-host').createSessionRoutesHost();
+    const sessionRoutes = require('../../src/native/binding').sessionRoutesHost.createSessionRoutesHost();
     sessionRoutes.app.patch('/api/sessions/:id', patchSession);
     sessionRoutes.app.post('/api/directories/:id/sessions', createSession);
     sessionRoutes.mountRoute(app, { isLocal: isLocalRequest });

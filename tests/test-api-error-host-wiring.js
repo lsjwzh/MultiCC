@@ -7,10 +7,10 @@ const test = require('node:test');
 
 const root = path.join(__dirname, '..');
 // The chat turn engine (runChatTurn / runChatTurnStreaming / finalizeStreamingTurn)
-// now uses src/chat/turn-engine-host.js for its Node ports; assertions that scan for those shapes read
+// now uses src/chat/turn-engine-ports.js for its Node ports; assertions that scan for those shapes read
 // the concatenated host + engine source.
 const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8')
-  + '\n' + fs.readFileSync(path.join(root, 'src', 'chat', 'turn-engine-host.js'), 'utf8');
+  + '\n' + fs.readFileSync(path.join(root, 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
 // Adapter-neutral native-session capture and the resume-mismatch kill live in
 // the native chat-event reducer.
 const nativeChatEvents = fs.readFileSync(

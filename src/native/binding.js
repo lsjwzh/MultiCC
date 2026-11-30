@@ -2841,7 +2841,7 @@ exposeHostApi('taskShellPorts', () => getNative().taskShellPortsApi({
   native: getNative(), nativeCode, context: module.exports.taskShellContext,
   repoActor: module.exports.repoActor.defaultRepoActor, git: module.exports.gitService,
   artifacts: module.exports.artifacts, path, existsSync: require('node:fs').existsSync,
-  clearAllNativeCliStates: record => require('../cli-switch').clearAllNativeCliStates(record),
+  clearAllNativeCliStates: record => module.exports.cliSwitchState.clearAllNativeCliStates(record),
 }));
 
 // Runtime handles and the configured web-push SDK stay in Node. Rust owns
@@ -2872,3 +2872,112 @@ exposeHostApi('signalPorts', () => getNative().signalPortsApi({
 }));
 
 require('./provider-cli-ports').installProviderCliPorts(module.exports, exposeHostApi);
+
+
+exposeHostApi('memoRuntime', () => getNative().memoRuntimeApi({
+  addon: getNative(), fs: require('node:fs'), path, pid: process.pid,
+  DomainError: module.exports.httpErrors.DomainError,
+  InfrastructureError: module.exports.httpErrors.InfrastructureError,
+  gitLsFiles: (dir, name) => new Promise(resolve => {
+    require('node:child_process').execFile('git', ['-C', dir, 'ls-files', '--', name],
+      { windowsHide: true, encoding: 'utf8', timeout: 10000 },
+      (error, stdout, stderr) => resolve({ error, stdout, stderr }));
+  }),
+}));
+exposeHostApi('lifecycle', () => getNative().lifecycleApi({
+  responderFactory: () => require('@homebridge/ciao').getResponder(),
+  getHostname: require('node:os').hostname,
+}));
+exposeHostApi('cliSwitchState', () => getNative().cliSwitchStateApi({
+  repairZcodeSessionState, isResidentSession: module.exports.cliCapability.isResidentSession,
+  providerlessClis: module.exports.cliCapability.providerlessClis,
+  isDeprecated: module.exports.cliCapability.isDeprecated,
+  nativeVendorOf: module.exports.nativeVendor.nativeVendorOf,
+  nativeOpenCodeId: getNativeOpenCodeCatalog().nativeOpenCodeId,
+}));
+exposeHostApi('sessionHibernation', () => require('./hibernation-host')(getNative()));
+exposeHostApi('secretTools', () => require('./router-io').secretTools(getNative(), module.exports.secretAudit));
+exposeHostApi('routerToolHost', () => require('./router-io').routerToolHost(getNative(), module.exports));
+exposeHostApi('routerToolRuntime', () => require('./router-runtime-ports')(getNative(), module.exports.secretAudit));
+
+exposeHostApi('fileTransferHost', () => getNative().fileTransferHostApi({
+  fs: require('node:fs'), isLocal: module.exports.requestLocality.isLocalRequest,
+}));
+exposeHostApi('commanderMigration', () => getNative().commanderMigrationApi({}));
+exposeHostApi('voiceHost', () => getNative().voiceHostApi({
+  get voice() { return module.exports.voiceConfig; },
+  get asrLocal() { return module.exports.asrLocal; },
+  get runtimeEnv() { return process.env; },
+  acpAgentPath: path.join(__dirname, '../voice/multicc-acp-agent.mjs'),
+  mountVoiceRoutes: require('../routes/voice').mountVoiceRoutes,
+  installer: require('../voice/qwen-audio-installer').createQwenAudioInstaller,
+  supervisor: require('../voice/qwen-audio-supervisor').createQwenAudioSupervisor,
+  asrInstaller: module.exports.asrModelInstaller.createAsrModelInstaller,
+  gateway: module.exports.voiceGatewayHost.createVoiceGatewayHost,
+  registry: module.exports.voiceLaunchRegistry.createVoiceLaunchRegistry,
+  resolveCommander: module.exports.taskBoardCore.resolveDirectoryCommander,
+  router: module.exports.voiceRouter.createVoiceRouterProvisioner,
+  runtime: module.exports.voiceRuntimeHost.createVoiceRuntimeHost,
+  webProxy: require('../routes/voice-gateway-proxy').createVoiceGatewayWebProxy,
+  wireUpgrade: require('../routes/voice-gateway-proxy').wireUpgrade,
+  globalId: module.exports.voiceGatewayDomain.GLOBAL_VOICE_GATEWAY_ID,
+  legacyProjection: module.exports.voiceGatewayDomain.legacyGatewayProjection,
+}));
+exposeHostApi('taskSearchRoutes', () => getNative().taskSearchRoutesApi({
+  createBackend: module.exports.taskSearch.createTaskSearchBackend,
+}));
+exposeHostApi('apkDistribution', () => getNative().apkDistributionApi(require('./apk-https')));
+exposeHostApi('releaseHistoryHost', () => getNative().releaseHistoryHostApi({
+  ...require('./release-history-ports'), isLocal: module.exports.requestLocality.isLocalRequest,
+}));
+exposeHostApi('searchRuntime', () => getNative().searchRuntimeApi({
+  ...module.exports.appPaths,
+  ...require('../search/index-store'), ...require('../search/message-corpus'), ...require('../search/slice-runner'),
+  absolute: path.resolve, repository: getNative().chatHistoryFileRepositoryCreate,
+  reportFailure: module.exports.stateStore.reportFailure, rerank: rerankSearchHits,
+  resolveDirId(id) {
+    const records = module.exports.stateContainer.persistedSessions;
+    if (!records || typeof records.get !== 'function') return '';
+    const record = records.get(String(id));
+    return record && record.dirId ? String(record.dirId) : '';
+  },
+}));
+exposeHostApi('hostReadRoutes', () => getNative().hostReadRoutesApi({
+  addon: getNative(), isLocal: module.exports.requestLocality.isLocalRequest,
+  readPower: require('../routes/host-power').readPowerSettings,
+  batteryReader: module.exports.createHostBatteryReader, uptime: () => process.uptime(),
+  trace: limit => module.exports.codexProxyTrace.codexProxyTrace().snapshot(limit),
+}));
+exposeHostApi('skillSyncRuntime', () => getNative().skillSyncRuntimeApi({
+  sanitize: getPublicSafety().sanitizePublicText,
+  agent: module.exports.macosAgentProvision.sharedMacosAgentProvisioner,
+  cdpd: require('../cdpd').sharedCdpdProvisioner,
+  shebang(fs, path) {
+    const fd = fs.openSync(path, 'r');
+    try {
+      const head = Buffer.alloc(2);
+      return fs.readSync(fd, head, 0, 2, 0) === 2 && head.toString() === '#!';
+    } finally { fs.closeSync(fd); }
+  },
+}));
+exposeHostApi('auxGoalHost', () => getNative().auxGoalHostApi({
+  env: process.env, labels: getNative().goalDimensionLabels(), prompt: getNative().buildGoalPrecheckPrompt,
+  sanitize: getPublicSafety().sanitizePublicText, staleMs: module.exports.providerLimitCache.STALE_MS_DEFAULT,
+}));
+
+// Node's recursive copier preserves its platform-specific symlink semantics.
+function createSkillConverter(home = require('node:os').homedir()) {
+  return getNative().skillConverterApi(home, require('node:fs'));
+}
+module.exports.createSkillConverter = createSkillConverter;
+exposeHostApi('skillConverter', createSkillConverter);
+
+exposeHostApi('providerManagement', () => getNative().providerManagementApi({
+  native: getNative(), defaults: module.exports.providerDefaults, sanitize: getPublicSafety().sanitizePublicText,
+  vendorClis: module.exports.nativeVendor.VENDOR_NATIVE_CLIS, suffix: module.exports.nativeVendor.NATIVE_VENDOR_SUFFIX,
+  prefix: module.exports.getNativeOpenCodeCatalog().NATIVE_OPENCODE_PREFIX,
+  mountProviders: require('../routes/providers-host').mountProvidersHostRoute,
+  mountSubagent: require('../routes/subagent-defaults-host').mountSubagentDefaultsHostRoute,
+}));
+
+require('./management-ports').installManagementPorts(module.exports, exposeHostApi);

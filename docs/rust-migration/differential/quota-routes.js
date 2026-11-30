@@ -662,7 +662,7 @@ process.stdin.resume();
 
 const express = require(require.resolve('express', { paths: [REPO] }));
 const world = require(path.join(REPO, 'tests/helpers/quota-scripted-world'));
-const { HOST_PATH, createQuotaRuntime } = require(path.join(REPO, 'src/routes/quota-host'));
+const { HOST_PATH, createQuotaRuntime } = require(path.join(REPO, 'src/native/binding')).quotaRoutesHost;
 
 const worldPath = process.env.STUB_WORLD;
 const effectsPath = process.env.STUB_EFFECTS;

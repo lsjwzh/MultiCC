@@ -26,7 +26,7 @@ const {
   openCallback,
   parseIdTokenClaims,
 } = require('../src/codex-auth/official-oauth');
-const { mountCodexAccountRoutes } = require('../src/routes/codex-accounts');
+const { mountCodexAccountRoutes } = require('../src/native/binding').officialAccountRoutes;
 
 const ACCOUNT = 'ab'.repeat(8);
 

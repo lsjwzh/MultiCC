@@ -12,7 +12,7 @@ const {
   createMemoFilePort,
   createGitTrackPort,
   migrateProjectMemos,
-} = require('../src/memo');
+} = require('../src/native/binding').memoRuntime;
 
 const CONTEXT = Object.freeze({ requestId: 'memo_req_1', correlationId: 'memo_corr_1' });
 // Memos live under multicc's memory store, keyed by directory id — never in the
@@ -229,6 +229,61 @@ test('migration never deletes a git-tracked memo and never overwrites a differin
   assert.equal(report.moved, 0);
 });
 
+test('an edit during the asynchronous git check keeps both memo versions', async () => {
+  const f = fixture();
+  f.data.set(LEGACY_1, 'before');
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const job = migrateProjectMemos({
+    directories: [...f.directories.values()], files: f.files, memoRoot: MEMO_ROOT,
+    pathPort: path.posix, git: { isTracked: () => pending },
+  });
+  assert.equal(f.data.get(MEMO_1), 'before');
+  f.data.set(LEGACY_1, 'edited');
+  finish('untracked');
+  const report = await job.done;
+  assert.equal(report.removed, 0);
+  assert.deepEqual(report.conflicts, [{ id: 'dir-1', legacy: LEGACY_1, target: MEMO_1 }]);
+  assert.equal(f.data.get(LEGACY_1), 'edited');
+  assert.equal(f.data.get(MEMO_1), 'before');
+});
+
+test('a file replaced during the Git check keeps the original without re-reading the destination', async t => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'memo-revalidation-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const disk = createMemoFilePort();
+  const memoRoot = path.join(root, 'store');
+  const destinationReads = [];
+  const files = { ...disk, readText(file) {
+    if (file.startsWith(memoRoot + path.sep)) destinationReads.push(file);
+    return disk.readText(file);
+  } };
+  for (const side of ['source', 'destination']) {
+    const dir = path.join(root, side);
+    fs.mkdirSync(dir);
+    const source = path.join(dir, 'multicc.memo.md');
+    const destination = path.join(memoRoot, side, 'memo.md');
+    fs.writeFileSync(source, 'old');
+    let release;
+    const tracked = new Promise(resolve => { release = resolve; });
+    const job = migrateProjectMemos({
+      directories: [{ id: side, path: dir }], files, memoRoot,
+      git: { isTracked: () => tracked },
+    });
+    assert.equal(fs.readFileSync(destination, 'utf8'), 'old');
+    const changed = side === 'source' ? source : destination;
+    fs.writeFileSync(changed + '.new', 'new');
+    fs.renameSync(changed + '.new', changed);
+    release('untracked');
+    const result = await job.done;
+    assert.deepEqual(result.conflicts, [{ id: side, legacy: source, target: destination }]);
+    assert.equal(result.removed, 0);
+    assert.deepEqual(destinationReads, []);
+    assert.equal(fs.readFileSync(source, 'utf8'), side === 'source' ? 'new' : 'old');
+    assert.equal(fs.readFileSync(destination, 'utf8'), side === 'destination' ? 'new' : 'old');
+  }
+});
+
 test('git track port classifies without deleting on doubt', async () => {
   const fail = (stderr) => ({ error: Object.assign(new Error('git failed'), { code: 128 }), stdout: '', stderr });
   const port = createGitTrackPort({
@@ -287,8 +342,8 @@ test('send delegates only valid turns and fails closed when start fails', async 
 
 test('production server mounts only the injected memo module', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  const entry = fs.readFileSync(require.resolve('../src/memo'), 'utf8');
-  assert.match(source, /const \{ createMemoModule \} = require\('\.\/src\/memo'\);/);
+  const entry = fs.readFileSync(path.join(__dirname, '../native/addon/src/memo_runtime/mod.rs'), 'utf8');
+  assert.match(source, /const \{ createMemoModule \} = nativeBinding\.memoRuntime;/);
   assert.equal((source.match(/createMemoModule\(\{/g) || []).length, 1);
   assert.doesNotMatch(source, /app\.(?:get|put|post)\('\/api\/directories\/:id\/memo/);
   assert.doesNotMatch(source, /const MEMO_(?:FILENAME|MAX_BYTES)/);

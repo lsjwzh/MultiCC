@@ -15,7 +15,7 @@ const {
   mountSecretsVaultHostRoute,
   metaOf,
   HOST_PATH,
-} = require('../src/routes/secrets-vault-host');
+} = require('../src/native/binding').vaultRoutesHost;
 
 function entry(overrides = {}) {
   return {

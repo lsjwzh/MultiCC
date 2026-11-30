@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { parsePmset, createBatteryReader } = require('../src/host-battery');
-const { createHostReadHost } = require('../src/routes/host-read-host');
+const { createHostReadHost } = require('../src/native/binding').hostReadRoutes;
 
 const BATT = `Now drawing from 'Battery Power'\n -InternalBattery-0 (id=6488163)\t7%; discharging; 0:21 remaining present: true\n\tBattery Warning: Early\n`;
 const CHARGING = `Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t83%; charging; 0:40 remaining present: true\n`;

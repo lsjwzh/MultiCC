@@ -169,7 +169,7 @@ test('fetchAliyunUsage passes scrape results through and attaches the loginUrl o
 // native/core/src/quota_routes.rs. What stayed here is the console scrape and
 // the one login-side fact: which URL the managed window opens.
 test('the aliyun host ops carry the fetch result and the login URL', async () => {
-  const { createQuotaRuntime } = require('../src/routes/quota-host');
+  const { createQuotaRuntime } = require('../src/native/binding').quotaRoutesHost;
   const runtime = createQuotaRuntime({
     now: () => 1700000000000,
     fetchAliyunUsage: async (nowMs) => ({ status: 'needs_login', error: 'no session', loginUrl: ALIYUN_CONSOLE_URL, nowMs }),

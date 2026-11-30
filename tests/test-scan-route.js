@@ -8,7 +8,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { mountScanHistoryHostRoute, SCAN_HISTORY_PATH: HOST_PATH } = require('../src/routes/host-read-host');
+const { mountScanHistoryHostRoute, SCAN_HISTORY_PATH: HOST_PATH } = require('../src/native/binding').hostReadRoutes;
 
 function createApp() {
   const routes = new Map();
