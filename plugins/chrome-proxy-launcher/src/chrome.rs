@@ -545,15 +545,15 @@ pub fn launch(profile: &Profile, url: Option<&str>, check_proxy: bool, automatic
         None => Err("出口准备耗时过长，请重新启动浏览器".into()),
         Some(budget) => match extension {
             Some(extension) => crate::browser_session::launch(
-                &profile.id, &browser, &args, Some(&extension), &source_revision, budget, tz, &ui_args,
+                &profile.id, &browser, &args, Some(&extension), &profile.extra_extensions, &source_revision, budget, tz, &ui_args,
             ),
             #[cfg(unix)]
             None => crate::browser_session::launch(
-                &profile.id, &browser, &args, None, &source_revision, budget, tz, &ui_args,
+                &profile.id, &browser, &args, None, &profile.extra_extensions, &source_revision, budget, tz, &ui_args,
             ),
             #[cfg(not(unix))]
             None => spawn_plain(&browser, &args, tz, &ui_args, &data_dir, deadline).map(
-                |pid| json!({"pid":pid,"fingerprint":{"status":"notRequested","installationVerified":false}}),
+                |pid| json!({"pid":pid,"fingerprint":{"status":"notRequested","installationVerified":false},"extraExtensions":[]}),
             ),
         },
     }).map_err(|err| {
@@ -576,6 +576,7 @@ pub fn launch(profile: &Profile, url: Option<&str>, check_proxy: bool, automatic
         "userDataDir": data_dir.display().to_string(),
         "args": args,
         "fingerprint": session["fingerprint"],
+        "extraExtensions": session["extraExtensions"],
         "supervisorPid": session["supervisorPid"],
         "browserControl": session["browserControl"],
     });
@@ -600,6 +601,7 @@ mod tests {
             subscription: None,
             note: String::new(),
             chrome_path: None,
+            extra_extensions: vec![],
             created_at: 0,
             updated_at: 0,
         }
