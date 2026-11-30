@@ -918,7 +918,7 @@ test('a refused directory names its reason, its fix and whether retrying can hel
   const f = await hostFixture(t);
   // The same wiring server.js installs: the directory vocabulary (prose, fix
   // code, permanence) stays in src/directories.js.
-  const { friendlyDirReason, dirReasonFix, isPermanentDirReason } = require('../src/directories');
+  const { friendlyDirReason, dirReasonFix, isPermanentDirReason } = require('../src/native/binding').directories;
   f.deps.describeDirFailure = reason => ({
     detail: friendlyDirReason(reason),
     fix: dirReasonFix(reason),

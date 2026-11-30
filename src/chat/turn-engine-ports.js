@@ -47,10 +47,10 @@ const {
 const { cliHandoffSummary } = require('../native/binding').cliSwitch;
 const { summarizeHistoryUsage } = require('../native/binding').codexUsage;
 const { buildReplayMessages } = require('../native/binding').chatHistoryRuntime;
-const chatStream = require('./chat-stream');
+const chatStream = require('../native/binding').chatStream;
 const { spawnContractOf } = require('./held-turn-injection');
 const secretsVault = require('../native/binding').secretsVault;
-const waitInjector = require('../wait/injector');
+const waitInjector = require('../native/binding').waitInjector;
 const providers = require('../native/binding').providersHost;
 const { claudeSettingsExtra, appendAdapterAssistantText, adapterReasoningProgressEvent,
   normalizeClaudeToolResultContent, normalizeClaudeAssistantSnapshot, closeOpenThinkingTool,

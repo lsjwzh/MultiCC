@@ -12,6 +12,17 @@ function bootstrapApi(key, create, unavailable) {
     return f;
   };
   switch (key) {
+    case 'waitInjector': {
+      const wait = { SYS_PREFIX: require('./binding').SESSION_DELIVERY_SYSTEM_PREFIX };
+      for (const [name, length] of Object.entries({
+        init: 0, stop: 0, register: 2, resolve: 3, cancel: 1, cancelForSession: 1, listForSession: 1,
+        hasWait: 1, tick: 1, autoContinue: 1, resetAuto: 1, bgCheck: 1, resetBg: 1,
+        resumeInterrupted: 1, resetInterrupted: 1, stats: 0, safeInject: 2, injectSystemMsg: 4,
+        noteBgResultInjected: 1, resetBgResult: 1,
+      })) wait[name] = forward(name, length);
+      Object.defineProperty(wait, '_waits', { enumerable: true, get: () => ready()._waits });
+      return wait;
+    }
     case 'taskReadModel': return { createTaskReadModel: forward('createTaskReadModel', 0) };
     case 'macosAgentProvision': {
       // Skill bootstrap may load before the platform addon. A disabled installer

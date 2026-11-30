@@ -295,14 +295,14 @@ test('status transitions coalesce unchanged events and a pending dispatch forces
 test('production composition delegates workspace/meta ownership to the runtime', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   const wsRouter = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'ws', 'connection-router.js'),
+    path.join(__dirname, '..', 'native', 'addon', 'src', 'ws_router.rs'),
     'utf8',
   );
   assert.match(source, /createWorkspaceRuntime\s*\(\s*\{/);
   assert.match(source, /mountWsConnectionRouter\(wss,/);
-  assert.match(wsRouter, /workspaceRuntime\.attachWorkspace\(ws, urlObj, fields\)/);
-  assert.match(wsRouter, /workspaceRuntime\.attachMeta\(ws, urlObj, fields\)/);
-  assert.match(wsRouter, /workspaceRuntime\.ownsSocket\?\.\(urlObj\)/);
+  assert.match(wsRouter, /call\(workspace, c"attachWorkspace", &\[ws, url, fields\]\)/);
+  assert.match(wsRouter, /call\(workspace, c"attachMeta", &\[ws, url, fields\]\)/);
+  assert.match(wsRouter, /optional_call\(workspace, c"ownsSocket", &\[url\]\)/);
   assert.doesNotMatch(source, /function\s+workspaceBroadcast\s*\(/);
   assert.doesNotMatch(source, /function\s+handleWorkspaceWs\s*\(/);
   assert.doesNotMatch(source, /function\s+handleMetaWs\s*\(/);

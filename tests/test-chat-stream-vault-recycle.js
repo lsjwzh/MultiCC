@@ -18,7 +18,7 @@ fs.mkdirSync(process.env.MULTICC_DATA_DIR);
 const { assertTestDir } = require('../src/paths');
 assertTestDir(process.env.MULTICC_DATA_DIR);
 const vault = require('../src/native/binding').secretsVault;
-const stream = require('../src/chat/chat-stream');
+const stream = require('../src/native/binding').chatStream;
 
 const spawnLog = path.join(tmp, 'spawns.jsonl');
 // 假 CLI：启动时记下 pid 和 VAULT_PROBE，之后对每行 stdin 回一个 result。

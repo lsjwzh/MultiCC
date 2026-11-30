@@ -13,7 +13,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const stream = require('../src/chat/chat-stream');
+const stream = require('../src/native/binding').chatStream;
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-idle-guard-'));
 

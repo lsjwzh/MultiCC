@@ -721,8 +721,9 @@ test('/api push subscribe, notify, channel, fcm and bark routes are owned by the
 
 test('/api directories, fs browse, onboarding and ui-layout routes are owned by the Rust front door', () => {
   const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
-  const host = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'directory-host.js'), 'utf8');
-  assert.ok(source.includes("require('./src/routes/directory-host')"),
+  const host = ['directory_host.rs', 'directory_host/operations.rs'].map(file =>
+    fs.readFileSync(path.join(ROOT, 'native/addon/src', file), 'utf8')).join('\n');
+  assert.ok(source.includes("require('./src/native/binding').directoryHost"),
     'server.js composes the directory module');
   assert.ok(source.includes('createDirectoryModule({'), 'and wires its runtime adapters once');
   assert.ok(source.includes('directoryModule.host.mount(app)'),
@@ -731,6 +732,7 @@ test('/api directories, fs browse, onboarding and ui-layout routes are owned by 
   // the retired Node handlers must not come back and the remaining files must
   // keep only their process-local runtime.
   for (const gone of [
+    ['src', 'routes', 'directory-host.js'],
     ['src', 'directory', 'index.js'],
     ['src', 'directory', 'ui-layout.js'],
     ['src', 'directory', 'sample-workspace.js'],
@@ -742,14 +744,14 @@ test('/api directories, fs browse, onboarding and ui-layout routes are owned by 
     assert.equal(fs.existsSync(path.join(ROOT, ...gone)), false,
       `${gone.join('/')} must not come back`);
   }
-  assert.ok(host.includes('getNative().directoryModule('), 'composition uses the native owner');
-  assert.ok(host.includes('getNative().directoryEnsureSample('), 'sample files use the native owner');
-  assert.doesNotMatch(host, /app\.(get|put|patch|delete)\(/, 'the directory host registers only its internal POST');
+  assert.ok(host.includes('c"directoryModule"'), 'composition uses the native owner');
+  assert.ok(host.includes('c"directoryEnsureSample"'), 'sample files use the native owner');
+  assert.match(host, /c"post",\s*&\[\s*text\(s, HOST_PATH\)/, 'the directory host registers its internal POST');
   assert.ok(host.includes('HOST_PATH'), 'the internal host port path lives in the runtime');
-  assert.ok(host.includes("'/api/__host/directory'"), 'and it is not a public path');
-  assert.ok(host.includes("case 'sample-ensure':"),
+  assert.ok(host.includes('"/api/__host/directory"'), 'and it is not a public path');
+  assert.ok(host.includes('"sample-ensure" =>'),
     'the onboarding sample workspace is created through the host port');
-  assert.ok(host.includes("case 'tx-commit':"),
+  assert.ok(host.includes('"tx-commit" =>'),
     'directory deletion persists through one cross-file transaction');
 });
 

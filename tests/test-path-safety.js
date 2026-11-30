@@ -15,7 +15,7 @@ const path = require('path');
 
 const { pathSafety } = require('../src/native/binding');
 const paths = require('../src/paths');
-const directories = require('../src/directories');
+const directories = require('../src/native/binding').directories;
 
 const { realPathOf, isHomeOrAbove } = pathSafety;
 

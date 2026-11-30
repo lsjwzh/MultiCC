@@ -273,7 +273,7 @@ test('permission request failures never claim the Agent was added or settings op
 test('the permission-denied failure actually routes to this button', () => {
   // The fix code is the contract between src/directories.js and both frontends;
   // if it stops matching, the button silently disappears from the error dialog.
-  const { dirReasonFix } = require('../src/directories');
+  const { dirReasonFix } = require('../src/native/binding').directories;
   assert.equal(dirReasonFix('permission-denied: fatal: unable to get current working directory: Operation not permitted'),
     'open-disk-access');
   assert.equal(dirReasonFix('git init: Operation not permitted'), 'open-disk-access');

@@ -27,7 +27,6 @@ const { promisify } = require('util');
 const execFileAsync = promisify(execFile);
 
 const { realPathOf, isHomeOrAbove } = require('./legacy-path-safety');
-const { friendlyDirReason, dirReasonFix } = require('../../src/directories');
 
 
 const CREATED = '2026-01-01T00:00:00.000Z';
@@ -173,6 +172,7 @@ function resolveCwd(current, arg) {
 }
 
 function state(dataRoot, overrides = {}) {
+  const { friendlyDirReason, dirReasonFix } = overrides.reasons || require('../../src/native/binding').directories;
   const { directoryPushState, pushDirectory, invalidate } = overrides.gitPush || require('../../src/native/binding').gitPush;
   const effectsFile = path.join(dataRoot, 'effects.log');
   if (!fs.existsSync(effectsFile)) fs.writeFileSync(effectsFile, '');
@@ -294,7 +294,7 @@ function state(dataRoot, overrides = {}) {
 
 // The live host uses the native layout store with the scripted directory/session tables.
 function layoutStore(raw) {
-  const { createUiLayoutStore } = require('../../src/routes/directory-host');
+  const { createUiLayoutStore } = require('../../src/native/binding').directoryHost;
   const dirIds = () => raw.repo.list().map(d => d.id);
   const sessionIds = dirId => raw.readSessions().filter(s => s.dirId === dirId).map(s => s.id);
   return createUiLayoutStore({

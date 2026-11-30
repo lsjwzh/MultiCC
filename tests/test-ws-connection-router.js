@@ -5,7 +5,7 @@ const { EventEmitter, once } = require('node:events');
 const test = require('node:test');
 const { WebSocket, WebSocketServer } = require('ws');
 const { createLogger } = require('../src/native/binding').observability;
-const { mountWsConnectionRouter } = require('../src/ws/connection-router');
+const { mountWsConnectionRouter } = require('../src/native/binding').wsConnectionRouter;
 
 class FakeSocket extends EventEmitter {
   readyState = WebSocket.OPEN;
@@ -347,10 +347,52 @@ test('terminal attach: a client that leaves mid-capture is not left in the fan-o
   assert.equal(h.terminal.clients.size, 0, 'no dead socket left behind to leak the session');
 });
 
+test('terminal input, resize and upload preserve socket and session state', async t => {
+  const path = require('node:path');
+  const inputs = [], enter = [], sizes = [], writes = [], sent = [];
+  const h = harness(t, { overrides: {
+    tmuxWriteInput: (...args) => inputs.push(args),
+    pushOnInput: id => enter.push(id),
+    resolveCwd: (cwd, arg) => path.resolve(cwd, arg),
+    tmuxResize: (...args) => sizes.push(args),
+    path, os: { tmpdir: () => 'scratch' },
+    fs: { writeFileSync: (...args) => writes.push(args) },
+    sendWs: (_, frame) => sent.push(frame),
+  } });
+  h.terminal.cwd = path.resolve('initial');
+  const primaryAssignments = [];
+  Object.defineProperty(h.terminal, 'primaryClient', {
+    get() { return primaryAssignments.at(-1); },
+    set(client) { primaryAssignments.push(client); },
+  });
+  const ws = await h.connect('/ws?id=terminal');
+  Object.defineProperty(ws, '_desiredCols', { value: 0, writable: true });
+  const message = value => ws.emit('message', Buffer.from(JSON.stringify(value)));
+  const chunks = ['ignore\x15cd "nes', 'x\x7ft"\r'];
+  for (const data of chunks) message({ type: 'input', data });
+  assert.equal(h.terminal.cwd, path.resolve('initial', 'nest'));
+  assert.deepEqual(inputs, chunks.map(data => ['terminal', data]));
+  assert.deepEqual(enter, ['terminal']);
+  assert.equal(h.terminal.primaryClient, ws);
+  assert.equal(h.terminal.lastActivity.getTime(), Date.now());
+  for (const cols of [0, 78]) message({ type: 'resize', cols, rows: 24 });
+  assert.deepEqual(sizes, [['terminal', 2, 24]]);
+  assert.equal(ws._desiredCols, 78);
+  assert.equal(h.terminal.appliedCols, 2);
+  message({ type: 'upload', tempId: 'upload-1', name: 'example.A$BC', mime: 'text/plain', data: 'YWJj' });
+  const dest = path.join('scratch', 'multicc_' + Date.now() + '.ABC');
+  assert.deepEqual(writes, [[dest, Buffer.from('abc'), { mode: 0o600 }]]);
+  assert.deepEqual(sent.at(-1), { type: 'file_saved', tempId: 'upload-1', path: dest, name: 'example.A$BC' });
+  ws.finishClose();
+  assert.equal(h.terminal.primaryClient, null);
+  assert.deepEqual(primaryAssignments, [ws, ws, null]);
+  assert.equal(h.terminal.clients.size, 0);
+});
+
 // 真 tmux capture-pane -p 的行尾是裸 "\n"、末尾还拖一串空行（实测）。原样写给 xterm 会
 // 走成阶梯（LF 只下移不回车），末尾换行还会把最后一行屏幕顶出视口。
 test('terminal snapshot: capture-pane text is reshaped for replay', () => {
-  const { formatPaneSnapshot } = require('../src/tmux');
+  const { formatPaneSnapshot } = require('../src/native/binding').tmux;
   const captured = 'aaa\nbbb\nccc\n\n\n\n\n\n\n\n';
   const out = formatPaneSnapshot(captured, { x: 0, y: 3, height: 10 });
   assert.ok(!/[^\r]\n/.test(out), 'every LF is preceded by CR');

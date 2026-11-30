@@ -226,9 +226,9 @@ test('production composition delegates state loading and removes legacy host hel
   assert.doesNotMatch(source, /function\s+ensureUltracodeWorkers\s*\(/);
   assert.match(source, /const ensureFirstRunDirectory\s*=\s*async/);
   assert.match(source, /getNative\(\)\.ensureFirstRunDirectory\(_state, directories, directoryModule, MULTICC_PATHS, logger\)/);
-  const directoryHost = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'directory-host.js'), 'utf8');
-  assert.match(directoryHost, /async function registerDefaultDirectory\(\{\s*name,\s*path:\s*rawPath\s*\}\)/);
-  assert.match(directoryHost, /if \(!fsPort\.exists\(resolved\)\) fsPort\.mkdirp\(resolved\)/,
+  const directoryHost = fs.readFileSync(path.join(__dirname, '..', 'native/addon/src/directory_host.rs'), 'utf8');
+  assert.match(directoryHost, /"registerDefaultDirectory",[\s\S]{0,100}register_default\(s, a\[0\]\)/);
+  assert.match(directoryHost, /if !host\(s, c"fsPort", c"exists", &\[path\]\)\?\.truthy\(\)\?\s*\{\s*host\(s, c"fsPort", c"mkdirp", &\[path\]\)/,
     'the default workspace must still be created when it does not exist');
   assert.match(source, /then\(ensureFirstRunDirectory\)\.then\(initWorktrees\)/,
     'readiness must create the default directory before worktrees are initialized');

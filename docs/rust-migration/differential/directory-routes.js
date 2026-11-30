@@ -24,7 +24,7 @@
 // and src/ui-layout.js as of HEAD, see tests/helpers/legacy-directory-routes.js)
 // over the seeded world in tests/helpers/directory-scripted-world.js. The Rust
 // front door answers the routes itself and reaches the real host composition
-// (src/routes/directory-host.js over src/directory/*) through its Node child,
+// (native/addon/src/directory_host.rs over the live host ports) through its Node child,
 // which is seeded identically. The comparison therefore covers the split itself:
 // path matching (including the 2-segment `:id` claim next to `order`, `push`,
 // `uncommitted`, `commit`), automatic OPTIONS Allow, parameter decoding, query
@@ -267,7 +267,7 @@ const express = require(require.resolve('express', { paths: [REPO] }));
 const { requestIdMiddleware, safeErrorHandler } = require(path.join(REPO, 'src/native/binding')).httpErrors;
 const { jsonCompression } = require(path.join(REPO, 'src/native/binding')).jsonCompression;
 const world = require(path.join(REPO, 'tests/helpers/directory-scripted-world'));
-const { createDirectoryHost } = require(path.join(REPO, 'src/routes/directory-host'));
+const { createDirectoryHost } = require(path.join(REPO, 'src/native/binding')).directoryHost;
 
 const state = world.state(process.env.MULTICC_DATA_DIR);
 const app = express();
@@ -335,6 +335,7 @@ main({
     const world = require(path.join(repo, 'tests/helpers/directory-scripted-world'));
     const legacy = require(path.join(repo, 'tests/helpers/legacy-directory-routes'));
     legacy.mountLegacyDirectory(app, world.state(nodeData, {
+      reasons: require(path.join(repo, 'tests/helpers/frozen-directory-reasons')),
       gitPush: require(path.join(repo, 'tests/helpers/load-frozen-cron-git')).loadFrozen('git-push'),
     }));
     upstreamText = upstreamSource(repo);

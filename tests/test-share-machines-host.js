@@ -30,6 +30,7 @@ const calls = [];
 globalThis.__shareMachineCalls = calls;
 const fail = operation => JSON.stringify({ status: 503, data: { code: 'machine_native_unavailable', error: '多电脑组件尚未就绪，请更新后手动重启服务' } });
 module.exports = {
+  machineRuntimeOwner: native.machineRuntimeOwner,
   workspaceOverview: native.workspaceOverview,
   publicSafetyApi: native.publicSafetyApi,
   apiContractApi: native.apiContractApi,
@@ -65,7 +66,7 @@ module.exports = {
 process.env.MULTICC_RUST_ADDON = addonFile;
 
 const { createShareMachinesHost, HOST_PATH, OPS } = require('../src/native/binding').shareMachinesHost;
-const { createMachineRuntime } = require('../src/machines');
+const { createMachineRuntime } = require('../src/native/binding').machines;
 
 const SESSION = { id: 's1', label: 'Demo', cli: 'claude', type: 'chat' };
 

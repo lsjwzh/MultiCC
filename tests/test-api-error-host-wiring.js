@@ -22,14 +22,16 @@ const classifyStateMachine = fs.readFileSync(
 const apiErrorHost = ['api_error_host.rs', 'api_error_host/identity.rs', 'api_error_host/retry.rs',
   'api_error_host/decision.rs', 'api_error_host/decision/notices.rs']
   .map(file => fs.readFileSync(path.join(root, 'native/addon/src', file), 'utf8')).join('\n');
-const waitInjector = fs.readFileSync(path.join(root, 'src', 'wait', 'injector.js'), 'utf8');
+const waitInjector = ['wait_injector.rs', 'wait_injector/progress.rs', 'wait_injector/poll.rs']
+  .map(file => fs.readFileSync(path.join(root, 'native/addon/src', file), 'utf8')).join('\n');
 
 test('Classify no longer owns an uncapped API retry or error-text pruning channel', () => {
   assert.equal(server.includes('API error -> retry (uncapped)'), false);
   assert.equal(server.includes('pruneErrorTurnPairs'), false);
   assert.equal(server.includes('API_RETRY_DELAY_MS'), false);
   assert.equal(classifyStateMachine.includes('"classifier_legacy"'), true);
-  assert.equal(waitInjector.includes('API retries now live in src/chat/api-error-policy.js'), true);
+  assert.match(waitInjector, /"resumeInterrupted"/);
+  assert.doesNotMatch(waitInjector, /scheduleOwnedRetry|API_RETRY_DELAY_MS|apiRetry/);
 });
 
 test('process and stream retries reuse the owned turn without appending a second user message', () => {

@@ -458,8 +458,8 @@
           "anchor": "files::temp(p, \"multicc-import-\", receiving.get(c\"id\")?)?"
         },
         {
-          "file": "src/ws/connection-router.js",
-          "anchor": "fs.writeFileSync(tempPath, Buffer.from(data, 'base64'), { mode: 0o600 });"
+          "file": "native/addon/src/ws_router/terminal.rs",
+          "anchor": "c\"writeFileSync\""
         }
       ]
     },
@@ -689,8 +689,8 @@
           "anchor": "let path = root.join(\"machines.json\");"
         },
         {
-          "file": "src/machines.js",
-          "anchor": "function createMachineRuntime({ root, authSecurity, getWss = () => null })"
+          "file": "native/addon/src/machine_host.rs",
+          "anchor": "(\"root\", d.get(c\"root\")?),"
         }
       ]
     },

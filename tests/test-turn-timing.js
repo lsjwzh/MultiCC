@@ -3,7 +3,7 @@
 // Isolated tests for the chat turn-timing instrumentation (native/addon/src/turn_progress_facade.rs
 // over the Rust owner + the chat-stream streaming hooks). No real CLI processes:
 // the recorder runs against an injected clock/emitter, and chat-stream runs
-// against a fake child_process.spawn installed via require.cache before first require.
+// against a fake child_process.spawn installed on the built-in module.
 
 const test = require('node:test');
 const assert = require('node:assert');
@@ -118,8 +118,7 @@ test('preparation failure abort before any runner marks', () => {
 });
 
 // ── Streaming path (chat-stream) with a fake child_process.spawn ────────────
-// Install the mock BEFORE requiring src/chat-stream, which binds spawn at
-// module load. Fresh test process, so no prior require exists.
+// Bind the fake before the native lane captures its child-process port.
 const spawned = [];
 function fakeProc() {
   const proc = new EventEmitter();
@@ -136,12 +135,14 @@ function fakeProc() {
   proc.stdin.write = (data) => { proc.writes.push(String(data)); return realWrite(data); };
   return proc;
 }
-const cpPath = require.resolve('child_process');
-require.cache[cpPath] = {
-  id: cpPath, filename: cpPath, loaded: true,
-  exports: { spawn: (cmd, args, opts) => { const p = fakeProc(); spawned.push({ cmd, args, opts, proc: p }); return p; } },
-};
-const chatStream = require('../src/chat/chat-stream');
+const childProcess = require('node:child_process');
+const spawnMock = test.mock.method(childProcess, 'spawn', (cmd, args, opts) => {
+  const proc = fakeProc();
+  spawned.push({ cmd, args, opts, proc });
+  return proc;
+});
+test.after(() => spawnMock.mock.restore());
+const chatStream = require('../src/native/binding').chatStream;
 
 test('streaming path: spawned → sent → firstByte phases fire in order, first byte once', async () => {
   const phases = [];

@@ -11,7 +11,7 @@ const path = require('path');
 
 const { createFsDirectoryRepository } = require('../../../src/native/runtime');
 const { createUiLayoutStore } = require('./ui-layout');
-const { createDirectoryHost } = require('../../../src/routes/directory-host');
+
 
 function createDirectoryModule({ repository, git, sessions, events, fsPort, helpers, tx, logger }) {
   const repo = createFsDirectoryRepository({ ...repository, realPathOf: helpers.realPathOf });
@@ -26,7 +26,15 @@ function createDirectoryModule({ repository, git, sessions, events, fsPort, help
     listSessionIds: dirId => (sessions && typeof sessions.listByDir === 'function'
       ? sessions.listByDir(dirId) : []).map(s => s.id),
   });
-  const host = createDirectoryHost({ repo, git, sessions, events, fsPort, helpers, tx, uiLayout, logger });
+  // Frozen layout port used by the batch-11 composition differential.
+  const host = { async invoke(body) {
+    switch (body.op) {
+      case 'layout-known': return uiLayout.known();
+      case 'layout-save': uiLayout.save(body.doc); return {};
+      case 'layout-load': return uiLayout.load();
+      default: throw new Error('unexpected frozen layout operation: ' + body.op);
+    }
+  } };
   return { repo, host };
 }
 

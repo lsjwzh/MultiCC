@@ -3,6 +3,211 @@
 // Adapters for live Node handles. Native APIs keep the policies and state;
 // these ports can retire as their socket, Promise and timer owners move.
 module.exports = function installRuntimePorts(binding, exposeHostApi, getNative, getSessionDto, getApiContract) {
+  binding.createWaitInjector = () => getNative().waitInjectorOwner({
+    process, prefix: binding.SESSION_DELIVERY_SYSTEM_PREFIX,
+    add: (left, right) => left + right,
+    randomHex: length => require('node:crypto').randomBytes(length).toString('hex'),
+  });
+  exposeHostApi('waitInjector', binding.createWaitInjector);
+  exposeHostApi('chatStream', () => {
+    const lane = getNative().legacyStreamOwner({
+      spawn: require('node:child_process').spawn, process, randomUUID: require('node:crypto').randomUUID,
+      writerGroup: binding.getWriterGroup(),
+      closer: binding.getProcessCloser().createProcessCloser({ timeoutMs: 2500, code: 'CHAT_STREAM_CLOSE_TIMEOUT' }),
+      isMainResult: binding.cliResultCompletion.isMainResult,
+      isMonitorHandoffResult: binding.getMonitorAdmission().isMonitorHandoffResult,
+      createMonitorControl: binding.getMonitorControl().createMonitorControl,
+      createBackgroundHold: binding.backgroundHold.createBackgroundHold,
+      decideMissingResume: binding.missingResumeRecovery.decideMissingResume,
+      envDigest: binding.secretsVault.envDigest,
+    });
+    return require('../chat/stream-router').createStreamRouter(lane,
+      require('../chat/claude-sdk-stream').createSdkStream(), require('../chat/codex-app-stream').createCodexAppStream());
+  });
+  exposeHostApi('proxyBroadcast', () => getNative().proxyBroadcastApi({
+    ...binding.getQuotaBarView(), ...binding.claudeBarState,
+    redactProviderRouteCapability: binding.observability.redactProviderRouteCapability,
+  }));
+  exposeHostApi('directoryHost', () => getNative().directoryHostApi({
+    native: getNative(), stateStore: binding.stateStore, path: require('node:path'), uuid: require('node:crypto').randomUUID,
+    sessionId: session => session.id, createFsDirectoryRepository: binding.createFsDirectoryRepository,
+    isLocal: binding.requestLocality.isLocalRequest, quickCommitMessage: binding.quickCommitMessage, unknown: Symbol('unknown'),
+  }));
+  exposeHostApi('directories', () => getNative().directoryHelpersApi({
+    native: getNative(), state: binding.stateContainer, git: binding.gitService, safety: binding.pathSafety,
+    path: require('node:path'), process,
+  }));
+  exposeHostApi('tmux', () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const { Socket } = require('node:net');
+    return getNative().tmuxRuntimeApi({
+      native: getNative(), mergeEnv: binding.proxyPolicy.mergeLoopbackNoProxy, homedir: () => os.homedir(),
+      fifoDir: require('node:path').join(os.tmpdir(), 'multicc-fifos'), joinPath: require('node:path').join,
+      greater: (a, b) => a > b,
+      commandError(result) {
+        return Object.assign(new Error(result.message), {
+          code: result.code ?? result.status ?? null, signal: result.signal ?? null, killed: result.killed,
+          path: result.path, spawnargs: result.spawnargs, stdout: result.stdout, stderr: result.stderr,
+        });
+      },
+      async openSocket(fifoPath) {
+        const fd = await new Promise((resolve, reject) => {
+          fs.open(fifoPath, fs.constants.O_RDWR | fs.constants.O_NONBLOCK, (error, fd) => error ? reject(error) : resolve(fd));
+        });
+        try { return { stream: new Socket({ fd, readable: true, writable: false }), fifoPath }; }
+        catch (error) { fs.close(fd, () => {}); throw error; }
+      },
+    });
+  });
+  exposeHostApi('machines', () => ({
+    createMachineRuntime(options) {
+      let owner;
+      // Keep machines fail-closed even when the machine-specific addon cannot load.
+      function current() {
+        if (!owner) {
+          try { owner = getNative().machineRuntimeOwner(options, getNative); } catch (_) {}
+        }
+        return owner;
+      }
+      const unavailable = () => ({ status: 503, data: {
+        code: 'machine_native_unavailable', error: '多电脑组件尚未就绪，请更新后手动重启服务',
+      } });
+      function closeRevoked() {
+        const runtime = current();
+        if (runtime) return runtime.closeRevoked();
+        for (const ws of options.getWss?.()?.clients || []) {
+          if (ws._machineGrantId) ws.close(4003, '电脑授权已撤销');
+        }
+      }
+      const handler = op => async (req, res) => {
+        const runtime = current();
+        if (runtime) return runtime.handle(op, req, res);
+        if (op === 'pair' && !options.authSecurity.verifyAccessToken(req.headers['x-access-token'])) {
+          return res.status(403).json({ error: '目标电脑访问密码不正确，或尚未设置访问密码' });
+        }
+        if (op === 'disconnect' && !req.machineGrantId) return res.status(403).json({ error: '缺少电脑授权' });
+        if (['pair', 'disconnect', 'revoke'].includes(op)) closeRevoked();
+        const stream = op === 'proxy' && req.method === 'GET' && req.headers.accept?.includes('text/event-stream');
+        res.set('Cache-Control', 'no-store').status(503).json(stream ? { error: '电脑实时连接不可用' } : unavailable().data);
+      };
+      function mountProxy(app, express) {
+        app.use('/api/machines', (req, res, next) => {
+          if (String(req.headers['sec-fetch-site'] || '').toLowerCase() === 'cross-site') {
+            return res.status(403).json({ ok: false, code: 'machine_cross_site_denied', error: '不允许从其他网站访问多电脑接口' });
+          }
+          next();
+        });
+        app.use('/api/machines/:machineId/proxy', express.raw({ type: () => true, limit: '48mb' }), handler('proxy'));
+      }
+      function mountRoutes(app, express) {
+        const json = express.json({ limit: '16kb' });
+        for (const [method, path, op] of [
+          ['get', '', 'list'], ['get', '/self', 'self'], ['get', '/grants', 'grants'], ['post', '/pair', 'pair'],
+          ['delete', '/connection', 'disconnect'], ['delete', '/grants/:grantId', 'revoke'], ['post', '', 'add'],
+          ['patch', '/:machineId', 'rename'], ['delete', '/:machineId', 'remove'], ['post', '/:machineId/ws-ticket', 'websocket'],
+        ]) {
+          const handlers = op === 'disconnect' || op === 'revoke' ? [] : [json];
+          app[method]('/api/machines' + path, ...handlers, handler(op));
+        }
+      }
+      return {
+        operate: async (op, input) => current()?.operate(op, input) ?? unavailable(),
+        authorize: req => current()?.authorize(req) ?? false, active: id => current()?.active(id) ?? false,
+        closeRevoked, mountProxy, mountRoutes, mount(app, express) { mountProxy(app, express); mountRoutes(app, express); },
+      };
+    },
+  }));
+  exposeHostApi('turnLedgerRuntime', () => {
+    const fs = require('node:fs');
+    return getNative().turnLedgerRuntimeApi({
+      native: getNative(), createLedger: require('../turn-ledger/ledger').createTurnLedger,
+      createInstaller: require('../turn-ledger/hook-install').createHookInstaller,
+      normalize: binding.getTurnLedgerContract().normalizeEnvelope, supportsEffort: binding.cliCapability.supportsEffort,
+      now: () => Date.now(), node: process.execPath, increment: value => value + 1,
+      codexHome: () => process.env.CODEX_HOME || require('node:path').join(require('node:os').homedir(), '.codex'),
+      watch(dir, period, sweep) {
+        let debounce, watcher;
+        try {
+          watcher = fs.watch(dir, { recursive: true }, () => {
+            if (debounce) return;
+            debounce = setTimeout(() => { debounce = null; sweep(true); }, 25);
+            debounce.unref?.();
+          });
+          watcher.on('error', () => {});
+          watcher.unref?.();
+        } catch (_) {}
+        const timer = setInterval(sweep, period);
+        timer.unref?.();
+        return () => {
+          try { watcher?.close(); } catch (_) {}
+          clearInterval(timer); clearTimeout(debounce);
+        };
+      },
+    });
+  });
+  exposeHostApi('serverCoreHost', () => getNative().serverCoreHostApi({
+    isLocal: binding.requestLocality.isLocalRequest, chatSessionsOwner: binding.chatSessions.chatSessionsOwner,
+    uptime: () => process.uptime(), add: (a, b) => a + b,
+  }));
+  exposeHostApi('wsConnectionRouter', () => {
+    const { randomUUID } = require('node:crypto');
+    const { startChatBridge } = binding.gatewayChild;
+    function mountWsConnectionRouter(wss, deps) {
+      const native = getNative();
+      const host = deps.wsHost || binding.wsHost.createWsHost();
+      const registry = new Map();
+      // The transport owns timers and raw ws handles. The Rust registry owns
+      // liveness, retry and per-connection queue state.
+      const transport = {
+        ping: socket => socket.ping(),
+        terminate: socket => socket.terminate(),
+        close: (socket, code, reason) => socket.close(code, reason),
+        schedule(id, ms) {
+          const timer = setTimeout(() => {
+            const port = registry.get(id);
+            if (port) { try { host.flushClient(id, port); } catch (_) {} }
+          }, ms);
+          timer?.unref?.();
+          return timer;
+        },
+        cancelSchedule: timer => clearTimeout(timer),
+        metric(name, value, op) {
+          try { deps.metrics[op === 'set' ? 'set' : 'inc'](name, value); } catch (_) {}
+        },
+        backpressureLog(socket, event, fields) {
+          try { deps.logger.warn(event, { ...fields, correlationId: socket._correlationId }); } catch (_) {}
+        },
+        connPort: id => registry.get(id),
+        heartbeatTimeout(fields, socket, missedPongs) {
+          try { deps.logger.warn('ws_pong_timeout', { ...fields, correlationId: socket._correlationId, missedPongs }); } catch (_) {}
+        },
+        now: () => Date.now(),
+      };
+      host.bindPorts(transport);
+      const ports = {
+        now: transport.now, uuid: randomUUID, assign: binding.assignHostProperty,
+        identify: (ws, id) => Object.defineProperty(ws, '_multiccConnId', { value: id, configurable: true }),
+      };
+      const router = { deps, native, host, transport, registry, ports };
+      wss.on('connection', async (ws, req) => native.wsRouterConnection(router, ws, req, new URL(req.url, 'http://localhost')));
+      const wsPingInterval = setInterval(() => {
+        try { host.tick(transport); } catch (err) {
+          deps.logger.warn('ws_heartbeat_tick_failed', { error: String(err?.message || err) });
+        }
+        deps.workspaceRuntime.tickHeartbeat?.();
+      }, 30_000);
+      const bridge = startChatBridge({ wss, logger: deps.logger });
+      wss.on('close', () => {
+        if (bridge) bridge.stop();
+        clearInterval(wsPingInterval);
+        try { host.close(transport); } catch (_) {}
+        registry.clear();
+      });
+      return { wsPingInterval };
+    }
+    return { mountWsConnectionRouter };
+  });
   // V8 Error subclass identity is the only JS-specific source-sharing adapter.
   // Retire it when consumers no longer require an ECMAScript Error subclass;
   // validation, metadata, FIFO and live host snapshots are owned by N-API.

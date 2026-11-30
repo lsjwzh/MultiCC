@@ -130,10 +130,42 @@ test('active check fails closed with operation metadata', async t => {
 });
 
 test('core git/tmux adapters contain no synchronous child-process calls', () => {
-  for (const file of ['src/git/service/index.js', 'src/repo-actor/index.js', 'src/git/queue.js', 'src/tmux.js']) {
+  for (const file of ['src/git/service/index.js', 'src/repo-actor/index.js', 'src/git/queue.js', 'src/native/runtime-ports.js']) {
     const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
     assert.equal(/\bexec(?:File)?Sync\b/.test(source), false, `${file} still has a sync child process`);
   }
+});
+
+test('tmux commands, pipe draining and timeout run on the async runtime', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'native/addon/src/tmux_process.rs'), 'utf8');
+  assert.match(source, /process::Command/);
+  assert.match(source, /tokio::try_join!\(/);
+  assert.match(source, /timeout\(Duration::from_secs\(5\)/);
+  assert.doesNotMatch(source, /std::process::Command|wait_with_output\(/);
+});
+
+test('tmux runtime invokes the selected executable and preserves spawn error identity', { skip: process.platform === 'win32' }, async t => {
+  const { tmuxListSessions, tmuxCreateSession, tmuxPaneTty } = require('../src/native/binding').tmux;
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tmux-command-'));
+  const binary = path.join(dir, 'tmux');
+  const output = path.join(dir, 'calls.jsonl');
+  await fsp.writeFile(binary, '#!' + process.execPath + '\n' + [
+    'const args = process.argv.slice(2);',
+    "require('node:fs').appendFileSync(" + JSON.stringify(output) + ", JSON.stringify(args) + '\\n');",
+    "if (args[0] === 'list-sessions') console.log('multicc-one\\nother');",
+    "if (args[0] === 'display-message') console.log('/dev/example');",
+  ].join('\n'), { mode: 0o755 });
+  const old = process.env.PATH;
+  process.env.PATH = dir;
+  t.after(async () => { process.env.PATH = old; await fsp.rm(dir, { recursive: true, force: true }); });
+  assert.deepEqual(await tmuxListSessions(), ['multicc-one', 'other']);
+  await tmuxCreateSession('one', '/example', 80, 24, 'a b', { CUSTOM: 'x y' });
+  assert.equal(await tmuxPaneTty('one'), '/dev/example');
+  const calls = (await fsp.readFile(output, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(calls[1].includes('CUSTOM=x y'));
+  assert.deepEqual(calls[1].slice(-7), ['-x', '80', '-y', '24', '-c', '/example', 'a b']);
+  await fsp.unlink(binary);
+  await assert.rejects(tmuxPaneTty('one'), err => err.code === 'ENOENT' && err.path === 'tmux');
 });
 
 test('Rust git worktree operations never hard-reset a user worktree', () => {

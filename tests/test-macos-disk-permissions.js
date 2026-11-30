@@ -29,7 +29,7 @@ const { defaultRepoActor } = require('../src/repo-actor');
 const {
   friendlyDirReason, macPermissionTargets, macPermissionGuidance, directoryWriteDenied,
   developerToolsGuidance,
-} = require('../src/directories');
+} = require('../src/native/binding').directories;
 const {
   isAppTranslocated, translocationGuidance, dequarantine,
 } = require('../desktop/lib/desktop-env');
@@ -295,15 +295,15 @@ const NO_TOOLS = 'Command failed: git init\n'
       'wiring: a failing xattr never aborts the install');
 
     const server = read('server.js');
-    ok(/const\s*\{[^}]*\bdirectoryWriteDenied\b[^}]*\}\s*=\s*require\('\.\/src\/directories'\)/.test(server),
+    ok(/const\s*\{[^}]*\bdirectoryWriteDenied\b[^}]*\}\s*=\s*require\('\.\/src\/native\/binding'\)\.directories/.test(server),
       'wiring: server.js takes the write probe from src/directories');
     ok(!/^function directoryWriteDenied/m.test(server),
       'wiring: server.js does not keep a second copy of the probe');
     ok(/e\.code === 'GIT_PERMISSION_DENIED'\) return \{ ok: false, reason: 'permission-denied: '/.test(server),
       'wiring: ensureDirGitReady translates GIT_PERMISSION_DENIED into the permission-denied reason');
 
-    const dirMod = read('src/directories.js');
-    ok(/^\s*directoryWriteDenied,\s*$/m.test(dirMod), 'wiring: src/directories exports directoryWriteDenied');
+    const dirMod = read('native/addon/src/directory_helpers.rs');
+    ok(/\("directoryWriteDenied", 1, 2, write_denied\)/.test(dirMod), 'wiring: native directory helpers export the write probe');
 
     const keys = ['NSDesktopFolderUsageDescription', 'NSDocumentsFolderUsageDescription',
       'NSDownloadsFolderUsageDescription', 'NSRemovableVolumesUsageDescription',
@@ -326,7 +326,7 @@ const NO_TOOLS = 'Command failed: git init\n'
   // → button. Any missing link silently degrades it back to prose, so each one
   // is asserted here rather than left to the end-to-end UI tests.
   {
-    const { dirReasonFix } = require('../src/directories');
+    const { dirReasonFix } = require('../src/native/binding').directories;
     ok(dirReasonFix('git-error: ' + NO_TOOLS) === 'install-developer-tools',
       'dirReasonFix: a missing toolchain names the install remedy');
     // A TCC denial cannot be repaired by running anything — only the user, in
@@ -337,8 +337,8 @@ const NO_TOOLS = 'Command failed: git init\n'
     ok(dirReasonFix('boom') === null && dirReasonFix(null) === null,
       'dirReasonFix: unknown and empty reasons stay null');
 
-    const host = read('src/routes/directory-host.js');
-    ok(/helpers\.friendlyDirReason\(reason\)/.test(host) && /helpers\.dirReasonFix\(reason\)/.test(host),
+    const host = read('native/addon/src/directory_host/operations.rs');
+    ok(host.includes('host(s, c"helpers", c"friendlyDirReason", &[reason])') && host.includes('host(s, c"helpers", c"dirReasonFix", &[reason])'),
       'wiring: the directory host port answers {detail,fix} for a readiness reason');
     // The register/update decision tree is the Rust kernel now; the
     // `git-error:` -> ops-terminal fallback has to live there or a raw git

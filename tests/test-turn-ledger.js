@@ -19,7 +19,7 @@ const legacyEvidence = require('./helpers/legacy-turn-end-evidence');
 const { getNative } = require('../src/native/binding');
 const confirmTurnEnd = input => getNative().confirmTurnEnd(input);
 const { createHookInstaller, WRAPPER_SOURCE } = require('../src/turn-ledger/hook-install');
-const { createTurnLedgerRuntime } = require('../src/turn-ledger/runtime');
+const { createTurnLedgerRuntime } = require('../src/native/binding').turnLedgerRuntime;
 const { createTurnLedgerHost, mountTurnLedgerHostRoute, TURN_LEDGER_PATH: HOST_PATH } = require('../src/native/binding').hostReadRoutes;
 const hookScript = require('../scripts/multicc-turn-hook');
 
@@ -278,7 +278,8 @@ test('停止事件经默认运行入口读取转录后才标记完成', { timeou
   fs.mkdirSync(spool, { recursive: true });
   hookScript.writeSpool(spool, { ...base, event: 'UserPromptSubmit', eventId: 'start', ts: 1 });
   hookScript.writeSpool(spool, { ...base, event: 'Stop', eventId: 'stop', ts: 2, transcriptPath });
-  rt.sweep();
+  t.after(() => rt.stop());
+  await rt.start().ready;
   assert.equal(rt.snapshot('s1').state, 'P');
   assert.equal(rt.snapshot('s1').stopPending, true);
   fs.writeFileSync(transcriptPath, JSON.stringify({ type: 'event_msg', payload: { type: 'task_complete', turn_id: 't1' } }));
@@ -286,6 +287,133 @@ test('停止事件经默认运行入口读取转录后才标记完成', { timeou
   schedules.shift()();
   assert.equal((await completed).turnId, 't1');
   assert.equal(rt.snapshot('s1').stopPending, false);
+});
+
+// Drive watcher/timer arrivals while the first *real* cursor holds its claim.
+// No sleeps or wall-clock races: opening the latch releases only delivery to JS.
+function pausedSpool(t) {
+  const addon = getNative();
+  const dataDir = tmpDir(t);
+  const dir = path.join(dataDir, 'turn-hooks', 'spool', 's1');
+  fs.mkdirSync(dir, { recursive: true });
+  const events = [];
+  let opened = 0;
+  let wake;
+  let announce;
+  let resume;
+  const claimed = new Promise(resolve => { announce = resolve; });
+  const release = new Promise(resolve => { resume = resolve; });
+  const runtime = addon.turnLedgerRuntimeApi({
+    native: {
+      confirmTurnEnd: addon.confirmTurnEnd,
+      openTurnSpool(root) {
+        const cursor = addon.openTurnSpool(root);
+        const pause = ++opened === 1;
+        let first = true;
+        return {
+          async nextPage() {
+            const page = await cursor.nextPage();
+            if (pause && first) {
+              first = false;
+              announce();
+              await release;
+            }
+            return page;
+          },
+          nextSync: () => cursor.nextSync(),
+          beginDelivery: () => cursor.beginDelivery(),
+          endDelivery: () => cursor.endDelivery(),
+          applied: () => cursor.applied(),
+          cancel: () => cursor.cancel(),
+        };
+      },
+    },
+    createInstaller: () => ({}),
+    createLedger: () => ({ apply: event => events.push(event.eventId), tick() {} }),
+    normalize: contract.normalizeEnvelope,
+    watch(_root, _period, fn) { wake = fn; return () => {}; },
+  }).createTurnLedgerRuntime({ dataDir });
+  t.after(() => { resume(); runtime.stop(); });
+  function write(name, eventId) {
+    fs.writeFileSync(path.join(dir, name), JSON.stringify({
+      v: 1, cli: 'codex', epoch: 1, sessionId: 's1', event: 'UserPromptSubmit', eventId, ts: 1,
+    }));
+  }
+  return { runtime, events, dir, write, claimed, resume, opened: () => opened, watcher: () => wake };
+}
+
+test('spool coalesces watcher changes during a read and timers only join', { timeout: 30_000 }, async t => {
+  const h = pausedSpool(t);
+  h.write('001.json', 'initial');
+  const ready = h.runtime.start().ready;
+  await h.claimed;
+  assert.equal(fs.existsSync(path.join(h.dir, '001.json')), false);
+  // Same public filename, newer payload, after the old version was claimed.
+  h.write('001.json', 'replacement');
+  h.write('002.json', 'another');
+  const notify = h.watcher();
+  notify(); notify(true); notify(true); notify();
+  h.resume();
+  await ready;
+  assert.equal(h.opened(), 2);
+  assert.deepEqual(h.events, ['initial', 'replacement', 'another']);
+  assert.deepEqual(fs.readdirSync(h.dir), []);
+});
+
+for (const takeover of ['restart', 'sync']) {
+  test('spool recovers unacknowledged claims on ' + takeover, { timeout: 30_000 }, async t => {
+    const h = pausedSpool(t);
+    h.write('001.json', 'old');
+    h.write('002.json', 'last');
+    h.write('.ignored.json', 'hidden');
+    const stale = h.runtime.start().ready;
+    const notify = h.watcher();
+    await h.claimed;
+    h.write('001.json', 'new');
+    notify(); notify();
+    if (takeover === 'restart') {
+      h.runtime.stop();
+      notify(true); // an already queued callback from the closed subscription
+      await h.runtime.start().ready;
+    } else {
+      h.runtime.sweep();
+    }
+    assert.deepEqual(h.events, ['old', 'new', 'last']);
+    h.resume();
+    await stale;
+    assert.equal(h.opened(), 2);
+    assert.deepEqual(h.events, ['old', 'new', 'last']);
+    assert.deepEqual(fs.readdirSync(h.dir), ['.ignored.json']);
+  });
+}
+
+test('stopping a partially acknowledged page preserves every remaining record in order', async t => {
+  const root = path.join(tmpDir(t), 'spool');
+  const dir = path.join(root, 's1');
+  fs.mkdirSync(dir, { recursive: true });
+  const names = Array.from({ length: 70 }, (_, n) => String(n).padStart(3, '0') + '.json');
+  for (const name of names) fs.writeFileSync(path.join(dir, name), '{}');
+  const addon = getNative();
+  const first = addon.openTurnSpool(root);
+  t.after(() => first.cancel());
+  const batch = JSON.parse(await first.nextPage());
+  assert.ok(batch.length > 1 && batch.length < names.length);
+  assert.deepEqual(batch.map(row => row[1]), names.slice(0, batch.length));
+  // A second consumer must not replay records being delivered by a live one.
+  const other = addon.openTurnSpool(root);
+  try { assert.equal(JSON.parse(await other.nextPage()), null); } finally { other.cancel(); }
+  first.applied();
+  first.cancel();
+  const restarted = addon.openTurnSpool(root);
+  t.after(() => restarted.cancel());
+  const remaining = [];
+  for (;;) {
+    const page = JSON.parse(await restarted.nextPage());
+    if (!page.length) break;
+    for (const [, name] of page) { remaining.push(name); restarted.applied(); }
+  }
+  assert.deepEqual(remaining, names.slice(1));
+  assert.deepEqual(fs.readdirSync(dir), []);
 });
 
 test('hook shim: projects, redacts and spools atomically', t => {

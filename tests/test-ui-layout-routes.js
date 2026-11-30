@@ -12,7 +12,7 @@
 //
 // These tests also exercise the native layout store behind the host:
 //   native/addon/src/directory_layout.rs   ui-layout.json load/save/known
-//   src/routes/directory-host.js      the op envelope the front door calls:
+//   native/addon/src/directory_host.rs      the op envelope the front door calls:
 //                                    layout-load / layout-save / layout-known
 
 const assert = require('node:assert/strict');
@@ -21,7 +21,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
-const { createDirectoryHost, createDirectoryModule, createUiLayoutStore } = require('../src/routes/directory-host');
+const { createDirectoryHost, createDirectoryModule, createUiLayoutStore } = require('../src/native/binding').directoryHost;
 
 function tempFile() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-ui-layout-'));

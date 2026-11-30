@@ -1063,7 +1063,7 @@ const server = http.createServer((req, res) => {
   }
   // Host port for the directory / onboarding / UI-layout cluster retired from
   // src/directory/controller.js and src/directory/ui-layout.js
-  // (src/routes/directory-host.js, native/gateway/src/app/directory_routes.rs).
+  // (native/addon/src/directory_host.rs, native/gateway/src/app/directory_routes.rs).
   // `directory.ops` maps `<op>:<id>` (then `<op>`) to the value the real host
   // would have answered; the fallbacks below are one empty, harmless world.
   // Every payload is appended to directory-calls.jsonl (side-effect order).

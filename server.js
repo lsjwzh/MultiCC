@@ -241,8 +241,8 @@ const {
 const { envEnabled, resolveNetworkPolicy, selectListenPort } = getNetworkPolicy();
 const { isLocalRequest, isPrivateRequestPeer } = require('./src/native/binding').requestLocality;
 const { createObservability, installConsoleRedaction } = require('./src/native/binding').observability;
-const { mountWsConnectionRouter } = require('./src/ws/connection-router');
-const { mountServerCoreHostRoute } = require('./src/routes/server-core-host');
+const { mountWsConnectionRouter } = require('./src/native/binding').wsConnectionRouter;
+const { mountServerCoreHostRoute } = require('./src/native/binding').serverCoreHost;
 const { secureRuntimeData, atomicWriteJson, atomicWriteText, ensurePrivateDir } = nativeBinding.runtimeSecurity;
 const { createHostEnv } = nativeBinding.hostEnv;
 // Windows keeps its startup PATH: widen it from install dirs + registry now.
@@ -251,7 +251,7 @@ const MULTICC_PATHS = createPaths({ dataDir: process.env.MULTICC_DATA_DIR });
 const providerRelayShares = createProviderRelayShareStore({ file: MULTICC_PATHS.providerRelaySharesFile }); initTaskShortCodeRegistry({ file: MULTICC_PATHS.taskShortCodesFile });
 const MEMORY_STORE_ROOT = process.env.MULTICC_MEMORY_ROOT || path.join(__dirname, 'memories');
 const chatHistoryRepository = getNative().chatHistoryFileRepositoryCreate({ root: MULTICC_PATHS.chatHistoryDir, reportFailure: stateStore.reportFailure });
-const turnEventJournal = sharedTurnEventJournal(MULTICC_PATHS); const turnLedgerRuntime = require('./src/turn-ledger/runtime').createTurnLedgerRuntime({ dataDir: MULTICC_PATHS.root, codexCmd: () => cliCommands.codex }).start(); // 终端轮次账本：hook→spool→TurnLedger，影子模式只观测不接管状态
+const turnEventJournal = sharedTurnEventJournal(MULTICC_PATHS); const turnLedgerRuntime = require('./src/native/binding').turnLedgerRuntime.createTurnLedgerRuntime({ dataDir: MULTICC_PATHS.root, codexCmd: () => cliCommands.codex }).start(); // 终端轮次账本：hook→spool→TurnLedger，影子模式只观测不接管状态
 const auxRunLog = createAuxRunLog({ dir: MULTICC_PATHS.auxRunsDir, log: (event, detail) => console.warn(`[multicc/aux-run-log] ${event}`, detail) });
 // One native owner holds the live chat-session, persisted-session and directory
 // tables and the turn runtime store; created before anything reads them.
@@ -347,7 +347,7 @@ app.locals.observability = observability;
 let fleetSharingRuntime = null;
 const authSecurity = createAuthSecurity({ secret: networkPolicy.accessToken });
 connectAuthControl(authSecurity);
-const machines = require('./src/machines').createMachineRuntime({ root: MULTICC_PATHS.root, authSecurity, getWss: () => wss });
+const machines = require('./src/native/binding').machines.createMachineRuntime({ root: MULTICC_PATHS.root, authSecurity, getWss: () => wss });
 const ALLOW_LEGACY_TOKEN_QUERY = envEnabled(process.env.MULTICC_ALLOW_LEGACY_TOKEN_QUERY);
 const ALLOW_LEGACY_WS_TOKEN = envEnabled(process.env.MULTICC_ALLOW_LEGACY_WS_TOKEN);
 const ALLOW_LEGACY_WS_COOKIE = envEnabled(process.env.MULTICC_ALLOW_LEGACY_WS_COOKIE);
@@ -498,7 +498,7 @@ const {
   TMUX_PREFIX, tmuxSessionName, tmuxListSessions, tmuxHasSession, tmuxCreateSession, tmuxResize,
   applyMaxClientSize, tmuxKillSession, tmuxCaptureSnapshot, tmuxPaneTty, tmuxPaneActivity,
   tmuxWriteInput, startOutputCapture, stopOutputCapture,
-} = require('./src/tmux');
+} = require('./src/native/binding').tmux;
 
 // Recover existing tmux sessions on startup (survives server restart)
 async function recoverTmuxSessions() {
@@ -532,7 +532,7 @@ const invalidSessions = new Map();       // sessionId → reason; recovery is sk
 // so existing call sites are unchanged; ensureDirGitReady() stays below in server.js.
 const {
   isHomeOrAbove, realPathOf, dirSuitability, friendlyDirReason, dirReasonFix, directoryWriteDenied, describeDirFailure,
-} = require('./src/directories');
+} = require('./src/native/binding').directories;
 
 // Make sure a directory is a usable git repo; refuses $HOME and missing paths.
 // The write probe comes first: on a TCC-protected path macOS denies the
@@ -660,7 +660,7 @@ for (const session of persistedSessions.values()) {
 }
 
 // The Rust directory module shares the boot-loaded table with the session owner.
-const { createDirectoryModule } = require('./src/routes/directory-host');
+const { createDirectoryModule } = require('./src/native/binding').directoryHost;
 
 // Session and directory disposal share this history-protected teardown.
 async function destroySessionCascade(s, d, opts = {}) {
@@ -1141,7 +1141,7 @@ function handleProxyOutcome(event) {
     })).catch(() => {});
   }
 }
-const { createProxyBroadcasters } = require('./src/chat/proxy-broadcast');
+const { createProxyBroadcasters } = require('./src/native/binding').proxyBroadcast;
 // 每条线路的「专用出口」：CPR 拨上游前按线路问出口（「Chrome 隔离出口启动器」插件里的身份），
 // Claude 与 Codex 两条协议代理共用同一个解析器；装着的 CPR 不认这个钩子时，绑了出口的线路
 // 在读令牌处失败，绝不悄悄从本机 IP 直连。
@@ -1337,7 +1337,7 @@ mountAgentResourcesHostRoute(app, { runtime: agentResources });
 // PATCH|DELETE /api/directories/:id · POST :id/push · GET :id/uncommitted ·
 // POST :id/commit and the three /api/ui-layout routes are answered by the Rust
 // front door; this internal port only exposes the live table, git, fs and
-// session effects it asks about (src/routes/directory-host.js).
+// session effects it asks about (native/addon/src/directory_host.rs).
 directoryModule.host.mount(app);
 
 // Memo is a bounded host/controller. It owns validation and file I/O; errors
@@ -1665,8 +1665,8 @@ function reportHostControlFailure(component, stage, category) {
 tunnel.setFailureReporter((stage, category) => {
   reportHostControlFailure('tunnel', stage, category);
 });
-const chatStream = require('./src/chat/chat-stream');
-const waitInjector = require('./src/wait/injector');
+const chatStream = require('./src/native/binding').chatStream;
+const waitInjector = require('./src/native/binding').waitInjector;
 const sessionDelivery = require('./src/native/binding').getSessionDeliveryApi().createSessionDelivery({
   admit: (session, text, opts) => chatTurnEngine.admitChatWork(session, text, opts),
   log: message => console.log('[multicc/delivery]', message),
@@ -2787,6 +2787,7 @@ const { shutdownCoordinator, trackServiceTimer, gracefulShutdown } = createHostL
   qwenAudioSupervisor,
   sessionHibernationRuntime,
 });
+shutdownCoordinator.onClose(() => turnLedgerRuntime.stop());
 shutdownCoordinator.onClose(async () => { await workspaceRuntime.close(); taskShellHost.close(); workspaceAdmission.close(); }); shutdownCoordinator.onClose(() => codexProxyMounts.codex?.close?.()); shutdownCoordinator.onClose(async () => { await providerLimitCache.close(); providerQuotaHistory.close(); }); shutdownCoordinator.onClose(() => unattendedHost.shutdown());
 // Terminal error handler: redacts next(err)/asyncHandler failures so clients cannot
 // fingerprint the filesystem. Registered LAST so everything falls here.
@@ -2796,6 +2797,7 @@ app.use(safeErrorHandler(logger));
   shutdownCoordinator.onClose(await watchEffortCatalog(MULTICC_PATHS.cliEffortCatalogFile));
   await providerLimitCache.ready();
   await startupRepoReady;
+  await turnLedgerRuntime.ready;
   for (const id of persistedSessions.keys()) await userInputSignalHost.pendingAsync(id);
   workspaceAdmission.initialize();
   await orchestrationRuntime.start();

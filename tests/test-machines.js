@@ -13,8 +13,8 @@ const express = require('express');
 const { WebSocket, WebSocketServer } = require('ws');
 const { createAuthSecurity } = require('../src/native/binding').authSecurity;
 const { createAuthRuntime } = require('../src/native/binding').authRuntime;
-const { createMachineRuntime } = require('../src/machines');
-const { mountWsConnectionRouter } = require('../src/ws/connection-router');
+const { createMachineRuntime } = require('../src/native/binding').machines;
+const { mountWsConnectionRouter } = require('../src/native/binding').wsConnectionRouter;
 let addon = null;
 try { addon = require('../src/native/binding').getNative(); } catch (_) { /* availability is asserted below */ }
 const hasNative = typeof addon?.machineEventStream === 'function';

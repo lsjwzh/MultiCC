@@ -20,7 +20,7 @@ const { EventEmitter } = require('node:events');
 const test = require('node:test');
 const { WebSocket } = require('ws');
 const { createLogger } = require('../src/native/binding').observability;
-const { mountWsConnectionRouter } = require('../src/ws/connection-router');
+const { mountWsConnectionRouter } = require('../src/native/binding').wsConnectionRouter;
 const corpus = require('../docs/rust-migration/differential/ws-admission-corpus.json');
 
 class FakeSocket extends EventEmitter {

@@ -72,7 +72,7 @@ for (const f of testPages) {
 // Test 5: Server.js has TTS integration
 console.log('\n[Test 5] Server Integration');
 const serverContent = fs.readFileSync('server.js', 'utf8');
-if (fs.readFileSync('src/ws/connection-router.js', 'utf8').includes("ttsService.handleTtsWs")) {
+if (/"\/ws\/tts"\s*=>\s*call\(d\.get\(c"ttsService"\)\?, c"handleTtsWs", &\[ws, req\]\)/.test(fs.readFileSync('native/addon/src/ws_router.rs', 'utf8'))) {
   console.log('  ✅ TTS WebSocket route integrated');
 } else {
   console.log('  ❌ TTS WebSocket route not found');

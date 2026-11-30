@@ -13,7 +13,7 @@ const legacyPublicAccess = require('./helpers/legacy-public-session-access');
 const publicAccessApi = () => getNative().sessionPublicAccessApi();
 const isInternalExecutionSlot = record => publicAccessApi().isInternalExecutionSlot(record);
 const mountPublicSessionAccessGuard = (app, options) => publicAccessApi().mountPublicSessionAccessGuard(app, options);
-const { mountWsConnectionRouter } = require('../src/ws/connection-router');
+const { mountWsConnectionRouter } = require('../src/native/binding').wsConnectionRouter;
 
 function requestJson(server, pathname) {
   const address = server.address();

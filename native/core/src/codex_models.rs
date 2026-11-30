@@ -52,6 +52,9 @@ struct Entry {
     value: Mutex<Option<Catalog>>,
     gate: Mutex<()>,
     generation: AtomicU64,
+    // The concurrency fixture must know when a caller has sampled the generation.
+    #[cfg(all(test, unix))]
+    waiting: Mutex<Option<mpsc::Sender<()>>>,
     failure: Mutex<Option<(String, Instant)>>,
 }
 static ENTRIES: OnceLock<Mutex<HashMap<PathBuf, Arc<Entry>>>> = OnceLock::new();
@@ -426,6 +429,10 @@ fn refresh_with_timeout(input_json: &str, timeout: Duration) -> Result<String, S
     }
     let e = entry(&input.home);
     let generation = e.generation.load(Ordering::SeqCst);
+    #[cfg(all(test, unix))]
+    if let Some(waiting) = e.waiting.lock().unwrap().take() {
+        let _ = waiting.send(());
+    }
     let _gate = e.gate.lock().unwrap();
     if !input.force && !input.refresh && e.generation.load(Ordering::SeqCst) != generation {
         return Ok(
@@ -549,7 +556,9 @@ if os.environ.get('FAIL'):
  print('SECRET_TOKEN_MUST_NOT_ESCAPE',file=sys.stderr);sys.exit(1)
 with open(home+'/pid','w') as f:f.write(str(os.getpid()))
 if os.environ.get('SLEEP'):time.sleep(10)
-if os.environ.get('DELAY'):time.sleep(0.2)
+release=os.environ.get('CATALOG_TEST_RELEASE')
+if release:
+ while not os.path.isfile(os.path.join(home,release)):time.sleep(0.005)
 if os.environ.get('HUGE'):print('x'*1100000,flush=True);time.sleep(10)
 if not os.environ.get('NO_CACHE'):
  stamp=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=2 if os.environ.get('OLD_CACHE') else 0)).isoformat()
@@ -726,25 +735,51 @@ for line in sys.stdin:
     #[test]
     fn concurrent_normal_refreshes_merge_but_force_is_preserved() {
         let f = Fixture::new();
-        let first = f.input(json!({"DELAY":"1"}), false);
-        let a = thread::spawn(move || refresh(&first).unwrap());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while f.calls() == 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        let ordinary = f.input(json!({}), false);
-        let b = thread::spawn(move || refresh(&ordinary).unwrap());
-        a.join().unwrap();
-        b.join().unwrap();
+        // Keep the first discovery inside the real account lock until the
+        // second request has sampled that same generation. A fresh cache
+        // must not accidentally make a sequential pair look coalesced.
+        let pair = |version: &str, waiting_version: &str, force: bool, initial_calls| {
+            let release = format!("release-{version}");
+            let input = f.input(
+                json!({"TEST_VERSION":version,"CATALOG_TEST_RELEASE":release}),
+                false,
+            );
+            let timeout = Duration::from_secs(60);
+            let first = thread::spawn(move || refresh_with_timeout(&input, timeout).unwrap());
+            let deadline = Instant::now() + timeout;
+            while f.calls() == initial_calls && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                f.calls(),
+                initial_calls + 1,
+                "first discovery did not reach the fixture"
+            );
+            let (tx, rx) = mpsc::channel();
+            *entry(&f.home).waiting.lock().unwrap() = Some(tx);
+            let input = f.input(
+                json!({"MODEL":"new-account","TEST_VERSION":waiting_version}),
+                force,
+            );
+            let second = thread::spawn(move || refresh_with_timeout(&input, timeout).unwrap());
+            let queued = rx.recv_timeout(timeout);
+            fs::write(f.home.join(release), []).unwrap();
+            let (first, second) = (first.join().unwrap(), second.join().unwrap());
+            queued.expect("waiting request did not sample the current generation");
+            let parse = |raw: &str| serde_json::from_str::<Catalog>(raw).unwrap();
+            (parse(&first), parse(&second))
+        };
+        let (first, merged) = pair("1.2.3", "1.2.9", false, 0);
+        assert_eq!(first.diagnostic["code"], "ok");
+        assert_eq!(merged.diagnostic["code"], "ok");
+        assert_eq!(merged.models[0].model, "first");
+        assert_eq!(merged.cli_version, "1.2.3");
         assert_eq!(f.calls(), 1);
-        let first = f.input(json!({"DELAY":"1","TEST_VERSION":"1.2.4"}), false);
-        let a = thread::spawn(move || refresh(&first).unwrap());
-        while f.calls() < 2 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        let forced = f.run(json!({"MODEL":"new-account","TEST_VERSION":"1.2.4"}), true);
-        a.join().unwrap();
+        let (first, forced) = pair("1.2.4", "1.2.4", true, 1);
+        assert_eq!(first.diagnostic["code"], "ok");
+        assert_eq!(first.models[0].model, "first");
         assert_eq!(f.calls(), 3);
+        assert_eq!(forced.diagnostic["code"], "ok");
         assert_eq!(forced.models[0].model, "new-account");
     }
     #[test]

@@ -32,7 +32,7 @@ function createMacosPrivacyRoutes({
   platform = process.platform,
   run = execFile,
   log = console,
-  permissionTargets = require('../directories').macPermissionTargets,
+  permissionTargets = require('../native/binding').directories.macPermissionTargets,
   agentBin = process.env.MULTICC_AGENT_BIN || path.join(homedir(), '.multicc', 'bin', 'multicc-agent'),
   uid = process.getuid?.(),
   delay = ms => new Promise(resolve => setTimeout(resolve, ms)),

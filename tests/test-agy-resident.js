@@ -8,7 +8,7 @@ const { spawn } = require('node:child_process');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { once } = require('node:events');
 const binding = require('../src/native/binding');
-const chatStream = require('../src/chat/chat-stream');
+const chatStream = require('../src/native/binding').chatStream;
 const bin = path.join(__dirname, 'helpers', 'fake-agy-stream.cjs');
 const unix = { skip: process.platform === 'win32', timeout: 30000 };
 

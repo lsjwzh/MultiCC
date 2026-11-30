@@ -16,7 +16,7 @@ const {
   MAX_COMMAND_LENGTH,
   MAX_OUTPUT_CHARS,
 } = require('../src/routes/ops-terminal');
-const { dirReasonFix } = require('../src/directories');
+const { dirReasonFix } = require('../src/native/binding').directories;
 
 const ok = (out = '') => ({ code: 0, stdout: out });
 const fail = (code = 1) => ({ code, stdout: '' });

@@ -30,7 +30,7 @@ const { createUnattendedHost } = require('../src/unattended/native-host');
 const nativeKernel = require('../src/unattended/native-host').kernel;
 const { createClassifyStateMachine } = require('../src/native/binding').signalPorts.attribution;
 const { createSessionDelivery } = require('../src/native/binding').getSessionDeliveryApi();
-const waitInjector = require('../src/wait/injector');
+const waitInjector = require('../src/native/binding').waitInjector;
 const { createProcessingWatchdog } = require('../src/native/binding').signalPorts.processingWatchdog;
 
 const TAG = '[无人值守 Unattended]';

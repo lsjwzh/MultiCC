@@ -154,14 +154,14 @@ test('the active-turn count has no Node fallback', () => {
     'server.js must not count active turns; owner.chatActiveTurns() does');
 
   // 宿主端口只许把事实转给 Rust，不许自己判忙或自己累加。
-  const host = read('src/routes/server-core-host.js');
-  assert.match(host, /chatActiveTurns\(/,
+  const host = read('native/addon/src/server_core_host.rs');
+  assert.match(host, /call\(owner, c"chatActiveTurns", &\[s\.get\(c"isStreamBusy"\)\?\]\)/,
     'the host port must delegate the count to the Rust-owned chat table');
-  assert.doesNotMatch(host, /for\s*\(const\s*\[[^\]]*\]\s*of\s*chatSessions/,
+  assert.doesNotMatch(host, /chatSessions[^\n]*\.(?:for_each|into_iter|iterator)\(/,
     'the host port must not re-introduce the Node-side table walk');
   // 注释里引用旧判定是可以的（它解释了为什么事实只有 Rust 有），所以这里钉的是
   // 「拿不到那个函数」而不是「文本里不出现」。
-  assert.doesNotMatch(host, /require\([^)]*runtime-busy[^)]*\)/,
+  assert.doesNotMatch(host, /(?:is_chat_state_busy|isChatStateBusy|runtime-busy)/,
     'the host port must not import the predicate; it delegates to the Rust table');
 });
 
@@ -212,6 +212,34 @@ function activeTurnsHarness() {
   const owner = createStateOwner();
   return { owner: owner.native, sessions: createChatSessions(owner) };
 }
+
+test('the server-core host reads the live chat table and keeps its loopback boundary', () => {
+  const { mountServerCoreHostRoute, tableFromRender, HOST_PATH } = require('../src/native/binding').serverCoreHost;
+  const { sessions } = activeTurnsHarness();
+  sessions.set('active', { isStreaming: true });
+  let handle, rendered;
+  mountServerCoreHostRoute({ post(route, callback) { assert.equal(route, HOST_PATH); handle = callback; } }, {
+    metrics: { render(extra) { rendered = extra; return 'custom_total 3\n'; } },
+    eventLoopMetrics: () => ({ lag: 2 }), chatSessions: sessions, isStreamBusy: () => false,
+    wss: { clients: new Set([1, 2]) }, gitQueueDepth: () => 4, waitInjector: { stats: () => ({ waits: 3 }) },
+    getOrchestrationRuntime: () => ({ pendingCount: () => 2, store: { metrics: () => ({ running: 7 }) } }),
+    isReady: () => true, readinessDetails: () => { throw Error('unavailable'); }, uptime: () => 3.8,
+    defaultRepoActor: { status: id => id === 'op' ? { id } : undefined }, isLocal: req => req.local,
+  });
+  const response = { code: 200, status(n) { this.code = n; return this; }, json(body) { return body; } };
+  const invoke = (body, local = true) => handle({ body, local }, response);
+  assert.deepEqual(invoke({ op: 'metrics' }), { ok: true, metrics: { custom_total: 3 } });
+  assert.deepEqual(rendered, { lag: 2, multicc_active_turns: 1, multicc_ws_clients: 2,
+    multicc_git_queue_depth: 4, multicc_active_waits: 5, running: 7, multicc_ready: 1 });
+  assert.deepEqual(invoke({ op: 'health' }), { ok: true, uptimeSeconds: 3, ready: true, checks: null });
+  assert.deepEqual(invoke({ op: 'repoOperation', operationId: 'op' }), { ok: true, operation: { id: 'op' } });
+  assert.deepEqual(invoke([]), { error: 'unknown host operation' });
+  assert.equal(response.code, 400);
+  assert.deepEqual(invoke({ op: 'health' }, false), { error: 'not found' });
+  assert.equal(response.code, 404);
+  assert.deepEqual(tableFromRender('a 4\nb Infinity\nc\n'), { a: 4 });
+  assert.throws(() => tableFromRender('99invalid 3'), /invalid metric name/);
+});
 
 test('chatActiveTurns counts nothing for an empty table', () => {
   const { owner } = activeTurnsHarness();

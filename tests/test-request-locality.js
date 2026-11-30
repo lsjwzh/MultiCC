@@ -115,7 +115,7 @@ test('locality checks stay limited to authentication and sensitive host controls
     'native/addon/src/task_board_runtime/lifecycle/status.rs'].map(file => fs.readFileSync(file, 'utf8')).join('\n');
   const hostReadHost = fs.readFileSync('native/addon/src/host_read_routes/mod.rs', 'utf8');
   const hostWriteRoutes = fs.readFileSync('src/routes/host-write.js', 'utf8');
-  const wsConnectionRouter = fs.readFileSync('src/ws/connection-router.js', 'utf8');
+  const wsConnectionRouter = fs.readFileSync('native/addon/src/ws_router/admission.rs', 'utf8');
   const sourceFiles = ['server.js'];
   const pending = ['src'];
   while (pending.length) {
@@ -139,22 +139,20 @@ test('locality checks stay limited to authentication and sensitive host controls
     'server.js',
     'src/native/binding.js',
     'src/native/management-ports.js',
+    'src/native/runtime-ports.js',
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
     'src/routes/cli-switch-host.js',
-    'src/routes/directory-host.js',
     'src/routes/host-ops-host.js',
     'src/routes/host-power.js',
     'src/routes/host-write.js',
     // Passes the dependency through to the provider runtime, does not decide.
     'src/routes/providers-host.js',
-    'src/routes/server-core-host.js',
     'src/routes/session-admin-host.js',
     'src/routes/session-git-host.js',
     'src/routes/subagent-defaults-host.js',
     'src/routes/task-routes-host.js',
     'src/task-shell/host.js',
-    'src/ws/connection-router.js',
   ]);
   for (const file of ['balance_routes_host.rs', 'quota_routes_host/mod.rs']) {
     const owner = fs.readFileSync('native/addon/src/' + file, 'utf8');
@@ -182,7 +180,13 @@ test('locality checks stay limited to authentication and sensitive host controls
   const nativeEntry = fs.readFileSync('native/addon/src/http_entry.rs', 'utf8');
   assert.match(nativeEntry, /host\(port, c"isLocalRequest", &\[request\]\)/);
   assert.match(routerToolHost, /get\(c"isLocalRequest"\)\?\s*\.call_plain\(&\[req\]\)/);
-  assert.match(wsConnectionRouter, /isLocalRequest\(req\)/);
+  const directoryHost = fs.readFileSync('native/addon/src/directory_host.rs', 'utf8');
+  assert.ok(directoryHost.includes('!local.call_plain(&[req])?.truthy()?'));
+  assert.ok(directoryHost.includes('error(res, 404, "not found", false)'));
+  const serverCore = fs.readFileSync('native/addon/src/server_core_host.rs', 'utf8');
+  assert.match(serverCore, /get\(c"isLocal"\)\?\.call_plain\(&\[req\]\)\?\.truthy\(\)\?/);
+  assert.match(serverCore, /error\(res, 404, "not found", false\)/);
+  assert.match(wsConnectionRouter, /dep\(s, c"isLocalRequest", &\[req\]\)/);
   assert.match(server, /mountWsConnectionRouter\(wss,/);
   assert.match(hostReadHost, /get\(c"local"\)\?\s*\.call_plain\(&\[a\[0\]\]\)/);
   const nativeHostRead = fs.readFileSync('native/gateway/src/app/host_read.rs', 'utf8');

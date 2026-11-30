@@ -748,7 +748,7 @@ test('恢复后的整轮结果不受代理回调顺序影响，错误日志仍�
 });
 
 test('persistent Claude ignores child/background results and joins its native process', async t => {
-  const stream = require('../src/chat/chat-stream');
+  const stream = require('../src/native/binding').chatStream;
   const name = 'adapter-completion-boundary-test';
   t.after(() => stream.closeAndWait(name, { timeoutMs: 2000 }));
   const frames = [

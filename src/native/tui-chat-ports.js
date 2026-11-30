@@ -5,7 +5,7 @@ const native = require('./binding').getNative();
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const tmux = require('../tmux');
+const tmux = require('./binding').tmux;
 
 const EXPERIMENT_MODE = 'tui-chat-mirror';
 const EXPERIMENT_ENV = 'MULTICC_EXPERIMENT_TUI_CHAT';

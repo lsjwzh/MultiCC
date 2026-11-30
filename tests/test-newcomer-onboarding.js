@@ -35,9 +35,9 @@ test('a real first assistant result advances the final onboarding step', () => {
 test('the opt-in sample workspace never writes into the running source tree', async () => {
   const gatewayRoutes = fs.readFileSync(
     path.join(root, 'native', 'gateway', 'src', 'app', 'directory_routes.rs'), 'utf8');
-  const host = fs.readFileSync(path.join(root, 'src', 'routes', 'directory-host.js'), 'utf8');
+  const host = fs.readFileSync(path.join(root, 'native/addon/src/directory_host/operations.rs'), 'utf8');
   const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
-  const { createDirectoryHost } = require('../src/routes/directory-host');
+  const { createDirectoryHost } = require('../src/native/binding').directoryHost;
   const sampleRoot = path.join(require('node:os').tmpdir(), 'test-onboarding-data', 'samples');
   const workspace = path.join(sampleRoot, 'getting-started');
   const created = [], directories = [];
@@ -52,7 +52,7 @@ test('the opt-in sample workspace never writes into the running source tree', as
   assert.deepEqual(created, ['README.md', 'index.html', 'styles.css', 'TASKS.md'].map(file => path.join(workspace, file)));
   assert.match(gatewayRoutes, /Lit\("onboarding"\), Lit\("sample-workspace"\)/);
   assert.match(gatewayRoutes, /\/api\/onboarding\/sample-workspace/);
-  assert.match(host, /case 'sample-ensure':/);
+  assert.match(host, /"sample-ensure" =>/);
 });
 
 test('curated team bundles stay backed by valid role presets', () => {
