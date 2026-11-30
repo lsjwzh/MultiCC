@@ -1,9 +1,9 @@
 //! Dispatch recovery and process-close observations over live chat state.
 mod admission_finish;
 mod claim;
+mod driver;
 pub(crate) mod events;
 mod execution;
-mod driver;
 mod invocation;
 mod persistence;
 mod preflight;
