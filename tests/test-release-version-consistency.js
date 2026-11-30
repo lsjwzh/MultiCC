@@ -796,13 +796,15 @@ test('core runner covers every selected path and expands declared variants', () 
   assert.ok(core.some(entry => entry.path === 'tests/test-session-bundle-native-differential.js' && entry.lane === 'deterministic'));
   assert.ok(core.some(entry => entry.path === 'tests/test-session-lifecycle-native-differential.js' && entry.lane === 'deterministic'));
   assert.ok(core.some(entry => entry.path === 'tests/test-session-profile-native-differential.js' && entry.lane === 'deterministic'));
-  assert.equal(core.length, 503, 'the reviewed core set changed; re-audit the release tier');
-  assert.equal(plan.entries.length, 503);
+  // Batch 28 compares gateway dispatch with the frozen host using in-memory sessions and ports.
+  assert.ok(core.some(entry => entry.path === 'tests/test-gateway-host-differential.js' && entry.lane === 'deterministic'));
+  assert.equal(core.length, 504, 'the reviewed core set changed; re-audit the release tier');
+  assert.equal(plan.entries.length, 504);
   assert.deepEqual(
     [...new Set(plan.entries.map(entry => entry.lane))].sort(),
     [...RELEASE_CORE_LANES].sort(),
   );
-  assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 421);
+  assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 422);
   assert.equal(core.filter(entry => entry.lane === 'isolated').length, 50);
   assert.equal(core.filter(entry => entry.lane === 'flutter').length, 32,
     'the reviewed non-UI Flutter core set changed; re-audit it before release');
@@ -812,8 +814,8 @@ test('core runner covers every selected path and expands declared variants', () 
   )).sort();
   const plannedPaths = plan.commands.flatMap(command => command.paths).sort();
   assert.deepEqual(plannedPaths, expectedPaths, 'the runner must neither skip nor add manifest paths');
-  assert.equal(plan.commands.length, 474,
-    '471 Node entries, two extra variant executions, and one batched Flutter command are expected');
+  assert.equal(plan.commands.length, 475,
+    '472 Node entries, two extra variant executions, and one batched Flutter command are expected');
 
   const presentationSuites = new Map([
     ['tests/test-chat-history-ordering.js', 'other'],

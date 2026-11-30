@@ -21,6 +21,7 @@ const path = require('path');
 const net = require('net');
 const http = require('http');
 const { spawn, spawnSync } = require('child_process');
+const { once } = require('node:events');
 
 const ROOT = path.resolve(__dirname, '..');
 const DESKTOP = path.join(ROOT, 'desktop');
@@ -205,45 +206,77 @@ test('health-probe times out even when a gateway hangs during fetch or body cons
 });
 
 test('supervisor waits through advancing workspace recovery, stops on replay, and gates readiness on HTTP', async t => {
-  // Allow a cold child process to boot on a loaded release builder. Three
-  // progress intervals still exceed the readiness budget, so removing the
-  // progress extension or accepting replayed progress must fail this test.
+  // Three progress intervals exceed the supervisor's inactivity budget.
   const healthTimeoutMs = 5000;
   const progressIntervalMs = 2000;
   for (const stall of [false, true]) {
     const dir = tmpdir('workspace-boot-');
     const script = `
-      if (process.env.MULTICC_WORKSPACE_STARTUP_PROGRESS !== '1') process.exit(3);
-      const marker = '[multicc-workspace-startup] ';
-      const row = (phase, completed, total = 4) => marker + JSON.stringify({phase, completed, total}) + '\\n';
-      const emit = line => process.stdout.write(line);
-      emit('x'.repeat(540) + row('worktrees', 4));
-      emit(row('invalid', 1) + row('worktrees', 5));
-      const first = row('reconcile', 1);
-      emit(first.slice(0, 10));
-      setTimeout(() => emit(first.slice(10) + row('history', 0) + row('reconcile', 1) + row('reconcile', 2, 5)), 20);
-      let current = 1;
-      setInterval(() => {
-        if (!${stall} && current < 4) current++;
-        emit(row('reconcile', current) + row('history', 3));
-      }, ${progressIntervalMs});
-      require('node:http').createServer((req, res) => {
+      let current = 0;
+      function beginRecovery() {
+        current = 1;
+        const marker = '[multicc-workspace-startup] ';
+        const row = (phase, completed, total = 4) => marker + JSON.stringify({phase, completed, total}) + '\\n';
+        const emit = line => process.stdout.write(line);
+        emit('x'.repeat(540) + row('worktrees', 4));
+        emit(row('invalid', 1) + row('worktrees', 5));
+        const first = row('reconcile', 1);
+        emit(first.slice(0, 10));
+        setTimeout(() => emit(first.slice(10) + row('history', 0) + row('reconcile', 1) + row('reconcile', 2, 5)), 20);
+        setInterval(() => {
+          if (!${stall} && current < 4) current++;
+          emit(row('reconcile', current) + row('history', 3));
+        }, ${progressIntervalMs});
+      }
+      const server = require('node:http').createServer((req, res) => {
         if (req.url === '/api/desktop-shutdown') { res.end(); setTimeout(() => process.exit(), 20); return; }
+        if (req.url !== '/readyz') { res.writeHead(404).end(); return; }
+        if (current === 0) beginRecovery();
         res.writeHead(current === 4 ? 200 : 503).end();
-      }).listen(Number(process.env.PORT), '127.0.0.1');
+      });
+      server.listen(0, '127.0.0.1', () => process.send(server.address().port));
     `;
+    // Boot the real fixture before starting the inactivity timer. Its first
+    // HTTP probe starts recovery, after the supervisor has attached to stdout.
+    const child = spawn(process.execPath, ['-e', script], {
+      detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+    });
+    t.after(async () => {
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        const closed = once(child, 'close');
+        child.kill('SIGKILL');
+        await closed;
+      }
+    });
+    const boot = new AbortController();
+    child.once('exit', (code, signal) => boot.abort(new Error('fixture exited: ' + (signal || code))));
+    const [port] = await once(child, 'message', {
+      signal: AbortSignal.any([boot.signal, AbortSignal.timeout(60_000)]),
+    });
+    assert.ok(Number.isInteger(port) && port > 0);
     const { sup, phases } = makeSupervisor({
+      spawn(command, args, options) {
+        if (command !== process.execPath) return spawn(command, args, options);
+        assert.equal(options.env.MULTICC_WORKSPACE_STARTUP_PROGRESS, '1');
+        assert.equal(options.env.PORT, String(port));
+        return child;
+      },
       args: ['-e', script], logsDir: dir, opts: { healthTimeoutMs, restartBackoffMs: 30_000 },
     });
-    t.after(() => sup.stop());
-    await sup.start({ port: await reservePort() });
-    const final = stall ? 'failed' : 'ready';
-    await waitFor(() => phases.some(p => p.phase === final || p.phase === 'failed'), { timeoutMs: 20_000, what: final });
-    assert.ok(phases.some(p => p.phase === final), JSON.stringify(phases));
-    const recovery = phases.filter(p => p.phase === 'workspace-recovery').map(p => p.info.recovery);
-    assert.deepEqual(recovery, (stall ? [1] : [1, 2, 3, 4]).map(completed => ({ phase: 'reconcile', completed, total: 4 })));
-    if (stall) assert.ok(!phases.some(p => p.phase === 'ready'));
-    await sup.stop();
+    try {
+      await sup.start({ port });
+      const final = stall ? 'failed' : 'ready';
+      await waitFor(() => phases.some(p => p.phase === final || p.phase === 'failed'), { timeoutMs: 20_000, what: final });
+      assert.ok(phases.some(p => p.phase === final), JSON.stringify(phases));
+      const recovery = phases.filter(p => p.phase === 'workspace-recovery').map(p => p.info.recovery);
+      assert.deepEqual(recovery, (stall ? [1] : [1, 2, 3, 4]).map(completed => ({ phase: 'reconcile', completed, total: 4 })));
+      if (stall) {
+        assert.equal(sup.getState().failure.reason, 'not-ready');
+        assert.ok(!phases.some(p => p.phase === 'ready'));
+      }
+    } finally {
+      await sup.stop();
+    }
   }
 });
 
