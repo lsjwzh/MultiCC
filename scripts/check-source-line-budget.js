@@ -844,8 +844,10 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // 任务详情消息列表、翻页和展开按钮的三组双语文案。
     // Air 手动归档入口、确认和结果共三个双语键。
     // 首启与设置中的 macOS 远程控制授权共七个双语键。
-    maxLines: 11004,
-    maxBytes: 719886,
+    // 反重力（agy）登录与分享入口精简及同步源词典既有 attachEditor 键（净增 39 组双语键），
+    // 重跑 scripts/generate-i18n.js 实测 11082/724029。
+    maxLines: 11082,
+    maxBytes: 724029,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });
