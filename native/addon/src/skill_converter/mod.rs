@@ -45,7 +45,7 @@ fn import_all<'a>(state: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
     let agents = path(state.get(c"agents")?)?;
     let providers = state.get(c"providers")?;
     let mut imported = Vec::new();
-    for provider in ["claude", "codex", "hermes"] {
+    for provider in ["claude", "codex", "hermes", "agy"] {
         let dir = path(providers.get_key(text(state, provider)?)?.get(c"dir")?)?;
         for candidate in files::discover(&agents, provider, &dir) {
             let skill = candidate["skillName"].as_str().unwrap_or_default();
@@ -101,7 +101,7 @@ fn ensure<'a>(state: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
         let providers = keys(state.get(c"providers")?)?;
         providers.for_each(|provider| {
             let id = js_text(provider)?;
-            if id == "claude" || cache_dir(state, skill, provider)?.join("SKILL.md").exists() {
+            if id == "claude" || id == "agy" || cache_dir(state, skill, provider)?.join("SKILL.md").exists() {
                 return Ok(());
             }
             if let Some(files) = io(files::mechanical(&dir, &id))? {
@@ -133,7 +133,8 @@ pub fn skill_converter_api(
             "claude":{"dir":home.join(".claude/skills"),"allowedFields":null,"extraFiles":[],"description":"Claude Code"},
             "codex":{"dir":home.join(".codex/skills"),"extraFiles":["agents/openai.yaml"],"description":"OpenAI Codex"},
             "hermes":{"dir":home.join(".hermes/skills"),"requiredFields":["name","description"],
-              "recommendedFields":["display_name","version"],"extraFiles":[],"description":"Hermes Agent"}
+              "recommendedFields":["display_name","version"],"extraFiles":[],"description":"Hermes Agent"},
+            "agy":{"dir":home.join(".gemini/config/skills"),"allowedFields":null,"extraFiles":[],"description":"Antigravity (agy)"}
         }),
     )?;
     let allowed = ports
@@ -177,7 +178,10 @@ pub fn skill_converter_api(
             ("writeConvertedCache", 3, storage::write),
             ("getLinkTarget", 2, |p, a| {
                 let cached = cache_dir(p, a[0], a[1])?;
-                if !a[1].is_string("claude")? && cached.join("SKILL.md").exists() {
+                if !a[1].is_string("claude")?
+                    && !a[1].is_string("agy")?
+                    && cached.join("SKILL.md").exists()
+                {
                     return as_path(p, &cached);
                 }
                 let dir = path(p.get(c"agents")?)?.join(name(a[0])?);
@@ -196,7 +200,7 @@ pub fn skill_converter_api(
             ("conversionStatus", 1, |p, a| {
                 let out = obj(p)?;
                 keys(p.get(c"providers")?)?.for_each(|id| {
-                    let status = if id.is_string("claude")? {
+                    let status = if id.is_string("claude")? || id.is_string("agy")? {
                         "native"
                     } else if cache_dir(p, a[0], id)?.join("SKILL.md").exists() {
                         "converted"

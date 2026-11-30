@@ -31,7 +31,7 @@ pub fn mechanical(dir: &Path, provider: &str) -> io::Result<Option<Map<String, V
     let mut files = Map::new();
     let doc = parse(&text);
     let skill = match provider {
-        "claude" => text,
+        "claude" | "agy" => text,
         "codex" => doc.normalize(|key| matches!(key, "name" | "description")),
         "hermes" => doc.hermes(&basename(dir)),
         _ => return Ok(None),
@@ -210,7 +210,7 @@ pub fn import(
         }
     };
     let rendered = match provider {
-        "claude" => text.as_str().to_owned(),
+        "claude" | "agy" => text.as_str().to_owned(),
         "codex" | "hermes" => doc.canonical(name, doc.field("description")),
         _ => return Ok(None),
     };

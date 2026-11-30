@@ -149,6 +149,7 @@ fn create<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
             ("claude", ".claude"),
             ("codex", ".codex"),
             ("hermes", ".hermes"),
+            ("agy", ".gemini/config"),
         ] {
             let dir = call(
                 owner.get(c"path")?,

@@ -727,6 +727,7 @@ pub fn create_account_with_egress(
         let _ = fs::remove_dir_all(&dir);
         return Err(err);
     }
+    ensure_host_skills_link(home, &dir);
     let mut record = json!({
         "id": id,
         "label": clean_label(label),
@@ -1107,6 +1108,7 @@ fn init_isolated_account_storage(account_dir: &Path) -> Result<(), String> {
 /// - Linux：确保 XDG 目录存在；
 /// - Windows：确保 AppData 目录存在并切换 Credential Manager 槽位到该账号。
 fn prepare_account_storage(home: &Path, id: &str, account_dir: &Path) {
+    ensure_host_skills_link(home, account_dir);
     #[cfg(target_os = "macos")]
     {
         let _ = home;
@@ -1127,6 +1129,62 @@ fn prepare_account_storage(home: &Path, id: &str, account_dir: &Path) {
         let _ = win_cred::activate_slot(&account_root(home), Some(id));
     }
     let _ = (home, id, account_dir);
+}
+
+/// 让隔离的 agy 账号 HOME 能直接看到宿主的 `~/.agents/skills`：
+/// `agy` 会原生扫描 `$HOME/.agents/skills/<name>/SKILL.md`，因此在隔离目录内建立
+/// `<id>.home/.agents/skills -> <host_home>/.agents/skills` 的软链（Windows 下用
+/// 目录符号链接 / junction 兜底）。若宿主尚无该目录则跳过，下次 `resolve_account` /
+/// `prepare_account_storage` 会幂等补齐；删除账号时只摘除软链本身，绝不触碰宿主技能目录。
+fn ensure_host_skills_link(home: &Path, account_dir: &Path) {
+    let src = home.join(".agents").join("skills");
+    if !src.is_dir() {
+        return;
+    }
+    let dst_parent = account_dir.join(".agents");
+    if fs::create_dir_all(&dst_parent).is_err() {
+        return;
+    }
+    set_dir_mode(&dst_parent);
+    let dst = dst_parent.join("skills");
+    if let Ok(meta) = fs::symlink_metadata(&dst) {
+        if meta.file_type().is_symlink() {
+            if fs::read_link(&dst).ok().as_deref() == Some(src.as_path()) {
+                return;
+            }
+            let _ = remove_symlink_only(&dst);
+        } else {
+            // 用户自己在该隔离目录建了真实 skills 目录时不覆盖。
+            return;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(&src, &dst);
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(&src, &dst).is_err() {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&dst)
+                .arg(&src)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn remove_symlink_only(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if fs::remove_dir(path).is_ok() {
+            return Ok(());
+        }
+    }
+    fs::remove_file(path)
 }
 
 /// 在对本机账号发起网页 OAuth 登录前准备彻底隔离的凭据存储：
@@ -1277,6 +1335,11 @@ pub fn delete_account(home: &Path, id: &str) -> Result<(), String> {
     }
     win_cred::release_deleted_owner(&account_root(home), id);
     if dir.is_dir() {
+        // 先显式摘除指向宿主 `~/.agents/skills` 的软链/联接，再删除目录，双保险不触碰宿主技能。
+        let skills_link = dir.join(".agents").join("skills");
+        if fs::symlink_metadata(&skills_link).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = remove_symlink_only(&skills_link);
+        }
         fs::remove_dir_all(&dir).map_err(|err| err.to_string())?;
     }
     remove_if_present(&meta)?;

@@ -154,6 +154,8 @@ pub fn installed(home: &Path, projects: &[PathBuf], bundled: &BundledSkills) -> 
         (".claude/plugins/cache", "claude", "plugin", 8),
         (".codex/skills", "codex", "global", 4),
         (".agents/skills", "codex", "shared", 3),
+        (".gemini/config/skills", "agy", "global", 3),
+        (".gemini/skills", "agy", "global", 3),
     ] {
         scan(
             &normalize(&home.join(dir)),

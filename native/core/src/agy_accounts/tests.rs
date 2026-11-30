@@ -563,3 +563,34 @@ fn import_account_copies_acp_auth_state_and_stays_isolated_with_oauth_creds() {
     assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn isolated_account_links_host_agents_skills_and_delete_preserves_host() {
+    let home = temp_home("host-skills-link");
+    let host_skill = home.join(".agents/skills/multicc-browser");
+    fs::create_dir_all(&host_skill).unwrap();
+    let skill_md = host_skill.join("SKILL.md");
+    fs::write(&skill_md, "---\nname: multicc-browser\ndescription: test\n---\n").unwrap();
+
+    // 1. 新建隔离账号时自动软链宿主 ~/.agents/skills。
+    let created = create_account(&home, "技能账号", "created").unwrap();
+    let id = created["id"].as_str().unwrap();
+    let dir = account_home(&home, id).unwrap();
+    let linked = dir.join(".agents/skills/multicc-browser/SKILL.md");
+    assert!(linked.is_file());
+    assert_eq!(
+        fs::read_to_string(&linked).unwrap(),
+        fs::read_to_string(&skill_md).unwrap()
+    );
+
+    // 2. 删除软链后通过 resolve_account 自动幂等补齐。
+    let _ = remove_symlink_only(&dir.join(".agents/skills"));
+    assert!(!linked.exists());
+    let _ = resolve_account(&home, Some(id)).unwrap().unwrap();
+    assert!(linked.is_file());
+
+    // 3. 删除隔离账号绝不能删除宿主技能目录内容。
+    delete_account(&home, id).unwrap();
+    assert!(skill_md.is_file());
+    let _ = fs::remove_dir_all(&home);
+}

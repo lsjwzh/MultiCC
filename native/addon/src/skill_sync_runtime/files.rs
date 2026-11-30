@@ -214,7 +214,7 @@ fn sync_link<'a>(s: L<'a>, p: L<'a>, name: L<'a>, counts: L<'a>) -> Result<()> {
     if !skill(s, join(s, &[s.get(c"shared")?, name])?)? {
         return Ok(());
     }
-    if !provider.is_string("claude")? {
+    if !provider.is_string("claude")? && !provider.is_string("agy")? {
         let conversion = call(converter, c"ensureSkillConverted", &[name])?;
         if length(conversion.get(c"mechanical")?)? > 0 {
             increment(counts, c"converted")?

@@ -593,3 +593,47 @@ test('技能同步与冻结处理器对照原始结果、并发冲突和公开�
   }
   assert.deepEqual(exercise(mountSkillSyncRoutes), exercise(frozen.mountSkillSyncRoutes));
 });
+
+test('default skill sync distributes native skills to agy (~/.gemini/config/skills)', t => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-skill-sync-agy-'));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const rootDir = path.join(tempDir, 'app');
+  fs.mkdirSync(path.join(rootDir, 'skills'), { recursive: true });
+  const converter = require('../src/native/binding').createSkillConverter(tempDir);
+  t.after(() => converter.stop());
+
+  assert.equal(converter.PROVIDERS.agy.dir, path.join(tempDir, '.gemini/config/skills'));
+  makeSkill(converter.AGENTS_ROOT, 'demo-agy-skill', '1');
+  assert.equal(converter.conversionStatus('demo-agy-skill').agy, 'native');
+  assert.equal(
+    converter.getLinkTarget('demo-agy-skill', 'agy'),
+    path.join(converter.AGENTS_ROOT, 'demo-agy-skill'),
+  );
+
+  const runtime = createSkillSyncRuntime({
+    fs,
+    path,
+    os: { homedir: () => tempDir, tmpdir: () => tempDir },
+    crypto: { randomBytes: () => Buffer.from('0102030405060708', 'hex') },
+    chokidar: { watch() { return { on() { return this; }, async close() {} }; } },
+    skillConverter: converter,
+    persistedSessions: new Map(),
+    cwdForSession: () => tempDir,
+    startDetached: async () => {},
+    rootDir,
+    cdpdProvisioner: null,
+    desktopAgentProvisioner: null,
+    claudeCommand: '/bin/true',
+    auxSessionId: '__aux__',
+    logger: { log() {}, warn() {} },
+  });
+  const result = runtime.syncSharedSkills();
+  assert.equal(result.providers.agy.linked, 1);
+  assert.equal(result.providers.agy.converted, 0);
+  const agySkillLink = path.join(tempDir, '.gemini/config/skills/demo-agy-skill');
+  assert.equal(fs.lstatSync(agySkillLink).isSymbolicLink(), true);
+  assert.equal(
+    fs.realpathSync(agySkillLink),
+    fs.realpathSync(path.join(converter.AGENTS_ROOT, 'demo-agy-skill')),
+  );
+});
