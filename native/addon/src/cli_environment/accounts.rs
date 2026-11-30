@@ -50,6 +50,14 @@ fn project<'a>(p: L<'a>, raw: L<'a>) -> Result<L<'a>> {
                     json_call(p, c"stringify", egress)?,
                 )?;
                 out.set(c"MULTICC_PLUGINS_DIR", p.get(c"host")?.get(c"pluginsDir")?)?;
+                // 隔离账号把 HOME 指到 `<id>.home`，而出口插件按 `$HOME/.multicc/`
+                // `plugins-data/...` 找身份清单。若不还原真实 HOME，插件会在隔离目录
+                // 里读到空清单并 fail-closed 报「身份 xxx 不存在」。这里把真实 HOME
+                // 传给 gateway，由它只对插件子进程还原（agy 本身仍用隔离 HOME）。
+                let real_home = env(p)?.get(c"HOME")?;
+                if real_home.truthy()? {
+                    out.set(c"MULTICC_EGRESS_PLUGIN_HOME", real_home)?;
+                }
             }
             return Ok(out);
         }
