@@ -1,4 +1,4 @@
-# Claude 车道 stdio 协议规范（@anthropic-ai/claude-agent-sdk 0.3.325）
+# Claude 车道 stdio 协议规范（@anthropic-ai/claude-agent-sdk 0.3.332）
 
 本文是「用 Rust 取代 JS SDK、驱动原生 `claude` 二进制」的协议规范，范围只覆盖
 MultiCC 实际使用的功能。所有 CLI→SDK 方向的形状来自三处：`sdk.mjs` 源码、
@@ -11,7 +11,7 @@ MultiCC 实际使用的功能。所有 CLI→SDK 方向的形状来自三处：`
 ## 0. 取证方式与产物
 
 - SDK 源码：`.../multicc/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs`
-  （0.3.325；`.d.ts` 落后于 `.mjs` 时以 `.mjs` 为准）。
+  （0.3.332；`.d.ts` 落后于 `.mjs` 时以 `.mjs` 为准）。
 - 实测：`createSdkStream`（真实 MultiCC 驱动）+ `processOptions`（真实选项物化）
   跑在主仓 node_modules 上，`spawnClaudeCodeProcess` 被替换成启动
   `/tmp/claude-lane-capture/scripts/fake-claude.mjs`。假 CLI 只读写 stdin/stdout，
@@ -32,16 +32,16 @@ MultiCC 实际使用的功能。所有 CLI→SDK 方向的形状来自三处：`
 
 | 项 | 值 |
 |---|---|
-| SDK 包 | `@anthropic-ai/claude-agent-sdk` **0.3.325** |
-| 原生包 | `@anthropic-ai/claude-agent-sdk-darwin-arm64` **0.3.325** |
+| SDK 包 | `@anthropic-ai/claude-agent-sdk` **0.3.332** |
+| 原生包 | `@anthropic-ai/claude-agent-sdk-darwin-arm64` **0.3.332** |
 | 二进制 | `/Users/Zhuanz/Downloads/gapasea-all-in-one/code/claudecode/multicc/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude` |
-| 大小 | 347,406,976 bytes |
-| sha256 | `84590fefe6338be9087f5814b61f9a54c5f21524163a4c127cb5a808e31009f2` |
-| 其它平台 | 可选依赖 `claude-agent-sdk-{linux-x64,linux-arm64,linux-x64-musl,linux-arm64-musl,darwin-x64,win32-x64,win32-arm64}` 同版本 0.3.325 |
+| 大小 | 383,795,280 bytes |
+| sha256 | `5b8214f8f082f3187420b27b4063b9b4f4d9412cd66ea436d6d1966ad582700f` |
+| 其它平台 | 可选依赖 `claude-agent-sdk-{linux-x64,linux-arm64,linux-x64-musl,linux-arm64-musl,darwin-x64,win32-x64,win32-arm64}` 同版本 0.3.332 |
 
 `system/init.claude_code_version` 是运行期才能知道的 CLI 版本，本文不写死；
-2026-11-17 升级轮已运行真实二进制：`--version` = **2.1.325**（sha256 与上表一致），
-兼容性复测记录见附录 S。上一钉版 0.3.317 的抓包结论保留在附录 R（历史记录，未改）。
+2026-11-30 升级轮已运行真实二进制：`--version` = **2.1.332**（sha256 与上表一致），
+兼容性复测记录见附录 T（上一轮 0.3.325 见附录 S）。上一钉版 0.3.317 的抓包结论保留在附录 R（历史记录，未改）。
 
 ---
 
@@ -177,14 +177,14 @@ MultiCC 不设置；它的语义是「插件经 initialize 下发」，与用户
 
 ### 4.1 SDK 自身强设（子进程 env）
 
-`sdk.mjs` 在 `query()` 里先改 `process.env.CLAUDE_AGENT_SDK_VERSION="0.3.325"`，
+`sdk.mjs` 在 `query()` 里先改 `process.env.CLAUDE_AGENT_SDK_VERSION="0.3.332"`，
 再按以下规则生成子进程 env（**注意：`options.env` 一旦提供，就完全不继承
 `process.env`**，只有不提供时才 `{...process.env}`）：
 
 | 变量 | 值 | 条件 |
 |---|---|---|
 | `CLAUDE_CODE_ENTRYPOINT` | `sdk-ts` | 未设置时 |
-| `CLAUDE_AGENT_SDK_VERSION` | `0.3.325` | 未设置时 |
+| `CLAUDE_AGENT_SDK_VERSION` | `0.3.332` | 未设置时 |
 | `CLAUDE_CODE_SDK_READS_SESSION_STATE` | `1` | 键不存在时（大小写不敏感判断）→ **总是** |
 | `CLAUDE_CODE_SDK_READS_STARTUP_MARKS` | `1` | 仅 readsStartupMarks 场景 |
 | `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING` | `true` | 仅 `enableFileCheckpointing` |
@@ -1204,3 +1204,27 @@ argv: --output-format stream-json --verbose --input-format stream-json
 - 版本钉同步点：`package.json` / `package-lock.json`（主包 + 8 平台包）、
   `native/core/src/claude_lane.rs` 的 `SDK_VERSION`（作为 env
   `CLAUDE_AGENT_SDK_VERSION` 传给二进制）、本文第 1 节。
+
+## 附录 T：0.3.332 兼容性复测（2026-11-30）
+
+升级 `@anthropic-ai/claude-agent-sdk` 0.3.325 → 0.3.332（对应 CLI 2.1.325 → 2.1.332，
+共 7 个补丁版）时做的接入面回归，结论：**Rust 车道无需协议改动，仅版本钉同步**。
+
+- **静态面对比**（两版 `sdk.mjs` 的字面量扫描）：
+  - CLI flag：新增 `--initialize-fields`、`--nested-model-access`；车道实际发射的
+    14 个 flag（`claude_lane.rs`）在 332 的 `sdk.mjs` 里全部仍存在。车道不发这两个新
+    flag，即无影响。
+  - 控制协议 subtype 字面量扫描中，`"initialize"` 出现次数 11 → 17，其余字面量无变化；
+    动态探针确认 initialize 请求/响应形状兼容（见下）。
+- **动态面探针**（真实 darwin-arm64 二进制：325 sha256 同上一版记录，332 见第 1 节；
+  用车道同款 `--output-format stream-json --verbose --input-format stream-json
+  --include-partial-messages` argv，临时 HOME，假 `ANTHROPIC_BASE_URL`
+  指向 127.0.0.1:9 使 API 必败，只观察到重试为止）：
+  - 帧序列两版一致：`control_response/success` → `system/init` → `system/status`
+    → `system/api_retry`×5（两版均为 8 帧）。
+  - 键集合只增不减。initialize 响应新增 `hooks_when_unanswered_kept`、
+    `sandbox_enabled`；`system/init` 新增 `sandbox_enabled`、`served_by_anthropic`。
+    没有键被删除或改名。
+  - src/、native/、public/、tests/ 均无对以上新增键和新 flag 的引用。
+- 版本钉同步点：`package.json` / `package-lock.json`（主包 + 8 平台包）、
+  `native/core/src/claude_lane.rs` 的 `SDK_VERSION`、本文第 1 节与第 4.1 节。
