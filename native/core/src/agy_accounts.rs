@@ -37,6 +37,13 @@ const MAX_LABEL: usize = 64;
 const DEFAULT_LABEL: &str = "反重力账号";
 const DEFAULT_REMOTE_LABEL: &str = "远程 VPS 反重力";
 
+/// macOS 上 `agy` 的 OAuth 令牌保存在登录钥匙串里，而不是 `oauth_creds.json`。
+/// 第 0 步实测：网页授权成功后 `$HOME/.gemini/oauth_creds.json` 不会生成，
+/// 令牌写入通用密码项（service=`gemini`, account=`antigravity`）。隔离 HOME
+/// 通过 `Library/Keychains` 软链读到同一个用户钥匙串，因此这里按真实位置判活。
+const KEYCHAIN_SERVICE: &str = "gemini";
+const KEYCHAIN_ACCOUNT: &str = "antigravity";
+
 pub const KIND_LOCAL: &str = "local";
 pub const KIND_REMOTE: &str = "remote";
 
@@ -312,14 +319,45 @@ pub fn resolve_home(home: &Path, account_id: Option<&str>) -> Result<Option<Path
     }
 }
 
-/// `{"loggedIn","email","expiresAt"}` for one `.gemini` directory. Reads
-/// `oauth_creds.json` and `google_accounts.json` but never echoes a token: only
-/// whether an access token is present, the active Google address and the expiry.
-fn status_of(gemini: &Path) -> Value {
+/// Whether the macOS login keychain holds agy's OAuth item. Reads keychain
+/// metadata only (`security find-generic-password`, no `-w`), never the secret.
+#[cfg(target_os = "macos")]
+fn keychain_credential_present() -> bool {
+    std::process::Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-a",
+            KEYCHAIN_ACCOUNT,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_credential_present() -> bool {
+    false
+}
+
+/// `{"loggedIn","email","expiresAt"}` for one `.gemini` directory.
+///
+/// A login counts as usable when any of these holds:
+/// * `oauth_creds.json` carries an access token (Linux / older agy layouts);
+/// * metadata `loginVerifiedAt` is set — written when the web OAuth child exits 0;
+/// * the macOS keychain holds agy's item **and** this account has its own login
+///   marker (`google_accounts.json` email or `acp-auth-state.json` method), so a
+///   brand-new empty account never inherits the machine-wide keychain login.
+///
+/// Never echoes a token: only presence, the address and the expiry.
+fn status_of(gemini: &Path, meta: Option<&Value>) -> Value {
     let creds = provider_store::read(&gemini.join("oauth_creds.json"))
         .ok()
         .flatten();
-    let logged_in = creds
+    let has_token = creds
         .as_ref()
         .and_then(|value| value.get("access_token"))
         .and_then(Value::as_str)
@@ -329,7 +367,7 @@ fn status_of(gemini: &Path) -> Value {
         .and_then(|value| value.get("expiry_date"))
         .and_then(Value::as_i64)
         .map_or(Value::Null, |at| json!(at));
-    let email = provider_store::read(&gemini.join("google_accounts.json"))
+    let file_email = provider_store::read(&gemini.join("google_accounts.json"))
         .ok()
         .flatten()
         .and_then(|value| {
@@ -338,22 +376,87 @@ fn status_of(gemini: &Path) -> Value {
                 .and_then(Value::as_str)
                 .filter(|mail| !mail.is_empty())
                 .map(str::to_owned)
-        })
-        .map_or(Value::Null, |mail| json!(mail));
-    json!({ "loggedIn": logged_in, "email": email, "expiresAt": expires_at })
+        });
+    let meta_email = meta
+        .and_then(|value| value.get("loginEmail"))
+        .and_then(Value::as_str)
+        .filter(|mail| !mail.is_empty())
+        .map(str::to_owned);
+    let email = file_email.or(meta_email);
+    let verified = meta
+        .and_then(|value| value.get("loginVerifiedAt"))
+        .and_then(Value::as_i64)
+        .is_some_and(|at| at > 0);
+    // agy records the chosen OAuth method here during sign-in; its presence
+    // plus a live keychain item means this HOME really signed in on this Mac.
+    let auth_method = provider_store::read(
+        &gemini.join("antigravity-cli/cache/acp-auth-state.json"),
+    )
+    .ok()
+    .flatten()
+    .and_then(|value| value.get("methodId").and_then(Value::as_str).map(str::to_owned))
+    .is_some_and(|method| !method.is_empty());
+    let keychain = !has_token
+        && !verified
+        && (email.is_some() || auth_method)
+        && keychain_credential_present();
+    let logged_in = has_token || verified || keychain;
+    // 供 UI 区分“文件里带令牌”和“只有本机钥匙串登录”：后者复制/分享到别的机器不可用。
+    let credential = if has_token {
+        Some("oauth_creds")
+    } else if verified {
+        Some("verified")
+    } else if keychain {
+        Some("keychain")
+    } else {
+        None
+    };
+    json!({
+        "loggedIn": logged_in,
+        "email": email.map_or(Value::Null, |mail| json!(mail)),
+        "expiresAt": expires_at,
+        "credential": credential.map_or(Value::Null, |kind| json!(kind)),
+    })
 }
 
 /// Login state of one stored account.
 pub fn login_status(home: &Path, id: &str) -> Value {
     match account_home(home, id) {
-        Some(dir) => status_of(&dir.join(".gemini")),
+        Some(dir) => {
+            let meta = read_meta(home, id);
+            status_of(&dir.join(".gemini"), meta.as_ref())
+        }
         None => json!({ "loggedIn": false, "email": Value::Null, "expiresAt": Value::Null }),
     }
 }
 
 /// The machine's own `~/.gemini` login — what agy uses with no account pinned.
 pub fn local_status(home: &Path) -> Value {
-    status_of(&home.join(".gemini"))
+    status_of(&home.join(".gemini"), None)
+}
+
+/// Persist that the web OAuth child for `id` exited successfully, so a later
+/// status read trusts the keychain-backed login even without `oauth_creds.json`.
+pub fn mark_login_verified(
+    home: &Path,
+    id: &str,
+    email: Option<&str>,
+) -> Result<(), String> {
+    let id = id.trim();
+    let Some(path) = meta_file(home, id) else {
+        return Err("invalid account id".to_owned());
+    };
+    let mut record = provider_store::read(&path)
+        .ok()
+        .flatten()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let obj = record.as_object_mut().ok_or("invalid account metadata")?;
+    obj.insert("loginVerifiedAt".to_owned(), json!(now_ms().floor() as i64));
+    if let Some(email) = email.map(str::trim).filter(|mail| !mail.is_empty()) {
+        obj.insert("loginEmail".to_owned(), json!(email));
+    }
+    state_file::write_json_atomic(&path, &record).map_err(|err| err.to_string())
 }
 
 /// Every account, oldest first, with its login state and whether it is active.
@@ -713,11 +816,34 @@ pub fn update_remote_account(
 /// Copy this machine's signed-in `~/.gemini` into a new account home, so a
 /// working login can be kept and switched back to later.
 pub fn import_account(home: &Path, label: &str) -> Result<Value, String> {
+    import_account_with_source(home, label, "import")
+}
+
+/// Same as [`import_account`], but records why the copy exists:
+/// `share-local`（分享本机账号时自动建，撤销最后一条分享后可提示删除）或
+/// `import-local`（用户主动“使用本机已登录的 agy”）。
+pub fn import_account_with_source(
+    home: &Path,
+    label: &str,
+    source_kind: &str,
+) -> Result<Value, String> {
+    // Only the three known origins; anything else degrades to the neutral one so
+    // a request cannot stamp arbitrary labels into the share-cleanup logic.
+    let source_kind = match source_kind {
+        "share-local" | "import-local" => source_kind,
+        _ => "import",
+    };
     let source = home.join(".gemini");
-    if !source.join("oauth_creds.json").is_file() {
+    // 真实登录位置可能是 macOS 钥匙串（无 oauth_creds.json），所以用与列表一致的
+    // 判活结果做前置检查，而不是只看文件。
+    let local_logged_in = local_status(home)
+        .get("loggedIn")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !local_logged_in && !source.join("oauth_creds.json").is_file() {
         return Err("本机尚未登录 agy，请先完成登录再导入".to_owned());
     }
-    let record = create_account(home, label, "import")?;
+    let record = create_account(home, label, source_kind)?;
     let id = record["id"]
         .as_str()
         .ok_or("invalid account id")?
@@ -744,7 +870,7 @@ pub fn import_account(home: &Path, label: &str) -> Result<Value, String> {
                 "id": id,
                 "label": clean_label(email),
                 "createdAt": record["createdAt"].clone(),
-                "source": "import",
+                "source": source_kind,
             });
             state_file::write_json_atomic(
                 &meta_file(home, &id).ok_or("invalid account id")?,
@@ -757,7 +883,7 @@ pub fn import_account(home: &Path, label: &str) -> Result<Value, String> {
             "id": id,
             "label": record["label"].clone(),
             "createdAt": record["createdAt"].clone(),
-            "source": "import",
+            "source": source_kind,
         }))
     })();
     // A half-copied home would look like a usable account, so roll it back.

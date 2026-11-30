@@ -77,8 +77,10 @@ class AgyAccountsSnapshot {
   const AgyAccountsSnapshot({
     this.accounts = const [],
     this.activeId,
+    this.createdId,
     this.localLoggedIn = false,
     this.localEmail,
+    this.localCredential,
     this.cliInstalled = true,
     this.installCommand = 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
   });
@@ -97,11 +99,14 @@ class AgyAccountsSnapshot {
     }
     final local = json['local'] is Map ? json['local'] as Map : null;
     final cli = json['cli'] is Map ? json['cli'] as Map : null;
+    final created = json['created'] is Map ? json['created'] as Map : null;
     return AgyAccountsSnapshot(
       accounts: accounts,
       activeId: _nonEmpty(json['active']),
+      createdId: _nonEmpty(created?['id']),
       localLoggedIn: local?['loggedIn'] == true,
       localEmail: _nonEmpty(local?['email']),
+      localCredential: _nonEmpty(local?['credential']),
       cliInstalled: cli?['installed'] != false,
       installCommand: _nonEmpty(cli?['installCommand']) ??
           'curl -fsSL https://antigravity.google/cli/install.sh | bash',
@@ -110,8 +115,14 @@ class AgyAccountsSnapshot {
 
   final List<AgyAccount> accounts;
   final String? activeId;
+
+  /// 本次写操作（create / import）新建账号的 id；读取时为空。
+  final String? createdId;
   final bool localLoggedIn;
   final String? localEmail;
+
+  /// `oauth_creds` / `verified` / `keychain`；`keychain` 只在本机可用，不能跨设备分享。
+  final String? localCredential;
   final bool cliInstalled;
   final String installCommand;
 
@@ -227,14 +238,110 @@ class AgyAccountsService {
     return _snapshotOrReload(res);
   }
 
-  Future<AgyAccountsSnapshot> importLocal({String label = ''}) async {
+  /// 把本机登录导入为独立账号。[source] 记录用途：`share-local`（分享时自动建）
+  /// 或 `import-local`（用户主动使用本机已登录的 agy）。
+  Future<AgyAccountsSnapshot> importLocal({
+    String label = '',
+    String source = 'import',
+  }) async {
     final res = await _send(
       'POST',
       '/api/agy/accounts/import',
+      body: jsonEncode({'label': label, 'source': source}),
+    );
+    if (res.statusCode >= 400) throw Exception(_parseError(res));
+    return _snapshotOrReload(res);
+  }
+
+  /// 新建本地账号（登录自己的账号第一步），返回快照与 `created`。
+  Future<AgyAccountsSnapshot> createAccount({String label = ''}) async {
+    final res = await _send(
+      'POST',
+      '/api/agy/accounts',
       body: jsonEncode({'label': label}),
     );
     if (res.statusCode >= 400) throw Exception(_parseError(res));
     return _snapshotOrReload(res);
+  }
+
+  /// 启动网页授权登录，返回 `{oauthUrl, ...}`（可能等待数十秒直到 agy 给出链接）。
+  Future<Map<String, dynamic>> startRemoteLogin(String accountId) async {
+    final res = await _send(
+      'POST',
+      '/api/agy/accounts/${Uri.encodeComponent(accountId)}/remote-login',
+      body: '{}',
+      timeout: const Duration(seconds: 90),
+    );
+    if (res.statusCode >= 400) throw Exception(_parseError(res));
+    return _jsonMap(res);
+  }
+
+  /// 把浏览器最后的回调地址交回服务端，完成 PKCE 交换。
+  Future<Map<String, dynamic>> submitRemoteLogin(String accountId, String callback) async {
+    final res = await _send(
+      'POST',
+      '/api/agy/accounts/${Uri.encodeComponent(accountId)}/remote-login-callback',
+      body: jsonEncode({'callback': callback}),
+    );
+    if (res.statusCode >= 400) throw Exception(_parseError(res));
+    return _jsonMap(res);
+  }
+
+  Future<Map<String, dynamic>> remoteLoginStatus(String accountId) async {
+    final res = await _send(
+      'GET',
+      '/api/agy/accounts/${Uri.encodeComponent(accountId)}/remote-login-status',
+    );
+    if (res.statusCode >= 400) throw Exception(_parseError(res));
+    return _jsonMap(res);
+  }
+
+  /// 生成 Remote MCP（借道）分享码，返回 `{code, baseUrl, share}`。
+  Future<Map<String, dynamic>> relayShare(
+    String accountId, {
+    required String publicBaseUrl,
+    String label = '',
+  }) async {
+    final res = await _send(
+      'POST',
+      '/api/agy/accounts/${Uri.encodeComponent(accountId)}/relay-share',
+      body: jsonEncode({'publicBaseUrl': publicBaseUrl, 'label': label}),
+    );
+    if (res.statusCode >= 400) throw Exception(_parseError(res));
+    return _jsonMap(res);
+  }
+
+  Future<Map<String, dynamic>> sshPreflight(String accountId) async {
+    final res = await _send(
+      'GET',
+      '/api/agy/accounts/${Uri.encodeComponent(accountId)}/ssh-share/preflight',
+    );
+    if (res.statusCode >= 400) throw Exception(_parseError(res));
+    return _jsonMap(res);
+  }
+
+  /// 生成 Mutagen（SSH 借用）分享码，返回 `{code, share, authorizedKeysLine}`。
+  Future<Map<String, dynamic>> sshShare(
+    String accountId, {
+    required String sshTarget,
+    int? sshPort,
+    String fileMode = 'mutagen',
+    String label = '',
+    bool install = true,
+  }) async {
+    final res = await _send(
+      'POST',
+      '/api/agy/accounts/${Uri.encodeComponent(accountId)}/ssh-share',
+      body: jsonEncode({
+        'sshTarget': sshTarget,
+        if (sshPort != null) 'sshPort': sshPort,
+        'fileMode': fileMode,
+        'label': label,
+        'install': install,
+      }),
+    );
+    if (res.statusCode >= 400) throw Exception(_parseError(res));
+    return _jsonMap(res);
   }
 
   Future<Map<String, dynamic>> testAccount(String accountId) async {
@@ -279,6 +386,9 @@ class AgyAccountsService {
       _ => throw UnsupportedError('unsupported HTTP method $method'),
     };
   }
+
+  Map<String, dynamic> _jsonMap(http.Response res) =>
+      (jsonDecode(utf8.decode(res.bodyBytes)) as Map).cast<String, dynamic>();
 
   String _parseError(http.Response res) {
     try {

@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+import '../widgets/agy_signin_dialog.dart';
 import '../widgets/claude_signin_dialog.dart';
 import '../widgets/named_back_button.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -157,18 +159,330 @@ class _ProviderScreenState extends State<ProviderScreen> {
     }
   }
 
-  Future<void> _importLocalAgyAccount() async {
+  /// 本机登录对应的可分享账号：按邮箱（有则）或已有分享副本去重，避免每次分享都复制一份。
+  AgyAccount? _findLocalShareAccount(AgyAccountsSnapshot snap) {
+    final email = snap.localEmail;
+    for (final account in snap.accounts) {
+      if (account.isRemote) continue;
+      if (email != null && email.isNotEmpty && account.email == email) return account;
+    }
+    return null;
+  }
+
+  Future<AgyAccount?> _ensureLocalShareAccount({bool announce = false}) async {
+    final snap = _agySnapshot;
+    if (snap == null || !snap.localLoggedIn) {
+      _snack('本机尚未登录 agy，请先完成登录再分享');
+      return null;
+    }
+    final existing = _findLocalShareAccount(snap);
+    if (existing != null) {
+      if (announce) _snack('已复用本机登录对应的账号：${existing.displayName}');
+      return existing;
+    }
     setState(() => _agyBusyId = '__import__');
     try {
-      final snap = await _agySvc.importLocal();
-      if (!mounted) return;
-      setState(() => _agySnapshot = snap);
-      _snack('已将本机 agy 登录导入为独立账号');
+      final updated = await _agySvc.importLocal(source: 'share-local');
+      if (!mounted) return null;
+      setState(() => _agySnapshot = updated);
+      if (snap.localCredential == 'keychain') {
+        _snack('本机登录由 macOS 钥匙串提供，导入副本仅在本机可用；跨设备分享请用网页授权登录新建账号');
+      }
+      final id = updated.createdId;
+      if (id != null) {
+        final hit = updated.findById(id);
+        if (hit != null) return hit;
+      }
+      return _findLocalShareAccount(updated);
     } catch (e) {
       _snack('导入失败：$e');
+      return null;
     } finally {
       if (mounted) setState(() => _agyBusyId = null);
     }
+  }
+
+  Future<void> _useLocalAgyLogin() async {
+    final account = await _ensureLocalShareAccount(announce: true);
+    if (account != null) _snack('已使用本机 agy 登录：${account.displayName}');
+  }
+
+  Future<void> _loginOwnAgyAccount() async {
+    final snap = _agySnapshot;
+    if (snap != null && snap.localLoggedIn) {
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('本机已登录 agy'),
+          content: const Text('可以直接复用本机登录，或新建一个独立账号并网页授权登录。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, 'cancel'),
+              child: const Text('取消', style: TextStyle(color: AppColors.muted)),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, 'local'),
+              child: const Text('使用本机已登录的 agy'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, 'new'),
+              child: const Text('登录新账号'),
+            ),
+          ],
+        ),
+      );
+      if (choice == 'local') {
+        await _useLocalAgyLogin();
+        return;
+      }
+      if (choice != 'new') return;
+    }
+    await _createAndLoginAgyAccount();
+  }
+
+  Future<void> _createAndLoginAgyAccount() async {
+    setState(() => _agyBusyId = '__login__');
+    try {
+      final created = await _agySvc.createAccount(label: '反重力账号');
+      final accountId = created.createdId;
+      if (accountId == null) throw '账号创建失败';
+      if (!mounted) return;
+      setState(() => _agySnapshot = created);
+      final login = await _agySvc.startRemoteLogin(accountId);
+      final url = login['oauthUrl']?.toString() ?? '';
+      if (url.isEmpty) throw '没有拿到 Google 授权链接，请重试';
+      if (!mounted) return;
+      setState(() => _agyBusyId = null);
+      final done = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => AgySigninDialog(
+          accounts: _agySvc,
+          accountId: accountId,
+          oauthUrl: url,
+          name: created.findById(accountId)?.displayName ?? '反重力账号',
+        ),
+      );
+      if (done == true && mounted) {
+        _snack('反重力账号已登录');
+        await _refresh();
+      }
+    } catch (e) {
+      _snack('登录失败：$e');
+    } finally {
+      if (mounted) setState(() => _agyBusyId = null);
+    }
+  }
+
+  Future<void> _importAgyCode(String kind) async {
+    final done = await showImportShareCodeSheet(context, manage: _manage, expected: kind);
+    if (done == null || !mounted) return;
+    _snack(done);
+    await _refresh();
+  }
+
+  Future<void> _shareOwnAgyAccount(String kind) async {
+    final account = await _ensureLocalShareAccount(announce: true);
+    if (account == null) return;
+    await _openAgyShareDialog(account, kind);
+  }
+
+  /// 账号行只有一个「分享」按钮：先选分享方式，Remote MCP 为默认项。
+  Future<void> _chooseAgyShare(AgyAccount account) async {
+    final kind = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('分享「${account.displayName}」'),
+        content: const Text('选择分享方式。两种方式都会生成可撤销、可统计的分享码。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('取消', style: TextStyle(color: AppColors.muted)),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.pop(dialogContext, 'ssh'),
+            child: const Text('Mutagen（SSH 借用码）'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, 'relay'),
+            child: const Text('Remote MCP（默认）'),
+          ),
+        ],
+      ),
+    );
+    if (kind == null || !mounted) return;
+    await _openAgyShareDialog(account, kind);
+  }
+
+  Future<void> _openAgyShareDialog(AgyAccount account, String kind) async {
+    if (kind == 'ssh') {
+      final form = await _askSshShareForm();
+      if (form == null || !mounted) return;
+      setState(() => _agyBusyId = account.id);
+      try {
+        final res = await _agySvc.sshShare(
+          account.id,
+          sshTarget: form['sshTarget'] as String,
+          sshPort: form['sshPort'] as int?,
+          fileMode: form['fileMode'] as String,
+          install: form['install'] as bool,
+        );
+        if (!mounted) return;
+        await _showShareCode('Mutagen（SSH 借用码）', res['code']?.toString() ?? '');
+      } catch (e) {
+        _snack('生成 Mutagen 分享码失败：$e');
+      } finally {
+        if (mounted) setState(() => _agyBusyId = null);
+      }
+      return;
+    }
+    final base = await _askRelayBase();
+    if (base == null || !mounted) return;
+    setState(() => _agyBusyId = account.id);
+    try {
+      final res = await _agySvc.relayShare(account.id, publicBaseUrl: base);
+      if (!mounted) return;
+      await _showShareCode('Remote MCP（分享码）', res['code']?.toString() ?? '');
+    } catch (e) {
+      _snack('生成 Remote MCP 分享码失败：$e');
+    } finally {
+      if (mounted) setState(() => _agyBusyId = null);
+    }
+  }
+
+  Future<String?> _askRelayBase() async {
+    final controller = TextEditingController(
+      text: widget.settings.buildHttpUrl('').replaceFirst(RegExp(r'/+$'), ''),
+    );
+    final value = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Remote MCP 分享地址'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('对方将通过这个地址访问本机。请填写对方能连上的地址（例如隧道地址）。',
+                style: TextStyle(color: AppColors.faint, fontSize: 12, height: 1.5)),
+            const SizedBox(height: 8),
+            TextField(
+              controller: controller,
+              autofocus: true,
+              decoration: const InputDecoration(hintText: 'https://…'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, controller.text.trim()),
+            child: const Text('生成'),
+          ),
+        ],
+      ),
+    );
+    final trimmed = value?.trim() ?? '';
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  Future<Map<String, Object?>?> _askSshShareForm() async {
+    final target = TextEditingController();
+    final port = TextEditingController(text: '22');
+    var fileMode = 'mutagen';
+    var install = true;
+    return showDialog<Map<String, Object?>>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setState) => AlertDialog(
+          title: const Text('Mutagen（SSH 借用码）'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('借用码包含一次性私钥，拿到的人可以以你的用户身份 SSH 登录本机；只发给自己信任的设备。',
+                    style: TextStyle(color: AppColors.warning, fontSize: 12, height: 1.5)),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: target,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    labelText: '对方连接使用的 SSH 目标',
+                    hintText: '用户名@地址，例如 me@192.168.1.20',
+                  ),
+                  onChanged: (_) => setState(() {}),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: port,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: '端口'),
+                ),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<String>(
+                  value: fileMode,
+                  decoration: const InputDecoration(labelText: '文件同步方式'),
+                  items: const [
+                    DropdownMenuItem(value: 'mutagen', child: Text('Mutagen 双向同步')),
+                    DropdownMenuItem(value: 'remote_mcp', child: Text('remote_mcp（不落盘）')),
+                  ],
+                  onChanged: (value) => setState(() => fileMode = value ?? 'mutagen'),
+                ),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: install,
+                  onChanged: (value) => setState(() => install = value ?? false),
+                  title: const Text('自动写入 ~/.ssh/authorized_keys（带 restrict）', style: TextStyle(fontSize: 12)),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
+            FilledButton(
+              onPressed: target.text.trim().isEmpty
+                  ? null
+                  : () {
+                      final parsedPort = int.tryParse(port.text.trim());
+                      Navigator.pop(dialogContext, <String, Object?>{
+                        'sshTarget': target.text.trim(),
+                        if (parsedPort != null) 'sshPort': parsedPort,
+                        'fileMode': fileMode,
+                        'install': install,
+                      });
+                    },
+              child: const Text('生成'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showShareCode(String title, String code) async {
+    if (code.isEmpty) {
+      _snack('分享码为空，请重试');
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(title),
+        content: SelectableText(code,
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 12)),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: code));
+              if (mounted) Navigator.pop(dialogContext);
+              _snack('分享码已复制');
+            },
+            child: const Text('复制分享码'),
+          ),
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('关闭')),
+        ],
+      ),
+    );
   }
 
   Future<void> _testAgyAccount(AgyAccount account) async {
@@ -886,6 +1200,43 @@ class _ProviderScreenState extends State<ProviderScreen> {
     );
   }
 
+  Widget _agyActionGroup(String title, List<Widget> actions) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: AppColors.bgSoft,
+        border: Border.all(color: AppColors.line),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title,
+              style: const TextStyle(
+                  color: AppColors.textBright,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600)),
+          const SizedBox(height: 6),
+          Wrap(spacing: 8, runSpacing: 6, children: actions),
+        ],
+      ),
+    );
+  }
+
+  Widget _agyAction(String label, String key, VoidCallback? onPressed, {bool primary = false}) {
+    final style = primary
+        ? FilledButton.styleFrom(visualDensity: VisualDensity.compact)
+        : OutlinedButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            side: const BorderSide(color: AppColors.line),
+          );
+    final child = Text(label, style: TextStyle(fontSize: 12, color: primary ? null : AppColors.text));
+    return primary
+        ? FilledButton(key: ValueKey(key), onPressed: onPressed, style: style, child: child)
+        : OutlinedButton(key: ValueKey(key), onPressed: onPressed, style: style, child: child);
+  }
+
   Widget _agyAccountsCard(AgyAccountsSnapshot snap) {
     final activeId = snap.activeId;
     final busy = _agyBusyId != null;
@@ -929,6 +1280,19 @@ class _ProviderScreenState extends State<ProviderScreen> {
             '当前默认：${snap.defaultOptionLabel}。每个任务也可在「运行配置」中单独指定本机或远程共享账号。',
             style: const TextStyle(color: AppColors.faint, fontSize: 12, height: 1.45),
           ),
+          const SizedBox(height: 10),
+          // Host / Client 各收敛成三个入口；登录共用同一流程。
+          _agyActionGroup('作为 Host（借出）', [
+            _agyAction('登录自己的账号', 'provider-agy-login-host', busy ? null : _loginOwnAgyAccount, primary: true),
+            _agyAction('分享 Remote MCP', 'provider-agy-share-relay', busy ? null : () => _shareOwnAgyAccount('relay')),
+            _agyAction('分享 Mutagen', 'provider-agy-share-ssh', busy ? null : () => _shareOwnAgyAccount('ssh')),
+          ]),
+          const SizedBox(height: 8),
+          _agyActionGroup('作为 Client（借用）', [
+            _agyAction('登录自己的账号', 'provider-agy-login-client', busy ? null : _loginOwnAgyAccount),
+            _agyAction('导入 Remote MCP 分享码', 'provider-agy-import-relay', busy ? null : () => _importAgyCode('relay')),
+            _agyAction('导入 Mutagen 分享码', 'provider-agy-import-ssh', busy ? null : () => _importAgyCode('ssh')),
+          ]),
           const SizedBox(height: 10),
           if (snap.accounts.isEmpty)
             const Padding(
@@ -1027,6 +1391,16 @@ class _ProviderScreenState extends State<ProviderScreen> {
                             style: TextStyle(color: AppColors.text, fontSize: 12),
                           ),
                         ),
+                        if (!account.isRemote && account.loggedIn)
+                          OutlinedButton(
+                            key: ValueKey('provider-agy-share-${account.id}'),
+                            onPressed: busy ? null : () => _chooseAgyShare(account),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              side: const BorderSide(color: AppColors.line),
+                            ),
+                            child: const Text('分享', style: TextStyle(color: AppColors.text, fontSize: 12)),
+                          ),
                         TextButton(
                           key: ValueKey('provider-agy-delete-${account.id}'),
                           onPressed: busy ? null : () => _deleteAgyAccount(account),
@@ -1042,19 +1416,6 @@ class _ProviderScreenState extends State<ProviderScreen> {
                 ),
               ),
             ],
-          if (snap.localLoggedIn) ...[
-            const SizedBox(height: 4),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                key: const ValueKey('provider-agy-import-local'),
-                onPressed: busy ? null : _importLocalAgyAccount,
-                icon: const Icon(Icons.download_done_rounded, size: 16),
-                label: const Text('导入当前本机 agy 登录为独立账号', style: TextStyle(fontSize: 12)),
-                style: TextButton.styleFrom(foregroundColor: AppColors.accent),
-              ),
-            ),
-          ],
         ],
       ),
     );

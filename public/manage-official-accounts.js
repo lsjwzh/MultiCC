@@ -221,7 +221,6 @@
         : isRemote
           ? '<button class="btn" style="padding:2px 10px;font-size:11px" data-act="agy-remote-test" data-id="' + a.id + '">' + esc(tr('airOfficialAcctAgyRemoteTest')) + '</button>'
           : '<button class="btn btn-green" style="padding:2px 10px;font-size:11px" data-act="agy-remote-login" data-id="' + a.id + '">' + esc(tr('airOfficialAcctAgyWebLogin')) + '</button>'
-            + '<button class="btn" style="padding:2px 10px;font-size:11px" data-act="agy-login" data-id="' + a.id + '">' + esc(tr('airOfficialAcctAgyTermLogin')) + '</button>'
             + '<button class="btn" style="padding:2px 10px;font-size:11px" data-act="agy-egress" data-id="' + a.id + '">' + esc(tr('airOfficialAcctAgyEditEgress')) + '</button>'
             + '<button class="btn" style="padding:2px 10px;font-size:11px" data-act="agy-relay-share" data-id="' + a.id + '">' + esc(tr('airOfficialAcctAgyRelayShare')) + '</button>')
       + '<button class="btn" style="padding:2px 10px;font-size:11px;color:var(--danger)" data-act="delete" data-vendor="agy" data-id="' + a.id + '">' + esc(tr('airOfficialAcctDelete')) + '</button>';
@@ -357,8 +356,7 @@
     if (state.loading) { el.innerHTML = '<span style="color:var(--faint);font-size:13px">' + esc(tr('airOfficialAcctLoading')) + '</span>'; return; }
     el.innerHTML = vendorSection('codex', tr('airOfficialAcctCodexSection'), tr('airOfficialAcctCodexSectionHint'), state.codex, codexRow)
       + '<div style="border-top:1px solid var(--border);margin:10px 0"></div>'
-      + vendorSection('claude', tr('airOfficialAcctClaudeSection'), tr('airOfficialAcctClaudeSectionHint'), state.claude, claudeRow)
-      + agySection();
+      + vendorSection('claude', tr('airOfficialAcctClaudeSection'), tr('airOfficialAcctClaudeSectionHint'), state.claude, claudeRow);
     el.querySelectorAll('[data-subscription-vendor]').forEach(host => {
       const vendor = host.dataset.subscriptionVendor;
       const accountId = host.dataset.subscriptionAccount;
@@ -373,17 +371,13 @@
     state.loading = true;
     paint();
     try {
-      const [codex, claude, agy] = await Promise.all([
+      const [codex, claude] = await Promise.all([
         api().json('/api/codex/accounts'),
         api().json('/api/claude/accounts'),
-        // The agy cluster ships with the Rust front door; an older server answers
-        // 404 here, and that must not take the whole panel down.
-        api().json('/api/agy/accounts').catch(() => null),
       ]);
       state.codex = Array.isArray(codex.accounts) ? codex.accounts : [];
       state.claude = Array.isArray(claude.accounts) ? claude.accounts : [];
       state.cli = { codex: codex.cliLogin || null, claude: claude.cliLogin || null };
-      if (agy) applyAgyState(agy); else state.agyAvailable = false;
       state.loading = false;
       paint();
       // 自动为已登录账号拉一次余量；失败的行保留可点「刷新余量」重试。
@@ -1125,48 +1119,6 @@
     }
   }
 
-  async function agyLogin(id) {
-    if (isAgyCliMissing()) {
-      agyOpenCliInstallModal(() => agyLogin(id));
-      return;
-    }
-    try {
-      const data = await api().json('/api/agy/accounts/' + encodeURIComponent(id) + '/login-terminal', { method: 'POST', json: {} });
-      if (data.url) window.open(data.url, '_blank');
-      toast(tr('airOfficialAcctAgyLoginOpened'));
-      watchAgyLogin(id);
-    } catch (err) {
-      if (isAgyNotInstalledError(err)) {
-        agyOpenCliInstallModal(() => agyLogin(id), err.installCommand || (err.details && err.details.installCommand));
-        return;
-      }
-      setStatus(tr('airOfficialAcctAgyLoginFailed', { message: err.message }), true);
-    }
-  }
-
-  // The sign-in happens inside the terminal, with no callback into this page —
-  // poll the list while the account is still signed out so the row flips on its
-  // own once `~/.gemini/oauth_creds.json` lands.
-  function watchAgyLogin(id) {
-    const key = 'agy:' + id;
-    if (!id || state.loginWatch[key]) return;
-    const startedAt = Date.now();
-    state.loginWatch[key] = setInterval(async () => {
-      const account = state.agy.find(a => a.id === id);
-      if ((account && account.loggedIn) || Date.now() - startedAt > 10 * 60 * 1000) {
-        stopWatch(key);
-        return;
-      }
-      try {
-        applyAgyState(await api().json('/api/agy/accounts'));
-        paint();
-        const now = state.agy.find(a => a.id === id);
-        if (now && now.loggedIn) { stopWatch(key); refreshProviders(); }
-      } catch (_) { /* transient — keep polling until the timeout */ }
-    }, 3000);
-    state.loginWatch[key].unref?.();
-  }
-
   // ── browser-login watch (both vendors) ─────────────────────────────────────
 
   function watchLogin(vendor, accountId) {
@@ -1372,26 +1324,6 @@
     else if (btn.dataset.act === 'activate') activate(vendor, btn.dataset.id);
     else if (btn.dataset.act === 'delete') removeAccount(vendor, btn.dataset.id);
     else if (btn.dataset.act === 'open-signin') resumeSignin(vendor, btn.dataset.id);
-    else if (btn.dataset.act === 'agy-create') agyCreate();
-    else if (btn.dataset.act === 'agy-import') agyImport();
-    else if (btn.dataset.act === 'agy-share-local') agyShareLocal();
-    else if (btn.dataset.act === 'agy-remote-create') agyOpenRemoteModal();
-    else if (btn.dataset.act === 'agy-relay-import') { if (typeof window.importRelayProvider === 'function') window.importRelayProvider(); }
-    else if (btn.dataset.act === 'agy-relay-share') {
-      const acct = state.agy.find(a => a.id === btn.dataset.id);
-      if (typeof window.shareAgyAccount === 'function') window.shareAgyAccount(btn.dataset.id, acct && acct.label);
-    }
-    else if (btn.dataset.act === 'agy-relay-copy') {
-      if (typeof window.copyAgyRelayImportCode === 'function') window.copyAgyRelayImportCode(btn.dataset.id);
-    }
-    else if (btn.dataset.act === 'agy-remote-login') agyStartRemoteLogin(btn.dataset.id);
-    else if (btn.dataset.act === 'agy-egress') agyEditEgress(btn.dataset.id);
-    else if (btn.dataset.act === 'agy-remote-test') agyTestRemote(btn.dataset.id);
-    else if (btn.dataset.act === 'agy-mutagen-install') agyInstallMutagen();
-    else if (btn.dataset.act === 'agy-cli-install') agyOpenCliInstallModal();
-    else if (btn.dataset.act === 'agy-cli-copy-cmd') copyAgyInstallCmd();
-    else if (btn.dataset.act === 'agy-login') agyLogin(btn.dataset.id);
-    else if (btn.dataset.act === 'agy-use-local') agyUseLocal();
   });
 
   // Provider 视图每次被打开时刷新（账号可能刚在别处登录/删除过）。

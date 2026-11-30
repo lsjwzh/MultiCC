@@ -48,12 +48,6 @@ pub(super) const SESSION: &[Operation] = &[
         &["id"],
     ),
     (
-        "agy-login-terminal",
-        "POST",
-        "/api/agy/accounts/:id/login-terminal",
-        &["id"],
-    ),
-    (
         "agy-release-account",
         "POST",
         "/api/agy/accounts/:id/release",

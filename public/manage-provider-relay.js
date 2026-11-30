@@ -213,7 +213,7 @@ function manageRelayShares(appType = '', providerId = '') {
           </div>
           ${share.status === 'active' ? `<div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:7px">${share.recoverable
             ? `<button class="btn" data-copy="${escapeHtml(share.id)}" style="font-size:11px">复制分享码</button>`
-            : '<span style="font-size:11px;color:var(--faint)">旧版创建，无法再复制</span>'}<button class="btn" data-revoke="${escapeHtml(share.id)}" style="font-size:11px;color:#f85149">撤销</button></div>` : ''}
+            : '<span style="font-size:11px;color:var(--faint)">旧版创建，无法再复制</span>'}<button class="btn" data-revoke="${escapeHtml(share.id)}" data-provider="${escapeHtml(share.providerId || '')}" style="font-size:11px;color:#f85149">撤销</button></div>` : ''}
         </div>`).join('') : '<div class="status-text">尚未分享给其他设备</div>';
       listEl.querySelectorAll('[data-copy]').forEach(button => {
         button.onclick = async () => {
@@ -228,6 +228,7 @@ function manageRelayShares(appType = '', providerId = '') {
             await providerApi.json(`/api/provider-relay-shares/${encodeURIComponent(button.dataset.revoke)}`, { method: 'DELETE' });
             showToast('这条跨设备共享已撤销');
             await refresh();
+            if (appType === 'agy') await maybeOfferDeleteSharedAccount(button.dataset.provider);
           } catch (err) { statusEl.textContent = 'Failed: ' + err.message; statusEl.className = 'status-text err'; }
         };
       });
@@ -532,7 +533,8 @@ function shareAgySshAccount(accountId, accountLabel) {
     try {
       await providerApi.json(`/api/agy/accounts/${encodeURIComponent(accountId)}/ssh-shares/${encodeURIComponent(btn.dataset.revoke)}`, { method: 'DELETE' });
       st.textContent = '已撤销，并从 authorized_keys 删除该密钥。'; st.className = 'status-text ok';
-      loadPreflight();
+      await loadPreflight();
+      await maybeOfferDeleteSharedAccount(accountId);
     } catch (err) { st.textContent = '撤销失败：' + err.message; st.className = 'status-text err'; }
   });
   loadPreflight();
@@ -578,15 +580,46 @@ async function copyAgyRelayImportCode(accountId) {
   }
 }
 
-function importRelayProvider() {
+// 两个独立导入入口共用同一个解析器时，先按前缀判断“选错类型”，
+// 并把用户明确指向正确入口，而不是只报一句解析失败。
+function shareCodeKindError(expected, raw) {
+  const text = String(raw || '').trim();
+  if (expected === 'ssh' && text.startsWith('mcrelay1.')) {
+    return '这是 Remote MCP 分享码，请改用「导入 Remote MCP 分享码」入口。';
+  }
+  if (expected === 'relay' && text.startsWith('mcssh1.')) {
+    return '这是 Mutagen（SSH）分享码，请改用「导入 Mutagen 分享码」入口。';
+  }
+  return '';
+}
+
+// `expected` 让两个独立入口共用同一个解析器：
+//   'relay' → 只收 mcrelay1.（Remote MCP 借道码）
+//   'ssh'   → 只收 mcssh1.（Mutagen/SSH 借用码）
+// 选错类型时按前缀给出明确的“去另一个入口”提示，而不是泛泛的解析失败。
+function importRelayProvider(expected = '') {
+  const wantSsh = expected === 'ssh';
+  const wantRelay = expected === 'relay';
+  const title = wantSsh ? '导入 Mutagen 分享码'
+    : wantRelay ? '导入 Remote MCP 分享码' : '使用其他设备的线路';
+  const hint = wantSsh
+    ? '粘贴 Host 生成的 Mutagen（SSH）借用码，应以 mcssh1. 开头。'
+    : wantRelay
+      ? '粘贴 Host 生成的 Remote MCP 借道码，应以 mcrelay1. 开头。'
+      : '粘贴另一台 MultiCC 生成的分享码（Claude / Codex / 反重力 agy 借道码，或反重力 SSH 借用码）。分享码里已经写明对方的分享方式与传输方式，导入即可直接使用。';
+  const placeholder = wantSsh ? 'mcssh1.…' : wantRelay ? 'mcrelay1.…' : 'mcrelay1.… 或 mcssh1.…';
+  const manualLink = wantSsh
+    ? '<button class="btn" data-act="manual-ssh" style="font-size:12px;margin-right:auto">高级：手动填写 SSH 连接信息…</button>'
+    : '';
   const { overlay, close } = _relayOverlay(`
     <div style="background:#161b22;border:1px solid #30363d;border-radius:12px;padding:18px;width:480px;max-width:92vw;">
-      <div style="font-size:14px;color:#c9d1d9;font-weight:600;margin-bottom:10px">使用其他设备的线路</div>
-      <div style="font-size:12px;color:var(--faint);margin-bottom:10px">粘贴另一台 MultiCC 生成的分享码（Claude / Codex / 反重力 agy 借道码，或反重力 SSH 借用码）。分享码里已经写明对方的分享方式与传输方式，导入即可直接使用。</div>
-      <textarea data-k="code" rows="5" placeholder="mcrelay1.… 或 mcssh1.…"
+      <div style="font-size:14px;color:#c9d1d9;font-weight:600;margin-bottom:10px">${title}</div>
+      <div style="font-size:12px;color:var(--faint);margin-bottom:10px">${hint}</div>
+      <textarea data-k="code" rows="5" placeholder="${placeholder}"
         style="width:100%;background:#0d1117;border:1px solid #30363d;border-radius:6px;color:#c9d1d9;font-size:12px;padding:8px 10px;outline:none;box-sizing:border-box;font-family:ui-monospace,monospace"></textarea>
       <div data-k="mode-line" style="display:none;margin-top:10px;padding:8px 10px;border:1px solid #30363d;border-radius:6px;font-size:12px;color:#c9d1d9;line-height:1.6"></div>
       <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
+        ${manualLink}
         <button class="btn" data-act="close" style="font-size:13px">取消</button>
         <button class="btn btn-green" data-act="import" style="font-size:13px">导入</button>
       </div>
@@ -600,8 +633,12 @@ function importRelayProvider() {
     const text = String(raw || '').trim();
     return text.startsWith('mcssh1.') ? parseSshShareCode(text) : parseRelayShareCode(text);
   };
+  // 入口已经选定类型时先按前缀分流，选错就直接指到正确的入口。
+  const wrongKindError = (text) => shareCodeKindError(expected, text);
   // 分享方式随分享码下发，导入端只负责展示，不再让人二次猜测。
   const syncRelayHint = () => {
+    const wrong = wrongKindError(String(codeEl.value || '').trim());
+    if (wrong) { modeLine.style.display = 'none'; return; }
     const { payload } = parseAnyShareCode(codeEl.value);
     if (!payload) { modeLine.style.display = 'none'; return; }
     modeLine.style.display = 'block';
@@ -614,8 +651,12 @@ function importRelayProvider() {
       : '<strong>分享方式：未标注（旧版分享码）</strong><br><span style="color:var(--faint)">旧版分享码没有记录分享方式，将按反代分享导入；需要远程 CLI 可在导入后于卡片上开启。</span>';
   };
   codeEl.oninput = syncRelayHint;
+  const manualBtn = overlay.querySelector('[data-act="manual-ssh"]');
+  if (manualBtn) manualBtn.onclick = () => { close(); if (typeof window.MultiCCAirAgyRemoteForm === 'function') window.MultiCCAirAgyRemoteForm(); };
   overlay.querySelector('[data-act="import"]').onclick = async () => {
     st.textContent = ''; st.className = 'status-text';
+    const wrong = wrongKindError(String(codeEl.value || '').trim());
+    if (wrong) { st.textContent = wrong; st.className = 'status-text err'; return; }
     const { payload, error } = parseAnyShareCode(codeEl.value);
     if (error) { st.textContent = error; st.className = 'status-text err'; return; }
     try {
@@ -678,4 +719,74 @@ function importRelayProvider() {
       loadProviders();
     } catch (err) { st.textContent = 'Failed: ' + err.message; st.className = 'status-text err'; }
   };
+}
+
+// 面板上的两个独立导入入口共用同一个解析器（importRelayProvider(expected)）。
+function importAgyShareCode(kind) {
+  importRelayProvider(kind === 'ssh' ? 'ssh' : 'relay');
+}
+
+// 账号行只保留一个「分享」按钮：先选分享方式，再进入对应弹窗。
+// Remote MCP（借道码）是默认项；Mutagen（SSH 借用码）是独立入口。
+function chooseAgyShare(accountId, accountLabel) {
+  const displayName = String(accountLabel || accountId || '反重力账号');
+  const { overlay, close } = _relayOverlay(`
+    <div style="background:#161b22;border:1px solid #30363d;border-radius:12px;padding:18px;width:480px;max-width:92vw;">
+      <div style="font-size:14px;color:#c9d1d9;font-weight:600;margin-bottom:10px">分享反重力账号 · ${escapeHtml(displayName)}</div>
+      <div style="font-size:12px;color:var(--faint);line-height:1.7;margin-bottom:12px">选择分享方式。两种方式都会生成可撤销、可统计的分享码。</div>
+      <div style="display:flex;flex-direction:column;gap:10px">
+        <button class="btn btn-green" data-act="relay" style="text-align:left;padding:12px;line-height:1.6">
+          <strong>Remote MCP（默认）</strong><br>
+          <span style="font-size:12px;color:inherit;opacity:.8">对方免装 agy、免配 SSH，通过借道码远程使用本账号，流量锁定本机出口 IP。</span>
+        </button>
+        <button class="btn" data-act="ssh" style="text-align:left;padding:12px;line-height:1.6">
+          <strong>Mutagen（SSH 借用码）</strong><br>
+          <span style="font-size:12px;color:var(--faint)">对方用一次性私钥 SSH 登录本机，支持 Mutagen 双向同步；需要对方能连上本机 SSH 端口。</span>
+        </button>
+      </div>
+      <div style="display:flex;justify-content:flex-end;margin-top:12px">
+        <button class="btn" data-act="close" style="font-size:13px">取消</button>
+      </div>
+    </div>`);
+  overlay.querySelector('[data-act="relay"]').onclick = () => { close(); shareAgyAccount(accountId, displayName); };
+  overlay.querySelector('[data-act="ssh"]').onclick = () => { close(); shareAgySshAccount(accountId, displayName); };
+  overlay.querySelector('[data-act="close"]').onclick = () => close();
+}
+
+// 撤销分享后的清理判断：只有“分享流程自动建的账号”（source=share-local）
+// 且已经没有任何在用分享时才值得提示删除。纯函数，便于单测。
+function sharedAccountCleanupDecision(account, relayShares, sshShares) {
+  if (!account || account.source !== 'share-local') return false;
+  const relayActive = (Array.isArray(relayShares) ? relayShares : [])
+    .some(share => share && share.status === 'active');
+  const sshLeft = (Array.isArray(sshShares) ? sshShares : [])
+    .some(share => share && share.accountId === account.id);
+  return !relayActive && !sshLeft;
+}
+
+// 撤销最后一条分享后，询问是否一并删除分享流程自动建的账号。
+async function maybeOfferDeleteSharedAccount(accountId) {
+  if (!accountId) return;
+  try {
+    const state = await providerApi.json('/api/agy/accounts');
+    const account = (Array.isArray(state.accounts) ? state.accounts : [])
+      .find(item => item && item.id === accountId);
+    if (!account || account.source !== 'share-local') return;
+    const relay = await providerApi.json(
+      `/api/provider-relay-shares?appType=agy&providerId=${encodeURIComponent(accountId)}`);
+    const pre = await providerApi.json(
+      `/api/agy/accounts/${encodeURIComponent(accountId)}/ssh-share/preflight`).catch(() => ({}));
+    if (!sharedAccountCleanupDecision(
+      account,
+      relay && relay.shares,
+      pre && (pre.shares || []).filter(s => s && s.accountId === accountId),
+    )) return;
+    const name = account.label || account.email || accountId.slice(0, 6);
+    if (!confirm(`分享已撤销。账号「${name}」是分享时自动创建的，本机已没有其他分享在用。要一并删除它吗？`)) return;
+    await providerApi.json(`/api/agy/accounts/${encodeURIComponent(accountId)}`, { method: 'DELETE' });
+    showToast('已删除分享时自动创建的账号');
+    if (typeof window.MultiCCAgyAccountsReload === 'function') window.MultiCCAgyAccountsReload();
+  } catch (_) {
+    // 清理是锦上添花：任何一步失败都不应该让“撤销分享”本身报错。
+  }
 }

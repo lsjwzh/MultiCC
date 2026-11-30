@@ -257,7 +257,7 @@
         <p>${t('airProviderFormIntro')}</p>
         <div id="air-provider-create-choice" class="air-provider-create-choice">
           <section><strong>${t('airProviderAddByKey')}</strong><span>${t('airProviderAddByKeyDesc')}</span><div><button type="button" data-provider-key="claude">Claude · Anthropic</button><button type="button" data-provider-key="codex">Codex · OpenAI</button></div></section>
-          <section><strong>${t('airProviderAddAccount')}</strong><span>${t('airProviderAddAccountDesc')}</span><div><button type="button" data-provider-account="claude">Claude</button><button type="button" data-provider-account="codex">Codex</button><button type="button" data-provider-account="agy">Antigravity</button></div></section>
+          <section><strong>${t('airProviderAddAccount')}</strong><span>${t('airProviderAddAccountDesc')}</span><div><button type="button" data-provider-account="claude">Claude</button><button type="button" data-provider-account="codex">Codex</button></div></section>
           <section><strong>${t('airProviderVirtual')}</strong><span>${t('airProviderVirtualDesc')}</span><div><button type="button" data-provider-virtual>${t('airProviderVirtualCreate')}</button></div></section>
         </div>
         <div id="air-provider-api-fields">
@@ -318,8 +318,7 @@
     dialog.querySelectorAll('[data-provider-account]').forEach(control => {
       control.onclick = () => {
         dialog.close();
-        if (control.dataset.providerAccount === 'agy') void createAgyAccount();
-        else root.MultiCCOfficialAccounts?.add(control.dataset.providerAccount);
+        root.MultiCCOfficialAccounts?.add(control.dataset.providerAccount);
       };
     });
     return dialog;
@@ -1405,14 +1404,28 @@
     titleWrap.append(make('h3', t('airOfficialAcctAgySection')), make('p', t('airOfficialAcctAgySectionHint')));
     const actions = make('div', null, 'air-provider-card-actions');
     actions.id = 'air-provider-agy-actions';
+    actions.style.flexWrap = 'wrap';
+    actions.style.alignItems = 'stretch';
+    const group = (title, buttons) => {
+      const wrap = make('div');
+      wrap.style.cssText = 'display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid var(--line, #d8e5f2);border-radius:10px';
+      const row = make('div', null, 'air-provider-card-actions');
+      wrap.append(make('strong', title), row);
+      buttons.forEach(item => row.append(item));
+      return wrap;
+    };
+    // Host / Client 各收敛成三个入口；登录按钮共用同一流程。
     actions.append(
-      button(t('airOfficialAcctAgyCreate'), () => void createAgyAccount(), 'primary'),
-      button(t('airOfficialAcctAgyImport'), () => void importAgyAccount()),
-      button(t('airOfficialAcctAgyAddRemote'), () => openRemoteAgyModal()),
-      button(t('airOfficialAcctAgyRelayImport'), () => {
-        root.MultiCCAirProviderAdvanced?.prepare(context);
-        root.importRelayProvider?.();
-      }),
+      group(t('airOfficialAcctAgyHostGroup'), [
+        button(t('airOfficialAcctAgyLoginOwn'), () => void loginOwnAgyAccount(), 'primary'),
+        button(t('airOfficialAcctAgyRelayShare'), () => void shareOwnAgyAccount('relay')),
+        button(t('airOfficialAcctAgyShareSsh'), () => void shareOwnAgyAccount('ssh')),
+      ]),
+      group(t('airOfficialAcctAgyClientGroup'), [
+        button(t('airOfficialAcctAgyLoginOwn'), () => void loginOwnAgyAccount()),
+        button(t('airOfficialAcctAgyRelayImport'), () => openAgyCodeImport('relay')),
+        button(t('airOfficialAcctAgyImportSsh'), () => openAgyCodeImport('ssh')),
+      ]),
     );
     head.append(titleWrap, actions);
     const list = make('div');
@@ -1459,7 +1472,7 @@
     const localOps = make('div', null, 'air-provider-card-actions');
     localOps.style.marginLeft = 'auto';
     if (local.loggedIn) {
-      localOps.append(button(t('airOfficialAcctAgyShareLocal'), ev => void shareLocalAgyAccount(ev.currentTarget)));
+      localOps.append(button(t('airOfficialAcctAgyShareLocal'), () => void shareOwnAgyAccount('choose')));
     }
     if (!localInUse) localOps.append(button(t('airOfficialAcctAgyUseLocal'), () => void deactivateAgyAccount()));
     if (localOps.childElementCount) localRow.append(localOps);
@@ -1518,11 +1531,11 @@
       } else {
         ops.append(
           button(t('airOfficialAcctAgyWebLogin'), () => void startRemoteAgyLogin(account.id, label), 'primary'),
-          button(t('airOfficialAcctAgyTermLogin'), () => void loginAgyAccount(account.id)),
           button(t('airOfficialAcctAgyEditEgress'), () => editAgyAccountEgress(account)),
-          button(t('airOfficialAcctAgyRelayShare'), () => {
+          // 账号行只保留一个「分享」按钮，弹窗里再选 Remote MCP（默认）/ Mutagen。
+          button(t('airOfficialAcctAgyShare'), () => {
             root.MultiCCAirProviderAdvanced?.prepare(context);
-            root.shareAgyAccount?.(account.id, label);
+            root.chooseAgyShare?.(account.id, label);
           }),
         );
       }
@@ -1879,30 +1892,110 @@
     document.body.append(overlay);
   }
 
-  async function importAgyAccount() {
-    const label = root.prompt ? root.prompt(t('airOfficialAcctAgyLabelPrompt'), '') : '';
-    if (label === null) return;
+  // 本机登录导入/分享都会生成一份账号副本。按邮箱（有则）或来源去重，已存在就复用，
+  // 避免每点一次分享就复制一个账号。
+  function findLocalShareAccount() {
+    const local = agyState?.local || {};
+    const email = String(local.email || '').trim();
+    const accounts = Array.isArray(agyState?.accounts) ? agyState.accounts : [];
+    const candidates = accounts.filter(account =>
+      (account.kind || 'local') === 'local'
+      && ['import', 'import-local', 'share-local'].includes(account.source));
+    if (email) {
+      const same = candidates.find(account => String(account.email || '').trim() === email);
+      if (same) return same;
+    }
+    // 本机是钥匙串型、拿不到邮箱时，复用分享流程建的那一份。
+    return candidates.find(account => account.source === 'share-local') || null;
+  }
+
+  async function importLocalAgyAccount(sourceKind) {
+    const payload = await context.api('/api/agy/accounts/import', { label: '', source: sourceKind }, 'POST');
+    applyAgyResponse(payload);
+    return payload && payload.created;
+  }
+
+  // “使用本机已登录的 agy”改为登录流程里的一个选项，不再单独占一个按钮。
+  async function useLocalAgyLogin() {
+    const existing = findLocalShareAccount();
+    if (existing) {
+      context?.notice(t('airOfficialAcctAgyLocalReused', { name: existing.email || existing.label || existing.id.slice(0, 6) }));
+      return;
+    }
     try {
-      applyAgyResponse(await context.api('/api/agy/accounts/import', { label }, 'POST'));
-      context?.notice(t('airOfficialAcctAgyCreated'));
+      const local = agyState?.local || {};
+      await importLocalAgyAccount('import-local');
+      if (local.credential === 'keychain') {
+        // 钥匙串登录只在本机可用；跨设备分享请改用网页授权登录建一个带令牌的账号。
+        context?.notice(t('airOfficialAcctAgyKeychainImported'));
+      } else {
+        context?.notice(t('airOfficialAcctAgyLocalImported'));
+      }
     } catch (error) { context?.notice(t('airOfficialAcctFailed', { message: error.message })); }
   }
 
-  // 本机 `~/.gemini` 不是可编号账号，借道分享必须绑定账号 id：先导入成独立账号，再直接打开分享弹窗。
-  async function shareLocalAgyAccount(trigger) {
-    if (trigger) trigger.disabled = true;
-    try {
-      const payload = await context.api('/api/agy/accounts/import', { label: '' }, 'POST');
-      applyAgyResponse(payload);
-      const created = payload && payload.created;
-      if (!created || !created.id) throw new Error(t('airOfficialAcctAgyShareLocalFailed'));
-      root.MultiCCAirProviderAdvanced?.prepare(context);
-      root.shareAgyAccount?.(created.id, created.label || t('airOfficialAcctAgyLocal'));
-    } catch (error) {
-      context?.notice(t('airOfficialAcctFailed', { message: error.message }));
-    } finally {
-      if (trigger) trigger.disabled = false;
+  function openAgyLoginChoice() {
+    return new Promise(resolve => {
+      const overlay = make('div');
+      overlay.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px';
+      const card = make('div', null, 'admin-panel');
+      card.style.cssText = 'width:440px;max-width:94vw;padding:18px;display:flex;flex-direction:column;gap:8px;background:var(--surface, #fff)';
+      const finish = value => { overlay.remove(); resolve(value); };
+      const foot = make('div', null, 'air-provider-card-actions');
+      foot.style.justifyContent = 'flex-end';
+      foot.append(
+        button(t('airOfficialAcctCancel'), () => finish(null)),
+        button(t('airOfficialAcctAgyUseLocalLogin'), () => finish('local')),
+        button(t('airOfficialAcctAgyLoginNew'), () => finish('new'), 'primary'),
+      );
+      card.append(
+        make('h3', t('airOfficialAcctAgyLoginChoiceTitle')),
+        make('p', t('airOfficialAcctAgyLoginChoiceHint')),
+        foot,
+      );
+      overlay.append(card);
+      overlay.onclick = event => { if (event.target === overlay) finish(null); };
+      document.body.append(overlay);
+    });
+  }
+
+  async function loginOwnAgyAccount() {
+    if (isAgyCliMissing()) {
+      openAgyCliInstallModal(() => loginOwnAgyAccount());
+      return;
     }
+    const local = agyState?.local || {};
+    if (local.loggedIn) {
+      const choice = await openAgyLoginChoice();
+      if (choice === 'local') { await useLocalAgyLogin(); return; }
+      if (choice !== 'new') return;
+    }
+    createAgyAccount();
+  }
+
+  // Host 分享本机账号：默认一步完成“建账号（去重复用）+ 打开对应分享弹窗”。
+  async function shareOwnAgyAccount(kind) {
+    const local = agyState?.local || {};
+    if (!local.loggedIn) { context?.notice(t('airOfficialAcctAgyNeedLocalLogin')); return; }
+    let account = findLocalShareAccount();
+    if (!account) {
+      try {
+        account = await importLocalAgyAccount('share-local');
+        if (local.credential === 'keychain') context?.notice(t('airOfficialAcctAgyKeychainImported'));
+      } catch (error) { context?.notice(t('airOfficialAcctFailed', { message: error.message })); return; }
+    }
+    if (!account || !account.id) return;
+    root.MultiCCAirProviderAdvanced?.prepare(context);
+    const label = account.label || account.email || t('airOfficialAcctAgyLocal');
+    if (kind === 'ssh') root.shareAgySshAccount?.(account.id, label);
+    else if (kind === 'relay') root.shareAgyAccount?.(account.id, label);
+    else root.chooseAgyShare?.(account.id, label);
+  }
+
+  function openAgyCodeImport(kind) {
+    root.MultiCCAirProviderAdvanced?.prepare(context);
+    if (typeof root.importAgyShareCode === 'function') root.importAgyShareCode(kind);
+    else root.importRelayProvider?.();
   }
 
   function openRemoteAgyModal() {
@@ -2119,24 +2212,6 @@
     } catch (error) { context?.notice(t('airOfficialAcctSwitchFailed', { message: error.message })); }
   }
 
-  async function loginAgyAccount(id) {
-    if (isAgyCliMissing()) {
-      openAgyCliInstallModal(() => loginAgyAccount(id));
-      return;
-    }
-    try {
-      const data = await context.api(`/api/agy/accounts/${encodeURIComponent(id)}/login-terminal`, {}, 'POST');
-      if (data?.url && root.open) root.open(root.MultiCCMachineScope?.navigation(data.url) || data.url, '_blank');
-      context?.notice(t('airOfficialAcctAgyLoginOpened'));
-    } catch (error) {
-      if (isAgyNotInstalledError(error)) {
-        openAgyCliInstallModal(() => loginAgyAccount(id), error.installCommand || error.details?.installCommand);
-        return;
-      }
-      context?.notice(t('airOfficialAcctAgyLoginFailed', { message: error.message }));
-    }
-  }
-
   async function deleteAgyAccount(id) {
     if (typeof confirm === 'function' && !confirm(t('airOfficialAcctDeleteConfirm'))) return;
     try {
@@ -2176,4 +2251,6 @@
   }, 30_000);
 
   root.MultiCCAirProvider = Object.freeze({ render, refresh, openEditor, toggleAdvanced });
+  // Mutagen 导入弹窗的「高级：手动填写 SSH 连接信息」需要复用本面板的远程表单。
+  root.MultiCCAirAgyRemoteForm = () => openRemoteAgyModal();
 })(typeof window !== 'undefined' ? window : null);

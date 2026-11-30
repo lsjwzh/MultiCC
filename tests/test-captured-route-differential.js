@@ -88,21 +88,6 @@ test('Codex 登录与冻结入口的目录选择、清理顺序及返回对象�
   });
 });
 
-test('Agy 登录与冻结入口的代理环境和终端会话投影一致', async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-route-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  await compare(frozen('agy-accounts'), account, async api => {
-    const router = app(), calls = [], results = [];
-    api.mountAgyAccountRoutes(router, { directories: [{ path: '/repo' }],
-      disposeLoginTerminal: async flow => calls.push(flow),
-      createSessionRecord: async input => { calls.push(JSON.stringify(input)); return { ok: true, session: { id: 'a/b' } }; } });
-    for (const body of [{}, { home }, { home, proxyUrl: ' http://proxy.example ' }]) {
-      results.push(await router.invoke('POST /api/agy/accounts/:id/login-terminal', { body }));
-    }
-    return [results, calls];
-  });
-});
-
 test('CLI key 账户与冻结入口的保存错误及先释放后删除顺序一致', async () => {
   await compare(frozen('cli-key-accounts'), account, async api => {
     const router = app(), calls = [];

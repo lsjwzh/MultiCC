@@ -145,7 +145,6 @@ function installManagementPorts(binding, expose) {
     vendor: binding.getVendorLogin().vendorLoginForCli,
     mergeAccounts: binding.cliKeyAccounts.mergeCliAccountsPatch,
     sharedStore: binding.cliKeyAccounts.sharedCliKeyAccountStore,
-    mountAgy: (app, deps) => binding.accountRoutesHost.mountAgyAccountRoutes(app, deps),
   }));
   expose('balanceRoutesHost', () => native().balanceRoutesHostApi({
     isLocal: binding.requestLocality.isLocalRequest,
