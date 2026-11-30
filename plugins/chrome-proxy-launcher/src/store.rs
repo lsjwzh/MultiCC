@@ -64,6 +64,9 @@ pub struct Profile {
     pub note: String,
     #[serde(default)]
     pub chrome_path: Option<String>,
+    /// 每次启动自动加载的本地解压扩展目录（经 CDP Extensions.loadUnpacked）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_extensions: Vec<String>,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -391,7 +394,7 @@ mod tests {
             id: "shop".into(), name: "Shop".into(),
             proxy: Some(ProxyConfig::new("http", "127.0.0.1", 7897)),
             subscription: None,
-            note: String::new(), chrome_path: None, created_at: 0, updated_at: 0,
+            note: String::new(), chrome_path: None, extra_extensions: vec![], created_at: 0, updated_at: 0,
         }];
         let no_dirs = |_: &str| false;
         assert_eq!(allocate_id_with("Shop", &existing, no_dirs), "shop-2");

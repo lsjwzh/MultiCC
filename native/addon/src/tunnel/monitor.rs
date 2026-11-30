@@ -176,7 +176,8 @@ fn decide<'a>(f: L<'a>, value: L<'a>) -> Result<L<'a>> {
                 // with a bounded timeout so an unclicked macOS TCC prompt can never
                 // stall the event loop in open$NOCANCEL.
                 let home = printable(call(s.get(c"os")?, c"homedir", &[])?)?;
-                let dir = multicc_core::sakura_launcher::default_log_dir(std::path::Path::new(&home));
+                let dir =
+                    multicc_core::sakura_launcher::default_log_dir(std::path::Path::new(&home));
                 crate::sakura_launcher::diagnose_dir_async(s, dir, None)?
             };
             f.set(c"probeValue", value)?;

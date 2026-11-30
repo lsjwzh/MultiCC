@@ -190,6 +190,7 @@ mod macos {
             subscription: None,
             note: String::new(),
             chrome_path: None,
+            extra_extensions: vec![],
             created_at: 0,
             updated_at: 0,
         };
@@ -290,6 +291,7 @@ mod tests {
             subscription: None,
             note: String::new(),
             chrome_path: None,
+            extra_extensions: vec![],
             created_at: 0,
             updated_at: 0,
         };

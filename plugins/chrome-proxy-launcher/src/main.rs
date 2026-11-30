@@ -238,6 +238,13 @@ fn command_save(input: &Value) -> Result<Value, String> {
         let raw = get_str(input, "chromePath");
         if raw.is_empty() { None } else { Some(raw) }
     };
+    let extra_extensions_opt: Option<Vec<String>> = input.get("extraExtensions").and_then(|v| {
+        v.as_array().map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                .collect()
+        })
+    });
     let subscriptions = store::load_subscriptions()?;
     let mut profiles = store::load_profiles()?;
     let id = get_str(input, "id");
@@ -254,6 +261,9 @@ fn command_save(input: &Value) -> Result<Value, String> {
         existing.subscription = subscription;
         existing.note = note;
         existing.chrome_path = chrome_path;
+        if let Some(exts) = extra_extensions_opt {
+            existing.extra_extensions = exts;
+        }
         existing.updated_at = now;
         let egress_changed = egress_signature(&existing.proxy, &existing.subscription) != before;
         if egress_changed {
@@ -274,6 +284,7 @@ fn command_save(input: &Value) -> Result<Value, String> {
         subscription,
         note,
         chrome_path,
+        extra_extensions: extra_extensions_opt.unwrap_or_default(),
         created_at: now,
         updated_at: now,
     };

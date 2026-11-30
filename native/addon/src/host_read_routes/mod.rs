@@ -164,7 +164,9 @@ fn mount_read<'a>(
                 return Err(p.type_error("[scan-history-host] scanHistory.passes is required"));
             }
             if !integer(max)? || max.number()? <= 0. {
-                return Err(p.type_error("[scan-history-host] maxPasses must be a positive integer"));
+                return Err(
+                    p.type_error("[scan-history-host] maxPasses must be a positive integer")
+                );
             }
             let s = fields(p, &[("ports", p), ("history", history), ("max", max)])?;
             function(s, "scanHistory", 2, 2, |s, a| {

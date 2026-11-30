@@ -10,6 +10,7 @@ pub fn launch(
     browser: &std::path::Path,
     args: &[String],
     extension: Option<&Value>,
+    extra_extensions: &[String],
     source_revision: &Value,
     budget: Duration,
     tz: Option<&str>,
@@ -37,7 +38,7 @@ pub fn launch(
         let mut child = command
             .spawn()
             .map_err(|e| format!("启动浏览器监督进程失败：{e}"))?;
-        let input = json!({"browser":browser,"args":args,"extensionPath":extension.map(|e| &e["extensionPath"]),"id":id,"sourceRevision":source_revision,"timeoutMs":budget.as_millis(),"tz":tz,"uiArgs":ui_args});
+        let input = json!({"browser":browser,"args":args,"extensionPath":extension.map(|e| &e["extensionPath"]),"extraExtensions":extra_extensions,"id":id,"sourceRevision":source_revision,"timeoutMs":budget.as_millis(),"tz":tz,"uiArgs":ui_args});
         let sent = child
             .stdin
             .take()
@@ -399,6 +400,9 @@ mod unix {
         let args: Vec<String> =
             serde_json::from_value(input["args"].clone()).map_err(|_| "启动参数无效")?;
         let extension = input["extensionPath"].as_str();
+        let extra_extensions: Vec<String> =
+            serde_json::from_value(input["extraExtensions"].clone()).unwrap_or_default();
+        let has_extensions = extension.is_some() || !extra_extensions.is_empty();
         // 出口地理一致性的时区半边：TZ 环境跟着实例走（Chrome 的 Intl/Date
         // 读它），两个阶段（无窗口的扩展加载 + 身份窗口）都要带上。
         let tz = input["tz"].as_str().filter(|zone| !zone.is_empty());
@@ -420,9 +424,9 @@ mod unix {
         }
         command.args(
             args.iter()
-                .filter(|a| extension.is_none() || a.starts_with("--")),
+                .filter(|a| !has_extensions || a.starts_with("--")),
         );
-        if extension.is_some() {
+        if has_extensions {
             command.args(["--no-startup-window", "--enable-unsafe-extension-debugging"]);
         }
         command
@@ -464,7 +468,7 @@ mod unix {
             control: None,
         };
         let targets = pipe.call("Target.getTargets", json!({}))?;
-        if extension.is_some()
+        if has_extensions
             && targets["targetInfos"]
                 .as_array()
                 .is_some_and(|ts| ts.iter().any(|t| t["type"] == "page"))
@@ -481,13 +485,42 @@ mod unix {
         } else {
             json!({"status":"notRequested","installationVerified":false})
         };
+        let mut loaded_extras = Vec::new();
+        for ext_path in &extra_extensions {
+            let p = std::path::Path::new(ext_path);
+            if !p.join("manifest.json").is_file() {
+                loaded_extras.push(json!({
+                    "path": ext_path,
+                    "status": "missing",
+                    "error": "扩展目录不存在或缺少 manifest.json"
+                }));
+                continue;
+            }
+            match pipe.call("Extensions.loadUnpacked", json!({"path": ext_path})) {
+                Ok(loaded) => {
+                    let ext_id = loaded["id"].as_str().unwrap_or("");
+                    loaded_extras.push(json!({
+                        "path": ext_path,
+                        "status": if ext_id.is_empty() { "failed" } else { "loaded" },
+                        "extensionId": ext_id
+                    }));
+                }
+                Err(err) => {
+                    loaded_extras.push(json!({
+                        "path": ext_path,
+                        "status": "failed",
+                        "error": err
+                    }));
+                }
+            }
+        }
         let initial_url = args
             .iter()
             .rev()
             .find(|arg| !arg.starts_with("--"))
             .map(String::as_str)
             .unwrap_or("chrome://newtab/");
-        if extension.is_some() {
+        if has_extensions {
             pipe.call(
                 "Target.createTarget",
                 json!({"url":initial_url,"newWindow":true}),
@@ -507,7 +540,7 @@ mod unix {
         )
         .map_err(|_| "保存浏览器监督记录失败")?;
         let result = json!({"ok":true,"data":{"pid":child.0.id(),"supervisorPid":std::process::id(),
-            "browserControl":control_metadata,"fingerprint":fingerprint}});
+            "browserControl":control_metadata,"fingerprint":fingerprint,"extraExtensions":loaded_extras}});
         writeln!(std::io::stdout(), "{result}").map_err(|_| "启动请求已中断")?;
         std::io::stdout().flush().map_err(|_| "启动请求已中断")?;
         pipe.startup_deadline = None;

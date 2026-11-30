@@ -11,7 +11,11 @@ fn resolve_token_async(s: L<'_>) -> Result<L<'_>> {
         return call(promise(s)?, c"resolve", &[configured]);
     }
     let ports = s.get(c"ports")?;
-    if !ports.get(c"process")?.get(c"platform")?.is_string("darwin")? {
+    if !ports
+        .get(c"process")?
+        .get(c"platform")?
+        .is_string("darwin")?
+    {
         return call(promise(s)?, c"resolve", &[null(s)?]);
     }
     // Read SakuraFrp's sandboxed container config.json off the Node main thread
