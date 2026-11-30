@@ -486,8 +486,8 @@ pub mod selection;
 pub mod task_worktree_host;
 pub mod usage_observed;
 
-mod auth_runtime;
 pub mod auth_routes;
+mod auth_runtime;
 
 mod relay_share_facade;
 pub mod relay_shares;
@@ -564,14 +564,14 @@ pub mod codex_usage;
 mod official_account_routes;
 mod orchestration_host;
 mod orchestration_routes;
-mod server_restart_route;
 mod quota_routes_host;
 mod recurring;
 pub mod secrets_vault;
+mod server_restart_route;
 mod session_bundle;
+mod session_create_routes;
 mod session_lifecycle;
 mod session_profile;
-mod session_create_routes;
 mod skills;
 mod token_usage;
 mod tui_mirror;
