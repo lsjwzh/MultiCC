@@ -141,47 +141,10 @@ pub fn login_terminal_directory(
 }
 
 #[napi]
-pub fn agy_login_environment(
-    env: Env,
-    home: Unknown<'_>,
-    req: Unknown<'_>,
-) -> Result<sys::napi_value> {
-    let (home, req) = (L::new(&env, home), L::new(&env, req));
-    let config = fields(home, &[("HOME", home)])?;
-    let body = req.get(c"body")?;
-    let proxy = if body.truthy()? {
-        req.get(c"body")?.get(c"proxyUrl")?
-    } else {
-        body
-    };
-    if proxy.kind()? == sys::ValueType::napi_string {
-        let proxy = req.get(c"body")?.get(c"proxyUrl")?;
-        let proxy = proxy.get(c"trim")?.call(proxy, &[])?;
-        if proxy.truthy()? {
-            for key in [
-                c"HTTP_PROXY",
-                c"HTTPS_PROXY",
-                c"ALL_PROXY",
-                c"http_proxy",
-                c"https_proxy",
-                c"all_proxy",
-            ] {
-                config.set(key, proxy)?
-            }
-            for key in [c"NO_PROXY", c"no_proxy"] {
-                config.set(key, text(home, "127.0.0.1,localhost,::1")?)?
-            }
-        }
-    }
-    Ok(config.raw())
-}
-
-#[napi]
 pub fn login_terminal_record(
     env: Env,
     cli: String,
     dir: Unknown<'_>,
-    login_env: Unknown<'_>,
 ) -> Result<sys::napi_value> {
     let dir = L::new(&env, dir);
     let (id, label, source) = match cli.as_str() {
@@ -196,7 +159,6 @@ pub fn login_terminal_record(
             "runtime.claude-auth-login",
         ),
         "codex" => ("codex-login", "Codex 登录", "runtime.codex-login"),
-        "agy" => ("agy-login", "反重力登录", "http.agy-login-terminal"),
         _ => return Err(dir.type_error("unknown login terminal")),
     };
     let record = fields(dir, &[("dir", dir)])?;
@@ -209,13 +171,8 @@ pub fn login_terminal_record(
         record.set(c"id", text(dir, id)?)?
     }
     record.set(c"label", text(dir, label)?)?;
-    if cli != "agy" {
-        record.set(c"provider", null(dir)?)?
-    }
+    record.set(c"provider", null(dir)?)?;
     record.set(c"loginFlow", text(dir, id)?)?;
-    if cli == "agy" {
-        record.set(c"loginEnv", L::new(&env, login_env))?
-    }
     record.set(c"persistence", text(dir, "required")?)?;
     record.set(c"persistenceSource", text(dir, source)?)?;
     Ok(record.raw())
@@ -240,38 +197,13 @@ pub fn login_terminal_result(
             )?
         };
         let out = fields(r, &[])?;
-        if cli != "agy" {
-            out.set(c"ok", flag(r, false)?)?
-        }
+        out.set(c"ok", flag(r, false)?)?;
         out.set(c"error", message)?;
         return Ok(match cli.as_str() {
             "codex" | "claude" => out,
-            "agy" => send(res, Some(400), out)?,
             _ => send(res, Some(500), out)?,
         }
         .raw());
-    }
-    if cli == "agy" {
-        let mut id = r.get(c"id")?;
-        if !id.truthy()? {
-            let session = r.get(c"session")?;
-            id = if session.truthy()? {
-                r.get(c"session")?.get(c"id")?
-            } else {
-                session
-            };
-        }
-        let out = fields(r, &[])?;
-        out.spread_from(r.get(c"session")?)?;
-        out.set(c"id", id)?;
-        let suffix = r
-            .global()?
-            .get(c"encodeURIComponent")?
-            .call_plain(&[id])?
-            .coerce_string()?
-            .to_string_lossy();
-        out.set(c"url", text(r, &format!("/?id={suffix}"))?)?;
-        return Ok(send(res, None, out)?.raw());
     }
     let out = fields(
         r,

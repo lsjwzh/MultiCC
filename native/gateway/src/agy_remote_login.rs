@@ -261,6 +261,14 @@ async fn drive_login_child(
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
                 }
+                // 退出码 0 即网页授权完成；把“已验证登录”写进元数据，
+                // 之后即使 macOS 只把令牌放进钥匙串、没有 oauth_creds.json，
+                // 状态也不会再显示成“未登录”。
+                let _ = store::mark_login_verified(
+                    &home_owned,
+                    &id_owned,
+                    detected_email.as_deref(),
+                );
             } else {
                 let _ = store::set_remote_login_meta(
                     &home_owned,

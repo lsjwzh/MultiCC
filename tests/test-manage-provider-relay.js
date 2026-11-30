@@ -502,3 +502,28 @@ test('the relay parser does not accept an ssh borrow code', () => {
   const { error } = ctx.parseRelayShareCode(encodeSsh({ kind: 'multicc-ssh', appType: 'agy' }));
   assert.match(error, /mcrelay1\./);
 });
+
+// 两个独立导入入口（Remote MCP / Mutagen）共用解析器：选错类型要指回正确入口。
+test('shareCodeKindError points a mismatched code at the other import entry', () => {
+  const ctx = loadModule();
+  const relayCode = encode({ kind: 'multicc-relay', appType: 'agy', baseUrl: 'https://h/p', token: 'mcr1.a.b' });
+  const sshCode = encodeSsh({ kind: 'multicc-ssh', appType: 'agy', sshTarget: 'me@h', identityKey: FAKE_SSH_KEY_BEGIN });
+  assert.equal(ctx.shareCodeKindError('relay', relayCode), '');
+  assert.equal(ctx.shareCodeKindError('ssh', sshCode), '');
+  assert.match(ctx.shareCodeKindError('ssh', relayCode), /Remote MCP 分享码/);
+  assert.match(ctx.shareCodeKindError('relay', sshCode), /Mutagen（SSH）分享码/);
+  assert.equal(ctx.shareCodeKindError('', sshCode), '');
+});
+
+// 撤销分享后的“是否一并删除自动建账号”判断：只有分享流程自动建的账号
+// （source=share-local）且已没有任何在用分享时才提示删除。
+test('sharedAccountCleanupDecision only offers deletion for the last share of a share-local account', () => {
+  const ctx = loadModule();
+  const account = { id: 'aaaaaaaaaaaaaaaa', source: 'share-local' };
+  assert.equal(ctx.sharedAccountCleanupDecision(null, [], []), false);
+  assert.equal(ctx.sharedAccountCleanupDecision({ id: 'a', source: 'import' }, [], []), false);
+  assert.equal(ctx.sharedAccountCleanupDecision(account, [{ status: 'active' }], []), false);
+  assert.equal(ctx.sharedAccountCleanupDecision(account, [], [{ accountId: 'aaaaaaaaaaaaaaaa' }]), false);
+  assert.equal(ctx.sharedAccountCleanupDecision(account, [{ status: 'revoked' }], []), true);
+  assert.equal(ctx.sharedAccountCleanupDecision(account, [], []), true);
+});

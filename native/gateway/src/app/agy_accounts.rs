@@ -25,7 +25,6 @@ pub enum Route {
     ImportPost,
     DeactivatePost,
     ActivatePost,
-    LoginTerminal,
     RemoteLoginStartPost,
     RemoteLoginCallbackPost,
     RemoteLoginStatusGet,
@@ -80,11 +79,6 @@ static LAYERS: &[Layer] = &[
         segs: &["agy", "accounts", ":id", "activate"],
         method: "POST",
         kind: Route::ActivatePost,
-    },
-    Layer {
-        segs: &["agy", "accounts", ":id", "login-terminal"],
-        method: "POST",
-        kind: Route::LoginTerminal,
     },
     Layer {
         segs: &["agy", "accounts", ":id", "remote-login"],
@@ -636,7 +630,11 @@ pub async fn handle(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> 
             let payload = crate::agy_remote_login::login_status(&id).await;
             express::json(ctx, 200, &payload, &[("Cache-Control", "no-store")])
         }
-        Route::ImportPost => match store::import_account(&home, &label()) {
+        Route::ImportPost => match store::import_account_with_source(
+            &home,
+            &label(),
+            body.get("source").and_then(Value::as_str).unwrap_or("import"),
+        ) {
             Ok(created) => {
                 invalidate_spawn_caches().await;
                 // 与 create / create_remote 保持一致，回传 `created`，前端「导入并分享」要靠它拿到新账号 id。
@@ -677,51 +675,6 @@ pub async fn handle(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> 
             }
             Err(error) => failure(500, error),
         },
-        // 登录是厂商自带的交互 TUI（没有 `agy login` 子命令），PTY 与
-        // createSessionRecord 都在 Node；这里只做账号解析，然后把已校验的
-        // 账号目录交给 host 端口，公开契约仍由前门独占。
-        Route::LoginTerminal => {
-            let Some(id) = account_id(ctx) else {
-                return failure(400, "invalid account id".to_owned());
-            };
-            let Some(meta) = store::meta_file(&home, &id) else {
-                return failure(400, "invalid account id".to_owned());
-            };
-            if !meta.is_file() {
-                return failure(404, "unknown account".to_owned());
-            }
-            if store::get_remote_account(&home, &id).is_some() {
-                return failure(
-                    400,
-                    "远端 VPS 账号无需本机登录终端，请直接在 VPS 上登录 agy".to_owned(),
-                );
-            }
-            let Some(dir) = store::account_home(&home, &id) else {
-                return failure(400, "invalid account id".to_owned());
-            };
-            if let Err(error) = std::fs::create_dir_all(&dir) {
-                return failure(500, error.to_string());
-            }
-            let mut login_body = json!({ "home": dir.to_string_lossy() });
-            if let Some(binding) = store::get_account_egress(&home, &id) {
-                match crate::egress_runtime::resolve_egress_proxy_url(&binding).await {
-                    Ok(proxy_url) => {
-                        login_body["proxyUrl"] = json!(proxy_url);
-                    }
-                    Err(error) => return failure(400, error),
-                }
-            }
-            let payload = json!({
-                "op": "agy-login-terminal",
-                "method": "POST",
-                "id": id,
-                "body": login_body,
-            });
-            match super::session_routes::call(ctx, host, payload).await {
-                Ok(answer) => super::session_routes::relay(ctx, answer),
-                Err(response) => response,
-            }
-        }
         Route::Delete => {
             let Some(id) = account_id(ctx) else {
                 return failure(400, "invalid account id".to_owned());
@@ -821,16 +774,10 @@ mod tests {
             claim(&Method::POST, "/api/agy/accounts/0123456789abcdef/activate"),
             Some(Route::ActivatePost)
         );
+        // 终端登录入口已移除：路由不再被认领。
         assert_eq!(
             claim(
                 &Method::POST,
-                "/api/agy/accounts/0123456789abcdef/login-terminal"
-            ),
-            Some(Route::LoginTerminal)
-        );
-        assert_eq!(
-            claim(
-                &Method::GET,
                 "/api/agy/accounts/0123456789abcdef/login-terminal"
             ),
             None
@@ -913,8 +860,8 @@ mod tests {
             Some("PATCH,DELETE")
         );
         assert_eq!(
-            options_share("/api/agy/accounts/0123456789abcdef/login-terminal").as_deref(),
-            Some("POST")
+            options_share("/api/agy/accounts/0123456789abcdef/login-terminal"),
+            None
         );
         assert_eq!(
             options_share("/api/agy/accounts/0123456789abcdef/test").as_deref(),
@@ -931,10 +878,6 @@ mod tests {
         );
         assert_eq!(
             account_id_in("/api/agy/accounts/0123456789abcdef").as_deref(),
-            Some("0123456789abcdef")
-        );
-        assert_eq!(
-            account_id_in("/api/agy/accounts/0123456789abcdef/login-terminal").as_deref(),
             Some("0123456789abcdef")
         );
         assert_eq!(account_id_in("/api/agy/accounts"), None);

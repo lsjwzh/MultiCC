@@ -1,9 +1,8 @@
 'use strict';
 
 // agy 账号存储在 native/core/src/agy_accounts.rs，规则本身由 Rust 单测钉住。
-// 这里只测 Node 边界上剩下的三件事：
+// 这里只测 Node 边界上剩下的两件事：
 //   * `accountEnv()` 经原生模块读活动账号，且不改写任何存储规则；
-//   * 登录终端的执行体只消费前门校验过的账号目录；
 //   * 登录环境变量白名单与厂商登录流程表。
 // 任何账号读写逻辑重新长回 JS，都会先在这里露出来。
 
@@ -141,63 +140,6 @@ test('agy is a whitelisted interactive login flow', () => {
   assert.equal(spec.loginFlow, 'agy-login');
   assert.equal(cliForLoginFlow('agy-login'), 'agy');
   assert.equal(vendorLoginTerminalCmd('agy-login', { agy: '/opt/homebrew/bin/agy' }), '/opt/homebrew/bin/agy');
-});
-
-function routeApp() {
-  const routes = new Map();
-  return { routes, post: (p, h) => routes.set(`POST ${p}`, h) };
-}
-
-async function call(app, method, routePath, { params = {}, body } = {}) {
-  const handler = app.routes.get(`${method} ${routePath}`);
-  assert.ok(handler, `${method} ${routePath} must be mounted`);
-  const res = {
-    statusCode: 200,
-    body: null,
-    status(code) { this.statusCode = code; return this; },
-    json(payload) { this.body = payload; return this; },
-  };
-  await handler({ params, body }, res);
-  return res;
-}
-
-test('the login terminal executor points HOME at the account it is given', async () => {
-  const { mountAgyAccountRoutes } = require('../src/native/binding').accountRoutesHost;
-  const home = tempHome('login-route');
-  const id = '0123456789abcdef';
-  const dir = accountHome(home, id);
-  let captured = null;
-  let disposed = null;
-  const app = routeApp();
-  mountAgyAccountRoutes(app, {
-    directories: new Map([['d1', { id: 'd1', path: path.join(home, 'work') }]]),
-    asyncHandler: fn => fn,
-    disposeLoginTerminal: async (flow) => { disposed = flow; return 0; },
-    createSessionRecord: async (args) => {
-      captured = args;
-      return { ok: true, id: 'agy-login', session: { id: 'agy-login' } };
-    },
-  });
-
-  // 前门（Rust）已经把 id 校验、账号存在性判断和账号目录解析做完了。
-  const ok = await call(app, 'POST', '/api/agy/accounts/:id/login-terminal', {
-    params: { id }, body: { home: dir },
-  });
-  assert.equal(ok.statusCode, 200);
-  assert.equal(ok.body.id, 'agy-login');
-  assert.equal(ok.body.url, '/?id=agy-login');
-  assert.equal(captured.cli, 'agy');
-  assert.equal(captured.kind, 'terminal');
-  assert.equal(captured.loginFlow, 'agy-login');
-  assert.deepEqual(captured.loginEnv, { HOME: dir });
-  assert.equal(disposed, 'agy-login');
-  assert.equal(fs.statSync(dir).isDirectory(), true, 'the executor creates the account home');
-
-  const noHome = await call(app, 'POST', '/api/agy/accounts/:id/login-terminal', {
-    params: { id }, body: {},
-  });
-  assert.equal(noHome.statusCode, 400);
-  assert.equal(noHome.body.error, 'account home required');
 });
 
 test('the bridge no longer carries an account-home flag', () => {

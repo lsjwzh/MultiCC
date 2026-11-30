@@ -265,22 +265,6 @@ fn mount<'a>(ports: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         )?;
         call(app, verb, &[text(app, path)?, wrapped])?;
     }
-    call(
-        ports,
-        c"mountAgy",
-        &[
-            app,
-            pick(
-                deps,
-                &[
-                    c"directories",
-                    c"createSessionRecord",
-                    c"disposeLoginTerminal",
-                    c"asyncHandler",
-                ],
-            )?,
-        ],
-    )?;
     undef(app)
 }
 #[napi]

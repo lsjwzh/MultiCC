@@ -139,6 +139,45 @@ fn login_status_never_echoes_tokens() {
 }
 
 #[test]
+fn login_verified_marks_account_without_oauth_creds_as_logged_in() {
+    // macOS 网页授权成功后令牌只进钥匙串，`oauth_creds.json` 可能完全不生成。
+    // 退出码 0 会把 loginVerifiedAt 写进元数据，状态必须据此显示为已登录。
+    let home = temp_home("verified");
+    let created = create_account(&home, "网页登录号", "created").unwrap();
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(login_status(&home, id)["loggedIn"], false);
+    assert!(!account_home(&home, id)
+        .unwrap()
+        .join(".gemini/oauth_creds.json")
+        .exists());
+
+    mark_login_verified(&home, id, Some("web@example.com")).unwrap();
+    let status = login_status(&home, id);
+    assert_eq!(status["loggedIn"], true);
+    assert_eq!(status["email"], "web@example.com");
+    assert_eq!(status["expiresAt"], serde_json::Value::Null);
+
+    // Metadata is updated in place, not replaced.
+    let meta = read_meta(&home, id).unwrap();
+    assert_eq!(meta["label"], "网页登录号");
+    assert!(meta["loginVerifiedAt"].as_i64().unwrap() > 0);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn empty_account_does_not_inherit_the_machine_keychain_login() {
+    // 钥匙串是整机共享的；一个没有任何登录标记的新账号不能被判成已登录，
+    // 否则每个空账号都会顶着别人的登录态显示“已登录”。
+    let home = temp_home("no-inherit");
+    let created = create_account(&home, "空号", "created").unwrap();
+    let id = created["id"].as_str().unwrap();
+    let status = login_status(&home, id);
+    assert_eq!(status["loggedIn"], false);
+    assert_eq!(status["email"], serde_json::Value::Null);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn active_round_trips_and_clears_on_delete() {
     let home = temp_home("active");
     let first = create_account(&home, "一号", "created").unwrap();

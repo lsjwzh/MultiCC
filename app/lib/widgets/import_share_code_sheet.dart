@@ -6,9 +6,12 @@ import '../theme.dart';
 
 /// 粘贴另一台 MultiCC 生成的分享码，按码里写明的传输方式建线路或反重力账号。
 /// 网页端对应 `public/manage-provider-relay.js` 的 `importRelayProvider`。
+/// [expected] 为 `relay` / `ssh` 时，两个独立入口共用一个解析器，选错前缀会
+/// 明确提示去另一个入口。
 Future<String?> showImportShareCodeSheet(
   BuildContext context, {
   required ManageService manage,
+  String? expected,
 }) {
   return showModalBottomSheet<String>(
     context: context,
@@ -16,13 +19,14 @@ Future<String?> showImportShareCodeSheet(
     backgroundColor: AppColors.panel,
     shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
-    builder: (_) => _ImportShareCodeSheet(manage: manage),
+    builder: (_) => _ImportShareCodeSheet(manage: manage, expected: expected),
   );
 }
 
 class _ImportShareCodeSheet extends StatefulWidget {
-  const _ImportShareCodeSheet({required this.manage});
+  const _ImportShareCodeSheet({required this.manage, this.expected});
   final ManageService manage;
+  final String? expected;
 
   @override
   State<_ImportShareCodeSheet> createState() => _ImportShareCodeSheetState();
@@ -47,7 +51,56 @@ class _ImportShareCodeSheetState extends State<_ImportShareCodeSheet> {
     super.dispose();
   }
 
+  String? get _expected => widget.expected;
+
+  String get _title {
+    switch (_expected) {
+      case 'ssh':
+        return '导入 Mutagen 分享码';
+      case 'relay':
+        return '导入 Remote MCP 分享码';
+      default:
+        return '使用其他设备的线路';
+    }
+  }
+
+  String get _hint {
+    switch (_expected) {
+      case 'ssh':
+        return '粘贴 Host 生成的 Mutagen（SSH）借用码，应以 mcssh1. 开头。';
+      case 'relay':
+        return '粘贴 Host 生成的 Remote MCP 借道码，应以 mcrelay1. 开头。';
+      default:
+        return '粘贴另一台 MultiCC 生成的分享码（Claude / Codex / 反重力 agy 借道码，或反重力 SSH 借用码）。'
+            '分享码里已经写明对方的分享方式与传输方式，导入即可使用。';
+    }
+  }
+
+  String get _placeholder {
+    switch (_expected) {
+      case 'ssh':
+        return 'mcssh1.…';
+      case 'relay':
+        return 'mcrelay1.…';
+      default:
+        return 'mcrelay1.… 或 mcssh1.…';
+    }
+  }
+
+  /// 入口已经选定类型时，先按前缀判断是否选错码，并指向正确入口。
+  String? _wrongKind(String raw) {
+    final text = raw.trim();
+    if (_expected == 'ssh' && text.startsWith('mcrelay1.')) {
+      return '这是 Remote MCP 分享码，请改用「导入 Remote MCP 分享码」入口。';
+    }
+    if (_expected == 'relay' && text.startsWith('mcssh1.')) {
+      return '这是 Mutagen（SSH）分享码，请改用「导入 Mutagen 分享码」入口。';
+    }
+    return null;
+  }
+
   ShareCodePayload? get _preview {
+    if (_wrongKind(_code.text) != null) return null;
     try {
       return parseShareCode(_code.text).payload;
     } catch (_) {
@@ -56,6 +109,11 @@ class _ImportShareCodeSheetState extends State<_ImportShareCodeSheet> {
   }
 
   Future<void> _import() async {
+    final wrong = _wrongKind(_code.text);
+    if (wrong != null) {
+      setState(() => _error = wrong);
+      return;
+    }
     final result = parseShareCode(_code.text);
     final payload = result.payload;
     if (payload == null) {
@@ -134,17 +192,14 @@ class _ImportShareCodeSheetState extends State<_ImportShareCodeSheet> {
                   color: AppColors.line, borderRadius: BorderRadius.circular(2)),
             ),
           ),
-          const Text('使用其他设备的线路',
-              style: TextStyle(
+          Text(_title,
+              style: const TextStyle(
                   color: AppColors.textBright,
                   fontSize: 16,
                   fontWeight: FontWeight.w700)),
           const SizedBox(height: 8),
-          const Text(
-            '粘贴另一台 MultiCC 生成的分享码（Claude / Codex / 反重力 agy 借道码，或反重力 SSH 借用码）。'
-            '分享码里已经写明对方的分享方式与传输方式，导入即可使用。',
-            style: TextStyle(color: AppColors.faint, fontSize: 12, height: 1.5),
-          ),
+          Text(_hint,
+              style: const TextStyle(color: AppColors.faint, fontSize: 12, height: 1.5)),
           const SizedBox(height: 12),
           TextField(
             controller: _code,
@@ -156,7 +211,7 @@ class _ImportShareCodeSheetState extends State<_ImportShareCodeSheet> {
                 fontFamily: 'monospace',
                 height: 1.4),
             decoration: InputDecoration(
-              hintText: 'mcrelay1.… 或 mcssh1.…',
+              hintText: _placeholder,
               hintStyle: const TextStyle(color: AppColors.faint, fontSize: 12),
               filled: true,
               fillColor: AppColors.bgSoft,

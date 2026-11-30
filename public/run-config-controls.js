@@ -528,29 +528,6 @@
       });
     }
 
-    function openAgyLogin(id) {
-      if (!id) return;
-      const win = scope();
-      const popup = win && typeof win.open === 'function' ? win.open('about:blank', '_blank') : null;
-      if (popup) popup.opener = null;
-      loginBtn.disabled = true;
-      request(`/api/agy/accounts/${encodeURIComponent(id)}/login-terminal`, {}).then(result => {
-        const url = (result && result.url) || (result && result.id ? `/?id=${encodeURIComponent(result.id)}` : '');
-        if (url) {
-          loginLink.href = url;
-          show(loginLink, true);
-          const target = (win && win.MultiCCMachineScope?.navigation(url)) || url;
-          if (popup) popup.location.replace(target);
-        } else if (popup) {
-          popup.close();
-        }
-        loginStatus.textContent = tt('airOfficialAcctAgyLoginOpened', '已打开登录终端，请在其中完成 Google 登录，完成后点击“刷新状态”。');
-      }, cause => {
-        if (popup) popup.close();
-        loginStatus.textContent = cause.message;
-      }).then(() => { loginBtn.disabled = false; });
-    }
-
     function defaultOptionLabel(cli, known) {
       if (cli !== 'agy') return tt('runConfigAccountLocal', '本机 CLI 登录（默认）');
       const activeId = agyMeta && agyMeta.active;
@@ -627,7 +604,8 @@
         const agyCliMissing = !!(agyMeta && agyMeta.cli && agyMeta.cli.installed === false);
         const agyInstallCmd = (agyMeta && agyMeta.cli && agyMeta.cli.installCommand)
           || 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
-        show(loginBtn, !!account && !agyCliMissing);
+        // 终端登录已移除；agy 的登录统一走 Provider 面板的网页授权。
+        show(loginBtn, false);
         if (agyCliMissing && (!account || account.kind !== 'remote')) {
           loginStatus.textContent = tt(
             'airOfficialAcctAgyCliMissingRunConfig',
@@ -642,7 +620,7 @@
             ? tt('runConfigAccountLoading', '加载中…')
             : account.loggedIn
               ? `已登录：${account.email || account.label || account.id.slice(0, 6)}${expired ? '（凭据已过期）' : ''}`
-              : '该账号尚未完成 Google 登录，点击右侧按钮打开登录终端。';
+              : '该账号尚未完成登录，请在 Provider 面板使用「网页授权登录」。';
         } else {
           const activeId = agyMeta && agyMeta.active;
           const activeAccount = activeId ? known.find(item => item.id === activeId) : null;
@@ -687,11 +665,7 @@
     };
     loginBtn.onclick = () => {
       const cli = lane();
-      if (cli === 'agy') {
-        const account = picked();
-        if (account) openAgyLogin(account.id);
-        return;
-      }
+      if (cli === 'agy') return;
       const win = scope();
       const popup = win && typeof win.open === 'function' ? win.open('about:blank', '_blank') : null;
       if (popup) popup.opener = null;
@@ -740,7 +714,7 @@
           show(form, false);
           if (lane() === 'agy' && created) {
             setPick('agy', created.id);
-            if (!(agyMeta && agyMeta.cli && agyMeta.cli.installed === false)) openAgyLogin(created.id);
+            note.textContent = '账号已创建，请在 Provider 面板使用「网页授权登录」完成登录。';
           }
         }, cause => { note.textContent = cause.message; })
           .then(() => { saveBtn.disabled = importBtn.disabled = false; });

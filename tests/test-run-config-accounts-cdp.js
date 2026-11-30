@@ -226,14 +226,13 @@ test('OpenCode: a stored pick is shown, hidden on a MultiCC line; a vanished one
   });
 });
 
-test('Antigravity (agy): pick account per session, create & open login terminal, delete, and heal vanished picks', async t => {
+test('Antigravity (agy): pick account per session, create, delete, and heal vanished picks', async t => {
   if (!findChromeBinary()) return t.skip('Chrome required');
   let agyAccounts = [
     { id: OLD_ID, label: '工作号', email: 'work@example.com', loggedIn: true, expiresAt: null, createdAt: 1, active: true },
   ];
   let activeId = OLD_ID;
   const patches = [];
-  const loginCalls = [];
   const stateReply = () => json({
     accounts: agyAccounts,
     active: activeId,
@@ -246,10 +245,6 @@ test('Antigravity (agy): pick account per session, create & open login terminal,
       const input = JSON.parse(body);
       agyAccounts = [...agyAccounts, { id: NEW_ID, label: input.label || '反重力账号', email: null, loggedIn: false, expiresAt: null, createdAt: 2, active: false }];
       return stateReply();
-    },
-    [`POST /api/agy/accounts/${NEW_ID}/login-terminal`]: () => {
-      loginCalls.push(NEW_ID);
-      return json({ id: 'agy-login', url: '/?id=agy-login' });
     },
     [`DELETE /api/agy/accounts/${NEW_ID}`]: () => {
       agyAccounts = agyAccounts.filter(a => a.id !== NEW_ID);
@@ -264,13 +259,13 @@ test('Antigravity (agy): pick account per session, create & open login terminal,
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1180, height: 900, deviceScaleFactor: 1, mobile: false });
     await page.navigate('/run-config-host.html');
     assert.ok(await page.waitFor('window.MultiCCRunConfig && window.MultiCCChatAiConfig'));
-    await page.evaluate(`window.open = () => ({ opener: null, location: { replace: url => { window.agyLoginPopupUrl = url; } } });
-      window.MultiCCRunConfig.open({ sessionId: 'agy-s1', configuration: { cli: 'agy', model: 'gemini-4-neon' } }, ['agy', 'claude-exp'], () => {})`);
+    await page.evaluate(`window.MultiCCRunConfig.open({ sessionId: 'agy-s1', configuration: { cli: 'agy', model: 'gemini-4-neon' } }, ['agy', 'claude-exp'], () => {})`);
     assert.ok(await page.waitFor(`${visible('.rc-account')} && document.querySelector('.air-config-dialog[open] .rc-account option[value="${OLD_ID}"]')`));
     assert.match(await page.evaluate(`document.querySelector('.air-config-dialog[open] .rc-account option[value=""]').textContent`), /跟随全局默认（工作号）/);
     assert.match(await page.evaluate(`document.querySelector('.air-config-dialog[open] .rc-account option[value="${OLD_ID}"]').textContent`), /工作号 · work@example\.com/);
 
-    // Inline add for agy hides the API Key input, shows Import, creates account and opens login terminal.
+    // Inline add for agy hides the API Key input, shows Import, and creates the account.
+    // 终端登录已移除：创建后不再打开登录终端，改由 Provider 面板网页授权。
     await page.evaluate(`const s = document.querySelector('.air-config-dialog[open] .rc-account'); s.value = '__add_account__'; s.dispatchEvent(new Event('change'));`);
     assert.ok(await page.waitFor(visible('.rc-account-form')));
     assert.equal(await page.evaluate(visible('.rc-account-key')), false, 'agy never asks for an API key');
@@ -278,8 +273,6 @@ test('Antigravity (agy): pick account per session, create & open login terminal,
     await page.evaluate(`document.querySelector('.air-config-dialog[open] .rc-account-name').value = '小号';
       document.querySelector('.air-config-dialog[open] .rc-account-save').click();`);
     assert.ok(await page.waitFor(`document.querySelector('.air-config-dialog[open] .rc-account').value === '${NEW_ID}'`));
-    assert.ok(await page.waitFor(`window.agyLoginPopupUrl === '/?id=agy-login'`));
-    assert.deepEqual(loginCalls, [NEW_ID]);
     assert.equal(patches.length, 0, 'creating an agy account does not submit the dialog');
 
     // Save writes cliAccounts.agy = NEW_ID.

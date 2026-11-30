@@ -15,26 +15,12 @@ pub(super) fn account_deps<'a>(ports: L<'a>, deps: L<'a>, cli: &str) -> Result<L
         &[("ports", ports), ("deps", opts), ("cli", text(ports, cli)?)],
     )
 }
-pub(super) fn terminal<'a>(ctx: L<'a>, req: L<'a>, res: L<'a>) -> Result<L<'a>> {
+pub(super) fn terminal<'a>(ctx: L<'a>, _req: L<'a>, res: L<'a>) -> Result<L<'a>> {
     async_result(ctx, || {
         let deps = ctx.get(c"deps")?;
         let cli = ctx.get(c"cli")?;
-        let agy = cli.is_string("agy")?;
         let command = cli.is_string("commandcode")?;
         let addon = root(ctx)?.get(c"addon")?;
-        let home = if agy {
-            let home = string(fallback(
-                req.optional(c"body")?.optional(c"home")?,
-                "".into(),
-            )?)?;
-            if !home.truthy()? {
-                return error(res, 400, "account home required", false);
-            }
-            call(root(ctx)?, c"ensureHome", &[home])?;
-            home
-        } else {
-            undef(ctx)?
-        };
         let dir = call(
             addon,
             c"loginTerminalDirectory",
@@ -43,8 +29,6 @@ pub(super) fn terminal<'a>(ctx: L<'a>, req: L<'a>, res: L<'a>) -> Result<L<'a>> 
         if !dir.truthy()? {
             return if command {
                 error(res, 409, "请先添加一个项目目录，再打开登录终端。", true)
-            } else if agy {
-                error(res, 500, "no directory available", false)
             } else {
                 fields(
                     ctx,
@@ -55,22 +39,9 @@ pub(super) fn terminal<'a>(ctx: L<'a>, req: L<'a>, res: L<'a>) -> Result<L<'a>> 
                 )
             };
         }
-        let login_env = if agy {
-            call(addon, c"agyLoginEnvironment", &[home, req])?
-        } else {
-            undef(ctx)?
-        };
-        let frame = copy(
-            ctx,
-            &[
-                ("addon", addon),
-                ("dir", dir),
-                ("loginEnv", login_env),
-                ("res", res),
-            ],
-        )?;
+        let frame = copy(ctx, &[("addon", addon), ("dir", dir), ("res", res)])?;
         let dispose = deps.get(c"disposeLoginTerminal")?;
-        let pending = if (agy && !callable(dispose)?) || dispose.undefined()? {
+        let pending = if dispose.undefined()? {
             undef(ctx)?
         } else {
             let flow = if cli.is_string("claude")? {
@@ -84,7 +55,7 @@ pub(super) fn terminal<'a>(ctx: L<'a>, req: L<'a>, res: L<'a>) -> Result<L<'a>> 
             let record = call(
                 f.get(c"addon")?,
                 c"loginTerminalRecord",
-                &[f.get(c"cli")?, f.get(c"dir")?, f.get(c"loginEnv")?],
+                &[f.get(c"cli")?, f.get(c"dir")?],
             )?;
             f.get(c"deps")?
                 .get(c"createSessionRecord")?
@@ -266,31 +237,6 @@ fn codex<'a>(ports: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
     undef(ports)
 }
 
-fn agy<'a>(ports: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
-    let app = args[0];
-    let deps = default_object(args[1])?;
-    if !callable(app.optional(c"post")?)? {
-        return Err(ports.type_error("[agy-accounts] Express-compatible app is required"));
-    }
-    if !callable(deps.get(c"createSessionRecord")?)? {
-        return Err(ports.type_error("[agy-accounts] createSessionRecord is required"));
-    }
-    let ctx = account_deps(ports, deps, "agy")?;
-    let route = function(ctx, "agyLogin", 2, 2, |ctx, a| terminal(ctx, a[0], a[1]))?;
-    let wrap = deps.get(c"asyncHandler")?;
-    let h = if callable(wrap)? {
-        wrap.call_plain(&[route])?
-    } else {
-        route
-    };
-    call(
-        app,
-        c"post",
-        &[text(app, "/api/agy/accounts/:id/login-terminal")?, h],
-    )?;
-    undef(ports)
-}
-
 fn keys<'a>(ports: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
     let app = args[0];
     let deps = default_object(args[1])?;
@@ -373,14 +319,10 @@ pub(super) fn install<'a>(ports: L<'a>, api: L<'a>) -> Result<()> {
             ("readCommandcodeLogin", 0, 1, read_commandcode),
             ("mountCommandcodeAuthRoutes", 2, 2, commandcode),
             ("mountCodexOAuthRoutes", 2, 2, codex),
-            ("mountAgyAccountRoutes", 2, 2, agy),
             ("mountCliKeyAccountRoutes", 1, 2, keys),
         ],
     )?;
     api.spread_from(mounts)?;
     api.set(c"CODEX_LOGIN_SESSION_ID", text(ports, "codex-login")?)?;
-    for key in [c"AGY_LOGIN_FLOW", c"AGY_LOGIN_SESSION_ID"] {
-        api.set(key, text(ports, "agy-login")?)?;
-    }
     Ok(())
 }
