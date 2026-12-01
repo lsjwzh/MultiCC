@@ -212,6 +212,23 @@ pub fn launch(input: &LaunchInput) -> Launch {
     } else {
         remove_var(&mut env, "DEBUG");
     }
+    let crash_reporting_key = |name: &str| -> bool {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case("BUN_ENABLE_CRASH_REPORTING")
+                || name.eq_ignore_ascii_case("BUN_CRASH_REPORT_URL")
+        } else {
+            name == "BUN_ENABLE_CRASH_REPORTING" || name == "BUN_CRASH_REPORT_URL"
+        }
+    };
+    let has_crash_reporting = env
+        .iter()
+        .any(|(name, value)| crash_reporting_key(name) && !value.is_empty());
+    if !has_crash_reporting {
+        env.retain(|(name, _)| {
+            !(crash_reporting_key(name) && name.eq_ignore_ascii_case("BUN_ENABLE_CRASH_REPORTING"))
+        });
+        set_var(&mut env, "BUN_ENABLE_CRASH_REPORTING", "0");
+    }
 
     // 4. argv, in the exact order the SDK emits it (captured in
     // /tmp/claude-lane-capture/logs/resident/fake-*.jsonl).
@@ -827,6 +844,7 @@ mod tests {
         assert_eq!(env.get("CLAUDE_CODE_ENABLE_TODO_TOOLS").unwrap(), "1");
         assert_eq!(env.get("CLAUDE_AGENT_SDK_CLIENT_APP").unwrap(), CLIENT_APP);
         assert_eq!(env.get("CLAUDE_CODE_STARTUP_FAILURE_RESULTS").unwrap(), "1");
+        assert_eq!(env.get("BUN_ENABLE_CRASH_REPORTING").unwrap(), "0");
         assert!(!env.contains_key("NODE_OPTIONS"));
         assert!(
             !env.contains_key("DEBUG"),

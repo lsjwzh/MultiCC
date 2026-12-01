@@ -189,6 +189,7 @@ MultiCC 不设置；它的语义是「插件经 initialize 下发」，与用户
 | `CLAUDE_CODE_SDK_READS_STARTUP_MARKS` | `1` | 仅 readsStartupMarks 场景 |
 | `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING` | `true` | 仅 `enableFileCheckpointing` |
 | `CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH` / `CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH` | `1` | 仅对应 token 回调 |
+| `BUN_ENABLE_CRASH_REPORTING` | `0` | `BUN_ENABLE_CRASH_REPORTING` 与 `BUN_CRASH_REPORT_URL` 均未设为非空值时（0.3.332 新增；Windows 大小写不敏感） |
 
 transport 再删两个：`NODE_OPTIONS` 一律删除；`DEBUG` 删除，除非
 `DEBUG_CLAUDE_AGENT_SDK` 为真（此时 `DEBUG=1`）。
