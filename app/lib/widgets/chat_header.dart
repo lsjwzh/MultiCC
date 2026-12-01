@@ -67,7 +67,8 @@ class ChatHeader extends StatelessWidget {
   final String? branch;
   final int behind;
   final VoidCallback onCwd;
-  final bool advancedMode;
+  /// null = 实时跟随 [settings.advancedMode]；非空时由调用方显式覆写（如测试）。
+  final bool? advancedMode;
   final VoidCallback? onDeleteTask;
 
   /// 「🖥 屏幕」（Web 页头那颗 `#remote-screen-btn`，public/chat-remote-screen.js）。
@@ -99,7 +100,7 @@ class ChatHeader extends StatelessWidget {
     this.branch,
     this.behind = 0,
     required this.onCwd,
-    this.advancedMode = true,
+    this.advancedMode,
     this.onDeleteTask,
     this.onRemoteScreen,
     this.renameTask,
@@ -204,6 +205,17 @@ class ChatHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (advancedMode != null) {
+      return _buildHeader(context, advancedMode!);
+    }
+    return ValueListenableBuilder<bool>(
+      valueListenable: settings.advancedMode,
+      builder: (context, effectiveAdvancedMode, _) =>
+          _buildHeader(context, effectiveAdvancedMode),
+    );
+  }
+
+  Widget _buildHeader(BuildContext context, bool effectiveAdvancedMode) {
     final provider = context.watch<ChatProvider>();
     final state = provider.connectionState;
 
@@ -228,7 +240,7 @@ class ChatHeader extends StatelessWidget {
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final narrow = advancedMode && constraints.maxWidth < 500;
+          final narrow = effectiveAdvancedMode && constraints.maxWidth < 500;
           // The title must own real estate. In the old single-row layout the
           // title sat in a Flexible between fixed-width chrome (collapse,
           // brand, CLI badge) and a fixed action cluster — on a narrow phone
@@ -269,7 +281,7 @@ class ChatHeader extends StatelessWidget {
           // wordmark is dropped — the collapse arrow and the CLI badge still
           // identify the sheet — and the clear-context button collapses to an
           // icon-only form (tooltip keeps the meaning).
-          final brand = narrow || !advancedMode
+          final brand = narrow || !effectiveAdvancedMode
               ? const SizedBox.shrink()
               : RichText(
                   text: const TextSpan(
@@ -299,7 +311,7 @@ class ChatHeader extends StatelessWidget {
                 ),
               ),
             ),
-            if (advancedMode) ...[const SizedBox(width: 4), brand],
+            if (effectiveAdvancedMode) ...[const SizedBox(width: 4), brand],
           ];
           // Connection dot — tap to manually reconnect when disconnected.
           final connectionDot = GestureDetector(
@@ -313,7 +325,7 @@ class ChatHeader extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(Icons.circle, size: 8, color: statusColor),
-                  if (!advancedMode) ...[
+                  if (!effectiveAdvancedMode) ...[
                     const SizedBox(width: 5),
                     Text(
                       state == ChatConnectionState.connected
@@ -337,7 +349,7 @@ class ChatHeader extends StatelessWidget {
             ),
           );
           final actions = <Widget>[
-            if (advancedMode) ...[
+            if (effectiveAdvancedMode) ...[
               // Manual reconnect
               _HeaderBtn(
                 icon: Icons.sync_rounded,
@@ -357,6 +369,9 @@ class ChatHeader extends StatelessWidget {
               branch: branch,
               behind: behind,
               onCwd: onCwd,
+              onClearCtx: provider.historyArchive
+                  ? null
+                  : () => unawaited(_showClearMenuDialog(context, provider)),
               onRole: onRole,
               onMemory: onMemory,
               onMemo: onMemo,
@@ -597,6 +612,98 @@ class _HeaderBtn extends StatelessWidget {
   }
 }
 
+/// 「查看上下文水位」（Web 的 `showContextLevel`）：只读地报一句原生转录现在
+/// 装了多少 —— `prompt too long` 之所以来得毫无预兆，就是因为在此之前没有任何
+/// 地方显示过水位。结果写成一条系统消息，跟 Web 一样落在对话里而不是弹窗。
+Future<void> _showContextLevel(
+  BuildContext context,
+  ChatProvider provider,
+) async {
+  if (!context.mounted) return;
+  final messenger = ScaffoldMessenger.of(context);
+  final session = provider.executionSessionName.isNotEmpty
+      ? provider.executionSessionName
+      : provider.sessionName;
+  if (session.isEmpty) {
+    messenger.showSnackBar(SnackBar(content: Text(t('contextLevelFail'))));
+    return;
+  }
+  Map<String, dynamic> data;
+  try {
+    data = await SessionService(
+      settings: provider.settings,
+    ).fetchContextLevel(session);
+  } catch (_) {
+    if (!context.mounted) return;
+    messenger.showSnackBar(SnackBar(content: Text(t('contextLevelFail'))));
+    return;
+  }
+  if (!context.mounted) return;
+  final message = contextLevelMessage(data);
+  provider.addLocalSystemMessage(message ?? t('contextLevelUnavailable'));
+}
+
+Future<void> _showClearMenuDialog(
+  BuildContext context,
+  ChatProvider provider,
+) {
+  return showDialog<void>(
+    context: context,
+    builder: (_) => _ClearMenuDialog(hostContext: context, provider: provider),
+  );
+}
+
+class _ClearMenuDialog extends StatefulWidget {
+  final BuildContext hostContext;
+  final ChatProvider provider;
+  const _ClearMenuDialog({required this.hostContext, required this.provider});
+
+  @override
+  State<_ClearMenuDialog> createState() => _ClearMenuDialogState();
+}
+
+class _ClearMenuDialogState extends State<_ClearMenuDialog> {
+  final _keepCtrl = TextEditingController(text: '5');
+
+  @override
+  void dispose() {
+    _keepCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+      child: UnconstrainedBox(
+        child: _ClearMenuBody(
+          keepCtrl: _keepCtrl,
+          onClearAll: () {
+            Navigator.of(context).pop();
+            widget.provider.clearHistory(keep: 0);
+          },
+          onClearKeep: () {
+            final n = int.tryParse(_keepCtrl.text.trim()) ?? 5;
+            Navigator.of(context).pop();
+            widget.provider.clearHistory(keep: n < 1 ? 1 : n);
+          },
+          onRotateNative: () {
+            Navigator.of(context).pop();
+            widget.provider.rotateNativeContext();
+          },
+          onContextLevel: () {
+            Navigator.of(context).pop();
+            unawaited(_showContextLevel(widget.hostContext, widget.provider));
+          },
+          onDismiss: () => Navigator.of(context).pop(),
+        ),
+      ),
+    );
+  }
+}
+
 /// Clear-context button for the chat header. Mirrors the web client's "Clear"
 /// button: tapping opens a small popup with two options —
 ///   • 清空全部 (clear all)  → clearHistory(keep: 0)
@@ -653,40 +760,12 @@ class _ClearCtxButtonState extends State<_ClearCtxButton> {
         },
         onContextLevel: () {
           _closeMenu();
-          _showContextLevel();
+          unawaited(_showContextLevel(context, widget.provider));
         },
         onDismiss: _closeMenu,
       ),
     );
     Overlay.of(context).insert(_overlay!);
-  }
-
-  /// 「查看上下文水位」（Web 的 `showContextLevel`）：只读地报一句原生转录现在
-  /// 装了多少 —— `prompt too long` 之所以来得毫无预兆，就是因为在此之前没有任何
-  /// 地方显示过水位。结果写成一条系统消息，跟 Web 一样落在对话里而不是弹窗。
-  Future<void> _showContextLevel() async {
-    final messenger = ScaffoldMessenger.of(context);
-    final session = widget.provider.executionSessionName.isNotEmpty
-        ? widget.provider.executionSessionName
-        : widget.provider.sessionName;
-    if (session.isEmpty) {
-      messenger.showSnackBar(SnackBar(content: Text(t('contextLevelFail'))));
-      return;
-    }
-    Map<String, dynamic> data;
-    try {
-      data = await SessionService(
-        settings: widget.provider.settings,
-      ).fetchContextLevel(session);
-    } catch (_) {
-      messenger.showSnackBar(SnackBar(content: Text(t('contextLevelFail'))));
-      return;
-    }
-    if (!mounted) return;
-    final message = contextLevelMessage(data);
-    widget.provider.addLocalSystemMessage(
-      message ?? t('contextLevelUnavailable'),
-    );
   }
 
   @override
@@ -743,7 +822,7 @@ class _ClearCtxButtonState extends State<_ClearCtxButton> {
 }
 
 class _ClearMenuBody extends StatelessWidget {
-  final LayerLink link;
+  final LayerLink? link;
   final TextEditingController keepCtrl;
   final VoidCallback onClearAll;
   final VoidCallback onClearKeep;
@@ -751,7 +830,7 @@ class _ClearMenuBody extends StatelessWidget {
   final VoidCallback onContextLevel;
   final VoidCallback onDismiss;
   const _ClearMenuBody({
-    required this.link,
+    this.link,
     required this.keepCtrl,
     required this.onClearAll,
     required this.onClearKeep,
@@ -762,6 +841,175 @@ class _ClearMenuBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final card = Material(
+      color: Colors.transparent,
+      child: Container(
+        width: link == null ? 240 : 180,
+        padding: const EdgeInsets.all(4),
+        decoration: BoxDecoration(
+          color: const Color(0xFFf8fbff),
+          border: Border.all(color: const Color(0xFFdce6f1)),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // 轮转原生上下文：换一份空的 CLI 转录，MultiCC 的会话记录不动。
+            InkWell(
+              onTap: onRotateNative,
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 9,
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.autorenew_outlined,
+                      size: 16,
+                      color: Color(0xFF1678e8),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        t('rotateNativeContext'),
+                        style: const TextStyle(
+                          color: Color(0xFF233249),
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            // 上下文水位：只读地看一眼原生转录现在装了多少（web 的 data-action="context-level"）。
+            InkWell(
+              onTap: onContextLevel,
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 9,
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.water_drop_outlined,
+                      size: 16,
+                      color: Color(0xFF1678e8),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        t('contextLevel'),
+                        style: const TextStyle(
+                          color: Color(0xFF233249),
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            InkWell(
+              onTap: onClearAll,
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 9,
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.delete_sweep_outlined,
+                      size: 16,
+                      color: Color(0xFFb64e43),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        t('clearAllChatHistory'),
+                        style: const TextStyle(
+                          color: Color(0xFFb64e43),
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 44,
+                    child: TextField(
+                      controller: keepCtrl,
+                      keyboardType: TextInputType.number,
+                      style: const TextStyle(
+                        color: Color(0xFF233249),
+                        fontSize: 12,
+                      ),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 6,
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderSide: const BorderSide(
+                            color: Color(0xFFdce6f1),
+                          ),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderSide: const BorderSide(
+                            color: Color(0xFF1678e8),
+                          ),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      t('clearKeepLast'),
+                      style: const TextStyle(
+                        color: Color(0xFF6f8096),
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: TextButton(
+                onPressed: onClearKeep,
+                style: TextButton.styleFrom(
+                  foregroundColor: const Color(0xFF0965cf),
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                ),
+                child: Text(
+                  t('clearKeepConfirm'),
+                  style: const TextStyle(fontSize: 13),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (link == null) return card;
     return Stack(
       children: [
         // Tap-outside dismiss layer
@@ -771,175 +1019,11 @@ class _ClearMenuBody extends StatelessWidget {
           child: const SizedBox.expand(),
         ),
         CompositedTransformFollower(
-          link: link,
+          link: link!,
           targetAnchor: Alignment.bottomRight,
           followerAnchor: Alignment.topRight,
           offset: const Offset(0, 6),
-          child: Material(
-            color: Colors.transparent,
-            child: Container(
-              width: 180,
-              padding: const EdgeInsets.all(4),
-              decoration: BoxDecoration(
-                color: const Color(0xFFf8fbff),
-                border: Border.all(color: const Color(0xFFdce6f1)),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // 轮转原生上下文：换一份空的 CLI 转录，MultiCC 的会话记录不动。
-                  InkWell(
-                    onTap: onRotateNative,
-                    borderRadius: BorderRadius.circular(6),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 9,
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(
-                            Icons.autorenew_outlined,
-                            size: 16,
-                            color: Color(0xFF1678e8),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            t('rotateNativeContext'),
-                            style: const TextStyle(
-                              color: Color(0xFF233249),
-                              fontSize: 13,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  // 上下文水位：只读地看一眼原生转录现在装了多少（web 的 data-action="context-level"）。
-                  InkWell(
-                    onTap: onContextLevel,
-                    borderRadius: BorderRadius.circular(6),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 9,
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(
-                            Icons.water_drop_outlined,
-                            size: 16,
-                            color: Color(0xFF1678e8),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            t('contextLevel'),
-                            style: const TextStyle(
-                              color: Color(0xFF233249),
-                              fontSize: 13,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  InkWell(
-                    onTap: onClearAll,
-                    borderRadius: BorderRadius.circular(6),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 9,
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(
-                            Icons.delete_sweep_outlined,
-                            size: 16,
-                            color: Color(0xFFb64e43),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            t('clearAllChatHistory'),
-                            style: const TextStyle(
-                              color: Color(0xFFb64e43),
-                              fontSize: 13,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
-                    ),
-                    child: Row(
-                      children: [
-                        SizedBox(
-                          width: 44,
-                          child: TextField(
-                            controller: keepCtrl,
-                            keyboardType: TextInputType.number,
-                            style: const TextStyle(
-                              color: Color(0xFF233249),
-                              fontSize: 12,
-                            ),
-                            decoration: InputDecoration(
-                              isDense: true,
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 6,
-                              ),
-                              enabledBorder: OutlineInputBorder(
-                                borderSide: const BorderSide(
-                                  color: Color(0xFFdce6f1),
-                                ),
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                              focusedBorder: OutlineInputBorder(
-                                borderSide: const BorderSide(
-                                  color: Color(0xFF1678e8),
-                                ),
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            t('clearKeepLast'),
-                            style: const TextStyle(
-                              color: Color(0xFF6f8096),
-                              fontSize: 12,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    child: TextButton(
-                      onPressed: onClearKeep,
-                      style: TextButton.styleFrom(
-                        foregroundColor: const Color(0xFF0965cf),
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                      ),
-                      child: Text(
-                        t('clearKeepConfirm'),
-                        style: const TextStyle(fontSize: 13),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+          child: card,
         ),
       ],
     );
@@ -1003,6 +1087,7 @@ class _HeaderOverflowMenu extends StatelessWidget {
   final String? branch;
   final int behind;
   final VoidCallback onCwd;
+  final VoidCallback? onClearCtx;
   final VoidCallback onRole;
   final VoidCallback onMemory;
   final VoidCallback onMemo;
@@ -1038,6 +1123,7 @@ class _HeaderOverflowMenu extends StatelessWidget {
     this.branch,
     this.behind = 0,
     required this.onCwd,
+    this.onClearCtx,
     required this.onRole,
     required this.onMemory,
     required this.onMemo,
@@ -1089,6 +1175,9 @@ class _HeaderOverflowMenu extends StatelessWidget {
         switch (value) {
           case 'cwd':
             onCwd();
+            break;
+          case 'clear-ctx':
+            onClearCtx?.call();
             break;
           case 'role':
             onRole();
@@ -1200,6 +1289,16 @@ class _HeaderOverflowMenu extends StatelessWidget {
               : const Color(0xFFa85a25),
           key: const Key('chat-header-task-notify'),
         ),
+        // 与 Web Air 对齐：非归档会话始终在 ⋯ 菜单提供「清理显示」（含压缩上下文、
+        // 查看上下文水位、清空消息显示、保留最近 N 条），基础模式不至于找不到入口。
+        if (onClearCtx != null)
+          _item(
+            'clear-ctx',
+            Icons.delete_sweep_outlined,
+            t('clearChatHistory'),
+            const Color(0xFFb64e43),
+            key: const Key('chat-header-clear-ctx'),
+          ),
         _item(
           'role',
           Icons.theater_comedy_outlined,

@@ -57,6 +57,7 @@ Widget _host(
   VoidCallback? onDeleteTask,
   bool forceSyncing = false,
   bool autoCommit = true,
+  bool? advancedMode,
   Future<Map<String, dynamic>> Function(String taskId, String title)?
   renameTask,
 }) => MultiProvider(
@@ -90,6 +91,7 @@ Widget _host(
             onDebug: onDebug ?? () {},
             artifactsLabel: artifactsLabel,
             onArtifacts: onArtifacts ?? () {},
+            advancedMode: advancedMode,
             onDeleteTask: onDeleteTask,
             renameTask: renameTask,
           ),
@@ -760,6 +762,117 @@ void main() {
       provider.dispose();
       mgr.dispose();
     });
+  });
+
+  group('ChatHeader clear-messages entry & advancedMode reactivity', () {
+    testWidgets(
+      '基础模式（advancedMode == false）在 ⋯ 菜单提供「清理显示」，点开呈现完整清理/上下文菜单',
+      (tester) async {
+        final settings = await _settings();
+        final mgr = SessionManager(settings: settings);
+        final provider = ChatProvider(
+          settings: settings,
+          sessionName: 's-basic-clear',
+          sessionCwd: '/tmp',
+        );
+
+        await tester.pumpWidget(
+          _host(mgr, settings, provider, advancedMode: false),
+        );
+        // 基础模式页头不摆常驻清空按钮，但 ⋯ 菜单必须能找到清理入口。
+        expect(find.byTooltip(t('clearCtx')), findsNothing);
+
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        final clearItem = find.byKey(const Key('chat-header-clear-ctx'));
+        expect(clearItem, findsOneWidget);
+        expect(find.text(t('clearChatHistory')), findsOneWidget);
+
+        await tester.tap(clearItem);
+        await tester.pumpAndSettle();
+
+        expect(find.text(t('rotateNativeContext')), findsOneWidget);
+        expect(find.text(t('contextLevel')), findsOneWidget);
+        expect(find.text(t('clearAllChatHistory')), findsOneWidget);
+        expect(find.text(t('clearKeepLast')), findsOneWidget);
+        expect(find.text(t('clearKeepConfirm')), findsOneWidget);
+
+        // 点击对话框外部关闭，确认 exit 动画与控制器释放无异常。
+        await tester.tapAt(const Offset(5, 5));
+        await tester.pumpAndSettle();
+        expect(find.text(t('clearAllChatHistory')), findsNothing);
+
+        provider.dispose();
+        mgr.dispose();
+      },
+    );
+
+    testWidgets('只读归档会话在 ⋯ 菜单隐藏「清理显示」入口', (tester) async {
+      final settings = await _settings();
+      final mgr = SessionManager(settings: settings);
+      final provider = ChatProvider(
+        settings: settings,
+        sessionName: 's-archive-clear',
+        sessionCwd: '/tmp',
+      );
+      provider.setHistoryArchive(true);
+
+      await tester.pumpWidget(
+        _host(mgr, settings, provider, advancedMode: false),
+      );
+      expect(find.byTooltip(t('clearCtx')), findsNothing);
+
+      await tester.tap(find.byIcon(Icons.more_vert));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('chat-header-clear-ctx')), findsNothing);
+      expect(find.text(t('clearChatHistory')), findsNothing);
+
+      provider.dispose();
+      mgr.dispose();
+    });
+
+    testWidgets(
+      '切换根 SettingsService.advancedMode 实时同步到 forMachine 并刷新 ChatHeader',
+      (tester) async {
+        final root = await _settings();
+        final prevMode = root.advancedMode.value;
+        addTearDown(() => root.setAdvancedMode(prevMode));
+        await root.setAdvancedMode(false);
+
+        final scoped = root.forMachine('machine_a', '电脑甲');
+        final mgr = SessionManager(settings: scoped);
+        final provider = ChatProvider(
+          settings: scoped,
+          sessionName: 's-remote-mode',
+          sessionCwd: '/tmp',
+        );
+
+        await tester.pumpWidget(_host(mgr, scoped, provider));
+        expect(scoped.advancedMode.value, isFalse);
+        expect(find.byTooltip(t('clearCtx')), findsNothing);
+        expect(find.byTooltip(t('reconnect')), findsNothing);
+
+        // 根设置切到高级模式 → 机器作用域设置同步变化，ChatHeader 无需重开页面即刻更新。
+        await root.setAdvancedMode(true);
+        await tester.pump();
+        expect(scoped.advancedMode.value, isTrue);
+        expect(find.byTooltip(t('clearCtx')), findsOneWidget);
+        expect(find.byTooltip(t('reconnect')), findsOneWidget);
+
+        // 反向：从机器作用域切回基础模式 → 根设置同步更新，ChatHeader 隐藏页头快捷按钮但保留 ⋯ 入口。
+        await scoped.setAdvancedMode(false);
+        await tester.pump();
+        expect(root.advancedMode.value, isFalse);
+        expect(find.byTooltip(t('clearCtx')), findsNothing);
+
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('chat-header-clear-ctx')), findsOneWidget);
+
+        provider.dispose();
+        mgr.dispose();
+      },
+    );
   });
 
   // 聊天页 liveness 徽章的成行策略：working/stalled 有信息量（在跑/卡住）；

@@ -531,13 +531,25 @@ class _ChatViewState extends State<ChatView> {
   void initState() {
     super.initState();
     // 聊天宽度弹窗是边拖边预览的（跟 Web 一样先 apply 草稿、取消再回滚），
-    // 所以真正的重排要跟着这个 notifier 走，不能等弹窗关闭。
-    widget.settings.chatWidth.addListener(_onChatWidthChanged);
+    // 高级模式开关也要实时反映到页头与上下文用量条，不能等重开对话页。
+    widget.settings.chatWidth.addListener(_onSettingsChanged);
+    widget.settings.advancedMode.addListener(_onSettingsChanged);
     _panels.start();
     // 调试面板的第一行（Web `chat.js:2802` 的 `dbg('state', 'page loaded…')`）：
     // 有了它，面板里第一行永远是这个会话「什么时候开的」，后面的时间戳才有参照。
     dbg('state', 'page loaded — 开始连接');
     unawaited(_probeRemoteScreen());
+  }
+
+  @override
+  void didUpdateWidget(covariant ChatView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.settings != widget.settings) {
+      oldWidget.settings.chatWidth.removeListener(_onSettingsChanged);
+      oldWidget.settings.advancedMode.removeListener(_onSettingsChanged);
+      widget.settings.chatWidth.addListener(_onSettingsChanged);
+      widget.settings.advancedMode.addListener(_onSettingsChanged);
+    }
   }
 
   /// 「🖥 屏幕」入口按本机能力显示：Windows / Linux 还没有 desktop agent，
@@ -553,13 +565,14 @@ class _ChatViewState extends State<ChatView> {
     setState(() => _remoteScreenSupported = false);
   }
 
-  void _onChatWidthChanged() {
+  void _onSettingsChanged() {
     if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
-    widget.settings.chatWidth.removeListener(_onChatWidthChanged);
+    widget.settings.chatWidth.removeListener(_onSettingsChanged);
+    widget.settings.advancedMode.removeListener(_onSettingsChanged);
     // 摘掉引用通道：provider 比这个页面活得久，留着就是个能打到已销毁 State 的
     // 回调。只在还挂着我们这一个时才清 —— 换会话后新页面已经登记过自己的了。
     if (_quoteInserterHost?.quoteInserter == _quoteInserter) {
@@ -970,7 +983,6 @@ class _ChatViewState extends State<ChatView> {
                             ),
                           ),
                         ),
-                        advancedMode: widget.settings.advancedMode.value,
                       ),
                       // The pending-answer card lives OUTSIDE the scrolling
                       // notices. ChatNoticeScroller becomes a reverse-anchored

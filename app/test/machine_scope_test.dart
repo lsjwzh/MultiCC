@@ -322,6 +322,38 @@ void main() {
     );
   });
 
+  test(
+    'machine scope shares advancedMode reactivity bidirectionally with root',
+    () async {
+      final local = await entry();
+      final prevMode = local.advancedMode.value;
+      addTearDown(() => local.setAdvancedMode(prevMode));
+      await local.setAdvancedMode(false);
+
+      final machine = local.forMachine('machine_a', '电脑甲');
+      final scopedEvents = <bool>[];
+      final rootEvents = <bool>[];
+      void onScoped() => scopedEvents.add(machine.advancedMode.value);
+      void onRoot() => rootEvents.add(local.advancedMode.value);
+      machine.advancedMode.addListener(onScoped);
+      local.advancedMode.addListener(onRoot);
+      addTearDown(() {
+        machine.advancedMode.removeListener(onScoped);
+        local.advancedMode.removeListener(onRoot);
+      });
+
+      expect(identical(machine.advancedMode, local.advancedMode), isTrue);
+
+      await local.setAdvancedMode(true);
+      expect(machine.advancedMode.value, isTrue);
+      expect(scopedEvents, [true]);
+
+      await machine.setAdvancedMode(false);
+      expect(local.advancedMode.value, isFalse);
+      expect(rootEvents, [true, false]);
+    },
+  );
+
   test('docs entries open the target computer, never the entry fallback', () async {
     final local = await entry();
     DocsRegistryEntry doc(String url) => DocsRegistryEntry.fromJson({

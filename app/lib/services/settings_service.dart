@@ -163,23 +163,32 @@ class SettingsService {
       .toList();
 
   /// Live font scale — MaterialApp listens so changes apply immediately.
-  final ValueNotifier<double> fontScale = ValueNotifier<double>(1.0);
+  final ValueNotifier<double> fontScale;
 
   /// Live application language. Values are the catalog ids `zh` and `en`.
-  final ValueNotifier<String> language = ValueNotifier<String>('zh');
+  final ValueNotifier<String> language;
 
   /// New installations start in the task-oriented basic experience. Existing
   /// configured installations migrate to advanced so an upgrade never makes
   /// familiar controls disappear without the user's choice.
-  final ValueNotifier<bool> advancedMode = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> advancedMode;
 
   /// 聊天区宽度。跟 fontScale / advancedMode 同一套路：值在内存里，改它的那个
   /// 弹窗负责落盘 —— 「聊天宽度」弹窗要能边拖滑杆边看预览，取消时不落盘，所以
   /// 这个 notifier 必须先能脱离 prefs 单独变化。
-  final ValueNotifier<ChatWidthSetting> chatWidth =
-      ValueNotifier<ChatWidthSetting>(ChatWidthSetting.defaults);
+  final ValueNotifier<ChatWidthSetting> chatWidth;
 
-  SettingsService._();
+  SettingsService._({
+    ValueNotifier<double>? fontScale,
+    ValueNotifier<String>? language,
+    ValueNotifier<bool>? advancedMode,
+    ValueNotifier<ChatWidthSetting>? chatWidth,
+  }) : fontScale = fontScale ?? ValueNotifier<double>(1.0),
+       language = language ?? ValueNotifier<String>('zh'),
+       advancedMode = advancedMode ?? ValueNotifier<bool>(false),
+       chatWidth =
+           chatWidth ??
+           ValueNotifier<ChatWidthSetting>(ChatWidthSetting.defaults);
 
   String? _machineId, _machineName, _machineDirectoryId;
   String _machineOrigin = '';
@@ -217,17 +226,20 @@ class SettingsService {
         !RegExp(r'^machine_[A-Za-z0-9_-]{1,100}$').hasMatch(id)) {
       throw const FormatException('电脑标识无效');
     }
-    final scoped = SettingsService._()
-      .._prefs = _prefs
-      .._machineId = id
-      .._machineName = name
-      .._machineOrigin = origin
-      .._machineDirectoryId = directoryId
-      .._entry = this;
-    scoped.language.value = language.value;
-    scoped.fontScale.value = fontScale.value;
-    scoped.advancedMode.value = advancedMode.value;
-    scoped.chatWidth.value = chatWidth.value;
+    // 共享应用级偏好 notifier，避免为机器作用域另建副本导致开关不同步或额外挂监听泄漏。
+    final scoped =
+        SettingsService._(
+            fontScale: fontScale,
+            language: language,
+            advancedMode: advancedMode,
+            chatWidth: chatWidth,
+          )
+          .._prefs = _prefs
+          .._machineId = id
+          .._machineName = name
+          .._machineOrigin = origin
+          .._machineDirectoryId = directoryId
+          .._entry = this;
     return scoped;
   }
 
