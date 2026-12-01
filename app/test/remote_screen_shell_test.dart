@@ -160,7 +160,7 @@ void main() {
       const Size(800, 600),
     );
     expect(find.byKey(const ValueKey('rs-hud')), findsOneWidget);
-    expect(find.byKey(const ValueKey('rs-pod')), findsOneWidget);
+    expect(find.byKey(const ValueKey('rs-pod')), findsNothing);
     await _close(tester);
   });
 
@@ -233,15 +233,21 @@ void main() {
     await _close(tester);
   });
 
-  testWidgets('the pointer item toggles the floating pad, not a global mode', (
-    tester,
-  ) async {
+  testWidgets('模式切换保留倍率和视野，鼠标模式显示独立按键', (tester) async {
     await _open(tester);
+    final transform = tester
+        .widget<InteractiveViewer>(find.byType(InteractiveViewer))
+        .transformationController!;
+    transform.value = Matrix4.identity()..scale(2.0);
+    await tester.pump();
+    final before = transform.value.clone();
     await _rail(tester, 'pointer');
+    expect(find.byKey(const ValueKey('rs-mouse-left')), findsOneWidget);
     expect(find.byKey(const ValueKey('rs-pod')), findsNothing);
+    expect(transform.value, before);
     await _rail(tester, 'pointer');
-    expect(find.byKey(const ValueKey('rs-pod')), findsOneWidget);
-    // 画面上的单指仍然是直接操作（操作台隐藏与否都不影响）。
+    expect(find.byKey(const ValueKey('rs-mouse-left')), findsNothing);
+    expect(transform.value, before);
     await _close(tester);
   });
 
@@ -252,7 +258,7 @@ void main() {
     await _rail(tester, 'more');
     expect(find.byKey(const ValueKey('rs-panel')), findsOneWidget);
     expect(find.text('适应'), findsOneWidget); // 视图
-    expect(find.text('取回远端剪贴板'), findsOneWidget); // 剪贴板
+    expect(find.text('取到手机'), findsOneWidget); // 剪贴板
     expect(find.text('显示桌面'), findsOneWidget); // 宿主
     expect(find.text('切到只看（不发送操作）'), findsOneWidget); // 状态
     // 四个独立入口是照抄结构：用户心里只有一个「工具」对象。
@@ -308,7 +314,7 @@ void main() {
     );
     final service = await _open(tester, clipboard: '从远端来');
     await _rail(tester, 'more');
-    await _tapInPanel(tester, '取回远端剪贴板');
+    await _tapInPanel(tester, '取到手机');
     final set = calls.lastWhere((c) => c.method == 'Clipboard.setData');
     expect((set.arguments as Map)['text'], '从远端来');
 
@@ -322,6 +328,32 @@ void main() {
     );
     // 写入之后还要真的按一次 ⌘V（live 模式走 RFB 键事件）。
     expect(_keys(service), contains((true, 0x76)));
+    await _close(tester);
+  });
+
+  testWidgets('复制只发快捷键，取回空剪贴板保留手机旧内容', (tester) async {
+    final writes = <MethodCall>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') writes.add(call);
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    final service = await _open(tester);
+    await tester.tap(find.byKey(const ValueKey('rs-copy-selection')));
+    await tester.pump();
+    expect(_keys(service), contains((true, 0x63)));
+    expect(writes, isEmpty);
+    await tester.tap(find.byKey(const ValueKey('rs-take-clipboard')));
+    await tester.pump();
+    expect(writes, isEmpty);
     await _close(tester);
   });
 
@@ -389,7 +421,7 @@ void main() {
     expect(find.textContaining('只看模式'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('rs-hud')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('rs-pod')), findsOneWidget);
+    expect(find.byKey(const ValueKey('rs-pod')), findsNothing);
     await _close(tester);
   });
 

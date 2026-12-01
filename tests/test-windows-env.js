@@ -9,7 +9,7 @@ const assert = require('node:assert');
 const windowsEnv = require('../src/native/binding').windowsEnv;
 const { isCommandAvailable, createCommandResolver } = require('../src/native/binding').cliCommands;
 const { createCliAdapters } = require('../src/native/binding').cliAdapters;
-const { createOpsTerminalRoutes } = require('../src/routes/ops-terminal');
+const { createOpsTerminalRoutes } = require('../src/native/binding').opsTerminal;
 
 function fakeRes() {
   return {

@@ -71,8 +71,8 @@ function restartBinaryName(platform) {
 
 // --version 打印一行 `multicc-cdpd <协议版本> <crate 版本>`。服务端只和同协议的网关
 // 说话，编出一个对不上的二进制等于没编。三处必须一致（tests/test-cdpd.js 校验）：
-// 这里、src/cdpd.js 的 PROTOCOL_VERSION、native/cdpd/src/lib.rs 的 PROTOCOL_VERSION。
-// 不 require src/cdpd.js：构建脚本不依赖服务端模块（源码启动测试会只拷 scripts/）。
+// 这里、native/addon/src/cdpd.rs 的 PROTOCOL_VERSION、native/cdpd/src/lib.rs 的 PROTOCOL_VERSION。
+// 不 require native/addon/src/cdpd.rs：构建脚本不依赖服务端模块（源码启动测试会只拷 scripts/）。
 const CDPD_PROTOCOL = 2;
 const CDPD_VERSION_PREFIX = `${CDPD_CRATE} ${CDPD_PROTOCOL} `;
 

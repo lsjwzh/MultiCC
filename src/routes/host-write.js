@@ -1,7 +1,7 @@
 'use strict';
 
 const { getNative } = require('../native/binding');
-const { createPowerSettingsHandler, mountPowerWriteRoutes } = require('./host-power');
+const { createPowerSettingsHandler, mountPowerWriteRoutes } = require('../native/binding').hostPower;
 
 const LOCAL_ONLY_MESSAGE = '仅可在本机修改';
 const MAX_SECRET_TEXT_LENGTH = 4096;

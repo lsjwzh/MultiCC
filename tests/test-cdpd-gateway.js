@@ -18,7 +18,7 @@ const net = require('node:net');
 const { spawn, spawnSync, execFile } = require('node:child_process');
 const WebSocket = require('ws');
 
-const cdpd = require('../src/cdpd');
+const cdpd = require('../src/native/binding').cdpd;
 const { openCdpSocket } = require('../src/cdp-relay');
 const { createChromeCdp } = require('../src/chrome-cdp');
 
@@ -147,7 +147,7 @@ async function until(predicate, timeoutMs = 3000) {
 
 // --- tests ----------------------------------------------------------------
 
-test('the binary and src/cdpd.js agree on paths and protocol', { skip }, () => {
+test('the binary and native/addon/src/cdpd.rs agree on paths and protocol', { skip }, () => {
   const env = gatewayEnv();
   const printed = JSON.parse(spawnSync(BINARY, ['paths'], { env, encoding: 'utf8' }).stdout);
   assert.deepEqual(printed, cdpd.cdpdPaths(env));

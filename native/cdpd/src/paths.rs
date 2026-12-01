@@ -1,4 +1,4 @@
-//! 落盘位置。Node 侧 src/cdpd.js 逐条镜像这些规则，tests/test-cdpd.js 用
+//! 落盘位置。Node 侧 native/addon/src/cdpd.rs 逐条镜像这些规则，tests/test-cdpd.js 用
 //! `multicc-cdpd paths` 校验两边一致 —— 两边说的不是同一个地址时，用户看到的是
 //! 「连不上」而不是「没启动」，很难查。
 //!

@@ -6,7 +6,7 @@
   // account. Such a host has no session terminal yet, so the add-directory
   // dialog opens this panel (FIX_ACTIONS in air-task-settings.js) and hands it
   // a retry callback. Commands run as background jobs on the host
-  // (src/routes/ops-terminal.js) that this panel polls: an install can take
+  // (native/addon/src/ops_terminal.rs) that this panel polls: an install can take
   // minutes, and a panel closed mid-run re-attaches to the job when reopened.
   // Opened with the failure that brought the user here, the panel can also
   // hand it to the AI Assistant's model (src/doctor/environment.js), which

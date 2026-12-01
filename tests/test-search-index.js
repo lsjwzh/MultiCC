@@ -1,8 +1,8 @@
 'use strict';
 
 // The durable message index: the shared tokenizer (native/core/src/search_tokens.rs), the
-// FTS5 store over node:sqlite (src/search/index-store.js) and the chat_history
-// corpus that feeds it (src/search/message-corpus.js).
+// FTS5 store over node:sqlite (native/addon/src/search_index.rs) and the chat_history
+// corpus that feeds it (native/addon/src/message_corpus.rs).
 //
 // What is worth asserting here, beyond "a search returns something":
 //   1. the 2-character Chinese word has no blind spot — it is the whole reason the
@@ -22,10 +22,10 @@ const path = require('node:path');
 const taskSearch = require('../src/native/binding').taskSearch;
 const tokenizeModule = require('../src/native/binding').searchTokenizer;
 const legacyTokens = require('./helpers/legacy-search-tokenize');
-const { createSearchIndex, hashOf, buildSnippet, escapeLike } = require('../src/search/index-store');
+const { createSearchIndex, hashOf, buildSnippet, escapeLike } = require('../src/native/binding').searchIndex;
 const {
   MESSAGE_SCOPE, chunkText, createMessageCorpus, isSearchableSession, messageText, sessionChunkRows,
-} = require('../src/search/message-corpus');
+} = require('../src/native/binding').messageCorpus;
 const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
 const { databaseConstructor } = require('../src/sqlite/driver');
 

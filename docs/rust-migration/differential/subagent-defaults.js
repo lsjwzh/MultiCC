@@ -192,7 +192,7 @@ main({
   name: 'subagent-defaults',
   mount(app, { repo }) {
     const { mountSubagentDefaultsRoutes } = require(path.join(repo, 'tests/helpers/legacy-subagent-defaults-route'));
-    const { planSessions } = require(path.join(repo, 'src/routes/subagent-defaults-host'));
+    const { planSessions } = require(path.join(repo, 'src/native/binding')).subagentDefaultsHost;
     const sessions = sessionMap();
     // Exposed for upstreamSource(): the front door must see the identical
     // projection the retired route computes from the same session objects.

@@ -129,10 +129,10 @@ All entries remain open until the route is served by Rust without a Node handler
 | [src/routes/macos-privacy.js:212](../src/routes/macos-privacy.js#L212) | GET | app | '/api/system/agent-install', agentInstallHandler); |
 | [src/routes/macos-privacy.js:213](../src/routes/macos-privacy.js#L213) | POST | app | '/api/system/agent-install/replace', agentReplaceHandler); |
 | [src/routes/model-catalogs-host.js:141](../src/routes/model-catalogs-host.js#L141) | POST | app | HOST_PATH, (req, res) => { |
-| [src/routes/ops-terminal.js:337](../src/routes/ops-terminal.js#L337) | GET | app | '/api/system/ops-env', envHandler); |
-| [src/routes/ops-terminal.js:338](../src/routes/ops-terminal.js#L338) | GET | app | '/api/system/ops-run', statusHandler); |
-| [src/routes/ops-terminal.js:339](../src/routes/ops-terminal.js#L339) | POST | app | '/api/system/ops-run', startHandler); |
-| [src/routes/ops-terminal.js:340](../src/routes/ops-terminal.js#L340) | POST | app | '/api/system/ops-run/stop', stopHandler); |
+| [native/addon/src/ops_terminal.rs](../native/addon/src/ops_terminal.rs) | GET | app | '/api/system/ops-env', envHandler); |
+| [native/addon/src/ops_terminal.rs](../native/addon/src/ops_terminal.rs) | GET | app | '/api/system/ops-run', statusHandler); |
+| [native/addon/src/ops_terminal.rs](../native/addon/src/ops_terminal.rs) | POST | app | '/api/system/ops-run', startHandler); |
+| [native/addon/src/ops_terminal.rs](../native/addon/src/ops_terminal.rs) | POST | app | '/api/system/ops-run/stop', stopHandler); |
 | [src/routes/orchestration.js:111](../src/routes/orchestration.js#L111) | POST | app | '/api/sessions/:id/scheduled-messages', async (req, res) => { |
 | [src/routes/orchestration.js:136](../src/routes/orchestration.js#L136) | GET | app | '/api/sessions/:id/scheduled-messages', async (req, res) => { |
 | [src/routes/orchestration.js:147](../src/routes/orchestration.js#L147) | DELETE | app | '/api/sessions/:id/scheduled-messages/:messageId', async (req, res) => { |

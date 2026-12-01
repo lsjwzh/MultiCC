@@ -1,7 +1,7 @@
 //! Diversity post-processing for message retrieval: the rule that keeps one long
 //! conversation from occupying an injection budget.
 //!
-//! The search backend (`src/search/index-store.js`) ranks chunks with FTS5 `bm25()`,
+//! The search backend (`native/addon/src/search_index.rs`) ranks chunks with FTS5 `bm25()`,
 //! which returns a *negative* number on purpose: more relevant documents are more
 //! negative, so `ORDER BY rank ASC` is "best first". The store flips the sign before
 //! handing rows to callers (`score = -rank`), so **`score` here is the flipped value
@@ -18,7 +18,7 @@
 //!    which is what a test can assert on an all-equal input.
 //! 2. Across sessions, a `contentHash` already kept is folded into the more relevant
 //!    one and dropped. A duplicate inside one session is kept: the corpus already
-//!    deduplicates chunks within a session (see `message-corpus.js`), and this rule
+//!    deduplicates chunks within a session (see `native/addon/src/message_corpus.rs`), and this rule
 //!    exists for the same paragraph being quoted in several conversations.
 //! 3. A single session contributes at most `perRefQuota` chunks to the first pass.
 //!    The rest go to a backfill pool, in the same relevance order, used only while
@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn a_duplicate_inside_one_session_is_not_folded() {
-        // `message-corpus.js` already deduplicates within a session; folding here
+        // `native/addon/src/message_corpus.rs` already deduplicates within a session; folding here
         // would silently drop a legitimate second chunk of the same session.
         let candidates = vec![
             candidate("a", "same", 9.0, 0.0),

@@ -211,8 +211,8 @@
           "anchor": "agentBin = process.env.MULTICC_AGENT_BIN || path.join(require('node:os').homedir(), '.multicc', 'bin', 'multicc-agent') } = {}) {"
         },
         {
-          "file": "src/routes/macos-privacy.js",
-          "anchor": "agentBin = process.env.MULTICC_AGENT_BIN || path.join(homedir(), '.multicc', 'bin', 'multicc-agent'),"
+          "file": "src/native/management-ports.js",
+          "anchor": "get agentBin() { return process.env.MULTICC_AGENT_BIN || require('node:path').join(require('node:os').homedir(), '.multicc', 'bin', 'multicc-agent'); },"
         },
         {
           "file": "scripts/remote-screen-probe.js",
@@ -241,11 +241,11 @@
       "classification": "external-owner",
       "owner": "multicc-cdpd CDP gateway (native/cdpd)",
       "rationale": "One gateway per user machine holds the approved Chrome DevTools connections and outlives any MultiCC checkout or data dir (several installs share it, so Chrome asks once). Its directory holds the IPC socket, the single-instance lock, a size-capped metadata-only log and endpoint.json (WebSocket endpoint token); MULTICC_CDP_DIR / MULTICC_CDP_SOCK override it.",
-      "migrationStrategy": "Paths are mirrored byte-for-byte in src/cdpd.js and native/cdpd/src/paths.rs (tests/test-cdpd-gateway.js compares them). If the default moves, keep answering on the old socket for one release or have src/cdpd.js retire the old daemon via op:shutdown before starting the new one; nothing in the directory needs migrating (all of it is recreated on start).",
+      "migrationStrategy": "Paths are mirrored byte-for-byte in native/addon/src/cdpd.rs and native/cdpd/src/paths.rs (tests/test-cdpd-gateway.js compares them). If the default moves, keep answering on the old socket for one release or have native/addon/src/cdpd.rs retire the old daemon via op:shutdown before starting the new one; nothing in the directory needs migrating (all of it is recreated on start).",
       "sources": [
         {
-          "file": "src/cdpd.js",
-          "anchor": "const dir = env.MULTICC_CDP_DIR || join(base, '.multicc', 'cdpd');"
+          "file": "native/addon/src/cdpd.rs",
+          "anchor": "let dir = e.get(c\"MULTICC_CDP_DIR\")?;"
         },
         {
           "file": "native/cdpd/src/paths.rs",
@@ -261,8 +261,8 @@
       "migrationStrategy": "Keep the write private (0700 directory, 0600 file) and idempotent; if the agent root ever moves, copy power-settings.json forward together with the agent's other config and keep a read-only fallback for one release rather than relocating this file alone.",
       "sources": [
         {
-          "file": "src/routes/host-power.js",
-          "anchor": "function createPowerPreferences({ dir = process.env.MULTICC_AGENT_DIR || path.join(os.homedir(), '.multicc', 'agent') } = {}) {"
+          "file": "src/native/binding.js",
+          "anchor": "const createPowerPreferences = ({ dir = process.env.MULTICC_AGENT_DIR || path.join(require('node:os').homedir(), '.multicc', 'agent') } = {}) =>"
         },
         {
           "file": "native/addon/src/host_power_services.rs",
@@ -771,6 +771,27 @@
         {
           "file": "native/addon/src/event_push_ports/channels.rs",
           "anchor": "c\"writeJson\""
+        }
+      ]
+    },
+    {
+      "id": "ops-terminal-user-commands",
+      "classification": "external-owner",
+      "owner": "Rust ops terminal / user-selected shell commands",
+      "rationale": "Authenticated repair commands run in the account home and can update external package-manager state or global Git config. Job output and metadata remain memory-only; this module creates no durable MultiCC store.",
+      "migrationStrategy": "Preserve HOME then USERPROFILE cwd and the existing account identity. Node only holds child streams and process-group cancellation until Rust supervision owns those handles; package managers and Git retain ownership of their files.",
+      "sources": [
+        {
+          "file": "src/native/ops-process-ports.js",
+          "anchor": "return process.env.HOME || process.env.USERPROFILE || undefined;"
+        },
+        {
+          "file": "native/addon/src/ops_terminal/probe.rs",
+          "anchor": "git config --global user.name"
+        },
+        {
+          "file": "native/addon/src/ops_terminal.rs",
+          "anchor": "get(c\"start\")?"
         }
       ]
     }

@@ -25,7 +25,7 @@ const json = value => ({ headers: { 'content-type': 'application/json' }, body: 
 test('安装完成但 Git 不可用时引导重开，检测成功后才能重试添加项目', async t => {
   if (!findChromeBinary()) return t.skip('需要浏览器');
   const publicDir = path.resolve(__dirname, '../public');
-  const command = require('../src/routes/ops-terminal').GIT_INSTALL_COMMANDS.winget;
+  const command = require('../src/native/binding').opsTerminal.GIT_INSTALL_COMMANDS.winget;
   let platform = 'win32', available = false, probeFails = false, job = null;
   const routes = {
     '/': { headers: { 'content-type': 'text/html; charset=utf-8' }, body: `<!doctype html><html lang="zh"><head>

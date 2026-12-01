@@ -25,7 +25,7 @@ const {
   DEFAULT_HITS,
 } = require('../src/native/binding').searchRuntime;
 const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
-const { createSliceRunner } = require('../src/search/slice-runner');
+const { createSliceRunner } = require('../src/native/binding').searchSlice;
 
 const { rerankSearchHits: rerank } = require('../src/native/binding');
 
@@ -604,5 +604,46 @@ test('slice runner propagates timer and step accessor errors and removes the cur
     tick();
     assert.deepEqual(calls, [1, 2]);
     assert.equal(r.pending(), 0);
+  }
+});
+
+test('slice factory is Rust owned and preserves option access and clock failures', () => {
+  const binding = fs.readFileSync(path.join(__dirname, '../src/native/binding.js'), 'utf8');
+  assert.equal(fs.existsSync(path.join(__dirname, '../src/search/slice-runner.js')), false);
+  assert.match(binding, /getNative\(\)\.searchSliceApi\(/);
+  assert.doesNotMatch(binding, /require\(['"]\.\.\/search\/slice-runner['"]\)/);
+  const api = require('../src/native/binding').searchSlice;
+  assert.deepEqual([api.DEFAULT_SLICE_MS, api.DEFAULT_DUTY, api.MAX_PAUSE_MS], [8, 0.1, 500]);
+  const old = require('./helpers/legacy-slice-runner').createSliceRunner;
+  function trace(factory, bigint) {
+    const reads = [], timers = [];
+    let clock = 0;
+    const options = new Proxy({
+      now: () => bigint ? BigInt(clock++) : clock++,
+      defer: fn => timers.push(fn), sliceMs: 1, duty: 0.1,
+    }, { get(o, key) { reads.push(key); return o[key]; } });
+    const runner = factory(options);
+    assert.equal(Object.isFrozen(runner), true);
+    const jobOptions = new Proxy({}, { get(o, key) { reads.push(key); return o[key]; } });
+    const gen = { next() { return { done: false }; } };
+    const job = runner.enqueue(gen, jobOptions);
+    assert.equal(job.gen, gen);
+    let error;
+    try { timers.shift()(); } catch (e) { error = e.name; }
+    return { reads, error, stats: runner.stats(), pending: timers.length };
+  }
+  for (const bigint of [false, true]) assert.deepEqual(trace(createSliceRunner, bigint), trace(old, bigint));
+  for (const factory of [createSliceRunner, old]) {
+    const descriptor = Object.getOwnPropertyDescriptor(Date, 'now');
+    try {
+      Object.defineProperty(Date, 'now', { configurable: true, get() { throw new Error('unexpected default clock lookup'); } });
+      assert.equal(factory({ now: () => 1 }).pending(), 0);
+    } finally {
+      Object.defineProperty(Date, 'now', descriptor);
+    }
+    assert.throws(() => factory(null), TypeError);
+    const runner = factory({ defer() {} });
+    assert.throws(() => runner.enqueue(null, null), TypeError);
+    assert.equal(runner.pending(), 0);
   }
 });

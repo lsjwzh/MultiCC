@@ -1,6 +1,7 @@
 //! Cooperative, single-threaded generator scheduler. The owner object keeps
 //! jobs and callbacks visible to V8's cycle collector. No Rust borrow across a
 //! callback is exclusive: a generator can enqueue, stop or clear its own queue.
+use crate::host_api::{default_object, num, undef, with_default};
 use crate::{
     host_methods::{call, function},
     js_live::{fields, LiveValue as L},
@@ -100,7 +101,10 @@ pub fn search_slice_runner(
     slice_ms: f64,
     duty: f64,
 ) -> Result<sys::napi_value> {
-    let owner = L::new(&env, host);
+    Ok(create_state(L::new(&env, host), slice_ms, duty)?.raw())
+}
+
+fn create_state(owner: L<'_>, slice_ms: f64, duty: f64) -> Result<L<'_>> {
     owner.set(c"queue", owner.from_value(&V::Array(vec![]))?)?;
     let schedule = Rc::new(Schedule {
         budget: fallback(slice_ms, 8.0).max(1.0),
@@ -175,6 +179,125 @@ pub fn search_slice_runner(
             ("stop", stop),
             ("pending", pending),
             ("stats", stats),
+        ],
+    )?)
+}
+
+// Public construction stays with the scheduler. Host ports only implement V8
+// numeric operators (including BigInt and thrown coercions) and Node timers.
+fn create<'a>(ports: L<'a>, options: L<'a>) -> Result<L<'a>> {
+    let options = default_object(options)?;
+    let now = options.get(c"now")?;
+    let now = if now.undefined()? {
+        ports.global()?.get(c"Date")?.get(c"now")?
+    } else {
+        now
+    };
+    let defer = with_default(options.get(c"defer")?, ports.get(c"defer")?)?;
+    let slice_ms = with_default(options.get(c"sliceMs")?, num(ports, 8.)?)?;
+    let duty = with_default(options.get(c"duty")?, num(ports, 0.1)?)?;
+    let number = ports.global()?.get(c"Number")?;
+    let budget = number.call_plain(&[slice_ms])?.number()?;
+    let share = number.call_plain(&[duty])?.number()?;
+    let owner = fields(
+        ports,
+        &[("clock", now), ("dispatch", defer), ("ports", ports)],
+    )?;
+    for (key, value) in [
+        (
+            c"now",
+            function(owner, "now", 0, 0, |o, _| o.get(c"clock")?.call_plain(&[]))?,
+        ),
+        (
+            c"defer",
+            function(owner, "defer", 2, 2, |o, a| {
+                o.get(c"dispatch")?.call_plain(a)
+            })?,
+        ),
+        (
+            c"next",
+            function(owner, "next", 1, 1, |_, a| {
+                call(a[0].get(c"gen")?, c"next", &[])
+            })?,
+        ),
+        (
+            c"done",
+            function(owner, "done", 1, 1, |_, a| a[0].get(c"done"))?,
+        ),
+        (
+            c"failed",
+            function(owner, "failed", 2, 2, |_, a| {
+                call(a[0], c"onError", &[a[1]])
+            })?,
+        ),
+        (
+            c"complete",
+            function(owner, "complete", 2, 2, |_, a| {
+                // Resolve the callback before the value accessor, as in job.onDone(step.value).
+                let callback = a[0].get(c"onDone")?;
+                callback.call(a[0], &[a[1].get(c"value")?])
+            })?,
+        ),
+        (
+            c"expired",
+            function(owner, "expired", 2, 2, |o, a| {
+                let current = o.get(c"clock")?.call_plain(&[])?;
+                call(o.get(c"ports")?, c"expired", &[current, a[0], a[1]])
+            })?,
+        ),
+        (
+            c"elapsed",
+            function(owner, "elapsed", 1, 1, |o, a| {
+                let current = o.get(c"clock")?.call_plain(&[])?;
+                call(o.get(c"ports")?, c"elapsed", &[current, a[0]])
+            })?,
+        ),
+        (c"numericWork", ports.get(c"numericWork")?),
+    ] {
+        owner.set(key, value)?;
+    }
+    let api = create_state(owner, budget, share)?;
+    let enqueue = api.get(c"enqueue")?;
+    api.set(
+        c"enqueue",
+        function(enqueue, "enqueue", 1, 2, |enqueue, a| {
+            let options = default_object(a[1])?;
+            let front = with_default(options.get(c"front")?, enqueue.from_value(&V::Bool(false))?)?;
+            let done = options.get(c"onDone")?;
+            let done = if done.undefined()? {
+                function(enqueue, "onDone", 0, 0, |o, _| undef(o))?
+            } else {
+                done
+            };
+            let error = options.get(c"onError")?;
+            let error = if error.undefined()? {
+                function(enqueue, "onError", 0, 0, |o, _| undef(o))?
+            } else {
+                error
+            };
+            let job = fields(
+                enqueue,
+                &[("gen", a[0]), ("onDone", done), ("onError", error)],
+            )?;
+            enqueue.call_plain(&[job, front])
+        })?,
+    )?;
+    call(ports.global()?.get(c"Object")?, c"freeze", &[api])
+}
+
+#[napi]
+pub fn search_slice_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(fields(
+        p,
+        &[
+            (
+                "createSliceRunner",
+                function(p, "createSliceRunner", 0, 1, |p, a| create(p, a[0]))?,
+            ),
+            ("DEFAULT_SLICE_MS", num(p, 8.)?),
+            ("DEFAULT_DUTY", num(p, 0.1)?),
+            ("MAX_PAUSE_MS", num(p, 500.)?),
         ],
     )?
     .raw())

@@ -351,10 +351,11 @@ const NO_TOOLS = 'Command failed: git init\n'
 
     // xcode-select is safe to probe. A real Git may be version-checked, but the
     // macOS /usr/bin/git shim must be rejected before any version probe.
-    const route = read('src/routes/developer-tools.js');
-    ok(/'xcode-select'/.test(route) && /'--install'/.test(route),
+    const route = read('native/addon/src/developer_tools.rs');
+    const compactRoute = route.replace(/\s+/g, '');
+    ok(compactRoute.includes('command(s,"xcode-select",&["--install"],20000.0)'),
       'wiring: the route runs xcode-select --install');
-    ok(/platform === 'darwin' && gitPath === CLT_SHIM_PATH\) return false/.test(route),
+    ok(compactRoute.includes('if!path.truthy()?||(mac(s)?&&path.is_string("/usr/bin/git")?){returnflag(s,false);}version(s,path)'),
       'wiring: the macOS git shim is rejected before a version probe');
     ok(/\/api\/system\/developer-tools\/install/.test(route)
       && read('native/addon/src/host_ops_host.rs').replace(/\s+/g, '').includes('(c"createDeveloperToolsRoutes",c"developerTools")')

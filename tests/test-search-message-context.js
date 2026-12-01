@@ -17,8 +17,8 @@ const path = require('node:path');
 
 const {
   MESSAGE_SCOPE, messageTaskId, messageTime, sessionChunkRows,
-} = require('../src/search/message-corpus');
-const { createSearchIndex, SCHEMA_VERSION } = require('../src/search/index-store');
+} = require('../src/native/binding').messageCorpus;
+const { createSearchIndex, SCHEMA_VERSION } = require('../src/native/binding').searchIndex;
 const { createSearchRuntime } = require('../src/native/binding').searchRuntime;
 const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
 const { createTaskSearchRoutes } = require('../src/native/binding').taskSearchRoutes;
@@ -198,7 +198,7 @@ function corpusFixture({ sessions, dirs = {}, messages }) {
 }
 
 function createMessageCorpusFor(index, history, dirMap) {
-  const { createMessageCorpus } = require('../src/search/message-corpus');
+  const { createMessageCorpus } = require('../src/native/binding').messageCorpus;
   return createMessageCorpus({
     index, history, logger,
     resolveDirId: sessionId => dirMap[sessionId] || '',

@@ -187,7 +187,7 @@ design*）。「一个动作一个进程、一个进程一条连接」的脚本�
 **不记帧内容**——里面有 cookie；1MB 轮转）、`endpoint.json`（WebSocket 入口，0600）。
 `MULTICC_CDP_DIR` 改目录，`MULTICC_CDP_SOCK` 单独改 socket / 管道名。刻意不跟随
 `XDG_RUNTIME_DIR`：launchd/systemd 拉起的服务端和终端里的脚本环境不同，地址却必须相同。
-`src/cdpd.js` 与 `native/cdpd/src/paths.rs` 逐条镜像，`multicc-cdpd paths` 可对照。
+`native/addon/src/cdpd.rs` 与 `native/cdpd/src/paths.rs` 逐条镜像，`multicc-cdpd paths` 可对照。
 
 #### 核心不变量：调用方断开 ≡ 它自己的 WebSocket 断开
 
@@ -278,7 +278,7 @@ multicc-cdpd shutdown [--force]
 #### 生命周期与服务端接入
 
 - 不是服务端的子进程（服务端重启不该让用户再点一次允许）。服务端启动时
-  `src/cdpd.js` 的 `ensure()` detached 拉起；之后每个进程第一次用网关前再 `ensure()`
+  `native/addon/src/cdpd.rs` 的 `ensure()` detached 拉起；之后每个进程第一次用网关前再 `ensure()`
   一次，因为网关**无上游且无连接满 1 小时会自己退出**（`MULTICC_CDP_IDLE_EXIT_SECS`，
   0 = 不退出）——有上游时永不退出。
 - 「在跑」的判据是 ping 得通，不是 socket 文件存在（被 SIGKILL 后文件会留下；

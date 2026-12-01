@@ -308,7 +308,7 @@ test('server mounts the host port and retains no inline host read GETs', () => {
 
 test('power service preserves async boundaries, service getter order and status identity', async () => {
   const frozen = require('./helpers/frozen-file-batch18/host-power-services');
-  const current = require('../src/routes/host-power');
+  const current = require('../src/native/binding').hostPower;
   async function observe(api, spec) {
     const calls = [];
     const sentinel = new Error('fixture failure');

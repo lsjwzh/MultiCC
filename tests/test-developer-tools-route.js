@@ -9,7 +9,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
 const { EventEmitter } = require('node:events');
-const { createDeveloperToolsRoutes: createRoutes } = require('../src/routes/developer-tools');
+const { createDeveloperToolsRoutes: createRoutes } = require('../src/native/binding').developerTools;
 
 // The portable git lives in ~/.multicc/git on a real machine; every test gets an
 // in-memory stand-in so the developer's own install never leaks into a result.
@@ -297,4 +297,21 @@ test('the portable git is a macOS remedy only', async () => {
   assert.equal(res.statusCode, 400);
   assert.equal(res.body.code, 'NOT_APPLICABLE');
   assert.equal(spawned.length, 0);
+});
+
+
+test('mount keeps the original handlers even if the public handler property changes', () => {
+  const legacy = require('./helpers/frozen-batch32/developer-tools').createDeveloperToolsRoutes;
+  for (const create of [legacy, createRoutes]) {
+    const routes = create({ platform: 'linux', portableGit: fakePortableGit(), log: silent });
+    const original = routes.statusHandler;
+    routes.statusHandler = () => { throw new Error('replaced public property'); };
+    const mounted = new Map();
+    routes.mountRoutes({
+      get(path, handler) { mounted.set('GET ' + path, handler); },
+      post(path, handler) { mounted.set('POST ' + path, handler); },
+    });
+    assert.strictEqual(mounted.get('GET /api/system/developer-tools'), original);
+    assert.equal(mounted.size, 4);
+  }
 });

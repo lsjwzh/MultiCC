@@ -704,9 +704,9 @@ test('server is a thin runtime consumer and keeps CC-Switch import read-only', (
     'utf8',
   );
   const providersHost = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'routes', 'providers-host.js'),
+    path.join(__dirname, '..', 'native', 'addon', 'src', 'providers_host_routes.rs'),
     'utf8',
-  );
+  ) + fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'providers_host_routes', 'mutations.rs'), 'utf8');
   assert.equal(/require\(['"]cli-provider-router['"]\)/.test(server), false);
   assert.match(server, /providerRouterRuntime\.mountProtocolProxies/);
   assert.match(server, /onShadowDiff: getNative\(\)\.createProviderShadowRecorder\(metrics, logger\)/);
@@ -725,9 +725,9 @@ test('server is a thin runtime consumer and keeps CC-Switch import read-only', (
   assert.match(server, /providerRoutes\.mountManagementRoutes\(app\)/);
   assert.ok(server.indexOf('mountTokenUsageHostRoute(app, {')
     < server.indexOf('providerRoutes.mountManagementRoutes(app)'));
-  assert.match(providersHost, /providers\.importFromCcSwitch\(\)/);
-  assert.match(providersHost, /detachProviderReferences\(/);
-  assert.match(providersHost, /deleteProvider\(appType, providerId\)/);
+  assert.match(providersHost, /call\(providers\(s\)\?, c"importFromCcSwitch", &\[\]\)/);
+  assert.match(providersHost, /call\(ports\(s\)\?, c"detachProviderReferences", &\[options\]\)/);
+  assert.match(providersHost, /call\(\s*providers\(s\)\?,\s*c"deleteProvider",/);
   assert.equal(/res\.status\(409\)/.test(providerRoutes), false);
   for (const source of [server, providerRoutes, providersHost]) {
     assert.equal(/providerRouterRuntime\.[A-Za-z]*(?:takeover|restore)/i.test(source), false);

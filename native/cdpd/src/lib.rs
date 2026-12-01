@@ -25,7 +25,7 @@ pub mod router;
 pub mod upstream;
 pub mod wire;
 
-/// 本地协议版本。不兼容的改动才加一；Node 侧（src/cdpd.js）据此决定是否换掉旧进程。
+/// 本地协议版本。不兼容的改动才加一；Node 侧（native/addon/src/cdpd.rs）据此决定是否换掉旧进程。
 pub const PROTOCOL_VERSION: u32 = 2;
 
 pub fn version_line() -> String {

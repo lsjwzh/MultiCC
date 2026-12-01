@@ -10,7 +10,7 @@
 // answer is exactly the retired implementation, not a re-derivation.
 //
 // Rust side: the release multicc-gateway plus a stub Node child that mounts the
-// real host port (src/routes/providers-host.js) with the same fake store. The
+// real host port (native/addon/src/providers_host_routes.rs) with the same fake store. The
 // front door's `valid_provider_id` must reach that store only through the
 // `normalizeId` / `providerSummary` host operations.
 //
@@ -205,7 +205,7 @@ const world = createWorld({
   traceFile: process.env.VPD_DIFF_RUST_TRACE,
   defaultsFile: path.join(process.env.VPD_DIFF_WORK, 'rust-defaults.json'),
 });
-const { mountProvidersHostRoute } = require(path.join(REPO, 'src/routes/providers-host'));
+const { mountProvidersHostRoute } = require(path.join(REPO, 'src/native/binding')).providersHostRoutes;
 const app = express();
 app.use(express.json({ limit: '50mb' }));
 app.use((req, res, next) => {

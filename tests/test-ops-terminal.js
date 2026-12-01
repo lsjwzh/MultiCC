@@ -15,7 +15,7 @@ const {
   startShell,
   MAX_COMMAND_LENGTH,
   MAX_OUTPUT_CHARS,
-} = require('../src/routes/ops-terminal');
+} = require('../src/native/binding').opsTerminal;
 const { dirReasonFix } = require('../src/native/binding').directories;
 
 const ok = (out = '') => ({ code: 0, stdout: out });

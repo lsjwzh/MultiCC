@@ -5,7 +5,7 @@
 // 前门独占（native/gateway/src/app/subagent_defaults.rs，逐字节对比在
 // docs/rust-migration/differential/subagent-defaults.js）。这里覆盖 Node 侧剩下的两层：
 //
-//   1. 宿主端口（src/routes/subagent-defaults-host.js）：前门回调时读到的会话表投影、
+//   1. 宿主端口（native/addon/src/subagent_defaults_host.rs）：前门回调时读到的会话表投影、
 //      provider 事实、默认值落盘（含进程内对象身份）与逐会话 PATCH 预览/执行。
 //      规则、校验、计数与错误映射都不在这里，改由 Rust 集成测试覆盖。
 //   2. providers.js 接线：provider-defaults.json 的落盘、catalog 事实里的
@@ -15,8 +15,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { mountSubagentDefaultsHostRoute, HOST_PATH } = require('../src/routes/subagent-defaults-host');
-const { HOST_PATH: PROVIDERS_HOST_PATH } = require('../src/routes/providers-host');
+const { mountSubagentDefaultsHostRoute, HOST_PATH } = require('../src/native/binding').subagentDefaultsHost;
+const { HOST_PATH: PROVIDERS_HOST_PATH } = require('../src/native/binding').providersHostRoutes;
 const { createProviderRoutes } = require('../src/native/binding').providerManagement;
 const createSessionRecordFactory = deps => require('../src/native/binding').getNative().sessionCreateRecordFactory(deps, require('node:path'));
 const { isResidentSession } = require('../src/cli/cli-capability');
@@ -655,5 +655,61 @@ test('Rust subagent and fork-configuration match frozen legacy oracles across fu
   for (const rec of forkRecords) {
     assert.deepEqual(rustFork.forkConfiguration(rec, forkDeps), legacyFork.forkConfiguration(rec, forkDeps));
     assert.deepEqual(getNative().sessionForkConfiguration(rec, forkDeps), legacyFork.forkConfiguration(rec, forkDeps));
+  }
+});
+
+test('subagent host native owner matches independent frozen synchronous protocol', () => {
+  const fs = require('node:fs');
+  const current = require('../src/native/binding').subagentDefaultsHost;
+  const legacy = require('./helpers/frozen-batch32/subagent-defaults-host');
+  assert.equal(fs.existsSync(require('node:path').join(__dirname, '../src/routes/subagent-defaults-host.js')), false);
+  for (const sessions of [undefined, {}, [], [null, 1, {}, { id: 7, label: 'label', cli: 'claude' }],
+    new Map([['a', { id: 'a', cli: 'codex', pendingConfiguration: { cli: 'claude', profile: { subagent: null } } }]])]) {
+    const actual = current.planSessions(sessions);
+    const expected = legacy.planSessions(sessions);
+    assert.deepEqual(actual, expected);
+    assert.equal(JSON.stringify(actual), JSON.stringify(expected));
+  }
+  function run(api, mode) {
+    const app = createApp(), events = [], defaults = { claude: 'main' };
+    const options = {
+      providerDefaults: defaults, sessions: [{ id: 'a', cli: 'claude' }], isLocal: () => mode !== 'remote',
+      validProviderId() { if (mode === 'factsThrow') throw Error('invalid'); return { ok: true }; },
+      providers: {
+        codexProviderProxyable() { if (mode === 'factsThrow') throw Error('proxy'); return true; },
+        getProvider() { if (mode === 'factsThrow') throw Error('lookup'); return { isOfficial: true }; },
+      },
+      persistDefaults(next) { events.push(['persist', { ...next }]); if (mode === 'persistThrow') throw Error('disk full'); return Promise.resolve(); },
+      applySessionPatch(id, body) {
+        events.push(['apply', id, body]);
+        if (mode === 'patchThrow') throw Error(SENSITIVE);
+        if (mode === 'patchPromise') return Promise.resolve({ status: 200 });
+        if (mode === 'patchNull') return null;
+        return { status: mode === 'patchReject' ? 409 : 200, body: { error: SENSITIVE, deferred: true } };
+      },
+    };
+    if (mode === 'preview') options.previewSessionPatch = (id, body) => {
+      events.push(['preview', id, body]); return { status: 200, body: { deferred: true } };
+    };
+    assert.equal(api.mountSubagentDefaultsHostRoute(app, options), undefined);
+    const handler = app.routes.get('POST ' + api.HOST_PATH), replies = [];
+    for (const body of [undefined, [], { op: 'state' }, { op: 'facts', family: 'codex', providerId: 'x' },
+      { op: 'facts', family: 'claude' }, { op: 'persist', defaults: { claude: CLAUDE_ROUTE } },
+      { op: 'state' }, { op: 'patch' }, { op: 'patch', sessionId: 'a', subagent: CLAUDE_ROUTE },
+      { op: 'patch', sessionId: 'a', subagent: [], dryRun: true }, { op: 'unknown' }]) {
+      const res = createResponse();
+      assert.equal(handler({ body }, res), res, 'handler stays synchronous and returns the Express response');
+      replies.push({ status: res.statusCode, body: res.body });
+    }
+    assert.equal(options.providerDefaults, defaults);
+    return { replies, events, defaults };
+  }
+  for (const mode of ['normal', 'remote', 'factsThrow', 'persistThrow', 'patchThrow', 'patchPromise', 'patchNull', 'patchReject', 'preview']) {
+    assert.deepEqual(run(current, mode), run(legacy, mode), mode);
+  }
+  for (const args of [[], [{}], [createApp()], [createApp(), {}], [createApp(), { providerDefaults: {} }]]) {
+    let expected;
+    try { legacy.mountSubagentDefaultsHostRoute(...args); } catch (error) { expected = error; }
+    assert.throws(() => current.mountSubagentDefaultsHostRoute(...args), { name: expected.name, message: expected.message });
   }
 });

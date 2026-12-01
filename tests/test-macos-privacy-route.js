@@ -6,7 +6,7 @@
 // grant that does nothing).
 const { test } = require('node:test');
 const assert = require('node:assert');
-const { createMacosPrivacyRoutes, FULL_DISK_ACCESS_URL, AGENT_PERMISSION_URLS } = require('../src/routes/macos-privacy');
+const { createMacosPrivacyRoutes, FULL_DISK_ACCESS_URL, AGENT_PERMISSION_URLS } = require('../src/native/binding').macosPrivacy;
 
 const silent = { log() {}, warn() {}, error() {} };
 
@@ -110,6 +110,20 @@ test('Agent permissions whitelist grants and mark legacy Esc status as unknown',
     accessibility: false, screenRecording: true, listenAccess: null, escMonitorEnabled: null });
   assert.equal(res.headers['Cache-Control'], 'no-store');
   assert.deepEqual(run.calls, [['/agent', 'status']]);
+});
+
+test('permission replies read the peer address once before including the local app path', async () => {
+  let reads = 0;
+  const req = { socket: { get remoteAddress() { reads++; return '127.0.0.1'; } } };
+  const routes = createMacosPrivacyRoutes({
+    platform: 'darwin', run: fakeRun({ error: new Error('offline') }),
+    resolveAgentApp: () => '/fixture/Agent.app',
+  });
+  const res = fakeRes();
+  await routes.agentPermissionsHandler(req, res);
+  assert.equal(reads, 1);
+  assert.equal(res.body.local, true);
+  assert.equal(res.body.agentApp, '/fixture/Agent.app');
 });
 
 test('Esc status uses enabled taps, independently of the input monitoring grant', async () => {
@@ -316,4 +330,98 @@ test('shared Agent install state: read-only status, and replace only in a same-b
   await make('darwin').agentReplaceHandler(local, res);
   assert.strictEqual(res.statusCode, 200);
   assert.deepStrictEqual(ensured, [{ replace: true }]);
+});
+
+// Batch 32 oracle is an independent frozen implementation, never a production
+// dependency. Keep this differential in the existing test:state/tier entry.
+test('native privacy owner matches frozen replies, process options, mounts and failure recovery', async () => {
+  const legacy = require('./helpers/frozen-batch32/macos-privacy');
+  assert.equal(FULL_DISK_ACCESS_URL, legacy.FULL_DISK_ACCESS_URL);
+  assert.deepStrictEqual(AGENT_PERMISSION_URLS, legacy.AGENT_PERMISSION_URLS);
+  assert.ok(Object.isFrozen(AGENT_PERMISSION_URLS));
+  const local = { socket: { remoteAddress: '::ffff:127.0.0.1' } };
+  async function scenario(create, spec) {
+    const calls = [], delays = [], warnings = [], replacements = [];
+    let probes = 0, launches = 0;
+    const routes = create({
+      platform: spec.platform || 'darwin', agentBin: '/injected-agent', uid: spec.uid === undefined ? 501 : spec.uid,
+      resolveAgentApp: () => '/Identity.app',
+      permissionTargets: targets(spec.targets),
+      delay: async ms => { delays.push(ms); if (spec.delayFails) throw new Error('delay rejected'); },
+      log: { warn: text => warnings.push(text) },
+      agentProvisioner: () => ({
+        inspect() { if (spec.inspectFails) throw new Error('inspection failed'); return { installed: { build: 2 } }; },
+        plan: () => ({ reason: spec.reason || 'other-owner' }), getStatus: () => false,
+        ensure: async value => { replacements.push(value); if (spec.ensureFails) throw new Error('ensure rejected'); return { ok: spec.replaceOk ?? true, detail: 'kept' }; },
+      }),
+      run(file, argv, options, cb) {
+        calls.push({ file, argv, options });
+        if (spec.runThrows) throw new Error('run threw');
+        if (file === '/bin/launchctl') {
+          launches++;
+          return setImmediate(() => cb(spec.launchFails && launches === 1 ? new Error('launch failed') : null));
+        }
+        if (argv[0] === 'status') {
+          probes++;
+          return cb(null, probes <= (spec.notReady || 0) ? 'invalid' : (spec.stdout ?? '{"ok":true,"accessibility":false,"screenRecording":true}'));
+        }
+        if (argv[0] === 'call') return cb(null, spec.requestReply ?? '{"ok":true}');
+        cb(spec.openFails ? new Error('open failed') : null, '', spec.openFails ? 'stderr detail' : '');
+      },
+    });
+    const mounts = [];
+    const app = Object.fromEntries(['get', 'post'].map(method => [method, (url, fn) => mounts.push([method, url, Object.keys(routes).find(key => routes[key] === fn)])]));
+    assert.equal(routes.mountRoutes(app), undefined);
+    const invoke = async () => {
+      const res = fakeRes();
+      let result;
+      try {
+        result = routes[spec.handler]({ ...(spec.remote ? { socket: { remoteAddress: '10.0.0.2' } } : local), body: { permission: spec.permission } }, res);
+      } catch (error) { return { error: error.message, synchronous: true }; }
+      const promise = Boolean(result && typeof result.then === 'function');
+      assert.equal(promise, spec.handler !== 'agentInstallHandler');
+      let value;
+      try { value = await result; } catch (error) { return { error: error.message, synchronous: false }; }
+      assert.equal(value, res);
+      return { status: res.statusCode, body: JSON.stringify(res.body), headers: res.headers, promise };
+    };
+    const replies = spec.concurrent ? await Promise.all([invoke(), invoke()]) : [await invoke()];
+    if (spec.repeat) replies.push(await invoke());
+    return { replies, calls, delays, warnings, replacements, mounts };
+  }
+  const cases = [
+    ...['targetHandler', 'openHandler', 'agentPermissionsHandler', 'openAgentPermissionHandler', 'restartAgentPermissionHandler', 'agentInstallHandler', 'agentReplaceHandler'].flatMap(handler => [
+      { handler }, { handler, platform: 'linux' }, { handler, remote: true },
+    ]),
+    ...['accessibility', 'screenRecording', 'listenAccess', 'toString', '__proto__', null, ['listenAccess']].map(permission => ({ handler: 'openAgentPermissionHandler', permission })),
+    ...[-1, 1.5, '501', null].map(uid => ({ handler: 'restartAgentPermissionHandler', uid })),
+    { handler: 'restartAgentPermissionHandler', concurrent: true, notReady: 2, repeat: true },
+    { handler: 'restartAgentPermissionHandler', launchFails: true, repeat: true },
+    { handler: 'restartAgentPermissionHandler', notReady: 100, repeat: true },
+    { handler: 'restartAgentPermissionHandler', notReady: 100, delayFails: true, repeat: true },
+    { handler: 'restartAgentPermissionHandler', runThrows: true, repeat: true },
+    { handler: 'openHandler', openFails: true },
+    { handler: 'openAgentPermissionHandler', permission: 'screenRecording', openFails: true },
+    { handler: 'openAgentPermissionHandler', permission: 'accessibility', requestReply: 'bad' },
+    { handler: 'agentInstallHandler', inspectFails: true },
+    { handler: 'agentReplaceHandler', reason: 'newer-installed' },
+    { handler: 'agentReplaceHandler', replaceOk: false },
+    { handler: 'agentReplaceHandler', ensureFails: true },
+    { handler: 'targetHandler', targets: { service: true, appBundle: '/Other.app', translocated: true } },
+    ...['null', '{}', 'bad', '{"ok":true,"accessibility":true,"screenRecording":false,"listenAccess":"true","escTaps":{"hid":{"enabled":false}}}'].map(stdout => ({ handler: 'agentPermissionsHandler', stdout })),
+  ];
+  for (const spec of cases) assert.deepStrictEqual(await scenario(createMacosPrivacyRoutes, spec), await scenario(legacy.createMacosPrivacyRoutes, spec), JSON.stringify(spec));
+});
+
+test('privacy production route is native-owned and the retired module is absent', () => {
+  const fs = require('node:fs'), path = require('node:path');
+  const root = path.join(__dirname, '..');
+  assert.equal(fs.existsSync(path.join(root, 'src/routes/macos-privacy.js')), false);
+  const source = fs.readFileSync(path.join(root, 'native/addon/src/macos_privacy.rs'), 'utf8');
+  assert.match(source, /pub fn macos_privacy_api/);
+  assert.match(source, /fn restart\(/);
+  assert.match(source, /fn permission_reply/);
+  const binding = fs.readFileSync(path.join(root, 'src/native/binding.js'), 'utf8');
+  assert.match(binding, /createMacosPrivacyRoutes: module\.exports\.macosPrivacy\.createMacosPrivacyRoutes/);
+  assert.doesNotMatch(binding, /require\(['"]\.\.\/routes\/macos-privacy/);
 });

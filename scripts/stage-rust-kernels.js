@@ -5,7 +5,7 @@ const { hasRemoteCrate, hasCdpdCrate, hasGatewayCrate, remoteBinaryName, cdpdBin
   gatewayBinaryName, restartBinaryName, workspaceMembers, verify } = require('./build-rust-kernels');
 
 // 和原生模块同目录的可执行件。服务端只在模块旁边找它们（远控见
-// docs/remote-screen-process.md §1，网关见 src/cdpd.js binaryPath），所以打包必须
+// docs/remote-screen-process.md §1，网关见 native/addon/src/cdpd.rs binaryPath），所以打包必须
 // 一起搬：少一个就是「🖥 屏幕」或浏览器网关在用户机器上悄悄消失，而不是在打包时
 // 报错。v2.12.0 的安装包就是这样只带了远控、漏了 multicc-cdpd。
 const COMPANIONS = [

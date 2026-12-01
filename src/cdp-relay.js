@@ -1,7 +1,7 @@
 'use strict';
 
 // A ws-shaped socket that reaches Chrome through the local CDP gateway
-// (native/cdpd, managed by src/cdpd.js). Anything written against the `ws` API —
+// (native/cdpd, managed by native/addon/src/cdpd.rs). Anything written against the `ws` API —
 // src/chrome-cdp.js in particular — uses it unchanged.
 //
 // Chrome 144+ asks "Allow remote debugging?" once per WebSocket connection to a
@@ -24,7 +24,7 @@
 const net = require('net');
 const { EventEmitter } = require('events');
 
-const cdpd = require('./cdpd');
+const cdpd = require('./native/binding').cdpd;
 
 const WS_OPTIONS = { perMessageDeflate: false, maxPayload: 256 * 1024 * 1024 };
 
@@ -67,7 +67,7 @@ function gatewayError(message) {
 }
 
 // The first gateway connection of a process makes sure the RIGHT gateway runs:
-// starts it, or swaps out an older one (src/cdpd.js decides when that is safe).
+// starts it, or swaps out an older one (native/addon/src/cdpd.rs decides when that is safe).
 // After that it is one ping per process, not per connection. A failed check is
 // not fatal: the connection attempt below has its own fallbacks.
 const preflights = new WeakMap();

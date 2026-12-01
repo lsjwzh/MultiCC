@@ -32,13 +32,13 @@ function createMacosPrivacyRoutes({
   platform = process.platform,
   run = execFile,
   log = console,
-  permissionTargets = require('../native/binding').directories.macPermissionTargets,
+  permissionTargets = require('../../../src/native/binding').directories.macPermissionTargets,
   agentBin = process.env.MULTICC_AGENT_BIN || path.join(homedir(), '.multicc', 'bin', 'multicc-agent'),
   uid = process.getuid?.(),
   delay = ms => new Promise(resolve => setTimeout(resolve, ms)),
   // Lazy: only the Agent install routes need it, and only on macOS.
-  agentProvisioner = () => require('../native/binding').macosAgentProvision.sharedMacosAgentProvisioner({
-    rootDir: path.join(__dirname, '..', '..'), logger: log,
+  agentProvisioner = () => require('../../../src/native/binding').macosAgentProvision.sharedMacosAgentProvisioner({
+    rootDir: path.join(__dirname, '..', '..', '..'), logger: log,
   }),
   resolveAgentApp = () => {
     try {

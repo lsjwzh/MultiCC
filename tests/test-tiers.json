@@ -4468,6 +4468,15 @@
       ]
     },
     {
+      "path": "tests/test-message-corpus-differential.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:core",
+      "entrypoints": [
+        "npm:test:core"
+      ]
+    },
+    {
       "path": "tests/test-migrated-command-ownership.js",
       "tier": "core",
       "lane": "deterministic",
@@ -4642,6 +4651,15 @@
       "owner": "npm:test:core",
       "entrypoints": [
         "npm:test:core"
+      ]
+    },
+    {
+      "path": "tests/test-ops-terminal-differential.js",
+      "tier": "flow",
+      "lane": "deterministic",
+      "owner": "npm:test:state",
+      "entrypoints": [
+        "npm:test:state"
       ]
     },
     {
@@ -5159,6 +5177,15 @@
       "owner": "npm:test:core",
       "entrypoints": [
         "npm:test:core"
+      ]
+    },
+    {
+      "path": "tests/test-providers-host-differential.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:provider-router",
+      "entrypoints": [
+        "npm:test:provider-router"
       ]
     },
     {
@@ -5829,6 +5856,15 @@
     },
     {
       "path": "tests/test-scheduler-worker-order.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:core",
+      "entrypoints": [
+        "npm:test:core"
+      ]
+    },
+    {
+      "path": "tests/test-search-index-differential.js",
       "tier": "core",
       "lane": "deterministic",
       "owner": "npm:test:core",

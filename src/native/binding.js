@@ -2845,9 +2845,35 @@ exposeHostApi('apkDistribution', () => getNative().apkDistributionApi(require('.
 exposeHostApi('releaseHistoryHost', () => getNative().releaseHistoryHostApi({
   ...require('./release-history-ports'), isLocal: module.exports.requestLocality.isLocalRequest,
 }));
+// Host ports retain injected SQLite constructors and Node filesystem/Buffer errors.
+// They can be removed once the public index API no longer accepts those host contracts.
+exposeHostApi('searchIndex', () => getNative().searchIndexApi({
+  databaseConstructor: require('../sqlite/driver').databaseConstructor,
+  fs: require('node:fs'), path, crypto: require('node:crypto'), tokenizer: module.exports.searchTokenizer,
+}));
+// Node ports preserve injectable positional reads, Buffers and error identity.
+// Retire them when history/index callers no longer require Node-compatible ports.
+exposeHostApi('messageCorpus', () => getNative().messageCorpusApi({
+  fs: require('node:fs'), Buffer, crypto: require('node:crypto'), hashOf: module.exports.searchIndex.hashOf,
+}));
+// V8 arithmetic preserves injected clocks' BigInt/coercion errors; Node owns
+// timer handles and unref. Remove these ports when those host contracts retire.
+exposeHostApi('searchSlice', () => getNative().searchSliceApi({
+  expired: (current, began, budget) => current - began >= budget,
+  elapsed: (current, began) => current - began,
+  numericWork: worked => worked * 1,
+  defer(fn, delayMs) {
+    if (delayMs > 0) {
+      const timer = setTimeout(fn, delayMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    } else {
+      setImmediate(fn);
+    }
+  },
+}));
 exposeHostApi('searchRuntime', () => getNative().searchRuntimeApi({
   ...module.exports.appPaths,
-  ...require('../search/index-store'), ...require('../search/message-corpus'), ...require('../search/slice-runner'),
+  ...module.exports.searchIndex, ...module.exports.messageCorpus, ...module.exports.searchSlice,
   absolute: path.resolve, repository: getNative().chatHistoryFileRepositoryCreate,
   reportFailure: module.exports.stateStore.reportFailure, rerank: rerankSearchHits,
   resolveDirId(id) {
@@ -2857,16 +2883,32 @@ exposeHostApi('searchRuntime', () => getNative().searchRuntimeApi({
     return record && record.dirId ? String(record.dirId) : '';
   },
 }));
+// Node retains lazy OS-service instances and filesystem/path ports to preserve
+// injected host error identity. Remove when those OS services have native owners.
+exposeHostApi('hostPower', () => {
+  let password, probe, preferences;
+  const createPowerPreferences = ({ dir = process.env.MULTICC_AGENT_DIR || path.join(require('node:os').homedir(), '.multicc', 'agent') } = {}) =>
+    getNative().hostPowerPreferences(require('node:fs'), path, dir, process.pid);
+  return getNative().hostPowerRoutesApi({
+    addon: getNative(), mapError: module.exports.httpErrors.mapError,
+    maxPasswordLength: module.exports.MAX_UNLOCK_PASSWORD_LENGTH,
+    createPowerPreferences,
+    getPowerPreferences: () => preferences || (preferences = createPowerPreferences()),
+    getUnlockPassword: () => password || (password = module.exports.createUnlockPassword()),
+    getUnlockProbe: () => probe || (probe = module.exports.createUnlockProbe()),
+  });
+});
 exposeHostApi('hostReadRoutes', () => getNative().hostReadRoutesApi({
   addon: getNative(), isLocal: module.exports.requestLocality.isLocalRequest,
-  readPower: require('../routes/host-power').readPowerSettings,
+  readPower: module.exports.hostPower.readPowerSettings,
   batteryReader: module.exports.createHostBatteryReader, uptime: () => process.uptime(),
   trace: limit => module.exports.codexProxyTrace.codexProxyTrace().snapshot(limit),
 }));
+exposeHostApi('cdpd', () => getNative().cdpdApi(require('./cdpd-ports')()));
 exposeHostApi('skillSyncRuntime', () => getNative().skillSyncRuntimeApi({
   sanitize: getPublicSafety().sanitizePublicText,
   agent: module.exports.macosAgentProvision.sharedMacosAgentProvisioner,
-  cdpd: require('../cdpd').sharedCdpdProvisioner,
+  cdpd: module.exports.cdpd.sharedCdpdProvisioner,
   shebang(fs, path) {
     const fd = fs.openSync(path, 'r');
     try {
@@ -2891,8 +2933,8 @@ exposeHostApi('providerManagement', () => getNative().providerManagementApi({
   native: getNative(), defaults: module.exports.providerDefaults, sanitize: getPublicSafety().sanitizePublicText,
   vendorClis: module.exports.nativeVendor.VENDOR_NATIVE_CLIS, suffix: module.exports.nativeVendor.NATIVE_VENDOR_SUFFIX,
   prefix: module.exports.getNativeOpenCodeCatalog().NATIVE_OPENCODE_PREFIX,
-  mountProviders: require('../routes/providers-host').mountProvidersHostRoute,
-  mountSubagent: require('../routes/subagent-defaults-host').mountSubagentDefaultsHostRoute,
+  mountProviders: module.exports.providersHostRoutes.mountProvidersHostRoute,
+  mountSubagent: module.exports.subagentDefaultsHost.mountSubagentDefaultsHostRoute,
 }));
 
 require('./management-ports').installManagementPorts(module.exports, exposeHostApi);
@@ -2910,9 +2952,9 @@ require('./runtime-ports')(module.exports, exposeHostApi, getNative, getSessionD
 exposeHostApi('hostOpsHost', () => getNative().hostOpsHostApi({
   addon: getNative(), isLocal: module.exports.requestLocality.isLocalRequest,
   sanitize: getPublicSafety().sanitizePublicText,
-  createDeveloperToolsRoutes: require('../routes/developer-tools').createDeveloperToolsRoutes,
-  createMacosPrivacyRoutes: require('../routes/macos-privacy').createMacosPrivacyRoutes,
-  createOpsTerminalRoutes: require('../routes/ops-terminal').createOpsTerminalRoutes,
+  createDeveloperToolsRoutes: module.exports.developerTools.createDeveloperToolsRoutes,
+  createMacosPrivacyRoutes: module.exports.macosPrivacy.createMacosPrivacyRoutes,
+  createOpsTerminalRoutes: module.exports.opsTerminal.createOpsTerminalRoutes,
   mountHostWriteRoutes: require('../routes/host-write').mountHostWriteRoutes,
 }));
 
