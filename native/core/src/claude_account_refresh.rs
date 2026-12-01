@@ -12,7 +12,7 @@ pub fn service(dir: &str) -> String {
 
 pub fn phase(id: &str, window: f64) -> f64 {
     let window = window.trunc();
-    if !(window > 0.) {
+    if window.is_nan() || window <= 0. {
         return 0.;
     }
     let digest = Sha256::digest(id.as_bytes());
