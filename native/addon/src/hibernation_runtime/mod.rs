@@ -357,7 +357,9 @@ pub fn session_hibernation_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi
     let api = defaulted_methods(
         p,
         &[
-            ("createSessionHibernation", 1, 1, |p, a| composition::create(p, a[0])),
+            ("createSessionHibernation", 1, 1, |p, a| {
+                composition::create(p, a[0])
+            }),
             ("createSessionHibernationRuntime", 0, 1, |p, a| {
                 runtime(p, default_object(a[0])?)
             }),

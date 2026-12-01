@@ -1,4 +1,3 @@
-pub mod qwen_audio_installer;
 pub mod account_routes;
 pub mod account_subscription;
 pub mod acp_bridge;
@@ -115,6 +114,7 @@ pub mod push_routes;
 pub mod quota_guard;
 pub mod quota_history;
 pub mod quota_rejection;
+pub mod qwen_audio_installer;
 pub mod redaction;
 pub mod relay_model_catalog;
 pub mod release_history_routes;
@@ -213,11 +213,11 @@ pub mod json_lenient;
 pub mod selection;
 pub mod usage_observed;
 
+pub mod cli_login_identity;
 pub mod provider_attempt_lifecycle;
 pub mod provider_authorization;
 pub mod provider_catalog;
 pub mod provider_catalog_snapshot;
-pub mod cli_login_identity;
 pub mod provider_credentials;
 pub mod provider_defaults_store;
 pub mod provider_limit_history;
@@ -278,7 +278,7 @@ pub mod recurring;
 pub mod tui_mirror;
 pub mod vault_store;
 
-pub mod log_housekeeping;
 pub mod claude_account_refresh;
+pub mod log_housekeeping;
 
 pub mod session_share;

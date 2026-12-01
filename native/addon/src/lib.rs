@@ -1,7 +1,3 @@
-mod qwen_audio_installer;
-mod qwen_audio_supervisor;
-mod host_ops_host;
-mod doctor_service;
 pub mod acp_bridge;
 pub mod acp_launch;
 mod claude_official_oauth;
@@ -14,11 +10,13 @@ mod codex_official_relay;
 mod cpr_host;
 mod docs_memory_host;
 mod docs_registry;
+mod doctor_service;
 mod dsh_adapter;
 mod egress_ip_monitor;
 mod event_push_ports;
 mod folder_memory;
 mod gateway_chat_bridge;
+mod host_ops_host;
 mod im_channels;
 mod memory_browser;
 mod notes_store;
@@ -27,6 +25,8 @@ mod orchestration_native_store;
 mod outbox_runtime;
 mod provider_router_runtime;
 mod providers_host_runtime;
+mod qwen_audio_installer;
+mod qwen_audio_supervisor;
 mod resident_provider_routes;
 mod router_mcp;
 mod session_memory_runtime;
@@ -611,8 +611,8 @@ mod gateway_host;
 
 mod log_housekeeping;
 
-mod workspace_runtime;
 mod claude_account_refresh;
+mod workspace_runtime;
 
 mod detached;
 
