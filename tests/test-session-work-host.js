@@ -1465,10 +1465,16 @@ test('a provider-error cancel request takes the non-detaching stop path', async 
   assert.equal(h.calls.some(call => call[0] === 'dispatch'), false);
 });
 
-test('a provider-error cancel request with no live process falls back to the cancel chain', async () => {
-  const h = fixture({ chatState: { cli: 'opencode', claudeProc: null } });
+test('a provider-error cancel request with no live process never enters the cancel chain', async () => {
+  // Per-turn stream lanes (the OpenCode ACP bridge) own their process, so there
+  // is no child to signal. Killing the attached runner as `user_cancel` would
+  // relabel the surfaced provider error as a user decision: no Auto failover,
+  // and the unattended supervisor would pause. The close handler owns the ending.
+  const chatState = { cli: 'opencode', claudeProc: null, _activeRunner: {}, isStreaming: true };
+  const h = fixture({ chatState });
   const result = await h.host.cancelActiveTurn('s1', { providerError: true, source: 'opencode_log_watchdog' });
-  assert.equal(result.ok, true);
-  assert.equal(result.providerErrorStop, undefined);
-  assert.equal(h.calls.some(call => call[0] === 'assessing'), true);
+  assert.deepEqual(result, { ok: false, code: 'no_live_runner' });
+  assert.equal(chatState._activeRunner.killReason, undefined, 'runner stays attached and un-killed');
+  assert.equal(chatState.isStreaming, true);
+  assert.equal(h.calls.length, 0, 'no scheduler boundary, no verdict, no dispatch');
 });

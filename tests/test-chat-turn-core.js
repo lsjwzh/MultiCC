@@ -1607,12 +1607,18 @@ function assignKillReason(runner, reason) {
 // completed-turn evidence in the attempt runtime; they are not deleted.
 // A boundary error envelope ("Codex 出错：Selected model is at capacity" as
 // the assistant text) is provider-owned fault evidence — never clear it.
+// A provider error the host surfaced from the CLI's own log (the provider log
+// watchdog, `apiErrorRaw.code === 'provider_log_error'`) is the only failure
+// signal for an agent that swallows the upstream error and settles the prompt
+// with `end_turn`: keep it for the API-error adjudication that drives Auto
+// failover. Rust owns this rule since the Node freeze (2026-12-01).
 function clearErrorFlagsForSucceededTurn(turn, runner, cs, facts = {}) {
   if (!turn || !runner || turn.resultDurable !== true) return false;
   if (!isCompleted(runner.completionOutcome) || !runner.runnerId || turn.resultRunnerId !== runner.runnerId) return false;
   if (facts.killReason) return false;
   if (facts.code !== undefined && facts.code !== null && facts.code !== 0) return false;
   if (facts.boundaryErrorEnvelope) return false;
+  if (runner.apiErrorRaw?.code === 'provider_log_error') return false;
   const hadErrorFlags = !!(runner.sawApiError || runner.apiErrorRaw || runner.adapterError
     || cs?._sawApiError || cs?._adapterError || cs?._codexTransportError || cs?._codexPendingStreamError);
   runner.sawApiError = false;
@@ -1683,7 +1689,9 @@ return { ownsCurrentRunner, assignKillReason, clearErrorFlagsForSucceededTurn, r
 
 test('Rust turn mutations match legacy ownership, persistence and error recovery', () => {
   const native = require('../src/native/binding').turnLifecycle;
-  const values = [undefined, null, false, true, 0, 1, '', 'x', ' key ', {}, Symbol('id')];
+  // The object carries the provider log watchdog stamp (`code`), so the pool
+  // also reaches the "host-surfaced provider error survives" branch.
+  const values = [undefined, null, false, true, 0, 1, '', 'x', ' key ', {}, { code: 'provider_log_error' }, Symbol('id')];
   let seed = 19517;
   const pick = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return values[seed % values.length]; };
   for (let i = 0; i < 1400; i++) {
