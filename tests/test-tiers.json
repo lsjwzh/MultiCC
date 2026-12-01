@@ -725,6 +725,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/remote_ime_controller_test.dart",
+      "tier": "flow",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/remote_lan_resolver_test.dart",
       "tier": "core",
       "lane": "flutter"

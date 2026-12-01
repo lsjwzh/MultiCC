@@ -15,7 +15,7 @@
 // ones holding the checkout and the hung handle), then the writer itself, TERM
 // before KILL, and report honestly when even that failed. Nothing here decides
 // *whether* to escalate; that judgement stays with the lease owner.
-const { processTable, sameProcess, descendants, protectedAncestors } = require('../server-processes');
+const { processTable, sameProcess, descendants, protectedAncestors } = require('../../../src/server-processes');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const TERM_GRACE_MS = 1500, KILL_GRACE_MS = 1500;
 

@@ -6,8 +6,8 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const exec = promisify(execFile);
 const { createTaskShellStore } = require('../../../src/native/binding').taskShellPorts.store;
-const { createWorkspaceRegistry } = require('../../../src/workspace/registry');
-const { createWriterEscalation } = require('../../../src/workspace/writer-escalation');
+const { createWorkspaceRegistry } = require('../frozen-batch33/workspace-registry');
+const { createWriterEscalation } = require('../frozen-batch33/writer-escalation');
 const { WORKTREE_SUBDIR } = require('../../../src/native/binding').gitService;
 const { captureCodeRevision } = require('../../../src/native/binding').taskShellPorts.codeRevision;
 const { getWriterGroup, getNative } = require('../../../src/native/binding');
@@ -48,7 +48,7 @@ function createWorkspaceAdmission(deps) {
   const capture = deps.captureCodeRevision || captureCodeRevision;
   const store = createTaskShellStore(deps.file);
   const registry = createWorkspaceRegistry(store, deps.budgets);
-  const evidence = require('../../../src/task-routing/evidence').createDeliveryEvidence(store, {
+  const evidence = require('../frozen-batch33/delivery-evidence').createDeliveryEvidence(store, {
     onIntegrationPublished: deps.onIntegrationPublished,
   });
   const permits = new WeakSet(), active = new Map();

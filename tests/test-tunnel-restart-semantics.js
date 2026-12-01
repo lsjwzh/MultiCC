@@ -21,7 +21,7 @@ const noDiagnosis = () => null;
 const {
   createTunnelRestartHandler,
   normalizeTunnelUpdate,
-} = require('../src/routes/host-write');
+} = require('../src/native/binding').hostWrite;
 
 function withFreshTunnel(fn) {
   return async () => {

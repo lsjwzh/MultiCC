@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createAutoProviderRuntime } = require('../src/chat/auto-provider-runtime');
+const { createAutoProviderRuntime } = require('../src/native/binding').autoProviderRuntime;
 const { createAutoProviderRouting } = require('../src/chat/auto-provider-routing');
 const { selectionKey } = require('../src/native/binding').autoProviderConfig;
 const { failoverSafety } = require('../src/native/binding').getAutoProviderPolicy();

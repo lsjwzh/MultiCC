@@ -68,7 +68,7 @@ class SqliteUnavailableError extends Error {
 }
 function loadSqliteModule() {
   if (native) return native;
-  const root = process.env.MULTICC_RUST_PREBUILT_DIR || path.resolve(__dirname, '../../native/prebuilt');
+  const root = process.env.MULTICC_RUST_PREBUILT_DIR || path.resolve(__dirname, '../../../native/prebuilt');
   const file = process.env.MULTICC_RUST_ADDON || path.join(root, `${process.platform}-${process.arch}`, 'multicc_core.node');
   try {
     const addon = require(file);

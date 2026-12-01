@@ -3,6 +3,131 @@
 // Adapters for live Node handles. Native APIs keep the policies and state;
 // these ports can retire as their socket, Promise and timer owners move.
 module.exports = function installRuntimePorts(binding, exposeHostApi, getNative, getSessionDto, getApiContract) {
+  // Express/OS service identities remain ports until native gateway composition owns them.
+  exposeHostApi('hostWrite', () => getNative().hostWriteRoutesApi({ addon: getNative(), power: binding.hostPower }));
+  // Git observations, repo-actor callbacks and Promise notifications stay on the
+  // Node event loop until those host ports move. Rust owns the journal and facts.
+  binding.createDeliveryEvidence = (store, {
+    capture = binding.taskShellPorts.codeRevision.captureCodeRevision, now = Date.now, onIntegrationPublished = null,
+  } = {}) => {
+    const { observeCodeRevision } = binding.taskShellPorts.codeRevision;
+    const { defaultRepoActor } = binding.repoActor;
+    const journal = getNative().deliveryEvidenceJournal({
+      store, facts: binding.createTaskFactsRepository(store), now, onPublished: onIntegrationPublished,
+      digest: value => require('node:crypto').createHash('sha256').update(value).digest('hex'),
+      notify: (callback, info) => Promise.resolve().then(() => callback(info)).catch(() => {}),
+    });
+    async function finalize(turnId, result, observation = null) {
+      const plan = journal.finalizePlan(turnId, result);
+      if ('value' in plan) return plan.value;
+      let code = null, error = null;
+      try {
+        if (observation) { code = observation.code; error = observation.error; }
+        else code = await capture(plan.path);
+      } catch (cause) { error = journal.observationError(cause); }
+      return journal.finalize(turnId, result, code, error);
+    }
+    function hooks(sessionId) {
+      return {
+        async prepared(input, execGit) {
+          let code = null;
+          try { code = await observeCodeRevision(input.worktreePath, execGit); } catch (_) {}
+          journal.prepared(sessionId, input, code);
+        },
+        async published(operationId, execGit) {
+          const entry = journal.journal(operationId);
+          journal.checkHead(await execGit(entry.dirPath, ['rev-parse', entry.baseRef]), entry.integrationHead);
+          const code = await observeCodeRevision(entry.dirPath, execGit);
+          return journal.published(sessionId, operationId, entry, code);
+        },
+      };
+    }
+    async function recover(sessionId) {
+      const outcomes = [];
+      for (const entry of journal.pending(sessionId)) {
+        outcomes.push(await defaultRepoActor.run(entry.dirPath, 'integration-reconcile', async ({ execGit }) => {
+          try { return await hooks(sessionId).published(entry.id, execGit); }
+          catch (_) { return { operationId: entry.id, state: 'unverified' }; }
+        }));
+      }
+      return outcomes;
+    }
+    async function verifyBaseline(integration, cwd) {
+      if (!integration) return null;
+      return defaultRepoActor.run(cwd, 'integration-baseline', async ({ execGit }) => {
+        const head = await execGit(cwd, ['rev-parse', integration.baseRef]);
+        const dir = await execGit(cwd, ['rev-parse', '--git-common-dir']);
+        const common = require('node:fs').realpathSync(require('node:path').resolve(cwd, dir));
+        return journal.baseline(integration, head, common);
+      });
+    }
+    const { begin, attempt, summary, recordWriterBarrier, recordSeparationApplication, deliveryFinalized } = journal;
+    return { begin, attempt, finalize, hooks, recover, summary, verifyBaseline, recordWriterBarrier, recordSeparationApplication, deliveryFinalized };
+  };
+  // Signals and OS snapshots remain Node ports until the supervisor moves.
+  binding.createWriterEscalation = ({
+    table = require('../server-processes').processTable, log = () => {},
+    termGraceMs = 1500, killGraceMs = 1500, signal,
+  } = {}) => {
+    const { sameProcess, protectedAncestors, descendants } = require('../server-processes');
+    function send(record, name) {
+      try { process.kill(record.pid, name); return true; }
+      catch (error) {
+        if (error.code === 'ESRCH') return false;
+        if (error.code !== 'EPERM') throw error;
+        log('writer_signal_denied', { pid: record.pid, signal: name, code: error.code });
+        return false;
+      }
+    }
+    return getNative().writerEscalation({ pid: process.pid, sameProcess, protectedAncestors, descendants,
+      table, log, termGraceMs, killGraceMs, signal: signal || send, add: (left, right) => left + right });
+  };
+  // Node supplies platform IO and existing repository/stream owners only. Admission
+  // policy, permit identity, rollback and Promise sequencing are implemented in Rust.
+  // Remove these ports when the remaining repository/evidence/process owners expose
+  // direct native composition; exec stays async while Node owns child_process.
+  exposeHostApi('workspaceRegistry', () => getNative().workspaceRegistryApi({ crypto: require('node:crypto') }));
+  exposeHostApi('workspaceAdmission', () => getNative().workspaceAdmissionApi({
+    native: getNative(), fs: require('node:fs'), path: require('node:path'), crypto: require('node:crypto'),
+    exec: require('node:util').promisify(require('node:child_process').execFile),
+    createTaskShellStore: binding.taskShellPorts.store.createTaskShellStore,
+    createWorkspaceRegistry: binding.workspaceRegistry.createWorkspaceRegistry,
+    createDeliveryEvidence: binding.createDeliveryEvidence,
+    createWriterEscalation: binding.createWriterEscalation,
+    worktreeSubdir: binding.gitService.WORKTREE_SUBDIR,
+    captureCodeRevision: binding.taskShellPorts.codeRevision.captureCodeRevision,
+    prepareRoleContext: binding.taskShellPorts.roles.prepareRoleContext,
+    repoActor: binding.repoActor.defaultRepoActor, getWriterGroup: binding.getWriterGroup,
+  }));
+
+  // Preserve the JS Error prototype and live catalog/routing ports until the
+  // native host owns the remaining provider catalog and chat event loop.
+  exposeHostApi('admissionProgress', () => getNative().admissionProgress({ sanitize: binding.apiErrorPolicy.sanitizeMessage }));
+  exposeHostApi('autoRouteNotes', () => getNative().autoRouteNotes({ selectionKey: binding.autoProviderConfig.selectionKey }));
+  exposeHostApi('autoProviderRuntime', () => {
+    class AutoProviderError extends Error {
+      constructor(message, code = 'AUTO_PROVIDER_UNAVAILABLE') {
+        super(message);
+        this.name = 'AutoProviderError';
+        this.code = code;
+      }
+    }
+    const catalog = binding.getNativeOpenCodeCatalog();
+    const native = getNative();
+    const createAutoProviderRuntime = native.autoProviderHost({
+      AutoProviderError, RustAutoProviderRuntime: native.RustAutoProviderRuntime,
+      retryNotBefore: native.autoProviderRetryNotBefore, ...binding.autoProviderConfig,
+      nativePrefix: catalog.NATIVE_OPENCODE_PREFIX, nativeOpenCodeId: catalog.nativeOpenCodeId,
+      syntheticNativeOpenCodeProvider: catalog.syntheticNativeOpenCodeProvider,
+      vendorSet: binding.nativeVendor.VENDOR_NATIVE_SET, syntheticVendorProvider: binding.nativeVendor.syntheticVendorProvider,
+      peekOpenCodeModels: binding.openCodeModels.peekOpenCodeModels, staleDefault: binding.providerLimitCache.STALE_MS_DEFAULT,
+      limitState: binding.getAutoProviderPolicy().limitState, ...binding.getAutoProviderPricing(),
+      sharedPriceTable: () => require('../pricing/price-table').sharedPriceTable(),
+      createRouting: require('../chat/auto-provider-routing').createAutoProviderRouting,
+      createRoutingAdmissionPhase: binding.admissionProgress.createRoutingAdmissionPhase,
+    });
+    return { createAutoProviderRuntime, AutoProviderError };
+  });
   binding.createWaitInjector = () => getNative().waitInjectorOwner({
     process, prefix: binding.SESSION_DELIVERY_SYSTEM_PREFIX,
     add: (left, right) => left + right,

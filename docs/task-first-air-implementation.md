@@ -285,7 +285,7 @@ iframe 可以直接取得完整 Chat，避免重新出现第二个面向用户�
 并新增真实 Web `/air` 首页和 Flutter App 目录任务页。这里不是静态视觉原型。
 旧 `/manage`、Chat、Terminal 入口继续可达，App 可切换回会话与终端视图。
 
-- `src/workspace/registry.js`：SQLite immediate 事务统一预留执行、驻留、恢复名额。
+- `native/addon/src/workspace_registry.rs`（`src/native/binding.workspaceRegistry`）：注册、绑定、恢复与回收使用 Rust 任务仓储同步事务；执行、驻留和恢复名额由 `native/core/src/task_store/workspace_permit.rs` 原子预留。
   Workspace 使用规范化路径形成稳定 ID，共用目录的会话引用同一 Workspace。
   租约没有“到期就抢占”；重启后无法证明已停止的旧租约标记 uncertain。
 - `src/workspace/admission.js`：任务先持久入队，在实际 outbox 出队前创建/恢复并

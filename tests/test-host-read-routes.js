@@ -278,7 +278,7 @@ test('notification placeholders preserve current values while empty strings clea
 
 test('server mounts the host port and retains no inline host read GETs', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  const writeSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'host-write.js'), 'utf8');
+  const writeSource = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'host_write_routes.rs'), 'utf8');
   const hostOpsSource = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'host_ops_host.rs'), 'utf8');
   assert.match(source, /mountHostReadHostRoute\(app, \{/);
   // The mutable host plane (host-write + host-power) now rides the host-ops
@@ -286,7 +286,7 @@ test('server mounts the host port and retains no inline host read GETs', () => {
   assert.match(source, /createHostOpsHost\(\{/);
   assert.ok(hostOpsSource.replace(/\s+/g, '').includes('call(p,c"mountHostWriteRoutes",&[app,write])'));
   assert.ok(hostOpsSource.replace(/\s+/g, '').includes('get(c"local")?.is_true()?'));
-  assert.match(writeSource, /getNative\(\)\.resolveNotifySettingsUpdates\(req\.body \|\| \{\}, current\)/);
+  assert.match(writeSource.replace(/\s+/g, ''), /c"resolveNotifySettingsUpdates",&\[body\(s\)\?,current,?\]/);
   assert.equal(fs.existsSync(path.join(__dirname, '..', 'src', 'routes', 'host-read.js')), false);
   for (const routePath of [
     '/api/push/vapid-key',

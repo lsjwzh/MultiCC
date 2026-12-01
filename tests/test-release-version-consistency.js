@@ -806,6 +806,8 @@ test('core runner covers every selected path and expands declared variants', () 
   assert.ok(core.some(entry => entry.path === 'tests/test-message-corpus-differential.js' && entry.lane === 'deterministic'));
   assert.ok(core.some(entry => entry.path === 'tests/test-providers-host-differential.js' && entry.lane === 'deterministic'));
   assert.ok(core.some(entry => entry.path === 'tests/test-search-index-differential.js' && entry.lane === 'deterministic'));
+  assert.ok(manifest.tests.some(entry => entry.path === 'app/test/remote_ime_controller_test.dart'
+    && entry.tier === 'flow' && entry.lane === 'flutter'));
   assert.equal(core.length, 508, 'the reviewed core set changed; re-audit the release tier');
   assert.equal(plan.entries.length, 508);
   assert.deepEqual(

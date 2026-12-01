@@ -20,7 +20,7 @@ const crypto = require('node:crypto');
 
 const legacyCodex = require('./helpers/legacy-codex-rollout-guard');
 const legacyNative = require('./helpers/legacy-native-session-guard');
-const currentCodex = require('../src/chat/codex-rollout-guard');
+const currentCodex = require('../src/native/binding').codexRolloutGuard;
 const currentNative = require('../src/chat/native-session-guard');
 
 delete process.env.MULTICC_CODEX_ROLLOUT_MAX_BYTES;

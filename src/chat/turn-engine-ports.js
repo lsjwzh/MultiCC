@@ -30,9 +30,9 @@ const {
 const { createProviderAttemptRuntime, markHostErrorEnvelope, providerAttemptFields,
   tagProviderAttemptEvent } = require('../native/binding').providerAttemptRuntime;
 const { createProviderInvocationFactory } = require('../native/binding').providerInvocation;
-const { createAutoProviderRuntime } = require('./auto-provider-runtime');
-const { createAutoRouteNotes } = require('./auto-route-notes');
-const { deliverAfterPendingMemory, createQueuedTurnPreparation } = require('./admission-progress');
+const { createAutoProviderRuntime } = require('../native/binding').autoProviderRuntime;
+const { createAutoRouteNotes } = require('../native/binding').autoRouteNotes;
+const { deliverAfterPendingMemory, createQueuedTurnPreparation } = require('../native/binding').admissionProgress;
 const { createAutoProviderHandoff } = require('../native/binding');
 const { redactProviderRouteCapability } = require('../native/binding').observability;
 const { taskIdForShortCode } = require('../native/binding').taskDomainHost;
@@ -60,9 +60,9 @@ const { claudeSettingsExtra, appendAdapterAssistantText, adapterReasoningProgres
 
 const { checkEgressIpAllowed } = require('../native/binding').egressIpPolicy;
 const { deriveOpenTasks } = require('../native/binding').getTurnEventReplay();
-const { createCodexRolloutGuard, enforceCodexRolloutForTurn } = require('./codex-rollout-guard');
+const { createCodexRolloutGuard, enforceCodexRolloutForTurn } = require('../native/binding').codexRolloutGuard;
 const hasNativeHistory = (record, options) => getNative().claudeExpHasNativeHistory(record, options);
-const { createOpencodeContextGuard, enforceOpencodeContextForTurn } = require('./opencode-context');
+const { createOpencodeContextGuard, enforceOpencodeContextForTurn } = require('../native/binding').opencodeContext;
 const { providerSelectionDto } = require('../native/binding').autoProviderConfig;
 const { isResident, isResidentSession } = require('../native/binding').cliCapability;
 
@@ -241,7 +241,7 @@ function createChatTurnEngine(deps) {
   function scheduleAutoProviderHandoff(...args) { return driver.handoff(...args); }
   // Pre-resume size guard: archive an oversized codex rollout before the turn
   // resumes it (`codex exec resume` hangs internally on one — no request ever
-  // leaves the process). See src/chat/codex-rollout-guard.js.
+  // leaves the process). See native/addon/src/codex_rollout_host.rs.
   const codexRolloutGuard = deps.codexRolloutGuard || createCodexRolloutGuard({
     logger, codexSessionHomeFor: providers.codexSessionHome,
     prepareCodexSessionHome: providers.prepareCodexSessionHome,
@@ -252,7 +252,7 @@ function createChatTurnEngine(deps) {
     kimiSessionHomeFor: id => providers.kimiSessionHome({ id }) });
   // Turn-admission water-level guard for OpenCode native sessions. Decision
   // only; rotation itself happens in runChatTurn via the shared
-  // pendingCliHandoff machinery. See ./opencode-context.js.
+  // pendingCliHandoff machinery. See native/addon/src/opencode_context_host.rs.
   const opencodeContextGuard = deps.opencodeContextGuard || createOpencodeContextGuard({ logger });
   // One boot-time sweep so expired archives get pruned even if no turn ever
   // archives again; delayed so it never touches startup critical path.

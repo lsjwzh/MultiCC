@@ -57,7 +57,7 @@ function verifyDesktopResources({ resourcesDir, execute = true, timeoutMs = 60_0
       if (!cpr.grokProviderModelConfig('smoke', 'https://example.invalid', 'responses').includes('[model.smoke]')) {
         throw new Error('Rust Grok config unavailable');
       }
-      const db = new (r('./src/sqlite/driver').databaseConstructor())(':memory:');
+      const db = new (r('./src/native/binding').sqliteDriver.databaseConstructor())(':memory:');
       if (db.backend !== 'rust') throw new Error('Rust SQLite required');
       db.exec('create table smoke(x); create virtual table f using fts5(x)');
       db.transaction(() => db.prepare('insert into smoke values (?)').run('rust'))();

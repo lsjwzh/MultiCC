@@ -62,7 +62,7 @@ test('same-process connections using the Rust SQLite implementation preserve the
   const file = path.join(dir, 'db.sqlite');
   const store = new (getNative().RustOrchestrationStore)(file, null, 1000, { env: {}, policy: {} });
   t.after(() => { store.request('close', {}); fs.rmSync(dir, { recursive: true, force: true }); });
-  const Driver = require('../src/sqlite/driver').databaseConstructor();
+  const Driver = require('../src/native/binding').sqliteDriver.databaseConstructor();
   const db = new Driver(file);
   db.prepare('INSERT INTO orchestration_outbox(id,data_json,session_id,state,sequence,available_at,updated_at) VALUES(?,?,?,?,?,?,?)')
     .run('q', JSON.stringify({ id: 'q', sessionId: 's', state: 'pending', payload: { message: 'before' } }), 's', 'pending', 1, 1, 1);
@@ -102,9 +102,9 @@ test('a killed isolated Rust SQLite writer rolls back its incomplete transaction
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orchestration-wal-kill-'));
   const file = path.join(dir, 'db.sqlite');
   const workerFile = path.join(dir, 'writer.cjs');
-  const driverFile = path.resolve(__dirname, '../src/sqlite/driver.js');
+  const driverFile = path.resolve(__dirname, '../src/native/binding.js');
   const sql = "PRAGMA journal_mode=WAL; CREATE TABLE state(value TEXT); INSERT INTO state VALUES ('before'); BEGIN IMMEDIATE; UPDATE state SET value='incomplete'";
-  fs.writeFileSync(workerFile, `const {databaseConstructor}=require(${JSON.stringify(driverFile)});const D=databaseConstructor();const db=new D(process.argv[2]);db.exec(${JSON.stringify(sql)});process.send({ready:true})`);
+  fs.writeFileSync(workerFile, `const {databaseConstructor}=require(${JSON.stringify(driverFile)}).sqliteDriver;const D=databaseConstructor();const db=new D(process.argv[2]);db.exec(${JSON.stringify(sql)});process.send({ready:true})`);
   const child = fork(workerFile, [file], { env: process.env, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
   let errors = ''; child.stderr.on('data', chunk => { errors += chunk; });
   t.after(async () => { await stopChild(child); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -118,8 +118,8 @@ test('isolated Rust writer waits for the Node writer lock and then commits', { t
   const { fork } = require('node:child_process');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orchestration-wal-lock-'));
   const file = path.join(dir, 'db.sqlite'); const workerFile = path.join(dir, 'writer.cjs');
-  const driverFile = path.resolve(__dirname, '../src/sqlite/driver.js');
-  fs.writeFileSync(workerFile, `const {databaseConstructor}=require(${JSON.stringify(driverFile)});const D=databaseConstructor();const db=new D(process.argv[2]);process.send({ready:true});process.on('message',()=>{try{db.exec("BEGIN IMMEDIATE; UPDATE state SET value='child'; COMMIT");process.send({committed:true});db.close();process.disconnect()}catch(e){process.send({error:String(e)});process.disconnect()}})`);
+  const driverFile = path.resolve(__dirname, '../src/native/binding.js');
+  fs.writeFileSync(workerFile, `const {databaseConstructor}=require(${JSON.stringify(driverFile)}).sqliteDriver;const D=databaseConstructor();const db=new D(process.argv[2]);process.send({ready:true});process.on('message',()=>{try{db.exec("BEGIN IMMEDIATE; UPDATE state SET value='child'; COMMIT");process.send({committed:true});db.close();process.disconnect()}catch(e){process.send({error:String(e)});process.disconnect()}})`);
   const db = new Database(file); db.exec("PRAGMA journal_mode=WAL; CREATE TABLE state(value TEXT); INSERT INTO state VALUES('initial')");
   const child = fork(workerFile, [file], { env: process.env, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
   let errors = ''; child.stderr.on('data', chunk => { errors += chunk; });

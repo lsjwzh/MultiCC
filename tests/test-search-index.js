@@ -27,7 +27,7 @@ const {
   MESSAGE_SCOPE, chunkText, createMessageCorpus, isSearchableSession, messageText, sessionChunkRows,
 } = require('../src/native/binding').messageCorpus;
 const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
-const { databaseConstructor } = require('../src/sqlite/driver');
+const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-search-index-'));

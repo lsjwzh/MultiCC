@@ -1617,7 +1617,7 @@ test('an unreadable automatic handoff reservation defers instead of assuming the
 });
 
 function reservedRuntimeHarness() {
-  const { createAutoProviderRuntime } = require('../src/chat/auto-provider-runtime');
+  const { createAutoProviderRuntime } = require('../src/native/binding').autoProviderRuntime;
   const catalog = [
     { id: 'claude-provider', name: 'Claude', appType: 'claude', apiFormat: 'anthropic', compatibleClis: ['claude'] },
     { id: 'codex-line', name: 'Codex', appType: 'codex', apiFormat: 'openai_responses', compatibleClis: ['codex'] },

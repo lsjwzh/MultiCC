@@ -32,7 +32,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { readJson, recoverFromBackup } = require('./frozen-batch10').frozen('state/store');
-const { databaseConstructor } = require('../../src/sqlite/driver');
+const { databaseConstructor } = require('./frozen-batch33/sqlite-driver');
 const { getNative } = require('../../src/native/runtime');
 
 const STALE_MS_DEFAULT = 10 * 60 * 1000; // bar freshness threshold for "过期" UI

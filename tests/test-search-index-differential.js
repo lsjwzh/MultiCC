@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const native = require('../src/native/binding').searchIndex;
 const legacy = require('./helpers/frozen-batch32/index-store');
-const { databaseConstructor } = require('../src/sqlite/driver');
+const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
 const logger = { warn() {} };
 const row = (refId, ord, text, extra = {}) => ({ scope: 'message', refId, ord, text, updatedAt: 100, ...extra });
 

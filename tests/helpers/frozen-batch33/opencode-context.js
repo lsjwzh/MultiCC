@@ -5,7 +5,7 @@
 const path = require('node:path');
 const crypto = require('node:crypto');
 const os = require('node:os');
-const { getNative } = require('../native/binding');
+const { getNative } = require('../../../src/native/binding');
 
 const DEFAULT_THRESHOLD = 0.85;
 function clampThreshold(value) {
@@ -69,7 +69,7 @@ async function enforceOpencodeContextForTurn({ guard, persisted, sessionName, hi
     return { action: 'skipped', reason: 'native_changed' };
   }
   if (verdict.action !== 'rotate') return verdict;
-  const { buildHandoffCheckpoint, clearAllNativeCliStates } = require('../native/binding').cliSwitchState;
+  const { buildHandoffCheckpoint, clearAllNativeCliStates } = require('../../../src/native/binding').cliSwitchState;
   persisted.pendingCliHandoff = getNative().prepareOpencodeRotationHandoff(persisted,
     () => buildHandoffCheckpoint({ session: persisted, fromCli: 'opencode', toCli: 'opencode', history: history() }),
     () => `checkpoint_${crypto.randomBytes(8).toString('hex')}`);

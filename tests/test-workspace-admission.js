@@ -3,7 +3,7 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
-const { createWorkspaceRegistry } = require('../src/workspace/registry');
+const { createWorkspaceRegistry } = require('../src/native/binding').workspaceRegistry;
 const { createWorkspaceAdmission } = require('../src/native/binding').workspaceAdmission;
 function fixture(t, limits = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'air-admission-'));
@@ -538,7 +538,7 @@ test('a writer registration failure refuses to create a process token', async t 
   const guard = await f.host.beforeDeliver(d);
   f.host.bindTurn(f.record.id, d.opts, 'writer-registration-failure-turn', 'task');
   f.host.starting(f.record.id, d.opts, 'attempt'); await guard.complete({ accepted: true });
-  const { databaseConstructor } = require('../src/sqlite/driver');
+  const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
   const raw = new (databaseConstructor())(f.file); t.after(() => raw.close());
   raw.exec(`CREATE TRIGGER reject_writer BEFORE INSERT ON shell_records
     WHEN NEW.kind = 'workspace:writer-leases' BEGIN SELECT RAISE(ABORT, 'injected_writer_failure'); END;`);
@@ -555,7 +555,7 @@ test('a failed process-lease release is retried before the workspace is freed', 
   f.host.bindTurn(f.record.id, d.opts, 'process-release-failure-turn', 'task');
   f.host.starting(f.record.id, d.opts, 'attempt'); await guard.complete({ accepted: true });
   const writer = f.host.acquireProcessWriter(f.record.id);
-  const { databaseConstructor } = require('../src/sqlite/driver');
+  const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
   const raw = new (databaseConstructor())(f.file); t.after(() => raw.close());
   raw.exec(`CREATE TRIGGER reject_writer_release BEFORE UPDATE ON shell_records
     WHEN NEW.kind = 'workspace:writer-leases' BEGIN SELECT RAISE(ABORT, 'injected_writer_release_failure'); END;`);
@@ -585,7 +585,7 @@ test('a failed writer fence update retains the lease until the update is retried
   const d = f.descriptor('fence-failure'), guard = await f.host.beforeDeliver(d);
   f.host.bindTurn(f.record.id, d.opts, 'fence-failure-turn', 'task');
   f.host.starting(f.record.id, d.opts, 'attempt'); await guard.complete({ accepted: true });
-  const { databaseConstructor } = require('../src/sqlite/driver');
+  const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
   const raw = new (databaseConstructor())(f.file); t.after(() => raw.close());
   f.host.settled(f.record.id, { status: 'cancelled' });
   await waiting;
@@ -622,7 +622,7 @@ test('a previously persisted result gains a barrier even when no new finalizer a
   const guard = await f.host.beforeDeliver(d);
   f.host.bindTurn(f.record.id, d.opts, 'persisted-result-turn', 'task');
   f.host.starting(f.record.id, d.opts, 'attempt'); await guard.complete({ accepted: true });
-  const { createDeliveryEvidence } = require('../src/task-routing/evidence');
+  const { createDeliveryEvidence } = require('../src/native/binding');
   const evidence = createDeliveryEvidence(f.store);
   const previous = await evidence.finalize('persisted-result-turn', {
     attemptId: 'attempt', outcome: 'succeeded', resultDurable: true, usageDurable: true, pendingInput: false,
@@ -642,7 +642,7 @@ test('failed run-result persistence keeps the lease and retries with a fresh sto
   let captures = 0, failed;
   const retained = new Promise(resolve => { failed = resolve; });
   const f = await hostFixture(t, { captureCodeRevision: cwd => { captures++; return captureCodeRevision(cwd); } });
-  const { databaseConstructor } = require('../src/sqlite/driver');
+  const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
   const raw = new (databaseConstructor())(f.file);
   t.after(() => raw.close());
   raw.exec(`CREATE TRIGGER reject_result BEFORE INSERT ON shell_records
@@ -675,7 +675,7 @@ test('a barrier write failure rolls back the result and keeps the real workspace
   let failed;
   const retained = new Promise(resolve => { failed = resolve; });
   const f = await hostFixture(t);
-  const { databaseConstructor } = require('../src/sqlite/driver');
+  const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
   const raw = new (databaseConstructor())(f.file);
   t.after(() => raw.close());
   raw.exec(`CREATE TRIGGER reject_barrier BEFORE INSERT ON shell_records
@@ -702,7 +702,7 @@ test('a lease release write failure rolls back the result and barrier', async t 
   let failed;
   const retained = new Promise(resolve => { failed = resolve; });
   const f = await hostFixture(t);
-  const { databaseConstructor } = require('../src/sqlite/driver');
+  const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
   const raw = new (databaseConstructor())(f.file);
   t.after(() => raw.close());
   f.deps.log = event => { if (event === 'workspace_release_retained') failed(); };
@@ -1071,4 +1071,117 @@ test('native and frozen release share in-flight drain and separation waits for d
   }
   assert.deepEqual(results[1], results[0]);
   assert.deepEqual(results[1], { value: 'applied', captures: 2, enteredBarrier: true, active: false, outcome: 'cancelled' });
+});
+
+// Batch 33: this oracle is an independent, byte-frozen pre-migration registry.
+// Exercise registry policy over real SQLite transactions; the existing tests
+// above cover acquisition concurrency and the native writer fence.
+test('registry native policy matches frozen registry including transactional failures', t => {
+  const legacy = require('./helpers/frozen-batch33/workspace-registry').createWorkspaceRegistry;
+  const run = factory => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'registry-differential-'));
+    const store = createTaskShellStore(path.join(dir, 'db.sqlite'));
+    t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+    const trace = [], results = [];
+    let time = 100;
+    const registry = factory(store, { epoch: 'new', now: () => ++time });
+    const capture = fn => {
+      try { const v = fn(); assert.equal(typeof v?.then, 'undefined'); results.push(v); }
+      catch (e) { results.push({ error: e.name, code: e.code, status: e.status, backpressure: e.backpressure }); }
+    };
+    const input = { ownerId: 'a', dirId: 'd1', path: '/frozen/a', branch: 'a', pins: ['keep', 'materialization_failed'] };
+    capture(() => registry.register({}));
+    const w = registry.register(input);
+    capture(() => registry.register({ ...input, branch: 'conflict' }));
+    capture(() => registry.register({ ...input, path: '/frozen/same-dir' }));
+    capture(() => registry.bind('alias', w.id));
+    capture(() => registry.bind('alias', 'missing'));
+    const seed = (id, state, epoch = 'old') => {
+      const lease = { id: `lease-${id}`, workspaceId: id, operationId: `op-${id}`, sessionId: 'a',
+        epoch, state, materializing: true, generation: 1 };
+      store.set('workspace:lease', id, lease);
+      store.set('workspace:operation', lease.operationId, lease);
+      return lease;
+    };
+    seed(w.id, 'running');
+    capture(() => registry.register({ ...input, dirId: 'd2', path: '/frozen/moved' }));
+    const observed = lease => { trace.push(['observe', lease.workspaceId]); return 'stopped'; };
+    const assertEmpty = store.writerLeaseAssertEmpty;
+    store.writerLeaseAssertEmpty = id => { trace.push(['fence', id]); throw new Error('writer still alive'); };
+    capture(() => registry.recover(observed));
+    results.push(registry.lease(w.id));
+    const recovered = factory(store, { epoch: 'next', now: () => ++time });
+    store.writerLeaseAssertEmpty = id => { trace.push(['fence', id]); return assertEmpty(id); };
+    capture(() => recovered.recover(observed));
+    results.push(recovered.lease(w.id));
+    capture(() => registry.register({ ...input, dirId: 'd2', path: '/frozen/moved' }));
+    capture(() => registry.bind('alias', registry.binding('a').workspaceId));
+    const lease = seed(w.id, 'materializing', 'new');
+    capture(() => registry.resident(lease, {}));
+    results.push(registry.workspace(w.id), registry.lease(w.id));
+    capture(() => registry.retain(lease, 'keep'));
+    capture(() => registry.resident(lease, { head: 'abc', commonDir: '/common' }));
+    capture(() => registry.release(lease));
+    capture(() => registry.reclaim(record => { trace.push(['gone-active', record.id]); return 'gone'; }));
+    capture(() => registry.release(lease, { stopped: true, reason: 'done' }));
+    capture(() => registry.reclaim(record => { trace.push(['gone', record.id]); return 'gone'; }));
+    capture(() => registry.snapshot());
+    // Neither recovery nor reclaim may partially commit when an observer fails.
+    const r1 = registry.register({ ownerId: 'r1', dirId: 'd', path: '/frozen/r1', branch: 'r1', residency: 'resident' });
+    const r2 = registry.register({ ownerId: 'r2', dirId: 'd', path: '/frozen/r2', branch: 'r2', residency: 'retained' });
+    seed(r1.id, 'running'); seed(r2.id, 'running');
+    const observationError = new Error('observation failed');
+    assert.throws(() => registry.recover(l => { if (l.workspaceId === r2.id) throw observationError; return 'stopped'; }), e => e === observationError);
+    results.push(registry.lease(r1.id), registry.lease(r2.id));
+    seed(r1.id, 'released'); seed(r2.id, 'released');
+    assert.throws(() => registry.reclaim(w => { if (w.id === r2.id) throw observationError; return 'gone'; }), e => e === observationError);
+    results.push(registry.workspace(r1.id), registry.workspace(r2.id));
+    // A late write failure must compensate the earlier record write and leave
+    // the exact original exception visible to callers.
+    const set = store.set, failure = new Error('binding write failed');
+    store.set = (kind, id, value) => { if (kind === 'workspace:binding') throw failure; return set(kind, id, value); };
+    assert.throws(() => registry.register({ ...input, ownerId: 'rollback', path: '/frozen/rollback' }), e => e === failure);
+    store.set = set;
+    capture(() => registry.snapshot());
+    return { results, trace, time, rows: ['record', 'binding', 'lease', 'operation'].map(k => store.list('workspace:' + k)) };
+  };
+  assert.deepEqual(run(createWorkspaceRegistry), run(legacy));
+});
+
+test('registry preserves injected errors, synchronous ports, cache fallback and budget validation', () => {
+  const legacy = require('./helpers/frozen-batch33/workspace-registry').createWorkspaceRegistry;
+  const exercise = factory => {
+    const result = [];
+    for (const n of [0, -1, 1.5, NaN, Infinity, '2', Number.MAX_SAFE_INTEGER + 1]) {
+      assert.throws(() => factory({}, { epoch: 'e', executionLimit: n }), TypeError);
+    }
+    for (const cached of [false, true]) {
+      const calls = [], store = {
+        list(kind) { assert.equal(this, store); calls.push(['list', kind]); return []; },
+        workspaceAvailable(input) { assert.equal(this, store); calls.push(['available', input]); return null; },
+      };
+      if (cached) store.cachedList = function (kind) { assert.equal(this, store); calls.push(['cachedList', kind]); return []; };
+      const registry = factory(store, { epoch: 'e', now: () => 123 });
+      result.push(registry.snapshot(), registry.available('w'), calls);
+      for (const code of ['workspace_busy', 'workspace_restore_capacity', 'workspace_resident_capacity',
+        'workspace_execution_capacity', 'workspace_launch_unresolved', 'workspace_lease_stale',
+        'workspace_lease_released', 'workspace_writer_active', 'unrelated']) {
+        for (const method of ['acquire', 'transition']) {
+          const error = Object.assign(new Error(code), { code });
+          store[method === 'acquire' ? 'workspaceAcquire' : 'workspaceTransition'] = function (input) {
+            assert.equal(this, store); calls.push([method, input]); throw error;
+          };
+          assert.throws(() => method === 'acquire' ? registry.acquire('w', 's', 'r')
+            : registry.transition({ workspaceId: 'w', id: 'l' }, 'running', { pid: 42 }), e => e === error);
+          result.push({ code, method, status: error.status, backpressure: error.backpressure });
+        }
+      }
+      const error = Object.assign(new Error('clock failed'), { code: 'workspace_lease_stale' });
+      const brokenClock = factory(store, { epoch: 'e', now() { throw error; } });
+      assert.throws(() => brokenClock.transition({ workspaceId: 'w', id: 'l' }, 'running'), e => e === error);
+      result.push({ status: error.status, backpressure: error.backpressure });
+    }
+    return result;
+  };
+  assert.deepEqual(exercise(createWorkspaceRegistry), exercise(legacy));
 });

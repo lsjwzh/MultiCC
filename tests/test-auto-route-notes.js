@@ -2,9 +2,9 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createAutoRouteNotes } = require('../src/chat/auto-route-notes');
+const { createAutoRouteNotes } = require('../src/native/binding').autoRouteNotes;
 const { selectionKey } = require('../src/native/binding').autoProviderConfig;
-const { createAutoProviderRuntime } = require('../src/chat/auto-provider-runtime');
+const { createAutoProviderRuntime } = require('../src/native/binding').autoProviderRuntime;
 
 function selected(extra = {}) {
   return {

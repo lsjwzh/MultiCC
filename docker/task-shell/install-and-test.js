@@ -81,7 +81,7 @@ async function run(command, args, cwd, env = process.env) {
   assert.match(config, /^PORT=3000$/m);
   // The shipped runtime must load its own Rust SQLite module.
   await run(runtime, ['--disable-warning=ExperimentalWarning', '-e',
-    "const D=require('./Resources/app-server/src/sqlite/driver').databaseConstructor(); const db=new D(':memory:'); if(db.backend!=='rust')throw Error('Rust required'); db.close();"], installed);
+    "const D=require('./Resources/app-server/src/native/binding').sqliteDriver.databaseConstructor(); const db=new D(':memory:'); if(db.backend!=='rust')throw Error('Rust required'); db.close();"], installed);
 
   const smokeEnv = { ...process.env, MULTICC_STANDALONE_HOME: standaloneHome, MULTICC_DATA_DIR: dataDir,
     MULTICC_MEMORY_ROOT: `${dataDir}/memories`, MULTICC_SHELL_BROWSER_TEST: '1',

@@ -9,9 +9,9 @@ const os = require('node:os');
 const path = require('node:path');
 const { getNative } = require('../src/native/binding');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
-const { createDeliveryEvidence } = require('../src/task-routing/evidence');
+const { createDeliveryEvidence } = require('../src/native/binding');
 const { createDeliveryEvidence: createLegacyDeliveryEvidence } = require('./helpers/legacy-delivery-evidence');
-const { databaseConstructor } = require('../src/sqlite/driver');
+const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-finalize-diff-'));

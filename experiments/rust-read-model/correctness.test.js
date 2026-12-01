@@ -3,7 +3,7 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { createBackend } = require('./backends');
 const { fixture, project, fullSql, projectedSql, NOW, DAY } = require('./fixtures');
-const { databaseConstructor } = require('../../src/sqlite/driver');
+const { databaseConstructor } = require('../../src/native/binding').sqliteDriver;
 const { makeDatabase } = require('./database');
 
 test('四种后端：卡片投影、全量与增量、所有筛选、分页、置顶、删除、元数据失效一致', async () => {

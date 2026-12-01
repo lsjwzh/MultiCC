@@ -264,7 +264,7 @@ function stageServer({ repoRoot, out, install = true, npmEnv = {}, logger = cons
   if (install) verifyServerDependencies(out);
 
   // better-sqlite3 is not ours any more: the server stores its state in the
-  // SQLite that ships inside Node (src/sqlite/driver.js). It still lands in the
+  // bundled Rust SQLite (src/native/binding.js). It still lands in the
   // tree as cli-provider-router's *optional* dependency, and it is the one
   // artifact there whose binary must match the runtime it is packaged with —
   // exactly the mismatch that once put an arm64 addon inside the x64 dmg. The

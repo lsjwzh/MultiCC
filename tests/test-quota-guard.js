@@ -18,7 +18,7 @@ const {
   windowKind,
 } = require('../src/native/binding').quotaGuard;
 const { createProviderAttemptRuntime } = require('../src/native/binding').providerAttemptRuntime;
-const { createAutoProviderRuntime } = require('../src/chat/auto-provider-runtime');
+const { createAutoProviderRuntime } = require('../src/native/binding').autoProviderRuntime;
 
 const NOW = 1_800_000_000_000;
 const HOUR = 60 * 60_000;

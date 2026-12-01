@@ -61,7 +61,7 @@ function createChatHistoryRuntime(rawDeps) {
     randomBytes: typeof deps.randomBytes === 'function' ? deps.randomBytes : crypto.randomBytes,
     pruning: () => require('../../src/native/binding').getTranscriptPruning(),
     readOpencode(session, model) {
-      reader ||= deps.opencodeContextReader || require('../../src/chat/opencode-context')
+      reader ||= deps.opencodeContextReader || require('./frozen-batch33/opencode-context')
         .createOpencodeContextReader({ logger: deps.logger });
       return reader.read(session, model);
     },

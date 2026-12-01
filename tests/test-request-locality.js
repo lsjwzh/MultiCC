@@ -114,7 +114,7 @@ test('locality checks stay limited to authentication and sensitive host controls
   const taskBoardRoutes = ['native/addon/src/task_board_runtime/setup.rs', 'native/addon/src/task_board_runtime/route_ports.rs',
     'native/addon/src/task_board_runtime/lifecycle/status.rs'].map(file => fs.readFileSync(file, 'utf8')).join('\n');
   const hostReadHost = fs.readFileSync('native/addon/src/host_read_routes/mod.rs', 'utf8');
-  const hostWriteRoutes = fs.readFileSync('src/routes/host-write.js', 'utf8');
+  const hostWriteRoutes = fs.readFileSync('native/addon/src/host_write_routes.rs', 'utf8');
   const wsConnectionRouter = fs.readFileSync('native/addon/src/ws_router/admission.rs', 'utf8');
   const sourceFiles = ['server.js'];
   const pending = ['src'];
@@ -144,7 +144,6 @@ test('locality checks stay limited to authentication and sensitive host controls
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
     'src/routes/cli-switch-host.js',
-    'src/routes/host-write.js',
     'src/routes/session-admin-host.js',
     'src/routes/session-git-host.js',
   ]);
@@ -204,7 +203,7 @@ test('locality checks stay limited to authentication and sensitive host controls
   const nativeHostRead = fs.readFileSync('native/gateway/src/app/host_read.rs', 'utf8');
   assert.match(nativeHostRead, /http_gate::is_local_request\(peer, &ctx\.headers\)/,
     'canEdit must be decided by the Rust front door on the real client peer');
-  assert.match(hostWriteRoutes, /requireLocal\(deps, req, res/);
+  assert.ok(hostWriteRoutes.replace(/\s+/g, '').includes('call(deps(s)?,c"isLocalRequest",&[s.get(c"req")?])'));
   // task-board 的 16 条公开路由已搬去 Rust 前门；Node 只剩回环宿主端口。
   // 不变量不变：需要认证的 API 闸门必须挂在宿主端口之前，否则内部端口会先
   // 接住本该被外层鉴权挡下的请求。

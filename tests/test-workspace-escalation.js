@@ -4,7 +4,7 @@ const fs = require('node:fs'), os = require('node:os'), path = require('node:pat
 const { execFileSync } = require('node:child_process');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 const { createWorkspaceAdmission } = require('../src/native/binding').workspaceAdmission;
-const { createWriterEscalation } = require('../src/workspace/writer-escalation');
+const { createWriterEscalation } = require('../src/native/binding');
 
 // A process table the fake signals actually mutate, so "did it exit" is a real
 // question for waitGone() rather than a constant.

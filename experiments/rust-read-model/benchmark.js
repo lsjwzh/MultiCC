@@ -7,7 +7,7 @@ const { spawnSync, execFileSync } = require('node:child_process');
 const { createBackend } = require('./backends');
 const { fixture, project, fullSql, projectedSql, NOW, DAY } = require('./fixtures');
 const { makeDatabase } = require('./database');
-const { databaseConstructor } = require('../../src/sqlite/driver');
+const { databaseConstructor } = require('../../src/native/binding').sqliteDriver;
 const arg = (key, fallback) => { const i = process.argv.indexOf(key); return i < 0 ? fallback : process.argv[i + 1]; };
 const rounds = Number(arg('--rounds', 15));
 const round = n => +n.toFixed(4);

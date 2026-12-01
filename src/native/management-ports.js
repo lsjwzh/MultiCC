@@ -268,13 +268,18 @@ function installManagementPorts(binding, expose) {
   // Node ports supply its timer handles, crypto Buffer and lazy SDK/module loading.
   // Remove these ports once the corresponding integrations have native owners;
   // defaults, reader caching, queue driving, settling and Express mounting live in Rust.
+  expose('opencodeContext', () => native().opencodeContextHost({
+    env: process.env, homedir: require('node:os').homedir, join: require('node:path').join, getNative: native,
+    get cliSwitchState() { return binding.cliSwitchState; },
+    checkpointId: () => 'checkpoint_' + require('node:crypto').randomBytes(8).toString('hex'),
+  }));
   expose('chatHistoryRuntime', () => native().chatHistoryRuntimeApi({
     native: native(), serviceApi: binding.chatHistoryService,
     sanitizePublicText: binding.getPublicSafety().sanitizePublicText,
     defaultCheckpoint: binding.cliSwitchState.buildHandoffCheckpoint,
     randomBytes: require('node:crypto').randomBytes, setImmediate, setTimeout, clearTimeout,
     pruning: () => binding.getTranscriptPruning(),
-    createReader: options => require('../chat/opencode-context').createOpencodeContextReader(options),
+    createReader: options => binding.opencodeContext.createOpencodeContextReader(options),
   }));
   expose('agentResources', () => native().agentResourcesApi({}));
   expose('vaultRoutesHost', () => native().vaultRoutesHostApi(binding.requestLocality.isLocalRequest));
@@ -293,9 +298,10 @@ function installManagementPorts(binding, expose) {
   // Express, live process/stream handles and Node timers are injected ports.
   // Remove these ports when the gateway and native supervisors own those handles;
   // all session lifecycle decisions, persistence callbacks and ordering are Rust.
+  expose('codexRolloutGuard', () => native().codexRolloutHost({ addon: native(), env: process.env, homedir: require('node:os').homedir }));
   expose('sessionLifecycle', () => native().sessionLifecycleApi({
     addon: native(), console, clearInterval,
-    createGuard: require('../chat/codex-rollout-guard').createCodexRolloutGuard,
+    createGuard: binding.codexRolloutGuard.createCodexRolloutGuard,
   }));
   // Express, persistence and the live stream remain host-owned. The crypto
   // port supplies fork IDs until their entropy source moves into Rust.

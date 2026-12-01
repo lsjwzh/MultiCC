@@ -18,7 +18,7 @@ const { createProviderProxyAdmission, createProviderProxyGuard } = require('../s
 const { createProviderAttemptRuntime } = require('../src/native/binding').providerAttemptRuntime;
 const { createApiErrorPolicyRuntime } = require('../src/chat/api-error-policy');
 const { failoverSafety } = require('../src/native/binding').getAutoProviderPolicy();
-const { createAutoProviderRuntime } = require('../src/chat/auto-provider-runtime');
+const { createAutoProviderRuntime } = require('../src/native/binding').autoProviderRuntime;
 
 // ---------------------------------------------------------------------------
 // Harnesses

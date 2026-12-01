@@ -15,7 +15,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createChatTurnEngine, deliverAfterPendingMemory } = require('../src/chat/turn-engine-ports');
 const { createSessionNotices } = require('../src/native/binding').getSessionNotices();
-const { createQueuedTurnPreparation } = require('../src/chat/admission-progress');
+const { createQueuedTurnPreparation } = require('../src/native/binding').admissionProgress;
 const { createTestChatHub } = require('./helpers/native-chat-hub');
 const frozenNoticeApi = require('./helpers/frozen-file-batch23/session-notices');
 

@@ -12,6 +12,10 @@
         {
           "file": "src/native/binding.js",
           "anchor": "envPath: () => process.env.MULTICC_ENV_FILE"
+        },
+        {
+          "file": "native/addon/src/host_write_routes.rs",
+          "anchor": "fn persist<"
         }
       ]
     },
@@ -569,6 +573,10 @@
         {
           "file": "native/addon/src/task_shell_ports/roles.rs",
           "anchor": "task-role:native-archive"
+        },
+        {
+          "file": "native/addon/src/workspace_registry.rs",
+          "anchor": "fn write<"
         }
       ],
       "rationale": "Canonical task-shell bindings, immutable context snapshots, indexed receipts and per-kind row cache are owned by the Rust task store.",
