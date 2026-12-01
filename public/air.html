@@ -39,6 +39,9 @@
   <link rel="stylesheet" href="air-mobile.css" />
 </head>
 <body>
+  <!-- 多电脑极窄轨道（方案 A）：仅在已配对远程电脑或处于远程电脑作用域时显现，
+       单电脑用户保持 hidden（--rail-w: 0px），零视觉与像素干扰。 -->
+  <nav id="machine-rail" class="machine-rail" aria-label="多电脑" data-i18n-aria-label="airMachines" hidden></nav>
   <button id="sidebar-edge" type="button" aria-controls="sidebar" aria-expanded="false"
           title="打开导航" data-i18n-title="airOpenNav" aria-label="打开导航" data-i18n-aria-label="airOpenNav"></button>
   <aside id="sidebar" aria-label="工作目录与任务导航" data-i18n-aria-label="airSidebarNav">
@@ -160,6 +163,7 @@
     <header id="task-header">
       <button id="mobile-nav" type="button" aria-label="打开导航" data-i18n-aria-label="airOpenNav" aria-expanded="false">☰</button>
       <button id="page-back" type="button" hidden></button>
+      <button id="machine-scope-chip" class="machine-scope-chip" type="button" hidden></button>
       <div class="breadcrumb">
         <span id="task-breadcrumb" class="caption">MultiCC Air</span>
         <h1 id="task-title" data-i18n="airWorkspace">工作目录</h1>

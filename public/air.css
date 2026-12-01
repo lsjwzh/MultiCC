@@ -3,6 +3,8 @@
   /* 画布底色：v2 皮肤把它抬亮一档（旧值 #f4f8fd），配合 body 上那层很淡的
      径向光 —— 白卡片要浮在「有一点颜色」的底上才分得开。 */
   --bg: #f6f9fd;
+  --rail-w: 0px;
+  --sidebar-w: 276px;
   --panel: #ffffff;
   --panel-soft: #f8fbff;
   --text: #233249;
@@ -1007,11 +1009,11 @@ main { min-width: 0; flex: 1; display: flex; flex-direction: column; background:
 /* 桌面展开只覆盖主界面：这层仍住在 main 里，`inset:0` 会盖掉主区页头和内容，
    但不会越过作为 main 兄弟的侧栏。控制台（41）与 ⌘K（50）仍在它上面。 */
 #chat-layer.is-expanded {
-  position: fixed; z-index: 33; inset: 0 0 0 276px;
+  position: fixed; z-index: 33; inset: 0 0 0 calc(var(--rail-w, 0px) + var(--sidebar-w, 276px));
   border: 0; border-radius: 0; box-shadow: none;
 }
 @media (max-width: 1040px) and (min-width: 761px) {
-  #chat-layer.is-expanded { left: 240px; }
+  :root { --sidebar-w: 240px; }
 }
 /* 手指拖着的时候不要过渡：位移要贴着手指走。 */
 #chat-layer.is-dragging { transition: none; }

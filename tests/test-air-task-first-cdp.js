@@ -1077,7 +1077,7 @@ test('Air task-first console, management views, roles, configuration, artifacts 
     assert.equal(await page.evaluate(`document.getElementById('air-doc-summary').textContent.includes('2 条登记')`), true);
     assert.equal(await page.evaluate(`document.querySelectorAll('.air-legacy-frame').length`), 0);
     await page.evaluate(`document.querySelector('[data-air-view="settings"]').click()`);
-    assert.ok(await page.waitFor(`document.getElementById('task-title').textContent==='设置' && document.querySelectorAll('.air-setting-card').length===13`));
+    assert.ok(await page.waitFor(`document.getElementById('task-title').textContent==='设置' && document.querySelectorAll('.air-setting-card').length===14`));
     assert.equal(await page.evaluate(`document.querySelectorAll('.air-settings-categories button').length`), 5);
     assert.equal(await page.evaluate(`document.querySelector('[data-air-card="secrets"]') !== null`), true);
     assert.equal(await page.evaluate(`document.body.innerText.includes('模型线路')`), true);

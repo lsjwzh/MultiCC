@@ -1,3 +1,365 @@
-.machine-panel{padding:20px 0;display:grid;gap:16px}.machine-toolbar,.machine-tabs,.machine-heading,.machine-actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.machine-heading{justify-content:space-between}.machine-tabs{overflow:auto;flex-wrap:nowrap;padding-bottom:8px}.machine-tabs button{white-space:nowrap;min-height:44px}.machine-tabs [aria-selected=true]{border-color:var(--accent,#79c0ff);color:var(--accent,#79c0ff)}.machine-note{color:var(--muted,#8b949e);font-size:13px;line-height:1.6}.machine-warning{padding:16px;border:1px solid #a16e32;border-radius:10px}.machine-frame{width:100%;height:min(78vh,1100px);min-height:480px;border:1px solid var(--line,#30363d);border-radius:12px;background:var(--bg,#0d1117)}.machine-form{display:grid;gap:12px;max-width:520px}.machine-form label{display:grid;gap:6px}.machine-form input{min-height:44px;padding:10px}.machine-authorizations{display:grid;gap:8px}.machine-authorizations>div{display:flex;justify-content:space-between;gap:12px;padding:12px;border:1px solid var(--line,#30363d);border-radius:10px}.console-home[data-view=machines]>.console-flow,.console-home[data-view=machines]>.console-directories,.console-home[data-view=machines]>.console-mobile-slot,.console-home[data-view=machines] .console-home-actions,.console-home[data-view=machines] #console-home-search{display:none!important}.console-home:not([data-view=machines])>.machine-panel{display:none}html[data-machine-scope] #sidebar,html[data-machine-scope] #mobile-nav,html[data-machine-scope] .air-mobile-nav{display:none!important}html[data-machine-scope] #main{margin-left:0!important}html[data-machine-scope] .console-view-switch{display:none!important}@media(max-width:760px){.machine-panel{padding:12px}.machine-frame{height:75vh;min-height:420px}.console-home .console-view-switch:has(#console-view-machines){display:flex!important}.machine-tabs{max-width:calc(100vw - 50px)}}
-#console-center:has(.console-home[data-view=machines])>#setup-card{display:none}
-html[data-machine-scope] [data-i18n=airLogout],html[data-machine-scope] #push-toggle{display:none!important}
+/* ── 多电脑极窄轨道 Rail（方案 A）+ 移动端胶囊条 + 管理弹窗 ──────────────── */
+html[data-machine-rail="on"] { --rail-w: 58px; }
+
+.machine-rail {
+  position: relative;
+  z-index: 40;
+  width: var(--rail-w, 0px);
+  flex: 0 0 var(--rail-w, 0px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 0;
+  background: #eaf2fb;
+  border-right: 1px solid rgba(196, 214, 234, .9);
+  overflow-y: auto;
+  overflow-x: hidden;
+  user-select: none;
+}
+.machine-rail[hidden] { display: none !important; }
+
+.machine-rail-item {
+  position: relative;
+  width: 46px;
+  min-height: 46px;
+  padding: 5px 2px 4px;
+  border: 1px solid transparent;
+  border-radius: 13px;
+  background: transparent;
+  color: var(--muted, #6f8096);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+}
+.machine-rail-item:hover {
+  background: rgba(255, 255, 255, .82);
+  border-color: rgba(196, 214, 234, .75);
+  color: var(--text, #233249);
+}
+.machine-rail-item[aria-current="true"] {
+  background: #fff;
+  border-color: rgba(22, 120, 232, .28);
+  color: var(--accent-strong, #0965cf);
+  box-shadow: 0 2px 8px rgba(22, 68, 128, .10);
+}
+.machine-rail-item[aria-current="true"]::before {
+  content: "";
+  position: absolute;
+  left: -6px;
+  top: 10px;
+  bottom: 10px;
+  width: 3.5px;
+  border-radius: 0 4px 4px 0;
+  background: var(--accent, #1678e8);
+}
+
+.machine-rail-avatar {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -.3px;
+  background: #d8e7f8;
+  color: #20497f;
+}
+.machine-rail-item.is-remote .machine-rail-avatar { background: #e6e1fb; color: #5034a6; }
+.machine-rail-item.is-offline .machine-rail-avatar { background: #e2e8f0; color: #7b8899; }
+.machine-rail-item[aria-current="true"] .machine-rail-avatar { background: var(--accent, #1678e8); color: #fff; }
+.machine-rail-item[aria-current="true"].is-remote .machine-rail-avatar { background: #5e42c2; color: #fff; }
+
+.machine-rail-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 2px solid #eaf2fb;
+  background: #9aa7b8;
+}
+.machine-rail-item[aria-current="true"] .machine-rail-dot { border-color: #fff; }
+.machine-rail-dot.is-online { background: var(--green, #1f8f63); }
+.machine-rail-dot.is-offline { background: #9aa7b8; }
+
+.machine-rail-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  color: #fff;
+  background: var(--accent, #1678e8);
+}
+.machine-rail-badge.is-error { background: var(--danger, #b64e43); }
+.machine-rail-badge.is-waiting { background: var(--warning, #b3701c); }
+
+.machine-rail-label {
+  font-size: 10.5px;
+  line-height: 1.15;
+  max-width: 46px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 550;
+}
+.machine-rail-spacer { flex: 1; }
+.machine-rail-add {
+  width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 11px;
+  border: 1px dashed var(--line-strong, #ccdbea);
+  background: rgba(255, 255, 255, .55);
+  color: var(--muted, #6f8096);
+  font-size: 18px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+}
+.machine-rail-add:hover {
+  border-color: var(--accent, #1678e8);
+  color: var(--accent, #1678e8);
+  background: #fff;
+}
+
+/* Hover 气泡 & 右键菜单 */
+.machine-rail-tip {
+  position: fixed;
+  z-index: 90;
+  pointer-events: none;
+  background: #1a2739;
+  color: #edf4ff;
+  padding: 8px 11px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  box-shadow: 0 10px 28px rgba(15, 28, 48, .26);
+  max-width: 240px;
+}
+.machine-rail-tip strong { display: block; font-size: 12.5px; }
+.machine-rail-tip small { display: block; color: #a7bad3; font-size: 11px; margin-top: 2px; }
+
+.machine-ctx-menu {
+  position: fixed;
+  z-index: 95;
+  min-width: 196px;
+  padding: 6px;
+  background: var(--panel, #fff);
+  border: 1px solid var(--line, #dce6f1);
+  border-radius: 13px;
+  box-shadow: var(--shadow-2, 0 12px 32px rgba(24, 48, 80, .14));
+  display: grid;
+  gap: 2px;
+}
+.machine-ctx-head {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--faint, #8a9aab);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.machine-ctx-menu button {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  text-align: left;
+  font-size: 13px;
+  color: var(--text, #233249);
+}
+.machine-ctx-menu button:hover { background: var(--blue-soft, #eaf4ff); }
+.machine-ctx-menu button.is-danger { color: var(--danger, #b64e43); }
+.machine-ctx-menu button.is-danger:hover { background: #fdeeed; }
+.machine-ctx-sep { height: 1px; background: var(--hairline, #e7eef7); margin: 4px 4px; }
+
+/* 页头远程身份徽章（仅远程电脑页可见） */
+.machine-scope-chip {
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid #d5c9f8;
+  background: #f1edfe;
+  color: #4f33a8;
+  font-size: 12px;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.machine-scope-chip:hover { background: #e8e1fd; border-color: #bfb0f4; }
+.machine-scope-chip.is-offline {
+  background: #fdeeed;
+  border-color: #eabcb7;
+  color: var(--danger, #b64e43);
+}
+.machine-scope-chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green, #1f8f63);
+}
+.machine-scope-chip.is-offline .machine-scope-chip-dot { background: var(--danger, #b64e43); }
+
+/* 移动端横向机器胶囊条（<=760px 且开启多电脑时显示） */
+.machine-mobile-strip {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px 4px;
+  overflow-x: auto;
+  max-width: 100%;
+  background: transparent;
+}
+.machine-strip-pill {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #dce6f1);
+  background: #fff;
+  color: var(--muted, #6f8096);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.machine-strip-pill[aria-current="true"] {
+  background: var(--blue-soft, #eaf4ff);
+  border-color: #9ec8f8;
+  color: var(--accent-strong, #0965cf);
+  font-weight: 650;
+}
+.machine-strip-pill.is-remote[aria-current="true"] {
+  background: #f1edfe;
+  border-color: #c9bcf6;
+  color: #4f33a8;
+}
+.machine-strip-dot { width: 7px; height: 7px; border-radius: 50%; background: #9aa7b8; }
+.machine-strip-dot.is-online { background: var(--green, #1f8f63); }
+.machine-strip-badge {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent, #1678e8);
+  color: #fff;
+  font-weight: 700;
+}
+.machine-strip-badge.is-error { background: var(--danger, #b64e43); }
+.machine-strip-badge.is-waiting { background: var(--warning, #b3701c); }
+
+/* 多电脑管理与配对弹窗 */
+.machine-dialog {
+  width: min(560px, calc(100vw - 24px));
+  max-height: min(82vh, 720px);
+  padding: 0;
+  border: 1px solid var(--line, #dce6f1);
+  border-radius: 20px;
+  background: var(--panel, #fff);
+  color: var(--text, #233249);
+  overflow: hidden;
+}
+.machine-dialog::backdrop { background: rgba(18, 34, 58, .36); }
+.machine-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--hairline, #e7eef7);
+}
+.machine-dialog-head h2 { margin: 0; font-size: 16px; }
+.machine-dialog-close {
+  min-height: 32px;
+  width: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted, #6f8096);
+}
+.machine-dialog-close:hover { background: var(--blue-soft, #eaf4ff); color: var(--text, #233249); }
+.machine-dialog-body {
+  padding: 16px 20px 20px;
+  display: grid;
+  gap: 14px;
+  overflow-y: auto;
+  max-height: calc(min(82vh, 720px) - 66px);
+}
+.machine-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.machine-list { display: grid; gap: 10px; }
+.machine-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline, #e7eef7);
+  border-radius: 13px;
+  background: var(--panel-soft, #f8fbff);
+  flex-wrap: wrap;
+}
+.machine-row.is-current { border-color: #a9cdf8; background: #f2f8ff; }
+.machine-row-info { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.machine-row-copy { min-width: 0; display: grid; gap: 2px; }
+.machine-row-copy strong { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.machine-row-copy small { color: var(--muted, #6f8096); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.machine-row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.machine-row-actions button { min-height: 32px; padding: 4px 10px; font-size: 12.5px; }
+.machine-note { color: var(--muted, #6f8096); font-size: 12.5px; line-height: 1.55; margin: 0; }
+.machine-warning {
+  padding: 10px 12px;
+  border: 1px solid #e7c2bc;
+  border-radius: 10px;
+  background: #fdeeed;
+  color: var(--danger, #b64e43);
+  font-size: 13px;
+  margin: 0;
+}
+.machine-form { display: grid; gap: 12px; }
+.machine-form label { display: grid; gap: 5px; font-size: 13px; font-weight: 550; }
+.machine-form-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.machine-grants-list { display: grid; gap: 8px; }
+.machine-grant-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--hairline, #e7eef7);
+  border-radius: 11px;
+  background: var(--panel-soft, #f8fbff);
+}
+
+/* 设置中心「电脑」分组里的多电脑入口卡 */
+.machine-settings-wrap { margin-top: 12px; }
+
+/* 远程电脑顶层页保留完整侧栏，仅隐藏入口专属的退出登录与推送订阅开关 */
+html[data-machine-scope] [data-i18n="airLogout"],
+html[data-machine-scope] #push-toggle { display: none !important; }
+
+@media (max-width: 760px) {
+  html[data-machine-rail="on"] { --rail-w: 0px; }
+  .machine-rail { display: none !important; }
+  html[data-machine-rail="on"] .machine-mobile-strip { display: flex; }
+}

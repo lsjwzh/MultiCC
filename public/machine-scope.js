@@ -30,10 +30,18 @@
     if (!text || text === key) text = FALLBACK[key] || key;
     return params ? String(text).replace(/\{(\w+)\}/g, (match, name) => params[name] != null ? String(params[name]) : match) : text;
   }
+  // Only /api/machines/self and /api/machines/connection belong to the scoped
+  // target computer; every other /api/machines* route (list, pair, grants,
+  // delete, or already-targeted proxy/ws-ticket URLs) belongs to the entry host.
+  function isEntryMachineApi(pathname) {
+    if (pathname === '/api/machines') return true;
+    if (!pathname.startsWith('/api/machines/')) return false;
+    return pathname !== '/api/machines/self' && pathname !== '/api/machines/connection';
+  }
   function http(input) {
     if (!valid) throw new Error('电脑标识无效，请返回多电脑页面重新打开');
     const url = new URL(input, location.href);
-    if (url.origin === location.origin && url.pathname.startsWith('/api/') && url.pathname !== '/api/auth/exchange' && !url.pathname.startsWith(`${prefix}/`)) {
+    if (url.origin === location.origin && url.pathname.startsWith('/api/') && url.pathname !== '/api/auth/exchange' && !isEntryMachineApi(url.pathname)) {
       url.pathname = `${prefix}/proxy${url.pathname}`;
       // The entry computer's bootstrap token never belongs in a proxied URL: the
       // target authenticates the proxy with the grant ticket instead.
@@ -51,12 +59,19 @@
     } catch (_) { /* a cross-origin parent ends the walk */ }
     return win;
   }
-  root.MultiCCMachineScope = Object.freeze({ id, prefix, http, origin: targetOrigin, navigation: input => navigation(input), rootWindow, get name() { return target; } });
+  const rawOpen = root.open;
+  root.MultiCCMachineScope = Object.freeze({
+    id, prefix, http, origin: targetOrigin,
+    navigation: input => navigation(input),
+    openRaw: (url, ...args) => rawOpen.call(root, url, ...args),
+    rootWindow,
+    get name() { return target; },
+  });
   // Task ids and directory ids may repeat on separate computers. Preference
   // storage stays shared only for presentation settings on this viewing device.
   for (const kind of ['localStorage', 'sessionStorage']) {
     const original = root[kind];
-    const shared = key => /^(?:multicc_lang|multicc-language|multicc:lang|lang|theme|chat:width|chat:font|multicc_font|multicc:chat-layout|multicc:notify:)/.test(key);
+    const shared = key => /^(?:multicc_lang|multicc-language|multicc:lang|lang|theme|chat:width|chat:font|multicc_font|multicc:chat-layout|multicc:notify:|air:sidebar-auto-hide$)/.test(key);
     const keyFor = key => shared(String(key)) ? String(key) : `machine:${id}:${key}`;
     const storage = {
       getItem: key => original.getItem(keyFor(key)),
@@ -79,8 +94,7 @@
     }
     url.searchParams.set('machine', id); if (target) url.searchParams.set('machineName', target); if (targetOrigin) url.searchParams.set('machineOrigin', targetOrigin); return url.href;
   };
-  const open = root.open;
-  root.open = function (url, ...args) { return open.call(root, url ? navigation(url) : url, ...args); };
+  root.open = function (url, ...args) { return rawOpen.call(root, url ? navigation(url) : url, ...args); };
   const EventSource = root.EventSource;
   if (EventSource) root.EventSource = class extends EventSource { constructor(url, options) { super(http(url), options); } };
   const xhrOpen = root.XMLHttpRequest.prototype.open;
@@ -102,7 +116,11 @@
       const response = await root.fetch('/api/machines/self');
       if (response.ok && !target) target = (await response.json()).name;
       markSaves(document.documentElement);
-      if (root === root.top) {
+      try { root.dispatchEvent(new CustomEvent('multicc-machine-scope-ready', { detail: { id, name: target, online: response.ok } })); } catch (_) {}
+      // On the Air shell, the left computer rail + header scope chip show the
+      // active machine cleanly without breaking the horizontal flex body. Keep
+      // the sticky banner only on standalone non-Air pages (e.g. chat/terminal).
+      if (root === root.top && !document.getElementById('sidebar')) {
         const bar = document.createElement('div');
         bar.id = 'machine-target-banner';
         bar.style.cssText = 'position:sticky;top:0;z-index:9999;padding:12px;background:#eaf4ff;color:#20314a;display:flex;gap:12px;align-items:center';
@@ -140,6 +158,7 @@
     for (const [selector, attr] of [['a[href]', 'href'], ['iframe[src]', 'src']]) {
       const nodes = [...(element.matches?.(selector) ? [element] : []), ...element.querySelectorAll(selector)];
       for (const node of nodes) {
+        if (node.dataset?.machineNav === 'entry') continue;
         const raw = node.getAttribute(attr);
         if (!raw || raw.startsWith('#')) continue;
         const url = new URL(raw, location.href);
