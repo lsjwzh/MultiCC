@@ -5549,5 +5549,7 @@
   "rsCopySent": "Copy command sent. Confirm the remote copy, then retrieve it.",
   "rsLegacyDrag": "This host applies drags on release. Update the desktop agent for live selection.",
   "rsDragReady": "Ready to drag",
-  "rsPickRightTarget": "Tap a position for the right click"
+  "rsPickRightTarget": "Tap a position for the right click",
+  "rsInputMethod": "Input method",
+  "rsComputerKeyboard": "Computer keyboard"
 }
