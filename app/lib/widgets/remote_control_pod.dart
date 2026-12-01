@@ -1,16 +1,3 @@
-// 悬浮操作台：圆盘触控板 + 滚轮胶囊。
-//
-// 参考 iPad 远控 App 的做法 —— 精度输入是「临时工具」，不是全局模式：
-// 画面上的单指永远点哪打哪，需要用触控板时把手指放到这块圆盘上。
-// 它不改变画面手势，也就不存在「我现在到底是触摸还是鼠标」的心智负担。
-//
-// 组件只认指针回调，不认识远端；坐标一律沿用 [RemoteTouchController]
-// 那套（global = 视口坐标，trackpad 只用位移）。
-//
-// 这里原先还贴着一条 34×150 的滚轮胶囊（带箭头和可拖握把）—— 那是桌面滚动条
-// 移植到触屏上的产物，手机上没人用滚动条滚页面。现在舞台与圆盘都支持「双指
-// 平行滑动 = 滚远端」（见 RemoteTouchController._scrollAnchor），胶囊整条删掉，
-// 浮层面积少掉约四成。代价：只能用一根手指的用户失去滚动手势，记在方案 §16。
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -29,6 +16,9 @@ class RemoteControlPod extends StatefulWidget {
     required this.onPointerDown,
     required this.onPointerMove,
     required this.onPointerUp,
+    required this.onPointerCancel,
+    required this.controls,
+    this.held = false,
     this.padLabel,
     this.dragLabel,
     this.idleOpacity = 0.4,
@@ -48,6 +38,10 @@ class RemoteControlPod extends StatefulWidget {
   onPointerMove;
   final void Function(int pointer, Duration timeStamp) onPointerUp;
 
+  final void Function(int pointer) onPointerCancel;
+  final Widget controls;
+  final bool held;
+
   final String? padLabel;
   final String? dragLabel;
 
@@ -65,10 +59,12 @@ class _RemoteControlPodState extends State<RemoteControlPod> {
   bool _idle = false;
   Timer? _idleTimer;
 
-  static const Size _size = Size(
-    remotePodPad,
-    remotePodPad + 26, // 顶部拖动把手
-  );
+  double get _padSize =>
+      (widget.viewport.height - widget.padding.vertical - 138).clamp(
+        44.0,
+        remotePodPad,
+      );
+  Size get _size => Size(remotePodPad, _padSize + 26 + 88);
 
   @override
   void initState() {
@@ -195,10 +191,10 @@ class _RemoteControlPodState extends State<RemoteControlPod> {
         widget.onPointerMove(e.pointer, e.position, e.timeStamp);
       },
       onPointerUp: (e) => widget.onPointerUp(e.pointer, e.timeStamp),
-      onPointerCancel: (e) => widget.onPointerUp(e.pointer, e.timeStamp),
+      onPointerCancel: (e) => widget.onPointerCancel(e.pointer),
       child: Container(
         width: remotePodPad,
-        height: remotePodPad,
+        height: _padSize,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
           color: const Color(0xCC1f2633),
@@ -227,14 +223,14 @@ class _RemoteControlPodState extends State<RemoteControlPod> {
       top: at.dy,
       child: AnimatedOpacity(
         key: const ValueKey('rs-pod'),
-        opacity: _idle && !_dragging ? widget.idleOpacity : 1,
+        opacity: _idle && !_dragging && !widget.held ? widget.idleOpacity : 1,
         duration: const Duration(milliseconds: 180),
         child: SizedBox(
           width: _size.width,
           height: _size.height,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: [_grip(), _pad()],
+            children: [_grip(), _pad(), widget.controls],
           ),
         ),
       ),
