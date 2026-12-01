@@ -61,6 +61,8 @@ pub(super) fn candidates<'a>(p: L<'a>, options: L<'a>) -> Result<L<'a>> {
     let dir = options.get(c"dirId")?;
     let shells = options.get(c"shellTasks")?;
     let records = options.get(c"records")?;
+    let observation = options.get(c"observation")?;
+    let track_activity = observation.truthy()?;
     let facts = fields(p, &[])?;
     shells.for_each(|shell| {
         if !shell.get(c"dirId")?.equals(dir)? || !shell.get(c"ready")?.truthy()? {
@@ -123,6 +125,13 @@ pub(super) fn candidates<'a>(p: L<'a>, options: L<'a>) -> Result<L<'a>> {
                 ("lastInteraction", interaction(p, task, record)?),
             ],
         )?;
+        if track_activity {
+            value.set(c"completedAt", timestamp(task.get(c"updatedAt")?)?)?;
+            value.set(
+                c"retentionActivity",
+                invoke(options, c"getRetentionActivity", &[id])?,
+            )?;
+        }
         facts.set_key(id, value)
     })?;
     let order = call(p.global()?.get(c"Object")?, c"keys", &[facts])?;
@@ -147,6 +156,7 @@ pub(super) fn candidates<'a>(p: L<'a>, options: L<'a>) -> Result<L<'a>> {
                 ("pinnedIds", pins),
                 ("excludedIds", excluded),
                 ("idOrder", order),
+                ("observation", observation),
             ],
         )?],
     )

@@ -224,6 +224,45 @@ test('parallel admissions share one eviction and recheck capacity', async () => 
   assert.equal(deletions, 1);
 });
 
+test('daily retention uses the observation window and rechecks visits before deletion', async () => {
+  const day = 24 * 60 * 60 * 1000;
+  const enabledAt = day;
+  let now = enabledAt + 30 * day;
+  const ids = ['old', 'opened-during-cleanup', 'referenced', 'pinned', 'running', 'shared'];
+  const board = { tasks: Object.fromEntries(ids.map(id => [id, {
+    id, dirId: 'd', status: 'done', updatedAt: 1,
+  }])) };
+  const records = new Map(ids.map(id => [id, { id, dirId: 'd', taskBoundTaskId: id }]));
+  const list = () => ids.map(id => ({ id, dirId: 'd', sessionId: id, ready: true }));
+  const activity = new Map([
+    ['referenced', { referencedAt: now - day }],
+    ['shared', { hasInboundReference: true }],
+  ]);
+  const deleted = [];
+  const retention = createTaskRetention({
+    getBoard: () => board, records, getPinnedTaskIds: () => ['pinned'],
+    getRunState: id => id === 'running' ? 'running' : 'succeeded',
+    taskDirId: task => task.dirId, taskLineageIds: task => [task.id],
+    getRetentionStart: () => enabledAt, retentionNow: () => now,
+    getRetentionActivity: id => activity.get(id),
+    prepareDelete: async () => {},
+    deleteById: async (id, options) => {
+      if (id === 'opened-during-cleanup') activity.set(id, { visitedAt: now });
+      if (!options.guard()) throw Object.assign(new Error('changed'), { code: 'no_longer_eligible' });
+      deleted.push(id);
+      delete board.tasks[id];
+    },
+  });
+  const directories = new Map([['d', { id: 'd' }]]);
+  const logger = { warn: (...args) => assert.fail(args.join(' ')) };
+  await retention.sweep(directories, list, logger);
+  assert.deepEqual(deleted, [], 'legacy records get a full observation window');
+  now += 1;
+  await retention.sweep(directories, list, logger);
+  assert.deepEqual(deleted, ['old']);
+  assert.deepEqual((await retention.preview('d', list)).tasks, []);
+});
+
 test('deletion marks and removes every merged identity before history cleanup', async t => {
   const f = harness(t, { purgeTaskData: async (_task, ids) => {
     assert.deepEqual(ids, ['old', 'alias']);

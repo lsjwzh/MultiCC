@@ -331,13 +331,16 @@
     $('task-details').hidden = false;
     $('details-toggle').setAttribute('aria-expanded', 'true');
     $('task-state').setAttribute('aria-expanded', 'true');
-    if (entry?.task?.id === taskId) return window.MultiCCAirDetailMessages.shown();
-    window.MultiCCAirDetailMessages.reset($('task-detail-messages'));
-    $('task-detail-groups').replaceChildren();
-    $('delivery-card').hidden = false;
-    $('delivery-title').textContent = t('airHeaderLoadingState');
-    $('delivery-text').textContent = '';
-    await refreshEntry();
+    if (entry?.task?.id === taskId) {
+      window.MultiCCAirDetailMessages.shown();
+    } else {
+      window.MultiCCAirDetailMessages.reset($('task-detail-messages'));
+      $('task-detail-groups').replaceChildren();
+      $('delivery-card').hidden = false;
+      $('delivery-title').textContent = t('airHeaderLoadingState');
+      $('delivery-text').textContent = '';
+    }
+    await refreshEntry({ visit: true });
   }
 
   // ── ⌘K：目录和任务一起搜 ────────────────────────────────────────────────
@@ -474,7 +477,7 @@
     window.MultiCCAirNavigation.write(routeUrl(), state, options.replace || wasTask);
     closeNav();
     render();
-    void window.MultiCCAirTaskEntry?.open({ taskId, api, notice });
+    void window.MultiCCAirTaskEntry?.open({ taskId, api, notice, visit: true });
   }
   function setMode(next) {
     saveDraft();
@@ -2577,10 +2580,10 @@
     }
   }
 
-  async function refreshEntry() {
+  async function refreshEntry({ visit = false } = {}) {
     const selected = taskId;
     if (!selected) return false;
-    const path = `/api/air/tasks/${encodeURIComponent(selected)}`;
+    const path = `/api/air/tasks/${encodeURIComponent(selected)}${visit ? '?visit=1' : ''}`;
     if (entry?.task?.id !== selected) resourceEtag.delete(path);
     try {
       const result = await apiConditional(path);
@@ -2952,7 +2955,7 @@
     render();
     if (liveSync) void liveSync.sync().catch(() => {});
     window.MultiCCAirNavigation.restore();
-    void window.MultiCCAirTaskEntry?.open({ taskId, api, notice });
+    void window.MultiCCAirTaskEntry?.open({ taskId, api, notice, visit: true });
     if (mode === 'schedules' || mode === 'overview') void window.MultiCCAirSchedules?.refresh().then(render);
   });
   window.addEventListener('pagehide', () => { liveSync?.close(); saveDraft(); stopped = true; epoch++; clearTimeout(timer); });
@@ -2995,5 +2998,6 @@
   }
   void powerShortcuts.refresh();
   void refreshRunConfigPresetNames();
+  void window.MultiCCAirTaskEntry?.open({ taskId, api, notice, visit: true });
   void poll();
 })();

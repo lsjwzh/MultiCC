@@ -165,10 +165,21 @@ fn roles<'a>(p: L<'a>, task: L<'a>) -> Result<L<'a>> {
 fn dir<'a>(p: L<'a>, r: L<'a>) -> Result<L<'a>> {
     get(deps(p)?.get(c"directories")?, r.optional(c"dirId")?)
 }
+fn visit<'a>(ctx: L<'a>, entry: L<'a>) -> Result<()> {
+    if ctx.get(c"visit")?.is_true()? {
+        let owner = shell(ctx.get(c"p")?)?;
+        let task = entry.get(c"task")?.optional(c"id")?;
+        if callable(owner.get(c"retentionVisit")?)? {
+            call(owner, c"retentionVisit", &[js_or(task, ctx.get(c"id")?)?])?;
+        }
+    }
+    Ok(())
+}
 fn detail_ready<'a>(ctx: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let p = ctx.get(c"p")?;
     let task = ctx.get(c"id")?;
     let e = a[0];
+    visit(ctx, e)?;
     let id = e.get(c"sessionId")?;
     let r = rec(p, id)?;
     let s = shell(p)?;
@@ -208,6 +219,7 @@ fn open_ready<'a>(ctx: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let p = ctx.get(c"p")?;
     let task = ctx.get(c"id")?;
     let e = a[0];
+    visit(ctx, e)?;
     let d = deps(p)?;
     p.catch(|| lookup(d, c"markTaskSeen", &[task]))?;
     let id = e.get(if e.get(c"readOnly")?.truthy()? {
@@ -264,8 +276,11 @@ fn open_ready<'a>(ctx: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         ],
     )
 }
-pub(super) fn task<'a>(p: L<'a>, id: L<'a>, open: bool) -> Result<L<'a>> {
-    let ctx = fields(p, &[("p", p), ("id", id)])?;
+pub(super) fn task<'a>(p: L<'a>, id: L<'a>, open: bool, record_visit: bool) -> Result<L<'a>> {
+    let ctx = fields(
+        p,
+        &[("p", p), ("id", id), ("visit", flag(p, record_visit)?)],
+    )?;
     if open {
         then(
             call(

@@ -372,6 +372,13 @@ impl TaskStore {
             if receipt["contextPlan"]["format"] != 2 {
                 let plan = receipt["contextPlan"].clone();
                 let resolved = s.resolve_retained(task, &plan)?;
+                if plan["status"] == "committed" {
+                    let at = super::now();
+                    s.touch_context_sources(task, items(&plan["sources"]), at)?;
+                    for (_, source) in resolved.iter().flatten() {
+                        s.touch_context_sources(task, std::slice::from_ref(source), at)?;
+                    }
+                }
                 receipt["contextPlan"] = s.compact_plan(task, &plan, true, &resolved)?;
                 s.put("receipt", receipt_id, &receipt)?;
             }

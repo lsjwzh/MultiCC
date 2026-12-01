@@ -1127,7 +1127,7 @@ class AirService {
   /// 任务行点开时用它换出可以续接的会话：只读（观察来的）任务只能回到它原来的
   /// 会话，不能在这里接管。
   Future<Map<String, dynamic>> openTask(String taskId) =>
-      _get('/api/air/tasks/${Uri.encodeComponent(taskId)}');
+      _get('/api/air/tasks/${Uri.encodeComponent(taskId)}?visit=1');
 
   /// 主动回收这个目录下闲置的 worktree（Web 目录页那个「现在回收」）。
   ///
@@ -1147,10 +1147,12 @@ class AirService {
     String taskId, {
     String? before,
     String? messageId,
+    bool visit = false,
   }) {
     final params = <String, String>{
       if (before != null) 'before': before,
       if (messageId != null) 'messageId': messageId,
+      if (visit) 'visit': '1',
     };
     final path = '/api/air/tasks/${Uri.encodeComponent(taskId)}';
     return _get(

@@ -1,5 +1,27 @@
 use super::host::{Facts, Host};
 use super::*;
+
+const INACTIVITY_MS: f64 = 30.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+
+fn inactive_since(facts: &Value, observation: &Value) -> Option<f64> {
+    let started = num(&observation["startedAt"]);
+    let now = num(&observation["now"]);
+    let activity = &facts["retentionActivity"];
+    if activity["hasInboundReference"] == true {
+        return None;
+    }
+    let last = [
+        started,
+        num(&facts["lastInteraction"]),
+        num(&facts["completedAt"]),
+        num(&activity["visitedAt"]),
+        num(&activity["referencedAt"]),
+    ]
+    .into_iter()
+    .fold(0., f64::max);
+    (started > 0. && now - last > INACTIVITY_MS).then_some(last)
+}
+
 pub fn interaction(t: &Value, record: &Value) -> f64 {
     let refs = array(&t["refs"])
         .into_iter()
@@ -59,7 +81,14 @@ pub fn apply(b: &Value, v: &Value, host: Host) -> Value {
         {
             continue;
         }
-        let at = num(&f["lastInteraction"]);
+        let at = if v["observation"].is_object() {
+            let Some(at) = inactive_since(f, &v["observation"]) else {
+                continue;
+            };
+            at
+        } else {
+            num(&f["lastInteraction"])
+        };
         if at > 0.0 {
             out.push(json!({"id":t["id"],"sessionId":r["id"],"at":at}));
         }
@@ -82,4 +111,32 @@ pub fn sort_entries(entries: &mut [Value], host: Host) {
 pub fn run(v: &Value) -> Value {
     let facts = Facts::of(v);
     apply(&v["board"], v, facts.host())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observation_and_the_latest_use_each_extend_retention() {
+        let start = 100_000.;
+        let at = |elapsed| json!({"startedAt":start,"now":start + elapsed});
+        let mut facts = json!({"completedAt":1});
+        assert_eq!(inactive_since(&facts, &at(INACTIVITY_MS)), None);
+        assert_eq!(inactive_since(&facts, &at(INACTIVITY_MS + 1.)), Some(start));
+        for field in ["visitedAt", "referencedAt"] {
+            facts["retentionActivity"] = json!({(field):start + 10.});
+            assert_eq!(inactive_since(&facts, &at(INACTIVITY_MS + 1.)), None);
+            assert_eq!(
+                inactive_since(&facts, &at(INACTIVITY_MS + 11.)),
+                Some(start + 10.)
+            );
+        }
+        facts["completedAt"] = json!(start + 100.);
+        assert_eq!(inactive_since(&facts, &at(INACTIVITY_MS + 11.)), None);
+        assert_eq!(
+            inactive_since(&facts, &json!({"now":start + INACTIVITY_MS * 2.})),
+            None
+        );
+    }
 }

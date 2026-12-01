@@ -12,6 +12,7 @@ mod context;
 mod delivery;
 mod delivery_flow;
 mod registry;
+mod retention_activity;
 mod rules;
 mod schedule;
 mod workspace_permit;
@@ -712,7 +713,7 @@ impl TaskStore {
             if kind=="snapshot"&&old.is_some(){return Err("immutable snapshot conflict".into());}
             let before=match &old{Some(b)=>parse(b)?,None=>Value::Null};s.put_row(kind,id,body,&value)?;
             match kind{
-                "task"=>{let old=text(&before["sessionId"]);let next=text(&value["sessionId"]);if old!=next{s.drop_task_index(id,old)?;}
+                "task"=>{s.touch_imports(id,&before,&value)?;let old=text(&before["sessionId"]);let next=text(&value["sessionId"]);if old!=next{s.drop_task_index(id,old)?;}
 if !next.is_empty(){s.put("task-session",next,&json!({"taskId":value.get("id").cloned().unwrap_or(json!(id)),"sessionId":next}))?;}},
                 "link"=>{let task=text(&value["taskId"]);if !task.is_empty()&&text(&s.get("link-task",task)?["linkId"]).is_empty(){s.put("link-task",task,&json!({"taskId":task,"shellId":value["shellId"],"linkId":id}))?;}},
                 "receipt"=>{let old=text(&before["shellId"]);let next=text(&value["shellId"]);if old!=next{s.drop_receipt(old,id)?;}
@@ -728,7 +729,10 @@ if !next.is_empty(){s.add_receipt(next,id)?;}},_=>()
     fn remove_row(&mut self, kind: &str, id: &str) -> Result<u64> {
         let before = self.get(kind, id)?;
         match kind {
-            "task" => self.drop_task_index(id, text(&before["sessionId"]))?,
+            "task" => {
+                self.drop_task_index(id, text(&before["sessionId"]))?;
+                self.remove("retention-activity", id)?;
+            }
             "link" => self.drop_link_index(id)?,
             "receipt" => self.drop_receipt(text(&before["shellId"]), id)?,
             _ => (),
@@ -935,6 +939,23 @@ if !next.is_empty(){s.add_receipt(next,id)?;}},_=>()
                 self.atomic(|s| s.purge_task_refs(&kinds, &ids))?
             }
             "contextCommitted" => self.context_committed(text(&v["taskId"]), id)?,
+            "retentionStart" => json!(self.retention_start(now())?),
+            "retentionActivity" => self.retention_activity(id)?,
+            "retentionVisit" => {
+                self.atomic(|s| s.touch_retention(id, "visitedAt", now()))?;
+                Value::Null
+            }
+            "retentionReferences" => {
+                self.atomic(|s| {
+                    for id in items(&v["ids"]).iter().filter_map(Value::as_str) {
+                        if id != text(&v["taskId"]) {
+                            s.touch_retention(id, "referencedAt", now())?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                Value::Null
+            }
             "contextTrace" => self.context_trace(id, v["includeMessages"] == true)?,
             "shellContextTrace" => self.shell_context_trace(&v)?,
             "shellContextSeed" => {

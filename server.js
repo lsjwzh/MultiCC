@@ -1856,6 +1856,8 @@ const taskBoardRuntime = createTaskBoardRuntime({
   file: MULTICC_PATHS.taskBoardFile,
   getPinnedTaskIds: () => readStoredPinIds(MULTICC_PATHS.airPinsFile),
   listShellTasks: () => taskShellHost.listTasks(),
+  getTaskRetentionStart: () => taskShellHost.retentionStart(),
+  getTaskRetentionActivity: id => taskShellHost.retentionActivity(id),
   isSessionBusy: sid => dispatchTargetBusy(sid),
   auxQueue, records: persistedSessions, createSessionRecord, releaseTaskBoundSession: sessionLifecycleRuntime.releaseTaskBoundSession,
   loadHistory: sessionId => viewChatHistory(sessionId),
@@ -2858,6 +2860,10 @@ app.use(safeErrorHandler(logger));
     skillSyncRuntime.start();
     triggerRuntime.start(); eventsHost.start();
     sessionHibernationRuntime.start();
+    const sweepExpiredTasks = () => taskBoardRuntime.sweepExpiredTasks()
+      .catch(error => logger.warn('task_history_retention_failed', { error: error.message }));
+    void sweepExpiredTasks();
+    trackServiceTimer(setInterval(sweepExpiredTasks, 24 * 60 * 60 * 1000));
     worktreeOrphanScanner = require('./src/native/binding').createWorktreeOrphanScanner({
       records: persistedSessions, directories, repoActor: defaultRepoActor, logger,
       deleteOrphans: process.env.MULTICC_WORKTREE_ORPHAN_DELETE === '1',

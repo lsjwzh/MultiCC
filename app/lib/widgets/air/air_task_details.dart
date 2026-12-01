@@ -639,7 +639,7 @@ class _AirTaskDetailsPanelState extends State<AirTaskDetailsPanel> {
       _error = '';
     });
     try {
-      final value = await widget.service.taskDetails(id);
+      final value = await widget.service.taskDetails(id, visit: true);
       if (mounted && widget.taskId == id) setState(() => _value = value);
     } catch (error) {
       if (mounted && widget.taskId == id) {

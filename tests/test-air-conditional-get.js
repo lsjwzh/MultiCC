@@ -59,6 +59,7 @@ test('/api/air 不把迁移的内部 task 全表随正文发出去', async () =>
 });
 
 test('Air 详情宿主只请求元数据和范围，正文与条件请求由网关处理', async () => {
+  const visits = [];
   const air = mountAir({
     admission: { snapshot: () => ({ workspaces: [], leases: [], budgets: {} }), capacityReason: () => null,
       deliveryEvidence: () => ({ run: null, integration: null }) },
@@ -66,11 +67,14 @@ test('Air 详情宿主只请求元数据和范围，正文与条件请求由网�
     shell: { taskEntry: async (id, options) => {
       assert.deepEqual(options, { includeMessages: false, messageScope: true });
       return {ok:true, task:{id}, sessionId:'s', messageScope:{sessionIds:['s']}};
-    }, attributionCandidate: () => null, roleBindings: () => null },
+    }, retentionVisit: id => visits.push(id), attributionCandidate: () => null, roleBindings: () => null },
   });
   const data = await air.ok({op:'task-detail-scope', taskId:'t'});
   assert.deepEqual(data.messageScope.sessionIds,['s']);
   assert.equal(data.body, undefined);
+  assert.deepEqual(visits, []);
+  await air.ok({op:'task-detail-scope', taskId:'t', visit:true});
+  assert.deepEqual(visits, ['t']);
 });
 
 test('Air 前端显式发条件请求，并在 304 时跳过解析与重画', () => {
@@ -83,7 +87,7 @@ test('Air 前端显式发条件请求，并在 304 时跳过解析与重画', ()
   // live 时走 liveSync.sync() 而不是条件请求；sync 失败由 onIssue 挂持久告警，
   // 本轮按失败收尾而不是把异常抛给外层当 304 处理。
   assert.match(source, /if \(liveSync\) \{ try \{ await liveSync\.sync\(\); \} catch \{ failed = true; return; \} \}/);
-  assert.match(source, /const path = `\/api\/air\/tasks\/\$\{encodeURIComponent\(selected\)\}`;/);
+  assert.ok(source.includes("const path = `/api/air/tasks/${encodeURIComponent(selected)}${visit ? '?visit=1' : ''}`;"));
   assert.match(source, /const result = await apiConditional\(path\);/);
   // 「没变」的前提是上一次那份正文还在手上。entry 会被 navigate / popstate /
   // dismissChat 清掉，ETag 却还留着 —— 那时再问一次只会换回 304，页头就停在

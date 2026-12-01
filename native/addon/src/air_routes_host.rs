@@ -122,7 +122,16 @@ fn invoke<'a>(p: L<'a>, b: L<'a>) -> Result<L<'a>> {
     match op.as_str() {
         "archive-inactive" => archive::archive(p),
         "snapshot" => timing::snapshot_value(p, b.get(c"ifNoneMatch")?),
-        "task-detail-scope" | "task-open" => detail::task(p, b.get(c"taskId")?, op == "task-open"),
+        "task-detail-scope" | "task-open" => {
+            let open = op == "task-open";
+            let visit = b.get(c"visit")?;
+            detail::task(
+                p,
+                b.get(c"taskId")?,
+                open,
+                visit.is_true()? || (open && visit.undefined()?),
+            )
+        }
         "resolve" => detail::resolve(p, b),
         "reclaim" => detail::reclaim(p, b),
         "create-task" => then(

@@ -550,18 +550,15 @@ async fn answer(
                 Ok(value) => value,
                 Err(response) => return response,
             };
-            let mut detail = match call(
-                ctx,
-                host,
-                payload("task-detail-scope", vec![("taskId", json!(id))]),
-                AIR,
-                false,
-            )
-            .await
-            {
-                Ok(detail) => detail,
-                Err(response) => return response,
-            };
+            let mut fields = vec![("taskId", json!(id))];
+            if ctx.method == Method::GET && q_value(ctx, "visit") == Some(json!("1")) {
+                fields.push(("visit", json!(true)));
+            }
+            let mut detail =
+                match call(ctx, host, payload("task-detail-scope", fields), AIR, false).await {
+                    Ok(detail) => detail,
+                    Err(response) => return response,
+                };
             let Some(scope) = detail
                 .as_object_mut()
                 .and_then(|o| o.remove("messageScope"))
@@ -576,16 +573,13 @@ async fn answer(
                 Ok(value) => value,
                 Err(response) => return response,
             };
+            let mut fields = vec![("taskId", json!(id))];
+            if ctx.method != Method::GET || q_value(ctx, "visit") == Some(json!("0")) {
+                fields.push(("visit", json!(false)));
+            }
             finish(
                 ctx,
-                call(
-                    ctx,
-                    host,
-                    payload("task-open", vec![("taskId", json!(id))]),
-                    AIR,
-                    false,
-                )
-                .await,
+                call(ctx, host, payload("task-open", fields), AIR, false).await,
             )
         }
         Route::ReconcilePost => {

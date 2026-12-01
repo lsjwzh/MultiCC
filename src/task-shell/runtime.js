@@ -577,6 +577,7 @@ function createTaskShellRuntime(ports) {
     receipt.contextRefillSnapshotIds = [...new Set([...(receipt.contextRefillSnapshotIds || []), ...snapshots.map(value => value.hash)])];
     for (const snapshot of snapshots) store.set('snapshot', snapshot.hash, snapshot);
     store.set('receipt', receipt.id, receipt);
+    store.retentionReferences(task.id, snapshots.filter(value => value.messages.length).map(value => value.taskId));
     return {
       ok: true,
       current_task_id: task.id,
