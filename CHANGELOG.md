@@ -2,6 +2,14 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.26.5 - Flutter remote-screen touch/mouse refit and Batch 32 Rust runtime migration (2026-12-01)
+
+- Upgrade the Flutter mobile app to **2.50.2 (build 206)** (cleanly upgrading over `v2.26.4`'s `2.50.1+205`) with a redesigned remote-screen touch and mouse interaction model:
+  - Centralize gesture arbitration in `RemoteTouchController` (`app/lib/services/remote_touch_controller.dart`, `app/lib/screens/remote_screen_screen.dart`): single-finger pan moves the viewport locally, tap/double-tap clicks remotely, 400ms long-press enables drag-selection with haptic feedback and frame-clock edge scrolling, and two-finger parallel scroll / pinch zoom stay cleanly separated from letterbox areas.
+  - Add a persistent Touch/Mouse mode switcher with full-screen mouse mode, dedicated left/right mouse buttons, explicit drag lock, independent scroll wheel (`app/lib/widgets/remote_control_pod.dart`, `app/lib/widgets/remote_mouse_buttons.dart`), optional floating virtual mouse, and ordered clipboard copy/fetch flows backed by expanded gesture/controller tests.
+
+- Complete Batch 32 of Rust runtime migration (`multicc-addon`), migrating `cdpd`, developer tools, host power routes, macOS privacy routes, message corpus, ops terminal, providers host routes, search index/slice, and subagent defaults host into Rust, with three new hermetic differential suites re-audited into the core release manifest (`508` core entries, `479` runner commands).
+
 ## v2.26.4 - Air multi-computer rail, unified worktree sync, cross-tab notification dismissal, and Batches 30–31 Rust migration (2026-12-01)
 
 - Redesign the Web Air multi-computer navigation experience (`public/air-machines.js`, `public/air-machines.css`, `public/machine-scope.js`, `public/air.html`):
