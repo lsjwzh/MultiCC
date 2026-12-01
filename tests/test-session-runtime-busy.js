@@ -117,8 +117,6 @@ test('every call site asks the one predicate', () => {
     // 前门，计数走宿主端口的 owner.chatActiveTurns()，所以 server.js 既不问这个
     // 判定也不该再 require 它（下一条用例正面钉住这件事）。
     'src/routes/cli-switch-host.js',
-    'src/session/hibernation-composition.js',
-    'src/workspace/admission.js',
   ];
   // 手抄的两元组：`X.isStreaming || X.claudeProc` 这类写法每一种组合都出现过。
   const handRolled = /(\w+)\??\.(?:isStreaming|claudeProc)\s*\|\|\s*\1\??\.(?:isStreaming|claudeProc)/;
@@ -127,6 +125,12 @@ test('every call site asks the one predicate', () => {
     assert.match(src, /getNative\(\)\.sessionRuntimeIsChatStateBusy\(/, `${file} must ask the native shared predicate`);
     assert.doesNotMatch(src, handRolled, `${file} still hand-rolls a two-trace busy test`);
   }
+  assert.equal(fs.existsSync(path.join(ROOT, 'src/workspace/admission.js')), false);
+  assert.match(read('native/addon/src/workspace_admission/mod.rs'), /c"sessionRuntimeIsChatStateBusy"/);
+  assert.doesNotMatch(read('native/addon/src/workspace_admission/mod.rs'), handRolled);
+  assert.equal(fs.existsSync(path.join(ROOT, 'src/session/hibernation-composition.js')), false);
+  assert.match(read('native/addon/src/hibernation_runtime/composition.rs'), /c"sessionRuntimeIsChatStateBusy"/);
+  assert.doesNotMatch(read('native/addon/src/hibernation_runtime/composition.rs'), handRolled);
   assert.equal(fs.existsSync(path.join(ROOT, 'src/routes/session-lifecycle.js')), false);
   assert.match(read('native/addon/src/session_lifecycle/relocate.rs'), /c"sessionRuntimeIsChatStateBusy"/);
   assert.doesNotMatch(read('native/addon/src/session_lifecycle/relocate.rs'), handRolled);

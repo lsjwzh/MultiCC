@@ -70,7 +70,7 @@ test('飞书 HTTP 适配保留 SDK 的响应行为且关闭 axios 二次代理',
   const agent = {};
   let options;
   const base = { request: async (value) => { options = value; return { preserved: true }; } };
-  const { createLarkHttpInstance } = loadIsolated('src/network/sdk-bridges.js', { '../native/binding': { outbound: { outboundAgent: agent } } });
+  const { createLarkHttpInstance } = require('../src/native/binding').createSdkBridges({ outboundAgent: agent });
   const client = createLarkHttpInstance(base);
   assert.deepEqual(await client.post('https://example.invalid/auth', { test: true }, { $return_headers: true }), { preserved: true });
   assert.equal(options.httpAgent, agent);
@@ -169,7 +169,7 @@ test('Discord SDK 的真实握手使用注入代理，销毁连接且不污染�
   agent.addRequest = function (...args) { requests++; return addRequest.apply(this, args); };
   const shared = require('@discordjs/ws');
   const sharedConstructor = WebSocket.WebSocket;
-  const { buildDiscordStrategy } = loadIsolated('src/network/sdk-bridges.js', { '../native/binding': { outbound: { outboundAgent: agent } } });
+  const { buildDiscordStrategy } = require('../src/native/binding').createSdkBridges({ outboundAgent: agent });
   const server = new WebSocket.Server({ host: '127.0.0.1', port: 0 });
   await once(server, 'listening');
   const url = `ws://127.0.0.1:${server.address().port}`;
@@ -203,4 +203,75 @@ test('Discord SDK 的真实握手使用注入代理，销毁连接且不污染�
   assert.equal(require('ws').WebSocket, sharedConstructor);
   await strategy.destroy();
   assert.equal(strategy.shards.size, 0);
+});
+
+// Independent byte-frozen oracle: never loaded by the production binding.
+function legacySdk(agent) {
+  const relative = 'tests/helpers/legacy-sdk-bridges.cjs';
+  assert.equal(require('node:crypto').createHash('sha256').update(fs.readFileSync(path.resolve(__dirname, '..', relative))).digest('hex'),
+    '1593be0e2105d1324de6ab2e81c3061f22b162e7280dd5a61e4a11322d5f4913');
+  return loadIsolated(relative, { '../native/binding': { outbound: { outboundAgent: agent } } });
+}
+
+test('SDK HTTP Rust 与冻结实现保持同步返回、Promise 身份、参数优先级和异常', async () => {
+  for (const make of [legacySdk, agent => require('../src/native/binding').createSdkBridges({ outboundAgent: agent })]) {
+    const agent = {}, calls = [], result = Promise.resolve({ ok: true });
+    const base = { request(config) { assert.equal(this, base); calls.push(config); return result; } };
+    const client = make(agent).createLarkHttpInstance(base);
+    assert.equal(client.request, client);
+    for (const method of ['get', 'delete', 'head', 'options', 'post', 'put', 'patch']) {
+      const data = { payload: method }, config = { url: 'wrong', method: 'wrong', proxy: true, httpAgent: {}, httpsAgent: {}, extra: 1 };
+      const hasData = ['post', 'put', 'patch'].includes(method);
+      assert.equal(client[method].length, hasData ? 3 : 2);
+      assert.equal(hasData ? client[method]('/url', data, config) : client[method]('/url', config), result);
+      const actual = calls.at(-1);
+      assert.deepEqual(actual, { ...config, url: '/url', method, ...(hasData ? { data } : {}), httpAgent: agent, httpsAgent: agent, proxy: false });
+      assert.equal(config.proxy, true);
+    }
+    assert.equal(client(), result);
+    base.request = () => 42;
+    assert.equal(client({}), 42);
+    const error = new Error('SDK request failed');
+    base.request = () => { throw error; };
+    assert.throws(() => client.get('/'), value => value === error);
+  }
+});
+
+test('Discord 私有模块成功缓存且保留构造器身份', () => {
+  for (const make of [agent => legacySdk(agent), agent => require('../src/native/binding').createSdkBridges({ outboundAgent: agent })]) {
+    // The real SDK assertion above covers loader isolation and WebSocket ABI.
+    const api = make({});
+    const manager = {};
+    const first = api.buildDiscordStrategy(manager), second = api.buildDiscordStrategy(manager);
+    assert.equal(first.constructor, second.constructor);
+    assert.notEqual(first, second);
+  }
+});
+
+test('Discord 私有模块加载失败后重试，校验成功才缓存', () => {
+  let mode = 'throw', loads = 0;
+  class Strategy { constructor(manager) { this.manager = manager; } }
+  class PrivateModule {
+    constructor() { this.exports = {}; }
+    _compile() {
+      loads++;
+      if (mode === 'throw') throw new Error('compile failed');
+      if (mode !== 'missing-ws') this.require('ws');
+      this.exports.SimpleShardingStrategy = mode === 'invalid' ? {} : Strategy;
+    }
+    static _nodeModulePaths() { return []; }
+    static createRequire() { const local = () => ({}); local.resolve = () => '/fake/ws.js'; return local; }
+  }
+  const api = require('../src/native/binding').createSdkBridges({
+    Module: PrivateModule, resolveDiscord: () => '/fake/discord.js',
+    fs: { readFileSync: () => '' }, webSocketSubclass: () => class {}, outboundAgent: {},
+  });
+  assert.throws(() => api.buildDiscordStrategy({}), /compile failed/);
+  for (mode of ['missing-ws', 'invalid']) assert.throws(() => api.buildDiscordStrategy({}), /Discord SDK 网络接口已变化/);
+  mode = 'valid';
+  const manager = {};
+  assert.equal(api.buildDiscordStrategy(manager).manager, manager);
+  assert.equal(loads, 4);
+  api.buildDiscordStrategy(manager);
+  assert.equal(loads, 4);
 });

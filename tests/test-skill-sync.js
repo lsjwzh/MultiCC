@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { NEVER_SYNCED_STATUS, RETIRED_BUNDLED_SKILLS, createSkillSyncRuntime } = require('../src/native/binding').skillSyncRuntime;
-const { mountSkillSyncRoutes } = require('../src/routes/host-ops-host');
+const { mountSkillSyncRoutes } = require('../src/native/binding').hostOpsHost;
 
 function createApp() {
   const routes = new Map();

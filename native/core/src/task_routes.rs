@@ -21,7 +21,7 @@
 //!
 //! The board, the task-shell store, the chat records, the message index and
 //! every mutation pipeline stay behind one host port
-//! (`src/routes/task-routes-host.js`). What lives here is every rule that can
+//! (`native/addon/src/task_routes_host.rs`). What lives here is every rule that can
 //! be decided from values: query parsing and its limits, the planning
 //! error→status ladder, the retention ordering (reusing
 //! [`crate::task_domain::retention`]), the response envelopes and their key

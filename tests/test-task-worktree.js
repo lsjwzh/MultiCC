@@ -210,7 +210,7 @@ test('server.js gates session worktree destruction on slot ownership (loaned tas
 
 const { createSessionHibernationRuntime } = require('../src/native/binding').sessionHibernation;
 const { createSessionPersistence } = require('../src/native/binding');
-const { createTaskLifecycleHost } = require('../src/task-board/lifecycle-host');
+const { createTaskLifecycleHost } = require('../src/native/binding').taskLifecycleHost;
 const { mkRuntime } = require('./helpers/task-board-runtime');
 const { recordsOf, resetTaskState } = require('./helpers/session-records');
 

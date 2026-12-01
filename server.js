@@ -1672,7 +1672,7 @@ const sessionDelivery = require('./src/native/binding').getSessionDeliveryApi().
   log: message => console.log('[multicc/delivery]', message),
 });
 const authHealth = nativeBinding.refreshHealth.createRefreshHealthStore({ root: OFFICIAL_ACCOUNTS_ROOT, logger }); const claudeOAuthRefresh = createClaudeOAuthRefresher({ logger, health: authHealth, healthKey: 'claude-cli' });
-const codexOAuthRefresh = createCodexOAuthRefresher({ logger }); const officialAccounts = createOfficialAccountStore({ onCredentialWritten: id => limitRecorder.releaseProviderFailure({ providerId: require('./src/native/binding').officialCatalog.accountProviderId('claude', id) }) }); const cliLogin = require('./src/official-accounts-cli-login').createCliLoginDetector({ accounts: officialAccounts }); const codexAccountRefresh = createCodexAccountRefreshSupervisor({ accounts: officialAccounts, logger }); const claudeAccountRefresh = require('./src/claude-auth/accounts-refresh').createClaudeAccountRefreshSupervisor({ accounts: officialAccounts, logger, health: authHealth }); const claudeAccountCredentials = createClaudeAccountCredentialService({ accounts: officialAccounts, logger, exclusive: claudeAccountRefresh.exclusive, onNeedsRefresh: id => claudeAccountRefresh.checkAccount(id, 'read-miss') }); cliLogin.start(); claudeAccountRefresh.start(); // each own-token account is refreshed by the claude CLI under its own CLAUDE_CONFIG_DIR // the CLI's own login is only detected (panel reminder), never copied: a copy would share its single-use refresh token // multi-account: per-account credentials (the shared refreshers only watch ~/.codex + the Keychain)
+const codexOAuthRefresh = createCodexOAuthRefresher({ logger }); const officialAccounts = createOfficialAccountStore({ onCredentialWritten: id => limitRecorder.releaseProviderFailure({ providerId: require('./src/native/binding').officialCatalog.accountProviderId('claude', id) }) }); const cliLogin = require('./src/native/binding').officialCliLogin.createCliLoginDetector({ accounts: officialAccounts }); const codexAccountRefresh = createCodexAccountRefreshSupervisor({ accounts: officialAccounts, logger }); const claudeAccountRefresh = require('./src/native/binding').claudeAccountsRefresh.createClaudeAccountRefreshSupervisor({ accounts: officialAccounts, logger, health: authHealth }); const claudeAccountCredentials = createClaudeAccountCredentialService({ accounts: officialAccounts, logger, exclusive: claudeAccountRefresh.exclusive, onNeedsRefresh: id => claudeAccountRefresh.checkAccount(id, 'read-miss') }); cliLogin.start(); claudeAccountRefresh.start(); // each own-token account is refreshed by the claude CLI under its own CLAUDE_CONFIG_DIR // the CLI's own login is only detected (panel reminder), never copied: a copy would share its single-use refresh token // multi-account: per-account credentials (the shared refreshers only watch ~/.codex + the Keychain)
 const apiErrorHost = createApiErrorHost({ replay: chatReplay,
   policy: apiErrorPolicy, logger, persistedSessions, setTaskState, chatBroadcast,
   setSessionStatus, isShuttingDown: () => authSecurity.shuttingDown(),
@@ -1684,10 +1684,10 @@ const {
   recordApiError, recordApiSuccess, evaluateTurnApiError, meaningfulTurnOutput,
   turnHasSideEffects, clearSessionApiErrorState, scheduleOwnedRetry,
 } = apiErrorHost;
-const { createDetached } = require('./src/detached');
+const { createDetached } = require('./src/native/binding').detached;
 const detached = createDetached({ baseDir: MULTICC_PATHS.detachedDir });
 const apkDistribution = createApkDistribution({ fs, path, https, rootDir: __dirname }); const iosOta = getNative().iosOtaApi({ fs, path, rootDir: __dirname });
-const share = require('./src/share');
+const share = require('./src/native/binding').share;
 // The Rust front door owns the 21 share / machines / workspaces routes. Its
 // Node child keeps the runtime facts — the machine registry (already
 // native/core/machines), the share store and password cookies, the workspace
@@ -1841,7 +1841,7 @@ function dispatchTargetBusy(sid, item = null) {
   return dispatchTargetBusyReasons(sid, item).length > 0;
 }
 const taskBoardRuntime = createTaskBoardRuntime({
-  ...require('./src/task-board/lifecycle-host').createTaskLifecycleHost({ records: persistedSessions, getBoard: () => taskBoardRuntime.getBoard(), getShell: () => taskShellHost, getHistory: id => loadChatHistory(id), getState: id => chatSessions.get(id), getRunState: id => sessionWorkHost.getRunState(id), isSessionBusy: sid => dispatchTargetBusy(sid), dropHistoryMessages: (id, ids, options) => chatHistoryRuntime.dropMessages(id, ids, options), canDeleteHistory: id => chatHistoryRuntime.deletionVerdict(id), deleteHistory: id => chatHistoryRuntime.removeSession(id), destroySession: destroySessionCascade, directories, persist: () => savePersistedSessionsBestEffort('task-delete'), mutate: (source, fn) => sessionPersistence.mutate(source, fn),
+  ...require('./src/native/binding').taskLifecycleHost.createTaskLifecycleHost({ records: persistedSessions, getBoard: () => taskBoardRuntime.getBoard(), getShell: () => taskShellHost, getHistory: id => loadChatHistory(id), getState: id => chatSessions.get(id), getRunState: id => sessionWorkHost.getRunState(id), isSessionBusy: sid => dispatchTargetBusy(sid), dropHistoryMessages: (id, ids, options) => chatHistoryRuntime.dropMessages(id, ids, options), canDeleteHistory: id => chatHistoryRuntime.deletionVerdict(id), deleteHistory: id => chatHistoryRuntime.removeSession(id), destroySession: destroySessionCascade, directories, persist: () => savePersistedSessionsBestEffort('task-delete'), mutate: (source, fn) => sessionPersistence.mutate(source, fn),
     // Late-bound: taskStates is composed below; deletion only runs at runtime.
     resetTaskState: id => taskStates.resetTaskState(id), workspaceBroadcast, chatBroadcast, getHibernation: () => sessionHibernationRuntime }),
   file: MULTICC_PATHS.taskBoardFile,
@@ -1880,7 +1880,7 @@ const taskContextHost = createTaskContextHost({
 });
 // P3 图谱上下文构建：宿主把 board / shell store / 任务级记忆接成 ports，
 // runtime 在任务首轮投递与 refill 时按图谱邻接注入（失败降级为空串）。
-const taskGraphContextOf = require('./src/task-shell/task-graph-context').createTaskGraphContextService({
+const taskGraphContextOf = require('./src/native/binding').taskGraphContext.createTaskGraphContextService({
   getBoard: () => taskBoardRuntime.getBoard(),
   taskGraphData: () => taskShellHost.taskGraphData(),
   getSnapshot: id => taskShellHost.getSnapshot(id),
@@ -1890,7 +1890,7 @@ const taskGraphContextOf = require('./src/task-shell/task-graph-context').create
     return (folderMemory.listFiles(dir).find(file => file.name === 'MEMORY.md') || {}).content || '';
   },
 });
-const taskShellHost = require('./src/task-shell/host').createTaskShellHost({
+const taskShellHost = require('./src/native/binding').taskShellHost.createTaskShellHost({
   defaultTaskRuntime: () => ({ cli: SUPPORTED_CHAT_CLIS.find(cli => !cli.endsWith('-exp') && cliAvailabilitySummary()[cli]?.available) || 'claude' }), taskShortCode,
   taskGraphContext: taskGraphContextOf,
   onStateTargetChanged: id => workspaceRuntime.publishSessionView(id), onSeparationChanged: id => chatBroadcast(id, { type: 'task_separation_updated' }),
@@ -1909,7 +1909,7 @@ const taskShellHost = require('./src/task-shell/host').createTaskShellHost({
 });
 taskShellHost.mountRoutes(app);
 // 任务图谱：taskboard JSON + task-shell SQLite 聚合为 { nodes, edges }（只读）。
-const taskGraphRoutes = require('./src/routes/task-graph').createTaskGraphRoutes({
+const taskGraphRoutes = require('./src/native/binding').taskGraphRoutes.createTaskGraphRoutes({
   getBoard: () => taskBoardRuntime.getBoard(),
   taskGraphData: () => taskShellHost.taskGraphData(),
   getRecord: id => persistedSessions.get(id),
@@ -1918,7 +1918,7 @@ const taskGraphRoutes = require('./src/routes/task-graph').createTaskGraphRoutes
 });
 // 任务面 16 条公开路由已由 Rust 前门独占（native/gateway/src/app/task_routes.rs）；
 // 这里只把 Node 独有的存储、锁与索引暴露成回环宿主端口。
-require('./src/routes/task-routes-host').mountTaskRoutesHostRoute(app, {
+require('./src/native/binding').taskRoutesHost.mountTaskRoutesHostRoute(app, {
   ports: taskBoardRuntime.routePorts, search: taskSearchRuntime,
   taskGoal: sessionAdmin.taskGoalPorts, taskGraph: taskGraphRoutes,
   attributionMode: () => taskShellHost.attributionSettings().getMode(),
@@ -2055,10 +2055,10 @@ chatHistoryRuntime = createChatHistoryRuntime({
 });
 chatHistoryService = chatHistoryRuntime.service;
 createReleaseHistoryHost({ chatHistory: chatHistoryRuntime, apkDistribution, iosOta }).mountRoute(app);
-createAuxRunRoutes({ records: persistedSessions, getLog: () => auxRunLog }).mountRoutes(orchestrationHost.app); mountTurnLedgerHostRoute(app, { launch: id => turnLedgerRuntime.launch(id), record: id => turnLedgerRuntime.record(id), trust: input => turnLedgerRuntime.trust(input) }); const { doctor, envDoctor } = require('./src/doctor/service').createDoctorHost({ persistedSessions, loadChatHistory, cwdForSession, auxQueue, getAuxConfig, rootDir: __dirname, dataDir: MULTICC_PATHS.root });
+createAuxRunRoutes({ records: persistedSessions, getLog: () => auxRunLog }).mountRoutes(orchestrationHost.app); mountTurnLedgerHostRoute(app, { launch: id => turnLedgerRuntime.launch(id), record: id => turnLedgerRuntime.record(id), trust: input => turnLedgerRuntime.trust(input) }); const { doctor, envDoctor } = require('./src/native/binding').doctorService.createDoctorHost({ persistedSessions, loadChatHistory, cwdForSession, auxQueue, getAuxConfig, rootDir: __dirname, dataDir: MULTICC_PATHS.root });
 // 宿主与系统操作 40 条公开路由已由 Rust 前门独占（native/gateway/src/app/host_ops_routes.rs）；
 // 这里只把 Node 独有的进程/主机副作用暴露成回环宿主端口。
-require('./src/routes/host-ops-host').createHostOpsHost({
+require('./src/native/binding').hostOpsHost.createHostOpsHost({
   express,
   serverRestart: serverRestartRoute,
   update: updateRoute,
@@ -2332,14 +2332,14 @@ const backgroundTaskRuntime = createBackgroundTaskRuntime({
   logger,
 });
 
-sessionHibernationRuntime = require('./src/session/hibernation-composition').createSessionHibernation({
+sessionHibernationRuntime = require('./src/native/binding').sessionHibernation.createSessionHibernation({
   records: persistedSessions, directories, persistence: sessionPersistence, loadHistory: id => viewChatHistory(id),
   gitWorktreeValidate, gitWorktreeDetach, gitWorktreeAdd, gitWorktreeMergeState,
   invalidSessions, defaultRepoActor, chatSessions, chatStream,
   backgroundTaskRuntime, waitInjector, orchestrationRuntime, sessionWorkHost,
   getWorkspaceAdmission: () => workspaceAdmission, workspaceBroadcast, metrics, logger,
 });
-workspaceAdmission = require('./src/workspace/admission').createWorkspaceAdmission({
+workspaceAdmission = require('./src/native/binding').workspaceAdmission.createWorkspaceAdmission({
   file: MULTICC_PATHS.taskShellDbFile, records: persistedSessions, directories, persistence: sessionPersistence,
   ensureDir: ensureDirGitReady, addWorktree: gitWorktreeAdd, validate: gitWorktreeValidate, describeDirFailure,
   getState: id => chatSessions.get(id), hibernation: () => sessionHibernationRuntime,
@@ -2500,8 +2500,8 @@ bus.on('chat:run', (sessionName, text, opts) => {
 
 
 // Rust decides eligibility; chat streams own writes.
-// See src/chat/held-turn-injection.js.
-const heldTurnInjection = require('./src/chat/held-turn-injection').createHeldTurnInjection({
+// Sequencing: native/addon/src/held_turn_injection.rs.
+const heldTurnInjection = require('./src/native/binding').heldTurnInjection.createHeldTurnInjection({
   getRecord: id => persistedSessions.get(id),
   chatStream,
   isRunActive: id => sessionWorkHost.isRunActive(id),
@@ -2858,7 +2858,7 @@ app.use(safeErrorHandler(logger));
     try { voiceHost.prepareBoot(); } catch (err) { logger.warn('voice_boot_prepare_failed', { error: err.message }); }
     qwenAudioSupervisor.reconcileAll().catch(err => logger.warn('voice_reconcile_failed', { error: err && err.message }));
     // Resident children are a machine-wide process budget, not a per-directory one.
-    const residentPool = require('./src/chat/resident-pool').createResidentPoolComposition({ chatStream, backgroundTaskRuntime, sessionWorkHost, logger, getWorkspaceAdmission: () => workspaceAdmission }); trackServiceTimer(setInterval(() => residentPool.sweep(), residentPool.policy().sweepMs));
+    const residentPool = require('./src/native/binding').residentPool.createResidentPoolComposition({ chatStream, backgroundTaskRuntime, sessionWorkHost, logger, getWorkspaceAdmission: () => workspaceAdmission }); trackServiceTimer(setInterval(() => residentPool.sweep(), residentPool.policy().sweepMs));
     trackServiceTimer(setTimeout(() => scanAndReclassify(), 6000));
     trackServiceTimer(setInterval(() => scanAndReclassify(), SCAN_INTERVAL_MS));
     trackServiceTimer(setInterval(() => processingWatchdog.sweep()

@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { createTaskRelations } = require('../src/native/binding').getTaskRelations();
-const { createTaskGraphRoutes } = require('../src/routes/task-graph');
+const { createTaskGraphRoutes } = require('../src/native/binding').taskGraphRoutes;
 
 
 function setup(t) {

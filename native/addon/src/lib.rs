@@ -10,11 +10,13 @@ mod codex_official_relay;
 mod cpr_host;
 mod docs_memory_host;
 mod docs_registry;
+mod doctor_service;
 mod dsh_adapter;
 mod egress_ip_monitor;
 mod event_push_ports;
 mod folder_memory;
 mod gateway_chat_bridge;
+mod host_ops_host;
 mod im_channels;
 mod memory_browser;
 mod notes_store;
@@ -23,6 +25,8 @@ mod orchestration_native_store;
 mod outbox_runtime;
 mod provider_router_runtime;
 mod providers_host_runtime;
+mod qwen_audio_installer;
+mod qwen_audio_supervisor;
 mod resident_provider_routes;
 mod router_mcp;
 mod session_memory_runtime;
@@ -314,6 +318,7 @@ mod task_search_host;
 mod task_search_routes;
 pub mod task_shell_capacity;
 pub mod task_shell_host;
+mod task_shell_owner;
 pub mod task_short_code;
 mod task_state_store;
 pub mod task_store;
@@ -350,6 +355,7 @@ mod voice_host;
 mod voice_io;
 pub mod voice_readiness;
 mod voice_router;
+mod voice_routes;
 mod voice_settings_host;
 mod voice_upload;
 mod voice_web_proxy;
@@ -580,6 +586,7 @@ pub mod aux_http;
 mod balance_routes_host;
 pub mod codex_usage;
 mod official_account_routes;
+mod official_cli_login;
 mod orchestration_host;
 mod orchestration_routes;
 mod quota_routes_host;
@@ -604,4 +611,26 @@ mod gateway_host;
 
 mod log_housekeeping;
 
+mod claude_account_refresh;
 mod workspace_runtime;
+
+mod detached;
+
+pub mod session_share;
+
+mod task_lifecycle;
+
+mod task_graph_context;
+mod task_graph_routes;
+
+mod task_routes_host;
+
+mod workspace_admission;
+
+mod held_turn_injection;
+
+pub mod resident_pool_runtime;
+
+mod sdk_bridges;
+
+mod migration_page_worker;

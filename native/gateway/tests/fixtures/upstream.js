@@ -1257,7 +1257,7 @@ const server = http.createServer((req, res) => {
   // Host port for the host-and-system-operations cluster retired from
   // src/routes/{server-restart-route,update-route,developer-tools,macos-privacy,
   // ops-terminal,host-write,host-power,skill-sync,doctor,env-doctor}.js
-  // (src/routes/host-ops-host.js, native/gateway/src/app/host_ops_routes.rs).
+  // (native/addon/src/host_ops_host.rs, native/gateway/src/app/host_ops_routes.rs).
   // `hostOps.ops` maps an op string (the kernel's `Route::op()`) to the
   // `{ status, body }` — plus optional `headers` (a list of `[name, value]`
   // pairs), `contentType`, `bare`, `threw`, `code` or `message` — that the

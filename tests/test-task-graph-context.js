@@ -8,7 +8,7 @@ const {
   buildTaskGraphContextDetail,
   createTaskGraphContextService,
   lastAssistantText,
-} = require('../src/task-shell/task-graph-context');
+} = require('../src/native/binding').taskGraphContext;
 
 // ── lastAssistantText：content 优先，超长/缺失时退到 evidenceExcerpt ─────────
 
@@ -243,4 +243,132 @@ test('query ranks matching neighbors, deduplicates relations, and retains foreig
   assert.equal(local.priority, foreign.priority + 100, 'same-project affinity is a soft ranking bonus');
   assert.equal(detail.sources.filter(s => s.taskId === 'tsk_foreign').length, 1);
   assert.equal(lastAssistantText({ messages: [{ role: 'assistant', partial: true, content: 'partial' }] }), '');
+});
+
+// Independent frozen batch-30 oracle. This stays in the existing npm/tier entry.
+const frozenGraphContext = require('./helpers/frozen-batch30/task-graph-context.cjs');
+const nativeGraphContext = require('../src/native/binding').taskGraphContext;
+
+test('native graph context matches frozen results and synchronous port order', () => {
+  function fixture(trace) {
+    const ports = basePorts({
+      tasks: {
+        tsk_self: { id: 'tsk_self', title: '当前😀任务', dirId: 'd1', parentTaskId: 'tsk_parent' },
+        tsk_prev: { id: 'tsk_prev', title: '数据库', dirId: 'd2', handoffSnapshotIds: ['handoff'], snapshotIds: ['new', 'bad'] },
+      },
+      board: { tsk_group: { title: '组成员', refs: [{ excerpt: '  数据库\n迁移  ' }] } },
+      memory: { tsk_parent: '\uFEFF记忆\t😀'.repeat(200) },
+      groups: { tsk_self: { taskIds: ['tsk_self', 'tsk_group', 'tsk_parent', 'missing', 'tsk_group'] } },
+      links: { tsk_self: ['tsk_self', 'tsk_parent', 'tsk_prev', 'tsk_group', 'tsk_prev'] },
+      snapshots: {
+        handoff: { messages: [{ role: 'assistant', content: '更早结论' }] },
+        new: { messages: [{ role: 'assistant', content: '  ', evidenceExcerpt: '快照结论'.repeat(100) }] },
+        bad: { messages: [
+          ...['partial', 'error', 'cancelled', '_interim', 'inProgress'].map(key => ({ role: 'assistant', content: '不得引用', [key]: true })),
+        ] },
+      },
+    });
+    return Object.fromEntries(Object.entries(ports).map(([key, fn]) => [key, function (...args) {
+      assert.equal(this, wrapped, 'direct ports retain their receiver');
+      trace.push([key, ...args]);
+      return fn(...args);
+    }]));
+  }
+  // Keep receiver assertions separate from fixture construction.
+  let wrapped;
+  function run(api, options) {
+    const trace = [];
+    wrapped = fixture(trace);
+    const detail = api.buildTaskGraphContextDetail(wrapped, options);
+    assert.equal(typeof detail?.then, 'undefined', 'detail remains synchronous');
+    return { detail, trace };
+  }
+  for (const tokenBudget of [0, 10, 100, 1200, 10000]) {
+    for (const query of ['', '数据库']) {
+      const options = { taskId: 'tsk_self', tokenBudget, query };
+      assert.deepEqual(run(nativeGraphContext, options), run(frozenGraphContext, options));
+    }
+  }
+  assert.equal(nativeGraphContext.DEFAULT_TOKEN_BUDGET, frozenGraphContext.DEFAULT_TOKEN_BUDGET);
+  for (const name of ['lastAssistantText', 'buildTaskGraphContext', 'buildTaskGraphContextDetail', 'createTaskGraphContextService']) {
+    assert.equal(nativeGraphContext[name].length, frozenGraphContext[name].length, name);
+  }
+});
+
+test('native graph service matches frozen sorting, options overrides and failure diagnostics', () => {
+  function run(api, options, failures) {
+    const calls = [];
+    const deps = {
+      getBoard() {
+        assert.equal(this, undefined);
+        calls.push(['board']);
+        if (failures.includes('board')) throw new Error('board unavailable');
+        return { tasks: { tsk_self: { id: 'tsk_self', moduleId: 'm' }, parent: { title: '看板父任务', moduleId: 'm' } }, modules: { m: { dirId: 'd1' } } };
+      },
+      taskGraphData() {
+        assert.equal(this, undefined);
+        calls.push(['state']);
+        if (failures.includes('state')) throw new Error('state unavailable');
+        return { tasks: [
+          { id: 'tsk_self', title: '当前', parentTaskId: 'parent' },
+          { id: 'parent', title: '父任务' },
+          { id: 'a', createdAt: 1, snapshotIds: ['sa'] },
+          { id: 'b', createdAt: 2, snapshotIds: ['sb'] },
+          { id: 'a', createdAt: 3, snapshotIds: ['sa'] },
+        ], links: [
+          { shellId: 'sh', taskId: 'tsk_self' }, { shellId: 'sh', taskId: 'b' },
+          { shellId: 'sh', taskId: 'a' }, { shellId: 'sh', taskId: 'a' },
+        ] };
+      },
+      getSnapshot(id) {
+        assert.equal(this, deps);
+        calls.push(['snapshot', id]);
+        if (failures.includes('snapshot')) throw new Error('snapshot unavailable');
+        return { messages: [{ role: 'assistant', content: id }] };
+      },
+      readTaskMemory(dir, id) {
+        assert.equal(this, deps);
+        calls.push(['memory', dir, id]);
+        if (failures.includes('memory')) throw new Error('memory unavailable');
+        return '父任务记忆';
+      },
+    };
+    const service = api.createTaskGraphContextService(deps);
+    const first = service('tsk_self', options);
+    const second = service('tsk_self', options);
+    assert.deepEqual(first, second, 'per-call diagnostic state is fresh');
+    return { first, calls };
+  }
+  for (const failures of [[], ['board'], ['state'], ['snapshot', 'memory'], ['board', 'state']]) {
+    for (const options of [undefined, { tokenBudget: 10 }, { taskId: 'a', query: 'sa' }]) {
+      assert.deepEqual(run(nativeGraphContext, options, failures), run(frozenGraphContext, options, failures));
+    }
+  }
+});
+
+test('native graph context preserves direct exceptions and service getter boundaries', () => {
+  const sentinel = new Error('exact host exception');
+  for (const api of [nativeGraphContext, frozenGraphContext]) {
+    const ports = basePorts();
+    ports.task = () => { throw sentinel; };
+    assert.throws(() => api.buildTaskGraphContextDetail(ports, { taskId: 'tsk_self' }), e => e === sentinel);
+    assert.throws(() => api.buildTaskGraphContextDetail(ports, null), TypeError);
+    const service = api.createTaskGraphContextService({ get getBoard() { throw sentinel; } });
+    assert.throws(() => service('tsk_self'), e => e === sentinel);
+    const degraded = api.createTaskGraphContextService({ getBoard: () => { throw sentinel; } })('tsk_self');
+    assert.deepEqual(degraded.diagnostics, [{ reason: sentinel.message }]);
+  }
+});
+
+test('lastAssistantText stops before older messages and ignores the array iterator', () => {
+  const messages = [
+    null,
+    { role: 'assistant', content: 'latest conclusion' },
+    { role: 'assistant', partial: true, content: 'partial' },
+  ];
+  Object.defineProperty(messages, 0, { get() { throw new Error('older message read'); } });
+  messages[Symbol.iterator] = () => { throw new Error('iterator used'); };
+  for (const api of [frozenGraphContext, nativeGraphContext]) {
+    assert.equal(api.lastAssistantText({ messages }), 'latest conclusion');
+  }
 });

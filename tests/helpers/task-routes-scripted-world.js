@@ -7,7 +7,7 @@
 //   mountLegacy(app, bag)     the frozen HEAD handlers
 //                             (tests/helpers/legacy-task-routes.js)
 //   currentHostOptions(bag)   the live host port composition
-//                             (src/routes/task-routes-host.js)
+//                             (native/addon/src/task_routes_host.rs)
 //
 // so the comparison covers the split itself: the Rust side decides paths,
 // parameter decoding, validation ladders, status codes and envelopes, and only
@@ -380,7 +380,7 @@ function currentHostOptions(bag) {
   bag.runtime = board;
   const search = require('../../src/native/binding').taskSearchRoutes
     .createTaskSearchRoutes({ getBoard: () => board.getBoard(), messages: deps.messages, logger: deps.logger });
-  const graph = require('../../src/routes/task-graph')
+  const graph = require('../../src/native/binding').taskGraphRoutes
     .createTaskGraphRoutes(deps.graph);
   const goal = require('../../src/routes/task-goal');
   const attribution = require('../../src/native/binding').taskDomainHost

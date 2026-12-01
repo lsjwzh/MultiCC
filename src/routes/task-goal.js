@@ -65,7 +65,7 @@ function markTaskAchieved(deps, rawTaskId) {
 // Express 的挂载点退休了：`POST /api/air/tasks/mark-achieved` 由 Rust 前门独占
 // （native/gateway/src/app/task_routes.rs）。eligibility 阶梯（404 → 409 不适用
 // → 409 正在执行）在 native/core/src/task_routes.rs，这里只保留它需要探的
-// Node 事实与真正落状态的 writer。宿主端口（src/routes/task-routes-host.js）
+// Node 事实与真正落状态的 writer。宿主端口（native/addon/src/task_routes_host.rs）
 // 依次调用这两个端口，中间由 Rust 判定。
 //
 // `markTaskAchievedFacts` 返回：

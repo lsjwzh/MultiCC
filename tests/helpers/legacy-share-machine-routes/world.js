@@ -56,10 +56,10 @@ function orphanScannerStub(script) {
  * @param {object} [options.machinesModule]  which machines module to use
  *        (`src/machines.js` for the live host, the frozen copy for the oracle)
  */
-function buildWorld({ dataRoot, scenario, express, authSecurity, machinesModule, repo = REPO }) {
+function buildWorld({ dataRoot, scenario, express, authSecurity, machinesModule, shareModule, repo = REPO }) {
   const machines = (machinesModule || require(path.join(repo, 'src/native/binding')).machines)
     .createMachineRuntime({ root: dataRoot, authSecurity, getWss: () => null });
-  const shareStore = require(path.join(repo, 'src/share'));
+  const shareStore = shareModule || require(path.join(repo, 'src/native/binding')).share;
   const { createStaticAssetsRoutes } = require('../legacy-static-assets-routes');
   const { serveHtml } = createStaticAssetsRoutes({
     express, fs, path, publicDir: path.dirname(scenario.chatPageFile),

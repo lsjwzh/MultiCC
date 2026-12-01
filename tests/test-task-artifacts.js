@@ -114,7 +114,7 @@ test('a failed artifact collect is not memoized', async () => {
 
 test('registry task titles are readable before the shell runtime has started', t => {
   const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
-  const { createTaskShellHost } = require('../src/task-shell/host');
+  const { createTaskShellHost } = require('../src/native/binding').taskShellHost;
   const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-artifact-task-title-'));
   const file = path.join(dir, 'shell.sqlite');

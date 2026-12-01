@@ -140,10 +140,10 @@ test('locality checks stay limited to authentication and sensitive host controls
     'src/native/binding.js',
     'src/native/management-ports.js',
     'src/native/runtime-ports.js',
+    'src/native/voice-ports.js',
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
     'src/routes/cli-switch-host.js',
-    'src/routes/host-ops-host.js',
     'src/routes/host-power.js',
     'src/routes/host-write.js',
     // Passes the dependency through to the provider runtime, does not decide.
@@ -151,8 +151,6 @@ test('locality checks stay limited to authentication and sensitive host controls
     'src/routes/session-admin-host.js',
     'src/routes/session-git-host.js',
     'src/routes/subagent-defaults-host.js',
-    'src/routes/task-routes-host.js',
-    'src/task-shell/host.js',
   ]);
   for (const file of ['balance_routes_host.rs', 'quota_routes_host/mod.rs']) {
     const owner = fs.readFileSync('native/addon/src/' + file, 'utf8');
@@ -161,14 +159,25 @@ test('locality checks stay limited to authentication and sensitive host controls
   const gitRuntime = fs.readFileSync('native/addon/src/session_git_runtime/mod.rs', 'utf8');
   assert.match(gitRuntime, /get\(c"isLocalRequest"\)/);
   assert.match(gitRuntime, /ports\.set\(c"isLocal", local\)/);
+  const hostOps = fs.readFileSync('native/addon/src/host_ops_host.rs', 'utf8');
+  assert.ok(hostOps.replace(/\s+/g, '').includes('host_read_routes::register(a[0],PATH,local,handler)'));
+  assert.ok(hostOps.replace(/\s+/g, '').includes('root(s)?.get(c"isLocal")'));
   const captured = fs.readFileSync('native/addon/src/captured_routes/mod.rs', 'utf8');
   assert.match(captured, /host_read_routes::register\(app,.*allow, handler\)/s);
   assert.match(captured, /ports\.get\(c"isLocal"\)/);
   const orchestration = fs.readFileSync('native/addon/src/orchestration_host.rs', 'utf8');
   assert.match(orchestration, /get\(c"isLocal"\)\?\.call_plain\(&\[a\[0\]\]\)/);
   assert.match(orchestration, /error\(a\[1\], 404, "not found", false\)/);
+  const routesHost = fs.readFileSync('native/addon/src/task_routes_host.rs', 'utf8');
+  assert.match(routesHost, /get\(c"local"\)\?\.call_plain\(&\[a\[0\]\]\)/);
+  assert.match(routesHost, /error\(a\[1\],\s*404,\s*"not found",\s*false\)/);
+  const shellHost = fs.readFileSync('native/addon/src/task_shell_owner.rs', 'utf8');
+  assert.match(shellHost, /get\(c"local"\)\?\.call_plain\(&\[a\[0\]\]\)/);
+  assert.match(shellHost, /error\(a\[1\],\s*404,\s*"not found",\s*false\)/);
   const managementPorts = fs.readFileSync('src/native/management-ports.js', 'utf8');
+  assert.match(managementPorts, /taskShellOwnerApi\(\{[\s\S]*?isLocal: binding\.requestLocality\.isLocalRequest/);
   assert.match(managementPorts, /orchestrationHostApi\(\{[\s\S]*?isLocal: binding\.requestLocality\.isLocalRequest/);
+  assert.match(managementPorts, /taskRoutesHostApi\(\{[\s\S]*?isLocal: binding\.requestLocality\.isLocalRequest/);
   const vault = fs.readFileSync('native/addon/src/vault_routes_host.rs', 'utf8');
   assert.match(vault, /register\(\s*app,\s*PATH,\s*or\(opts\.get\(c"isLocal"\)\?, local\)\?/s);
   const predicates = fs.readFileSync('native/addon/src/request_locality_api.rs', 'utf8');

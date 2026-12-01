@@ -101,7 +101,7 @@ test('the Air task graph panel is native: id skeleton, drawn canvas, live intera
   routes['/vendor/dompurify/purify.min.js'] = { body: fs.readFileSync(path.join(publicDir, 'vendor/dompurify/purify.min.js')), headers: { 'content-type': 'text/javascript' } };
   routes['/auth-client.js'] = { headers: { 'content-type': 'text/javascript' }, body: `window.multiccWsUrl=async url=>url+(url.includes('?')?'&':'?')+'ticket=fixture'` };
 
-  // 载荷形状照 src/routes/task-graph.js 的 buildTaskGraph 造（节点/边/子项目统计），
+  // 载荷形状照 native/addon/src/task_graph_routes.rs 的 buildTaskGraph 造（节点/边/子项目统计），
   // 四个节点刚好覆盖四件要断的事：canonical 任务、provisional 任务（身份未锁）、
   // 任务壳（菱形）、以及一条用户手动建立的关系边（图例里那句「手动关系」的来源）。
   const dirId = 'd1';

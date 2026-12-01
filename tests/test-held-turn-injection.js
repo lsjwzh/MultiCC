@@ -1,6 +1,6 @@
 'use strict';
 // Delivery INTO a held resident Claude turn: "background work is part of the
-// turn". These tests pin the thin JS wiring around the Rust predicate
+// turn". These tests pin the Rust delivery sequencing around the Rust predicate
 // (native/core/src/background_hold.rs → backgroundHoldMayInject):
 //
 //   - the delivery worker may only CLAIM an item the predicate would accept
@@ -27,7 +27,7 @@ const { createOrchestrationRuntime } = require('../src/orchestration/host');
 const { createProductionQuestionHost } = require('../src/session-work');
 const {
   createHeldTurnInjection, spawnContractFacts, spawnContractOf, isDirectUserTyped,
-} = require('../src/chat/held-turn-injection');
+} = require('../src/native/binding').heldTurnInjection;
 const { heldBackgroundText, heldCapText, createSessionNotices } = require('../src/native/binding').getSessionNotices();
 
 const RECORD = {
@@ -449,4 +449,91 @@ test('answered injection retries history after configuration drift and cannot re
   assert.equal(writes, 1); assert.equal(saves, 1);
   assert.equal(owner.tick({ now: 11000, backgroundActive: false }), null);
   assert.equal(owner.tick({ now: 12000, backgroundActive: false }).result, 'main');
+});
+
+// Frozen former implementation is test-only; both paths use the established
+// background-hold predicate, while this comparison covers migrated sequencing.
+test('native held delivery matches frozen sequencing and failure contracts', async () => {
+  const legacy = require('./helpers/legacy-held-turn-injection');
+  const native = require('../src/native/binding').heldTurnInjection;
+  for (const mode of ['ok', 'read-throw', 'read-reject', 'read-truthy', 'held-throw',
+    'record-throw', 'write-throw', 'write-reject', 'write-refuse', 'append-only',
+    'append-false', 'append-throw', 'append-reject', 'ack-throw', 'retry']) {
+    async function run(api) {
+      const events = []; let saved = false, written = false, attempt = 0;
+      const stream = {
+        heldTurn() {
+          assert.equal(this, stream);
+          events.push('held');
+          if (mode === 'held-throw') throw Error('held');
+          return live();
+        },
+        injectHeldTurn(id, text, identity) {
+          assert.equal(this, stream);
+          events.push(['write', id, text, identity, written]);
+          if (mode === 'write-throw') throw Error('write');
+          if (mode === 'write-reject') return Promise.reject(Error('write'));
+          if (mode === 'write-refuse') return { reason: 'refused' };
+          const receipt = {
+            delivered: mode !== 'append-only', appendOnly: mode === 'append-only' || written,
+            acknowledgeHistory() {
+              assert.equal(this, receipt); events.push('ack');
+              if (mode === 'ack-throw') throw Error('ack');
+            },
+          };
+          written = true; return Promise.resolve(receipt);
+        },
+      };
+      const h = api.createHeldTurnInjection({
+        getRecord() { assert.equal(this, undefined); events.push('record');
+          if (mode === 'record-throw') throw Error('record'); return RECORD; },
+        chatStream: stream, isRunActive: () => true,
+        hasPersistedDelivery() {
+          assert.equal(this, undefined); events.push('read');
+          if (mode === 'read-throw') throw Error('read');
+          if (mode === 'read-reject') return Promise.reject(Error('read'));
+          return mode === 'read-truthy' ? 1 : saved;
+        },
+        activeTurnId: () => 'turn-diff',
+        appendMessage(id, row) {
+          assert.equal(this, undefined);
+          assert.equal(typeof row.ts, 'number');
+          const { ts, ...stable } = row; events.push(['append', id, stable]);
+          if (mode === 'append-throw') throw Error('append');
+          if (mode === 'append-reject') return Promise.reject(Error('append'));
+          if (mode === 'append-false' || (mode === 'retry' && attempt === 0)) return false;
+          saved = true; return Promise.resolve(true);
+        },
+        log(message) { assert.equal(this, undefined); events.push(['log', message]); },
+      });
+      const input = { item: ITEM, sessionId: ITEM.sessionId, text: 'typed', opts: { clientMsgId: 'client' } };
+      let gate;
+      try { gate = h.canInject(input); assert.equal(typeof gate, 'boolean'); }
+      catch (error) { gate = error.message; }
+      const results = [];
+      for (; attempt < (mode === 'retry' ? 2 : 1); attempt++) {
+        const promise = h.tryInject(input); assert.ok(promise instanceof Promise);
+        try { results.push(await promise); } catch (error) { results.push({ error: error.message }); }
+      }
+      return { gate, results, events };
+    }
+    assert.deepEqual(await run(native), await run(legacy), mode);
+  }
+  for (const value of [undefined, null, {}, { cliSessionId: '', _streamSessionId: 'fallback' }, RECORD]) {
+    assert.deepEqual(native.spawnContractFacts(value), legacy.spawnContractFacts(value));
+    assert.equal(native.spawnContractOf(value), legacy.spawnContractOf(value));
+  }
+  const h = native.createHeldTurnInjection();
+  assert.equal(h.canInject(), false);
+  assert.equal(await h.tryInject(), null);
+});
+
+test('held delivery production entry is owned by Rust', () => {
+  assert.equal(fs.existsSync(path.join(__dirname, '../src/chat/held-turn-injection.js')), false);
+  const owner = fs.readFileSync(path.join(__dirname, '../native/addon/src/held_turn_injection.rs'), 'utf8');
+  for (const operation of ['canInject', 'tryInject', 'history_unavailable', 'row_not_persisted', 'acknowledgeHistory']) {
+    assert.ok(owner.includes(operation), operation);
+  }
+  const binding = fs.readFileSync(path.join(__dirname, '../src/native/binding.js'), 'utf8');
+  assert.match(binding, /heldTurnInjectionApi\(module\.exports\.backgroundHold\)/);
 });

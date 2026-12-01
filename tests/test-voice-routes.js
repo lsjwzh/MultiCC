@@ -1,6 +1,6 @@
 'use strict';
 
-// `/api/voice/stt` is the only voice REST route Node still owns; the other 13
+// `/api/voice/stt` uses Rust orchestration with Node upload/SDK ports; the other 13
 // (`/api/voice/{refine,confirm,progress-summary,feedback,vocab,readiness,
 // hotwords,test-sse}` and `/api/settings/voice*`) moved to the Rust front door.
 // The business rules that used to live in this Express router — the refine
@@ -19,7 +19,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { mountVoiceRoutes } = require('../src/routes/voice');
+const { mountVoiceRoutes } = require('../src/native/binding').voiceRoutes;
 const { mountVoiceHostRoute, HOST_PATH } = require('../src/native/binding').voiceSettingsHost;
 
 function createApp() {
@@ -689,4 +689,77 @@ test('cloud STT retains auth, form fields and response DTO', async () => {
   assert.deepEqual(appended.slice(1), [['model', 'whisper-model'], ['language', 'zh'], ['prompt', 'React, TypeScript']]);
   assert.equal(res.body.text, '云端结果');
   assert.equal(res.body.engine, 'cloud');
+});
+
+test('batch31 STT matches the frozen host across fallback, failures and timer cleanup', async () => {
+  const legacy = require('./helpers/frozen-voice-stt.cjs');
+  const saved = { now: Date.now, random: Math.random, setTimeout: global.setTimeout, clearTimeout: global.clearTimeout };
+  async function scenario(mount, kind) {
+    const trace = [];
+    const timers = new Map();
+    let sequence = 0;
+    Date.now = () => 123456;
+    Math.random = () => 0.25;
+    global.setTimeout = (cb, ms) => { trace.push(['timer', ms]); timers.set(++sequence, cb); return sequence; };
+    global.clearTimeout = id => { trace.push(['clear', id]); timers.delete(id); };
+    const h = createDeps();
+    h.deps.voice.cfg.WHISPER_API_KEY = kind === 'no-key' ? '' : 'key';
+    h.deps.asrLocal = {
+      isAvailable() { trace.push(['available']); return ['local', 'fallback', 'local-sync', 'malformed'].includes(kind); },
+      transcribeBuffer(buffer, mime) {
+        trace.push(['transcribe', buffer.toString(), mime]);
+        if (kind === 'local-sync') throw new Error('local sync');
+        if (kind === 'fallback') return Promise.reject(new Error('local rejected'));
+        return Promise.resolve(kind === 'malformed' ? { text: 'bad', ms: 1 } : { text: '本地', ms: 3, decodeMs: 1, inferMs: 2, audioSec: 0.3 });
+      },
+    };
+    h.deps.FormDataCtor = class { append(...args) { trace.push(['append', ...args]); } };
+    h.deps.BlobCtor = class { constructor(parts, opts) { this.parts = parts.map(v => v.toString()); this.opts = opts; } };
+    h.deps.fetchImpl = (url, options) => {
+      trace.push(['fetch', url, options.method, options.headers, options.signal.aborted]);
+      if (kind === 'timeout') { for (const cb of timers.values()) cb(); assert.equal(options.signal.aborted, true); return Promise.reject(Object.assign(new Error('abort'), { name: 'AbortError' })); }
+      if (kind === 'sync') throw new Error('fetch sync');
+      if (kind === 'reject') return Promise.reject(new Error('fetch rejected'));
+      return Promise.resolve({
+        ok: kind !== '502', status: 429,
+        text: async () => '拒'.repeat(310),
+        json: async () => { if (kind === 'json') throw new Error('bad json'); return kind === 'empty' ? {} : { text: '云端' }; },
+      });
+    };
+    const app = createApp();
+    const controller = mount(app, h.deps);
+    const handlers = app.routes.get('POST /api/voice/stt');
+    assert.equal(handlers[0], h.deps.uploadVoice);
+    assert.deepEqual([...app.routes.keys()], ['POST /api/voice/stt', 'POST /api/__host/voice']);
+    const res = createResponse();
+    const work = handlers[1](kind === 'missing' ? {} : { file: AUDIO_FILE }, res);
+    assert.ok(work instanceof Promise);
+    const result = await work;
+    assert.equal(timers.size, 0);
+    return JSON.parse(JSON.stringify({ status: res.statusCode, body: res.body, trace, logs: h.calls.logs, errors: h.calls.errors, returnedResponse: result === res, consistency: controller.getConsistency() }));
+  }
+  try {
+    for (const kind of ['missing', 'local', 'fallback', 'local-sync', 'malformed', 'no-key', 'cloud', 'empty', '502', 'sync', 'reject', 'json', 'timeout']) {
+      assert.deepEqual(await scenario(mountVoiceRoutes, kind), await scenario(legacy.mountVoiceRoutes, kind), kind);
+    }
+  } finally {
+    Date.now = saved.now; Math.random = saved.random;
+    global.setTimeout = saved.setTimeout; global.clearTimeout = saved.clearTimeout;
+  }
+});
+
+test('batch31 voice route owner is native and the retired production module is absent', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = path.join(__dirname, '..');
+  assert.equal(fs.existsSync(path.join(root, 'src/routes/voice.js')), false);
+  const binding = fs.readFileSync(path.join(root, 'src/native/binding.js'), 'utf8');
+  assert.match(binding, /installVoicePorts/);
+  const ports = fs.readFileSync(path.join(root, 'src/native/voice-ports.js'), 'utf8');
+  assert.match(ports, /voiceRoutesApi/);
+  assert.match(ports, /mountVoiceRoutes: binding\.voiceRoutes\.mountVoiceRoutes/);
+  const owner = fs.readFileSync(path.join(root, 'native/addon/src/voice_routes.rs'), 'utf8');
+  assert.match(owner, /fn cloud\(/);
+  assert.match(owner, /c"finally"/);
+  assert.match(owner, /30000/);
 });

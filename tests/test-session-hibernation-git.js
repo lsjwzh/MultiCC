@@ -12,7 +12,7 @@ const {
   gitWorktreeValidate,
 } = require('../src/git/service');
 const { initializeSessionWorktrees } = require('../src/native/binding').sessionHibernation;
-const { createSessionHibernation } = require('../src/session/hibernation-composition');
+const { createSessionHibernation } = require('../src/native/binding').sessionHibernation;
 const { recordsOf, resetTaskState } = require('./helpers/session-records');
 
 function git(cwd, args) {
@@ -384,7 +384,7 @@ test('启动缺失任务分支后，经生产唤醒组合恢复原会话工作�
 test('生产任务清理删除已合并分支后，重启及唤醒保留会话与历史', async t => {
   const { gitWorktreeRemove, gitMergeBack, gitWorktreeMergeState } = require('../src/git/service');
   const { defaultRepoActor } = require('../src/repo-actor');
-  const { createTaskLifecycleHost } = require('../src/task-board/lifecycle-host');
+  const { createTaskLifecycleHost } = require('../src/native/binding').taskLifecycleHost;
   const { createSessionPersistence } = require('../src/native/binding');
   const { mkRuntime } = require('./helpers/task-board-runtime');
   const dirPath = repo();
@@ -456,4 +456,70 @@ test('工作树唤醒端口与冻结版保留失败码和字段访问顺序', as
     return [await sync('/unused', worktree, null), await sync('/unused', null), log];
   }
   assert.deepEqual(await trace(current), await trace(old));
+});
+
+// Frozen composition is independent of the new Rust wiring; both deliberately
+// use the already-migrated lifecycle owner so this compares this batch's seam.
+test('Rust hibernation composition matches frozen blocker, close and recovery contracts', async t => {
+  const legacy = require('./helpers/legacy-hibernation-composition').createSessionHibernation;
+  async function run(create, scenario) {
+    const trace = [];
+    const record = { id: 's', dirId: 'd', kind: 'chat', taskBoundTaskId: 'task',
+      branch: 'multicc/s', worktreePath: os.tmpdir(), workspaceId: 'w',
+      workspaceState: scenario.startsWith('thaw') ? 'hibernated' : 'awake',
+      createdAt: '2020-01-01T00:00:00.000Z', lastWorkAt: '2020-01-01T00:00:00.000Z' };
+    const records = new Map([['s', record]]);
+    const invalidSessions = new Map([['s', true]]);
+    const chat = scenario === 'active_cli' ? { _activeRunner: {} } : {};
+    const runtime = create({
+      records, directories: new Map([['d', { path: '/repo', baseBranch: 'main' }]]),
+      persistence: { mutate(source, update) { trace.push(source); update(records); } },
+      chatSessions: new Map([['s', chat]]), invalidSessions,
+      gitWorktreeValidate: async () => ({ pathExists: false, branchExists: true, ok: true }),
+      gitWorktreeAdd: async (_path, id, base, options) => {
+        trace.push(['add', id, base, options]);
+        if (options.requireExistingBranch) throw Object.assign(new Error('fixture'), {
+          code: scenario === 'thaw-other' ? 'EACCES' : 'WORKTREE_BRANCH_MISSING',
+        });
+        return { worktreePath: os.tmpdir(), branch: 'multicc/s' };
+      },
+      gitWorktreeDetach: async () => { trace.push('detach'); return { snapshot: 'snapshot' }; },
+      gitWorktreeMergeState: async () => {
+        if (scenario === 'git_state_unknown') throw Error('unavailable');
+        return { conflict: scenario === 'git_conflict' };
+      },
+      defaultRepoActor: { isLeased: () => scenario === 'repo_lease' },
+      getWorkspaceAdmission: () => ({
+        hasActiveLease() { if (scenario === 'workspace_lease_unknown') throw Error('lease'); return scenario === 'workspace_lease'; },
+        reconcileResidency() { trace.push('reconcile'); },
+      }),
+      chatStream: {
+        status: () => ({ queued: scenario === 'active_stream' }),
+        async claimWorkspace(id, workspace, options) {
+          trace.push(['claim', id, workspace, options]);
+          if (scenario === 'claim-failed') throw Object.assign(Error('claim'), { code: 'CLAIM_FAILED' });
+        },
+        async closeAndWait(id) { trace.push(['close', id]); return { closed: true }; },
+      },
+      backgroundTaskRuntime: { hasProcessBackgroundTasks: () => scenario === 'background_task' },
+      waitInjector: { hasWait: () => scenario === 'pending_wait' },
+      orchestrationRuntime: { async hasSessionActivity(id, options) { trace.push(['durable', id, options]); return scenario === 'durable_work'; } },
+      sessionWorkHost: { isRunActive: () => scenario === 'running_task' },
+      workspaceBroadcast: (dir, event) => trace.push(['broadcast', dir, event]),
+      logger: { info: (name, event) => trace.push([name, event]), warn() {} },
+      metrics: { inc: name => trace.push(['metric', name]) },
+    });
+    assert.equal(typeof runtime.then, 'undefined', 'factory stays synchronous');
+    const pending = scenario.startsWith('thaw') ? runtime.ensureAwake('s') : runtime.hibernate('s', { ignoreIdle: true });
+    assert.equal(typeof pending.then, 'function');
+    const result = await pending;
+    await runtime.stop();
+    return { result, trace, state: record.workspaceState, code: record.workspaceStateErrorCode,
+      invalid: invalidSessions.has('s'), cwd: chat.cwd };
+  }
+  for (const scenario of ['success', 'active_cli', 'active_stream', 'background_task', 'pending_wait',
+    'workspace_lease', 'workspace_lease_unknown', 'repo_lease', 'durable_work', 'running_task',
+    'git_state_unknown', 'git_conflict', 'claim-failed', 'thaw-missing', 'thaw-other']) {
+    await t.test(scenario, async () => assert.deepEqual(await run(createSessionHibernation, scenario), await run(legacy, scenario)));
+  }
 });

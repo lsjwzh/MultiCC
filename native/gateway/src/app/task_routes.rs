@@ -45,7 +45,7 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::host_port;
 
-/// The host port the Node child serves (`src/routes/task-routes-host.js`).
+/// The host port the Node child serves (`native/addon/src/task_routes_host.rs`).
 const HOST_PATH: &str = "/api/__host/task-routes";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

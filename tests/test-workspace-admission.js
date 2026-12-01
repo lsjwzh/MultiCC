@@ -4,7 +4,7 @@ const fs = require('node:fs'), os = require('node:os'), path = require('node:pat
 const { execFileSync } = require('node:child_process');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 const { createWorkspaceRegistry } = require('../src/workspace/registry');
-const { createWorkspaceAdmission } = require('../src/workspace/admission');
+const { createWorkspaceAdmission } = require('../src/native/binding').workspaceAdmission;
 function fixture(t, limits = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'air-admission-'));
   const file = path.join(dir, 'db.sqlite'), store = createTaskShellStore(file);
@@ -122,7 +122,7 @@ async function hostFixture(t, options = {}) {
     captureCodeRevision: options.captureCodeRevision,
     hasBackground: () => flags.background, streamBusy: () => flags.stream, pendingInput: () => flags.pendingInput,
     closePersistent: async () => { flags.closes++; return { closed: true }; }, updateCwd: () => {}, log: () => {} };
-  const host = createWorkspaceAdmission(deps); t.after(() => host.close()); host.initialize();
+  const host = (options.factory || createWorkspaceAdmission)(deps); t.after(() => host.close()); host.initialize();
   const descriptor = id => ({ sessionId: record.id, item: { id }, opts: { deliveryId: id } });
   return { ...f, host, record, descriptor, flags, state, deps, hibernationRuntime };
 }
@@ -972,4 +972,103 @@ test('a worktree that disappears stops spending the resident budget', async t =>
   f.deps.budgets = { residencyReclaimMs: 0 };
   for (let i = 0; i < 50 && f.registry.workspace(workspaceId).residency === 'resident'; i++) await new Promise(r => setTimeout(r, 100));
   assert.equal(f.registry.workspace(workspaceId).residency, 'hibernated');
+});
+
+
+const frozenAdmission = require('./helpers/legacy-workspace-admission').createWorkspaceAdmission;
+
+test('admission is Rust-owned and its frozen oracle remains independent', () => {
+  assert.equal(fs.existsSync(path.join(__dirname, '../src/workspace/admission.js')), false);
+  const oracle = fs.readFileSync(path.join(__dirname, 'helpers/legacy-workspace-admission/index.js'), 'utf8');
+  assert.doesNotMatch(oracle, /workspaceAdmissionApi|\.workspaceAdmission/);
+  const owner = fs.readFileSync(path.join(__dirname, '../native/addon/src/workspace_admission/release.rs'), 'utf8');
+  for (const operation of ['writerFenceSnapshot', 'finalizeStoppedDelivery', 'writerFenceRelease', 'transaction']) {
+    assert.ok(owner.includes('c"' + operation + '"'), operation + ' remains in the Rust release owner');
+  }
+});
+
+test('native admission matches frozen identity, Promise, failure and permit contracts', async t => {
+  const results = [];
+  for (const factory of [frozenAdmission, createWorkspaceAdmission]) {
+    const f = await hostFixture(t, { factory });
+    const id = f.record.id;
+    const shape = error => ({ name: error.name, message: error.message, code: error.code,
+      status: error.status, backpressure: error.backpressure, retryable: error.retryable });
+    const syncFailure = fn => { try { fn(); return null; } catch (error) { return shape(error); } };
+    const out = [];
+    out.push(Object.keys(f.host).sort());
+    out.push(Object.fromEntries(Object.entries(f.host).map(([key, fn]) => [key, fn.length])));
+    out.push(f.host.identify('absent'), f.host.occupied('absent'), f.host.hasActiveLease('absent'));
+    const skipped = f.host.beforeDeliver({ sessionId: 'absent' });
+    assert.ok(skipped instanceof Promise);
+    out.push(await skipped);
+    f.deps.records.set('alias', { id: 'alias', kind: 'chat', workspaceOwnerSessionId: id });
+    out.push(f.host.identify('alias').id === f.host.identify(id).id);
+    f.deps.records.set('cycle', { id: 'cycle', kind: 'chat', workspaceOwnerSessionId: 'cycle' });
+    out.push(syncFailure(() => f.host.identify('cycle')));
+    f.deps.records.delete('cycle');
+    out.push(syncFailure(() => f.host.assertPermit(id, { workspacePermit: {} })));
+    const marker = Object.assign(new Error('materialize rejected'), { code: 'injected' });
+    const ensure = f.deps.ensureDir;
+    f.deps.ensureDir = async () => { throw marker; };
+    const failed = f.host.beforeDeliver(f.descriptor('failed'));
+    assert.ok(failed instanceof Promise);
+    await assert.rejects(failed, error => error === marker);
+    out.push(f.host.snapshot().leases.length);
+    f.deps.ensureDir = ensure;
+    const d = f.descriptor('accepted'), guard = await f.host.beforeDeliver(d);
+    out.push(guard.complete.length, f.host.assertPermit(id, d.opts));
+    f.host.bindTurn(id, d.opts, 'turn');
+    assert.equal(f.host.optionsForTurn(id, { turnId: 'turn' }).workspacePermit, d.opts.workspacePermit);
+    out.push(syncFailure(() => f.host.optionsForTurn(id, { turnId: 'old' })));
+    out.push(guard.complete({ accepted: true }), f.host.snapshot().leases.length);
+    const next = f.descriptor('next'), nextGuard = await f.host.beforeDeliver(next);
+    out.push(syncFailure(() => f.host.assertPermit(id, d.opts)));
+    f.host.starting(id, next.opts);
+    out.push(nextGuard.complete({ accepted: false }), f.host.snapshot().leases.map(l => l.state));
+    f.host.close();
+    results.push(out);
+  }
+  assert.deepEqual(results[1], results[0]);
+});
+
+test('native and frozen release share in-flight drain and separation waits for durable evidence', async t => {
+  const results = [];
+  const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
+  for (const factory of [frozenAdmission, createWorkspaceAdmission]) {
+    let enter, finish, captures = 0;
+    const entered = new Promise(resolve => { enter = resolve; });
+    const held = new Promise(resolve => { finish = resolve; });
+    const f = await hostFixture(t, { factory, captureCodeRevision: async cwd => {
+      if (++captures === 1) { enter(); await held; }
+      return captureCodeRevision(cwd);
+    } });
+    const id = f.record.id, d = f.descriptor('m');
+    const guard = await f.host.beforeDeliver(d);
+    f.host.bindTurn(id, d.opts, 'turn', 'task');
+    f.host.starting(id, d.opts, 'attempt'); guard.complete({ accepted: true });
+    f.host.settled(id, { status: 'cancelled' });
+    await entered;
+    const promise = d.opts.workspacePermit.drainPromise;
+    assert.ok(promise instanceof Promise);
+    f.host.occupied(id); f.host.occupied(id);
+    assert.equal(d.opts.workspacePermit.drainPromise, promise);
+    let enteredBarrier = false;
+    const barrier = f.host.withSeparationBarrier({ sessionId: id, turnId: 'turn', separationId: 'separate' }, async value => {
+      enteredBarrier = true;
+      assert.equal(value.barrier.writersStopped, true);
+      assert.equal(f.host.hasActiveLease(id), true);
+      await assert.rejects(f.host.beforeDeliver(f.descriptor('racing')), { code: 'workspace_busy' });
+      return 'applied';
+    });
+    await new Promise(setImmediate);
+    assert.equal(enteredBarrier, false);
+    finish();
+    const value = await barrier;
+    results.push({ value, captures, enteredBarrier, active: f.host.hasActiveLease(id),
+      outcome: f.host.deliveryEvidence(id).run.outcome });
+    f.host.close();
+  }
+  assert.deepEqual(results[1], results[0]);
+  assert.deepEqual(results[1], { value: 'applied', captures: 2, enteredBarrier: true, active: false, outcome: 'cancelled' });
 });

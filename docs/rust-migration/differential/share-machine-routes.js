@@ -371,6 +371,7 @@ function mountOracle(app, { repo, work, dataRoot }) {
   setOracle = (scenario) => {
     const inner = express();
     const world = buildWorld({
+      shareModule: require(path.join(repo, 'tests/helpers/frozen-b30/share')),
       dataRoot, scenario, express, authSecurity,
       machinesModule: frozen.machines, repo,
     });

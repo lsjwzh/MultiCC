@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 
-const { voiceReadiness } = require('../src/routes/voice');
+const { voiceReadiness } = require('../src/native/binding').voiceRoutes;
 const { voiceReadiness: baselineReadiness } = require('./helpers/legacy-voice-readiness');
 
 const installer = state => ({ status: () => ({ state, percent: 12, totalBytes: 100 }) });

@@ -19,7 +19,7 @@ const {
   GLOBAL_VOICE_GATEWAY_ID,
   createVoiceGatewayService,
 } = require('../src/native/binding').voiceGatewayDomain;
-const { createQwenAudioSupervisor } = require('../src/voice/qwen-audio-supervisor');
+const { createQwenAudioSupervisor } = require('../src/native/binding').qwenAudioSupervisor;
 const { VOICE_ROUTER_ID } = require('../src/voice/router');
 const { createVoiceHost } = require('../src/native/binding').voiceHost;
 
@@ -123,7 +123,7 @@ class FakeChild extends EventEmitter {
 // A supervisor wired to fake children. Legacy children (their ACP_ARGS carry a
 // --directory-id) hold their exit so a test can observe the window in which a
 // legacy stop is in flight but not yet done; the global child exits normally.
-function supervisorHarness(records) {
+function supervisorHarness(records, factory = createQwenAudioSupervisor) {
   const root = tempDir('multicc-voice-life-');
   const runtime = {
     nodePath: '/private/runtime/node',
@@ -132,7 +132,7 @@ function supervisorHarness(records) {
     fleetConfigRoot: path.join(root, 'fleets'),
   };
   const spawns = [];
-  const supervisor = createQwenAudioSupervisor({
+  const supervisor = factory({
     records,
     directories: baseDirectories(),
     installer: {
@@ -163,6 +163,49 @@ function supervisorHarness(records) {
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test('batch31 frozen differential: serialized global handover waits for every legacy exit', async () => {
+  const frozen = require('./helpers/legacy-qwen-audio-supervisor').createQwenAudioSupervisor;
+  async function trace(factory) {
+    const records = baseRecords();
+    addLegacyGateway(records, 'dir-1', 'commander-1');
+    addLegacyGateway(records, 'dir-2', 'commander-2');
+    const sh = supervisorHarness(records, factory);
+    try {
+      await sh.supervisor.start('dir-1');
+      await sh.supervisor.start('dir-2');
+      createVoiceGatewayService({ records, directories: baseDirectories(),
+        mutate: (_, operation) => operation(records) }).ensureGlobal({ enabled: true });
+      const first = sh.supervisor.reconcileAll();
+      const second = sh.supervisor.reconcileAll();
+      assert.ok(first instanceof Promise);
+      assert.notEqual(first, second, 'each call extends the shared serial chain');
+      await tick();
+      const counts = [sh.globalSpawns()];
+      assert.equal(counts[0], 0);
+      sh.spawns[0].child.exitNow();
+      await tick();
+      counts.push(sh.globalSpawns());
+      assert.equal(counts[1], 0, 'the second legacy child still holds the handover');
+      sh.spawns[1].child.exitNow();
+      await Promise.all([first, second]);
+      const started = await sh.supervisor.startGlobal();
+      counts.push(sh.globalSpawns());
+      assert.equal(counts[2], 1);
+      await sh.supervisor.stopAll();
+      const stopped = sh.supervisor.statusGlobal();
+      // Runtime exit timestamps are wall-clock observations, not policy output.
+      return { counts, started: { ...started, lastExitAt: null },
+        stopped: { ...stopped, lastExitAt: null },
+        desired: ['dir-1', 'dir-2'].map(id => sh.supervisor.status(id).desired) };
+    } finally {
+      for (const spawn of sh.spawns) spawn.child.exitNow();
+      await sh.supervisor.stopAll();
+      fs.rmSync(path.dirname(sh.runtime.fleetConfigRoot), { recursive: true, force: true });
+    }
+  }
+  assert.deepEqual(await trace(createQwenAudioSupervisor), await trace(frozen));
+});
 
 test('boot with two enabled legacy records and no global creates one global and spawns exactly one child', async () => {
   const records = baseRecords();

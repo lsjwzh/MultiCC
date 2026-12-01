@@ -44,6 +44,10 @@ pub fn task_shell_host_call(
     entry: Unknown<'_>,
 ) -> Result<sys::napi_value> {
     let (deps, body, entry) = (L::new(&env, deps), L::new(&env, body), L::new(&env, entry));
+    dispatch(deps, body, phase, entry).map(L::raw)
+}
+
+pub(super) fn dispatch<'a>(deps: L<'a>, body: L<'a>, phase: u32, entry: L<'a>) -> Result<L<'a>> {
     let op = body.get(c"op")?.coerce_string()?.to_string_lossy();
     let get = |name| body.get(name);
     let shell = get(c"shellId")?;
@@ -270,9 +274,7 @@ pub fn task_shell_host_call(
         "shell-message" => method(runtime(deps)?, c"send", &[shell, get(c"body")?])?,
         "receipt-retry" => method(runtime(deps)?, c"retry", &[shell, get(c"receiptId")?])?,
         _ => {
-            return body
-                .from_value(&V::object(vec![("known", V::Bool(false))]))
-                .map(L::raw)
+            return body.from_value(&V::object(vec![("known", V::Bool(false))]));
         }
     };
     let out = body.from_value(&V::object(vec![
@@ -280,5 +282,5 @@ pub fn task_shell_host_call(
         ("taskMessage", V::Bool(message)),
     ]))?;
     out.set(c"value", value)?;
-    Ok(out.raw())
+    Ok(out)
 }

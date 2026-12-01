@@ -4,7 +4,7 @@
 // used by the Rust gateway through the host operations port.
 const os = require('os');
 const path = require('path');
-const { createDoctorService } = require('../../../src/doctor/service');
+const { createDoctorService } = require('../frozen-batch30/doctor-service');
 const { createEnvironmentDoctor } = require('../../../src/doctor/environment');
 const { probeEnv, execShell } = require('../../../src/routes/ops-terminal');
 

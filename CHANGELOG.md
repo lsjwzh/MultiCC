@@ -2,6 +2,19 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.26.4 - Air multi-computer rail, unified worktree sync, cross-tab notification dismissal, and Batches 30–31 Rust migration (2026-12-01)
+
+- Redesign the Web Air multi-computer navigation experience (`public/air-machines.js`, `public/air-machines.css`, `public/machine-scope.js`, `public/air.html`):
+  - Replace the previous machine switcher with a slim left-hand computer rail and full remote sidebar shell switching, keeping local and remote scopes cleanly isolated across navigation and Air views.
+
+- Unify worktree synchronization and task archival across Web and Flutter:
+  - Consolidate the "Align to latest" worktree sync entry point (`public/chat-worktree-status.js`, `public/chat-worktree-sync.js`, `app/lib/services/worktree_sync.dart`, `app/lib/widgets/worktree_status.dart`) and move legacy task archival into the global console.
+  - Upgrade the Flutter mobile app to **2.50.1 (build 205)** (cleanly upgrading over `v2.26.3`'s `2.50.0+204`) with updated worktree sync flows, chat header/status widgets, i18n strings, and regression tests (`app/test/worktree_conflict_test.dart`, `app/test/chat_header_title_test.dart`).
+
+- Synchronize bottom-right Air task notification dismissal across browser tabs using local event watermarks (`public/air-task-notify.js`, `public/air-notify-deck.js`).
+
+- Complete Batches 30 and 31 of Rust runtime migration (`multicc-core` and `multicc-addon`), migrating account refresh, detached jobs, doctor service, official CLI login, session sharing, task graph context/routes, task lifecycle, task routes host, task shell owner, held-turn injection, hibernation composition, host-ops host, migration page worker, Qwen audio installer/supervisor, resident pool runtime, SDK bridges, voice routes, and workspace admission into Rust, along with runtime inventory reconciliation (`docs/backend-runtime-inventory.md`) and native crate formatting.
+
 ## v2.26.3 - Cross-platform agy multi-account isolation, agy skill sync, Claude Agent SDK 0.3.332, and Batches 28–29 Rust consolidation (2026-12-01)
 
 - Deliver cross-platform `agy` multi-account isolation and skill synchronization:

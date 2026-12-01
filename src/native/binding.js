@@ -834,6 +834,25 @@ module.exports.loadLegacyHostApi = (key, current) => legacyHostApis.get(key)(cur
 
 // Built-in channel policy/state is native. Only SDK loading, live Node handles
 // and timer/fetch/filesystem ports remain here; no fallback channel implementation.
+// Node ports are required for CommonJS SDK resolution and the ws subclass ABI.
+// Remove these ports when the SDK transports can be owned directly by Rust.
+function createSdkBridges(options = {}) {
+  return getNative().sdkBridgesApi({
+    Module: require('node:module'), fs: require('node:fs'), path,
+    parentModule: module, resolveDiscord: () => require.resolve('discord.js'),
+    webSocketSubclass: agent => {
+      const WebSocket = require('ws');
+      return class OutboundWebSocket extends WebSocket {
+        constructor(url, protocols, options) { super(url, protocols, { ...options, agent }); }
+      };
+    },
+    outboundAgent: module.exports.outbound.outboundAgent,
+    ...options,
+  });
+}
+exposeHostApi('sdkBridges', () => createSdkBridges());
+module.exports.createSdkBridges = createSdkBridges;
+
 exposeHostApi('imChannelHost', () => {
   const ports = options => ({
     express: require('express'), fs: require('node:fs'), path: require('node:path'),
@@ -844,7 +863,7 @@ exposeHostApi('imChannelHost', () => {
     now: () => Date.now(), sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
     setInterval, clearInterval,
     loadLark: () => require('@larksuiteoapi/node-sdk'),
-    createLarkHttpInstance: (...args) => require('../network/sdk-bridges').createLarkHttpInstance(...args),
+    createLarkHttpInstance: (...args) => module.exports.sdkBridges.createLarkHttpInstance(...args),
     outboundAgent: module.exports.outbound.outboundAgent,
     ...options,
   });
@@ -1480,8 +1499,8 @@ exposeHostApi('migrationGate', () => {
     let worker;
     try {
       const { Worker } = require('node:worker_threads');
-      worker = new Worker(path.join(__dirname, '../task-shell/migration-page-worker.js'), {
-        workerData: { signal, port, host: ['127.0.0.1', '::1', 'localhost'].includes(host) ? host : '127.0.0.1',
+      worker = new Worker(__filename, {
+        workerData: { multiccMigrationPage: true, signal, port, host: ['127.0.0.1', '::1', 'localhost'].includes(host) ? host : '127.0.0.1',
           behindGateway, progressFile: file + '.migration.json' },
       });
     } catch { return null; }
@@ -2579,95 +2598,7 @@ exposeHostApi('relayModelCatalog', () => getNative().relayModelCatalogApi({
   officialAccountId: provider => module.exports.officialAccounts.officialAccountIdFromProvider(provider),
 }));
 
-exposeHostApi('voiceCorrector', () => {
-  const native = getNative();
-  return native.voiceCorrectorApi({
-    windows: native.HotwordWindows, loadPinyin: () => require('pinyin-pro').pinyin,
-  });
-});
-exposeHostApi('voiceMiner', () => {
-  const native = getNative();
-  return native.voiceMinerApi({ corrector: module.exports.voiceCorrector, list: native.voiceHotwordList });
-});
-exposeHostApi('voiceLearner', () => {
-  const native = getNative();
-  return native.voiceLearnerApi({
-    miner: module.exports.voiceMiner, scan: native.voiceWordsScan, fs: require('node:fs'),
-    atomicWriteJson: module.exports.runtimeSecurity.atomicWriteJson, basename: require('node:path').basename,
-  });
-});
-// Voice policy/state/protocols live in Rust. These ports only carry Node IO
-// and sherpa's optional native SDK; they never load a retired implementation.
-exposeHostApi('asrLocal', () => getNative().asrLocalApi({
-  env: process.env, fs: require('node:fs'), path: require('node:path'),
-  homedir: () => require('node:os').homedir(), spawn: require('node:child_process').spawn,
-  loadSherpa: () => require('sherpa-onnx-node'),
-  correctWithHotwords: module.exports.voiceCorrector.correctWithHotwords,
-  voiceConfig: () => module.exports.voiceConfig,
-}));
-exposeHostApi('voiceAsr', () => getNative().voiceAsrApi({
-  env: process.env, WebSocket: require('ws'),
-  outboundAgent: module.exports.outbound.outboundAgent, asrLocal: module.exports.asrLocal,
-}));
-exposeHostApi('ttsService', () => getNative().ttsServiceApi({
-  env: process.env, WebSocket: require('ws'), https: require('node:https'),
-  spawn: require('node:child_process').spawn,
-  outboundAgent: module.exports.outbound.outboundAgent,
-  getChildProxyEnv: module.exports.outbound.getChildProxyEnv, policy: module.exports.outbound.policy,
-}));
-exposeHostApi('voiceConfig', () => getNative().voiceConfigApi({
-  env: process.env, fs: require('node:fs'), atomicWriteJson: module.exports.runtimeSecurity.atomicWriteJson,
-  paths: module.exports.appPaths.createPaths({ dataDir: process.env.MULTICC_DATA_DIR }),
-  learner: module.exports.voiceLearner, corrector: module.exports.voiceCorrector,
-}));
-
-exposeHostApi('voiceLaunchRegistry', () => getNative().voiceLaunchRegistryApi({
-  isVoiceRouterRecord: module.exports.voiceRouter.isVoiceRouterRecord,
-}));
-exposeHostApi('voiceGatewayDomain', () => getNative().voiceGatewayDomainApi({
-  resolveDirectoryCommander: module.exports.taskBoardCore.resolveDirectoryCommander,
-}));
-exposeHostApi('voiceGatewayHost', () => getNative().voiceGatewayHostApi({
-  domain: module.exports.voiceGatewayDomain,
-  isLocalRequest: module.exports.requestLocality.isLocalRequest,
-  acpAgentPath: path.join(__dirname, '..', 'voice', 'multicc-acp-agent.mjs'),
-}));
-exposeHostApi('voiceRuntimeHost', () => getNative().voiceRuntimeHostApi({
-  isLocalRequest: module.exports.requestLocality.isLocalRequest,
-}));
-exposeHostApi('asrModelInstaller', () => {
-  const { Transform, Readable } = require('node:stream');
-  const { pipeline } = require('node:stream/promises');
-  return getNative().asrModelInstallerApi({
-    async writeBody(body, part, append, onChunk, controller, idleTimeout) {
-      const guard = setTimeout(() => controller.abort(), idleTimeout);
-      guard.unref?.();
-      try {
-        const source = Readable.fromWeb(body);
-        const counter = new Transform({
-          transform(chunk, _encoding, next) {
-            try { onChunk(chunk.length); guard.refresh(); }
-            catch (err) { next(err); return; }
-            next(null, chunk);
-          },
-        });
-        const output = require('node:fs').createWriteStream(part, { flags: append ? 'a' : 'w' });
-        await pipeline(source, counter, output, { signal: controller.signal });
-      } finally { clearTimeout(guard); }
-    },
-  });
-});
-exposeHostApi('voiceSettingsHost', () => getNative().voiceSettingsHostApi({
-  isLocalRequest: module.exports.requestLocality.isLocalRequest,
-}));
-exposeHostApi('voiceRouter', () => getNative().voiceRouterApi(getNative(),
-  ({ records, mutate, runtimeRoot, cli, now } = {}) => ({ records, mutate, runtimeRoot, cli, now }),
-  (records, mutate, root, cli, now = () => new Date().toISOString()) => {
-  const cwd = path.join(String(root || process.cwd()), 'voice-router');
-  return { mutate, cwd, cli, now: () => now(), lookup: id => records.get(id),
-    draftGet: (draft, id) => draft.get(id), draftSet: (draft, id, record) => draft.set(id, record),
-    mkdir: () => require('node:fs').mkdirSync(cwd, { recursive: true }) };
-}));
+require('./voice-ports').installVoiceServicePorts(module.exports, exposeHostApi, getNative);
 
 exposeHostApi('rolloutPath', () => getNative().rolloutPathApi(getNative(), (deps = {}) => {
   const { fs, path, sessionsDirFor, now = Date.now, missTtlMs } = deps;
@@ -2820,7 +2751,7 @@ exposeHostApi('telegramBridge', () => getNative().chatPlatformBridgeApi({
 exposeHostApi('discordBridge', () => getNative().chatPlatformBridgeApi({
   ...chatPlatformBridgePorts(), loadDiscord: () => require('discord.js'),
   outboundFetch: module.exports.outbound.outboundFetch,
-  buildDiscordStrategy: require('../network/sdk-bridges').buildDiscordStrategy,
+  buildDiscordStrategy: module.exports.sdkBridges.buildDiscordStrategy,
 }, 'discord'));
 exposeHostApi('slackBridge', () => getNative().chatPlatformBridgeApi({
   ...chatPlatformBridgePorts(), loadSlack: () => require('@slack/bolt'),
@@ -2895,6 +2826,8 @@ exposeHostApi('cliSwitchState', () => getNative().cliSwitchStateApi({
   nativeVendorOf: module.exports.nativeVendor.nativeVendorOf,
   nativeOpenCodeId: getNativeOpenCodeCatalog().nativeOpenCodeId,
 }));
+// Includes createSessionHibernation and DEFAULT_DURABLE_STALE_MS from the Rust
+// composition owner; hibernation-host retains only V8 coordination and IO ports.
 exposeHostApi('sessionHibernation', () => require('./hibernation-host')(getNative()));
 exposeHostApi('secretTools', () => require('./router-io').secretTools(getNative(), module.exports.secretAudit));
 exposeHostApi('routerToolHost', () => require('./router-io').routerToolHost(getNative(), module.exports));
@@ -2904,25 +2837,7 @@ exposeHostApi('fileTransferHost', () => getNative().fileTransferHostApi({
   fs: require('node:fs'), isLocal: module.exports.requestLocality.isLocalRequest,
 }));
 exposeHostApi('commanderMigration', () => getNative().commanderMigrationApi({}));
-exposeHostApi('voiceHost', () => getNative().voiceHostApi({
-  get voice() { return module.exports.voiceConfig; },
-  get asrLocal() { return module.exports.asrLocal; },
-  get runtimeEnv() { return process.env; },
-  acpAgentPath: path.join(__dirname, '../voice/multicc-acp-agent.mjs'),
-  mountVoiceRoutes: require('../routes/voice').mountVoiceRoutes,
-  installer: require('../voice/qwen-audio-installer').createQwenAudioInstaller,
-  supervisor: require('../voice/qwen-audio-supervisor').createQwenAudioSupervisor,
-  asrInstaller: module.exports.asrModelInstaller.createAsrModelInstaller,
-  gateway: module.exports.voiceGatewayHost.createVoiceGatewayHost,
-  registry: module.exports.voiceLaunchRegistry.createVoiceLaunchRegistry,
-  resolveCommander: module.exports.taskBoardCore.resolveDirectoryCommander,
-  router: module.exports.voiceRouter.createVoiceRouterProvisioner,
-  runtime: module.exports.voiceRuntimeHost.createVoiceRuntimeHost,
-  webProxy: require('../routes/voice-gateway-proxy').createVoiceGatewayWebProxy,
-  wireUpgrade: require('../routes/voice-gateway-proxy').wireUpgrade,
-  globalId: module.exports.voiceGatewayDomain.GLOBAL_VOICE_GATEWAY_ID,
-  legacyProjection: module.exports.voiceGatewayDomain.legacyGatewayProjection,
-}));
+require('./voice-ports').installVoicePorts(module.exports, exposeHostApi, getNative);
 exposeHostApi('taskSearchRoutes', () => getNative().taskSearchRoutesApi({
   createBackend: module.exports.taskSearch.createTaskSearchBackend,
 }));
@@ -2989,3 +2904,53 @@ exposeHostApi('tokenUsage', () => getNative().tokenUsageApi({
 }));
 
 require('./runtime-ports')(module.exports, exposeHostApi, getNative, getSessionDto, getApiContract);
+
+// Node ports load remaining Express/host runtimes. Rust owns capture, dispatch
+// and composition; remove these ports when their runtime owners migrate.
+exposeHostApi('hostOpsHost', () => getNative().hostOpsHostApi({
+  addon: getNative(), isLocal: module.exports.requestLocality.isLocalRequest,
+  sanitize: getPublicSafety().sanitizePublicText,
+  createDeveloperToolsRoutes: require('../routes/developer-tools').createDeveloperToolsRoutes,
+  createMacosPrivacyRoutes: require('../routes/macos-privacy').createMacosPrivacyRoutes,
+  createOpsTerminalRoutes: require('../routes/ops-terminal').createOpsTerminalRoutes,
+  mountHostWriteRoutes: require('../routes/host-write').mountHostWriteRoutes,
+}));
+
+// Node supplies platform IO and existing repository/stream owners only. Admission
+// policy, permit identity, rollback and Promise sequencing are implemented in Rust.
+// Remove these ports when the remaining repository/evidence/process owners expose
+// direct native composition; exec stays async while Node owns child_process.
+exposeHostApi('workspaceAdmission', () => getNative().workspaceAdmissionApi({
+  native: getNative(), fs: require('node:fs'), path, crypto: require('node:crypto'),
+  exec: require('node:util').promisify(require('node:child_process').execFile),
+  createTaskShellStore: module.exports.taskShellPorts.store.createTaskShellStore,
+  createWorkspaceRegistry: require('../workspace/registry').createWorkspaceRegistry,
+  createDeliveryEvidence: require('../task-routing/evidence').createDeliveryEvidence,
+  createWriterEscalation: require('../workspace/writer-escalation').createWriterEscalation,
+  worktreeSubdir: module.exports.gitService.WORKTREE_SUBDIR,
+  captureCodeRevision: module.exports.taskShellPorts.codeRevision.captureCodeRevision,
+  prepareRoleContext: module.exports.taskShellPorts.roles.prepareRoleContext,
+  repoActor: module.exports.repoActor.defaultRepoActor, getWriterGroup,
+}));
+
+// Live stream/history callbacks remain host ports until those owners migrate.
+exposeHostApi('heldTurnInjection', () => getNative().heldTurnInjectionApi(module.exports.backgroundHold));
+// Node supplies environment and existing live stream/process owners; these ports
+// can retire when those owners expose direct native composition. Rust owns policy
+// and all sweep state, callback sequencing and Promise identity.
+exposeHostApi('residentPool', () => getNative().residentPoolApi({ addon: getNative(), env: process.env }));
+
+// Node ports keep an independent V8 event loop during synchronous migration and
+// preserve Node HTTP / gateway PROXY socket semantics. Remove once the boot
+// listener and progress projection have a standalone Rust transport owner.
+const migrationWorkerThread = require('node:worker_threads');
+if (!migrationWorkerThread.isMainThread && migrationWorkerThread.workerData?.multiccMigrationPage) {
+  const { workerData, parentPort } = migrationWorkerThread;
+  const flag = new Int32Array(workerData.signal);
+  getNative().migrationPageWorker({
+    data: workerData, parentPort, http: require('node:http'),
+    settle(value) { Atomics.store(flag, 0, value); Atomics.notify(flag, 0); },
+    listenBehindGateway: module.exports.gatewayChild.listenBehindGateway,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+}

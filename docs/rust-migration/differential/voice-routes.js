@@ -6,8 +6,8 @@
 //
 // Both sides walk the same request sequence. The oracle answers in this
 // process through lib.js's pipeline. The Rust side is the release
-// multicc-gateway, whose Node child mounts the REAL src/routes/voice.js (stt)
-// and src/routes/voice-host.js (the /api/__host/voice callback), with fake
+// multicc-gateway, whose Node child mounts native/addon/src/voice_routes.rs (STT)
+// and voice_settings_host.rs (the /api/__host/voice callback), with fake
 // dependencies built from the same literal the oracle uses, so the two sides
 // cannot drift. One SETUP literal creates both fake worlds; every case
 // re-applies the same starting state on both sides.
@@ -288,7 +288,7 @@ process.stdin.on('end', () => process.exit(0)); process.stdin.resume();
 const world = ${WORLD};
 const app = express();
 app.use(requestIdMiddleware, jsonCompression, express.json({ limit: '50mb' }));
-const mounted = require(path.join(repo, 'src/routes/voice')).mountVoiceRoutes(app, world.deps);
+const mounted = require(path.join(repo, 'src/native/binding')).voiceRoutes.mountVoiceRoutes(app, world.deps);
 app.get('/__state', (_q, r) => r.json({ state: world.snapshot(), consistency: mounted.getConsistency() }));
 app.get('/__calls', (_q, r) => r.json({ calls: world.snapshot().calls }));
 app.post('/__setup', (q, r) => { world.applySetup(q.body || {}); r.json({ ok: true }); });
@@ -990,7 +990,7 @@ function corpus(ctx) {
     {}, { branches: ['test-sse:abort'], send: abortSend(abortRecords) });
   follow('test-sse abort liveness', request('GET', '/api/voice/vocab'), { branches: [] });
 
-  // ── stt stays in Node and is forwarded ──────────────────────────────────
+  // ── STT uses native orchestration in the Node upload host ──────────────────────────────────
   add('stt no body', post('/api/voice/stt'), {}, { branches: ['stt:no-file'] });
   add('stt json body', post('/api/voice/stt', {}), {}, { branches: ['stt:json-body'] });
   add('stt get', request('GET', '/api/voice/stt'), {}, { branches: ['stt:get'] });
@@ -1148,7 +1148,7 @@ function main() {
         if (/^settings /.test(name)) return 'settings GET';
         if (/^asr-model /.test(name)) return 'asr-model';
         if (/^test-sse /.test(name)) return 'test-sse';
-        if (/^stt /.test(name)) return 'stt (stays in Node)';
+        if (/^stt /.test(name)) return 'stt (native upload host)';
         if (/^host port /.test(name)) return 'public /api/__host/voice';
         return 'generic matching';
       };

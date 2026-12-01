@@ -10,7 +10,7 @@ const { createTaskShellRuntime } = require('../src/task-shell/runtime');
 const { fakeApp, mountHost } = require('./helpers/task-shell-host');
 const { createShellWorkspaceHost, sharedWorkspace } = require('../src/native/binding').taskShellPorts.workspace;
 const { verifySnapshot } = require('../src/native/binding').taskShellContext;
-const { createTaskShellHost } = require('../src/task-shell/host');
+const { createTaskShellHost } = require('../src/native/binding').taskShellHost;
 
 test('host passes the supervisor answer origin into its durable task-shell receipt', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-shell-supervisor-answer-'));
