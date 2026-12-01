@@ -5549,5 +5549,7 @@
   "rsCopySent": "已发送复制命令；确认远端复制后，点“取到手机”",
   "rsLegacyDrag": "当前宿主只支持抬手后执行拖动；更新桌面 Agent 后可实时拖选。",
   "rsDragReady": "可拖动",
-  "rsPickRightTarget": "点选右键位置"
+  "rsPickRightTarget": "点选右键位置",
+  "rsInputMethod": "输入法",
+  "rsComputerKeyboard": "电脑键盘"
 }

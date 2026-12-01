@@ -4,6 +4,74 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:multicc_app/services/remote_pointer_queue.dart';
 
 void main() {
+  test('慢链路中点选、文字、退格、回车与下一次点选严格保序', () async {
+    final gate = Completer<void>();
+    final sent = <String>[];
+    final queue = RemotePointerQueue((body) async {
+      sent.add(
+        body['op'] == 'pointer'
+            ? '指针${body['mask']}'
+            : '${body['op']}:${body['text'] ?? body['keys']}',
+      );
+      if (sent.length == 1) await gate.future;
+      return {'ok': true};
+    });
+    queue.add(1, 10, 20);
+    queue.add(0, 10, 20);
+    final text = queue.command({'op': 'type', 'text': '你好'});
+    final back = queue.command({'op': 'press', 'keys': 'backspace'});
+    final enter = queue.command({'op': 'press', 'keys': 'return'});
+    queue.add(1, 30, 20);
+    queue.add(0, 30, 20);
+    gate.complete();
+    await Future.wait([text, back, enter]);
+    await queue.drained;
+    expect(sent, [
+      '指针1',
+      '指针0',
+      'type:你好',
+      'press:backspace',
+      'press:return',
+      '指针1',
+      '指针0',
+    ]);
+  });
+
+  test('失效的旧通道命令不回放，按键释放仍正常发送', () async {
+    final gate = Completer<void>();
+    var epoch = 0;
+    final sent = <Map<String, dynamic>>[];
+    final queue = RemotePointerQueue((body) async {
+      sent.add(body);
+      if (sent.length == 1) await gate.future;
+      return {'ok': true};
+    });
+    queue.add(1, 10, 20);
+    final pending = queue.command({
+      'op': 'type',
+      'text': '旧输入',
+    }, isValid: () => epoch == 0);
+    queue.add(0, 10, 20);
+    epoch++;
+    gate.complete();
+    expect((await pending)['error'], 'input-cancelled');
+    await queue.drained;
+    expect(sent.map((r) => r['op']), ['pointer', 'pointer']);
+    expect(sent.last['mask'], 0);
+  });
+
+  test('命令完成回调立刻追加命令不会卡住队列', () async {
+    final sent = <String>[];
+    final queue = RemotePointerQueue((body) async {
+      sent.add(body['text'] as String);
+      return {'ok': true};
+    });
+    await queue
+        .command({'op': 'type', 'text': '甲'})
+        .then((_) => queue.command({'op': 'type', 'text': '乙'}));
+    expect(sent, ['甲', '乙']);
+  });
+
   test(
     'older Agents retain click and drag controls through the legacy API',
     () async {
