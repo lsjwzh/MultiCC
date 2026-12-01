@@ -41,6 +41,8 @@ class _Service extends RemoteScreenService {
   final frames = StreamController<void>.broadcast();
   final modes = StreamController<void>.broadcast();
   int connects = 0;
+  Completer<void>? pointerGate;
+  Completer<void>? scrollGate;
   @override
   ScreenSource? get source => fallback ? null : input;
   @override
@@ -61,6 +63,12 @@ class _Service extends RemoteScreenService {
   @override
   Future<Map<String, dynamic>> inputOp(Map<String, dynamic> body) async {
     requests.add(body);
+    if (body['op'] == 'pointer' && body['mask'] == 1 && pointerGate != null) {
+      await pointerGate!.future;
+    }
+    if (body['op'] == 'scroll' && scrollGate != null) {
+      await scrollGate!.future;
+    }
     return {'ok': true};
   }
 
@@ -91,8 +99,12 @@ Future<_Service> _openLive(
   WidgetTester tester, {
   int width = 400,
   int height = 300,
+  bool pod = false,
 }) async {
-  SharedPreferences.setMockInitialValues({'remote_screen_seen': true});
+  SharedPreferences.setMockInitialValues({
+    'remote_screen_seen': true,
+    'remote_screen_pod': pod,
+  });
   final settings = await SettingsService.getInstance();
   final service = _Service(settings, width: width, height: height);
   await tester.pumpWidget(
@@ -152,6 +164,7 @@ void main() {
       await tester.pump();
       final stage = find.byType(InteractiveViewer);
       final gesture = await tester.startGesture(tester.getCenter(stage));
+      await tester.pump(const Duration(milliseconds: 400));
       await gesture.moveBy(const Offset(30, 0));
       await tester.pump(const Duration(milliseconds: 16));
       final held = service.requests
@@ -170,91 +183,64 @@ void main() {
     },
   );
 
-  testWidgets(
-    'single-finger remote drag keeps zoom fixed; pinch takes over until all fingers lift',
-    (tester) async {
-      SharedPreferences.setMockInitialValues({'remote_screen_seen': true});
-      final settings = await SettingsService.getInstance();
-      final service = _Service(settings);
-      await tester.pumpWidget(
-        MaterialApp(
-          home: RemoteScreenScreen(
-            settings: settings,
-            service: service,
-            initialControl: true,
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 30)),
-      );
-      await tester.pump();
-      final stage = find.byType(InteractiveViewer);
-      expect(stage, findsOneWidget);
-      final center = tester.getCenter(stage);
-      final transform = tester
-          .widget<InteractiveViewer>(stage)
-          .transformationController!;
-      transform.value = Matrix4.identity()..scale(2.0);
-      await tester.pump();
-      final before = transform.value.clone();
-      final first = await tester.startGesture(
-        center - const Offset(60, 0),
-        pointer: 1,
-      );
-      await first.moveBy(const Offset(25, 0));
-      await tester.pump(const Duration(milliseconds: 16));
-      expect(
-        service.input.events.where((e) => e[0] == 5 && e[1] == 1).length,
-        greaterThanOrEqualTo(2),
-      );
-      expect(transform.value, before);
-
-      final second = await tester.startGesture(
-        center + const Offset(60, 0),
-        pointer: 2,
-      );
-      expect(service.input.events.last[1], 0);
-      final count = service.input.events.length;
-      await first.moveBy(const Offset(-25, 0));
-      await second.moveBy(const Offset(35, 0));
-      await tester.pump();
-      await second.up();
-      final pinched = transform.value.clone();
-      await first.moveBy(const Offset(20, 0));
-      await tester.pump();
-      expect(
-        transform.value,
-        pinched,
-        reason: 'the finger left after a pinch must not drag the view',
-      );
-      await first.up();
-      await tester.pump();
-      expect(service.input.events.length, count);
-      expect(transform.value.getMaxScaleOnAxis(), greaterThan(2.0));
-      // The pinch has now enabled local panning in InteractiveViewer. A new
-      // single-finger drag must still operate the remote without panning it.
-      final afterPinch = transform.value.clone();
-      service.input.events.clear();
-      final next = await tester.startGesture(center, pointer: 3);
-      await next.moveBy(const Offset(30, 0));
-      await tester.pump(const Duration(milliseconds: 16));
-      expect(transform.value, afterPinch);
-      expect(
-        service.input.events.where((e) => e[0] == 5 && e[1] == 1),
-        isNotEmpty,
-      );
-      await next.up();
-      await tester.pumpWidget(const SizedBox());
-      await tester.pump();
-    },
-  );
+  testWidgets('长按拖选遇第二指先释放，全部抬起后才接受新缩放', (tester) async {
+    final service = await _openLive(tester);
+    final stage = find.byType(InteractiveViewer);
+    final transform = tester
+        .widget<InteractiveViewer>(stage)
+        .transformationController!;
+    transform.value = Matrix4.identity()..scale(2.0);
+    await tester.pump();
+    final before = transform.value.clone();
+    final center = tester.getCenter(stage);
+    final first = await tester.startGesture(
+      center - const Offset(60, 0),
+      pointer: 1,
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await first.moveBy(const Offset(25, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(
+      _pointers(service.input).where((p) => p.$1 == 1).length,
+      greaterThanOrEqualTo(2),
+    );
+    final second = await tester.startGesture(
+      center + const Offset(60, 0),
+      pointer: 2,
+    );
+    expect(_pointers(service.input).last.$1, 0);
+    final count = service.input.events.length;
+    await first.moveBy(const Offset(-25, 0));
+    await second.moveBy(const Offset(35, 0));
+    await second.up();
+    await first.moveBy(const Offset(20, 0));
+    await first.up();
+    await tester.pump();
+    expect(service.input.events.length, count);
+    expect(transform.value, before);
+    final a = await tester.startGesture(
+      center - const Offset(40, 0),
+      pointer: 3,
+    );
+    final b = await tester.startGesture(
+      center + const Offset(40, 0),
+      pointer: 4,
+    );
+    await a.moveBy(const Offset(-30, 0));
+    await b.moveBy(const Offset(30, 0));
+    await a.up();
+    await b.up();
+    await tester.pump();
+    expect(transform.value.getMaxScaleOnAxis(), greaterThan(2));
+    expect(service.input.events.length, count);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
 
   testWidgets('the floating pad moves the cursor without touching the view', (
     tester,
   ) async {
-    final service = await _openLive(tester);
+    final service = await _openLive(tester, pod: true);
     final stage = find.byType(InteractiveViewer);
     final transform = tester
         .widget<InteractiveViewer>(stage)
@@ -294,54 +280,50 @@ void main() {
     },
   );
 
-  testWidgets(
-    'a fast single-finger remote drag on a zoomed view does not fling it',
-    (tester) async {
-      final service = await _openLive(tester);
-      final stage = find.byType(InteractiveViewer);
-      final transform = tester
-          .widget<InteractiveViewer>(stage)
-          .transformationController!;
-      // Zoom with a real pinch, the way a user gets into the zoomed state.
-      final center = tester.getCenter(stage);
-      final a = await tester.startGesture(
-        center - const Offset(20, 0),
-        pointer: 7,
-      );
-      final b = await tester.startGesture(
-        center + const Offset(20, 0),
-        pointer: 8,
-      );
-      for (var i = 0; i < 6; i++) {
-        await a.moveBy(const Offset(-10, 0));
-        await b.moveBy(const Offset(10, 0));
-        await tester.pump(const Duration(milliseconds: 16));
-      }
-      await tester.pump(const Duration(milliseconds: 200));
-      await a.up();
-      await b.up();
-      await tester.pumpAndSettle();
-      expect(transform.value.getMaxScaleOnAxis(), greaterThan(1.5));
-      service.input.events.clear();
-      final before = transform.value.clone();
-      await tester.flingFrom(
-        tester.getCenter(stage),
-        const Offset(-120, 0),
-        2000,
-      );
-      await tester.pumpAndSettle();
-      expect(transform.value, before);
-      expect(
-        service.input.events.where((e) => e[0] == 5 && e[1] == 1),
-        isNotEmpty,
-      );
-      expect(service.input.events.last[1], 0);
-      await tester.pumpWidget(const SizedBox());
-      await tester.pump(const Duration(seconds: 1));
-    },
-  );
+  testWidgets('放大后单指滑动只平移视野，抬手不继续漂移', (tester) async {
+    final service = await _openLive(tester);
+    final stage = find.byType(InteractiveViewer);
+    final transform = tester
+        .widget<InteractiveViewer>(stage)
+        .transformationController!;
+    // Zoom with a real pinch, the way a user gets into the zoomed state.
+    final center = tester.getCenter(stage);
+    final a = await tester.startGesture(
+      center - const Offset(20, 0),
+      pointer: 7,
+    );
+    final b = await tester.startGesture(
+      center + const Offset(20, 0),
+      pointer: 8,
+    );
+    for (var i = 0; i < 6; i++) {
+      await a.moveBy(const Offset(-10, 0));
+      await b.moveBy(const Offset(10, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await tester.pump(const Duration(milliseconds: 200));
+    await a.up();
+    await b.up();
+    await tester.pumpAndSettle();
+    expect(transform.value.getMaxScaleOnAxis(), greaterThan(1.5));
+    service.input.events.clear();
+    final before = transform.value.clone();
+    await tester.flingFrom(
+      tester.getCenter(stage),
+      const Offset(-120, 0),
+      2000,
+    );
+    await tester.pumpAndSettle();
+    expect(transform.value, isNot(before));
+    expect(service.input.events, isEmpty);
+    final stopped = transform.value.clone();
+    await tester.pump(const Duration(seconds: 1));
+    expect(transform.value, stopped);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+  });
 
-  testWidgets('two fingers on a zoomed view drag it with them', (tester) async {
+  testWidgets('放大后双指平行滑动仍是远端滚动', (tester) async {
     final service = await _openLive(tester);
     final stage = find.byType(InteractiveViewer);
     final transform = tester
@@ -363,84 +345,53 @@ void main() {
     // Small alternating steps, like real touch reports: a 15px first step
     // would read as a pinch and never reach the scroll decision.
     for (var i = 0; i < 30; i++) {
-      await a.moveBy(const Offset(-3, 0));
-      await b.moveBy(const Offset(-3, 0));
+      await a.moveBy(const Offset(0, 3));
+      await b.moveBy(const Offset(0, 3));
       await tester.pump(const Duration(milliseconds: 8));
     }
     await a.up();
     await b.up();
     await tester.pumpAndSettle();
-    expect(
-      transform.value.getTranslation().x,
-      lessThan(before.getTranslation().x - 50),
-      reason: 'the picture follows two fingers to the left',
-    );
-    expect(transform.value.getMaxScaleOnAxis(), closeTo(2.0, 0.05));
-    final buttons = service.input.events.where((e) => e[0] == 5 && e[1] != 0);
-    expect(buttons, isEmpty, reason: 'no wheel, click or drag: $buttons');
+    expect(transform.value, before);
+    expect(_pointers(service.input).where((p) => p.$1 == 8), isNotEmpty);
+    expect(_pointers(service.input).where((p) => p.$1 == 1), isEmpty);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 1));
   });
 
-  testWidgets(
-    'zoomed view: the pad cursor stops at the visible edge, the view never moves',
-    (tester) async {
-      final service = await _openLive(tester);
-      final stage = find.byType(InteractiveViewer);
-      final transform = tester
-          .widget<InteractiveViewer>(stage)
-          .transformationController!;
-      transform.value = Matrix4.identity()..scale(2.0);
-      await tester.pump();
-      final before = transform.value.clone();
-      final vp = tester.getSize(stage);
-      final fit = vp.width / 400 < vp.height / 300
-          ? vp.width / 400
-          : vp.height / 300;
-      final off = Offset(
-        (vp.width - 400 * fit) / 2,
-        (vp.height - 300 * fit) / 2,
-      );
-      final inv = Matrix4.inverted(before);
-      final lo = (MatrixUtils.transformPoint(inv, Offset.zero) - off) / fit;
-      final hi =
-          (MatrixUtils.transformPoint(inv, vp.bottomRight(Offset.zero)) - off) /
-          fit;
-      final right = (hi.dx < 400 ? hi.dx : 400) - 1;
-      expect(
-        right,
-        lessThan(398),
-        reason: 'the zoomed view must hide the right',
-      );
-      service.input.events.clear();
-      final pad = find.byKey(const ValueKey('rs-pod-pad'));
-      final g = await tester.startGesture(tester.getCenter(pad));
-      for (var i = 0; i < 12; i++) {
-        await g.moveBy(const Offset(30, 0));
-        await tester.pump(const Duration(milliseconds: 16));
-      }
-      await g.up();
-      await tester.pumpAndSettle();
-      expect(
-        transform.value,
-        before,
-        reason: 'one finger never moves the view',
-      );
-      final moves = _pointers(service.input);
-      expect(moves, isNotEmpty);
-      expect(moves.every((p) => p.$1 == 0), isTrue, reason: '$moves');
-      expect(moves.last.$2, closeTo(right, 1), reason: 'stopped at the edge');
-      expect(
-        moves.every(
-          (p) => p.$2 >= lo.dx - 1 && p.$2 <= right + 1 && p.$3 <= hi.dy,
-        ),
-        isTrue,
-        reason: 'the cursor never leaves the visible part: $moves',
-      );
-      await tester.pumpWidget(const SizedBox());
-      await tester.pump(const Duration(seconds: 1));
-    },
-  );
+  testWidgets('鼠标光标越过可见边缘时视野跟随，坐标不超出桌面', (tester) async {
+    final service = await _openLive(tester, pod: true);
+    final stage = find.byType(InteractiveViewer);
+    final transform = tester
+        .widget<InteractiveViewer>(stage)
+        .transformationController!;
+    transform.value = Matrix4.identity()..scale(2.0);
+    await tester.pump();
+    final before = transform.value.clone();
+    service.input.events.clear();
+    final pad = find.byKey(const ValueKey('rs-pod-pad'));
+    final g = await tester.startGesture(tester.getCenter(pad));
+    for (var i = 0; i < 12; i++) {
+      await g.moveBy(const Offset(30, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(
+      transform.value.getTranslation().x,
+      lessThan(before.getTranslation().x),
+    );
+    final moves = _pointers(service.input);
+    expect(moves, isNotEmpty);
+    expect(
+      moves.every(
+        (p) => p.$1 == 0 && p.$2 >= 0 && p.$2 < 400 && p.$3 >= 0 && p.$3 < 300,
+      ),
+      isTrue,
+    );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+  });
 
   // A frozen picture used to keep showing its last fps reading, which read as
   // "my taps are not getting through" while they were. The status bar now says
@@ -568,7 +519,7 @@ void main() {
   testWidgets('a zoomed pad drag auto-pans along with the virtual cursor', (
     tester,
   ) async {
-    final service = await _openLive(tester);
+    final service = await _openLive(tester, pod: true);
     final stage = find.byType(InteractiveViewer);
     final transform = tester
         .widget<InteractiveViewer>(stage)
@@ -803,10 +754,18 @@ void main() {
     final before = transform.value.clone();
     service.input.events.clear();
     final drag = await tester.startGesture(tester.getCenter(stage));
+    await tester.pump(const Duration(milliseconds: 400));
     for (var i = 0; i < 30; i++) {
       await drag.moveBy(const Offset(14, 0));
       await tester.pump(const Duration(milliseconds: 16));
     }
+    final stoppedFinger = transform.value.clone();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(
+      transform.value.getTranslation().x,
+      lessThan(stoppedFinger.getTranslation().x),
+    );
     await drag.up();
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
@@ -823,6 +782,189 @@ void main() {
     );
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('整屏鼠标的左键与另一指移动可组合，松开按钮不补点击', (tester) async {
+    final service = await _openLive(tester);
+    await tester.tap(find.byKey(const ValueKey('rs-input-mode')));
+    await tester.pump();
+    final button = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey('rs-mouse-left'))),
+      pointer: 20,
+    );
+    final finger = await tester.startGesture(
+      const Offset(300, 250),
+      pointer: 21,
+    );
+    await finger.moveBy(const Offset(30, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(_pointers(service.input).every((p) => p.$1 == 1), isTrue);
+    await button.up();
+    expect(_pointers(service.input).last.$1, 0);
+    final count = service.input.events.length;
+    await finger.up();
+    await tester.pump();
+    expect(service.input.events.length, count);
+    service.input.events.clear();
+    final button2 = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey('rs-mouse-left'))),
+      pointer: 22,
+    );
+    final still = await tester.startGesture(
+      const Offset(300, 250),
+      pointer: 23,
+    );
+    await button2.up();
+    await still.up();
+    await tester.pump();
+    expect(_pointers(service.input).map((p) => p.$1).toList(), [1, 0]);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('虚拟鼠标锁住时舞台不能抢按键，模式切换释放锁', (tester) async {
+    final service = await _openLive(tester, pod: true);
+    await tester.tap(find.byKey(const ValueKey('rs-mouse-lock')));
+    await tester.pump();
+    expect(_pointers(service.input).last.$1, 1);
+    final count = service.input.events.length;
+    await tester.tapAt(const Offset(200, 200));
+    await tester.pump();
+    expect(service.input.events.length, count);
+    await tester.tap(find.byKey(const ValueKey('rs-input-mode')));
+    await tester.pump();
+    expect(_pointers(service.input).last.$1, 0);
+    expect(find.text('释放'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('系统 cancel 不执行点击，后台释放鼠标锁且回来不恢复', (tester) async {
+    final service = await _openLive(tester, pod: true);
+    final p = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey('rs-pod-pad'))),
+    );
+    await p.cancel();
+    await tester.pump();
+    expect(service.input.events, isEmpty);
+    await tester.tap(find.byKey(const ValueKey('rs-mouse-lock')));
+    await tester.pump();
+    expect(_pointers(service.input).last.$1, 1);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(_pointers(service.input).last.$1, 0);
+    final count = service.input.events.length;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 4));
+    expect(service.input.events.length, count);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('手机黑边不点击远端，开始在黑边滑入画面也不拖选', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final service = await _openLive(tester);
+    final p = await tester.startGesture(const Offset(80, 180));
+    await tester.pump(const Duration(milliseconds: 500));
+    await p.moveTo(const Offset(80, 400));
+    await p.up();
+    await tester.pump();
+    expect(service.input.events, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('滚轮整段触摸独占输入，结束后画面才能点击', (tester) async {
+    final service = await _openLive(tester);
+    await tester.tap(find.byKey(const ValueKey('rs-input-mode')));
+    await tester.pump();
+    final wheel = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey('rs-mouse-wheel'))),
+      pointer: 30,
+    );
+    await tester.tapAt(const Offset(300, 250));
+    await tester.pump();
+    expect(service.input.events, isEmpty);
+    await wheel.moveBy(const Offset(0, 30));
+    await tester.pump();
+    expect(_pointers(service.input).map((p) => p.$1).toList(), [8, 0]);
+    await wheel.up();
+    await tester.tapAt(const Offset(300, 250));
+    await tester.pump();
+    expect(_pointers(service.input).map((p) => p.$1).toList(), [8, 0, 1, 0]);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('慢 JPEG 滚动在抬手后丢弃积压，不继续滚动', (tester) async {
+    SharedPreferences.setMockInitialValues({'remote_screen_seen': true});
+    final settings = await SettingsService.getInstance();
+    final service = _Service(settings, fallback: true)
+      ..scrollGate = Completer<void>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RemoteScreenScreen(
+          settings: settings,
+          service: service,
+          initialControl: true,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rs-input-mode')));
+    await tester.pump();
+    final wheel = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey('rs-mouse-wheel'))),
+    );
+    await wheel.moveBy(const Offset(0, 100));
+    await tester.pump();
+    expect(service.requests.where((r) => r['op'] == 'scroll').length, 1);
+    await wheel.up();
+    service.scrollGate!.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(service.requests.where((r) => r['op'] == 'scroll').length, 1);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('复制快捷键在 JPEG 最后一个抬键完成之后发送', (tester) async {
+    SharedPreferences.setMockInitialValues({'remote_screen_seen': true});
+    final settings = await SettingsService.getInstance();
+    final service = _Service(settings, fallback: true)
+      ..pointerGate = Completer<void>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RemoteScreenScreen(
+          settings: settings,
+          service: service,
+          initialControl: true,
+        ),
+      ),
+    );
+    await tester.pump();
+    final p = await tester.startGesture(const Offset(300, 250));
+    await tester.pump(const Duration(milliseconds: 400));
+    await p.moveBy(const Offset(40, 0));
+    await p.up();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rs-copy-selection')));
+    await tester.pump();
+    expect(service.requests.where((r) => r['op'] == 'press'), isEmpty);
+    service.pointerGate!.complete();
+    await tester.pump();
+    await tester.pump();
+    final relevant = service.requests
+        .where((r) => r['op'] == 'pointer' || r['op'] == 'press')
+        .toList();
+    expect(relevant.last['op'], 'press');
+    expect(relevant.last['keys'], 'cmd+c');
+    expect(relevant[relevant.length - 2]['mask'], 0);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
   });
 
   // The geometry matrix: every combination a real phone can be in. A tap must
@@ -979,18 +1121,7 @@ Future<void> _geometryCase(
   await tester.pumpAndSettle();
   expect(tester.takeException(), isNull);
   final moved = _pointers(service.input);
-  expect(
-    moved.length,
-    greaterThanOrEqualTo(3),
-    reason: 'a swipe must stream motion',
-  );
-  expect(
-    moved.last.$2,
-    greaterThan(moved.first.$2),
-    reason: 'motion follows the finger: $moved',
-  );
-  expect(moved.last.$1, 0, reason: 'nothing may stay pressed after lift');
-  expect(transform.value, m, reason: 'one finger never moves the view');
+  expect(moved, isEmpty, reason: '直接滑动只移动视野');
   expectInBounds('after swipe');
 
   await tester.pumpWidget(const SizedBox());
