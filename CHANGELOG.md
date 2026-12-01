@@ -2,6 +2,20 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.26.3 - Cross-platform agy multi-account isolation, agy skill sync, Claude Agent SDK 0.3.332, and Batches 28–29 Rust consolidation (2026-12-01)
+
+- Deliver cross-platform `agy` multi-account isolation and skill synchronization:
+  - Isolate `agy` multi-account sessions across Rust, Web, and Flutter while streamlining sign-in and share panels, cleaning redundant `agy` i18n keys, and removing the stale `agyLoginEnvironment` native module probe check.
+  - Extend skill synchronization to cover `agy` and automatically symlink host skills into isolated account homes.
+
+- Upgrade the Flutter mobile app to **2.50.0 (build 204)** (cleanly upgrading over `v2.26.1`/`v2.26.2`'s `2.49.1+203`):
+  - Add `agy` multi-account isolation and streamlined sign-in/share dialogs (`agy_accounts_service.dart`, `agy_signin_dialog.dart`, `provider_screen.dart`, `import_share_code_sheet.dart`).
+  - Restore the chat message-clearing action outside developer mode and keep it synchronized across multi-computer mode (`chat_screen.dart`, `chat_header.dart`, `settings_service.dart`).
+
+- Align `@anthropic-ai/claude-agent-sdk` and the native Rust `claude_lane` protocol kernel (`native/core/src/claude_lane.rs`, `docs/claude-lane-protocol.md`) to **0.3.332**.
+
+- Complete Batches 28 and 29 of Rust runtime consolidation (`multicc-core`, `multicc-addon`, and `multicc-gateway`), migrating sharing, dispatch, workspace, session runtime, WebSocket, directory, chat streaming, and wait-injection modules into Rust alongside post-integration regression fixes and formatting alignment.
+
 ## v2.26.2 - Isolated browser extension re-attachment, egress plugin HOME forwarding, and Batch 27 Rust host consolidation (2026-11-30)
 
 - Improve isolated browser identity and egress proxy handling:
