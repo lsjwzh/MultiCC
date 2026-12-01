@@ -164,6 +164,12 @@ test('dispatch checks every veto in order and only diagnoses a busy target', () 
   assert.deepEqual(check([new Error(), err, true, true, err]), [
     'workspace_occupied_check_failed', 'run_active_check_failed', 'repo_lease', 'task_shell_workspace_busy',
   ]);
+  assert.deepEqual(check(['workspace_execution_capacity', false, false, false, null]), [
+    'workspace_execution_capacity',
+  ]);
+  assert.deepEqual(check(['workspace_restore_capacity', false, false, false, null]), [
+    'workspace_restore_capacity',
+  ]);
 });
 
 test('the classify-derived busy predicate exempts transient assessing work', () => {

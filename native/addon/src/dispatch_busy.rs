@@ -24,6 +24,13 @@ pub fn create_dispatch_busy_reasons(env: Env, probes: Unknown<'_>) -> Result<sys
             ),
         ] {
             let reason = match probes.get(key)?.call_plain(&[id]) {
+                Ok(result)
+                    if key == c"occupied"
+                        && result.kind()? == sys::ValueType::napi_string
+                        && result.truthy()? =>
+                {
+                    result
+                }
                 Ok(result) if result.truthy()? => text(probes, busy)?,
                 Ok(_) => continue,
                 Err(_) => {

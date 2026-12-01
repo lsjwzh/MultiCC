@@ -584,6 +584,22 @@ test('a stuck delivery behind an unsettled previous delivery is not called a bus
   assert.match(appended[0].content, /立刻插入/, 'the escape hatch is the same button either way');
 });
 
+test('a stuck delivery waiting on global capacity is not called a busy workspace', () => {
+  const appended = [];
+  const notice = createSessionNotices({
+    appendChatMessage: (sessionId, message) => { appended.push(message); return true; },
+  });
+  notice.notifyStuckDelivery({ sessionId: 's1', reasons: ['workspace_execution_capacity'], waitedMs: 60_000 });
+  assert.match(appended[0].content, /全局并发执行名额已满（workspace_execution_capacity）/);
+  assert.doesNotMatch(appended[0].content, /工作区被占用/);
+  assert.doesNotMatch(appended[0].content, /立刻插入/);
+
+  appended.length = 0;
+  notice.notifyStuckDelivery({ sessionId: 's1', reasons: ['workspace_restore_capacity'], waitedMs: 60_000 });
+  assert.match(appended[0].content, /工作区恢复并发名额已满（workspace_restore_capacity）/);
+  assert.doesNotMatch(appended[0].content, /工作区被占用/);
+});
+
 // The turn transport fires notices without awaiting them (the stuck-delivery
 // notice sits inside a synchronous try/catch). Once the append became async,
 // a rejection there escaped as an unhandled rejection — which exits the whole

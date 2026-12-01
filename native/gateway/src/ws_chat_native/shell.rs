@@ -671,7 +671,7 @@ impl Writer {
             request["requestId"] = json!(entry);
             request["now"] = json!(now());
             for (field, env, default) in [
-                ("executionLimit", "MULTICC_WORKSPACE_RUN_LIMIT", 8),
+                ("executionLimit", "MULTICC_WORKSPACE_RUN_LIMIT", 64),
                 ("residentLimit", "MULTICC_WORKSPACE_RESIDENT_LIMIT", 128),
                 ("restoreLimit", "MULTICC_WORKSPACE_RESTORE_LIMIT", 2),
             ] {

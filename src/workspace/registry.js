@@ -18,7 +18,7 @@ const ACTIVE = new Set(['reserved', 'materializing', 'starting', 'running', 'unc
 
 // One SQLite transaction owns physical identity, capacity and the writer lease.
 // Lease age never grants another writer access. Unknown launches remain pinned.
-function createWorkspaceRegistry(store, { epoch = randomUUID(), executionLimit = 8, residentLimit = 128, restoreLimit = 2, now = Date.now } = {}) {
+function createWorkspaceRegistry(store, { epoch = randomUUID(), executionLimit = 64, residentLimit = 128, restoreLimit = 2, now = Date.now } = {}) {
   for (const n of [executionLimit, residentLimit, restoreLimit]) if (!Number.isSafeInteger(n) || n < 1) throw new TypeError('positive workspace budgets required');
   const get = (kind, id) => store.get(prefix + kind, id);
   const put = (kind, id, value) => store.set(prefix + kind, id, value);

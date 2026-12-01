@@ -269,7 +269,16 @@ const chatTurnPreparationRuntime = createTurnRuntimeStore({ owner: stateOwner })
 let orchestrationRuntime = null; let sessionWorkHost = null; let sessionHibernationRuntime = null; let workspaceAdmission = null; let worktreeOrphanScanner = null;
 // Resolve the live owners on each probe, including during startup.
 const dispatchTargetBusyReasons = getNative().createDispatchBusyReasons({
-  occupied: sid => workspaceAdmission?.occupied(sid),
+  occupied: sid => {
+    if (!workspaceAdmission?.occupied(sid)) return false;
+    const workspace = workspaceAdmission.identify(sid);
+    const capacity = workspace && !workspaceAdmission.hasActiveLease(sid)
+      ? workspaceAdmission.capacityReason(workspace.id)
+      : null;
+    return capacity === 'workspace_execution_capacity' || capacity === 'workspace_restore_capacity'
+      ? capacity
+      : true;
+  },
   runActive: sid => sessionWorkHost?.isRunActive(sid),
   leased: sid => defaultRepoActor.isLeased(sid),
   shellBusy: sid => taskShellHost.isWorkspaceBusy(sid),
@@ -2353,7 +2362,7 @@ workspaceAdmission = require('./src/native/binding').workspaceAdmission.createWo
   backgroundSilence: id => backgroundTaskRuntime.backgroundSilenceMs(id),
   updateCwd: (id, cwd) => { const state = chatSessions.get(id); if (state) state.cwd = cwd; },
   pendingInput: id => userInputSignalHost.pending(id), pendingInputAsync: id => userInputSignalHost.pendingAsync(id), snapshotTaskHistory,
-  budgets: { executionLimit: Number(process.env.MULTICC_WORKSPACE_RUN_LIMIT || 8), residentLimit: Number(process.env.MULTICC_WORKSPACE_RESIDENT_LIMIT || 128), restoreLimit: Number(process.env.MULTICC_WORKSPACE_RESTORE_LIMIT || 2), staleUncertainMs: Number(process.env.MULTICC_WORKSPACE_STALE_UNCERTAIN_MS || 300000), stuckBlockedMs: Number(process.env.MULTICC_WORKSPACE_STUCK_BLOCKED_MS || 1800000), stuckSilenceMs: Number(process.env.MULTICC_WORKSPACE_STUCK_SILENCE_MS || 600000) },
+  budgets: { executionLimit: Number(process.env.MULTICC_WORKSPACE_RUN_LIMIT || 64), residentLimit: Number(process.env.MULTICC_WORKSPACE_RESIDENT_LIMIT || 128), restoreLimit: Number(process.env.MULTICC_WORKSPACE_RESTORE_LIMIT || 2), staleUncertainMs: Number(process.env.MULTICC_WORKSPACE_STALE_UNCERTAIN_MS || 300000), stuckBlockedMs: Number(process.env.MULTICC_WORKSPACE_STUCK_BLOCKED_MS || 1800000), stuckSilenceMs: Number(process.env.MULTICC_WORKSPACE_STUCK_SILENCE_MS || 600000) },
   log: (event, data) => logger.warn(event, data),
   // P4 交付蒸馏：merge 回执 published 后把交付记录写进任务级记忆。
   onIntegrationPublished: ({ sessionId, taskId, baseRef, operationId }) => {
