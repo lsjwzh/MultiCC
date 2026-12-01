@@ -15,6 +15,7 @@
     let mergeReady = false;
     let syncConflict = false;
     let syncConflictFiles = [];
+    let lastStatus = null;
     let mergePollTimer = null;
     // Track last-warned behind count so we surface a notice when the worktree
     // first falls behind its base branch (or falls further), not on every 5s poll.
@@ -25,6 +26,21 @@
     // 没有可同步的 worktree，也没有可比的落后量。
     function isReclaimed(st) {
       return !!(st && (st.worktreeMissing === true || st.reason === 'hibernated'));
+    }
+
+    function hasConflict(st) {
+      return !!(st && (
+        st.conflict
+        || (Array.isArray(st.conflicts) && st.conflicts.length > 0)
+        || (Array.isArray(st.conflictFiles) && st.conflictFiles.length > 0)
+      ));
+    }
+
+    function conflictFilesOf(st) {
+      if (!st) return [];
+      if (Array.isArray(st.conflictFiles) && st.conflictFiles.length > 0) return st.conflictFiles;
+      if (Array.isArray(st.conflicts) && st.conflicts.length > 0) return st.conflicts;
+      return [];
     }
 
     function mergeStatusText(st) {
@@ -43,9 +59,10 @@
     }
 
     function applyMergeStatus(st) {
+      lastStatus = st || null;
       mergeReady = !!(st && st.mergeReady);
-      syncConflict = !!(st && st.conflict);
-      syncConflictFiles = (st && st.conflictFiles) || [];
+      syncConflict = hasConflict(st);
+      syncConflictFiles = conflictFilesOf(st);
       if (mergeButton) {
         mergeButton.classList.toggle('merge-ready', mergeReady);
         mergeButton.title = mergeReady ? mergeStatusText(st) : tt('mergeWorktreeTitle');
@@ -63,9 +80,15 @@
     // not a one-shot toast) and offers in-place 继续 / 放弃 controls.
     function applyConflictBanner(st) {
       let bar = document.getElementById('worktree-conflict-bar');
-      const conflict = !!(st && st.conflict);
-      if (!conflict) { if (bar) bar.remove(); return; }
-      const files = (st && st.conflictFiles) || [];
+      const conflict = hasConflict(st);
+      if (!conflict) {
+        if (bar) {
+          if (syncRequest && typeof syncRequest.unmount === 'function') syncRequest.unmount(bar);
+          bar.remove();
+        }
+        return;
+      }
+      const files = conflictFilesOf(st);
       if (!bar) {
         bar = document.createElement('div');
         bar.id = 'worktree-conflict-bar';
@@ -94,9 +117,9 @@
       bar.appendChild(help);
       bar.appendChild(cont);
       bar.appendChild(abort);
-      // The parked-sync decisions (继续/放弃) live here, so requesting another sync
-      // belongs next to them — the same affordance the status row carries (no id
-      // here; the status row keeps the id, ids must stay unique).
+      // The parked-sync decisions (继续/放弃) live here, so the unified 对齐最新
+      // affordance belongs next to them (no id here; the status row keeps the id
+      // when rendered so ids stay unique).
       syncRequest.render(bar);
     }
 
@@ -145,10 +168,12 @@
       const branch = (st && st.branch) || '';
       const base = (st && st.baseBranch) || 'main';
       // 工作区被回收（休眠 / 手工清理）时记录仍留着 branch + worktreePath：既没有
-      // 可同步的 checkout，也没有落后的可比对对象。说清状态、不给那颗点不动的
-      // 「同步」（它只会拿到 409）；「强制同步」留着 —— 它把指令交给了会话，
-      // 投递时会先把工作区恢复出来。
+      // 可同步的 checkout，也没有落后的可比对对象。统一只显示一颗「对齐最新」：
+      // 落后且有 checkout 时先走快速 /sync，遇 409 自动交由 AI rebase；回收或已有
+      // 冲突时跳过 /sync，直接让 AI 恢复工作区并执行 rebase。已对齐时不渲染按钮。
       const reclaimed = isReclaimed(st);
+      const conflict = hasConflict(st);
+      const showAlignButton = behind > 0 || reclaimed || conflict;
       const bar = document.getElementById('worktree-bar');
       if (bar) {
         if (branch) {
@@ -165,18 +190,14 @@
           span.textContent = label;
           span.title = reclaimed ? `${label}（${branch}）` : label;
           bar.appendChild(span);
-          if (behind > 0 && !reclaimed) {
-            const btn = document.createElement('button');
-            btn.id = 'worktree-sync-btn';
-            btn.textContent = tt('sync');
-            btn.onclick = syncWorktree;
-            bar.appendChild(btn);
+          if (showAlignButton) {
+            syncRequest.render(bar, 'worktree-force-sync-btn');
+          } else if (syncRequest && typeof syncRequest.unmount === 'function') {
+            syncRequest.unmount(bar);
           }
-          // 强制同步 rides this row too, not only the conflict banner: it is the
-          // only sync path while the branch is clean.
-          syncRequest.render(bar, 'worktree-force-sync-btn');
         } else {
           bar.classList.remove('show', 'behind');
+          if (syncRequest && typeof syncRequest.unmount === 'function') syncRequest.unmount(bar);
           bar.innerHTML = '';
         }
       }
@@ -189,12 +210,29 @@
       applyConflictBanner(st);
     }
 
-    // One-click sync: pull the base branch into this session's worktree.
-    async function syncWorktree() {
+    // Unified two-step sync ("对齐最新"):
+    // - Reclaimed, already conflicted, or retrying a previously failed AI send:
+    //   skip HTTP /sync and directly send the AI rebase prompt.
+    // - Otherwise (behind > 0): try fast server-side POST /api/sessions/:id/sync
+    //   first (zero AI tokens). On 200 OK we're done; on 409 (conflict / blocked),
+    //   refresh status and automatically hand off to AI rebase; on other errors,
+    //   report the error without falsely claiming an AI sync was sent.
+    async function alignWorktree(ctx) {
+      const sendAi = ctx && typeof ctx.send === 'function'
+        ? ctx.send
+        : () => syncRequest && typeof syncRequest.send === 'function' && syncRequest.send();
+      const retrying = ctx && typeof ctx.hasRetry === 'function'
+        ? ctx.hasRetry()
+        : !!(syncRequest && typeof syncRequest.hasRetry === 'function' && syncRequest.hasRetry());
+
+      if (isReclaimed(lastStatus) || hasConflict(lastStatus) || retrying) {
+        await sendAi();
+        return;
+      }
+
       const session = sessionId();
-      if (!session) { notice('无 session id，无法同步'); return; }
-      const btn = document.getElementById('worktree-sync-btn');
-      if (btn) { btn.disabled = true; btn.textContent = tt('syncing'); }
+      if (!session) { notice(tt('worktreeForceSyncNoSession')); return; }
+
       try {
         const res = await fetch(withToken(`/api/sessions/${encodeURIComponent(session)}/sync`), { method: 'POST' });
         const data = await res.json().catch(() => ({}));
@@ -203,17 +241,19 @@
           notice(data.merged
             ? `✓ 已从 ${data.baseBranch || 'base'} 同步 ${data.commits} 个提交${data.committed ? '（已自动提交未保存改动）' : ''}`
             : (data.message || '已是最新'));
+          await refreshMergeStatus();
+        } else if (res.status === 409) {
+          const detail = Array.isArray(data.conflicts) && data.conflicts.length > 0
+            ? data.conflicts.join(', ')
+            : api.errorText(failure);
+          notice(`⚠ 快速同步遇阻（${detail}），已自动交由 AI 执行 rebase 对齐最新…`);
           refreshMergeStatus();
-        } else if (res.status === 409 && data.conflicts) {
-          notice(`✗ 同步与基分支冲突：${api.errorText(failure)}\n${data.conflicts.join(', ')}\n请用上方横幅的「继续 / 放弃」处理，或在 worktree 手动解决。`);
-          refreshMergeStatus();
+          await sendAi();
         } else {
           notice(`✗ 同步失败：${api.errorText(failure)}`);
         }
       } catch (e) {
         notice(`✗ 同步请求失败：${api.errorText(e)}`);
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = tt('sync'); }
       }
     }
 
@@ -266,6 +306,10 @@
       // 帧被 Air 收进池子（人在看别的任务）就跳过这一拍：这条状态没有人在看，问它
       // 只是白跑一趟接口。手动点 ↻ 走的是 refreshMergeStatus，不受这个开关影响。
       mergePollTimer = setInterval(() => { if (isActive() !== false) refreshMergeStatus(); }, 5000);
+    }
+
+    if (syncRequest && typeof syncRequest.setAction === 'function') {
+      syncRequest.setAction(alignWorktree);
     }
 
     // The rebase affordance rides the merge hint next to 合并: a one-click

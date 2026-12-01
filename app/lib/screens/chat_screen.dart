@@ -23,6 +23,7 @@ import '../services/remote_screen_service.dart';
 import '../services/scheduled_send_service.dart';
 import '../services/session_service.dart';
 import '../services/settings_service.dart';
+import '../services/worktree_sync.dart';
 import '../utils/session_status_helpers.dart';
 import '../widgets/ai_config_sheet.dart';
 import '../widgets/air/air_task_actions.dart';
@@ -61,16 +62,6 @@ import 'terminal_screen.dart';
 const double _chatDesktopBreakpoint = 760;
 const double _chatMobileSidePadding = 12;
 const double _chatDesktopSidePadding = 16;
-
-/// 强制同步发出去的那段话。逐字照抄 Web 的 `syncPrompt()`
-/// （public/chat-worktree-sync.js）—— 两端发的是同一条指令，措辞不能各写一份，
-/// 否则同一个按钮在两个客户端会让会话做不同的事。
-const String _worktreeSyncPrompt =
-    '请同步本会话的工作区到所属工作目录的最新本地基分支，并解决同步冲突。\n'
-    '只在当前会话自己的 worktree 操作，不修改主工作区。执行时重新确认工作区、基分支、Git 状态及是否已有 merge/rebase；有未完成同步则先检查并解决。\n'
-    '保留所有未提交、未跟踪文件和独有提交，必要时先建立可恢复的备份或提交；不要使用 reset --hard、clean、强制覆盖或丢弃无法证明已合入的改动。\n'
-    '确认没有其他 Git 操作或写入者并发后，用合适的 fast-forward、rebase 或 merge 同步，结合双方意图解决冲突，不盲选 ours/theirs。无法判断归属或冲突含义时保留现场并说明阻碍。\n'
-    '完成后运行与改动相关的检查，核验 git status --short 和 HEAD...基分支 的 ahead/behind，确认 behind 为 0；如仍有 ahead 或保留的改动请说明。报告同步结果后继续原任务。';
 
 /// 聊天区实际占多宽。宽屏上默认收在 [ChatWidthSetting.defaults] 的 980，但用户
 /// 可以在「聊天宽度」里把这条限制关掉（铺满）或改大改小 —— 对齐 Web 的
@@ -165,11 +156,8 @@ class _ChatViewState extends State<ChatView> {
   // Track the last-warned behind count per session so the SnackBar fires when a
   // worktree first falls behind main (or falls further), not on every 5s poll.
   int _lastWarnedBehind = 0;
-  bool _syncing = false;
-  // 强制同步（把同步指令当消息发出去）的在途状态，以及上一次没送达时要复用的
-  // 幂等键 —— 两个容器（worktree 提示条 / 冲突横幅）共用同一份，跟 Web 一样。
-  bool _forceSyncing = false;
-  String? _forceSyncClientMsgId;
+  // 统一「对齐最新」的在途状态与幂等重试键（所有横幅与 ⋯ 菜单共用同一份）。
+  final _worktreeSync = WorktreeSyncCoordinator();
   bool _dispatchExpanded = false;
   // 右侧两个抽屉（调试面板 + 产物边栏）的开关、列表与轮询都在这里。
   late final ChatSidePanels _panels = ChatSidePanels(
@@ -327,118 +315,38 @@ class _ChatViewState extends State<ChatView> {
     }
   }
 
-  // One-click sync: pull the base branch into this session's worktree.
-  Future<void> _syncWorktree(String sessionId) async {
-    if (sessionId.isEmpty || _syncing) return;
-    setState(() => _syncing = true);
+  /// 统一「对齐最新」：先走快速同步（POST /api/sessions/:id/sync，零 AI token）；
+  /// 遇 409（冲突 / 脏工作区 / 会话忙碌 / 工作区缺失）或已在冲突 / 回收 / 重试态时，
+  /// 自动发送 AI rebase 指令并保留幂等 `clientMsgId`。
+  Future<void> _syncWorktree(ChatProvider provider) async {
     final messenger = ScaffoldMessenger.of(context);
-    try {
-      final res = await SessionService(
-        settings: widget.settings,
-      ).syncSession(sessionId);
-      messenger.hideCurrentSnackBar();
-      if (res['ok'] == true) {
-        final merged = res['merged'] == true;
-        messenger.showSnackBar(
-          SnackBar(
-            content: Text(
-              merged
-                  ? t('syncSuccess', {
-                      'base': '${res['baseBranch'] ?? t('baseBranch')}',
-                      'n': '${res['commits'] ?? 0}',
-                    })
-                  : t('syncAlreadyLatest'),
-            ),
-          ),
-        );
-      } else if ((res['conflicts'] as List?)?.isNotEmpty == true) {
-        messenger.showSnackBar(
-          SnackBar(
-            backgroundColor: const Color(0xFFfff1ef),
-            content: Text(
-              t('syncConflict', {
-                'files': (res['conflicts'] as List).join(', '),
-              }),
-              style: const TextStyle(color: Color(0xFFb64e43)),
-            ),
-            duration: const Duration(seconds: 6),
-          ),
-        );
-      } else {
-        messenger.showSnackBar(
-          SnackBar(
-            content: Text(
-              t('syncFailed', {
-                'error': '${res['error'] ?? t('unknownError')}',
-              }),
-            ),
-          ),
-        );
-      }
-      _lastWarnedBehind = 0; // allow a fresh warning if it falls behind again
-      await _refreshMergeStatus(sessionId);
-    } catch (e) {
-      messenger.showSnackBar(
-        SnackBar(content: Text(t('syncRequestFailed', {'error': '$e'}))),
-      );
-    } finally {
-      if (mounted) setState(() => _syncing = false);
-    }
-  }
-
-  /// 强制同步（Web 的「强制同步」按钮，public/chat-worktree-sync.js）：不是
-  /// `POST /sync`，而是把一段同步指令当作消息发给会话本身，让 agent 在自己的
-  /// worktree 里保留改动、解决冲突再同步。所以这里只负责把话送出去 —— 真正干
-  /// 活的是对方那一轮。
-  ///
-  /// 重试用同一个 clientMsgId：服务端按它去重（turn-engine 的 containsDelivery），
-  /// 所以「点了没反应，再点一次」不会变成两个同步回合。
-  Future<void> _forceSyncWorktree(ChatProvider provider) async {
-    if (_forceSyncing) return;
-    final session = provider.executionSessionName;
-    if (session.isEmpty ||
-        provider.connectionState != ChatConnectionState.connected) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(t('worktreeForceSyncNoSession'))));
-      return;
-    }
-    setState(() => _forceSyncing = true);
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      _forceSyncClientMsgId ??=
-          'app-worktree-sync-${DateTime.now().microsecondsSinceEpoch}';
-      final id = provider.sendMessage(
-        _worktreeSyncPrompt,
-        clientMsgId: _forceSyncClientMsgId,
-      );
-      messenger.hideCurrentSnackBar();
-      if (id == null) {
-        // sendMessage 自己已经把「连接断了」写进对话区；这里只补一句「可重试」。
-        messenger.showSnackBar(
-          SnackBar(
-            content: Text(
-              t('worktreeForceSyncFailed', {
-                'error': t('worktreeForceSyncOffline'),
-              }),
-            ),
-          ),
-        );
-        return;
-      }
-      _forceSyncClientMsgId = null; // 送达了，下一次是一条新指令
-      messenger.showSnackBar(
-        SnackBar(content: Text(t('worktreeForceSyncSent'))),
-      );
-    } catch (error) {
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(t('worktreeForceSyncFailed', {'error': '$error'})),
-        ),
-      );
-    } finally {
-      if (mounted) setState(() => _forceSyncing = false);
-    }
+    await _worktreeSync.sync(
+      sessionId: provider.executionSessionName,
+      currentSessionId: () => provider.executionSessionName,
+      reclaimed: _worktreeReclaimed(),
+      inConflict:
+          _mergeStatus?['conflict'] == true || _conflictFiles().isNotEmpty,
+      isConnected: () =>
+          provider.connectionState == ChatConnectionState.connected,
+      fastSync: (sessionId) =>
+          SessionService(settings: widget.settings).syncSession(sessionId),
+      refreshMergeStatus: _refreshMergeStatus,
+      sendAiMessage: (text, {clientMsgId}) =>
+          provider.sendMessage(text, clientMsgId: clientMsgId),
+      showNotice: (message) {
+        if (!mounted) return;
+        messenger
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(message)));
+      },
+      onBusyChanged: () {
+        if (mounted) setState(() {});
+      },
+      onFastSyncComplete: () {
+        _lastWarnedBehind = 0; // allow a fresh warning if it falls behind again
+      },
+      isAlive: () => mounted,
+    );
   }
 
   /// 从冲突横幅点「继续 / 放弃」：解掉卡住的那次 rebase（Web 的
@@ -653,6 +561,7 @@ class _ChatViewState extends State<ChatView> {
     if (session == _polledSession) return;
     _polledSession = session;
     _lastWarnedBehind = 0; // reset warning state when switching sessions
+    _worktreeSync.resetForSession();
     _mergeStatus = null;
     _mergeTimer?.cancel();
     _refreshMergeStatus(session);
@@ -956,10 +865,10 @@ class _ChatViewState extends State<ChatView> {
                           provider.sessionName,
                           widget.settings,
                         ),
-                        // 强制同步与聊天宽度都挂在 ⋯ 菜单里：手机上页头那一排图标
-                        // 已经排满，这两个不是每轮都要点的动作。
-                        onForceSync: () => _forceSyncWorktree(provider),
-                        forceSyncing: _forceSyncing,
+                        // 「对齐最新」与聊天宽度都挂在 ⋯ 菜单里：手机上页头那一排图标
+                        // 已经排满，behind == 0 横幅隐藏时也能从这里随时触发对齐。
+                        onForceSync: () => _syncWorktree(provider),
+                        forceSyncing: _worktreeSync.busy,
                         onChatWidth: () =>
                             showChatWidthDialog(context, widget.settings),
                         autoCommit: autoCommit,
@@ -1104,25 +1013,21 @@ class _ChatViewState extends State<ChatView> {
                                     _showConflictHelp(_conflictFiles()),
                                 onContinue: () => _resolveRebase('continue'),
                                 onAbort: () => _resolveRebase('abort'),
-                                onForceSync: () => _forceSyncWorktree(provider),
-                                forceSyncing: _forceSyncing,
+                                onForceSync: () => _syncWorktree(provider),
+                                forceSyncing: _worktreeSync.busy,
                               ),
                             if (_worktreeReclaimed())
                               WorktreeReclaimedBanner(
                                 branch: _mergeStatus?['branch']?.toString(),
-                                onForceSync: () => _forceSyncWorktree(provider),
-                                forceSyncing: _forceSyncing,
+                                onForceSync: () => _syncWorktree(provider),
+                                forceSyncing: _worktreeSync.busy,
                               )
                             else if (_behindCount() > 0)
                               WorktreeBehindBanner(
                                 behind: _behindCount(),
                                 baseBranch: _baseBranchName(),
-                                syncing: _syncing,
-                                onSync: () => _syncWorktree(
-                                  provider.executionSessionName,
-                                ),
-                                onForceSync: () => _forceSyncWorktree(provider),
-                                forceSyncing: _forceSyncing,
+                                onForceSync: () => _syncWorktree(provider),
+                                forceSyncing: _worktreeSync.busy,
                               ),
                           ],
                           // 第 4 步「第一份结果已经完成」圈的整块消息区。

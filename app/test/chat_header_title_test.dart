@@ -432,7 +432,7 @@ void main() {
   // ⋯ 菜单里的工作树/布局入口（对齐 web 的 #force-sync-btn 与聊天宽度设置）。
   // 这两项在窄屏菜单里是唯一入口，所以菜单项必须在。
   group('ChatHeader worktree + width entries', () {
-    testWidgets('⋯ 菜单里有「强制同步」和「聊天宽度」，点了各自回调', (tester) async {
+    testWidgets('⋯ 菜单里有「对齐最新」和「聊天宽度」，点了各自回调', (tester) async {
       final settings = await _settings();
       final mgr = SessionManager(settings: settings);
       final provider = ChatProvider(
@@ -478,7 +478,7 @@ void main() {
       mgr.dispose();
     });
 
-    testWidgets('同步中菜单项改成「正在发送…」', (tester) async {
+    testWidgets('对齐中菜单项改成「正在对齐…」且禁用重复点击', (tester) async {
       final settings = await _settings();
       final mgr = SessionManager(settings: settings);
       final provider = ChatProvider(
@@ -486,15 +486,27 @@ void main() {
         sessionName: 's-menu-busy',
         sessionCwd: '/tmp',
       );
+      var forced = 0;
 
       await tester.pumpWidget(
-        _host(mgr, settings, provider, forceSyncing: true),
+        _host(
+          mgr,
+          settings,
+          provider,
+          onForceSync: () => forced++,
+          forceSyncing: true,
+        ),
       );
       await tester.tap(find.byIcon(Icons.more_vert));
       await tester.pumpAndSettle();
 
       expect(find.text(t('worktreeForceSyncSending')), findsOneWidget);
       expect(find.text(t('worktreeForceSync')), findsNothing);
+      await tester.ensureVisible(find.text(t('worktreeForceSyncSending')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(t('worktreeForceSyncSending')));
+      await tester.pumpAndSettle();
+      expect(forced, 0);
 
       provider.dispose();
       mgr.dispose();

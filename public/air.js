@@ -1861,6 +1861,7 @@
     // Page actions ride in the header (see air.html): one heading band per view.
     $('add-directory').hidden = mode !== 'library';
     $('schedule-create').hidden = mode !== 'schedules';
+    $('archive-inactive').hidden = !consoleMode;
     $('admin-actions').hidden = !adminMode;
     if (adminMode) window.MultiCCAirAdmin?.render(mode, adminContext());
     $('refresh').hidden = adminMode && !['overview', 'settings'].includes(mode);

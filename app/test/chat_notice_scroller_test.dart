@@ -28,7 +28,6 @@ Widget _chatLayout(double keyboardInset, {List<Widget>? notices}) =>
                         WorktreeBehindBanner(
                           behind: 4,
                           baseBranch: 'main',
-                          onSync: () {},
                           onForceSync: () {},
                         ),
                       ],

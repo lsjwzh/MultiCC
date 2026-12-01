@@ -332,14 +332,25 @@ class SessionService {
   }
 
   /// Sync: pull the base branch INTO this session's worktree (catch a stale
-  /// worktree up to main). Inverse of mergeSession. On conflict (409) the
-  /// result map contains `ok: false` and a `conflicts` list.
+  /// worktree up to main). Inverse of mergeSession. The HTTP statusCode is
+  /// folded into the map as `statusCode` so callers can branch on 409
+  /// (conflict / dirty / blocked / missing worktree) vs other failures.
   Future<Map<String, dynamic>> syncSession(String id) async {
-    final res = await http
-        .post(Uri.parse(_url('/api/sessions/$id/sync')), headers: _headers)
+    final client = httpClient;
+    final uri = Uri.parse(_url('/api/sessions/$id/sync'));
+    final res = await (client != null
+            ? client.post(uri, headers: _headers)
+            : http.post(uri, headers: _headers))
         .timeout(const Duration(seconds: 30));
-    final body = jsonDecode(res.body);
-    final map = body is Map<String, dynamic> ? body : <String, dynamic>{};
+    Map<String, dynamic> map;
+    try {
+      final body = jsonDecode(res.body);
+      map = body is Map<String, dynamic> ? body : <String, dynamic>{};
+    } catch (_) {
+      if (res.statusCode < 400) rethrow;
+      map = <String, dynamic>{};
+    }
+    map['statusCode'] = res.statusCode;
     if (res.statusCode >= 400) {
       map['ok'] = false;
       map['error'] ??= '${res.statusCode}';

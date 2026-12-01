@@ -7,24 +7,35 @@ const test = require('node:test');
 const vm = require('vm');
 
 const ROOT = path.join(__dirname, '..');
-const MODULE_FILE = path.join(ROOT, 'public', 'chat-worktree-status.js');
+const STATUS_FILE = path.join(ROOT, 'public', 'chat-worktree-status.js');
+const SYNC_FILE = path.join(ROOT, 'public', 'chat-worktree-sync.js');
 
-// Hand-rolled element: the module only creates spans/buttons, toggles classes on
-// the status bar and reads it back — no attachment, no layout, so a 40-line fake
-// keeps this in the dependency-free unit lane (same as test-chat-notifications).
-function createElement(tag) {
+// Hand-rolled element: supports basic DOM tree, classList, selector lookup for
+// `.worktree-force-sync-btn` / `.merge-hint-text`, and `isConnected` tracking so
+// both chat-worktree-status.js and chat-worktree-sync.js run dependency-free.
+function createElement(tag, elements) {
   const classes = new Set();
   const element = {
     tagName: tag,
     children: [],
     className: '',
-    id: '',
+    _id: '',
+    get id() { return element._id; },
+    set id(value) {
+      if (elements && element._id && elements.get(element._id) === element) {
+        elements.delete(element._id);
+      }
+      element._id = value || '';
+      if (elements && element._id) elements.set(element._id, element);
+    },
     textContent: '',
     title: '',
+    type: '',
     hidden: false,
     disabled: false,
     onclick: null,
     parentNode: null,
+    isConnected: false,
     classList: {
       add(...names) { names.forEach(name => classes.add(name)); },
       remove(...names) { names.forEach(name => classes.delete(name)); },
@@ -35,36 +46,95 @@ function createElement(tag) {
         return want;
       },
     },
-    appendChild(child) { child.parentNode = element; element.children.push(child); return child; },
-    insertBefore(child) { child.parentNode = element; element.children.unshift(child); return child; },
+    appendChild(child) {
+      child.parentNode = element;
+      setConnected(child, element.isConnected);
+      element.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      child.parentNode = element;
+      setConnected(child, element.isConnected);
+      const idx = ref ? element.children.indexOf(ref) : -1;
+      if (idx >= 0) element.children.splice(idx, 0, child);
+      else element.children.unshift(child);
+      return child;
+    },
+    get nextSibling() {
+      if (!element.parentNode) return null;
+      const idx = element.parentNode.children.indexOf(element);
+      return idx >= 0 ? element.parentNode.children[idx + 1] || null : null;
+    },
     remove() {
       if (!element.parentNode) return;
       const index = element.parentNode.children.indexOf(element);
       if (index >= 0) element.parentNode.children.splice(index, 1);
       element.parentNode = null;
+      setConnected(element, false);
+      if (elements && element._id && elements.get(element._id) === element) {
+        elements.delete(element._id);
+      }
     },
-    querySelector() { return null; },
-    set innerHTML(_value) { element.children.length = 0; },
+    querySelector(selector) {
+      const cls = selector.startsWith('.') ? selector.slice(1) : null;
+      const id = selector.startsWith('#') ? selector.slice(1) : null;
+      for (const child of element.children) {
+        if (cls && (child.className.split(/\s+/).includes(cls) || child.classList.contains(cls))) return child;
+        if (id && child.id === id) return child;
+        const nested = child.querySelector(selector);
+        if (nested) return nested;
+      }
+      return null;
+    },
+    querySelectorAll(selector) {
+      const cls = selector.startsWith('.') ? selector.slice(1) : null;
+      const id = selector.startsWith('#') ? selector.slice(1) : null;
+      const results = [];
+      for (const child of element.children) {
+        if (cls && (child.className.split(/\s+/).includes(cls) || child.classList.contains(cls))) results.push(child);
+        if (id && child.id === id) results.push(child);
+        results.push(...child.querySelectorAll(selector));
+      }
+      return results;
+    },
+    set innerHTML(_value) {
+      for (const child of element.children) {
+        child.parentNode = null;
+        setConnected(child, false);
+        if (elements && child._id && elements.get(child._id) === child) elements.delete(child._id);
+      }
+      element.children.length = 0;
+    },
     get innerHTML() { return ''; },
   };
   return element;
 }
 
-function loadModule() {
+function setConnected(node, connected) {
+  node.isConnected = connected;
+  for (const child of node.children) setConnected(child, connected);
+}
+
+function loadHarness() {
   const elements = new Map();
-  const body = createElement('body');
+  const body = createElement('body', elements);
+  body.isConnected = true;
   const document = {
     body,
-    createElement,
+    createElement: tag => createElement(tag, elements),
     getElementById(id) { return elements.get(id) || null; },
+    querySelectorAll(selector) { return body.querySelectorAll(selector); },
   };
   const notices = [];
-  const syncRenders = [];
+  const aiRequests = [];
   const window = {
     document,
     MultiCCWorktreeStatus: null,
+    MultiCCWorktreeSync: null,
     fetch: async () => { throw new Error('fetch not stubbed'); },
+    crypto: { randomUUID: () => `uuid-${++uuidSeq}` },
   };
+  let uuidSeq = 0;
   const context = vm.createContext({
     window,
     document,
@@ -74,14 +144,43 @@ function loadModule() {
     clearTimeout,
     fetch: (...args) => window.fetch(...args),
   });
-  vm.runInContext(fs.readFileSync(MODULE_FILE, 'utf8'), context);
+  vm.runInContext(fs.readFileSync(SYNC_FILE, 'utf8'), context);
+  vm.runInContext(fs.readFileSync(STATUS_FILE, 'utf8'), context);
+
+  const tt = (key, params) => (params ? `${key}(${JSON.stringify(params)})` : key);
+  const notice = text => notices.push(text);
+  let requestImpl = async (url, options) => {
+    aiRequests.push({ url, options });
+    if (url.endsWith('/chat')) return { taskId: 'tsk-1', activeSessionId: 'task-1' };
+    return { ok: true, decision: 'started' };
+  };
+  const syncRequest = window.MultiCCWorktreeSync.create({
+    document,
+    getSession: () => 'task-1',
+    getShell: () => 'shell-1',
+    readOnly: () => false,
+    translate: tt,
+    request: (url, options) => requestImpl(url, options),
+    notice,
+  });
+
+  const bar = document.createElement('div');
+  bar.id = 'worktree-bar';
+  body.appendChild(bar);
+
   return {
-    api: window.MultiCCWorktreeStatus,
-    document, elements, notices, syncRenders, window,
-    register(id, element) { elements.set(id, element); return element; },
-    notice(text) { notices.push(text); },
-    tt(key, params) { return params ? `${key}(${JSON.stringify(params)})` : key; },
-    syncRequest: { render(parent, id) { syncRenders.push({ parent, id: id || null }); } },
+    statusApi: window.MultiCCWorktreeStatus,
+    syncApi: window.MultiCCWorktreeSync,
+    syncRequest,
+    document,
+    body,
+    bar,
+    notices,
+    aiRequests,
+    window,
+    tt,
+    notice,
+    setRequestImpl(fn) { requestImpl = fn; },
     api_: {
       errorText: failure => (failure && failure.message) || String(failure),
       errorFromPayload: (data, { response }) => new Error((data && data.error) || `HTTP ${response.status}`),
@@ -89,60 +188,8 @@ function loadModule() {
   };
 }
 
-function barChildren(bar) {
-  return bar.children.map(child => child.id || child.textContent);
-}
-
-test('a reclaimed worktree shows the hibernation label and no sync button', async () => {
-  const host = loadModule();
-  const bar = host.register('worktree-bar', createElement('div'));
-  const mergeButton = createElement('button');
-  const mergeHint = createElement('div');
-  const hintText = createElement('span');
-  hintText.className = 'merge-hint-text';
-  mergeHint.querySelector = selector => (selector === '.merge-hint-text' ? hintText : null);
-
-  const status = host.api.create({
-    document: host.document,
-    tt: host.tt,
-    withToken: url => url,
-    sessionId: () => 'task-1',
-    mergeButton,
-    mergeHint,
-    api: host.api_,
-    notice: host.notice,
-    syncRequest: host.syncRequest,
-  });
-
-  // Hibernated: the record keeps branch + worktreePath, the checkout is gone.
-  // `behind: 2` is what the retained ref still answers — it must not turn into a
-  // sync nudge for a worktree that is not on disk.
-  status.apply({
-    branch: 'multicc/task-1', baseBranch: 'main', behind: 2, ahead: 0,
-    dirty: false, mergeReady: false, worktreeMissing: true,
-  });
-
-  assert.equal(bar.classList.contains('show'), true);
-  assert.equal(bar.classList.contains('behind'), false, 'reclaim is not a "behind" state');
-  assert.equal(bar.children[0].textContent, 'worktreeReclaimed');
-  assert.deepEqual(barChildren(bar).includes('worktree-sync-btn'), false,
-    'no one-click sync while there is no checkout to sync');
-  assert.equal(host.syncRenders.length, 1, 'force sync stays: it dispatches through the session');
-  assert.equal(host.syncRenders[0].id, 'worktree-force-sync-btn');
-  assert.deepEqual(host.notices, [], 'no behind warning for a delta that cannot be acted on');
-  assert.equal(mergeHint.classList.contains('show'), false);
-
-  // The server may name the same reclaim through `reason` alone; both readings
-  // mean "there is no checkout here".
-  status.apply({ branch: 'multicc/task-1', baseBranch: 'main', behind: 0, reason: 'hibernated' });
-  assert.equal(bar.children[0].textContent, 'worktreeReclaimed');
-  assert.equal(host.syncRenders.length, 2);
-});
-
-test('a worktree that is genuinely behind keeps the sync button and the warning', async () => {
-  const host = loadModule();
-  const bar = host.register('worktree-bar', createElement('div'));
-  const status = host.api.create({
+function createStatus(host, extra = {}) {
+  return host.statusApi.create({
     document: host.document,
     tt: host.tt,
     withToken: url => url,
@@ -152,77 +199,257 @@ test('a worktree that is genuinely behind keeps the sync button and the warning'
     api: host.api_,
     notice: host.notice,
     syncRequest: host.syncRequest,
+    ...extra,
   });
+}
+
+test('clean worktree shows only branch label and hides the align button', () => {
+  const host = loadHarness();
+  const status = createStatus(host);
+
+  status.apply({ branch: 'multicc/task-1', baseBranch: 'main', behind: 0, mergeReady: false });
+
+  assert.equal(host.bar.classList.contains('show'), true);
+  assert.equal(host.bar.classList.contains('behind'), false);
+  assert.equal(host.bar.children.length, 1, 'no sync button cluttering a clean status row');
+  assert.equal(host.bar.children[0].textContent, '⎇ multicc/task-1');
+  assert.equal(host.document.getElementById('worktree-sync-btn'), null);
+  assert.equal(host.document.getElementById('worktree-force-sync-btn'), null);
+});
+
+test('a reclaimed worktree renders one align button and skips HTTP /sync on click', async () => {
+  const host = loadHarness();
+  const mergeButton = host.document.createElement('button');
+  const mergeHint = host.document.createElement('div');
+  const hintText = host.document.createElement('span');
+  hintText.className = 'merge-hint-text';
+  mergeHint.appendChild(hintText);
+
+  let httpSyncCalled = false;
+  host.window.fetch = async url => {
+    if (url.endsWith('/sync')) httpSyncCalled = true;
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  const status = createStatus(host, { mergeButton, mergeHint });
+  status.apply({
+    branch: 'multicc/task-1', baseBranch: 'main', behind: 2, ahead: 0,
+    dirty: false, mergeReady: false, worktreeMissing: true,
+  });
+
+  assert.equal(host.bar.classList.contains('show'), true);
+  assert.equal(host.bar.classList.contains('behind'), false, 'reclaim is not a "behind" state');
+  assert.equal(host.bar.children[0].textContent, 'worktreeReclaimed');
+  assert.equal(host.document.getElementById('worktree-sync-btn'), null);
+  const btn = host.document.getElementById('worktree-force-sync-btn');
+  assert.ok(btn, 'single align button is rendered for reclaimed checkout');
+  assert.equal(btn.textContent, 'worktreeForceSync');
+  assert.equal(host.bar.children.filter(c => c.tagName === 'button').length, 1);
+  assert.deepEqual(host.notices, [], 'no behind warning for a delta that cannot be acted on');
+  assert.equal(mergeHint.classList.contains('show'), false);
+
+  await btn.onclick();
+  assert.equal(httpSyncCalled, false, 'reclaimed worktree skips POST /sync');
+  assert.equal(host.aiRequests.filter(r => r.url.endsWith('/messages')).length, 1, 'dispatches AI rebase directly');
+
+  // The server may name the same reclaim through `reason` alone.
+  status.apply({ branch: 'multicc/task-1', baseBranch: 'main', behind: 0, reason: 'hibernated' });
+  assert.equal(host.bar.children[0].textContent, 'worktreeReclaimed');
+  assert.ok(host.document.getElementById('worktree-force-sync-btn'));
+});
+
+test('behind worktree renders only one button and stops after 200 OK fast sync without AI message', async () => {
+  const host = loadHarness();
+  const status = createStatus(host);
+  const fetchCalls = [];
+  host.window.fetch = async (url, options) => {
+    fetchCalls.push({ url, method: (options && options.method) || 'GET' });
+    if (url.endsWith('/sync')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ merged: true, baseBranch: 'main', commits: 2, committed: false }),
+      };
+    }
+    if (url.includes('/merge-status')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ branch: 'multicc/task-1', baseBranch: 'main', behind: 0, mergeReady: false }),
+      };
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
 
   status.apply({ branch: 'multicc/task-1', baseBranch: 'main', behind: 2, mergeReady: false });
 
-  assert.equal(bar.classList.contains('behind'), true);
-  assert.equal(bar.children[0].textContent, 'behindLabel({"branch":"multicc/task-1","base":"main","n":2})');
-  const syncButton = bar.children.find(child => child.id === 'worktree-sync-btn');
-  assert.ok(syncButton, 'the one-click sync lives on the status row');
-  assert.equal(syncButton.textContent, 'sync');
+  assert.equal(host.bar.classList.contains('behind'), true);
+  assert.equal(host.bar.children[0].textContent, 'behindLabel({"branch":"multicc/task-1","base":"main","n":2})');
+  assert.equal(host.document.getElementById('worktree-sync-btn'), null, 'legacy sync button is gone');
+  const buttons = host.bar.children.filter(c => c.tagName === 'button');
+  assert.equal(buttons.length, 1, 'exactly one unified sync button on #worktree-bar');
+  const btn = buttons[0];
+  assert.equal(btn.id, 'worktree-force-sync-btn');
+  assert.equal(btn.textContent, 'worktreeForceSync');
   assert.equal(host.notices.length, 1);
   assert.match(host.notices[0], /^behindBanner/);
 
   // A later poll that repeats the same delta must not warn again.
   status.apply({ branch: 'multicc/task-1', baseBranch: 'main', behind: 2, mergeReady: false });
   assert.equal(host.notices.length, 1);
+
+  await host.document.getElementById('worktree-force-sync-btn').onclick();
+
+  assert.deepEqual(fetchCalls, [
+    { url: '/api/sessions/task-1/sync', method: 'POST' },
+    { url: '/api/sessions/task-1/merge-status', method: 'GET' },
+  ]);
+  assert.equal(host.aiRequests.length, 0, '200 OK fast sync must not spend AI tokens');
+  assert.match(host.notices[1], /^✓ 已从 main 同步 2 个提交/);
+  // After refresh reports behind === 0, the clean status bar must hide the button
+  // and the finally-render must not resurrect it.
+  assert.equal(host.document.getElementById('worktree-force-sync-btn'), null);
+  assert.equal(host.bar.children.length, 1);
+  assert.equal(host.bar.children[0].textContent, '⎇ multicc/task-1');
 });
 
-test('one-click sync reports the server refusal verbatim when the checkout vanished', async () => {
-  const host = loadModule();
-  const bar = host.register('worktree-bar', createElement('div'));
-  const status = host.api.create({
-    document: host.document,
-    tt: host.tt,
-    withToken: url => url,
-    sessionId: () => 'task-1',
-    mergeButton: null,
-    mergeHint: null,
-    api: host.api_,
-    notice: host.notice,
-    syncRequest: host.syncRequest,
+test('behind worktree 409 conflict automatically falls back to AI rebase, blocks double-click, and preserves retry idempotency', async () => {
+  const host = loadHarness();
+  const status = createStatus(host);
+  let releaseSync;
+  const syncGate = new Promise(resolve => { releaseSync = resolve; });
+  let syncCalls = 0;
+  let aiFail = true;
+
+  host.window.fetch = async url => {
+    if (url.endsWith('/sync')) {
+      syncCalls += 1;
+      await syncGate;
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({
+          ok: false,
+          conflicts: ['src/app.js'],
+          error: 'rebase conflict',
+        }),
+      };
+    }
+    if (url.includes('/merge-status')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ branch: 'multicc/task-1', baseBranch: 'main', behind: 2, conflict: false }),
+      };
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+  host.setRequestImpl(async (url, options) => {
+    host.aiRequests.push({ url, options });
+    if (url.endsWith('/chat')) return { taskId: 'tsk-1', activeSessionId: 'task-1' };
+    if (aiFail) throw new Error('temporary 503');
+    return { ok: true, decision: 'queued' };
   });
+
   status.apply({ branch: 'multicc/task-1', baseBranch: 'main', behind: 2, mergeReady: false });
-  const syncButton = bar.children.find(child => child.id === 'worktree-sync-btn');
+  const btn = host.document.getElementById('worktree-force-sync-btn');
 
-  // The workspace can be reclaimed between the status poll and the click; the
-  // route then answers 409 worktree-missing and that reason has to reach the
-  // user instead of a silent button reset.
-  host.window.fetch = async () => ({
-    ok: false,
-    status: 409,
-    json: async () => ({
-      ok: false, blocked: true, worktreeMissing: true, reasons: ['worktree-missing'],
-      error: '会话工作区已休眠回收，本地没有 checkout，无法同步；先给会话发一条消息恢复工作区',
-    }),
-  });
-  await syncButton.onclick();
+  // Start first click and fire an immediate double-click while Step 1 is in flight.
+  const firstRun = btn.onclick();
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.textContent, 'worktreeForceSyncSending');
+  await btn.onclick();
+  assert.equal(syncCalls, 1, 'double click during HTTP sync does not start a second request');
 
+  releaseSync();
+  await firstRun;
+
+  assert.equal(syncCalls, 1);
+  const firstPosts = host.aiRequests.filter(r => r.url.endsWith('/messages'));
+  assert.equal(firstPosts.length, 1, '409 automatically hands off to AI rebase');
+  assert.match(firstPosts[0].options.json.text, /rebase/);
+  assert.match(firstPosts[0].options.json.text, /保留所有未提交/);
+  assert.ok(host.notices.some(n => n.includes('src/app.js') && n.includes('AI')));
+
+  // Because AI send failed, button enters retry mode and retrying skips /sync
+  // while reusing the exact same clientMsgId.
+  const retryBtn = host.document.getElementById('worktree-force-sync-btn');
+  assert.equal(retryBtn.disabled, false);
+  assert.equal(retryBtn.textContent, 'worktreeForceSyncRetry');
+
+  aiFail = false;
+  await retryBtn.onclick();
+
+  assert.equal(syncCalls, 1, 'retrying a failed AI send skips POST /sync');
+  const allPosts = host.aiRequests.filter(r => r.url.endsWith('/messages'));
+  assert.equal(allPosts.length, 2);
+  assert.equal(allPosts[0].options.json.clientMsgId, allPosts[1].options.json.clientMsgId, 'same receipt key reused');
+  assert.equal(host.document.getElementById('worktree-force-sync-btn').textContent, 'worktreeForceSync');
+  assert.ok(host.notices.includes('worktreeForceSyncSentQueued'));
+});
+
+test('non-409 sync failure reports error without sending an AI message', async () => {
+  const host = loadHarness();
+  const status = createStatus(host);
+  host.window.fetch = async url => {
+    if (url.endsWith('/sync')) {
+      return {
+        ok: false,
+        status: 500,
+        json: async () => ({ ok: false, error: 'git binary missing' }),
+      };
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+
+  status.apply({ branch: 'multicc/task-1', baseBranch: 'main', behind: 2, mergeReady: false });
+  const btn = host.document.getElementById('worktree-force-sync-btn');
+  await btn.onclick();
+
+  assert.equal(host.aiRequests.length, 0, '500 failure must not trigger AI sync');
   assert.equal(host.notices.length, 2);
-  assert.match(host.notices[1], /^✗ 同步失败：会话工作区已休眠回收/);
-  assert.equal(syncButton.disabled, false, 'the button resets once the request is done');
+  assert.match(host.notices[1], /^✗ 同步失败：git binary missing/);
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.textContent, 'worktreeForceSync');
+});
+
+test('conflicted worktree renders one button on status row and one on conflict banner with unique id, and skips /sync', async () => {
+  const host = loadHarness();
+  const status = createStatus(host);
+  let httpSyncCalled = false;
+  host.window.fetch = async url => {
+    if (url.endsWith('/sync')) httpSyncCalled = true;
+    throw new Error(`unexpected url: ${url}`);
+  };
+
+  status.apply({ branch: 'multicc/task-1', baseBranch: 'main', behind: 0, conflict: true, conflictFiles: ['a.js'] });
+
+  assert.equal(host.document.querySelectorAll('#worktree-force-sync-btn').length, 1, 'id stays unique on #worktree-bar');
+  const conflictBar = host.document.getElementById('worktree-conflict-bar');
+  assert.ok(conflictBar);
+  const conflictBtn = conflictBar.querySelector('.worktree-force-sync-btn');
+  assert.ok(conflictBtn, 'conflict banner carries the align button');
+  assert.equal(conflictBtn.id, '', 'conflict banner button does not duplicate the id');
+
+  await conflictBtn.onclick();
+  assert.equal(httpSyncCalled, false, 'already-conflicted worktree skips POST /sync');
+  assert.equal(host.aiRequests.filter(r => r.url.endsWith('/messages')).length, 1);
+
+  // Clearing conflict with behind === 0 removes both the conflict banner and the top-bar button.
+  status.apply({ branch: 'multicc/task-1', baseBranch: 'main', behind: 0, conflict: false, conflictFiles: [] });
+  assert.equal(host.document.getElementById('worktree-conflict-bar'), null);
+  assert.equal(host.document.getElementById('worktree-force-sync-btn'), null);
 });
 
 test('fresh merge refresh bypasses the poll cache and returns the authoritative state', async () => {
-  const host = loadModule();
-  const mergeButton = createElement('button');
+  const host = loadHarness();
+  const mergeButton = host.document.createElement('button');
   const calls = [];
   host.window.fetch = async url => {
     calls.push(url);
     return { ok: true, json: async () => ({ mergeReady: true, dirty: true, ahead: 0, behind: 0 }) };
   };
-  const status = host.api.create({
-    document: host.document,
-    tt: host.tt,
-    withToken: url => url,
-    sessionId: () => 'task-1',
-    mergeButton,
-    mergeHint: null,
-    api: host.api_,
-    notice: host.notice,
-    syncRequest: host.syncRequest,
-  });
+  const status = createStatus(host, { mergeButton });
 
   const state = await status.refresh({ fresh: true });
   assert.equal(calls[0], '/api/sessions/task-1/merge-status?refresh=1');

@@ -2,9 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../i18n.dart';
 
-/// 工作树的三块状态件：冲突横幅、落后提示条 + 「强制同步」按钮。都是从
-/// chat_screen.dart 拆出来的（聊天页已贴着源码行数上限，而这几块只吃回调、
-/// 不碰会话状态）。
+/// 工作树的三块状态件：冲突横幅、落后提示条、工作区回收提示条 + 统一的
+/// 「对齐最新」按钮。都是从 chat_screen.dart 拆出来的（聊天页已贴着源码行数
+/// 上限，而这几块只吃回调、不碰会话状态）。
 
 /// 冲突横幅，对齐 Web `chat-worktree-status.js` 的 `#conflict-bar`：冲突文件
 /// 清单由服务端 merge-status 轮询给出，这里只报个数并提供三个出口。
@@ -132,24 +132,17 @@ class _ConflictAction extends StatelessWidget {
 }
 
 /// 落后提示条，对齐 Web `chat-worktree-status.js` 的 `#behind-bar`：本地分支比
-/// 基分支落后多少个提交，以及两个出口。
+/// 基分支落后多少个提交，并提供单一的「对齐最新」入口（先快速同步，遇 409
+/// 冲突自动切 AI rebase）。
 class WorktreeBehindBanner extends StatelessWidget {
   final int behind;
   final String baseBranch;
-  final VoidCallback onSync;
-  final bool syncing;
-
-  /// 强制同步：把同步指令交给会话那轮去做（Web 把这两个按钮并排放在
-  /// worktree 状态行上）。它和「同步」不是一件事 —— 「同步」是服务端直接 rebase，
-  /// 撞上冲突就停在那里；「强制同步」是让会话自己保留改动、解冲突。
   final VoidCallback onForceSync;
   final bool forceSyncing;
   const WorktreeBehindBanner({
     super.key,
     required this.behind,
     required this.baseBranch,
-    required this.onSync,
-    this.syncing = false,
     required this.onForceSync,
     this.forceSyncing = false,
   });
@@ -178,21 +171,8 @@ class WorktreeBehindBanner extends StatelessWidget {
             busy: forceSyncing,
             onPressed: onForceSync,
             color: const Color(0xFFa85a25),
+            primary: true,
             buttonKey: const Key('worktree-force-sync-btn'),
-          ),
-          const SizedBox(width: 6),
-          TextButton(
-            onPressed: syncing ? null : onSync,
-            style: TextButton.styleFrom(
-              foregroundColor: const Color(0xFFf4f8fd),
-              backgroundColor: const Color(0xFFa85a25),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              minimumSize: Size.zero,
-            ),
-            child: Text(
-              syncing ? t('syncing') : t('syncNow'),
-              style: const TextStyle(fontWeight: FontWeight.w700),
-            ),
           ),
         ],
       ),
@@ -202,9 +182,9 @@ class WorktreeBehindBanner extends StatelessWidget {
 
 /// 工作区已回收提示条，对齐 Web `chat-worktree-status.js` 里 `worktreeMissing`
 /// 那一支：休眠（或手工清理）后记录仍留着 branch + worktreePath，但本地没有
-/// checkout —— 既没有可同步的 worktree，也没有可比的落后量。所以这里不给
-/// 「同步」（点了只会拿到 409），只留「强制同步」：它把指令交给会话，投递时会
-/// 先把工作区恢复出来。恢复后这条由 merge-status 自己撤掉。
+/// checkout —— 既没有可快速同步的 worktree，也没有可比的落后量。点「对齐最新」
+/// 会直接把指令交给会话，投递时先把工作区恢复出来。恢复后这条由 merge-status
+/// 自己撤掉。
 class WorktreeReclaimedBanner extends StatelessWidget {
   final String? branch;
   final VoidCallback onForceSync;
@@ -254,14 +234,15 @@ class WorktreeReclaimedBanner extends StatelessWidget {
   }
 }
 
-/// 「强制同步」按钮。两个容器（落后提示条 / 冲突横幅）里长得一样、共用一个
-/// 在途状态 —— Web 也是把同一个 affordance 渲染进两处。
+/// 统一的「对齐最新」按钮。落后提示条（实心主按钮）、工作区回收提示条、冲突横幅
+/// 共用同一颗组件与同一个在途状态。
 class WorktreeForceSyncButton extends StatelessWidget {
   final bool busy;
   final VoidCallback onPressed;
   final Color color;
+  final bool primary;
 
-  /// 落在内部按钮上的 key。两个容器各自的这份都在同一棵子树里可能同时存在，
+  /// 落在内部按钮上的 key。多个容器各自的这份都在同一棵子树里可能同时存在，
   /// 所以 key 由调用方给 —— 只有常驻那一处带上（Web 也是只让状态行那份拿 id）。
   final Key? buttonKey;
   const WorktreeForceSyncButton({
@@ -269,6 +250,7 @@ class WorktreeForceSyncButton extends StatelessWidget {
     required this.busy,
     required this.onPressed,
     required this.color,
+    this.primary = false,
     this.buttonKey,
   });
 
@@ -280,14 +262,21 @@ class WorktreeForceSyncButton extends StatelessWidget {
         key: buttonKey,
         onPressed: busy ? null : onPressed,
         style: TextButton.styleFrom(
-          foregroundColor: color,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          foregroundColor: primary ? const Color(0xFFf4f8fd) : color,
+          backgroundColor: primary ? color : null,
+          padding: EdgeInsets.symmetric(
+            horizontal: 10,
+            vertical: primary ? 6 : 4,
+          ),
           minimumSize: Size.zero,
-          side: BorderSide(color: color.withValues(alpha: 0.4)),
+          side: primary ? null : BorderSide(color: color.withValues(alpha: 0.4)),
         ),
         child: Text(
           busy ? t('worktreeForceSyncSending') : t('worktreeForceSync'),
-          style: const TextStyle(fontSize: 12.5),
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: primary ? FontWeight.w700 : null,
+          ),
         ),
       ),
     );

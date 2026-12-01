@@ -38,7 +38,7 @@ class ChatHeader extends StatelessWidget {
   final VoidCallback onMemo;
   final VoidCallback onShare;
 
-  /// 「强制同步」：把同步指令当消息发给会话（Web 的 `#worktree-force-sync-btn`）。
+  /// 「对齐最新」：先快速同步基分支，遇 409 冲突/回收/忙碌时自动切 AI rebase。
   /// 手机上页头那一排已经排满，它跟「聊天宽度」一起待在 ⋯ 菜单里。
   final VoidCallback onForceSync;
   final bool forceSyncing;
@@ -1373,13 +1373,14 @@ class _HeaderOverflowMenu extends StatelessWidget {
             t('rsButton'),
             const Color(0xFF233249),
           ),
-        // 强制同步在菜单里也留一份：两个横幅只在「落后」或「卡在冲突」时出现，
-        // 而这颗按钮恰恰最常用于「没落后但我要让会话去处理同步」。
+        // 「对齐最新」在菜单里也留一份：横幅只在「落后 / 回收 / 冲突」时出现，
+        // behind == 0（横幅隐藏）时用户仍能随时从 ⋯ 菜单触发对齐最新。
         _item(
           'force-sync',
           Icons.published_with_changes_rounded,
           forceSyncing ? t('worktreeForceSyncSending') : t('worktreeForceSync'),
           const Color(0xFF1267b5),
+          enabled: !forceSyncing,
         ),
         _item(
           'chat-width',
@@ -1528,10 +1529,12 @@ class _HeaderOverflowMenu extends StatelessWidget {
     String label,
     Color color, {
     Key? key,
+    bool enabled = true,
   }) {
     return PopupMenuItem<String>(
       key: key,
       value: value,
+      enabled: enabled,
       height: 44,
       child: Row(
         children: [

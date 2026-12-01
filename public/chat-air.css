@@ -150,11 +150,11 @@ body.air-chat {
 }
 .air-chat #worktree-bar.behind { border-bottom: 0; background: transparent; }
 .air-chat #worktree-bar.behind .worktree-label { color: #9a671e; }
-.air-chat #worktree-sync-btn, .air-chat .worktree-force-sync-btn {
+.air-chat .worktree-force-sync-btn {
   min-height: 24px; padding: 2px 10px; font-size: 11px; color: #2b6cb0;
   border: 1px solid #cfe2f2; border-radius: 999px; background: #fff; font-weight: 500;
 }
-.air-chat #worktree-sync-btn:hover, .air-chat .worktree-force-sync-btn:hover { background: #eaf4ff; }
+.air-chat .worktree-force-sync-btn:hover { background: #eaf4ff; }
 .air-chat #aux-classify-bar { order: 2; flex: 1 1 270px; }
 .air-chat #aux-classify-bar.show {
   display: flex;
@@ -524,7 +524,7 @@ body.air-chat.air-composer-fold #air-composer-pill .ccp-go {
 @media (max-width: 760px) {
   /* 手机上一条消息只值 23px，而这几条原来吃掉了 100 多：目标一句话独占一行、
      药丸一行、分支一行，连接状态和通话按钮再占一行。压成两行 ——
-     第一行是「这条会话的环境」（git 分支 · 强制同步 · 连接 · 通话），
+     第一行是「这条会话的环境」（git 分支 · 对齐最新 · 连接 · 通话），
      第二行是「任务在做什么、能对它做什么」（状态 · 阶段 · 取消 · 目标）。 */
   .air-chat #chat-context-bar {
     display: grid;
@@ -540,7 +540,7 @@ body.air-chat.air-composer-fold #air-composer-pill .ccp-go {
   .air-chat #status { max-width: 34vw; font-size: 0; }
   .air-chat #status::before { content: attr(data-status-label); font-size: 10px; }
   /* 分支名长短不可控：它自己省略（#worktree-bar .worktree-label 本来就有
-     overflow/ellipsis），别把「强制同步」挤到下一行去。 */
+     overflow/ellipsis），别把「对齐最新」挤到下一行去。 */
   .air-chat #worktree-bar { grid-column: 1; grid-row: 1; width: 100%; max-width: none; }
   .air-chat #aux-classify-bar { grid-column: 1 / -1; grid-row: 2; min-height: 0; max-width: none; gap: 4px; flex-wrap: wrap; }
   /* 目标不再独占整行（flex-basis:100%），改成跟在药丸后面、用剩下的宽度收尾：

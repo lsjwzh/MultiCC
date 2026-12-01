@@ -134,6 +134,11 @@ test('Air task-first console, management views, roles, configuration, artifacts 
   routes['POST /api/task-shells/shell-new/tasks/resolve'] = () => json({ sessionId: 'task-new' });
   routes['/api/task-shells/shell-a/chat'] = () => json({ activeSessionId: 'task-a', taskId: 'tsk_a' });
   routes['/api/sessions/task-a/merge-status'] = () => json({ branch: 'multicc/task-a', baseBranch: 'main', behind: 2 });
+  let fastSyncCalls = 0;
+  routes['POST /api/sessions/task-a/sync'] = async () => {
+    fastSyncCalls += 1;
+    return { ...json({ ok: false, conflicts: ['example.js'], error: 'conflict' }), status: 409 };
+  };
   // 目录首页的 Git 状态卡：主检出的未推送提交与 worktree 之外的脏文件。
   // 「未推送」那颗点开确认后打的是目录 push 接口，pushes 记下这次调用，gitAhead
   // 归零 —— 卡片刷新后应该自己变成「已与上游同步」。
@@ -365,7 +370,7 @@ test('Air task-first console, management views, roles, configuration, artifacts 
     assert.equal(await page.evaluate(`${frame}.getElementById('session-queue-dock')!==null && ${frame}.getElementById('aux-classify-bar')!==null`), true);
     assert.equal(await page.evaluate(`${frame}.getElementById('unattended-fab')!==null && ${frame}.getElementById('merge-btn')!==null && ${frame}.getElementById('diff-modal')!==null`), true);
     assert.ok(await page.waitFor(`${frame}.getElementById('worktree-force-sync-btn')`), JSON.stringify({ requests: page.requests.filter(r=>/merge-status/.test(r.path)), state: await page.evaluate(`({url:${frame}.URL,errors:${frame}.defaultView.__errors,bar:${frame}.getElementById('worktree-bar').outerHTML})`) }));
-    assert.equal(await page.evaluate(`${frame}.getElementById('worktree-sync-btn')!==null && ${frame}.getElementById('worktree-bar').offsetHeight>0`), true);
+    assert.equal(await page.evaluate(`${frame}.getElementById('worktree-sync-btn')===null && ${frame}.getElementById('worktree-force-sync-btn').textContent==='对齐最新' && ${frame}.getElementById('worktree-bar').offsetHeight>0`), true);
     assert.equal(await page.evaluate(`['header','worktree-bar','aux-classify-bar'].every(id=>${frame}.getElementById(id).parentElement.id==='chat-context-bar')`), true);
     const skin = await page.evaluate(pillSkin);
     // 比形状不比标记：::before 现在是 data-mark 画的 CLI 短标，而两颗胶囊绑的是两条
@@ -395,17 +400,19 @@ test('Air task-first console, management views, roles, configuration, artifacts 
     await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
     assert.ok(await page.waitFor(`document.getElementById('task-details').hidden && document.getElementById('task-state').getAttribute('aria-expanded')==='false'`));
     await page.evaluate(`${frame}.getElementById('input').value='同步期间保留草稿';${frame}.getElementById('worktree-force-sync-btn').click();${frame}.getElementById('worktree-force-sync-btn').click()`);
-    assert.ok(await page.waitFor(`${frame}.getElementById('worktree-force-sync-btn').textContent==='重试同步指令'`));
-    assert.equal(syncRequests.length, 1, 'double click does not duplicate requests');
+    assert.ok(await page.waitFor(`${frame}.getElementById('worktree-force-sync-btn').textContent==='重试对齐最新'`));
+    assert.equal(fastSyncCalls, 1, 'behind worktree tries fast /sync first (once, even on double click)');
+    assert.equal(syncRequests.length, 1, '409 automatically hands off to AI rebase; double click does not duplicate requests');
     syncFailure = false;
     await page.evaluate(`${frame}.getElementById('worktree-force-sync-btn').click()`);
-    assert.ok(await page.waitFor(`${frame}.getElementById('messages').textContent.includes('同步指令已加入 FIFO')`));
+    assert.ok(await page.waitFor(`${frame}.getElementById('messages').textContent.includes('对齐最新指令已排队')`));
+    assert.equal(fastSyncCalls, 1, 'retrying a failed AI send skips POST /sync');
     assert.equal(syncRequests.length, 2);
     assert.equal(syncRequests[0].clientMsgId, syncRequests[1].clientMsgId, 'ambiguous failure retries with same receipt key');
     assert.equal(syncRequests[1].intent, 'work');
     assert.match(syncRequests[1].text, /保留所有未提交/);
     assert.equal(await page.evaluate(`${frame}.getElementById('input').value`), '同步期间保留草稿');
-    assert.equal(page.requests.some(r => r.method === 'POST' && /\/(sync|rebase|queue\/action)$/.test(r.path)), false);
+    assert.equal(page.requests.some(r => r.method === 'POST' && /\/(rebase|queue\/action)$/.test(r.path)), false);
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1920, height: 900, deviceScaleFactor: 1, mobile: false });
     assert.ok(await page.evaluate(`${frame}.getElementById('messages').getBoundingClientRect().width>1200`), 'actual Air chat fills wide viewport');
     // 聊天宽度 is the conversation's own control: the host no longer owns a
@@ -473,7 +480,7 @@ test('Air task-first console, management views, roles, configuration, artifacts 
     assert.equal(await page.evaluate(`${frame}.getElementById('worktree-conflict-bar').parentElement.id`), 'chat-context-bar');
     // The banner owns the parked-sync decisions and the retry, so a conflicted
     // worktree is never left without a way to request the sync again.
-    assert.deepEqual(await page.evaluate(`[...${frame}.querySelectorAll('#worktree-conflict-bar button')].map(b=>b.textContent)`), ['如何解决', '继续', '放弃', '强制同步']);
+    assert.deepEqual(await page.evaluate(`[...${frame}.querySelectorAll('#worktree-conflict-bar button')].map(b=>b.textContent)`), ['如何解决', '继续', '放弃', '对齐最新']);
     assert.equal(await page.evaluate(`${frame}.querySelectorAll('#worktree-force-sync-btn').length`), 1, 'the id stays on the always-present status row only');
     await page.evaluate(`${frame}.defaultView.refreshMergeStatus()`);
     assert.equal(await page.evaluate(`document.getElementById('task-state').textContent.includes('计划待执行')`), true);
@@ -1055,6 +1062,7 @@ test('Air task-first console, management views, roles, configuration, artifacts 
     await page.navigate('/air?view=overview');
     assert.ok(await page.waitFor(`document.getElementById('console-center').hidden===false && document.querySelector('#console-content #console-task-panel')!==null`));
     assert.equal(await page.evaluate(`document.getElementById('task-title').textContent`), '控制台', '页头是这一页自己的标题');
+    assert.equal(await page.evaluate(`document.getElementById('archive-inactive').hidden`), false, '全局归档旧任务入口只在控制台显示');
     assert.equal(await page.evaluate(`new URLSearchParams(location.search).get('view')`), 'overview');
     assert.equal(await page.evaluate(`document.getElementById('task-layout').hidden`), true, '任务那块正文让开（不是卸载）');
     assert.equal(await page.evaluate(`document.getElementById('console-center').getBoundingClientRect().right<=innerWidth`), true);
@@ -1065,6 +1073,7 @@ test('Air task-first console, management views, roles, configuration, artifacts 
     screenshots.push(await page.screenshot('air-console-desktop'));
     await page.evaluate(`document.querySelector('[data-air-view="docs"]').click()`);
     assert.ok(await page.waitFor(`document.getElementById('task-title').textContent==='服务与文档' && document.querySelectorAll('.air-doc-card').length===2`));
+    assert.equal(await page.evaluate(`document.getElementById('archive-inactive').hidden`), true, '非控制台视图隐藏归档旧任务');
     assert.equal(await page.evaluate(`document.getElementById('air-doc-summary').textContent.includes('2 条登记')`), true);
     assert.equal(await page.evaluate(`document.querySelectorAll('.air-legacy-frame').length`), 0);
     await page.evaluate(`document.querySelector('[data-air-view="settings"]').click()`);
@@ -1202,8 +1211,9 @@ test('Air task-first console, management views, roles, configuration, artifacts 
         // 📌 是 pin 的开关：桌面上它排在标题后面那排 tab 右边，手机上没有那排 tab，
         // 钉住/取消钉住就只剩这一处 —— 它必须在浮层里（名字跟着状态变，见 air.js 的
         // paintPinButton）。🚩 是「手动待办」的开关，同理住在浮层里（air-task-todo.js）。
-        assert.deepEqual(panel.icons, ['🗃', '⎇', '⇡', '↗', '📌', '🚩', '⋯', '↻'], JSON.stringify(panel));
-        assert.deepEqual(panel.names, ['归档旧任务', '合并回基分支', '自动提交', '分享此任务', 'Pin 到页顶', '标记为待办', '更多', '刷新'], JSON.stringify(panel));
+        assert.deepEqual(panel.icons, ['⎇', '⇡', '↗', '📌', '🚩', '⋯', '↻'], JSON.stringify(panel));
+        assert.deepEqual(panel.names, ['合并回基分支', '自动提交', '分享此任务', 'Pin 到页顶', '标记为待办', '更多', '刷新'], JSON.stringify(panel));
+        assert.equal(await page.evaluate(`document.getElementById('archive-inactive').hidden`), true, '全局归档旧任务不该出现在单个会话页头');
         // 图标一列、名字一列：每一行的名字都从同一条竖线开始，不会有的行有图标、
         // 有的行没有，也不会 ⎇ 宽 ↻ 窄把名字推得参差不齐。
         assert.equal(panel.iconLefts.length, 1, '图标都在同一列：' + JSON.stringify(panel));
