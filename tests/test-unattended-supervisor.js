@@ -13,8 +13,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const nativeKernel = require('../src/unattended/native-host').kernel;
-const { createUnattendedHost, STATUS } = require('../src/unattended/native-host');
+const nativeKernel = require('../src/native/binding').unattendedHost.kernel;
+const { createUnattendedHost, STATUS } = require('../src/native/binding').unattendedHost;
 
 const TAG = '[无人值守 Unattended]';
 const CONTINUE = '{"verdict":"continue","reason":"next","nextInstruction":"do X"}';

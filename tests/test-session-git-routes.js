@@ -14,7 +14,7 @@ const test = require('node:test');
 const {
   createSessionGitRuntime, LOADING_MERGE_STATE, parseDiffFiles, parseCommitFiles,
 } = require('../src/native/binding').sessionGitRuntime;
-const { HOST_PATH } = require('../src/routes/session-git-host');
+const { HOST_PATH } = require('../src/native/binding').sessionGitHost;
 
 function createFakeApp() {
   const routes = new Map();

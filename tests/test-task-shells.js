@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
-const { createTaskShellRuntime } = require('../src/task-shell/runtime');
+const { createTaskShellRuntime } = require('../src/native/binding').taskOrchestration.runtime;
 const { MAX_TASKS_PER_DIRECTORY, directoryTaskCount } = require('../src/native/binding').taskShellCapacity;
 const { renderLazyContextPrompt, snapshotHistory, verifySnapshot, hash } = require('../src/native/binding').taskShellContext;
 const { createTaskShellHost } = require('../src/native/binding').taskShellHost;
@@ -338,7 +338,7 @@ test('a supervisor answer keeps its trusted origin through the durable shell rec
   assert.equal(opts.unattendedSystem, true);
   assert.equal(opts.unattendedRecovery, true);
   assert.equal(opts.system, true);
-  const policy = require('../src/unattended/native-host').kernel.decideTurnEnd({
+  const policy = require('../src/native/binding').unattendedHost.kernel.decideTurnEnd({
     state: { status: 'active' }, kind: 'user_input', source: 'task-shell', options: opts,
   });
   assert.notEqual(policy.queueInput, true, 'automatic answer must not become ordinary queued work');

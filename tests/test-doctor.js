@@ -303,7 +303,7 @@ test('diagnosis progress streams into one small panel, only the report reaches t
 
 // Independent frozen service oracle: only IO tools/HTTP are shared ports.
 test('native doctor lifecycle matches the frozen service with synthetic IO', async t => {
-  const legacy = require('./helpers/frozen-batch30/doctor-service').createDoctorService;
+  const legacy = require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch30/doctor-service')).createDoctorService;
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-native-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   async function scenario(create, mode) {
@@ -360,7 +360,7 @@ test('native doctor lifecycle matches the frozen service with synthetic IO', asy
 });
 
 test('native doctor retains running entries and trims completed entries only on start', async t => {
-  const legacy = require('./helpers/frozen-batch30/doctor-service').createDoctorService;
+  const legacy = require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch30/doctor-service')).createDoctorService;
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-retention-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   async function scenario(create) {

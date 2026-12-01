@@ -24,8 +24,8 @@ function load(name) {
         const target = path.relative(root, candidate);
         if (Object.hasOwn(manifest.sources, target)) return load(target);
         if (target === 'src/sqlite/driver.js') return require('../frozen-batch33/sqlite-driver');
-        if (target === 'src/routes/cli-switch-host.js') return require('../frozen-batch34/cli-switch-host');
-        if (target === 'src/cli/tools-host.js') return require('../frozen-batch34/tools-host');
+        if (target === 'src/routes/cli-switch-host.js') return require('../frozen-batch35-platform/load').loadFile(require.resolve('../frozen-batch34/cli-switch-host'));
+        if (target === 'src/cli/tools-host.js') return require('../frozen-batch35-platform/load').loadFile(require.resolve('../frozen-batch34/tools-host'));
       }
     }
     return fallback(request);

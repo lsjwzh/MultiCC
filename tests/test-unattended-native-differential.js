@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const frozen = require('./helpers/frozen-unattended/host');
 const oldKernel = require('./helpers/frozen-unattended/kernel');
-const native = require('../src/unattended/native-host');
+const native = require('../src/native/binding').unattendedHost;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const achieved = { text: '{"verdict":"achieved","reason":"finished"}' };
 const more = { text: '{"verdict":"continue","reason":"next","nextInstruction":"work","answer":"ok"}' };

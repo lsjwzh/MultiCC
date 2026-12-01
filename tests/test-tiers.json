@@ -1997,6 +1997,16 @@
       "lane": "deterministic"
     },
     {
+      "path": "tests/test-batch35-chat-differential.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
+      "path": "tests/test-batch35-platform-differential.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-battery-guard.js",
       "tier": "flow",
       "lane": "deterministic",
@@ -4876,6 +4886,11 @@
       ]
     },
     {
+      "path": "tests/test-price-table-native-differential.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-price-table.js",
       "tier": "core",
       "lane": "deterministic",
@@ -5366,6 +5381,11 @@
       "lane": "deterministic"
     },
     {
+      "path": "tests/test-quota-sources-native-differential.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-qwen-audio-runtime.js",
       "tier": "other",
       "lane": "deterministic",
@@ -5701,6 +5721,11 @@
       "entrypoints": [
         "npm:test:runtime-batch21"
       ]
+    },
+    {
+      "path": "tests/test-runtime-batch35-tasks-differential.js",
+      "tier": "core",
+      "lane": "deterministic"
     },
     {
       "path": "tests/test-runtime-deps.js",

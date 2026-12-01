@@ -19,8 +19,8 @@ const { spawn, spawnSync, execFile } = require('node:child_process');
 const WebSocket = require('ws');
 
 const cdpd = require('../src/native/binding').cdpd;
-const { openCdpSocket } = require('../src/cdp-relay');
-const { createChromeCdp } = require('../src/chrome-cdp');
+const { openCdpSocket } = require('../src/native/binding').quotaSources.relay;
+const { createChromeCdp } = require('../src/native/binding').quotaSources.chrome;
 
 const ROOT = path.join(__dirname, '..');
 const BINARY = [

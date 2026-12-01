@@ -25,7 +25,7 @@ const {
   exchangeCode,
   openCallback,
   parseIdTokenClaims,
-} = require('../src/codex-auth/official-oauth');
+} = require('../src/native/binding').codexOfficialOAuth;
 const { mountCodexAccountRoutes } = require('../src/native/binding').officialAccountRoutes;
 
 const ACCOUNT = 'ab'.repeat(8);

@@ -18,7 +18,7 @@ const {
   profileDirsFromEnv,
   ChromeUnavailableError,
   DEFAULT_PORTS,
-} = require('../src/chrome-cdp');
+} = require('../src/native/binding').quotaSources.chrome;
 
 // A stand-in for a browser's WebSocket endpoint. `handle` decides what each
 // command answers; everything else behaves like `ws` does.
@@ -364,7 +364,7 @@ test('getCookies tolerates a browser that answers with nothing', async () => {
 // Only a browser whose debugging was switched on at runtime asks the user per
 // connection; that is the only kind worth sending through the CDP gateway.
 test('only default-profile browsers go through the CDP gateway unless told otherwise', async () => {
-  const { useGateway } = require('../src/chrome-cdp');
+  const { useGateway } = require('../src/native/binding').quotaSources.chrome;
   const profile = '/tmp/default-chrome';
   const opened = [];
   const cdp = createChromeCdp({

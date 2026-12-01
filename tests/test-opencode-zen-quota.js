@@ -19,7 +19,7 @@ const {
   usageUrlsFor,
   normalizeUsage,
   fetchZenGoUsage,
-} = require('../src/quota/opencode-zen');
+} = require('../src/native/binding').quotaSources.zen;
 const { renderQuotaBar } = require('../src/native/binding').getQuotaBarView();
 const { resolveQuotaBar } = require('../public/quota-bar-view');
 

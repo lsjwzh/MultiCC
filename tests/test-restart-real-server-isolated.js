@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
-const { processTable, isGatewayRoot, sameProcess } = require('../src/server-processes');
+const { processTable, isGatewayRoot, sameProcess } = require("../src/native/binding").serverProcesses;
 const isolatedHostEnv = require('./helpers/isolated-host-env');
 
 const privateIp = Object.values(os.networkInterfaces()).flat().find(item => item && item.family === 'IPv4' && !item.internal
@@ -42,11 +42,18 @@ for (const [label, bindHost] of [['loopback', '127.0.0.1'], ['localhost', 'local
   assert.ok(['debug', 'release'].includes(profile), 'unsupported Rust test profile');
   for (const name of ['multicc-gateway', 'restart-supervisor']) {
     const file = process.platform === 'win32' ? `${name}.exe` : name;
-    fs.copyFileSync(path.join(target, profile, file), path.join(native, file));
+    const selected = process.env[name === 'multicc-gateway' ? 'MULTICC_GATEWAY_BIN' : 'MULTICC_RESTART_TEST_BIN'];
+    // The isolation harness enters Seatbelt once at the first gateway spawn.
+    // Its descendants use adjacent raw binaries and inherit that same sandbox.
+    const source = process.env.MULTICC_RESTART_FIXTURE_BIN_DIR
+      ? path.join(process.env.MULTICC_RESTART_FIXTURE_BIN_DIR, file)
+      : selected || path.join(target, profile, file);
+    fs.accessSync(source, fs.constants.X_OK);
+    fs.copyFileSync(source, path.join(native, file));
     if (process.platform !== 'win32') fs.chmodSync(path.join(native, file), 0o755);
   }
   const probe = net.createServer();
-  await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
+  await new Promise(resolve => probe.listen(0, label === 'local-interface' ? bindHost : '127.0.0.1', resolve));
   const port = probe.address().port;
   await new Promise(resolve => probe.close(resolve));
   const origin = `http://${bindHost}:${port}`;
@@ -63,7 +70,12 @@ for (const [label, bindHost] of [['loopback', '127.0.0.1'], ['localhost', 'local
     }, stdio: ['ignore', 'pipe', 'pipe'] });
   gateway.stdout.on('data', chunk => { output += chunk; });
   gateway.stderr.on('data', chunk => { output += chunk; });
-  const oldExit = new Promise(resolve => gateway.once('exit', resolve));
+  let spawnError;
+  gateway.once('error', error => { spawnError = error; });
+  const oldExit = new Promise(resolve => {
+    gateway.once('exit', resolve);
+    gateway.once('close', () => { if (spawnError) resolve(); });
+  });
   // Report only a fixed phase name; child output may contain private data.
   // A timeout otherwise reports no indication which await is still pending.
   let phase = 'initial readiness';
@@ -78,6 +90,7 @@ for (const [label, bindHost] of [['loopback', '127.0.0.1'], ['localhost', 'local
     for (let i = 0; i < 300; i++) {
       initial = await ready();
       if (initial?.ok) break;
+      if (spawnError) throw spawnError;
       if (gateway.exitCode !== null) throw new Error(`isolated gateway exited: ${output.slice(-3000)}`);
       await new Promise(resolve => setTimeout(resolve, 100));
     }
@@ -113,15 +126,19 @@ for (const [label, bindHost] of [['loopback', '127.0.0.1'], ['localhost', 'local
     const deadline = Date.now() + 25000;
     while (fs.existsSync(marker) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
     const config = { rootDir: host };
-    for (const record of processTable().filter(item => isGatewayRoot(item, config))) {
-      if (sameProcess(record, processTable().find(item => item.pid === record.pid))) {
-        try { process.kill(record.pid, 'SIGINT'); } catch (_) {}
+    try {
+      for (const record of (await processTable()).filter(item => isGatewayRoot(item, config))) {
+        if (sameProcess(record, (await processTable()).find(item => item.pid === record.pid))) {
+          try { process.kill(record.pid, 'SIGINT'); } catch (_) {}
+        }
       }
+    } finally {
+      // Even a failed process-table lookup must reap the child we directly own.
+      if (gateway.pid && gateway.exitCode === null && gateway.signalCode === null) { gateway.kill('SIGINT'); await oldExit; }
     }
-    if (gateway.exitCode === null && gateway.signalCode === null) { gateway.kill('SIGINT'); await oldExit; }
     const belongsToFixture = item => isGatewayRoot(item, config) || item.command.includes(path.join(host, 'scripts', 'start-gateway.js'));
-    for (let i = 0; i < 100 && processTable().some(belongsToFixture); i++) await new Promise(resolve => setTimeout(resolve, 100));
-    assert.equal(processTable().some(belongsToFixture), false, 'isolated gateway and launcher must exit');
+    for (let i = 0; i < 100 && (await processTable()).some(belongsToFixture); i++) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal((await processTable()).some(belongsToFixture), false, 'isolated gateway and launcher must exit');
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

@@ -30,14 +30,14 @@
 
 const path = require('path');
 
-const claudeAccounts = require('./legacy-account-routes/claude-accounts');
-const codexAccounts = require('./legacy-account-routes/codex-accounts');
-const zcodeAuth = require('./legacy-account-routes/zcode-auth');
-const cliKeyAccounts = require('./legacy-account-routes/cli-key-accounts');
-const kimiAuth = require('./legacy-account-routes/kimi-auth');
-const claudeOAuth = require('./legacy-account-routes/claude-oauth');
-const codexOAuth = require('./legacy-account-routes/codex-oauth');
-const commandcodeAuth = require('./legacy-account-routes/commandcode-auth');
+const claudeAccounts = require('./frozen-batch35-platform/load').loadFile(require.resolve('./legacy-account-routes/claude-accounts'));
+const codexAccounts = require('./frozen-batch35-platform/load').loadFile(require.resolve('./legacy-account-routes/codex-accounts'));
+const zcodeAuth = require('./frozen-batch35-platform/load').loadFile(require.resolve('./legacy-account-routes/zcode-auth'));
+const cliKeyAccounts = require('./frozen-batch35-platform/load').loadFile(require.resolve('./legacy-account-routes/cli-key-accounts'));
+const kimiAuth = require('./frozen-batch35-quota-loader').createFrozenQuotaLoader().loadFile('tests/helpers/legacy-account-routes/kimi-auth.js');
+const claudeOAuth = require('./frozen-batch35-platform/load').loadFile(require.resolve('./legacy-account-routes/claude-oauth'));
+const codexOAuth = require('./frozen-batch35-platform/load').loadFile(require.resolve('./legacy-account-routes/codex-oauth'));
+const commandcodeAuth = require('./frozen-batch35-platform/load').loadFile(require.resolve('./legacy-account-routes/commandcode-auth'));
 
 /** The retired composition: all 34 routes mounted on one public app. */
 function mountAccountRoutesLegacy(app, bag) {

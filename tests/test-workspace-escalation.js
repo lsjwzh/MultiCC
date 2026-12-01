@@ -252,7 +252,7 @@ test('a lease whose writer is not live at all is escalation-free and simply drai
 
 
 test('native escalation matches the frozen explicit-stop and ownership contract', async t => {
-  const frozen = require('./helpers/legacy-workspace-admission').createWorkspaceAdmission;
+  const frozen = require('./helpers/frozen-batch35-chat/load.cjs')()("tests/helpers/legacy-workspace-admission/index.js").createWorkspaceAdmission;
   const results = [];
   for (const factory of [frozen, createWorkspaceAdmission]) {
     const f = await hostFixture(t, { factory });

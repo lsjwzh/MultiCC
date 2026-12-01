@@ -9,7 +9,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createAutoProviderRuntime } = require('../src/native/binding').autoProviderRuntime;
-const { createAutoProviderRouting, textHash } = require('../src/chat/auto-provider-routing');
+const { createAutoProviderRouting, textHash } = require("../src/native/binding").autoProviderRouting;
 const {
   providerSelectionDto,
   validateProviderSelection,

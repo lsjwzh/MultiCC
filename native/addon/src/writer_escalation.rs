@@ -47,6 +47,10 @@ fn deadline<'a>(state: L<'a>, grace: L<'a>) -> Result<L<'a>> {
 fn poll(state: L<'_>) -> Result<L<'_>> {
     let f = state.get(c"owner")?;
     let snapshot = f.get(c"table")?.call_plain(&[])?;
+    then(snapshot, state, |state, a| poll_snapshot(state, a[0]))
+}
+fn poll_snapshot<'a>(state: L<'a>, snapshot: L<'a>) -> Result<L<'a>> {
+    let f = state.get(c"owner")?;
     let alive = array(f)?;
     state.get(c"watched")?.for_each(|rec| {
         let current = find(snapshot, rec.get(c"pid")?)?;
@@ -69,6 +73,32 @@ fn stop<'a>(f: L<'a>, pid: L<'a>, opts: L<'a>, writer: bool) -> Result<L<'a>> {
         return finish(f, "writer_pid_unusable", 0, array(f)?);
     }
     let snapshot = f.get(c"table")?.call_plain(&[])?;
+    let frame = fields(
+        f,
+        &[
+            ("owner", f),
+            ("pid", pid),
+            ("reason", reason),
+            ("writer", flag(f, writer)?),
+        ],
+    )?;
+    then(snapshot, frame, |frame, a| {
+        stop_snapshot(
+            frame.get(c"owner")?,
+            frame.get(c"pid")?,
+            frame.get(c"reason")?,
+            frame.get(c"writer")?.truthy()?,
+            a[0],
+        )
+    })
+}
+fn stop_snapshot<'a>(
+    f: L<'a>,
+    pid: L<'a>,
+    reason: L<'a>,
+    writer: bool,
+    snapshot: L<'a>,
+) -> Result<L<'a>> {
     let root = find(snapshot, pid)?;
     if !root.truthy()? {
         return finish(f, "writer_already_gone", 0, array(f)?);

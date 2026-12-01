@@ -9,6 +9,8 @@ const { spawnSync } = require('node:child_process');
 
 // include_str! inputs are executable source dependencies, not test fixtures.
 const COMPILED_ASSETS = new Set([
+  'native/addon/src/environment_doctor_prompt.txt',
+  'native/addon/src/environment_doctor_tools.json',
   'native/addon/src/agent_resources/commander.json',
   'native/addon/src/doctor_tools_schema.json',
   'native/addon/src/router_tool_runtime/receipt.txt',
@@ -104,6 +106,7 @@ function probeAddon(file, node = process.execPath, timeoutMs = 15_000) {
   // The path rides an env var: the script is written to a temp file (see below),
   // so argv[1] is the script itself, not the addon.
   const script = `const a=require(process.env.MULTICC_PROBE_ADDON);
+    if(['autoProviderRoutingHostApi','streamRouterApi','claudeSdkStreamApi','codexAppStreamApi','turnLedgerOwnerApi','turnHookInstallerApi','sessionAdminRouteApi','taskGoalApi','handoffEnvApi','serverProcessesApi'].some(key=>typeof a[key]!=='function')) process.exit(1);
     if(['secretsVaultApi','auxHttpApi','codexUsageApi','taskShellPortsApi','taskShellCodePath','eventPushPortsApi','signalPortsApi','signalLogTail','providerRouterRuntimeApi','providerRouterPortApi','providerOauthRecoveryApi','providerProxyGuardApi','providerStallWatchApi','cliKeyAccountsApi','cprHostApi','sessionPolicyApi','cliSwitchPortsApi','nativeSessionProbeAsync','lifecycleApi','sessionHibernationApi','cliSwitchStateApi','routerHostApi','routerToolRuntimeApi','secretToolsApi','memoRuntimeApi'].some(key=>typeof a[key]!=='function')) process.exit(1);
     if([
       'skillConverterApi', 'providerManagementApi', 'officialAccountRoutesApi',
@@ -127,6 +130,7 @@ function probeAddon(file, node = process.execPath, timeoutMs = 15_000) {
       'contextSelectionApi','monitorAdmissionApi','cliAdaptersApi','createCliProviderRegistry','providerSelectionDtoValue',
       'commandEnvelope','orchestrationCommandSync','codexMaterializeValue','codexStripOfficialEnv',
       'normalizeNativeError','turnStateApi','postTurnApi','finalizationApi',
+      'quotaSourcesApi','quotaInitializeChromeError','taskOrchestrationApi','sessionQueriesApi','unattendedAdapterApi','priceTableApi','cliUpstreamHostApi','egressFetchHostApi','windowsUpdateHostApi','codexOfficialOauthApi','serverRestartHostApi','updateRunnerHostApi','shareRoutesHostApi','environmentDoctorApi','sessionGitHostApi',
       'adapterCompletionApi','createProviderInvocationFactory','createClaudeAdapter','createCodexAdapter',
       'createCodexExpAdapter','createAutoProviderHandoff','taskRelationsApi','taskStoreProgressApi',
       'turnLedgerApi','createCodexBackgroundEvents','accountSubscriptionValue','providerCredentialValue',

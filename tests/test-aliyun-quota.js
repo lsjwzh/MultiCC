@@ -9,7 +9,7 @@ const {
   summarizeAliyunUsageText,
   aliyunPanelReady,
   ALIYUN_CONSOLE_URL,
-} = require('../src/routes/aliyun-quota');
+} = require('../src/native/binding').quotaSources.aliyun;
 
 // Console chrome (topbar / nav / menu) that loads before the usage panel.
 // Carries the words 额度/用量 in menu entries but never a real percentage,

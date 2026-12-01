@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { createIndependentContinuation } = require('../src/task-shell/independent-continue');
+const { createIndependentContinuation } = require('../src/native/binding').taskOrchestration.independent;
 const { hash } = require('../src/native/binding').taskShellContext;
 
 function fakeStore(seed = {}) {

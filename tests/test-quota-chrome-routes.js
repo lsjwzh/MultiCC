@@ -11,8 +11,8 @@ const assert = require('node:assert');
 // through the production 10s.
 process.env.OPENCODE_QUOTA_TIMEOUT_MS = '200';
 
-const opencode = require('../src/routes/opencode-quota');
-const qoder = require('../src/routes/qoder-quota');
+const opencode = require('../src/native/binding').quotaSources.opencode;
+const qoder = require('../src/native/binding').quotaSources.qoder;
 
 // ---------------------------------------------------------------- opencode --
 

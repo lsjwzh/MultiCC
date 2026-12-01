@@ -382,7 +382,7 @@ function currentHostOptions(bag) {
     .createTaskSearchRoutes({ getBoard: () => board.getBoard(), messages: deps.messages, logger: deps.logger });
   const graph = require('../../src/native/binding').taskGraphRoutes
     .createTaskGraphRoutes(deps.graph);
-  const goal = require('../../src/routes/task-goal');
+  const goal = require("../../src/native/binding").taskGoal;
   const attribution = require('../../src/native/binding').taskDomainHost
     .createAttributionSettings({ initial: deps.attributionMode });
   return {

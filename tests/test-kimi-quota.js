@@ -13,7 +13,7 @@ const {
   siteLabel,
   balanceHost,
   KIMI_SUBSCRIPTION_URL,
-} = require('../src/routes/kimi-quota');
+} = require('../src/native/binding').quotaSources.kimi;
 const { renderQuotaBar } = require('../src/native/binding').getQuotaBarView();
 const { resolveQuotaBar, humanizeCountdown } = require('../public/quota-bar-view');
 const { isKimiBaseUrl, quotaBarClick } = require('../public/chat-rate-limit');
@@ -95,7 +95,7 @@ test('fetchKimiUsage is unavailable when every site fails', async () => {
 // plus its balance memo, which the front door reaches through these ops.
 test('the kimi host ops carry the fetch result, the memo and the raw host', async () => {
   const { createQuotaRuntime } = require('../src/native/binding').quotaRoutesHost;
-  const { rememberKimiBalance, lastKimiBalance } = require('../src/routes/kimi-quota');
+  const { rememberKimiBalance, lastKimiBalance } = require('../src/native/binding').quotaSources.kimi;
 
   const runtime = createQuotaRuntime({
     now: () => 1700000000000,

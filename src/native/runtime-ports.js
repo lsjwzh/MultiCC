@@ -3,6 +3,42 @@
 // Adapters for live Node handles. Native APIs keep the policies and state;
 // these ports can retire as their socket, Promise and timer owners move.
 module.exports = function installRuntimePorts(binding, exposeHostApi, getNative, getSessionDto, getApiContract) {
+  // Batch 35: V8 callbacks, native lane handles and child_process remain IO ports.
+  // Rust owns routing, resident state, turn evidence and administrative operations.
+  exposeHostApi('serverProcesses', () => getNative().serverProcessesApi({ process }));
+  exposeHostApi('handoffEnv', () => getNative().handoffEnvApi({}));
+  exposeHostApi('autoProviderRouting', () => getNative().autoProviderRoutingHostApi({
+    native: getNative(), vault: binding.secretsVault, secretAudit: binding.secretAudit,
+    ...binding.autoProviderConfig, createJevClient: binding.jevClient.createJevClient,
+  }));
+  exposeHostApi('turnLedgerOwner', () => getNative().turnLedgerOwnerApi({
+    ...binding.getTurnLedgerContract(), ...binding.getTurnState(), ...binding.classifyVocab,
+  }));
+  exposeHostApi('turnHookInstaller', () => getNative().turnHookInstallerApi({
+    path: require('node:path'), process, homedir: require('node:os').homedir,
+    spawn: require('node:child_process').spawn,
+    scriptSource: require('node:path').resolve(__dirname, '../../scripts/multicc-turn-hook.js'),
+  }));
+  exposeHostApi('taskGoal', () => getNative().taskGoalApi(binding.classifyVocab));
+  exposeHostApi('sessionAdminRoute', () => getNative().sessionAdminRouteApi({
+    GOAL_STATES: binding.classifyVocab.GOAL_STATES,
+    providerSelectionDto: binding.autoProviderConfig.providerSelectionDto,
+    isLocal: binding.requestLocality.isLocalRequest,
+  }));
+  exposeHostApi('streamRouter', () => getNative().streamRouterApi(binding.workspaceResidency));
+  exposeHostApi('claudeSdkStream', () => getNative().claudeSdkStreamApi({
+    RustClaudeLane: getNative().RustClaudeLane, randomUUID: require('node:crypto').randomUUID,
+    writerGroup: binding.getWriterGroup(), ...binding.cliResultCompletion, ...binding.claudeSdkRoute,
+    ...binding.claudeSdkConfig, envDigest: binding.secretsVault.envDigest,
+    ...binding.getMonitorAdmission(), ...binding.backgroundHold, ...binding.missingResumeRecovery,
+    bundledClaudeCodeBinary: binding.cliCapability.bundledClaudeCodeBinary,
+  }));
+  exposeHostApi('codexAppStream', () => getNative().codexAppStreamApi({
+    spawn: require('node:child_process').spawn, process, writerGroup: binding.getWriterGroup(),
+    closer: binding.getProcessCloser().createProcessCloser({ timeoutMs: 2500, code: 'CODEX_APP_STREAM_CLOSE_TIMEOUT' }),
+    ...binding.codexResidentRoute, envDigest: binding.secretsVault.envDigest,
+    agy: getNative().agyResidentProtocol(),
+  }));
   // Express/OS service identities remain ports until native gateway composition owns them.
   exposeHostApi('hostWrite', () => getNative().hostWriteRoutesApi({ addon: getNative(), power: binding.hostPower }));
   // Git observations, repo-actor callbacks and Promise notifications stay on the
@@ -66,10 +102,10 @@ module.exports = function installRuntimePorts(binding, exposeHostApi, getNative,
   };
   // Signals and OS snapshots remain Node ports until the supervisor moves.
   binding.createWriterEscalation = ({
-    table = require('../server-processes').processTable, log = () => {},
+    table = binding.serverProcesses.processTable, log = () => {},
     termGraceMs = 1500, killGraceMs = 1500, signal,
   } = {}) => {
-    const { sameProcess, protectedAncestors, descendants } = require('../server-processes');
+    const { sameProcess, protectedAncestors, descendants } = binding.serverProcesses;
     function send(record, name) {
       try { process.kill(record.pid, name); return true; }
       catch (error) {
@@ -122,8 +158,8 @@ module.exports = function installRuntimePorts(binding, exposeHostApi, getNative,
       vendorSet: binding.nativeVendor.VENDOR_NATIVE_SET, syntheticVendorProvider: binding.nativeVendor.syntheticVendorProvider,
       peekOpenCodeModels: binding.openCodeModels.peekOpenCodeModels, staleDefault: binding.providerLimitCache.STALE_MS_DEFAULT,
       limitState: binding.getAutoProviderPolicy().limitState, ...binding.getAutoProviderPricing(),
-      sharedPriceTable: () => require('../pricing/price-table').sharedPriceTable(),
-      createRouting: require('../chat/auto-provider-routing').createAutoProviderRouting,
+      sharedPriceTable: () => binding.priceTable.sharedPriceTable(),
+      createRouting: binding.autoProviderRouting.createAutoProviderRouting,
       createRoutingAdmissionPhase: binding.admissionProgress.createRoutingAdmissionPhase,
     });
     return { createAutoProviderRuntime, AutoProviderError };
@@ -146,8 +182,8 @@ module.exports = function installRuntimePorts(binding, exposeHostApi, getNative,
       decideMissingResume: binding.missingResumeRecovery.decideMissingResume,
       envDigest: binding.secretsVault.envDigest,
     });
-    return require('../chat/stream-router').createStreamRouter(lane,
-      require('../chat/claude-sdk-stream').createSdkStream(), require('../chat/codex-app-stream').createCodexAppStream());
+    return binding.streamRouter.createStreamRouter(lane,
+      binding.claudeSdkStream.createSdkStream(), binding.codexAppStream.createCodexAppStream());
   });
   exposeHostApi('proxyBroadcast', () => getNative().proxyBroadcastApi({
     ...binding.getQuotaBarView(), ...binding.claudeBarState,
@@ -246,8 +282,8 @@ module.exports = function installRuntimePorts(binding, exposeHostApi, getNative,
   exposeHostApi('turnLedgerRuntime', () => {
     const fs = require('node:fs');
     return getNative().turnLedgerRuntimeApi({
-      native: getNative(), createLedger: require('../turn-ledger/ledger').createTurnLedger,
-      createInstaller: require('../turn-ledger/hook-install').createHookInstaller,
+      native: getNative(), createLedger: binding.turnLedgerOwner.createTurnLedger,
+      createInstaller: binding.turnHookInstaller.createHookInstaller,
       normalize: binding.getTurnLedgerContract().normalizeEnvelope, supportsEffort: binding.cliCapability.supportsEffort,
       now: () => Date.now(), node: process.execPath, increment: value => value + 1,
       codexHome: () => process.env.CODEX_HOME || require('node:path').join(require('node:os').homedir(), '.codex'),
@@ -351,10 +387,10 @@ module.exports = function installRuntimePorts(binding, exposeHostApi, getNative,
   // Node adapters until those owners move behind the native host boundary.
   // Runtime policy, projection and mounting order are owned by session_admin_host.rs.
   exposeHostApi('sessionAdmin', () => getNative().sessionAdminHostApi({
-    ...require('../routes/session-admin-host'),
-    ...require('../routes/task-goal'),
-    createSessionQueryService: require('../session/query-service').createSessionQueryService,
-    createWorkspaceService: require('../session/workspace-service').createWorkspaceService,
+    ...binding.sessionAdminRoute,
+    ...binding.taskGoal,
+    createSessionQueryService: binding.sessionQueries.query.createSessionQueryService,
+    createWorkspaceService: binding.sessionQueries.workspace.createWorkspaceService,
     classifyDisplay: binding.classifyVocab.classifyDisplay,
     taskShortCode: binding.taskDomainHost.taskShortCode,
     auxVerdictStaleness: binding.auxVerdictStaleness,
@@ -583,7 +619,7 @@ module.exports = function installRuntimePorts(binding, exposeHostApi, getNative,
     const ports = {
       native: getNative(), prefix: binding.SESSION_DELIVERY_SYSTEM_PREFIX,
       scope: payload => binding.providerAttemptRuntime.scopeHostProviderEvent(payload),
-      tag: () => require('../unattended/native-host').kernel.tag(),
+      tag: () => binding.unattendedHost.kernel.tag(),
       shellPorts(api, getTaskShells = () => null) {
         Object.assign(api, {
           guardAdmission: (...args) => getTaskShells()?.guardAdmission(...args),
@@ -615,7 +651,7 @@ module.exports = function installRuntimePorts(binding, exposeHostApi, getNative,
   // The supervisor consumes live Promise, queue and timer ports. Boot migration,
   // persistence and rearming order are handled by the native runtime factory.
   exposeHostApi('unattendedRuntime', () => {
-    const unattended = require('../unattended/native-host');
+    const unattended = binding.unattendedHost;
     return getNative().unattendedRuntimeApi({ kernel: unattended.kernel, connect({
       persistedSessions, loadHistory, setTaskState, userInputSignalHost, getAuxQueue,
       taskContextHost, waitInjector, deliverInjection, withdrawQueued, triggerPush,

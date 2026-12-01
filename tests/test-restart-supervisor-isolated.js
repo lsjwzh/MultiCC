@@ -12,8 +12,20 @@ const run = require('node:util').promisify(execFile);
 const binary = process.env.MULTICC_RESTART_TEST_BIN || path.join(
   process.env.CARGO_TARGET_DIR || path.resolve(__dirname, '../native/target'), 'debug',
   process.platform === 'win32' ? 'restart-supervisor.exe' : 'restart-supervisor');
+// Fail before acquiring any process/listener when the caller selected no artifact.
+fs.accessSync(binary, fs.constants.X_OK);
 
-function exited(child) { return new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal }))); }
+// Spawn failures emit error + close without exit; always settle the cleanup receipt.
+function exited(child) {
+  return new Promise(resolve => {
+    let error;
+    child.once('error', value => { error = value; });
+    child.once('exit', (code, signal) => resolve({ code, signal, error }));
+    // Failed spawn has no exit. Successful detached descendants may keep the
+    // parent's stdio open, so close is only a fallback for the error path.
+    child.once('close', (code, signal) => { if (error) resolve({ code, signal, error }); });
+  });
+}
 function listening(server, host = '127.0.0.1') { return new Promise(resolve => server.listen(0, host, () => resolve(server.address().port))); }
 function close(server) { return new Promise(resolve => server.close(resolve)); }
 async function runCase(kind) {
@@ -74,11 +86,21 @@ for (const kind of ['success', 'source', 'desktop', 'standalone', 'old', 'timeou
   test(`restart supervisor: ${kind}`, () => runCase(kind));
 }
 
-test('detached supervisor survives its launcher and exits after verified readiness', async () => {
+test('detached supervisor survives its launcher and exits after verified readiness', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-restart-detached-'));
   const old = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   const oldExit = exited(old);
+  let server;
   const reservation = net.createServer();
+  t.after(async () => {
+    if (old.exitCode === null && old.signalCode === null) { old.kill(); await oldExit; }
+    if (reservation.listening) await close(reservation);
+    if (server?.listening) await close(server);
+    const cleanupDeadline = Date.now() + 6500;
+    while (fs.existsSync(path.join(dir, 'generation')) && Date.now() < cleanupDeadline) await new Promise(r => setTimeout(r, 50));
+    assert.equal(fs.existsSync(path.join(dir, 'generation')), false, 'detached supervisor must finish before the test returns');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   const port = await listening(reservation);
   await close(reservation);
   const log = path.join(dir, 'restart.log');
@@ -93,8 +115,7 @@ test('detached supervisor survives its launcher and exits after verified readine
   assert.equal(launcherExit.code, 0);
   const supervisorPid = Number(output.trim());
   assert.ok(supervisorPid > 1);
-  let server;
-  try {
+  {
     const end = Date.now() + 5000;
     while (!fs.existsSync(marker) && Date.now() < end) await new Promise(r => setTimeout(r, 20));
     assert.ok(fs.existsSync(marker), 'supervisor acquired its lock after launcher exit');
@@ -104,15 +125,6 @@ test('detached supervisor survives its launcher and exits after verified readine
     while (fs.existsSync(marker) && Date.now() < end) await new Promise(r => setTimeout(r, 20));
     assert.equal(fs.existsSync(marker), false);
     assert.match(fs.readFileSync(log, 'utf8'), /restart complete: verified new instance is ready/);
-  } finally {
-    if (old.exitCode === null && old.signalCode === null) { old.kill(); await oldExit; }
-    if (server && server.listening) await close(server);
-    // A failed assertion must not leave the detached worker behind. Its own
-    // bounded readiness deadline ends it without signalling a reused PID.
-    const cleanupDeadline = Date.now() + 6500;
-    while (fs.existsSync(marker) && Date.now() < cleanupDeadline) await new Promise(r => setTimeout(r, 50));
-    assert.equal(fs.existsSync(marker), false, 'detached supervisor must finish before the test returns');
-    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -139,13 +151,20 @@ test('foreground guard stops the launcher on EOF and can be disarmed', async () 
 const localInterface = Object.values(os.networkInterfaces()).flat().find(item => item && item.family === 'IPv4' && !item.internal
   && (/^10\./.test(item.address) || /^192\.168\./.test(item.address) || /^172\.(1[6-9]|2[0-9]|3[01])\./.test(item.address)))?.address;
 for (const kind of ['same-port', 'new-port', 'localhost', 'localhost-new-port', 'wrong-instance', 'local-interface']) {
-  test(`restart client: ${kind}`, { skip: kind === 'local-interface' && !localInterface }, async () => {
+  test(`restart client: ${kind}`, { skip: kind === 'local-interface' && !localInterface }, async t => {
     const old = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     const oldExit = exited(old);
-    let current = false, postCount = 0, nextServer, reservation;
+    let current = false, postCount = 0, nextServer, reservation, original, watchdog;
+    t.after(async () => {
+      clearTimeout(watchdog);
+      if (old.exitCode === null && old.signalCode === null) { old.kill(); await oldExit; }
+      if (reservation?.listening) await close(reservation);
+      if (nextServer?.listening) await close(nextServer);
+      if (original?.listening) await close(original);
+    });
     const changingPort = kind === 'new-port' || kind === 'localhost-new-port';
     const generation = 'fixture-new-generation';
-    const original = http.createServer((req, res) => {
+    original = http.createServer((req, res) => {
       if (req.method === 'POST') {
         postCount++;
         let text = '';
@@ -180,7 +199,7 @@ for (const kind of ['same-port', 'new-port', 'localhost', 'localhost-new-port', 
     if (changingPort) { reservation = net.createServer(); target = await listening(reservation); await close(reservation); }
     const child = spawn(binary, ['--request'], { stdio: ['pipe', 'pipe', 'pipe'] });
     const done = exited(child);
-    const watchdog = setTimeout(() => child.kill(), 10000);
+    watchdog = setTimeout(() => child.kill(), 10000);
     let stderr = '';
     child.stderr.on('data', chunk => { stderr += chunk; });
     child.stdout.resume();
@@ -192,13 +211,7 @@ for (const kind of ['same-port', 'new-port', 'localhost', 'localhost-new-port', 
       assert.equal(result.code, kind === 'wrong-instance' ? 1 : 0, stderr);
       assert.equal(postCount, kind === 'wrong-instance' ? 0 : 1);
       if (kind === 'wrong-instance') assert.match(stderr, /identity does not match/);
-    } finally {
-      clearTimeout(watchdog);
-      if (old.exitCode === null && old.signalCode === null) { old.kill(); await oldExit; }
-      if (reservation && reservation.listening) await close(reservation);
-      if (nextServer && nextServer.listening) await close(nextServer);
-      await close(original);
-    }
+    } finally { clearTimeout(watchdog); }
   });
 }
 
@@ -220,7 +233,7 @@ test('real source-cli restarts its Rust gateway and verifies the replacement', {
   const port = await listening(reservation);
   await close(reservation);
   const options = { cwd: root, timeout: 30000, env: {
-    HOME: root, PATH: process.env.PATH, HOST: '127.0.0.1', PORT: String(port),
+    HOME: root, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, B35_FIXTURE_ROOT: process.env.B35_FIXTURE_ROOT, HOST: '127.0.0.1', PORT: String(port),
     ACCESS_TOKEN: 'isolated-source-test', MULTICC_DATA_DIR: path.join(root, 'data'),
     MULTICC_ENV_FILE: path.join(root, 'test.env'),
     MULTICC_GATEWAY_BIN: path.resolve(process.env.MULTICC_GATEWAY_BIN ||
@@ -264,12 +277,20 @@ test('real source-cli restarts its Rust gateway and verifies the replacement', {
 });
 
 for (const kind of ['standalone-cli', 'standalone-cli-new-port', 'standalone-cli-foreground']) {
-  test(`real ${kind} delegates to Rust and verifies the replacement`, async () => {
+  test(`real ${kind} delegates to Rust and verifies the replacement`, async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-restart-cli-'));
     const old = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     const oldExit = exited(old);
-    let current = false, posts = 0, nextServer, target, owner, ownerExit;
-    const gateway = http.createServer((req, res) => {
+    let current = false, posts = 0, nextServer, target, owner, ownerExit, gateway, timer;
+    t.after(async () => {
+      clearTimeout(timer);
+      if (old.exitCode === null && old.signalCode === null) { old.kill(); await oldExit; }
+      if (nextServer?.listening) await close(nextServer);
+      if (owner && owner.exitCode === null && owner.signalCode === null) { owner.kill(); await ownerExit; }
+      if (gateway?.listening) await close(gateway);
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    gateway = http.createServer((req, res) => {
       if (req.method === 'POST') {
         posts++;
         let data = ''; req.on('data', chunk => { data += chunk; });
@@ -305,7 +326,9 @@ for (const kind of ['standalone-cli', 'standalone-cli-new-port', 'standalone-cli
     const runtime = path.join(root, 'runtime', process.platform === 'win32' ? '' : 'bin');
     const home = path.join(root, 'home');
     for (const dir of [path.join(app, 'src'), native, runtime, path.join(root, 'launcher'), home]) fs.mkdirSync(dir, { recursive: true });
-    fs.copyFileSync(path.join(repo, 'src/server-restart.js'), path.join(app, 'src/server-restart.js'));
+    fs.mkdirSync(path.join(app, 'src/native'), { recursive: true });
+    // The fixture invokes the real Rust owner through the production adapter.
+    fs.writeFileSync(path.join(app, 'src/native/binding.js'), `module.exports = require(${JSON.stringify(path.join(repo, 'src/native/binding'))});\n`);
     fs.writeFileSync(path.join(app, 'server.js'), '');
     fs.writeFileSync(path.join(root, 'launcher/standalone-launcher.js'), kind === 'standalone-cli-foreground'
       ? "require('fs').writeFileSync(process.env.TEST_STOP_FILE, 'stopped');" : '');
@@ -328,7 +351,7 @@ for (const kind of ['standalone-cli', 'standalone-cli-new-port', 'standalone-cli
     const env = { ...process.env, MULTICC_STANDALONE_RESOURCES: root, MULTICC_STANDALONE_HOME: home, TEST_STOP_FILE: path.join(root, 'stopped') };
     const child = spawn(process.execPath, args, { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
     const done = exited(child);
-    const timer = setTimeout(() => child.kill(), 15000);
+    timer = setTimeout(() => child.kill(), 15000);
     let stderr = '', stdout = ''; child.stderr.on('data', chunk => { stderr += chunk; });
     child.stdout.on('data', chunk => {
       stdout += chunk;
@@ -343,13 +366,6 @@ for (const kind of ['standalone-cli', 'standalone-cli-new-port', 'standalone-cli
         while (!fs.existsSync(path.join(root, 'stopped')) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
         assert.ok(fs.existsSync(path.join(root, 'stopped')), 'foreground exit stops the existing launcher');
       }
-    } finally {
-      clearTimeout(timer);
-      if (old.exitCode === null && old.signalCode === null) { old.kill(); await oldExit; }
-      if (nextServer && nextServer.listening) await close(nextServer);
-      if (owner && owner.exitCode === null && owner.signalCode === null) { owner.kill(); await ownerExit; }
-      await close(gateway);
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    } finally { clearTimeout(timer); }
   });
 }

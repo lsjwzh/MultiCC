@@ -8,7 +8,7 @@ const { createTurnRuntimeStore } = require('../src/native/binding').stateOwner;
 const chatStream = require('../src/native/binding').chatStream;
 const providers = require('../src/native/binding').providersHost;
 const prepareTurn = require('./helpers/claude-turn');
-const { createStreamRouter } = require('../src/chat/stream-router');
+const { createStreamRouter } = require("../src/native/binding").streamRouter;
 
 test('the real host selects the persistent SDK runner and preserves native session identity', async t => {
   const seen = [];

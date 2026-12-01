@@ -679,7 +679,7 @@ process.stdin.resume();
 
 const express = require(require.resolve('express', { paths: [REPO] }));
 const world = require(path.join(REPO, 'tests/helpers/session-routes-scripted-world'));
-const legacy = require(path.join(REPO, 'tests/helpers/legacy-session-routes'));
+const legacy = require(path.join(REPO, 'tests/helpers/frozen-batch35-chat/load.cjs'))()('tests/helpers/legacy-session-routes.js');
 
 const worldPath = process.env.STUB_WORLD;
 const effectsPath = process.env.STUB_EFFECTS;
@@ -786,7 +786,7 @@ main({
     fs.writeFileSync(effectsPath, '');
     fs.writeFileSync(worldPath, JSON.stringify({ case: 'initial', answers: {} }));
     const world = require(path.join(repo, 'tests/helpers/session-routes-scripted-world'));
-    const legacy = require(path.join(repo, 'tests/helpers/legacy-session-routes'));
+    const legacy = require(path.join(repo, 'tests/helpers/frozen-batch35-chat/load.cjs'))()('tests/helpers/legacy-session-routes.js');
     const { mountPublicSessionAccessGuard } = require(path.join(repo, 'tests/helpers/legacy-public-session-access'));
     bag = world.buildDeps({ case: 'initial', answers: {} });
     mountPublicSessionAccessGuard(app, { records: bag.deps.meta.persistedSessions });

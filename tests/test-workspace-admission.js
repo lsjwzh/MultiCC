@@ -129,8 +129,8 @@ async function hostFixture(t, options = {}) {
 test('admission releases the turn lease while fencing and reusing its resident child', { timeout: 10000 }, async t => {
   const f = await hostFixture(t);
   f.record.cli = 'codex-exp';
-  const app = require('../src/chat/codex-app-stream').createCodexAppStream();
-  const stream = require('../src/chat/stream-router').createStreamRouter(app, app, app);
+  const app = require("../src/native/binding").codexAppStream.createCodexAppStream();
+  const stream = require("../src/native/binding").streamRouter.createStreamRouter(app, app, app);
   const bin = require('./helpers/fake-codex-app-server').writeFakeAppServer(f.dir);
   Object.assign(f.deps, {
     streamBusy: id => !!stream.status(id)?.busy,
@@ -975,7 +975,7 @@ test('a worktree that disappears stops spending the resident budget', async t =>
 });
 
 
-const frozenAdmission = require('./helpers/legacy-workspace-admission').createWorkspaceAdmission;
+const frozenAdmission = require('./helpers/frozen-batch35-chat/load.cjs')()("tests/helpers/legacy-workspace-admission/index.js").createWorkspaceAdmission;
 
 test('admission is Rust-owned and its frozen oracle remains independent', () => {
   assert.equal(fs.existsSync(path.join(__dirname, '../src/workspace/admission.js')), false);

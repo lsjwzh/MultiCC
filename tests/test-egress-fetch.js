@@ -5,7 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const { createEgressFetch, createAccountEgressFetch } = require('../src/network/egress-fetch');
+const { createEgressFetch, createAccountEgressFetch } = require('../src/native/binding').egressFetch;
 
 function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`)));
@@ -13,6 +13,10 @@ function listen(server) {
 
 test('createEgressFetch sends the request through the given proxy', async (t) => {
   const seen = [];
+  let directRequests = 0;
+  const origin = http.createServer((_req, res) => { directRequests++; res.writeHead(502); res.end('direct request forbidden'); });
+  const originUrl = await listen(origin);
+  t.after(() => new Promise(resolve => origin.close(resolve)));
   const proxy = http.createServer((req, res) => {
     seen.push({ url: req.url, method: req.method });
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -22,10 +26,12 @@ test('createEgressFetch sends the request through the given proxy', async (t) =>
   t.after(() => new Promise((resolve) => proxy.close(resolve)));
 
   const fetchImpl = createEgressFetch(proxyUrl);
-  const res = await fetchImpl('http://auth.example.test/v1/oauth/token', { method: 'POST', body: '{}' });
+  const target = `${originUrl}/v1/oauth/token`;
+  const res = await fetchImpl(target, { method: 'POST', body: '{}' });
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true });
-  assert.deepEqual(seen, [{ url: 'http://auth.example.test/v1/oauth/token', method: 'POST' }],
+  assert.equal(directRequests, 0, 'the origin fixture must never receive a direct request');
+  assert.deepEqual(seen, [{ url: target, method: 'POST' }],
     'an http proxy sees the absolute request target, proving the dial left through it');
 });
 

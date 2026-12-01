@@ -11,12 +11,29 @@ function requires(file) {
 }
 
 test('session bounded-context core has no host or cross-context dependencies', () => {
-  const files = fs.readdirSync('src/session', { withFileTypes: true })
-    .filter(entry => entry.isFile() && entry.name.endsWith('.js'))
-    .map(entry => path.join('src/session', entry.name));
+  const files = [];
+  const visit = directory => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const target = path.join(directory, entry.name);
+      if (entry.isDirectory()) visit(target);
+      else if (entry.isFile() && entry.name.endsWith('.js')) files.push(target);
+    }
+  };
+  visit('src/session');
   const historyPort = path.join('src/session', 'chat-history-service', 'index.js');
-  files.push(historyPort);
-  assert.ok(files.length >= 4);
+  assert.deepEqual(files.sort(), [historyPort]);
+  for (const retired of ['query-service', 'workspace-service', 'hibernation']) {
+    assert.equal(fs.existsSync(path.join('src/session', retired + '.js')), false);
+  }
+  const queries = fs.readFileSync('native/addon/src/session_queries.rs', 'utf8');
+  assert.match(queries, /pub fn session_queries_api\(/);
+  for (const method of ['createSessionQueryService', 'createWorkspaceService']) {
+    assert.ok(queries.includes('"' + method + '"'), method);
+  }
+  assert.deepEqual([...queries.matchAll(/\buse crate::([a-z_]+)/g)].map(match => match[1]), ['host_api']);
+  assert.doesNotMatch(queries, /require\(|server\.js/);
+  const management = fs.readFileSync('src/native/management-ports.js', 'utf8');
+  assert.match(management, /expose\('sessionQueries', \(\) => native\(\)\.sessionQueriesApi\(/);
   assert.equal(fs.existsSync('src/session/hibernation-composition.js'), false);
   const composition = fs.readFileSync('native/addon/src/hibernation_runtime/composition.rs', 'utf8');
   assert.match(composition, /pub\(super\) fn create/);
@@ -31,11 +48,7 @@ test('session bounded-context core has no host or cross-context dependencies', (
       // chat-runtime busy and hibernation path resolution reach Rust through
       // the shared addon loader.
       // This grants no other session module a host import.
-      const nativeCorePort = (file === path.join('src/session', 'hibernation.js')
-        || file === path.join('src/session', 'workspace-service.js')
-        || file === path.join('src/session', 'query-service.js'))
-        && dependency === '../native/binding'
-        || file === historyPort && dependency === '../../native/binding';
+      const nativeCorePort = file === historyPort && dependency === '../../native/binding';
       assert.equal(
         dependency.startsWith('node:') || dependency.startsWith('./')
           || nativeCorePort,
@@ -68,11 +81,7 @@ test('no source module reverse requires server.js', () => {
 });
 
 test('production request paths do not run synchronous child processes', () => {
-  // src/server-processes.js is the restart manager's CLI: the multicc script
-  // and the delayed restart manager spawn it as its own process (`node
-  // src/server-processes.js list|stop|lock-alive|owner`), so it never runs
-  // inside a request path and may deliberately block.
-  const exempt = new Set(['src/server-processes.js']);
+  const exempt = new Set();
   const files = ['server.js'];
   const visit = (directory) => {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {

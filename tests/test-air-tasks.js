@@ -65,7 +65,7 @@ function airFixture(t) {
   };
   // Runtime captured the original factory: use its fixture implementation,
   // then annotate the created metadata as production's planned factory does.
-  const { createTaskShellRuntime } = require('../src/task-shell/runtime');
+  const { createTaskShellRuntime } = require('../src/native/binding').taskOrchestration.runtime;
   f.runtime = createTaskShellRuntime(f.ports); return f;
 }
 test('concurrent navigation and detail reads share binding, but keep their own history projection', async t => {
@@ -77,7 +77,7 @@ test('concurrent navigation and detail reads share binding, but keep their own h
   let release, bindings = 0;
   const gate = new Promise(resolve => { release = resolve; });
   f.ports.createExecution = async () => { bindings++; await gate; return { ok: true }; };
-  const { createTaskShellRuntime } = require('../src/task-shell/runtime');
+  const { createTaskShellRuntime } = require('../src/native/binding').taskOrchestration.runtime;
   const runtime = createTaskShellRuntime(f.ports);
   const lean = runtime.bindPlannedTask(task.id, { includeMessages: false });
   const full = runtime.bindPlannedTask(task.id);
@@ -327,7 +327,7 @@ test('Air reclaims worktrees on demand: idles first, force only when asked, unkn
 });
 
 test('Air lists and pins hide unseparated tasks across decisions and restarts, then show the same identity after separation', async t => {
-  const { createTaskShellRuntime } = require('../src/task-shell/runtime');
+  const { createTaskShellRuntime } = require('../src/native/binding').taskOrchestration.runtime;
   const path = require('node:path');
   const { createAirPinRuntime } = require('../src/native/binding').taskDomainHost;
   for (const decision of ['pending', 'defer', 'keep']) await t.test(decision, async t => {

@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { getNative } = require('../src/native/binding');
-const { failure, cleanError } = require('../src/task-shell/runtime');
+const { failure, cleanError } = require('../src/native/binding').taskOrchestration.runtime;
 
 function world(native, scenario = {}) {
   const effects = [], timers = [], rows = new Map();

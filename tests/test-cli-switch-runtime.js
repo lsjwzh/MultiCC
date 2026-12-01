@@ -27,7 +27,7 @@ function frozenSwitchRuntime(options) {
   return getNative().cliSwitchPortsApi({
     native: getNative(), capability: binding.cliCapability,
     installSpecs: binding.cliTools.OFFICIAL_INSTALL_SPECS,
-    mountHost: require('./helpers/frozen-batch34/cli-switch-host').createSwitchHost,
+    mountHost: require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch34/cli-switch-host')).createSwitchHost,
     handoffId: () => 'handoff_fixed',
     appendNotice(options, id, message) { options.appendMessage(id, message); },
   }).createCliSwitchRuntime(options);
@@ -2541,7 +2541,7 @@ test('Homebrew 归属与接管命令保留冻结版的路径和对象语义', ()
 
 test('CLI tools Rust 宿主与独立冻结版保持挂载、缓存、互斥和回滚语义', async t => {
   const current = require('../src/native/binding').cliTools;
-  const frozen = require('./helpers/frozen-batch34/tools-host');
+  const frozen = require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch34/tools-host'));
   assert.deepEqual(current.OFFICIAL_INSTALL_SPECS, frozen.OFFICIAL_INSTALL_SPECS);
   assert.ok(Object.isFrozen(current.OFFICIAL_INSTALL_SPECS));
   for (const spec of Object.values(current.OFFICIAL_INSTALL_SPECS)) assert.ok(Object.isFrozen(spec));
@@ -2682,13 +2682,13 @@ test('CLI tools 冻结差分保留更新监视器的单次挂载、unref 和失�
     } finally { global.setTimeout = timeout; global.setInterval = interval; }
   }
   assert.deepEqual(await trace(require('../src/native/binding').cliTools),
-    await trace(require('./helpers/frozen-batch34/tools-host')));
+    await trace(require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch34/tools-host'))));
 });
 
 
 test('CLI switch 宿主与独立冻结版保持同步响应、错误字段和本地请求边界', async () => {
   const current = require('../src/native/binding').cliSwitchHost;
-  const frozen = require('./helpers/frozen-batch34/cli-switch-host');
+  const frozen = require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch34/cli-switch-host'));
   async function trace(api) {
     const seen = [], routes = [];
     const error = Object.assign(new Error('safe failure'), { status: 409, code: 'CONFLICT', safe: true });
@@ -2837,7 +2837,7 @@ test('CLI switch 冻结差分保留自动预约和事务失败后的发布边界
 test('CLI switch 生产入口完全由 Rust 接管，冻结入口只供测试', () => {
   const binding = require('../src/native/binding');
   assert.deepEqual(Object.keys(binding.cliSwitchHost).sort(),
-    Object.keys(require('./helpers/frozen-batch34/cli-switch-host')).sort());
+    Object.keys(require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch34/cli-switch-host'))).sort());
   assert.equal(fs.existsSync(path.join(__dirname, '../src/routes/cli-switch-host.js')), false);
   const ports = fs.readFileSync(path.join(__dirname, '../src/native/provider-cli-ports.js'), 'utf8');
   assert.match(ports, /cliSwitchHostApi\(binding\)/);

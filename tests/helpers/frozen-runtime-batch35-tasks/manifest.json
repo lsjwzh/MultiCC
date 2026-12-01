@@ -1,0 +1,86 @@
+{
+  "seedTree": "69a2ce2f670d4ac94960390088c21691e50d83aa",
+  "files": [
+    {
+      "path": "src/task-shell/runtime.js",
+      "sha256": "03ea6cce0a1436caa9fd9ec5643dd4362c7ad0a0cff85e09eefad86f6b0fbbdd",
+      "lines": 750,
+      "callers": [
+        "src/native/management-ports.js"
+      ]
+    },
+    {
+      "path": "src/task-shell/task-operations.js",
+      "sha256": "523b3c635d9068c308fea3010f52c92b58d42887f75468f010da5ad150ac4267",
+      "lines": 421,
+      "callers": [
+        "src/native/management-ports.js"
+      ]
+    },
+    {
+      "path": "src/task-shell/attribution-decisions.js",
+      "sha256": "77b303e6dc57bcb192c07c3698e1b3e8d02157ad89ea7cf5cce963c7eaca1104",
+      "lines": 382,
+      "callers": [
+        "src/native/management-ports.js"
+      ]
+    },
+    {
+      "path": "src/task-shell/context-plan.js",
+      "sha256": "eef7b7c8a814d07b66edb18ac4ace33521b0ebeaccb4698af0268d708a8e6004",
+      "lines": 163,
+      "callers": [
+        "src/task-shell/runtime.js"
+      ]
+    },
+    {
+      "path": "src/task-shell/independent-continue.js",
+      "sha256": "0dc593b730c1efc63ff3756a9fd9c2d0b8faeacc353c1995b098b0323910d40c",
+      "lines": 322,
+      "callers": [
+        "src/task-shell/runtime.js"
+      ]
+    },
+    {
+      "path": "src/task-shell/separation.js",
+      "sha256": "16624f238ba8c1da306bf89b9c0c38f5083ccd1780e222a882a27243505baa11",
+      "lines": 409,
+      "callers": [
+        "src/task-shell/runtime.js"
+      ]
+    },
+    {
+      "path": "src/task-shell/task-actions.js",
+      "sha256": "39970731ed2957d432fba6a7eca99525ab9eb3e50118e7081bba11f485582469",
+      "lines": 253,
+      "callers": [
+        "src/task-shell/runtime.js"
+      ]
+    },
+    {
+      "path": "src/unattended/native-host.js",
+      "sha256": "5db9301af915417ed8f3f03b793bb08391f610baaf830107aaf77e003a5ae409",
+      "lines": 64,
+      "callers": [
+        "src/native/management-ports.js",
+        "src/native/runtime-ports.js"
+      ]
+    },
+    {
+      "path": "src/session/query-service.js",
+      "sha256": "bc8162b9679dc735cf1ac9391d92648aa03afe0d43e1ee9a2263ca03c8a8929b",
+      "lines": 138,
+      "callers": [
+        "src/native/runtime-ports.js"
+      ]
+    },
+    {
+      "path": "src/session/workspace-service.js",
+      "sha256": "3299226c18123adca77ca2cfa904def1fb6908c5cb730a614b7cc2fa47eb2d7b",
+      "lines": 106,
+      "callers": [
+        "src/native/runtime-ports.js"
+      ]
+    }
+  ]
+}

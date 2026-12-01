@@ -408,7 +408,7 @@ main({
     const helper = require(path.join(repo, 'tests/helpers/task-shell-scripted-world'));
     buildDeps = helper.buildDeps;
     legacyBag = buildDeps({ case: 'initial', answers: {} });
-    legacy = require(path.join(repo, 'tests/helpers/legacy-task-shell-routes'));
+    legacy = require(path.join(repo, 'tests/helpers/frozen-runtime-batch35-tasks/load')).load('tests/helpers/legacy-task-shell-routes.js');
     legacy.mountTaskShellRoutes(app, helper.bindDeps(() => legacyBag));
     upstreamText = upstreamSource(repo);
   },

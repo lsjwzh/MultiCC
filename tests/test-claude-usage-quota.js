@@ -13,7 +13,7 @@ const assert = require('node:assert');
 process.env.CLAUDE_QUOTA_TIMEOUT_MS = '200';
 process.env.CLAUDE_QUOTA_PANEL_TIMEOUT_MS = '200';
 
-const claude = require('../src/routes/claude-usage-quota');
+const claude = require('../src/native/binding').quotaSources.claude;
 
 // A realistic claude.ai/settings/usage body: window label, plan name sometimes
 // sits between label and value, percentage, then the reset countdown.

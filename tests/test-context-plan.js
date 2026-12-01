@@ -258,7 +258,7 @@ test('separation injects only the imported exchange but explicit reads reach the
 
 test('oversized imported history remains parseable, verifiable and expandable with honest truncation', () => {
   const { historySnapshot } = require('../src/native/binding').taskShellPorts.historyContext;
-  const { boundedSnapshot } = require('../src/task-shell/context-plan');
+  const { boundedSnapshot } = require('../src/native/binding').taskOrchestration.context;
   const { verifySnapshot } = require('../src/native/binding').taskShellContext;
   const original = historySnapshot('task', [
     { id: 'u', role: 'user', content: '需求'.repeat(9000), contextMessageId: 's:u' },

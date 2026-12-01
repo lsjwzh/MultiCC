@@ -133,6 +133,8 @@ test('addon preflight rejects an exported audit function that cannot write', t =
   };`);
   assert.equal(probeAddon(staleSessionState), false, 'a stale addon cannot omit the session state service factory');
   for (const name of [
+      'autoProviderRoutingHostApi', 'streamRouterApi', 'claudeSdkStreamApi', 'codexAppStreamApi',
+      'turnLedgerOwnerApi', 'turnHookInstallerApi', 'sessionAdminRouteApi', 'taskGoalApi', 'handoffEnvApi', 'serverProcessesApi',
       'skillConverterApi', 'providerManagementApi', 'officialAccountRoutesApi',
       'accountCredentialReaderApi', 'quotaRoutesHostApi', 'balanceRoutesHostApi',
       'agentResourcesApi', 'vaultRoutesHostApi', 'sessionCreateRoutesApi',

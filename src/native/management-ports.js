@@ -3,7 +3,9 @@
 // These factories load Node-only dependencies lazily, after binding.js has
 // exported its API. Each native owner keeps the state for its mounted runtime.
 function installManagementPorts(binding, expose) {
+  require('./platform-ports').installPlatformPorts(binding, expose);
   const native = binding.getNative;
+  expose('quotaSources', () => native().quotaSourcesApi(require('./quota-ports')(binding)));
   // Child-process streams remain Node ports until native supervision owns them.
   // Rust owns probes, bounded jobs, auditing and Express route registration.
   expose('opsTerminal', () => native().opsTerminalApi({
@@ -82,7 +84,7 @@ function installManagementPorts(binding, expose) {
     randomBytes: require('node:crypto').randomBytes,
     createTools: binding.doctorTools.createDoctorTools,
     redact: binding.doctorTools.redact, loop: binding.doctorLlmLoop.runToolLoop,
-    createEnvironment: require('../doctor/environment').createEnvironmentDoctor,
+    createEnvironment: binding.environmentDoctor.createEnvironmentDoctor,
     httpTarget: native().doctorHttpTarget,
     probe: () => {
       const { probeEnv, execShell } = binding.opsTerminal;
@@ -102,20 +104,29 @@ function installManagementPorts(binding, expose) {
     taskDirId: binding.taskBoardCore.taskDirId,
     sanitizePublicText: binding.getPublicSafety().sanitizePublicText,
   }));
-  // Existing runtime/attribution owners are injected during migration. Node only
-  // loads those modules and supplies process/timer handles; remove these ports
-  // when their process/event-loop owners move to Rust. Host policy is native.
+  // Node owns timer/UUID/Buffer handles; orchestration, DTO policy and all
+  // state transitions are native. These ports retire with the Node event loop.
+  expose('taskOrchestration', () => native().taskOrchestrationApi({
+    binding, setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask, Buffer,
+    randomUUID: require('node:crypto').randomUUID,
+  }));
+  expose('sessionQueries', () => native().sessionQueriesApi({
+    addon: native(), dto: binding.getSessionDto(),
+  }));
+  expose('unattendedHost', () => native().unattendedAdapterApi({
+    addon: native(), setTimeout, clearTimeout, setImmediate,
+  }));
   expose('taskShellHost', () => {
     const shell = binding.taskShellPorts;
-    const runtime = require('../task-shell/runtime');
+    const runtime = binding.taskOrchestration.runtime;
     return native().taskShellOwnerApi({
       createRuntime: runtime.createTaskShellRuntime, failure: runtime.failure, cleanError: runtime.cleanError,
       createStore: shell.store.createTaskShellStore, createCandidates: binding.createCandidateStore,
       createWorkspace: shell.workspace.createShellWorkspaceHost,
       createTransfer: shell.transfer.createSeparationTransfer,
       createSettings: binding.taskDomainHost.createAttributionSettingsFromEnv,
-      createOperations: require('../task-shell/task-operations').createTaskOperations,
-      createDecisions: require('../task-shell/attribution-decisions').createAttributionDecisions,
+      createOperations: binding.taskOrchestration.operations.createTaskOperations,
+      createDecisions: binding.taskOrchestration.decisions.createAttributionDecisions,
       snapshotHistory: binding.taskShellContext.snapshotHistory,
       taskDirId: binding.taskBoardCore.taskDirId, resolveTask: binding.taskBoardCore.resolveTask,
       taskDomainAsync: binding.taskDomainHost.taskDomainAsync,
@@ -210,7 +221,7 @@ function installManagementPorts(binding, expose) {
     crypto: require('node:crypto'),
     isLocal: binding.requestLocality.isLocalRequest,
     createCaptureApp: require('./release-history-ports').createCaptureApp,
-    mountShareRoutes: (app, deps) => require('../routes/share').mountShareRoutes(app, deps),
+    mountShareRoutes: (app, deps) => binding.shareRoutes.mountShareRoutes(app, deps),
     homedir: require('node:os').homedir,
     readLoginFile: (home, suffix) => require('node:fs').readFileSync(
       require('node:path').join(home, '.commandcode', suffix), 'utf8'),
@@ -221,19 +232,19 @@ function installManagementPorts(binding, expose) {
   expose('claudeOAuthRoutes', () => native().claudeOauthRoutesApi({ addon: native() }));
   expose('cliAuthRoutes', () => native().cliAuthRoutesApi({
     auth: family => family === 'kimi' ? binding.kimiAuth : binding.zcodeAuth,
-    getBrowser: () => require('../quota-managed-browser').getManagedQuotaBrowser(),
+    getBrowser: () => binding.quotaSources.managed.getManagedQuotaBrowser(),
   }));
   expose('accountRoutesHost', () => captured('account-routes'));
   expose('sessionGitRuntime', () => native().sessionGitRuntimeApi({
     addon: native(), join: require('node:path').join,
-    mountHost: (app, deps) => require('../routes/session-git-host').mountSessionGitHostRoute(app, deps),
+    mountHost: (app, deps) => binding.sessionGitHost.mountSessionGitHostRoute(app, deps),
   }));
   expose('sessionRoutesHost', () => captured('session-routes'));
   expose('shareMachinesHost', () => captured('share-machines'));
   expose('officialAccountRoutes', () => {
-    const egress = require('../network/egress-fetch');
+    const egress = binding.egressFetch;
     return native().officialAccountRoutesApi({
-      oauth: family => family === 'codex' ? require('../codex-auth/official-oauth') : binding.claudeOfficialOAuth,
+      oauth: family => family === 'codex' ? binding.codexOfficialOAuth : binding.claudeOfficialOAuth,
       createEgress: egress.createAccountEgressFetch,
       parseBinding: egress.parseEgressBinding,
       registerReader: binding.accountReader.registerAccountSubscriptionReader,
@@ -258,7 +269,7 @@ function installManagementPorts(binding, expose) {
   // migrate. All orchestration relay decisions and registration are Rust-owned.
   expose('orchestrationRoutesHost', () => native().orchestrationHostApi({
     addon: native(), isLocal: binding.requestLocality.isLocalRequest,
-    getLimits: () => require('../unattended/native-host').kernel.LIMITS,
+    getLimits: () => binding.unattendedHost.kernel.LIMITS,
   }));
   // Node owns the supervisor child process, process environment and event loop.
   // Remove these ports when the Rust supervisor owns the host shutdown callback
@@ -266,13 +277,13 @@ function installManagementPorts(binding, expose) {
   expose('serverRestartRoute', () => native().serverRestartRouteApi({
     process, console, setTimeout: (...args) => setTimeout(...args),
     setImmediate: (...args) => setImmediate(...args),
-    scheduleRestart: require('../server-restart').scheduleRustRestart,
+    scheduleRestart: binding.serverRestart.scheduleRustRestart,
   }));
   // Existing updater owns Node child events, proxy SDK and filesystem launch ports.
-  // Remove this bridge when update-runner's process/IO lifecycle moves to Rust;
+  // Node retains process/console identity while Rust owns update policy;
   // all update-route admission, state, rollback and HTTP DTOs are native now.
   expose('updateRoute', () => native().updateRouteApi({
-    process, console, ...require('../update-runner'),
+    process, console, ...binding.updateRunner,
     resolveVersionInfo: binding.releaseHistoryHost.resolveVersionInfo,
   }));
   // Express parsers and live host callbacks remain ports until the gateway owns
@@ -316,7 +327,7 @@ function installManagementPorts(binding, expose) {
     // Non-string legacy JSON entries use the filesystem SDK's data validation.
     writeLegacyFile: require('node:util').promisify(require('node:fs').writeFile),
     git: binding.gitService,
-    createHandoffEnvService: require('../session/handoff-env').createHandoffEnvService,
+    createHandoffEnvService: binding.handoffEnv.createHandoffEnvService,
     builtinRuleText: binding.builtinMemoryRules.DOCS_REGISTRY_RULE,
   }));
   // Express, live process/stream handles and Node timers are injected ports.
@@ -380,15 +391,9 @@ function installManagementPorts(binding, expose) {
 module.exports = { installManagementPorts };
 
 function quotaPorts(binding) {
-  const { sharedPriceTable } = require('../pricing/price-table');
-  const opencode = require('../routes/opencode-quota');
-  const qoder = require('../routes/qoder-quota');
-  const codex = require('../routes/codex-quota');
+  const { sharedPriceTable } = binding.priceTable;
+  const { opencode, qoder, codex, kimi, claude, aliyun, managed } = binding.quotaSources;
   const ark = binding.getArkQuotaHost();
-  const kimi = require('../routes/kimi-quota');
-  const claude = require('../routes/claude-usage-quota');
-  const aliyun = require('../routes/aliyun-quota');
-  const { getManagedQuotaBrowser } = require('../quota-managed-browser');
   const queue = binding.claudeUsageQueue;
   const barState = binding.claudeBarState;
   return {
@@ -406,7 +411,7 @@ function quotaPorts(binding) {
       claude: claude.CLAUDE_USAGE_URL,
       aliyun: aliyun.ALIYUN_CONSOLE_URL,
     },
-    openLogin: url => getManagedQuotaBrowser().openVisibleLogin(url),
+    openLogin: url => managed.getManagedQuotaBrowser().openVisibleLogin(url),
     resolveAccountAuthFile: null,
     resolveArkcliBin: ark.resolveArkcliBin,
     installArkcli: ark.installArkcli,

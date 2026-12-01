@@ -28,7 +28,13 @@ function load(name, stateOverride) {
   instance.paths = Module._nodeModulePaths(path.dirname(filename));
   // The historical state bridge calls the existing native kernels through its
   // original relative binding. Route and context oracles retain their own source.
-  instance.require = id => id.endsWith('/src/cli-switch') ? stateOverride || load('state') : fallback(id);
+  instance.require = id => {
+    if (id.endsWith('/src/cli-switch')) return stateOverride || load('state');
+    if (id.startsWith('.') && path.resolve(path.dirname(filename), id.replace(/\.js$/, '') + '.js') === path.join(__dirname, 'frozen-batch34/tools-host.js')) {
+      return require('./frozen-batch35-platform/load').loadFile(fallback.resolve(id));
+    }
+    return fallback(id);
+  };
   instance._compile(bytes.toString('utf8'), filename);
   if (!stateOverride) loaded.set(name, instance.exports);
   return instance.exports;

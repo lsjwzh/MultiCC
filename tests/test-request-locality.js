@@ -139,12 +139,11 @@ test('locality checks stay limited to authentication and sensitive host controls
     'server.js',
     'src/native/binding.js',
     'src/native/management-ports.js',
+    'src/native/platform-ports.js',
     'src/native/runtime-ports.js',
     'src/native/voice-ports.js',
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
-    'src/routes/session-admin-host.js',
-    'src/routes/session-git-host.js',
   ]);
   for (const file of ['balance_routes_host.rs', 'quota_routes_host/mod.rs', 'subagent_defaults_host.rs']) {
     const owner = fs.readFileSync('native/addon/src/' + file, 'utf8');
@@ -154,6 +153,9 @@ test('locality checks stay limited to authentication and sensitive host controls
   assert.match(switchHost, /get\(c"isLocalRequest"\)/);
   assert.match(switchHost, /get\(c"local"\)\?\.call_plain/);
   assert.equal(fs.existsSync('src/routes/cli-switch-host.js'), false);
+  const gitHost = fs.readFileSync('native/addon/src/session_git_host.rs', 'utf8');
+  assert.match(gitHost, /c"isLocalRequest"/);
+  assert.equal(fs.existsSync('src/routes/session-git-host.js'), false);
   const gitRuntime = fs.readFileSync('native/addon/src/session_git_runtime/mod.rs', 'utf8');
   assert.match(gitRuntime, /get\(c"isLocalRequest"\)/);
   assert.match(gitRuntime, /ports\.set\(c"isLocal", local\)/);

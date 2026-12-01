@@ -155,7 +155,7 @@ function installProviderCliPorts(binding, exposeHostApi) {
     addon: getNative(), binding, capability: binding.cliCapability,
     path, fs, os, process, crypto: require('node:crypto'),
     childProcess: require('node:child_process'),
-    upstream: require('../cli/cli-upstream-version'),
+    upstream: binding.cliUpstreamVersion,
     envFile: path.join(__dirname, '..', '..', '.env'),
     versionTimeout: Number(process.env.CLI_VERSION_TIMEOUT_MS || 8000),
     declaredEngine: () => require('../../package.json').dependencies?.['@anthropic-ai/claude-agent-sdk'],

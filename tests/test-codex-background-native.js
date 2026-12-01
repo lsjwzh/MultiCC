@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const { createCodexAppStream } = require('../src/chat/codex-app-stream');
+const { createCodexAppStream } = require("../src/native/binding").codexAppStream;
 
 // 显式运行的原生契约验证：隔离 HOME、CODEX_HOME，模型响应全部来自本地测试上游。
 const repo = path.resolve(__dirname, '..');

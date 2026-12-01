@@ -2,7 +2,7 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path');
 const { fixture } = require('./helpers/task-shell');
-const { createTaskShellRuntime } = require('../src/task-shell/runtime');
+const { createTaskShellRuntime } = require('../src/native/binding').taskOrchestration.runtime;
 const { createShellWorkspaceHost } = require('../src/native/binding').taskShellPorts.workspace;
 const { createTaskFirstMigration } = require('../src/native/binding').taskShellPorts.first;
 const { openBoardStore } = require('../src/native/binding').taskBoardStore;

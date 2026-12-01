@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { createTaskOperations } = require('../src/task-shell/task-operations');
+const { createTaskOperations } = require('../src/native/binding').taskOrchestration.operations;
 
 function fakeStore() {
   const data = new Map();

@@ -211,7 +211,7 @@ test('a missing binary is a clean skip, and autostart can be turned off', async 
 
 test('an old gateway that will not stop gets no hello, so Chrome sees one connection', async () => {
   const WebSocket = require('ws');
-  const { openCdpSocket } = require('../src/cdp-relay');
+  const { openCdpSocket } = require('../src/native/binding').quotaSources.relay;
   const dir = tempDir();
   const sockPath = path.join(dir, 'cdp.sock');
   const old = await fakeDaemon(sockPath, { protocol: 1, stoppable: false });

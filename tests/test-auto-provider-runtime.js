@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createAutoProviderRuntime } = require('../src/native/binding').autoProviderRuntime;
-const { createAutoProviderRouting } = require('../src/chat/auto-provider-routing');
+const { createAutoProviderRouting } = require("../src/native/binding").autoProviderRouting;
 const { selectionKey } = require('../src/native/binding').autoProviderConfig;
 const { failoverSafety } = require('../src/native/binding').getAutoProviderPolicy();
 const { decideApiErrorPolicy: evaluateApiError } = require('../src/chat/api-error-policy');
