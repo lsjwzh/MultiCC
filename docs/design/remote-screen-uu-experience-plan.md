@@ -248,3 +248,17 @@ app/test/remote_pointer_queue_test.dart
 验证新增中文组合输入、候选取消、重复文本、空缓冲退格、哨兵光标位置、Unicode 与换行、页签互斥、修饰键释放、慢链路顺序、失败取消、按键准确次数及横屏键盘动画用例。使用 Flutter 3.32.2 执行输入控制器、指针队列、页面手势、页面布局及线协议回归，**83 项全部通过**；修改的 8 个 Dart 实现/测试文件静态分析无问题，格式和差异检查通过。
 
 本轮未在实体 iPhone/Android 上验证具体系统输入法、语音输入、第三方键盘或输入法联想手感，也没有生成安装包。英文自动纠错和智能标点保持关闭，避免系统修改已经发送到远端的文字；中文候选提交仍由系统输入法处理。
+
+## 12. iOS 云端模拟器构建与试用记录（2026-12-01）
+
+第 11 节的实现现已生成模拟器安装包。构建源码为 `13dd107279f8c32ec211b490dfbe5c833fe84dd0`，App 版本为 `2.50.1（205）`，包标识为 `com.multicc.multiccApp`。
+
+- [GitHub Actions 构建记录](https://github.com/lsjwzh/MultiCC/actions/runs/46657337493)：Flutter 3.32.2、Xcode 16.4、iOS Simulator 18.5 SDK；生成不使用 Apple 开发者签名的 Debug 模拟器 `.app` 压缩包，包含 `arm64` 和 `x86_64` 架构。真机 `.ipa` 不适用于 Appetize。
+- 云端已在 iPhone 16／iOS 18.5 安装并启动 App，启动 15 秒后进程仍存活，保存了中文连接首页截图。构建产物包含源码版本、包信息、SHA-256 校验和、启动记录和截图；本机下载后的校验和检查通过。
+- 已上传 Appetize，构建编号 `b_4erjqyfddbuyqr7dbps3t5zpqa`，并在 iPhone 16 Pro／iOS 18.2 实际启动，中文连接首页正常显示。此构建的运行权限已设为需登录 Appetize。
+- [浏览器试用入口](https://appetize.io/launch/build/b_4erjqyfddbuyqr7dbps3t5zpqa?device=iphone16pro&osVersion=18.2&language=zh&locale=zh_CN&iosKeyboard=zh_Hans-Pinyin%40sw%3DPinyin-Simplified)：配置中文语言和拼音软键盘。参数配置不等于中文候选输入已经通过验收。
+- [模拟器包下载](/artifacts/03decf4701339f15/multicc-ios-simulator-2.50.1-205.zip?download=1)：临时文件默认保留 7 天；试用入口和下载包均已登记在“服务与文档”面板。
+
+当前完成第 6 步（构建、安装和启动），第 7 步仍未完成。Appetize 需要连接可从外网访问的 MultiCC 服务器，才能进入实际远控输入面板；现有服务器要求访问令牌，当前保险箱没有可用条目。尚未验收双页签切换、中文候选提交、退格／回车、长按拖选和双指手势的云端完整链路，不把连接首页截图当作这些行为的通过证据。
+
+本次账号的免费额度为每月 30 分钟，单次会话上限 3 分钟；首轮启动会话已自动结束。令牌应通过保险箱或用户亲自在应用连接页输入，不写入构建包、文档或聊天消息。
