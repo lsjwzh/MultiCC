@@ -7,7 +7,7 @@ const test = require('node:test');
 const { createOfficialAccountStore } = require('../src/native/binding').officialAccounts;
 const oauth = require('../src/native/binding').claudeOfficialOAuth;
 const { createClaudeAccountCredentialService } = require('../src/native/binding').accountCredentials;
-const { createClaudeAccountRefreshSupervisor } = require('../src/claude-auth/accounts-refresh');
+const { createClaudeAccountRefreshSupervisor } = require('../src/native/binding').claudeAccountsRefresh;
 const { mountClaudeAccountRoutes } = require('../src/native/binding').officialAccountRoutes;
 
 const fs = require('node:fs');

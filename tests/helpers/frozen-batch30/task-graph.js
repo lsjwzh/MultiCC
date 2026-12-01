@@ -1,3 +1,4 @@
+// Frozen batch30 oracle: original synchronous aggregator; dependency paths only adapted.
 'use strict';
 
 // Task association graph: aggregates the task-board JSON (task cards, groups,
@@ -6,8 +7,8 @@
 // Read-only: no mutation of either store, computed per request like the
 // memory graph.
 
-const { taskDirId } = require('../native/binding').taskBoardCore;
-const { sanitizePublicText } = require('../native/binding').getPublicSafety();
+const { taskDirId } = require('../load-frozen-task-board').core;
+const { sanitizePublicText } = require('../frozen-file-batch19/public-safety');
 
 const TASK_GRAPH_MAX_NODES = 800;
 const TASK_GRAPH_MAX_EDGES = 2400;

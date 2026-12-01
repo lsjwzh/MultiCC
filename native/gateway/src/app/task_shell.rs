@@ -19,7 +19,7 @@
 //! OPTIONS answer live here; the DTO/error rules live in
 //! `multicc_core::task_shell`. Native registration, context and deliveries use
 //! the Rust task and scheduler owners. Compatibility callbacks for live Node
-//! CLI sessions use `POST /api/__host/task-shell` in `src/task-shell/host.js`.
+//! CLI sessions use `POST /api/__host/task-shell` in `native/addon/src/task_shell_owner.rs`.
 //!
 //! Every write handler awaits one or more host round trips that mutate the
 //! durable task store, so [`App::task_shell_write`] serializes them the way the
@@ -43,7 +43,7 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::host_port;
 
-/// The compatibility port mounted by `src/task-shell/host.js`.
+/// The compatibility port mounted by `native/addon/src/task_shell_owner.rs`.
 const HOST_PATH: &str = "/api/__host/task-shell";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

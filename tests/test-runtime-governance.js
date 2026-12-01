@@ -30,7 +30,7 @@ test('artifacts and detached paths resolve beneath MULTICC_DATA_DIR', (t) => {
 
   const script = [
     "const a=require('./src/native/binding').artifacts",
-    "const d=require('./src/detached')",
+    "const d=require('./src/native/binding').detached",
     "process.stdout.write(JSON.stringify({artifacts:a.ARTIFACTS_DIR,detached:d.BASE_DIR,env:process.env.MULTICC_ARTIFACTS_DIR}))",
   ].join(';');
   const result = childProcess.execFileSync(process.execPath, ['-e', script], {

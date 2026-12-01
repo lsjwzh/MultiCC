@@ -11,7 +11,7 @@ const router = require('cli-provider-router');
 const { createProviderRouterPort } = require('../src/native/binding').providerRouterPort;
 const { createOfficialAccountStore } = require('../src/native/binding').officialAccounts;
 const { createClaudeAccountCredentialService } = require('../src/native/binding').accountCredentials;
-const { createClaudeAccountRefreshSupervisor } = require('../src/claude-auth/accounts-refresh');
+const { createClaudeAccountRefreshSupervisor } = require('../src/native/binding').claudeAccountsRefresh;
 const ACCOUNT_A = 'a'.repeat(16), ACCOUNT_B = 'b'.repeat(16);
 
 const originalToggle = process.env.CLAUDE_OFFICIAL_VIA_PROXY;

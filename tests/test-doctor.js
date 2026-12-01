@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const { runToolLoop } = require('../src/doctor/llm-loop');
 const { createDoctorTools, checkCommand, redact } = require('../src/doctor/tools');
-const { createDoctorService } = require('../src/doctor/service');
+const { createDoctorService } = require('../src/native/binding').doctorService;
 
 function fixture(autofix) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-')));
@@ -299,4 +299,86 @@ test('diagnosis progress streams into one small panel, only the report reaches t
   assert.match(body.children[1].textContent, /tail_file/);
   assert.equal(msgs.length, 1, 'progress never becomes chat messages');
   assert.match(msgs[0], /doctorReportDone/);
+});
+
+// Independent frozen service oracle: only IO tools/HTTP are shared ports.
+test('native doctor lifecycle matches the frozen service with synthetic IO', async t => {
+  const legacy = require('./helpers/frozen-batch30/doctor-service').createDoctorService;
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-native-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  async function scenario(create, mode) {
+    let clock = 10;
+    const trace = [];
+    let entered;
+    const ready = new Promise(resolve => { entered = resolve; });
+    const service = create({
+      getSession: id => id === 'missing' ? null : { id, cli: 'claude' },
+      loadHistory: () => { if (mode === 'snapshot-error') throw new Error('history unavailable'); return []; },
+      cwdOf: () => root, repoRoot: root, dataDir: root, logDirs: [],
+      now: () => ++clock,
+      resolveTarget: () => { if (mode === 'refuse') throw new Error('offline'); return { target: {}, model: 'm' }; },
+      exec: async argv => { trace.push(argv); return { code: 0, stdout: 'clean', stderr: '' }; },
+      onChange: run => trace.push([run.status, run.events.length, run.actions.length]),
+      loop: async args => {
+        trace.push([args.user, args.system, args.maxTurns, args.timeoutMs]);
+        entered();
+        if (mode === 'cancel') await new Promise((resolve, reject) => {
+          args.signal.addEventListener('abort', () => { const e = new Error('cancel'); e.cancelled = true; reject(e); });
+        });
+        if (mode === 'error') throw new Error('e'.repeat(400));
+        for (let i = 0; i < 405; i++) args.onEvent({ type: 'tool', name: i % 2 ? 'chat_tail' : 'session_info', at: -1 });
+        if (mode === 'draft') await args.tools.find(t => t.name === 'propose_issue').run({ title: '标题'.repeat(100), body: `${os.homedir()}/x token=sk-abcdefghijklmnopqrstuvwxyz\n` + '正文'.repeat(11000) });
+        return { finished: mode !== 'incomplete', turns: 7, ...(mode === 'fallback' ? { text: 'fallback' } : { report: { summary: '结论', rootCause: '未知', fixed: mode === 'fixed', evidence: ['证据'], nextSteps: ['步骤'] } }) };
+      },
+    });
+    assert.equal(Object.isFrozen(service), true);
+    assert.equal(service.get('absent'), null);
+    assert.equal(service.cancel('absent'), false);
+    const missing = service.start({ sessionId: 'missing' });
+    const started = service.start({ sessionId: 's1', note: '备注'.repeat(300), autofix: true });
+    if (!started.ok) return { missing, started };
+    const duplicate = service.start({ sessionId: 's1' });
+    assert.deepEqual(duplicate, { ok: true, runId: started.runId, reused: true });
+    await ready;
+    if (mode === 'cancel') assert.equal(service.cancel(started.runId), true);
+    let run;
+    for (let i = 0; i < 100; i++) {
+      run = service.get(started.runId);
+      if (run.status !== 'running') break;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.notEqual(run.status, 'running');
+    assert.equal(service.cancel(started.runId), false);
+    assert.equal(service.list('s1').length, 1);
+    assert.deepEqual(service.list('other'), []);
+    assert.equal(run.issueDraft, undefined);
+    return { missing, run: { ...run, id: '<id>' }, trace };
+  }
+  for (const mode of ['fixed', 'draft', 'fallback', 'incomplete', 'snapshot-error', 'error', 'cancel', 'refuse']) {
+    assert.deepEqual(await scenario(createDoctorService, mode), await scenario(legacy, mode), mode);
+  }
+});
+
+test('native doctor retains running entries and trims completed entries only on start', async t => {
+  const legacy = require('./helpers/frozen-batch30/doctor-service').createDoctorService;
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-retention-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  async function scenario(create) {
+    const pending = [];
+    const service = create({ getSession: id => ({ id }), loadHistory: () => [], cwdOf: () => root,
+      repoRoot: root, dataDir: root, resolveTarget: () => ({}),
+      exec: async () => ({ code: 0, stdout: '', stderr: '' }),
+      loop: () => new Promise(resolve => pending.push(resolve)),
+    });
+    const ids = Array.from({ length: 52 }, (_, i) => service.start({ sessionId: `s${i}` }).runId);
+    for (let i = 0; i < 100 && pending.length < 52; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(pending.length, 52);
+    assert.ok(service.get(ids[0]), 'active runs are never evicted');
+    pending.forEach(resolve => resolve({ finished: true, turns: 1, report: { fixed: true } }));
+    for (let i = 0; i < 100 && service.get(ids[51]).status === 'running'; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.ok(service.get(ids[0]), 'completion itself does not trim');
+    service.start({ sessionId: 'new' });
+    return { retained: ids.map(id => !!service.get(id)), list: service.list().map(r => r.sessionId) };
+  }
+  assert.deepEqual(await scenario(createDoctorService), await scenario(legacy));
 });

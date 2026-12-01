@@ -12,7 +12,7 @@ const { execFileSync } = require('node:child_process');
 const { createClaudeOAuthRefresher, credentialFingerprint, parseCredentials } = require('../src/native/binding').claudeOAuthRefresh;
 const { createRefreshHealthStore } = require('../src/native/binding').refreshHealth;
 const { createOfficialAccountStore } = require('../src/native/binding').officialAccounts;
-const { createClaudeAccountRefreshSupervisor } = require('../src/claude-auth/accounts-refresh');
+const { createClaudeAccountRefreshSupervisor } = require('../src/native/binding').claudeAccountsRefresh;
 
 let addon;
 try {

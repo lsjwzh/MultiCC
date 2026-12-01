@@ -216,6 +216,7 @@ pub mod provider_attempt_lifecycle;
 pub mod provider_authorization;
 pub mod provider_catalog;
 pub mod provider_catalog_snapshot;
+pub mod cli_login_identity;
 pub mod provider_credentials;
 pub mod provider_defaults_store;
 pub mod provider_limit_history;
@@ -277,3 +278,6 @@ pub mod tui_mirror;
 pub mod vault_store;
 
 pub mod log_housekeeping;
+pub mod claude_account_refresh;
+
+pub mod session_share;

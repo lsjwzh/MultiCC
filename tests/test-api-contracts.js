@@ -655,8 +655,9 @@ test('/api docs, memory, memo and directory-event routes are owned by the Rust f
 
 test('/api task-board, search, task-graph, mark-achieved and task-attribution routes are owned by the Rust front door', () => {
   const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
-  const host = fs.readFileSync(path.join(ROOT, 'src', 'routes', 'task-routes-host.js'), 'utf8');
-  assert.ok(source.includes("require('./src/routes/task-routes-host').mountTaskRoutesHostRoute(app, {"),
+  const host = fs.readFileSync(path.join(ROOT, 'native/addon/src/task_routes_host.rs'), 'utf8');
+  assert.equal(fs.existsSync(path.join(ROOT, 'src/routes/task-routes-host.js')), false);
+  assert.ok(source.includes("require('./src/native/binding').taskRoutesHost.mountTaskRoutesHostRoute(app, {"),
     'server.js wires the task-routes host port');
   assert.ok(source.includes('ports: taskBoardRuntime.routePorts,'),
     'the retired task-board handlers are reached through routePorts');
@@ -677,17 +678,29 @@ test('/api task-board, search, task-graph, mark-achieved and task-attribution ro
   }
   const search = require('../src/native/binding').taskSearchRoutes.createTaskSearchRoutes({ getBoard() { return {}; } });
   assert.equal(typeof search.mountRoutes, 'undefined');
-  for (const file of ['task-goal', 'task-graph']) {
+  for (const file of ['task-goal']) {
     const text = fs.readFileSync(require.resolve(path.join(ROOT, 'src', 'routes', file)), 'utf8');
     assert.equal(/app\.(get|post|put|patch|delete)\(/.test(text), false, `${file}.js must not register routes`);
   }
   assert.equal(fs.existsSync(path.join(ROOT, 'src', 'native', 'task-domain.js')), false);
+  assert.equal(fs.existsSync(path.join(ROOT, 'src/routes/task-graph.js')), false);
+  assert.ok(source.includes("require('./src/native/binding').taskGraphRoutes.createTaskGraphRoutes({"));
+  const graphApi = require('../src/native/binding').taskGraphRoutes;
+  const graph = graphApi.createTaskGraphRoutes({ getBoard: () => ({}), taskGraphData: () => ({}),
+    getRecord: () => null, directories: new Map(), now: () => 0 });
+  assert.equal(typeof graph.mountRoutes, 'undefined', 'native graph must not register public routes');
+  assert.equal(typeof graph.buildHostGraph, 'function');
+  assert.deepEqual(graph.buildHostGraph('all').graph.nodes, []);
+  const gateway = fs.readFileSync(path.join(ROOT, 'native/gateway/src/app/task_routes.rs'), 'utf8');
+  assert.ok(gateway.includes('segs: &[Lit("task-graph")]'));
+  assert.ok(gateway.includes('payload("task-graph",'));
+  assert.ok(gateway.includes('task_graph_body(graph, duration)'));
   const taskDomainCompatibility = require('../src/native/binding').taskDomainHost;
   assert.equal(typeof taskDomainCompatibility.taskDomain, 'function');
   assert.equal(typeof taskDomainCompatibility.mountRoutes, 'undefined');
   assert.ok(host.includes('HOST_PATH'), 'the internal host port path stays in the runtime');
-  assert.ok(host.includes("'/api/__host/task-routes'"), 'and it is not a public path');
-  assert.ok(host.includes("case 'mark-achieved-facts':"),
+  assert.ok(host.includes('"/api/__host/task-routes"'), 'and it is not a public path');
+  assert.ok(/"mark-achieved-facts"\s*=>/.test(host),
     'eligibility facts and the write stay separate host operations (Rust owns the ladder)');
 });
 

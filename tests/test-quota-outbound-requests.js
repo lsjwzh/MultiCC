@@ -16,7 +16,7 @@ const { fetchCliUsage } = require('../src/native/binding').claudeCliUsage;
 const { fetchZenGoUsage } = require('../src/quota/opencode-zen');
 const { createProviderBalanceRuntime } = require('../src/native/binding').balanceRoutesHost;
 const { mountProviderBalanceHost } = require('../src/native/binding').balanceRoutesHost;
-const { createCliLoginDetector } = require('../src/official-accounts-cli-login');
+const { createCliLoginDetector } = require('../src/native/binding').officialCliLogin;
 
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers });
 
@@ -180,7 +180,6 @@ test('余量和账户请求不能重新绕过统一网络入口', () => {
     'src/routes/codex-quota.js', 'src/native/management-ports.js',
     'src/routes/claude-usage-quota.js', 'src/routes/qoder-quota.js',
     'src/routes/kimi-quota.js', 'src/quota/opencode-zen.js',
-    'src/official-accounts-cli-login.js',
   ];
   const binding = fs.readFileSync(require.resolve('../src/native/binding'), 'utf8');
   const cliUsage = binding.slice(binding.indexOf("exposeHostApi('claudeCliUsage'"), binding.indexOf("exposeHostApi('officialUsage'"));
@@ -198,7 +197,7 @@ test('余量和账户请求不能重新绕过统一网络入口', () => {
   const ports = fs.readFileSync(path.join(__dirname, '..', 'src/native/management-ports.js'), 'utf8');
   assert.match(ports, /fetch: binding\.outbound\.outboundFetch/);
   assert.match(ports, /outboundFetch: binding\.outbound\.outboundFetch/);
-  for (const file of ['balance_routes_host.rs', 'official_account_routes/login.rs', 'official_account_routes/quota.rs']) {
+  for (const file of ['balance_routes_host.rs', 'official_account_routes/login.rs', 'official_account_routes/quota.rs', 'official_cli_login.rs']) {
     assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '../native/addon/src', file), 'utf8'), /reqwest::|hyper::|TcpStream::connect/);
   }
   const poller = binding.match(/exposeHostApi\('usageLimitPoller'[\s\S]*?(?=\nexposeHostApi\(|$)/)?.[0] || '';

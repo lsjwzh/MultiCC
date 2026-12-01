@@ -29,13 +29,13 @@
 // (tests/helpers/legacy-task-routes.js) over the scripted world in
 // tests/helpers/task-routes-scripted-world.js. The Rust front door calls its
 // host port (/api/__host/task-routes); the stub Node child mounts the real
-// src/routes/task-routes-host.js composition over the same world, so both sides
+// native taskRoutesHost composition over the same world, so both sides
 // read one set of facts and the comparison covers the split itself: path
 // matching, parameter decoding, the query/body validation ladders, the
 // planning error→status ladder, the `{ ok, … }` envelopes and their key order,
 // the retention re-sort and the mark-achieved eligibility ladder stay in Rust
 // while the board/store writes, locks, session binding, message index, graph
-// aggregation and the live attribution tier stay in Node.
+// aggregation and the live attribution tier now use native addon owners through live host ports.
 //
 // Side effects are compared too: every semantic call the handlers make on the
 // board store, session queue, retention/purge, session binding, message index
@@ -378,7 +378,7 @@ process.stdin.resume();
 
 const express = require(require.resolve('express', { paths: [REPO] }));
 const world = require(path.join(REPO, 'tests/helpers/task-routes-scripted-world'));
-const { mountTaskRoutesHostRoute } = require(path.join(REPO, 'src/routes/task-routes-host'));
+const { mountTaskRoutesHostRoute } = require(path.join(REPO, 'src/native/binding')).taskRoutesHost;
 
 const worldPath = process.env.STUB_WORLD;
 const effectsPath = process.env.STUB_EFFECTS;

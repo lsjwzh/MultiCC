@@ -3,7 +3,7 @@
 // The sixteen task-surface public routes are answered by the Rust front door
 // (native/gateway/src/app/task_routes.rs). What stays in Node is the host port
 // (`taskBoardRuntime.routePorts`, mounted at POST /api/__host/task-routes by
-// src/routes/task-routes-host.js); the front door calls one op per request.
+// native/addon/src/task_routes_host.rs); the front door calls one op per request.
 //
 // Tests that used to call `runtime.mountRoutes(app)` and then invoke the
 // retired Express handler keep their shape through this adapter: the same

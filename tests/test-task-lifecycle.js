@@ -7,7 +7,7 @@ const { mkRuntime } = require('./helpers/task-board-runtime');
 const { fixture } = require('./helpers/task-shell');
 const core = require('../src/task-board/core');
 const { createTaskBoardRuntime } = require('../src/native/binding').taskBoardRuntime;
-const { createTaskLifecycleHost } = require('../src/task-board/lifecycle-host');
+const { createTaskLifecycleHost } = require('../src/native/binding').taskLifecycleHost;
 const { createTaskRetention, retentionCandidates, lastInteraction } = require('../src/native/binding').taskRetention;
 const createTaskHistoryRetention = deps => require('../src/native/binding').getNative().createTaskHistoryRetention(deps);
 const { createChatHistoryService } = require('../src/session/chat-history-service/index');
@@ -568,4 +568,162 @@ test('a deletable history verdict removes the session and its history', async ()
   assert.deepEqual(f.calls, { deleted: 1, destroyed: 1 });
   assert.equal(f.data.has('s'), false);
   assert.equal(f.records.has('s'), true, 'session teardown owns record disposal, not this host');
+});
+
+// Independent frozen owner: never resolves the retired production module.
+// Kept in this existing npm test entry, with its existing test-tiers registration.
+test('native task lifecycle preserves frozen deletion ordering and failure boundaries', async () => {
+  const legacy = require('./helpers/frozen-batch30/task-lifecycle').createTaskLifecycleHost;
+  async function trace(create, mode) {
+    const log = [];
+    const record = { id: 's', dirId: 'd', taskBoundTaskId: 'old', taskState: { taskId: 'old' } };
+    const records = new Map([['s', record]]);
+    const state = { _currentTaskId: 'old' };
+    const task = { id: 'old', title: 'new', refs: [{ sessionId: 's', userMsgId: 'owned' }] };
+    const keep = { id: 'keep', refs: [{ sessionId: 's', userMsgId: 'joint' }] };
+    const board = { tasks: { old: task, keep } };
+    if (mode === 'shared-session') keep.chatSessionId = 's';
+    else keep.refs = [];
+    const host = create({ records, getBoard: () => board,
+      getShell: () => ({ stateTarget: () => ({}), purgeTasks: ids => log.push(['purgeTasks', ids]) }),
+      getState: () => state, getRunState: () => mode === 'background' ? 'background' : 'idle',
+      isSessionBusy: () => mode === 'busy',
+      getHistory: () => [{ id: 'owned', taskId: 'old' }, { id: 'unrelated', taskId: 'keep' }],
+      async dropHistoryMessages(id, ids, opts) {
+        log.push(['drop', id, ids, opts]);
+        if (mode === 'drop-failure') throw Object.assign(Error('disk'), { code: 'DISK' });
+      },
+      resetTaskState(id) { log.push(['reset', id]); record.taskState = {}; },
+      canDeleteHistory(id) {
+        log.push(['verdict', id]);
+        if (mode === 'boolean-false') return false;
+        if (mode === 'unknown') return undefined;
+        if (mode === 'referenced') return { ok: false, reason: 'referenced', tasks: [{ id: 'keep' }], taskIds: ['keep'] };
+        if (mode === 'shared') return { ok: false, reason: 'shared' };
+        return { ok: true };
+      },
+      async deleteHistory(id) { log.push(['delete', id]); if (mode === 'delete-failure') throw Error('delete disk'); },
+      async destroySession(r, d, opts) { log.push(['destroy', r === record, d, opts]); return mode === 'destroy-failure' ? { ok: false, reasons: ['dirty', 'unmerged'] } : { ok: true }; },
+      directories: new Map(), persist() { log.push(['persist']); if (mode === 'persist-failure') throw Error('persist disk'); },
+    });
+    let failure;
+    const promise = host.purgeTaskData(task, ['old'], { force: true });
+    assert.ok(promise instanceof Promise);
+    try { await promise; } catch (e) { failure = { message: e.message, code: e.code, reasons: e.reasons, tasks: e.tasks, taskIds: e.taskIds }; }
+    return { log, failure, record, state };
+  }
+  for (const mode of ['ok', 'background', 'busy', 'shared-session', 'drop-failure', 'boolean-false', 'unknown', 'referenced', 'shared', 'delete-failure', 'destroy-failure', 'persist-failure']) {
+    assert.deepEqual(await trace(createTaskLifecycleHost, mode), await trace(legacy, mode), mode);
+  }
+});
+
+test('native task lifecycle preserves frozen cleanup identity and synchronous title/idle hooks', async () => {
+  const legacy = require('./helpers/frozen-batch30/task-lifecycle').createTaskLifecycleHost;
+  async function trace(create, mode) {
+    const log = [];
+    const task = { id: 'old', dirId: 'd', title: 'renamed', worktreePath: '/synthetic/worktree', branch: 'multicc/s' };
+    const record = { id: 's', dirId: 'd', taskBoundTaskId: 'old', worktreePath: task.worktreePath, branch: task.branch };
+    const records = new Map(mode === 'unowned' ? [] : [['s', record]]);
+    if (mode === 'mismatch') record.workspaceOwnerSessionId = 'parent';
+    let active = false;
+    const host = create({ records, getBoard: () => ({ tasks: { old: task }, modules: {} }),
+      getShell: () => ({ stateTarget: () => ({}) }), getState: () => ({}), getRunState: () => 'idle',
+      isSessionBusy: () => active,
+      getHibernation: () => mode === 'unavailable' ? null : {
+        isLocked: id => { log.push(['locked', id]); return mode === 'locked'; },
+        async reclaimMergedWorkspace(id, t, remove, complete) {
+          log.push(['reclaim', id, t]);
+          return complete(await remove());
+        },
+      },
+      mutate(source, fn) { log.push(['mutate', source]); fn(records); },
+      workspaceBroadcast: (id, e) => log.push(['workspace', id, e]),
+      chatBroadcast: (id, e) => log.push(['chat', id, e]),
+    });
+    assert.equal(host.assertTaskIdle(task, ['old']), undefined);
+    assert.equal(host.syncTaskTitle(task), undefined);
+    const result = await host.withTaskWorktreeCleanup(task, async opts => {
+      log.push(['remove', opts.sessionId, opts.activeCheck?.()]);
+      active = true;
+      log.push(['active', opts.activeCheck?.()]);
+      return { ok: true };
+    }, value => { log.push(['complete', value]); return value; });
+    return { log, result, record };
+  }
+  for (const mode of ['owned', 'unowned', 'mismatch', 'locked', 'unavailable']) {
+    assert.deepEqual(await trace(createTaskLifecycleHost, mode), await trace(legacy, mode), mode);
+  }
+});
+
+test('native lifecycle Git preflight matches frozen proof and refusal semantics without real repositories', async () => {
+  const { createRequire } = require('node:module');
+  const { runInThisContext } = require('node:vm');
+  const frozenFile = path.join(__dirname, 'helpers/frozen-batch30/task-lifecycle.js');
+  const frozenSource = fs.readFileSync(frozenFile, 'utf8');
+  const binding = require('../src/native/binding');
+  async function trace(native, mode) {
+    const log = [];
+    const task = { id: 'old', dirId: 'd', worktreePath: '/synthetic/absent', branch: 'topic', refs: [] };
+    const safety = { ahead: 0, baseBranch: 'main', worktreeMissing: mode.startsWith('missing') };
+    if (mode === 'dirty-ahead') Object.assign(safety, { dirty: true, ahead: 2 });
+    if (mode === 'nan') safety.ahead = NaN;
+    if (mode === 'conflict') safety.conflict = true;
+    if (mode === 'no-base' || mode === 'mismatch-no-base') safety.baseBranch = '';
+    const git = {
+      async gitWorktreeMergeState(d, r) { log.push(['inspect', d, r]); return safety; },
+      async gitRun(p, args) {
+        log.push(['git', p, args]);
+        switch (args[0]) {
+          case 'for-each-ref':
+            if (mode === 'missing-io') throw Error('git io');
+            return mode === 'missing-planned' ? '' : 'refs/heads/topic';
+          case 'worktree': return mode === 'missing-checked-out' ? 'branch refs/heads/topic' : '';
+          case 'rev-list': return mode === 'missing-ahead' ? '2' : mode === 'missing-invalid' ? 'NaN' : '0';
+          case 'symbolic-ref': return mode.startsWith('mismatch') ? 'other' : 'topic';
+          case 'merge-base': if (mode === 'ancestor-failure' || mode === 'mismatch-ancestor-failure') throw Error('not ancestor'); return '';
+          default: throw Error('unexpected command');
+        }
+      },
+    };
+    let create;
+    if (native) create = binding.getNative().taskLifecycleApi({ git,
+      isOpenRunState: binding.classifyVocab.isOpenRunState, taskDirId: binding.taskBoardCore.taskDirId }).createTaskLifecycleHost;
+    else {
+      const mod = { exports: {} }, req = createRequire(frozenFile);
+      runInThisContext(`(function(require, module, exports) {\n${frozenSource}\n})`, { filename: frozenFile })(
+        name => name === '../../../src/native/binding' ? { gitService: git, classifyVocab: binding.classifyVocab, taskBoardCore: binding.taskBoardCore } : req(name), mod, mod.exports);
+      create = mod.exports.createTaskLifecycleHost;
+    }
+    const host = create({ records: new Map(), getBoard: () => ({ tasks: { old: task }, modules: {} }),
+      directories: new Map([['d', { id: 'd', path: '/synthetic/base' }]]) });
+    let failure;
+    try { await host.prepareTaskDelete(task, ['old']); }
+    catch (e) { failure = { message: e.message, code: e.code, reasons: e.reasons }; }
+    return { log, failure };
+  }
+  for (const mode of ['clean', 'dirty-ahead', 'nan', 'conflict', 'no-base', 'ancestor-failure', 'mismatch',
+    'mismatch-no-base', 'mismatch-ancestor-failure', 'missing-merged', 'missing-planned', 'missing-io',
+    'missing-checked-out', 'missing-ahead', 'missing-invalid']) {
+    assert.deepEqual(await trace(true, mode), await trace(false, mode), mode);
+  }
+});
+
+
+test('purging many non-dedicated sessions clears every task selection before persisting', async () => {
+  const task = { id: 'old', refs: [] };
+  const records = new Map();
+  for (let index = 0; index < 4096; index++) {
+    const id = 'shell-' + index;
+    records.set(id, { id, taskState: { taskId: task.id } });
+  }
+  const shell = { stateTarget: () => ({}), purgeTasks() {} };
+  let cleared = 0, persisted = 0;
+  const host = createTaskLifecycleHost({
+    records, getBoard: () => ({ tasks: { old: task } }), getShell: () => shell,
+    getHistory: () => [], getState: () => ({}), getRunState: () => 'idle',
+    resetTaskState(id) { delete records.get(id).taskState; cleared++; },
+    persist() { assert.equal(cleared, records.size); persisted++; },
+  });
+  await host.purgeTaskData(task, [task.id], { force: true });
+  assert.equal(persisted, 1);
 });

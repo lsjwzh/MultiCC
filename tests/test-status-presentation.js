@@ -708,12 +708,13 @@ test('no surface keeps a hand copy of either set', () => {
     assert.match(src, /isBusyStatus\(/, `${file} must ask the registry`);
   }
   // 服务端那个守卫读 vocab 的同一个函数。
-  for (const file of ['src/task-board/lifecycle-host.js']) {
-    const src = read(file);
-    assert.ok(src.includes("const { isOpenRunState } = require('../native/binding').classifyVocab"));
-    assert.match(src, /isOpenRunState\(/, `${file} must read the shared open-run list`);
-    assert.doesNotMatch(src, /'queued', 'running', 'waiting', 'background'/);
-  }
+  const src = read('native/addon/src/task_lifecycle.rs');
+  const ports = read('src/native/management-ports.js');
+  assert.match(ports, /expose\('taskLifecycleHost',[\s\S]*?taskLifecycleApi\(\{[^}]*isOpenRunState:\s*binding\.classifyVocab\.isOpenRunState/);
+  assert.match(src, /get\(c"isOpenRunState"\)/, 'native delete guard must read the shared open-run list');
+  assert.match(src, /open\(s,\s*id\)\?\s*\|\|\s*busy\(s,\s*id\)\?/, 'idle guard must protect open runs and busy sessions');
+  assert.doesNotMatch(src, /"queued",\s*"running",\s*"waiting",\s*"background"/);
+
 });
 
 test('the Air word column is the one source for every Air surface', () => {

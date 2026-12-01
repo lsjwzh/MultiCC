@@ -599,6 +599,8 @@ function probeAddon(file, node = process.execPath, timeoutMs = 15_000) {
       'sessionMetaValidate','sessionMetaPostNote','sessionMetaListNotes','sessionMetaAssessment',
       'memoFilePort','memoController','directoryModule','directoryLayoutStore','directoryEnsureSample',
       'systemHostFacts','systemHostOperation','relayHostOperation','commandcodeLoginStatus','codexLoginStatus',
+      'officialCliLoginApi','claudeAccountRefreshApi','detachedApi','sessionShareApi',
+      'taskLifecycleApi','taskGraphContextApi','taskShellOwnerApi','taskGraphRoutesApi','taskRoutesHostApi','doctorServiceApi',
       'loginTerminalDirectory','loginTerminalRecord','loginTerminalResult','cliAccountResponse',
       'unattendedRouteResult','unattendedRouteRequest','workspaceOverview','agentResourceOperation','tokenUsageOperation','scanHistoryResponse','turnLedgerOperation','turnLedgerTrust',
       'auxRunResponse','skillSyncResponse','taskStateStore','providerBalancePath','providerBalanceUrl',

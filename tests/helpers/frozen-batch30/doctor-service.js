@@ -4,9 +4,9 @@
 // is started on demand from a session that looks broken.
 
 const crypto = require('crypto');
-const { runToolLoop } = require('./llm-loop');
+const { runToolLoop } = require('../../../src/doctor/llm-loop');
 const os = require('os');
-const { createDoctorTools, redact } = require('./tools');
+const { createDoctorTools, redact } = require('../../../src/doctor/tools');
 
 const RUNS_MAX = 50;
 // 0 = unlimited. Hard problems need many rounds; the run is bounded by cancel instead.
@@ -72,7 +72,7 @@ function scrub(text) {
   }
 
   function pkgVersion() {
-    try { return require('../../package.json').version; } catch (_) { return '?'; }
+    try { return require('../../../package.json').version; } catch (_) { return '?'; }
   }
 
   // An issue is offered only for a finished run that did not fix the problem.
@@ -139,9 +139,9 @@ function scrub(text) {
 
 function createDoctorHost({ persistedSessions, loadChatHistory, cwdForSession, auxQueue, getAuxConfig, rootDir, dataDir }) {
   const path = require('node:path');
-  const { probeEnv, execShell } = require('../routes/ops-terminal');
-  const { createEnvironmentDoctor } = require('./environment');
-  const native = require('../native/binding').getNative();
+  const { probeEnv, execShell } = require('../../../src/routes/ops-terminal');
+  const { createEnvironmentDoctor } = require('../../../src/doctor/environment');
+  const native = require('../../../src/native/binding').getNative();
   const resolveTarget = () => native.doctorHttpTarget(auxQueue, getAuxConfig);
   const envDoctor = createEnvironmentDoctor({
     resolveTarget,

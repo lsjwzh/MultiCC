@@ -24,10 +24,10 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { createOfficialAccountStore } = require('../src/native/binding').officialAccounts;
-const { createCliLoginDetector } = require('../src/official-accounts-cli-login');
+const { createCliLoginDetector } = require('../src/native/binding').officialCliLogin;
 const { createCodexAccountRefreshSupervisor } = require('../src/native/binding').codexAccountsRefresh;
 const { createClaudeAccountCredentialService } = require('../src/native/binding').accountCredentials;
-const { createClaudeAccountRefreshSupervisor, createCliCredentialSlot, keychainServiceFor, jitteredIntervalMs, accountPhaseMs } = require('../src/claude-auth/accounts-refresh');
+const { createClaudeAccountRefreshSupervisor, createCliCredentialSlot, keychainServiceFor, jitteredIntervalMs, accountPhaseMs } = require('../src/native/binding').claudeAccountsRefresh;
 const { TOKEN_URL } = require('../src/native/binding').claudeOfficialOAuth;
 
 const MIN = 60 * 1000;
@@ -625,4 +625,168 @@ test('the periodic cadence is jittered inside its bound', () => {
     const value = jitteredIntervalMs(nominal, 0.15, i / 20);
     assert.ok(value >= nominal - 18_000 && value <= nominal + 18_000, `draw ${i} out of band: ${value}`);
   }
+});
+
+// Frozen supervisor control flow is independent of the new native owner. Both
+// worlds use synthetic credentials and an injected security runner only.
+const frozenAccountRefresh = require('./helpers/frozen-b30/claude-accounts-refresh');
+const nativeAccountRefresh = require('../src/native/binding').claudeAccountsRefresh;
+
+test('Rust account refresh helpers retain the frozen public contract', () => {
+  assert.deepEqual(Object.keys(nativeAccountRefresh).sort(), Object.keys(frozenAccountRefresh).sort());
+  for (const dir of ['/tmp/a', '/tmp/e\u0301', '/tmp/é', '']) {
+    assert.equal(nativeAccountRefresh.keychainServiceFor(dir), frozenAccountRefresh.keychainServiceFor(dir));
+  }
+  for (const id of ['a'.repeat(16), '账号', 42, undefined]) {
+    for (const window of [0, -1, 1, 90000, '120000', 1.9, Infinity, NaN]) {
+      assert.equal(nativeAccountRefresh.accountPhaseMs(id, window), frozenAccountRefresh.accountPhaseMs(id, window));
+    }
+  }
+  for (const interval of [0, 1000, 120000, '120000']) for (const ratio of [0, 0.15, 1]) {
+    for (const draw of [0, 0.5, 1, NaN]) {
+      assert.equal(nativeAccountRefresh.jitteredIntervalMs(interval, ratio, draw), frozenAccountRefresh.jitteredIntervalMs(interval, ratio, draw));
+    }
+  }
+  for (const USER of ['fixture', 'a.b_c-d', 'bad user', '测试']) {
+    assert.equal(nativeAccountRefresh.keychainAccount({ USER }), frozenAccountRefresh.keychainAccount({ USER }));
+  }
+  assert.equal(Object.isFrozen(nativeAccountRefresh.DEFAULT_SCOPES), true);
+  assert.throws(() => nativeAccountRefresh.createClaudeAccountRefreshSupervisor(), TypeError);
+});
+
+async function accountRefreshWorld(api, root, mode) {
+  const id = 'a'.repeat(16), clock = 1700000000000;
+  const home = path.join(root, 'claude', `${id}.home`);
+  const events = [], items = new Map();
+  let failWrite = mode === 'persist-failure';
+  let data = {
+    access_token: 'old-access', refresh_token: 'old-refresh',
+    expired: new Date(clock + MIN).toISOString(), scopes: ['custom-scope'], subscription_type: 'pro',
+  };
+  const rotated = { claudeAiOauth: { accessToken: 'new-access', refreshToken: 'new-refresh', expiresAt: clock + 3600000, scopes: ['new-scope'], subscriptionType: 'max' } };
+  const service = api.keychainServiceFor(home);
+  if (mode === 'leftover') items.set(service, JSON.stringify(rotated));
+  if (mode === 'older-leftover') items.set(service, JSON.stringify({ claudeAiOauth: { ...rotated.claudeAiOauth, expiresAt: clock } }));
+  if (mode === 'fresh') data.expired = new Date(clock + 3600000).toISOString();
+  if (mode === 'copy') data.source = 'cli-import';
+  if (mode === 'no-expiry') data.expired = 'invalid';
+  if (mode === 'needs-login') data.refresh_token = '';
+  // The orphan sweep recognizes a live account by its on-disk record.
+  fs.mkdirSync(path.dirname(home), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(path.dirname(home), id + '.json'), JSON.stringify(data), { mode: 0o600 });
+  const run = async (file, args, opts) => {
+    events.push(['run', file, args, opts]);
+    const key = args[args.indexOf('-s') + 1];
+    if (args[0] === 'find-generic-password') return { code: items.has(key) ? 0 : 44, stdout: items.get(key) || '' };
+    if (args[0] === 'delete-generic-password') { items.delete(key); return { code: 0 }; }
+    if (args[0] === '-i') {
+      if (mode === 'seed-failure') return { code: 1 };
+      const [, key, hex] = /-s "([^"]+)" -X "([0-9a-f]+)"/.exec(opts.input);
+      items.set(key, Buffer.from(hex, 'hex').toString());
+      return { code: 0 };
+    }
+    throw new Error('unexpected synthetic process');
+  };
+  const accounts = {
+    root, claudeHomeDir: () => home, readClaudeCredential: () => data,
+    listClaudeAccounts: () => [{ id, loggedIn: true }],
+    writeClaudeCredential: (key, value) => {
+      events.push(['persist', key, value]);
+      if (failWrite) { failWrite = false; throw new Error('synthetic disk failure'); }
+      data = { ...data, ...value };
+    },
+  };
+  const status = mode === 'parked' ? { parked: { failureClass: 'rejected' } }
+    : mode === 'cooldown' ? { retryAfter: clock + 5000 } : {};
+  const options = {
+    accounts, now: () => clock, platform: 'darwin', user: 'fixture', run,
+    minCheckGapMs: mode === 'staggered' ? 90000 : 0,
+    isEnabled: () => mode !== 'disabled',
+    logger: Object.fromEntries(['info', 'warn', 'error'].map(level => [level, (...a) => events.push([level, ...a])])),
+    makeRefresher: key => {
+      events.push(['factory', key]);
+      return { status: () => status, check: async reason => {
+        events.push(['check', reason]);
+        if (['rotated', 'persist-failure'].includes(mode)) items.set(service, JSON.stringify(rotated));
+        if (mode === 'moved-refresh') items.set(service, JSON.stringify({ claudeAiOauth: { accessToken: 'old-access', refreshToken: 'moved', expiresAt: clock + MIN } }));
+        if (mode === 'throw') throw new Error('synthetic CLI error');
+        return { outcome: 'deferred', detail: 'fixture', step: 'probe' };
+      } };
+    },
+  };
+  const supervisor = api.createClaudeAccountRefreshSupervisor(options);
+  // Construction fixes the factory even for accounts first refreshed later.
+  options.makeRefresher = () => { throw new Error('replacement factory was used'); };
+  assert.equal(Object.isFrozen(supervisor), true);
+  const first = supervisor.checkAll(mode === 'staggered' ? 'periodic' : 'manual');
+  assert.ok(first instanceof Promise);
+  const results = [await first];
+  if (mode === 'persist-failure') results.push(await supervisor.checkAccount(id));
+  const snapshot = supervisor.status(id);
+  const order = [];
+  const rejected = supervisor.exclusive(id, () => { order.push('reject'); throw new Error('lock failure'); });
+  const next = supervisor.exclusive(id, () => { order.push('next'); return 7; });
+  await assert.rejects(rejected, /lock failure/);
+  assert.equal(await next, 7);
+  supervisor.stop();
+  return { results, events, data, items: [...items], snapshot, order };
+}
+
+test('Rust supervisor matches frozen recovery, rollback, spacing and rejected-lock traces', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'b30-account-refresh-'));
+  try {
+    for (const mode of ['rotated', 'leftover', 'older-leftover', 'persist-failure', 'moved-refresh', 'throw', 'seed-failure', 'fresh', 'copy', 'no-expiry', 'needs-login', 'parked', 'cooldown', 'staggered', 'disabled']) {
+      const expected = await accountRefreshWorld(frozenAccountRefresh, root, mode);
+      const actual = await accountRefreshWorld(nativeAccountRefresh, root, mode);
+      assert.deepEqual(actual, expected, mode);
+      if (mode === 'persist-failure') {
+        assert.deepEqual(actual.results.map(rows => Array.isArray(rows) ? rows : rows.outcome), [[], 'recovered']);
+        assert.equal(actual.items.length, 0, 'failed adoption retained the slot for the next check');
+      }
+      if (mode === 'moved-refresh') assert.equal(actual.items.length, 1, 'the sole changed refresh token must survive');
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Rust slot preserves large stdin fallback, command failure and Promise shape', async () => {
+  async function world(api) {
+    const calls = [];
+    const slot = api.createCliCredentialSlot({ configDir: '/synthetic/slot', user: 'fixture', platform: 'darwin',
+      run: async (...args) => { calls.push(args); return { code: 1 }; } });
+    const pending = slot.write({ token: 'x'.repeat(5000) });
+    assert.ok(pending instanceof Promise);
+    const written = await pending;
+    const read = await slot.read();
+    const removed = await slot.remove();
+    return { calls, written, read, removed };
+  }
+  assert.deepEqual(await world(nativeAccountRefresh), await world(frozenAccountRefresh));
+});
+
+test('Rust supervisor preserves timer mount order, idempotent start and pending boot after stop', async () => {
+  async function world(api) {
+    const saved = { setInterval: global.setInterval, clearInterval: global.clearInterval, setTimeout: global.setTimeout };
+    const calls = [], callbacks = [];
+    let nextId = 0;
+    const timer = kind => (callback, ms) => {
+      const id = ++nextId;
+      calls.push([kind, id, ms]); callbacks.push(callback);
+      return { id, unref: () => calls.push(['unref', id]) };
+    };
+    global.setInterval = timer('interval');
+    global.setTimeout = timer('timeout');
+    global.clearInterval = handle => calls.push(['clear', handle.id]);
+    try {
+      const supervisor = api.createClaudeAccountRefreshSupervisor({ accounts: {}, user: 'fixture',
+        random: () => { calls.push(['random']); return 0.5; },
+        isEnabled: () => { calls.push(['enabled']); return false; },
+      });
+      assert.equal(supervisor.start(), undefined);
+      supervisor.start(); supervisor.stop(); supervisor.stop();
+      await callbacks[1](); // the original boot timeout intentionally survives stop
+      supervisor.start(); supervisor.stop();
+      return calls;
+    } finally { Object.assign(global, saved); }
+  }
+  assert.deepEqual(await world(nativeAccountRefresh), await world(frozenAccountRefresh));
 });

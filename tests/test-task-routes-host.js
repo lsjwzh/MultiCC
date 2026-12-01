@@ -13,7 +13,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { responseStatus } = require('../src/native/binding').taskPlanningRoutes;
 
-const { mountTaskRoutesHostRoute, HOST_PATH } = require('../src/routes/task-routes-host');
+const { mountTaskRoutesHostRoute, HOST_PATH } = require('../src/native/binding').taskRoutesHost;
 
 function fakeDeps(overrides = {}) {
   const calls = [];
@@ -262,4 +262,65 @@ test('dependencies are validated at mount time', () => {
     taskGraph: { buildHostGraph() {} },
   }), /dependency missing: attributionMode/);
   assert.equal(typeof deps, 'object');
+});
+
+const frozenHost = require('./helpers/frozen-batch30/task-routes-host');
+test('native composition matches frozen host values, effects and Promise failures', async () => {
+  const operations = ['planning-create', 'planning-update', 'planning-alias', 'planning-rename',
+    'planning-move', 'retention-preview', 'retention-delete', 'task-status', 'task-delete',
+    'task-relocate', 'task-chat-session', 'search-board', 'search-messages-scope',
+    'search-messages', 'mark-achieved-facts', 'mark-achieved-write', 'task-graph', 'attribution-mode'];
+  async function observe(api, body, change = () => {}) {
+    const { deps, calls } = fakeDeps();
+    change(deps);
+    const { app, routes } = createApp();
+    api.mountTaskRoutesHostRoute(app, { ...deps, isLocal: () => true });
+    const logs = [];
+    const original = console.error;
+    console.error = (...args) => logs.push(args);
+    try {
+      const res = await respond(routes.get(`POST ${api.HOST_PATH}`), body);
+      return { status: res.statusCode, body: res.body, calls, logs };
+    } finally { console.error = original; }
+  }
+  const nativeHost = { mountTaskRoutesHostRoute, HOST_PATH };
+  const compare = async (body, change) => assert.deepEqual(
+    await observe(nativeHost, body, change), await observe(frozenHost, body, change));
+  for (const op of operations) await compare({ op, taskId: 't1', sessionId: 's1', dirId: 'd1',
+    taskIds: ['t1'], query: 'needle', limit: 5, body: { title: 'next' } });
+  for (const body of [null, [], {}, { op: 3 }, { op: { toString: () => 'attribution-mode' } }]) await compare(body);
+  for (const code of ['task_not_found', 'revision_conflict', 'persistence_failed']) {
+    for (const status of [responseStatus(code), 423]) await compare({ op: 'planning-update' }, d => {
+      d.ports.planningUpdate = async (_ctx, res) => { await Promise.resolve(); res.status(status).json({ error: code }); };
+    });
+  }
+  await compare({ op: 'search-messages' }, d => { d.search.findMessages = () => Promise.reject(new Error('closed')); });
+  // A rejected write Promise escapes the synchronous writer catch, as before.
+  await compare({ op: 'mark-achieved-write' }, d => { d.taskGoal.write = () => Promise.reject(new Error('write rejected')); });
+  await compare({ op: 'mark-achieved-write' }, d => { d.taskGoal.write = () => { throw Object.assign(new Error('conflict'), { status: 409, code: 'conflict' }); }; });
+  await compare({ op: 'task-delete' }, d => { delete d.ports.delete; });
+  await compare({ op: 'task-delete' }, d => { d.ports.delete = async (_ctx, res) => { res.status(202).end(); }; });
+});
+
+test('task routes keep the selected operation through await and preserve sparse retention arrays', async () => {
+  for (const api of [frozenHost, { mountTaskRoutesHostRoute, HOST_PATH }]) {
+    const { deps } = fakeDeps();
+    const { app, routes } = createApp();
+    const body = { op: 'retention-preview' };
+    deps.ports.retentionPreview = async (_ctx, res) => {
+      await Promise.resolve();
+      body.op = 'task-delete';
+      const tasks = new Array(3);
+      tasks[1] = { id: 'old', title: 'Old task', lastInteractionAt: 123 };
+      res.json({ ok: true, tasks });
+    };
+    api.mountTaskRoutesHostRoute(app, { ...deps, isLocal: () => true });
+    const handler = routes.get(`POST ${api.HOST_PATH}`);
+    const response = await respond(handler, body);
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(response.body.value.entries, [, { id: 'old', title: 'Old task', at: 123 }, ,]);
+    assert.deepEqual(response.body.value.idOrder, [, 'old', ,]);
+    const unavailable = await respond(handler, { op: 'search-messages', get kinds() { throw new Error('unavailable'); } });
+    assert.deepEqual(unavailable.body.value, { reply: { status: 503, body: { error: 'message_search_unavailable' } } });
+  }
 });

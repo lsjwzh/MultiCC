@@ -6,13 +6,13 @@ const test = require('node:test');
 const {
   createTaskGraphRoutes,
   assertTaskGraphDeps,
-} = require('../src/routes/task-graph');
+} = require('../src/native/binding').taskGraphRoutes;
 
 // ── 测试夹具 ─────────────────────────────────────────────────────────────
 
 // GET /api/task-graph is answered by the Rust front door (dirId decoding,
 // `dirId=` meaning all, `meta.durationMs` placement in
-// native/gateway/src/app/task_routes.rs). Node keeps the aggregation, which the
+// native/gateway/src/app/task_routes.rs). The native addon owns the aggregation, which the
 // front door calls as the `task-graph` host operation (buildHostGraph).
 function invoke(routes, query = {}) {
   const result = routes.buildHostGraph(query.dirId);
@@ -205,7 +205,7 @@ test('empty stores render an empty but valid graph', () => {
   assert.equal(response.body.meta.nodeCount, 0);
   assert.equal(response.body.meta.taskCount, 0);
   // `meta.durationMs` 是前门对这次聚合的计时，插在 meta 末尾 —— 由
-  // native/gateway/src/app/task_routes.rs 写入，Node 聚合不带它。
+  // native/gateway/src/app/task_routes.rs 写入，原生聚合不带它。
   assert.equal('durationMs' in response.body.meta, false);
 });
 
@@ -218,4 +218,86 @@ test('build failures are sanitized without leaking internals', () => {
   assert.equal(response.statusCode, 500);
   assert.doesNotMatch(JSON.stringify(response.body), /alice|secret|\.ssh/);
   assert.ok(response.body.error);
+});
+
+// Independent pre-migration implementation, including independently frozen
+// taskDirId/public-safety owners. Existing npm test entry runs these comparisons.
+const frozenGraph = require('./helpers/frozen-batch30/task-graph');
+
+test('native aggregation preserves frozen bytes, callback order and read-only inputs', () => {
+  function run(create, size, filter) {
+    const events = [];
+    const board = { tasks: {}, modules: { m: { dirId: 'd1', source: 'classify' } },
+      taskGroups: { g: { id: 'g', rootTaskId: 't0', taskIds: ['t0', 't1', 't2'] } }, deletedTaskIds: ['t2'] };
+    const state = { tasks: [], shells: [{ id: 'sh', dirId: 'd1', sourceSessionId: 'src' }],
+      links: [{ taskId: 't0', shellId: 'sh' }], relations: [] };
+    for (let i = 0; i < size; i++) {
+      const id = 't' + i;
+      board.tasks[id] = { title: ' x😀 '.repeat(100), dirId: i % 2 ? 'd2' : 'd1',
+        moduleId: i % 3 ? undefined : 'm', chatSessionId: 'c' + i, refs: [], updatedAt: i };
+      state.tasks.push({ id, title: '', ready: i % 2 === 0, parentTaskId: 't0',
+        forkedFromTaskId: 't1', separatedFromTaskId: 't2', createdAt: String(i) });
+      state.relations.push({ fromTaskId: id, toTaskId: 't1', kind: 'group' });
+    }
+    const before = JSON.stringify([board, state]);
+    const deps = {
+      getBoard() { events.push(['board', this === deps]); return board; },
+      taskGraphData() { events.push(['state', this === deps]); return state; },
+      getRecord(id) { events.push(['record', id, this === deps]); return { label: '会话', taskState: { goal: '目标', phase: '执行', classifyState: 'P' } }; },
+      directories: { get(id) { events.push(['dir', id, this === deps.directories]); return { name: '项目' }; } },
+      now() { throw Error('aggregation must not read the clock'); },
+    };
+    const api = create(deps);
+    assert.ok(Object.isFrozen(api));
+    const result = api.buildTaskGraph(filter);
+    assert.equal(typeof result.then, 'undefined');
+    assert.equal(JSON.stringify([board, state]), before);
+    return { bytes: JSON.stringify(result), events };
+  }
+  for (const size of [0, 4, 805]) for (const filter of [undefined, '', 'all', 'd1', 'missing']) {
+    assert.deepEqual(run(createTaskGraphRoutes, size, filter), run(frozenGraph.createTaskGraphRoutes, size, filter));
+  }
+});
+
+test('native graph preserves live dependency replacement and thrown-value identity', () => {
+  function run(create) {
+    const deps = { getBoard: () => ({}), taskGraphData: () => ({}), getRecord: () => null,
+      directories: new Map(), now: () => 0 };
+    const api = create(deps);
+    const outputs = [];
+    for (const thrown of [new Error('/Users/alice/.ssh/token=secret'), { message: 4 }, null, 'failure']) {
+      deps.getBoard = () => { throw thrown; };
+      let caught = false;
+      try { api.buildTaskGraph(); } catch (error) { caught = true; assert.equal(error, thrown); }
+      assert.ok(caught);
+      outputs.push(api.buildHostGraph());
+    }
+    deps.getBoard = () => ({});
+    outputs.push(api.buildHostGraph());
+    return outputs;
+  }
+  assert.deepEqual(run(createTaskGraphRoutes), run(frozenGraph.createTaskGraphRoutes));
+});
+
+test('graph visits shells appended by record lookup and accepts BigInt archive timestamps', () => {
+  function run(create) {
+    const shells = [{ id: 'one', sourceSessionId: 'a', archivedAt: 0n }];
+    const deps = {
+      getBoard: () => ({ tasks: { task: {} } }),
+      taskGraphData: () => ({
+        shells,
+        links: ['one', 'two'].map(shellId => ({ taskId: 'task', shellId })),
+      }),
+      getRecord(id) {
+        if (id === 'a') shells.push({ id: 'two', sourceSessionId: 'b', archivedAt: 1n });
+        return null;
+      },
+      directories: new Map(),
+      now: () => 0,
+    };
+    return create(deps).buildTaskGraph().nodes.filter(n => n.kind === 'shell').map(n => [n.id, n.archived]);
+  }
+  const expected = [['one', false], ['two', true]];
+  assert.deepEqual(run(frozenGraph.createTaskGraphRoutes), expected);
+  assert.deepEqual(run(createTaskGraphRoutes), expected);
 });

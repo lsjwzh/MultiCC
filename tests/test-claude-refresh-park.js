@@ -21,7 +21,7 @@ const {
 } = require('../src/native/binding').claudeOAuthRefresh;
 const { createRefreshHealthStore } = require('../src/native/binding').refreshHealth;
 const { createOfficialAccountStore } = require('../src/native/binding').officialAccounts;
-const { createClaudeAccountRefreshSupervisor } = require('../src/claude-auth/accounts-refresh');
+const { createClaudeAccountRefreshSupervisor } = require('../src/native/binding').claudeAccountsRefresh;
 
 const T0 = 1_700_000_000_000;
 const MIN = 60_000;
@@ -45,6 +45,7 @@ function fixture({ stored = credential(), stderr = 'some transient error', healt
   let clock = T0;
   const logs = [];
   const refresher = createClaudeOAuthRefresher({
+    isEnabled: () => true,
     platform: 'linux',
     claudeBin: '/fake/claude',
     logger: {

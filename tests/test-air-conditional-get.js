@@ -40,7 +40,7 @@ test('/api/air 的校验器由正文派生：内容没变 ETag 就一样，变�
 test('/api/air 不把迁移的内部 task 全表随正文发出去', async () => {
   const marker = 'MARKER_TASK_BODY';
   // 宿主为了省掉第二遍全表扫描，会把迁移读到的 task 全表跟着结果带回来
-  // （src/task-shell/host.js）。这份内部载荷一旦进了快照，每轮正文会从 0.74MB
+  // （native/addon/src/task_shell_owner.rs）。这份内部载荷一旦进了快照，每轮正文会从 0.74MB
   // 涨到 5.5MB —— 客户端只用 migration.errors，不该付这份钱。
   const air = mountAir({
     admission: { snapshot: () => ({ workspaces: [], leases: [], budgets: {} }), capacityReason: () => null },

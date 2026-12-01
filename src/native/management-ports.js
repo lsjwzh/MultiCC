@@ -4,6 +4,137 @@
 // exported its API. Each native owner keeps the state for its mounted runtime.
 function installManagementPorts(binding, expose) {
   const native = binding.getNative;
+  // Existing tool filesystem/process IO and HTTP streaming loop remain ports.
+  // Remove these adapters when tools, environment and HTTP loop migrate; run
+  // admission, state, snapshot sequencing, cancellation and issue policy are Rust.
+  expose('doctorService', () => native().doctorServiceApi({
+    process, homedir: require('node:os').homedir, join: require('node:path').join,
+    randomBytes: require('node:crypto').randomBytes,
+    createTools: require('../doctor/tools').createDoctorTools,
+    redact: require('../doctor/tools').redact, loop: require('../doctor/llm-loop').runToolLoop,
+    createEnvironment: require('../doctor/environment').createEnvironmentDoctor,
+    httpTarget: native().doctorHttpTarget,
+    probe: () => {
+      const { probeEnv, execShell } = require('../routes/ops-terminal');
+      return probeEnv(execShell, process.platform);
+    },
+    version: () => { try { return require('../../package.json').version; } catch (_) { return '?'; } },
+  }));
+  // Express registration and caller-owned live callbacks remain ports until their
+  // owners migrate. Dispatch, response capture and error policy are native.
+  expose('taskRoutesHost', () => native().taskRoutesHostApi({
+    isLocal: binding.requestLocality.isLocalRequest,
+    responseStatus: binding.taskPlanningRoutes.responseStatus,
+  }));
+  // Lazy native-owner wiring only. Caller-owned live store callbacks remain
+  // ports until their stores migrate; aggregation and error policy are Rust.
+  expose('taskGraphRoutes', () => native().taskGraphRoutesApi({
+    taskDirId: binding.taskBoardCore.taskDirId,
+    sanitizePublicText: binding.getPublicSafety().sanitizePublicText,
+  }));
+  // Existing runtime/attribution owners are injected during migration. Node only
+  // loads those modules and supplies process/timer handles; remove these ports
+  // when their process/event-loop owners move to Rust. Host policy is native.
+  expose('taskShellHost', () => {
+    const shell = binding.taskShellPorts;
+    const runtime = require('../task-shell/runtime');
+    return native().taskShellOwnerApi({
+      createRuntime: runtime.createTaskShellRuntime, failure: runtime.failure, cleanError: runtime.cleanError,
+      createStore: shell.store.createTaskShellStore, createCandidates: binding.createCandidateStore,
+      createWorkspace: shell.workspace.createShellWorkspaceHost,
+      createTransfer: shell.transfer.createSeparationTransfer,
+      createSettings: binding.taskDomainHost.createAttributionSettingsFromEnv,
+      createOperations: require('../task-shell/task-operations').createTaskOperations,
+      createDecisions: require('../task-shell/attribution-decisions').createAttributionDecisions,
+      snapshotHistory: binding.taskShellContext.snapshotHistory,
+      taskDirId: binding.taskBoardCore.taskDirId, resolveTask: binding.taskBoardCore.resolveTask,
+      taskDomainAsync: binding.taskDomainHost.taskDomainAsync,
+      isTerminalLetter: binding.classifyVocab.isTerminalLetter,
+      rollback: binding.gitService.gitWorktreeRollbackCreate,
+      execFile: require('node:util').promisify(require('node:child_process').execFile),
+      uuid: require('node:crypto').randomUUID,
+      collectIndex: shell.index.collectTaskIndex,
+      clearHistory: shell.history.clearShellHistory, historyPage: shell.history.shellHistoryPage,
+      watchHistory: shell.history.watchShellHistory,
+      createArtifactsMemo: shell.artifacts.createArtifactsMemo,
+      collectArtifacts: shell.artifacts.collectTaskArtifacts, artifactFileExists: shell.artifacts.artifactFileExists,
+      listDocs: () => binding.docsRegistry.list(),
+      isLocal: binding.requestLocality.isLocalRequest,
+      setTimeout, clearTimeout, setInterval, clearInterval,
+    });
+  });
+  // Only lazy native-owner wiring remains here. Live store/read callbacks are
+  // supplied by the caller until those stores migrate; graph policy is Rust.
+  expose('taskGraphContext', () => native().taskGraphContextApi({
+    hash: binding.taskShellContext.hash, estimateTokens: binding.taskShellContext.estimateTokens,
+    relevance: binding.getContextSelection().relevance, selectContext: binding.getContextSelection().selectContext,
+    rank: native().rankTaskContextCandidates, relatedTaskGroup: binding.taskBoardCore.relatedTaskGroup,
+  }));
+  // Live session stores, queued history writes and hibernation locks remain host
+  // ports until their owners migrate. Rust owns all lifecycle decisions and async
+  // sequencing; the existing native Git service keeps process IO asynchronous.
+  expose('taskLifecycleHost', () => native().taskLifecycleApi({
+    git: binding.gitService,
+    isOpenRunState: binding.classifyVocab.isOpenRunState,
+    taskDirId: binding.taskBoardCore.taskDirId,
+  }));
+  // Node ports preserve injected filesystem errors, shared child stdio descriptors
+  // and ChildProcess event delivery. Retire with the injectable process/fs API.
+  expose('detached', () => native().detachedApi({
+    fs: require('node:fs'), path: require('node:path'), process, crypto: require('node:crypto'),
+    homedir: require('node:os').homedir, spawn: require('node:child_process').spawn,
+    kill: process.kill.bind(process),
+    defaultRoot: binding.appPaths.createPaths({ dataDir: process.env.MULTICC_DATA_DIR }).detachedDir,
+  }));
+
+  // Host URL/String semantics and native durable-writer ABI are preserved. No Node
+  // share business logic remains; these ports retire with the synchronous host API.
+  binding.createSessionShareStore = function createSessionShareStore({ dataDir = process.env.MULTICC_DATA_DIR } = {}) {
+    return native().sessionShareApi({
+      file: binding.appPaths.createPaths({ dataDir }).sharesFile,
+      write: binding.runtimeSecurity.atomicWriteJson,
+      equal: binding.authSecurity.timingSafeEqualText,
+      crypto: require('node:crypto'),
+    });
+  };
+  expose('share', () => binding.createSessionShareStore());
+  // Child-process streams and injected runners remain Node ports; remove this
+  // adapter when the CLI process owner migrates. Rust owns slot commands,
+  // credential adoption, scheduling, locking and failure handling. fs.promises
+  // keeps directory scans off the event loop; security writes use the existing
+  // native runtimeSecurity owner (including its synchronous persistence contract).
+  expose('claudeAccountsRefresh', () => native().claudeAccountRefreshApi({
+    process, path: require('node:path'), fs: require('node:fs').promises,
+    username: () => require('node:os').userInfo().username,
+    now: Date.now, random: Math.random,
+    security: binding.runtimeSecurity,
+    parseCredentials: binding.claudeCliUsage.parseCredentials,
+    isCliCopy: binding.officialAccounts.isCliCopy,
+    planExpired: binding.planClaudeExpiredRefresh,
+    createRefresher: binding.claudeOAuthRefresh.createClaudeOAuthRefresher,
+    maxProbes: binding.claudeOAuthRefresh.DEFAULT_MAX_PROBES_PER_WINDOW,
+    run(file, args, { timeoutMs, cwd, env, input } = {}) {
+      return new Promise(resolve => {
+        const child = require('node:child_process').execFile(file, args, {
+          cwd, env, timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, windowsHide: true,
+        }, (error, stdout, stderr) => resolve({
+          code: error ? (Number.isInteger(error.code) ? error.code : 1) : 0,
+          stdout: String(stdout || ''), stderr: String(stderr || ''),
+          timedOut: !!(error && error.killed), error: error ? error.message : null,
+        }));
+        if (input != null && child.stdin) child.stdin.end(input);
+      });
+    },
+  }));
+  // Node supplies its platform path rules, descriptor/URL reads and existing
+  // profile transport. Rust owns the reminder state and account matching.
+  expose('officialCliLogin', () => native().officialCliLoginApi({
+    process, path: require('node:path'), homedir: require('node:os').homedir,
+    readFile: file => require('node:fs').readFileSync(file, 'utf8'),
+    fetch: binding.outbound.outboundFetch,
+    readClaude: () => binding.claudeCliUsage.readCliCredentials(),
+    get fetchProfile() { return binding.claudeOfficialOAuth.fetchProfile; },
+  }));
   const captured = family => native().capturedRoutesApi({
     addon: native(),
     crypto: require('node:crypto'),

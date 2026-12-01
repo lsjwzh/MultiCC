@@ -35,7 +35,25 @@
 // 这不是一条公开 API：前门只在内部端口上以回环身份调用它。`isLocalRequest`
 // 拒绝任何转发自真实远端客户端的请求。
 
-const { responseStatus } = require('../native/binding').taskPlanningRoutes;
+// Frozen status ladder: the oracle must not derive outcomes from the new owner.
+const planningStatus = {
+  "defaultStatus": 400,
+  "codes": {
+    "task_not_found": 404,
+    "persistence_failed": 500,
+    "revision_conflict": 409,
+    "task_not_planned": 409,
+    "task_archived": 409,
+    "task_deleting": 409,
+    "task_exists": 409,
+    "move_anchor_not_found": 409,
+    "invalid_move_anchor_order": 409,
+    "invalid_move_anchor": 409,
+    "record_type_immutable": 409
+  }
+};
+const responseStatus = code => typeof code === 'string' && Object.hasOwn(planningStatus.codes, code)
+  ? planningStatus.codes[code] : planningStatus.defaultStatus;
 
 const HOST_PATH = '/api/__host/task-routes';
 
@@ -227,7 +245,7 @@ function mountTaskRoutesHostRoute(app, options = {}) {
     throw new TypeError('[task-routes-host] Express-compatible app is required');
   }
   const deps = assertDependencies(options);
-  const isLocal = options.isLocal || require('../native/binding').requestLocality.isLocalRequest;
+  const isLocal = options.isLocal || require('../../../src/native/binding').requestLocality.isLocalRequest;
 
   app.post(HOST_PATH, (req, res) => {
     // 只认回环。前门转发到内网端口时写的是真实对端地址，远端客户端在这里就被挡住。

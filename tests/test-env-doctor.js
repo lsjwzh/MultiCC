@@ -13,7 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { runToolLoop } = require('../src/doctor/llm-loop');
 const { createEnvironmentDoctor, checkArgv, inspectPath, normalizeReport, SYSTEM_PROMPT } = require('../src/doctor/environment');
-const { createDoctorHost } = require('../src/doctor/service');
+const { createDoctorHost } = require('../src/native/binding').doctorService;
 
 const PLAIN_ACCOUNT = { user: 'multicc', uid: 996, sudo: false };
 const ROOT_ACCOUNT = { user: 'root', uid: 0, sudo: false };

@@ -1,27 +1,28 @@
+// Frozen batch 30 host oracle; test-only.
 'use strict';
 
 const { execFile } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { promisify } = require('node:util');
 const execFileAsync = promisify(execFile);
-const { createTaskShellStore } = require('../native/binding').taskShellPorts.store;
-const { createTaskShellRuntime, failure, cleanError } = require('./runtime');
-const { getNative } = require('../native/binding');
-const { createArtifactsMemo, collectTaskArtifacts, artifactFileExists } = require('../native/binding').taskShellPorts.artifacts;
-const { clearShellHistory, shellHistoryPage, watchShellHistory } = require('../native/binding').taskShellPorts.history;
-const { createAttributionSettingsFromEnv } = require('../native/binding').taskDomainHost;
-const { isTerminalLetter } = require('../native/binding').classifyVocab;
+const { createTaskShellStore } = require('../../src/native/binding').taskShellPorts.store;
+const { createTaskShellRuntime, failure, cleanError } = require('../../src/task-shell/runtime');
+const { getNative } = require('../../src/native/binding');
+const { createArtifactsMemo, collectTaskArtifacts, artifactFileExists } = require('../../src/native/binding').taskShellPorts.artifacts;
+const { clearShellHistory, shellHistoryPage, watchShellHistory } = require('../../src/native/binding').taskShellPorts.history;
+const { createAttributionSettingsFromEnv } = require('../../src/native/binding').taskDomainHost;
+const { isTerminalLetter } = require('../../src/native/binding').classifyVocab;
 
 function createTaskShellHost(deps) {
   let runtime, store, candidates, transfer;
   // Built on first use: the transfer needs the same durable record map the rest
   // of the host writes through, which is only reachable after composition.
-  const separationTransfer = () => (transfer = transfer || require('../native/binding').taskShellPorts.transfer.createSeparationTransfer({
+  const separationTransfer = () => (transfer = transfer || require('../../src/native/binding').taskShellPorts.transfer.createSeparationTransfer({
     records: deps.records, directories: deps.directories,
     persistence: { mutate: (source, fn) => deps.persistRecords(source, fn) },
     log: deps.log || console,
   }));
-  const workspace = require('../native/binding').taskShellPorts.workspace.createShellWorkspaceHost(deps);
+  const workspace = require('../../src/native/binding').taskShellPorts.workspace.createShellWorkspaceHost(deps);
   // Automatic attribution (P2) is a host policy switch, not a per-call flag:
   // it lives with the other host settings so a restart can neither widen nor
   // narrow it by accident. The host owns it because it is the only layer that
@@ -71,16 +72,16 @@ function createTaskShellHost(deps) {
     return store;
   }
   const snapshotTaskHistory = deps.snapshotTaskHistory || ((sessionId, taskId, activeTurnId = null) =>
-    require('../native/binding').taskShellContext.snapshotHistory(taskId, deps.loadHistory(sessionId), { activeTurnId }));
+    require('../../src/native/binding').taskShellContext.snapshotHistory(taskId, deps.loadHistory(sessionId), { activeTurnId }));
   function getRuntime() {
     if (runtime) return runtime;
     ensureStore();
-    candidates = require('../native/binding').createCandidateStore(store);
+    candidates = require('../../src/native/binding').createCandidateStore(store);
     runtime = createTaskShellRuntime({
       store,
       taskShortCode: deps.taskShortCode,
       getDirectory: id => deps.directories?.get(id),
-      taskDirectory: task => require('../native/binding').taskBoardCore.taskDirId(deps.getTaskBoard().getBoard(), task),
+      taskDirectory: task => require('../../src/native/binding').taskBoardCore.taskDirId(deps.getTaskBoard().getBoard(), task),
       validateTaskRuntime: (dirId, config) => deps.createSessionRecord({ ...config, dir: deps.directories.get(dirId), kind: 'chat', validateOnly: true }),
       unifiedAdmission: true,
       taskFirst: true, defaultTaskRuntime: deps.defaultTaskRuntime,
@@ -149,7 +150,7 @@ function createTaskShellHost(deps) {
       deletedAmong: async ids => {
         const board = deps.getTaskBoard?.()?.getBoard?.();
         if (!board) return null;
-        return require('../native/binding').taskDomainHost.taskDomainAsync({ op: 'deletedAmong', board, ids });
+        return require('../../src/native/binding').taskDomainHost.taskDomainAsync({ op: 'deletedAmong', board, ids });
       },
       isTaskLifecycleBusy: id => deps.getTaskBoard?.()?.isTaskLifecycleBusy?.(id),
       prepareExecution: workspace.prepareExecution, captureForkBaseline: workspace.captureForkBaseline,
@@ -163,7 +164,7 @@ function createTaskShellHost(deps) {
         if ((deps.loadHistory?.(sessionId) || []).length) return { ok: false, code: 'has_history' };
         const dir = deps.directories.get(record.dirId);
         if (record.worktreePath && record.branch && dir) {
-          await require('../native/binding').gitService.gitWorktreeRollbackCreate(dir.path, record.worktreePath, record.branch, { sessionId });
+          await require('../../src/native/binding').gitService.gitWorktreeRollbackCreate(dir.path, record.worktreePath, record.branch, { sessionId });
         }
         deps.persistRecords('task-shell.independent-cancel', map => map.delete(sessionId));
         deps.resetChatState?.(sessionId);
@@ -301,7 +302,7 @@ function createTaskShellHost(deps) {
     const tasks = runtime.listTasks().filter(task => scope.sessionIds.includes(task.sessionId));
     const shell = store.get('shell', id) || {};
     const currentTarget = shell.currentTaskId || shell.defaultTaskId || null;
-    return require('../native/binding').taskShellPorts.index.collectTaskIndex(scope, deps.displayHistory || deps.loadHistory, deps.getChatState, {
+    return require('../../src/native/binding').taskShellPorts.index.collectTaskIndex(scope, deps.displayHistory || deps.loadHistory, deps.getChatState, {
       tasks,
       codeFor: deps.taskShortCode,
       isTarget: taskId => currentTarget === taskId,
@@ -322,7 +323,7 @@ function createTaskShellHost(deps) {
   function taskOperations() {
     if (taskOperationsRuntime) return taskOperationsRuntime;
     const runtime = getRuntime();
-    taskOperationsRuntime = require('./task-operations').createTaskOperations({
+    taskOperationsRuntime = require('../../src/task-shell/task-operations').createTaskOperations({
       store,
       revisionOf: scope => taskIndex(scope.shellId).scopeRevision,
       readCurrentTurn: async id => currentTurn(id, (await readPending(id)) ?? null),
@@ -362,7 +363,7 @@ function createTaskShellHost(deps) {
   function attributionDecisions() {
     if (attributionDecisionsRuntime) return attributionDecisionsRuntime;
     ensureStore();
-    attributionDecisionsRuntime = require('./attribution-decisions').createAttributionDecisions({
+    attributionDecisionsRuntime = require('../../src/task-shell/attribution-decisions').createAttributionDecisions({
       store,
       operations: taskOperations(),
       scopeOf: shellId => getRuntime().chatScope(shellId),
@@ -405,7 +406,7 @@ function createTaskShellHost(deps) {
         relations: () => getRuntime().relations,
         independent: () => getRuntime().independent,
         artifacts: createArtifactsMemo(async id =>
-          collectTaskArtifacts(await getRuntime().taskEntry(id), require('../native/binding').docsRegistry.list(), artifactFileExists)),
+          collectTaskArtifacts(await getRuntime().taskEntry(id), require('../../src/native/binding').docsRegistry.list(), artifactFileExists)),
         history: (id, options) => shellHistoryPage(getRuntime().chatScope(id),
           deps.displayHistory || deps.loadHistory, deps.getChatState, { ...options, overlay: taskOperations().overlay.apply }) });
       // 独立继续的等待队列由服务端推进：重启后恢复，不依赖页面开着。
@@ -448,7 +449,7 @@ function createTaskShellHost(deps) {
     guardAdmission: (id, text, options = {}) => {
       const board = deps.getTaskBoard?.()?.getBoard?.();
       for (const taskId of [options.taskId, deps.records.get(id)?.taskBoundTaskId].filter(Boolean)) {
-        const task = board && require('../native/binding').taskBoardCore.resolveTask(board, taskId);
+        const task = board && require('../../src/native/binding').taskBoardCore.resolveTask(board, taskId);
         const code = board?.deletedTaskIds?.includes(taskId) ? 'task_deleted' : task?.deleting ? 'task_deleting'
           : task?.status === 'archived' ? 'task_archived' : deps.getTaskBoard?.()?.isTaskLifecycleBusy?.(taskId) ? 'task_busy' : null;
         if (code) return { ok: false, code };
@@ -523,7 +524,7 @@ const HOST_PATH = '/api/__host/task-shell';
 function mountTaskShellHostRoute(app, options = {}) {
   if (!app || typeof app.post !== 'function') throw new TypeError('[task-shell-host] Express-compatible app is required');
   if (typeof options.getRuntime !== 'function') throw new TypeError('[task-shell-host] dependency missing: getRuntime');
-  const isLocal = options.isLocal || require('../native/binding').requestLocality.isLocalRequest;
+  const isLocal = options.isLocal || require('../../src/native/binding').requestLocality.isLocalRequest;
   app.post(HOST_PATH, (req, res) => {
     if (!isLocal(req)) return res.status(404).json({ error: 'not found' });
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};

@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const test = require('node:test');
-const { createDetached, DONE_MARKER } = require('../src/detached');
+const { createDetached, DONE_MARKER } = require('../src/native/binding').detached;
 
 function fixture(t) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-detached-data-'));
@@ -121,4 +121,83 @@ test('an async spawn error on the detached child never crashes the server', t =>
     code: 'ENOENT', errno: -2, syscall: 'spawn /bin/sh', path: '/bin/sh',
   })), 'the recorded error must be consumed, not thrown as unhandled');
   assert.equal(job.id, 'd_spawn_fail');
+});
+
+// Independent batch-30 oracle. Only its binding import was relocated; its
+// decisions and shell wrapper are frozen at the pre-migration source.
+const frozenDetached = require('./helpers/frozen-b30/detached');
+test('native detached owner matches frozen recovery, failure and process-port behavior', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-detached-diff-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  function run(create) {
+    fs.rmSync(root, { recursive: true, force: true });
+    const events = [];
+    let failure = '';
+    const portFs = Object.create(fs);
+    portFs.openSync = (...args) => {
+      events.push(['open', ...args]);
+      if (failure === 'open' && args[1] === 'a') throw new Error('log open failed');
+      return fs.openSync(...args);
+    };
+    portFs.writeFileSync = (...args) => {
+      if (failure === 'write') throw new Error('meta write failed');
+      return fs.writeFileSync(...args);
+    };
+    portFs.closeSync = fd => { events.push(['close']); return fs.closeSync(fd); };
+    const adapter = create({ baseDir: root, fsImpl: portFs, now: () => 123,
+      isProcessAlive: pid => pid === 43210,
+      killImpl(pid, signal) { events.push(['kill', pid, signal]); if (pid < 0) throw new Error('group gone'); },
+      spawnImpl(command, args, options) {
+        events.push(['spawn', command, args, { ...options, env: '<env>', stdio: ['ignore', '<fd>', '<fd>'] }]);
+        if (failure === 'spawn') throw new Error('spawn failed');
+        return { pid: 43210, unref() { events.push(['unref']); }, on(event, fn) {
+          events.push(['on', event]); assert.equal(typeof fn, 'function');
+        } };
+      },
+    });
+    const results = [];
+    function capture(fn) {
+      try { const value = fn(); assert.ok(!(value instanceof Promise)); results.push(value); }
+      catch (e) { results.push({ error: e.message, code: e.code, statusCode: e.statusCode }); }
+    }
+    capture(() => Object.isFrozen(adapter));
+    capture(() => Object.keys(adapter));
+    capture(() => adapter.jobPaths('../bad'));
+    capture(() => adapter.launch({ id: 'd_empty1', command: '  ' }));
+    capture(() => adapter.cancel('d_absent'));
+    capture(() => adapter.list());
+    const spec = { id: 'd_fixed1', command: "echo 'hello'; exit 7", cwd: os.tmpdir(), label: 'label' };
+    capture(() => adapter.launch(spec));
+    const paths = adapter.jobPaths(spec.id);
+    capture(() => adapter.status(spec.id));
+    capture(() => Object.keys(adapter.status(spec.id)));
+    fs.writeFileSync(paths.startedPath, ''); fs.writeFileSync(paths.pidPath, '43210\n');
+    capture(() => adapter.launch({ ...spec, label: 'ignored' }));
+    capture(() => adapter.launch({ ...spec, command: 'conflict' }));
+    capture(() => adapter.cancel(spec.id));
+    fs.writeFileSync(paths.logPath, 'x'.repeat(3001) + '😀tail');
+    fs.writeFileSync(paths.donePath, 'exit=-17');
+    capture(() => adapter.status(spec.id));
+    fs.writeFileSync(paths.donePath, `${DONE_MARKER} exit=7`);
+    capture(() => adapter.status(spec.id));
+    capture(() => adapter.cancel(spec.id));
+    fs.mkdirSync(path.join(root, 'd_invalid!')); // list ignores malformed IDs
+    capture(() => adapter.list(-1)); capture(() => adapter.list());
+    capture(() => adapter.buildPollCmd("a'b", 'done path'));
+    const quoted = name => ({ toString() { events.push(['quote', name]); return name + '\ud800'; } });
+    capture(() => adapter.buildPollCmd(quoted('log'), quoted('done')));
+    for (const fail of ['write', 'open', 'spawn']) {
+      failure = fail;
+      const id = `d_failure_${fail}`;
+      capture(() => adapter.launch({ ...spec, id }));
+      capture(() => adapter.status(id));
+      const p = adapter.jobPaths(id);
+      results.push({ meta: fs.readFileSync(p.metaPath, 'utf8'), started: fs.existsSync(p.startedPath),
+        mode: fs.statSync(p.metaPath).mode & 0o777 });
+      failure = '';
+      capture(() => adapter.launch({ ...spec, id }));
+    }
+    return { events, results };
+  }
+  assert.deepEqual(run(createDetached), run(frozenDetached.createDetached));
 });

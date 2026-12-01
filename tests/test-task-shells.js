@@ -9,7 +9,7 @@ const { createTaskShellStore } = require('../src/native/binding').taskShellPorts
 const { createTaskShellRuntime } = require('../src/task-shell/runtime');
 const { MAX_TASKS_PER_DIRECTORY, directoryTaskCount } = require('../src/native/binding').taskShellCapacity;
 const { renderLazyContextPrompt, snapshotHistory, verifySnapshot, hash } = require('../src/native/binding').taskShellContext;
-const { createTaskShellHost } = require('../src/task-shell/host');
+const { createTaskShellHost } = require('../src/native/binding').taskShellHost;
 const { taskDisplayMessages: displayMessages, taskDisplayTask: displayTask } = require('../src/native/binding').getNative();
 
 const { fixture } = require('./helpers/task-shell');

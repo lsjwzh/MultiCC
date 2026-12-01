@@ -384,7 +384,7 @@ test('启动缺失任务分支后，经生产唤醒组合恢复原会话工作�
 test('生产任务清理删除已合并分支后，重启及唤醒保留会话与历史', async t => {
   const { gitWorktreeRemove, gitMergeBack, gitWorktreeMergeState } = require('../src/git/service');
   const { defaultRepoActor } = require('../src/repo-actor');
-  const { createTaskLifecycleHost } = require('../src/task-board/lifecycle-host');
+  const { createTaskLifecycleHost } = require('../src/native/binding').taskLifecycleHost;
   const { createSessionPersistence } = require('../src/native/binding');
   const { mkRuntime } = require('./helpers/task-board-runtime');
   const dirPath = repo();

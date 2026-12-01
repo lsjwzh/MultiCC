@@ -1,3 +1,4 @@
+mod doctor_service;
 pub mod acp_bridge;
 pub mod acp_launch;
 mod claude_official_oauth;
@@ -314,6 +315,7 @@ mod task_search_host;
 mod task_search_routes;
 pub mod task_shell_capacity;
 pub mod task_shell_host;
+mod task_shell_owner;
 pub mod task_short_code;
 mod task_state_store;
 pub mod task_store;
@@ -580,6 +582,7 @@ pub mod aux_http;
 mod balance_routes_host;
 pub mod codex_usage;
 mod official_account_routes;
+mod official_cli_login;
 mod orchestration_host;
 mod orchestration_routes;
 mod quota_routes_host;
@@ -605,3 +608,15 @@ mod gateway_host;
 mod log_housekeeping;
 
 mod workspace_runtime;
+mod claude_account_refresh;
+
+mod detached;
+
+pub mod session_share;
+
+mod task_lifecycle;
+
+mod task_graph_context;
+mod task_graph_routes;
+
+mod task_routes_host;

@@ -1,8 +1,8 @@
 'use strict';
 const fs = require('node:fs');
-const { gitRun, gitWorktreeMergeState, gitWorktreeRemove } = require('../native/binding').gitService;
-const { isOpenRunState } = require('../native/binding').classifyVocab;
-const { taskDirId } = require('../native/binding').taskBoardCore;
+const { gitRun, gitWorktreeMergeState, gitWorktreeRemove } = require('../../../src/native/binding').gitService;
+const { isOpenRunState } = require('../../../src/native/binding').classifyVocab;
+const { taskDirId } = require('../../../src/native/binding').taskBoardCore;
 
 function createTaskLifecycleHost({ records, getBoard, getShell, getHistory, getState,
   getRunState, isSessionBusy = () => false, dropHistoryMessages, canDeleteHistory, deleteHistory,

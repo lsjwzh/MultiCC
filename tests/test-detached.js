@@ -1,6 +1,6 @@
 'use strict';
 
-// Tests for src/detached.js — the detached long-task launcher — plus its
+// Tests for the native detached API — the detached long-task launcher — plus its
 // integration with the wait-injector poll→inject machinery.
 //
 //   node test-detached.js
@@ -20,7 +20,7 @@ const { assertTestDir } = require('../src/paths');
 
 const testRoot = assertTestDir(fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-detached-')));
 process.env.MULTICC_DATA_DIR = testRoot;
-const detached = require('../src/detached');
+const detached = require('../src/native/binding').detached;
 const waitInjector = require('../src/native/binding').waitInjector;
 
 function sh(cmd) { return cp.execSync(cmd, { shell: '/bin/sh' }).toString(); }
@@ -87,7 +87,7 @@ async function testSurvivesLauncherDeath() {
   // Spawn a child node that launches a 2s job then exits IMMEDIATELY. The job
   // must keep running and write its done-file after the launcher is gone.
   const script =
-    `const d=require(${JSON.stringify(path.resolve(__dirname, '../src/detached'))});` +
+    `const d=require(${JSON.stringify(path.resolve(__dirname, '../src/native/binding'))}).detached;` +
     `const j=d.launch({command:'sleep 2; echo SURVIVED; exit 0',label:'t2'});` +
     `process.stdout.write(j.id);process.exit(0);`;
   const id = cp.execSync(`node -e ${JSON.stringify(script)}`).toString().trim();

@@ -151,8 +151,6 @@ test('locality checks stay limited to authentication and sensitive host controls
     'src/routes/session-admin-host.js',
     'src/routes/session-git-host.js',
     'src/routes/subagent-defaults-host.js',
-    'src/routes/task-routes-host.js',
-    'src/task-shell/host.js',
   ]);
   for (const file of ['balance_routes_host.rs', 'quota_routes_host/mod.rs']) {
     const owner = fs.readFileSync('native/addon/src/' + file, 'utf8');
@@ -167,8 +165,16 @@ test('locality checks stay limited to authentication and sensitive host controls
   const orchestration = fs.readFileSync('native/addon/src/orchestration_host.rs', 'utf8');
   assert.match(orchestration, /get\(c"isLocal"\)\?\.call_plain\(&\[a\[0\]\]\)/);
   assert.match(orchestration, /error\(a\[1\], 404, "not found", false\)/);
+  const routesHost = fs.readFileSync('native/addon/src/task_routes_host.rs', 'utf8');
+  assert.match(routesHost, /get\(c"local"\)\?\.call_plain\(&\[a\[0\]\]\)/);
+  assert.match(routesHost, /error\(a\[1\],\s*404,\s*"not found",\s*false\)/);
+  const shellHost = fs.readFileSync('native/addon/src/task_shell_owner.rs', 'utf8');
+  assert.match(shellHost, /get\(c"local"\)\?\.call_plain\(&\[a\[0\]\]\)/);
+  assert.match(shellHost, /error\(a\[1\],\s*404,\s*"not found",\s*false\)/);
   const managementPorts = fs.readFileSync('src/native/management-ports.js', 'utf8');
+  assert.match(managementPorts, /taskShellOwnerApi\(\{[\s\S]*?isLocal: binding\.requestLocality\.isLocalRequest/);
   assert.match(managementPorts, /orchestrationHostApi\(\{[\s\S]*?isLocal: binding\.requestLocality\.isLocalRequest/);
+  assert.match(managementPorts, /taskRoutesHostApi\(\{[\s\S]*?isLocal: binding\.requestLocality\.isLocalRequest/);
   const vault = fs.readFileSync('native/addon/src/vault_routes_host.rs', 'utf8');
   assert.match(vault, /register\(\s*app,\s*PATH,\s*or\(opts\.get\(c"isLocal"\)\?, local\)\?/s);
   const predicates = fs.readFileSync('native/addon/src/request_locality_api.rs', 'utf8');

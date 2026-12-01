@@ -497,8 +497,8 @@
       "migrationStrategy": "Make the configured MultiCC data root mandatory, add a read-only fallback for historical jobs, and remove writes to the legacy root after the detached-job retention window.",
       "sources": [
         {
-          "file": "src/detached.js",
-          "anchor": "const LEGACY_BASE_DIR = nodePath.join(os.homedir(), '.multicc', 'detached');"
+          "file": "native/addon/src/detached.rs",
+          "anchor": "fn write_meta<'a>(s: L<'a>, p: L<'a>, requested: L<'a>) -> Result<L<'a>> {"
         },
         {
           "file": "native/addon/src/app_paths.rs",
