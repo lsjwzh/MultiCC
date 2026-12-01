@@ -43,6 +43,12 @@ pub(super) fn register<'e>(p: L<'e>, input: L<'e>) -> Result<L<'e>> {
             c"forkedFromTaskId",
             fallback(input.get(c"forkedFromTaskId")?, V::Null)?,
         )?;
+        if input.get(c"assigneeEmployeeId")?.truthy()? {
+            task.assign(c"assigneeEmployeeId", input.get(c"assigneeEmployeeId")?)?;
+        }
+        if input.get(c"assigneeSnapshot")?.truthy()? {
+            task.assign(c"assigneeSnapshot", input.get(c"assigneeSnapshot")?)?;
+        }
         if input.get(c"ownerShellId")?.truthy()?
             && !input.get(c"forkedFromTaskId")?.truthy()?
             && !task.get(c"routing")?.truthy()?

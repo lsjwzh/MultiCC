@@ -12,7 +12,7 @@ const http = require('node:http');
 const zlib = require('node:zlib');
 const WebSocket = require('ws');
 const addonPath = process.env.MULTICC_RUST_ADDON || path.join(process.env.MULTICC_RUST_PREBUILT_DIR || path.resolve(__dirname, '../native/prebuilt'), `${process.platform}-${process.arch}`, 'multicc_core.node');
-const binary = path.join(path.dirname(addonPath), process.platform === 'win32' ? 'multicc-gateway.exe' : 'multicc-gateway');
+const binary = process.env.MULTICC_GATEWAY_BIN || path.join(path.dirname(addonPath), process.platform === 'win32' ? 'multicc-gateway.exe' : 'multicc-gateway');
 const fixture = path.resolve(__dirname, 'helpers/gateway-auth-child.js');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const remote = { host: 'fixture.example', 'x-request-id': 'auth-test', 'x-correlation-id': 'correlation-test' };
@@ -33,7 +33,8 @@ async function start(t, native, { testRoutes = false } = {}) {
   const port = probe.address().port; await new Promise(r => probe.close(r));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-auth-gateway-'));
   const env = { ...process.env, PORT: String(port), HOST: '127.0.0.1', MULTICC_ENV_FILE: path.join(dir, '.env'),
-    MULTICC_DATA_DIR: dir, MULTICC_GATEWAY_BACKOFF_SCALE: '0.01', MULTICC_RUST_ADDON: addonPath };
+    MULTICC_DATA_DIR: dir, MULTICC_MEMORY_ROOT: path.join(dir, 'memories'),
+    MULTICC_GATEWAY_BACKOFF_SCALE: '0.01', MULTICC_RUST_ADDON: addonPath };
   for (const key of Object.keys(env)) if (key.startsWith('MULTICC_GATEWAY_') && key !== 'MULTICC_GATEWAY_BACKOFF_SCALE') delete env[key];
   if (testRoutes) env.MULTICC_GATEWAY_TEST_ROUTES = '1';
   const child = spawn(native ? binary : process.execPath, native ? ['serve', '--cwd', dir, '--node', process.execPath, '--stdin-lifeline', '--', fixture] : [fixture],
@@ -306,4 +307,57 @@ test('child restart invalidates its tickets and control state without accepting 
   const consumed = await request(port, 'POST', '/fixture/consume', { 'content-type': 'application/json' }, JSON.stringify({ ticket: ticket.ticket, path: '/' }));
   assert.equal(JSON.parse(consumed.body), null);
   assert.equal((await request(port, 'POST', '/api/auth/exchange', headers)).status, 204);
+});
+
+test('employee APIs authenticate before storage, own CRUD and persist accepted suggestions in the isolated memory root', { timeout: 30000 }, async t => {
+  const { port, dir } = await start(t, true);
+  const jsonHeaders = { 'content-type': 'application/json' };
+  const authorized = { ...jsonHeaders, 'x-access-token': 'fixture-token' };
+  const api = async (method, endpoint, value = {}) => request(port, method, endpoint, authorized, JSON.stringify(value));
+  const db = path.join(dir, 'employees.sqlite');
+
+  for (const method of ['GET', 'POST', 'PATCH']) {
+    const endpoint = method === 'PATCH' ? '/api/employees/emp_missing' : '/api/employees';
+    const denied = await request(port, method, endpoint, jsonHeaders, '{bad');
+    assert.equal(denied.status, 403, `${method} must authenticate before parsing the body`);
+    assert.equal(JSON.parse(denied.body).code, 'AUTH_REQUIRED');
+  }
+  assert.equal(fs.existsSync(db), false, 'unauthorized requests must not create the employee store');
+
+  const created = await api('POST', '/api/employees', { name: '隔离员工', title: '测试岗位', rolePrompt: '按岗位 SOP 执行' });
+  assert.equal(created.status, 201, created.body);
+  const employee = JSON.parse(created.body).employee;
+  assert.ok(employee.id.startsWith('emp_'));
+  assert.ok(fs.existsSync(db));
+
+  const updated = await api('PATCH', `/api/employees/${employee.id}`, { name: '已改名员工', expectedVersion: employee.version });
+  assert.equal(updated.status, 200, updated.body);
+  const conflict = await api('PATCH', `/api/employees/${employee.id}`, { name: '旧版本覆盖', expectedVersion: employee.version });
+  assert.equal(conflict.status, 409, conflict.body);
+  const detail = await api('GET', `/api/employees/${employee.id}`);
+  assert.equal(JSON.parse(detail.body).employee.name, '已改名员工');
+
+  const proposal = { taskId: 'tsk_fixture', segmentKey: 'segment_fixture', content: '[规则] 发布后检查商品详情并保存结果。' };
+  const suggested = await api('POST', `/api/employees/${employee.id}/suggestions`, proposal);
+  assert.equal(suggested.status, 201, suggested.body);
+  const suggestion = JSON.parse(suggested.body).suggestion;
+  assert.equal(suggestion.status, 'pending');
+  const memoryFile = path.join(dir, 'memories', '_employees', employee.id, 'MEMORY.md');
+  assert.equal(fs.existsSync(memoryFile), false, 'a pending proposal must not enter employee memory');
+  const repeated = await api('POST', `/api/employees/${employee.id}/suggestions`, proposal);
+  assert.equal(JSON.parse(repeated.body).suggestion.id, suggestion.id, 'the same completion segment must be idempotent');
+  const accepted = await api('POST', `/api/employees/${employee.id}/suggestions/${suggestion.id}/accept`);
+  assert.equal(accepted.status, 200, accepted.body);
+  assert.equal(JSON.parse(accepted.body).suggestion.status, 'accepted');
+  assert.ok(fs.readFileSync(memoryFile, 'utf8').includes(proposal.content));
+
+  assert.equal((await api('POST', `/api/employees/${employee.id}/archive`)).status, 200);
+  const active = await api('GET', '/api/employees');
+  assert.equal(JSON.parse(active.body).employees.length, 0);
+  const all = await api('GET', '/api/employees?includeArchived=1');
+  assert.equal(JSON.parse(all.body).employees.length, 1, 'archival preserves historical employee records');
+  assert.equal((await api('POST', `/api/employees/${employee.id}/restore`)).status, 200);
+
+  const state = JSON.parse((await request(port, 'GET', '/fixture/state')).body);
+  assert.deepEqual(state.hits.filter(p => p.startsWith('/api/employees')), [], 'the Node fixture must never handle native employee APIs');
 });

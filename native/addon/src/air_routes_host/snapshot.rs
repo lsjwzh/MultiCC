@@ -1,8 +1,42 @@
 //! Snapshot preparation and card overlays. V8 objects stay on their owning thread; the card cache runs the Rust read model asynchronously.
 use super::*;
+use napi::{
+    bindgen_prelude::{AsyncTask, ToNapiValue},
+    Env, Task,
+};
+use std::path::PathBuf;
 use std::time::Instant;
 mod capture;
 mod tail;
+
+struct EmployeeSnapshotRead(PathBuf);
+impl Task for EmployeeSnapshotRead {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> Result<String> {
+        if !self.0.exists() {
+            return Ok("{}".into());
+        }
+        let store = multicc_core::employee_store::EmployeeStore::open(&self.0)
+            .map_err(|e| napi::Error::from_reason(e.error_code()))?;
+        let rows = store
+            .list(true)
+            .map_err(|e| napi::Error::from_reason(e.error_code()))?;
+        let mut result = serde_json::Map::new();
+        for row in rows {
+            result.insert(
+                row.id.clone(),
+                serde_json::to_value(row.snapshot()).unwrap_or_default(),
+            );
+        }
+        Ok(serde_json::Value::Object(result).to_string())
+    }
+
+    fn resolve(&mut self, _: Env, output: String) -> Result<String> {
+        Ok(output)
+    }
+}
 pub(super) fn lap(c: L<'_>, name: &str) -> Result<()> {
     let t = c.get(c"timing")?;
     if !t.nullish()? {
@@ -167,8 +201,30 @@ fn records_ready(ctx: L<'_>) -> Result<L<'_>> {
             ),
         ],
     )?;
+    ctx.set(c"airInput", input)?;
+    let db = ports(p)?.optional(c"employeesDbFile")?;
+    if !db.truthy()? {
+        ctx.set(c"employees", fields(p, &[])?)?;
+        return prepare_cards(ctx);
+    }
+    let work = AsyncTask::new(EmployeeSnapshotRead(PathBuf::from(
+        string(db)?.string()?.unwrap_or_default().to_string_lossy(),
+    )));
+    let promise = L::from_raw(p.env(), unsafe { AsyncTask::to_napi_value(p.env(), work)? });
+    then(promise, ctx, |ctx, a| {
+        let employees = json_call(ctx, c"parse", a[0])?;
+        ctx.set(c"employees", employees)?;
+        prepare_cards(ctx)
+    })
+}
+fn prepare_cards(ctx: L<'_>) -> Result<L<'_>> {
+    let p = ctx.get(c"p")?;
+    let input = ctx.get(c"airInput")?;
+    input.set(c"employeesEpoch", ctx.get(c"employees")?)?;
     then(
-        cache.get(c"prepareAsync")?.call_plain(&[input])?,
+        p.get(c"cache")?
+            .get(c"prepareAsync")?
+            .call_plain(&[input])?,
         ctx,
         prepared,
     )
@@ -391,6 +447,11 @@ fn base_chunk<'a>(ctx: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
             ctx,
             &[
                 ("task", t),
+                (
+                    "assignee",
+                    ctx.get(c"employees")?
+                        .get_key(t.get(c"assigneeEmployeeId")?)?,
+                ),
                 ("record", nullable(record)?),
                 ("workspace", ws),
                 ("lease", lease),

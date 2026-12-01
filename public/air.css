@@ -2679,3 +2679,7 @@ dialog { border-color: var(--hairline); border-radius: 22px; box-shadow: var(--s
 .detail-message-list { max-height: 36vh; overflow-y: auto; overflow-anchor: none; }
 .detail-message-list article { padding: .6rem 0; border-bottom: 1px solid var(--line); }
 .detail-message-list pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: .3rem 0; font: inherit; }
+
+/* 员工徽章也出现在任务列表与页头，不能依赖员工管理页先挂载样式。 */
+.air-emp-badge { display: inline-flex; align-items: center; gap: 3px; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; background: #f1f0ff; color: #5b4fe9; border: 1px solid #dcd8ff; }
+#task-employee { font-size: 10.5px; padding: 2px 7px; border-radius: 6px; background: #f2f6fb; border: 1px solid #e1eaf4; color: #3b516b; }

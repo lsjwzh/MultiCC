@@ -1175,16 +1175,14 @@
     }
     // 子 agent 只跟着全局默认走（线路带 inherited / 对话框说没动过）就不传，由服务端按当前默认建并记成跟随全局；亲手改过的才写（null = 随主）。
     if (!quickRuntime.subagentInherited && !quickRuntime.subagent?.inherited && (quickRuntime.subagent || quickRuntimeDirty)) runtime.subagent = quickRuntime.subagent || null;
-    const unattended = $('quick-task-unattended').checked
-      ? window.MultiCCAirUnattended?.collect?.(text) || null
-      : null;
-    const fingerprint = JSON.stringify([targetDirectoryId, text, runtime, quickRoles, unattended]);
+    const unattended = $('quick-task-unattended').checked ? window.MultiCCAirUnattended?.collect?.(text) || null : null;
+    const assigneeEmployeeId = window.MultiCCAirEmployeePicker?.selectedId?.() || null;
+    const fingerprint = JSON.stringify([targetDirectoryId, text, runtime, quickRoles, unattended, assigneeEmployeeId]);
     if (!quickCreateAttempt || quickCreateAttempt.fingerprint !== fingerprint) {
       quickCreateAttempt = { fingerprint, createId: quickTaskId(), sendId: quickTaskId() };
     }
     const attempt = quickCreateAttempt;
     let created = null;
-    // 电脑胶囊选中远程电脑时整条创建链路走那台电脑的代理（未选中时 request 就是本地调用）。
     const quickMachine = window.MultiCCAirQuickMachine?.selected?.() || null;
     const targetApi = window.MultiCCAirQuickMachine?.request || api;
     $('quick-task-submit').disabled = true;
@@ -1192,16 +1190,13 @@
     quickStatus(t('airQuickCreating'));
     try {
       const title = typed.split(/\n/).find(Boolean).trim().slice(0, 120);
-      created = await targetApi('/api/air/tasks', { dirId: targetDirectoryId, title, clientMsgId: attempt.createId, ...runtime });
+      created = await targetApi('/api/air/tasks', { dirId: targetDirectoryId, title, clientMsgId: attempt.createId, ...runtime, ...(assigneeEmployeeId ? { assigneeEmployeeId } : {}) });
       quickStatus(t('airQuickWritingFirstMessage'));
-      // Roles are bound before the first message: the binding speaks for the
-      // next message, and the next message is exactly the one below.
       if (quickRoles.length) {
         await targetApi(`/api/air/tasks/${encodeURIComponent(created.taskId)}/roles`, {
           bindings: quickRoles, expectedVersion: 0, clientMsgId: `${attempt.createId}-roles`,
         });
       }
-      // API-key 账户（Command Code / OpenCode）不在建任务的 runtime 里：建好会话后、第一条消息前补上。
       if (quickRuntime.cliAccounts && Object.keys(quickRuntime.cliAccounts).length) {
         await targetApi(`/api/sessions/${encodeURIComponent(created.sessionId)}`, { cliAccounts: quickRuntime.cliAccounts }, 'PATCH');
       }
@@ -1211,8 +1206,7 @@
       quickCreateAttempt = null;
       $('quick-task-input').value = '';
       window.MultiCCAirUnattended?.reset?.();
-      // The route stays (it is how this person runs things); the roles do not —
-      // one task's role context must never leak into the next one unseen.
+      window.MultiCCAirEmployeePicker?.reset?.();
       quickRoles = [];
       // 刚刚创建的会话此刻就是「最近使用」，脏标记清零让下一次 refresh 的
       // lastRuntime 同步接管 —— 它带回来的正是刚刚钉进任务的这套。
@@ -1484,6 +1478,7 @@
       },
     } : selectedEntry;
     const selectedTask = headerEntry?.task || listedTask;
+    window.MultiCCAirEmployees?.renderTaskBadge($('task-employee'), listedTask || selectedTask, () => setMode('employees'));
     const adminHeadings = {
       // 控制台这一页自己：跨全部工作目录的任务总览。
       recent: [t('airCrumbConsole'), t('airRecentTasks'), t('airAdminSearchTasksLabel')],
@@ -1495,6 +1490,7 @@
       memory: [t('airCrumbTools'), t('airMemoryGraph'), t('airAdminMemoryHint')],
       taskgraph: [t('airCrumbTools'), t('airTaskGraph'), t('airAdminTaskGraphHint')],
       plugins: [t('airCrumbTools'), t('airPlugins'), t('airPluginsDesc')],
+      employees: [t('airCrumbTools'), t('airEmployees'), t('airEmployeesDesc')],
       workspaces: [t('airCrumbSettings'), t('airAdminPanelWorkspaces'), t('airAdminPanelWorkspacesDesc')],
       settings: [t('airCrumbSystemSettings'), t('airSettingsCenter'), t('airAdminSettingsHint')],
       voice: [t('airCrumbSettings'), t('airAdminVoice'), t('airAdminVoiceHint')],

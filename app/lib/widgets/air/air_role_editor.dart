@@ -61,10 +61,12 @@ class _RoleAttempt {
 }
 
 class _Row {
-  _Row({String name = '', String prompt = ''})
+  _Row({String name = '', String prompt = '', this.locked = false, this.employeeId})
     : nameCtrl = TextEditingController(text: name),
       promptCtrl = TextEditingController(text: prompt);
 
+  final bool locked;
+  final String? employeeId;
   final TextEditingController nameCtrl;
   final TextEditingController promptCtrl;
 
@@ -122,7 +124,7 @@ class _AirRoleEditorDialogState extends State<_AirRoleEditorDialog> {
   void initState() {
     super.initState();
     for (final binding in widget.initial.take(_maxRows)) {
-      _rows.add(_Row(name: binding.name, prompt: binding.prompt));
+      _rows.add(_Row(name: binding.name, prompt: binding.prompt, locked: binding.locked, employeeId: binding.employeeId));
     }
     _presetApi =
         widget.presetService ?? AgentPresetService(settings: widget.settings);
@@ -183,6 +185,7 @@ class _AirRoleEditorDialogState extends State<_AirRoleEditorDialog> {
           (r) => AirRoleBinding(
             name: r.nameCtrl.text.trim(),
             prompt: r.promptCtrl.text.trim(),
+            locked: r.locked, employeeId: r.employeeId,
           ),
         )
         .toList();
@@ -350,6 +353,7 @@ class _AirRoleEditorDialogState extends State<_AirRoleEditorDialog> {
                 child: TextField(
                   key: ValueKey('air-role-name-$index'),
                   controller: row.nameCtrl,
+                  readOnly: row.locked,
                   maxLength: 80,
                   decoration: const InputDecoration(
                     labelText: '角色名称',
@@ -360,8 +364,8 @@ class _AirRoleEditorDialogState extends State<_AirRoleEditorDialog> {
               ),
               IconButton(
                 key: ValueKey('air-role-remove-$index'),
-                onPressed: _saving ? null : () => _removeRow(row),
-                icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                onPressed: _saving || row.locked ? null : () => _removeRow(row),
+                icon: Icon(row.locked ? Icons.lock_outline : Icons.delete_outline_rounded, size: 18),
                 color: AppColors.faint,
                 tooltip: '移除',
               ),
@@ -371,6 +375,7 @@ class _AirRoleEditorDialogState extends State<_AirRoleEditorDialog> {
           TextField(
             key: ValueKey('air-role-prompt-$index'),
             controller: row.promptCtrl,
+            readOnly: row.locked,
             maxLines: 4,
             minLines: 3,
             maxLength: _maxPromptLength,

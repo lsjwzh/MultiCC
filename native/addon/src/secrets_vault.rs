@@ -423,6 +423,23 @@ pub fn secrets_vault_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value
         })?,
     )?;
     api.set(
+        c"redactMemoryText",
+        function(p, "redactMemoryText", 1, 1, |p, a| {
+            use multicc_core::exact_secret::{normalize_secrets, redact_fragments};
+            let input = a[0].coerce_string()?;
+            let mut secrets = Vec::new();
+            let env = crate::host_methods::env(p);
+            for (_, value) in entries(p)? {
+                let row = owner(p)?.values.read(&env, p, &value)?;
+                if let Some(value) = row.get(c"value")?.string()? {
+                    secrets.push(value);
+                }
+            }
+            let clean = redact_fragments(vec![input], &normalize_secrets(secrets));
+            p.from_value(&V::String(clean.into_iter().next().unwrap_or_default()))
+        })?,
+    )?;
+    api.set(
         c"envOverlay",
         function(p, "envOverlay", 1, 1, |p, a| {
             audited(p, "env_overlay", a[0], keys(overlay(p)?)?, array(p)?, None)

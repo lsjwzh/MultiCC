@@ -1,3 +1,4 @@
+import 'air_employees_screen.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -420,6 +421,7 @@ class _DirectoryListBodyState extends State<_DirectoryListBody> {
       WorkspaceDestination.cron => _routeTo(
         (_) => CronScreen(settings: widget.settings),
       ),
+      WorkspaceDestination.employees => _routeTo((_) => AirEmployeesScreen(settings: widget.settings)),
       WorkspaceDestination.docs => _routeTo(
         (_) => DocsRegistryScreen(settings: widget.settings),
       ),

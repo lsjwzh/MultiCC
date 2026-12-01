@@ -1,3 +1,4 @@
+import '../screens/air_employees_screen.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -687,6 +688,7 @@ class _AirTasksViewState extends State<AirTasksView>
     required String cli,
     required AirTaskRuntime runtime,
     required List<AirRoleBinding> roles,
+    String? assigneeEmployeeId,
     Map<String, dynamic>? unattended,
   }) async {
     final dirId = targetDirectoryId ?? _directoryId;
@@ -700,7 +702,7 @@ class _AirTasksViewState extends State<AirTasksView>
     _attempt = AirCreateAttempt.forFingerprint(
       '$dirId|$text|$cli|${runtime.summary}|'
       '${roles.map((r) => '${r.name}:${r.prompt}').join(',')}|'
-      '${jsonEncode(unattended ?? const <String, dynamic>{})}',
+      '${jsonEncode(unattended ?? const <String, dynamic>{})}|${assigneeEmployeeId ?? ''}',
       _attempt,
     );
     final attempt = _attempt!;
@@ -720,6 +722,7 @@ class _AirTasksViewState extends State<AirTasksView>
         dirId: dirId,
         title: title.length > 120 ? title.substring(0, 120) : title,
         clientMsgId: attempt.createId,
+        assigneeEmployeeId: assigneeEmployeeId,
         cli: cli,
         // 线路跟着创建一起写下去：任务建好之后再补，第一条消息已经按默认
         // 线路发出去了。
@@ -840,6 +843,7 @@ class _AirTasksViewState extends State<AirTasksView>
             required String cli,
             required AirTaskRuntime runtime,
             required List<AirRoleBinding> roles,
+            String? assigneeEmployeeId,
             Map<String, dynamic>? unattended,
           }) async {
             await _createFromComposer(
@@ -848,6 +852,7 @@ class _AirTasksViewState extends State<AirTasksView>
               cli: cli,
               runtime: runtime,
               roles: roles,
+              assigneeEmployeeId: assigneeEmployeeId,
               unattended: unattended,
             );
             // 这一层收不收，看的是**草稿有没有归属**，不是「人有没有跳进那个任务」：
@@ -1448,6 +1453,7 @@ class _AirTasksViewState extends State<AirTasksView>
       Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => switch (destination) {
+            WorkspaceDestination.employees => AirEmployeesScreen(settings: widget.settings, httpClient: widget.httpClient),
             WorkspaceDestination.docs => DocsRegistryScreen(
               settings: widget.settings,
             ),

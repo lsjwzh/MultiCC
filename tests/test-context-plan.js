@@ -88,6 +88,32 @@ test('memory query finds later documents, linked neighbors and skill facts witho
   assert.equal(memory.resolveRolePrompt({ ...record, rolePrompt: 'role' }, { managed: true }), 'role');
 });
 
+test('employee memory follows the assigned employee and is isolated between employees', async t => {
+  const f = fixture(t), memory = memoryFor(f), d = await delivery(f, 'employee-memory');
+  const first = memory.employeeDir('emp_first'), second = memory.employeeDir('emp_second');
+  fs.mkdirSync(first, { recursive: true }); fs.mkdirSync(second, { recursive: true });
+  fs.writeFileSync(path.join(first, 'MEMORY.md'), '[规则] 发货前检查商品数量');
+  fs.writeFileSync(path.join(second, 'MEMORY.md'), '[规则] 发货前检查包装尺寸');
+  const record = { ...f.records.get(d.sessionId), cli: 'codex', taskBoundTaskId: d.taskId };
+  const forEmployee = id => memory.retrieve({ ...record, assigneeEmployeeId: id }, '').candidates
+    .filter(item => item.scope === 'employee').map(item => item.excerpt).join('\n');
+  assert.match(forEmployee('emp_first'), /商品数量/);
+  assert.doesNotMatch(forEmployee('emp_first'), /包装尺寸/);
+  assert.match(forEmployee('emp_second'), /包装尺寸/);
+  assert.equal(forEmployee(null), '');
+  assert.equal(memory.employeeDir('../outside'), null);
+});
+
+test('an unassigned task does not inherit the execution session employee memory', async t => {
+  const f = fixture(t), memory = memoryFor(f), d = await delivery(f, 'employee-session-stale');
+  const employee = memory.employeeDir('emp_first');
+  fs.mkdirSync(employee, { recursive: true });
+  fs.writeFileSync(path.join(employee, 'MEMORY.md'), '[规则] 数据库 SECRET_EMPLOYEE_ONLY');
+  f.records.get(d.sessionId).assigneeEmployeeId = 'emp_first';
+  const plan = prepare(f, d, memory, { isFirstTurn: true });
+  assert.doesNotMatch(plan.text, /SECRET_EMPLOYEE_ONLY/);
+});
+
 test('strict budget includes metadata, clips text honestly, never slices atomic snapshot JSON, and deduplicates facts', () => {
   for (const limit of [0, 1, 10, 80, 300]) {
     const plan = selectContext([

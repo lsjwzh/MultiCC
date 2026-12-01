@@ -60,6 +60,7 @@ class AirAllDestinations extends StatelessWidget {
           const _GroupLabel('工作区'),
           for (final destination in const [
             WorkspaceDestination.cron,
+            WorkspaceDestination.employees,
             WorkspaceDestination.memory,
             WorkspaceDestination.docs,
           ])

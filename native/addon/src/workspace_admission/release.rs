@@ -26,6 +26,7 @@ pub(super) fn finalized<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         }
     }
     let pending = optional(p, c"pendingInput", &[id])?;
+    v.set(c"employeeWaitingUser", flag(p, pending.truthy()?)?)?;
     let facts = resolved.get(c"facts")?;
     call(
         v.get(c"releaseEvidence")?,
@@ -120,6 +121,7 @@ pub(super) fn settled<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 then(work, c, |c, a| {
                     let p = c.get(c"p")?;
                     let v = c.get(c"permit")?;
+                    v.set(c"employeeWaitingUser", flag(p, a[0].truthy()?)?)?;
                     call(
                         v.get(c"releaseEvidence")?,
                         c"terminal",
@@ -355,6 +357,7 @@ fn commit(c: L<'_>) -> Result<L<'_>> {
     } else {
         delete(p.get(c"lastReleasedCode")?, w.get(c"id")?)?;
     }
+    employee_locks::release(p, v, v.optional(c"employeeWaitingUser")?.truthy()?)?;
     delete(p.get(c"active")?, id)?;
     let start = c.get(c"startedAt")?.number()?;
     let stopped = c.get(c"stoppedAt")?.number()?;

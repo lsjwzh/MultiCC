@@ -1,0 +1,416 @@
+'use strict';
+
+// Air「虚拟员工」原生管理面板（路线 B：保留任务主干，按需挂载专职执行人）。
+// 后端全部走 Rust Gateway 原生路由 /api/employees*，不依赖 Node Express 新增路由。
+(function initAirEmployees(root) {
+  if (!root || !root.document) return;
+  const document = root.document;
+  const make = (tag, text, className) => {
+    const node = document.createElement(tag);
+    if (text != null) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  };
+  let employees = null;
+  let pendingMap = {};
+  let activeLeases = [];
+  let includeArchived = false;
+  let selectedId = null;
+  let detailData = null;
+  let listVersion = 0;
+  let detailVersion = 0;
+  let editing = null; // null | 'new' | EmployeeRecord
+  let contextRef = null;
+  let styleNode = null;
+
+  function ensureStyle() {
+    if (styleNode) return styleNode;
+    styleNode = document.createElement('style');
+    styleNode.textContent = `
+.air-emp { display: grid; gap: 14px; }
+.air-emp-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.air-emp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+.air-emp-card { display: grid; gap: 8px; padding: 14px 15px; border: 1px solid var(--hairline); border-radius: 14px; background: #fff; box-shadow: var(--shadow-1); cursor: pointer; }
+.air-emp-card:hover { border-color: #9ec5f8; }
+.air-emp-card.is-archived { opacity: .66; }
+.air-emp-head { display: flex; align-items: center; gap: 10px; }
+.air-emp-av { width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center; font-size: 20px; background: var(--panel-soft); border: 1px solid var(--hairline); flex: 0 0 38px; }
+.air-emp-name { font-size: 14px; font-weight: 650; color: var(--text); }
+.air-emp-sub { font-size: 11.5px; color: var(--muted); }
+.air-emp-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.air-emp-chip { font-size: 10.5px; padding: 2px 7px; border-radius: 6px; background: #f2f6fb; border: 1px solid #e1eaf4; color: #3b516b; }
+.air-emp-chip.is-lock { background: #fff7ed; border-color: #fed7aa; color: #9a3412; }
+.air-emp-chip.is-pending { background: #f1f0ff; border-color: #d4ceff; color: #5b4fe9; font-weight: 600; }
+.air-emp-panel { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid var(--hairline); border-radius: 14px; background: #fff; box-shadow: var(--shadow-1); }
+.air-emp-form { display: grid; gap: 10px; }
+.air-emp-row2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+.air-emp-field { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+.air-emp-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 11px; border: 1px solid var(--hairline); border-radius: 10px; background: var(--panel-soft); font-size: 12.5px; }
+.air-emp-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+`;
+    return styleNode;
+  }
+
+  function btn(label, onClick, cls = '') {
+    const b = make('button', label, cls);
+    b.type = 'button';
+    b.onclick = async event => {
+      if (b.disabled) return;
+      b.disabled = true;
+      try { await onClick(event); }
+      catch (error) { contextRef?.notice?.(error?.message || t('airEmpLoadFail')); }
+      finally { b.disabled = false; }
+    };
+    return b;
+  }
+
+  function parseCsv(text) {
+    return String(text || '').split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
+  }
+
+  function parseLocks(text, existing = []) {
+    return String(text || '').split(/\n+/).map(s => s.trim()).filter(Boolean).map(line => {
+      const parts = line.split(':');
+      let holdOnWaiting = false;
+      if (parts.length > 1 && parts[parts.length - 1].toLowerCase() === 'hold') {
+        holdOnWaiting = true;
+        parts.pop();
+      }
+      const key = parts.join(':').trim();
+      return { key, holdOnWaiting, ttlMinutes: existing.find(lock => lock.key === key)?.ttlMinutes || 30 };
+    }).filter(x => x.key);
+  }
+
+  function formatLocks(locks) {
+    return (Array.isArray(locks) ? locks : [])
+      .map(l => l.holdOnWaiting ? `${l.key}:hold` : l.key)
+      .join('\n');
+  }
+
+  async function loadList(ctx) {
+    contextRef = ctx || contextRef;
+    if (!contextRef) return;
+    const version = ++listVersion;
+    try {
+      const res = await contextRef.api(`/api/employees${includeArchived ? '?includeArchived=1' : ''}`);
+      if (version !== listVersion) return;
+      employees = Array.isArray(res?.employees) ? res.employees : [];
+      pendingMap = res?.pendingSuggestions || {};
+      activeLeases = Array.isArray(res?.activeLeases) ? res.activeLeases : [];
+      root.MultiCCAirEmployeePicker?.setCache?.(employees);
+    } catch (error) {
+      if (version !== listVersion) return;
+      employees = employees || [];
+      contextRef.notice?.(t('airEmpLoadFail') + (error?.message ? `：${error.message}` : ''));
+    }
+    paint(document.getElementById('admin-content'));
+  }
+
+  async function loadDetail(id) {
+    if (!contextRef || !id) return;
+    selectedId = id;
+    detailData = null;
+    editing = null;
+    const version = ++detailVersion;
+    try {
+      const detail = await contextRef.api(`/api/employees/${encodeURIComponent(id)}`);
+      if (version !== detailVersion || selectedId !== id) return;
+      detailData = detail;
+    } catch (error) {
+      if (version !== detailVersion || selectedId !== id) return;
+      contextRef.notice?.(t('airEmpLoadFail') + (error?.message ? `：${error.message}` : ''));
+    }
+    paint(document.getElementById('admin-content'));
+  }
+
+  function renderForm(host, rec) {
+    const isNew = !rec || rec === 'new';
+    const cur = isNew ? {} : rec;
+    const panel = make('section', null, 'air-emp-panel');
+    panel.append(make('h3', isNew ? t('airEmpNew') : `${t('airEmpEdit')} · ${cur.name}`));
+    const form = make('form', null, 'air-emp-form');
+    const row1 = make('div', null, 'air-emp-row2');
+    const fName = make('label', t('airEmpName'), 'air-emp-field');
+    const iName = make('input'); iName.value = cur.name || ''; iName.required = true; fName.append(iName);
+    const fAv = make('label', t('airEmpAvatar'), 'air-emp-field');
+    const iAv = make('input'); iAv.value = cur.avatar || '👤'; fAv.append(iAv);
+    const fTitle = make('label', t('airEmpTitle'), 'air-emp-field');
+    const iTitle = make('input'); iTitle.value = cur.title || ''; fTitle.append(iTitle);
+    const fDept = make('label', t('airEmpDept'), 'air-emp-field');
+    const iDept = make('input'); iDept.value = cur.department || ''; fDept.append(iDept);
+    row1.append(fName, fAv, fTitle, fDept);
+
+    const fPrompt = make('label', t('airEmpPrompt'), 'air-emp-field');
+    const iPrompt = make('textarea'); iPrompt.rows = 4; iPrompt.value = cur.rolePrompt || ''; fPrompt.append(iPrompt);
+
+    const row2 = make('div', null, 'air-emp-row2');
+    const fSp = make('label', t('airEmpSkillsPolicy'), 'air-emp-field');
+    const sSp = make('select');
+    sSp.append(new Option(t('airEmpSkillsAll'), 'all'), new Option(t('airEmpSkillsAllow'), 'allowlist'));
+    sSp.value = cur.skillsPolicy || 'all';
+    fSp.append(sSp);
+    const fSkills = make('label', t('airEmpAllowedSkills'), 'air-emp-field');
+    const iSkills = make('input'); iSkills.value = (cur.allowedSkills || []).join(', '); fSkills.append(iSkills);
+    row2.append(fSp, fSkills);
+
+    const row3 = make('div', null, 'air-emp-row2');
+    const fSecP = make('label', t('airEmpSecretsPolicy'), 'air-emp-field');
+    const sSecP = make('select');
+    sSecP.append(new Option(t('airEmpSecretsInherit'), 'inherit'), new Option(t('airEmpSecretsAllow'), 'allowlist'));
+    sSecP.value = cur.secretsPolicy || 'inherit';
+    fSecP.append(sSecP);
+    const fSecrets = make('label', t('airEmpAllowedSecrets'), 'air-emp-field');
+    const iSecrets = make('input'); iSecrets.value = (cur.allowedSecrets || []).join(', '); fSecrets.append(iSecrets);
+    row3.append(fSecP, fSecrets);
+
+    const fLocks = make('label', t('airEmpResourceLocks'), 'air-emp-field');
+    const iLocks = make('textarea'); iLocks.rows = 2; iLocks.value = formatLocks(cur.resourceLocks); fLocks.append(iLocks);
+
+    const actions = make('div', null, 'air-emp-actions');
+    const submit = make('button', t('airEmpSave'), 'primary'); submit.type = 'submit';
+    actions.append(submit, btn(t('airEmpCancel'), () => { editing = null; paint(host); }));
+
+    form.append(row1, fPrompt, row2, row3, fLocks, actions);
+    form.onsubmit = async ev => {
+      ev.preventDefault();
+      const payload = {
+        name: iName.value.trim(),
+        avatar: iAv.value.trim() || '👤',
+        title: iTitle.value.trim(),
+        department: iDept.value.trim(),
+        rolePrompt: iPrompt.value,
+        skillsPolicy: sSp.value,
+        allowedSkills: parseCsv(iSkills.value),
+        secretsPolicy: sSecP.value,
+        allowedSecrets: parseCsv(iSecrets.value),
+        resourceLocks: parseLocks(iLocks.value, cur.resourceLocks),
+      };
+      try {
+        if (isNew) {
+          const r = await contextRef.api('/api/employees', payload, 'POST');
+          selectedId = r?.employee?.id || null;
+        } else {
+          payload.expectedVersion = cur.version;
+          await contextRef.api(`/api/employees/${encodeURIComponent(cur.id)}`, payload, 'PATCH');
+          selectedId = cur.id;
+        }
+        editing = null;
+        contextRef.notice?.(t('airEmpSaved'));
+        await loadList(contextRef);
+        if (selectedId) await loadDetail(selectedId);
+      } catch (error) {
+        contextRef.notice?.(error?.message || t('airEmpLoadFail'));
+      }
+    };
+    panel.append(form);
+    return panel;
+  }
+
+  function renderDetail(host) {
+    const emp = detailData?.employee;
+    if (!emp) return make('p', t('airEmpLoadFail'), 'admin-empty');
+    const wrap = make('div', null, 'air-emp');
+    const bar = make('div', null, 'air-emp-bar');
+    bar.append(btn(`← ${t('airEmpBack')}`, () => { detailVersion++; selectedId = null; detailData = null; paint(host); }));
+    const right = make('div', null, 'air-emp-actions');
+    right.append(btn(t('airEmpEdit'), () => { editing = emp; paint(host); }));
+    right.append(btn(emp.archivedAt ? t('airEmpRestore') : t('airEmpArchive'), async () => {
+      const op = emp.archivedAt ? 'restore' : 'archive';
+      await contextRef.api(`/api/employees/${encodeURIComponent(emp.id)}/${op}`, {}, 'POST');
+      await loadList(contextRef);
+      await loadDetail(emp.id);
+    }));
+    bar.append(right);
+    wrap.append(bar);
+
+    const profile = make('section', null, 'air-emp-panel');
+    const head = make('div', null, 'air-emp-head');
+    head.append(make('div', emp.avatar || '👤', 'air-emp-av'));
+    const meta = make('div');
+    meta.append(make('div', emp.name, 'air-emp-name'), make('div', [emp.title, emp.department].filter(Boolean).join(' · ') || emp.id, 'air-emp-sub'));
+    head.append(meta);
+    profile.append(head);
+    const chips = make('div', null, 'air-emp-chips');
+    chips.append(make('span', emp.skillsPolicy === 'allowlist' ? `Skills: ${(emp.allowedSkills || []).join(', ') || '-'}` : t('airEmpSkillsAll'), 'air-emp-chip'));
+    for (const l of (emp.resourceLocks || [])) {
+      chips.append(make('span', `🔒 ${l.key}${l.holdOnWaiting ? ' (waiting保锁)' : ''}`, 'air-emp-chip is-lock'));
+    }
+    profile.append(chips);
+    wrap.append(profile);
+
+    // 1. 待采纳结单经验建议（用户拍板 1-A）
+    const pendingList = (detailData.suggestions || []).filter(s => s.status === 'pending');
+    const sugPanel = make('section', null, 'air-emp-panel');
+    sugPanel.append(make('h3', `${t('airEmpSuggestionsTitle')} (${pendingList.length})`));
+    if (!pendingList.length) {
+      sugPanel.append(make('small', t('airEmpSuggestionsEmpty')));
+    } else {
+      for (const s of pendingList) {
+        const row = make('div', null, 'air-emp-item');
+        row.append(make('span', s.content));
+        const acts = make('div', null, 'air-emp-actions');
+        acts.append(
+          btn(t('airEmpSuggestionAccept'), async () => {
+            await contextRef.api(`/api/employees/${encodeURIComponent(emp.id)}/suggestions/${encodeURIComponent(s.id)}/accept`, {}, 'POST');
+            await loadList(contextRef);
+            await loadDetail(emp.id);
+          }, 'primary'),
+          btn(t('airEmpSuggestionDismiss'), async () => {
+            await contextRef.api(`/api/employees/${encodeURIComponent(emp.id)}/suggestions/${encodeURIComponent(s.id)}/dismiss`, {}, 'POST');
+            await loadList(contextRef);
+            await loadDetail(emp.id);
+          })
+        );
+        row.append(acts);
+        sugPanel.append(row);
+      }
+    }
+    wrap.append(sugPanel);
+
+    // 2. 第 7 层个人长期记忆
+    const memPanel = make('section', null, 'air-emp-panel');
+    const memEntries = detailData.memory?.entries || [];
+    memPanel.append(make('h3', `${t('airEmpMemoryTitle')} (${memEntries.length})`));
+    if (!memEntries.length) {
+      memPanel.append(make('small', t('airEmpMemoryEmpty')));
+    } else {
+      for (const entry of memEntries) {
+        const row = make('div', null, 'air-emp-item');
+        row.append(make('span', entry));
+        row.append(btn('✕', async () => {
+          await contextRef.api(`/api/employees/${encodeURIComponent(emp.id)}/memory/action`, { action: 'remove', oldText: entry }, 'POST');
+          await loadDetail(emp.id);
+        }));
+        memPanel.append(row);
+      }
+    }
+    const addRow = make('div', null, 'air-emp-actions');
+    const inp = make('input'); inp.placeholder = t('airEmpMemoryPlaceholder'); inp.style.flex = '1';
+    addRow.append(inp, btn(t('airEmpMemoryAdd'), async () => {
+      const content = inp.value.trim();
+      if (!content) return;
+      await contextRef.api(`/api/employees/${encodeURIComponent(emp.id)}/memory/action`, { action: 'add', content }, 'POST');
+      inp.value = '';
+      await loadDetail(emp.id);
+    }, 'primary'));
+    memPanel.append(addRow);
+    wrap.append(memPanel);
+
+    // 3. 活跃设备锁与手动释放
+    const lockPanel = make('section', null, 'air-emp-panel');
+    const leases = detailData.activeLeases || [];
+    lockPanel.append(make('h3', `${t('airEmpLocksTitle')} (${leases.length})`));
+    if (!leases.length) {
+      lockPanel.append(make('small', t('airEmpLocksEmpty')));
+    } else {
+      for (const lease of leases) {
+        const row = make('div', null, 'air-emp-item');
+        row.append(make('span', `🔒 ${lease.resourceKey} · ${lease.taskId}`));
+        row.append(btn(t('airEmpLockRelease'), async () => {
+          await contextRef.api(`/api/employees/${encodeURIComponent(emp.id)}/locks/release`, { resourceKey: lease.resourceKey }, 'POST');
+          await loadList(contextRef);
+          await loadDetail(emp.id);
+        }));
+        lockPanel.append(row);
+      }
+    }
+    wrap.append(lockPanel);
+
+    // 4. 名下标准 Air 任务（直接从当前快照投影）
+    const taskPanel = make('section', null, 'air-emp-panel');
+    const myTasks = (contextRef?.data?.tasks || []).filter(tk => tk.assigneeEmployeeId === emp.id);
+    taskPanel.append(make('h3', `${t('airEmpTasksTitle')} (${myTasks.length})`));
+    if (!myTasks.length) {
+      taskPanel.append(make('small', t('airEmpTasksEmpty')));
+    } else {
+      for (const tk of myTasks) {
+        const row = make('div', null, 'air-emp-item');
+        row.style.cursor = 'pointer';
+        row.append(make('strong', tk.title || tk.id), make('small', tk.status || ''));
+        row.onclick = () => contextRef.navigate?.(tk.dirId || contextRef.directoryId, tk.id);
+        taskPanel.append(row);
+      }
+    }
+    wrap.append(taskPanel);
+    return wrap;
+  }
+
+  function paint(host) {
+    if (!host || contextRef?.isActive?.() === false) return;
+    host.replaceChildren(ensureStyle());
+    const rootBox = make('div', null, 'air-emp');
+    if (editing) {
+      rootBox.append(renderForm(host, editing));
+      host.append(rootBox);
+      return;
+    }
+    if (selectedId && detailData) {
+      rootBox.append(renderDetail(host));
+      host.append(rootBox);
+      return;
+    }
+    const bar = make('div', null, 'air-emp-bar');
+    const left = make('label', null, 'air-emp-actions');
+    const chk = make('input'); chk.type = 'checkbox'; chk.checked = includeArchived; chk.style.width = 'auto';
+    chk.onchange = () => { includeArchived = chk.checked; void loadList(contextRef); };
+    left.append(chk, make('span', t('airEmpShowArchived')));
+    bar.append(left, btn(`＋ ${t('airEmpNew')}`, () => { editing = 'new'; paint(host); }, 'primary'));
+    rootBox.append(bar);
+
+    const list = employees || [];
+    if (!list.length) {
+      rootBox.append(make('p', t('airEmpEmpty'), 'admin-empty'));
+      host.append(rootBox);
+      return;
+    }
+    const grid = make('div', null, 'air-emp-grid');
+    const allTasks = contextRef?.data?.tasks || [];
+    for (const emp of list) {
+      const card = make('div', null, `air-emp-card${emp.archivedAt ? ' is-archived' : ''}`);
+      card.onclick = () => void loadDetail(emp.id);
+      const head = make('div', null, 'air-emp-head');
+      head.append(make('div', emp.avatar || '👤', 'air-emp-av'));
+      const copy = make('div');
+      copy.append(make('div', emp.name, 'air-emp-name'), make('div', [emp.title, emp.department].filter(Boolean).join(' · ') || emp.id, 'air-emp-sub'));
+      head.append(copy);
+      card.append(head);
+      const chips = make('div', null, 'air-emp-chips');
+      const taskCnt = allTasks.filter(tk => tk.assigneeEmployeeId === emp.id && tk.status !== 'archived').length;
+      chips.append(make('span', `${t('airEmpTasksTitle')} ${taskCnt}`, 'air-emp-chip'));
+      if (pendingMap[emp.id]) {
+        chips.append(make('span', `💡 ${pendingMap[emp.id]}`, 'air-emp-chip is-pending'));
+      }
+      const held = activeLeases.filter(l => l.employeeId === emp.id).length;
+      if (held) chips.append(make('span', `🔒 ${held}`, 'air-emp-chip is-lock'));
+      card.append(chips);
+      grid.append(card);
+    }
+    rootBox.append(grid);
+    host.append(rootBox);
+  }
+
+  function render(host, context) {
+    contextRef = context;
+    paint(host);
+    if (employees == null) void loadList(context);
+  }
+  function refresh() {
+    if (contextRef) void loadList(contextRef);
+  }
+  function listCached() { return employees || []; }
+
+  function renderTaskBadge(element, task, navigate) {
+    if (!element) return;
+    const id = task?.assigneeEmployeeId;
+    element.hidden = !id;
+    if (!id) return;
+    const employee = task.assignee || task.assigneeSnapshot;
+    element.textContent = `${employee?.avatar || '👤'} ${employee?.name || id}`;
+    element.onclick = () => {
+      navigate();
+      void loadDetail(id);
+    };
+  }
+
+  root.MultiCCAirEmployees = { render, refresh, listCached, renderTaskBadge };
+})(typeof window !== 'undefined' ? window : globalThis);

@@ -37,12 +37,17 @@ MockClient _client(
   bool dirOrderFails = false,
   List<String>? uiLayoutBodies,
   List<String>? achieved,
+  List<Map<String, dynamic>>? employees,
 }) => MockClient((request) async {
   const headers = {'content-type': 'application/json; charset=utf-8'};
   final path = request.url.path;
   // 记录带查询串的完整路径：控制台那一份检索是**跨目录**的，它不传 dirId 这件事
   // 只能从请求本身看出来（见「服务端命中」那条用例）。
   requests.add(request.url.query.isEmpty ? path : '$path?${request.url.query}');
+  if (path == '/api/employees') {
+    return http.Response(jsonEncode({'ok': true, 'employees': employees ?? []}),
+        200, headers: headers);
+  }
   // 目录顺序与 Web 共用服务端 ui-layout.json。控制台起页读一次，拖拽时写一次。
   if (path == '/api/ui-layout') {
     return http.Response(
@@ -401,6 +406,27 @@ void main() {
   // 状态徽标、格上的词都来自 i18n 词典（注册表只给 key），不加载就只有 key。
   setUpAll(() => I18n.init('zh'));
 
+  testWidgets('执行人筛选包含当前快照以外和已归档的员工', (tester) async {
+    _tallCanvas(tester);
+    final requests = <String>[];
+    final settings = await _settings();
+    await tester.pumpWidget(_console(
+      settings: settings,
+      client: _client(requests, tasks: [], employees: [
+        {'id': 'emp_old', 'name': '旧员工', 'avatar': '🐈', 'archivedAt': 42},
+      ]),
+    ));
+    await tester.pumpAndSettle();
+    await _openTile(tester, 'all');
+    await tester.tap(find.byKey(const ValueKey('air-console-assignee')));
+    await tester.pumpAndSettle();
+    expect(find.text('🐈 旧员工'), findsOneWidget);
+    expect(requests, contains('/api/employees?includeArchived=1'));
+    await tester.tap(find.text('🐈 旧员工').last);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('五张统计格数的是同一份判定：谁在跑、谁在等我、今天跑完了什么', (tester) async {
     _tallCanvas(tester);
     final settings = await _settings();
@@ -426,6 +452,7 @@ void main() {
     // （aux 配没配），不参与任何一个数字。目录顺序另有一趟 ui-layout。
     expect(requests.map((path) => Uri.parse(path).path), [
       '/api/ui-layout',
+      '/api/employees',
       '/api/air/sync',
       '/api/air',
       '/api/external-fleets',

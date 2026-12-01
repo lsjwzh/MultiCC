@@ -180,6 +180,19 @@ pub fn base(v: &Value) -> Value {
     card["resource"] = resource;
     card["worktreeChanges"] = Value::Null;
     card["attention"] = pending(t);
+    if !text(&t["assigneeEmployeeId"]).is_empty() {
+        card["assigneeEmployeeId"] = t["assigneeEmployeeId"].clone();
+        let snap = if v["assignee"].is_object() {
+            v["assignee"].clone()
+        } else if t["assigneeSnapshot"].is_object() {
+            t["assigneeSnapshot"].clone()
+        } else {
+            Value::Null
+        };
+        if !snap.is_null() {
+            card["assignee"] = snap;
+        }
+    }
     let capacity = if workspace.is_object() && lease.is_null() {
         let mut c = json!({"id":workspace["id"]});
         for k in ["residency", "dirId"] {

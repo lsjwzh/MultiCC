@@ -20,6 +20,18 @@ fn handle<'a>(vault: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let out = fields(vault, &[("ok", flag(vault, true)?)])?;
     let ctx = fields(vault, &[("source", text(vault, "http")?)])?;
     let value = match op.as_str() {
+        "redact-memory" => {
+            let input = body.optional(c"text")?;
+            if input.kind()? != sys::ValueType::napi_string {
+                return fields(vault, &[("ok", flag(vault, false)?)]);
+            }
+            let sanitized = call(vault, c"redactMemoryText", &[input])?;
+            if sanitized.kind()? != sys::ValueType::napi_string {
+                return fields(vault, &[("ok", flag(vault, false)?)]);
+            }
+            out.set(c"text", sanitized)?;
+            return Ok(out);
+        }
         "list" => {
             out.set(c"entries", call(vault, c"list", &[ctx])?)?;
             return Ok(out);

@@ -61,6 +61,7 @@ pub mod dotenv;
 pub mod download_ticket;
 pub mod effort_catalog;
 pub mod egress_plugin;
+pub mod employee_store;
 pub mod event_routes;
 pub mod events;
 pub mod exact_secret;

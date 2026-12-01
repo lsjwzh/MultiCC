@@ -204,6 +204,7 @@ fn create<'a>(p: L<'a>, rules: Arc<Rules>, d: L<'a>) -> Result<L<'a>> {
         ("guidance", 1),
         ("buildBlock", 1),
         ("cliDir", 1),
+        ("employeeDir", 1),
         ("curatedLimit", 1),
         ("ensureDirs", 1),
         ("ensureShared", 1),
@@ -235,6 +236,7 @@ fn create<'a>(p: L<'a>, rules: Arc<Rules>, d: L<'a>) -> Result<L<'a>> {
                 "guidance" => guidance(o, a[0]),
                 "buildBlock" => block(o, &rules, a[0]),
                 "cliDir" => cli(o, a[0]),
+                "employeeDir" => employee(o, a[0]),
                 "curatedLimit" => limit(a[0]),
                 "ensureDirs" => {
                     let (own, shared) = ensure(o, &rules, a[0])?;

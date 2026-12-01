@@ -358,6 +358,7 @@ pub(super) fn before<'a>(p: L<'a>, descriptor: L<'a>) -> Result<L<'a>> {
                 })?;
                 then(work, c, |c, _| {
                     let p = c.get(c"p")?;
+                    employee_locks::acquire(p, c.get(c"id")?, c.get(c"permit")?)?;
                     disarm(p, c.get(c"id")?)?;
                     c.get(c"descriptor")?
                         .get(c"opts")?
@@ -369,6 +370,7 @@ pub(super) fn before<'a>(p: L<'a>, descriptor: L<'a>) -> Result<L<'a>> {
                 let p = c.get(c"p")?;
                 let l = c.get(c"lease")?;
                 let materialized = c.get(c"materialized")?.truthy()?;
+                employee_locks::release(p, c.get(c"permit")?, false)?;
                 let reason = text(
                     c,
                     if materialized {
@@ -442,6 +444,7 @@ fn complete<'a>(c: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     }
     let current = lease(p, w)?;
     if in_strings(current.optional(c"state")?, &["reserved", "materializing"])? {
+        employee_locks::release(p, c.get(c"permit")?, false)?;
         release_prelaunch(
             p,
             c.get(c"id")?,

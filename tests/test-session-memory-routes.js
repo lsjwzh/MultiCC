@@ -77,6 +77,29 @@ function fixture(overrides = {}) {
   };
 }
 
+test('employee memory writes redact the live vault value and fail closed without a vault', () => {
+  const secret = 'private-value-123';
+  const f = fixture({ secretsVault: { redactMemoryText: text => text.replaceAll(secret, '[REDACTED]') } });
+  try {
+    f.records.get('s1').assigneeEmployeeId = 'emp_first';
+    const handler = f.app.routes.get('POST /api/sessions/:id/memory/action');
+    assert.equal(invoke(handler, { body: { scope: 'employee', employeeId: 'emp_other', action: 'add', content: '不应写入其他员工' } }).statusCode, 400);
+    const response = invoke(handler, { body: { scope: 'employee', action: 'add', content: `检查 ${secret} 后执行` } });
+    assert.equal(response.statusCode, 200);
+    const written = fs.readFileSync(path.join(f.root, '_employees', 'emp_first', 'MEMORY.md'), 'utf8');
+    assert.ok(!written.includes(secret));
+    assert.match(written, /\[REDACTED\]/);
+  } finally { f.cleanup(); }
+  const unavailable = fixture();
+  try {
+    unavailable.records.get('s1').assigneeEmployeeId = 'emp_first';
+    const response = invoke(unavailable.app.routes.get('POST /api/sessions/:id/memory/action'),
+      { body: { scope: 'employee', action: 'add', content: `检查 ${secret} 后执行` } });
+    assert.equal(response.statusCode, 503);
+    assert.equal(fs.existsSync(path.join(unavailable.root, '_employees', 'emp_first', 'MEMORY.md')), false);
+  } finally { unavailable.cleanup(); }
+});
+
 test('session memory routes mount once and GET preserves seeded legacy DTOs', () => {
   const f = fixture();
   try {

@@ -21,6 +21,20 @@ assertTestDir(tmp);
 
 function reset() { vault._resetForTests(); }
 
+test('memory redaction host uses the live vault and never returns known secret values', () => {
+  reset();
+  const secret = 'known-private-key-12345';
+  vault.upsert({ name: 'EXAMPLE_KEY', value: secret });
+  const host = require('../src/native/binding').vaultRoutesHost.createSecretsVaultHost(vault);
+  const result = host({ op: 'redact-memory', text: `检查配置 ${secret} 后再执行` });
+  assert.equal(result.ok, true);
+  assert.ok(!result.text.includes(secret));
+  assert.match(result.text, /检查配置/);
+  assert.deepEqual(host({ op: 'redact-memory', text: 42 }), { ok: false });
+  vault.remove('EXAMPLE_KEY');
+  assert.equal(host({ op: 'redact-memory', text: secret }).text, secret, 'the live vault reflects removals');
+});
+
 test('upsert creates, lists metadata only, and updates keep createdAt', () => {
   reset();
   const r1 = vault.upsert({ name: 'OPENAI_API_KEY', value: 'sk-test-1', description: '主账号' });

@@ -860,6 +860,7 @@
       attachDeleteButton(node);
       attachForkButton(node);
       attachQuoteButton(node);
+      settings.attachEmployeeMemory?.(node);
     }
 
     // A 🔇-prefixed user message is a system-injected "please continue" nudge,

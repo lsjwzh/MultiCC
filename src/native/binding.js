@@ -1705,10 +1705,10 @@ exposeHostApi('codexImageBridge', () => {
 });
 
 exposeHostApi('airRoutesHost', () => getNative().airRoutesHostApi({
-  domain: module.exports.taskDomainHost, boardCore: module.exports.taskBoardCore,
-  isOpenRunState: module.exports.classifyVocab.isOpenRunState, cache: module.exports.airCardCache, abnormal: module.exports.classifyVocab.isAbnormalLetter,
-  createSync: options => module.exports.airSyncRuntime.createAirSyncRuntime(options),
-  deliveryView: module.exports.deliveryView, local: module.exports.requestLocality.isLocalRequest,
+  employeesDbFile: module.exports.appPaths.createPaths({ dataDir: process.env.MULTICC_DATA_DIR }).employeesDbFile, domain: module.exports.taskDomainHost, boardCore: module.exports.taskBoardCore,
+  isOpenRunState: module.exports.classifyVocab.isOpenRunState,
+  cache: module.exports.airCardCache, abnormal: module.exports.classifyVocab.isAbnormalLetter,
+  createSync: options => module.exports.airSyncRuntime.createAirSyncRuntime(options), deliveryView: module.exports.deliveryView, local: module.exports.requestLocality.isLocalRequest,
   path: require('node:path'), crypto: require('node:crypto'), process,
 }));
 
@@ -2952,6 +2952,7 @@ exposeHostApi('tokenUsage', () => getNative().tokenUsageApi({
   native: getNative(), codexUsage: module.exports.codexUsage,
 }));
 
+require('./employee-port')(module.exports, exposeHostApi, getNative);
 exposeBundle(['serverProcesses', 'handoffEnv', 'autoProviderRouting', 'turnLedgerOwner', 'turnHookInstaller', 'taskGoal', 'sessionAdminRoute', 'streamRouter', 'claudeSdkStream', 'codexAppStream', 'hostWrite', 'createDeliveryEvidence', 'createWriterEscalation', 'workspaceRegistry', 'workspaceAdmission', 'admissionProgress', 'autoRouteNotes', 'autoProviderRuntime', 'createWaitInjector', 'waitInjector', 'chatStream', 'proxyBroadcast', 'directoryHost', 'directories', 'tmux', 'machines', 'turnLedgerRuntime', 'serverCoreHost', 'wsConnectionRouter', 'fleetSharing', 'sessionAdmin', 'dispatchTargeting', 'gatewayHost', 'createLogHousekeeping', 'LOG_HOUSEKEEPING_ACTIVE_FILES', 'LOG_HOUSEKEEPING_INTERVAL_MS', 'DEFAULT_LOG_RETAIN_DAYS', 'DEFAULT_LOG_KEEP_TAIL_BYTES', 'workspaceRuntime', 'backgroundTaskRuntime', 'turnEventJournal', 'taskContextHost', 'unattendedRuntime'], (p, ex) => getNative().hostInstallRuntimePorts(p, ex));
 
 exposeHostApi('hostOpsHost', () => getNative().hostOpsHostApi({

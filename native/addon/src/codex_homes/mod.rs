@@ -104,9 +104,21 @@ fn attempt_api(p: L<'_>) -> Result<L<'_>> {
         } else {
             source.join("sessions")
         };
+        let allowed = options.get(c"allowedSkills")?;
+        let allowed_skills: Option<Vec<String>> = if allowed.nullish()? {
+            None
+        } else {
+            let raw = call(p.global()?.get(c"JSON")?, c"stringify", &[allowed])?;
+            let parsed: Vec<String> = serde_json::from_str(&printed(raw)?)
+                .map_err(|_| p.type_error("allowedSkills must be an array of skill names"))?;
+            if parsed.len() > multicc_core::employee_store::MAX_SKILLS {
+                return Err(p.type_error("too many allowedSkills"));
+            }
+            Some(parsed)
+        };
         let lease = lift(
             p,
-            attempt::create(
+            attempt::create_with_skill_filter(
                 &root,
                 &source,
                 &session,
@@ -114,6 +126,7 @@ fn attempt_api(p: L<'_>) -> Result<L<'_>> {
                 sessions,
                 !options.get(c"configRequired")?.is_false()?,
                 !options.get(c"copyAuth")?.is_false()?,
+                allowed_skills.as_deref(),
             ),
         )?;
         let object = js_obj(

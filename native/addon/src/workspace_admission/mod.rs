@@ -2,6 +2,7 @@
 //! The host supplies existing repository/stream callbacks and Node IO primitives;
 //! no source evaluation or JS policy fallback is used.
 mod delivery;
+mod employee_locks;
 mod maintenance;
 mod release;
 mod separation;
@@ -273,6 +274,9 @@ fn tick_drains(p: L<'_>) -> Result<()> {
     let entries = list(p.get(c"active")?)?;
     entries.for_each(|pair| {
         let permit = pair.element(1)?;
+        if let Err(error) = employee_locks::heartbeat(p, permit) {
+            event(p, "employee_lease_heartbeat_failed", &[("sessionId", pair.element(0)?), ("error", text(p, &error.reason)?)])?;
+        }
         if permit.get(c"terminal")?.truthy()? {
             release::drain(p, pair.element(0)?, permit)?;
         }
@@ -424,6 +428,7 @@ fn create<'a>(ports: L<'a>, d: L<'a>) -> Result<L<'a>> {
                     c"recover",
                     &[function(p, "observe", 0, 0, |p, _| text(p, "unknown"))?],
                 )?;
+                employee_locks::recover(p)?;
                 undef(p)
             }),
             ("recordWriterActivity", 2, 2, |p, a| {

@@ -15,6 +15,7 @@ mod doctor_service;
 mod doctor_tools;
 mod dsh_adapter;
 mod egress_ip_monitor;
+pub mod employee_host;
 mod event_push_ports;
 mod folder_memory;
 mod gateway_chat_bridge;

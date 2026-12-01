@@ -100,6 +100,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/air_employee_composer_test.dart",
+      "tier": "flow",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/air_fleet_sharing_test.dart",
       "tier": "flow",
       "lane": "flutter"
@@ -1268,6 +1273,15 @@
       ]
     },
     {
+      "path": "tests/test-air-employee-picker.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:core",
+      "entrypoints": [
+        "npm:test:core"
+      ]
+    },
+    {
       "path": "tests/test-air-frame-pool-cdp.js",
       "tier": "flow",
       "lane": "cdp",
@@ -2244,6 +2258,15 @@
       "owner": "npm:test:security",
       "entrypoints": [
         "npm:test:security"
+      ]
+    },
+    {
+      "path": "tests/test-chat-employee-memory.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:core",
+      "entrypoints": [
+        "npm:test:core"
       ]
     },
     {
@@ -3753,6 +3776,15 @@
     {
       "path": "tests/test-egress-ip.js",
       "tier": "other",
+      "lane": "deterministic",
+      "owner": "npm:test:core",
+      "entrypoints": [
+        "npm:test:core"
+      ]
+    },
+    {
+      "path": "tests/test-employees-route-b.js",
+      "tier": "core",
       "lane": "deterministic",
       "owner": "npm:test:core",
       "entrypoints": [

@@ -138,7 +138,7 @@
     const statsParts = [];
     if (st?.running) statsParts.push(`${st.running} ${tr('airStateRunning') || '运行中'}`);
     if (st?.waiting) statsParts.push(`${st.waiting} ${tr('airStateWaiting') || '等待回复'}`);
-    if (st?.error) statsParts.push(`${st.error} ${tr('airStateError') || '出错'}`);
+    if (st?.error) statsParts.push(`${st.error} ${tr('airStatError')}`);
     const tip = node('div', null, 'machine-rail-tip');
     tip.append(
       node('strong', `${item.name}${item.local ? tr('airMachinesEntrySuffix') : ''}`),
