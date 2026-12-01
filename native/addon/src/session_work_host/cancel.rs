@@ -214,6 +214,13 @@ fn cancel<'a>(s: L<'a>, session: L<'a>, opts: L<'a>) -> Result<L<'a>> {
             out.spread_from(stopped)?;
             return Ok(out);
         }
+        // No child process to signal: per-turn stream lanes (the OpenCode ACP
+        // bridge) own their process. The generic cancel chain would kill the
+        // attached runner as `user_cancel`, relabelling the surfaced provider
+        // failure as a user decision (no Auto failover, a paused supervisor).
+        // Leave the ending to turn-engine's close handler, which adjudicates
+        // the error from the runner's flags.
+        return response(f, "no_live_runner");
     }
     if !d(f, c"getRecord", &[session])?.truthy()? {
         return response(f, "session_not_found");

@@ -556,6 +556,37 @@ test('durable native success followed by rejected send cannot suppress errors or
   assert.equal(canPersistAdapterCompletion(outcome, null, { message: 'provider error envelope' }), false);
 });
 
+test('a host-surfaced provider log error survives a protocol-completed turn', () => {
+  // OpenCode's ACP agent swallows an upstream "inference service is overloaded"
+  // failure and settles session/prompt with end_turn: the protocol outcome is
+  // `completed`, the result event is durable, and the only failure signal is the
+  // provider log watchdog's raw error on the runner. Clearing it as a spurious
+  // flag finalized the turn as turn_succeeded without an api_error_policy
+  // decision, so Auto never switched providers.
+  const turn = { turnId: 't', resultDurable: true, resultRunnerId: 'runner-1' };
+  const settled = { runnerId: 'runner-1', completion: play(adapters[0], [successResult]) };
+  const completionOutcome = settleAdapterCompletion(settled, { kind: 'stream', resolved: true });
+  assert.equal(completionOutcome.state, 'completed');
+  const message = 'AI_APICallError: The inference service is overloaded. Please try again later.';
+  const runner = {
+    runnerId: 'runner-1', completionOutcome, sawApiError: true, adapterError: message,
+    apiErrorRaw: { source: 'opencode_log', provider: 'opencode', code: 'provider_log_error', message },
+  };
+  const cs = { _adapterError: message, _sawApiError: true };
+  const flags = { killReason: null, boundaryErrorEnvelope: null };
+  assert.equal(clearErrorFlagsForSucceededTurn(turn, runner, cs, flags), false);
+  assert.equal(runner.sawApiError, true, 'the provider log error still reaches turn finalization');
+  assert.equal(runner.apiErrorRaw.code, 'provider_log_error');
+  assert.equal(runner.adapterError, message);
+  assert.equal(cs._adapterError, message);
+  // Any other error flag on a genuinely completed turn is still cleared.
+  const spurious = { ...runner, adapterError: null,
+    apiErrorRaw: { source: 'opencode_event', code: 'AI_APICallError', message } };
+  assert.equal(clearErrorFlagsForSucceededTurn(turn, spurious, {}, flags), true);
+  assert.equal(spurious.sawApiError, false);
+  assert.equal(spurious.apiErrorRaw, null);
+});
+
 test('适配器收尾保留回调顺序、结果引用与异常身份', async () => {
   const legacy = require('./helpers/legacy-adapter-completion');
   const implementations = [legacy.finalizeCompletionStream, finalizeCompletionStream];

@@ -90,4 +90,32 @@ function stateful(over = {}) {
   assert.strictEqual(cs._sawApiError, true);
 }
 
-console.log('test-turn-error-veto: OK (7 assertions)');
+{
+  // The counterexample to "a real API failure can never reach the veto": the
+  // OpenCode ACP agent swallows the upstream error ("AI_APICallError: The
+  // inference service is overloaded") and settles the prompt with `end_turn`,
+  // so the result is durable and the protocol outcome is `completed`. The only
+  // failure signal is the provider log watchdog's stamp on the runner
+  // (`apiErrorRaw.code === 'provider_log_error'`, `source: 'opencode_log'`).
+  // It must survive the veto so `evaluateTurnApiError` classifies it
+  // (provider_transient) and Auto failover / the one-shot handoff can run.
+  const message = 'AI_APICallError: The inference service is overloaded. Please try again later.';
+  const { turn, runner, cs } = stateful({
+    runner: { runnerId: 'runner-1', completionOutcome: { version: 1, state: 'completed', settled: true }, sawApiError: true, adapterError: message,
+      apiErrorRaw: { source: 'opencode_log', provider: 'opencode', code: 'provider_log_error', message } },
+    cs: { _sawApiError: true, _adapterError: message },
+  });
+  const cleared = clearErrorFlagsForSucceededTurn(turn, runner, cs, { killReason: null });
+  assert.strictEqual(cleared, false);
+  assert.strictEqual(runner.sawApiError, true);
+  assert.strictEqual(runner.apiErrorRaw.code, 'provider_log_error');
+  assert.strictEqual(runner.adapterError, message);
+  assert.strictEqual(cs._adapterError, message);
+  // Without the watchdog stamp the same shape is still ordinary noise.
+  const noise = stateful({ runner: { runnerId: 'runner-1', completionOutcome: { version: 1, state: 'completed', settled: true }, sawApiError: true,
+    apiErrorRaw: { source: 'opencode_event', code: 'AI_APICallError', message } } });
+  assert.strictEqual(clearErrorFlagsForSucceededTurn(noise.turn, noise.runner, null, { killReason: null }), true);
+  assert.strictEqual(noise.runner.apiErrorRaw, null);
+}
+
+console.log('test-turn-error-veto: OK');

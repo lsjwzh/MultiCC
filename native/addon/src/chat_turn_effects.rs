@@ -103,6 +103,14 @@ pub fn chat_clear_succeeded_errors(
     if facts.get(c"boundaryErrorEnvelope")?.truthy()? {
         return Ok(false);
     }
+    // A provider error the host surfaced from the CLI's own log (the provider
+    // log watchdog) is the only failure signal for an agent that swallows the
+    // upstream error and settles the prompt with `end_turn`: the protocol's
+    // "completed" outcome cannot vouch for it, so it must still reach the
+    // API-error adjudication that drives Auto failover.
+    if provider_log_error(runner)? {
+        return Ok(false);
+    }
     let had_errors = runner.get(c"sawApiError")?.truthy()?
         || runner.get(c"apiErrorRaw")?.truthy()?
         || runner.get(c"adapterError")?.truthy()?
@@ -123,6 +131,15 @@ pub fn chat_clear_succeeded_errors(
         cs.assign(c"_codexPendingStreamError", empty)?;
     }
     Ok(had_errors)
+}
+
+/// The provider log watchdog stamps `code: "provider_log_error"` on the raw
+/// error it attaches to the current runner (`signal_ports/provider.rs`).
+fn provider_log_error(runner: LiveValue<'_>) -> Result<bool> {
+    Ok(runner
+        .optional(c"apiErrorRaw")?
+        .optional(c"code")?
+        .is_string("provider_log_error")?)
 }
 
 /// Shared transition after a current runner's output is confirmed on disk.
