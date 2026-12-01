@@ -19,7 +19,7 @@
 // 拒绝任何转发自真实远端客户端的请求，所以前门的公网端口也拿不到额外能力
 // （docs/gateway.md 的内网端口模型）。
 
-const { isLocalRequest } = require('../native/binding').requestLocality;
+const { isLocalRequest } = require('../../../src/native/binding').requestLocality;
 
 const HOST_PATH = '/api/__host/cli-switch';
 
@@ -111,7 +111,7 @@ module.exports = { mountCliSwitchHostRoute, hostFailure, HOST_PATH };
 // These callbacks hold the live preparation Promise and run persistence
 // transactions in the isolate that owns the session and Express request.
 module.exports.createSwitchHost = function createSwitchHost(options, ops) {
-  const binding = require('../native/binding');
+  const binding = require('../../../src/native/binding');
   const { getNative, autoProviderConfig: { selectionKey }, nativeVendor: { nativeVendorOf },
     sessionProbe: { nativeSessionExistsAsync } } = binding;
   const { call, sessionFacts, configurationBusy, cliSwitchBusyState, cliSwitchDefaults,
@@ -119,7 +119,7 @@ module.exports.createSwitchHost = function createSwitchHost(options, ops) {
   const { records, chatSessions, sessionPersistence, supportedClis } = options;
   const preparations = new Map();
   const prepareRoute = options.prepareCliSwitchRoute || binding.prepareCliSwitchRoute;
-  const tools = require('../cli/tools-host').createCliToolsHost(options);
+  const tools = require('./tools-host').createCliToolsHost(options);
   async function cliSwitchGitSnapshot(session) {
     try {
       const snapshot = await options.gitWorktreeSnapshot(options.cwdForSession(session), session.branch || null);

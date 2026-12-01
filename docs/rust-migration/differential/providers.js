@@ -84,6 +84,9 @@
 // claims it, so the two ordinary cases below compare the answers directly.
 const fs = require('fs');
 const path = require('path');
+const assert = require('node:assert/strict');
+const { performance } = require('node:perf_hooks');
+const etag = require('etag');
 const { main } = require('./lib');
 
 const MOUNT_DEFAULTS = '{"claude":null,"codex":null}';
@@ -733,6 +736,7 @@ main({
           scenario.case = name;
           fs.writeFileSync(scriptFile, JSON.stringify(scenario));
           if (side.name === 'node') world.reset(scenario);
+          if (extra?.before) extra.before(side);
         },
       };
       if (extra && extra.normalize) hooks.normalize = extra.normalize;
@@ -1212,7 +1216,28 @@ main({
         rust: isForwarded('POST', '/api/providers/claude/claude-1'),
       },
     });
-    add('speedtest missing provider', sc(), post('/api/providers/claude/ghost/speedtest', {}));
+    // Elapsed time is sampled independently by each real handler. Check the
+    // measurement against that request's wall interval, and verify its raw
+    // entity headers before comparing the otherwise exact response contract.
+    const speedtestTiming = new Map();
+    add('speedtest missing provider', sc(), post('/api/providers/claude/ghost/speedtest', {}), {
+      before(side) { speedtestTiming.set(side.name, performance.now()); },
+      normalize(view, side) {
+        const observedMs = performance.now() - speedtestTiming.get(side.name);
+        const body = JSON.parse(view.body);
+        assert.equal(view.status, 404);
+        assert.deepEqual(Object.keys(body), ['ok', 'ms', 'error']);
+        assert.equal(body.ok, false);
+        assert.equal(body.error, 'provider not found');
+        assert.ok(Number.isSafeInteger(body.ms) && body.ms >= 0 && body.ms <= Math.ceil(observedMs) + 1,
+          `${side.name}: handler elapsed ${body.ms} must fit observed interval ${observedMs}`);
+        assert.equal(view.headers.etag, etag(view.body, { weak: true }));
+        assert.equal(view.headers['content-length'], String(Buffer.byteLength(view.body)));
+        const canonical = JSON.stringify({ ...body, ms: '<elapsed>' });
+        return { ...view, body: canonical, headers: { ...view.headers,
+          etag: etag(canonical, { weak: true }), 'content-length': String(Buffer.byteLength(canonical)) } };
+      },
+    });
     add('speedtest OPTIONS', sc(), options('/api/providers/claude/claude-1/speedtest'));
 
     return cases;

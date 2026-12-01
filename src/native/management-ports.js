@@ -41,23 +41,47 @@ function installManagementPorts(binding, expose) {
     native: native(), assign: binding.assignHostProperty, sanitize: binding.getPublicSafety().sanitizePublicText,
     isLocal: binding.requestLocality.isLocalRequest,
   }));
-  // Live session PATCH and the existing reassignment/detachment facades remain
-  // host ports while their shared callers migrate. They retain callback identity
-  // and synchronous/Promise results; retire these imports with those owners.
+  // Live session callbacks retain Node identity until the session owner migrates.
+  // Rust owns detachment sequencing; this factory only injects the desired view.
+  expose('providerForceDetach', () => native().providerForceDetachApi({
+    desiredSession: binding.pendingDesiredSession,
+  }));
+  // Live PATCH callbacks retain session/stream identity until their owners migrate.
+  // Rust owns reassignment policy, bounded results and serial Promise sequencing.
+  expose('providerReassign', () => native().providerReassignApi({
+    sanitize: binding.getPublicSafety().sanitizePublicText,
+  }));
   // Express objects are passed directly to native handlers (no Node route policy).
   expose('providersHostRoutes', () => native().providersHostRoutesApi({
     native: native(), binding, safety: binding.getPublicSafety(), quota: binding.getQuotaBarView(),
-    detachProviderReferences: require('../providers/force-detach').detachProviderReferences,
-    reassignProviderSessions: require('../provider-reassign').reassignProviderSessions,
+    detachProviderReferences: binding.providerForceDetach.detachProviderReferences,
+    reassignProviderSessions: binding.providerReassign.reassignProviderSessions,
   }));
-  // Existing tool filesystem/process IO and HTTP streaming loop remain ports.
-  // Remove these adapters when tools, environment and HTTP loop migrate; run
+  // Node filesystem SDK ports preserve synchronous error objects and Buffer/path
+  // semantics; fs.promises performs all search IO off the event loop. Rust owns
+  // traversal, policy, edits and audit order. Remove SDK ports once the native IO
+  // ABI preserves these legacy errors; remove execFile with process supervision.
+  expose('doctorTools', () => native().doctorToolsApi({
+    fs: require('node:fs'), path: require('node:path'), process,
+    run(argv, cwd) {
+      return new Promise(resolve => require('node:child_process').execFile(argv[0], argv.slice(1), {
+        windowsHide: true, cwd, timeout: 15000, maxBuffer: 2 * 1024 * 1024,
+        env: { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0' },
+      }, (err, stdout, stderr) => resolve({ code: err ? (err.code ?? 1) : 0,
+        stdout: String(stdout || ''), stderr: String(stderr || '') })));
+    },
+  }));
+  expose('doctorLlmLoop', () => native().doctorLlmLoopApi({
+    createPost: require('./doctor-http-ports').createPost,
+    parseResponsesStream: binding.auxHttp.parseResponsesStream,
+  }));
+  // Environment probing remains a port until its owner migrates; run
   // admission, state, snapshot sequencing, cancellation and issue policy are Rust.
   expose('doctorService', () => native().doctorServiceApi({
     process, homedir: require('node:os').homedir, join: require('node:path').join,
     randomBytes: require('node:crypto').randomBytes,
-    createTools: require('../doctor/tools').createDoctorTools,
-    redact: require('../doctor/tools').redact, loop: require('../doctor/llm-loop').runToolLoop,
+    createTools: binding.doctorTools.createDoctorTools,
+    redact: binding.doctorTools.redact, loop: binding.doctorLlmLoop.runToolLoop,
     createEnvironment: require('../doctor/environment').createEnvironmentDoctor,
     httpTarget: native().doctorHttpTarget,
     probe: () => {
@@ -298,6 +322,9 @@ function installManagementPorts(binding, expose) {
   // Express, live process/stream handles and Node timers are injected ports.
   // Remove these ports when the gateway and native supervisors own those handles;
   // all session lifecycle decisions, persistence callbacks and ordering are Rust.
+  // Node supplies process.env and os.homedir until native bootstrap owns host defaults.
+  // Provider callbacks/logger remain live injected handles; Rust owns their composition.
+  expose('nativeSessionGuard', () => native().nativeSessionGuardHost({ addon: native(), env: process.env, homedir: require('node:os').homedir }));
   expose('codexRolloutGuard', () => native().codexRolloutHost({ addon: native(), env: process.env, homedir: require('node:os').homedir }));
   expose('sessionLifecycle', () => native().sessionLifecycleApi({
     addon: native(), console, clearInterval,

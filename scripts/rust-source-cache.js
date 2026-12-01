@@ -10,6 +10,7 @@ const { spawnSync } = require('node:child_process');
 // include_str! inputs are executable source dependencies, not test fixtures.
 const COMPILED_ASSETS = new Set([
   'native/addon/src/agent_resources/commander.json',
+  'native/addon/src/doctor_tools_schema.json',
   'native/addon/src/router_tool_runtime/receipt.txt',
   'native/core/src/quota_bar_view/messages.json',
   'native/core/src/cli_efforts.json',
@@ -589,7 +590,8 @@ function probeAddon(file, node = process.execPath, timeoutMs = 15_000) {
       if(!a.turnProgressShouldReexecute(true,true,{known:true,handedOff:false})) process.exit(1);
     }
     if(['cliSwitchCatalog','cliSwitchRequest','cliSwitchRuntimeRequest','prepareCliSwitchRoute',
-      'RustCliToolsRuntime','cliToolsOfficialSpecs','turnRequestCatalog','turnRequestRequestValue']
+      'nativeSessionGuardHost', 'voiceProxyHostApi', 'providerForceDetachApi', 'providerReassignApi', 'doctorToolsApi', 'doctorLlmLoopApi',
+      'cliSwitchHostApi', 'cliToolsHostApi', 'detachedClientApi', 'iosUdidApi', 'RustCliToolsRuntime','cliToolsOfficialSpecs','turnRequestCatalog','turnRequestRequestValue']
       .some(key=>typeof a[key]!=='function')) process.exit(1);
     if(JSON.parse(a.cliSwitchRuntimeRequest('currentAllowed',JSON.stringify({reservation:true})))!==false) process.exit(1);
     const cliTools=new a.RustCliToolsRuntime({specs:{},supported:[],catalog:[],npmPackages:{}});

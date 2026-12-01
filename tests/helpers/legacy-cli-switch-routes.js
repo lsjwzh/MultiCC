@@ -12,7 +12,7 @@ const { selectionKey } = require('./frozen-b10-network/auto-provider-config');
 const capability = require('../../src/cli/cli-capability');
 const { nativeSessionExists } = require('./frozen-runtime-batch22/load').load('src/cli/native-session-exists.js');
 const { nativeVendorOf } = require('./frozen-catalog-inputs/native-vendor');
-const { createCliToolsHost, OFFICIAL_INSTALL_SPECS } = require('../../src/cli/tools-host');
+const { createCliToolsHost, OFFICIAL_INSTALL_SPECS } = require('./frozen-batch34/tools-host');
 
 function call(op, input) {
   return JSON.parse(getNative().cliSwitchRuntimeRequest(op, JSON.stringify(input)));

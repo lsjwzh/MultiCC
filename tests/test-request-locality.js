@@ -143,7 +143,6 @@ test('locality checks stay limited to authentication and sensitive host controls
     'src/native/voice-ports.js',
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
-    'src/routes/cli-switch-host.js',
     'src/routes/session-admin-host.js',
     'src/routes/session-git-host.js',
   ]);
@@ -151,6 +150,10 @@ test('locality checks stay limited to authentication and sensitive host controls
     const owner = fs.readFileSync('native/addon/src/' + file, 'utf8');
     assert.match(owner, /local\.call_plain\(&\[a\[0\]\]\)/);
   }
+  const switchHost = fs.readFileSync('native/addon/src/cli_switch_host.rs', 'utf8');
+  assert.match(switchHost, /get\(c"isLocalRequest"\)/);
+  assert.match(switchHost, /get\(c"local"\)\?\.call_plain/);
+  assert.equal(fs.existsSync('src/routes/cli-switch-host.js'), false);
   const gitRuntime = fs.readFileSync('native/addon/src/session_git_runtime/mod.rs', 'utf8');
   assert.match(gitRuntime, /get\(c"isLocalRequest"\)/);
   assert.match(gitRuntime, /ports\.set\(c"isLocal", local\)/);

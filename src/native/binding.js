@@ -2980,3 +2980,14 @@ if (!migrationWorkerThread.isMainThread && migrationWorkerThread.workerData?.mul
     logger: { info() {}, warn() {}, error() {} },
   });
 }
+
+// Node retains live fetch/environment and the MCP transport (including streams).
+// Remove these ports when external Node callers use a native transport directly.
+exposeHostApi('detachedClient', () => getNative().detachedClientApi({
+  environment: () => process.env, fetch: (...args) => fetch(...args),
+  callBridge: (...args) => require('../../scripts/multicc-router-mcp').callBridge(...args),
+}));
+
+exposeHostApi('iosUdid', () => getNative().iosUdidApi({
+  ...require('./ios-udid-ports'), addon: getNative(),
+}));

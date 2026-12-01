@@ -6,9 +6,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { getNative } = require('../native/binding');
-const capability = require('../native/binding').cliCapability;
-const cliUpstream = require('./cli-upstream-version');
+const { getNative } = require('../../../src/native/binding');
+const capability = require('../../../src/native/binding').cliCapability;
+const cliUpstream = require('../../../src/cli/cli-upstream-version');
 function homebrewOwnerOf(cmd, { envPath = process.env.PATH, realpath = require('node:fs').realpathSync } = {}) {
   const native = getNative();
   return native.homebrewResolveOwner(cmd, envPath, realpath, require('node:path'), require('node:fs').existsSync, native);
@@ -23,7 +23,7 @@ function takeoverCommand(owner, command) {
   return result === null ? command : result;
 }
 const homebrewTakeover = { homebrewOwnerOf, takeoverCommand, isNpmGlobalInstall };
-const { getChildProxyEnv } = require('../native/binding').outbound;
+const { getChildProxyEnv } = require('../../../src/native/binding').outbound;
 const native = getNative();
 const OFFICIAL_INSTALL_SPECS = Object.freeze(Object.fromEntries(
   Object.entries(native.cliToolsOfficialSpecs(capability.updateSpecs()))
@@ -45,8 +45,8 @@ function createCliToolsHost(options) {
   });
   const call = (op, input = {}) => state.request(op, input);
   const pinEnv = options.env || process.env;
-  const envFile = options.envFile || path.join(__dirname, '..', '..', '.env');
-  const refresh = options.refreshCliEnvironment || require('../native/binding').windowsEnv.refresh;
+  const envFile = options.envFile || path.join(__dirname, '..', '..', '..', '.env');
+  const refresh = options.refreshCliEnvironment || require('../../../src/native/binding').windowsEnv.refresh;
   const spawn = options.spawnProcess || require('node:child_process').spawn;
   const execFile = options.execFileVersion || require('node:child_process').execFile;
   const brewOwnerOf = options.homebrewOwnerOf || homebrewTakeover.homebrewOwnerOf;
@@ -58,7 +58,7 @@ function createCliToolsHost(options) {
   const realPath = cmd => { try { return fs.realpathSync(cmd); } catch (_) { return cmd; } };
   const commandMap = () => {
     if (options.cliCommands && typeof options.cliCommands === 'object') return options.cliCommands;
-    try { return require('../native/binding').cliCommands.resolveCliCommands({ logger: { log() {}, warn() {} } }); }
+    try { return require('../../../src/native/binding').cliCommands.resolveCliCommands({ logger: { log() {}, warn() {} } }); }
     catch (_) { return {}; }
   };
   // The package descriptor is a Node module-resolution fact, not version policy.
@@ -67,7 +67,7 @@ function createCliToolsHost(options) {
     const binary = capability.bundledClaudeCodeBinary();
     if (binary) installedEngine = JSON.parse(fs.readFileSync(path.join(path.dirname(binary), 'package.json'), 'utf8')).version;
   } catch (_) {}
-  try { declaredEngine = require('../../package.json').dependencies?.['@anthropic-ai/claude-agent-sdk']; } catch (_) {}
+  try { declaredEngine = require('../../../package.json').dependencies?.['@anthropic-ai/claude-agent-sdk']; } catch (_) {}
   const bundledVersions = { claude: call('bundledEngineVersion', { installed: installedEngine, declared: declaredEngine }) };
 
   function probe(cmd) {

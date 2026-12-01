@@ -373,6 +373,9 @@ test('opencode probe answers from the opencode session table', async () => {
     db.prepare('INSERT INTO session (id) VALUES (?)').run('ses_here');
     db.close();
     const probe = (id, opts = { dbPath }) => nativeSessionExists('opencode', { cliSessionId: id }, opts);
+    const frozen = require('./helpers/frozen-runtime-batch22/load').load('sessionProbe');
+    assert.strictEqual(frozen.opencodeSessionExists('ses_here', { dbPath }), true);
+    assert.strictEqual(frozen.opencodeSessionExists('ses_gone', { dbPath }), false);
     assert.strictEqual(probe('ses_here'), true);
     assert.strictEqual(probe('ses_gone'), false);
     assert.strictEqual(probe('ses_here', { dbPath: null }), null);

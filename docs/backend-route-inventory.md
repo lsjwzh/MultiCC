@@ -23,12 +23,6 @@ All entries remain open until the route is served by Rust without a Node handler
 | [src/codex/official-relay.js:636](../src/codex/official-relay.js#L636) | POST | app |  |
 | [src/codex/official-relay.js:643](../src/codex/official-relay.js#L643) | POST | app | '${proxyPath}/:providerId/responses', handler); |
 | [src/http-errors.js:84](../src/http-errors.js#L84) | USE | app | safeErrorHandler)' LAST, so |
-| [src/ios-udid.js:161](../src/ios-udid.js#L161) | GET | app | '/ios-ota/udid.mobileconfig', profile); |
-| [src/ios-udid.js:162](../src/ios-udid.js#L162) | GET | app | '/ios-ota/udid/result/:token', result); |
-| [src/ios-udid.js:163](../src/ios-udid.js#L163) | POST | app | '/ios-ota/udid/callback/:token', validateCallback, |
-| [src/ios-udid.js:178](../src/ios-udid.js#L178) | GET | app | '/ios-ota/udid.mobileconfig', profile); |
-| [src/ios-udid.js:179](../src/ios-udid.js#L179) | GET | app | '/ios-ota/udid/result/:token', result); |
-| [src/ios-udid.js:180](../src/ios-udid.js#L180) | POST | app | '/ios-ota/udid/callback/:token', (req, res, next) => validateCallback(req, res, () => { |
 | [src/machines.js:48](../src/machines.js#L48) | USE | app | '/api/machines', (req, res, next) => { |
 | [src/machines.js:54](../src/machines.js#L54) | USE | app | '/api/machines/:machineId/proxy', express.raw({ type: () => true, limit: '48mb' }), async (req, res) => { |
 | [src/machines.js:85](../src/machines.js#L85) | POST | app | '/api/machines/pair', json, async (req, res) => { |
@@ -85,7 +79,7 @@ All entries remain open until the route is served by Rust without a Node handler
 | [src/routes/cli-key-accounts.js:44](../src/routes/cli-key-accounts.js#L44) | POST | app | '/api/cli-accounts/:cli', (req, res) => { |
 | [src/routes/cli-key-accounts.js:53](../src/routes/cli-key-accounts.js#L53) | PATCH | app | '/api/cli-accounts/:cli/:id', (req, res) => { |
 | [src/routes/cli-key-accounts.js:64](../src/routes/cli-key-accounts.js#L64) | DELETE | app | '/api/cli-accounts/:cli/:id', (req, res) => { |
-| [src/routes/cli-switch-host.js:66](../src/routes/cli-switch-host.js#L66) | POST | app | HOST_PATH, (req, res) => { |
+| [native/addon/src/cli_switch_host.rs](../native/addon/src/cli_switch_host.rs) | POST | N-API / Express port | /api/__host/cli-switch |
 | [src/routes/codex-accounts.js:154](../src/routes/codex-accounts.js#L154) | POST | app | '/api/codex/accounts/:id/activate', (req, res) => { |
 | [src/routes/codex-accounts.js:183](../src/routes/codex-accounts.js#L183) | GET | app | '/api/codex/accounts', (req, res) => { |
 | [src/routes/codex-accounts.js:187](../src/routes/codex-accounts.js#L187) | POST | app | '/api/codex/accounts', async (req, res) => { |
@@ -231,3 +225,5 @@ All entries remain open until the route is served by Rust without a Node handler
 | [src/unattended/routes.js:38](../src/unattended/routes.js#L38) | GET | app | '/api/sessions/:id/unattended', (req, res) => { |
 | [src/unattended/routes.js:46](../src/unattended/routes.js#L46) | POST | app | '/api/sessions/:id/unattended', async (req, res) => { |
 | [src/workspace/air-routes-host.js:765](../src/workspace/air-routes-host.js#L765) | POST | app | HOST_PATH, (req, res) => { |
+
+UDID 宿主实现已迁入 `native/addon/src/ios_udid.rs`：Rust 按原顺序挂载 profile、result、callback；公开路径仍由 gateway 的 release-history 前门认领。`src/native/ios-udid-ports.js` 仅保留 OpenSSL 子进程与 Express 请求流适配，待 gateway 直接接管 CMS/流后撤除。本次未重新运行注册捕获。

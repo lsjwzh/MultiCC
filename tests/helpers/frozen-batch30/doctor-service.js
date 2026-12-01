@@ -4,9 +4,9 @@
 // is started on demand from a session that looks broken.
 
 const crypto = require('crypto');
-const { runToolLoop } = require('../../../src/doctor/llm-loop');
+const { runToolLoop } = require('../frozen-batch34/doctor-llm-loop');
 const os = require('os');
-const { createDoctorTools, redact } = require('../../../src/doctor/tools');
+const { createDoctorTools, redact } = require('../frozen-batch34/doctor-tools');
 
 const RUNS_MAX = 50;
 // 0 = unlimited. Hard problems need many rounds; the run is bounded by cancel instead.

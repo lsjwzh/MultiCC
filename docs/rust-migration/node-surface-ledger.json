@@ -55,9 +55,10 @@
       "routes": 6,
       "state": "state-in-rust",
       "files": [
-        "src/cli/tools-host.js"
+        "native/addon/src/cli_tools_host.rs",
+        "native/core/src/cli_tools_runtime.rs"
       ],
-      "note": "RustCliToolsRuntime 已持有作业表、互斥、日志环、缓存与响应策略；Node 只执行 spawn(bash -c)、超时 SIGKILL、refresh/probe。前门接管需要先决定网关是否持有子进程，与『无状态 L7』定位冲突，故保持。"
+      "note": "RustCliToolsRuntime 持有作业表、互斥、日志环、缓存与响应策略；cli_tools_host.rs 持有路由、Promise 编排、超时及失败回滚。provider-cli-ports.js 仅提供 Node 进程/流、文件系统和 CommonJS 解析端口；进程与 Express 迁出 Node isolate 后可撤除这些端口。"
     },
     {
       "id": "cli-switch",
@@ -67,7 +68,7 @@
       "files": [
         "src/cli/switch-runtime.js"
       ],
-      "note": "2026-11-16 POST /api/sessions/:id/switch-cli 已迁 Rust 前门（native/gateway/src/app/cli_switch.rs）。入口闸门在前门内用 multicc_core::cli_switch_runtime::plan(\"manualGate\") 直接判掉：会话不存在 404、aux/gateway 系统会话 400、非 chat 会话 400、cli 不在支持表 400，以及 taskExecutionSlot 内部槽 404（早于 OPTIONS 与 body 解析）——这些分支零 Node 往返。Node 只剩宿主端口 src/routes/cli-switch-host.js（由 host-ports 簇认领）的 facts/noop/switch 三个 op；switch 一次往返内跑完 availability→manualReady→排队/Git 快照/签名比对/preparations/事务/publish，因为 signature 与 preparations 是跨 await 的 TOCTOU 保护，拆成多次往返会破。switch-runtime.js 仍引用 chatSessions 7 处（停止运行中轮次再启新车道），但忙判定已走 Rust 规则（native/core/src/active_turns.rs）。"
+      "note": "2026-11-16 POST /api/sessions/:id/switch-cli 已迁 Rust 前门（native/gateway/src/app/cli_switch.rs）。入口闸门在前门内用 multicc_core::cli_switch_runtime::plan(\"manualGate\") 直接判掉：会话不存在 404、aux/gateway 系统会话 400、非 chat 会话 400、cli 不在支持表 400，以及 taskExecutionSlot 内部槽 404（早于 OPTIONS 与 body 解析）——这些分支零 Node 往返。宿主执行器已迁入 Rust N-API： native/addon/src/cli_switch_host.rs（由 host-ports 簇认领）的 facts/noop/switch 三个 op；switch 一次往返内跑完 availability→manualReady→排队/Git 快照/签名比对/preparations/事务/publish，因为 signature 与 preparations 是跨 await 的 TOCTOU 保护，拆成多次往返会破。switch-runtime.js 仍引用 chatSessions 7 处（停止运行中轮次再启新车道），但忙判定已走 Rust 规则（native/core/src/active_turns.rs）。"
     },
     {
       "id": "plugins-core",

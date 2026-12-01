@@ -12,8 +12,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
-const { runToolLoop } = require('./llm-loop');
-const { redact } = require('./tools');
+const { runToolLoop } = require('../native/binding').doctorLlmLoop;
+const { redact } = require('../native/binding').doctorTools;
 
 const RUNS_MAX = 10;
 // A host check needs a handful of probes; the cap bounds what a confused model

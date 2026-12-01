@@ -247,7 +247,7 @@ function createChatTurnEngine(deps) {
     prepareCodexSessionHome: providers.prepareCodexSessionHome,
   });
   // Same archive contract for the other resume-capable CLI lanes.
-  const nativeSessionGuard = deps.nativeSessionGuard || require('./native-session-guard').createNativeSessionGuard({ logger,
+  const nativeSessionGuard = deps.nativeSessionGuard || require('../native/binding').nativeSessionGuard.createNativeSessionGuard({ logger,
     zcodeSessionHomeFor: id => providers.zcodeSessionHome({ id }),
     kimiSessionHomeFor: id => providers.kimiSessionHome({ id }) });
   // Turn-admission water-level guard for OpenCode native sessions. Decision

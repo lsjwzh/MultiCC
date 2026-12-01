@@ -23,8 +23,8 @@ const { isLocalRequest } = require('../../../src/native/binding').requestLocalit
 const { safeCode, sanitizePublicText } = require('../../../src/native/binding').getPublicSafety();
 const { STALE_MS_DEFAULT } = require('../../../src/native/binding').providerLimitCache;
 const { providerLimitBar } = require('../../../src/native/binding').getQuotaBarView();
-const { detachProviderReferences } = require('../../../src/providers/force-detach');
-const { reassignProviderSessions } = require('../../../src/provider-reassign');
+const { detachProviderReferences } = require('../frozen-batch34/force-detach');
+const { reassignProviderSessions } = require('../frozen-batch34/provider-reassign');
 
 const HOST_PATH = '/api/__host/providers';
 

@@ -311,8 +311,16 @@ test('permanent admission failures retain retryable:false through JSON and strea
   }
 });
 
-test('session caller acknowledges only a handled detached result and retries a lost ACK', async t => {
-  const { startDetached } = require('../src/cli-adapters/detached-client');
+for (const [implementation, load] of [
+  ['frozen', () => require('./helpers/frozen-batch34/detached-client')],
+  ['native', () => require('../src/native/binding').detachedClient],
+]) test(implementation + ': session caller acknowledges only a handled detached result and retries a lost ACK', async t => {
+  const { startDetached, detachedJob } = load();
+  assert.throws(() => detachedJob(''), /operationId is required/);
+  assert.throws(() => detachedJob(42), /operationId is required/);
+  const standalone = detachedJob('manual');
+  assert.throws(() => standalone.consume(null), TypeError);
+  assert.throws(() => standalone.acknowledge(''), /result_version is required/);
   const testEnv = {
     MULTICC_BASE_URL: 'http://127.0.0.1:12345',
     MULTICC_SESSION_ID: 'owner',
@@ -371,4 +379,65 @@ test('session caller acknowledges only a handled detached result and retries a l
   assert.equal(handled, 1);
   assert.equal(reads, 4);
   assert.equal(confirmations, 2);
+});
+
+test('detached client is Rust-owned with a packaged CommonJS process entry', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = path.resolve(__dirname, '..');
+  assert.equal(fs.existsSync(path.join(root, 'src/cli-adapters/detached-client.js')), false);
+  const frozenSource = fs.readFileSync(path.join(root, 'tests/helpers/frozen-batch34/detached-client.js'), 'utf8')
+    .replace('../../../scripts/multicc-router-mcp', '../../scripts/multicc-router-mcp');
+  assert.equal(require('node:crypto').createHash('sha256').update(frozenSource).digest('hex'),
+    '72a6935099ad72d7454a2f3900f7c955e1737d2d2e7b57f72c45a0632208597e');
+  const native = fs.readFileSync(path.join(root, 'native/addon/src/detached_client.rs'), 'utf8');
+  for (const name of ['handledVersion', 'inFlight', 'acknowledge', 'detached_client_api']) {
+    assert.ok(native.includes(name), name);
+  }
+  assert.equal(require('../src/native/detached-client-entry'), require('../src/native/binding').detachedClient);
+});
+
+test('detached start failure and transport contracts match the frozen caller', async t => {
+  const previous = { base: process.env.MULTICC_BASE_URL, session: process.env.MULTICC_SESSION_ID };
+  t.after(() => {
+    for (const [key, value] of [['MULTICC_BASE_URL', previous.base], ['MULTICC_SESSION_ID', previous.session]]) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  const frozen = require('./helpers/frozen-batch34/detached-client');
+  const current = require('../src/native/binding').detachedClient;
+  let reply, requests;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push({ url: String(url), options });
+    if (reply instanceof Error) throw reply;
+    return reply;
+  });
+  async function transcript(api) {
+    const results = [];
+    requests = [];
+    delete process.env.MULTICC_BASE_URL;
+    const missing = api.startDetached({});
+    assert.ok(missing instanceof Promise);
+    await assert.rejects(missing, /MultiCC session environment is unavailable/);
+    process.env.MULTICC_BASE_URL = 'https://example.invalid/prefix';
+    process.env.MULTICC_SESSION_ID = 'a/b ?中';
+    for (const [ok, body] of [
+      [false, { error: 'denied' }], [false, {}], [true, { ok: false }],
+      [true, { ok: true, operationId: '' }],
+    ]) {
+      reply = { ok, status: 409, json: async () => body };
+      try { await api.startDetached({ command: 'x' }); assert.fail('must reject'); }
+      catch (error) { results.push([error.name, error.message]); }
+    }
+    const transport = new Error('transport');
+    reply = transport;
+    await assert.rejects(api.startDetached({}), error => error === transport);
+    const decoding = new Error('invalid json');
+    reply = { json: async () => { throw decoding; } };
+    await assert.rejects(api.startDetached({}), error => error === decoding);
+    const cyclic = {}; cyclic.self = cyclic;
+    await assert.rejects(api.startDetached(cyclic), TypeError);
+    return { results, requests };
+  }
+  assert.deepEqual(await transcript(current), await transcript(frozen));
 });

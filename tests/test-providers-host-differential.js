@@ -202,8 +202,70 @@ test('the provider host oracle remains frozen at the batch-32 baseline', () => {
   const crypto = require('node:crypto');
   const source = fs.readFileSync(require.resolve('./helpers/frozen-batch32/providers-host'), 'utf8')
     .replaceAll("require('../../../src/native/binding')", "require('../native/binding')")
-    .replace("require('../../../src/providers/force-detach')", "require('../providers/force-detach')")
-    .replace("require('../../../src/provider-reassign')", "require('../provider-reassign')");
+    .replace("require('../frozen-batch34/force-detach')", "require('../providers/force-detach')")
+    .replace("require('../frozen-batch34/provider-reassign')", "require('../provider-reassign')");
   assert.equal(crypto.createHash('sha256').update(source).digest('hex'),
     '3af1f9c3e4261ca94e93e21a1ea2ca76a37b4868ad0559a841e956376bb5ebcb');
+});
+
+
+test('batch 34 detachment sequencing matches frozen pre-retirement orchestration', async () => {
+  const frozen = require('./helpers/frozen-batch34/force-detach');
+  async function run(api, mode) {
+    const trace = [];
+    const sessions = new Map([['s', { name: 'S', provider: 'p', subagent: { providerId: 'p' },
+      providerSelection: { mode: 'auto', candidates: ['p', 'a', 'b'].map(providerId => ({ providerId })) } }]]);
+    let attempts = 0;
+    const options = {
+      providerId: 'p', sessions,
+      references: [{ kind: 'main', sessionId: 's' }, { kind: 'default', cli: 'claude' },
+        { kind: 'aux', protocol: 'openai' }, { kind: 'subagent', sessionId: 's' }, { kind: 'main', sessionId: 'missing' }],
+      clearDefault(cli) { trace.push(['default', cli]); if (mode === 'defaultThrow') throw new Error('default'); },
+      clearAuxProvider(id) { trace.push(['aux', id]); },
+      applySessionPatch(id, patch) {
+        trace.push(['patch', id, structuredClone(patch)]);
+        attempts++;
+        if (mode === 'throw') throw new Error('patch');
+        if (mode === 'reject') return Promise.reject(new Error('rejected'));
+        const bad = mode === 'failed' || (mode === 'retry' && attempts === 1);
+        const result = { status: bad ? 400 : 200, body: bad ? { error: 'x'.repeat(210) } : { deferred: true } };
+        if (!bad && mode !== 'changed') Object.assign(sessions.get(id), patch);
+        if (mode === 'sync') return result;
+        if (mode === 'thenable') return { then(resolve) { trace.push(['thenable']); resolve(result); } };
+        return Promise.resolve(result);
+      },
+      currentReferences() { trace.push(['references']); return mode === 'changed' ? [{ kind: 'main', sessionId: 's' }] : []; },
+    };
+    const promise = api.detachProviderReferences(options);
+    assert.equal(typeof promise.then, 'function');
+    const immediate = structuredClone(trace);
+    let result;
+    try { result = await promise; } catch (error) { result = { error: error.message }; }
+    return { immediate, trace, result, sessions: [...sessions] };
+  }
+  for (const mode of ['sync', 'async', 'retry', 'failed', 'throw', 'reject', 'defaultThrow', 'changed', 'thenable']) {
+    assert.deepEqual(await run(binding.providerForceDetach, mode), await run(frozen, mode), mode);
+  }
+});
+
+test('force-detach production entry is retired and native orchestration is wired', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = path.join(__dirname, '..');
+  assert.equal(fs.existsSync(path.join(root, 'src/providers/force-detach.js')), false);
+  const ports = fs.readFileSync(path.join(root, 'src/native/management-ports.js'), 'utf8');
+  assert.ok(ports.includes('binding.providerForceDetach.detachProviderReferences'));
+  const rust = fs.readFileSync(path.join(root, 'native/addon/src/provider_registry.rs'), 'utf8');
+  assert.ok(rust.includes('pub fn provider_force_detach_api'));
+  assert.ok(rust.includes('provider references changed during detachment'));
+});
+
+
+test('batch 34 detachment orchestration fixture is frozen', () => {
+  const fs = require('node:fs');
+  const crypto = require('node:crypto');
+  const source = fs.readFileSync(require.resolve('./helpers/frozen-batch34/force-detach'), 'utf8')
+    .replace("require('../../../src/native/binding')", "require('../native/binding')");
+  assert.equal(crypto.createHash('sha256').update(source).digest('hex'),
+    '00a6e63338fab66bf0dc072479b920415dcd6e4588bce7df784a417cf59a6ea1');
 });

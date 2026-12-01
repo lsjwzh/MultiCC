@@ -48,7 +48,7 @@ This is the default startup profile, not complete feature coverage. Plugins, con
 | src/routes/session-admin-host.js:289 | POST | "/api/__host/session-admin" |  | <anonymous> |
 | src/routes/agent-resources-host.js:52 | POST | "/api/__host/agent-resources" |  | <anonymous> |
 | src/routes/directory-host.js:415 | POST | "/api/__host/directory" |  | <anonymous> |
-| src/routes/cli-switch-host.js:66 | POST | "/api/__host/cli-switch" |  | <anonymous> |
+| native/addon/src/cli_switch_host.rs | POST | "/api/__host/cli-switch" | N-API | mount |
 | src/cli/tools-host.js:175 | GET | "/api/cli/install-specs" |  | wrapped |
 | src/cli/tools-host.js:179 | POST | "/api/cli/:cli/install" |  | wrapped |
 | src/cli/tools-host.js:179 | POST | "/api/cli/:cli/upgrade" |  | wrapped |

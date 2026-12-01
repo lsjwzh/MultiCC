@@ -1,6 +1,6 @@
 'use strict';
 
-const { sanitizePublicText } = require('./native/binding').getPublicSafety();
+const { sanitizePublicText } = require('../../../src/native/binding').getPublicSafety();
 
 // Batch provider reassignment — `POST /api/providers/:appType/:id/reassign-sessions`
 // (Air/App: 「批量迁移会话…」).

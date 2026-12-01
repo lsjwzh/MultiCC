@@ -116,13 +116,13 @@ test('every call site asks the one predicate', () => {
     // server.js 刻意不在列：`/metrics` 的活跃轮次遍历已随 server-core 簇迁入 Rust
     // 前门，计数走宿主端口的 owner.chatActiveTurns()，所以 server.js 既不问这个
     // 判定也不该再 require 它（下一条用例正面钉住这件事）。
-    'src/routes/cli-switch-host.js',
+    'native/addon/src/cli_switch_host.rs',
   ];
   // 手抄的两元组：`X.isStreaming || X.claudeProc` 这类写法每一种组合都出现过。
   const handRolled = /(\w+)\??\.(?:isStreaming|claudeProc)\s*\|\|\s*\1\??\.(?:isStreaming|claudeProc)/;
   for (const file of callers) {
     const src = read(file);
-    assert.match(src, /getNative\(\)\.sessionRuntimeIsChatStateBusy\(/, `${file} must ask the native shared predicate`);
+    assert.match(src, /c"sessionRuntimeIsChatStateBusy"/, `${file} must ask the native shared predicate`);
     assert.doesNotMatch(src, handRolled, `${file} still hand-rolls a two-trace busy test`);
   }
   assert.equal(fs.existsSync(path.join(ROOT, 'src/workspace/admission.js')), false);

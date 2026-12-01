@@ -1,6 +1,6 @@
 'use strict';
 
-const { callBridge } = require('../../scripts/multicc-router-mcp');
+const { callBridge } = require('../../../scripts/multicc-router-mcp');
 
 // A handle belongs to one caller. Keep the handled version until the server
 // confirms receipt so a lost ACK response never reruns the business callback.

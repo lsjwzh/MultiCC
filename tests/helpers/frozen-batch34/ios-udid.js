@@ -3,7 +3,7 @@
 const { randomBytes, randomUUID } = require('node:crypto');
 const { execFile } = require('node:child_process');
 const express = require('express');
-const { getNative } = require('./native/binding');
+const { getNative } = require('../../../src/native/binding');
 const absoluteBaseUrl = req => getNative().iosAbsoluteUrl(req);
 const xmlEscape = value => getNative().iosEscape(String(value));
 

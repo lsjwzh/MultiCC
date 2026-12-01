@@ -11,7 +11,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { runToolLoop } = require('../src/doctor/llm-loop');
+const { runToolLoop } = require('../src/native/binding').doctorLlmLoop;
 const { createEnvironmentDoctor, checkArgv, inspectPath, normalizeReport, SYSTEM_PROMPT } = require('../src/doctor/environment');
 const { createDoctorHost } = require('../src/native/binding').doctorService;
 
