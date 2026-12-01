@@ -16,6 +16,7 @@ import '../services/remote_screen_h264.dart';
 import '../services/remote_screen_rfb.dart';
 import '../services/remote_frame_decoder.dart';
 import '../services/remote_pointer_queue.dart';
+import '../services/remote_ime_controller.dart';
 import '../services/remote_screen_region.dart';
 import '../services/remote_screen_service.dart';
 import '../services/remote_screen_source.dart';
@@ -177,8 +178,18 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   late final RemotePointerQueue _pointerQueue = RemotePointerQueue((
     body,
   ) async {
-    final result = await _svc.inputOp(body);
+    Map<String, dynamic> result;
+    try {
+      result = await _svc.inputOp(body);
+    } catch (_) {
+      result = {'ok': false, 'error': 'agent-unreachable'};
+    }
+    if (result['ok'] == false &&
+        (body['op'] == 'type' || body['op'] == 'press')) {
+      if (mounted) setState(_cancelKeyboardInput);
+    }
     if (mounted &&
+        body['op'] == 'pointer' &&
         RemotePointerQueue.unsupported(result) &&
         !_legacyDragNotice) {
       _legacyDragNotice = true;
@@ -186,7 +197,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     }
     if (mounted &&
         result['ok'] == false &&
-        !RemotePointerQueue.unsupported(result)) {
+        (body['op'] != 'pointer' || !RemotePointerQueue.unsupported(result))) {
       _showErr(result);
     }
     return result;
@@ -226,6 +237,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   /// 键盘条「更多」面板展开中。
   /// 连发（退格 / 前向 Delete / 方向键）的计时器。
   Timer? _repeatTimer;
+  int _repeatEpoch = 0;
 
   /// 横幅独立于取帧权限门：屏录、辅助功能通过后，急停警告仍须保留。
   Map<String, dynamic>? _permGate;
@@ -251,7 +263,11 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   int _scrollPending = 0;
   int _scrollEpoch = 0;
   bool _scrollBusy = false;
-  final TextEditingController _textCtrl = TextEditingController();
+  int _keyboardEpoch = 0;
+  late final RemoteImeController _ime = RemoteImeController(
+    onText: (text) => unawaited(_sendImeText(text)),
+    onBackspace: () => unawaited(_pressSpec('backspace')),
+  );
 
   /// 变换组件只负责绘制；视口 Listener 通过逆变换映射内容坐标。
   final TransformationController _xform = TransformationController();
@@ -358,7 +374,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   /// 键盘面板（非模态）与它的键位网格。
   bool _keyOpen = false;
-  bool _keyGrid = false;
+  bool _computerKeyboard = false;
 
   /// 放大后的取景器：点在画面上时，手指上方放大 2.4×，用来精确落点。
   bool _loupe = true;
@@ -396,6 +412,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     WidgetsBinding.instance.addObserver(this);
     _svc = widget.service ?? RemoteScreenService(settings: widget.settings);
     _modeSub = _svc.onModeChange.listen((_) {
+      _cancelKeyboardInput();
       _cancelGestures();
       _releaseStickyAll(rebuild: false);
       _stopRepeat();
@@ -563,6 +580,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
         state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden) {
       if (state != AppLifecycleState.inactive) _backgrounded = true;
+      _cancelKeyboardInput();
       // 进后台前把按着的按钮/修饰键/连发都放开：回前台不该带着幽灵按键。
       _cancelGestures();
       _releaseStickyAll();
@@ -586,7 +604,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     _railTimer?.cancel();
     _railLabelTimer?.cancel();
     _hudTimer?.cancel();
-    _stopRepeat();
+    _cancelKeyboardInput();
     _releaseStickyAll(rebuild: false);
     _cancelGestures();
     _edgeTicker.dispose();
@@ -598,7 +616,8 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     _xform.dispose();
     _frameSub?.cancel();
     _modeSub?.cancel();
-    _textCtrl.dispose();
+    _ime.enabled = false;
+    _ime.dispose();
     _image?.dispose();
     _image = null;
     // 曾经拿过操作租约就先交还再拆传输（inputOp 自带超时，dispose 终会落地）。
@@ -650,7 +669,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       _haltTimer?.cancel();
       _haltTimer = null;
       _rightOnce = false;
-      _stopRepeat();
+      _cancelKeyboardInput();
       _releaseStickyAll(rebuild: false);
       _cancelGestures();
     }
@@ -666,6 +685,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       final halted = ctl is Map && ctl['halted'] == true;
       if (mounted && halted != _halted) {
         if (halted) {
+          _cancelKeyboardInput();
           _cancelGestures();
           _releaseStickyAll();
           _stopRepeat();
@@ -1176,7 +1196,12 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
         setState(() {
           _panel = _panel == id ? null : id;
           _railOpen = true;
-          if (_panel != null) _keyOpen = false; // 两块浮层不同时占着下半屏
+          if (_panel != null) {
+            _ime.enabled = false;
+            _stopRepeat();
+            _keyOpen = false;
+            FocusManager.instance.primaryFocus?.unfocus();
+          } // 两块浮层不同时占着下半屏
         });
     }
   }
@@ -1199,39 +1224,49 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   /// 等比缩小（而不是盖住），所以「点远端输入框 → 打字 → 点下一个框」这个循环
   /// 不需要反复开关面板，坐标映射也自动保持正确（见 RemoteKeySheet 文件头）。
   void _toggleKeyPanel() {
-    if (!_control) return;
+    if (!_canInput) return;
     _cancelGestures();
+    _stopRepeat();
+    final open = !_keyOpen;
+    _ime.enabled = open && !_computerKeyboard;
     setState(() {
-      _keyOpen = !_keyOpen;
-      if (_keyOpen) {
+      _keyOpen = open;
+      if (open) {
         _panel = null;
         _railOpen = true;
-      } else {
-        _keyGrid = false;
       }
     });
-    // 收起时把系统键盘一起放下；粘住的修饰键不动，底部浮条会接着显示。
-    if (!_keyOpen) FocusManager.instance.primaryFocus?.unfocus();
+    if (!open) FocusManager.instance.primaryFocus?.unfocus();
   }
 
-  /// 键位网格展开 / 收起：收起时只占输入行 + 修饰键，画面少让出约 170dp。
-  void _toggleKeyGrid() {
+  void _setKeyboardMode(bool computer) {
     _cancelGestures();
-    setState(() => _keyGrid = !_keyGrid);
+    _stopRepeat();
+    // 输入法只输入普通文字；避免流式与 JPEG 对粘住的电脑修饰键解释不同。
+    if (!computer) _releaseStickyAll(rebuild: false);
+    _ime.enabled = !computer && _canInput && _keyOpen;
+    setState(() => _computerKeyboard = computer);
   }
 
-  /// 面板本体高度（不含系统键盘与安全区）：页面据此缩小舞台，两者加起来正好
-  /// 铺满底部，不留缝也不重叠。口径由组件自己给，避免页面与布局漂开。
-  double get _keyPanelBody => remoteKeyPanelHeight(gridOpen: _keyGrid);
+  void _cancelKeyboardInput() {
+    _keyboardEpoch++;
+    _ime.enabled = false;
+    _keyOpen = false;
+    _stopRepeat();
+  }
+
+  double get _keyPanelBody =>
+      remoteKeyPanelHeight(computerKeyboard: _computerKeyboard);
 
   /// 按住连发：立即一发，400ms 后每 70ms 一发（退格 / 前向 Delete / 方向键）。
   void _startRepeat(String spec) {
-    _pressSpec(spec);
     _stopRepeat();
+    final epoch = _repeatEpoch;
+    _pressSpec(spec);
     _repeatTimer = Timer(const Duration(milliseconds: 400), () {
       _repeatTimer = Timer.periodic(
         const Duration(milliseconds: 70),
-        (_) => _pressSpec(spec),
+        (_) => _pressSpec(spec, isValid: () => epoch == _repeatEpoch),
       );
     });
   }
@@ -1472,42 +1507,42 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   ];
 
   // ── 键盘条 ──
-  Future<void> _sendText() async {
-    final text = _textCtrl.text;
-    if (text.isEmpty) return;
+  Future<void> _sendImeText(String text) async {
+    if (!_canInput || text.isEmpty) return;
+    _inputSinceFrame = true;
     if (_svc.mode == RemoteScreenMode.live) {
       _svc.source?.typeText(text);
-      _textCtrl.clear();
       _consumeOneShots();
       return;
     }
-    final res = await _svc.inputOp({'op': 'type', 'text': text});
-    if (!mounted) return;
-    if (res['ok'] == false) {
-      _showErr(res);
-    } else {
-      _textCtrl.clear();
-      _consumeOneShots();
-    }
+    final epoch = _keyboardEpoch;
+    final mode = _svc.mode;
+    final pending = _pointerQueue.command(
+      {'op': 'type', 'text': text},
+      isValid: () =>
+          mounted && _canInput && epoch == _keyboardEpoch && mode == _svc.mode,
+    );
+    _consumeOneShots();
+    await pending;
   }
 
-  Future<bool> _pressSpec(String spec) async {
-    if (!_canInput) return false;
+  Future<bool> _pressSpec(String spec, {bool Function()? isValid}) async {
+    if (!_canInput || (isValid != null && !isValid())) return false;
     if (_svc.mode != RemoteScreenMode.live) {
-      await _pointerQueue.drained;
-      if (!mounted || !_canInput) return false;
+      final epoch = _keyboardEpoch;
+      final mode = _svc.mode;
       final mods = _stickyHttpMods(spec);
-      final res = await _svc.inputOp({
-        'op': 'press',
-        'keys': spec,
-        if (mods.isNotEmpty) 'mods': mods,
-      });
-      if (!mounted) return false;
-      if (res['ok'] == false) {
-        _showErr(res);
-      } else {
-        _consumeOneShots();
-      }
+      final pending = _pointerQueue.command(
+        {'op': 'press', 'keys': spec, if (mods.isNotEmpty) 'mods': mods},
+        isValid: () =>
+            mounted &&
+            _canInput &&
+            epoch == _keyboardEpoch &&
+            mode == _svc.mode &&
+            (isValid == null || isValid()),
+      );
+      _consumeOneShots();
+      final res = await pending;
       return res['ok'] == true;
     }
     final source = _svc.source;
@@ -1649,9 +1684,12 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     // 键盘面板占住的底部高度 = 面板本体 + 系统键盘（没有系统键盘时补底部安全区）。
     // 舞台按这个高度**让出**而不是被盖住：画面还在、还能点，而且 contain 几何
     // 重新算一遍，「点哪打哪」的坐标映射自动跟着正确。
-    final keyTaken = _keyOpen
-        ? _keyPanelBody + (ime > 0 ? ime : safe.bottom)
-        : 0.0;
+    final keyboardInset = ime > 0 ? ime : safe.bottom;
+    final keyBody = math.min(
+      _keyPanelBody,
+      math.max(52.0, media.size.height - safe.top - keyboardInset - 48),
+    );
+    final keyTaken = _keyOpen ? keyBody + keyboardInset : 0.0;
     final phone = media.size.shortestSide < 600;
     return Scaffold(
       backgroundColor: const Color(0xFF06080c),
@@ -1715,7 +1753,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
               ),
             ),
           ),
-          if (!_boxSelOn)
+          if (!_boxSelOn && !_keyOpen)
             Positioned(
               left: safe.left + 10,
               bottom: keyTaken + safe.bottom + 10,
@@ -1756,8 +1794,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
               bottom: 0,
               height: keyTaken,
               child: RemoteKeySheet(
-                textController: _textCtrl,
-                onSend: _sendText,
+                ime: _ime,
                 sticky: _sticky,
                 onSticky: _tapSticky,
                 onSpec: _pressSpec,
@@ -1768,8 +1805,8 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
                 remapLabel: _remapLabel,
                 remapSpec: _remapSpec,
                 onClose: _toggleKeyPanel,
-                gridOpen: _keyGrid,
-                onToggleGrid: _toggleKeyGrid,
+                computerKeyboard: _computerKeyboard,
+                onMode: _setKeyboardMode,
                 onPaste: () => _sendLocalClipboard(paste: true),
                 bottomInset: ime > 0 ? ime : safe.bottom,
               ),
@@ -1820,7 +1857,10 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       onTap: _control
           ? () => setState(() {
               _panel = 'more';
+              _ime.enabled = false;
+              _stopRepeat();
               _keyOpen = false;
+              FocusManager.instance.primaryFocus?.unfocus();
             })
           : () {
               _setControl(true);
@@ -2638,6 +2678,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   }
 
   void _stopRepeat() {
+    _repeatEpoch++;
     _repeatTimer?.cancel();
     _repeatTimer = null;
   }

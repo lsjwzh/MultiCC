@@ -9,7 +9,7 @@ class RemotePointerQueue {
 
   final Future<Map<String, dynamic>> Function(Map<String, dynamic>) send;
   final String viewer;
-  final List<_Sample> _pending = [];
+  final List<Object> _pending = [];
   Future<void>? _running;
   int _mask = 0;
   bool _legacy = false;
@@ -32,19 +32,53 @@ class RemotePointerQueue {
       edge,
       mods.isEmpty ? const <String>[] : List<String>.unmodifiable(mods),
     );
-    if (!edge && _pending.isNotEmpty && !_pending.last.edge) {
+    if (!edge &&
+        _pending.isNotEmpty &&
+        _pending.last is _Sample &&
+        !(_pending.last as _Sample).edge) {
       _pending[_pending.length - 1] = sample;
     } else {
       _pending.add(sample);
     }
-    _running ??= _drain().whenComplete(() => _running = null);
+    _start();
+  }
+
+  /// 文字和电脑按键与指针共享顺序，命令也是移动合并的边界。
+  Future<Map<String, dynamic>> command(
+    Map<String, dynamic> body, {
+    bool Function()? isValid,
+  }) {
+    final command = _Command(Map<String, dynamic>.from(body), isValid);
+    _pending.add(command);
+    _start();
+    return command.result.future;
+  }
+
+  void _start() {
+    _running ??= _drain().whenComplete(() {
+      _running = null;
+      if (_pending.isNotEmpty) _start();
+    });
   }
 
   Future<void> get drained => _running ?? Future<void>.value();
 
   Future<void> _drain() async {
     while (_pending.isNotEmpty) {
-      final sample = _pending.removeAt(0);
+      final entry = _pending.removeAt(0);
+      if (entry is _Command) {
+        if (entry.isValid != null && !entry.isValid!()) {
+          entry.result.complete({'ok': false, 'error': 'input-cancelled'});
+          continue;
+        }
+        try {
+          entry.result.complete(await send(entry.body));
+        } catch (_) {
+          entry.result.complete({'ok': false, 'error': 'agent-unreachable'});
+        }
+        continue;
+      }
+      final sample = entry as _Sample;
       if (_legacy) {
         await _sendLegacy(sample);
         continue;
@@ -90,4 +124,11 @@ class _Sample {
   final int mask, x, y;
   final bool edge;
   final List<String> mods;
+}
+
+class _Command {
+  _Command(this.body, this.isValid);
+  final Map<String, dynamic> body;
+  final bool Function()? isValid;
+  final result = Completer<Map<String, dynamic>>();
 }
