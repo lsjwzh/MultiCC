@@ -812,7 +812,13 @@ fn task_create_open_reconcile_and_roles_wrap_their_payloads() {
     let open = gateway.get("/api/air/tasks/tsk_1/open");
     assert_eq!(open.status, 200);
     assert_eq!(open.json()["taskId"], "tsk_1");
-    assert_eq!(gateway.calls().pop().unwrap()["op"], "task-open");
+    let open_call = gateway.calls().pop().unwrap();
+    assert_eq!(open_call["op"], "task-open");
+    assert!(open_call.get("visit").is_none());
+
+    let background_open = gateway.get("/api/air/tasks/tsk_1/open?visit=0");
+    assert_eq!(background_open.status, 200);
+    assert_eq!(gateway.calls().pop().unwrap()["visit"], false);
 
     let reconcile = gateway.send(
         "POST",

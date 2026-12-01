@@ -397,6 +397,7 @@ impl TaskStore {
         }
         let record = json!({"id":id,"shellId":shell_id,"kind":kind,"fromTaskId":from["id"],"toTaskId":to["id"],"provenance":"user","confirmed":true,"revision":1,"createdBy":input["clientMsgId"],"createdAt":v["now"]});
         self.put("relation", &id, &record)?;
+        self.touch_retention(text(&to["id"]), "referencedAt", super::now())?;
         self.put("relation-op",&operation,&json!({"id":operation,"shellId":shell_id,"clientMsgId":input["clientMsgId"],"relationId":id,"status":"applied","fingerprint":id,"createdAt":v["now"]}))?;
         Ok(json!({"ok":true,"relation":public_relation(&record),"created":true}))
     }

@@ -1772,6 +1772,16 @@ fn create<'a>(ports: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
             function(s, name, n, n, move |s, a| call(runtime(s)?, k, a))?,
         )?;
     }
+    for (name, key, n) in [
+        ("retentionStart", c"retentionStart", 0),
+        ("retentionActivity", c"retentionActivity", 1),
+        ("retentionVisit", c"retentionVisit", 1),
+    ] {
+        out.define_key(
+            text(s, name)?,
+            function(s, name, n, n, move |s, a| call(store(s)?, key, a))?,
+        )?;
+    }
     for (name, owner, k, n) in [
         ("proposeSeparation", c"separation", c"propose", 3),
         ("taskSeparation", c"separation", c"forTask", 1),

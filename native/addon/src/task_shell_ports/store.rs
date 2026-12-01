@@ -192,6 +192,16 @@ fn create<'a>(p: L<'a>, file: L<'a>) -> Result<L<'a>> {
             false,
         ),
         ("contextCommitted", 2, vec!["taskId", "id"], false, false),
+        ("retentionStart", 0, vec![], false, false),
+        ("retentionActivity", 1, vec!["id"], false, false),
+        ("retentionVisit", 1, vec!["id"], false, false),
+        (
+            "retentionReferences",
+            2,
+            vec!["taskId", "ids"],
+            false,
+            false,
+        ),
         (
             "contextTrace",
             1,

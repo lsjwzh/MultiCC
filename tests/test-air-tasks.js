@@ -25,6 +25,7 @@ test('navigation entry skips history reads while ordinary task details retain th
 test('Air chat-open endpoint returns only authorized session metadata and skips delivery work', async () => {
   let readOnly = false;
   const calls = [];
+  const visits = [];
   const record = { id: 'bound', kind: 'chat', dirId: 'd', cli: 'codex', taskBoundTaskId: 't', autoCommit: false,
     memory: 'PRIVATE', rolePrompt: 'PRIVATE', providerSecret: 'PRIVATE' };
   // 路由由 Rust 前门持有；宿主只返回可公开的会话元数据，并在同一次操作里标已读。
@@ -32,11 +33,15 @@ test('Air chat-open endpoint returns only authorized session metadata and skips 
     records: new Map([['bound', record], ['source', { id: 'source', kind: 'chat', dirId: 'd' }]]),
     directories: new Map([['d', { path: '/repo' }]]),
     shell: { taskEntry: async (id, options) => { calls.push([id, options]); return { sessionId: 'bound', sourceSessionId: 'source', readOnly }; },
+      retentionVisit: id => visits.push(id),
       attributionCandidate() { throw Error('must not inspect delivery when opening'); } },
   });
   const read = () => air.ok({ op: 'task-open', taskId: 't' });
   const entry = await read();
   assert.deepEqual(calls, [['t', { includeMessages: false }]]);
+  assert.deepEqual(visits, ['t']);
+  await air.ok({ op: 'task-open', taskId: 't', visit: false });
+  assert.deepEqual(visits, ['t']);
   assert.equal(entry.session.id, 'bound');
   assert.equal(entry.session.autoCommit, false);
   // 缺这个键的老记录按「开」算 —— 跟 create-record 的缺省一致，只有显式 false

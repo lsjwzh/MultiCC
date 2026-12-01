@@ -223,6 +223,8 @@ fn wire_mutations(p: L<'_>) -> Result<()> {
     p.set(c"isTaskBusy", busy)?;
 
     let retention = pick(p, &[c"getBoard", c"records", c"taskDirId"])?;
+    retention.set(c"getRetentionStart", d.get(c"getTaskRetentionStart")?)?;
+    retention.set(c"getRetentionActivity", d.get(c"getTaskRetentionActivity")?)?;
     retention.set(c"taskLineageIds", p.get(c"taskIdentityIds")?)?;
     retention.set(
         c"getPinnedTaskIds",
@@ -381,6 +383,21 @@ pub fn task_board_runtime_create(
     result.set(c"isTaskLifecycleBusy", p.get(c"isTaskBusy")?)?;
     result.set(c"taskWorktree", worktree)?;
     result.set(c"scanPendingClassifications", scan)?;
+    result.set(
+        c"sweepExpiredTasks",
+        function(p, "sweepExpiredTasks", 0, 0, |p, _| {
+            let d = p.get(c"deps")?;
+            call(
+                p.get(c"retention")?,
+                c"sweep",
+                &[
+                    d.get(c"directories")?,
+                    d.get(c"listShellTasks")?,
+                    p.get(c"logger")?,
+                ],
+            )
+        })?,
+    )?;
     result.set(
         c"evictOldestSafeTask",
         function(p, "evictOldestSafeTask", 4, 4, |p, a| {

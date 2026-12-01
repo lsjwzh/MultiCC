@@ -1,10 +1,21 @@
 //! Preview is read-only. Evictions and confirmed deletions share a per-directory FIFO.
 use super::*;
 
-fn eligible(ctx: L<'_>, ignore_busy: bool) -> Result<L<'_>> {
+fn eligible<'a>(ctx: L<'a>, ignore_busy: bool, target: Option<L<'a>>) -> Result<L<'a>> {
     let (opts, ports) = pair(ctx)?;
     let board = call(opts, c"getBoard", &[])?;
-    let shells = ctx.get(c"list")?.call_plain(&[])?;
+    let mut shells = ctx.get(c"list")?.call_plain(&[])?;
+    if let Some(id) = target {
+        let selected = array(ctx)?;
+        shells.for_each_while(|shell| {
+            if shell.get(c"id")?.equals(id)? {
+                call(selected, c"push", &[shell])?;
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        shells = selected;
+    }
     let pins = call(opts, c"getPinnedTaskIds", &[])?;
     let input = pick(
         opts,
@@ -21,6 +32,25 @@ fn eligible(ctx: L<'_>, ignore_busy: bool) -> Result<L<'_>> {
     input.set(c"pinnedIds", pins)?;
     input.set(c"dirId", ctx.get(c"dirId")?)?;
     input.set(c"excludedIds", ctx.get(c"excluded")?)?;
+    if callable(opts.get(c"getRetentionStart")?)? {
+        input.set(c"getRetentionActivity", opts.get(c"getRetentionActivity")?)?;
+        let now = optional_call(opts, c"retentionNow", &[])?;
+        let now = if now.undefined()? {
+            call(ctx.global()?.get(c"Date")?, c"now", &[])?
+        } else {
+            now
+        };
+        input.set(
+            c"observation",
+            fields(
+                ctx,
+                &[
+                    ("startedAt", call(opts, c"getRetentionStart", &[])?),
+                    ("now", now),
+                ],
+            )?,
+        )?;
+    }
     let items = retention_facts::candidates(ports, input)?;
     if ignore_busy {
         return Ok(items);
@@ -110,7 +140,10 @@ fn delete_opts(ctx: L<'_>) -> Result<L<'_>> {
             |guard, _| {
                 flag(
                     guard,
-                    contains(eligible(guard.get(c"flight")?, true)?, guard.get(c"id")?)?,
+                    contains(
+                        eligible(guard.get(c"flight")?, true, Some(guard.get(c"id")?))?,
+                        guard.get(c"id")?,
+                    )?,
                 )
             },
         )?,
@@ -127,10 +160,10 @@ fn after_preflight(ctx: L<'_>) -> Result<L<'_>> {
     let (opts, ports) = pair(ctx)?;
     let task = ctx.get(c"task")?;
     let preview = mode.is_string("preview")?;
-    let select = mode.is_string("selection")?;
-    if select || preview {
-        if !contains(eligible(ctx, false)?, id)? {
-            if select {
+    let batch = !mode.is_string("evict")? && !preview;
+    if batch || preview {
+        if !contains(eligible(ctx, false, Some(id))?, id)? {
+            if batch {
                 skip(ctx, text(ctx, "no_longer_eligible")?)?;
             }
             return undef(ctx);
@@ -175,7 +208,7 @@ fn after_preflight(ctx: L<'_>) -> Result<L<'_>> {
         c"then",
         &[
             function(ctx, "deleted", 1, 1, |ctx, _| {
-                if ctx.get(c"mode")?.is_string("selection")? {
+                if !ctx.get(c"mode")?.is_string("evict")? {
                     call(ctx.get(c"deleted")?, c"push", &[ctx.get(c"id")?])?;
                     return undef(ctx);
                 }
@@ -186,7 +219,7 @@ fn after_preflight(ctx: L<'_>) -> Result<L<'_>> {
             })?,
             function(ctx, "deleteRefused", 1, 1, |ctx, a| {
                 let code = a[0].get(c"code")?;
-                if ctx.get(c"mode")?.is_string("selection")? {
+                if !ctx.get(c"mode")?.is_string("evict")? {
                     skip(ctx, fallback(code, "delete_failed".into())?)?;
                     return undef(ctx);
                 }
@@ -214,6 +247,8 @@ fn advance(ctx: L<'_>) -> Result<L<'_>> {
     let mode = ctx.get(c"mode")?;
     let select = mode.is_string("selection")?;
     let evict = mode.is_string("evict")?;
+    let expiry = mode.is_string("expiry")?;
+    let batch = select || expiry;
     let rows = ctx.get(c"rows")?;
     let (opts, _) = pair(ctx)?;
     let mut i = ctx.get(c"offset")?.number()? as u32;
@@ -225,7 +260,7 @@ fn advance(ctx: L<'_>) -> Result<L<'_>> {
         }
         let id = if select { item } else { item.get(c"id")? };
         ctx.set(c"id", id)?;
-        if select && !contains(eligible(ctx, false)?, id)? {
+        if batch && !contains(eligible(ctx, false, Some(id))?, id)? {
             skip(ctx, text(ctx, "no_longer_eligible")?)?;
             continue;
         }
@@ -236,7 +271,7 @@ fn advance(ctx: L<'_>) -> Result<L<'_>> {
             tasks.get_key(id)?
         };
         if !task.truthy()? || (evict && task.get(c"deleting")?.truthy()?) {
-            if select {
+            if batch {
                 skip(ctx, text(ctx, "no_longer_eligible")?)?;
             }
             continue;
@@ -257,14 +292,16 @@ fn advance(ctx: L<'_>) -> Result<L<'_>> {
             &[
                 function(ctx, "afterPreflight", 1, 1, |ctx, _| after_preflight(ctx))?,
                 function(ctx, "unsafeCandidate", 1, 1, |ctx, a| {
-                    if ctx.get(c"mode")?.is_string("selection")? {
+                    if !ctx.get(c"mode")?.is_string("evict")?
+                        && !ctx.get(c"mode")?.is_string("preview")?
+                    {
                         skip(ctx, fallback(a[0].get(c"code")?, "delete_failed".into())?)?;
                     }
                     undef(ctx)
                 })?,
             ],
         )?;
-        let outcome = if select {
+        let outcome = if batch {
             // A selection reports per-task failures while finishing the remaining items.
             recover(outcome, ctx, |ctx, a| {
                 skip(ctx, fallback(a[0].get(c"code")?, "delete_failed".into())?)?;
@@ -282,6 +319,11 @@ fn advance(ctx: L<'_>) -> Result<L<'_>> {
             {
                 return finish(ctx);
             }
+            if ctx.get(c"mode")?.is_string("expiry")?
+                && ctx.get(c"deleted")?.get(c"length")?.is_number(100.)?
+            {
+                return finish(ctx);
+            }
             advance(ctx)
         });
     }
@@ -292,7 +334,7 @@ fn begin(ctx: L<'_>) -> Result<L<'_>> {
         return evicted(ctx, false);
     }
     if !ctx.get(c"mode")?.is_string("selection")? {
-        ctx.set(c"rows", eligible(ctx, false)?)?;
+        ctx.set(c"rows", eligible(ctx, false, None)?)?;
     }
     advance(ctx)
 }
@@ -353,6 +395,10 @@ fn start<'a>(r: L<'a>, a: &[L<'a>], mode: &str) -> Result<L<'a>> {
                 ctx.set(c"safe", array(r)?)?;
                 return begin(ctx);
             }
+            "expiry" => {
+                ctx.set(c"skipped", array(r)?)?;
+                ctx.set(c"deleted", array(r)?)?;
+            }
             _ => {
                 let ids = a[2];
                 let mut valid = ids.is_array()?;
@@ -387,6 +433,60 @@ fn start<'a>(r: L<'a>, a: &[L<'a>], mode: &str) -> Result<L<'a>> {
         queued(ctx)
     })
 }
+
+fn sweep<'a>(r: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
+    let opts = r.get(c"options")?;
+    if r.get(c"sweeping")?.truthy()? || !callable(opts.get(c"getRetentionStart")?)? {
+        return resolved(undef(r)?);
+    }
+    let list = a[1];
+    let logger = a[2];
+    let dirs = a[0];
+    let work = async_result(r, || {
+        call(opts, c"getRetentionStart", &[])?;
+        let mut pending = resolved(undef(r)?)?;
+        call(dirs, c"keys", &[])?.for_each(|dir| {
+            let ctx = fields(
+                r,
+                &[
+                    ("runtime", r),
+                    ("dir", dir),
+                    ("list", list),
+                    ("logger", logger),
+                ],
+            )?;
+            pending = then(pending, ctx, |ctx, _| {
+                let dir = ctx.get(c"dir")?;
+                let list = ctx.get(c"list")?;
+                let result = start(ctx.get(c"runtime")?, &[dir, list], "expiry")?;
+                recover(result, ctx, |ctx, a| {
+                    call(
+                        ctx.get(c"logger")?,
+                        c"warn",
+                        &[
+                            text(ctx, "task_history_retention_failed")?,
+                            ctx.get(c"dir")?,
+                            a[0],
+                        ],
+                    )?;
+                    undef(ctx)
+                })
+            })?;
+            Ok(())
+        })?;
+        Ok(pending)
+    })?;
+    r.set(c"sweeping", flag(r, true)?)?;
+    call(
+        work,
+        c"finally",
+        &[function(r, "finishSweep", 0, 0, |r, _| {
+            r.set(c"sweeping", flag(r, false)?)?;
+            undef(r)
+        })?],
+    )
+}
+
 pub(super) fn create<'a>(ports: L<'a>, options: L<'a>) -> Result<L<'a>> {
     let r = owner(ports, options)?;
     r.set(c"flights", r.global()?.get(c"Map")?.construct(&[])?)?;
@@ -396,6 +496,7 @@ pub(super) fn create<'a>(ports: L<'a>, options: L<'a>) -> Result<L<'a>> {
             ("preview", 2, |r, a| start(r, a, "preview")),
             ("deleteSelected", 3, |r, a| start(r, a, "selection")),
             ("evict", 4, |r, a| start(r, a, "evict")),
+            ("sweep", 3, sweep),
         ],
     )
 }
