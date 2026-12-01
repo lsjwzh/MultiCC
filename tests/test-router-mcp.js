@@ -273,12 +273,13 @@ test('an incomplete sync stream returns an explicit dispatch_status recovery con
 
 test('host prompt prefers scoped durable wait tools and keeps raw polling privileged', () => {
   const source = require('../src/native/binding').getHostPrompts().createHostPrompts({}).multiccImgHint;
-  assert.match(source, /it registers a durable wait/);
+  assert.match(source, /登记后可结束回合/);
   assert.match(source, /wait_for_external_result/);
   assert.match(source, /detached_result/);
   assert.match(source, /get_external_wait/);
   assert.match(source, /cancel_external_wait/);
-  assert.match(source, /Only when the host itself must run a command or query a URL/);
+  assert.match(source, /仅在宿主必须运行命令或请求 URL 时/);
+  assert.match(source, /DELETE `\/api\/wait\/:wid` 撤回未领取的自定义提醒/);
   assert.doesNotMatch(source, /-d '\{\"mode\":\"callback\"\}'/);
 });
 

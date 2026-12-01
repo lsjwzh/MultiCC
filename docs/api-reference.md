@@ -66,7 +66,7 @@
 | `POST` | `/api/sessions/:id/wait` | Register a durable poll, callback, or delay wait |
 | `POST` | `/api/wait/:wid/resolve?token=<token>` | Resolve a callback wait from an external system |
 | `GET` | `/api/sessions/:id/waits` | List waits for one session |
-| `DELETE` | `/api/wait/:wid` | Cancel a wait |
+| `DELETE` | `/api/wait/:wid` | 取消等待，或撤回已入队但尚未被领取的提醒 |
 | `POST` | `/api/sessions/:id/run-detached` | Launch a server-owned background command and auto-register completion polling |
 | `GET` | `/api/sessions/:id/detached` | List detached tasks known to the server |
 | `GET` | `/api/detached/:taskId` | Inspect one detached task status and log tail |
@@ -76,23 +76,43 @@
 | `DELETE` | `/api/sessions/:id/triggers/:tid` | Delete one trigger |
 | `POST` | `/api/sessions/:id/triggers/:tid/test` | Fire a trigger immediately for manual testing |
 
-Example wait:
+### 脚本何时需要唤醒会话
+
+`run-detached` 自带完成通知。处理最终结果后，用 `detached_result` 返回的同一 `operation_id` 和 `result_version`（作为 `acknowledge_version`）确认收件。确认也会撤回绑定到该后台作业的未领取轮询。平台可从直接探测的 `/api/detached/d_…` 地址识别作业。对于只把作业编号打印到输出里的脚本，需要按等待编号单独撤回。
+
+只为仍需会话接手的外部变化登记提醒。固定的 `echo READY` 第一次检查就会命中。`git rev-parse HEAD` 等于已知提交号只能证明工作树基线正确。下游已接手时，保存交接回执。启动失败、超时未确认或需要判断时，再唤醒会话。
+
+- 会话内优先使用 `wait_for_external_result` 登记回调或延时等待，保存返回的 `wait_id`。用 `get_external_wait` 查询，用 `cancel_external_wait` 撤回这个会话通过该工具登记的等待。这组工具只作用于当前会话，回调地址仅在首次创建时返回。宿主命令、URL 轮询和自定义投递文本由 HTTP 接口提供。
+- 只有宿主需要运行命令或探测 URL 时才用 HTTP 轮询。把返回的 `id` 保存在对应作业的回执里。若主会话先处理了结果，或已核实下游接手，由确认方调用 `DELETE /api/wait/:wid`。该接口既可取消尚未触发的等待，也可撤回已命中、仍在 FIFO 排队的提醒。若投递已开始或已完成，接收方按作业编号和结果版本核对已处理回执，避免重复执行。
+- 同一会话再次登记同一用途的等待时，复用稳定的 `dedupeKey`，新等待会取代尚未被领取的旧提醒。独立作业或需要分别处理的事件使用不同的键。若登记和确认可能并发，保存等待编号后再检查一次处理回执，避免确认方错过刚登记的提醒。
+
+例如，以下脚本监控某次构建的复核请求。每次构建有独立的 `job_id` 和 `job_dir`，构建程序在需要复核时写入包含 `needs-review` 的 `status` 文件。
+
 ```bash
-curl -s "$MULTICC_BASE_URL/api/sessions/$MULTICC_SESSION_ID/wait" \
-  -H 'Content-Type: application/json' \
-  -d '{"mode":"poll","pollCmd":"test -f build.done && cat build.done","untilContains":"ok","intervalSec":15,"maxChecks":40}'
+set -eu
+wait_api="$MULTICC_BASE_URL/api/sessions/$MULTICC_SESSION_ID/wait"
+spec=$(jq -n --arg cwd "$job_dir" --arg key "build-review/$job_id" \
+  '{mode:"poll", cwd:$cwd, dedupeKey:$key, pollCmd:"test ! -f status || cat status",
+    untilContains:"needs-review", intervalSec:15, maxChecks:40}')
+reply=$(curl -fsS "$wait_api" -H 'Content-Type: application/json' -d "$spec")
+wait_id=$(jq -er '.id' <<< "$reply")
+wait_file=$(mktemp "$job_dir/review-wait.XXXXXX")
+printf '%s\n' "$wait_id" > "$wait_file"
+mv "$wait_file" "$job_dir/review-wait.id"
+if test -f "$job_dir/review-handled"; then
+  curl -fsS -X DELETE "$MULTICC_BASE_URL/api/wait/$wait_id"
+fi
 ```
 
-Chat CLIs also receive scoped MCP tools for the current session:
+确认方处理完该作业后先写入 `review-handled`，再读取等待编号。若此时编号尚未落盘，上面的登记方会在保存编号后检查该标记。
 
-- `wait_for_external_result` registers a durable `callback` or `delay`.
-- `get_external_wait` reads only waits owned by that session.
-- `cancel_external_wait` cancels only a pending wait owned by that session.
-
-The MCP surface intentionally cannot select another session, run polling commands,
-choose an injected message, or recover a callback secret after its first return.
-Use the HTTP poll endpoint only when a trusted host-side command or URL probe is
-actually required.
+```bash
+touch "$job_dir/review-handled"
+if test -f "$job_dir/review-wait.id"; then
+  wait_id=$(cat "$job_dir/review-wait.id")
+  curl -fsS -X DELETE "$MULTICC_BASE_URL/api/wait/$wait_id"
+fi
+```
 
 Example detached task:
 ```bash
