@@ -39,11 +39,13 @@
     const doc = opts.document || win.document;
     const t = typeof opts.translate === 'function' ? opts.translate : key => key;
     const onOpen = typeof opts.onOpen === 'function' ? opts.onOpen : () => {};
+    const onDismiss = typeof opts.onDismiss === 'function' ? opts.onDismiss : null;
+    const onClearAll = typeof opts.onClearAll === 'function' ? opts.onClearAll : null;
     const statusOf = typeof opts.statusOf === 'function' ? opts.statusOf : null;
     const schedule = opts.setTimeout || ((fn, ms) => win.setTimeout(fn, ms));
     const now = typeof opts.now === 'function' ? opts.now : Date.now;
 
-    const items = new Map();   // id → { task, kind, at }
+    const items = new Map();   // id → { task, kind, at, markAt }
     const cards = new Map();   // id → element
     let deck = null;
     let scrim = null;
@@ -75,7 +77,14 @@
       // 一次清空整摞（消息多时不必逐张点 ✕）；只在散开状态下出现。
       clearBtn = el('button', 'task-notify-clear', t('deckClearAll'));
       clearBtn.type = 'button';
-      clearBtn.onclick = event => { event?.stopPropagation?.(); clear(); };
+      clearBtn.onclick = event => {
+        event?.stopPropagation?.();
+        const entries = [...items.entries()].map(([id, item]) => ({
+          id, task: item.task, kind: item.kind, markAt: item.markAt,
+        }));
+        clear();
+        if (entries.length && onClearAll) onClearAll(entries);
+      };
       badge = el('div', 'task-notify-badge');
       hint = el('div', 'task-notify-hint');
       more = el('div', 'task-notify-more');
@@ -144,7 +153,12 @@
         remove(id);
         if (item) onOpen(item.task);
       };
-      close.onclick = event => { event?.stopPropagation?.(); remove(id); };
+      close.onclick = event => {
+        event?.stopPropagation?.();
+        const item = items.get(id);
+        remove(id);
+        if (item && onDismiss) onDismiss({ id, task: item.task, kind: item.kind, markAt: item.markAt });
+      };
       // The folded deck opens from anywhere on its top card except the buttons.
       card.onclick = () => { if (!open && items.size > 1) setOpen(true); };
       card._title = title;
@@ -258,8 +272,9 @@
       if (leaving?.classList.contains('is-leaving')) { leaving.remove(); cards.delete(id); }
       const existing = items.get(id);
       const at = upsertOpts?.preserveTime && existing ? existing.at : now();
+      const markAt = Number(upsertOpts?.markAt ?? task?.attention?.at ?? existing?.markAt) || 0;
       const normalizedKind = kind === 'error' || kind === 'waiting' ? kind : 'completed';
-      items.set(id, { task, kind: normalizedKind, at });
+      items.set(id, { task, kind: normalizedKind, at, markAt });
       render();
     }
 

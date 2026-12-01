@@ -334,44 +334,80 @@ async function createCdpHarness(options = {}) {
       try { await send('Emulation.setLocaleOverride', { locale }); } catch (_) {}
     }
 
+    const extraTargets = new Set();
+    function bindTargetPage(targetSend) {
+      return {
+        send: targetSend,
+        async evaluate(expression) {
+          const result = await targetSend('Runtime.evaluate', {
+            expression: String(expression),
+            returnByValue: true,
+            awaitPromise: true,
+          });
+          if (result.exceptionDetails) {
+            const detail = result.exceptionDetails.exception?.description
+              || result.exceptionDetails.text
+              || 'browser evaluation failed';
+            throw new Error(detail);
+          }
+          return result.result ? result.result.value : undefined;
+        },
+        async navigate(relativeOrAbsolute) {
+          const url = new URL(relativeOrAbsolute, fixture.baseUrl).toString();
+          await targetSend('Page.navigate', { url });
+          const ready = await this.waitFor('document.readyState === "complete"', { timeoutMs });
+          if (!ready) throw new Error(`page did not finish loading: ${url}`);
+          return url;
+        },
+        async waitFor(expression, waitOptions = {}) {
+          const deadline = Date.now() + (Number(waitOptions.timeoutMs) || timeoutMs);
+          const intervalMs = Number(waitOptions.intervalMs) || 50;
+          while (Date.now() < deadline) {
+            try {
+              const value = await this.evaluate(expression);
+              if (value) return value;
+            } catch (_) {}
+            await sleep(intervalMs);
+          }
+          return null;
+        },
+      };
+    }
+    const primaryPage = bindTargetPage(send);
+
     const harness = {
       baseUrl: fixture.baseUrl,
       requests: fixture.requests,
       rootDir,
       profileDir,
       send,
-      async evaluate(expression) {
-        const result = await send('Runtime.evaluate', {
-          expression: String(expression),
-          returnByValue: true,
-          awaitPromise: true,
-        });
-        if (result.exceptionDetails) {
-          const detail = result.exceptionDetails.exception?.description
-            || result.exceptionDetails.text
-            || 'browser evaluation failed';
-          throw new Error(detail);
-        }
-        return result.result ? result.result.value : undefined;
-      },
-      async navigate(relativeOrAbsolute) {
-        const url = new URL(relativeOrAbsolute, fixture.baseUrl).toString();
-        await send('Page.navigate', { url });
-        const ready = await this.waitFor('document.readyState === "complete"', { timeoutMs });
-        if (!ready) throw new Error(`page did not finish loading: ${url}`);
-        return url;
-      },
-      async waitFor(expression, waitOptions = {}) {
-        const deadline = Date.now() + (Number(waitOptions.timeoutMs) || timeoutMs);
-        const intervalMs = Number(waitOptions.intervalMs) || 50;
-        while (Date.now() < deadline) {
-          try {
-            const value = await this.evaluate(expression);
-            if (value) return value;
-          } catch (_) {}
-          await sleep(intervalMs);
-        }
-        return null;
+      evaluate: primaryPage.evaluate.bind(primaryPage),
+      navigate: primaryPage.navigate.bind(primaryPage),
+      waitFor: primaryPage.waitFor.bind(primaryPage),
+      async openTab() {
+        const tabCreated = await connection.send('Target.createTarget', { url: 'about:blank', background: true });
+        const tabTargetId = tabCreated.targetId;
+        if (!tabTargetId) throw new CdpUnavailableError('Chrome did not create an extra test target');
+        extraTargets.add(tabTargetId);
+        const tabAttached = await connection.send('Target.attachToTarget', { targetId: tabTargetId, flatten: true });
+        const tabSessionId = tabAttached.sessionId;
+        if (!tabSessionId) throw new CdpUnavailableError('Chrome did not attach the extra test target');
+        const tabSend = (method, params = {}) => connection.send(method, params, tabSessionId);
+        await Promise.all([
+          tabSend('Page.enable'),
+          tabSend('Runtime.enable'),
+          tabSend('Network.enable'),
+        ]);
+        const tabPage = bindTargetPage(tabSend);
+        return {
+          ...tabPage,
+          async close() {
+            extraTargets.delete(tabTargetId);
+            if (connection) {
+              try { await connection.send('Target.closeTarget', { targetId: tabTargetId }); } catch (_) {}
+            }
+          },
+        };
       },
       async screenshot(fileName = 'failure.png') {
         const screenshotDir = options.screenshotDir || path.join(rootDir, 'screenshots');
@@ -401,6 +437,12 @@ async function createCdpHarness(options = {}) {
         }
       },
       async close() {
+        for (const extraId of [...extraTargets]) {
+          extraTargets.delete(extraId);
+          if (connection) {
+            try { await connection.send('Target.closeTarget', { targetId: extraId }); } catch (_) {}
+          }
+        }
         if (connection && targetId) {
           try { await connection.send('Target.closeTarget', { targetId }); } catch (_) {}
         }

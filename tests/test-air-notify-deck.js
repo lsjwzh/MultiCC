@@ -47,23 +47,33 @@ function fakeDom() {
     return n;
   }
   const listeners = {};
+  const winListeners = {};
   const doc = {
     body: node('body'),
     visibilityState: 'visible',
     createElement: node,
     addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); },
+    removeEventListener: (type, fn) => {
+      if (!listeners[type]) return;
+      listeners[type] = listeners[type].filter(item => item !== fn);
+    },
   };
   const timers = [];
   const win = {
     document: doc, innerWidth: 1280, innerHeight: 800,
-    addEventListener() {},
+    addEventListener: (type, fn) => { (winListeners[type] ||= []).push(fn); },
+    removeEventListener: (type, fn) => {
+      if (!winListeners[type]) return;
+      winListeners[type] = winListeners[type].filter(item => item !== fn);
+    },
+    dispatch: (type, event) => { for (const fn of (winListeners[type] || [])) fn(event); },
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
     clearTimeout() {},
     navigator: { language: 'zh-CN' },
   };
   const has = c => n => n.classList.contains(c);
   return {
-    win, doc, listeners,
+    win, doc, listeners, winListeners,
     runTimers: () => { while (timers.length) timers.shift()(); },
     deckEl: () => doc.body.find(has('task-notify-deck')),
     scrim: () => doc.body.find(has('task-notify-scrim')),
@@ -360,4 +370,190 @@ test('notifier: live goalState update refreshes an open card in place without re
   assert.equal(dom.card('发布版本').find(dom.has('task-notify-body')).textContent, '发布版本 已达成目标');
   assert.ok(dom.card('发布版本').classList.contains('t-achieved'));
   assert.equal(dom.card('发布版本').classList.contains('t-interact'), false);
+});
+
+// ── Multi-tab localStorage sync & follow-up alert protection ────────────────
+function createBrowserHub() {
+  const data = new Map();
+  const tabs = [];
+  function makeStorage(ownerDom, { silent = false } = {}) {
+    return {
+      getItem: k => (data.has(k) ? data.get(k) : null),
+      setItem: (k, v) => {
+        const oldValue = data.has(k) ? data.get(k) : null;
+        const newValue = String(v);
+        data.set(k, newValue);
+        if (silent) return;
+        for (const tab of tabs) {
+          if (tab.dom !== ownerDom) tab.dom.win.dispatch('storage', { key: k, oldValue, newValue });
+        }
+      },
+      removeItem: k => {
+        const oldValue = data.has(k) ? data.get(k) : null;
+        data.delete(k);
+        if (silent) return;
+        for (const tab of tabs) {
+          if (tab.dom !== ownerDom) tab.dom.win.dispatch('storage', { key: k, oldValue, newValue: null });
+        }
+      },
+    };
+  }
+  function openTab(extra = {}) {
+    const dom = fakeDom();
+    dom.win.localStorage = makeStorage(dom);
+    dom.win.speechSynthesis = null;
+    loadDeck(dom);
+    new Function('window', 'document', NOTIFY_SRC)(dom.win, dom.doc);
+    const ctrl = dom.win.MultiCCTaskNotify.create({
+      window: dom.win, document: dom.doc, presence: null, now,
+      setTimeout: dom.win.setTimeout, clearTimeout: dom.win.clearTimeout,
+      openTask() {},
+      ...extra,
+    });
+    const tab = { dom, ctrl };
+    tabs.push(tab);
+    return tab;
+  }
+  return { data, tabs, openTab, writeSilent: (k, v) => makeStorage(null, { silent: true }).setItem(k, v) };
+}
+
+test('multi-tab: dismissing one card removes it from sibling tabs immediately and survives reload', () => {
+  const hub = createBrowserHub();
+  const tab1 = hub.openTab();
+  const tab2 = hub.openTab();
+  const tasks = [
+    { id: 'a', title: 'Alpha', status: 'done', attention: { kind: 'completed', at: 100 } },
+    { id: 'b', title: 'Beta', status: 'error', attention: { kind: 'error', at: 101 } },
+  ];
+  tab1.ctrl.onSnapshot(tasks, '');
+  tab2.ctrl.onSnapshot(tasks, '');
+  assert.deepEqual(tab1.ctrl.deckIds(), ['b', 'a']);
+  assert.deepEqual(tab2.ctrl.deckIds(), ['b', 'a']);
+
+  // Dismiss only `b` in tab1 → tab2 drops `b` immediately via `storage`, keeps `a`
+  tab1.dom.button(tab1.dom.card('Beta'), 'task-complete-close').onclick({ stopPropagation() {} });
+  assert.deepEqual(tab1.ctrl.deckIds(), ['a']);
+  assert.deepEqual(tab2.ctrl.deckIds(), ['a'], 'sibling tab drops dismissed card without waiting for poll');
+  // Sidebar unseen mark remains until actually opened
+  assert.equal(tab2.ctrl.isUnseen('b'), true);
+
+  // Opening a brand-new tab / reloading does not re-pop dismissed `b`, but still shows undismissed `a`
+  const tab3 = hub.openTab();
+  tab3.ctrl.onSnapshot(tasks, '');
+  assert.deepEqual(tab3.ctrl.deckIds(), ['a']);
+});
+
+test('multi-tab: 全部消除 clears all sibling tabs and stays dismissed in new tabs', () => {
+  const hub = createBrowserHub();
+  const tab1 = hub.openTab();
+  const tab2 = hub.openTab();
+  const tasks = ['a', 'b', 'c'].map((id, i) => ({
+    id, title: id.toUpperCase(), status: 'done', attention: { kind: 'completed', at: 100 + i },
+  }));
+  tab1.ctrl.onSnapshot(tasks, '');
+  tab2.ctrl.onSnapshot(tasks, '');
+  assert.equal(tab2.ctrl.deckIds().length, 3);
+
+  tab1.dom.deckEl().find(tab1.dom.has('task-notify-clear')).onclick({ stopPropagation() {} });
+  assert.deepEqual(tab1.ctrl.deckIds(), []);
+  assert.deepEqual(tab2.ctrl.deckIds(), [], 'clear-all propagates to sibling tabs immediately');
+
+  const reloaded = hub.openTab();
+  reloaded.ctrl.onSnapshot(tasks, '');
+  assert.deepEqual(reloaded.ctrl.deckIds(), [], 'reloaded tab does not re-pop cleared alerts');
+});
+
+test('same task back-to-back alerts: dismissing alert #1 never swallows alert #2 (higher at or same-ms kind change)', () => {
+  const hub = createBrowserHub();
+  const tab1 = hub.openTab();
+  const tab2 = hub.openTab();
+  const alert1 = [{ id: 'a', title: 'Alpha', status: 'waiting', attention: { kind: 'waiting', at: 1000 } }];
+  tab1.ctrl.onSnapshot(alert1, '');
+  tab2.ctrl.onSnapshot(alert1, '');
+
+  // Dismiss alert #1 in tab1
+  tab1.dom.button(tab1.dom.card('Alpha'), 'task-complete-close').onclick({ stopPropagation() {} });
+  assert.deepEqual(tab1.ctrl.deckIds(), []);
+  assert.deepEqual(tab2.ctrl.deckIds(), []);
+
+  // Follow-up alert #2 arrives immediately on the same task with a newer timestamp (at: 1001)
+  const alert2 = [{ id: 'a', title: 'Alpha', status: 'done', attention: { kind: 'completed', at: 1001 } }];
+  tab1.ctrl.onSnapshot(alert2, '');
+  tab2.ctrl.onSnapshot(alert2, '');
+  assert.deepEqual(tab1.ctrl.deckIds(), ['a'], 'follow-up alert pops again in tab1');
+  assert.deepEqual(tab2.ctrl.deckIds(), ['a'], 'follow-up alert pops again in tab2');
+
+  // Dismiss alert #2 (at: 1001, completed); then simulate a rare same-ms kind transition (at: 1001, error)
+  tab1.dom.button(tab1.dom.card('Alpha'), 'task-complete-close').onclick({ stopPropagation() {} });
+  assert.deepEqual(tab2.ctrl.deckIds(), []);
+  const alert3SameMs = [{ id: 'a', title: 'Alpha', status: 'error', attention: { kind: 'error', at: 1001 } }];
+  tab2.ctrl.onSnapshot(alert3SameMs, '');
+  assert.deepEqual(tab2.ctrl.deckIds(), ['a'], 'same-ms kind transition is treated as a new alert');
+});
+
+test('multi-tab race: stale dismissal of alert #1 in tab1 never deletes newer alert #2 already shown in tab2', () => {
+  const hub = createBrowserHub();
+  const tab1 = hub.openTab();
+  const tab2 = hub.openTab();
+
+  // Tab1 still displays alert #1 (at: 1000); tab2 has already polled alert #2 (at: 2000)
+  tab1.ctrl.onSnapshot([{ id: 'a', title: 'Alpha', status: 'waiting', attention: { kind: 'waiting', at: 1000 } }], '');
+  tab2.ctrl.onSnapshot([{ id: 'a', title: 'Alpha', status: 'done', attention: { kind: 'completed', at: 2000 } }], '');
+
+  // User clicks ✕ on stale alert #1 in tab1
+  tab1.dom.button(tab1.dom.card('Alpha'), 'task-complete-close').onclick({ stopPropagation() {} });
+  assert.deepEqual(tab1.ctrl.deckIds(), []);
+  assert.deepEqual(tab2.ctrl.deckIds(), ['a'], 'tab2 keeps alert #2 because 2000 > dismissed 1000');
+
+  // Conversely, once tab2 dismisses alert #2 (at: 2000), a stale write at 1000 must not roll back the watermark
+  tab2.dom.button(tab2.dom.card('Alpha'), 'task-complete-close').onclick({ stopPropagation() {} });
+  const stored = JSON.parse(hub.data.get('air:notify-dismissed'));
+  assert.equal(stored.a.at, 2000);
+});
+
+test('multi-tab: concurrent dismissals of different tasks merge without clobbering, and visibilitychange catches missed storage events', () => {
+  const hub = createBrowserHub();
+  const tab1 = hub.openTab();
+  const tab2 = hub.openTab();
+  const tasks = [
+    { id: 'a', title: 'Alpha', status: 'done', attention: { kind: 'completed', at: 100 } },
+    { id: 'b', title: 'Beta', status: 'done', attention: { kind: 'completed', at: 101 } },
+    { id: 'c', title: 'Gamma', status: 'done', attention: { kind: 'completed', at: 102 } },
+  ];
+  tab1.ctrl.onSnapshot(tasks, '');
+  tab2.ctrl.onSnapshot(tasks, '');
+
+  // Dismiss `a` in tab1 and `b` in tab2
+  tab1.dom.button(tab1.dom.card('Alpha'), 'task-complete-close').onclick({ stopPropagation() {} });
+  tab2.dom.button(tab2.dom.card('Beta'), 'task-complete-close').onclick({ stopPropagation() {} });
+  assert.deepEqual(tab1.ctrl.deckIds(), ['c']);
+  assert.deepEqual(tab2.ctrl.deckIds(), ['c']);
+
+  // Simulate a suspended background tab missing a `storage` event for `c`
+  const cur = JSON.parse(hub.data.get('air:notify-dismissed'));
+  cur.c = { at: 102, kind: 'completed', ts: 5000 };
+  hub.writeSilent('air:notify-dismissed', JSON.stringify(cur));
+  assert.deepEqual(tab2.ctrl.deckIds(), ['c'], 'before waking up, card is still there');
+
+  tab2.dom.doc.visibilityState = 'visible';
+  for (const fn of (tab2.dom.listeners.visibilitychange || [])) fn();
+  assert.deepEqual(tab2.ctrl.deckIds(), [], 'returning to visible reconciles missed storage dismissals');
+});
+
+test('multi-tab: markOpened removes the card from sibling tabs immediately without swallowing later alerts', () => {
+  const hub = createBrowserHub();
+  const tab1 = hub.openTab();
+  const tab2 = hub.openTab();
+  const tasks = [{ id: 'a', title: 'Alpha', status: 'done', attention: { kind: 'completed', at: 100 } }];
+  tab1.ctrl.onSnapshot(tasks, '');
+  tab2.ctrl.onSnapshot(tasks, '');
+
+  tab1.ctrl.markOpened('a');
+  assert.deepEqual(tab1.ctrl.deckIds(), []);
+  assert.deepEqual(tab2.ctrl.deckIds(), [], 'sibling tab drops card immediately on markOpened');
+
+  // Later, a new alert arrives on `a` (at: 200)
+  const next = [{ id: 'a', title: 'Alpha', status: 'waiting', attention: { kind: 'waiting', at: 200 } }];
+  tab2.ctrl.onSnapshot(next, '');
+  assert.deepEqual(tab2.ctrl.deckIds(), ['a']);
 });

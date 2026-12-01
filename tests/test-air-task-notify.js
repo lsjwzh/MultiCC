@@ -428,6 +428,62 @@ test('floatTitle* uses status-presentation vocabulary when loaded and honors lan
   assert.equal(trEn('floatTitleSucceeded'), 'Succeeded');
 });
 
+test('dismissing a task in another tab cancels its deferred cooldown sound before it plays', () => {
+  const store = sharedStore();
+  const h = soundHarness({ away: true, store });
+  const listeners = new Map();
+  h.win.addEventListener = (type, fn) => listeners.set(type, fn);
+  // Recreate with storage listener wired on win
+  const timers = new Map();
+  let nextId = 1;
+  let clock = 100000;
+  const dings = [];
+  const spoken = [];
+  const { win, api } = loadModule();
+  win.localStorage = store;
+  const winListeners = {};
+  win.addEventListener = (type, fn) => { (winListeners[type] ||= []).push(fn); };
+  win.removeEventListener = () => {};
+  win.AudioContext = function Counted() {
+    dings.push(clock);
+    return {
+      currentTime: 0, destination: {},
+      createOscillator: () => ({ frequency: {}, connect: x => x, start() {}, stop() {} }),
+      createGain: () => ({ gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect: x => x }),
+      close() {},
+    };
+  };
+  win.SpeechSynthesisUtterance = function Utterance(text) { this.text = text; };
+  win.speechSynthesis = { speak: u => spoken.push(u.text), cancel() {} };
+  const presence = { isAway: () => true, onReturn: () => () => {} };
+  const setT = (fn, delay) => { const id = nextId++; timers.set(id, { fn, at: clock + delay }); return id; };
+  const clearT = id => timers.delete(id);
+  const advance = ms => {
+    clock += ms;
+    for (const [id, t] of [...timers].sort((a, b) => a[1].at - b[1].at)) {
+      if (t.at <= clock && timers.has(id)) { timers.delete(id); t.fn(); }
+    }
+  };
+  const ctrl = api.create({
+    getCurrentTaskId: () => null, openTask: () => {},
+    window: win, document: win.document,
+    setTimeout: setT, clearTimeout: clearT, now: () => clock, presence,
+  });
+  ctrl.onSnapshot([], '');
+  ctrl.onSnapshot([T('a', 'done', 100, { title: 'Alpha' })], '');
+  // Second task completes inside the 8s cooldown → queued in pendingSound
+  ctrl.onSnapshot([T('a', 'done', 100, { title: 'Alpha' }), T('b', 'done', 200, { title: 'Beta' })], '');
+  assert.equal(dings.length, 1);
+
+  // Another tab dismisses `b` (at: 200) during the cooldown and broadcasts storage event
+  store.setItem('air:notify-dismissed', JSON.stringify({ b: { at: 200, kind: 'completed', ts: clock } }));
+  for (const fn of (winListeners.storage || [])) fn({ key: 'air:notify-dismissed' });
+  advance(10000);
+  assert.equal(dings.length, 1, 'dismissed task does not ring after cooldown');
+  assert.deepEqual(spoken, ['任务「Alpha」已完成']);
+  void h;
+});
+
 // ── shared/user-presence.js ────────────────────────────────────────────────
 const Presence = require('../public/shared/user-presence.js');
 

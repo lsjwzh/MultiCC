@@ -37,9 +37,18 @@
  *     was hidden (it would describe something already on screen);
  *   - the open task is never announced here: its chat frame owns that sound.
  *
- * ✕ on a card only takes that card off the deck; the row stays marked until the
- * task is opened, and the card comes back with the next page (the mark is still
- * pending — that is what a reminder owes you).
+ * ✕ / 全部消除 on the deck writes a per-task dismissed watermark ({ at, kind })
+ * to localStorage (LS_DISMISSED) using the server's own attention.at (never the
+ * local clock):
+ *   - every other open Air tab receives the `storage` event (plus a visibility
+ *     and snapshot re-check) and drops that exact card immediately;
+ *   - reloads and newly opened tabs skip already-dismissed marks while still
+ *     showing pending marks that were never dismissed;
+ *   - when the same task later produces a newer attention mark (higher `at`, or
+ *     same-ms different `kind`), it rises above the watermark and pops up again
+ *     — dismissing an earlier alert never swallows a follow-up alert on the
+ *     same task, even when two tabs race across polls.
+ *   - the sidebar row stays marked until the task is actually opened.
  *
  * Kept a classic script (no module dep) so air.js can construct it before the
  * first snapshot and hand over the handful of callbacks it needs.
@@ -101,9 +110,12 @@
   const LEGACY_KEYS = ['air:notify-unseen', 'air:notify-prev'];
   const LS_HEARD = 'air:notify-heard';   // newest attention.at already rung, shared by tabs
   const LS_CLAIM = 'air:notify-claim';
+  const LS_DISMISSED = 'air:notify-dismissed'; // { [taskId]: { at, kind, ts } }, shared by tabs
   const VOICE_COOLDOWN = 8000;   // min gap between two sounds, mirrors chat-notifications
   const SPEAK_DELAY_MS = 260;    // let the ding finish before the narration starts
   const CLAIM_TTL_MS = 120000;   // cross-tab "someone already rang for this" window
+  const DISMISSED_MAX_ENTRIES = 500;
+  const DISMISSED_TTL_MS = 30 * 24 * 3600 * 1000;
   // Same tones as chat-notifications.js dingFrequencies(), so a sound means the
   // same thing whichever controller made it.
   const DING = {
@@ -248,31 +260,171 @@
     // Newest mark this tab has rung (②); null until the first snapshot. Only
     // the sound is gated by what was already rung — ① and ③ follow the marks.
     let tabHeard = null;
+    function tabStorage() {
+      try { return win.localStorage || storage(); } catch (_) { return storage(); }
+    }
     function sharedHeard() {
-      const raw = storage()?.getItem(LS_HEARD);
+      const raw = tabStorage()?.getItem(LS_HEARD);
       return raw == null ? null : Number(raw) || 0;
     }
-    try { const s = storage(); for (const key of LEGACY_KEYS) s?.removeItem(key); } catch (_) {}
+    try { const s = tabStorage(); for (const key of LEGACY_KEYS) s?.removeItem(key); } catch (_) {}
 
     let lastVoiceAt = -Infinity;
     let voiceTimer = null;
     let flushTimer = null;
-    const pendingSound = new Map();  // id → { task, kind } waiting out the cooldown
+    const pendingSound = new Map();  // id → { task, kind, at } waiting out the cooldown
 
     // ── ③ Floating reminder deck (drawn by air-notify-deck.js) ────────────
     // One card per task that needs you; several stack and fan out on click.
-    // ✕ only takes the card off the deck — the row stays marked until opened.
-    // `shown` is that deck's memory, keyed by the mark's own `at`: a card is put
-    // up once per mark, so a ✕ stays off for this page while the mirrored row
-    // keeps coming back (a reload, another tab) for a mark still pending.
-    const shown = new Map();         // id → the attention.at already on the deck
+    // Dismissals (✕ / 全部消除 / 打开) persist per task in localStorage keyed by
+    // the server's own attention.at (+ kind for same-ms transitions), so:
+    //   - every open tab drops the dismissed card immediately via `storage`;
+    //   - reloads / new tabs do not re-show an already-dismissed alert;
+    //   - a newer alert on the same task (higher `at`, or same-ms new `kind`)
+    //     rises above the watermark and is never swallowed.
+    const shown = new Map();         // id → { at, kind } currently tracked for the deck
+    const localDismissed = Object.create(null); // in-memory fallback only if localStorage cannot persist
+    let storageWriteFailed = false;
+
+    function readDismissed() {
+      const s = tabStorage();
+      const out = Object.create(null);
+      if (s) {
+        try {
+          const parsed = JSON.parse(s.getItem(LS_DISMISSED));
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const [id, rec] of Object.entries(parsed)) {
+              if (!id || !rec || typeof rec !== 'object') continue;
+              const at = Number(rec.at) || 0;
+              if (at <= 0) continue;
+              const kind = KINDS.has(rec.kind) ? rec.kind : '';
+              const ts = Number(rec.ts) || 0;
+              out[id] = kind ? { at, kind, ts } : { at, ts };
+            }
+          }
+        } catch (_) {}
+      }
+      if (!s || storageWriteFailed) {
+        for (const [id, rec] of Object.entries(localDismissed)) {
+          mergeDismissedEntry(out, id, rec.at, rec.kind || '', rec.ts || 0);
+        }
+      }
+      return out;
+    }
+
+    function pruneDismissed(map, nowMs) {
+      const entries = Object.entries(map).filter(([, rec]) => {
+        if (!rec || !(rec.at > 0)) return false;
+        if (rec.ts > 0 && nowMs > rec.ts && nowMs - rec.ts > DISMISSED_TTL_MS) return false;
+        return true;
+      });
+      if (entries.length > DISMISSED_MAX_ENTRIES) {
+        entries.sort((a, b) => (b[1].ts || b[1].at) - (a[1].ts || a[1].at));
+        entries.length = DISMISSED_MAX_ENTRIES;
+      }
+      const out = {};
+      for (const [id, rec] of entries) out[id] = rec;
+      return out;
+    }
+
+    function isDismissedRecord(rec, at, kind) {
+      if (!rec || !(at > 0)) return false;
+      const dismissedAt = Number(rec.at) || 0;
+      if (dismissedAt <= 0) return false;
+      if (at < dismissedAt) return true;
+      if (at > dismissedAt) return false;
+      // Same-ms boundary: same kind (or legacy record without kind) is the same
+      // alert; a kind transition in the same ms (e.g. waiting → completed) is new.
+      return !rec.kind || !kind || rec.kind === kind;
+    }
+
+    function mergeDismissedEntry(target, id, at, kind, ts) {
+      const prev = target[id];
+      if (!prev || at > prev.at || (at === prev.at && kind && prev.kind !== kind)) {
+        target[id] = kind ? { at, kind, ts } : { at, ts };
+        return true;
+      }
+      return false;
+    }
+
+    function recordDismissed(entries) {
+      const list = Array.isArray(entries) ? entries : [];
+      if (!list.length) return;
+      const ts = now();
+      // Read-modify-write against the latest storage so concurrent tabs merge
+      // monotonically and never roll back a newer watermark or clobber another task.
+      const current = readDismissed();
+      let changed = false;
+      for (const entry of list) {
+        const id = String(entry?.id || '').trim();
+        const at = Number(entry?.at ?? entry?.markAt) || 0;
+        const kind = KINDS.has(entry?.kind) ? entry.kind : '';
+        if (!id || at <= 0) continue;
+        if (mergeDismissedEntry(current, id, at, kind, ts)) changed = true;
+        mergeDismissedEntry(localDismissed, id, at, kind, ts);
+      }
+      if (!changed) return;
+      const pruned = pruneDismissed(current, ts);
+      const s = tabStorage();
+      if (s) {
+        try {
+          s.setItem(LS_DISMISSED, JSON.stringify(pruned));
+          storageWriteFailed = false;
+        } catch (_) {
+          storageWriteFailed = true;
+        }
+      }
+    }
+
+    function syncDismissedFromStorage() {
+      const dismissed = readDismissed();
+      for (const [id, mark] of [...shown.entries()]) {
+        if (isDismissedRecord(dismissed[id], mark.at, mark.kind)) {
+          shown.delete(id);
+          deck?.remove(id);
+        }
+      }
+      for (const [id, item] of [...pendingSound.entries()]) {
+        if (isDismissedRecord(dismissed[id], item.at, item.kind)) {
+          pendingSound.delete(id);
+        }
+      }
+    }
+
     const deckFactory = opts.deck !== undefined ? opts.deck : win.MultiCCNotifyDeck;
     let deck = null;
     function getDeck() {
       if (!deck && deckFactory?.create) {
         deck = deckFactory.create({
           window: win, document: doc, translate, setTimeout: schedule, now, statusOf,
-          onOpen: task => { if (task && openTask) openTask(task); },
+          onOpen: task => {
+            if (task?.id) markOpened(task.id);
+            if (task && openTask) openTask(task);
+          },
+          onDismiss: entry => {
+            const id = String(entry?.id || '').trim();
+            if (!id) return;
+            const tracked = shown.get(id);
+            const at = Number(entry?.markAt || tracked?.at || unseen.get(id)?.at) || 0;
+            const kind = entry?.kind || tracked?.kind || unseen.get(id)?.kind || '';
+            shown.delete(id);
+            pendingSound.delete(id);
+            if (at > 0) recordDismissed([{ id, at, kind }]);
+          },
+          onClearAll: entries => {
+            const batch = [];
+            for (const entry of (entries || [])) {
+              const id = String(entry?.id || '').trim();
+              if (!id) continue;
+              const tracked = shown.get(id);
+              const at = Number(entry?.markAt || tracked?.at || unseen.get(id)?.at) || 0;
+              const kind = entry?.kind || tracked?.kind || unseen.get(id)?.kind || '';
+              shown.delete(id);
+              pendingSound.delete(id);
+              if (at > 0) batch.push({ id, at, kind });
+            }
+            if (batch.length) recordDismissed(batch);
+          },
         });
       }
       return deck;
@@ -322,7 +474,7 @@
     // Cross-tab claim: two tabs polling the same new mark at once both see it
     // above the shared watermark; the first to ring records it, the other stays quiet.
     function claimSound(items) {
-      const s = storage();
+      const s = tabStorage();
       if (!s) return items;
       const at = now();
       let claims = {};
@@ -392,12 +544,12 @@
       // ③ every new mark lands on the deck (① is live via isUnseen → CSS class);
       //    提醒开关关掉时新卡片不再上桌（已上桌的不追着撤 —— 撤掉会把「还在等
       //    人看」的标记藏起来，开关管的是以后的提醒）。
-      if (remindOn()) for (const [task, kind] of cards) getDeck()?.upsert(task, kind);
+      if (remindOn()) for (const [task, kind, at] of cards) getDeck()?.upsert(task, kind, { markAt: at });
       // 已在牌堆上的卡片若 goalState 异步更新（规则先提交 D → Aux 归因回来或用户
       // 手动标记达成目标），原地刷新文案和色调；已被 ✕ 掉的卡不复活。
       if (deck && refreshes && refreshes.length) {
-        for (const [task, kind] of refreshes) {
-          if (deck.has?.(task.id)) deck.upsert(task, kind, { preserveTime: true });
+        for (const [task, kind, at] of refreshes) {
+          if (deck.has?.(task.id)) deck.upsert(task, kind, { preserveTime: true, markAt: at });
         }
       }
     }
@@ -407,24 +559,44 @@
       if (!id) return;
       pendingSound.delete(id);
       // The server clears the mark when the task entry is opened; until the
-      // next snapshot says so, this page already treats it as seen.
+      // next snapshot says so, this page already treats it as seen, and also
+      // broadcasts the dismissal to sibling tabs via localStorage immediately.
       const mark = unseen.get(id);
       if (!mark) return;
       opened.set(id, mark.at);
       unseen.delete(id);
       shown.delete(id);
+      recordDismissed([{ id, at: mark.at, kind: mark.kind }]);
       stopVoice();          // ② voice cancels
       deck?.remove(id);     // ③ its card leaves the deck
       // ① sidebar mark disappears on the next render (isUnseen returns false now)
     }
 
-    // Back on a tab that was hidden: narration queued by a throttled
-    // background tab would now describe something already on screen.
-    presence?.onReturn?.(reason => { if (reason === 'visible') stopVoice(); });
+    function onStorage(event) {
+      if (!event || event.key === null || event.key === LS_DISMISSED) {
+        syncDismissedFromStorage();
+      }
+    }
+    function onVisibilityChange() {
+      if (visibility() === 'visible') syncDismissedFromStorage();
+    }
+    win.addEventListener?.('storage', onStorage);
+    doc.addEventListener?.('visibilitychange', onVisibilityChange);
 
-    // Read the marks off the latest snapshot. Every task still carrying one gets
-    // its card — the same mirror the sidebar row is, so a reload, a second tab
-    // or a browser that was away shows what still needs you. A mark newer than
+    // Back on a tab that was hidden: narration queued by a throttled
+    // background tab would now describe something already on screen. Also
+    // re-check localStorage dismissals in case a suspended tab missed a storage event.
+    const stopPresenceReturn = presence?.onReturn?.(reason => {
+      if (reason === 'visible') {
+        stopVoice();
+        syncDismissedFromStorage();
+      }
+    }) || null;
+
+    // Read the marks off the latest snapshot. Every task still carrying an
+    // undismissed mark gets its card; marks dismissed locally in this browser
+    // stay off the deck across tabs and reloads until the task produces a newer
+    // mark (higher attention.at, or same-ms kind transition). A mark newer than
     // anything any tab has RUNG also makes a sound; the very first snapshot a
     // browser ever sees only sets that watermark, so turning the feature on
     // never replays a result that was already announced.
@@ -436,6 +608,7 @@
       const heard = sharedHeard();
       if (tabHeard == null) tabHeard = heard;
       let newest = Math.max(heard || 0, tabHeard || 0);
+      const dismissed = readDismissed();
       const next = new Map();
       const cards = [];
       const refreshes = [];
@@ -450,13 +623,21 @@
         const live = mark && id !== current && !opened.has(id);
         if (live) {
           next.set(id, { kind: mark.kind, at });
-          if (shown.get(id) !== at) {         // once per mark: a ✕ stays off
-            shown.set(id, at);
-            cards.push([task, mark.kind]);
-          } else if (deck?.has?.(id)) {
-            refreshes.push([task, mark.kind]);
+          if (isDismissedRecord(dismissed[id], at, mark.kind)) {
+            pendingSound.delete(id);
+            shown.delete(id);
+            deck?.remove(id);
+          } else {
+            const prevShown = shown.get(id);
+            const sameShown = prevShown && prevShown.at === at && prevShown.kind === mark.kind;
+            if (!sameShown) {
+              shown.set(id, { at, kind: mark.kind });
+              cards.push([task, mark.kind, at]);
+            } else if (deck?.has?.(id)) {
+              refreshes.push([task, mark.kind, at]);
+            }
+            if (heard != null && at > heard) sounds.push([task, mark.kind, at]);
           }
-          if (heard != null && at > heard) sounds.push([task, mark.kind, at]);
         }
         if (!live || !attentionKind(statusOf(task))) {
           pendingSound.delete(id);
@@ -464,13 +645,30 @@
           deck?.remove(id);
         }
       }
+      // Drop cards whose task disappeared from the snapshot (e.g. opened or archived elsewhere
+      // when air.js feeds data.attentionTasks).
+      for (const id of [...shown.keys()]) {
+        if (!next.has(id)) {
+          shown.delete(id);
+          pendingSound.delete(id);
+          deck?.remove(id);
+        }
+      }
       unseen = next;
       tabHeard = newest;
       if (heard == null || newest > heard) {
-        try { storage()?.setItem(LS_HEARD, String(newest)); } catch (_) {}
+        try { tabStorage()?.setItem(LS_HEARD, String(newest)); } catch (_) {}
       }
       fireAttention(cards, sounds, refreshes);
       return sounds.length > 0;      // what rung, not what is on screen
+    }
+
+    function destroy() {
+      stopVoice();
+      if (flushTimer) { cancelSchedule(flushTimer); flushTimer = null; }
+      if (typeof stopPresenceReturn === 'function') stopPresenceReturn();
+      win.removeEventListener?.('storage', onStorage);
+      doc.removeEventListener?.('visibilitychange', onVisibilityChange);
     }
 
     // Expose a couple of controls the Air toolbar may want (voice on/off).
@@ -486,6 +684,7 @@
     }
 
     return Object.freeze({
+      destroy,
       dismissPanel,
       isUnseen: id => unseen.has(String(id || '')),
       markOpened,
@@ -517,7 +716,13 @@
     isCompleted,
     attentionKind,
     __resetForTest(storage) {
-      if (storage) { try { storage.removeItem(LS_HEARD); storage.removeItem(LS_CLAIM); } catch (_) {} }
+      if (storage) {
+        try {
+          storage.removeItem(LS_HEARD);
+          storage.removeItem(LS_CLAIM);
+          storage.removeItem(LS_DISMISSED);
+        } catch (_) {}
+      }
     },
   });
 })(typeof window !== 'undefined' ? window : globalThis);
