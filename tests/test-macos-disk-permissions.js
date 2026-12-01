@@ -357,8 +357,8 @@ const NO_TOOLS = 'Command failed: git init\n'
     ok(/platform === 'darwin' && gitPath === CLT_SHIM_PATH\) return false/.test(route),
       'wiring: the macOS git shim is rejected before a version probe');
     ok(/\/api\/system\/developer-tools\/install/.test(route)
-      && /createDeveloperToolsRoutes\(deps\.developerTools \|\| \{\}\)\.mountRoutes\(app\)/.test(read('src/routes/host-ops-host.js'))
-      && /developer-tools-install': \{ method: 'POST', path: '\/api\/system\/developer-tools\/install'/.test(read('src/routes/host-ops-host.js')),
+      && read('native/addon/src/host_ops_host.rs').replace(/\s+/g, '').includes('(c"createDeveloperToolsRoutes",c"developerTools")')
+      && read('native/addon/src/host_ops_host.rs').replace(/\s+/g, '').includes('("developer-tools-install","POST","/api/system/developer-tools/install"'),
       'wiring: the install route is mounted');
 
     ok(read('public/air-task-settings.js').includes('/api/system/developer-tools/install'),

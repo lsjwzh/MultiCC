@@ -1,3 +1,6 @@
+mod qwen_audio_installer;
+mod qwen_audio_supervisor;
+mod host_ops_host;
 mod doctor_service;
 pub mod acp_bridge;
 pub mod acp_launch;
@@ -352,6 +355,7 @@ mod voice_host;
 mod voice_io;
 pub mod voice_readiness;
 mod voice_router;
+mod voice_routes;
 mod voice_settings_host;
 mod voice_upload;
 mod voice_web_proxy;
@@ -620,3 +624,13 @@ mod task_graph_context;
 mod task_graph_routes;
 
 mod task_routes_host;
+
+mod workspace_admission;
+
+mod held_turn_injection;
+
+pub mod resident_pool_runtime;
+
+mod sdk_bridges;
+
+mod migration_page_worker;

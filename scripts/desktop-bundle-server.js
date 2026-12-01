@@ -246,10 +246,10 @@ function stageServer({ repoRoot, out, install = true, npmEnv = {}, logger = cons
   }
 
   // 4) sanity gate — a silent missing file here becomes "app won't start" there
-  for (const must of ['server.js', 'src/paths/index.js', 'src/native/binding.js',
+  for (const must of ['server.js', 'src/paths/index.js', 'src/native/binding.js', 'src/native/voice-ports.js',
     'public/air.html', 'public/chat.html',
     'scripts/multicc-router-mcp.js', 'scripts/setup-local-asr.sh', 'install-git.sh',
-    'src/network/sdk-bridges.js', 'plugins/bridges/telegram-client-adapter.js', ...MACOS_AGENT_FILES,
+    'plugins/bridges/telegram-client-adapter.js', ...MACOS_AGENT_FILES,
     ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES,
     'skills/multicc-artifact/references/registration-rule.md',
     // A quick file sentinel; verifyServerDependencies below checks every

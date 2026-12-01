@@ -39,7 +39,7 @@
 // The Node side mounts the frozen retired layers (tests/helpers/
 // legacy-host-ops-routes/) over one scripted world (…/world.js). The Rust front
 // door calls its host port (/api/__host/host-ops); the stub child mounts the
-// live src/routes/host-ops-host.js over the same world, so both sides read one
+// live native hostOpsHost API over the same world, so both sides read one
 // set of facts and the comparison covers the split itself: path matching,
 // parameter decoding, the query subset, the body Express parsed, the automatic
 // OPTIONS union (including the methods other clusters register on shared
@@ -329,7 +329,7 @@ for (const [name, deps] of [['restart', world.restartDeps], ['update', world.upd
 
 const { createServerRestartRoute } = require(path.join(REPO, 'src/native/binding')).serverRestartRoute;
 const { createUpdateRoute } = require(path.join(REPO, 'src/native/binding')).updateRoute;
-const { createHostOpsHost } = require(path.join(REPO, 'src/routes/host-ops-host'));
+const { createHostOpsHost } = require(path.join(REPO, 'src/native/binding')).hostOpsHost;
 
 const app = express();
 app.use(express.json({ limit: '50mb' }));

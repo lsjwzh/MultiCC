@@ -13,7 +13,7 @@
 //! repair terminal, the `.env` writer and the tunnel/push runtimes, the skill
 //! sync runtime, and the doctor / environment-doctor services. Node keeps
 //! exactly those behind one host port, `POST /api/__host/host-ops`
-//! (`src/routes/host-ops-host.js`). Doctor operations return their service
+//! (`native/addon/src/host_ops_host.rs`). Doctor operations return their service
 //! result for the gateway to present. Other operations answer `{ status, body, headers }`
 //! — the status, JSON body and response headers the retired Express handler
 //! produced — so the public contract stays byte-identical.
@@ -54,7 +54,7 @@ use crate::app::session_admin::guard_facts;
 use crate::app::App;
 use crate::host_port;
 
-/// The host port the Node child serves (`src/routes/host-ops-host.js`).
+/// The host port the Node child serves (`native/addon/src/host_ops_host.rs`).
 const HOST_PATH: &str = "/api/__host/host-ops";
 
 /// The only query key a retired handler in this cluster read:

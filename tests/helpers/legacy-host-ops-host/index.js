@@ -277,12 +277,12 @@ function createHostOpsHost(deps = {}) {
   // macos-privacy → ops-terminal）、host-write（内含 host-power）、skill-sync。
   serverRestart.mountRoutes(app);
   update.mountRoutes(app);
-  require('./developer-tools').createDeveloperToolsRoutes(deps.developerTools || {}).mountRoutes(app);
-  require('./macos-privacy').createMacosPrivacyRoutes(deps.macosPrivacy || {}).mountRoutes(app);
-  require('./ops-terminal').createOpsTerminalRoutes(deps.opsTerminal || {}).mountRoutes(app);
+  require('../../../src/routes/developer-tools').createDeveloperToolsRoutes(deps.developerTools || {}).mountRoutes(app);
+  require('../../../src/routes/macos-privacy').createMacosPrivacyRoutes(deps.macosPrivacy || {}).mountRoutes(app);
+  require('../../../src/routes/ops-terminal').createOpsTerminalRoutes(deps.opsTerminal || {}).mountRoutes(app);
   // 前门按真实客户端地址判定本机，并作为 `req.local` 事实传进来；宿主端口自己
   // 看到的是前门的内网回环连接，真实的 isLocalRequest 在这里永远误判。
-  require('./host-write').mountHostWriteRoutes(app, { ...hostWrite, isLocalRequest: req => req.local === true });
+  require('../../../src/routes/host-write').mountHostWriteRoutes(app, { ...hostWrite, isLocalRequest: req => req.local === true });
   mountSkillSyncRoutes(app, skillSync);
   const doctorOperations = new Map([
     ['env-doctor-start', input => envDoctor.start(input)],
@@ -298,7 +298,7 @@ function createHostOpsHost(deps = {}) {
     if (!expressApp || typeof expressApp.post !== 'function') {
       throw new TypeError('[host-ops-host] Express app is required');
     }
-    const isLocal = options.isLocal || require('../native/binding').requestLocality.isLocalRequest;
+    const isLocal = options.isLocal || require('../../../src/native/binding').requestLocality.isLocalRequest;
     expressApp.post(HOST_PATH, (req, res) => {
       // 只认回环。前门转发到内网端口时写的是真实对端地址，远端客户端在这里就被挡住。
       if (!isLocal(req)) return res.status(404).json({ error: 'not found' });
@@ -328,8 +328,8 @@ function mountSkillSyncRoutes(app, runtime) {
   for (const key of ['getStatus', 'runNow']) {
     if (!runtime || typeof runtime[key] !== 'function') throw new TypeError(`skill sync runtime missing: ${key}`);
   }
-  const { getNative } = require('../native/binding');
-  const { sanitizePublicText } = require('../native/binding').getPublicSafety();
+  const { getNative } = require('../../../src/native/binding');
+  const { sanitizePublicText } = require('../../../src/native/binding').getPublicSafety();
   const handle = run => (_req, res) => getNative().skillSyncResponse(runtime, res, run, sanitizePublicText);
   app.get('/api/skill-sync/status', handle(false));
   app.post('/api/skill-sync/run', handle(true));

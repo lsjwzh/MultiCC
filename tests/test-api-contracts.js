@@ -366,7 +366,8 @@ test('server composition uses canonical adapters and retires legacy dispatch end
   const { routes, registered } = capturedOrchestration();
   const workspaceRuntime = fs.readFileSync(path.join(ROOT, 'native', 'addon', 'src', 'workspace_runtime.rs'), 'utf8');
   const authRoutes = fs.readFileSync(path.join(ROOT, 'native/addon/src/auth_runtime.rs'), 'utf8');
-  const voiceHost = fs.readFileSync(path.join(ROOT, 'src', 'native', 'binding.js'), 'utf8');
+  const nativeBinding = fs.readFileSync(path.join(ROOT, 'src', 'native', 'binding.js'), 'utf8');
+  const voicePorts = fs.readFileSync(path.join(ROOT, 'src', 'native', 'voice-ports.js'), 'utf8');
   assert.ok(source.includes('getNative().chatHistoryFileRepositoryCreate({ root: MULTICC_PATHS.chatHistoryDir'));
   assert.ok(source.includes("createWorkspaceRuntime } = require('./src/native/binding').workspaceRuntime"));
   assert.ok(source.includes('const workspaceRuntime = createWorkspaceRuntime({'));
@@ -415,11 +416,13 @@ test('server composition uses canonical adapters and retires legacy dispatch end
   assert.ok(source.includes("createVoiceHost } = nativeBinding.voiceHost"));
   assert.ok(source.includes('getBaseUrl: () => `http://127.0.0.1:${PORT}`'));
   assert.doesNotMatch(source, /getBaseUrl:\s*\(\)\s*=>[^\n]*\bgetPort\(\)/);
-  assert.ok(voiceHost.includes("gateway: module.exports.voiceGatewayHost.createVoiceGatewayHost"));
+  assert.ok(nativeBinding.includes("require('./voice-ports').installVoicePorts(module.exports, exposeHostApi, getNative)"));
+  assert.ok(voicePorts.includes("gateway: binding.voiceGatewayHost.createVoiceGatewayHost"));
   // The public global voice gateway / voice runtime routes are owned by the Rust
   // front door; Node keeps only the internal host port it calls back into.
-  assert.ok(voiceHost.includes("runtime: module.exports.voiceRuntimeHost.createVoiceRuntimeHost"));
-  assert.doesNotMatch(voiceHost, /routes\/voice-gateway-global|routes\/qwen-audio-runtime/);
+  assert.ok(voicePorts.includes("runtime: binding.voiceRuntimeHost.createVoiceRuntimeHost"));
+  assert.doesNotMatch(nativeBinding, /routes\/voice-gateway-global|routes\/qwen-audio-runtime/);
+  assert.doesNotMatch(voicePorts, /routes\/voice-gateway-global|routes\/qwen-audio-runtime/);
   assert.ok(source.includes('JSON.stringify(createWsEnvelope(payload))'));
   // The outward task short-code registry must be the persisted one — without
   // this wiring the singleton silently degrades to in-memory and every code

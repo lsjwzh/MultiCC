@@ -79,6 +79,7 @@ function harness(platform, legacy = false, initial = {}, controls = {}) {
     const source = fs.readFileSync(filename, 'utf8');
     assert.equal(crypto.createHash('sha256').update(source).digest('hex'), sha, 'historical input is byte-frozen');
     const instance = new Module(filename, module), normal = Module.createRequire(filename);
+    // Historical import is intercepted only for the byte-frozen batch17 oracle.
     const mocks = { os: ports.os, './secure-config': bridgeConfig, './gateway-core': core,
       '../../src/native/binding': { outbound: { outboundAgent: agent } }, '../../src/network/sdk-bridges': { createLarkHttpInstance: () => http }, '@larksuiteoapi/node-sdk': Lark };
     instance.filename = filename; instance.paths = Module._nodeModulePaths(path.dirname(filename));

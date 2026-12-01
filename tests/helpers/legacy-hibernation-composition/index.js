@@ -5,8 +5,8 @@
 // host stays under its line budget; behavior is unchanged unless noted.
 
 const fs = require('node:fs');
-const { getNative } = require('../native/binding');
-const { createSessionHibernationRuntime } = require('../native/binding').sessionHibernation;
+const { getNative } = require('../../../src/native/binding');
+const { createSessionHibernationRuntime } = require('../../../src/native/binding').sessionHibernation;
 
 // Non-terminal orchestration rows older than this no longer pin a workspace
 // awake (zombie amnesty); recovery still owns their lifecycle.

@@ -466,14 +466,14 @@ test('every release-asset route mounts on the release-history host port, none on
     // /api/server-info、/api/version-check、/api/debug/codex-proxy-trace 已由
     // Rust 前门独占（docs/gateway.md §9），不再出现在这张表里。
     // 宿主修复面板（developer-tools / macos-privacy / ops-terminal）随宿主与
-    // 系统操作簇迁到 Rust 前门，改由 src/routes/host-ops-host.js 的捕获应用
+    // 系统操作簇迁到 Rust 前门，改由 native/addon/src/host_ops_host.rs 的捕获应用
     // 挂载；下面用源码断言把这条边界钉住，避免新的高权限路由悄悄回到这里。
   ]);
   // 已迁的七条不得同时回到真实 app（双轨守卫）。`/multicc.apk` 也在其中了。
   const serverSource = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   assert.doesNotMatch(serverSource, /mountSystemHostRoutes\(app/);
   assert.doesNotMatch(serverSource, /mountApkDownload\(app/);
-  const hostOpsSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'host-ops-host.js'), 'utf8');
+  const hostOpsSource = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'host_ops_host.rs'), 'utf8');
   assert.deepEqual(Object.values(OPS).map(op => op.path).sort(), [
     ...paths.map(([, route]) => route), '/multicc.apk',
     '/api/sessions/:id/messages/:msgId', '/api/sessions/:id/context-level',
@@ -482,8 +482,9 @@ test('every release-asset route mounts on the release-history host port, none on
     assert.match(hostOpsSource, new RegExp(factory));
   }
   assert.doesNotMatch(hostOpsSource, /mountEnvDoctorRoutes|mountDoctorRoutes/);
-  assert.match(hostOpsSource, /envDoctor\.start\(input\)/);
-  assert.match(hostOpsSource, /doctor\.start\(input\)/);
+  assert.ok(hostOpsSource.replace(/\s+/g, '').includes('"env-doctor-start",c"envDoctor",c"start"'));
+  assert.ok(hostOpsSource.replace(/\s+/g, '').includes('"session-doctor-start",c"doctor",c"start"'));
+  assert.ok(hostOpsSource.replace(/\s+/g, '').includes('b.get(c"input")'));
 
   const response = { json(value) { this.body = value; } };
   await createApkInfoHandler({ apkDistribution })({}, response, error => { throw error; });

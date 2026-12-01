@@ -5,12 +5,12 @@ const { randomUUID } = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const exec = promisify(execFile);
-const { createTaskShellStore } = require('../native/binding').taskShellPorts.store;
-const { createWorkspaceRegistry } = require('./registry');
-const { createWriterEscalation } = require('./writer-escalation');
-const { WORKTREE_SUBDIR } = require('../native/binding').gitService;
-const { captureCodeRevision } = require('../native/binding').taskShellPorts.codeRevision;
-const { getWriterGroup, getNative } = require('../native/binding');
+const { createTaskShellStore } = require('../../../src/native/binding').taskShellPorts.store;
+const { createWorkspaceRegistry } = require('../../../src/workspace/registry');
+const { createWriterEscalation } = require('../../../src/workspace/writer-escalation');
+const { WORKTREE_SUBDIR } = require('../../../src/native/binding').gitService;
+const { captureCodeRevision } = require('../../../src/native/binding').taskShellPorts.codeRevision;
+const { getWriterGroup, getNative } = require('../../../src/native/binding');
 const BACKPRESSURE_CODES = new Set([
   'workspace_busy',
   'workspace_lease_unavailable',
@@ -48,7 +48,7 @@ function createWorkspaceAdmission(deps) {
   const capture = deps.captureCodeRevision || captureCodeRevision;
   const store = createTaskShellStore(deps.file);
   const registry = createWorkspaceRegistry(store, deps.budgets);
-  const evidence = require('../task-routing/evidence').createDeliveryEvidence(store, {
+  const evidence = require('../../../src/task-routing/evidence').createDeliveryEvidence(store, {
     onIntegrationPublished: deps.onIntegrationPublished,
   });
   const permits = new WeakSet(), active = new Map();
@@ -270,7 +270,7 @@ function createWorkspaceAdmission(deps) {
       // observation this delivery's exact starting point (thin store lookup,
       // not a filesystem scan).
       permit.startCode = lastReleasedCode.get(workspace.id) || null;
-      await require('../native/binding').taskShellPorts.roles.prepareRoleContext(store, descriptor, deps);
+      await require('../../../src/native/binding').taskShellPorts.roles.prepareRoleContext(store, descriptor, deps);
       // This delivery got through, so nothing is blocked behind the workspace any
       // more: the next refusal arms a fresh window.
       blockedSince.delete(descriptor.sessionId);
@@ -444,7 +444,7 @@ function createWorkspaceAdmission(deps) {
         if (hasEvidence) {
           try { code = await capture(workspace.path); }
           catch (cause) { error = /^code_[a-z_]+$/.test(cause.message) ? cause.message : 'code_observation_failed'; }
-          observation = require('../native/binding').repoActor.defaultRepoActor.status(code?.operationId);
+          observation = require('../../../src/native/binding').repoActor.defaultRepoActor.status(code?.operationId);
           if (closed || active.get(id) !== permit || permit.fenceNeedsBump || isLive(id)) return;
         }
         // Result, barrier, fence check and lease release commit together.

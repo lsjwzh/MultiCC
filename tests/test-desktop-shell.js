@@ -819,16 +819,17 @@ test('desktop-bundle-server stages a runnable server tree without the APK', { ti
     // The portable-git installer the one-click fix and install.sh run on a Mac
     // without the Command Line Tools (src/portable-git.js looks for it here).
     'install-git.sh',
-    'src/native/binding.js',
-    'src/network/sdk-bridges.js', 'plugins/bridges/telegram-client-adapter.js',
+    'src/native/binding.js', 'src/native/voice-ports.js',
+    'plugins/bridges/telegram-client-adapter.js',
     'skills/multicc-artifact/references/registration-rule.md',
     'package.json', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES]) {
     assert.ok(fs.existsSync(path.join(staged, must)), `staged tree missing ${must}`);
   }
-  for (const retired of ['plugins/cron/cron-tasks.js', 'plugins/cron/fanout-migration.js', 'plugins/utils/git-push.js']) {
+  for (const retired of ['src/voice/qwen-audio-installer.js', 'src/network/sdk-bridges.js', 'plugins/cron/cron-tasks.js', 'plugins/cron/fanout-migration.js', 'plugins/utils/git-push.js']) {
     assert.equal(fs.existsSync(path.join(staged, retired)), false, `retired Node implementation was packaged: ${retired}`);
   }
   assert.match(fs.readFileSync(path.join(staged, 'src/native/binding.js'), 'utf8'), /native\.cronTasksApi/);
+  assert.match(fs.readFileSync(path.join(staged, 'src/native/binding.js'), 'utf8'), /getNative\(\)\.sdkBridgesApi/);
   // The macOS agent installer is run by the server at startup, the powerd
   // installer is run inside the one admin prompt 「关盖运行」 raises, and the ASR
   // fetcher is run by hand: all three must stay executable or they would
@@ -867,8 +868,8 @@ function stubRepoRoot(dir) {
     `${JSON.stringify({ name: 'stub', version: '1.0.0', dependencies: {} }, null, 2)}\n`);
   for (const rel of ['server.js', 'src/paths/index.js', 'public/chat.html', 'public/air.html',
     'scripts/multicc-router-mcp.js', 'scripts/setup-local-asr.sh', 'install-git.sh',
-    'src/native/binding.js', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES,
-    'src/network/sdk-bridges.js', 'plugins/bridges/telegram-client-adapter.js',
+    'src/native/binding.js', 'src/native/voice-ports.js', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES,
+    'plugins/bridges/telegram-client-adapter.js',
     'skills/multicc-artifact/references/registration-rule.md',
     'native/core/src/task_planning_status.json']) {
     const file = path.join(dir, rel);

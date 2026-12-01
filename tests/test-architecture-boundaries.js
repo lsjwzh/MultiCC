@@ -16,7 +16,11 @@ test('session bounded-context core has no host or cross-context dependencies', (
     .map(entry => path.join('src/session', entry.name));
   const historyPort = path.join('src/session', 'chat-history-service', 'index.js');
   files.push(historyPort);
-  assert.ok(files.length >= 5);
+  assert.ok(files.length >= 4);
+  assert.equal(fs.existsSync('src/session/hibernation-composition.js'), false);
+  const composition = fs.readFileSync('native/addon/src/hibernation_runtime/composition.rs', 'utf8');
+  assert.match(composition, /pub\(super\) fn create/);
+  assert.doesNotMatch(composition, /require\(|server\.js/);
   for (const file of files) {
     for (const dependency of requires(file)) {
       assert.notEqual(dependency.includes('server'), true, `${file} reverse requires the host`);
@@ -27,8 +31,7 @@ test('session bounded-context core has no host or cross-context dependencies', (
       // chat-runtime busy and hibernation path resolution reach Rust through
       // the shared addon loader.
       // This grants no other session module a host import.
-      const nativeCorePort = (file === path.join('src/session', 'hibernation-composition.js')
-        || file === path.join('src/session', 'hibernation.js')
+      const nativeCorePort = (file === path.join('src/session', 'hibernation.js')
         || file === path.join('src/session', 'workspace-service.js')
         || file === path.join('src/session', 'query-service.js'))
         && dependency === '../native/binding'

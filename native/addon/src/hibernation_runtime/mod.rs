@@ -1,5 +1,6 @@
 //! Session workspace lifecycle. Only the Promise lease, local path APIs and
 //! startup progress iterator are injected by the V8 host.
+mod composition;
 mod policy;
 mod startup;
 mod sweep;
@@ -356,6 +357,7 @@ pub fn session_hibernation_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi
     let api = defaulted_methods(
         p,
         &[
+            ("createSessionHibernation", 1, 1, |p, a| composition::create(p, a[0])),
             ("createSessionHibernationRuntime", 0, 1, |p, a| {
                 runtime(p, default_object(a[0])?)
             }),
@@ -374,6 +376,7 @@ pub fn session_hibernation_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi
         ],
     )?;
     for (k, n) in [
+        (c"DEFAULT_DURABLE_STALE_MS", composition::DURABLE_STALE),
         (c"DEFAULT_AWAKE_LIMIT", LIMIT),
         (c"DEFAULT_HIBERNATE_BATCH_SIZE", BATCH),
         (c"DEFAULT_HIBERNATE_IDLE_MS", IDLE),

@@ -75,6 +75,11 @@ function scan(file) {
           }
         }
       }
+    } else if (node.type === 'NewExpression' &&
+        (node.callee.name === 'Worker' || node.callee.property?.name === 'Worker') &&
+        node.arguments[0]?.type === 'Identifier' && node.arguments[0].name === '__filename') {
+      // A worker can run the caller file as its own entry with distinct workerData.
+      scriptPaths.add(file);
     } else if (node.type === 'ImportExpression' || node.type === 'ImportDeclaration' ||
         (node.type.startsWith('Export') && node.source)) add(node.source, node);
     for (const child of Object.values(node)) {

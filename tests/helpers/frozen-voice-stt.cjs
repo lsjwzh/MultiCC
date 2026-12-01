@@ -10,8 +10,8 @@
 // The full pre-migration implementation is frozen in
 // tests/helpers/legacy-voice-routes.js as the differential oracle.
 
-const { getNative } = require('../native/binding');
-const { mountVoiceHostRoute } = require('../native/binding').voiceSettingsHost;
+const { getNative } = require('../../src/native/binding');
+const { mountVoiceHostRoute } = require('../../src/native/binding').voiceSettingsHost;
 
 function requireFunction(value, name) {
   if (typeof value !== 'function') throw new TypeError(`voice routes require ${name}`);

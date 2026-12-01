@@ -1,4 +1,4 @@
-//! Blocking pre-boot migration. The Node worker owns its temporary listener;
+//! Blocking pre-boot migration. The Rust page owner uses an independent Node transport worker;
 //! the normal HTTP host may start only after that worker relinquishes the port.
 use crate::{route_response::*, task_store};
 use napi_derive::napi;

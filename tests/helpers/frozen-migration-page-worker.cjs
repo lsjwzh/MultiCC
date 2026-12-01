@@ -6,7 +6,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const { parentPort, workerData } = require('node:worker_threads');
-const { describeMigration } = require('../native/binding').getTaskStoreMigrationProgress();
+const { describeMigration } = require('./frozen-migration-progress');
 
 const signal = new Int32Array(workerData.signal);
 let failure = null;

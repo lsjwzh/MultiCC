@@ -172,3 +172,95 @@ test('冻结的升级进度在相同的时钟、计数、失败与文件状态�
   }
   compare({ phase: 'failed', needBytes: 12, freeBytes: 0, error: 'disk_full: retry' });
 });
+
+test('迁移页面 Rust 所有者与冻结入口：完整响应、失败重置和通知关闭顺序一致', t => {
+  const vm = require('node:vm');
+  assert.equal(require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(__dirname, 'helpers/frozen-migration-page-worker.cjs'))).digest('hex'), '5e618e1aa31351c3b70eaeac28bd307e9b47976e97cf0d681397343edd654433');
+  const { getNative } = require('../src/native/binding');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-page-owner-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const progressFile = path.join(dir, 'progress.json');
+  const originalNow = Date.now;
+  Date.now = () => 10000;
+  t.after(() => { Date.now = originalNow; });
+  function harness(native, behindGateway) {
+    const events = [];
+    const signal = new SharedArrayBuffer(4);
+    let request, message;
+    const server = {
+      on(name, fn) { this[name] = fn; },
+      listen(port, host, ready) { events.push(['listen', port, host]); ready(); },
+      close(done) { events.push('close'); this.done = done; },
+      closeAllConnections() { events.push('closeAllConnections'); this.done(); },
+    };
+    const parentPort = { on(name, fn) { message = fn; }, close() { events.push('parentClose'); } };
+    const http = { createServer(fn) { request = fn; return server; } };
+    const data = { signal, port: 1234, host: '127.0.0.1', progressFile, behindGateway };
+    const settle = value => { Atomics.store(new Int32Array(signal), 0, value); };
+    const listenBehindGateway = (server, opts) => { events.push(['proxy', opts.port]); opts.onListening(); };
+    if (native) getNative().migrationPageWorker({ data, parentPort, http, settle, listenBehindGateway, logger: {} });
+    else vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'helpers/frozen-migration-page-worker.cjs'), 'utf8'), {
+      require(name) {
+        if (name === 'node:http') return http;
+        if (name === 'node:fs') return fs;
+        if (name === 'node:worker_threads') return { parentPort, workerData: data };
+        if (name === './frozen-migration-progress') return require('./helpers/frozen-migration-progress');
+        if (name === '../native/binding') return { gatewayChild: { listenBehindGateway } };
+        throw new Error(name);
+      }, Int32Array, Atomics,
+    });
+    return {
+      events, server, message: value => message(value), signal: () => Atomics.load(new Int32Array(signal), 0),
+      request(method, url, accept) {
+        const headers = {};
+        let status, body;
+        request({ method, url, headers: { accept } }, {
+          setHeader(k, v) { headers[k] = v; },
+          writeHead(code, h) { status = code; Object.assign(headers, h); },
+          end(value) { body = value; },
+        });
+        return { status, headers, body };
+      },
+    };
+  }
+  for (const gateway of [false, true]) {
+    const old = harness(false, gateway), native = harness(true, gateway);
+    assert.equal(native.signal(), 1);
+    assert.deepEqual(native.events, old.events);
+    const states = [null, { phase: 'rewrite', done: 90, total: 100 }, { phase: 'scan' },
+      { phase: 'backup', dbBytes: 80, backupPartial: '/not-present' },
+      { phase: 'failed', error: 'disk: full', needBytes: 9000000000, freeBytes: 1 },
+      { phase: 'failed', error: 'boom: failure' }, { phase: 'vacuum', updatedAt: 2000 }];
+    for (const failure of [undefined, { error: 'retry: later', retrying: true }, null]) {
+      if (failure !== undefined) { old.message({ type: 'failure', failure }); native.message({ type: 'failure', failure }); }
+      for (const state of states) {
+        fs.writeFileSync(progressFile, JSON.stringify(state));
+        for (const url of ['/', '/readyz', '/healthz-more', '/api/a', '/ws', '/api', '/other']) {
+          for (const method of ['GET', 'POST', 'HEAD']) {
+            for (const accept of [undefined, 'text/html', 'application/json', 'TEXT/HTML']) {
+              assert.deepEqual(native.request(method, url, accept), old.request(method, url, accept));
+            }
+          }
+        }
+      }
+    }
+    fs.writeFileSync(progressFile, '{');
+    assert.deepEqual(native.request('GET', '/', 'text/html'), old.request('GET', '/', 'text/html'));
+    old.server.error(); native.server.error();
+    assert.equal(native.signal(), 2);
+    old.message({ type: 'stop' }); native.message({ type: 'stop' });
+    assert.equal(native.signal(), 3);
+    assert.deepEqual(native.events, old.events);
+  }
+});
+
+test('迁移页面入口已退役，生产绑定仅启动原生所有者的传输工作线程', () => {
+  assert.equal(fs.existsSync(path.join(__dirname, '../src/task-shell/migration-page-worker.js')), false);
+  const binding = fs.readFileSync(path.join(__dirname, '../src/native/binding.js'), 'utf8');
+  assert.match(binding, /new Worker\(__filename/);
+  assert.match(binding, /getNative\(\)\.migrationPageWorker/);
+  const owner = fs.readFileSync(path.join(__dirname, '../native/addon/src/migration_page_worker.rs'), 'utf8');
+  assert.match(owner, /task_store_progress_api/);
+  assert.match(owner, /closeAllConnections/);
+  assert.match(owner, /listenBehindGateway/);
+});

@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const net = require('net');
 const path = require('path');
-const { getChildProxyEnv, outboundFetch } = require('../native/binding').outbound;
+const { getChildProxyEnv, outboundFetch } = require('../../../src/native/binding').outbound;
 const { spawn } = require('child_process');
 const {
   GLOBAL_VOICE_GATEWAY_ID,
@@ -12,8 +12,8 @@ const {
   isGlobalVoiceGatewayRecord,
   isVoiceGatewayRecord,
   resolveVoiceGateway,
-} = require('../native/binding').voiceGatewayDomain;
-const { ensurePrivateDir } = require('../native/binding').runtimeSecurity;
+} = require('../../../src/native/binding').voiceGatewayDomain;
+const { ensurePrivateDir } = require('../../../src/native/binding').runtimeSecurity;
 
 // Realtime voice is a single machine-wide child. GLOBAL_KEY is its slot in the
 // same state map the per-Fleet runtimes use, so restart budgets, health polling
@@ -86,7 +86,7 @@ function createQwenAudioSupervisor({
   getConfig,
   getBaseUrl,
   acpAgentPath,
-  frontendPromptDir = path.join(__dirname, 'frontend-prompt'),
+  frontendPromptDir = path.join(__dirname, '../../../src/voice/frontend-prompt'),
   spawnImpl = spawn,
   fetchImpl = outboundFetch,
   childProxyEnv = getChildProxyEnv,

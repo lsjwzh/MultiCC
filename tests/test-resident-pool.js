@@ -9,8 +9,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { DEFAULT_LIMIT, createResidentPool, selectEvictions } = require('../src/chat/resident-pool');
-const { createResidentPoolComposition } = require('../src/chat/resident-pool');
+const { DEFAULT_LIMIT, createResidentPool, selectEvictions } = require('../src/native/binding').residentPool;
+const { createResidentPoolComposition } = require('../src/native/binding').residentPool;
 const { createStreamRouter } = require('../src/chat/stream-router');
 
 // Only the ORDER of lastUsedAt matters to the policy, so the tests use one base
@@ -269,4 +269,64 @@ test('回收依照后台任务、工作区、运行槽顺序检查，并在租�
     if (previous === undefined) delete process.env.MULTICC_RESIDENT_LIMIT;
     else process.env.MULTICC_RESIDENT_LIMIT = previous;
   }
+});
+
+test('Rust pool matches the independent frozen policy, receipts and Promise lifecycle', async () => {
+  const frozen = require('./helpers/legacy-resident-pool');
+  const native = require('../src/native/binding').residentPool;
+  const names = ['é', 'Z', 'a', '中', 'b', 'x', 'y', 'z'];
+  for (const limit of [undefined, NaN, -1, 0, 1, 2.7, 8, Infinity]) {
+    const input = { residents: [null, ...names.map((name, i) => resident(name, i < 4 ? 10 : i, { busy: i === 6, queued: i === 7 ? 1 : 0 }))], limit,
+      blocked: name => name === 'b' };
+    assert.deepEqual(native.selectEvictions(input), frozen.selectEvictions(input));
+  }
+  async function trace(api, mode) {
+    const calls = [];
+    const pool = api.createResidentPool({ limit: '1.9', sweepMs: '',
+      residents() { calls.push('list'); if (mode === 'list') throw Error('list failed'); return names.map((name, i) => resident(name, i + 1)); },
+      blocked(name) { calls.push(['blocked', name]); if (mode === 'blocked') throw Error('blocked failed'); return false; },
+      reclaim(name) {
+        calls.push(['reclaim', name]);
+        if (name === 'é') throw Error('reclaim failed');
+        return { applied: ({ Z: 'kill-failed', a: 'unknown-session', 中: 'deferred-boundary', b: 'deferred-background', x: 'not-running' })[name] };
+      },
+      onEvent(event) { assert.equal(Object.isFrozen(event), true); calls.push(['event', event]); throw Error('observer failed'); },
+      logger: { warn(...args) { calls.push(['warn', ...args]); } },
+    });
+    assert.equal(Object.isFrozen(pool), true);
+    assert.equal(Object.isFrozen(pool.policy()), true);
+    const first = pool.sweep();
+    assert.strictEqual(first, pool.sweep());
+    assert.deepEqual(calls, [], 'sweep runs on the next microtask');
+    const result = await first;
+    const next = pool.sweep();
+    assert.notStrictEqual(next, first);
+    await next;
+    return { calls, result, policy: pool.policy() };
+  }
+  for (const mode of ['normal', 'list', 'blocked']) assert.deepEqual(await trace(native, mode), await trace(frozen, mode));
+  for (const limit of [null, '', 'invalid', -3, Infinity, false, '2.9']) {
+    const options = { residents: () => [], reclaim() {}, limit };
+    assert.deepEqual(native.createResidentPool(options).policy(), frozen.createResidentPool(options).policy());
+  }
+  for (const value of [[], [null], [{ lastUsedAt: 0 }]]) {
+    const options = { residents: () => value, reclaim() {} };
+    const actual = native.createResidentPool(options).status();
+    assert.equal(Object.isFrozen(actual), true);
+    assert.deepEqual(actual, frozen.createResidentPool(options).status());
+  }
+});
+
+test('resident pool production entry is retired and Rust owns the binding', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = path.join(__dirname, '..');
+  assert.equal(fs.existsSync(path.join(root, 'src/chat/resident-pool.js')), false);
+  const binding = fs.readFileSync(path.join(root, 'src/native/binding.js'), 'utf8');
+  const owner = fs.readFileSync(path.join(root, 'native/addon/src/resident_pool_runtime.rs'), 'utf8');
+  const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
+  assert.match(binding, /exposeHostApi\('residentPool',.*residentPoolApi/);
+  assert.match(owner, /pub fn resident_pool_api/);
+  assert.match(server, /require\('\.\/src\/native\/binding'\)\.residentPool\.createResidentPoolComposition/);
+  assert.doesNotMatch(binding + server, /require\([^\n]*legacy-resident/);
 });

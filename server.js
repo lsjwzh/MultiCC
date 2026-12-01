@@ -2058,7 +2058,7 @@ createReleaseHistoryHost({ chatHistory: chatHistoryRuntime, apkDistribution, ios
 createAuxRunRoutes({ records: persistedSessions, getLog: () => auxRunLog }).mountRoutes(orchestrationHost.app); mountTurnLedgerHostRoute(app, { launch: id => turnLedgerRuntime.launch(id), record: id => turnLedgerRuntime.record(id), trust: input => turnLedgerRuntime.trust(input) }); const { doctor, envDoctor } = require('./src/native/binding').doctorService.createDoctorHost({ persistedSessions, loadChatHistory, cwdForSession, auxQueue, getAuxConfig, rootDir: __dirname, dataDir: MULTICC_PATHS.root });
 // 宿主与系统操作 40 条公开路由已由 Rust 前门独占（native/gateway/src/app/host_ops_routes.rs）；
 // 这里只把 Node 独有的进程/主机副作用暴露成回环宿主端口。
-require('./src/routes/host-ops-host').createHostOpsHost({
+require('./src/native/binding').hostOpsHost.createHostOpsHost({
   express,
   serverRestart: serverRestartRoute,
   update: updateRoute,
@@ -2332,14 +2332,14 @@ const backgroundTaskRuntime = createBackgroundTaskRuntime({
   logger,
 });
 
-sessionHibernationRuntime = require('./src/session/hibernation-composition').createSessionHibernation({
+sessionHibernationRuntime = require('./src/native/binding').sessionHibernation.createSessionHibernation({
   records: persistedSessions, directories, persistence: sessionPersistence, loadHistory: id => viewChatHistory(id),
   gitWorktreeValidate, gitWorktreeDetach, gitWorktreeAdd, gitWorktreeMergeState,
   invalidSessions, defaultRepoActor, chatSessions, chatStream,
   backgroundTaskRuntime, waitInjector, orchestrationRuntime, sessionWorkHost,
   getWorkspaceAdmission: () => workspaceAdmission, workspaceBroadcast, metrics, logger,
 });
-workspaceAdmission = require('./src/workspace/admission').createWorkspaceAdmission({
+workspaceAdmission = require('./src/native/binding').workspaceAdmission.createWorkspaceAdmission({
   file: MULTICC_PATHS.taskShellDbFile, records: persistedSessions, directories, persistence: sessionPersistence,
   ensureDir: ensureDirGitReady, addWorktree: gitWorktreeAdd, validate: gitWorktreeValidate, describeDirFailure,
   getState: id => chatSessions.get(id), hibernation: () => sessionHibernationRuntime,
@@ -2500,8 +2500,8 @@ bus.on('chat:run', (sessionName, text, opts) => {
 
 
 // Rust decides eligibility; chat streams own writes.
-// See src/chat/held-turn-injection.js.
-const heldTurnInjection = require('./src/chat/held-turn-injection').createHeldTurnInjection({
+// Sequencing: native/addon/src/held_turn_injection.rs.
+const heldTurnInjection = require('./src/native/binding').heldTurnInjection.createHeldTurnInjection({
   getRecord: id => persistedSessions.get(id),
   chatStream,
   isRunActive: id => sessionWorkHost.isRunActive(id),
@@ -2858,7 +2858,7 @@ app.use(safeErrorHandler(logger));
     try { voiceHost.prepareBoot(); } catch (err) { logger.warn('voice_boot_prepare_failed', { error: err.message }); }
     qwenAudioSupervisor.reconcileAll().catch(err => logger.warn('voice_reconcile_failed', { error: err && err.message }));
     // Resident children are a machine-wide process budget, not a per-directory one.
-    const residentPool = require('./src/chat/resident-pool').createResidentPoolComposition({ chatStream, backgroundTaskRuntime, sessionWorkHost, logger, getWorkspaceAdmission: () => workspaceAdmission }); trackServiceTimer(setInterval(() => residentPool.sweep(), residentPool.policy().sweepMs));
+    const residentPool = require('./src/native/binding').residentPool.createResidentPoolComposition({ chatStream, backgroundTaskRuntime, sessionWorkHost, logger, getWorkspaceAdmission: () => workspaceAdmission }); trackServiceTimer(setInterval(() => residentPool.sweep(), residentPool.policy().sweepMs));
     trackServiceTimer(setTimeout(() => scanAndReclassify(), 6000));
     trackServiceTimer(setInterval(() => scanAndReclassify(), SCAN_INTERVAL_MS));
     trackServiceTimer(setInterval(() => processingWatchdog.sweep()

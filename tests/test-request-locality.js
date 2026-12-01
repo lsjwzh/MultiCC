@@ -140,10 +140,10 @@ test('locality checks stay limited to authentication and sensitive host controls
     'src/native/binding.js',
     'src/native/management-ports.js',
     'src/native/runtime-ports.js',
+    'src/native/voice-ports.js',
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
     'src/routes/cli-switch-host.js',
-    'src/routes/host-ops-host.js',
     'src/routes/host-power.js',
     'src/routes/host-write.js',
     // Passes the dependency through to the provider runtime, does not decide.
@@ -159,6 +159,9 @@ test('locality checks stay limited to authentication and sensitive host controls
   const gitRuntime = fs.readFileSync('native/addon/src/session_git_runtime/mod.rs', 'utf8');
   assert.match(gitRuntime, /get\(c"isLocalRequest"\)/);
   assert.match(gitRuntime, /ports\.set\(c"isLocal", local\)/);
+  const hostOps = fs.readFileSync('native/addon/src/host_ops_host.rs', 'utf8');
+  assert.ok(hostOps.replace(/\s+/g, '').includes('host_read_routes::register(a[0],PATH,local,handler)'));
+  assert.ok(hostOps.replace(/\s+/g, '').includes('root(s)?.get(c"isLocal")'));
   const captured = fs.readFileSync('native/addon/src/captured_routes/mod.rs', 'utf8');
   assert.match(captured, /host_read_routes::register\(app,.*allow, handler\)/s);
   assert.match(captured, /ports\.get\(c"isLocal"\)/);

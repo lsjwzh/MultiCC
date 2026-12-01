@@ -1,3 +1,4 @@
+pub mod qwen_audio_installer;
 pub mod account_routes;
 pub mod account_subscription;
 pub mod acp_bridge;

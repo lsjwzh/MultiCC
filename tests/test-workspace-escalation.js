@@ -3,7 +3,7 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
-const { createWorkspaceAdmission } = require('../src/workspace/admission');
+const { createWorkspaceAdmission } = require('../src/native/binding').workspaceAdmission;
 const { createWriterEscalation } = require('../src/workspace/writer-escalation');
 
 // A process table the fake signals actually mutate, so "did it exit" is a real
@@ -113,7 +113,7 @@ async function hostFixture(t, options = {}) {
           : { ok: true, code: 'writer_stopped', killed: 1, survivors: [] }; },
     },
     ...options.deps };
-  const host = createWorkspaceAdmission(deps);
+  const host = (options.factory || createWorkspaceAdmission)(deps);
   t.after(() => host.close());
   host.initialize();
   const descriptor = id => ({ sessionId: record.id, item: { id }, opts: { deliveryId: id } });
@@ -248,4 +248,28 @@ test('a lease whose writer is not live at all is escalation-free and simply drai
   assert.equal(after.code, 'no_active_lease');
   assert.equal(after.escalated, false);
   assert.equal(f.flags.kills, 0);
+});
+
+
+test('native escalation matches the frozen explicit-stop and ownership contract', async t => {
+  const frozen = require('./helpers/legacy-workspace-admission').createWorkspaceAdmission;
+  const results = [];
+  for (const factory of [frozen, createWorkspaceAdmission]) {
+    const f = await hostFixture(t, { factory });
+    const out = [await f.host.escalate(f.record.id)];
+    await f.pinned('m');
+    f.flags.background = true;
+    out.push(await f.host.escalate(f.record.id, { trusted: true }));
+    f.host.settled(f.record.id, { status: 'succeeded' });
+    await new Promise(setImmediate);
+    f.records.set('sibling', { ...f.record, id: 'sibling', workspaceOwnerSessionId: f.record.id });
+    out.push(await f.host.escalate('sibling', { trusted: true }));
+    f.host.noteBlockedDelivery(f.record.id);
+    out.push(await f.host.escalate(f.record.id, { reason: 'cancel', source: 'test' }));
+    out.push(f.host.snapshot().leases.length, { ...f.flags });
+    f.host.close();
+    out.push(await f.host.escalate(f.record.id));
+    results.push(out);
+  }
+  assert.deepEqual(results[1], results[0]);
 });
