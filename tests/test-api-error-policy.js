@@ -1393,3 +1393,17 @@ test('opencode log-surfaced provider errors are trusted and classified like even
   assert.equal(fromLog.action, fromEvent.action);
   assert.equal(fromLog.action, 'retry');
 });
+
+test('spawn ENOENT points at the missing executable instead of generic adapter settings', () => {
+  // The lane's executable (or the Rust front door beside the addon) vanished
+  // from disk; hunting through CLI/Provider settings would never fix it.
+  const result = decide({ code: 'ENOENT', message: 'spawn [PATH] ENOENT', source: 'process_stderr', provider: 'agy' });
+  assert.equal(result.error.category, 'adapter_configuration');
+  assert.equal(result.action, 'fail_fast');
+  assert.match(result.error.userAction, /可执行文件不存在/);
+  assert.match(result.error.userAction, /\.\/multicc start/);
+  // A genuine configuration mistake keeps the generic wording.
+  const config = decide({ code: 'provider_error', message: 'Error: Invalid session ID. Must be a valid UUID.', source: 'process_stderr', provider: 'claude-exp' });
+  assert.equal(config.error.category, 'adapter_configuration');
+  assert.equal(config.error.userAction, '检查 CLI、Provider 和适配器配置');
+});

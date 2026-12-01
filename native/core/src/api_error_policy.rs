@@ -1402,7 +1402,7 @@ fn model_entitlement_text(message: &JsValue) -> bool {
 // User action and route identity.
 // ---------------------------------------------------------------------------
 
-fn user_action(category: &str, retry_after_ms: Option<f64>, rejection: &JsValue) -> String {
+fn user_action(category: &str, code: &str, retry_after_ms: Option<f64>, rejection: &JsValue) -> String {
     if category == "billing_quota" && truthy_value(rejection) {
         let kind = get(rejection, "kind");
         let scope = get(rejection, "scope");
@@ -1431,7 +1431,17 @@ fn user_action(category: &str, retry_after_ms: Option<f64>, rejection: &JsValue)
         "context_token_limit" => "压缩或裁剪上下文，或开启新会话",
         "invalid_request_model" => "修正请求参数、模型名称或 Provider 配置",
         "tool_protocol" => "修正工具参数或协议结构",
-        "adapter_configuration" => "检查 CLI、Provider 和适配器配置",
+        "adapter_configuration" => {
+            // `spawn <path> ENOENT` is not a config typo: the lane's executable
+            // (or its sibling helper, e.g. multicc-gateway next to the Rust addon)
+            // is gone from disk. Tell the user to rebuild instead of sending them
+            // hunting through CLI/Provider settings.
+            if code == "enoent" || code == "spawn_enoent" {
+                "启动的本地可执行文件不存在（spawn ENOENT）：请确认对应 CLI 已安装且路径正确；源码部署时在仓库根目录重新执行 ./multicc start 自动重建 Rust 前门与原生模块"
+            } else {
+                "检查 CLI、Provider 和适配器配置"
+            }
+        }
         "cancel_shutdown" => "无需操作；如有需要可重新发起",
         "provider_transient" | "network" | "timeout" => "可稍后手动继续，或切换到其他模型线路",
         _ => "检查错误详情后决定是否手动重试",
@@ -1995,6 +2005,7 @@ pub fn normalize_outcome(
         .unwrap_or_else(|| {
             JsValue::String(JsString::from_rust_str(&user_action(
                 &category,
+                &code.to_string(),
                 retry_after_ms,
                 &rejection,
             )))
