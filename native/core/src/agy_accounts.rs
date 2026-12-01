@@ -477,6 +477,66 @@ pub fn has_isolated_macos_keychain(_account_dir: &Path) -> bool {
     false
 }
 
+/// 账号目录是否仍通过软链复用 macOS 宿主登录钥匙串（且没有文件态 `oauth_creds.json`）。
+/// 宿主登录钥匙串受登录密码保护，非交互 SSH 会话无法解锁读取（exit 36 /
+/// `User interaction is not allowed`），需重新网页授权登录升级为独立钥匙串后才能用于 SSH 借用。
+#[cfg(target_os = "macos")]
+pub fn is_shared_macos_keychain(account_dir: &Path) -> bool {
+    if account_dir.join(".gemini").join("oauth_creds.json").is_file() {
+        return false;
+    }
+    let keychains_dir = account_dir.join("Library").join("Keychains");
+    fs::symlink_metadata(&keychains_dir).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_shared_macos_keychain(_account_dir: &Path) -> bool {
+    false
+}
+
+/// 检查 macOS 钥匙串在当前会话中是否允许非交互读取 `gemini/antigravity` 凭据。
+/// stdout 重定向到 null，绝不读取或输出密钥明文；仅识别 `User interaction is not allowed`（exit 36）。
+#[cfg(target_os = "macos")]
+pub fn verify_macos_keychain_readable(account_dir: &Path) -> Result<(), String> {
+    if account_dir.join(".gemini").join("oauth_creds.json").is_file() {
+        return Ok(());
+    }
+    let Ok(output) = std::process::Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-a",
+            KEYCHAIN_ACCOUNT,
+            "-w",
+        ])
+        .env("HOME", account_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+    else {
+        return Ok(());
+    };
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(36)
+        || stderr
+            .to_ascii_lowercase()
+            .contains("user interaction is not allowed")
+    {
+        return Err("User interaction is not allowed".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn verify_macos_keychain_readable(_account_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 /// `{"loggedIn","email","expiresAt","credential"}` for one HOME directory.
 ///
 /// A login counts as usable when any of these holds:

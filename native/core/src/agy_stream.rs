@@ -12,16 +12,45 @@
 //! 4. 幂等、非破坏性地把 `multicc_router` 写入目标 `HOME/.gemini/config/mcp_config.json`
 //!    （不落盘任何敏感凭证——`agy` 会把进程环境里的 `MULTICC_*` 直接透传给 stdio MCP 子进程）。
 
+use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
 pub mod effort;
 pub mod resident;
 const MAX_TRACKED_CONVERSATIONS: usize = 64;
 const AGY_LABEL: &str = "Antigravity";
 const USAGE_SOURCE: &str = "agy_stream";
+
+static MISSING_CONVERSATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\bconversation\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|\[ID\]|[^\s\r\n]+)\s+not found\b"#)
+        .expect("valid agy missing conversation regex")
+});
+
+/// 判断 `agy` 报错是否表示 `--conversation <id>` 指定的原生会话在当前账号或远端主机上不存在。
+pub fn missing_conversation(message: &str) -> bool {
+    !message.trim().is_empty() && MISSING_CONVERSATION.is_match(message)
+}
+
+/// 从 `agy` 参数列表中移除 `--conversation <id>` / `--conversation=<id>`，保留其余开关。
+pub fn strip_conversation_arg(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--conversation" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with("--conversation=") {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct InvocationInput {
@@ -1175,5 +1204,38 @@ mod tests {
         assert_eq!(done[0]["completed"], true);
         assert_eq!(done[1]["type"], "assistant_text");
         assert_eq!(done[1]["text"], "看完了");
+    }
+
+    #[test]
+    fn detects_missing_conversation_and_strips_conversation_flag() {
+        assert!(missing_conversation(
+            r#"conversation "09042d89-c49b-4f06-a1c7-ae62b5a4fe1f" not found"#
+        ));
+        assert!(missing_conversation(
+            r#"Antigravity 出错：conversation "[ID]" not found"#
+        ));
+        assert!(missing_conversation(
+            r#"Print mode: conversation "abc" not found"#
+        ));
+        assert!(!missing_conversation("model not found"));
+        assert!(!missing_conversation("authentication required"));
+
+        let args = [
+            "--output-format",
+            "stream-json",
+            "--model",
+            "gemini-4-neon",
+            "--conversation",
+            "09042d89-c49b-4f06-a1c7-ae62b5a4fe1f",
+            "-p",
+        ]
+        .map(String::from);
+        assert_eq!(
+            strip_conversation_arg(&args),
+            ["--output-format", "stream-json", "--model", "gemini-4-neon", "-p"]
+        );
+
+        let eq_args = ["--model", "m", "--conversation=abc", "-p"].map(String::from);
+        assert_eq!(strip_conversation_arg(&eq_args), ["--model", "m", "-p"]);
     }
 }

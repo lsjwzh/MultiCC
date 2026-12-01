@@ -499,6 +499,10 @@ function shareAgySshAccount(accountId, accountLabel) {
     } else {
       rows.push(`写入位置：<code>${escapeHtml(aks.path || '~/.ssh/authorized_keys')}</code>`);
     }
+    const auth = d && d.accountAuth ? d.accountAuth : {};
+    if (auth.sharedMacosKeychain) {
+      rows.push(`<div style="border:1px solid #d29922;background:rgba(210,153,34,.12);border-radius:8px;padding:9px 11px;margin:6px 0;color:#f2cc60;line-height:1.65"><strong>⚠ 当前账号复用 macOS 宿主登录钥匙串，SSH 借用将无法读取凭据</strong><div style="margin-top:4px;color:#e6edf3">${escapeHtml(auth.warning || '请先在「反重力账号」里对该账号重新执行一次「网页授权登录」（会自动升级为独立钥匙串），再通过 SSH 借出。')}</div></div>`);
+    }
     const shares = (Array.isArray(d && d.shares) ? d.shares : []).filter(s => s && s.accountId === accountId);
     if (shares.length) {
       rows.push('<div style="margin-top:6px;color:#c9d1d9">已借出：</div>');

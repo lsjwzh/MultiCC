@@ -315,6 +315,8 @@ const TEXT_FALLBACK_CANCEL_SOURCE: &str =
     r"cancelled by user|canceled by user|server (?:is )?shutting down|sigterm|sigint";
 const TEXT_FALLBACK_INVALID_SESSION_SOURCE: &str = r"invalid session id\. must be a valid uuid\b";
 pub const TEXT_FALLBACK_NO_SESSION_SOURCE: &str = r"no conversation found with session id\b";
+const TEXT_FALLBACK_AGY_NO_CONVERSATION_SOURCE: &str =
+    r#"\bconversation\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|\[id\]|[^\s\r\n]+)\s+not found\b"#;
 const TEXT_FALLBACK_SESSION_BUSY_SOURCE: &str = r"\bsession id\s+\S+\s+is already in use\b";
 const TEXT_FALLBACK_CONFIG_SOURCE: &str = r"provider (?:config|configuration).*(?:missing|invalid)|missing (?:provider|base url)|cli not installed|spawn failed|\b(?:eacces|enoent|enoexec)\b|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*-13\b";
 const TEXT_FALLBACK_TIMEOUT_SOURCE: &str =
@@ -1336,6 +1338,7 @@ fn text_fallback_category(message: &JsValue) -> &'static str {
     static CANCEL: OnceLock<Regex> = OnceLock::new();
     static INVALID_SESSION: OnceLock<Regex> = OnceLock::new();
     static NO_SESSION: OnceLock<Regex> = OnceLock::new();
+    static AGY_NO_CONVERSATION: OnceLock<Regex> = OnceLock::new();
     static SESSION_BUSY: OnceLock<Regex> = OnceLock::new();
     static CONFIG: OnceLock<Regex> = OnceLock::new();
     static TIMEOUT: OnceLock<Regex> = OnceLock::new();
@@ -1368,6 +1371,7 @@ fn text_fallback_category(message: &JsValue) -> &'static str {
     }
     if test(&INVALID_SESSION, TEXT_FALLBACK_INVALID_SESSION_SOURCE)
         || test(&NO_SESSION, TEXT_FALLBACK_NO_SESSION_SOURCE)
+        || test(&AGY_NO_CONVERSATION, TEXT_FALLBACK_AGY_NO_CONVERSATION_SOURCE)
         || test(&SESSION_BUSY, TEXT_FALLBACK_SESSION_BUSY_SOURCE)
         || test(&CONFIG, TEXT_FALLBACK_CONFIG_SOURCE)
     {
@@ -2706,6 +2710,20 @@ mod tests {
         assert_eq!(
             reset_after_from_text(&Some(js("It will reset in 2 days.")), 0.0, &no_date),
             Some(172_800_000.0)
+        );
+    }
+
+    #[test]
+    fn agy_missing_conversation_classifies_as_adapter_configuration() {
+        assert_eq!(
+            text_fallback_category(&js(
+                r#"conversation "09042d89-c49b-4f06-a1c7-ae62b5a4fe1f" not found"#
+            )),
+            "adapter_configuration"
+        );
+        assert_eq!(
+            text_fallback_category(&js(r#"Antigravity 出错：conversation "[ID]" not found"#)),
+            "adapter_configuration"
         );
     }
 }

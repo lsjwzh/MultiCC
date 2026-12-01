@@ -450,6 +450,15 @@ pub async fn serve_host_exec(args: &[String]) -> i32 {
         }
     };
 
+    if agy_store::is_shared_macos_keychain(&account_home)
+        && agy_store::verify_macos_keychain_readable(&account_home).is_err()
+    {
+        emit_agy_error(&format!(
+            "Host（macOS）上的反重力账号（{account_id}）当前复用宿主登录钥匙串，非交互 SSH 会话无法读取凭据（User interaction is not allowed）。请在 Host 电脑的 MultiCC「反重力账号」里对该账号重新执行一次「网页授权登录」（会自动升级为独立钥匙串）后再使用 SSH 借用。"
+        ));
+        return 1;
+    }
+
     if let Some(script_path) = host_exec_mcp.as_deref() {
         if let Err(err) = ensure_host_exec_mcp_config(&account_home, script_path) {
             emit_agy_error(&err);

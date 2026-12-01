@@ -123,7 +123,9 @@ impl Process {
             if stderr || !line.trim_start().starts_with('{') {
                 if input_option_rejected(&line) {
                     input_flag_rejected = true;
-                } else if effort::unsupported(&line) {
+                } else if effort::unsupported(&line)
+                    || multicc_core::agy_stream::missing_conversation(&line)
+                {
                     rejection = Some(line.clone());
                 } else if !stderr
                     && !line.trim().is_empty()

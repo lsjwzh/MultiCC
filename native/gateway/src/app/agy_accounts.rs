@@ -489,13 +489,13 @@ pub async fn handle(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> 
             }
         }
         Route::SshSharePreflightGet => {
-            let Some(_id) = account_id(ctx) else {
+            let Some(id) = account_id(ctx) else {
                 return failure(400, "invalid account id".to_owned());
             };
             express::json(
                 ctx,
                 200,
-                &multicc_core::ssh_share::preflight(&home),
+                &multicc_core::ssh_share::preflight_for_account(&home, Some(&id)),
                 &[("Cache-Control", "no-store")],
             )
         }
