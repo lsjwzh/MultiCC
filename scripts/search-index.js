@@ -23,8 +23,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { resolveDataDir, createPaths } = require('../src/paths');
-const { createSearchIndex } = require('../src/search/index-store');
-const { createMessageCorpus, MESSAGE_SCOPE } = require('../src/search/message-corpus');
+const { createSearchIndex } = require('../src/native/binding').searchIndex;
+const { createMessageCorpus, MESSAGE_SCOPE } = require('../src/native/binding').messageCorpus;
 const { getNative } = require('../src/native/binding');
 const { reportFailure } = require('../src/native/binding').stateStore;
 

@@ -1,6 +1,6 @@
 'use strict';
 
-// src/cdpd.js without the real binary: where the gateway lives (must match
+// native/addon/src/cdpd.rs without the real binary: where the gateway lives (must match
 // native/cdpd/src/paths.rs), whether it is ALIVE (a socket file left by a killed
 // process is not), and how an old gateway is replaced without throwing away an
 // approved Chrome connection. The binary itself is exercised by
@@ -16,7 +16,7 @@ const { spawn } = require('node:child_process');
 
 const {
   PROTOCOL_VERSION, cdpdPaths, request, protocolOf, daemonEnv, createCdpdProvisioner, sanitizeUser,
-} = require('../src/cdpd');
+} = require('../src/native/binding').cdpd;
 
 const quiet = { log() {}, warn() {} };
 
@@ -242,4 +242,119 @@ test('the protocol number agrees across the server, the build script and the dae
   const daemon = Number(/pub const PROTOCOL_VERSION: u32 = (\d+);/.exec(lib)[1]);
   assert.equal(CDPD_PROTOCOL, PROTOCOL_VERSION);
   assert.equal(daemon, PROTOCOL_VERSION);
+});
+
+// Independent baseline: never imports the native owner or current host ports.
+const frozenCdpd = require('./helpers/frozen-batch32/cdpd');
+const nativeCdpd = require('../src/native/binding').cdpd;
+
+test('native CDP owner retains frozen path, environment and protocol contracts', () => {
+  for (const platform of ['linux', 'darwin', 'win32']) {
+    for (const env of [{}, { HOME: '/h', USERPROFILE: 'C:\\Users\\A', USERNAME: 'a 😀 b' },
+      { MULTICC_CDP_DIR: 'relative/../dir', MULTICC_CDP_SOCK: 'socket', MULTICC_CDP_GATEWAY: ' 0 ' }]) {
+      assert.deepStrictEqual(nativeCdpd.cdpdPaths(env, { platform, home: '/fallback' }),
+        frozenCdpd.cdpdPaths(env, { platform, home: '/fallback' }));
+      assert.equal(nativeCdpd.gatewayDisabled(env), frozenCdpd.gatewayDisabled(env));
+      assert.equal(nativeCdpd.autostartDisabled(env), frozenCdpd.autostartDisabled(env));
+    }
+  }
+  for (const name of ['', null, 0, 'a😀/ b', 123]) assert.equal(nativeCdpd.sanitizeUser(name), frozenCdpd.sanitizeUser(name));
+  for (const pong of [null, {}, { ok: 1, protocol: 2 }, { ok: true, protocol: 2.5, version: 1 },
+    { ok: true, protocol: -1 }, { ok: true, protocol: '2', version: '1' }]) {
+    assert.equal(nativeCdpd.protocolOf(pong), frozenCdpd.protocolOf(pong));
+  }
+  const env = { HOME: '/h', PATH: '/bin', MULTICC_CDP_FUTURE: 'yes', MULTICC_CDP_BIN: undefined, SECRET: 'no' };
+  assert.deepStrictEqual(nativeCdpd.daemonEnv(env), frozenCdpd.daemonEnv(env));
+  for (const env of [{ MULTICC_CDP_BIN: '/custom' }, { MULTICC_RUST_ADDON: '/addon/core.node' },
+    { MULTICC_RUST_PREBUILT_DIR: '/prebuilt' }]) assert.equal(nativeCdpd.binaryPath(env), frozenCdpd.binaryPath(env));
+});
+
+async function provisionTrace(api, scenario) {
+  const { EventEmitter } = require('node:events');
+  const trace = [];
+  let alive = scenario.pong || null;
+  let failSpawn = scenario.failSpawn;
+  const env = { MULTICC_CDP_BIN: '/fixture/cdpd', MULTICC_CDP_DIR: '/fixture', ...scenario.env };
+  const netModule = { createConnection() {
+    const c = new EventEmitter(); c.destroy = () => {};
+    c.write = wire => {
+      const body = JSON.parse(wire); trace.push(body);
+      let reply = alive;
+      if (body.op === 'shutdown') { reply = { ok: !scenario.refuse }; if (!scenario.refuse) alive = null; }
+      queueMicrotask(() => reply ? c.emit('data', Buffer.from(JSON.stringify(reply) + '\n')) : c.emit('close'));
+    };
+    queueMicrotask(() => c.emit('connect')); return c;
+  } };
+  const p = api.createCdpdProvisioner({ env, netModule,
+    fs: { statSync() { return { isFile: () => !scenario.missing }; }, mkdirSync(...args) { trace.push(['mkdir', ...args]); } },
+    logger: { log: m => trace.push(['log', m]), warn: m => trace.push(['warn', m]) },
+    readVersion: () => scenario.shipped === undefined ? { protocol: 2, version: 'new' } : scenario.shipped,
+    spawnFn(file, args, options) {
+      trace.push(['spawn', file, args, options]);
+      if (failSpawn) { failSpawn = false; throw new Error('spawn failure'); }
+      alive = { ok: true, protocol: 2, version: 'new', pid: 7 };
+      return { on() {}, unref() { trace.push('unref'); } };
+    },
+    wait: async () => { trace.push('wait'); },
+    startTimeoutMs: scenario.timeout === undefined ? 4000 : scenario.timeout,
+  });
+  const first = p.ensure(); assert.strictEqual(p.ensure(), first, 'inflight Promise identity');
+  let result;
+  try { result = await first; } catch (e) { result = { error: e.message }; }
+  if (scenario.failSpawn) result = [result, await p.ensure()];
+  return { result, trace, inspect: p.inspect() };
+}
+
+test('native provisioning matches frozen decisions, side effects and rejection reset', async () => {
+  for (const scenario of [ {}, { missing: true }, { env: { MULTICC_CDP_AUTOSTART: '0' } },
+    { pong: { ok: true, protocol: 2, version: 'new', pid: 7 } },
+    { pong: { ok: true, protocol: 2, version: 'old', pid: 7, busy: true } },
+    { pong: { ok: true, protocol: 2, version: 'old', pid: 7 } },
+    { pong: { ok: true, protocol: 2, version: 'old', pid: 7 }, refuse: true },
+    { pong: { ok: true, version: 1 }, refuse: true },
+    { pong: { ok: true, version: 1 }, missing: true },
+    { pong: { ok: true, version: 1 } },
+    { shipped: { protocol: 1, version: 'old' } }, { timeout: 0 }, { failSpawn: true } ]) {
+    assert.deepStrictEqual(await provisionTrace(nativeCdpd, scenario), await provisionTrace(frozenCdpd, scenario), JSON.stringify(scenario));
+  }
+});
+
+test('a malformed socket path settles the control request without opening a connection', async () => {
+  for (const api of [frozenCdpd, nativeCdpd]) {
+    let opened = false;
+    const pending = api.request({ op: 'ping' }, {
+      env: { get MULTICC_CDP_DIR() { throw new Error('unavailable directory'); } },
+      netModule: { createConnection() { opened = true; } },
+    });
+    assert.ok(pending instanceof Promise);
+    assert.equal(await pending, null);
+    assert.equal(opened, false);
+  }
+});
+
+test('native binary version cache preserves null caching, mtime invalidation and rejected runs', async () => {
+  async function exercise(api) {
+    let stamp = 1, count = 0;
+    const file = '/differential/version-cache';
+    const fileSystem = { statSync() { return { mtimeMs: stamp }; } };
+    const run = async () => { count++; return { stdout: stamp === 1 ? 'invalid' : 'multicc-cdpd 2 1.0 extra\n' }; };
+    const values = [await api.binaryVersion(file, { fileSystem, run }), await api.binaryVersion(file, { fileSystem, run })];
+    stamp++;
+    values.push(await api.binaryVersion(file, { fileSystem, run }));
+    stamp++;
+    const failure = new Error('version failure');
+    await assert.rejects(api.binaryVersion(file, { fileSystem, run: () => Promise.reject(failure) }), e => e === failure);
+    values.push(await api.binaryVersion(file, { fileSystem, run }));
+    return { values, count };
+  }
+  assert.deepStrictEqual(await exercise(nativeCdpd), await exercise(frozenCdpd));
+});
+
+test('CDP provisioning has a native owner and no retired production module', () => {
+  const root = path.join(__dirname, '..');
+  assert.equal(fs.existsSync(path.join(root, 'src/cdpd.js')), false);
+  const owner = fs.readFileSync(path.join(root, 'native/addon/src/cdpd.rs'), 'utf8');
+  for (const anchor of ['pub fn cdpd_api', 'fn ensure(', 'fn decide', 'fn poll_retire', 'fn version']) assert.ok(owner.includes(anchor), anchor);
+  const inventory = JSON.parse(fs.readFileSync(path.join(root, 'governance/runtime-write-inventory.json'), 'utf8'));
+  assert.ok(JSON.stringify(inventory).includes('native/addon/src/cdpd.rs'));
 });

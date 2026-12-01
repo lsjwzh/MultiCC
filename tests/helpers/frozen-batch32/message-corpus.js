@@ -124,7 +124,7 @@ function chunkText(text) {
 // `ts` stores that instead, because the mtime of the file is one value shared by
 // every chunk in the session and says nothing about when a message was written.
 // `sourceMtime` always carries the file mtime, which is what the sync fast-path
-// compares against (see listRefs in ./index-store.js), so freshness and message
+// compares against (see listRefs in native searchIndex), so freshness and message
 // time are separate signals and neither is derived from the other.
 function sessionChunkRows(sessionId, messages, { updatedAt = 0, dirId = '' } = {}) {
   const rows = [];

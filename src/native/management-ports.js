@@ -4,6 +4,52 @@
 // exported its API. Each native owner keeps the state for its mounted runtime.
 function installManagementPorts(binding, expose) {
   const native = binding.getNative;
+  // Child-process streams remain Node ports until native supervision owns them.
+  // Rust owns probes, bounded jobs, auditing and Express route registration.
+  expose('opsTerminal', () => native().opsTerminalApi({
+    ...require('./ops-process-ports'), platform: process.platform, log: console, get now() { return Date.now; },
+    runGit: require('./ops-process-ports').execGitFile, refreshEnv: binding.windowsEnv.refresh,
+    findGit() {
+      if (process.platform === 'win32') binding.windowsEnv.augmentPath(process.env);
+      return binding.cliCommands.findExecutableOnPath('git', { isWindows: process.platform === 'win32' });
+    },
+  }));
+  // Node execFile and timers preserve injectable callback/event-loop behavior.
+  // Remove these ports when native Agent IPC and process supervision own the handles;
+  // all privacy policy, response construction and restart coordination live in Rust.
+  expose('macosPrivacy', () => native().macosPrivacyApi({
+    platform: process.platform, run: require('node:child_process').execFile, log: console,
+    permissionTargets: binding.directories.macPermissionTargets,
+    get agentBin() { return process.env.MULTICC_AGENT_BIN || require('node:path').join(require('node:os').homedir(), '.multicc', 'bin', 'multicc-agent'); },
+    get uid() { return process.getuid?.(); }, delay: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    realpath: require('node:fs').realpathSync, resolve: require('node:path').resolve,
+    provision: logger => binding.macosAgentProvision.sharedMacosAgentProvisioner({
+      rootDir: require('node:path').join(__dirname, '..', '..'), logger,
+    }),
+  }));
+  // Injectable Node child processes, streams, timers and environment owners remain
+  // ports until native supervisors own these handles. All route/job policy is Rust.
+  expose('developerTools', () => native().developerToolsApi({
+    platform: process.platform, run: require('node:child_process').execFile,
+    spawnProcess: require('node:child_process').spawn, log: console,
+    portableGit: binding.portableGit, refreshEnv: binding.windowsEnv.refresh,
+    childEnv: () => binding.outbound.getChildProxyEnv(process.env),
+    findExecutable: binding.cliCommands.findExecutableOnPath, setTimeout, clearTimeout,
+  }));
+  // Express and live session callbacks remain ports until HTTP/session owners migrate.
+  expose('subagentDefaultsHost', () => native().subagentDefaultsHostApi({
+    native: native(), assign: binding.assignHostProperty, sanitize: binding.getPublicSafety().sanitizePublicText,
+    isLocal: binding.requestLocality.isLocalRequest,
+  }));
+  // Live session PATCH and the existing reassignment/detachment facades remain
+  // host ports while their shared callers migrate. They retain callback identity
+  // and synchronous/Promise results; retire these imports with those owners.
+  // Express objects are passed directly to native handlers (no Node route policy).
+  expose('providersHostRoutes', () => native().providersHostRoutesApi({
+    native: native(), binding, safety: binding.getPublicSafety(), quota: binding.getQuotaBarView(),
+    detachProviderReferences: require('../providers/force-detach').detachProviderReferences,
+    reassignProviderSessions: require('../provider-reassign').reassignProviderSessions,
+  }));
   // Existing tool filesystem/process IO and HTTP streaming loop remain ports.
   // Remove these adapters when tools, environment and HTTP loop migrate; run
   // admission, state, snapshot sequencing, cancellation and issue policy are Rust.
@@ -15,7 +61,7 @@ function installManagementPorts(binding, expose) {
     createEnvironment: require('../doctor/environment').createEnvironmentDoctor,
     httpTarget: native().doctorHttpTarget,
     probe: () => {
-      const { probeEnv, execShell } = require('../routes/ops-terminal');
+      const { probeEnv, execShell } = binding.opsTerminal;
       return probeEnv(execShell, process.platform);
     },
     version: () => { try { return require('../../package.json').version; } catch (_) { return '?'; } },

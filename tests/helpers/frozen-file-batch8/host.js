@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const { createDoctorService } = require('../frozen-batch30/doctor-service');
 const { createEnvironmentDoctor } = require('../../../src/doctor/environment');
-const { probeEnv, execShell } = require('../../../src/routes/ops-terminal');
+const { probeEnv, execShell } = require('../frozen-batch32/ops-terminal');
 
 function createDoctorHost({ persistedSessions, loadChatHistory, cwdForSession, auxQueue, getAuxConfig, rootDir, dataDir }) {
   const resolveTarget = () => {

@@ -14,7 +14,7 @@
 // http.request, a vault, and a fetchImpl.
 //
 // Rust side: the release front door plus a stub Node child that mounts the real
-// host ports (src/routes/providers-host.js, src/routes/secrets-vault-host.js)
+// host ports (native/addon/src/providers_host_routes.rs, src/routes/secrets-vault-host.js)
 // over the same scenario file, and answers the two loopback proxy paths from
 // that file. The routing test's Jev call goes to a scripted listener in this
 // process (MULTICC_ROUTING_TEST_URL).
@@ -221,7 +221,7 @@ function stubProviders() {
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
-const { mountProvidersHostRoute } = require(path.join(REPO, 'src/routes/providers-host'));
+const { mountProvidersHostRoute } = require(path.join(REPO, 'src/native/binding')).providersHostRoutes;
 mountProvidersHostRoute(app, stubProviders());
 const { mountSecretsVaultHostRoute } = require(path.join(REPO, 'src/native/binding')).vaultRoutesHost;
 mountSecretsVaultHostRoute(app, {

@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { execFileSync } = require('node:child_process');
-const { createPowerPreferences } = require('../src/routes/host-power');
+const { createPowerPreferences } = require('../src/native/binding').hostPower;
 
 test('Agent keeps power intent and unlock consent independent', { skip: process.platform !== 'darwin' }, t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-lid-test-'));

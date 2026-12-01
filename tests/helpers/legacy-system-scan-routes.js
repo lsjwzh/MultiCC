@@ -2,9 +2,9 @@
 'use strict';
 
 const net = require('node:net');
-const { createDeveloperToolsRoutes } = require('../../src/routes/developer-tools');
-const { createMacosPrivacyRoutes } = require('../../src/routes/macos-privacy');
-const { createOpsTerminalRoutes } = require('../../src/routes/ops-terminal');
+const { createDeveloperToolsRoutes } = require('./frozen-batch32/developer-tools');
+const { createMacosPrivacyRoutes } = require('./frozen-batch32/macos-privacy');
+const { createOpsTerminalRoutes } = require('./frozen-batch32/ops-terminal');
 
 const DEFAULT_VERSION_RESULT = Object.freeze({
   current: '0.0.0',

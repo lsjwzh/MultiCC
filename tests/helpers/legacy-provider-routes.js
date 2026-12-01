@@ -411,7 +411,7 @@ function createProviderRoutes(rawDeps) {
     for (const method of ['get', 'post', 'patch', 'delete', 'put']) assertAppMethod(app, method);
     // 子任务默认线路 + 一键同步：公开路由由 Rust 前门独占（native/gateway/），这里只剩
     // 前门回调的宿主端口：会话表/provider 事实、默认值落盘与逐会话 PATCH。
-    require('../../src/routes/subagent-defaults-host').mountSubagentDefaultsHostRoute(app, {
+    require('./frozen-batch32/subagent-defaults-host').mountSubagentDefaultsHostRoute(app, {
       providerDefaults,
       sessions: deps.persistedSessions,
       validProviderId,

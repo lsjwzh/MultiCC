@@ -211,7 +211,7 @@ function stageServer({ repoRoot, out, install = true, npmEnv = {}, logger = cons
     if (file.endsWith('.sh')) fs.chmodSync(path.join(out, file), 0o755);
   }
   // …and the portable-git installer, which both the one-click fix
-  // (src/routes/developer-tools.js) and install.sh run on a Mac without the
+  // (native/addon/src/developer_tools.rs) and install.sh run on a Mac without the
   // Command Line Tools — at the server root, where src/portable-git.js looks.
   fs.copyFileSync(path.join(repoRoot, 'install-git.sh'), path.join(out, 'install-git.sh'));
   fs.chmodSync(path.join(out, 'install-git.sh'), 0o755);
@@ -246,7 +246,7 @@ function stageServer({ repoRoot, out, install = true, npmEnv = {}, logger = cons
   }
 
   // 4) sanity gate — a silent missing file here becomes "app won't start" there
-  for (const must of ['server.js', 'src/paths/index.js', 'src/native/binding.js', 'src/native/voice-ports.js',
+  for (const must of ['server.js', 'src/paths/index.js', 'src/native/binding.js', 'src/native/voice-ports.js', 'src/native/cdpd-ports.js', 'src/native/ops-process-ports.js',
     'public/air.html', 'public/chat.html',
     'scripts/multicc-router-mcp.js', 'scripts/setup-local-asr.sh', 'install-git.sh',
     'plugins/bridges/telegram-client-adapter.js', ...MACOS_AGENT_FILES,

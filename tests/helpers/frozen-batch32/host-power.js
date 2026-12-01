@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { getNative, createUnlockPassword, createUnlockProbe, MAX_UNLOCK_PASSWORD_LENGTH } = require('../native/binding');
+const { getNative, createUnlockPassword, createUnlockProbe, MAX_UNLOCK_PASSWORD_LENGTH } = require('../../../src/native/binding');
 
 function createPowerPreferences({ dir = process.env.MULTICC_AGENT_DIR || path.join(os.homedir(), '.multicc', 'agent') } = {}) {
   return getNative().hostPowerPreferences(fs, path, dir, process.pid);
@@ -24,7 +24,7 @@ async function readPowerSettings(deps, req) {
   }
   return state.value;
 }
-const { mapError } = require('../native/binding').httpErrors;
+const { mapError } = require('../../../src/native/binding').httpErrors;
 
 const passwordService = deps => deps.unlockPassword || getUnlockPassword();
 const preferencesService = deps => deps.powerPreferences || getPowerPreferences();

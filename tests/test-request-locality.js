@@ -144,21 +144,24 @@ test('locality checks stay limited to authentication and sensitive host controls
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
     'src/routes/cli-switch-host.js',
-    'src/routes/host-power.js',
     'src/routes/host-write.js',
-    // Passes the dependency through to the provider runtime, does not decide.
-    'src/routes/providers-host.js',
     'src/routes/session-admin-host.js',
     'src/routes/session-git-host.js',
-    'src/routes/subagent-defaults-host.js',
   ]);
-  for (const file of ['balance_routes_host.rs', 'quota_routes_host/mod.rs']) {
+  for (const file of ['balance_routes_host.rs', 'quota_routes_host/mod.rs', 'subagent_defaults_host.rs']) {
     const owner = fs.readFileSync('native/addon/src/' + file, 'utf8');
     assert.match(owner, /local\.call_plain\(&\[a\[0\]\]\)/);
   }
   const gitRuntime = fs.readFileSync('native/addon/src/session_git_runtime/mod.rs', 'utf8');
   assert.match(gitRuntime, /get\(c"isLocalRequest"\)/);
   assert.match(gitRuntime, /ports\.set\(c"isLocal", local\)/);
+  const providersOwner = fs.readFileSync('native/addon/src/providers_host_routes.rs', 'utf8');
+  assert.match(providersOwner, /get\(c"isLocalRequest"\)/);
+  assert.match(providersOwner, /get\(c"isLocal"\)\?\.call_plain/);
+  assert.equal(fs.existsSync('src/routes/providers-host.js'), false);
+  const powerOwner = fs.readFileSync('native/addon/src/host_power_routes.rs', 'utf8');
+  assert.match(powerOwner, /c"isLocalRequest"/);
+  assert.equal(fs.existsSync('src/routes/host-power.js'), false);
   const hostOps = fs.readFileSync('native/addon/src/host_ops_host.rs', 'utf8');
   assert.ok(hostOps.replace(/\s+/g, '').includes('host_read_routes::register(a[0],PATH,local,handler)'));
   assert.ok(hostOps.replace(/\s+/g, '').includes('root(s)?.get(c"isLocal")'));

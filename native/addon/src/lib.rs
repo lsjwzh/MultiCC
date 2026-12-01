@@ -634,3 +634,13 @@ pub mod resident_pool_runtime;
 mod sdk_bridges;
 
 mod migration_page_worker;
+
+mod cdpd;
+mod developer_tools;
+mod host_power_routes;
+mod macos_privacy;
+mod message_corpus;
+mod ops_terminal;
+mod providers_host_routes;
+mod search_index;
+mod subagent_defaults_host;

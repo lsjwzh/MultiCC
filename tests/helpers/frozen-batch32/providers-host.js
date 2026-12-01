@@ -19,12 +19,12 @@
 // 这不是一条公开 API：前门只在内部端口上以回环身份调用它。`isLocalRequest`
 // 拒绝任何转发自真实远端客户端的请求（docs/gateway.md 的内网端口模型）。
 
-const { isLocalRequest } = require('../native/binding').requestLocality;
-const { safeCode, sanitizePublicText } = require('../native/binding').getPublicSafety();
-const { STALE_MS_DEFAULT } = require('../native/binding').providerLimitCache;
-const { providerLimitBar } = require('../native/binding').getQuotaBarView();
-const { detachProviderReferences } = require('../providers/force-detach');
-const { reassignProviderSessions } = require('../provider-reassign');
+const { isLocalRequest } = require('../../../src/native/binding').requestLocality;
+const { safeCode, sanitizePublicText } = require('../../../src/native/binding').getPublicSafety();
+const { STALE_MS_DEFAULT } = require('../../../src/native/binding').providerLimitCache;
+const { providerLimitBar } = require('../../../src/native/binding').getQuotaBarView();
+const { detachProviderReferences } = require('../../../src/providers/force-detach');
+const { reassignProviderSessions } = require('../../../src/provider-reassign');
 
 const HOST_PATH = '/api/__host/providers';
 
@@ -44,7 +44,7 @@ function importErrorDto(error) {
 }
 
 function sanitizeProbeResult(result) {
-  return require('../native/binding').getNative().providerSanitizeProbeResult(result);
+  return require('../../../src/native/binding').getNative().providerSanitizeProbeResult(result);
 }
 
 function text(value) {
@@ -118,7 +118,7 @@ function mountProvidersHostRoute(app, options = {}) {
       } catch (_) { /* a catalog refresh must never hide the Provider list */ }
     }
     const ccSwitchStatus = deps.providers.getCcSwitchStatus();
-    const subscriptions = require('../native/binding').accountSubscriptionCache;
+    const subscriptions = require('../../../src/native/binding').accountSubscriptionCache;
     await subscriptions.ready().catch(() => {});
     // 这里只读宿主快照；筛选、订阅投影、公开限额字段和虚拟线路选择由前门组装。
     const providers = deps.providers.listProviders(
@@ -151,7 +151,7 @@ function mountProvidersHostRoute(app, options = {}) {
       if (!provider.virtual) continue;
       const key = provider.appType + ':' + provider.id;
       try {
-        const virtual = require('../native/binding').virtualProvider;
+        const virtual = require('../../../src/native/binding').virtualProvider;
         virtualInputs[key] = cache?.isAsync
           ? await virtual.snapshotAsync(provider, deps.providers.listProviders())
           : virtual.snapshot(provider, deps.providers.listProviders());
@@ -162,7 +162,7 @@ function mountProvidersHostRoute(app, options = {}) {
       ccSwitchStatus,
       providers,
       subscriptions: subscriptions.snapshot(),
-      efforts: require('../native/binding').cliCapability.EFFORTS,
+      efforts: require('../../../src/native/binding').cliCapability.EFFORTS,
       limits,
       limitBars,
       virtualInputs,
@@ -524,7 +524,7 @@ function mountProvidersHostRoute(app, options = {}) {
           found: true,
           kind: 'claude',
           official: id === 'claude-official'
-            || !!require('../native/binding').officialAccounts.officialAccountIdFromProvider(provider),
+            || !!require('../../../src/native/binding').officialAccounts.officialAccountIdFromProvider(provider),
           hasKey: !!(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN),
           env: {
             ANTHROPIC_BASE_URL: env.ANTHROPIC_BASE_URL,
@@ -533,7 +533,7 @@ function mountProvidersHostRoute(app, options = {}) {
             ANTHROPIC_DEFAULT_SONNET_MODEL: env.ANTHROPIC_DEFAULT_SONNET_MODEL,
           },
           summary: deps.providerRouterRuntime.getProviderSummary('claude', id) || {},
-          fallbackModels: require('../native/binding').claudeModels.CLAUDE_MODELS_FALLBACK.map(entry => entry.model),
+          fallbackModels: require('../../../src/native/binding').claudeModels.CLAUDE_MODELS_FALLBACK.map(entry => entry.model),
           wireDefaultModel: deps.providers.WIRE_DEFAULT_MODEL,
         };
       } catch (error) {

@@ -11,7 +11,7 @@ const path = require('node:path');
 const test = require('node:test');
 
 const { createProviderRoutes } = require('../src/native/binding').providerManagement;
-const { HOST_PATH } = require('../src/routes/providers-host');
+const { HOST_PATH } = require('../src/native/binding').providersHostRoutes;
 
 function createApp() {
   const routes = [];
@@ -659,7 +659,7 @@ test('probeExec runs the loopback route and sanitizes the probe output', async (
 });
 
 test('native probe sanitization preserves legacy response bytes and UTF-16 boundaries', () => {
-  const { sanitizeProbeResult } = require('../src/routes/providers-host');
+  const { sanitizeProbeResult } = require('../src/native/binding').providersHostRoutes;
   const legacy = require('./helpers/legacy-provider-routes').sanitizeProbeResult;
   const cases = [
     { error: 'token=secret', tested: [{ reason: 'ok', sample: '/Users/a/private' }] },
@@ -951,8 +951,8 @@ test('the host port cannot reach CPR lifecycle or CC-Switch write APIs', () => {
     assert.equal(forbiddenRuntimeRead, false);
 
     const providerSource = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'provider_management.rs'), 'utf8');
-    const hostSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'providers-host.js'), 'utf8');
-    assert.match(hostSource, /providers\.importFromCcSwitch\(\)/);
+    const hostSource = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'providers_host_routes.rs'), 'utf8');
+    assert.match(hostSource, /call\(providers\(s\)\?, c"importFromCcSwitch", &\[\]\)/);
     for (const source of [providerSource, hostSource]) {
       assert.doesNotMatch(source, /providerRouterRuntime\.[A-Za-z]*(?:takeover|restore)/i);
       assert.doesNotMatch(source, /(?:open|write|update|delete).*cc.?switch/i);

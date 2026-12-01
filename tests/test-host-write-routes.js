@@ -741,6 +741,37 @@ test('lid and unlock switches preserve independent consent and reject incomplete
   assert.equal(clears, 0);
 });
 
+test('saving a password captures the preference methods before checking existing consent', async () => {
+  const frozen = require('./helpers/frozen-batch32/host-power');
+  const native = require('../src/native/binding').hostPower;
+  for (const owner of [frozen, native]) {
+    const calls = [];
+    const powerPreferences = {
+      get write() {
+        calls.push('get write');
+        return function (value) { calls.push(['write', this === powerPreferences, value]); };
+      },
+      get read() {
+        calls.push('get read');
+        return function (value) { calls.push(['read', this === powerPreferences, value]); return value; };
+      },
+    };
+    const { routes } = createHarness({
+      powerPreferences,
+      unlockPassword: {
+        isAvailable: () => true,
+        async hasPassword() { calls.push('has password'); return false; },
+        async setPassword() { calls.push('save'); },
+      },
+    }, owner.mountPowerWriteRoutes);
+    const res = await invoke(routes, '/api/settings/power/unlock-password', {
+      local: true, body: { password: 'fixture' },
+    });
+    assert.deepEqual(res.body, { ok: true, set: true, authorization: { state: 'authorized' } });
+    assert.deepEqual(calls, ['get write', 'get read', 'has password', ['read', true, false], ['write', true, false], 'save']);
+  }
+});
+
 test('unlock password write requires a local socket and never leaks the value', async () => {
   const writes = [];
   const clears = [];

@@ -23,7 +23,7 @@
 //! cannot see — the provider store, CC-Switch import, the probe child process,
 //! session tables, relay-share records and the process-local
 //! `provider-defaults.json` object — behind one host port,
-//! `POST /api/__host/providers` (src/routes/providers-host.js).
+//! `POST /api/__host/providers` (native/addon/src/providers_host_routes.rs).
 //!
 //! Node answered every route to completion on the event loop; the write routes
 //! still await one host round trip, so [`App::providers_write`] serializes them
@@ -58,7 +58,7 @@ use crate::host_port;
 #[path = "provider_catalog_view.rs"]
 pub(super) mod catalog_view;
 
-/// The host port the Node child serves (`src/routes/providers-host.js`).
+/// The host port the Node child serves (`native/addon/src/providers_host_routes.rs`).
 const HOST_PATH: &str = "/api/__host/providers";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

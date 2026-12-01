@@ -26,7 +26,7 @@
 // safeErrorHandler).
 //
 // Rust side: the release multicc-gateway plus a stub Node child that mounts the
-// real host port (src/routes/providers-host.js, mountProvidersHostRoute) with
+// real host port (native/addon/src/providers_host_routes.rs, mountProvidersHostRoute) with
 // the very same fake subsystems, so the front door sees exactly the state the
 // retired handler saw.
 //
@@ -63,7 +63,7 @@
 // corpus: the oracle would answer 500 while the front door's host seam can only
 // say 503. That concerns getCcSwitchStatus/listProviders/getProviderSummary/
 // findProviderReferences/getAuxConfig/getProvider/relayModelCatalogRuntime.
-// syncProvider (the ops with no try/catch in src/routes/providers-host.js).
+// syncProvider (the ops with no try/catch in native/addon/src/providers_host_routes.rs).
 // Every route-level catch (stats, import, create, update, deleteExec,
 // probeExec, reassignExec, relayShareCreate, relaySharesList, relayShareRevoke,
 // relayShareCodeFacts, defaults*) IS covered, because the host returns
@@ -506,7 +506,7 @@ const { createProviderRoutes } = require(path.join(REPO, 'src/native/binding')).
 const routes = createProviderRoutes(world.deps);
 world.attach(routes);
 world.deps.defaultsOwner = defaultsOwner;
-const { mountProvidersHostRoute } = require(path.join(REPO, 'src/routes/providers-host'));
+const { mountProvidersHostRoute } = require(path.join(REPO, 'src/native/binding')).providersHostRoutes;
 const app = express();
 app.use(express.json({ limit: '50mb' }));
 // Each host operation answers from the scenario the case wrote; ops inside one

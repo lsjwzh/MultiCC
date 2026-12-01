@@ -139,7 +139,7 @@ function scrub(text) {
 
 function createDoctorHost({ persistedSessions, loadChatHistory, cwdForSession, auxQueue, getAuxConfig, rootDir, dataDir }) {
   const path = require('node:path');
-  const { probeEnv, execShell } = require('../../../src/routes/ops-terminal');
+  const { probeEnv, execShell } = require('../frozen-batch32/ops-terminal');
   const { createEnvironmentDoctor } = require('../../../src/doctor/environment');
   const native = require('../../../src/native/binding').getNative();
   const resolveTarget = () => native.doctorHttpTarget(auxQueue, getAuxConfig);

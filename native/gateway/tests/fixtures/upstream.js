@@ -982,7 +982,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   // Host port for the provider routes retired from src/routes/providers.js
-  // (src/routes/providers-host.js, native/gateway/src/app/providers.rs). The
+  // (native/addon/src/providers_host_routes.rs, native/gateway/src/app/providers.rs). The
   // script's `providers.answers` maps `<op>` (or `<op>:<id>`) to the value the
   // real host would have answered; the fixture does not implement any of the
   // rules, only the wire.
