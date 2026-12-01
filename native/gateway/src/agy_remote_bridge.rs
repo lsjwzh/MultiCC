@@ -767,8 +767,45 @@ pub async fn probe_remote_target(target: &RemoteAgyTarget) -> Value {
         .unwrap_or(DEFAULT_REMOTE_AGY_BIN);
     let home_export =
         multicc_core::agy_remote::render_remote_home_export(target.remote_home.as_deref());
+    let host_check = if let Some(host_id) = target
+        .host_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let host_id_q = posix_shell_quote(host_id);
+        format!(
+            r#"
+HOST_RUNTIME_OK=0
+HOST_ACCOUNT_OK=0
+HOST_KEYCHAIN_LOCKED=0
+MANIFEST="$ORIG_HOME/.multicc/host-runtime.json"
+if [ -f "$MANIFEST" ] && [ "$HAS_NODE" = "1" ]; then
+  GW_BIN="$(node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(j.gatewayBin||""));' "$MANIFEST" 2>/dev/null || true)"
+  if [ -n "$GW_BIN" ] && [ -x "$GW_BIN" ]; then
+    HOST_RUNTIME_OK=1
+  fi
+fi
+ACCT_HOME="$ORIG_HOME/.multicc/official-accounts/agy/"{host_id_q}".home"
+if [ -d "$ACCT_HOME" ]; then
+  HOST_ACCOUNT_OK=1
+  if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && [ -L "$ACCT_HOME/Library/Keychains" ] && [ ! -f "$ACCT_HOME/.gemini/oauth_creds.json" ]; then
+    KC_ERR="$(HOME="$ACCT_HOME" /usr/bin/security find-generic-password -s gemini -a antigravity -w 2>&1 >/dev/null; echo "EXIT=$?")"
+    case "$KC_ERR" in
+      *"User interaction is not allowed"*|*"EXIT=36"*) HOST_KEYCHAIN_LOCKED=1 ;;
+    esac
+  fi
+fi
+printf 'HOST_RUNTIME_OK=%s\nHOST_ACCOUNT_OK=%s\nHOST_KEYCHAIN_LOCKED=%s\n' "$HOST_RUNTIME_OK" "$HOST_ACCOUNT_OK" "$HOST_KEYCHAIN_LOCKED"
+"#,
+            host_id_q = host_id_q,
+        )
+    } else {
+        String::new()
+    };
     let script = format!(
-        r#"{path_export}{home_export}
+        r#"{path_export}ORIG_HOME="$HOME"
+{home_export}
 AGY_VER="$({agy} --version 2>&1 | head -n 1 || true)"
 NODE_VER="$(node -v 2>&1 | head -n 1 || true)"
 HAS_AGY=0
@@ -776,10 +813,11 @@ command -v {agy} >/dev/null 2>&1 && HAS_AGY=1
 HAS_NODE=0
 command -v node >/dev/null 2>&1 && HAS_NODE=1
 printf 'HAS_AGY=%s\nAGY_VER=%s\nHAS_NODE=%s\nNODE_VER=%s\n' "$HAS_AGY" "$AGY_VER" "$HAS_NODE" "$NODE_VER"
-"#,
+{host_check}"#,
         path_export = REMOTE_COMMON_PATH_EXPORT,
         home_export = home_export,
         agy = posix_shell_quote(agy_bin),
+        host_check = host_check,
     );
 
     let mutagen_needed = target.file_mode == FILE_MODE_MUTAGEN;
@@ -789,12 +827,21 @@ printf 'HAS_AGY=%s\nAGY_VER=%s\nHAS_NODE=%s\nNODE_VER=%s\n' "$HAS_AGY" "$AGY_VER
         true
     };
 
+    let has_host_account = target
+        .host_account_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
     match run_ssh_script(target, &script, Duration::from_secs(15)).await {
         Ok((0, stdout, _)) => {
             let mut has_agy = false;
             let mut has_node = false;
             let mut agy_version = String::new();
             let mut node_version = String::new();
+            let mut host_runtime_ok = !has_host_account;
+            let mut host_account_ok = !has_host_account;
+            let mut host_keychain_locked = false;
             for line in stdout.lines() {
                 if let Some(v) = line.strip_prefix("HAS_AGY=") {
                     has_agy = v.trim() == "1";
@@ -804,9 +851,21 @@ printf 'HAS_AGY=%s\nAGY_VER=%s\nHAS_NODE=%s\nNODE_VER=%s\n' "$HAS_AGY" "$AGY_VER
                     has_node = v.trim() == "1";
                 } else if let Some(v) = line.strip_prefix("NODE_VER=") {
                     node_version = v.trim().to_string();
+                } else if let Some(v) = line.strip_prefix("HOST_RUNTIME_OK=") {
+                    host_runtime_ok = v.trim() == "1";
+                } else if let Some(v) = line.strip_prefix("HOST_ACCOUNT_OK=") {
+                    host_account_ok = v.trim() == "1";
+                } else if let Some(v) = line.strip_prefix("HOST_KEYCHAIN_LOCKED=") {
+                    host_keychain_locked = v.trim() == "1";
                 }
             }
-            let ok = has_agy && has_node && mutagen_ok;
+            let auth_ok = !host_keychain_locked;
+            let ok = has_agy
+                && has_node
+                && mutagen_ok
+                && host_runtime_ok
+                && host_account_ok
+                && auth_ok;
             let mut issues = Vec::new();
             if !has_agy {
                 issues.push(format!("远端未找到 `{agy_bin}` 命令"));
@@ -820,6 +879,24 @@ printf 'HAS_AGY=%s\nAGY_VER=%s\nHAS_NODE=%s\nNODE_VER=%s\n' "$HAS_AGY" "$AGY_VER
                         .to_string(),
                 );
             }
+            if has_host_account && !host_runtime_ok {
+                issues.push(
+                    "未检测到远端 Host 的 MultiCC 运行时（~/.multicc/host-runtime.json 或 multicc-gateway 不可用），请确认 Host 电脑已启动 MultiCC"
+                        .to_string(),
+                );
+            }
+            if has_host_account && !host_account_ok {
+                issues.push(format!(
+                    "远端 Host 上未找到反重力账号（{}），请确认该账号未被删除",
+                    target.host_account_id.as_deref().unwrap_or("")
+                ));
+            }
+            if host_keychain_locked {
+                issues.push(
+                    "远端 macOS Host 账号当前复用宿主登录钥匙串，非交互 SSH 会话无法读取凭据（User interaction is not allowed）。请在 Host 电脑的 MultiCC「反重力账号」里对该账号重新执行一次「网页授权登录」（会自动升级为独立钥匙串）后再使用"
+                        .to_string(),
+                );
+            }
             json!({
                 "ok": ok,
                 "sshOk": true,
@@ -829,6 +906,9 @@ printf 'HAS_AGY=%s\nAGY_VER=%s\nHAS_NODE=%s\nNODE_VER=%s\n' "$HAS_AGY" "$AGY_VER
                 "nodeVersion": if node_version.is_empty() { Value::Null } else { json!(node_version) },
                 "mutagenNeeded": mutagen_needed,
                 "mutagenOk": mutagen_ok,
+                "hostRuntimeOk": host_runtime_ok,
+                "hostAccountOk": host_account_ok,
+                "authOk": auth_ok,
                 "error": if issues.is_empty() { Value::Null } else { json!(issues.join("；")) },
             })
         }
@@ -1350,5 +1430,52 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn probe_remote_target_reports_locked_macos_host_keychain() {
+        let _guard = crate::egress_runtime::TEST_ENV_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!(
+            "multicc-probe-keychain-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_ssh = root.join("fake-ssh");
+        std::fs::write(
+            &fake_ssh,
+            "#!/bin/sh\ncat >/dev/null\nprintf 'HAS_AGY=1\\nAGY_VER=1.5.20\\nHAS_NODE=1\\nNODE_VER=v22.0.0\\nHOST_RUNTIME_OK=1\\nHOST_ACCOUNT_OK=1\\nHOST_KEYCHAIN_LOCKED=1\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_ssh = std::env::var_os("MULTICC_SSH_BIN");
+        std::env::set_var("MULTICC_SSH_BIN", &fake_ssh);
+        let target = parse_remote_target(&json!({
+            "transport": "ssh",
+            "sshTarget": "pan@example.test",
+            "sshPort": 28295,
+            "fileMode": "remote_mcp",
+            "hostAccountId": "b06e5a5d56ee047a",
+        }))
+        .unwrap();
+        let res = probe_remote_target(&target).await;
+        if let Some(prev) = prev_ssh {
+            std::env::set_var("MULTICC_SSH_BIN", prev);
+        } else {
+            std::env::remove_var("MULTICC_SSH_BIN");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(res["ok"], json!(false));
+        assert_eq!(res["sshOk"], json!(true));
+        assert_eq!(res["hostRuntimeOk"], json!(true));
+        assert_eq!(res["hostAccountOk"], json!(true));
+        assert_eq!(res["authOk"], json!(false));
+        assert!(res["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("宿主登录钥匙串") && e.contains("网页授权登录")));
     }
 }

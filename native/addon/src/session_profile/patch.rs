@@ -360,6 +360,11 @@ fn apply(p: L<'_>) -> Result<L<'_>> {
         )?;
     }
     if !b.get(c"cliAccounts")?.undefined()? {
+        let prev_agy = v
+            .get(c"cliAccounts")?
+            .optional(c"agy")?
+            .string()?
+            .map(|val| val.to_string_lossy());
         let checked = port(
             p,
             c"mergeAccounts",
@@ -376,6 +381,22 @@ fn apply(p: L<'_>) -> Result<L<'_>> {
             v.set(c"cliAccounts", checked.get(c"value")?)?;
         } else {
             v.delete(c"cliAccounts")?;
+        }
+        let next_agy = v
+            .get(c"cliAccounts")?
+            .optional(c"agy")?
+            .string()?
+            .map(|val| val.to_string_lossy());
+        if prev_agy != next_agy {
+            // Antigravity 原生会话记录存放在各自账号/远端主机的 HOME 下；切换账号后旧 ID
+            // 必然在新目标上找不到（conversation "..." not found），必须清空以开启新会话。
+            if eq(cli(v)?, "agy")? && v.get(c"cliSessionId")?.truthy()? {
+                v.set(c"cliSessionId", null(p)?)?;
+            }
+            let agy_state = v.get(c"cliStates")?.optional(c"agy")?;
+            if agy_state.truthy()? && agy_state.get(c"cliSessionId")?.truthy()? {
+                agy_state.set(c"cliSessionId", null(p)?)?;
+            }
         }
         event(
             p,

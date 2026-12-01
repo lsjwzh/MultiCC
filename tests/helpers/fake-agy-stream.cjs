@@ -40,6 +40,15 @@ function run(content) {
     emit('result', { status: 'ERROR', error });
     return;
   }
+  if (flag('--conversation') && content.includes('会话丢失')) {
+    const error = `conversation "${flag('--conversation')}" not found`;
+    if (content.includes('纯诊断')) {
+      console.error(`Print mode: ${error}`);
+      process.exit(1);
+    }
+    emit('result', { status: 'ERROR', error });
+    return;
+  }
   emit('step_update', { conversation_id: id, step_type: 'agent_response', state: 'DONE', step_index: turns,
     usage: { input_tokens: 11, output_tokens: 2 } });
   emit('result', { conversation_id: id, status: 'SUCCESS', response: '好', num_turns: turns,

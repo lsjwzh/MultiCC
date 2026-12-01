@@ -158,3 +158,79 @@ test('宿主遭 SIGKILL 后，进行中的 agy 和工具进程共同退出', uni
   host.kill('SIGKILL'); await closed;
   await until(()=>gone(pid) && gone(tool));
 });
+
+test('远端或切号后遇到 conversation not found 自动清空旧 ID 并无损重建一次', unix, async t => {
+  for (const [text, effects, count] of [
+    ['会话丢失', false, 2],
+    ['纯诊断会话丢失', false, 2],
+    ['先输出文本会话丢失', false, 1],
+    ['会话丢失', true, 1],
+  ]) {
+    const h = setup(t);
+    await h.send('第一轮');
+    const before = h.rows().filter(r => r.argv).length;
+    await h.send(text, { account: '远端SSH借用账号', effects });
+    const added = h.rows().filter(r => r.argv).slice(before);
+    assert.equal(added.length, count, `case=${text} effects=${effects}`);
+    assert.ok(added[0].argv.includes('--conversation'));
+    if (count === 2) {
+      assert.ok(!added[1].argv.includes('--conversation'));
+      assert.ok(h.notices.some(n => String(n.message || '').includes('原生会话记录')));
+      assert.equal(h.events.at(-1).type, 'complete');
+    } else {
+      assert.equal(h.events.at(-1).type, 'error');
+    }
+  }
+});
+
+test('切换会话的 cliAccounts.agy 会清空旧 AGY 会话 ID，避免跨账号误复用', () => {
+  const session = {
+    id: 'agy-s1', dirId: 'd1', cli: 'agy', kind: 'chat',
+    cliSessionId: 'old-local-conv-uuid',
+    cliStates: { agy: { cliSessionId: 'old-local-conv-uuid' } },
+  };
+  const records = new Map([[session.id, session]]);
+  const api = binding.sessionProfileRoutes.createSessionProfileRoutes({
+    persistedSessions: records,
+    directories: new Map([['d1', { id: 'd1' }]]),
+    cliKeyAccounts: { has: () => false },
+    hasAgyAccount: id => id === '008c8b7ced2cdeb9',
+    sessionPersistence: {
+      begin() { return { commit() {}, rollback() {} }; },
+      mutate(_r, fn) { return fn(); },
+    },
+    sessionPolicy: {
+      normalizeEffort: v => v, validEffortForCli: () => true,
+      effectiveSessionEffort: s => s.effort || null, effortLabel: v => v || 'default',
+      normalizeCliAgent: (_c, v) => v, providerDefaultModel: () => null,
+      effectiveSessionModel: s => s.model || null, serializeSubagent: v => v || null,
+    },
+    providers: {
+      appTypeForCli: () => 'agy',
+      modelValidForProvider: () => true,
+      codexProviderProxyable: () => true,
+      synchronizeCodexSessionRoute: () => ({}),
+      CODEX_HOMES_DIR: '/unused',
+    },
+    providerRouterRuntime: { getProviderSummary: () => null },
+    getChatStream: () => ({ close() {} }),
+    getChatState: () => null,
+    hasLiveBackgroundTasks: () => false,
+    validProviderId: (_c, id) => ({ ok: true, value: id || null }),
+    asyncHandler: fn => fn,
+    appendEvent() {}, workspaceBroadcast() {}, chatBroadcast() {},
+    getTaskState: () => null, rememberActiveCliState() {},
+    buildHandoffCheckpoint: () => ({ createdAt: 1 }),
+    cliStateSummary: () => ({}), cliAvailabilitySummary: () => [], cliHandoffSummary: () => null,
+    createSessionRecord: () => Promise.resolve({ ok: true, id: 'new', session: {} }),
+    loadChatHistory: () => [], newChatMsgId: () => 'm1',
+    mergeHistory: () => Promise.resolve(),
+    getFolderMemory: () => ({ sessionDir: () => '/unused' }),
+    getCliSwitchGitSnapshot: () => async () => ({}),
+  }).mountRoutes({ post() {}, patch() {} });
+  const res = api.applySessionPatch('agy-s1', { cliAccounts: { agy: '008c8b7ced2cdeb9' } });
+  assert.equal(res.status, 200);
+  assert.equal(session.cliAccounts.agy, '008c8b7ced2cdeb9');
+  assert.equal(session.cliSessionId, null);
+  assert.equal(session.cliStates.agy.cliSessionId, null);
+});

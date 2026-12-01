@@ -416,12 +416,33 @@ pub fn revoke_account_shares(home: &Path, account_id: &str) -> Result<usize, Str
 }
 
 /// Facts the share dialog needs before it promises anything: is sshd actually
-/// listening, can we write `authorized_keys`, and what is already lent out.
+/// listening, can we write `authorized_keys`, whether the target macOS account
+/// uses an SSH-inaccessible shared login keychain, and what is already lent out.
 pub fn preflight(home: &Path) -> Value {
+    preflight_for_account(home, None)
+}
+
+pub fn preflight_for_account(home: &Path, account_id: Option<&str>) -> Value {
     let path = authorized_keys_path(home);
     let writable = match path.metadata() {
         Ok(meta) => !meta.permissions().readonly(),
         Err(_) => home.is_dir(),
+    };
+    let shared_macos_keychain = account_id
+        .and_then(|id| crate::agy_accounts::account_home(home, id))
+        .is_some_and(|dir| crate::agy_accounts::is_shared_macos_keychain(&dir));
+    let account_auth = if shared_macos_keychain {
+        json!({
+            "sharedMacosKeychain": true,
+            "sshReadable": false,
+            "warning": "该账号当前复用 macOS 宿主登录钥匙串，非交互 SSH 会话无法解锁读取（会报 authentication required / User interaction is not allowed）。请先在「反重力账号」里对该账号重新执行一次「网页授权登录」（会自动升级为独立钥匙串），再通过 SSH 借出。",
+        })
+    } else {
+        json!({
+            "sharedMacosKeychain": false,
+            "sshReadable": true,
+            "warning": Value::Null,
+        })
     };
     json!({
         "sshd": {
@@ -433,6 +454,7 @@ pub fn preflight(home: &Path) -> Value {
             "exists": path.exists(),
             "writable": writable,
         },
+        "accountAuth": account_auth,
         "shares": list_shares(home, None).unwrap_or_default(),
     })
 }
@@ -678,5 +700,43 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preflight_for_account_reports_shared_macos_keychain_warning() {
+        let home = temp_home("preflight-auth");
+        let acct_id = "0123456789abcdef";
+        let acct_home = crate::agy_accounts::account_home(&home, acct_id).unwrap();
+        let host_kc = home.join("Library").join("Keychains");
+        fs::create_dir_all(&host_kc).unwrap();
+        fs::create_dir_all(acct_home.join("Library")).unwrap();
+
+        #[cfg(target_os = "macos")]
+        {
+            std::os::unix::fs::symlink(&host_kc, acct_home.join("Library").join("Keychains"))
+                .unwrap();
+            let pf = preflight_for_account(&home, Some(acct_id));
+            assert_eq!(pf["accountAuth"]["sharedMacosKeychain"], json!(true));
+            assert_eq!(pf["accountAuth"]["sshReadable"], json!(false));
+            assert!(pf["accountAuth"]["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("网页授权登录")));
+
+            // Once oauth_creds.json exists, shared keychain symlink is no longer a blocker.
+            fs::create_dir_all(acct_home.join(".gemini")).unwrap();
+            fs::write(acct_home.join(".gemini/oauth_creds.json"), "{}").unwrap();
+            let pf_file = preflight_for_account(&home, Some(acct_id));
+            assert_eq!(pf_file["accountAuth"]["sharedMacosKeychain"], json!(false));
+            assert_eq!(pf_file["accountAuth"]["sshReadable"], json!(true));
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let pf = preflight_for_account(&home, Some(acct_id));
+            assert_eq!(pf["accountAuth"]["sharedMacosKeychain"], json!(false));
+            assert_eq!(pf["accountAuth"]["sshReadable"], json!(true));
+        }
+
+        let _ = fs::remove_dir_all(home);
     }
 }

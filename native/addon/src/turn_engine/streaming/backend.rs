@@ -1,51 +1,13 @@
 //! 常驻后端的原生会话恢复、工作区写租约和进程生命周期。
 use super::*;
 
-fn resume<'a>(st: Stream<'a>) -> Result<L<'a>> {
+pub(super) fn build_resume_recovery_prompt<'a>(
+    st: Stream<'a>,
+    cli_name: &str,
+    payload: L<'a>,
+) -> Result<L<'a>> {
     let s = st.state;
     let session = st.session;
-    let id = st.turn.get(c"turnId")?;
-    st.port(c"clearSessionApiErrorState", &[session, st.cs])?;
-    st.service(
-        c"turnProgressHeartbeat",
-        c"updatePhase",
-        &[session, id, text(s, "recovering")?],
-    )?;
-    st.port(
-        c"setSessionStatus",
-        &[
-            session,
-            fields(
-                s,
-                &[("status", text(s, "thinking")?), ("currentFile", null(s)?)],
-            )?,
-        ],
-    )?;
-    st.port(
-        c"chatBroadcast",
-        &[
-            session,
-            fields(
-                s,
-                &[
-                    ("type", text(s, "system")?),
-                    ("subtype", text(s, "warning")?),
-                    (
-                        "message",
-                        text(
-                            s,
-                            "Claude 原生会话记录已失效，已自动新建上下文并重试本条消息。",
-                        )?,
-                    ),
-                ],
-            )?,
-        ],
-    )?;
-    st.log(
-        c"warn",
-        "chat_stream_resume_target_missing_recovered",
-        &[("sessionId", session), ("turnId", st.turn.get(c"turnId")?)],
-    )?;
     caught(
         s,
         || {
@@ -80,7 +42,7 @@ fn resume<'a>(st: Stream<'a>) -> Result<L<'a>> {
             } else {
                 null(s)?
             };
-            let cli = text(s, "claude")?;
+            let cli = text(s, cli_name)?;
             let checkpoint = if built.truthy()? {
                 let date = s.global()?.get(c"Date")?.construct(&[])?;
                 fields(
@@ -133,18 +95,11 @@ fn resume<'a>(st: Stream<'a>) -> Result<L<'a>> {
                     ],
                 )?],
             )?;
-            let payload = st.invocation.get(c"payload")?;
-            fields(
-                s,
-                &[(
-                    "text",
-                    if prompt.truthy()? {
-                        join(s, &[prompt, payload])?
-                    } else {
-                        payload
-                    },
-                )],
-            )
+            if prompt.truthy()? {
+                join(s, &[prompt, payload])
+            } else {
+                Ok(payload)
+            }
         },
         |error| {
             let code = if error.truthy()? && read(error, c"code")?.truthy()? {
@@ -161,9 +116,58 @@ fn resume<'a>(st: Stream<'a>) -> Result<L<'a>> {
                     ("code", code),
                 ],
             )?;
-            fields(s, &[("text", st.invocation.get(c"payload")?)])
+            Ok(payload)
         },
     )
+}
+
+fn resume<'a>(st: Stream<'a>) -> Result<L<'a>> {
+    let s = st.state;
+    let session = st.session;
+    let id = st.turn.get(c"turnId")?;
+    st.port(c"clearSessionApiErrorState", &[session, st.cs])?;
+    st.service(
+        c"turnProgressHeartbeat",
+        c"updatePhase",
+        &[session, id, text(s, "recovering")?],
+    )?;
+    st.port(
+        c"setSessionStatus",
+        &[
+            session,
+            fields(
+                s,
+                &[("status", text(s, "thinking")?), ("currentFile", null(s)?)],
+            )?,
+        ],
+    )?;
+    st.port(
+        c"chatBroadcast",
+        &[
+            session,
+            fields(
+                s,
+                &[
+                    ("type", text(s, "system")?),
+                    ("subtype", text(s, "warning")?),
+                    (
+                        "message",
+                        text(
+                            s,
+                            "Claude 原生会话记录已失效，已自动新建上下文并重试本条消息。",
+                        )?,
+                    ),
+                ],
+            )?,
+        ],
+    )?;
+    st.log(
+        c"warn",
+        "chat_stream_resume_target_missing_recovered",
+        &[("sessionId", session), ("turnId", st.turn.get(c"turnId")?)],
+    )?;
+    let recovered = build_resume_recovery_prompt(st, "claude", st.invocation.get(c"payload")?)?;
+    fields(s, &[("text", recovered)])
 }
 fn invalidate<'a>(st: Stream<'a>, count: L<'a>) -> Result<L<'a>> {
     if count.positive()? {
