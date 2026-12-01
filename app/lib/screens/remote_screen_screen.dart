@@ -1,13 +1,9 @@
-// 「🖥 屏幕」App 端：直连 /ws/remote-screen 讲最小 RFB 3.8（RemoteScreenRfb），
-// 断流/旧 Agent 自动回退 JPEG 轮询（RemoteScreenService）。只看/可操作、
-// 触摸模式长按 500ms = 右键、触控板拖拽松手 500ms 锁、粘住的修饰键
-// （⇧ ⌘ ⌥ ⌃）、滚轮脉冲、键盘条（文字 + 功能键/快捷键和弦 + 「更多」面板）
-// 与可选 Esc 急停的「解除急停」都对着 Web 版 public/chat-remote-screen.js 的语义。
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart'
     show Clipboard, ClipboardData, HapticFeedback, SystemChrome, SystemUiMode;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -29,6 +25,7 @@ import '../services/sticky_modifiers.dart';
 import '../widgets/remote_control_pod.dart';
 import '../widgets/remote_key_sheet.dart';
 import '../widgets/remote_rail.dart';
+import '../widgets/remote_mouse_buttons.dart';
 
 /// 键盘条的功能键/快捷键：[label, spec]。spec 里 `+` 分段，修饰键映射成
 /// RFB keysym，其余段按单字符或命名键解析 —— 与 Web 版 KEYS 表一致。
@@ -153,7 +150,7 @@ class RemoteScreenScreen extends StatefulWidget {
 }
 
 class _RemoteScreenScreenState extends State<RemoteScreenScreen>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   late final RemoteScreenService _svc;
   StreamSubscription<void>? _frameSub;
   StreamSubscription<void>? _modeSub;
@@ -182,6 +179,12 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   ) async {
     final result = await _svc.inputOp(body);
     if (mounted &&
+        RemotePointerQueue.unsupported(result) &&
+        !_legacyDragNotice) {
+      _legacyDragNotice = true;
+      _toast(t('rsLegacyDrag'));
+    }
+    if (mounted &&
         result['ok'] == false &&
         !RemotePointerQueue.unsupported(result)) {
       _showErr(result);
@@ -203,6 +206,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   Map<String, dynamic> _wakeState = {};
   String? _wakeMessage;
   bool _control = false;
+  bool get _canInput => _control && !_halted;
   bool _hadControl = false;
   bool _halted = false;
   String? _statusErr;
@@ -217,6 +221,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   /// 本次「按下+松开」周期里发过按键/按钮：松手时用掉一次性修饰键。
   bool _pointerUsed = false;
+  bool _legacyDragNotice = false;
 
   /// 键盘条「更多」面板展开中。
   /// 连发（退格 / 前向 Delete / 方向键）的计时器。
@@ -244,26 +249,37 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   /// fallback 滚轮靠 HTTP：多格脉冲合并成一趟循环，避免并发请求丢格。
   int _scrollPending = 0;
+  int _scrollEpoch = 0;
   bool _scrollBusy = false;
   final TextEditingController _textCtrl = TextEditingController();
 
-  /// 捏合缩放：InteractiveViewer 的变换只改视觉框，Listener 收到的
-  /// localPosition 已被 hit-test 逆变换回 contain 布局坐标，所以坐标
-  /// 归一化与输入映射零改动（与 Web 版 s.zoomer 同一模型）。
+  /// 变换组件只负责绘制；视口 Listener 通过逆变换映射内容坐标。
   final TransformationController _xform = TransformationController();
   bool _zoomed = false;
   int _zoomPct = 100;
 
-  /// 当前按在画面上的手指；不足两指时画面不许动（单指只做鼠标）。
-  final Set<int> _viewPointers = {};
+  /// 舞台和鼠标工具共享远端按键所有权，变更模式先释放全部输入。
+  bool _mouseMode = false;
+  String? _inputOwner;
+  bool _dragLocked = false;
+  bool _mouseButtonHeld = false;
+  bool _wheelActive = false;
+  int? _edgePointer;
+  Offset? _edgePosition;
+  Duration _edgeTime = Duration.zero;
+  Duration _edgeInputTime = Duration.zero;
+  late final Ticker _edgeTicker;
+  static const _mouseModePref = 'remote_screen_mouse_mode';
 
-  /// 触摸手势识别（舞台永远是直接触摸），见 RemoteTouchController。
+  /// 舞台协调器：独占平移、缩放与远端输入的判定。
   late final RemoteTouchController _touch = RemoteTouchController(
     onPointer: _emitPointer,
+    onPan: _panView,
+    onPinch: _pinchView,
     onCursor: (s, pressed) => _cursorMark.value = s == null
         ? null
         : _CursorMark(s, pressed, arrow: true),
-    onHold: () => HapticFeedback.mediumImpact(),
+    onHold: () => HapticFeedback.selectionClick(),
     onRightUsed: () {
       if (mounted) setState(() => _rightOnce = false);
     },
@@ -313,19 +329,18 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   final ValueNotifier<_CursorMark?> _cursorMark = ValueNotifier(null);
 
-  /// 悬浮操作台（触控板 + 滚轮）。舞台永远走直接触摸，操作台是第二个
-  /// [RemoteTouchController] 实例 —— 两者互不知道对方存在。
+  /// 虚拟鼠标独立识别自身触摸；页面负责与舞台协调按键所有权。
   late final RemoteTouchController _pad = RemoteTouchController(
     onPointer: _emitPointer,
     onCursor: (s, pressed) =>
         _cursorMark.value = s == null ? null : _CursorMark(s, pressed),
-    onHold: () => HapticFeedback.mediumImpact(),
+    onHold: () => HapticFeedback.selectionClick(),
     onRightUsed: () {
       if (mounted) setState(() => _rightOnce = false);
     },
   );
 
-  bool _podVisible = true;
+  bool _podVisible = false;
   RemotePodCorner _podCorner = RemotePodCorner.bottomRight;
 
   /// 操作台灵敏度：每 1 逻辑像素位移移动多少源像素。
@@ -361,7 +376,6 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   /// 最近一次舞台几何（视口 / 内容框偏移 / 内容框尺寸），算可见源画面与钳制视角用。
   ({Size vp, double offX, double offY, double dw, double dh})? _stageGeo;
-  Matrix4? _xformAtStart;
 
   /// 框选源图裁剪（与 Web 版 setBoxSel 同一交互）：开启后拖一个矩形，
   /// 松开从原生截图裁剪并 fit 铺满视口，之后的
@@ -378,10 +392,11 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   @override
   void initState() {
     super.initState();
+    _edgeTicker = createTicker(_edgeTick);
     WidgetsBinding.instance.addObserver(this);
     _svc = widget.service ?? RemoteScreenService(settings: widget.settings);
     _modeSub = _svc.onModeChange.listen((_) {
-      _touch.reset();
+      _cancelGestures();
       _releaseStickyAll(rebuild: false);
       _stopRepeat();
       _hasPointer = false; // live↔fallback 的坐标域不同，旧坐标不能再用
@@ -417,7 +432,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     );
     SharedPreferences.getInstance()
         .then((prefs) {
-          final pod = prefs.getBool(_podPref) ?? true;
+          final pod = prefs.getBool(_podPref) ?? false;
           final gain = prefs.getDouble(_podGainPref) ?? 1.0;
           final corner = prefs.getString(_podCornerPref);
           final railLeft = prefs.getBool(_railLeftPref) ?? false;
@@ -430,6 +445,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
           }
           setState(() {
             _podVisible = pod;
+            _mouseMode = prefs.getBool(_mouseModePref) ?? false;
             _padGain = gain.clamp(0.5, 2.0);
             _podCorner = switch (corner) {
               'topLeft' => RemotePodCorner.topLeft,
@@ -496,6 +512,9 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
           ? null
           : Map<String, dynamic>.from(perms),
     );
+    if (_control && !RemoteScreenService.desktopPermissionsReady(perms)) {
+      _setControl(false);
+    }
     if (!_permStarted && RemoteScreenService.desktopPermissionsReady(perms)) {
       _permStarted = true;
       _svc.connectLive();
@@ -540,17 +559,19 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused) {
-      _backgrounded = true;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden) {
+      if (state != AppLifecycleState.inactive) _backgrounded = true;
       // 进后台前把按着的按钮/修饰键/连发都放开：回前台不该带着幽灵按键。
-      _touch.reset();
+      _cancelGestures();
       _releaseStickyAll();
       _stopRepeat();
     } else if (state == AppLifecycleState.resumed && _backgrounded) {
       // 切去别的 App（比如去 GitHub Mobile 点批准）再回来：连接和 iOS 硬件
       // 解码会话多半已经死了，立刻按高清优先重连，不让画面停在几十秒前。
       _backgrounded = false;
-      _touch.reset();
+      _cancelGestures();
       _cursorMark.value = null;
       if (_permStarted && !_unsupported) _svc.resumeLive();
     }
@@ -567,8 +588,8 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     _hudTimer?.cancel();
     _stopRepeat();
     _releaseStickyAll(rebuild: false);
-    _touch.reset();
-    _pad.reset();
+    _cancelGestures();
+    _edgeTicker.dispose();
     // 离开幕布就还回状态栏；否则别的页面会一直顶着没有状态栏的布局。
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     _decoder.dispose();
@@ -631,7 +652,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       _rightOnce = false;
       _stopRepeat();
       _releaseStickyAll(rebuild: false);
-      _touch.reset();
+      _cancelGestures();
     }
   }
 
@@ -643,7 +664,14 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       final res = await _svc.inputOp({'op': 'status'});
       final ctl = res['control'];
       final halted = ctl is Map && ctl['halted'] == true;
-      if (mounted && halted != _halted) setState(() => _halted = halted);
+      if (mounted && halted != _halted) {
+        if (halted) {
+          _cancelGestures();
+          _releaseStickyAll();
+          _stopRepeat();
+        }
+        setState(() => _halted = halted);
+      }
     });
   }
 
@@ -681,7 +709,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   // ── 指针（流式 / JPEG 共用手势控制器）──
   // 手势识别全在 RemoteTouchController（纯 Dart，单测覆盖）；这里只做装配。
-  // 舞台永远 direct：单指点哪打哪。触控板的「相对移动」只属于悬浮操作台。
+  // 只看模式保留本地查看；只有具备操作权时才允许协调器注入远端输入。
   ({Size src, Size area})? _gestureGeometry(double dw, double dh) {
     final source = _svc.source;
     final area = _fallbackArea;
@@ -700,7 +728,8 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       ..source = geo.src
       ..visible = _visibleSource(geo.src)
       ..viewScale = _xform.value.getMaxScaleOnAxis()
-      ..mode = RemoteTouchMode.direct
+      ..mode = _mouseMode ? RemoteTouchMode.trackpad : RemoteTouchMode.direct
+      ..inputEnabled = _canInput
       ..rightOnce = _rightOnce;
   }
 
@@ -716,115 +745,200 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       ..display = const Size(remotePodPad, remotePodPad)
       ..source = src
       ..visible = _visibleSource(src)
-      ..viewScale = 1
+      ..viewScale = _xform.value.getMaxScaleOnAxis()
       ..mode = RemoteTouchMode.trackpad
-      ..motionGain = _padGain
+      ..inputEnabled = _canInput
+      ..motionGain = _padGain / _xform.value.getMaxScaleOnAxis()
       ..rightOnce = _rightOnce;
   }
 
-  void _onPointerDown(PointerDownEvent e, double dw, double dh) {
-    _railHideForInput(); // 只看模式也适用：摸画面就让位
-    if (!_control) return;
-    if (_svc.source == null) {
-      if (_svc.fallbackJpeg == null) return;
-      _fallbackArea =
-          _svc.viewRegion ??
-          ScreenRegion(
-            0,
-            0,
-            _svc.fallbackWidth.toDouble(),
-            _svc.fallbackHeight.toDouble(),
-          );
-    }
-    _syncTouch(dw, dh);
-    _touch.down(e.pointer, e.localPosition, e.position, e.timeStamp);
+  Offset _contentPoint(Offset view) {
+    final g = _stageGeo!;
+    return _xform.toScene(view) - Offset(g.offX, g.offY);
   }
 
-  void _onPointerMove(PointerMoveEvent e, double dw, double dh) {
-    if (!_control) return;
-    _syncTouch(dw, dh);
-    _touch.move(e.pointer, e.localPosition, e.position, e.timeStamp);
-    final g = _stageGeo;
-    if (g != null && _touch.dragging) {
-      _autoPanToward(
-        MatrixUtils.transformPoint(
-          _xform.value,
-          e.localPosition + Offset(g.offX, g.offY),
-        ),
-      );
+  bool _claimInput(String owner) {
+    if (_inputOwner != null && _inputOwner != owner) return false;
+    if (_inputOwner == null) {
+      _inputOwner = owner;
+      if (_hasPointer) {
+        final c = owner == 'stage' ? _touch : _pad;
+        c.seedCursor(Offset(_lastX.toDouble(), _lastY.toDouble()));
+      }
     }
+    return true;
   }
 
-  void _onPointerUp(PointerEvent e, double dw, double dh) {
-    _railReturnSoon();
-    _syncTouch(dw, dh);
-    if (e is PointerCancelEvent || !_control) {
-      _touch.cancel(e.pointer);
-    } else {
-      _touch.up(e.pointer, e.localPosition, e.position, e.timeStamp);
+  void _finishInput() {
+    if (!_touch.active && !_pad.active && !_wheelActive) _inputOwner = null;
+    if (!_mouseController.dragging && (_dragLocked || _mouseButtonHeld)) {
+      setState(() {
+        _dragLocked = false;
+        _mouseButtonHeld = false;
+      });
     }
-    // 按下+松开走完一轮：一次性修饰键到此放开（锁定态不受影响）。
-    if (_pointerUsed) {
+    if (_pointerUsed && !_touch.dragging && !_pad.dragging) {
       _pointerUsed = false;
       _consumeOneShots();
     }
   }
 
-  /// 放大后拖到舞台边缘：朝那一侧推画面，远端指针能一直走到画面外沿。
-  /// 边缘带 = 24px 或舞台轴长的 8%（取大），每次移动最多推 16px。
-  /// [view] 是手指（或触控板虚拟光标）在视口里的位置。
-  void _autoPanToward(Offset view) {
-    final g = _stageGeo;
-    if (g == null) return;
+  void _cancelGestures({bool finish = false}) {
+    _stopEdge();
+    _scrollPending = 0;
+    _scrollEpoch++;
+    if (finish) {
+      _touch.finish();
+      _pad.finish();
+    } else {
+      _touch.reset();
+      _pad.reset();
+    }
+    _inputOwner = null;
+    _dragLocked = _mouseButtonHeld = _wheelActive = false;
+    _pointerUsed = false;
+  }
+
+  void _onPointerDown(PointerDownEvent e, double dw, double dh) {
+    _railHideForInput();
+    if (_wheelActive) return;
+    _ensureFallbackArea();
+    _syncTouch(dw, dh);
+    if (!_claimInput('stage')) return;
+    _touch.down(
+      e.pointer,
+      _contentPoint(e.localPosition),
+      e.localPosition,
+      e.timeStamp,
+    );
+    if (!_touch.dragging) _stopEdge();
+  }
+
+  void _onPointerMove(PointerMoveEvent e, double dw, double dh) {
+    if (_inputOwner != 'stage') return;
+    _syncTouch(dw, dh);
+    _touch.move(
+      e.pointer,
+      _contentPoint(e.localPosition),
+      e.localPosition,
+      e.timeStamp,
+    );
+    if (!_mouseMode && _touch.dragging) {
+      _edgePointer = e.pointer;
+      _edgePosition = e.localPosition;
+      if (!_edgeTicker.isActive) {
+        _edgeTime = Duration.zero;
+        _edgeInputTime = e.timeStamp;
+        _edgeTicker.start();
+      }
+    } else if (_touch.movingCursor) {
+      _followCursor(_touch);
+    }
+    if (!_touch.dragging) _stopEdge();
+    _finishInput();
+  }
+
+  void _onPointerUp(PointerEvent e, double dw, double dh) {
+    _railReturnSoon();
+    if (_inputOwner != 'stage') return;
+    _stopEdge();
+    _syncTouch(dw, dh);
+    if (e is PointerCancelEvent) {
+      _touch.cancel(e.pointer);
+    } else {
+      _touch.up(
+        e.pointer,
+        _contentPoint(e.localPosition),
+        e.localPosition,
+        e.timeStamp,
+      );
+    }
+    _finishInput();
+  }
+
+  void _panView(Offset delta) {
     final m = _xform.value;
-    final s = m.getMaxScaleOnAxis();
-    if (s <= 1.01) return;
-    final bandX = math.max(24.0, g.vp.width * 0.08);
-    final bandY = math.max(24.0, g.vp.height * 0.08);
-    double push(double v, double len, double band) {
-      if (v < band) return (band - v).clamp(0.0, 16.0).toDouble();
-      if (v > len - band) {
-        return -(v - (len - band)).clamp(0.0, 16.0).toDouble();
+    _xform.value = Matrix4.identity()
+      ..translate(m.entry(0, 3) + delta.dx, m.entry(1, 3) + delta.dy)
+      ..scale(m.getMaxScaleOnAxis());
+  }
+
+  void _pinchView(double ratio, Offset previous, Offset center) {
+    final m = _xform.value;
+    final oldScale = m.getMaxScaleOnAxis();
+    final scale = (oldScale * ratio).clamp(1.0, 6.0);
+    final anchor = _xform.toScene(previous);
+    _xform.value = Matrix4.identity()
+      ..translate(center.dx - anchor.dx * scale, center.dy - anchor.dy * scale)
+      ..scale(scale);
+  }
+
+  void _stopEdge() {
+    _edgeTicker.stop();
+    _edgePointer = null;
+    _edgePosition = null;
+  }
+
+  void _edgeTick(Duration elapsed) {
+    final pos = _edgePosition, id = _edgePointer, g = _stageGeo;
+    if (pos == null ||
+        id == null ||
+        g == null ||
+        !_touch.dragging ||
+        !_control) {
+      _stopEdge();
+      return;
+    }
+    final dt = ((elapsed - _edgeTime).inMicroseconds / 1e6).clamp(0.0, 0.05);
+    _edgeTime = elapsed;
+    double speed(double v, double length) {
+      const band = 28.0;
+      if (v < band) return 220 * ((band - v) / band).clamp(0.0, 1.0);
+      if (v > length - band) {
+        return -220 * ((v - length + band) / band).clamp(0.0, 1.0);
       }
       return 0;
     }
 
-    final dx = push(view.dx, g.vp.width, bandX);
-    final dy = push(view.dy, g.vp.height, bandY);
-    if (dx == 0 && dy == 0) return;
-    _clampingView = true;
-    try {
-      _xform.value = Matrix4.identity()
-        ..translate(m.entry(0, 3) + dx, m.entry(1, 3) + dy)
-        ..scale(s);
-    } finally {
-      _clampingView = false;
+    final delta =
+        Offset(speed(pos.dx, g.vp.width), speed(pos.dy, g.vp.height)) * dt;
+    if (delta == Offset.zero) {
+      if (dt > 0) _stopEdge();
+      return;
     }
-    _keepViewInBounds(); // 推到内容边界就停，不留空边
-    // 单指拖拽时 InteractiveViewer 的 onInteractionUpdate 每帧把矩阵写回
-    // 手势起点（它以为单指不该动画面）。自动平移要成为新的起点，否则下一个
-    // 移动事件就把平移撤销掉。
-    _xformAtStart = _xform.value.clone();
+    final old = _xform.value.clone();
+    _panView(delta);
+    if (_xform.value == old) {
+      _stopEdge();
+      return;
+    }
+    _syncTouch(g.dw, g.dh);
+    _touch.move(id, _contentPoint(pos), pos, _edgeInputTime + elapsed);
+  }
+
+  void _followCursor(RemoteTouchController controller) {
+    final g = _stageGeo;
+    if (g == null || controller.source.isEmpty) return;
+    final at = MatrixUtils.transformPoint(
+      _xform.value,
+      Offset(
+        controller.cursor.dx / controller.source.width * g.dw + g.offX,
+        controller.cursor.dy / controller.source.height * g.dh + g.offY,
+      ),
+    );
+    double shift(double v, double length) => v < 28
+        ? 28 - v
+        : v > length - 28
+        ? length - 28 - v
+        : 0;
+    _panView(Offset(shift(at.dx, g.vp.width), shift(at.dy, g.vp.height)));
   }
 
   // ── 悬浮操作台 ──
-  Offset? _padViewportPoint() {
-    final g = _stageGeo;
-    final src = _pad.source;
-    if (g == null || src.width <= 0 || src.height <= 0) return null;
-    return MatrixUtils.transformPoint(
-      _xform.value,
-      Offset(
-        _pad.cursor.dx / src.width * g.dw + g.offX,
-        _pad.cursor.dy / src.height * g.dh + g.offY,
-      ),
-    );
-  }
-
   /// 操作台与舞台共用 JPEG 回退的几何（点哪映射到哪块）。
   void _ensureFallbackArea() {
     if (_svc.source == null && _svc.fallbackJpeg != null) {
-      _fallbackArea ??=
+      _fallbackArea =
           _svc.viewRegion ??
           ScreenRegion(
             0,
@@ -836,32 +950,100 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   }
 
   void _podDown(int pointer, Offset global, Duration t) {
-    if (!_control) return;
+    if (!_canInput || _wheelActive) return;
     if (_svc.source == null && _svc.fallbackJpeg == null) return;
     _ensureFallbackArea();
     _syncPad();
+    if (!_claimInput('pod')) return;
     _padLastGlobal = global;
     _pad.down(pointer, Offset.zero, global, t);
   }
 
   void _podMove(int pointer, Offset global, Duration t) {
-    if (!_control) return;
+    if (!_control || _inputOwner != 'pod') return;
     _syncPad();
     _padLastGlobal = global;
     _pad.move(pointer, Offset.zero, global, t);
-    if (_pad.dragging) {
-      final at = _padViewportPoint();
-      if (at != null) _autoPanToward(at);
-    }
+    if (_pad.movingCursor) _followCursor(_pad);
+    _finishInput();
   }
 
   void _podUp(int pointer, Duration t) {
+    if (_inputOwner != 'pod') return;
     _syncPad();
     _pad.up(pointer, Offset.zero, _padLastGlobal, t);
-    if (_pointerUsed) {
-      _pointerUsed = false;
-      _consumeOneShots();
+    _finishInput();
+  }
+
+  void _podCancel(int pointer) {
+    if (_inputOwner != 'pod') return;
+    _pad.cancel(pointer);
+    _finishInput();
+  }
+
+  RemoteTouchController get _mouseController => _mouseMode ? _touch : _pad;
+
+  bool _prepareMouse() {
+    if (!_canInput) return false;
+    _ensureFallbackArea();
+    final g = _stageGeo;
+    if (g == null) return false;
+    _syncTouch(g.dw, g.dh);
+    _syncPad();
+    return _claimInput(_mouseMode ? 'stage' : 'pod');
+  }
+
+  void _mouseLeft(bool down) {
+    if (_wheelActive || !_prepareMouse()) return;
+    if (down && _mouseController.active) return;
+    setState(() => _mouseButtonHeld = down);
+    _mouseController.holdLeft(down || _dragLocked);
+    _finishInput();
+  }
+
+  void _toggleDragLock() {
+    if (_wheelActive ||
+        !_prepareMouse() ||
+        _mouseButtonHeld ||
+        (!_dragLocked && _mouseController.active)) {
+      return;
     }
+    setState(() => _dragLocked = !_dragLocked);
+    _mouseController.holdLeft(_dragLocked);
+    _finishInput();
+  }
+
+  void _mouseRight() {
+    if (_wheelActive || !_prepareMouse()) return;
+    _mouseController.clickRight();
+    _finishInput();
+  }
+
+  void _mouseScrollStart() {
+    if (!_prepareMouse() || _mouseController.active) return;
+    _wheelActive = true;
+    _mouseController.endScroll();
+  }
+
+  void _mouseScroll(double delta) {
+    if (!_wheelActive || !_canInput) return;
+    _mouseController.scrollBy(delta);
+  }
+
+  void _mouseScrollEnd() {
+    if (!_wheelActive) return;
+    _wheelActive = false;
+    _scrollPending = 0;
+    _mouseController.endScroll();
+    _finishInput();
+  }
+
+  void _toggleMouseMode() {
+    _cancelGestures();
+    setState(() => _mouseMode = !_mouseMode);
+    SharedPreferences.getInstance().then(
+      (prefs) => prefs.setBool(_mouseModePref, _mouseMode),
+    );
   }
 
   Offset _padLastGlobal = Offset.zero;
@@ -877,7 +1059,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     final on = !_podVisible;
     setState(() => _podVisible = on);
     if (!on) {
-      _pad.reset();
+      _cancelGestures();
       _cursorMark.value = null;
     }
     SharedPreferences.getInstance()
@@ -945,12 +1127,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     });
   }
 
-  // 侧栏只放**动作**，而且只放四个：返回 / 指针 / 键盘 / 更多。
-  //
-  // 原先是七项（返回·指针·键盘·宿主·视图·剪贴板·状态）—— 七个等权图标是菜单，
-  // 不是工具栏，而且横屏手机放不下，只能靠 FittedBox 等比缩小到约 36dp，低于
-  // 自己定的 44dp 命中区底线。按真实频次分：键盘高频、指针是开关、返回一次，
-  // 其余四个（视图·剪贴板·宿主·状态）合起来就是一个「工具」面板，收进「更多」。
+  // 侧栏保留返回、模式、键盘、更多；底部快捷条常驻模式与复制两步入口。
   List<RemoteRailEntry> _railEntries() => [
     RemoteRailEntry(
       id: 'back',
@@ -961,10 +1138,10 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     if (_control)
       RemoteRailEntry(
         id: 'pointer',
-        icon: _podVisible ? Icons.mouse_rounded : Icons.mouse_outlined,
-        label: t('rsRailPointer'),
-        short: t('rsRailShortPointer'),
-        active: _podVisible,
+        icon: _mouseMode ? Icons.mouse_rounded : Icons.touch_app_rounded,
+        label: t(_mouseMode ? 'rsSwitchTouch' : 'rsSwitchMouse'),
+        short: t(_mouseMode ? 'rsMouseMode' : 'rsTouchMode'),
+        active: _mouseMode,
       ),
     if (_control)
       RemoteRailEntry(
@@ -990,7 +1167,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
         Navigator.of(context).maybePop();
         return;
       case 'pointer':
-        _togglePod();
+        _toggleMouseMode();
         return;
       case 'keys':
         _toggleKeyPanel();
@@ -1023,6 +1200,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   /// 不需要反复开关面板，坐标映射也自动保持正确（见 RemoteKeySheet 文件头）。
   void _toggleKeyPanel() {
     if (!_control) return;
+    _cancelGestures();
     setState(() {
       _keyOpen = !_keyOpen;
       if (_keyOpen) {
@@ -1037,7 +1215,10 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   }
 
   /// 键位网格展开 / 收起：收起时只占输入行 + 修饰键，画面少让出约 170dp。
-  void _toggleKeyGrid() => setState(() => _keyGrid = !_keyGrid);
+  void _toggleKeyGrid() {
+    _cancelGestures();
+    setState(() => _keyGrid = !_keyGrid);
+  }
 
   /// 面板本体高度（不含系统键盘与安全区）：页面据此缩小舞台，两者加起来正好
   /// 铺满底部，不留缝也不重叠。口径由组件自己给，避免页面与布局漂开。
@@ -1057,6 +1238,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   // ── 放大 / 框选 ──
   void _zoomTo(double scale) {
+    _cancelGestures();
     final g = _stageGeo;
     if (g == null) return;
     if (_svc.region != null) _svc.selectRegion(null);
@@ -1069,6 +1251,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   }
 
   void _resetZoom() {
+    _cancelGestures();
     final g = _stageGeo;
     if (g == null) return;
     if (_svc.region != null) _svc.selectRegion(null);
@@ -1077,7 +1260,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   }
 
   void _toggleBoxSel() {
-    _touch.reset();
+    _cancelGestures();
     setState(() {
       _boxSelOn = !_boxSelOn;
       _boxRect = null;
@@ -1086,6 +1269,28 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   }
 
   // ── 剪贴板：只在点按时搬运 ──
+  void _rightClickTarget() {
+    if (!_control || _touch.active || _pad.active) return;
+    if (_hasPointer) {
+      _emitPointer(4, _lastX, _lastY);
+      _emitPointer(0, _lastX, _lastY);
+      _finishInput();
+    } else {
+      setState(() {
+        _rightOnce = true;
+        _panel = null;
+      });
+      _toast(t('rsPickRightTarget'));
+    }
+  }
+
+  Future<void> _copyRemoteSelection() async {
+    if (!_canInput) return;
+    _cancelGestures(finish: true);
+    final sent = await _pressSpec(_remapSpec('cmd+c'));
+    if (sent && mounted && _control) _toast(t('rsCopySent'));
+  }
+
   Future<void> _readRemoteClipboard() async {
     final res = await _svc.readClipboard();
     if (!mounted) return;
@@ -1169,6 +1374,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   Future<void> _drainScroll() async {
     _scrollBusy = true;
+    final epoch = _scrollEpoch;
     try {
       final area = _fallbackArea;
       final region = _svc.viewRegion;
@@ -1185,7 +1391,10 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
         x = _svc.fallbackWidth ~/ 2;
         y = _svc.fallbackHeight ~/ 2;
       }
-      while (_scrollPending != 0 && mounted) {
+      while (_scrollPending != 0 &&
+          mounted &&
+          _canInput &&
+          epoch == _scrollEpoch) {
         final amount = _scrollPending.clamp(-50, 50).toInt();
         _scrollPending -= amount;
         final mods = _stickyHttpMods();
@@ -1206,6 +1415,9 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       }
     } finally {
       _scrollBusy = false;
+      if (_scrollPending != 0 && mounted && _canInput) {
+        unawaited(_drainScroll());
+      }
     }
   }
 
@@ -1279,25 +1491,27 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     }
   }
 
-  Future<void> _pressSpec(String spec) async {
-    if (!_control) return;
+  Future<bool> _pressSpec(String spec) async {
+    if (!_canInput) return false;
     if (_svc.mode != RemoteScreenMode.live) {
+      await _pointerQueue.drained;
+      if (!mounted || !_canInput) return false;
       final mods = _stickyHttpMods(spec);
       final res = await _svc.inputOp({
         'op': 'press',
         'keys': spec,
         if (mods.isNotEmpty) 'mods': mods,
       });
-      if (!mounted) return;
+      if (!mounted) return false;
       if (res['ok'] == false) {
         _showErr(res);
       } else {
         _consumeOneShots();
       }
-      return;
+      return res['ok'] == true;
     }
     final source = _svc.source;
-    if (source == null) return;
+    if (source == null) return false;
     // 粘住的修饰键已经在流里真的按着：和弦里不能重复按、更不能替它松开
     // （否则锁定的 ⌘ 会被一次 ⌘S 释放掉）。只补 spec 里还没按着的修饰键。
     final held = _stickyKeysyms();
@@ -1317,7 +1531,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
         keysym = keysymForText(part.runes.first);
       }
     }
-    if (keysym < 0) return;
+    if (keysym < 0) return false;
     _inputSinceFrame = true;
     if (mods.isEmpty) {
       source.keyEvent(true, keysym);
@@ -1326,6 +1540,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       source.chord(mods.toList(), keysym);
     }
     _consumeOneShots();
+    return true;
   }
 
   // ── UI ──
@@ -1343,6 +1558,56 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
         return t('rsFallback');
     }
   }
+
+  Widget _mouseButtons() => RemoteMouseButtons(
+    held: _mouseButtonHeld,
+    locked: _dragLocked,
+    onLeft: _mouseLeft,
+    onRight: _mouseRight,
+    onLock: _toggleDragLock,
+    onScroll: _mouseScroll,
+    onScrollStart: _mouseScrollStart,
+    onScrollEnd: _mouseScrollEnd,
+  );
+
+  Widget _quickTools() => Material(
+    color: const Color(0xE6161b26),
+    borderRadius: BorderRadius.circular(22),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        TextButton.icon(
+          key: const ValueKey('rs-input-mode'),
+          onPressed: _toggleMouseMode,
+          icon: Icon(_mouseMode ? Icons.mouse : Icons.touch_app, size: 18),
+          label: Text(t(_mouseMode ? 'rsMouseMode' : 'rsTouchMode')),
+        ),
+        ValueListenableBuilder<_CursorMark?>(
+          valueListenable: _cursorMark,
+          builder: (_, mark, child) => _touch.dragReady
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: Text(t('rsDragReady')),
+                )
+              : const SizedBox.shrink(),
+        ),
+        if (_control)
+          IconButton(
+            key: const ValueKey('rs-copy-selection'),
+            tooltip: t('rsCopyRemote'),
+            onPressed: _copyRemoteSelection,
+            icon: const Icon(Icons.copy_rounded, size: 20),
+          ),
+        if (_control)
+          IconButton(
+            key: const ValueKey('rs-take-clipboard'),
+            tooltip: t('rsClipReadRemote'),
+            onPressed: _readRemoteClipboard,
+            icon: const Icon(Icons.download_rounded, size: 20),
+          ),
+      ],
+    ),
+  );
 
   /// 本平台做不了远程屏幕时的整页。只留标题栏 + 一句原因：这页原本的
   /// 控件（流畅模式 / 控制 / 框选 / 唤起屏幕）在没有 agent 的平台上全是
@@ -1450,9 +1715,25 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
               ),
             ),
           ),
+          if (!_boxSelOn)
+            Positioned(
+              left: safe.left + 10,
+              bottom: keyTaken + safe.bottom + 10,
+              child: _quickTools(),
+            ),
+          if (_control && _mouseMode && !_boxSelOn)
+            Positioned(
+              right: safe.right + 10,
+              bottom: keyTaken + safe.bottom + 58,
+              child: _mouseButtons(),
+            ),
           if (_panel != null) _panelOverlay(media, safe, actions, phone),
           // 悬浮操作台：非模态，舞台的单指语义不受它影响。
-          if (_control && _podVisible && !_boxSelOn)
+          if (_control &&
+              _podVisible &&
+              !_mouseMode &&
+              !_boxSelOn &&
+              media.size.height - keyTaken - safe.vertical >= 160)
             RemoteControlPod(
               viewport: media.size,
               // 键盘面板开着时操作台自动停在它上沿，不被压住。
@@ -1462,6 +1743,9 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
               onPointerDown: _podDown,
               onPointerMove: _podMove,
               onPointerUp: _podUp,
+              onPointerCancel: _podCancel,
+              controls: _mouseButtons(),
+              held: _pad.dragging,
               padLabel: t('rsPadTitle'),
               dragLabel: t('rsPadDrag'),
             ),
@@ -1801,7 +2085,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       const SizedBox(height: 6),
       _panelButton(t('rsBoxZoomTitle'), _toggleBoxSel, primary: _boxSelOn),
       _switchLine(t('rsLoupe'), _loupe, _toggleLoupe),
-      _switchLine(t('rsPodVisible'), _podVisible, _togglePod),
+      if (!_mouseMode) _switchLine(t('rsPodVisible'), _podVisible, _togglePod),
       _switchLine(t('rsRailLeft'), _railLeft, _toggleRailSide),
       const SizedBox(height: 6),
       _panelLine(t('rsPodGain')),
@@ -1897,11 +2181,12 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   }
 
   // 剪贴板只留两个动作。原先三个（读回来 / 写过去 / 写过去再粘贴）里，「写过去
-  // 不粘贴」是「写过去再粘贴」的弱版，没人能说清什么时候该用它 —— 收成主按钮的
-  // 长按。用户想的是「把这段贴到那边」和「把那边那段拿回来」，就这两件事。
+  // 不粘贴」保留为主按钮长按；复制选区和取回已有剪贴板明确分成两步。
   List<Widget> _clipboardPanel() {
     return [
       _panelTitle(t('rsRailClipboard')),
+      _panelButton(t('rsCopyRemote'), _copyRemoteSelection),
+      _panelButton(t('rsMouseRight'), _rightClickTarget),
       GestureDetector(
         onLongPress: () => _sendLocalClipboard(),
         child: _panelButton(
@@ -2093,45 +2378,25 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
             size,
             source.width * scale,
             source.height * scale,
-            Listener(
-              behavior: HitTestBehavior.opaque,
-              onPointerDown: (e) => _onPointerDown(
-                e,
-                source.width * scale,
-                source.height * scale,
-              ),
-              onPointerMove: (e) => _onPointerMove(
-                e,
-                source.width * scale,
-                source.height * scale,
-              ),
-              onPointerUp: (e) =>
-                  _onPointerUp(e, source.width * scale, source.height * scale),
-              onPointerCancel: (e) =>
-                  _onPointerUp(e, source.width * scale, source.height * scale),
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  CustomPaint(
-                    painter: _ScreenPainter(img),
-                    size: Size.infinite,
-                  ),
-                  // 本地光标 / 落点：不等往返就跟手（IgnorePointer，不抢手势）
-                  IgnorePointer(
-                    child: ValueListenableBuilder<_CursorMark?>(
-                      valueListenable: _cursorMark,
-                      builder: (context, mark, _) => CustomPaint(
-                        painter: _CursorPainter(
-                          mark,
-                          source.width.toDouble(),
-                          source.height.toDouble(),
-                        ),
-                        size: Size.infinite,
+            Stack(
+              fit: StackFit.expand,
+              children: [
+                CustomPaint(painter: _ScreenPainter(img), size: Size.infinite),
+                // 本地光标 / 落点：不等往返就跟手（IgnorePointer，不抢手势）
+                IgnorePointer(
+                  child: ValueListenableBuilder<_CursorMark?>(
+                    valueListenable: _cursorMark,
+                    builder: (context, mark, _) => CustomPaint(
+                      painter: _CursorPainter(
+                        mark,
+                        source.width.toDouble(),
+                        source.height.toDouble(),
                       ),
+                      size: Size.infinite,
                     ),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           );
         },
@@ -2160,14 +2425,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
           size,
           iw * scale,
           ih * scale,
-          Listener(
-            behavior: HitTestBehavior.opaque,
-            onPointerDown: (e) => _onPointerDown(e, iw * scale, ih * scale),
-            onPointerMove: (e) => _onPointerMove(e, iw * scale, ih * scale),
-            onPointerUp: (e) => _onPointerUp(e, iw * scale, ih * scale),
-            onPointerCancel: (e) => _onPointerUp(e, iw * scale, ih * scale),
-            child: Image.memory(jpeg, gaplessPlayback: true, fit: BoxFit.fill),
-          ),
+          Image.memory(jpeg, gaplessPlayback: true, fit: BoxFit.fill),
         );
       },
     );
@@ -2179,48 +2437,49 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   // 视口，未放大时（内容比视口窄的一侧）保持居中 —— 与 Web 版 clampPan 同义。
   Widget _zoomStage(Size vp, double dw, double dh, Widget child) {
     final offX = (vp.width - dw) / 2, offY = (vp.height - dh) / 2;
+    final previous = _stageGeo;
+    if (previous != null &&
+        (previous.vp != vp || previous.dw != dw || previous.dh != dh)) {
+      _cancelGestures();
+      final center = _xform.toScene(previous.vp.center(Offset.zero));
+      final fraction = Offset(
+        (center.dx - previous.offX) / previous.dw,
+        (center.dy - previous.offY) / previous.dh,
+      );
+      final scale = _xform.value.getMaxScaleOnAxis();
+      _clampingView = true;
+      _xform.value = Matrix4.identity()
+        ..translate(
+          vp.width / 2 - (offX + fraction.dx * dw) * scale,
+          vp.height / 2 - (offY + fraction.dy * dh) * scale,
+        )
+        ..scale(scale);
+      _clampingView = false;
+    }
     _stageGeo = (vp: vp, offX: offX, offY: offY, dw: dw, dh: dh);
+    _keepViewInBounds();
     return Stack(
       children: [
         Positioned.fill(
           child: ClipRect(
             child: Listener(
-              onPointerDown: (e) => _viewPointers.add(e.pointer),
-              onPointerUp: (e) => _viewPointers.remove(e.pointer),
-              onPointerCancel: (e) => _viewPointers.remove(e.pointer),
-              child: GestureDetector(
-                // 只看模式允许双击缩放；可操作模式的连点留给远端。
-                onDoubleTapDown: _control
-                    ? null // 可操作时连点两下是远端双击，不是缩放
-                    : (d) => _doubleTapZoom(d, vp, offX, offY, dw, dh),
-                child: InteractiveViewer(
-                  transformationController: _xform,
-                  constrained: false,
-                  // 单指永远不动画面（任何模式、放不放大都一样），只做鼠标。
-                  // 双指走 scale 手势：InteractiveViewer 在缩放时让画面跟着两指
-                  // 中点走，缩放与拖动同时进行，不依赖 panEnabled。
-                  panEnabled: false,
-                  scaleEnabled: true,
-                  minScale: 1.0,
-                  maxScale: 6.0,
-                  boundaryMargin: const EdgeInsets.all(double.infinity),
-                  onInteractionStart: (_) =>
-                      _xformAtStart = _xform.value.clone(),
-                  onInteractionUpdate: (_) {
-                    final start = _xformAtStart;
-                    // 不足两指（含捏合后剩下的那一指）不动画面；双指在「滚动」远端
-                    // 时，InteractiveViewer 看到的微小比例抖动也不许动画面。
-                    if (start != null &&
-                        (_viewPointers.length < 2 || _touch.scrolling)) {
-                      _xform.value = start.clone();
-                      return;
-                    }
-                    _onZoomUpdate(vp, offX, offY, dw, dh);
-                  },
-                  child: Transform.translate(
-                    offset: Offset(offX, offY),
-                    child: SizedBox(width: dw, height: dh, child: child),
-                  ),
+              key: const ValueKey('rs-stage-input'),
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: (e) => _onPointerDown(e, dw, dh),
+              onPointerMove: (e) => _onPointerMove(e, dw, dh),
+              onPointerUp: (e) => _onPointerUp(e, dw, dh),
+              onPointerCancel: (e) => _onPointerUp(e, dw, dh),
+              child: InteractiveViewer(
+                transformationController: _xform,
+                constrained: false,
+                panEnabled: false,
+                scaleEnabled: false,
+                minScale: 1.0,
+                maxScale: 6.0,
+                boundaryMargin: const EdgeInsets.all(double.infinity),
+                child: Transform.translate(
+                  offset: Offset(offX, offY),
+                  child: SizedBox(width: dw, height: dh, child: child),
                 ),
               ),
             ),
@@ -2337,35 +2596,12 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     }
   }
 
-  // InteractiveViewer 松手后的惯性平移 / 缩放回弹直接改矩阵、不走 onInteractionUpdate，
-  // 边界又是无限的 —— 不在这里兜住，松手后画面会滑出视口。
+  // 所有变换入口共用夹取规则，较小的轴居中，较大的轴不露出黑边。
   bool _clampingView = false;
   void _keepViewInBounds() {
     final g = _stageGeo;
     if (g == null || _clampingView) return;
     _onZoomUpdate(g.vp, g.offX, g.offY, g.dw, g.dh);
-  }
-
-  void _doubleTapZoom(
-    TapDownDetails d,
-    Size vp,
-    double offX,
-    double offY,
-    double dw,
-    double dh,
-  ) {
-    final f = d.localPosition; // 视口坐标 = 双击锚点
-    if (_svc.region != null) {
-      _svc.selectRegion(null);
-      _xform.value = Matrix4.identity();
-      return;
-    }
-    final s2 = _zoomed ? 1.0 : 2.5;
-    _xform.value = Matrix4.identity()
-      ..translate(f.dx, f.dy)
-      ..scale(s2)
-      ..translate(-f.dx, -f.dy);
-    _onZoomUpdate(vp, offX, offY, dw, dh);
   }
 
   Widget _zoomBadge(Size vp, double offX, double offY, double dw, double dh) {
@@ -2377,6 +2613,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
         button: true,
         child: GestureDetector(
           onTap: () {
+            _cancelGestures();
             if (_svc.region != null) _svc.selectRegion(null);
             _xform.value = Matrix4.identity();
             _onZoomUpdate(vp, offX, offY, dw, dh);
