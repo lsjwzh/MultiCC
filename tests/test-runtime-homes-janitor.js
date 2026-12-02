@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createRuntimeHomesJanitor, DEFAULT_TTL_DAYS, HOME_DIR_NAMES } = require('../src/runtime-homes-janitor');
+const { createRuntimeHomesJanitor, DEFAULT_TTL_DAYS, HOME_DIR_NAMES } = require('../src/native/binding').runtimeHomesJanitor;
 
 const DAY = 24 * 3600 * 1000;
 
@@ -116,5 +116,5 @@ test('cb0263ed differential: cleanup cutoff, lookup failures and collection enum
         now: () => 86400010, fsImpl, log() {} })));
     }
     return { results, removed };
-  });
+  }, require('../src/native/binding').runtimeHomesJanitor);
 });

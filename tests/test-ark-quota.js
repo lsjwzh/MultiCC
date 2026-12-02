@@ -9,7 +9,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { parseArkcliJsonStream } = require('../src/routes/ark-quota');
+const { parseArkcliJsonStream } = require('../src/native/binding').arkQuotaHost;
 const { renderQuotaBar } = require('../src/native/binding').getQuotaBarView();
 
 test('parses a clean JSON payload', () => {
@@ -151,5 +151,5 @@ test('cb0263ed differential: CLI stream order, quota records, dates and errors',
       rows.push(await api.fetchArkUsage(37));
     }
     return rows;
-  });
+  }, require('../src/native/binding').arkQuotaHost);
 });

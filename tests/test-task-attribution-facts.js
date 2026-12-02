@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
-const { createTaskFactsRepository } = require('../src/task-routing/facts');
+const { createTaskFactsRepository } = require('../src/native/binding').taskFacts;
 
 const definition = () => ({id:'p1',runId:'r1',attemptId:'a1',sourceTaskId:'A',targetTaskId:'B'});
 const evaluation = state => ({state,eligible:state==='ready',blockers:state==='ready'?[]:['waiting_integration'],requiresAtomicRecheck:true});
@@ -99,5 +99,5 @@ test('cb0263ed differential: transaction order, identity of replays, errors and 
       () => repo.acknowledge('never')]) errors.push(await outcome(f));
     return [first === repo.appendFact('integration', fact), proposal === repo.getProposal('p1'),
       result === replay, errors, pending, repo.acknowledge('evt'), repo.pendingEvents(), trace];
-  });
+  }, require('../src/native/binding').taskFacts);
 });

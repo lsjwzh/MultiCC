@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createErrorPersister, isRecoverableReconnect } = require('../src/chat/error-persistence');
+const { createErrorPersister, isRecoverableReconnect } = require('../src/native/binding').chatErrorPersistence;
 
 function setup(extra = {}) {
   const appended = [];
@@ -125,7 +125,7 @@ test('a synchronously thrown write also releases the dedupe claim', () => {
 
 test('01e931f1 differential: reconnect spellings and stale claim failures cannot erase replacements', () => {
   const before = require('./helpers/frozen-state-leaves/error-persistence');
-  const after = require('../src/chat/error-persistence');
+  const after = require('../src/native/binding').chatErrorPersistence;
   for (const prefix of ['Codex', 'CODEX EXP', 'Codex Exec', 'CODEXx']) for (const ws of ['', '\uFEFF', '\u0085', '\n']) {
     for (const detail of ['', ' (response.completed)', ' (stream disconnected before completion: x)',
       ' resumed', 'a\n(x response.completed)', '(x\u2028response.completed)', ' (1)']) {
