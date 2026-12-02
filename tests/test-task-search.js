@@ -392,6 +392,37 @@ function fakeInput(value = '') {
 
 const tick = (ms = 8) => new Promise(resolve => setTimeout(resolve, ms));
 
+test('console refresh keeps visible hits while newer snapshots and scope changes arrive', async () => {
+  let version = 1, full = false;
+  const requests = [];
+  const search = taskSearchUi.createSearch({
+    readQuery: () => 'chat', revision: () => version, fullText: () => full, delay: 1,
+    request: () => new Promise(resolve => requests.push(resolve)),
+  });
+  search.sync();
+  await tick();
+  version++;
+  search.sync();
+  requests.shift()({ results: [{ taskId: 'first' }] });
+  await tick();
+  assert.equal(search.results().hits[0].taskId, 'first');
+  assert.equal(requests.length, 1, '新版本在后台更新，同一查询持续显示已返回的结果');
+  const oldScope = requests.shift();
+  full = true;
+  search.sync();
+  await tick();
+  assert.equal(search.results(), null);
+  assert.equal(requests.length, 2);
+  oldScope({ results: [{ taskId: 'old' }] });
+  await tick();
+  assert.equal(search.results(), null, '即使搜索词相同，旧范围的迟到响应也不能覆盖当前范围');
+  requests.shift()({ results: [{ taskId: 'new' }] });
+  requests.shift()({ results: [] });
+  await tick();
+  assert.equal(search.results().hits[0].taskId, 'new');
+  search.destroy();
+});
+
 test('the search box builds the query path and maps hits back onto the pool', () => {
   assert.equal(taskSearchUi.searchPath('全文检索'), '/api/task-board/search?q=%E5%85%A8%E6%96%87%E6%A3%80%E7%B4%A2&limit=20');
   assert.equal(taskSearchUi.searchPath('air', { dirId: 'dir-web', statuses: ['active'] }, 5),
