@@ -413,6 +413,8 @@ const createCandidateStore = store => getNative().candidateStore(store);
 async function syncWorktreeOnWake(dirPath, worktree, baseBranch) {
   try {
     const addon = getNative();
+    if (addon.hostWakeSyncResult) return addon.hostWakeSyncResult(addon, dirPath, worktree, baseBranch);
+    // The wake probe also accepts addons from an older host bundle.
     if (!addon.wakeSyncResult) return { ok: false, code: 'wake_sync_unavailable' };
     return addon.wakeSyncResult(dirPath, worktree, baseBranch);
   } catch { return { ok: false, code: 'wake_sync_failed' }; }
@@ -737,21 +739,11 @@ exposeHostApi('artifactRetention', () => {
 });
 
 exposeHostApi('claudeSdkConfig', () => {
-  const fs = require('node:fs');
-  const settings = cfg => cfg.settingsFile ? JSON.parse(fs.readFileSync(cfg.settingsFile, 'utf8')) : {};
+  const ports = { fs: require('node:fs'), path, tmpdir: require('node:os').tmpdir,
+    managedRoute: env => module.exports.claudeSdkRoute.managedRoute(env) };
   return {
-    fingerprint(cfg) {
-      return getNative().claudeSdkFingerprint(cfg, module.exports.claudeSdkRoute.managedRoute(cfg.env), settings(cfg));
-    },
-    laneOptions(cfg, started, relayEnv) {
-      const parsed = settings(cfg);
-      const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'multicc-sdk-'));
-      const dispose = () => fs.rmSync(dir, { recursive: true, force: true });
-      try {
-        fs.chmodSync(dir, 0o700);
-        return getNative().claudeSdkLaneOptions(cfg, !!started, relayEnv, parsed, { path: path.join(dir, 'settings.json'), dispose });
-      } catch (error) { dispose(); throw error; }
-    },
+    fingerprint: cfg => getNative().claudeSdkFingerprintFromFile(cfg, ports),
+    laneOptions: (cfg, started, relayEnv) => getNative().claudeSdkPrepareLane(cfg, started, relayEnv, ports),
   };
 });
 

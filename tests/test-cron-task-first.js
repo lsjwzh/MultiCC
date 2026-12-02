@@ -8,6 +8,17 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
+test('central cron notification selects the session, task, then schedule context', () => {
+  const { hostCronBrokenNotifier } = require('../src/native/binding').getNative();
+  const calls = [];
+  const push = { notify(...args) { assert.equal(this, push); calls.push(args); return 'sent'; } };
+  const notify = hostCronBrokenNotifier(push);
+  assert.equal(notify({ sessionId: 'session', taskId: 'task', message: 'failed' }), 'sent');
+  notify({ sessionId: '', taskId: 'task', message: 'missing' });
+  notify(null);
+  assert.deepEqual(calls, [['session', 'error', 'failed'], ['task', 'error', 'missing'], ['cron', 'error', undefined]]);
+});
+
 function response() {
   return {
     statusCode: 200,
