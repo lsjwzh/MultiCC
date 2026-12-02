@@ -209,6 +209,7 @@ struct Preset {
     smart_preference: String,
     allow_auto_effort: bool,
     prefer_max_quota: bool,
+    reeval_interval_ms: Option<i64>,
     max_attempts: i64,
     sticky: bool,
     recent: bool,
@@ -273,6 +274,8 @@ impl Preset {
             .get("preferMaxQuota")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let reeval_interval_ms = int_like(object.get("reevalIntervalMs"))
+            .filter(|v| (0..=30 * 24 * 60 * 60 * 1000).contains(v));
         // A preset's attempt budget is its candidate count: the runtime keeps
         // switching until every enabled line has failed, so a stored 2..4 (or
         // any other legacy value) is ignored instead of being preserved.
@@ -315,6 +318,7 @@ impl Preset {
             smart_preference,
             allow_auto_effort,
             prefer_max_quota,
+            reeval_interval_ms,
             max_attempts,
             sticky,
             recent,
@@ -342,6 +346,9 @@ impl Preset {
         }
         if !self.prefer_max_quota {
             object.insert("preferMaxQuota".into(), Value::Bool(false));
+        }
+        if let Some(ms) = self.reeval_interval_ms {
+            object.insert("reevalIntervalMs".into(), json!(ms));
         }
         object.insert("maxAttempts".into(), json!(self.max_attempts));
         object.insert("sticky".into(), Value::Bool(self.sticky));

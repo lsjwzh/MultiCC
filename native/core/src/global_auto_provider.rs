@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 const MAX_LIST_ITEMS: usize = 64;
+pub const DEFAULT_REEVAL_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+const MAX_REEVAL_INTERVAL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const ALLOWED_STRATEGIES: [&str; 2] = ["smart", "sequential"];
 const ALLOWED_SCOPES: [&str; 3] = ["all_available", "preset", "selected"];
 const ALLOWED_PREFERENCES: [&str; 3] = ["quality", "balanced", "quota_saver"];
@@ -24,6 +26,9 @@ pub struct GlobalSmartOptions {
     pub prefer_max_quota: bool,
     #[serde(default = "default_true")]
     pub sticky: bool,
+    /// 任务中重新触发智能判定的缓存保留间隔（毫秒），默认 24 小时；0 表示每轮重评。
+    #[serde(default = "default_reeval_interval_ms")]
+    pub reeval_interval_ms: u64,
 }
 
 impl Default for GlobalSmartOptions {
@@ -33,6 +38,7 @@ impl Default for GlobalSmartOptions {
             allow_auto_effort: true,
             prefer_max_quota: true,
             sticky: true,
+            reeval_interval_ms: DEFAULT_REEVAL_INTERVAL_MS,
         }
     }
 }
@@ -121,6 +127,9 @@ fn default_scope() -> String {
 fn default_preference() -> String {
     "balanced".to_string()
 }
+fn default_reeval_interval_ms() -> u64 {
+    DEFAULT_REEVAL_INTERVAL_MS
+}
 
 fn clean_list(raw: Option<&Value>, lowercase: bool) -> Vec<String> {
     let mut out = Vec::new();
@@ -206,6 +215,18 @@ pub fn normalize(raw: &Value) -> Result<GlobalAutoConfig, String> {
     if !ALLOWED_PREFERENCES.contains(&preference.as_str()) {
         return Err(format!("不支持的智能偏好：{preference}"));
     }
+    let reeval_interval_ms = match smart_obj.and_then(|s| s.get("reevalIntervalMs")) {
+        None | Some(Value::Null) => DEFAULT_REEVAL_INTERVAL_MS,
+        Some(v) => {
+            let Some(ms) = v.as_u64() else {
+                return Err("smart.reevalIntervalMs 必须是非负整数（毫秒）".to_string());
+            };
+            if ms > MAX_REEVAL_INTERVAL_MS {
+                return Err("smart.reevalIntervalMs 不能超过 30 天".to_string());
+            }
+            ms
+        }
+    };
     let smart = GlobalSmartOptions {
         preference,
         allow_auto_effort: smart_obj
@@ -220,6 +241,7 @@ pub fn normalize(raw: &Value) -> Result<GlobalAutoConfig, String> {
             .and_then(|s| s.get("sticky"))
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        reeval_interval_ms,
     };
 
     let seq_obj = obj.get("sequential").and_then(Value::as_object);
@@ -438,6 +460,7 @@ pub fn build_selection(
             "tiering": "intelligence",
             "preference": config.smart.preference,
             "allowAutoEffort": config.smart.allow_auto_effort,
+            "reevalIntervalMs": config.smart.reeval_interval_ms,
             "onUnknown": "strong",
             "tiers": [],
             "escalation": {}

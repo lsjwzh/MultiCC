@@ -79,6 +79,9 @@ const VAULT_NAME_PATTERN: &str = r"^[A-Za-z0-9_.-]{1,64}$";
 const DEFAULT_ROUTING_TIMEOUT_MS: i64 = 2_500;
 const MIN_ROUTING_TIMEOUT_MS: i64 = 250;
 const MAX_ROUTING_TIMEOUT_MS: i64 = 10_000;
+/// 智能切换默认重评间隔：24 小时（主要依据 Prompt Cache 保留周期，任务中默认锁定缓存，超期再重新智能判定）。
+pub const DEFAULT_SMART_REEVAL_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+const MAX_SMART_REEVAL_INTERVAL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const AUTO_CLIS: [&str; 15] = [
     "claude",
     "claude-exp",
@@ -1006,6 +1009,20 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
             ));
         }
         let allow_auto_effort = !value_is(get(input, "allowAutoEffort"), &Value::Bool(false));
+        let reeval_interval_ms = match get(input, "reevalIntervalMs") {
+            None => DEFAULT_SMART_REEVAL_INTERVAL_MS as f64,
+            Some(value) if value.is_null() => DEFAULT_SMART_REEVAL_INTERVAL_MS as f64,
+            Some(value) => js_number(value),
+        };
+        if !is_safe_integer(reeval_interval_ms)
+            || reeval_interval_ms < 0.0
+            || reeval_interval_ms > MAX_SMART_REEVAL_INTERVAL_MS as f64
+        {
+            return RoutingOutcome::Failed(fail_with_code(
+                "routing.reevalIntervalMs must be between 0 and 30 days".to_string(),
+                "invalid_provider_routing",
+            ));
+        }
         let on_unknown = match get(input, "onUnknown") {
             None => "strong".to_string(),
             Some(value) if value.is_null() => "strong".to_string(),
@@ -1028,6 +1045,10 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
         value.insert(
             "allowAutoEffort".to_string(),
             Value::Bool(allow_auto_effort),
+        );
+        value.insert(
+            "reevalIntervalMs".to_string(),
+            json!(reeval_interval_ms as i64),
         );
         value.insert("onUnknown".to_string(), Value::String(on_unknown));
         // 若用户额外配置了外部 Jev 网关作为 L2 语义增强，做合法校验并透传；未配置时完全本地零依赖运行。

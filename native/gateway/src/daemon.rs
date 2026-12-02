@@ -284,6 +284,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     let assist_worker = tokio::spawn(multicc_core::assist_snapshots::run(assist_dir, stopped));
     let effort_worker = crate::effort_catalog_update::start(Arc::clone(&app)).await;
     let intelligence_worker = crate::intelligence_catalog_update::start(Arc::clone(&app)).await;
+    let eval_rules_worker = crate::task_eval_rules_update::start(Arc::clone(&app)).await;
     let mut shutting_down = false;
     let mut exit_code: Option<i32> = None;
 
@@ -415,6 +416,8 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     let _ = effort_worker.await;
     intelligence_worker.abort();
     let _ = intelligence_worker.await;
+    eval_rules_worker.abort();
+    let _ = eval_rules_worker.await;
     let _ = assist_worker.await;
     if let Some(remote) = app.remote_child.get() {
         remote.shutdown().await;

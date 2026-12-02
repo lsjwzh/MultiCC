@@ -1548,11 +1548,16 @@ pub async fn handle(
         Route::CodexSubscriptionGet => return account_subscription::get(&app, "codex", &ctx).await,
         Route::IntelligenceCatalogGet => {
             let full = ctx.original_url.contains("models=1") || ctx.original_url.contains("full=1");
-            let payload = crate::intelligence_catalog_update::status_payload(full);
+            let mut payload = crate::intelligence_catalog_update::status_payload(full);
+            payload["taskEvalRules"] = crate::task_eval_rules_update::status_payload();
             return express::json(&ctx, 200, &payload, &[]);
         }
         Route::IntelligenceCatalogRefreshPost => {
-            let (status, payload) = crate::intelligence_catalog_update::refresh_now(&app).await;
+            let ((status, mut payload), (_, rules_payload)) = tokio::join!(
+                crate::intelligence_catalog_update::refresh_now(&app),
+                crate::task_eval_rules_update::refresh_now(&app),
+            );
+            payload["taskEvalRules"] = rules_payload;
             return express::json(&ctx, status, &payload, &[]);
         }
         Route::IntelligenceCatalogOverridesPut => {

@@ -374,12 +374,29 @@ pub(super) fn remembered_route(record: &V, route: &super::route::Route) -> Optio
     let selection_key = multicc_core::auto_provider_selection_key::key_of(&js::to_serde(
         record.get("providerSelection")?,
     ));
+    let now = auth_runtime::now_ms() as f64;
+    let prev = record.get("autoProviderLastRoute");
+    let same_provider = prev
+        .and_then(|p| p.get("providerId"))
+        .is_some_and(|p| p == &super::property(&route.scope, "providerId"));
+    let decided_at = if same_provider {
+        prev.and_then(|p| p.get("decidedAt"))
+            .and_then(|v| match v {
+                V::Number(n) if n.is_finite() && *n > 0.0 => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(now)
+    } else {
+        now
+    };
     Some(V::object(vec![
         ("cli", super::property(&route.scope, "cli")),
         ("providerId", super::property(&route.scope, "providerId")),
         ("providerName", route.provider_name.clone()),
         ("model", route.model.clone()),
         ("selectionKey", V::from(selection_key)),
+        ("decidedAt", V::Number(decided_at)),
+        ("lastActiveAt", V::Number(now)),
     ]))
 }
 
@@ -550,6 +567,53 @@ fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, St
             .as_str()
             .or_else(|| record["promptText"].as_str())
             .unwrap_or("");
+        let reeval_interval = selection["routing"]["reevalIntervalMs"]
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .unwrap_or(multicc_core::auto_provider_config::DEFAULT_SMART_REEVAL_INTERVAL_MS as f64);
+        // 缓存保留期内（默认 24 小时）：若上次智能线路仍健康且未接近耗尽，直接复用以保护 Prompt Cache
+        if reeval_interval > 0.0 {
+            if let Some(last_id) = sticky {
+                let last_active = record["autoProviderLastRoute"]["lastActiveAt"]
+                    .as_f64()
+                    .or_else(|| record["autoProviderLastRoute"]["decidedAt"].as_f64())
+                    .filter(|n| n.is_finite() && *n > 0.0);
+                if let Some(ts) = last_active {
+                    let idle = now - ts;
+                    if idle >= -600_000.0 && idle < reeval_interval {
+                        let demand = multicc_core::smart_routing::evaluate_task(
+                            &multicc_core::smart_routing::TaskEvalInput {
+                                text: prompt_text.to_string(),
+                                turn_count: 1,
+                                ..Default::default()
+                            },
+                        );
+                        let escalate = demand.escalated_by_retry
+                            || demand.effort_hint.as_deref() == Some("high");
+                        if !escalate {
+                            if let Some(pos) = candidates.iter().position(|c| {
+                                c["providerId"].as_str() == Some(last_id)
+                                    && c["limitState"] != "exhausted"
+                                    && c["usedPercent"]
+                                        .as_f64()
+                                        .is_none_or(|u| u < auto_provider_policy::NEAR_LIMIT_PERCENT)
+                            }) {
+                                let mut reused = providers
+                                    .into_iter()
+                                    .nth(pos)
+                                    .ok_or_else(|| "provider_selection_failed".to_string())?;
+                                if let Some(m) = record["autoProviderLastRoute"]["model"].as_str() {
+                                    if !m.is_empty() {
+                                        reused.model = Some(m.to_string());
+                                    }
+                                }
+                                return Ok(reused);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let smart_candidates: Vec<multicc_core::smart_routing::SmartCandidateInput> = candidates
             .iter()
             .enumerate()
