@@ -439,6 +439,26 @@ test('createAuthRuntime rejects missing dependencies', () => {
   assert.throws(() => createAuthRuntime({}), /express/);
 });
 
+test('scoped authorization short-circuits machine grants and requires a strict Fleet grant', () => {
+  const { hostScopedRequestAuthorizer } = require('../src/native/binding').getNative();
+  const request = { headers: { 'x-multicc-fleet-token': 'token', 'x-multicc-fleet-grant': 'grant' }, method: 'POST', originalUrl: '/path?param=1' };
+  const payloads = [];
+  let machine = true;
+  let fleet = 'truthy';
+  const authorize = hostScopedRequestAuthorizer({
+    machines: { authorize(value) { assert.equal(value, request); return machine; } },
+    getFleet: () => ({ authorizeRequest(value) { payloads.push(value); return fleet; } }),
+  });
+  assert.equal(authorize(request), true);
+  assert.deepEqual(payloads, []);
+  machine = false;
+  assert.equal(authorize(request), false);
+  fleet = true;
+  assert.equal(authorize(request), true);
+  const payload = { token: 'token', grant: 'grant', method: 'POST', pathname: '/path?param=1' };
+  assert.deepEqual(payloads, [payload, payload]);
+});
+
 test('creation and message APIs retain the normal local, remote and Fleet authentication contract', async t => {
   const h = await buildHarness();
   t.after(h.close);

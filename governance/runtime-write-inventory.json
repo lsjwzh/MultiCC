@@ -125,8 +125,8 @@
       "migrationStrategy": "Move the bounded scan and cleanup to an asynchronous Rust host operation when Rust owns CLI home creation and retention; verify the same whitelist, freshness and symlink protections before removing the Node adapter.",
       "sources": [
         {
-          "file": "src/native/binding.js",
-          "anchor": "const root = String(homesRoot || path.join(require('node:os').homedir(), '.multicc'));"
+          "file": "native/addon/src/host_bridge_ports/leaf_hosts/mod.rs",
+          "anchor": "join_path(p, &[home(p)?, text(p, \".multicc\")?])"
         }
       ]
     },
@@ -209,10 +209,6 @@
         {
           "file": "scripts/install-agent.sh",
           "anchor": "LINK=\"${MULTICC_AGENT_LINK:-$HOME/.multicc/bin/multicc-agent}\""
-        },
-        {
-          "file": "src/native/binding.js",
-          "anchor": "agentBin = process.env.MULTICC_AGENT_BIN || path.join(require('node:os').homedir(), '.multicc', 'bin', 'multicc-agent') } = {}) {"
         },
         {
           "file": "native/addon/src/host_bridge_ports/management.rs",

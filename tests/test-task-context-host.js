@@ -290,7 +290,7 @@ test('unattended arming rides the first message and later human input is reporte
   assert.deepEqual(noted, ['worker']);
 });
 
-test('production wires task board and WebSocket chat to the same session ingress', () => {
+test('production wires task board and WebSocket chat to the same session ingress', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   const turnEngine = fs.readFileSync(
     path.join(__dirname, '..', 'native', 'addon', 'src', 'host_bridge_ports', 'turn_engine.rs'),
@@ -305,7 +305,8 @@ test('production wires task board and WebSocket chat to the same session ingress
   // post-restart replay of the same queue record) prepare identically.
   assert.match(turnEngine, /c"chatHandleSocketMessage"[\s\S]*?eng\.get\(c"socketPorts"\)\?/);
   const sent = [];
-  require('../src/native/binding').getNative().chatHandleSocketMessage({
+  const native = require('../src/native/binding').getNative();
+  native.chatHandleSocketMessage({
     taskContextHost: { deliverSessionMessage: (...args) => sent.push(args) },
   }, {}, 's', null, {}, {}, { type: 'user_message', text: 'hi' });
   assert.deepEqual(sent, [['s', 'hi', {}]]);
@@ -314,6 +315,20 @@ test('production wires task board and WebSocket chat to the same session ingress
     'admission prep must live in the shared prepareQueuedTurn hook, not inline in the WS handler');
   assert.match(turnEngine,
     /c"createQueuedTurnPreparation"[\s\S]*?"prepareQueuedTurn"/);
-  assert.match(source,
-    /beforeDeliver:\s*async descriptor\s*=>\s*\{\s*await chatTurnEngine\.prepareQueuedTurn\(descriptor\);[\s\S]*?return workspaceAdmission\.beforeDeliver\(descriptor\);?\s*\}/);
+  assert.match(source, /hostDeliveryPreparation\(\{[\s\S]*?chatTurn: chatTurnEngine,[\s\S]*?getAdmission: \(\) => workspaceAdmission/);
+  const calls = [];
+  let finishPreparation;
+  const descriptor = {};
+  const { beforeDeliver } = native.hostDeliveryPreparation({
+    chatTurn: { prepareQueuedTurn(value) {
+      calls.push(['prepare', value]);
+      return new Promise(resolve => { finishPreparation = resolve; });
+    } },
+    getAdmission: () => ({ beforeDeliver(value) { calls.push(['admit', value]); return 'admitted'; } }),
+  });
+  const delivery = beforeDeliver(descriptor);
+  assert.deepEqual(calls, [['prepare', descriptor]]);
+  finishPreparation();
+  assert.equal(await delivery, 'admitted');
+  assert.deepEqual(calls, [['prepare', descriptor], ['admit', descriptor]]);
 });

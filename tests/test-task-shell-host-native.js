@@ -131,9 +131,11 @@ test('native shell owner matches frozen host admission, identities, promises and
   async function run(native) {
     const w = world(native), h = w.host;
     if (native) assert.equal(h.taskEmployeeId('tsk_a'), null);
-    // The employee lookup is a new production port; compare the shared surface
-    // to the frozen host without changing that independent oracle.
-    const values = [Object.keys(w.host).filter(key => key !== 'taskEmployeeId').sort()];
+    // The employee lookup and the receipt-text sync are new production ports
+    // (employee-host migration); compare the shared surface to the frozen host
+    // without changing that independent oracle.
+    const newPorts = ['taskEmployeeId', 'updateReceiptText'];
+    const values = [Object.keys(w.host).filter(key => !newPorts.includes(key)).sort()];
     values.push(h.accepts('s'), h.accepts('missing'), h.open('s'), h.taskSummary('tsk_a'), h.taskIndex('sh'));
     w.board.deletedTaskIds.push('tsk_a'); values.push(h.guardAdmission('s', 'go', { taskId: 'tsk_a' }));
     w.board.deletedTaskIds.length = 0;

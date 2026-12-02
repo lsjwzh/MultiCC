@@ -9,6 +9,14 @@ pub const DEFAULT_KIND: &str = "sessions";
 pub const DEFAULT_RETRY_DELAY_MS: f64 = 250.0;
 /// `maxRetries = 3` destructuring default.
 pub const DEFAULT_MAX_RETRIES: f64 = 3.0;
+
+pub fn host_retry_delay_ms(value: f64) -> f64 {
+    if value.is_nan() || value == 0.0 {
+        500.0
+    } else {
+        value.max(50.0)
+    }
+}
 /// `bestEffort(source = 'runtime')` parameter default.
 pub const DEFAULT_BEST_EFFORT_SOURCE: &str = "runtime";
 
@@ -95,6 +103,15 @@ pub fn classify_commit(status: &str) -> CommitVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_retry_delay_preserves_fallback_and_minimum() {
+        assert_eq!(host_retry_delay_ms(f64::NAN), 500.0);
+        assert_eq!(host_retry_delay_ms(0.0), 500.0);
+        assert_eq!(host_retry_delay_ms(-100.0), 50.0);
+        assert_eq!(host_retry_delay_ms(25.0), 50.0);
+        assert_eq!(host_retry_delay_ms(123.5), 123.5);
+    }
 
     #[test]
     fn mutate_status_classification_matches_the_legacy_switch() {

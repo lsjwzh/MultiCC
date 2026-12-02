@@ -8,6 +8,20 @@ const Module = require('node:module');
 const manifest = require('./manifest.json');
 const root = path.resolve(__dirname, '../../..');
 const cache = new Map();
+// Batch 20 sources read `createFcmTransport` from the top level of the live
+// binding; the platform-ports bundle now exposes it under `fcmTransport`.
+// Keep the frozen bytes intact and resolve that one name from the bundle.
+let bindingView = null;
+function binding(fallback) {
+  if (!bindingView) {
+    const live = fallback('../native/binding');
+    bindingView = new Proxy(live, { get(target, key) {
+      if (key === 'createFcmTransport' && !(key in target)) return target.fcmTransport.createFcmTransport;
+      return target[key];
+    } });
+  }
+  return bindingView;
+}
 function load(name) {
   const source = Object.keys(manifest.apis).find(key => manifest.apis[key] === name) || name;
   if (!Object.hasOwn(manifest.sources, source)) throw new Error(`unknown frozen source: ${source}`);
@@ -22,6 +36,7 @@ function load(name) {
       const target = path.relative(root, path.resolve(path.dirname(original), request.replace(/\.js$/, '') + '.js'));
       if (Object.hasOwn(manifest.sources, target)) return load(target);
     }
+    if (request === '../native/binding') return binding(fallback);
     return fallback(request);
   };
   try { instance._compile(fs.readFileSync(path.join(__dirname, source), 'utf8'), original); }

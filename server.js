@@ -358,7 +358,8 @@ const authRuntime = createAuthRuntime({
   createErrorDto,
   getAccessToken: () => authSecurity.accessToken(),
   getShuttingDown: () => authSecurity.shuttingDown(),
-  authorizeScopedRequest: req => machines.authorize(req) || fleetSharingRuntime?.authorizeRequest({ token: req.headers['x-multicc-fleet-token'], grant: req.headers['x-multicc-fleet-grant'], method: req.method, pathname: req.originalUrl }) === true, authorizeProviderRelayRequestAsync: input => providerRelayShares.authorize(input),
+  authorizeScopedRequest: getNative().hostScopedRequestAuthorizer({ machines, getFleet: () => fleetSharingRuntime }),
+  authorizeProviderRelayRequestAsync: input => providerRelayShares.authorize(input),
   allowLegacyTokenQuery: ALLOW_LEGACY_TOKEN_QUERY,
 });
 authRuntime.mountRoutes(app);
@@ -380,11 +381,7 @@ const lanDiscovery = createLanDiscoveryRuntime({ readState: () => ({ host: BIND_
 const wss = new WebSocket.Server({ noServer: true }); // upgrades dispatched by voice-host wireUpgrade (voice WS -> proxy, chat WS -> wss)
 const isWindows = process.platform === 'win32';
 
-const CLAUDE_ARGS = process.env.CLAUDE_ARGS ? process.env.CLAUDE_ARGS.split(' ') : [];
-const CLAUDE_CHAT_DISALLOWED_TOOLS = (process.env.CLAUDE_CHAT_DISALLOWED_TOOLS ?? 'AskUserQuestion')
-  .split(',')
-  .map(s => s.trim())
-  .filter(Boolean);
+const { args: CLAUDE_ARGS, disallowedTools: CLAUDE_CHAT_DISALLOWED_TOOLS } = getNative().hostClaudeLaunchEnv(process.env);
 
 // Rust supplies the Codex constraints and the web-chat hint.
 const {
@@ -393,13 +390,8 @@ const {
   multiccImgHint: MULTICC_IMG_HINT,
   userInputReminder: USER_INPUT_REMINDER,
 } = createHostPrompts(process.env, { assistRoot: MULTICC_PATHS.assistDir });
-// Always-on: route claude-official (OAuth-subscription) sessions THROUGH the
-// proxy by replaying the macOS Keychain OAuth token, enabling subagent routing
-// on official sessions (⚠️ replays subscription OAuth outside the official
-// client — ToS + shared-Keychain considerations). No longer user-toggleable.
-const CLAUDE_OFFICIAL_VIA_PROXY = true;
-// Keep CPR's official Claude branch in sync with the host default.
-process.env.CLAUDE_OFFICIAL_VIA_PROXY = '1';
+// The official Claude route is shared by the host and CPR.
+const CLAUDE_OFFICIAL_VIA_PROXY = getNative().hostForceOfficialClaudeProxy(process.env);
 
 // Model/provider display and effort policy is independent from process runners.
 // It reads user defaults on demand so /model and CLI config changes are visible
@@ -435,7 +427,7 @@ const {
   isGlm52Session,
   CODEX_STREAM_DISCONNECT_CONTINUE_MAX,
 } = sessionPolicy;
-const CODEX_ARGS = process.env.CODEX_ARGS ? process.env.CODEX_ARGS.split(' ') : [];
+const CODEX_ARGS = getNative().hostCliEnvArgs(process.env.CODEX_ARGS);
 
 // ── CLI provider abstraction ──
 // Each provider knows how to (1) build the interactive terminal command line for tmux,
@@ -572,14 +564,8 @@ const sessionPersistence = createSessionPersistence({
   file: SESSIONS_FILE,
   kind: 'sessions',
   root: MULTICC_PATHS.root,
-  retryDelayMs: Math.max(50, Number(process.env.MULTICC_SESSION_PERSISTENCE_RETRY_MS) || 500),
-  maxRetries: 3,
+  ...getNative().hostPersistencePolicy({ metrics, retryDelayMs: process.env.MULTICC_SESSION_PERSISTENCE_RETRY_MS }),
   onFailure: airNotices.sessionPersistenceOnFailure({ metrics, logger }),
-  onState: ({ dirty, retryAttempt, retryScheduled }) => {
-    metrics.set('multicc_session_persistence_dirty', dirty ? 1 : 0);
-    metrics.set('multicc_session_persistence_retry_attempt', retryAttempt);
-    metrics.set('multicc_session_persistence_retry_scheduled', retryScheduled ? 1 : 0);
-  },
 });
 
 function savePersistedSessionsBestEffort(source) {
@@ -694,11 +680,7 @@ const directoryModule = createDirectoryModule({
   },
 });
 function saveDirectories() { directoryModule.repo.save(); }
-if (_state.needsSave) {
-  saveDirectories();
-  sessionPersistence.mutate('startup.schema-migration', () => {});
-  console.log(`[multicc] Migration complete: ${directories.size} directories, ${persistedSessions.size} sessions`);
-}
+getNative().hostSaveSchemaMigration({ state: _state, saveDirectories, persistence: sessionPersistence, directories, records: persistedSessions, console });
 
 const workspaceStartupProgress = process.env.MULTICC_WORKSPACE_STARTUP_PROGRESS === '1'
   ? progress => console.log('[multicc-workspace-startup] ' + JSON.stringify(progress)) : undefined;
@@ -802,29 +784,12 @@ const {
 // streaming flags / turn heartbeat, and an on-demand process probe so the UI can
 // tell "working" (producing / waiting on the model) from "idle" and "stalled".
 // chatStreamStatus is a lazy closure — chatStream is required further below.
-const livenessProcessProbe = createSystemProcessProbe();
-// Best-effort resolve a codex session's rollout file (for the growth signal).
-// The walk is memoized inside the resolver — see src/liveness/rollout-path.js.
-const livenessRolloutResolver = createRolloutPathResolver({
-  fs,
-  path,
-  sessionsDirFor: rec => path.join(
-    rec.provider
-      ? providers.codexSessionHome(rec.id)
-      : path.join(os.homedir(), '.codex'),
-    'sessions',
-  ),
-});
-const livenessRolloutPath = rec => livenessRolloutResolver.resolve(rec);
-const livenessRuntime = createLivenessRuntime({
-  records: persistedSessions,
-  chatSessions,
-  chatStreamStatus: id => { try { return chatStream.status(id); } catch (_) { return null; } },
-  turnHeartbeatStatus: id => turnProgressHeartbeat.status(id),
+const livenessRuntime = getNative().hostLivenessRuntime({
+  fs, path, homeDir: os.homedir, providers, records: persistedSessions, chatSessions,
+  createProcessProbe: createSystemProcessProbe, createRolloutResolver: createRolloutPathResolver, createLivenessRuntime,
+  getChatStream: () => chatStream, heartbeat: turnProgressHeartbeat,
   timelineCurrentStage: turnProgress.timeline.currentStage,
-  thresholds: process.env.MULTICC_STALL_SILENT_MS ? { stallSilentMs: Number(process.env.MULTICC_STALL_SILENT_MS) } : {},
-  probeSession: async (sessionId, sig) => livenessProcessProbe.probe(
-    sig && Number.isInteger(sig.pid) ? sig.pid : null, livenessRolloutPath(persistedSessions.get(sessionId))),
+  stallSilentMs: process.env.MULTICC_STALL_SILENT_MS,
 });
 const providerAttemptRuntime = createProviderAttemptRuntime({ emit: chatBroadcast, audit: (id, event) => turnEventJournal.note(id, event), resolveProviderRevision: attempt => createProviderRevision({ cli: attempt.cli, providerId: attempt.providerId, protocol: attempt.protocol, model: attempt.model, summary: attempt.providerId === '_default_' ? null : providerRouterRuntime.getProviderSummary(undefined, attempt.providerId) }), resolveTerminalRoute: sessionId => terminalProxyRoutes.lookup(sessionId), quotaGuard });
 const terminalNative = getNative(), terminalRoutePort = terminalNative.providerTerminalValidate({ persistedSessions, persist: savePersistedSessionsBestEffort, encode: providerAttemptRuntime.encodeProxyRoute }), terminalProxyRoutes = Object.freeze({ sessionSegment: s => terminalNative.providerTerminalSessionSegment(s, terminalRoutePort), lookup: id => terminalNative.providerTerminalLookup(id, terminalRoutePort) });
@@ -1418,11 +1383,7 @@ const hostWriteDeps = {
   push,
   tunnel,
   getAccessToken: () => authSecurity.accessToken(),
-  setAccessToken: (token) => {
-    process.env.ACCESS_TOKEN = token;
-    authSecurity.setAccessToken(token);
-    void lanDiscovery.reconcile();
-  },
+  setAccessToken: getNative().hostAccessTokenUpdater({ env: process.env, authSecurity, lanDiscovery }),
   getAllowRemote: () => networkPolicy.allowRemote,
   isLocalRequest,
   macosPower, batteryGuard: batteryGuardRuntime,
@@ -1539,14 +1500,11 @@ const taskGraphContextOf = require('./src/native/binding').taskGraphContext.crea
   getBoard: () => taskBoardRuntime.getBoard(),
   taskGraphData: () => taskShellHost.taskGraphData(),
   getSnapshot: id => taskShellHost.getSnapshot(id),
-  readTaskMemory: (dirId, taskId) => {
-    const dir = folderMemory.taskDir(dirId, taskId);
-    if (!dir) return '';
-    return (folderMemory.listFiles(dir).find(file => file.name === 'MEMORY.md') || {}).content || '';
-  },
+  readTaskMemory: getNative().hostTaskGraphMemory(folderMemory),
 });
 const taskShellHost = require('./src/native/binding').taskShellHost.createTaskShellHost({
-  defaultTaskRuntime: () => ({ cli: SUPPORTED_CHAT_CLIS.find(cli => !cli.endsWith('-exp') && cliAvailabilitySummary()[cli]?.available) || 'claude' }), taskShortCode,
+  defaultTaskRuntime: getNative().hostDefaultTaskRuntime({ supported: SUPPORTED_CHAT_CLIS, availability: cliAvailabilitySummary }),
+  taskShortCode,
   taskGraphContext: taskGraphContextOf,
   onStateTargetChanged: id => workspaceRuntime.publishSessionView(id), onSeparationChanged: id => chatBroadcast(id, { type: 'task_separation_updated' }),
   onAttributionChanged: (id, detail) => chatBroadcast(id, {
@@ -1912,22 +1870,10 @@ sessionWorkHost = createProductionWorkHost({ replay: chatReplay,
   finishProviderAttempt: (attempt, facts) => providerAttemptRuntime.finishAttempt(attempt, facts),
   releaseProviderProducers: (sessionId, reason) => providerAttemptRuntime.forceReleaseProducers(sessionId, reason),
   stopBackgroundForInsert: sessionId => backgroundTaskRuntime.stopForInsert(sessionId), appendMessage: appendChatMessage,
-  onTerminalWork: (sessionId, completion) => {
-    workspaceAdmission?.settled(sessionId, completion);
-    Promise.resolve(sessionHibernationRuntime?.touchTerminal(sessionId, completion)).catch(error => {
-      logger.warn('session_hibernation_terminal_touch_failed', {
-        sessionId,
-        code: /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(String(error?.code || ''))
-          ? error.code : 'persistence_failed',
-      });
-    });
-  },
-  cancelPreparation(sessionId, reason) {
-    const preparation = chatTurnPreparationRuntime.snapshot(sessionId);
-    if (preparation.phase === 'preparing' && preparation.turnId) {
-      chatTurnPreparationRuntime.abortPreparation(sessionId, preparation.turnId, reason);
-    }
-  },
+  ...getNative().hostSessionWorkCallbacks({
+    getAdmission: () => workspaceAdmission, getHibernation: () => sessionHibernationRuntime,
+    preparation: chatTurnPreparationRuntime, logger,
+  }),
   log: logger,
 }, userInputSignalHost);
 
@@ -1997,23 +1943,10 @@ workspaceAdmission = require('./src/native/binding').workspaceAdmission.createWo
   pendingInput: id => userInputSignalHost.pending(id), pendingInputAsync: id => userInputSignalHost.pendingAsync(id), snapshotTaskHistory,
   budgets: { executionLimit: Number(process.env.MULTICC_WORKSPACE_RUN_LIMIT || 64), residentLimit: Number(process.env.MULTICC_WORKSPACE_RESIDENT_LIMIT || 128), restoreLimit: Number(process.env.MULTICC_WORKSPACE_RESTORE_LIMIT || 2), staleUncertainMs: Number(process.env.MULTICC_WORKSPACE_STALE_UNCERTAIN_MS || 300000), stuckBlockedMs: Number(process.env.MULTICC_WORKSPACE_STUCK_BLOCKED_MS || 1800000), stuckSilenceMs: Number(process.env.MULTICC_WORKSPACE_STUCK_SILENCE_MS || 600000) },
   log: (event, data) => logger.warn(event, data),
-  // P4 交付蒸馏：merge 回执 published 后把交付记录写进任务级记忆。
-  onIntegrationPublished: ({ sessionId, taskId, baseRef, operationId }) => {
-    if (!sessionId || !taskId) return;
-    taskMemoryDistiller.record({
-      dirId: persistedSessions.get(sessionId)?.dirId, taskId,
-      text: `交付记录：代码已合入 ${baseRef}（${String(operationId).slice(0, 24)}）`,
-      tag: '交付',
-    });
-    // Auto-reclaim the task worktree once its delivery is merged (opt-out).
-    // Best-effort: a running task or failed removal keeps the worktree for
-    // the manual one-click action.
-    if (process.env.MULTICC_TASK_WORKTREE_AUTOCLEANUP !== '0' && taskBoardRuntime?.taskWorktree?.cleanupWorktree) {
-      require('./src/native/binding').taskWorktree.cleanupAfterPublication({ repoActor: defaultRepoActor, dirPath: directories.get(persistedSessions.get(sessionId)?.dirId)?.path, taskId, cleanup: taskBoardRuntime.taskWorktree.cleanupWorktree })
-        .then(result => { if (result?.removed) logger.info('task_worktree_autocleanup', { taskId }); })
-        .catch(error => logger.warn('task_worktree_autocleanup_failed', { taskId, code: error?.code || 'failed' }));
-    }
-  },
+  onIntegrationPublished: getNative().hostTaskPublication({
+    records: persistedSessions, directories, distiller: taskMemoryDistiller, env: process.env, repoActor: defaultRepoActor,
+    getTaskBoard: () => taskBoardRuntime, getTaskWorktree: () => nativeBinding.taskWorktree, logger,
+  }),
 });
 
 const airSync = require('./src/native/binding').airRoutes.mountAirRoutes(app, {
@@ -2179,9 +2112,10 @@ orchestrationRuntime = createOrchestrationRuntime({
   onRemoteDispatchSettled: getNative().hostRemoteDispatchReceipt(notifyRemoteEvent),
   onRecoverRemoteDispatch: op => routerToolHost.recoverRemoteDispatch(op),
   // Check task-bound workspace locks before claiming delivery.
-  isDeliveryLocked: sid => !!persistedSessions.get(sid)?.taskBoundTaskId
-    && !!sessionHibernationRuntime?.isLocked?.(taskShellHost.workspaceGroup(sid)),
-  beforeDeliver: async descriptor => { await chatTurnEngine.prepareQueuedTurn(descriptor); return workspaceAdmission.beforeDeliver(descriptor); },
+  ...getNative().hostDeliveryPreparation({
+    records: persistedSessions, taskShell: taskShellHost, chatTurn: chatTurnEngine,
+    getHibernation: () => sessionHibernationRuntime, getAdmission: () => workspaceAdmission,
+  }),
   getSessionRecoveryState: id => sessionWorkHost.recoveryState(id), getSessionRecoveryFacts: id => sessionWorkHost.recoveryFacts(id),
   getSessionRecoveryStateAsync: id => sessionWorkHost.recoveryStateAsync(id), ensureSessionWorkState: id => userInputSignalHost.pendingAsync(id), rustQuestionOwner: true,
   onSchedulerEvent: getNative().hostSchedulerEvents({
