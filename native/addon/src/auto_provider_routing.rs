@@ -65,6 +65,56 @@ pub fn auto_provider_routing_defaults() -> Result<String> {
     ))
 }
 
+/// 构造 Aux 辅助模型语义评估所需的 Prompt（并返回极短寒暄是否应本地短路）。
+#[napi]
+pub fn smart_routing_build_aux_prompt(env: Env, request: Unknown<'_>) -> Result<String> {
+    let request = data(env, request)?;
+    let input = multicc_core::smart_routing::TaskEvalInput {
+        text: request
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        context_tokens: request
+            .get("contextTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        has_images: request.get("hasImages") == Some(&Value::Bool(true)),
+        attachment_count: request
+            .get("attachmentCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        previous_failed: request.get("previousFailed") == Some(&Value::Bool(true)),
+        turn_count: request
+            .get("turnCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        external_verdict: None,
+    };
+    let short_circuit = multicc_core::smart_routing::should_short_circuit_aux(&input);
+    let (system_prompt, prompt) = if short_circuit {
+        (String::new(), String::new())
+    } else {
+        multicc_core::smart_routing::build_aux_eval_prompt(&input)
+    };
+    serde_json::to_string(&serde_json::json!({
+        "shortCircuit": short_circuit,
+        "systemPrompt": system_prompt,
+        "prompt": prompt,
+    }))
+    .map_err(|error| reason(error.to_string()))
+}
+
+/// 严格解析 Aux 辅助模型返回的语义评估 JSON；失败时返回带降级码的 fallback verdict。
+#[napi]
+pub fn smart_routing_parse_aux_verdict(raw: String, latency_ms: Option<f64>) -> Result<String> {
+    let verdict = match multicc_core::smart_routing::parse_aux_eval_response(&raw, latency_ms) {
+        Ok(v) => v,
+        Err(code) => multicc_core::smart_routing::aux_fallback_verdict(code, latency_ms),
+    };
+    serde_json::to_string(&verdict).map_err(|error| reason(error.to_string()))
+}
+
 /// One process-wide verdict store. The caller owns it (one per runtime) and
 /// passes the clock, so the kernel never reads time itself.
 #[napi]

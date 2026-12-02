@@ -38,6 +38,7 @@ pub mod express;
 pub mod external_workspaces;
 pub mod file_transfer;
 pub mod global_auto_provider;
+pub mod smart_eval;
 mod host_battery;
 pub mod host_ops_routes;
 mod host_power;
@@ -1550,6 +1551,7 @@ pub async fn handle(
             let full = ctx.original_url.contains("models=1") || ctx.original_url.contains("full=1");
             let mut payload = crate::intelligence_catalog_update::status_payload(full);
             payload["taskEvalRules"] = crate::task_eval_rules_update::status_payload();
+            payload["auxStatus"] = aux_transport::status_summary(&app.data_root);
             return express::json(&ctx, 200, &payload, &[]);
         }
         Route::IntelligenceCatalogRefreshPost => {
@@ -1558,11 +1560,17 @@ pub async fn handle(
                 crate::task_eval_rules_update::refresh_now(&app),
             );
             payload["taskEvalRules"] = rules_payload;
+            payload["auxStatus"] = aux_transport::status_summary(&app.data_root);
             return express::json(&ctx, status, &payload, &[]);
         }
         Route::IntelligenceCatalogOverridesPut => {
             let (status, payload) =
                 crate::intelligence_catalog_update::save_overrides_request(&app, &body);
+            return express::json(&ctx, status, &payload, &[]);
+        }
+        Route::GlobalAutoProviderPreviewPost => {
+            let (status, payload) =
+                global_auto_provider::preview_async(&app.data_root, &app.home_dir, &body).await;
             return express::json(&ctx, status, &payload, &[]);
         }
         _ => {}
@@ -1616,7 +1624,6 @@ pub async fn handle(
             Route::PresetsMerge => run_config_presets::merge(root, &body),
             Route::GlobalAutoProviderGet => global_auto_provider::get(root),
             Route::GlobalAutoProviderPut => global_auto_provider::put(root, &body),
-            Route::GlobalAutoProviderPreviewPost => global_auto_provider::preview(root, &body),
             Route::UploadStats => uploads::stats(),
             Route::UploadCleanup => uploads::cleanup(),
             _ => unreachable!("answered above"),

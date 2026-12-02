@@ -320,7 +320,7 @@ async fn deliver_reserved(app: &Arc<App>, reserved: Value) -> Result<Value, Stri
         return Err(refusal("chat_route_unavailable", 409));
     }
     if receipt["payload"]["intent"] != "cancel" {
-        Provider::load(&app.data_root, &current.stored.record).await?;
+        Provider::load(&app.data_root, &app.home_dir, &current.stored.record).await?;
     }
     if receipt["payload"]["intent"] == "cancel" {
         if current.active.as_ref().map(|turn| turn.id.as_str())

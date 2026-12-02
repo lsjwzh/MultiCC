@@ -207,6 +207,7 @@ struct Preset {
     pick: String,
     tiering: String,
     smart_preference: String,
+    evaluator: String,
     allow_auto_effort: bool,
     prefer_max_quota: bool,
     reeval_interval_ms: Option<i64>,
@@ -266,6 +267,15 @@ impl Preset {
             Some("quota_saver") => "quota_saver".to_owned(),
             _ => "balanced".to_owned(),
         };
+        let evaluator = match object
+            .get("evaluator")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            Some("local") => "local".to_owned(),
+            Some("jev") => "jev".to_owned(),
+            _ => "aux".to_owned(),
+        };
         let allow_auto_effort = object
             .get("allowAutoEffort")
             .and_then(Value::as_bool)
@@ -316,6 +326,7 @@ impl Preset {
             pick,
             tiering,
             smart_preference,
+            evaluator,
             allow_auto_effort,
             prefer_max_quota,
             reeval_interval_ms,
@@ -340,6 +351,9 @@ impl Preset {
                 "smartPreference".into(),
                 Value::String(self.smart_preference.clone()),
             );
+        }
+        if self.evaluator != "aux" {
+            object.insert("evaluator".into(), Value::String(self.evaluator.clone()));
         }
         if !self.allow_auto_effort {
             object.insert("allowAutoEffort".into(), Value::Bool(false));

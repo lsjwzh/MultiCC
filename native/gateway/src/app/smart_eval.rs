@@ -1,0 +1,133 @@
+//! 网关侧 Aux 辅助模型语义任务评估器（默认主源，失败/超时/未配置时返回降级标记，
+//! 由 `multicc_core::smart_routing::evaluate_task` 无缝回退到本地多语言规则引擎）。
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Mutex, OnceLock},
+    time::Instant,
+};
+
+use multicc_core::{
+    auth_runtime, auto_provider_routing,
+    smart_routing::{self, ExternalVerdict, TaskEvalInput},
+};
+use serde_json::Value;
+
+use super::aux_transport;
+
+const CACHE_TTL_MS: f64 = 10.0 * 60_000.0;
+const CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Clone)]
+struct CachedVerdict {
+    stored_at_ms: f64,
+    verdict: ExternalVerdict,
+}
+
+static EVAL_CACHE: OnceLock<Mutex<BTreeMap<String, CachedVerdict>>> = OnceLock::new();
+
+fn cache_lock() -> &'static Mutex<BTreeMap<String, CachedVerdict>> {
+    EVAL_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn cache_key(session_id: Option<&str>, text: &str) -> String {
+    let hash = auto_provider_routing::text_hash(Some(&Value::String(text.to_string())));
+    match session_id.filter(|s| !s.is_empty()) {
+        Some(sid) => format!("{sid}:{hash}"),
+        None => format!("_preview_:{hash}"),
+    }
+}
+
+fn get_cached(key: &str, now_ms: f64) -> Option<ExternalVerdict> {
+    let mut map = cache_lock().lock().ok()?;
+    let entry = map.get(key)?;
+    if now_ms - entry.stored_at_ms > CACHE_TTL_MS {
+        map.remove(key);
+        return None;
+    }
+    Some(entry.verdict.clone())
+}
+
+fn put_cached(key: String, now_ms: f64, verdict: ExternalVerdict) {
+    let Ok(mut map) = cache_lock().lock() else {
+        return;
+    };
+    if map.len() >= CACHE_MAX_ENTRIES {
+        // 清理过期项，若仍超限则淘汰最早的一条
+        map.retain(|_, v| now_ms - v.stored_at_ms <= CACHE_TTL_MS);
+        if map.len() >= CACHE_MAX_ENTRIES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by(|a, b| {
+                    a.1.stored_at_ms
+                        .partial_cmp(&b.1.stored_at_ms)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+    }
+    map.insert(
+        key,
+        CachedVerdict {
+            stored_at_ms: now_ms,
+            verdict,
+        },
+    );
+}
+
+/// 异步调用 Aux 辅助模型对当前任务进行语义评估。
+///
+/// - 当 `evaluator == "local"` 时直接返回 `None`（纯本地规则引擎）；
+/// - 当 `evaluator == "aux"`（默认）时：
+///   1. 极短纯寒暄/空文本本地短路，返回 `None`；
+///   2. 命中进程缓存（10 分钟）直接返回；
+///   3. 否则在 `timeout_ms`（默认 2500ms）内直调 Aux 辅助模型并严格解析 JSON；
+///   4. 未配置、超时、请求失败或解析失败时返回 `aux_fallback_verdict`，让调用方无缝回退到本地规则引擎。
+pub async fn evaluate_for_smart(
+    root: &Path,
+    home: &Path,
+    session_id: Option<&str>,
+    input: &TaskEvalInput,
+    evaluator: &str,
+    timeout_ms: u64,
+) -> Option<ExternalVerdict> {
+    if !evaluator.eq_ignore_ascii_case("aux") {
+        return None;
+    }
+    if smart_routing::should_short_circuit_aux(input) {
+        return None;
+    }
+
+    let now_ms = auth_runtime::now_ms();
+    let key = cache_key(session_id, &input.text);
+    if let Some(hit) = get_cached(&key, now_ms) {
+        return Some(hit);
+    }
+
+    let (system_prompt, user_prompt) = smart_routing::build_aux_eval_prompt(input);
+    let started = Instant::now();
+    let reply = aux_transport::execute_quick(
+        root.to_path_buf(),
+        home.to_path_buf(),
+        system_prompt,
+        user_prompt,
+        timeout_ms,
+        256,
+    )
+    .await;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    match reply {
+        Ok(raw) => match smart_routing::parse_aux_eval_response(&raw, Some(elapsed_ms)) {
+            Ok(verdict) => {
+                put_cached(key, now_ms, verdict.clone());
+                Some(verdict)
+            }
+            Err(code) => Some(smart_routing::aux_fallback_verdict(code, Some(elapsed_ms))),
+        },
+        Err(code) => Some(smart_routing::aux_fallback_verdict(code, Some(elapsed_ms))),
+    }
+}

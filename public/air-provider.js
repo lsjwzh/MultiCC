@@ -906,16 +906,17 @@
 
     const grid = make('div', null, 'air-global-auto-grid');
 
-    const strategyLabel = make('label');
-    strategyLabel.append(make('span', '切换模式'));
-    const strategySelect = make('select');
-    strategySelect.id = 'air-global-auto-strategy';
-    const optSmart = make('option', '智能切换（智能水平表 + 任务难度 + 额度）');
-    optSmart.value = 'smart';
-    const optSeq = make('option', '顺序切换（按顺序依次回退 · 预留）');
-    optSeq.value = 'sequential';
-    strategySelect.append(optSmart, optSeq);
-    strategyLabel.append(strategySelect);
+    const evalLabel = make('label');
+    evalLabel.append(make('span', '任务判定引擎'));
+    const evalSelect = make('select');
+    evalSelect.id = 'air-global-auto-evaluator';
+    for (const [val, label] of [
+      ['aux', 'Aux 辅助模型（默认，失败自动回退本地多语言规则）'],
+      ['local', '仅本地多语言规则（零延迟，不调用 Aux）'],
+    ]) {
+      const opt = make('option', label); opt.value = val; evalSelect.append(opt);
+    }
+    evalLabel.append(evalSelect);
 
     const prefLabel = make('label');
     prefLabel.append(make('span', '智能偏好'));
@@ -964,7 +965,7 @@
 
     scopeSelect.onchange = () => { presetLabel.hidden = scopeSelect.value !== 'preset'; };
 
-    grid.append(strategyLabel, prefLabel, reevalLabel, scopeLabel, presetLabel);
+    grid.append(evalLabel, prefLabel, reevalLabel, scopeLabel, presetLabel);
 
     const flags = make('div', null, 'air-global-auto-flags');
     const makeFlag = (id, text, checked) => {
@@ -1005,7 +1006,7 @@
     return section;
   }
 
-  function paintIntelligenceMeta(info, effectiveCount, rulesInfo) {
+  function paintIntelligenceMeta(info, effectiveCount, rulesInfo, auxStatus) {
     const node = el('air-global-auto-meta');
     if (!node) return;
     if (!info || info.ok === false) {
@@ -1019,8 +1020,14 @@
     const rulesPart = rules && rules.revision
       ? ` · 多语言规则 rev.${rules.revision}（${(rules.languages || []).length} 语种）`
       : '';
+    const aux = auxStatus || info.auxStatus;
+    const auxPart = aux
+      ? (aux.configured
+        ? ` · Aux 已就绪${aux.model ? `（${aux.model}）` : ''}`
+        : ' · Aux 未配置（将自动由本地规则兜底）')
+      : '';
     const poolPart = typeof effectiveCount === 'number' ? ` · 当前可用候选 ${effectiveCount} 条` : '';
-    node.textContent = `智能水平表 rev.${info.revision || 1}（${info.modelCount || 0} 个模型 · ${sourceName}）${rulesPart}${poolPart}`;
+    node.textContent = `智能水平表 rev.${info.revision || 1}（${info.modelCount || 0} 个模型 · ${sourceName}）${rulesPart}${auxPart}${poolPart}`;
   }
 
   function paintGlobalAuto(payload) {
@@ -1030,7 +1037,7 @@
     const setChecked = (id, v) => { const n = el(id); if (n) n.checked = !!v; };
     const setVal = (id, v) => { const n = el(id); if (n) n.value = v; };
     setChecked('air-global-auto-enabled', cfg.enabled);
-    setVal('air-global-auto-strategy', cfg.strategy || 'smart');
+    setVal('air-global-auto-evaluator', cfg.smart?.evaluator === 'local' ? 'local' : 'aux');
     setVal('air-global-auto-preference', cfg.smart?.preference || 'balanced');
     setVal('air-global-auto-reeval', String(cfg.smart?.reevalIntervalMs ?? (24 * 60 * 60 * 1000)));
     setVal('air-global-auto-scope', cfg.scope || 'all_available');
@@ -1053,7 +1060,7 @@
       }
       presetSel.value = cfg.presetId || '';
     }
-    paintIntelligenceMeta(payload.intelligenceCatalog, payload.effectiveCandidates, payload.taskEvalRules);
+    paintIntelligenceMeta(payload.intelligenceCatalog, payload.effectiveCandidates, payload.taskEvalRules, payload.auxStatus);
   }
 
   function readGlobalAutoForm() {
@@ -1061,12 +1068,14 @@
     return {
       version: 1,
       enabled: !!el('air-global-auto-enabled')?.checked,
-      strategy: el('air-global-auto-strategy')?.value || 'smart',
+      strategy: 'smart',
       scope,
       presetId: scope === 'preset' ? (el('air-global-auto-preset')?.value || null) : null,
       allowCrossCli: el('air-global-auto-cross-cli')?.checked !== false,
       allowCrossTrust: !!el('air-global-auto-cross-trust')?.checked,
       smart: {
+        evaluator: el('air-global-auto-evaluator')?.value === 'local' ? 'local' : 'aux',
+        auxTimeoutMs: globalAutoState?.smart?.auxTimeoutMs || 2500,
         preference: el('air-global-auto-preference')?.value || 'balanced',
         allowAutoEffort: el('air-global-auto-effort')?.checked !== false,
         preferMaxQuota: true,
@@ -1131,7 +1140,27 @@
         text: text || '帮我重构核心路由状态机并排查并发边界 case',
         config: readGlobalAutoForm(),
       }, 'POST');
-      if (out) out.textContent = res.reasonSummary || '试算完成';
+      if (out) {
+        const d = res.demand || {};
+        let prefix = '';
+        if (d.source === 'aux') {
+          const ms = Number.isFinite(Number(d.latencyMs)) ? ` · ${Math.round(Number(d.latencyMs))}ms` : '';
+          const why = d.reason ? `（${d.reason}）` : '';
+          prefix = `【Aux 语义判定${ms}${why}】`;
+        } else if (d.source === 'local_fallback') {
+          const reasonMap = {
+            aux_unconfigured: 'Aux 未配置',
+            aux_timeout: 'Aux 超时',
+            aux_provider_unavailable: 'Aux Provider 不可用',
+            aux_request_failed: 'Aux 调用失败',
+          };
+          const why = reasonMap[d.fallbackReason] || d.fallbackReason || 'Aux 不可用';
+          prefix = `【本地规则兜底 · ${why}】`;
+        } else {
+          prefix = '【本地多语言规则】';
+        }
+        out.textContent = `${prefix}${res.reasonSummary || '试算完成'}`;
+      }
     } catch (error) {
       if (out) out.textContent = `试算失败：${error.message}`;
     } finally {
