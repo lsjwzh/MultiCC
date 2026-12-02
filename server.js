@@ -2348,14 +2348,13 @@ require('./src/native/binding').signalPorts.eventsHost.createEventsRuntime({
 }).mount(app);
 const teardownTriggers = triggerRuntime.teardownSession;
 
-const ensureFirstRunDirectory = async () =>
-  getNative().ensureFirstRunDirectory(_state, directories, directoryModule, MULTICC_PATHS, logger);
-const startupRepoReady = Promise.resolve().then(providers.migrateLegacyProviderProtocols).then(() => sessionHibernationRuntime.reconcileStartup(workspaceStartupProgress)).then(ensureFirstRunDirectory).then(initWorktrees)
-  .catch(error => console.error('[multicc] async repo startup failed:', error.message))
-  .then(() => commanderStartup.migrate(directories, taskShellHost, logger))
-  .catch(error => commanderStartup.fail(directories, logger, error))
-  .then(() => recoverTmuxSessions())
-  .catch(error => console.error('[multicc] async tmux recovery failed:', error.message));
+const startupRepoReady = getNative().hostStartupRepositories({
+  console, migrateProviderProtocols: providers.migrateLegacyProviderProtocols, initWorktrees, recoverTmuxSessions,
+  reconcileWorkspaces: () => sessionHibernationRuntime.reconcileStartup(workspaceStartupProgress),
+  ensureFirstDirectory: () => getNative().ensureFirstRunDirectory(_state, directories, directoryModule, MULTICC_PATHS, logger),
+  migrateCommander: () => commanderStartup.migrate(directories, taskShellHost, logger),
+  commanderFailure: error => commanderStartup.fail(directories, logger, error),
+});
 
 // Scheduled tasks (定时任务): every rule owns one fixed Air task and enters it through the
 // task-shell receipt protocol, complementing the lower-level per-session triggers.
@@ -2416,115 +2415,46 @@ const { shutdownCoordinator, trackServiceTimer, gracefulShutdown } = createHostL
   qwenAudioSupervisor,
   sessionHibernationRuntime,
 });
-shutdownCoordinator.onClose(() => turnLedgerRuntime.stop());
-shutdownCoordinator.onClose(async () => { await workspaceRuntime.close(); taskShellHost.close(); workspaceAdmission.close(); }); shutdownCoordinator.onClose(() => codexProxyMounts.codex?.close?.()); shutdownCoordinator.onClose(async () => { await providerLimitCache.close(); providerQuotaHistory.close(); }); shutdownCoordinator.onClose(() => unattendedHost.shutdown());
+getNative().hostRegisterShutdownHooks({
+  shutdownCoordinator, turnLedger: turnLedgerRuntime, workspace: workspaceRuntime, taskShell: taskShellHost,
+  admission: workspaceAdmission, codexProxyMounts, limitCache: providerLimitCache, quotaHistory: providerQuotaHistory,
+  unattended: unattendedHost,
+});
 // Terminal error handler: redacts next(err)/asyncHandler failures so clients cannot
 // fingerprint the filesystem. Registered LAST so everything falls here.
 app.use(safeErrorHandler(logger));
 
-(async () => {
-  shutdownCoordinator.onClose(await watchEffortCatalog(MULTICC_PATHS.cliEffortCatalogFile));
-  await providerLimitCache.ready();
-  await startupRepoReady;
-  await turnLedgerRuntime.ready;
-  for (const id of persistedSessions.keys()) await userInputSignalHost.pendingAsync(id);
-  workspaceAdmission.initialize();
-  await orchestrationRuntime.start();
-  // Replay restart-settled turns once (watchdog/startup recovery may have written E+cancelledAt
-  // before the supervisor was ready), so a live session is never left input-locked.
-  const reconciled = await unattendedHost.reconcileStartup().catch(error => {
-    logger.warn('unattended_startup_reconcile_failed', { error: error?.message || String(error || '') });
-    return null;
-  });
-  if (reconciled?.failedIds?.length) {
-    logger.warn('unattended_startup_reconcile_partial', {
-      failed: reconciled.failedIds.length, sessionIds: reconciled.failedIds,
-    });
-  }
-  workspaceRuntime.hydrateQueueStatuses(await orchestrationRuntime.sessionScheduler.queueSummaries([...persistedSessions.keys()]));
-  const gatewayChildMode = gatewayChild.isGatewayChild(process.env);
-  if (!gatewayChildMode && networkPolicy.development) {
-    try {
-      const requestedPort = PORT;
-      PORT = await selectListenPort(networkPolicy);
-      if (PORT !== requestedPort) {
-        logger.warn('development_port_fallback', { requestedPort, selectedPort: PORT, host: BIND_HOST });
-      }
-    } catch (err) {
-      logger.error('listen_failed', { host: BIND_HOST, port: PORT, error: err.message });
-      process.exit(1);
-    }
-  }
-  // The gateway adapter owns this behavior; this is only the wiring. Hidden
-  // behind the front door we must not bind the public port: the Rust gateway
-  // owns it and forwards one PROXY v1 line per connection to the loopback port.
-  if (!gatewayChildMode) {
-    server.once('error', err => {
-      logger.error('listen_failed', { host: BIND_HOST, port: PORT, error: err.message, code: err.code });
-      process.exit(1);
-    });
-    server.listen(PORT, BIND_HOST, onListening);
-  } else {
-    gatewayChild.listenBehindGateway(server, { port: gatewayChild.internalPort(process.env), logger, onListening });
-  }
-  function onListening() {
-    logger.info('server_listening', { host: BIND_HOST, port: PORT, remote: !networkPolicy.allowRemote ? false : true, development: networkPolicy.development });
-    void lanDiscovery.reconcile();
-    console.log(`\n  MultiCC is running at http://${BIND_HOST.includes(':') ? `[${BIND_HOST}]` : BIND_HOST}:${PORT}\n`);
-    console.log(`  Manage sessions at http://${BIND_HOST.includes(':') ? `[${BIND_HOST}]` : BIND_HOST}:${PORT}/manage\n`);
-    console.log(`  Use Tailscale / ngrok for HTTPS access from external devices.\n`);
-    seedTokenUsageFromHistory();
-    void backfillReportedModels().catch(error => logger.warn('reported_model_backfill_failed', { error: error.message }));                       // recover runtime model for pre-upgrade sessions
-    skillSyncRuntime.start();
-    triggerRuntime.start(); eventsHost.start();
-    sessionHibernationRuntime.start();
-    const sweepExpiredTasks = () => taskBoardRuntime.sweepExpiredTasks()
-      .catch(error => logger.warn('task_history_retention_failed', { error: error.message }));
-    void sweepExpiredTasks();
-    trackServiceTimer(setInterval(sweepExpiredTasks, 24 * 60 * 60 * 1000));
-    worktreeOrphanScanner = require('./src/native/binding').createWorktreeOrphanScanner({
+const onListening = getNative().hostServerListening({
+  logger, console, bindHost: BIND_HOST, getPort: () => PORT, networkPolicy, environment: process.env, lanDiscovery,
+  seedTokenUsage: seedTokenUsageFromHistory, backfillReportedModels, skillSync: skillSyncRuntime,
+  triggers: triggerRuntime, events: eventsHost, hibernation: sessionHibernationRuntime, taskBoard: taskBoardRuntime,
+  startOrphanScanner: () => {
+    worktreeOrphanScanner = nativeBinding.createWorktreeOrphanScanner({
       records: persistedSessions, directories, repoActor: defaultRepoActor, logger,
       deleteOrphans: process.env.MULTICC_WORKTREE_ORPHAN_DELETE === '1',
       listTaskWorktreePaths: () => Object.values(taskBoardRuntime?.getBoard?.()?.tasks || {}).map(task => task?.worktreePath),
     });
     worktreeOrphanScanner.start();
-    try { voiceHost.prepareBoot(); } catch (err) { logger.warn('voice_boot_prepare_failed', { error: err.message }); }
-    qwenAudioSupervisor.reconcileAll().catch(err => logger.warn('voice_reconcile_failed', { error: err && err.message }));
-    // Resident children are a machine-wide process budget, not a per-directory one.
-    const residentPool = require('./src/native/binding').residentPool.createResidentPoolComposition({ chatStream, backgroundTaskRuntime, sessionWorkHost, logger, getWorkspaceAdmission: () => workspaceAdmission }); trackServiceTimer(setInterval(() => residentPool.sweep(), residentPool.policy().sweepMs));
-    trackServiceTimer(setTimeout(() => scanAndReclassify(), 6000));
-    trackServiceTimer(setInterval(() => scanAndReclassify(), SCAN_INTERVAL_MS));
-    trackServiceTimer(setInterval(() => processingWatchdog.sweep()
-      .catch(error => logger.warn('processing_watchdog_sweep_failed', { error: error.message })), PROCESS_WATCHDOG_INTERVAL_MS));
-    trackServiceTimer(setInterval(() => stalledTurnRecovery.sweep()
-      .catch(error => logger.warn('stalled_turn_recovery_sweep_failed', { error: error.message })), Number(process.env.MULTICC_STALLED_INTERVAL_MS || STALLED_RECOVERY_INTERVAL_MS)));
-    trackServiceTimer(setInterval(() => providerLogWatchdog.sweep()
-      .catch(error => logger.warn('provider_log_watchdog_sweep_failed', { error: error.message })), providerLogWatchdog.PROVIDER_LOG_WATCHDOG_INTERVAL_MS));
-    logHousekeeping.runOnce().catch(err => logger.warn('log_housekeeping_failed', { error: err.message }));
-    trackServiceTimer(setInterval(() => logHousekeeping.runOnce().catch(err => logger.warn('log_housekeeping_failed', { error: err.message })), LOG_HOUSEKEEPING_INTERVAL_MS));
-    const cleanupArtifacts = async () => {
-      try { return await artifacts.cleanupAsync(undefined, await docsRegistry.listPermanentArtifactIdsAsync()); }
-      catch { logger.warn('artifact_cleanup_pin_read_failed'); return 0; }
-    };
-    void cleanupArtifacts();
-    trackServiceTimer(setInterval(cleanupArtifacts, 6 * 3600 * 1000));
-    if (!gatewayChildMode) {
-      const retention = new (getNative().AssistSnapshotRetention)(MULTICC_PATHS.assistDir);
-      shutdownCoordinator.onClose(() => retention.stop());
-    }
-    const { startRuntimeHomesJanitor, DEFAULT_RUNTIME_HOME_TTL_DAYS } = require('./src/native/binding');
-    startRuntimeHomesJanitor({ ttlDays: Number(process.env.MULTICC_RUNTIME_HOME_TTL_DAYS || DEFAULT_RUNTIME_HOME_TTL_DAYS), trackTimer: trackServiceTimer, log: (message) => logger.info('runtime_home_cleanup', { message }) });
-    // Keep the official OAuth credential alive. The check is a credential read;
-    // it only runs the CLI once the expiry is close, so the router never has to
-    // report "run `claude` once to refresh the Keychain" to a user. Boot counts
-    // as a check because a machine that was asleep wakes up with a stale token.
-    claudeOAuthRefresh.check('boot').then(() => claudeOAuthSurface.afterRefresh('boot'));
-    trackServiceTimer(setInterval(() => claudeOAuthRefresh.check().then(() => claudeOAuthSurface.afterRefresh('periodic')), CLAUDE_OAUTH_CHECK_INTERVAL_MS));
-    // Same job for the shared default codex login (~/.codex/auth.json): keep
-    // the one-hour access token fresh so concurrent provider-less codex turns
-    // never race over the single-use refresh token.
-    codexOAuthRefresh.check('boot'); codexAccountRefresh.checkAll('boot').catch(err => logger.warn('codex_account_refresh_failed', { error: err.message })); // official-account codex credentials: same cadence, one refresher per logged-in account
-    trackServiceTimer(setInterval(() => codexOAuthRefresh.check(), CODEX_OAUTH_CHECK_INTERVAL_MS)); trackServiceTimer(setInterval(() => codexAccountRefresh.checkAll().catch(err => logger.warn('codex_account_refresh_failed', { error: err.message })), CODEX_OAUTH_CHECK_INTERVAL_MS)); // official-account codex credentials: same cadence, one refresher per logged-in account
-    serviceReady = true;
-  }
-})();
+  },
+  voiceHost, qwenAudio: qwenAudioSupervisor,
+  createResidentPool: () => nativeBinding.residentPool.createResidentPoolComposition({
+    chatStream, backgroundTaskRuntime, sessionWorkHost, logger, getWorkspaceAdmission: () => workspaceAdmission,
+  }),
+  scanAndReclassify, scanInterval: SCAN_INTERVAL_MS, processingWatchdog, processingInterval: PROCESS_WATCHDOG_INTERVAL_MS,
+  stalledTurnRecovery, stalledInterval: STALLED_RECOVERY_INTERVAL_MS, providerLogWatchdog,
+  logHousekeeping, logHousekeepingInterval: LOG_HOUSEKEEPING_INTERVAL_MS, artifacts, docsRegistry,
+  trackTimer: trackServiceTimer, setTimeout, setInterval, shutdownCoordinator,
+  createAssistRetention: () => new (getNative().AssistSnapshotRetention)(MULTICC_PATHS.assistDir),
+  startRuntimeHomesJanitor: nativeBinding.startRuntimeHomesJanitor, runtimeHomesDefaultTtl: nativeBinding.DEFAULT_RUNTIME_HOME_TTL_DAYS,
+  claudeRefresh: claudeOAuthRefresh, claudeSurface: claudeOAuthSurface, claudeRefreshInterval: CLAUDE_OAUTH_CHECK_INTERVAL_MS,
+  codexRefresh: codexOAuthRefresh, codexAccounts: codexAccountRefresh, codexRefreshInterval: CODEX_OAUTH_CHECK_INTERVAL_MS,
+  setServiceReady: ready => { serviceReady = ready; },
+});
+void getNative().hostStartService({
+  shutdownCoordinator, watchEffortCatalog, effortCatalogFile: MULTICC_PATHS.cliEffortCatalogFile,
+  limitCache: providerLimitCache, startupRepoReady, turnLedger: turnLedgerRuntime,
+  records: persistedSessions, userInput: userInputSignalHost, admission: workspaceAdmission,
+  orchestration: orchestrationRuntime, unattended: unattendedHost, workspace: workspaceRuntime,
+  gatewayChild, process, server, logger, networkPolicy, bindHost: BIND_HOST,
+  getPort: () => PORT, setPort: port => { PORT = port; }, selectListenPort, onListening,
+});

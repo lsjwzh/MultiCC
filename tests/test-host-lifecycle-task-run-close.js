@@ -5,6 +5,24 @@ const test = require('node:test');
 const { createHostLifecycle } = require('../src/native/binding').lifecycle;
 const { isResidentSession } = require('../src/native/binding').cliCapability;
 
+test('startup registers independent shutdown hooks and awaits workspace and quota owners in order', async () => {
+  const { hostRegisterShutdownHooks } = require('../src/native/binding').getNative();
+  const calls = [], hooks = [];
+  const note = name => () => calls.push(name);
+  hostRegisterShutdownHooks({
+    shutdownCoordinator: { onClose: hook => hooks.push(hook) },
+    turnLedger: { stop: note('ledger') },
+    workspace: { async close() { calls.push('workspace'); } },
+    taskShell: { close: note('shell') }, admission: { close: note('admission') },
+    codexProxyMounts: { codex: { close: note('codex') } },
+    limitCache: { async close() { calls.push('limits'); } }, quotaHistory: { close: note('quota') },
+    unattended: { shutdown: note('unattended') },
+  });
+  assert.equal(hooks.length, 5);
+  for (const close of hooks) await close();
+  assert.deepEqual(calls, ['ledger', 'workspace', 'shell', 'admission', 'codex', 'limits', 'quota', 'unattended']);
+});
+
 function loadHostLifecycle() {
   let coordinator;
   let finished = false;

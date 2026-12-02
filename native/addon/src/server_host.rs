@@ -1,4 +1,5 @@
 //! Assembly for the Node compatibility server over its live process and SDK ports.
+mod startup;
 mod workflow;
 use crate::{host_methods::function, js_iteration::IteratorRecord, route_response::*};
 use napi_derive::napi;

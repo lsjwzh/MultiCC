@@ -196,12 +196,13 @@ test('queued stop waits for advertisement and a later reconcile rereads the bind
 test('server composition publishes after listen and shuts discovery down with the host', () => {
   const root = path.join(__dirname, '..');
   const serverSource = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
+  const startupSource = fs.readFileSync(path.join(root, 'native/addon/src/server_host/startup.rs'), 'utf8');
   const lifecycleSource = fs.readFileSync(path.join(root, 'native/addon/src/lifecycle/host.rs'), 'utf8');
-  const listenIndex = serverSource.indexOf('server.listen(PORT, BIND_HOST');
-  const publishIndex = serverSource.indexOf('void lanDiscovery.reconcile()', listenIndex);
 
   assert.match(serverSource, /createLanDiscoveryRuntime\(/);
-  assert.ok(listenIndex >= 0 && publishIndex > listenIndex, 'discovery must publish only after HTTP listen starts');
+  assert.match(serverSource, /const onListening = getNative\(\)\.hostServerListening/);
+  assert.match(startupSource, /c"listen",[\s\S]{0,100}on_listening/);
+  assert.match(startupSource, /owner_call\(p, c"lanDiscovery", c"reconcile", &\[\]\)/);
   assert.match(serverSource, /authSecurity\.setAccessToken\(token\);\s+void lanDiscovery\.reconcile\(\);/);
   assert.match(serverSource, /\n\s+lanDiscovery,\s*\n/);
   assert.match(lifecycleSource, /stop_best_effort\(s, c"lanDiscovery"\)/);

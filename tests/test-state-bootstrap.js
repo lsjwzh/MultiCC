@@ -284,14 +284,67 @@ test('production composition delegates state loading and removes legacy host hel
   assert.doesNotMatch(source, /function\s+migrateOldSchema\s*\(/);
   assert.doesNotMatch(source, /function\s+loadPersistedState\s*\(/);
   assert.doesNotMatch(source, /function\s+ensureUltracodeWorkers\s*\(/);
-  assert.match(source, /const ensureFirstRunDirectory\s*=\s*async/);
+  assert.match(source, /const startupRepoReady = getNative\(\)\.hostStartupRepositories/);
   assert.match(source, /getNative\(\)\.ensureFirstRunDirectory\(_state, directories, directoryModule, MULTICC_PATHS, logger\)/);
   const directoryHost = fs.readFileSync(path.join(__dirname, '..', 'native/addon/src/directory_host.rs'), 'utf8');
   assert.match(directoryHost, /"registerDefaultDirectory",[\s\S]{0,100}register_default\(s, a\[0\]\)/);
   assert.match(directoryHost, /if !host\(s, c"fsPort", c"exists", &\[path\]\)\?\.truthy\(\)\?\s*\{\s*host\(s, c"fsPort", c"mkdirp", &\[path\]\)/,
     'the default workspace must still be created when it does not exist');
-  assert.match(source, /then\(ensureFirstRunDirectory\)\.then\(initWorktrees\)/,
-    'readiness must create the default directory before worktrees are initialized');
+});
+
+test('startup repository sequence keeps directory initialization and recovery failure boundaries', async () => {
+  const { hostStartupRepositories } = require('../src/native/binding').getNative();
+  const calls = [];
+  let failReconcile = false;
+  const fixture = {
+    console: { error: (event, error) => calls.push([event, error]) },
+    migrateProviderProtocols: () => calls.push('provider'),
+    async reconcileWorkspaces() { calls.push('reconcile'); if (failReconcile) throw new Error('workspace'); },
+    ensureFirstDirectory: () => calls.push('directory'),
+    initWorktrees: () => calls.push('worktrees'),
+    async migrateCommander() { calls.push('commander'); throw new Error('command'); },
+    commanderFailure: error => calls.push(error.message),
+    recoverTmuxSessions: () => calls.push('tmux'),
+  };
+  await hostStartupRepositories(fixture);
+  assert.deepEqual(calls, ['provider', 'reconcile', 'directory', 'worktrees', 'commander', 'command', 'tmux']);
+  calls.length = 0;
+  failReconcile = true;
+  await hostStartupRepositories(fixture);
+  assert.deepEqual(calls, ['provider', 'reconcile', ['[multicc] async repo startup failed:', 'workspace'], 'commander', 'command', 'tmux']);
+});
+
+test('host opens the listener after readiness and hydrates queues even if unattended recovery fails', async () => {
+  const { hostStartService } = require('../src/native/binding').getNative();
+  const calls = [];
+  const note = value => () => calls.push(value);
+  const p = {
+    shutdownCoordinator: { onClose: note('close-watch') }, watchEffortCatalog: note('watch'),
+    limitCache: { ready: note('limits') }, startupRepoReady: Promise.resolve(), turnLedger: { ready: Promise.resolve() },
+    records: new Map([['a', {}], ['b', {}]]), userInput: { pendingAsync: async id => { calls.push(id); } },
+    admission: { initialize: note('admission') },
+    orchestration: { start: note('scheduler'), sessionScheduler: { queueSummaries: ids => { calls.push(ids); return ids; } } },
+    unattended: { async reconcileStartup() { throw new Error('restore'); } },
+    workspace: { hydrateQueueStatuses: ids => calls.push(['hydrate', ...ids]) },
+    gatewayChild: { isGatewayChild: () => false }, process: { env: {}, exit: () => assert.fail('unexpected exit') },
+    networkPolicy: { development: false }, bindHost: '127.0.0.1', getPort: () => 3000,
+    server: {
+      once: note('once'),
+      listen(port, host, ready) { calls.push([port, host]); ready(); },
+    },
+    logger: { warn: (event, value) => calls.push([event, value.error]) },
+    onListening: note('listening'),
+  };
+  await hostStartService(p);
+  assert.deepEqual(calls, [
+    'watch', 'close-watch', 'limits', 'a', 'b', 'admission', 'scheduler',
+    ['unattended_startup_reconcile_failed', 'restore'], ['a', 'b'], ['hydrate', 'a', 'b'],
+    'once', [3000, '127.0.0.1'], 'listening',
+  ]);
+  calls.length = 0;
+  p.limitCache.ready = async () => { throw new Error('quota cache failed'); };
+  await assert.rejects(hostStartService(p), /quota cache failed/);
+  assert.deepEqual(calls, ['watch', 'close-watch']);
 });
 
 // The complete pre-migration implementation remains an independent oracle.
