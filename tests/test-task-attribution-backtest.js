@@ -15,7 +15,7 @@ const {
   corpusFromAuxRuns,
   createFakeAuxModel,
   runHistoryBacktest,
-} = require('../src/classify/history-backtest');
+} = require('../src/native/binding').historyBacktest;
 const { loadCorpus } = require('../scripts/backtest-task-attribution');
 
 const history = [

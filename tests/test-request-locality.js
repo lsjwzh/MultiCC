@@ -138,11 +138,10 @@ test('locality checks stay limited to authentication and sensitive host controls
   assert.deepEqual(localityUsers, [
     'server.js',
     'src/native/binding.js',
-    'src/native/platform-ports.js',
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
   ]);
-  for (const file of ['host_bridge_ports/management.rs', 'host_bridge_ports/runtime.rs']) {
+  for (const file of ['host_bridge_ports/management.rs', 'host_bridge_ports/runtime.rs', 'host_bridge_ports/platform.rs']) {
     const owner = fs.readFileSync('native/addon/src/' + file, 'utf8');
     assert.match(owner, /isLocalRequest/);
   }

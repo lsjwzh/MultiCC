@@ -8,7 +8,7 @@ const crypto = require('node:crypto');
 const { EventEmitter, once } = require('node:events');
 const { createFrozenQuotaLoader, manifest } = require('./helpers/frozen-batch35-quota-loader');
 const native = require('../src/native/binding').getNative();
-const makePorts = require('../src/native/quota-ports');
+const makePorts = require('../src/native/binding').createQuotaPorts;
 const root = path.resolve(__dirname, '..');
 const NOW = 1798761600000;
 const SSR = 'rollingUsage:$R[2]={status:"ok",resetInSec:60,usagePercent:3},weeklyUsage:{status:"rate-limited",resetInSec:700,usagePercent:100},useBalance:!1';

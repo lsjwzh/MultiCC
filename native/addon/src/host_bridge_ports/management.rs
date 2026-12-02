@@ -283,7 +283,7 @@ pub(super) fn install<'a>(p: L<'a>, expose: L<'a>) -> Result<L<'a>> {
     let b = binding(p)?;
 
     expose_lazy(p, expose, "quotaSources", |p, _| {
-        let qp = require(p, "./quota-ports")?.call_plain(&[binding(p)?])?;
+        let qp = super::quota::build(p, binding(p)?)?;
         call(native(p)?, c"quotaSourcesApi", &[qp])
     })?;
 

@@ -2427,8 +2427,6 @@ exposeHostApi('createCronTasks', () => (options = {}) => {
 exposeHostApi('cronTasks', () => module.exports.createCronTasks());
 exposeHostApi('gitPush', () => getNative().directoryPushApi(module.exports.gitQueue.runGit));
 
-exposeHostApi('gitQueue', () => getNative().defaultGitQueue(module.exports.repoActor.defaultRepoActor));
-
 exposeHostApi('gitService', () => getNative().gitServiceApi(module.exports.repoActor.defaultRepoActor, process.execPath,
   callback => require('node:async_hooks').AsyncResource.bind(callback, 'MultiCCGitOperation')));
 
@@ -2947,7 +2945,7 @@ function exposeBundle(names, install) {
     enumerable: true, configurable: true, get() { load(); return module.exports[name]; },
   });
 }
-require('./platform-ports').installPlatformPorts(module.exports, exposeHostApi);
+exposeBundle(['priceTable', 'cliUpstreamVersion', 'egressFetch', 'codexOfficialOAuth', 'windowsStandaloneUpdate', 'serverRestart', 'updateRunner', 'shareRoutes', 'sessionGitHost', 'environmentDoctor', 'createQuotaPorts', 'workspaceInventory', 'historyBacktest', 'macosAgentBuild', 'hostBattery', 'iosOta', 'gitQueue', 'errorPresenter', 'uploadMiddleware'], (p, ex) => getNative().hostInstallPlatformPorts(p, ex));
 exposeBundle(['quotaSources', 'opsTerminal', 'macosPrivacy', 'developerTools', 'subagentDefaultsHost', 'providerForceDetach', 'providerReassign', 'providersHostRoutes', 'doctorTools', 'doctorLlmLoop', 'doctorService', 'taskRoutesHost', 'taskGraphRoutes', 'taskOrchestration', 'sessionQueries', 'unattendedHost', 'taskShellHost', 'taskGraphContext', 'taskLifecycleHost', 'detached', 'createSessionShareStore', 'share', 'claudeAccountsRefresh', 'officialCliLogin', 'claudeOAuthRoutes', 'cliAuthRoutes', 'accountRoutesHost', 'sessionGitRuntime', 'sessionRoutesHost', 'shareMachinesHost', 'officialAccountRoutes', 'accountCredentials', 'orchestrationRoutesHost', 'serverRestartRoute', 'updateRoute', 'authRuntime', 'skills', 'opencodeContext', 'chatHistoryRuntime', 'agentResources', 'vaultRoutesHost', 'sessionBundleRoutes', 'nativeSessionGuard', 'codexRolloutGuard', 'sessionLifecycle', 'sessionProfileRoutes', 'sessionCreateRoutes', 'balanceRoutesHost', 'quotaRoutesHost'], (p, ex) => getNative().hostInstallManagementPorts(p, ex));
 
 exposeHostApi('tokenUsage', () => getNative().tokenUsageApi({

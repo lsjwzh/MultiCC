@@ -177,7 +177,7 @@ test('Qoder 代理请求保留手动重定向和登录失效语义', async () =>
 
 test('余量和账户请求不能重新绕过统一网络入口', () => {
   const files = [
-    'src/native/quota-ports.js', 'native/addon/src/host_bridge_ports/management.rs',
+    'native/addon/src/host_bridge_ports/quota.rs', 'native/addon/src/host_bridge_ports/management.rs',
     'native/addon/src/quota_sources/codex.rs', 'native/addon/src/quota_sources/zen.rs',
     'native/addon/src/quota_sources/vendors/claude.rs', 'native/addon/src/quota_sources/vendors/qoder.rs',
     'native/addon/src/quota_sources/vendors/kimi.rs',
