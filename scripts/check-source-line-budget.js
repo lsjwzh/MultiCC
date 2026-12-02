@@ -106,11 +106,22 @@ const MIGRATION_DEBT = Object.freeze({
   // _agyQuota/_agyLoading/_agyInFlight/_agyDisposed/_agyErrorAt 状态与四处
   // refreshAgyQuota 接线（d47d18b8），实测 3032 行 / 122979 字节，按棘轮重新登记。
   // agy 这一格现在也归那笔 vendor-quota 集群，拆出去落回 <= 3000 就删掉这条。
+  // 2026-12-02 第四次越线：AGY 额度取数带上会话 accountId（6c56a4ba3，修跨账号误取），
+  // 实测 3094 行 / 125089 字节，按棘轮重新登记；拆分条件不变（vendor-quota 集群）。
   'app/lib/providers/chat_provider.dart': Object.freeze({
-    ceiling: 3032,
-    byteCeiling: 122978,
+    ceiling: 3094,
+    byteCeiling: 125089,
     target: 3000,
     reason: 'extract the vendor-quota cluster (the ark/kimi/qoder/agy fetchers, their in-flight and backoff state, and their *QuotaView getters) into its own collaborator to return under 3k',
+  }),
+  // public/air.js 2026-12-02 重新入列：worktree/Air「对齐最新」统一同步入口 +
+  // 「归档旧任务」收口到全局控制台（50d921881、917f64ada）把它抬过 3000，
+  // 实测 3004 行 / 167511 字节；该拆的仍是 renderDirectoryOverview 那份目录渲染。
+  'public/air.js': Object.freeze({
+    ceiling: 3004,
+    byteCeiling: 167511,
+    target: 3000,
+    reason: 'extract the directory overview rendering (renderDirectoryOverview and its cascade) into its own module to return under 3k',
   }),
   // public/chat.js 越过 3000：2026-09-27 产出链接优化（fixupLocalFileLinks +
   // stripServerOrigin：agent 输出的本地文件链接改走 /api/download，不再 404）和

@@ -372,6 +372,12 @@ fn apply(p: L<'_>) -> Result<L<'_>> {
                 v.get(c"cliAccounts")?,
                 b.get(c"cliAccounts")?,
                 p.get(c"accounts")?,
+                // 账号存在性校验沿用调用方注入的 hasAgyAccount（与 JS 版
+                // mergeCliAccountsPatch 的第 4 个参数同名）；未注入时回落到原生账号表。
+                fields(
+                    p,
+                    &[("hasAgyAccount", deps(p)?.optional(c"hasAgyAccount")?)],
+                )?,
             ],
         )?;
         if !checked.get(c"ok")?.truthy()? {
