@@ -939,6 +939,21 @@
     scopeSelect.append(scAll, scPreset);
     scopeLabel.append(scopeSelect);
 
+    const reevalLabel = make('label');
+    reevalLabel.append(make('span', '任务中重评间隔（保护缓存）'));
+    const reevalSelect = make('select');
+    reevalSelect.id = 'air-global-auto-reeval';
+    for (const [ms, label] of [
+      [24 * 60 * 60 * 1000, '24 小时无活动后重评（默认）'],
+      [12 * 60 * 60 * 1000, '12 小时后重评'],
+      [6 * 60 * 60 * 1000, '6 小时后重评'],
+      [60 * 60 * 1000, '1 小时后重评'],
+      [0, '每轮都重新智能评估'],
+    ]) {
+      const opt = make('option', label); opt.value = String(ms); reevalSelect.append(opt);
+    }
+    reevalLabel.append(reevalSelect);
+
     const presetLabel = make('label');
     presetLabel.id = 'air-global-auto-preset-wrap';
     presetLabel.hidden = true;
@@ -949,7 +964,7 @@
 
     scopeSelect.onchange = () => { presetLabel.hidden = scopeSelect.value !== 'preset'; };
 
-    grid.append(strategyLabel, prefLabel, scopeLabel, presetLabel);
+    grid.append(strategyLabel, prefLabel, reevalLabel, scopeLabel, presetLabel);
 
     const flags = make('div', null, 'air-global-auto-flags');
     const makeFlag = (id, text, checked) => {
@@ -968,7 +983,7 @@
     const actions = make('div', null, 'air-global-auto-actions');
     const saveBtn = button('保存全局自动策略', saveGlobalAuto, 'primary');
     saveBtn.id = 'air-global-auto-save';
-    const syncBtn = button('同步 GitHub 智能水平表', syncIntelligenceCatalog);
+    const syncBtn = button('同步 GitHub 智能表与规则', syncIntelligenceCatalog);
     syncBtn.id = 'air-global-auto-sync';
     const meta = make('span', '智能水平表：读取中…', 'air-global-auto-meta');
     meta.id = 'air-global-auto-meta';
@@ -990,7 +1005,7 @@
     return section;
   }
 
-  function paintIntelligenceMeta(info, effectiveCount) {
+  function paintIntelligenceMeta(info, effectiveCount, rulesInfo) {
     const node = el('air-global-auto-meta');
     if (!node) return;
     if (!info || info.ok === false) {
@@ -1000,8 +1015,12 @@
       return;
     }
     const sourceName = info.source === 'github' ? 'GitHub' : info.source === 'cache' ? '本地缓存' : '内置快照';
+    const rules = rulesInfo || info.taskEvalRules;
+    const rulesPart = rules && rules.revision
+      ? ` · 多语言规则 rev.${rules.revision}（${(rules.languages || []).length} 语种）`
+      : '';
     const poolPart = typeof effectiveCount === 'number' ? ` · 当前可用候选 ${effectiveCount} 条` : '';
-    node.textContent = `智能水平表 rev.${info.revision || 1}（${info.modelCount || 0} 个模型 · ${sourceName}）${poolPart}`;
+    node.textContent = `智能水平表 rev.${info.revision || 1}（${info.modelCount || 0} 个模型 · ${sourceName}）${rulesPart}${poolPart}`;
   }
 
   function paintGlobalAuto(payload) {
@@ -1013,6 +1032,7 @@
     setChecked('air-global-auto-enabled', cfg.enabled);
     setVal('air-global-auto-strategy', cfg.strategy || 'smart');
     setVal('air-global-auto-preference', cfg.smart?.preference || 'balanced');
+    setVal('air-global-auto-reeval', String(cfg.smart?.reevalIntervalMs ?? (24 * 60 * 60 * 1000)));
     setVal('air-global-auto-scope', cfg.scope || 'all_available');
     setChecked('air-global-auto-effort', cfg.smart?.allowAutoEffort !== false);
     setChecked('air-global-auto-cross-cli', cfg.allowCrossCli !== false);
@@ -1033,7 +1053,7 @@
       }
       presetSel.value = cfg.presetId || '';
     }
-    paintIntelligenceMeta(payload.intelligenceCatalog, payload.effectiveCandidates);
+    paintIntelligenceMeta(payload.intelligenceCatalog, payload.effectiveCandidates, payload.taskEvalRules);
   }
 
   function readGlobalAutoForm() {
@@ -1051,6 +1071,7 @@
         allowAutoEffort: el('air-global-auto-effort')?.checked !== false,
         preferMaxQuota: true,
         sticky: true,
+        reevalIntervalMs: Math.max(0, Number(el('air-global-auto-reeval')?.value ?? (24 * 60 * 60 * 1000))),
       },
       sequential: globalAutoState?.sequential || { order: [], sticky: true, preferMaxQuota: true },
     };

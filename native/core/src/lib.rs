@@ -165,6 +165,7 @@ pub mod task_board_queue;
 pub mod task_board_transcript;
 pub mod task_context;
 pub mod task_domain;
+pub mod task_eval_rules;
 pub mod task_history_retention;
 pub mod task_read_model;
 pub mod task_routes;

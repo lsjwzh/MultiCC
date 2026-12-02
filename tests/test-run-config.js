@@ -809,6 +809,7 @@ test('buildAutoSelection：智能切换走 intelligence 智能水平表，无需
   assert.equal(result.value.routing.tiering, 'intelligence');
   assert.equal(result.value.routing.preference, 'quota_saver');
   assert.equal(result.value.routing.allowAutoEffort, true);
+  assert.equal(result.value.routing.reevalIntervalMs, run.DEFAULT_REEVAL_INTERVAL_MS);
   assert.equal(result.value.routing.gateway, undefined);
   assert.equal(result.value.candidates[0].autoModel, true);
   assert.equal(result.value.candidates[0].effort, 'auto');

@@ -82,6 +82,7 @@ pub fn get(data_root: &Path) -> (u16, Value) {
             "config": config,
             "effectiveCandidates": effective_candidates,
             "intelligenceCatalog": intelligence_catalog_update::status_payload(false),
+            "taskEvalRules": crate::task_eval_rules_update::status_payload(),
         }),
     )
 }

@@ -9,6 +9,7 @@ use crate::{
     auto_provider_policy,
     cli_capability,
     intelligence_catalog,
+    task_eval_rules::{self, PhraseSet},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -132,67 +133,56 @@ pub struct TaskDemand {
     pub effort_hint: Option<String>,
     pub confidence: f64,
     pub source: String,
+    #[serde(default)]
+    pub detected_languages: Vec<String>,
+    #[serde(default)]
+    pub rules_revision: u64,
 }
 
-fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| haystack.contains(needle))
+fn contains_any_owned(haystack: &str, sets: &[&[String]]) -> bool {
+    sets.iter()
+        .any(|list| list.iter().any(|needle| haystack.contains(needle.as_str())))
 }
 
-fn count_matches(haystack: &str, needles: &[&str]) -> usize {
-    needles.iter().filter(|needle| haystack.contains(*needle)).count()
+fn count_matches_owned(haystack: &str, sets: &[&[String]]) -> usize {
+    sets.iter()
+        .map(|list| {
+            list.iter()
+                .filter(|needle| haystack.contains(needle.as_str()))
+                .count()
+        })
+        .sum()
 }
 
-/// 本地零延迟 + 可选外部 L2 融合的任务难度与领域评估。
+/// 本地零延迟（多语言、GitHub 托管规则表）+ 可选外部 L2 融合的任务难度与领域评估。
 pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
+    let rules = task_eval_rules::snapshot();
+    let scoring = &rules.scoring;
     let raw = input.text.trim();
-    let lower = raw.to_ascii_lowercase();
+    // 使用 Unicode lowercase 以正确匹配西/法/德等带变音符号语言
+    let lower = raw.to_lowercase();
     let char_count = raw.chars().count();
     let line_count = raw.lines().count();
     let code_blocks = raw.matches("```").count() / 2;
 
-    // 领域识别
-    let arch_hits = count_matches(
-        &lower,
-        &[
-            "架构", "系统设计", "方案设计", "设计方案", "状态机", "分布式", "协议设计",
-            "边界case", "边界 case", "迁移方案", "重构整个", "全链路", "并发控制",
-            "architecture", "system design", "state machine", "distributed", "rfc",
-            "schema design", "migration plan", "edge case",
-        ],
-    );
-    let debug_hits = count_matches(
-        &lower,
-        &[
-            "报错", "崩溃", "死锁", "竞态", "内存泄漏", "排查", "根因", "调试", "闪退",
-            "堆栈", "异常", "panic", "segfault", "deadlock", "race condition", "oom",
-            "memory leak", "stack trace", "traceback", "typeerror", "referenceerror",
-            "nullpointer", "debug", "root cause", "bug",
-        ],
-    );
-    let coding_hits = count_matches(
-        &lower,
-        &[
-            "实现", "重构", "优化", "编写", "代码", "函数", "接口", "单测", "测试", "脚本",
-            "数据库", "sql", "rust", "typescript", "python", "flutter", "react", "api",
-            "implement", "refactor", "optimize", "function", "endpoint", "unit test",
-            "patch", "diff", "module", "crate",
-        ],
-    );
-    let quick_hits = count_matches(
-        &lower,
-        &[
-            "翻译", "润色", "格式化", "拼写", "重命名", "一句话", "简短", "解释一下", "啥意思",
-            "translate", "typo", "format", "rename", "summarize briefly", "tl;dr",
-            "hello", "hi", "你好", "在吗", "测试一下",
-        ],
-    );
-    let writing_hits = count_matches(
-        &lower,
-        &[
-            "文档", "周报", "邮件", "文章", "公告", "readme", "changelog", "prd", "报告",
-            "documentation", "blog", "email", "report",
-        ],
-    );
+    let detected = task_eval_rules::detect_languages(raw);
+    let mut active_sets: Vec<&PhraseSet> = Vec::with_capacity(detected.len() + 1);
+    active_sets.push(&rules.common);
+    for lang in &detected {
+        if let Some(set) = rules.languages.get(*lang) {
+            active_sets.push(set);
+        }
+    }
+
+    let collect = |pick: fn(&PhraseSet) -> &[String]| -> Vec<&[String]> {
+        active_sets.iter().map(|set| pick(set)).collect()
+    };
+
+    let arch_hits = count_matches_owned(&lower, &collect(|s| &s.architecture));
+    let debug_hits = count_matches_owned(&lower, &collect(|s| &s.debug));
+    let coding_hits = count_matches_owned(&lower, &collect(|s| &s.coding));
+    let quick_hits = count_matches_owned(&lower, &collect(|s| &s.quick));
+    let writing_hits = count_matches_owned(&lower, &collect(|s| &s.writing));
 
     let domain = if arch_hits > 0 {
         "architecture"
@@ -209,7 +199,7 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     };
 
     // 复杂度打分（0..=100）
-    let mut score: f64 = 42.0;
+    let mut score: f64 = scoring.base_score;
 
     // 长度与结构
     if char_count <= 24 && code_blocks == 0 && input.attachment_count == 0 {
@@ -249,64 +239,41 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     score += (coding_hits.min(3) as f64) * 5.0;
 
     // 高难度短句底线保护（避免短句承载高难任务被误判）
-    let frontier_signal = contains_any(
-        &lower,
-        &[
-            "从零设计", "完整架构", "底层内核", "安全审计", "并发死锁", "形式化",
-            "全链路重构", "security audit", "formal proof", "kernel", "compiler",
-        ],
-    );
-    let complex_signal = arch_hits > 0
-        || contains_any(
-            &lower,
-            &[
-                "重构", "根因", "性能优化", "跨模块", "边界", "竞态", "内存泄漏", "排查",
-                "refactor", "root cause", "race condition", "memory leak", "multi-file",
-                "migrate", "redesign",
-            ],
-        );
+    let frontier_signal = contains_any_owned(&lower, &collect(|s| &s.frontier_signals));
+    let complex_signal =
+        arch_hits > 0 || contains_any_owned(&lower, &collect(|s| &s.complex_signals));
 
     if frontier_signal {
-        score = score.max(88.0);
+        score = score.max(scoring.frontier_min_score);
     } else if complex_signal {
-        score = score.max(72.0);
-    } else if quick_hits > 0 && coding_hits == 0 && debug_hits == 0 && code_blocks == 0 && char_count < 160 {
-        score = score.min(34.0);
+        score = score.max(scoring.complex_min_score);
+    } else if quick_hits > 0
+        && coding_hits == 0
+        && debug_hits == 0
+        && code_blocks == 0
+        && char_count < 160
+    {
+        score = score.min(scoring.quick_max_score);
     }
 
     // 显式用户意图提示
     let mut effort_hint: Option<String> = None;
-    if contains_any(
-        &lower,
-        &[
-            "深度思考", "仔细想想", "用最强", "全面深入", "彻底排查", "ultrathink",
-            "think hard", "deeply", "max effort",
-        ],
-    ) {
-        score += 16.0;
+    if contains_any_owned(&lower, &collect(|s| &s.explicit_high)) {
+        score += scoring.explicit_high_bonus;
         effort_hint = Some("high".to_string());
-    } else if contains_any(
-        &lower,
-        &["简单回答", "一句话", "快速给个", "简短说", "briefly", "quick answer"],
-    ) && !complex_signal
+    } else if contains_any_owned(&lower, &collect(|s| &s.explicit_low))
+        && !complex_signal
         && !frontier_signal
     {
-        score -= 12.0;
+        score -= scoring.explicit_low_penalty;
         effort_hint = Some("low".to_string());
     }
 
     // 纠错 / 重试只升不降保护
-    let retry_phrase = contains_any(
-        &lower,
-        &[
-            "还是不对", "还是不行", "没解决", "错了", "有bug", "有 bug", "再仔细查",
-            "重新排查", "still broken", "doesn't work", "didn't work", "not working",
-            "still failing", "wrong answer",
-        ],
-    );
+    let retry_phrase = contains_any_owned(&lower, &collect(|s| &s.retry_phrases));
     let escalated_by_retry = input.previous_failed || (input.turn_count > 0 && retry_phrase);
     if escalated_by_retry {
-        score = (score + 16.0).max(74.0);
+        score = (score + scoring.retry_escalation_bonus).max(scoring.retry_escalation_min_score);
         if effort_hint.as_deref() == Some("low") {
             effort_hint = None;
         }
@@ -324,7 +291,6 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     // 可选外部 L2 分类器融合
     if let Some(ext) = input.external_verdict.as_ref().filter(|v| v.ok) {
         let ext_score = if let Some(raw_score) = ext.complexity_score.filter(|s| s.is_finite()) {
-            // 兼容 0..1、0..5 或 0..100 的不同分数刻度
             if raw_score <= 1.0 {
                 raw_score * 100.0
             } else if raw_score <= 5.0 {
@@ -343,10 +309,8 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
         };
         let ext_conf = ext.confidence.filter(|c| c.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
         if ext_conf < 0.5 {
-            // 低置信度保守上浮
             score = score.max(ext_score) + 6.0;
         } else {
-            // 高置信度加权融合，但不低于本地强信号底线
             let blended = score * 0.4 + ext_score * 0.6;
             score = if frontier_signal || complex_signal || escalated_by_retry {
                 score.max(blended)
@@ -359,14 +323,20 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     }
 
     let complexity = score.clamp(0.0, 100.0);
-    let tier = if complexity >= 86.0 {
+    let tier = if complexity >= scoring.tier_thresholds.frontier {
         TaskTier::Frontier
-    } else if complexity >= 68.0 {
+    } else if complexity >= scoring.tier_thresholds.complex {
         TaskTier::Complex
-    } else if complexity >= 40.0 {
+    } else if complexity >= scoring.tier_thresholds.standard {
         TaskTier::Standard
     } else {
         TaskTier::Simple
+    };
+    let (required_score, floor_score) = match tier {
+        TaskTier::Simple => (scoring.tier_required_scores.simple, scoring.tier_floor_scores.simple),
+        TaskTier::Standard => (scoring.tier_required_scores.standard, scoring.tier_floor_scores.standard),
+        TaskTier::Complex => (scoring.tier_required_scores.complex, scoring.tier_floor_scores.complex),
+        TaskTier::Frontier => (scoring.tier_required_scores.frontier, scoring.tier_floor_scores.frontier),
     };
 
     let min_context_tokens = input
@@ -376,8 +346,8 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     TaskDemand {
         tier,
         complexity,
-        required_score: tier.required_score(),
-        floor_score: tier.floor_score(),
+        required_score,
+        floor_score,
         domain: domain.to_string(),
         needs_vision: input.has_images,
         min_context_tokens,
@@ -385,6 +355,8 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
         effort_hint,
         confidence,
         source,
+        detected_languages: detected.into_iter().map(str::to_string).collect(),
+        rules_revision: rules.revision,
     }
 }
 
@@ -1432,5 +1404,42 @@ mod tests {
         assert_eq!(res.chosen.as_ref().unwrap().provider_id, "off-1");
         assert!(res.skipped.iter().any(|s| s.provider_id == "relay-1" && s.reason == "cross_trust_blocked"));
         assert!(res.skipped.iter().any(|s| s.provider_id == "codex-1" && s.reason == "background_task_lane_locked"));
+    }
+
+    #[test]
+    fn multilingual_rules_evaluate_ja_ko_es_fr_de_prompts() {
+        let ja_complex = evaluate_task(&TaskEvalInput {
+            text: "分散システムのアーキテクチャ移行計画とデッドロック原因調査をお願い".to_string(),
+            ..Default::default()
+        });
+        assert!(ja_complex.detected_languages.contains(&"ja".to_string()));
+        assert!(matches!(ja_complex.tier, TaskTier::Complex | TaskTier::Frontier));
+
+        let ja_simple = evaluate_task(&TaskEvalInput {
+            text: "これを一言で翻訳して".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(ja_simple.tier, TaskTier::Simple);
+
+        let ko_complex = evaluate_task(&TaskEvalInput {
+            text: "분산 시스템 아키텍처 리팩토링 및 데드락 원인 분석".to_string(),
+            ..Default::default()
+        });
+        assert!(ko_complex.detected_languages.contains(&"ko".to_string()));
+        assert!(matches!(ko_complex.tier, TaskTier::Complex | TaskTier::Frontier));
+
+        let fr_debug = evaluate_task(&TaskEvalInput {
+            text: "Veuillez déboguer cette fuite mémoire et concevoir l'architecture".to_string(),
+            ..Default::default()
+        });
+        assert!(fr_debug.detected_languages.contains(&"fr".to_string()));
+        assert!(matches!(fr_debug.tier, TaskTier::Complex | TaskTier::Frontier));
+
+        let de_simple = evaluate_task(&TaskEvalInput {
+            text: "Bitte kurz übersetzen: Guten Morgen".to_string(),
+            ..Default::default()
+        });
+        assert!(de_simple.detected_languages.contains(&"de".to_string()));
+        assert_eq!(de_simple.tier, TaskTier::Simple);
     }
 }

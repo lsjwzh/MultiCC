@@ -38,6 +38,7 @@ pub mod intelligence_catalog_update;
 pub mod outbound;
 pub mod proxy_header;
 pub mod remote_child;
+pub mod task_eval_rules_update;
 pub mod ws_agy_relay;
 pub mod ws_chat;
 pub mod ws_chat_hub;
