@@ -1203,7 +1203,7 @@ fn claim_boundary_does_not_swallow_the_previous_batch() {
             "voiceGateway": {
                 "launch": {
                     "command": "/usr/local/bin/node",
-                    "script": "/pkg/src/voice/multicc-acp-agent.mjs",
+                    "script": "/pkg/src/native/binding.js",
                     "baseUrl": "http://127.0.0.1:3000"
                 },
                 "gateway": {

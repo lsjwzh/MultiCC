@@ -87,7 +87,7 @@ export default function multiccRouterExtension(pi) {
     client?.close();
     if (!process.env.MULTICC_BASE_URL || !process.env.MULTICC_ROUTER_CAPABILITY) return;
     client = createRouterClient(pi.getFlag('multicc-router-node') || process.execPath,
-      pi.getFlag('multicc-router-script') || fileURLToPath(new URL('../../scripts/multicc-router-mcp.js', import.meta.url)));
+      pi.getFlag('multicc-router-script') || fileURLToPath(new URL('../native/detached-client-entry.js', import.meta.url)));
     try {
       const listing = await client.initialize();
       for (const tool of listing.tools || []) {

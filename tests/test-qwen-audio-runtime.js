@@ -208,7 +208,7 @@ test('supervisor starts one isolated Fleet process and injects only the voice cr
       voice: 'longanqian',
     }),
     getBaseUrl: () => 'http://127.0.0.1:3000',
-    acpAgentPath: '/opt/multicc/multicc-acp-agent.mjs',
+    acpAgentPath: '/opt/multicc/src/native/binding.js',
     spawnImpl(command, args, options) {
       spawnSpec = { command, args, options };
       return child;
@@ -237,7 +237,7 @@ test('supervisor starts one isolated Fleet process and injects only the voice cr
   assert.equal(spawnSpec.options.env.MULTICC_RUST_PREBUILT_DIR, '/private/custom/prebuilt');
   assert.equal(spawnSpec.options.env.ACP_COMMAND, runtime.nodePath);
   assert.deepEqual(JSON.parse(spawnSpec.options.env.ACP_ARGS), [
-    '/opt/multicc/multicc-acp-agent.mjs', '--directory-id', 'dir-1',
+    '/opt/multicc/src/native/binding.js', '--directory-id', 'dir-1',
   ]);
   assert.equal(spawnSpec.options.env.ACP_WORKSPACE, '/tmp/fleet-one');
   assert.equal(spawnSpec.options.env.MULTICC_BASE_URL, 'http://127.0.0.1:3000');
@@ -262,7 +262,7 @@ test('supervisor fails closed before spawn when the DashScope key is missing', a
     },
     getConfig: () => ({ apiKey: '' }),
     getBaseUrl: () => 'http://127.0.0.1:3000',
-    acpAgentPath: '/opt/multicc/multicc-acp-agent.mjs',
+    acpAgentPath: '/opt/multicc/src/native/binding.js',
     spawnImpl: () => { spawned = true; },
   });
   const result = await supervisor.start('dir-1');

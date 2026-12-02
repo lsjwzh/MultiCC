@@ -479,8 +479,12 @@ test('推送文案沿用旧入口的词表、UTF-16 长度、取值顺序和抛�
   const { createRequire } = require('node:module');
   const filename = path.resolve(ROOT, 'src/push/notification-copy.js');
   const legacy = { exports: {} };
+  const fallback = createRequire(filename);
+  // `src/classify/vocab.js` is Rust-owned now; the legacy copy keeps reading the
+  // same word table through the live binding export.
+  const legacyRequire = id => (id === '../classify/vocab' ? require('../src/native/binding').classifyVocab : fallback(id));
   compileFunction(read('tests/helpers/legacy-push-notification-copy.js'), ['require', 'module'], { filename })(
-    createRequire(filename), legacy);
+    legacyRequire, legacy);
   const fault = new Error('token cannot be converted');
   const broken = { toString() { throw fault; } };
   const specs = [undefined, null, '', '  ', ' D ', 'c', 'W', 'b', 'E', 'p', 'succeeded',
