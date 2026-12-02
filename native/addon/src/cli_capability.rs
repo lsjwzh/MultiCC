@@ -1,6 +1,22 @@
 use crate::host_api::*;
 use napi_derive::napi;
 
+#[napi]
+pub fn host_cli_adapter_for(env: Env, registry: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(function(
+        L::new(&env, registry),
+        "providerFor",
+        1,
+        1,
+        |registry, a| {
+            registry
+                .get(c"get")?
+                .call(registry, &[a[0].optional(c"cli")?])
+        },
+    )?
+    .raw())
+}
+
 /// The CLI catalogue and every view derived from it, as one JSON document.
 /// `src/cli/cli-capability.js` reads it once at load and freezes it.
 #[napi]

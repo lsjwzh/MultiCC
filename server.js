@@ -457,9 +457,7 @@ const cliAvailabilitySummary = getNative().hostCliAvailability({
   clis: CLIENT_CHAT_CLIS, bundledClaudeCodeBinary, providers,
 });
 
-function providerFor(session) {
-  return cliAdapterRegistry.get(session?.cli);
-}
+const providerFor = getNative().hostCliAdapterFor(cliAdapterRegistry);
 
 // ── tmux helpers (extracted to src/tmux.js) ──
 const {
@@ -626,17 +624,7 @@ const { cwdForSession, resolveCwd } = getNative().hostServerPaths({
 });
 const directoryModule = createDirectoryModule({
   repository: { file: DIRECTORIES_FILE, map: directories, owner: stateOwner, uiLayoutFile: MULTICC_PATHS.uiLayoutFile },
-  git: {
-    baseBranch: gitBaseBranch,
-    pushState: (p, b, o) => gitPush.directoryPushState(p, b, o),
-    push: (p, b) => gitPush.pushDirectory(p, b),
-    invalidatePushCache: (p, b) => gitPush.invalidate(p, b),
-    statusPorcelain: (p) => gitRunQueued(p, ['status', '--porcelain'], { raw: true }),
-    stageAll: (p) => gitRunQueued(p, ['add', '-A']),
-    commit: (p, m) => gitRunQueued(p, ['commit', '-m', m]),
-    ensureReady: ensureDirGitReady,
-    unmarkReady,
-  },
+  git: getNative().hostDirectoryGitPort({ baseBranch: gitBaseBranch, gitPush, run: gitRunQueued, ensureReady: ensureDirGitReady, unmarkReady }),
   sessions: {
     listByDir: (dirId) => persistedSessions.listByDir(dirId),
     seedCommander: getNative().hostSeedCommander({ getFolderMemory: () => folderMemory, seed: seedCommanderSession }),
@@ -656,13 +644,7 @@ const directoryModule = createDirectoryModule({
 function saveDirectories() { directoryModule.repo.save(); }
 getNative().hostSaveSchemaMigration({ state: _state, saveDirectories, persistence: sessionPersistence, directories, records: persistedSessions, console });
 
-const workspaceStartupProgress = getNative().hostWorkspaceStartupProgress({
-  enabled: process.env.MULTICC_WORKSPACE_STARTUP_PROGRESS, console,
-});
-const initWorktrees = () => initializeSessionWorktrees({ records: persistedSessions, directories, invalidSessions,
-  realPathOf, isHomeOrAbove, ensureDirGitReady, addWorktree: gitWorktreeAdd, existsSync: fs.existsSync,
-  tmuxHasSession, tmuxKillSession, saveDirectories, saveSessions: savePersistedSessionsBestEffort,
-  auxSessionId: AUX_SESSION_ID, log: console, onProgress: workspaceStartupProgress });
+const workspaceStartupProgress = getNative().hostWorkspaceStartupProgress({ enabled: process.env.MULTICC_WORKSPACE_STARTUP_PROGRESS, console });
 
 // Dispatch targeting: sibling list and Commander prompt over live registry,
 // chat state, effort and the canonical busy predicate.
@@ -766,8 +748,10 @@ const livenessRuntime = getNative().hostLivenessRuntime({
   timelineCurrentStage: turnProgress.timeline.currentStage,
   stallSilentMs: process.env.MULTICC_STALL_SILENT_MS,
 });
-const providerAttemptRuntime = createProviderAttemptRuntime({ emit: chatBroadcast, audit: (id, event) => turnEventJournal.note(id, event), resolveProviderRevision: attempt => createProviderRevision({ cli: attempt.cli, providerId: attempt.providerId, protocol: attempt.protocol, model: attempt.model, summary: attempt.providerId === '_default_' ? null : providerRouterRuntime.getProviderSummary(undefined, attempt.providerId) }), resolveTerminalRoute: sessionId => terminalProxyRoutes.lookup(sessionId), quotaGuard });
-const terminalNative = getNative(), terminalRoutePort = terminalNative.providerTerminalValidate({ persistedSessions, persist: savePersistedSessionsBestEffort, encode: providerAttemptRuntime.encodeProxyRoute }), terminalProxyRoutes = Object.freeze({ sessionSegment: s => terminalNative.providerTerminalSessionSegment(s, terminalRoutePort), lookup: id => terminalNative.providerTerminalLookup(id, terminalRoutePort) });
+const providerAttemptRuntime = createProviderAttemptRuntime({ emit: chatBroadcast, audit: (id, event) => turnEventJournal.note(id, event),
+  resolveProviderRevision: getNative().hostProviderRevisionResolver({ createRevision: createProviderRevision, router: providerRouterRuntime }),
+  resolveTerminalRoute: sessionId => terminalProxyRoutes.lookup(sessionId), quotaGuard });
+const terminalProxyRoutes = getNative().createProviderTerminalRoutes({ persistedSessions, persist: savePersistedSessionsBestEffort, encode: providerAttemptRuntime.encodeProxyRoute });
 const { recoverModelTimeout } = nativeBinding.providerStallWatch;
 const proxyEvents = getNative().hostProxyEventPorts({
   attemptRuntime: providerAttemptRuntime, recordUsageObserved, recoverModelTimeout,
@@ -979,7 +963,7 @@ const memoModule = createMemoModule({
   memoRoot: MEMORY_STORE_ROOT,
   log: message => console.log(message),
 });
-memoModule.migrateLegacy().done.catch(error => console.log(`[memo] migration failed: ${error.message}`));
+getNative().hostMigrateLegacyMemos({ memo: memoModule, console });
 
 // Create + persist an isolated session record (its own git worktree + branch).
 // Shared creation boundary; an explicit id creates or reuses a named session.
@@ -1539,7 +1523,7 @@ const providerRoutes = createProviderRoutes({
   relayModelCatalogRuntime: providerRelayModelCatalogRuntime, codexAccountModelCatalogRuntime: codexCatalog,
   providerLimitCache,
   limitRecorder,
-  limitCacheStaleMs: Number(process.env.MULTICC_LIMIT_CACHE_STALE_MS) || undefined,
+  limitCacheStaleMs: getNative().hostProviderLimitStaleMs(process.env.MULTICC_LIMIT_CACHE_STALE_MS),
 });
 const { providerDefaults, validProviderId } = providerRoutes;
 // The provider CRUD/probe/reassign/relay routes (providers.rs) and model
@@ -1888,18 +1872,10 @@ sessionHibernationRuntime = require('./src/native/binding').sessionHibernation.c
 workspaceAdmission = require('./src/native/binding').workspaceAdmission.createWorkspaceAdmission({
   file: MULTICC_PATHS.taskShellDbFile, records: persistedSessions, directories, persistence: sessionPersistence,
   ensureDir: ensureDirGitReady, addWorktree: gitWorktreeAdd, validate: gitWorktreeValidate, describeDirFailure,
-  getState: id => chatSessions.get(id), hibernation: () => sessionHibernationRuntime,
-  hasBackground: id => backgroundTaskRuntime.hasProcessBackgroundTasks(id), streamBusy: id => !!chatStream.status(id)?.busy,
-  closePersistent: id => chatStream.closeAndWait(id),
-  parkPersistent: (id, workspace) => chatStream.parkWorkspace(id, workspace),
-  claimPersistent: (id, workspace, opts) => chatStream.claimWorkspace(id, workspace, opts),
-  // Escalation inputs: stopping a pinned writer also means settling the host's
-  // belief that its background work still runs — and only once it went quiet.
-  reapBackground: (id, opts) => backgroundTaskRuntime.reapSessionShadows(id, opts),
-  backgroundSilence: id => backgroundTaskRuntime.backgroundSilenceMs(id),
-  updateCwd: (id, cwd) => { const state = chatSessions.get(id); if (state) state.cwd = cwd; },
+  hibernation: () => sessionHibernationRuntime,
+  ...getNative().hostWorkspaceStatePorts({ chatSessions, chatStream, backgroundTasks: backgroundTaskRuntime }),
   pendingInput: id => userInputSignalHost.pending(id), pendingInputAsync: id => userInputSignalHost.pendingAsync(id), snapshotTaskHistory,
-  budgets: { executionLimit: Number(process.env.MULTICC_WORKSPACE_RUN_LIMIT || 64), residentLimit: Number(process.env.MULTICC_WORKSPACE_RESIDENT_LIMIT || 128), restoreLimit: Number(process.env.MULTICC_WORKSPACE_RESTORE_LIMIT || 2), staleUncertainMs: Number(process.env.MULTICC_WORKSPACE_STALE_UNCERTAIN_MS || 300000), stuckBlockedMs: Number(process.env.MULTICC_WORKSPACE_STUCK_BLOCKED_MS || 1800000), stuckSilenceMs: Number(process.env.MULTICC_WORKSPACE_STUCK_SILENCE_MS || 600000) },
+  budgets: getNative().hostWorkspaceBudgets(process.env),
   log: (event, data) => logger.warn(event, data),
   onIntegrationPublished: getNative().hostTaskPublication({
     records: persistedSessions, directories, distiller: taskMemoryDistiller, env: process.env, repoActor: defaultRepoActor,
@@ -2026,11 +2002,7 @@ const chatTurnEngine = createChatTurnEngine({ replay: chatReplay,
 });
 
 // The chat domain owns admission through the chat:run bus listener.
-bus.on('chat:run', (sessionName, text, opts) => {
-  chatTurnEngine.admitChatWork(sessionName, text, opts).catch(error => {
-    logger.error('chat_work_admission_failed', { sessionId: sessionName, error: error.message });
-  });
-});
+getNative().hostRegisterChatAdmission({ bus, chatTurnEngine, logger });
 
 
 // Rust decides eligibility; chat streams own writes.
@@ -2056,7 +2028,7 @@ orchestrationRuntime = createOrchestrationRuntime({
   // predicate is Rust (background-hold) and refusals are a no-op.
   tryInjectHeldTurn: heldTurnInjection.tryInject,
   heldTurnInjectable: heldTurnInjection.canInject,
-  heldForBackground: id => { try { return chatStream.heldTurn(id)?.held === true; } catch (_) { return false; } },
+  ...getNative().hostOrchestrationDeliverySettings({ chatStream, workerInterval: process.env.MULTICC_ORCHESTRATION_WORKER_INTERVAL_MS }),
   runnerDeliveryProbe: (sessionId, identity) => chatTurnEngine.runnerDeliveryHandoff(sessionId, identity),
   // Surface lost or stalled deliveries.
   deliverOutbox: chatTurnEngine.deliverOrchestrationOutbox, ...getSessionNotices().createSessionNotices({ appendChatMessage, chatBroadcast }),
@@ -2077,7 +2049,6 @@ orchestrationRuntime = createOrchestrationRuntime({
     updateReceiptText: (id, receipt, message) => taskShellHost.updateReceiptText(id, receipt, message),
     onSchedulerEvent: event => sessionWorkHost.onSchedulerEvent(event),
   }),
-  workerIntervalMs: Math.max(100, Number(process.env.MULTICC_ORCHESTRATION_WORKER_INTERVAL_MS) || 1000),
   log: message => console.log('[multicc/wait]', message),
 });
 const processingWatchdog = createProcessingWatchdog({
@@ -2106,17 +2077,14 @@ const providerLogWatchdog = createProviderLogWatchdog({ replay: chatReplay, list
   recordLimit: limitRecorder.recordSession });
 const logHousekeeping = createLogHousekeeping({ logsDir: path.join(__dirname, 'logs'), logger, ...watchdogEnv.housekeeping });
 routerToolHost.configure({ records: persistedSessions, dispatchToSession, createTask: input => taskShellHost.createTask(input), orchestrationRuntime, taskBoard: taskBoardRuntime, dataRoot: MULTICC_PATHS.root,
-  recordUserInput: signal => sessionWorkHost.recordInputAsync(signal), listSecrets: () => secretsVault.list(), secretTools: createSecretTools({ vault: secretsVault, resolveSessionCwd: id => { const rec = persistedSessions.get(id); return rec ? cwdForSession(rec) : null; } }),
+  recordUserInput: signal => sessionWorkHost.recordInputAsync(signal), listSecrets: () => secretsVault.list(), secretTools: createSecretTools({ vault: secretsVault, resolveSessionCwd: getNative().hostRouterSessionCwd({ records: persistedSessions, cwdForSession }) }),
   cancelActiveTurn: (id, opts) => sessionWorkHost.cancelActiveTurn(id, opts), onDispatchCancelled: id => cancelDispatchRun(id), subscribeDispatchProgress, recordRouterAdmission, imageBridge: createOfficialImageBridgeRuntime({ paths: MULTICC_PATHS, resolveSessionCwd: cwdForSession, providers, officialAccounts, registerArtifact: docsRegistry.register, codexCommand: cliCommands.codex }), getTaskContext: (context, query) => taskShellHost.refillContext(context.sessionId, { ...query, receiptId: context.requestId }) });
 
 waitInjector.init({
   inject: (session, text, opts) => sessionDelivery.deliverContinuation(session, text, opts),
   isBusy: chatTurnEngine.orchestrationChatBusy,
   hasExplicitWait: session => orchestrationRuntime.hasPending(session),
-  exec: (cmd, cwd) => new Promise((resolve) => {
-    require('child_process').exec(cmd, { cwd, timeout: 20000, maxBuffer: 1024 * 1024, env: process.env },
-      (err, stdout, stderr) => resolve({ stdout: stdout || '', stderr: stderr || '', code: err ? (err.code || 1) : 0 }));
-  }),
+  exec: getNative().hostWaitPollCommand({ process, childProcess: () => require('node:child_process') }),
   log: (m) => console.log('[multicc/wait]', m),
 });
 
@@ -2229,9 +2197,14 @@ require('./src/native/binding').signalPorts.eventsHost.createEventsRuntime({
 }).mount(app);
 const teardownTriggers = triggerRuntime.teardownSession;
 
+const workspaceBoot = getNative().hostWorkspaceBoot({
+  progress: workspaceStartupProgress, getHibernation: () => sessionHibernationRuntime, initializeSessionWorktrees,
+  worktreeOptions: { records: persistedSessions, directories, invalidSessions, realPathOf, isHomeOrAbove,
+    ensureDirGitReady, addWorktree: gitWorktreeAdd, existsSync: fs.existsSync, tmuxHasSession, tmuxKillSession,
+    saveDirectories, saveSessions: savePersistedSessionsBestEffort, auxSessionId: AUX_SESSION_ID, log: console },
+});
 const startupRepoReady = getNative().hostStartupRepositories({
-  console, migrateProviderProtocols: providers.migrateLegacyProviderProtocols, initWorktrees,
-  reconcileWorkspaces: () => sessionHibernationRuntime.reconcileStartup(workspaceStartupProgress),
+  console, migrateProviderProtocols: providers.migrateLegacyProviderProtocols, ...workspaceBoot,
   ensureFirstDirectory: () => getNative().ensureFirstRunDirectory(_state, directories, directoryModule, MULTICC_PATHS, logger),
   migrateCommander: () => commanderStartup.migrate(directories, taskShellHost, logger),
   commanderFailure: error => commanderStartup.fail(directories, logger, error),
@@ -2242,7 +2215,7 @@ const startupRepoReady = getNative().hostStartupRepositories({
 
 // Scheduled tasks (定时任务): every rule owns one fixed Air task and enters it through the
 // task-shell receipt protocol, complementing the lower-level per-session triggers.
-cronTasks.mount(app); createDocsMemoryHost({ docs: docsRegistry, memory: memoryBrowser, memo: memoModule.controller, notes: notesStore, directories, resolveTaskTitle: id => taskShellHost.artifactTaskTitle(id), resolveTaskId: id => taskShellHost.artifactTaskId(id), resolveDir: id => directories.get(persistedSessions.get(id)?.dirId)?.path || null }).mount(app); mountSecretsVaultHostRoute(app, { vault: secretsVault }); pluginsRoutes.createPluginsRoutes({ pluginsDir: path.join(__dirname, 'plugins'), paths: MULTICC_PATHS, autoRefresh: true, platform: process.platform, arch: process.arch, logger, resident: { port: () => PORT, alert: pushRuntime.notifyHost } }).mount(app); // docs-registry/secrets-vault=管理表/保险箱；plugins=内置+已装插件、插件列表、常驻插件。同行守 3000 行
+cronTasks.mount(app); createDocsMemoryHost({ docs: docsRegistry, memory: memoryBrowser, memo: memoModule.controller, notes: notesStore, directories, resolveTaskTitle: id => taskShellHost.artifactTaskTitle(id), resolveTaskId: id => taskShellHost.artifactTaskId(id), resolveDir: getNative().hostDocsSessionDirectory({ records: persistedSessions, directories }) }).mount(app); mountSecretsVaultHostRoute(app, { vault: secretsVault }); pluginsRoutes.createPluginsRoutes({ pluginsDir: path.join(__dirname, 'plugins'), paths: MULTICC_PATHS, autoRefresh: true, platform: process.platform, arch: process.arch, logger, resident: { port: () => PORT, alert: pushRuntime.notifyHost } }).mount(app); // docs-registry/secrets-vault=管理表/保险箱；plugins=内置+已装插件、插件列表、常驻插件。同行守 3000 行
 cronTasks.init({
   directories,
   clis: CLIENT_CHAT_CLIS,

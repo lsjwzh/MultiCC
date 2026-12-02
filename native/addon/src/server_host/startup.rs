@@ -49,6 +49,26 @@ pub fn host_workspace_startup_progress(env: Env, ports: Unknown<'_>) -> Result<s
 }
 
 #[napi]
+pub fn host_workspace_boot(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(methods(
+        p,
+        &[
+            ("initWorktrees", 0, |p, _| {
+                let options = spread(p.get(c"worktreeOptions")?)?;
+                options.set(c"onProgress", p.get(c"progress")?)?;
+                run(p, c"initializeSessionWorktrees", &[options])
+            }),
+            ("reconcileWorkspaces", 0, |p, _| {
+                let hibernation = run(p, c"getHibernation", &[])?;
+                call(hibernation, c"reconcileStartup", &[p.get(c"progress")?])
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
 pub fn host_startup_repositories(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     let migrate = then(undef(p)?, p, |p, _| {

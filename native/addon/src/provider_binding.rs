@@ -1,12 +1,44 @@
 //! Synchronous provider DTO policy. Borrow the input so each getter is invoked
 //! only when validation reaches it. Set membership and errors use the public
 //! objects of the calling module.
-use crate::js_live::LiveValue;
-use crate::route_response::{call, text, L};
+use crate::route_response::{call, fields, text, L};
+use crate::{host_api::json_call, js_live::LiveValue};
 use multicc_core::js::{JsString, JsValue};
 use napi::{bindgen_prelude::Unknown, sys, Env, Result};
 use napi_derive::napi;
 use std::ffi::CStr;
+
+#[napi]
+pub fn provider_binding_ports(env: Env, error: Unknown<'_>) -> Result<sys::napi_value> {
+    let error = L::new(&env, error);
+    let global = error.global()?;
+    let set = global.get(c"Set")?;
+    let catalog = json_call(
+        error,
+        c"parse",
+        text(error, include_str!("provider_binding_catalog.json"))?,
+    )?;
+    let brand = global
+        .get(c"Symbol")?
+        .call_plain(&[text(error, "MultiCC.ProviderBinding")?])?;
+    Ok(fields(
+        error,
+        &[
+            (
+                "SUPPORTED_CLIS",
+                set.construct(&[catalog.get(c"SUPPORTED_CLIS")?])?,
+            ),
+            ("ROLE_KINDS", set.construct(&[catalog.get(c"ROLE_KINDS")?])?),
+            (
+                "AGENT_ROLES",
+                set.construct(&[catalog.get(c"AGENT_ROLES")?])?,
+            ),
+            ("ProviderBindingError", error),
+            ("brand", brand),
+        ],
+    )?
+    .raw())
+}
 
 const VIEW: [(&CStr, &CStr); 8] = [
     (c"sessionId", c"id"),

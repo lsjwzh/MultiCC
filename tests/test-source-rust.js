@@ -104,6 +104,11 @@ test('source cache lives in the primary worktree and fingerprints source/config 
   const withStatuses = sourceFingerprint(root, env);
   write(root, statusTable, '{"defaultStatus":400,"codes":{"test":409}}');
   assert.notEqual(sourceFingerprint(root, env), withStatuses, 'planning status edits must rebuild native code');
+  const providerCatalog = 'native/addon/src/provider_binding_catalog.json';
+  write(root, providerCatalog, '{"SUPPORTED_CLIS":["claude"]}');
+  const withProviderCatalog = sourceFingerprint(root, env);
+  write(root, providerCatalog, '{"SUPPORTED_CLIS":["claude","codex"]}');
+  assert.notEqual(sourceFingerprint(root, env), withProviderCatalog, 'provider binding metadata edits must rebuild native code');
   const commander = 'native/addon/src/agent_resources/commander.json';
   write(root, commander, JSON.stringify({ COMMANDER_ROUTER_PROMPT: 'first' }));
   const withCommander = sourceFingerprint(root, env);

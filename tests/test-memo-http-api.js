@@ -20,6 +20,19 @@ const { createMemoFilePort, createMemoModule, MEMO_MAX_BYTES } = require('../src
 const { createDocsMemoryHost } = require('../src/native/binding').docsMemoryHost;
 const { assertTestDir, createPaths } = require('../src/native/binding').appPaths;
 
+test('failed legacy memo migration reports the asynchronous startup error', async () => {
+  const { hostMigrateLegacyMemos } = require('../src/native/binding').getNative();
+  const lines = [];
+  let called = false;
+  hostMigrateLegacyMemos({
+    memo: { migrateLegacy() { called = true; return { done: Promise.reject(new Error('read error')) }; } },
+    console: { log: line => lines.push(line) },
+  });
+  assert.equal(called, true);
+  await Promise.resolve();
+  assert.deepEqual(lines, ['[memo] migration failed: read error']);
+});
+
 test('memo controller keeps memos in the store and delivers over the fake turn port', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-memo-http-'));
   const dataDir = assertTestDir(path.join(root, 'data'));

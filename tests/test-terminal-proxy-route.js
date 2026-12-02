@@ -137,12 +137,7 @@ test('terminal host runs login commands, skips respawn on recovery and removes e
 });
 
 function createTerminalProxyRoutes(options) {
-  const native = getNative();
-  const port = native.providerTerminalValidate(options);
-  return Object.freeze({
-    sessionSegment: session => native.providerTerminalSessionSegment(session, port),
-    lookup: sessionId => native.providerTerminalLookup(sessionId, port),
-  });
+  return getNative().createProviderTerminalRoutes(options);
 }
 
 function fixture() {
@@ -273,9 +268,7 @@ test('the production server validates and uses the addon-backed terminal route b
   const server = fs.readFileSync(path.resolve(__dirname, '../server.js'), 'utf8');
   assert.doesNotMatch(server, /require\(['"]\.\/src\/providers\/terminal-route['"]\)/,
     'the deleted Node implementation must not remain in production');
-  for (const command of ['providerTerminalValidate', 'providerTerminalSessionSegment', 'providerTerminalLookup']) {
-    assert.match(server, new RegExp(`\\b${command}\\b`), `server must wire ${command}`);
-  }
+  assert.match(server, /const terminalProxyRoutes = getNative\(\)\.createProviderTerminalRoutes\(/);
   assert.match(server, /terminalSessionFactory\(\{[^}]*getTerminalProxyRoutes:\s*\(\)\s*=>\s*terminalProxyRoutes/,
     'terminal creation must receive the same addon-owned route bridge');
   assert.match(server, /resolveTerminalRoute:\s*\w+\s*=>\s*terminalProxyRoutes\.lookup\(\w+\)/,

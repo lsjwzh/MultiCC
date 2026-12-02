@@ -7,6 +7,45 @@ use std::ffi::CStr;
 const HOST_PATH: &str = "/api/__host/directory";
 
 #[napi]
+pub fn host_directory_git_port(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let push = p.get(c"gitPush")?;
+    let run = p.get(c"run")?;
+    let api = methods(
+        push,
+        &[
+            ("pushState", 3, |push, a| {
+                call(push, c"directoryPushState", a)
+            }),
+            ("push", 2, |push, a| call(push, c"pushDirectory", a)),
+            ("invalidatePushCache", 2, |push, a| {
+                call(push, c"invalidate", a)
+            }),
+        ],
+    )?;
+    let status = function(run, "statusPorcelain", 1, 1, |run, a| {
+        let args = run.from_value(&V::Array(vec![V::from("status"), V::from("--porcelain")]))?;
+        run.call_plain(&[a[0], args, fields(run, &[("raw", flag(run, true)?)])?])
+    })?;
+    let stage = function(run, "stageAll", 1, 1, |run, a| {
+        let args = run.from_value(&V::Array(vec![V::from("add"), V::from("-A")]))?;
+        run.call_plain(&[a[0], args])
+    })?;
+    let commit = function(run, "commit", 2, 2, |run, a| {
+        let args = run.from_value(&V::Array(vec![V::from("commit"), V::from("-m")]))?;
+        args.set_element(2, a[1])?;
+        run.call_plain(&[a[0], args])
+    })?;
+    api.set(c"statusPorcelain", status)?;
+    api.set(c"stageAll", stage)?;
+    api.set(c"commit", commit)?;
+    for name in [c"baseBranch", c"ensureReady", c"unmarkReady"] {
+        api.set(name, p.get(name)?)?;
+    }
+    Ok(api.raw())
+}
+
+#[napi]
 pub fn host_directory_fs_port(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     let fs = p.get(c"fs")?;
@@ -29,22 +68,24 @@ pub fn host_directory_fs_port(env: Env, ports: Unknown<'_>) -> Result<sys::napi_
             }),
             ("readDirents", 1, |fs, a| {
                 let entries = call(
-                    fs,
-                    c"readdirSync",
+                    fs.get(c"promises")?,
+                    c"readdir",
                     &[a[0], fields(fs, &[("withFileTypes", flag(fs, true)?)])?],
                 )?;
-                let project = function(fs, "projectDirent", 1, 1, |fs, a| {
-                    let entry = a[0];
-                    fields(
-                        fs,
-                        &[
-                            ("name", entry.get(c"name")?),
-                            ("isDirectory", call(entry, c"isDirectory", &[])?),
-                            ("isSymbolicLink", call(entry, c"isSymbolicLink", &[])?),
-                        ],
-                    )
-                })?;
-                call(entries, c"map", &[project])
+                then(entries, fs, |fs, a| {
+                    let project = function(fs, "projectDirent", 1, 1, |fs, a| {
+                        let entry = a[0];
+                        fields(
+                            fs,
+                            &[
+                                ("name", entry.get(c"name")?),
+                                ("isDirectory", call(entry, c"isDirectory", &[])?),
+                                ("isSymbolicLink", call(entry, c"isSymbolicLink", &[])?),
+                            ],
+                        )
+                    })?;
+                    call(a[0], c"map", &[project])
+                })
             }),
             ("writeFileExclusive", 2, |fs, a| {
                 let options = fields(fs, &[("flag", text(fs, "wx")?)])?;
@@ -166,21 +207,34 @@ fn browse_facts<'a>(s: L<'a>, input: L<'a>) -> Result<L<'a>> {
         ],
     )
 }
+fn browse_error<'a>(s: L<'a>, message: L<'a>) -> Result<L<'a>> {
+    fields(
+        s,
+        &[
+            ("error", message),
+            ("entries", array(s)?),
+            ("order", array(s)?),
+        ],
+    )
+}
+
 fn browse_read<'a>(s: L<'a>, base: L<'a>) -> Result<L<'a>> {
     let entries = match host(s, c"fsPort", c"readDirents", &[string(base)?]) {
         Ok(v) => v,
-        Err(e) => {
-            return fields(
-                s,
-                &[
-                    ("error", message(s, e)?),
-                    ("entries", array(s)?),
-                    ("order", array(s)?),
-                ],
-            )
-        }
+        Err(e) => return browse_error(s, message(s, e)?),
     };
     let ctx = fields(s, &[("s", s), ("base", base)])?;
+    let project = function(ctx, "projectDirectoryEntries", 1, 1, |ctx, a| {
+        browse_entries(ctx, a[0])
+    })?;
+    let failed = function(s, "directoryReadFailed", 1, 1, |s, a| {
+        browse_error(s, a[0].get(c"message")?)
+    })?;
+    call(resolved(entries)?, c"then", &[project, failed])
+}
+
+fn browse_entries<'a>(ctx: L<'a>, entries: L<'a>) -> Result<L<'a>> {
+    let s = ctx.get(c"s")?;
     let map = function(ctx, "dirent", 1, 1, |ctx, a| {
         let s = ctx.get(c"s")?;
         let e = a[0];

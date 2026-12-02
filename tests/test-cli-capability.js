@@ -44,6 +44,14 @@ test('server CLI availability excludes aliases and refreshes executable probes',
   assert.equal(summary().claude.available, true);
 });
 
+test('server provider lookup uses the registry current adapter and fallback', () => {
+  const { hostCliAdapterFor } = require('../src/native/binding').getNative();
+  const registry = { get(cli) { assert.equal(this, registry); return cli ?? 'fallback'; } };
+  const provider = hostCliAdapterFor(registry);
+  assert.equal(provider({ cli: 'codex' }), 'codex');
+  assert.equal(provider(undefined), 'fallback');
+});
+
 const {
   CAPABILITIES,
   DEFAULT_CAPABILITY,
@@ -375,7 +383,8 @@ test('宿主启动从缓存恢复，同一进程后续切换到更高修订的�
   data.efforts.pi.modelLevels = { fixed: [] };
   fs.writeFileSync(file + '.new', JSON.stringify(data));
   fs.renameSync(file + '.new', file);
-  for (let i = 0; i < 60 && cap.supportsEffort('pi', 'fixed', 'extended'); i++) {
+  // The native policy reload can finish before its JS catalogue view is published.
+  for (let i = 0; i < 60 && !cap.EFFORTS.pi.modelLevels?.fixed; i++) {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   assert.deepEqual(cap.EFFORTS.pi.modelLevels.fixed, []);

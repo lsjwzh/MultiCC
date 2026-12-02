@@ -23,7 +23,32 @@ const { createFsDirectoryRepository } = require('../src/native/binding');
 const { createDirectoryTable } = require('../src/native/binding').directoryRecords;
 const { createStateOwner } = require('../src/native/binding').stateOwner;
 
-test('the production directory fs port preserves dirent types and exclusive writes', t => {
+test('the production directory Git port keeps raw status and keeps commit message as one argument', () => {
+  const { hostDirectoryGitPort } = require('../src/native/binding').getNative();
+  const calls = [];
+  const gitPush = {
+    directoryPushState(...args) { calls.push(['pushState', ...args]); },
+    pushDirectory(...args) { calls.push(['push', ...args]); },
+    invalidate(...args) { calls.push(['invalidate', ...args]); },
+  };
+  const port = hostDirectoryGitPort({ gitPush, run: (...args) => calls.push(args) });
+  port.statusPorcelain('/repo');
+  port.stageAll('/repo');
+  port.commit('/repo', 'with spaces');
+  port.pushState('/repo', 'main', { force: true });
+  port.push('/repo', 'main');
+  port.invalidatePushCache('/repo', 'main');
+  assert.deepEqual(calls, [
+    ['/repo', ['status', '--porcelain'], { raw: true }],
+    ['/repo', ['add', '-A']],
+    ['/repo', ['commit', '-m', 'with spaces']],
+    ['pushState', '/repo', 'main', { force: true }],
+    ['push', '/repo', 'main'],
+    ['invalidate', '/repo', 'main'],
+  ]);
+});
+
+test('the production directory fs port reads asynchronously and keeps dirent types and exclusive writes', async t => {
   const fs = require('node:fs');
   const os = require('node:os');
   const { hostDirectoryFsPort } = require('../src/native/binding').getNative();
@@ -39,7 +64,8 @@ test('the production directory fs port preserves dirent types and exclusive writ
   assert.equal(port.writeFileExclusive(file, 'replacement'), false);
   assert.equal(port.exists(file), true);
   assert.equal(fs.readFileSync(file, 'utf8'), 'original');
-  assert.deepEqual(port.readDirents(dir), [{ name: 'example', isDirectory: false, isSymbolicLink: false }]);
+  assert.deepEqual(await port.readDirents(dir), [{ name: 'example', isDirectory: false, isSymbolicLink: false }]);
+  await assert.rejects(port.readDirents(path.join(dir, 'absent')), { code: 'ENOENT' });
   assert.throws(() => port.writeFileExclusive(path.join(dir, 'absent', 'child'), 'text'), { code: 'ENOENT' });
 });
 
@@ -213,6 +239,10 @@ test('browse facts classify the typed path and the readdir order comes from loca
   const missing = await world.host.invoke({ op: 'browse-read', base: '/nope' });
   assert.match(missing.error, /ENOENT/);
   assert.deepEqual(missing.entries, []);
+  world.fsPort.readDirents = async () => { throw new Error('async ENOENT'); };
+  assert.deepEqual(await world.host.invoke({ op: 'browse-read', base: '/nope' }), {
+    error: 'async ENOENT', entries: [], order: [],
+  });
 });
 
 test('dirs-annotated pairs registry rows with their sessions and push state', async () => {
