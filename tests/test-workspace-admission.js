@@ -854,6 +854,52 @@ test('an uncertain lease with no writer pid is reclaimed once past the staleness
   assert.equal(f.host.snapshot().leases.length, 0);
 });
 
+test('prelaunch rejection parks persistent writers and falls back to uncertain instead of stranding reserved lease', async t => {
+  const f = await hostFixture(t);
+  let activeWriter = null;
+  let allowPark = true;
+  f.deps.claimPersistent = () => {
+    activeWriter = f.host.acquireProcessWriter(f.record.id, 'stream');
+  };
+  f.deps.parkPersistent = () => {
+    if (!allowPark) return { parked: false };
+    if (activeWriter) {
+      f.host.finishProcessWriter(f.record.id, activeWriter);
+      activeWriter = null;
+    }
+    return { parked: true };
+  };
+  // Case 1: parkPersistent releases the claimed stream writer so prelaunch rejection releases cleanly.
+  const d1 = f.descriptor('reject-clean'), g1 = await f.host.beforeDeliver(d1);
+  await g1.complete({ accepted: false });
+  assert.equal(f.host.snapshot().leases.length, 0);
+  assert.equal(f.host.occupied(f.record.id), false);
+
+  // Case 2: if a writer is still active during prelaunch rejection, downgrade to uncertain and reap once released.
+  allowPark = false;
+  const d2 = f.descriptor('reject-active-writer'), g2 = await f.host.beforeDeliver(d2);
+  await g2.complete({ accepted: false });
+  assert.equal(f.host.snapshot().leases.length, 1);
+  assert.equal(f.host.snapshot().leases[0].state, 'uncertain');
+  f.host.finishProcessWriter(f.record.id, activeWriter);
+  activeWriter = null;
+  f.deps.budgets = { staleUncertainMs: 0 };
+  for (let i = 0; i < 50 && f.host.snapshot().leases.length; i++) await new Promise(r => setTimeout(r, 100));
+  assert.equal(f.host.snapshot().leases.length, 0);
+});
+
+test('a stranded reserved lease with no active writer is reclaimed once past the staleness threshold', async t => {
+  const f = await hostFixture(t);
+  const d = f.descriptor('stranded-reserved');
+  await f.host.beforeDeliver(d);
+  // Make the workspace already resident on a second delivery so state stays "reserved" (not "materializing").
+  const lease = f.host.snapshot().leases[0];
+  assert.equal(lease.state, 'reserved');
+  f.deps.budgets = { staleUncertainMs: 0 };
+  for (let i = 0; i < 50 && f.host.snapshot().leases.length; i++) await new Promise(r => setTimeout(r, 100));
+  assert.equal(f.host.snapshot().leases.length, 0);
+});
+
 test('a relocated owner rebinds to its new path instead of failing forever', t => {
   const f = fixture(t);
   const before = f.registry.register({ ownerId: 'a', dirId: 'd1', path: path.join(f.dir, 'old'), branch: 'a' });

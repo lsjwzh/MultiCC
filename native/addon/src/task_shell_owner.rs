@@ -1516,6 +1516,17 @@ fn guard<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         )
     }
 }
+fn update_receipt_text<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
+    if !owns(s, a[0])?.truthy()? || !a[1].truthy()? {
+        return fields(s, &[("ok", flag(s, true)?), ("updated", flag(s, false)?)]);
+    }
+    let rt = runtime(s)?;
+    if call(rt, c"owns", &[a[0]])?.truthy()? {
+        call(rt, c"updateReceiptText", &[a[0], a[1], a[2]])
+    } else {
+        fields(s, &[("ok", flag(s, true)?), ("updated", flag(s, false)?)])
+    }
+}
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -1824,6 +1835,7 @@ fn create<'a>(ports: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 )
             }),
             ("guardAdmission", 2, 3, guard),
+            ("updateReceiptText", 3, 3, update_receipt_text),
             ("accepts", 1, 1, |s, a| {
                 let r = record(s, a[0])?;
                 flag(

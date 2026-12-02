@@ -383,12 +383,47 @@ pub(super) fn before<'a>(p: L<'a>, descriptor: L<'a>) -> Result<L<'a>> {
                 {
                     rc(p, c"retain", &[l, reason])?;
                 }
-                release_lease(p, l, true, reason)?;
+                let _ = release_prelaunch(p, c.get(c"id")?, c.get(c"workspace")?, l, reason);
                 delete(p.get(c"active")?, c.get(c"id")?)?;
                 Err(a[0].throw_error())
             })
         },
     )
+}
+fn release_prelaunch<'a>(
+    p: L<'a>,
+    id: L<'a>,
+    workspace: L<'a>,
+    l: L<'a>,
+    reason: L<'a>,
+) -> Result<bool> {
+    if let Err(e) = optional(p, c"parkPersistent", &[id, workspace]) {
+        let _ = caught_value(p, e)?;
+    }
+    match release_lease(p, l, true, reason) {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            let err = caught_value(p, e)?;
+            if err.optional(c"code")?.is_string("workspace_writer_active")? {
+                if let Err(te) = transition(p, l, "uncertain") {
+                    let _ = caught_value(p, te)?;
+                }
+                event(
+                    p,
+                    "workspace_prelaunch_release_deferred",
+                    &[
+                        ("sessionId", id),
+                        ("workspaceId", l.get(c"workspaceId")?),
+                        ("leaseId", l.get(c"id")?),
+                        ("reason", reason),
+                        ("code", err.get(c"code")?),
+                    ],
+                )?;
+                return Ok(false);
+            }
+            Err(err.throw_error())
+        }
+    }
 }
 fn complete<'a>(c: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let p = c.get(c"p")?;
@@ -404,7 +439,13 @@ fn complete<'a>(c: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     }
     let current = lease(p, w)?;
     if in_strings(current.optional(c"state")?, &["reserved", "materializing"])? {
-        release_lease(p, l, true, text(c, "prelaunch_rejected")?)?;
+        release_prelaunch(
+            p,
+            c.get(c"id")?,
+            c.get(c"workspace")?,
+            l,
+            text(c, "prelaunch_rejected")?,
+        )?;
         if active(p, c.get(c"id")?)?.equals(c.get(c"permit")?)? {
             delete(p.get(c"active")?, c.get(c"id")?)?;
         }
