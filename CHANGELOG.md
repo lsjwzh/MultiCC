@@ -2,6 +2,14 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.26.7 - Batches 37-39 Rust host bridge migration (2026-12-02)
+
+- Complete Batches 37, 38, and 39 of the Rust runtime migration, retiring thirty more Node.js backend modules behind the native host bridge ports (about 4,100 JS lines removed, zero net JS growth in `binding.js`).
+  - Batch 37: host bridge ports and CLI bridges moved to Rust (`native/addon/src/host_bridge_ports/`, `multicc-core` zcode app server, and the `multicc-gateway` `claude-sdk-bridge` / `zcode-bridge` / `zcode-terminal` subcommands) covering the iOS UDID ports, release history ports, Telegram client adapter, TUI chat ports, management/runtime ports, turn-engine ports, and the ZCode and Claude Agent SDK bridges.
+  - Batch 38: platform, quota, and eight utility ports moved to Rust (workspace inventory, classify history backtest, macOS agent build, host battery, iOS OTA, git queue, HTTP error presenter, upload middleware).
+  - Batch 39: the ten remaining legacy JS leaf facades (chat error persistence, missing-resume recovery, macOS unlock password and probe, FCM transport, Ark quota routes, runtime homes janitor, task routing delivery view and facts, workspace orphan scan) now call the Rust host bridge ports.
+- Release governance stays at `513` core entries / `484` runner commands; the Android and iOS apps are unchanged at 2.50.3 (207).
+
 ## v2.26.6 - Batches 33-35 Rust runtime migration, restart cache fallback, AGY quota fix, and remote-screen input refit (2026-12-02)
 
 - Complete Batches 33, 34, and 35 of Rust runtime migration (`multicc-addon` / `multicc-core`), moving sixty backend modules behind the native bindings with frozen-implementation differential suites:

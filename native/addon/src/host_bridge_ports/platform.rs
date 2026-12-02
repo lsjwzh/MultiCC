@@ -328,6 +328,28 @@ pub(super) fn install<'a>(p: L<'a>, expose: L<'a>) -> Result<L<'a>> {
     expose_lazy(st, expose, "uploadMiddleware", |p, _| {
         super::misc::upload_middleware(p)
     })?;
+    expose_lazy(st, expose, "chatErrorPersistence", |p, _| {
+        super::misc::chat_error_persistence(p)
+    })?;
+    expose_lazy(st, expose, "macosUnlockPassword", |p, _| {
+        super::misc::macos_unlock_password(p)
+    })?;
+    expose_lazy(st, expose, "macosUnlockProbe", |p, _| {
+        super::misc::macos_unlock_probe(p)
+    })?;
+    expose_lazy(st, expose, "fcmTransport", |p, _| {
+        super::misc::fcm_transport(p)
+    })?;
+    expose_lazy(st, expose, "arkQuotaHost", |p, _| {
+        super::misc::ark_quota_host(p)
+    })?;
+    expose_lazy(st, expose, "runtimeHomesJanitor", |p, _| {
+        super::misc::runtime_homes_janitor(p)
+    })?;
+    expose_lazy(st, expose, "taskFacts", |p, _| super::misc::task_facts(p))?;
+    expose_lazy(st, expose, "worktreeOrphanScan", |p, _| {
+        super::misc::worktree_orphan_scan(p)
+    })?;
 
     undef(p)
 }

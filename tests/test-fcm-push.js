@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { createFcmDevices } = require('../src/native/binding').eventPushPorts.fcm;
-const { createFcmTransport } = require('../src/push/fcm-transport');
+const { createFcmTransport } = require('../src/native/binding').fcmTransport;
 const { basePush, createPushHost } = require('./helpers/push-host-call');
 const { assertTestDir } = require('../src/paths');
 const device = (extra = {}) => ({ id: 'device_1234567890123456', binding: 'binding_12345678901234', token: 'fcm-token-12345678901234567890', projectId: 'multicc-test', ...extra });
@@ -178,5 +178,5 @@ test('cb0263ed differential: token reuse, 401 invalidation, stale token classifi
     assert.equal(calls.filter(call => !Array.isArray(call)).length, 1);
     for (status of [200, 401, 200]) results.push(await client.send('test', { title: 't' }));
     return [client.projectId, calls, results];
-  });
+  }, require('../src/native/binding').fcmTransport);
 });

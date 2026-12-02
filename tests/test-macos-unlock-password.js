@@ -4,7 +4,7 @@
 // process is faked so tests never touch the real keychain and never print secrets.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createUnlockPassword, SERVICE, MAX_PASSWORD_LENGTH } = require('../src/macos-unlock-password');
+const { createUnlockPassword, SERVICE, MAX_PASSWORD_LENGTH } = require('../src/native/binding').macosUnlockPassword;
 
 const AGENT_APP = '/Applications/MultiCC Agent.app';
 
@@ -115,5 +115,5 @@ test('cb0263ed differential: UTF-16 length and exact keychain exit code', async 
       results.push(await outcome(port.hasPassword), await outcome(port.clearPassword));
     }
     return { calls, results };
-  });
+  }, require('../src/native/binding').macosUnlockPassword);
 });
