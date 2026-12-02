@@ -37,6 +37,26 @@ test('host dispatch receipt preserves terminal defaults and skips local settleme
   assert.equal(observed[0].payload.result, result);
 });
 
+test('host remote notifier uses the current port and absorbs rejected notifications', () => {
+  const calls = [];
+  let port = 3000;
+  const gateway = {
+    notifyCrossMachineEvent(event, port) {
+      assert.equal(this, gateway);
+      calls.push([event, port]);
+      return Promise.reject(new Error('peer unreachable'));
+    },
+  };
+  const notify = getNative().hostRemoteEventNotifier({ gateway, getPort: () => port });
+  const event = { masterMachineId: 'peer' };
+  notify(null);
+  notify({});
+  assert.equal(notify(event), undefined);
+  port = 4000;
+  notify(event);
+  assert.deepEqual(calls, [[event, 3000], [event, 4000]]);
+});
+
 function tempRoot(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }

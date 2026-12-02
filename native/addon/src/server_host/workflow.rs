@@ -580,6 +580,24 @@ pub fn host_remote_dispatch_receipt(env: Env, notify: Unknown<'_>) -> Result<sys
 }
 
 #[napi]
+pub fn host_remote_event_notifier(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(
+        function(L::new(&env, ports), "notifyRemoteEvent", 1, 1, |p, a| {
+            let event = a[0];
+            if event.optional(c"masterMachineId")?.truthy()? {
+                let gateway = p.get(c"gateway")?;
+                let port = p.get(c"getPort")?.call_plain(&[])?;
+                let pending = call(gateway, c"notifyCrossMachineEvent", &[event, port])?;
+                let ignore = function(p, "", 0, 0, |p, _| undef(p))?;
+                call(pending, c"catch", &[ignore])?;
+            }
+            undef(p)
+        })?
+        .raw(),
+    )
+}
+
+#[napi]
 pub fn host_scheduler_events(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     Ok(function(p, "onSchedulerEvent", 1, 1, |p, a| {

@@ -293,7 +293,7 @@ test('production composition delegates state loading and removes legacy host hel
 });
 
 test('startup repository sequence keeps directory initialization and recovery failure boundaries', async () => {
-  const { hostStartupRepositories } = require('../src/native/binding').getNative();
+  const { hostStartupRepositories, hostTmuxRecovery } = require('../src/native/binding').getNative();
   const calls = [];
   let failReconcile = false;
   const fixture = {
@@ -304,7 +304,7 @@ test('startup repository sequence keeps directory initialization and recovery fa
     initWorktrees: () => calls.push('worktrees'),
     async migrateCommander() { calls.push('commander'); throw new Error('command'); },
     commanderFailure: error => calls.push(error.message),
-    recoverTmuxSessions: () => calls.push('tmux'),
+    recoverTmuxSessions: hostTmuxRecovery({ list() { calls.push('tmux'); return []; } }),
   };
   await hostStartupRepositories(fixture);
   assert.deepEqual(calls, ['provider', 'reconcile', 'directory', 'worktrees', 'commander', 'command', 'tmux']);
@@ -312,6 +312,16 @@ test('startup repository sequence keeps directory initialization and recovery fa
   failReconcile = true;
   await hostStartupRepositories(fixture);
   assert.deepEqual(calls, ['provider', 'reconcile', ['[multicc] async repo startup failed:', 'workspace'], 'commander', 'command', 'tmux']);
+});
+
+test('workspace startup progress is opt-in and keeps the log payload format', () => {
+  const { hostWorkspaceStartupProgress } = require('../src/native/binding').getNative();
+  const lines = [];
+  const console = { log: line => lines.push(line) };
+  assert.equal(hostWorkspaceStartupProgress({ enabled: 'true', console }), undefined);
+  const progress = hostWorkspaceStartupProgress({ enabled: '1', console });
+  progress({ phase: 'reconcile', total: 3 });
+  assert.deepEqual(lines, ['[multicc-workspace-startup] {"phase":"reconcile","total":3}']);
 });
 
 test('host opens the listener after readiness and hydrates queues even if unattended recovery fails', async () => {

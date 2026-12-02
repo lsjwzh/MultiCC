@@ -50,6 +50,24 @@ test('闸门：不需要迁移时零开销；空间不足自动重试直到成�
   assert.deepEqual(events, [['fail', true], ['sleep', 30000], ['fail', null], ['fail', true], ['sleep', 30000], ['fail', null], ['stop']]);
 });
 
+test('启动闸门使用数据目录，空仓储无需读取网络策略或打开迁移页', t => {
+  const { taskMigrationGateAtBoot } = require('../src/native/binding').getNative();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-boot-gate-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'shell.sqlite');
+  fs.writeFileSync(file + '.migration.json', '{}');
+  assert.deepEqual(taskMigrationGateAtBoot({
+    environment: { MULTICC_DATA_DIR: root },
+    appPaths: { createPaths({ dataDir }) {
+      assert.equal(dataDir, root);
+      return { taskShellDbFile: file };
+    } },
+    getNetworkPolicy: () => assert.fail('network policy must stay lazy'),
+    logger: { info: () => assert.fail('migration must be skipped') },
+  }), { migrated: false });
+  assert.equal(fs.existsSync(file + '.migration.json'), false);
+});
+
 function freePort() {
   return new Promise(resolve => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
 }

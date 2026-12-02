@@ -16,6 +16,20 @@ const {
   AGENT_RESOURCES_PATH: HOST_PATH,
 } = require('../src/native/binding').hostReadRoutes;
 
+test('agent resources reporter preserves diagnostic fields and the error message', () => {
+  const { hostAgentResourcesReporter } = require('../src/native/binding').getNative();
+  const lines = [];
+  const report = hostAgentResourcesReporter({ error: (...args) => lines.push(args) });
+  const context = { operation: 'history', error: 'stale' };
+  report(new Error('unavailable'), context);
+  report(null);
+  assert.deepEqual(lines, [
+    ['agent_resources_failure', { operation: 'history', error: 'unavailable' }],
+    ['agent_resources_failure', { error: null }],
+  ]);
+  assert.equal(context.error, 'stale');
+});
+
 function fakeRuntime(overrides = {}) {
   const calls = [];
   const runtime = {
