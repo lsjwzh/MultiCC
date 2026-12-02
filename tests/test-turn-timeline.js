@@ -88,7 +88,7 @@ test('forget drops the per-session timeline (chat-session delete hook)', () => {
 
 test('every persist and result path carries the timeline (source guard)', () => {
   const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
-  const engine = read('src/chat/turn-engine-ports.js');
+  const engine = read('native/addon/src/host_bridge_ports/turn_engine.rs');
   // One Rust owner: the old per-cs timeline module is gone from production.
   assert.doesNotMatch(engine, /require\(['"]\.\/turn-timeline['"]\)/);
   assert.doesNotMatch(engine, /turnTimeline\.startTurn\(cs\)/);
@@ -96,9 +96,9 @@ test('every persist and result path carries the timeline (source guard)', () => 
     /self\.service\(c"turnTimeline", c"startTurn", &\[self\.session, cs\]\)/);
   // The observers are wired through the native reducer's port table, and the
   // reducer passes the session name it already owns as the trailing argument.
-  assert.match(engine, /observeClaude: \(cs, event, session\) => turnTimeline\.observeClaude\(session, cs, event\)/);
-  assert.match(engine, /observeAdapter: \(cs, event, session\) => turnTimeline\.observeAdapter\(session, cs, event\)/);
-  assert.match(engine, /timelineField: \(cs, session\) => turnTimeline\.field\(session, cs\)/);
+  assert.match(engine, /"observeClaude"[\s\S]*?call\(\s*eng\.get\(c"turnTimeline"\)\?,\s*c"observeClaude",\s*&\[a\[2\], a\[0\], a\[1\]\],?\s*\)/);
+  assert.match(engine, /"observeAdapter"[\s\S]*?call\(\s*eng\.get\(c"turnTimeline"\)\?,\s*c"observeAdapter",\s*&\[a\[2\], a\[0\], a\[1\]\],?\s*\)/);
+  assert.match(engine, /"timelineField"[\s\S]*?call\(\s*eng\.get\(c"turnTimeline"\)\?,\s*c"field",\s*&\[a\[1\], a\[0\]\],?\s*\)/);
   // Result/persist readers carry the session name they already have.
   assert.match(read('native/addon/src/chat_host/runtime.rs'), /get\(c"timelineField"\)\?\s*\.call_plain\(\s*&\[id, state\]/);
   assert.match(read('native/addon/src/codex_usage.rs'), /c"timelineField"\)\?\s*\.call_plain\(&\[session, cs, timestamp\(s\)\?\]\)/);

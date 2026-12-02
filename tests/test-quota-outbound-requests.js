@@ -177,7 +177,7 @@ test('Qoder 代理请求保留手动重定向和登录失效语义', async () =>
 
 test('余量和账户请求不能重新绕过统一网络入口', () => {
   const files = [
-    'src/native/quota-ports.js', 'src/native/management-ports.js',
+    'src/native/quota-ports.js', 'native/addon/src/host_bridge_ports/management.rs',
     'native/addon/src/quota_sources/codex.rs', 'native/addon/src/quota_sources/zen.rs',
     'native/addon/src/quota_sources/vendors/claude.rs', 'native/addon/src/quota_sources/vendors/qoder.rs',
     'native/addon/src/quota_sources/vendors/kimi.rs',
@@ -199,9 +199,9 @@ test('余量和账户请求不能重新绕过统一网络入口', () => {
       assert.doesNotMatch(source, /reqwest::|hyper::|TcpStream::connect/, file);
     }
   }
-  const ports = fs.readFileSync(path.join(__dirname, '..', 'src/native/management-ports.js'), 'utf8');
-  assert.match(ports, /fetch: binding\.outbound\.outboundFetch/);
-  assert.match(ports, /outboundFetch: binding\.outbound\.outboundFetch/);
+  const ports = fs.readFileSync(path.join(__dirname, '..', 'native/addon/src/host_bridge_ports/management.rs'), 'utf8');
+  assert.match(ports, /\("fetch", b\.get\(c"outbound"\)\?\.get\(c"outboundFetch"\)\?\)/);
+  assert.match(ports, /\("outboundFetch", b\.get\(c"outbound"\)\?\.get\(c"outboundFetch"\)\?\)/);
   for (const file of ['balance_routes_host.rs', 'official_account_routes/login.rs', 'official_account_routes/quota.rs', 'official_cli_login.rs']) {
     assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '../native/addon/src', file), 'utf8'), /reqwest::|hyper::|TcpStream::connect/);
   }

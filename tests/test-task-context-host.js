@@ -293,7 +293,7 @@ test('unattended arming rides the first message and later human input is reporte
 test('production wires task board and WebSocket chat to the same session ingress', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   const turnEngine = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'),
+    path.join(__dirname, '..', 'native', 'addon', 'src', 'host_bridge_ports', 'turn_engine.rs'),
     'utf8',
   );
   assert.match(source,
@@ -303,7 +303,7 @@ test('production wires task board and WebSocket chat to the same session ingress
   // no longer lives inline in the WS handler; it is centralized in the reusable
   // prepareQueuedTurn hook wired as beforeDeliver so both entrypoints (and a
   // post-restart replay of the same queue record) prepare identically.
-  assert.match(turnEngine, /chatHandleSocketMessage\(socketPorts/);
+  assert.match(turnEngine, /c"chatHandleSocketMessage"[\s\S]*?eng\.get\(c"socketPorts"\)\?/);
   const sent = [];
   require('../src/native/binding').getNative().chatHandleSocketMessage({
     taskContextHost: { deliverSessionMessage: (...args) => sent.push(args) },
@@ -313,7 +313,7 @@ test('production wires task board and WebSocket chat to the same session ingress
     /const deliver\s*=\s*\(\)\s*=>\s*taskContextHost\.deliverSessionMessage\(sessionName,\s*msg\.text,\s*turnOpts\)/,
     'admission prep must live in the shared prepareQueuedTurn hook, not inline in the WS handler');
   assert.match(turnEngine,
-    /prepareQueuedTurn:\s*createQueuedTurnPreparation\(\{/);
+    /c"createQueuedTurnPreparation"[\s\S]*?"prepareQueuedTurn"/);
   assert.match(source,
     /beforeDeliver:\s*async descriptor\s*=>\s*\{\s*await chatTurnEngine\.prepareQueuedTurn\(descriptor\);[\s\S]*?return workspaceAdmission\.beforeDeliver\(descriptor\);?\s*\}/);
 });

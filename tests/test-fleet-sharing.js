@@ -558,7 +558,7 @@ test('source sharing composition is Rust-owned and the retired entry is absent',
   assert.match(owner, /authorizePlan/);
   assert.match(owner, /authorizeMembers/);
   assert.match(owner, /WeakRef/);
-  const binding = fs.readFileSync(path.join(root, 'src/native/runtime-ports.js'), 'utf8');
+  const binding = fs.readFileSync(path.join(root, 'native/addon/src/host_bridge_ports/runtime.rs'), 'utf8');
   assert.match(binding, /workspaceSharingHostApi/);
 });
 

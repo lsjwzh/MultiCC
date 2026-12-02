@@ -25,13 +25,12 @@ fn terminal<'a>(ctx: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let engine = or(process.get(c"env")?.get(c"ZCODE_ENGINE")?, || {
         fallback(ctx.get(c"cmd")?, "zcode".into())
     })?;
+    let gateway = port(p, c"gatewayPath", &[])?;
     let mut command = concat(
         p,
         &[
-            quoted(process.get(c"execPath")?)?,
-            text(p, " ")?,
-            quoted(p.get(c"zcodeTerminalPath")?)?,
-            text(p, " --engine ")?,
+            quoted(gateway)?,
+            text(p, " zcode-terminal --engine ")?,
             quoted(engine)?,
         ],
     )?;
@@ -46,7 +45,9 @@ fn invocation<'a>(ctx: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let p = ctx.get(c"ports")?;
     let env = a[0];
     let first = read(read(env, c"historyHandle")?, c"isFirstTurn")?;
+    let gateway = port(p, c"gatewayPath", &[])?;
     let args = array(p)?;
+    push(args, &[text(p, "zcode-bridge")?])?;
     if !first.truthy()? && read(env.get(c"historyHandle")?, c"cliSessionId")?.truthy()? {
         push(
             args,
@@ -85,7 +86,7 @@ fn invocation<'a>(ctx: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     fields(
         p,
         &[
-            ("cmd", p.get(c"zcodeBridgePath")?),
+            ("cmd", gateway),
             ("args", args),
             ("payload", payload),
             ("streamArgs", stream),

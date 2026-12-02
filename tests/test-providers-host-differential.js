@@ -253,8 +253,8 @@ test('force-detach production entry is retired and native orchestration is wired
   const path = require('node:path');
   const root = path.join(__dirname, '..');
   assert.equal(fs.existsSync(path.join(root, 'src/providers/force-detach.js')), false);
-  const ports = fs.readFileSync(path.join(root, 'src/native/management-ports.js'), 'utf8');
-  assert.ok(ports.includes('binding.providerForceDetach.detachProviderReferences'));
+  const ports = fs.readFileSync(path.join(root, 'native/addon/src/host_bridge_ports/management.rs'), 'utf8');
+  assert.match(ports, /c"providerForceDetach"\)\?\s*\.get\(c"detachProviderReferences"\)/);
   const rust = fs.readFileSync(path.join(root, 'native/addon/src/provider_registry.rs'), 'utf8');
   assert.ok(rust.includes('pub fn provider_force_detach_api'));
   assert.ok(rust.includes('provider references changed during detachment'));

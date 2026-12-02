@@ -820,8 +820,7 @@ test('desktop-bundle-server stages a runnable server tree without the APK', { ti
     // without the Command Line Tools (src/portable-git.js looks for it here).
     'install-git.sh',
     'src/native/binding.js',
-    'src/native/detached-client-entry.js', 'src/native/ios-udid-ports.js',
-    'plugins/bridges/telegram-client-adapter.js',
+    'src/native/detached-client-entry.js',
     'skills/multicc-artifact/references/registration-rule.md',
     'package.json', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES]) {
     assert.ok(fs.existsSync(path.join(staged, must)), `staged tree missing ${must}`);
@@ -868,10 +867,10 @@ function stubRepoRoot(dir) {
   fs.writeFileSync(path.join(dir, 'package.json'),
     `${JSON.stringify({ name: 'stub', version: '1.0.0', dependencies: {} }, null, 2)}\n`);
   for (const rel of ['server.js', 'src/paths/index.js', 'public/chat.html', 'public/air.html',
+    'plugins/.keep',
     'scripts/multicc-router-mcp.js', 'scripts/setup-local-asr.sh', 'install-git.sh',
     'src/native/binding.js',
-    'src/native/detached-client-entry.js', 'src/native/ios-udid-ports.js', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES,
-    'plugins/bridges/telegram-client-adapter.js',
+    'src/native/detached-client-entry.js', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES,
     'skills/multicc-artifact/references/registration-rule.md',
     'native/core/src/task_planning_status.json']) {
     const file = path.join(dir, rel);

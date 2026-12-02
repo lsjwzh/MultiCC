@@ -14,7 +14,7 @@ const {
   projectRecord,
   readFirstLine,
   validateExperimentalSession,
-} = require('../src/native/tui-chat-ports');
+} = require('../src/native/binding').tuiChatMirror;
 
 function temporaryFixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-tui-mirror-'));

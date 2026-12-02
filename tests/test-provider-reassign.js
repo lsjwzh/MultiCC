@@ -635,6 +635,6 @@ test('batch 34 reassignment oracle is frozen and production entry is retired', (
   assert.equal(crypto.createHash('sha256').update(source).digest('hex'),
     '8f6a7803f2efbf65e883855d4e89019e937f8f1ace485d5f0d66b615372b3774');
   assert.equal(fs.existsSync(path.join(repoRoot, 'src/provider-reassign.js')), false);
-  assert.match(readSource('src/native/management-ports.js'), /binding\.providerReassign\.reassignProviderSessions/);
+  assert.match(readSource('native/addon/src/host_bridge_ports/management.rs'), /c"providerReassign"\)\?\s*\.get\(c"reassignProviderSessions"/);
   assert.match(readSource('native/addon/src/provider_reassign.rs'), /pub fn provider_reassign_api/);
 });

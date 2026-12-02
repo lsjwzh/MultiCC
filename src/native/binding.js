@@ -635,11 +635,10 @@ const providerInvocation = {
 };
 function createAutoProviderHandoff(options) { return getNative().createAutoProviderHandoff(options); }
 function createClaudeAdapter(deps = {}) {
-  return getNative().createClaudeAdapter(deps, path.join(__dirname, '../cli-adapters/claude-agent-sdk-bridge.mjs'),
-    process.execPath, {
-      displayName: module.exports.cliCapability.displayNameOf('claude'),
-      homedir: require('node:os').homedir,
-    });
+  return getNative().createClaudeAdapter(deps, 'claude-sdk-bridge', gatewayPath(), {
+    displayName: module.exports.cliCapability.displayNameOf('claude'),
+    homedir: require('node:os').homedir, nodeExecutable: process.execPath,
+  });
 }
 const codexAdapter = {
   createCodexAdapter(deps) {
@@ -1038,8 +1037,6 @@ exposeHostApi('cliAdapters', () => {
     createCompletionTracker, createStepCompletionTracker, createProtocolCompletionTracker,
     createResultCompletionTracker, isMainResult, resultCompletion,
     routerScript: path.join(__dirname, '../../scripts/multicc-router-mcp.js'),
-    zcodeBridgePath: path.join(__dirname, '../cli-adapters/zcode-bridge.cjs'),
-    zcodeTerminalPath: path.join(__dirname, '../cli-adapters/zcode-terminal.cjs'),
     piExtensionPath: path.join(__dirname, '../cli-adapters/pi-router-extension.mjs'),
     appendTerminalArg: (cmd, flag, value) => cmd + ` ${flag} ${value}`,
   });
@@ -2745,9 +2742,10 @@ function chatPlatformBridgePorts() {
     bridgeDir: path.resolve(__dirname, '../../plugins/bridges'),
     bridgeConfig: module.exports.bridgeConfig, bridgeGateway: module.exports.bridgeGateway };
 }
+exposeHostApi('telegramClientAdapter', () => getNative().hostTelegramClientAdapter(hostBridgePorts()));
 exposeHostApi('telegramBridge', () => getNative().chatPlatformBridgeApi({
   ...chatPlatformBridgePorts(),
-  createTelegramClient: require('../../plugins/bridges/telegram-client-adapter').createTelegramClient,
+  createTelegramClient: module.exports.telegramClientAdapter.createTelegramClient,
 }, 'telegram'));
 exposeHostApi('discordBridge', () => getNative().chatPlatformBridgeApi({
   ...chatPlatformBridgePorts(), loadDiscord: () => require('discord.js'),
@@ -2842,8 +2840,9 @@ exposeHostApi('taskSearchRoutes', () => getNative().taskSearchRoutesApi({
   createBackend: module.exports.taskSearch.createTaskSearchBackend,
 }));
 exposeHostApi('apkDistribution', () => module.exports.runtimeBridgePorts.make('apkDistribution'));
+exposeHostApi('releaseHistoryPorts', () => getNative().hostReleaseHistoryPorts(hostBridgePorts()));
 exposeHostApi('releaseHistoryHost', () => getNative().releaseHistoryHostApi({
-  ...require('./release-history-ports'), isLocal: module.exports.requestLocality.isLocalRequest,
+  ...module.exports.releaseHistoryPorts, isLocal: module.exports.requestLocality.isLocalRequest,
 }));
 // Host ports retain injected SQLite constructors and Node filesystem/Buffer errors.
 // They can be removed once the public index API no longer accepts those host contracts.
@@ -2938,18 +2937,25 @@ exposeHostApi('providerManagement', () => getNative().providerManagementApi({
   mountSubagent: module.exports.subagentDefaultsHost.mountSubagentDefaultsHostRoute,
 }));
 
-require('./management-ports').installManagementPorts(module.exports, exposeHostApi);
+function hostBridgePorts() {
+  return { binding: module.exports, get native() { return getNative(); }, getNative, process, require, rootDir: path.resolve(__dirname, '../..') };
+}
+function exposeBundle(names, install) {
+  let done = false;
+  const load = () => { if (!done) { done = true; for (const k of names) delete module.exports[k]; install(hostBridgePorts(), exposeHostApi); } };
+  for (const name of names) Object.defineProperty(module.exports, name, {
+    enumerable: true, configurable: true, get() { load(); return module.exports[name]; },
+  });
+}
+require('./platform-ports').installPlatformPorts(module.exports, exposeHostApi);
+exposeBundle(['quotaSources', 'opsTerminal', 'macosPrivacy', 'developerTools', 'subagentDefaultsHost', 'providerForceDetach', 'providerReassign', 'providersHostRoutes', 'doctorTools', 'doctorLlmLoop', 'doctorService', 'taskRoutesHost', 'taskGraphRoutes', 'taskOrchestration', 'sessionQueries', 'unattendedHost', 'taskShellHost', 'taskGraphContext', 'taskLifecycleHost', 'detached', 'createSessionShareStore', 'share', 'claudeAccountsRefresh', 'officialCliLogin', 'claudeOAuthRoutes', 'cliAuthRoutes', 'accountRoutesHost', 'sessionGitRuntime', 'sessionRoutesHost', 'shareMachinesHost', 'officialAccountRoutes', 'accountCredentials', 'orchestrationRoutesHost', 'serverRestartRoute', 'updateRoute', 'authRuntime', 'skills', 'opencodeContext', 'chatHistoryRuntime', 'agentResources', 'vaultRoutesHost', 'sessionBundleRoutes', 'nativeSessionGuard', 'codexRolloutGuard', 'sessionLifecycle', 'sessionProfileRoutes', 'sessionCreateRoutes', 'balanceRoutesHost', 'quotaRoutesHost'], (p, ex) => getNative().hostInstallManagementPorts(p, ex));
 
-// Accounting policy and synchronous sequencing live in Rust. Existing live
-// filesystem, tracker and repository ports can retire with their host owners.
 exposeHostApi('tokenUsage', () => getNative().tokenUsageApi({
   native: getNative(), codexUsage: module.exports.codexUsage,
 }));
 
-require('./runtime-ports')(module.exports, exposeHostApi, getNative, getSessionDto, getApiContract);
+exposeBundle(['serverProcesses', 'handoffEnv', 'autoProviderRouting', 'turnLedgerOwner', 'turnHookInstaller', 'taskGoal', 'sessionAdminRoute', 'streamRouter', 'claudeSdkStream', 'codexAppStream', 'hostWrite', 'createDeliveryEvidence', 'createWriterEscalation', 'workspaceRegistry', 'workspaceAdmission', 'admissionProgress', 'autoRouteNotes', 'autoProviderRuntime', 'createWaitInjector', 'waitInjector', 'chatStream', 'proxyBroadcast', 'directoryHost', 'directories', 'tmux', 'machines', 'turnLedgerRuntime', 'serverCoreHost', 'wsConnectionRouter', 'fleetSharing', 'sessionAdmin', 'dispatchTargeting', 'gatewayHost', 'createLogHousekeeping', 'LOG_HOUSEKEEPING_ACTIVE_FILES', 'LOG_HOUSEKEEPING_INTERVAL_MS', 'DEFAULT_LOG_RETAIN_DAYS', 'DEFAULT_LOG_KEEP_TAIL_BYTES', 'workspaceRuntime', 'backgroundTaskRuntime', 'turnEventJournal', 'taskContextHost', 'unattendedRuntime'], (p, ex) => getNative().hostInstallRuntimePorts(p, ex));
 
-// Node ports load remaining Express/host runtimes. Rust owns capture, dispatch
-// and composition; remove these ports when their runtime owners migrate.
 exposeHostApi('hostOpsHost', () => getNative().hostOpsHostApi({
   addon: getNative(), isLocal: module.exports.requestLocality.isLocalRequest,
   sanitize: getPublicSafety().sanitizePublicText,
@@ -2958,17 +2964,9 @@ exposeHostApi('hostOpsHost', () => getNative().hostOpsHostApi({
   createOpsTerminalRoutes: module.exports.opsTerminal.createOpsTerminalRoutes,
   mountHostWriteRoutes: module.exports.hostWrite.mountHostWriteRoutes,
 }));
-
-// Live stream/history callbacks remain host ports until those owners migrate.
 exposeHostApi('heldTurnInjection', () => getNative().heldTurnInjectionApi(module.exports.backgroundHold));
-// Node supplies environment and existing live stream/process owners; these ports
-// can retire when those owners expose direct native composition. Rust owns policy
-// and all sweep state, callback sequencing and Promise identity.
 exposeHostApi('residentPool', () => getNative().residentPoolApi({ addon: getNative(), env: process.env }));
 
-// Node ports keep an independent V8 event loop during synchronous migration and
-// preserve Node HTTP / gateway PROXY socket semantics. Remove once the boot
-// listener and progress projection have a standalone Rust transport owner.
 const migrationWorkerThread = require('node:worker_threads');
 if (!migrationWorkerThread.isMainThread && migrationWorkerThread.workerData?.multiccMigrationPage) {
   const { workerData, parentPort } = migrationWorkerThread;
@@ -2981,13 +2979,12 @@ if (!migrationWorkerThread.isMainThread && migrationWorkerThread.workerData?.mul
   });
 }
 
-// Node retains live fetch/environment and the MCP transport (including streams).
-// Remove these ports when external Node callers use a native transport directly.
 exposeHostApi('detachedClient', () => getNative().detachedClientApi({
   environment: () => process.env, fetch: (...args) => fetch(...args),
   callBridge: (...args) => require('../../scripts/multicc-router-mcp').callBridge(...args),
 }));
-
+exposeHostApi('tuiChatMirror', () => getNative().hostTuiChatPorts(hostBridgePorts()));
+exposeHostApi('chatTurnEngine', () => getNative().hostChatTurnEngine(hostBridgePorts()));
 exposeHostApi('iosUdid', () => getNative().iosUdidApi({
-  ...require('./ios-udid-ports'), addon: getNative(),
+  ...getNative().hostIosUdidPorts(hostBridgePorts()), addon: getNative(),
 }));

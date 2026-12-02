@@ -468,9 +468,9 @@ test('server composition uses canonical adapters and retires legacy dispatch end
   assert.match(frameHost, /"taskStateSeed"[\s\S]{0,110}task_frame\(a\[0\], true/);
   assert.match(frameHost, /"taskStatePayload"[\s\S]{0,110}task_frame\(a\[0\], false/);
   assert.ok(frameHost.includes('seed_only && !chat_task_state_should_seed'));
-  const turnEngine = fs.readFileSync(path.join(ROOT, 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
-  assert.ok(turnEngine.includes("taskStateSeed } = require('../native/binding')"));
-  assert.ok(turnEngine.includes('chatReplaySocket(socketPorts, ws, connection, replayGate, urlObj)'));
+  const turnEngine = fs.readFileSync(path.join(ROOT, 'native', 'addon', 'src', 'host_bridge_ports', 'turn_engine.rs'), 'utf8');
+  assert.ok(turnEngine.includes('("taskStateSeed", b.get(c"taskStateSeed")?)'));
+  assert.ok(turnEngine.includes('c"chatReplaySocket"'));
   const native = require('../src/native/binding').getNative();
   const frames = [];
   const ports = { replay: { size: () => 0 }, persistedSessions: new Map(), getTaskState: () => ({}),

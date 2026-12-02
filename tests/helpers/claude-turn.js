@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { createChatTurnEngine } = require('../../src/chat/turn-engine-ports');
+const { createChatTurnEngine } = require('../../src/native/binding').chatTurnEngine;
 const { createClaudeAdapter } = require('../../src/native/binding');
 const { createTestChatHub } = require('./native-chat-hub');
 

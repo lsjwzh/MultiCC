@@ -281,12 +281,12 @@ test('Monitor completion suppresses the generic nudge and emits the 后台事件
 // the Rust owner, and server.js must not re-import the removed module.
 const ROOT = path.join(__dirname, '..');
 const SERVER = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
-const RUNTIME = fs.readFileSync(path.join(ROOT, 'src/native/runtime-ports.js'), 'utf8');
+const RUNTIME = fs.readFileSync(path.join(ROOT, 'native/addon/src/host_bridge_ports/runtime.rs'), 'utf8');
 
 test('wiring: facade delegates to RustBackgroundTasks and keeps no coalescer state', () => {
   const owner = fs.readFileSync(path.join(ROOT, 'native/addon/src/background_runtime.rs'), 'utf8');
   assert.ok(RUNTIME.includes('backgroundRuntimeApi') && owner.includes('RustBackgroundTasks'), 'facade must construct the Rust owner');
-  assert.ok(RUNTIME.includes('owner.tick(ports)'), 'the single timer must call the owner tick');
+  assert.ok(RUNTIME.includes('c"owner"), c"tick"') || RUNTIME.includes('c"owner")?, c"tick"'), 'the single timer must call the owner tick');
   assert.ok(!/classifyCompletion|coalescer\s*=|pendingCount/.test(RUNTIME), 'no coalescer bookkeeping may return to Node');
 });
 

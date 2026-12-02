@@ -10,7 +10,7 @@ const test = require('node:test');
 const {
   createDeliveryProbeRegistry,
   shouldReexecutePersistedDelivery,
-} = require('../src/chat/turn-engine-ports');
+} = require('../src/native/binding').chatTurnEngine;
 
 test('lookup reports unknown before any turn, then the recorded handoff facts', () => {
   const registry = createDeliveryProbeRegistry({ now: () => 42 });
