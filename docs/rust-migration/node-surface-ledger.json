@@ -26,6 +26,7 @@
       "state": "host-port",
       "files": [
         "src/routes/*-host.js",
+        "native/addon/src/cli_switch_host.rs",
         "native/addon/src/task_shell_owner.rs",
         "src/workspace/air-routes-host.js"
       ],
@@ -46,7 +47,10 @@
       "title": "定时任务",
       "routes": 8,
       "state": "state-in-rust",
-      "files": ["native/addon/src/recurring/routes.rs", "native/addon/src/recurring/schedule.rs"],
+      "files": [
+        "native/addon/src/recurring/routes.rs",
+        "native/addon/src/recurring/schedule.rs"
+      ],
       "note": "Rust recurring owner 持有调度、固定任务绑定、历史与 CRUD；共享 core 解析器与脚本进程 owner，Node 仅装配既有宿主端口。"
     },
     {

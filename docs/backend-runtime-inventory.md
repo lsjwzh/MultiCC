@@ -49,12 +49,12 @@ This is the default startup profile, not complete feature coverage. Plugins, con
 | src/routes/agent-resources-host.js:52 | POST | "/api/__host/agent-resources" |  | <anonymous> |
 | src/routes/directory-host.js:415 | POST | "/api/__host/directory" |  | <anonymous> |
 | native/addon/src/cli_switch_host.rs | POST | "/api/__host/cli-switch" | N-API | mount |
-| src/cli/tools-host.js:175 | GET | "/api/cli/install-specs" |  | wrapped |
-| src/cli/tools-host.js:179 | POST | "/api/cli/:cli/install" |  | wrapped |
-| src/cli/tools-host.js:179 | POST | "/api/cli/:cli/upgrade" |  | wrapped |
-| src/cli/tools-host.js:189 | GET | "/api/cli/install-status/:jobId" |  | wrapped |
-| src/cli/tools-host.js:195 | GET | "/api/cli/versions" |  | wrapped |
-| src/cli/tools-host.js:197 | POST | "/api/cli/:cli/unpin" |  | wrapped |
+| native/addon/src/cli_tools_host.rs | GET | "/api/cli/install-specs" | N-API | mount |
+| native/addon/src/cli_tools_host.rs | POST | "/api/cli/:cli/install" | N-API | mount |
+| native/addon/src/cli_tools_host.rs | POST | "/api/cli/:cli/upgrade" | N-API | mount |
+| native/addon/src/cli_tools_host.rs | GET | "/api/cli/install-status/:jobId" | N-API | mount |
+| native/addon/src/cli_tools_host.rs | GET | "/api/cli/versions" | N-API | mount |
+| native/addon/src/cli_tools_host.rs | POST | "/api/cli/:cli/unpin" | N-API | mount |
 | src/routes/session-bundle.js:650 | GET | "/api/sessions/:id/bundle.zip" |  | wrapped |
 | src/routes/session-bundle.js:727 | POST | "/api/sessions/import-zip" |  | rawParser, wrapped |
 | src/routes/session-git-host.js:356 | POST | "/api/__host/session-git" |  | <anonymous> |
