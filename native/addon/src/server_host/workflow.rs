@@ -1,6 +1,260 @@
 //! Live callbacks that coordinate the native owners used by the compatibility host.
-use crate::{host_api::*, js_iteration::IteratorRecord};
+use crate::{
+    event_push_ports::util::{cat, matches, or, slice},
+    host_api::*,
+    js_iteration::IteratorRecord,
+};
 use napi_derive::napi;
+
+#[napi]
+pub fn host_task_graph_memory(env: Env, memory: Unknown<'_>) -> Result<sys::napi_value> {
+    let memory = L::new(&env, memory);
+    Ok(function(memory, "readTaskMemory", 2, 2, |memory, a| {
+        let dir = call(memory, c"taskDir", a)?;
+        if !dir.truthy()? {
+            return text(memory, "");
+        }
+        let files = call(memory, c"listFiles", &[dir])?;
+        let is_memory = function(memory, "", 1, 1, |memory, a| {
+            flag(memory, a[0].get(c"name")?.is_string("MEMORY.md")?)
+        })?;
+        let file = call(files, c"find", &[is_memory])?;
+        or(file.optional(c"content")?, text(memory, "")?)
+    })?
+    .raw())
+}
+
+#[napi]
+pub fn host_default_task_runtime(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let available = function(p, "", 1, 1, |p, a| {
+        let cli = a[0];
+        if call(cli, c"endsWith", &[text(p, "-exp")?])?.truthy()? {
+            return flag(p, false);
+        }
+        p.get(c"availability")?
+            .call_plain(&[])?
+            .get_key(cli)?
+            .optional(c"available")
+    })?;
+    let ctx = fields(
+        p,
+        &[
+            ("available", available),
+            ("supported", p.get(c"supported")?),
+        ],
+    )?;
+    Ok(function(ctx, "defaultTaskRuntime", 0, 0, |ctx, _| {
+        let cli = call(ctx.get(c"supported")?, c"find", &[ctx.get(c"available")?])?;
+        fields(ctx, &[("cli", or(cli, text(ctx, "claude")?)?)])
+    })?
+    .raw())
+}
+
+#[napi]
+pub fn host_session_work_callbacks(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let terminal = function(p, "onTerminalWork", 2, 2, |p, a| {
+        let admission = p.get(c"getAdmission")?.call_plain(&[])?;
+        if !admission.nullish()? {
+            call(admission, c"settled", a)?;
+        }
+        let hibernation = p.get(c"getHibernation")?.call_plain(&[])?;
+        let job = if hibernation.nullish()? {
+            undef(p)?
+        } else {
+            call(hibernation, c"touchTerminal", a)?
+        };
+        let ctx = fields(p, &[("logger", p.get(c"logger")?), ("sessionId", a[0])])?;
+        recover(job, ctx, |ctx, a| {
+            let error = a[0];
+            let code = or(error.optional(c"code")?, text(ctx, "")?)?;
+            let code = if matches(string(code)?, "^[A-Za-z][A-Za-z0-9_.-]{0,79}$")? {
+                error.get(c"code")?
+            } else {
+                text(ctx, "persistence_failed")?
+            };
+            let fields = fields(
+                ctx,
+                &[("sessionId", ctx.get(c"sessionId")?), ("code", code)],
+            )?;
+            call(
+                ctx.get(c"logger")?,
+                c"warn",
+                &[
+                    text(ctx, "session_hibernation_terminal_touch_failed")?,
+                    fields,
+                ],
+            )?;
+            undef(ctx)
+        })?;
+        undef(p)
+    })?;
+    let cancel = function(
+        p.get(c"preparation")?,
+        "cancelPreparation",
+        2,
+        2,
+        |preparation, a| {
+            let snapshot = call(preparation, c"snapshot", &[a[0]])?;
+            if snapshot.get(c"phase")?.is_string("preparing")?
+                && snapshot.get(c"turnId")?.truthy()?
+            {
+                call(
+                    preparation,
+                    c"abortPreparation",
+                    &[a[0], snapshot.get(c"turnId")?, a[1]],
+                )?;
+            }
+            undef(preparation)
+        },
+    )?;
+    Ok(fields(
+        p,
+        &[("onTerminalWork", terminal), ("cancelPreparation", cancel)],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_task_publication(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(function(p, "onIntegrationPublished", 1, 1, |p, a| {
+        let receipt = a[0];
+        let session = receipt.get(c"sessionId")?;
+        let task = receipt.get(c"taskId")?;
+        let base = receipt.get(c"baseRef")?;
+        let operation = receipt.get(c"operationId")?;
+        if !session.truthy()? || !task.truthy()? {
+            return undef(p);
+        }
+        let records = p.get(c"records")?;
+        let directory = || call(records, c"get", &[session])?.optional(c"dirId");
+        let dir = directory()?;
+        let message = cat(
+            p,
+            &[
+                text(p, "交付记录：代码已合入 ")?,
+                base,
+                text(p, "（")?,
+                slice(string(operation)?, 0., Some(24.))?,
+                text(p, "）")?,
+            ],
+        )?;
+        call(
+            p.get(c"distiller")?,
+            c"record",
+            &[fields(
+                p,
+                &[
+                    ("dirId", dir),
+                    ("taskId", task),
+                    ("text", message),
+                    ("tag", text(p, "交付")?),
+                ],
+            )?],
+        )?;
+        if p.get(c"env")?
+            .get(c"MULTICC_TASK_WORKTREE_AUTOCLEANUP")?
+            .is_string("0")?
+        {
+            return undef(p);
+        }
+        let board = p.get(c"getTaskBoard")?.call_plain(&[])?;
+        let worktree = board.optional(c"taskWorktree")?;
+        if !worktree.optional(c"cleanupWorktree")?.truthy()? {
+            return undef(p);
+        }
+        let api = p.get(c"getTaskWorktree")?.call_plain(&[])?;
+        let dir = call(p.get(c"directories")?, c"get", &[directory()?])?;
+        let job = call(
+            api,
+            c"cleanupAfterPublication",
+            &[fields(
+                p,
+                &[
+                    ("repoActor", p.get(c"repoActor")?),
+                    ("dirPath", dir.optional(c"path")?),
+                    ("taskId", task),
+                    ("cleanup", worktree.get(c"cleanupWorktree")?),
+                ],
+            )?],
+        )?;
+        let logger = fields(p, &[("logger", p.get(c"logger")?), ("taskId", task)])?;
+        let recorded = then(job, logger, |p, a| {
+            if a[0].optional(c"removed")?.truthy()? {
+                call(
+                    p.get(c"logger")?,
+                    c"info",
+                    &[
+                        text(p, "task_worktree_autocleanup")?,
+                        fields(p, &[("taskId", p.get(c"taskId")?)])?,
+                    ],
+                )?;
+            }
+            undef(p)
+        })?;
+        recover(recorded, logger, |p, a| {
+            let detail = fields(
+                p,
+                &[
+                    ("taskId", p.get(c"taskId")?),
+                    ("code", or(a[0].optional(c"code")?, text(p, "failed")?)?),
+                ],
+            )?;
+            call(
+                p.get(c"logger")?,
+                c"warn",
+                &[text(p, "task_worktree_autocleanup_failed")?, detail],
+            )?;
+            undef(p)
+        })?;
+        undef(p)
+    })?
+    .raw())
+}
+
+#[napi]
+pub fn host_delivery_preparation(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let locked = function(p, "isDeliveryLocked", 1, 1, |p, a| {
+        let record = call(p.get(c"records")?, c"get", a)?;
+        if !record.optional(c"taskBoundTaskId")?.truthy()? {
+            return flag(p, false);
+        }
+        let hibernation = p.get(c"getHibernation")?.call_plain(&[])?;
+        let lock = hibernation.optional(c"isLocked")?;
+        if lock.nullish()? {
+            return flag(p, false);
+        }
+        let workspace = call(p.get(c"taskShell")?, c"workspaceGroup", a)?;
+        flag(p, lock.call(hibernation, &[workspace])?.truthy()?)
+    })?;
+    let before = function(p, "beforeDeliver", 1, 1, |p, a| {
+        async_result(p, || {
+            let pending = call(p.get(c"chatTurn")?, c"prepareQueuedTurn", a)?;
+            let ctx = fields(
+                p,
+                &[
+                    ("getAdmission", p.get(c"getAdmission")?),
+                    ("descriptor", a[0]),
+                ],
+            )?;
+            then(pending, ctx, |ctx, _| {
+                call(
+                    ctx.get(c"getAdmission")?.call_plain(&[])?,
+                    c"beforeDeliver",
+                    &[ctx.get(c"descriptor")?],
+                )
+            })
+        })
+    })?;
+    Ok(fields(
+        p,
+        &[("isDeliveryLocked", locked), ("beforeDeliver", before)],
+    )?
+    .raw())
+}
 
 #[napi]
 pub fn host_turn_heartbeat(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
