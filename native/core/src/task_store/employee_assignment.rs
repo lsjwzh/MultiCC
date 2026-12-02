@@ -121,6 +121,7 @@ impl TaskStore {
             let entry = json!({"id":change_id,"fingerprint":fingerprint,"taskId":change.task_id,
                 "sessionId":change.session_id,"previousEmployeeId":old_employee,
                 "assigneeEmployeeId":task["assigneeEmployeeId"],"assigneeSnapshot":task["assigneeSnapshot"],
+                "employeeRoleBinding":task["employeeRoleBinding"],
                 "identityVersion":version+1,"roleVersion":role["version"],"roleSnapshotId":role_snapshot,
                 "state":"pending","createdAt":now()});
             store.put(CHANGE, &change_id, &entry)?;
@@ -161,6 +162,8 @@ impl TaskStore {
             if pending["id"] != change_id
                 || task["employeeAssignmentVersion"] != entry["identityVersion"]
                 || task["assigneeEmployeeId"] != entry["assigneeEmployeeId"]
+                || task["assigneeSnapshot"] != entry["assigneeSnapshot"]
+                || task["employeeRoleBinding"] != entry["employeeRoleBinding"]
                 || role["version"] != entry["roleVersion"]
                 || snapshot.is_null()
                 || snapshot["version"] != role["version"]

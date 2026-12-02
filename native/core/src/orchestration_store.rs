@@ -1,6 +1,7 @@
 //! Row-owned orchestration storage. No whole-database object graph is retained.
 //! The compatibility host holds transaction-local proxies; SQLite is authority.
 mod activity;
+mod assignment_fence;
 mod draft_cow;
 mod legacy;
 mod operation_admit;

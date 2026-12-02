@@ -177,6 +177,8 @@ impl TaskStore {
                 let snapshot = store.verified_role(text(&change["roleSnapshotId"]), task_id)?;
                 if task["employeeAssignmentVersion"] != change["identityVersion"]
                     || task["assigneeEmployeeId"] != change["assigneeEmployeeId"]
+                    || task["assigneeSnapshot"] != change["assigneeSnapshot"]
+                    || task["employeeRoleBinding"] != change["employeeRoleBinding"]
                     || role["version"] != change["roleVersion"]
                     || snapshot.is_null()
                     || snapshot["version"] != role["version"]
