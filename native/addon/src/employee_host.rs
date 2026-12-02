@@ -1,4 +1,5 @@
 //! N-API 薄桥：向迁移期宿主暴露 `multicc_core::employee_store`（所有规则与事务都在 Rust）。
+mod facade;
 use multicc_core::employee_store::{
     build_skill_allowlist_hint, leases::AcquireOutcome, EmployeeStore,
 };
