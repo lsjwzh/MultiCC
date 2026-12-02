@@ -2,6 +2,22 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.26.6 - Batches 33-35 Rust runtime migration, restart cache fallback, AGY quota fix, and remote-screen input refit (2026-12-02)
+
+- Complete Batches 33, 34, and 35 of Rust runtime migration (`multicc-addon` / `multicc-core`), moving sixty backend modules behind the native bindings with frozen-implementation differential suites:
+  - Batch 33: admission progress, auto-route notes, Codex rollout host, delivery evidence, host write routes, OpenCode context host, SQLite compat driver, workspace registry, writer escalation, and the auto-provider host catalog/turn modules.
+  - Batch 34: CLI switch host, CLI tools host, detached client, doctor LLM loop, doctor tools, iOS UDID lookup, native session guard host, provider reassign, voice proxy host, and force-detach support.
+  - Batch 35: auto-provider routing host, chat file work, Claude SDK stream, CLI upstream host, Codex app stream and official OAuth, egress fetch host, environment doctor, handoff env, lifecycle support, price table, quota sources (Chrome, Codex, managed browser, relay, and the Claude/Kimi/OpenCode/Qoder/Zen vendor pages), server processes, server restart host, session admin/git/query hosts, share routes host, stream router, task goal, task orchestration (actions, context, decisions, independent continue, operations, runtime, separation), turn hook installer, turn ledger owner, unattended adapter, update runner host, and Windows standalone update host.
+  - Re-audit five new hermetic differential suites into the core release manifest (`513` core entries, `484` runner commands).
+
+- Fix graceful restart failing when the Rust source cache directory has been pruned (`fix(restart)`): fall back to a rebuild instead of aborting.
+
+- Fix AGY quota lookups missing the session account: pass the session `accountId` when fetching AGY quota (`fix(agy)`).
+
+- Upgrade the Flutter mobile app to **2.50.3 (build 207)** (cleanly upgrading over `v2.26.5`'s `2.50.2+206`) with a remote-screen input refit: a dedicated remote IME controller and pointer queue, a revised remote key sheet and gesture handling, Air task-detail and quota service updates, and refreshed en/zh strings (`app/lib/services/remote_ime_controller.dart`, `app/lib/services/remote_pointer_queue.dart`, `app/lib/widgets/remote_key_sheet.dart`, `app/lib/screens/remote_screen_screen.dart`), plus regression tests for the IME controller, pointer queue, and remote-screen gestures/shell.
+
+- Add an iOS simulator build path (`scripts/build-ios-simulator.sh`, `.github/workflows/ios-simulator.yml`) for producing simulator-running app builds in CI.
+
 ## v2.26.5 - Flutter remote-screen touch/mouse refit and Batch 32 Rust runtime migration (2026-12-01)
 
 - Upgrade the Flutter mobile app to **2.50.2 (build 206)** (cleanly upgrading over `v2.26.4`'s `2.50.1+205`) with a redesigned remote-screen touch and mouse interaction model:
