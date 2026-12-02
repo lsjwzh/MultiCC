@@ -53,7 +53,15 @@ pub(super) fn args(s: L<'_>) -> Result<L<'_>> {
             Ok(())
         })?;
         if id.truthy()? {
-            call(out, c"unshift", &[text(s, "--session")?, id])?;
+            if out.get(c"length")?.number()? > 0.0 && out.element(0)?.is_string("zcode-bridge")? {
+                call(
+                    out,
+                    c"splice",
+                    &[num(s, 1.0)?, num(s, 0.0)?, text(s, "--session")?, id],
+                )?;
+            } else {
+                call(out, c"unshift", &[text(s, "--session")?, id])?;
+            }
         }
     } else {
         base.for_each(|v| {

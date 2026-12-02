@@ -5,11 +5,10 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const test = require('node:test');
-const { pathToFileURL } = require('node:url');
+const { spawnSync } = require('node:child_process');
 const { createAdapterCompletion } = require('../src/cli-adapters/completion');
-const { createClaudeAdapter } = require('../src/native/binding');
-const { processSpawnArgs } = require('../src/native/binding');
-const { createChatTurnEngine } = require('../src/chat/turn-engine-ports');
+const { createClaudeAdapter, gatewayPath, processSpawnArgs } = require('../src/native/binding');
+const { createChatTurnEngine } = require('../src/native/binding').chatTurnEngine;
 const hasNativeHistory = (record, options) => require('../src/native/binding').getNative().claudeExpHasNativeHistory(record, options);
 const prepareTurn = require('./helpers/claude-turn');
 const { createTestChatHub } = require('./helpers/native-chat-hub');
@@ -210,52 +209,81 @@ test('claude preserves Claude stream-json event and completion semantics', () =>
   assert.equal(tracker.finish({ kind: 'process', code: 0 }).state, 'completed');
 });
 
-test('native bridge maps MultiCC options without making a live request', async () => {
-  const bridgeUrl = pathToFileURL(path.join(__dirname, '../src/cli-adapters/claude-agent-sdk-bridge.mjs')).href;
-  const bridge = await import(bridgeUrl);
-  const emitted = [];
-  let observed = null;
-  let sent = null;
-  const settingsFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-settings-')), 'settings.json');
+test('native bridge maps MultiCC options without making a live request', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-settings-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const settingsFile = path.join(root, 'settings.json');
   fs.writeFileSync(settingsFile, JSON.stringify({ permissions: { allow: ['Read'] } }));
-  const createLane = callback => {
-    const lane = {
-      alive: true,
-      async start(config) { observed = JSON.parse(config); return JSON.stringify({ pid: 1, argv: [] }); },
-      async sendUser(line) {
-        sent = JSON.parse(line);
-        setImmediate(() => {
-          callback(['message', JSON.stringify({ type: 'system', subtype: 'init', session_id: SESSION_UUID }), '']);
-          callback(['message', JSON.stringify({ type: 'result', subtype: 'success', is_error: false }), '']);
-        });
-      },
-      respondControl() {}, respondControlError() {}, closeInput() {}, kill() {},
-      stderrTail() { return ''; },
-    };
-    return { lane, binary: '/opt/claude' };
-  };
-  await bridge.run([
+  const captureFile = path.join(root, 'capture.json');
+  const fakeClaude = path.join(root, 'fake-claude.cjs');
+  fs.writeFileSync(fakeClaude, [
+    '#!/usr/bin/env node',
+    "'use strict';",
+    "const fs = require('node:fs');",
+    "const readline = require('node:readline');",
+    'const argv = process.argv.slice(2);',
+    "const sIdx = argv.indexOf('--settings');",
+    'const settingsPath = sIdx >= 0 ? argv[sIdx + 1] : null;',
+    "const settings = settingsPath && fs.existsSync(settingsPath) ? JSON.parse(fs.readFileSync(settingsPath, 'utf8')) : null;",
+    "const mIdx = argv.indexOf('--mcp-config');",
+    'const mcpConfig = mIdx >= 0 ? JSON.parse(argv[mIdx + 1]) : null;',
+    'let initReq = null;',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    "rl.on('line', line => {",
+    '  if (!line.trim()) return;',
+    '  const msg = JSON.parse(line);',
+    "  if (msg.type === 'control_request') {",
+    "    if (msg.request?.subtype === 'initialize') initReq = msg.request;",
+    "    process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } }) + '\\n');",
+    '    return;',
+    '  }',
+    "  if (msg.type === 'user') {",
+    '    fs.writeFileSync(process.env.MULTICC_CLAUDE_CAPTURE, JSON.stringify({ argv, settingsPath, settings, mcpConfig, init: initReq, user: msg }));',
+    `    process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: ${JSON.stringify(SESSION_UUID)} }) + '\\n');`,
+    "    process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false }) + '\\n');",
+    '  }',
+    '});',
+  ].join('\n'));
+  fs.chmodSync(fakeClaude, 0o755);
+
+  const res = spawnSync(gatewayPath(), [
+    'claude-sdk-bridge',
     '--session-id', SESSION_UUID, '--model', 'claude-opus-5', '--effort', 'high',
     '--agent', 'reviewer', '--system-prompt', 'ROLE', '--settings', settingsFile,
     '--max-turns', '3', '--disallowed-tools-json', '["WebSearch"]',
     '--router-node', '/opt/node', '--router-script', '/opt/router.js', '--', 'hello sdk',
-  ], createLane, value => emitted.push(value));
-  assert.equal(sent.message.content[0].text, 'hello sdk');
-  assert.equal(sent.session_id, SESSION_UUID);
-  assert.equal(observed.sessionId, SESSION_UUID);
-  assert.equal(observed.model, 'claude-opus-5');
-  assert.equal(observed.effort, 'high');
-  assert.equal(observed.agent, 'reviewer');
-  assert.equal(observed.maxTurns, 3);
-  assert.deepEqual(observed.settings, { permissions: { allow: ['Read'] } });
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, MULTICC_CLAUDE_BIN: fakeClaude, MULTICC_CLAUDE_CAPTURE: captureFile },
+    timeout: 15000,
+  });
+  assert.equal(res.status, 0, res.stderr);
+  const emitted = res.stdout.trim().split('\n').filter(Boolean).map(JSON.parse);
+  const observed = JSON.parse(fs.readFileSync(captureFile, 'utf8'));
+  const flagValue = flag => {
+    const eqPrefix = `${flag}=`;
+    const eqArg = observed.argv.find(a => a.startsWith(eqPrefix));
+    if (eqArg !== undefined) return eqArg.slice(eqPrefix.length);
+    const idx = observed.argv.indexOf(flag);
+    return idx >= 0 ? observed.argv[idx + 1] : undefined;
+  };
+  assert.equal(observed.user.message.content[0].text, 'hello sdk');
+  assert.equal(observed.user.session_id, SESSION_UUID);
+  assert.equal(flagValue('--session-id'), SESSION_UUID);
+  assert.equal(flagValue('--model'), 'claude-opus-5');
+  assert.equal(flagValue('--effort'), 'high');
+  assert.equal(flagValue('--agent'), 'reviewer');
+  assert.equal(flagValue('--max-turns'), '3');
+  assert.deepEqual(observed.settings.permissions, { allow: ['Read'] });
   assert.match(observed.settingsPath, /multicc-sdk-.*\/settings\.json$/);
   assert.notEqual(observed.settingsPath, settingsFile);
-  assert.equal(observed.permissionMode, 'bypassPermissions');
-  assert.equal(observed.allowDangerouslySkipPermissions, true);
-  assert.equal(observed.includePartialMessages, true);
-  assert.equal(observed.systemPromptAppend, 'ROLE');
-  assert.deepEqual(observed.disallowedTools, ['WebSearch']);
-  assert.deepEqual(observed.mcpServers.multicc_router, { command: '/opt/node', args: ['/opt/router.js'] });
+  assert.equal(fs.existsSync(observed.settingsPath), false, 'private settings temp dir cleaned up after exit');
+  assert.equal(flagValue('--permission-mode'), 'bypassPermissions');
+  assert.equal(observed.argv.includes('--allow-dangerously-skip-permissions'), true);
+  assert.equal(observed.argv.includes('--include-partial-messages'), true);
+  assert.equal(observed.init?.appendSystemPrompt, 'ROLE');
+  assert.equal(flagValue('--disallowedTools'), 'WebSearch');
+  assert.deepEqual(observed.mcpConfig.mcpServers.multicc_router, { command: '/opt/node', args: ['/opt/router.js'] });
   assert.deepEqual(emitted.map(item => item.type), ['system', 'result']);
 });
 

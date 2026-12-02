@@ -2,7 +2,7 @@
 'use strict';
 
 const fs = require('node:fs');
-const { inventoryWorkspaces } = require('../src/workspace/inventory');
+const { inventoryWorkspaces } = require('../src/native/binding').workspaceInventory;
 
 // Explicit input only: do not discover or mutate the running server's data root.
 function main(args = process.argv.slice(2)) {

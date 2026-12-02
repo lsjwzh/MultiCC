@@ -286,3 +286,4 @@ pub mod session_share;
 pub mod handoff_env;
 pub mod resident_app;
 pub mod server_processes;
+pub mod zcode_app_server;

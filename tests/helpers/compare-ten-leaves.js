@@ -7,7 +7,7 @@ const Module = require('node:module');
 
 // These modules have no relative imports. Load each frozen source in its own
 // CommonJS instance so closures and module-scoped caches stay independent.
-async function compareLeaf(source, exercise) {
+async function compareLeaf(source, exercise, currentApi) {
   const frozen = path.join(__dirname, 'frozen-ten-leaves', path.basename(source));
   const current = path.resolve(__dirname, '../../src', source);
   const fresh = file => { delete require.cache[require.resolve(file)]; return require(file); };
@@ -22,7 +22,7 @@ async function compareLeaf(source, exercise) {
     mod._compile(fs.readFileSync(previous, 'utf8'), current);
     assert.deepStrictEqual(await exercise(mod.exports), expected);
   }
-  const actual = await exercise(fresh(current));
+  const actual = await exercise(currentApi !== undefined ? currentApi : fresh(current));
   assert.deepStrictEqual(actual, expected);
 }
 

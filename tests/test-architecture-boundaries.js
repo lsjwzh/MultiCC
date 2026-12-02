@@ -32,8 +32,8 @@ test('session bounded-context core has no host or cross-context dependencies', (
   }
   assert.deepEqual([...queries.matchAll(/\buse crate::([a-z_]+)/g)].map(match => match[1]), ['host_api']);
   assert.doesNotMatch(queries, /require\(|server\.js/);
-  const management = fs.readFileSync('src/native/management-ports.js', 'utf8');
-  assert.match(management, /expose\('sessionQueries', \(\) => native\(\)\.sessionQueriesApi\(/);
+  const management = fs.readFileSync('native/addon/src/host_bridge_ports/management.rs', 'utf8');
+  assert.match(management, /expose_lazy\(p, expose, "sessionQueries"[\s\S]*?sessionQueriesApi/);
   assert.equal(fs.existsSync('src/session/hibernation-composition.js'), false);
   const composition = fs.readFileSync('native/addon/src/hibernation_runtime/composition.rs', 'utf8');
   assert.match(composition, /pub\(super\) fn create/);

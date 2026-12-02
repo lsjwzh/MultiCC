@@ -8,7 +8,7 @@ const { EventEmitter } = require('node:events');
 const {
   createTelegramClient,
   resolveTelegramBotConstructor,
-} = require('../plugins/bridges/telegram-client-adapter');
+} = require('../src/native/binding').telegramClientAdapter;
 
 class FakeTelegramBot extends EventEmitter {
   static instances = [];
@@ -121,10 +121,11 @@ test('installed 1.x package can be loaded and constructed without network activa
 
 test('Telegram native bridge keeps the SDK behind its lazy adapter port', () => {
   const binding = fs.readFileSync(path.join(__dirname, '..', 'src', 'native', 'binding.js'), 'utf8');
-  const adapter = fs.readFileSync(path.join(__dirname, '..', 'plugins', 'bridges', 'telegram-client-adapter.js'), 'utf8');
+  const adapter = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'host_bridge_ports', 'telegram.rs'), 'utf8');
   const lifecycle = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'chat_platform_bridge', 'lifecycle.rs'), 'utf8');
   assert.equal(/require\(['"]node-telegram-bot-api['"]\)/.test(binding), false);
-  assert.equal((adapter.match(/require\(['"]node-telegram-bot-api['"]\)/g) || []).length, 1);
+  assert.equal(fs.existsSync(path.join(__dirname, '..', 'plugins', 'bridges', 'telegram-client-adapter.js')), false);
+  assert.ok(adapter.includes('require(ctx, "node-telegram-bot-api")'));
   assert.match(binding, /exposeHostApi\('telegramBridge'/);
   assert.match(lifecycle, /"transport", text\(s, "polling"\)/);
 });

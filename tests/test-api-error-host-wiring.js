@@ -10,7 +10,7 @@ const root = path.join(__dirname, '..');
 // now uses src/chat/turn-engine-ports.js for its Node ports; assertions that scan for those shapes read
 // the concatenated host + engine source.
 const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8')
-  + '\n' + fs.readFileSync(path.join(root, 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
+  + '\n' + fs.readFileSync(path.join(root, 'native', 'addon', 'src', 'host_bridge_ports', 'turn_engine.rs'), 'utf8');
 // Adapter-neutral native-session capture and the resume-mismatch kill live in
 // the native chat-event reducer.
 const nativeChatEvents = fs.readFileSync(

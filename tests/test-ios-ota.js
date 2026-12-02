@@ -17,7 +17,7 @@ const {
   buildManifestXml,
   createIosOta,
   readLocalIpa,
-} = require('../src/ios-ota');
+} = require('../src/native/binding').iosOta;
 
 const VALID_SIDECAR = {
   schemaVersion: 1,
@@ -360,7 +360,7 @@ test('cb0263ed differential: IPA metadata boundaries and byte-exact request-spec
       rows.push([data, api.createIosOta(deps).info(), api.buildManifestXml(data, base), api.xmlEscape("a<&\"'\ud800")]);
     }
     return rows;
-  });
+  }, require('../src/native/binding').iosOta);
 });
 
 // Batch 34 keeps its own frozen owner; the current owner must never be its oracle.

@@ -17,9 +17,20 @@ pub fn create_claude_adapter(
     host: Unknown<'_>,
 ) -> Result<sys::napi_value> {
     let h = L::new(&e, host);
+    let deps_val = args_default(L::new(&e, deps))?;
+    let custom_bridge = L::new(&e, deps_val).get(c"bridge")?.truthy()?;
+    let run_executable = if custom_bridge {
+        h.optional(c"nodeExecutable")?
+            .string()?
+            .map(|s| s.to_string_lossy())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(executable)
+    } else {
+        executable
+    };
     let ports = raw(
         h,
-        claude::claude_adapter_ports(env(h), args_default(L::new(&e, deps))?, bridge, executable)?,
+        claude::claude_adapter_ports(env(h), deps_val, bridge, run_executable)?,
     );
     ports.set(c"displayName", h.get(c"displayName")?)?;
     ports.set(c"home", h.get(c"homedir")?)?;

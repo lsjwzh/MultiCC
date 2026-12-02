@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { execFileSync } = require('node:child_process');
-const { inventoryWorkspaces } = require('../src/workspace/inventory');
+const { inventoryWorkspaces } = require('../src/native/binding').workspaceInventory;
 
 const directories=[{id:'d1'},{id:'d2'}];
 const observed=(canonicalPath='/work/ws',branch='work')=>({canonicalPath,gitCommonDir:'/repo/.git',branch,

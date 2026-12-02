@@ -709,8 +709,8 @@ test('no surface keeps a hand copy of either set', () => {
   }
   // 服务端那个守卫读 vocab 的同一个函数。
   const src = read('native/addon/src/task_lifecycle.rs');
-  const ports = read('src/native/management-ports.js');
-  assert.match(ports, /expose\('taskLifecycleHost',[\s\S]*?taskLifecycleApi\(\{[^}]*isOpenRunState:\s*binding\.classifyVocab\.isOpenRunState/);
+  const ports = read('native/addon/src/host_bridge_ports/management.rs');
+  assert.match(ports, /expose_lazy\(p, expose, "taskLifecycleHost"[\s\S]*?"isOpenRunState",[\s\S]*?c"classifyVocab"[\s\S]*?c"isOpenRunState"[\s\S]*?taskLifecycleApi/);
   assert.match(src, /get\(c"isOpenRunState"\)/, 'native delete guard must read the shared open-run list');
   assert.match(src, /open\(s,\s*id\)\?\s*\|\|\s*busy\(s,\s*id\)\?/, 'idle guard must protect open runs and busy sessions');
   assert.doesNotMatch(src, /"queued",\s*"running",\s*"waiting",\s*"background"/);

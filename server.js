@@ -144,8 +144,8 @@ const { createAccountRoutesHost, mountCliKeyAccountRoutes, mountCommandcodeAuthR
 const { createClaudeOAuthSurface } = require('./src/native/binding').claudeOAuthRoutes;
 const { mountZcodeAuthRoutes, mountZcodeAuthLoginRoute } = require('./src/native/binding').cliAuthRoutes; const { mountKimiAuthRoutes, mountKimiAuthLoginRoute } = require('./src/native/binding').cliAuthRoutes;
 const { createOrchestrationRoutes } = require('./src/native/binding').orchestrationRoutesHost;
-const { createChatTurnEngine } = require('./src/chat/turn-engine-ports'); const { primaryProviderCandidate, validateProviderSelection } = require('./src/native/binding').autoProviderConfig;
-const { createTuiChatMirrorRuntime, isEnabled: tuiChatMirrorEnabled, validateExperimentalSession } = require('./src/native/tui-chat-ports');
+const { createChatTurnEngine } = require('./src/native/binding').chatTurnEngine; const { primaryProviderCandidate, validateProviderSelection } = require('./src/native/binding').autoProviderConfig;
+const { createTuiChatMirrorRuntime, isEnabled: tuiChatMirrorEnabled, validateExperimentalSession } = require('./src/native/binding').tuiChatMirror;
 const { createSessionGitRuntime } = require('./src/native/binding').sessionGitRuntime;
 const { createSessionProfileRoutes } = require('./src/native/binding').sessionProfileRoutes;
 const { createSessionBundleRoutes } = require('./src/native/binding').sessionBundleRoutes;

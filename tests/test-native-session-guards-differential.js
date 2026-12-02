@@ -727,6 +727,6 @@ test('native guard production owner is Rust and retired facade stays absent', ()
   const owner = fs.readFileSync(path.join(__dirname, '../native/addon/src/native_session_guard_host.rs'), 'utf8');
   assert.ok(owner.includes('pub fn native_session_guard_host'));
   assert.ok(owner.includes('RustNativeSessionGuard'));
-  const ports = fs.readFileSync(path.join(__dirname, '../src/native/management-ports.js'), 'utf8');
-  assert.ok(ports.includes("expose('nativeSessionGuard'"));
+  const ports = fs.readFileSync(path.join(__dirname, '../native/addon/src/host_bridge_ports/management.rs'), 'utf8');
+  assert.ok(ports.includes('expose_lazy(p, expose, "nativeSessionGuard"'));
 });

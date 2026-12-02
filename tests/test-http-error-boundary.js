@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 
 const current = require('../src/native/binding').httpErrors;
 const { DOMAIN_KINDS, DomainError, InfrastructureError, HttpError, mapError, safeErrorHandler } = current;
-const { presentError } = require('../src/http/error-presenter');
+const { presentError } = require('../src/native/binding').errorPresenter;
 
 const REQUEST_CONTEXT = Object.freeze({
   requestId: 'req_http_boundary_1',

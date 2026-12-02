@@ -1057,10 +1057,10 @@ test('wiring source guard: server.js creates one owner and wires every reader', 
   assert.match(server, /turnTimeline: turnProgress\.timeline/);
   assert.match(server, /deliveryProbeRegistry: turnProgress\.deliveryProbe\(\)/);
   assert.match(server, /timelineCurrentStage: turnProgress\.timeline\.currentStage/);
-  const engine = read('src/chat/turn-engine-ports.js');
-  assert.match(engine, /turnTiming: injectedTurnTiming = null/);
-  assert.match(engine, /turnTimeline: injectedTurnTimeline = null/);
-  assert.match(engine, /deliveryProbeRegistry: injectedDeliveryProbeRegistry = null/);
+  const engine = read('native/addon/src/host_bridge_ports/turn_engine.rs');
+  assert.match(engine, /deps\.get\(c"turnTiming"\)\?/);
+  assert.match(engine, /deps\.get\(c"turnTimeline"\)\?/);
+  assert.match(engine, /deps\.get\(c"deliveryProbeRegistry"\)\?/);
   // The four legacy modules left production; only the frozen oracles remain.
   for (const gone of ['progress-heartbeat', 'turn-timing', 'turn-timeline', 'delivery-probe']) {
     assert.equal(fs.existsSync(path.join(ROOT, 'src', 'chat', `${gone}.js`)), false, `${gone}.js deleted`);
@@ -1068,7 +1068,7 @@ test('wiring source guard: server.js creates one owner and wires every reader', 
       `legacy-${gone}.js frozen oracle`);
   }
   const sources = [
-    'server.js', 'src/chat/turn-engine-ports.js', 'native/addon/src/chat_host/runtime.rs', 'native/addon/src/chat_finalize_host.rs',
+    'server.js', 'native/addon/src/host_bridge_ports/turn_engine.rs', 'native/addon/src/chat_host/runtime.rs', 'native/addon/src/chat_finalize_host.rs',
     'native/addon/src/codex_usage.rs', 'native/addon/src/signal_ports/liveness.rs',
   ].map(read).join('\n');
   assert.doesNotMatch(sources, /require\(['"]\.\/?(?:progress-heartbeat|turn-timing|turn-timeline|delivery-probe)['"]\)/);
