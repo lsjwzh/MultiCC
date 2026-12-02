@@ -53,7 +53,7 @@ pub const FLEET_RUNTIME_ALLOW: &str = "GET,HEAD";
 /// `/api/directories/:id/voice-gateway/restart` registers one POST.
 pub const FLEET_RESTART_ALLOW: &str = "POST";
 
-/// `PROXY_PREFIX` from `src/routes/voice-gateway-proxy.js`.
+/// `PROXY_PREFIX` exposed by the native voiceGatewayProxy API.
 pub const PROXY_PREFIX: &str = "/voice-gateway/web";
 
 /// `statusForCode` from the retired global route: the three "missing" codes

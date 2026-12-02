@@ -23,7 +23,7 @@ const {
   parseUpdateSteps,
   readUpdateStatus,
   startDetachedUpdate,
-} = require('../src/update-runner');
+} = require('../src/native/binding').updateRunner;
 const { createUpdateRoute } = require('../src/native/binding').updateRoute;
 
 // The directory name contains a space and a quote on purpose: the shell command

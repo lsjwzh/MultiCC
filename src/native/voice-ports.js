@@ -21,6 +21,11 @@ function commandPromise(command, args, options = {}) {
   });
 }
 function installVoicePorts(binding, exposeHostApi, getNative) {
+  // Node HTTP/Buffer preserve Express streams, socket identity and backpressure.
+  // Remove these ports when native transports provide the same host contracts.
+  exposeHostApi('voiceGatewayProxy', () => getNative().voiceProxyHostApi({
+    addon: getNative(), http: require('node:http'), Buffer,
+  }));
   // Keep injected ChildProcess/EventEmitter, sockets, proxy fetch and path
   // semantics in Node. Rust owns every supervisor decision and continuation.
   // Remove these primitive ports once native transports support those contracts.
@@ -61,8 +66,8 @@ function installVoicePorts(binding, exposeHostApi, getNative) {
     resolveCommander: binding.taskBoardCore.resolveDirectoryCommander,
     router: binding.voiceRouter.createVoiceRouterProvisioner,
     runtime: binding.voiceRuntimeHost.createVoiceRuntimeHost,
-    webProxy: require('../routes/voice-gateway-proxy').createVoiceGatewayWebProxy,
-    wireUpgrade: require('../routes/voice-gateway-proxy').wireUpgrade,
+    webProxy: binding.voiceGatewayProxy.createVoiceGatewayWebProxy,
+    wireUpgrade: binding.voiceGatewayProxy.wireUpgrade,
     globalId: binding.voiceGatewayDomain.GLOBAL_VOICE_GATEWAY_ID,
     legacyProjection: binding.voiceGatewayDomain.legacyGatewayProjection,
   }));

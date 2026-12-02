@@ -275,7 +275,7 @@ async function cmdStop(layout, env) {
 async function cmdRestart(layout, env, args) {
   const state = await currentState(layout, env);
   if (!state.running) return state.starting ? 1 : cmdStart(layout, env, args);
-  const { requestRustRestart } = require(path.join(layout.appServerDir, 'src', 'server-restart'));
+  const { requestRustRestart } = require(path.join(layout.appServerDir, 'src/native/binding')).serverRestart;
   const binary = path.join(layout.appServerDir, 'native', 'prebuilt', `${layout.platform}-${layout.arch}`,
     layout.platform === 'win32' ? 'restart-supervisor.exe' : 'restart-supervisor');
   const result = await requestRustRestart({ binary, origin: state.origin, expectedPids: [state.pid], port: args.port });
@@ -529,7 +529,7 @@ async function runUnixInstaller({ bundleRoot, targetVersion, port, env, from, no
 async function runInstallerScript(layout, env, { bundleRoot, targetVersion, port, from, noStart, logPath }) {
   const childEnv = await getChildProxyEnv(env);
   if (layout.platform === 'win32') {
-    const { startWindowsStandaloneUpdate } = require(path.join(appSource, 'windows-standalone-update'));
+    const { startWindowsStandaloneUpdate } = require(path.join(appSource, 'native/binding')).windowsStandaloneUpdate;
     const updateLog = logPath || path.join(standaloneDataDir({ env }), 'logs', 'update.log');
     await startWindowsStandaloneUpdate({
       bundleRoot, targetVersion, port, from, noStart, waitForPid: process.pid, logPath: updateLog, env: childEnv,

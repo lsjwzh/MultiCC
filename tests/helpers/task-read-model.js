@@ -47,7 +47,7 @@ function initialize(db, tasks, { indexed = true, journal = 'WAL' } = {}) {
 function cachedNodeModel(file) {
   const { createTaskShellStore } = require('../../src/native/binding').taskShellPorts.store;
   const store = createTaskShellStore(file), index = createAirReadIndex();
-  const Probe = require('../../src/sqlite/driver').databaseConstructor(), probe = new Probe(':memory:');
+  const Probe = require('../../src/native/binding').sqliteDriver.databaseConstructor(), probe = new Probe(':memory:');
   const sqlite = probe.prepare('SELECT sqlite_version() AS version').get().version; probe.close();
   let epoch = null, inputs = null;
   return {
@@ -69,7 +69,7 @@ module.exports = { project, oracle, fixtures, initialize, cachedNodeModel };
 function reusingNodeModel(file) {
   const { createTaskShellStore } = require('../../src/native/binding').taskShellPorts.store;
   const store = createTaskShellStore(file), index = createAirReadIndex();
-  const Probe = require('../../src/sqlite/driver').databaseConstructor(), probe = new Probe(':memory:');
+  const Probe = require('../../src/native/binding').sqliteDriver.databaseConstructor(), probe = new Probe(':memory:');
   const sqlite = probe.prepare('SELECT sqlite_version() AS version').get().version; probe.close();
   let epoch, metadata = {}, overlays = {}, sourceRows = new Map();
   const clone = value => JSON.parse(JSON.stringify(value));

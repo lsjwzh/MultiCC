@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Database = require('better-sqlite3');
-const readerApi = require('../src/chat/opencode-context');
+const readerApi = require('../src/native/binding').opencodeContext;
 const { createOpencodeContextReader, clampThreshold, resolveThreshold,
   createOpencodeContextGuard, enforceOpencodeContextForTurn } = readerApi;
 const { getNative } = require('../src/native/binding');
@@ -187,7 +187,7 @@ test('异步检查期间原生目标改变时不清除新目标', async () => {
 test('OpenCode 上下文读取器保持冻结工厂的参数读取顺序与异步错误边界', async () => {
   const { compileFunction } = require('node:vm'), { createRequire } = require('node:module');
   const { createHash } = require('node:crypto');
-  const file = path.resolve(__dirname, '../src/chat/opencode-context.js');
+  const file = path.resolve(__dirname, '../src/chat', 'frozen-reader.cjs');
   const body = fs.readFileSync(path.join(__dirname, 'helpers/frozen-opencode-context.js'));
   assert.equal(createHash('sha1').update('blob ' + body.length + '\0').update(body).digest('hex'),
     'b659c82bc585047fc5d32feb1362a0994b133494');
@@ -243,14 +243,16 @@ test('OpenCode 轮换与冻结实现保持目标复核、交接引用和宿主�
       },
     };
     const crypto = { randomBytes(size) { trace.push(['random', size]); return Buffer.alloc(size, 25); } };
+    if (!body) return getNative().opencodeContextHost({
+      getNative, cliSwitchState: cliSwitch, checkpointId: () => 'checkpoint_' + crypto.randomBytes(8).toString('hex'),
+    });
     compileFunction(body.toString(), ['module', 'require'], {filename:file})(module, id =>
+      id === './opencode-context' ? require('./helpers/frozen-batch33/opencode-context') :
       id === '../cli-switch' ? cliSwitch : id === '../native/binding'
         ? { getNative: local(id).getNative, cliSwitchState: cliSwitch } : id === 'node:crypto' ? crypto : local(id));
     return module.exports;
   }
   const oldPath = path.resolve(__dirname, '../src/chat/opencode-context-guard.js');
-  const currentPath = typeof readerApi.enforceOpencodeContextForTurn === 'function'
-    ? require.resolve('../src/chat/opencode-context') : require.resolve('../src/chat/opencode-context-guard');
   async function run(file, body, mode, failure) {
     const trace = [], guardApi = loadGuard(file, body, trace, failure);
     const ref = Symbol('opaque'), token = { toJSON() { throw Error('opaque value serialized'); } };
@@ -302,10 +304,9 @@ test('OpenCode 轮换与冻结实现保持目标复核、交接引用和宿主�
     return { ops, rejection, same: result === verdict, action: result?.action, reason: result?.reason,
       session: persisted.cliSessionId, handoff: stored && [stored.id, stored.createdAt, stored.fromCli, stored.reason, stored.reusedTarget, stored.checkpoint?.reason] };
   }
-  const current = fs.readFileSync(currentPath);
   for (const mode of ['missing','expired','empty','reuse','allow','stale']) {
     for (const failure of [null,'enforce','assert','history','set','clear','remember','save','warn','event','broadcast']) {
-      assert.deepEqual(await run(currentPath,current,mode,failure), await run(oldPath,legacy,mode,failure), mode + '/' + failure);
+      assert.deepEqual(await run(oldPath,null,mode,failure), await run(oldPath,legacy,mode,failure), mode + '/' + failure);
     }
   }
 });

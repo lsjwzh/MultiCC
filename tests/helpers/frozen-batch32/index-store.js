@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
-const { databaseConstructor } = require('../../../src/sqlite/driver');
+const { databaseConstructor } = require('../frozen-batch33/sqlite-driver');
 const { indexTokens, matchExpression, tokenize } = require('../legacy-search-tokenize');
 
 // Durable full-text index for corpora too large to rank in memory.

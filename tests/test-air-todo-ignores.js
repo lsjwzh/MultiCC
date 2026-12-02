@@ -22,7 +22,7 @@ const { mountAir } = require('./helpers/air-host');
 // native/core/src/task_routes.rs 与 native/gateway/tests/task_routes.rs。
 // `markTaskAchieved` 是退休处理器原样保留的组合（facts + write），这里用它钉住
 // Node 侧的事实与落状态 writer 仍是同一条路径。
-const { markTaskAchieved } = require('../src/routes/task-goal');
+const { markTaskAchieved } = require("../src/native/binding").taskGoal;
 
 function tempFile(name = 'air-todo-ignores.json') {
   return path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-air-todo-ignores-')), name);

@@ -12,7 +12,7 @@ const test = require('node:test');
 
 const { createClassifyStateMachine } = require('../src/native/binding').signalPorts.attribution;
 const { createBackgroundTaskRuntime } = require('../src/native/binding').backgroundTaskRuntime;
-const { createUnattendedHost } = require('../src/unattended/native-host');
+const { createUnattendedHost } = require('../src/native/binding').unattendedHost;
 const { recordsOf, appendClassifyHistory } = require('./helpers/session-records');
 
 const FAIL_FAST = Object.freeze({

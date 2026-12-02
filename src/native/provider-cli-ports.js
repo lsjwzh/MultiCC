@@ -148,10 +148,27 @@ function installProviderCliPorts(binding, exposeHostApi) {
     };
   });
 
+  // Node-only ports preserve injected child processes, streams, filesystem mocks
+  // and CommonJS package lookup. Remove these when their callers and transports
+  // move out of the Node isolate; all lifecycle/route decisions are Rust-owned.
+  exposeHostApi('cliTools', () => getNative().cliToolsHostApi({
+    addon: getNative(), binding, capability: binding.cliCapability,
+    path, fs, os, process, crypto: require('node:crypto'),
+    childProcess: require('node:child_process'),
+    upstream: binding.cliUpstreamVersion,
+    envFile: path.join(__dirname, '..', '..', '.env'),
+    versionTimeout: Number(process.env.CLI_VERSION_TIMEOUT_MS || 8000),
+    declaredEngine: () => require('../../package.json').dependencies?.['@anthropic-ai/claude-agent-sdk'],
+  }));
+
+  // Express callbacks and live session/process handles still belong to Node.
+  // Rust owns switch orchestration; remove this binding when those owners leave the isolate.
+  exposeHostApi('cliSwitchHost', () => getNative().cliSwitchHostApi(binding));
+
   exposeHostApi('cliSwitch', () => getNative().cliSwitchPortsApi({
     native: getNative(), capability: binding.cliCapability,
-    installSpecs: require('../cli/tools-host').OFFICIAL_INSTALL_SPECS,
-    mountHost: require('../routes/cli-switch-host').createSwitchHost,
+    installSpecs: binding.cliTools.OFFICIAL_INSTALL_SPECS,
+    mountHost: binding.cliSwitchHost.createSwitchHost,
     handoffId: () => 'handoff_' + require('node:crypto').randomBytes(8).toString('hex'),
     appendNotice(options, sessionId, message, fromCli, toCli) {
       const log = options.logger || console;

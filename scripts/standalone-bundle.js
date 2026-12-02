@@ -11,7 +11,7 @@
 // either one. The Node project still builds darwin-x64 with
 // `-mmacosx-version-min=11.0`, so a bundle pinned to Node 22 runs there
 // untouched — provided nothing in it has to be compiled. Storage no longer
-// does: src/sqlite/driver.js loads the bundled Rust SQLite module.
+// does: src/native/sqlite-ports.js loads the bundled Rust SQLite module.
 //
 //   node scripts/standalone-bundle.js --platform darwin --arch x64
 //
@@ -67,7 +67,7 @@ const NODE_DIST_BASE = 'https://nodejs.org/dist';
 const BUNDLE_README = '使用说明.txt';
 // Validate the packaged Rust SQLite with the bundled Node runtime, without
 // accepting a host addon override or the legacy emergency driver.
-const RUNTIME_SMOKE_SCRIPT = "const D=require('./src/sqlite/driver').databaseConstructor();"
+const RUNTIME_SMOKE_SCRIPT = "const D=require('./src/native/binding').sqliteDriver.databaseConstructor();"
   + "const c=require('./src/native/binding').getNative();"
   + "if(c.cprProtocolVersion?.()!==1||typeof c.cprCreateExchange!=='function')throw Error('Rust CPR module required');"
   + "if(['bridgeConfigApi','wechatBridgeApi','feishuBridgeApi','chatPlatformBridgeApi'].some(k=>typeof c[k]!=='function'))throw Error('Rust messaging bridges required');"

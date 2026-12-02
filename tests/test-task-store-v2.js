@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { fixture } = require('./helpers/task-shell');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
-const { databaseConstructor } = require('../src/sqlite/driver');
+const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
 
 const DETAIL_TURNS = 20;
 const KEYS = ['id', 'version', 'mode', 'taskId', 'taskName', 'path', 'scope', 'skill', 'snapshotId', 'estimatedTokens', 'truncated', 'reason', 'via', 'messageCount'];

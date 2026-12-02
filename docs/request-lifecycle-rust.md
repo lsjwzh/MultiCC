@@ -285,7 +285,7 @@ example `pr` / `1.AAAA.BBBB`), so only the native exact-secret matcher can
 decide.
 
 Separate redactors with their own rules remain: `scripts/multicc-turn-hook.js`
-(runs without the addon), `src/doctor/tools.js` and the event envelope in
+(runs without the addon), `native/addon/src/doctor_tools.rs` and the event envelope in
 `native/core/src/events.rs`. They are not equivalent to these rules and were
 not merged.
 

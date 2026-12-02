@@ -127,7 +127,7 @@ fn environment(p: L<'_>) -> Result<L<'_>> {
     let target = p.get(c"targetDir")?;
     let scopes = v.get(c"memoryScopes")?;
     if scopes.truthy()? && object(scopes)? {
-        let report = match attempt(p, || {
+        let report = async_result(p, || {
             env(
                 p,
                 c"restoreMemoryScopes",
@@ -170,9 +170,9 @@ fn environment(p: L<'_>) -> Result<L<'_>> {
                     )?,
                 ],
             )
-        })? {
-            Ok(v) => v,
-            Err(e) => fields(
+        })?;
+        let report = recover(report, p, |p, a| {
+            fields(
                 p,
                 &[(
                     "error",
@@ -180,36 +180,48 @@ fn environment(p: L<'_>) -> Result<L<'_>> {
                         p,
                         &[
                             text(p, "memory scope restore failed: ")?,
-                            e.get(c"message")?,
+                            a[0].get(c"message")?,
                         ],
                     )?,
                 )],
-            )?,
-        };
-        p.set(c"memoryScopeReport", report)?;
+            )
+        })?;
+        return then(report, p, |p, a| {
+            p.set(c"memoryScopeReport", a[0])?;
+            skills(p)
+        });
     }
+    skills(p)
+}
+fn skills(p: L<'_>) -> Result<L<'_>> {
+    let v = payload(p)?;
     let skills = v.get(c"skills")?;
     if skills.is_array()? && length(skills)? > 0 {
-        p.set(
-            c"skillResults",
-            env(
-                p,
-                c"restoreSkillFolders",
-                &[skills, p.get(c"agentsSkillsDir")?],
-            )?,
+        let restored = env(
+            p,
+            c"restoreSkillFolders",
+            &[skills, p.get(c"agentsSkillsDir")?],
         )?;
-        attempt(p, || {
-            let sync = if callable(deps(p)?.get(c"getSkillSyncRuntime")?)? {
-                dep(p, c"getSkillSyncRuntime", &[])?
-            } else {
-                null(p)?
-            };
-            if sync.truthy()? && callable(sync.get(c"runNow")?)? {
-                call(sync, c"runNow", &[])?;
-            }
-            undef(p)
-        })?;
+        return then(restored, p, |p, a| {
+            p.set(c"skillResults", a[0])?;
+            attempt(p, || {
+                let sync = if callable(deps(p)?.get(c"getSkillSyncRuntime")?)? {
+                    dep(p, c"getSkillSyncRuntime", &[])?
+                } else {
+                    null(p)?
+                };
+                if sync.truthy()? && callable(sync.get(c"runNow")?)? {
+                    call(sync, c"runNow", &[])?;
+                }
+                undef(p)
+            })?;
+            legacy_memory(p)
+        });
     }
+    legacy_memory(p)
+}
+fn legacy_memory(p: L<'_>) -> Result<L<'_>> {
+    let v = payload(p)?;
     let memory = v.get(c"memoryFiles")?;
     if session(p)?.truthy()? && memory.truthy()? && object(memory)? {
         // Directory creation precedes inspecting content, just as the old
@@ -279,7 +291,7 @@ fn history(p: L<'_>) -> Result<L<'_>> {
     let v = payload(p)?;
     let assets = v.get(c"assets")?;
     if assets.truthy()? && assets.get(c"files")?.is_array()? && length(assets.get(c"files")?)? > 0 {
-        if let Ok(mapping) = attempt(p, || {
+        let restored = async_result(p, || {
             env(
                 p,
                 c"restoreMessageAssets",
@@ -291,10 +303,17 @@ fn history(p: L<'_>) -> Result<L<'_>> {
                     )?,
                 ],
             )
-        })? {
-            p.set(c"assetMapping", mapping)?;
-        }
+        })?;
+        let restored = recover(restored, p, |p, _| array(p))?;
+        return then(restored, p, |p, a| {
+            p.set(c"assetMapping", a[0])?;
+            messages(p)
+        });
     }
+    messages(p)
+}
+fn messages(p: L<'_>) -> Result<L<'_>> {
+    let v = payload(p)?;
     let messages = v.get(c"messages")?;
     if messages.is_array()? && length(messages)? > 0 {
         let merge = p.get(c"mode")?.is_string("merge")?;

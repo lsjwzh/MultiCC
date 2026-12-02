@@ -4,7 +4,7 @@
 // 校验随包提供的 Rust SQLite 模块；不依赖宿主 SQLite 或编译器。
 
 const path = require('path');
-const { databaseConstructor } = require('../src/sqlite/driver');
+const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
 
 const EXIT_OK = 0;
 const EXIT_SQLITE_UNAVAILABLE = 10;

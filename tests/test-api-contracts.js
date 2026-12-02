@@ -562,22 +562,22 @@ test('/api pricing and vendor-quota routes are owned by the Rust front door; Nod
   const host = fs.readFileSync(path.join(ROOT, 'native', 'addon', 'src', 'quota_routes_host', 'mod.rs'), 'utf8');
   assert.ok(source.includes('nativeBinding.quotaRoutesHost'), 'server.js requires the host port');
   assert.ok(source.includes('mountQuotaHostRoute(app,'), 'server.js still wires it');
-  // The 22 public routes live in native/gateway/src/app/quota_routes.rs. Two
-  // Node modules went away with them, and the seven that remain keep only the
-  // fetchers the host port calls: if one starts registering routes again the
-  // front door and Node would disagree about status codes, ETags and the
-  // `{ ok: true, status }` envelopes.
-  for (const retired of ['pricing', 'quota-bars']) {
+  // All public quota routes and fetcher policy are owned by Rust. The sole
+  // remaining Ark compatibility entry may not register public routes either.
+  for (const retired of ['pricing', 'quota-bars', 'opencode-quota', 'qoder-quota',
+    'codex-quota', 'kimi-quota', 'claude-usage-quota', 'aliyun-quota']) {
     assert.equal(fs.existsSync(path.join(ROOT, 'src', 'routes', `${retired}.js`)), false,
       `src/routes/${retired}.js must not come back`);
   }
-  for (const file of [
-    'opencode-quota', 'qoder-quota', 'codex-quota', 'ark-quota', 'kimi-quota',
-    'claude-usage-quota', 'aliyun-quota',
-  ]) {
-    const text = fs.readFileSync(path.join(ROOT, 'src', 'routes', `${file}.js`), 'utf8');
-    assert.equal(/app\.(get|post|put|delete)\(/.test(text), false, `${file}.js must not register routes`);
-  }
+  const ark = fs.readFileSync(path.join(ROOT, 'src/routes/ark-quota.js'), 'utf8');
+  assert.equal(/app\.(get|post|put|delete)\(/.test(ark), false, 'Ark compatibility entry must not register routes');
+  const mounted = [];
+  const app = { post(url, handler) {
+    assert.equal(typeof handler, 'function');
+    mounted.push(`POST ${url}`);
+  } };
+  require('../src/native/binding').quotaRoutesHost.createQuotaRuntime({}).mount(app);
+  assert.deepEqual(mounted, ['POST /api/__host/quota']);
   assert.ok(host.includes('HOST_PATH'), 'the internal host port path stays in the runtime');
   assert.ok(host.includes('"/api/__host/quota"'), 'and it is not a public path');
 });
@@ -681,10 +681,7 @@ test('/api task-board, search, task-graph, mark-achieved and task-attribution ro
   }
   const search = require('../src/native/binding').taskSearchRoutes.createTaskSearchRoutes({ getBoard() { return {}; } });
   assert.equal(typeof search.mountRoutes, 'undefined');
-  for (const file of ['task-goal']) {
-    const text = fs.readFileSync(require.resolve(path.join(ROOT, 'src', 'routes', file)), 'utf8');
-    assert.equal(/app\.(get|post|put|patch|delete)\(/.test(text), false, `${file}.js must not register routes`);
-  }
+  assert.equal(fs.existsSync(path.join(ROOT, 'src/routes/task-goal.js')), false);
   assert.equal(fs.existsSync(path.join(ROOT, 'src', 'native', 'task-domain.js')), false);
   assert.equal(fs.existsSync(path.join(ROOT, 'src/routes/task-graph.js')), false);
   assert.ok(source.includes("require('./src/native/binding').taskGraphRoutes.createTaskGraphRoutes({"));

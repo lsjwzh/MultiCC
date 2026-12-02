@@ -486,7 +486,7 @@ test('UDID 只有带能力令牌的 POST 回传可绕过登录，页面和描述
 });
 
 test('UDID 真认证链路：设置无 cookie 回传后可读取结果，不会被重定向到登录页', async () => {
-  const { createIosUdid } = require('../src/ios-udid');
+  const { createIosUdid } = require('../src/native/binding').iosUdid;
   const runtime = createIosUdid({ decode: async body => body.toString() });
   const h = await buildHarness({ accessToken: 'sekret', local: false, mountProtectedRoutes: app => runtime.mountRoutes(app) });
   try {

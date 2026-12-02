@@ -15,7 +15,7 @@ const { WebSocketServer } = require('ws');
 const {
   createManagedQuotaBrowser,
   findChromeBinary,
-} = require('../src/quota-managed-browser');
+} = require('../src/native/binding').quotaSources.managed;
 
 function tmpProfile() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'quota-browser-test-'));
@@ -314,7 +314,7 @@ test('stopManaged kills only what it spawned and reports it', async () => {
 const {
   commandLineOwnsProfile,
   releaseProfileDir,
-} = require('../src/quota-managed-browser');
+} = require('../src/native/binding').quotaSources.managed;
 
 test('commandLineOwnsProfile matches only the exact profile path', () => {
   const dir = '/Users/someone/.multicc/quota-browser-profile';
@@ -337,23 +337,25 @@ test('releaseProfileDir kills a real orphan holder of the profile', async functi
   // profile flag. BSD sleep rejects extra args, so use node itself.
   const orphan = spawnReal(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', '--', `--user-data-dir=${profileDir}`]);
   // Attach BEFORE the kill: the exit event fires as soon as the signal lands.
-  const exited = new Promise((resolve) => orphan.on('exit', resolve));
+  const exited = new Promise((resolve) => {
+    orphan.once('error', () => {});
+    orphan.once('close', resolve);
+  });
   try {
-    await new Promise((resolve, reject) => {
-      const check = async () => {
-        const pids = await require('../src/quota-managed-browser').listChromeProfilePids(profileDir);
-        if (pids.includes(orphan.pid)) return resolve();
-        reject(new Error(`orphan pid ${orphan.pid} not found via listing`));
-      };
-      setTimeout(check, 300);
-    });
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const pids = await require('../src/native/binding').quotaSources.managed.listChromeProfilePids(profileDir);
+    assert.ok(pids.includes(orphan.pid), `orphan pid ${orphan.pid} not found via listing`);
     fs.writeFileSync(path.join(profileDir, 'SingletonLock'), 'stale');
     const release = await releaseProfileDir(profileDir);
     assert.deepEqual(release.killed, [orphan.pid], 'the orphan holder is killed');
     await exited;
     assert.ok(!fs.existsSync(path.join(profileDir, 'SingletonLock')), 'stale lock is removed');
   } finally {
-    try { orphan.kill('SIGKILL'); } catch (_) {}
+    if (orphan.exitCode === null && orphan.signalCode === null && orphan.pid) {
+      try { orphan.kill('SIGKILL'); } catch (_) {}
+    }
+    await exited;
+    fs.rmSync(profileDir, { recursive: true, force: true });
   }
 });
 

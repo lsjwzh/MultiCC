@@ -13,7 +13,7 @@ const {
   validateNotifyUrl,
   validateFunnelPort,
   mountHostWriteRoutes,
-} = require('../src/routes/host-write');
+} = require('../src/native/binding').hostWrite;
 
 const EXPECTED_PATHS = [
   'POST /api/settings/notify',
@@ -1149,4 +1149,85 @@ test('missing desktop permissions reject both power switches without writing set
     assert.equal(result.body.error, authorization.message);
   }
   assert.equal(writes, 0);
+});
+
+test('batch33 host-write frozen differential preserves sync/Promise contracts and compensation', async () => {
+  const old = require('./helpers/frozen-batch33/host-write');
+  const current = require('../src/native/binding').hostWrite;
+  const capture = fn => {
+    try { return { value: fn() }; }
+    catch (error) { return { error: { name: error.name, message: error.message, code: error.code } }; }
+  };
+  assert.deepEqual(Object.keys(current).sort(), Object.keys(old).sort());
+  for (const api of [old, current]) {
+    assert.ok(Object.isFrozen(api.TUNNEL_LIMITS));
+    for (const limit of Object.values(api.TUNNEL_LIMITS)) assert.ok(Object.isFrozen(limit));
+  }
+  for (const input of [undefined, null, false, 'text', [], {},
+    { tailscale: { funnel: true, funnelPort: 1 } },
+    { natapp: { enabled: 'yes', port: '3' } },
+    { sakurafrp: { url: 'https://測試.example/\ud800', startCmd: ' run ' } },
+    { intervalSec: NaN }, { restartCooldownSec: 0 },
+    Object.create({ phddns: { enabled: true } }),
+  ]) {
+    for (const key of ['normalizeTunnelUpdate', 'publicTunnelRequested', 'publicTunnelEnabled', 'validateNotifyUrl', 'validateFunnelPort', 'validateSafeText']) {
+      assert.deepEqual(capture(() => current[key](input)), capture(() => old[key](input)), key);
+    }
+  }
+  for (const input of ['', '\ud800', '😀'.repeat(2048), 'a\0b', 'http:example.test', 'https://user:pass@測試.example/a', 'https://']) {
+    for (const key of ['validateNotifyUrl', 'validateSafeText']) {
+      assert.equal(current[key](input), old[key](input), key);
+    }
+  }
+  for (const failAt of ['none', 'persist', 'apply', 'disk-rollback', 'live-rollback', 'both']) {
+    const observe = api => {
+      const events = []; const sentinel = new Error('original'); let writes = 0, thrown;
+      const deps = {
+        readEnvFile() { events.push('read'); return { OLD: 'old' }; },
+        writeEnvFile(value) {
+          events.push(['write', value]); writes++;
+          if (failAt === 'persist' || (writes === 2 && ['disk-rollback', 'both'].includes(failAt))) throw sentinel;
+        },
+        reportFailure(...args) { events.push(['report', ...args]); },
+      };
+      try {
+        const result = api.persistThenApply(deps, { OLD: 'new', ABSENT: 'new' },
+          () => { events.push('apply'); if (failAt !== 'none') throw sentinel; },
+          () => { events.push('rollback'); if (['live-rollback', 'both'].includes(failAt)) throw new Error('secondary'); });
+        assert.equal(result, undefined);
+      } catch (error) { thrown = error; assert.equal(error, sentinel); }
+      return { events, error: thrown?.message, rollback: thrown?.rollbackError?.message };
+    };
+    assert.deepEqual(observe(current), observe(old), failAt);
+  }
+  const cases = [
+    ['/api/settings/notify', { webhookUrl: 'https://new.example.test/path' }, true],
+    ['/api/settings/tunnel', { natapp: { port: 0 } }, true],
+    ['/api/settings/tunnel', { tailscale: { enabled: true, funnel: true } }, false],
+    ['/api/settings/access-token', { token: ' new-token ' }, true],
+    ['/api/settings/access-token', { token: 'new' }, false],
+    ['/api/tunnel/restart/:provider', {}, false],
+    ['/api/tunnel/sakurafrp/public-url', { boundDomain: 'test.nyat.app' }, true],
+    ['/api/tunnel/sakurafrp/public-url', {}, false],
+    ['/api/tunnel/funnel', { on: true, port: '3001' }, false],
+    ['/api/tunnel/funnel', { on: false, port: [] }, false],
+    ['/api/settings/task-attribution', { mode: ' AUTO ' }, true],
+    ['/api/settings/task-attribution', { mode: 'auto' }, false],
+  ];
+  for (const [path, body, local] of cases) {
+    const observe = async api => {
+      let mode = 'manual';
+      const h = createHarness({ taskAttributionMode: { get: () => mode, set: value => { mode = value; } } }, api.mountHostWriteRoutes);
+      h.deps.tunnel.sakuraApplyPublicUrl = async value => ({ ok: false, reason: 'underivable', message: value.boundDomain });
+      const req = { body, local, params: { provider: 'tailscale' } }, res = createResponse();
+      let promise, thrown, next;
+      try {
+        const result = h.routes.get(`POST ${path}`)(req, res, e => { next = e; });
+        promise = result instanceof Promise;
+        await result;
+      } catch (e) { thrown = e.name; }
+      return { promise, thrown, next: next?.message, status: res.statusCode, body: res.body, events: h.state.events, mode };
+    };
+    assert.deepEqual(await observe(current), await observe(old), path);
+  }
 });

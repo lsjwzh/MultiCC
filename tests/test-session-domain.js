@@ -9,9 +9,9 @@ const test = require('node:test');
 const { assertTestDir } = require('../src/paths');
 const { createChatHistoryService } = require('../src/session/chat-history-service/index');
 const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
-const { createSessionQueryService } = require('../src/session/query-service');
+const { createSessionQueryService } = require('../src/native/binding').sessionQueries.query;
 const { createSessionStateService, transitionSessionState } = require('../src/native/binding').getNative().sessionStateApi();
-const { createWorkspaceService } = require('../src/session/workspace-service');
+const { createWorkspaceService } = require('../src/native/binding').sessionQueries.workspace;
 
 function assertNoSensitiveKeys(value) {
   const forbidden = /(?:token|secret|password|stack|(?:^|_)path|cwd|nativeSessionId|cliSessionId|worktree)/i;

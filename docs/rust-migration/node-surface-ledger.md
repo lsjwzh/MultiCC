@@ -20,7 +20,7 @@ WS 不包含在上述 HTTP 捕获数中。WS 宿主迁移仍在进行：Rust 已
 |---|---:|---|---|
 | 宿主端口（`/api/__host/*`） | 35 | 路由本体已在前门，Node 只剩回环接口，提供 Node 独有事实或执行进程/文件副作用 | **不能，也不应**。这是迁移的目标形态；每迁一个簇这里 +1 |
 | 插件（`plugins/**`） | 71 | 5 个 IM bridge（wechat-ilink 15、feishu/telegram/discord/slack 各 12）+ cron 8，属可独立发布的插件代码 | 不在核心后端迁移范围 |
-| 状态已在 Rust | 6 | `src/cli/tools-host.js`：作业表、互斥、日志环、缓存、响应策略都在 `RustCliToolsRuntime`，Node 只 spawn/kill/probe | 注册上移需先决定网关是否持有子进程 |
+| 状态已在 Rust | 6 | `native/addon/src/cli_tools_host.rs`：路由、Promise 编排和失败回滚均由 Rust 持有，`RustCliToolsRuntime` 管理作业与缓存；Node 仅提供进程/流与模块解析端口 | 注册上移需先决定网关是否持有子进程 |
 | 驻留 Node | 16 | 持有子进程、长连接、内存句柄或浏览器会话 | 须先拆出「状态/规则」与「句柄执行」两层 |
 
 所以真正的衡量不是 128→0，而是**驻留 Node 的 16 条逐簇转成「状态在 Rust + Node 执行器」**。
@@ -33,7 +33,7 @@ WS 不包含在上述 HTTP 捕获数中。WS 宿主迁移仍在进行：Rust 已
 | `static-and-apk`（`/multicc.apk`） | 0 | 已迁前门 | 2026-11-19 清零：`/multicc.apk` 由前门认领，判定（本地文件/302/裸 404 no-store）经既有 `release-history` 宿主端口的 `apk-download` op 取宿主决策，`fellThrough` 由前门按退休链续走守卫 → `static_web_root` 发文件 → 转发；版本化 HTML 与 `express.static(public/)` 同批迁入 `native/gateway/src/app/static_web_root.rs`（规则 `multicc_core::static_web`），真实 app 不再注册任何静态处理器。`src/routes/static-assets.js` 只剩 `serveHtml` 薄桥（share 页用，重写规则经原生模块调唯一源 `version_html`）；差分三条套件全绿（见 docs/gateway.md §61） |
 | `plugins-core`（`/api/plugins*` `/api/channels*`） | 8 | 驻留 Node | `channelHost`/`installer`/`catalog` 是 Node 实例。`/api/channels`、`/api/channels/recheck` 与 `/plugins/:id/*` 已迁入 Rust 前门；相关事实通过既有 `src/routes/plugins-host.js` 提供。插件文件的静态扩展名按共用的 `http_entry::public_path` 免登录（见 route-inventory.md） |
 | `cli-tools`（`/api/cli/*`） | 6 | 状态在 Rust | 已是目标形态。前门接管须网关持有子进程，与「无状态 L7」冲突，保持 |
-| `cli-switch`（`switch-cli`） | 0 | 已迁前门 | 2026-11-16 迁入 `native/gateway/src/app/cli_switch.rs`，Node 只剩宿主端口 `src/routes/cli-switch-host.js`（并入「宿主端口」一行）。入口闸门在前门内直接调 `multicc_core::cli_switch_runtime::plan("manualGate")` 判掉：会话不存在 404、`aux`/`gateway` 系统会话 400、非 chat 会话 400、cli 不在支持表 400，外加 `taskExecutionSlot` 内部槽 404（早于 OPTIONS 与 body 解析）——这些分支零 Node 往返，差分实测 7/7 只调 `facts`。过闸后的 `noop`/`switch` 交 Node 执行器：`switch` 必须一次往返跑完（`signature` 与 `preparations` 是跨 `await` 的 TOCTOU 保护，拆开就破）。忙判定已走 Rust 规则 `native/core/src/active_turns.rs` |
+| `cli-switch`（`switch-cli`） | 0 | 已迁前门 | 2026-11-16 迁入 `native/gateway/src/app/cli_switch.rs`，宿主执行器已迁入 Rust N-API： `native/addon/src/cli_switch_host.rs`（并入「宿主端口」一行）。入口闸门在前门内直接调 `multicc_core::cli_switch_runtime::plan("manualGate")` 判掉：会话不存在 404、`aux`/`gateway` 系统会话 400、非 chat 会话 400、cli 不在支持表 400，外加 `taskExecutionSlot` 内部槽 404（早于 OPTIONS 与 body 解析）——这些分支零 Node 往返，差分实测 7/7 只调 `facts`。过闸后的 `noop`/`switch` 交 Rust N-API 执行器：`switch` 必须一次往返跑完（`signature` 与 `preparations` 是跨 `await` 的 TOCTOU 保护，拆开就破）。忙判定已走 Rust 规则 `native/core/src/active_turns.rs` |
 | `oauth-login`（`zcode/kimi` login） | 2 | 驻留 Node | 阻塞最多 5 分钟并持有登录子进程，前门已原样转发 |
 | `session-bundle`（`bundle.zip` `import-zip`） | 2 | 驻留 Node | 流式 zip 与 multipart，依赖 `persistedSessions` |
 | `provider-proxy`（`/codex-proxy/...responses`） | 2 | 驻留 Node | SSE 透传经 Rust CPR。守卫依赖每轮 attempt 能力令牌授权与 CPR 观测钩子，**不读** `chatSessions`/`persistedSessions`（实测 0 处）。前置=attempt 能力表落 Rust |
@@ -44,7 +44,7 @@ Node 内存态与剩余路由的真实依赖（逐文件 grep 核实，不是推
 
 | 内存态 | 实际引用方（引用次数） | 卡住的簇 |
 |---|---|---|
-| `chatSessions` | `src/cli/switch-runtime.js`（7，均在宿主端口背后）、`src/cli/tools-host.js`（1，`activeLanes`） | 已不再卡住任何簇。`server-core` 的 activeTurns 走宿主端口的 `owner.chatActiveTurns(streamBusyFn)`，`cli-switch` 的忙判定走 `native/core/src/active_turns.rs`；两簇都已迁前门。剩 `cli-tools` 的一处事实 |
+| `chatSessions` | `src/cli/switch-runtime.js`（7，均在宿主端口背后）、`native/addon/src/cli_tools_host.rs`（活动会话事实） | 已不再卡住任何簇。`server-core` 的 activeTurns 走宿主端口的 `owner.chatActiveTurns(streamBusyFn)`，`cli-switch` 的忙判定走 `native/core/src/active_turns.rs`；两簇都已迁前门。剩 `cli-tools` 的一处事实 |
 | `persistedSessions` | `server.js`（102）、`src/routes/session-bundle.js`（5） | `session-bundle` |
 | attempt 能力令牌表 | `src/providers/proxy-guard.js`（`authorizeProxyRequest*`） | `provider-proxy`、`providerProxyGuard` ×2 |
 | WS/下载 ticket `Map` | `auth.js` 的 Node 适配器 | `admission-adapters` |

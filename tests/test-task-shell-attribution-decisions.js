@@ -2,8 +2,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { fixture } = require('./helpers/task-shell');
-const { createTaskOperations } = require('../src/task-shell/task-operations');
-const { createAttributionDecisions } = require('../src/task-shell/attribution-decisions');
+const { createTaskOperations } = require('../src/native/binding').taskOrchestration.operations;
+const { createAttributionDecisions } = require('../src/native/binding').taskOrchestration.decisions;
 const { fakeApp, mountHost } = require('./helpers/task-shell-host');
 
 const input = (clientMsgId, extra = {}) => ({ clientMsgId, text: clientMsgId, ...extra });

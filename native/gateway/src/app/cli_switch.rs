@@ -9,8 +9,8 @@
 //! Everything that must stay in one process — the live session object identity,
 //! the `preparations` Map, the signature/TOCTOU comparison across awaits,
 //! child-process teardown, persistence transactions and broadcasts — stays in
-//! Node behind one host port, `POST /api/__host/cli-switch`
-//! (src/routes/cli-switch-host.js), whose `switch` op carries the whole
+//! the Node isolate, orchestrated by Rust N-API behind one host port, `POST /api/__host/cli-switch`
+//! (native/addon/src/cli_switch_host.rs), whose `switch` op carries the whole
 //! post-gate body of the retired handler.
 //!
 //! Ordering matches the retired Express stack exactly: the auth gate, then
@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use crate::app::express::{self, RequestCtx};
 use crate::host_port;
 
-/// The host port the Node child serves (`src/routes/cli-switch-host.js`).
+/// The host port the Node child serves (`native/addon/src/cli_switch_host.rs`).
 const HOST_PATH: &str = "/api/__host/cli-switch";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -224,7 +224,7 @@ pub async fn handle(route: Route, ctx: &RequestCtx, body: Body, host: u16) -> Re
 }
 
 /// `ok:false` is a handler that threw: replay the retired `safeErrorHandler`
-/// from the host answer, whose fields `src/routes/cli-switch-host.js`
+/// from the host answer, whose fields `native/addon/src/cli_switch_host.rs`
 /// (`hostFailure`) fills exactly like `src/routes/host-read-host.js`. The
 /// error's own `code` survives (`SESSION_PERSISTENCE_FAILED`), the message
 /// does not. Anything else is a shape the host cannot have produced: the 503.

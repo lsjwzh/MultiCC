@@ -64,7 +64,7 @@ function integrated(t) {
   });
   const call = (args, turn = 'turn-1', tool = 'dispatch_master') => router.execute(
     router.issueContext({ sessionId: 'a', turnId: turn }), tool, args);
-  return { ...f, router, orchestration, gateway, turns, call, restartShell: () => { f.runtime = require('../src/task-shell/runtime').createTaskShellRuntime(f.ports); }, setBusy: value => { busy = value; } };
+  return { ...f, router, orchestration, gateway, turns, call, restartShell: () => { f.runtime = require('../src/native/binding').taskOrchestration.runtime.createTaskShellRuntime(f.ports); }, setBusy: value => { busy = value; } };
 }
 
 test('new_task creates one canonical task/session and delivers a valid receipt through the real outbox', async t => {

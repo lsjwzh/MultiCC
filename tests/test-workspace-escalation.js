@@ -4,7 +4,7 @@ const fs = require('node:fs'), os = require('node:os'), path = require('node:pat
 const { execFileSync } = require('node:child_process');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 const { createWorkspaceAdmission } = require('../src/native/binding').workspaceAdmission;
-const { createWriterEscalation } = require('../src/workspace/writer-escalation');
+const { createWriterEscalation } = require('../src/native/binding');
 
 // A process table the fake signals actually mutate, so "did it exit" is a real
 // question for waitGone() rather than a constant.
@@ -252,7 +252,7 @@ test('a lease whose writer is not live at all is escalation-free and simply drai
 
 
 test('native escalation matches the frozen explicit-stop and ownership contract', async t => {
-  const frozen = require('./helpers/legacy-workspace-admission').createWorkspaceAdmission;
+  const frozen = require('./helpers/frozen-batch35-chat/load.cjs')()("tests/helpers/legacy-workspace-admission/index.js").createWorkspaceAdmission;
   const results = [];
   for (const factory of [frozen, createWorkspaceAdmission]) {
     const f = await hostFixture(t, { factory });

@@ -8,12 +8,12 @@ const path = require('node:path');
 
 let handler = async () => { throw new Error('unexpected outbound request'); };
 mock.method(require('../src/native/binding').outbound, 'outboundFetch', (...args) => handler(...args));
-const { fetchCodexUsage } = require('../src/routes/codex-quota');
+const { fetchCodexUsage } = require('../src/native/binding').quotaSources.codex;
 const { pollCodexUsage } = require('../src/native/binding').usageLimitPoller;
-const { fetchKimiBalance } = require('../src/routes/kimi-quota');
-const { fetchWithCookies } = require('../src/routes/qoder-quota');
+const { fetchKimiBalance } = require('../src/native/binding').quotaSources.kimi;
+const { fetchWithCookies } = require('../src/native/binding').quotaSources.qoder;
 const { fetchCliUsage } = require('../src/native/binding').claudeCliUsage;
-const { fetchZenGoUsage } = require('../src/quota/opencode-zen');
+const { fetchZenGoUsage } = require('../src/native/binding').quotaSources.zen;
 const { createProviderBalanceRuntime } = require('../src/native/binding').balanceRoutesHost;
 const { mountProviderBalanceHost } = require('../src/native/binding').balanceRoutesHost;
 const { createCliLoginDetector } = require('../src/native/binding').officialCliLogin;
@@ -177,9 +177,10 @@ test('Qoder 代理请求保留手动重定向和登录失效语义', async () =>
 
 test('余量和账户请求不能重新绕过统一网络入口', () => {
   const files = [
-    'src/routes/codex-quota.js', 'src/native/management-ports.js',
-    'src/routes/claude-usage-quota.js', 'src/routes/qoder-quota.js',
-    'src/routes/kimi-quota.js', 'src/quota/opencode-zen.js',
+    'src/native/quota-ports.js', 'src/native/management-ports.js',
+    'native/addon/src/quota_sources/codex.rs', 'native/addon/src/quota_sources/zen.rs',
+    'native/addon/src/quota_sources/vendors/claude.rs', 'native/addon/src/quota_sources/vendors/qoder.rs',
+    'native/addon/src/quota_sources/vendors/kimi.rs',
   ];
   const binding = fs.readFileSync(require.resolve('../src/native/binding'), 'utf8');
   const cliUsage = binding.slice(binding.indexOf("exposeHostApi('claudeCliUsage'"), binding.indexOf("exposeHostApi('officialUsage'"));
@@ -192,7 +193,11 @@ test('余量和账户请求不能重新绕过统一网络入口', () => {
     const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
     assert.doesNotMatch(source, /globalThis\.fetch|global\.fetch|\bhttps?\.(request|get)\s*\(/, file);
     // Relative fetch inside browser-evaluated scripts belongs to Chrome.
-    assert.doesNotMatch(source, /\bfetch\(\s*(?!['"]\/)[A-Za-z_$'"`]/, file);
+    if (file.endsWith('.js')) {
+      assert.doesNotMatch(source, /\bfetch\(\s*(?!['"]\/)[A-Za-z_$'"`]/, file);
+    } else {
+      assert.doesNotMatch(source, /reqwest::|hyper::|TcpStream::connect/, file);
+    }
   }
   const ports = fs.readFileSync(path.join(__dirname, '..', 'src/native/management-ports.js'), 'utf8');
   assert.match(ports, /fetch: binding\.outbound\.outboundFetch/);
@@ -208,7 +213,7 @@ test('余量和账户请求不能重新绕过统一网络入口', () => {
   assert.match(rust, /c"outboundFetch"/);
   assert.match(rust, /c"requestCodexUsage"/);
   assert.doesNotMatch(rust, /reqwest::|hyper::|TcpStream::connect|globalThis\.fetch/);
-  for (const file of [transport, 'native/addon/src/usage_limit_host.rs', 'src/routes/codex-quota.js']) {
+  for (const file of [transport, 'native/addon/src/usage_limit_host.rs', 'native/addon/src/quota_sources/codex.rs']) {
     assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), /['"]https:\/\/chatgpt\.com\/backend-api\/wham\/usage['"]/,
       `${file} 不得复制 Codex 余量请求实现`);
   }

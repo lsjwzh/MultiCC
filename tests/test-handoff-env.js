@@ -11,7 +11,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { createHandoffEnvService } = require('../src/session/handoff-env');
+const { createHandoffEnvService } = require("../src/native/binding").handoffEnv;
 
 function tempRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'mcc-handoff-'));
@@ -26,7 +26,7 @@ function writeTree(dir, entries) {
   }
 }
 
-test('collectMemoryScopes reads each scope dir, reports oversized files, skips dotfiles', () => {
+test('collectMemoryScopes reads each scope dir, reports oversized files, skips dotfiles', async () => {
   const root = tempRoot();
   writeTree(path.join(root, 'own'), { 'CLAUDE.md': 'private notes', 'big.md': 'x'.repeat(2048),
     '.handoff-provider.json': '{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-should-not-travel"}}',
@@ -40,7 +40,7 @@ test('collectMemoryScopes reads each scope dir, reports oversized files, skips d
     machineDir: () => path.join(root, 'machine'),
   };
   const service = createHandoffEnvService({ maxFileBytes: 1024 });
-  const scopes = service.collectMemoryScopes(folderMemory, { dirId: 'd1', id: 's1', cli: 'claude' }, ['session', 'shared']);
+  const scopes = await service.collectMemoryScopes(folderMemory, { dirId: 'd1', id: 's1', cli: 'claude' }, ['session', 'shared']);
   assert.equal(scopes.session.files['CLAUDE.md'], 'private notes');
   assert.ok(scopes.session.skipped.some(s => s.name === 'big.md'));
   assert.equal(scopes.shared.files['MEMORY.md'], 'shared facts');
@@ -55,7 +55,7 @@ test('collectMemoryScopes reads each scope dir, reports oversized files, skips d
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('scopeDirFor resolves the task scope from taskBoundTaskId or taskState', () => {
+test('scopeDirFor resolves the task scope from taskBoundTaskId or taskState', async () => {
   const root = tempRoot();
   const service = createHandoffEnvService({ agentsSkillsDir: path.join(root, 'skills') });
   const seen = [];
@@ -73,7 +73,7 @@ test('scopeDirFor resolves the task scope from taskBoundTaskId or taskState', ()
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('detectSkillReferences matches whole names in memories and messages, not substrings', () => {
+test('detectSkillReferences matches whole names in memories and messages, not substrings', async () => {
   const root = tempRoot();
   const { DOCS_REGISTRY_RULE } = require('../src/native/binding').builtinMemoryRules;
   const service = createHandoffEnvService({ agentsSkillsDir: path.join(root, 'skills'),
@@ -101,7 +101,7 @@ test('detectSkillReferences matches whole names in memories and messages, not su
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('collectSkillFolder snapshots utf8 and binary files, skips noise, honours caps', () => {
+test('collectSkillFolder snapshots utf8 and binary files, skips noise, honours caps', async () => {
   const root = tempRoot();
   const skillDir = path.join(root, 'skills', 'demo-skill');
   writeTree(skillDir, {
@@ -112,7 +112,7 @@ test('collectSkillFolder snapshots utf8 and binary files, skips noise, honours c
     '.DS_Store': 'junk',
   });
   const full = createHandoffEnvService({ agentsSkillsDir: path.join(root, 'skills') });
-  const collected = full.collectSkillFolder(skillDir);
+  const collected = await full.collectSkillFolder(skillDir);
   const rels = collected.files.map(f => f.rel).sort();
   assert.deepEqual(rels, ['SKILL.md', 'assets/logo.png', 'scripts/run.js']);
   assert.equal(collected.files.find(f => f.rel === 'assets/logo.png').encoding, 'base64');
@@ -122,35 +122,35 @@ test('collectSkillFolder snapshots utf8 and binary files, skips noise, honours c
   // Cap between the SKILL.md (28B) and SKILL.md+run.js (42B): the script is
   // dropped and the truncation flag reports it.
   const capped = createHandoffEnvService({ agentsSkillsDir: path.join(root, 'skills'), maxSkillBytes: 30 });
-  const trimmed = capped.collectSkillFolder(skillDir);
+  const trimmed = await capped.collectSkillFolder(skillDir);
   assert.deepEqual(trimmed.files.map(f => f.rel), ['SKILL.md']);
   assert.equal(trimmed.truncated, true);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('restoreSkillFolders installs fresh, skips identical, renames on conflict, rejects unsafe input', () => {
+test('restoreSkillFolders installs fresh, skips identical, renames on conflict, rejects unsafe input', async () => {
   const root = tempRoot();
   const skillsDir = path.join(root, 'skills');
   const service = createHandoffEnvService({ agentsSkillsDir: skillsDir });
   const filesA = [{ rel: 'SKILL.md', encoding: 'utf8', content: '---\nname: team-skill\n---\nv1' }];
   const filesB = [{ rel: 'SKILL.md', encoding: 'utf8', content: '---\nname: team-skill\n---\nv2' }];
 
-  let results = service.restoreSkillFolders([{ name: 'team-skill', files: filesA }], skillsDir);
+  let results = await service.restoreSkillFolders([{ name: 'team-skill', files: filesA }], skillsDir);
   assert.equal(results[0].status, 'installed');
   assert.equal(fs.readFileSync(path.join(skillsDir, 'team-skill', 'SKILL.md'), 'utf8'), filesA[0].content);
 
   // Identical payload → no-op.
-  results = service.restoreSkillFolders([{ name: 'team-skill', files: [...filesA] }], skillsDir);
+  results = await service.restoreSkillFolders([{ name: 'team-skill', files: [...filesA] }], skillsDir);
   assert.equal(results[0].status, 'identical');
 
   // Differing payload with the same name → renamed, never clobbers.
-  results = service.restoreSkillFolders([{ name: 'team-skill', files: filesB }], skillsDir);
+  results = await service.restoreSkillFolders([{ name: 'team-skill', files: filesB }], skillsDir);
   assert.equal(results[0].status, 'renamed');
   assert.match(results[0].dir, /team-skill-imported/);
   assert.equal(fs.readFileSync(path.join(skillsDir, 'team-skill', 'SKILL.md'), 'utf8'), filesA[0].content);
 
   // Rejected: unsafe name, missing SKILL.md, path traversal inside the folder.
-  results = service.restoreSkillFolders([
+  results = await service.restoreSkillFolders([
     { name: '../evil', files: filesA },
     { name: 'no-skill-md', files: [{ rel: 'docs.md', encoding: 'utf8', content: 'x' }] },
     { name: 'traversal', files: [{ rel: '../escape.md', encoding: 'utf8', content: 'x' }, { rel: 'SKILL.md', encoding: 'utf8', content: 'y' }] },
@@ -162,7 +162,7 @@ test('restoreSkillFolders installs fresh, skips identical, renames on conflict, 
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('restoreMemoryScopes puts every scope back where it came from', () => {
+test('restoreMemoryScopes puts every scope back where it came from', async () => {
   const root = tempRoot();
   const service = createHandoffEnvService({ agentsSkillsDir: path.join(root, 'skills') });
   const sessionDir = path.join(root, 'own');
@@ -175,7 +175,7 @@ test('restoreMemoryScopes puts every scope back where it came from', () => {
   writeTree(sharedDir, { 'MEMORY.md': 'local wins' });
   const provenance = { sessionId: 's1', label: '源会话', cli: 'claude',
                        exportedAt: '2026-09-19T00:00:00Z' };
-  const report = service.restoreMemoryScopes({
+  const report = await service.restoreMemoryScopes({
     session: { files: { 'notes.md': 'private' } },
     shared: { files: { 'MEMORY.md': 'incoming', 'team-facts.md': 'facts',
       '.handoff-provider.json': '{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-legacy-scope-token"}}' } },
@@ -219,14 +219,14 @@ test('restoreMemoryScopes puts every scope back where it came from', () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('restoreMemoryScopes reports an unresolvable scope instead of dropping it silently', () => {
+test('restoreMemoryScopes reports an unresolvable scope instead of dropping it silently', async () => {
   const root = tempRoot();
   const service = createHandoffEnvService({ agentsSkillsDir: path.join(root, 'skills') });
   // Environment-only import: no receiving session, no target project. The
   // machine scope still resolves; everything that needed a session or a
   // project says so in the report.
   const machineDir = path.join(root, 'machine');
-  const report = service.restoreMemoryScopes({
+  const report = await service.restoreMemoryScopes({
     machine: { files: { 'global-rules.md': 'machine knowledge' } },
     shared: { files: { 'team-facts.md': 'facts' } },
     task: { files: { 'MEMORY.md': 'task memory' } },
@@ -241,7 +241,7 @@ test('restoreMemoryScopes reports an unresolvable scope instead of dropping it s
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('sameRepository recognizes one repo across transports and refuses to guess', () => {
+test('sameRepository recognizes one repo across transports and refuses to guess', async () => {
   const root = tempRoot();
   const service = createHandoffEnvService({ agentsSkillsDir: path.join(root, 'skills') });
   const scp = 'git@github.com:acme/widgets.git';
@@ -263,7 +263,7 @@ test('sameRepository recognizes one repo across transports and refuses to guess'
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('collectMessageAssets carries uploads and image refs, skips the rest', () => {
+test('collectMessageAssets carries uploads and image refs, skips the rest', async () => {
   const root = tempRoot();
   const tmpDir = path.join(root, 'tmp');
   const service = createHandoffEnvService({ agentsSkillsDir: path.join(root, 'skills') });
@@ -279,7 +279,7 @@ test('collectMessageAssets carries uploads and image refs, skips the rest', () =
     { role: 'assistant', content: `图表：![chart](${chart}) 和 ![](https://remote/x.png) 与 data:image/png;base64,xxx` },
     { role: 'assistant', content: `非图片本地引用 ![](${doc}) 和已消失 ${path.join(tmpDir, 'multicc_99_gone.jpg')}` },
   ];
-  const collected = service.collectMessageAssets(messages, { tmpDir });
+  const collected = await service.collectMessageAssets(messages, { tmpDir });
   const carried = collected.files.map(f => f.path);
   assert.ok(carried.includes(upload));
   assert.ok(carried.includes(chart));
@@ -290,13 +290,13 @@ test('collectMessageAssets carries uploads and image refs, skips the rest', () =
 
   // Per-file cap: default service would carry it, so use a tiny cap variant.
   const capped = createHandoffEnvService({ agentsSkillsDir: path.join(root, 'skills'), maxAssetFileBytes: 2 });
-  const tiny = capped.collectMessageAssets(messages, { tmpDir });
+  const tiny = await capped.collectMessageAssets(messages, { tmpDir });
   assert.ok(tiny.files.length === 0 || tiny.files.every(f => f.size <= 2));
   assert.ok(tiny.skipped.length >= 2);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('restoreMessageAssets rewrites paths so imported conversations render', () => {
+test('restoreMessageAssets rewrites paths so imported conversations render', async () => {
   const root = tempRoot();
   const srcDir = path.join(root, 'src-tmp');
   const dstDir = path.join(root, 'dst-tmp');
@@ -307,7 +307,7 @@ test('restoreMessageAssets rewrites paths so imported conversations render', () 
   const bytes = Buffer.from([1, 2, 3, 4]);
   const assets = { files: [{ path: oldPath, name: 'multicc_1_ab.png', size: 4,
                              encoding: 'base64', content: bytes.toString('base64') }] };
-  const mapping = service.restoreMessageAssets(assets, { tmpDir: dstDir });
+  const mapping = await service.restoreMessageAssets(assets, { tmpDir: dstDir });
   assert.equal(mapping.length, 1);
   assert.notEqual(mapping[0].to, oldPath);
   assert.match(mapping[0].to, /multicc_handoff_/);
@@ -315,11 +315,11 @@ test('restoreMessageAssets rewrites paths so imported conversations render', () 
   const rewritten = service.rewriteAssetPaths(`看 ${oldPath} 这张图`, mapping);
   assert.equal(rewritten, `看 ${mapping[0].to} 这张图`);
   // Missing / unsafe assets are dropped, never thrown.
-  assert.deepEqual(service.restoreMessageAssets({ files: [{ path: '/x', name: '../up', content: '' }] }, { tmpDir: dstDir }), []);
+  assert.deepEqual(await service.restoreMessageAssets({ files: [{ path: '/x', name: '../up', content: '' }] }, { tmpDir: dstDir }), []);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('renderHandoffDoc mentions repo, model/provider policy, memory and skills sections', () => {
+test('renderHandoffDoc mentions repo, model/provider policy, memory and skills sections', async () => {
   const root = tempRoot();
   const service = createHandoffEnvService({ agentsSkillsDir: path.join(root, 'skills') });
   const doc = service.renderHandoffDoc({

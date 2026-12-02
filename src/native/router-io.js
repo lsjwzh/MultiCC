@@ -120,7 +120,7 @@ function routerToolHost(addon, binding) {
     overlay: (env, context) => binding.secretsVault.applyEnvOverlay(env, context),
     detachedSpawn: () => binding.getWriterGroup().detachedSpawn(),
     routerMcpScript: path.resolve(__dirname, '../../scripts/multicc-router-mcp.js'),
-    detachedClient: require.resolve('../cli-adapters/detached-client'),
+    detachedClient: require.resolve('./detached-client-entry'),
     mountRoute,
   });
 }

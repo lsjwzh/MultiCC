@@ -5,12 +5,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { processTable, isServer, isGatewayRoot, sameProcess, descendants, protectedAncestors, stopServers } = require('../src/server-processes');
+const { processTable, isServer, isGatewayRoot, sameProcess, descendants, protectedAncestors, stopServers } = require("../src/native/binding").serverProcesses;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function wait(check, { timeoutMs = 8000, diagnostics = () => '' } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) { if (await check()) return; await sleep(100); }
-  throw new Error(`fixture timeout: ${diagnostics()}`);
+  throw new Error(`fixture timeout: ${await diagnostics()}`);
 }
 
 test('process identity handles relative launch and rejects unrelated commands and PID reuse', () => {
@@ -52,14 +52,14 @@ test('real cleanup reaps relative/absolute duplicate servers and children, ignor
   });
   for (const [cwd, arg] of [[root, 'server.js'], [root, entry], [other, 'server.js']]) {
     const child = spawn(process.execPath, [arg], { cwd, stdio: 'ignore' }); children.push(child);
-    await wait(() => fs.existsSync(path.join(cwd, 'ready-' + child.pid)));
+    await wait(async () => fs.existsSync(path.join(cwd, 'ready-' + child.pid)));
     descendantsToReap.push(Number(fs.readFileSync(path.join(cwd, 'ready-' + child.pid), 'utf8')));
   }
   fs.writeFileSync(path.join(root, '.multicc.pid'), String(children[2].pid));
   const config = { rootDir: root, entry, execPath: process.execPath };
-  assert.equal(processTable().filter(p => isServer(p, config)).length, 2);
+  assert.equal((await processTable()).filter(p => isServer(p, config)).length, 2);
   await stopServers(config, { graceMs: 400, log() {} });
-  const after = processTable();
+  const after = (await processTable());
   assert.equal(after.filter(p => isServer(p, config)).length, 0);
   assert.equal(after.some(p => p.pid === children[2].pid), true, 'unrelated same-named server survives');
   assert.equal(after.some(p => p.pid === descendantsToReap[2]), true);
@@ -114,7 +114,6 @@ test('multicc start always launches through the front door and never runs node d
   fs.mkdirSync(path.join(root, 'runtime'));
   fs.copyFileSync(path.join(__dirname, '..', 'multicc'), path.join(root, 'multicc'));
   fs.chmodSync(path.join(root, 'multicc'), 0o700);
-  fs.copyFileSync(path.join(__dirname, '..', 'src', 'server-processes.js'), path.join(root, 'src', 'server-processes.js'));
   fs.writeFileSync(path.join(root, 'scripts', 'check-runtime-deps.js'), 'process.exit(0);');
   fs.writeFileSync(path.join(root, 'scripts', 'ensure-source-rust.js'), 'process.exit(0);');
   fs.writeFileSync(path.join(root, 'server.js'), `require('fs').appendFileSync('starts', process.pid+'\\n');
@@ -158,7 +157,7 @@ while :; do sleep 1; done
   const killAll = async () => {
     for (const pid of started) { try { process.kill(pid, 'SIGKILL'); } catch (_) {} }
     started.length = 0;
-    await wait(() => processTable().filter(p => isServer(p, config)).length === 0);
+    await wait(async () => (await processTable()).filter(p => isServer(p, config)).length === 0);
     for (const dir of ['args', 'pid']) { try { fs.rmSync(path.join(root, 'runtime', dir)); } catch (_) {} }
   };
   t.after(async () => {
@@ -175,7 +174,7 @@ while :; do sleep 1; done
   const args = fs.readFileSync(path.join(root, 'runtime', 'args'), 'utf8');
   assert.equal(args, 'serve --cwd ' + root + ' --no-node');
   if (process.platform !== 'win32') {
-    const table = processTable();
+    const table = (await processTable());
     const listed = table.filter(p => isServer(p, config, undefined, table));
     // A shell-script stand-in has /bin/sh as argv[0]; only the real Rust binary
     // is recognized (the status test below spawns a real binary to prove it).
@@ -213,7 +212,6 @@ test('multicc status reports a process behind the front door', {
   fs.mkdirSync(path.join(root, 'runtime'));
   fs.copyFileSync(path.join(__dirname, '..', 'multicc'), path.join(root, 'multicc'));
   fs.chmodSync(path.join(root, 'multicc'), 0o700);
-  fs.copyFileSync(path.join(__dirname, '..', 'src', 'server-processes.js'), path.join(root, 'src', 'server-processes.js'));
   fs.writeFileSync(path.join(root, 'scripts', 'check-runtime-deps.js'), 'process.exit(0);');
   fs.writeFileSync(path.join(root, 'scripts', 'ensure-source-rust.js'), 'process.exit(0);');
   fs.writeFileSync(path.join(root, 'server.js'), 'setInterval(()=>{},1000);');
@@ -242,14 +240,14 @@ test('multicc status reports a process behind the front door', {
   // One process-table read per poll: passing a fresh table per process made this
   // scan quadratic (~800 processes x ~40ms) and pushed the fixture past its
   // 30s test timeout on a busy machine.
-  await wait(() => {
+  await wait(async () => {
     if (spawnError) throw spawnError;
     assert.equal(child.exitCode, null, `fixture exited: ${stderr}`);
     assert.equal(child.signalCode, null, `fixture terminated before discovery: ${stderr}`);
-    const table = processTable();
+    const table = (await processTable());
     return table.some(p => isServer(p, config, undefined, table));
   }, {
-    diagnostics: () => JSON.stringify({ stderr, processes: processTable().filter(p => p.pid === child.pid) }),
+    diagnostics: async () => JSON.stringify({ stderr, processes: (await processTable()).filter(p => p.pid === child.pid) }),
   });
   const result = spawn(path.join(root, 'multicc'), ['status'], {
     cwd: root,

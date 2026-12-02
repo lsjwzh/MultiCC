@@ -48,8 +48,8 @@ const MODULE_PATHS = {
   src: {
     pricing: '../src/native/binding',
     selectionKey: '../src/native/binding',
-    routing: '../src/chat/auto-provider-routing',
-    runtime: '../src/chat/auto-provider-runtime',
+    routing: '../src/native/binding',
+    runtime: '../src/native/binding',
   },
   oracle: {
     pricing: '../tests/helpers/legacy-auto-provider-pricing',
@@ -97,8 +97,8 @@ function loadModules() {
     normalize: (paths === MODULE_PATHS.src
       ? require('../src/native/binding').autoProviderConfig
       : require('../tests/helpers/frozen-b10-network/auto-provider-config')).normalizeStoredProviderSelection,
-    routing: require(path.join(__dirname, paths.routing)),
-    runtime: require(path.join(__dirname, paths.runtime)),
+    routing: paths === MODULE_PATHS.src ? require('../src/native/binding').autoProviderRouting : require(path.join(__dirname, paths.routing)),
+    runtime: paths === MODULE_PATHS.src ? require('../src/native/binding').autoProviderRuntime : require(path.join(__dirname, paths.runtime)),
   });
   return { src: load(MODULE_PATHS.src), oracle: load(MODULE_PATHS.oracle) };
 }

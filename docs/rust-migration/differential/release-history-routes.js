@@ -226,7 +226,7 @@ const world = buildWorld({
   repo, dataRoot: process.env.MULTICC_DATA_DIR, rootDir: ${JSON.stringify(rootDir)}, work: ${JSON.stringify(work)},
   side: 'rust',
   createChatHistoryRuntime: require(path.join(repo, 'src/native/binding')).chatHistoryRuntime.createChatHistoryRuntime,
-  createIosUdid: require(path.join(repo, 'src/ios-udid')).createIosUdid,
+  createIosUdid: require(path.join(repo, 'src/native/binding')).iosUdid.createIosUdid,
 });
 const { requestIdMiddleware, safeErrorHandler } = require(path.join(repo, 'src/native/binding')).httpErrors;
 const { jsonCompression } = require(path.join(repo, 'src/native/binding')).jsonCompression;

@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { CompatDatabase: Rust, databaseConstructor } = require('../src/sqlite/driver');
+const { CompatDatabase: Rust, databaseConstructor } = require('../src/native/binding').sqliteDriver;
 
 function file(t, close = () => {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-rust-sqlite-'));
@@ -18,7 +18,7 @@ test('默认路径确实执行 Rust，禁止加载 node:sqlite 仍能读写', ()
   const result = spawnSync(process.execPath, ['-e', `
     const Module = require('module'), load = Module._load;
     Module._load = function(id, ...rest) { if (id === 'node:sqlite' || id === 'better-sqlite3') throw Error('禁止旧驱动'); return load.call(this,id,...rest); };
-    const Database = require('./src/sqlite/driver').databaseConstructor();
+    const Database = require('./src/native/binding').sqliteDriver.databaseConstructor();
     const db = new Database(':memory:'); if(db.backend !== 'rust')process.exit(2);
     db.exec('CREATE TABLE t(x)');db.prepare('INSERT INTO t VALUES (?)').run('实际 Rust');
     if(db.prepare('SELECT x FROM t').get().x !== '实际 Rust')process.exit(3);db.close();
@@ -26,7 +26,7 @@ test('默认路径确实执行 Rust，禁止加载 node:sqlite 仍能读写', ()
   assert.equal(result.status, 0, result.stderr);
 });
 test('Rust 缺失明确失败，没有 Node 应急驱动', () => {
-  const result = spawnSync(process.execPath, ['-e', "const D=require('./src/sqlite/driver').databaseConstructor();new D(':memory:').close()"], {
+  const result = spawnSync(process.execPath, ['-e', "const D=require('./src/native/binding').sqliteDriver.databaseConstructor();new D(':memory:').close()"], {
     cwd: path.resolve(__dirname, '..'), encoding: 'utf8',
     env: { ...process.env, MULTICC_RUST_ADDON: path.join(os.tmpdir(), 'missing-sqlite-addon.node') },
   });
@@ -96,7 +96,7 @@ test('跨进程锁竞争超时不会留下部分写入，解锁后恢复', t => 
   db = new Rust(filename, { timeout: 25 });
   db.exec('CREATE TABLE t(x); BEGIN IMMEDIATE; INSERT INTO t VALUES(1)');
   const result = spawnSync(process.execPath, ['-e', `
-    const D=require('./src/sqlite/driver').databaseConstructor(),db=new D(process.argv[1],{timeout:25});
+    const D=require('./src/native/binding').sqliteDriver.databaseConstructor(),db=new D(process.argv[1],{timeout:25});
     try{db.transaction(()=>db.exec('INSERT INTO t VALUES(2)')).immediate();process.exitCode=2}
     catch(e){if(e.code!=='SQLITE_BUSY'||db.inTransaction)throw e}finally{db.close()}
   `, filename], { cwd:path.resolve(__dirname,'..'),env:process.env, encoding:'utf8',timeout:10000 });

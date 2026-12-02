@@ -2542,10 +2542,10 @@ Node 例外范围及后续迁移条件：
   应用的用户配置供后续直接输入使用。
 
 Node 例外范围及删除条件：`switch-runtime.js` 保留现有会话对象身份、持久化事务端口、
-异步路由准备、进程句柄和事件发布；`tools-host.js` 保留可注入的进程执行、环境发现、
-文件原子写、定时器及上游版本读取接口。它们适配仍由 Node 持有的宿主生命周期，
-不再拥有上述切换规则、安装任务表或版本缓存。待会话/进程宿主与环境发现接口迁入 Rust，
-即可继续删除这两层桥接。相邻上游版本检查与 Homebrew 规则已继续迁入共享 Rust 内核，
+异步路由准备、进程句柄和事件发布。CLI tools 的路由、Promise 编排、定时器与失败回滚
+已迁入 `native/addon/src/cli_tools_host.rs`，安装任务表和版本缓存仍由共享 Rust 内核持有。
+`src/native/provider-cli-ports.js` 仅提供可注入的 Node 进程/流、文件系统、环境发现与
+CommonJS 模块解析端口；这些宿主接口迁出 Node isolate 后即可撤除相应端口。相邻上游版本检查与 Homebrew 规则已继续迁入共享 Rust 内核，
 保留的宿主接口和生产传输边界见 §38。
 
 本批同时明确修正三个旧行为：安装历史容量淘汰不再移除仍在运行的任务，以免丢失
@@ -4901,7 +4901,7 @@ provider 凭据和 CRUD 也尚未整体脱离 Node。隔离测试覆盖真实宿
 ## 59. cli-switch 簇 `switch-cli` 迁入前门（2026-11-16）
 
 `POST /api/sessions/:id/switch-cli` 由 `native/gateway/src/app/cli_switch.rs` 接管，
-Node 侧的公开注册删除，只留回环宿主端口 `src/routes/cli-switch-host.js`。
+公开路由由 Rust 前门注册，回环宿主执行器迁入 Rust N-API： `native/addon/src/cli_switch_host.rs`。
 
 这一簇与「把 Node handler 整条隧道化」不同：切换规则早就在
 `native/core/src/cli_switch_runtime.rs`，而 gateway crate 本来就依赖 `multicc_core`，

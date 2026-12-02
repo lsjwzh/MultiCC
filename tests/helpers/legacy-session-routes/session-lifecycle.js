@@ -5,7 +5,7 @@
 // by tests/helpers/legacy-session-routes.js over the scripted world in
 // tests/helpers/session-routes-scripted-world.js.
 
-const { createCodexRolloutGuard } = require('../../../src/chat/codex-rollout-guard');
+const { createCodexRolloutGuard } = require('../frozen-batch33/codex-rollout-guard');
 const { isChatStateBusy } = require('../session-runtime-busy-oracle');
 
 // Single-session lifecycle routes: DELETE /api/sessions/:id (cascades through

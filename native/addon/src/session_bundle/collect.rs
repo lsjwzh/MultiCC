@@ -75,9 +75,18 @@ pub(super) fn run(p: L<'_>) -> Result<L<'_>> {
         }
         Ok(())
     })?;
-    let memory = match attempt(p, || env(p, c"collectMemoryScopes", &[folder, s, selected]))? {
-        Ok(v) => v,
-        Err(e) => fields(
+    let frame = copy(
+        p,
+        &[
+            ("collectionMode", mode),
+            ("explicitSkills", explicit),
+            ("collectionContext", flag(p, context)?),
+            ("collectionMessages", messages),
+        ],
+    )?;
+    let memory = async_result(p, || env(p, c"collectMemoryScopes", &[folder, s, selected]))?;
+    let memory = recover(memory, p, |p, a| {
+        fields(
             p,
             &[(
                 "session",
@@ -86,45 +95,50 @@ pub(super) fn run(p: L<'_>) -> Result<L<'_>> {
                     &[
                         ("dir", null(p)?),
                         ("files", obj(p)?),
-                        ("skipped", skipped(p, e, "name")?),
+                        ("skipped", skipped(p, a[0], "name")?),
                     ],
                 )?,
             )],
-        )?,
-    };
-    let memory_files = spread(memory.get(c"session")?.optional(c"files")?)?;
-    let assets = if context {
-        match attempt(p, || {
+        )
+    })?;
+    then(memory, frame, memory_ready)
+}
+fn memory_ready<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
+    let memory = a[0];
+    p.set(c"collectionMemory", memory)?;
+    p.set(
+        c"collectionMemoryFiles",
+        spread(memory.get(c"session")?.optional(c"files")?)?,
+    )?;
+    let assets = if p.get(c"collectionContext")?.truthy()? {
+        let job = async_result(p, || {
             env(
                 p,
                 c"collectMessageAssets",
                 &[
-                    messages,
+                    p.get(c"collectionMessages")?,
                     fields(
                         p,
                         &[("tmpDir", call(ports(p)?.get(c"os")?, c"tmpdir", &[])?)],
                     )?,
                 ],
             )
-        })? {
-            Ok(v) => v,
-            Err(e) => copy(empty_assets(p)?, &[("skipped", skipped(p, e, "path")?)])?,
-        }
+        })?;
+        recover(job, p, |p, a| {
+            copy(empty_assets(p)?, &[("skipped", skipped(p, a[0], "path")?)])
+        })?
     } else {
         empty_assets(p)?
     };
-    let frame = copy(
-        p,
-        &[
-            ("collectionMode", mode),
-            ("explicitSkills", explicit),
-            ("collectionContext", flag(p, context)?),
-            ("collectionMessages", messages),
-            ("collectionMemory", memory),
-            ("collectionMemoryFiles", memory_files),
-            ("collectionAssets", assets),
-        ],
-    )?;
+    then(assets, p, assets_ready)
+}
+fn assets_ready<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
+    p.set(c"collectionAssets", a[0])?;
+    let mode = p.get(c"collectionMode")?;
+    let explicit = p.get(c"explicitSkills")?;
+    let memory = p.get(c"collectionMemory")?;
+    let messages = p.get(c"collectionMessages")?;
+    let frame = p;
     if mode.is_string("none")? || !callable(deps(p)?.get(c"listInstalledSkills")?)? {
         return finish_skills(frame, array(p)?);
     }
@@ -160,19 +174,21 @@ fn scan_result<'a>(value: L<'a>, p: L<'a>, next: Action) -> Result<L<'a>> {
 fn collect_named<'a>(p: L<'a>, names: L<'a>) -> Result<L<'a>> {
     let frame = copy(p, &[("selectedSkillNames", names)])?;
     scan_result(dep(p, c"listInstalledSkills", &[])?, frame, |p, a| {
-        let skills = array(p)?;
-        env(
+        let folders = env(
             p,
             c"collectSkillFolders",
             &[a[0], p.get(c"selectedSkillNames")?],
-        )?
-        .for_each(|v| {
-            if v.truthy()? && !v.get(c"missing")?.truthy()? {
-                push(skills, v)?;
-            }
-            Ok(())
-        })?;
-        finish_skills(p, skills)
+        )?;
+        then(folders, p, |p, a| {
+            let skills = array(p)?;
+            a[0].for_each(|v| {
+                if v.truthy()? && !v.get(c"missing")?.truthy()? {
+                    push(skills, v)?;
+                }
+                Ok(())
+            })?;
+            finish_skills(p, skills)
+        })
     })
 }
 fn finish_skills<'a>(p: L<'a>, skills: L<'a>) -> Result<L<'a>> {

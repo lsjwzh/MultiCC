@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { fixture } = require('./helpers/task-shell');
-const { createTaskShellRuntime } = require('../src/task-shell/runtime');
+const { createTaskShellRuntime } = require('../src/native/binding').taskOrchestration.runtime;
 const input = (clientMsgId, extra = {}) => ({ clientMsgId, text: clientMsgId, ...extra });
 
 test('SW01: A -> B -> A -> B keeps each native identity and routes normal followups to the selected task', async t => {

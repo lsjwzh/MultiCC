@@ -15,7 +15,7 @@ const {
   databaseConstructor,
   isSqliteAvailable,
   normalizeError,
-} = require('../src/sqlite/driver');
+} = require('../src/native/binding').sqliteDriver;
 
 let OracleDatabase = null;
 try {
@@ -235,4 +235,33 @@ test('the addon is an oracle, not a dependency: identical results, statement for
   const viaCompat = run(CompatDatabase, temporaryFile('compat.sqlite'));
   const viaAddon = run(OracleDatabase, temporaryFile('addon.sqlite'));
   assert.deepEqual(viaCompat, viaAddon);
+});
+
+test('native compatibility matches the frozen driver for nested rollback, rows, and errors', () => {
+  const frozen = require('./helpers/frozen-batch33/sqlite-driver');
+  function exercise(Database) {
+    const db = new Database(':memory:');
+    try {
+      db.exec('CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT UNIQUE)');
+      const insert = db.prepare('INSERT INTO t(value) VALUES(@value)');
+      const context = { value: 'keep' };
+      const nested = db.transaction(() => {
+        insert.run({ value: 'discard' });
+        throw new Error('inner rollback');
+      });
+      const outer = db.transaction(function (suffix) {
+        insert.run({ value: this.value + suffix });
+        assert.throws(() => nested.immediate(), /inner rollback/);
+        return db.inTransaction;
+      });
+      const active = outer.exclusive.call(context, '-one');
+      const statement = db.prepare('SELECT id, value FROM t ORDER BY id');
+      return [active, statement.all(), [...statement.raw().iterate()], db.inTransaction];
+    } finally { db.close(); }
+  }
+  assert.deepEqual(exercise(CompatDatabase), exercise(frozen.CompatDatabase));
+  for (const errcode of [2067, 2067.5, 0x100000001 + 18, 25, 256 + 25]) {
+    const sample = () => ({ code: 'ERR_SQLITE_ERROR', errcode, message: 'fixture' });
+    assert.deepEqual(normalizeError(sample()), frozen.normalizeError(sample()));
+  }
 });

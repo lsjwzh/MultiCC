@@ -341,11 +341,11 @@ test('host composition resolves history and rebound workspace broadcasting lazil
     path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'),
     'utf8',
   );
-  // The queue-wait protocol lives in ./admission-progress; turn-engine only
+  // The queue-wait protocol lives in Rust; turn-engine only
   // wires it. Assert the wiring here and the ordering (memory wait → delivery →
   // admission-progress frame) in the module that owns it.
   const admissionProgress = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'chat', 'admission-progress.js'),
+    path.join(__dirname, '..', 'native', 'addon', 'src', 'admission_progress.rs'),
     'utf8',
   );
   assert.match(server, /loadHistory:\s*sessionId\s*=>\s*chatHistoryRuntime\.load\(sessionId\)/);
@@ -354,6 +354,6 @@ test('host composition resolves history and rebound workspace broadcasting lazil
   assert.match(server, /const memoryRuntime = createMemoryRuntime[\s\S]*chatHistoryRuntime = createChatHistoryRuntime/);
   assert.match(turnEngine,
     /createQueuedTurnPreparation\(\{\s*prepareRouting:[\s\S]*getPendingMemory:\s*getPendingMemoryDistill,\s*broadcast:/);
-  assert.match(admissionProgress,
-    /pendingMemory = getPendingMemory\?\.\(sessionId\)[\s\S]*prepareRouting\([\s\S]*deliverAfterPendingMemory\(pendingMemory[\s\S]*type: 'message_admission_progress'/);
+  assert.match(admissionProgress, /fn queued[\s\S]*getPendingMemory[\s\S]*recover\(memory[\s\S]*prepareRouting[\s\S]*finish_queue/);
+  assert.match(admissionProgress, /fn finish_queue[\s\S]*message_admission_progress[\s\S]*memory_distill[\s\S]*deliver\(/);
 });

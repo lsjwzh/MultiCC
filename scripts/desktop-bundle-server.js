@@ -246,7 +246,7 @@ function stageServer({ repoRoot, out, install = true, npmEnv = {}, logger = cons
   }
 
   // 4) sanity gate — a silent missing file here becomes "app won't start" there
-  for (const must of ['server.js', 'src/paths/index.js', 'src/native/binding.js', 'src/native/voice-ports.js', 'src/native/cdpd-ports.js', 'src/native/ops-process-ports.js',
+  for (const must of ['server.js', 'src/paths/index.js', 'src/native/binding.js', 'src/native/detached-client-entry.js', 'src/native/ios-udid-ports.js', 'src/native/doctor-http-ports.js', 'src/native/voice-ports.js', 'src/native/cdpd-ports.js', 'src/native/ops-process-ports.js',
     'public/air.html', 'public/chat.html',
     'scripts/multicc-router-mcp.js', 'scripts/setup-local-asr.sh', 'install-git.sh',
     'plugins/bridges/telegram-client-adapter.js', ...MACOS_AGENT_FILES,
@@ -264,7 +264,7 @@ function stageServer({ repoRoot, out, install = true, npmEnv = {}, logger = cons
   if (install) verifyServerDependencies(out);
 
   // better-sqlite3 is not ours any more: the server stores its state in the
-  // SQLite that ships inside Node (src/sqlite/driver.js). It still lands in the
+  // bundled Rust SQLite (src/native/binding.js). It still lands in the
   // tree as cli-provider-router's *optional* dependency, and it is the one
   // artifact there whose binary must match the runtime it is packaged with —
   // exactly the mismatch that once put an arm64 addon inside the x64 dmg. The

@@ -672,7 +672,7 @@ function readWorld() {
 }
 
 const bag = world.buildDeps({ case: 'initial' }, { dataRoot: process.env.MULTICC_DATA_DIR,
-  codexUsage: require(path.join(REPO, 'src/routes/codex-quota')).fetchCodexUsage });
+  codexUsage: require(path.join(REPO, 'src/native/binding')).quotaSources.codex.fetchCodexUsage });
 const runtime = createQuotaRuntime(bag.deps);
 const app = express();
 app.use('/api', express.json({ limit: '50mb' }));

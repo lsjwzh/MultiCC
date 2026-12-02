@@ -34,7 +34,7 @@ const { createSessionPolicy } = require('../src/native/binding').sessionPolicy;
 const { createSessionProfileRoutes } = require('../src/native/binding').sessionProfileRoutes;
 const { createProviderRoutes } = require('../src/native/binding').providerManagement;
 const { findProviderReferences } = require('../src/native/binding');
-const { reassignProviderSessions } = require('../src/provider-reassign.js');
+const { reassignProviderSessions } = require('../src/native/binding').providerReassign;
 
 // ── Pure module: the planner, with no route or session runtime in the way ────
 
@@ -582,4 +582,59 @@ test('both dialogs list with a dry run and only the last call drops it', () => {
   assert.doesNotMatch(callSites[2], /dryRun/,
     'confirm must NOT carry dryRun — otherwise nothing moves');
   assert.match(callSites[2], /targetProviderId: _target/);
+});
+
+// Independent pre-retirement oracle; this entry is already registered in test-tiers.
+test('batch 34 reassignment matches frozen results, effect order and return timing', async () => {
+  const legacy = require('./helpers/frozen-batch34/provider-reassign');
+  async function run(api, mode) {
+    const trace = [];
+    const sessions = Array.from({ length: mode === 'limit' ? 205 : 5 }, (_, i) => ({
+      id: String(i), label: i === 0 ? ' \u0000 Alpha\n 😀 ' : String(i), model: ' old ',
+      ...(i === 2 ? { type: 'aux' } : {}),
+      ...(i === 3 ? { providerSelection: { mode: 'auto' } } : {}),
+      ...(i === 4 ? { pendingConfiguration: {} } : {}),
+    }));
+    const failure = new Error('same patch failure');
+    const deps = {
+      appType: 'claude', providerId: 'source', targetProviderId: mode === 'list' ? null : 'target',
+      dryRun: mode.startsWith('dry'), sessions: mode === 'array' ? sessions : new Map(sessions.map(s => [s.id, s])),
+      references: [...sessions.map(s => ({ kind: 'main', sessionId: s.id })),
+        { kind: 'main', sessionId: '0' }, { kind: 'main', sessionId: 'gone' }, { kind: 'aux' }],
+      listProviders() { trace.push('list'); return [{ id: 'source' }, { id: 'target', name: ' A ' }, { id: 'target' }, { id: 'other', name: 'B' }]; },
+      validProviderId(cli, id) { trace.push(['valid', cli, id]); if (mode === 'invalid') throw failure; return { ok: true }; },
+      applySessionPatch(id, patch) {
+        trace.push(['patch', id, patch]);
+        if (id === '1' && mode === 'throw') throw failure;
+        if (id === '1' && mode === 'reject') return Promise.reject(failure);
+        const value = mode === 'rejected' ? { status: 400, body: { error: 'token=secret /Users/test/private' } }
+          : { status: 200, body: { model: ' new ', deferred: id === '4' } };
+        if (mode === 'async' || mode === 'reject') return Promise.resolve(value);
+        if (mode === 'thenable') return { then(fn) { trace.push('then'); return fn(value); } };
+        return value;
+      },
+      previewSessionPatch(id, patch) { trace.push(['preview', id, patch]); return { status: 200, body: { model: 'new' } }; },
+    };
+    if (mode === 'dryFallback') delete deps.previewSessionPatch;
+    let result, synchronousError = false, asynchronous = false, sameError = false;
+    try { result = api.reassignProviderSessions(deps); asynchronous = !!result && typeof result.then === 'function'; }
+    catch (error) { synchronousError = true; sameError = error === failure; }
+    if (!synchronousError) { try { result = await result; } catch (error) { sameError = error === failure; } }
+    if (result && result.results) for (const row of result.results) assert.ok(Object.isFrozen(row));
+    return { result: JSON.stringify(result), trace, synchronousError, asynchronous, sameError };
+  }
+  for (const mode of ['list', 'sync', 'array', 'dry', 'dryFallback', 'async', 'thenable', 'throw', 'reject', 'rejected', 'invalid', 'limit']) {
+    assert.deepEqual(await run(require('../src/native/binding').providerReassign, mode), await run(legacy, mode), mode);
+  }
+});
+
+test('batch 34 reassignment oracle is frozen and production entry is retired', () => {
+  const crypto = require('node:crypto');
+  const source = readSource('tests/helpers/frozen-batch34/provider-reassign.js')
+    .replace("require('../../../src/native/binding')", "require('./native/binding')");
+  assert.equal(crypto.createHash('sha256').update(source).digest('hex'),
+    '8f6a7803f2efbf65e883855d4e89019e937f8f1ace485d5f0d66b615372b3774');
+  assert.equal(fs.existsSync(path.join(repoRoot, 'src/provider-reassign.js')), false);
+  assert.match(readSource('src/native/management-ports.js'), /binding\.providerReassign\.reassignProviderSessions/);
+  assert.match(readSource('native/addon/src/provider_reassign.rs'), /pub fn provider_reassign_api/);
 });

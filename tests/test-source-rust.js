@@ -94,6 +94,11 @@ test('source cache lives in the primary worktree and fingerprints source/config 
   assert.notEqual(withMessages, configured, 'compiled quota messages must invalidate the addon cache');
   write(root, messages, '{"quotaLoading":"Checking"}');
   assert.notEqual(sourceFingerprint(root, env), withMessages, 'message edits must rebuild native code');
+  const doctorSchema = 'native/addon/src/doctor_tools_schema.json';
+  write(root, doctorSchema, '[{"name":"search_text"}]');
+  const withDoctorSchema = sourceFingerprint(root, env);
+  write(root, doctorSchema, '[{"name":"search_text","description":"search"}]');
+  assert.notEqual(sourceFingerprint(root, env), withDoctorSchema, 'doctor tool schema edits must rebuild native code');
   const statusTable = 'native/core/src/task_planning_status.json';
   write(root, statusTable, '{"defaultStatus":400,"codes":{}}');
   const withStatuses = sourceFingerprint(root, env);
@@ -128,6 +133,8 @@ test('addon preflight rejects an exported audit function that cannot write', t =
   };`);
   assert.equal(probeAddon(staleSessionState), false, 'a stale addon cannot omit the session state service factory');
   for (const name of [
+      'autoProviderRoutingHostApi', 'streamRouterApi', 'claudeSdkStreamApi', 'codexAppStreamApi',
+      'turnLedgerOwnerApi', 'turnHookInstallerApi', 'sessionAdminRouteApi', 'taskGoalApi', 'handoffEnvApi', 'serverProcessesApi',
       'skillConverterApi', 'providerManagementApi', 'officialAccountRoutesApi',
       'accountCredentialReaderApi', 'quotaRoutesHostApi', 'balanceRoutesHostApi',
       'agentResourcesApi', 'vaultRoutesHostApi', 'sessionCreateRoutesApi',
@@ -171,7 +178,8 @@ test('addon preflight rejects an exported audit function that cannot write', t =
     ...require(${JSON.stringify(path.resolve(addon))}), prepareCliSwitchRoute: undefined
   };`);
   assert.equal(probeAddon(stale), false, 'a stale addon cannot boot asynchronous switch preparation');
-  for (const name of ['cliSwitchRuntimeRequest', 'RustCliToolsRuntime', 'cliToolsOfficialSpecs',
+  for (const name of ['cliSwitchRuntimeRequest', 'nativeSessionGuardHost', 'voiceProxyHostApi', 'providerForceDetachApi', 'providerReassignApi', 'doctorToolsApi', 'doctorLlmLoopApi',
+      'cliSwitchHostApi', 'cliToolsHostApi', 'detachedClientApi', 'iosUdidApi', 'RustCliToolsRuntime', 'cliToolsOfficialSpecs',
     'homebrewTakeoverRequest', 'cliUpstreamVersionRequest', 'RustCliUpstreamFetch', 'cliUpstreamVersionFetch',
     'quotaBarViewRequest', 'limitCacheRecorderRequestValue', 'providerBalanceStrategy']) {
     const staleRuntime = write(root, `stale-${name}.js`, `module.exports = {

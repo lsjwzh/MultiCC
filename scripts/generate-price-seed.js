@@ -26,7 +26,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { FIRST_PARTY_PROVIDERS } = require('../src/pricing/price-table');
+const { FIRST_PARTY_PROVIDERS } = require('../src/native/binding').priceTable;
 
 const DEFAULT_INPUT = path.join(os.homedir(), '.cache', 'opencode', 'models.json');
 const DEFAULT_OUTPUT = path.join(__dirname, '..', 'src', 'pricing', 'seed-prices.json');

@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:multicc_app/services/remote_ime_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multicc_app/i18n.dart';
 import 'package:multicc_app/screens/remote_screen_screen.dart';
@@ -43,6 +44,8 @@ class _Service extends RemoteScreenService {
   int connects = 0;
   Completer<void>? pointerGate;
   Completer<void>? scrollGate;
+  Completer<void>? typeGate;
+  bool failType = false;
   @override
   ScreenSource? get source => fallback ? null : input;
   @override
@@ -65,6 +68,10 @@ class _Service extends RemoteScreenService {
     requests.add(body);
     if (body['op'] == 'pointer' && body['mask'] == 1 && pointerGate != null) {
       await pointerGate!.future;
+    }
+    if (body['op'] == 'type' && typeGate != null) await typeGate!.future;
+    if (body['op'] == 'type' && failType) {
+      return {'ok': false, 'error': 'agent-unreachable'};
     }
     if (body['op'] == 'scroll' && scrollGate != null) {
       await scrollGate!.future;
@@ -117,15 +124,22 @@ Future<_Service> _openLive(
     ),
   );
   await tester.pump();
-  await tester.runAsync(
-    () => Future<void>.delayed(const Duration(milliseconds: 30)),
-  );
-  await tester.pump();
+  // 原生首帧解码完成时间取决于测试机负载，不用固定延时猜测。
+  for (
+    var i = 0;
+    i < 100 && find.byType(InteractiveViewer).evaluate().isEmpty;
+    i++
+  ) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump();
+  }
+  expect(find.byType(InteractiveViewer), findsOneWidget, reason: '首帧应完成解码');
   return service;
 }
 
-/// 键盘面板是浮层：所有键位 / 修饰键测试都要先把它打开。面板默认只铺常用键，
-/// 完整键位网格要再点一次「更多键」—— 键位用例按全表断言，所以这里一并展开。
+/// 键位和修饰键位于电脑键盘页；输入法页只接收系统 IME。
 Future<void> openKeys(WidgetTester tester) async {
   if (find.byKey(const ValueKey('rs-rail-handle')).evaluate().isNotEmpty) {
     await tester.tap(find.byKey(const ValueKey('rs-rail-handle')));
@@ -133,7 +147,7 @@ Future<void> openKeys(WidgetTester tester) async {
   }
   await tester.tap(find.byKey(const ValueKey('rs-rail-keys')));
   await tester.pumpAndSettle();
-  await tester.tap(find.byKey(const ValueKey('rs-key-grid')));
+  await tester.tap(find.byKey(const ValueKey('rs-computer-tab')));
   await tester.pumpAndSettle();
 }
 
@@ -963,6 +977,255 @@ void main() {
     expect(relevant.last['op'], 'press');
     expect(relevant.last['keys'], 'cmd+c');
     expect(relevant[relevant.length - 2]['mask'], 0);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('输入法直接提交中文，候选期间不发送；点击远端仍保持输入连接', (tester) async {
+    final service = await _openLive(tester);
+    await tester.tap(find.byKey(const ValueKey('rs-rail-keys')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('输入法'), findsOneWidget);
+    expect(find.text('电脑键盘'), findsOneWidget);
+    expect(find.byKey(const ValueKey('rs-key-send')), findsNothing);
+    expect(tester.testTextInput.isVisible, isTrue);
+    const seed = RemoteImeController.sentinel;
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '${seed}nihao',
+        selection: TextSelection.collapsed(offset: 6),
+        composing: TextRange(start: 1, end: 6),
+      ),
+    );
+    await tester.pump();
+    expect(service.input.events, isEmpty);
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '$seed你好',
+        selection: TextSelection.collapsed(offset: 3),
+      ),
+    );
+    await tester.pump();
+    expect(_keys(service.input), [
+      (true, 0x01004f60),
+      (false, 0x01004f60),
+      (true, 0x0100597d),
+      (false, 0x0100597d),
+    ]);
+    await tester.tapAt(const Offset(300, 150));
+    await tester.pump();
+    expect(tester.testTextInput.isVisible, isTrue);
+    service.input.events.clear();
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '$seed\n',
+        selection: TextSelection.collapsed(offset: 2),
+      ),
+    );
+    await tester.pump();
+    expect(_keys(service.input), [
+      (true, RfbKeysyms.enter),
+      (false, RfbKeysyms.enter),
+    ]);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('输入法与电脑键盘互斥，切换取消未确认候选并保留倍率', (tester) async {
+    final service = await _openLive(tester);
+    final xform = tester
+        .widget<InteractiveViewer>(find.byType(InteractiveViewer))
+        .transformationController!;
+    xform.value = Matrix4.identity()..scale(2.0);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rs-rail-keys')));
+    await tester.pump();
+    await tester.pump();
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '​ni',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange(start: 1, end: 3),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('rs-computer-tab')));
+    await tester.pump();
+    expect(service.input.events, isEmpty);
+    expect(tester.testTextInput.isVisible, isFalse);
+    expect(find.byKey(const ValueKey('rs-ime-input')), findsNothing);
+    expect(find.text('F1'), findsOneWidget);
+    expect(xform.value.getMaxScaleOnAxis(), 2.0);
+    await tester.tap(find.text('⌃'));
+    await tester.pump();
+    expect(_keys(service.input).last, (true, RfbKeysyms.ctrlL));
+    await tester.tap(find.byKey(const ValueKey('rs-ime-tab')));
+    await tester.pump();
+    await tester.pump();
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(_keys(service.input).last, (false, RfbKeysyms.ctrlL));
+    expect(find.text('F1'), findsNothing);
+    final input = tester.widget<TextField>(
+      find.byKey(const ValueKey('rs-ime-input')),
+    );
+    expect(input.controller!.text, RemoteImeController.sentinel);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('电脑退格轻点一次只发一次，长按松开不补发', (tester) async {
+    final service = await _openLive(tester);
+    await openKeys(tester);
+    final key = find.byKey(const ValueKey('rs-repeat-backspace'));
+    await tester.tap(key);
+    await tester.pump();
+    expect(_keys(service.input), [
+      (true, RfbKeysyms.backspace),
+      (false, RfbKeysyms.backspace),
+    ]);
+    service.input.events.clear();
+    final finger = await tester.startGesture(tester.getCenter(key));
+    await tester.pump(const Duration(milliseconds: 550));
+    final count = _keys(service.input).length;
+    expect(count, greaterThan(2));
+    await finger.up();
+    await tester.pump(const Duration(seconds: 1));
+    expect(_keys(service.input).length, count);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('慢 JPEG 下直接输入、退格、回车与后续点击保持顺序', (tester) async {
+    SharedPreferences.setMockInitialValues({'remote_screen_seen': true});
+    final settings = await SettingsService.getInstance();
+    final service = _Service(settings, fallback: true)
+      ..typeGate = Completer<void>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RemoteScreenScreen(
+          settings: settings,
+          service: service,
+          initialControl: true,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rs-rail-keys')));
+    await tester.pump();
+    await tester.pump();
+    tester.testTextInput.enterText('你');
+    tester.testTextInput.enterText('好');
+    tester.testTextInput.updateEditingValue(TextEditingValue.empty);
+    tester.testTextInput.enterText('\n');
+    await tester.tapAt(const Offset(300, 150));
+    await tester.pump();
+    expect(service.requests.where((r) => r['op'] == 'type').length, 1);
+    service.typeGate!.complete();
+    await tester.pump();
+    await tester.pump();
+    final ops = service.requests
+        .where((r) => ['type', 'press', 'pointer'].contains(r['op']))
+        .toList();
+    expect(ops.map((r) => r['op']), [
+      'type',
+      'type',
+      'press',
+      'type',
+      'pointer',
+      'pointer',
+    ]);
+    expect(ops[0]['text'], '你');
+    expect(ops[1]['text'], '好');
+    expect(ops[2]['keys'], 'backspace');
+    expect(ops[3]['text'], '\n');
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('慢链路松开连发键后，只保留首次按键，不回放积压连发', (tester) async {
+    SharedPreferences.setMockInitialValues({'remote_screen_seen': true});
+    final settings = await SettingsService.getInstance();
+    final service = _Service(settings, fallback: true)
+      ..typeGate = Completer<void>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RemoteScreenScreen(
+          settings: settings,
+          service: service,
+          initialControl: true,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rs-rail-keys')));
+    await tester.pump();
+    await tester.pump();
+    tester.testTextInput.enterText('文字');
+    await tester.tap(find.byKey(const ValueKey('rs-computer-tab')));
+    await tester.pump();
+    final finger = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey('rs-repeat-backspace'))),
+    );
+    await tester.pump(const Duration(milliseconds: 550));
+    await finger.up();
+    service.typeGate!.complete();
+    await tester.pump();
+    await tester.pump();
+    final presses = service.requests.where((r) => r['op'] == 'press').toList();
+    expect(presses.length, 1);
+    expect(presses.single['keys'], 'backspace');
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('直接输入失败后不继续发送积压文字，关闭键盘并显示错误', (tester) async {
+    SharedPreferences.setMockInitialValues({'remote_screen_seen': true});
+    final settings = await SettingsService.getInstance();
+    final service = _Service(settings, fallback: true)
+      ..typeGate = Completer<void>()
+      ..failType = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RemoteScreenScreen(
+          settings: settings,
+          service: service,
+          initialControl: true,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rs-rail-keys')));
+    await tester.pump();
+    await tester.pump();
+    tester.testTextInput.enterText('第一段');
+    tester.testTextInput.enterText('后续段');
+    service.typeGate!.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(service.requests.where((r) => r['op'] == 'type').length, 1);
+    expect(find.byKey(const ValueKey('rs-ime-input')), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('横屏与系统键盘收起动画期间面板不溢出', (tester) async {
+    tester.view.physicalSize = const Size(844, 390);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await _openLive(tester);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 230);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rs-rail-keys')));
+    await tester.pump();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('rs-computer-tab')));
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    tester.view.viewInsets = const FakeViewPadding();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(find.text('F1'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
   });

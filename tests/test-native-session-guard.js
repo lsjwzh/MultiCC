@@ -10,7 +10,7 @@ const {
   DEFAULT_MAX_BYTES,
   DEFAULT_ARCHIVE_TTL_DAYS,
   ARCHIVE_DIRNAME,
-} = require('../src/chat/native-session-guard');
+} = require('../src/native/binding').nativeSessionGuard;
 
 // The guard protects the resume-capable non-codex lanes (zcode/kimi/
 // codebuddy/qoder/dsh) from unbounded native session growth — the same

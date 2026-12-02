@@ -11,8 +11,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { runToolLoop } = require('../src/doctor/llm-loop');
-const { createEnvironmentDoctor, checkArgv, inspectPath, normalizeReport, SYSTEM_PROMPT } = require('../src/doctor/environment');
+const { runToolLoop } = require('../src/native/binding').doctorLlmLoop;
+const { createEnvironmentDoctor, checkArgv, inspectPath, normalizeReport, SYSTEM_PROMPT } = require('../src/native/binding').environmentDoctor;
 const { createDoctorHost } = require('../src/native/binding').doctorService;
 
 const PLAIN_ACCOUNT = { user: 'multicc', uid: 996, sudo: false };
@@ -198,7 +198,7 @@ test('the composed gateway host exposes both doctor services and preserves Aux r
 });
 
 test('医生模型选择保留配置、目标和候选列表的读取顺序', () => {
-  const previous = require('./helpers/frozen-file-batch8/host').createDoctorHost;
+  const previous = require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-file-batch8/host')).createDoctorHost;
   function probe(create, stop) {
     const trace = [];
     const read = name => {

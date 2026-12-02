@@ -4,8 +4,8 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { runToolLoop } = require('../src/doctor/llm-loop');
-const { createDoctorTools, checkCommand, redact } = require('../src/doctor/tools');
+const { runToolLoop } = require('../src/native/binding').doctorLlmLoop;
+const { createDoctorTools, checkCommand, redact } = require('../src/native/binding').doctorTools;
 const { createDoctorService } = require('../src/native/binding').doctorService;
 
 function fixture(autofix) {
@@ -31,7 +31,7 @@ test('reads are jailed and credentials never leak', async () => {
   assert.throws(() => get(tools, 'read_file').run({ path: path.join(root, '..', '..', 'etc', 'hosts') }), /不在可读范围/);
   assert.equal(get(tools, 'session_info').run({}).apiKey, '***');
   assert.match(get(tools, 'tail_file').run({ path: path.join(root, 'logs', 'err.log'), filter: 'error' }), /boom/);
-  assert.doesNotMatch(get(tools, 'search_text').run({ pattern: 'sk-abc', path: worktree }), /sk-abc/);
+  assert.doesNotMatch(await get(tools, 'search_text').run({ pattern: 'sk-abc', path: worktree }), /sk-abc/);
   assert.equal(redact('Authorization: Bearer abcdefghijklmnop1234'), 'Authorization: Bearer ***'.replace('Bearer ***', '***'));
 });
 
@@ -303,7 +303,7 @@ test('diagnosis progress streams into one small panel, only the report reaches t
 
 // Independent frozen service oracle: only IO tools/HTTP are shared ports.
 test('native doctor lifecycle matches the frozen service with synthetic IO', async t => {
-  const legacy = require('./helpers/frozen-batch30/doctor-service').createDoctorService;
+  const legacy = require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch30/doctor-service')).createDoctorService;
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-native-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   async function scenario(create, mode) {
@@ -360,7 +360,7 @@ test('native doctor lifecycle matches the frozen service with synthetic IO', asy
 });
 
 test('native doctor retains running entries and trims completed entries only on start', async t => {
-  const legacy = require('./helpers/frozen-batch30/doctor-service').createDoctorService;
+  const legacy = require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch30/doctor-service')).createDoctorService;
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-retention-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   async function scenario(create) {
@@ -381,4 +381,285 @@ test('native doctor retains running entries and trims completed entries only on 
     return { retained: ids.map(id => !!service.get(id)), list: service.list().map(r => r.sessionId) };
   }
   assert.deepEqual(await scenario(createDoctorService), await scenario(legacy));
+});
+
+test('doctor awaits each filesystem search before sending tool results', async t => {
+  const { tools, root, worktree } = fixture(false);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const events = [];
+  const replies = [];
+  const result = await runToolLoop({
+    target: { wireApi: 'chat_completions', apiKey: 'fixture' },
+    model: 'fixture', system: '', user: '', tools: [get(tools, 'search_text')], maxTurns: 2,
+    onEvent(event) {
+      if (event.type === 'tool' || event.type === 'result') events.push([event.type, event.name]);
+    },
+    async post(_target, request) {
+      const outputs = request.messages.filter(m => m.role === 'tool');
+      replies.push(outputs.map(m => [m.tool_call_id, m.content]));
+      if (replies.length === 2) return { choices: [{ message: { content: 'done' } }] };
+      const calls = ['hello', 'world'].map(pattern => ({
+        id: pattern, type: 'function',
+        function: { name: 'search_text', arguments: JSON.stringify({ pattern, path: worktree }) },
+      }));
+      return { choices: [{ message: { role: 'assistant', content: '', tool_calls: calls } }] };
+    },
+  });
+  assert.equal(result.text, 'done');
+  assert.deepEqual(replies, [[], [['hello', 'a.txt:1: hello'], ['world', 'a.txt:2: world']]]);
+  assert.deepEqual(events, [
+    ['tool', 'search_text'], ['result', 'search_text'], ['tool', 'search_text'], ['result', 'search_text'],
+  ]);
+});
+
+// Batch 34: the oracle is the byte-for-byte pre-migration tool belt. It must
+// never load the native implementation (including through the frozen service).
+test('doctor tools retain the frozen API, metadata, redaction and command policy', () => {
+  const native = require('../src/native/binding').doctorTools;
+  const legacy = require('./helpers/frozen-batch34/doctor-tools');
+  assert.equal(require('node:crypto').createHash('sha256').update(fs.readFileSync(
+    path.join(__dirname, 'helpers/frozen-batch34/doctor-tools.js'))).digest('hex'),
+  'cdbe28158a5e99301472edbc43c8064f513c7b2b34bc7e09acc8bcd432af9b9a');
+  for (const value of [undefined, null, 1, 'Bearer abcdefghijklmnop', 'token="abcdefgh1234"',
+    'sk-abcdefghijklmnop', 'password=abcdefghi, api_key: abcdefghijk', '😀'.repeat(160)]) {
+    assert.equal(native.redact(value), legacy.redact(value));
+    assert.deepEqual(native.redactObject(value), legacy.redactObject(value));
+  }
+  const obj = { token: 'x', nested: { ordinary: 'token=123456789', list: Array(25).fill('ok') },
+    long: 'token=123456789' + 'x'.repeat(350), deep: { a: { b: { c: { d: { token: 'unchanged' } } } } } };
+  assert.deepEqual(native.redactObject(obj), legacy.redactObject(obj));
+  for (const argv of [null, [], ['git'], [1], ['git', 'status'], ['git', 'remote', 'add'],
+    ['git', '--output=x', 'diff'], ['git', 'worktree', 'list'], ['git', 'stash', 'list'],
+    ['git', 'merge', '--abort'], ['git', 'worktree', 'prune', '--expire', 'now'],
+    ['node', '--check', 'x'], ['node', '--check', 'x', 'y'], ['ps', '-ef'], ['curl', 'x']]) {
+    for (const autofix of [false, true]) assert.equal(native.checkCommand(argv, autofix), legacy.checkCommand(argv, autofix));
+  }
+});
+
+test('native doctor tools match frozen IO, order, scan bounds and synchronous input errors', async t => {
+  const native = require('../src/native/binding').doctorTools;
+  const legacy = require('./helpers/frozen-batch34/doctor-tools');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-tools-diff-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const wt = path.join(root, 'wt'); fs.mkdirSync(wt);
+  const scan = path.join(wt, 'scan'); fs.mkdirSync(scan);
+  fs.writeFileSync(path.join(scan, 'a.txt'), '😀 lead\nMATCH token=abcdefghijk\nline 3\n');
+  fs.writeFileSync(path.join(scan, 'b.txt'), Array(90).fill('MATCH word word').join('\n'));
+  fs.writeFileSync(path.join(scan, '.env'), 'MATCH secret');
+  fs.writeFileSync(path.join(scan, 'access-token.json'), 'MATCH secret');
+  fs.writeFileSync(path.join(scan, 'large.txt'), 'x'.repeat(1024 * 1024 + 1) + 'MATCH');
+  for (const dir of ['.git', 'node_modules']) { fs.mkdirSync(path.join(scan, dir)); fs.writeFileSync(path.join(scan, dir, 'x'), 'MATCH'); }
+  fs.symlinkSync(path.join(scan, 'a.txt'), path.join(scan, 'alias.txt'));
+  let deep = scan;
+  for (let i = 0; i < 10; i++) { deep = path.join(deep, 'deep'); fs.mkdirSync(deep); fs.writeFileSync(path.join(deep, 'x'), 'DEPTH'); }
+  const deps = { sessionId: 's', getSession: id => id === 's' ? { id, worktreePath: wt, token: 'secret' } : null,
+    loadHistory: () => [{ role: 'assistant', error: true, taskType: 'x', content: { token: 'abcdefghijk' } },
+      { role: 'user', content: 'hello' }], cwdOf: () => wt, repoRoot: root, dataDir: root, now: () => 123 };
+  for (const autofix of [false, true]) {
+    const a = native.createDoctorTools({ ...deps, autofix });
+    const b = legacy.createDoctorTools({ ...deps, autofix });
+    const metadata = kit => kit.tools.map(({ run, ...definition }) => definition);
+    assert.deepEqual(metadata(a), metadata(b));
+    for (const [name, args] of [['session_info', {}], ['session_info', { sessionId: 'missing' }],
+      ['chat_tail', { count: 1 }], ['list_dir', { path: scan }],
+      ['read_file', { path: path.join(scan, 'a.txt'), offset: 0.5, limit: 2 }],
+      ['tail_file', { path: path.join(scan, 'a.txt'), filter: '(?<=MA)TCH', lines: 1 }],
+      ['search_text', { path: scan, pattern: '(word) \\1|MATCH' }],
+      ['search_text', { path: scan, pattern: 'DEPTH' }], ['search_text', { path: scan, pattern: '^absent$' }],
+      ['search_text', { path: path.join(scan, 'a.txt'), pattern: '.' }], ['finish', {}]]) {
+      const actual = get(a.tools, name).run(args);
+      if (name === 'search_text') assert.ok(actual instanceof Promise, 'production scan is asynchronous');
+      else assert.ok(!(actual instanceof Promise), `${name} stays synchronous`);
+      assert.deepEqual(await actual, await get(b.tools, name).run(args), `${name} ${JSON.stringify(args)}`);
+    }
+    for (const [name, args] of [['read_file', { path: '' }], ['read_file', { path: '/etc/hosts' }],
+      ['read_file', { path: path.join(scan, '.env') }], ['search_text', { path: scan, pattern: '[' }],
+      ['search_text', { path: '/etc/hosts', pattern: '[' }], ['propose_issue', { title: '' }]]) {
+      let error; try { get(b.tools, name).run(args); } catch (e) { error = e; }
+      assert.ok(error); assert.throws(() => get(a.tools, name).run(args), e => e.message === error.message);
+    }
+  }
+});
+
+test('native doctor autofix preserves backups, failed-write audit and async process sequencing', async t => {
+  const native = require('../src/native/binding').doctorTools;
+  const legacy = require('./helpers/frozen-batch34/doctor-tools');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-write-diff-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const wt = path.join(root, 'wt'), backup = path.join(root, 'backup');
+  fs.mkdirSync(wt); fs.mkdirSync(path.join(root, '.git'));
+  async function scenario(api) {
+    const trace = [], drafts = [];
+    fs.writeFileSync(path.join(root, 'main.js'), 'alpha beta');
+    fs.writeFileSync(path.join(root, '.git/index.lock'), 'lock');
+    const kit = api.createDoctorTools({ sessionId: 's', getSession: () => ({ worktreePath: wt }),
+      loadHistory: () => [], repoRoot: root, dataDir: root, autofix: true, now: () => 17,
+      backupDir: backup, onIssueDraft: draft => drafts.push(draft),
+      exec: async (argv, cwd) => { trace.push([argv, cwd]);
+        if (argv[0] === 'lsof') return { stdout: 'n/elsewhere', stderr: '', code: 0 };
+        return { code: 0, stdout: argv[1] === 'rev-parse' ? '.git\n' : '', stderr: '' }; },
+    });
+    const run = (name, args) => get(kit.tools, name).run(args);
+    assert.throws(() => run('edit_file', { path: 'main.js', old: 'missing', new: 'x' }), /恰好出现/);
+    assert.equal(kit.actions.length, 0);
+    assert.equal(run('edit_file', { path: 'main.js', old: 'alpha', new: '$&literal' }), 'ok');
+    assert.equal(fs.readFileSync(path.join(backup, '17-main.js'), 'utf8'), 'alpha beta');
+    assert.equal(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), '$&literal beta');
+    // Backup failure must happen before writing and before appending an action.
+    fs.rmSync(backup, { recursive: true, force: true }); fs.writeFileSync(backup, 'not a directory');
+    assert.throws(() => run('edit_file', { path: 'main.js', old: 'beta', new: 'changed' }));
+    assert.equal(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), '$&literal beta');
+    assert.equal(kit.actions.length, 1); fs.unlinkSync(backup);
+    await run('run_command', { argv: ['git', 'merge', '--abort'], where: 'session' });
+    await assert.rejects(run('kill_process', { pid: process.pid }), /拒绝/);
+    await assert.rejects(run('kill_process', { pid: 2147483000 }), /cwd/);
+    const removed = await run('remove_stale_git_lock', {});
+    assert.equal(fs.existsSync(path.join(root, '.git/index.lock')), false);
+    assert.equal(await run('remove_stale_git_lock', {}), '没有 index.lock');
+    run('propose_issue', { title: 7, body: 'draft' });
+    return { actions: kit.actions, trace, drafts, removed };
+  }
+  assert.deepEqual(await scenario(native), await scenario(legacy));
+});
+
+test('doctor tool retirement has native ownership and no production legacy dependency', () => {
+  const repo = path.join(__dirname, '..');
+  assert.equal(fs.existsSync(path.join(repo, 'src/doctor/tools.js')), false);
+  const rust = fs.readFileSync(path.join(repo, 'native/addon/src/doctor_tools.rs'), 'utf8');
+  assert.match(rust, /pub fn doctor_tools_api/);
+  assert.match(rust, /fn guard_write/);
+  assert.match(rust, /fn search_next/);
+  assert.match(rust, /get\(c"promises"\)/);
+  const ports = fs.readFileSync(path.join(repo, 'src/native/management-ports.js'), 'utf8');
+  assert.match(ports, /expose\('doctorTools'/);
+  assert.match(ports, /createTools: binding\.doctorTools\.createDoctorTools/);
+  assert.doesNotMatch(ports, /require\(['"].*doctor\/tools/);
+  assert.ok(fs.readFileSync(path.join(repo, 'src/native/binding.js'), 'utf8').split('\n').length - 1 <= 3000);
+});
+
+test('doctor transport settles a pre-aborted request without an unhandled socket error', async t => {
+  const http = require('node:http');
+  const { postJson } = require('../src/native/binding').doctorLlmLoop;
+  let requests = 0;
+  const server = http.createServer((_request, response) => { requests++; response.end('{}'); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const signal = AbortSignal.abort();
+  const url = 'http://127.0.0.1:' + server.address().port;
+  await assert.rejects(postJson({ url }, {}, {}, 1000, signal), { message: 'cancelled', cancelled: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 0);
+});
+
+// Independent pre-retirement oracle, with only its binding import relocated.
+test('doctor loop adapters preserve history identity, wire DTOs and UTF-16 compaction', () => {
+  const current = require('../src/native/binding').doctorLlmLoop;
+  const previous = require('./helpers/frozen-batch34/doctor-llm-loop');
+  const frozen = fs.readFileSync(path.join(__dirname, 'helpers/frozen-batch34/doctor-llm-loop.js'), 'utf8')
+    .replace("require('../../../src/native/binding')", "require('../native/binding')");
+  assert.equal(require('node:crypto').createHash('sha256').update(frozen).digest('hex'),
+    '3f1428e477268dc181f06282b6e9a30098c1426befc946148a01a75eeb7cfb46');
+  for (const wire of Object.keys(previous.ADAPTERS)) {
+    function scenario(api) {
+      const a = api.ADAPTERS[wire]('m', 's', toolDef, 'u');
+      const before = a.request();
+      const out = [];
+      for (let i = 0; i < 12; i++) {
+        const response = wire === 'messages'
+          ? { content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }, { type: 'tool_use', id: i, name: 'echo', input: i % 2 ? '{bad' : { v: i } }] }
+          : wire === 'responses'
+            ? { output: [{ type: 'reasoning', id: 'drop' }, { type: 'message', content: [{ type: 'output_text', text: 'a' }] }, { type: 'function_call', call_id: i, name: 'echo', arguments: 'null' }] }
+            : { choices: [{ message: { content: [{ text: 'a' }, { text: 'b' }], tool_calls: [{ id: i, function: { name: 'echo', arguments: '{bad' } }] } }] };
+        out.push(a.absorb(response));
+        a.addResults([{ id: i, output: '😀'.repeat(500), error: i % 2 === 0 }]);
+        a.compact();
+      }
+      assert.equal(before.messages || before.input, a.request().messages || a.request().input);
+      return { headers: a.headers('key'), request: a.request(), out };
+    }
+    assert.deepEqual(scenario(current), scenario(previous), wire);
+  }
+});
+
+test('doctor loop frozen differential covers serial tools, finish ordering and rejected continuations', async () => {
+  const legacy = require('./helpers/frozen-batch34/doctor-llm-loop').runToolLoop;
+  async function scenario(run, mode) {
+    const events = [], sent = [], trace = [];
+    const options = {
+      target: { wireApi: 'chat_completions', apiKey: 'key' }, model: 'm', system: 's', user: 'u', maxTurns: 2,
+      tools: [{ name: 'async', async run(a) { trace.push(['start', a]); await Promise.resolve(); trace.push('end'); return { unicode: '😀', value: 1 }; } },
+        { name: 'bad', run() { throw new Error('tool failure'); } },
+        { name: 'undefined', run() {} }],
+      onEvent(e) { events.push(e); if (mode === 'event-error' && e.type === 'result') throw new Error('event failed'); },
+      async post(_t, body, headers, timeout, signal) {
+        sent.push(JSON.parse(JSON.stringify({ body, headers, timeout, signal })));
+        if (mode === 'post-error') throw new Error('transport failed');
+        if (mode === 'no-calls') return { choices: [{ message: { content: 'done' } }] };
+        const names = mode === 'undefined' ? ['undefined'] : ['async', 'bad', 'missing', 'finish', 'async'];
+        return { choices: [{ message: { content: 'thinking', tool_calls: names.map((name, i) => ({ id: String(i), function: { name,
+          arguments: name === 'finish' ? (mode === 'falsy-report' ? 'null' : '{"summary":"done"}') : '{"v":1}' } })) } }] };
+      },
+    };
+    if (mode === 'negative') options.maxTurns = -1;
+    if (mode === 'unsupported') options.target.wireApi = 'bad';
+    if (mode === 'model') options.model = '';
+    let result, error;
+    const promise = run(options);
+    assert.ok(promise instanceof Promise);
+    try { result = await promise; } catch (e) { error = { name: e.name, message: e.message }; }
+    return { result, error, sent, events, trace };
+  }
+  for (const mode of ['normal', 'falsy-report', 'post-error', 'event-error', 'no-calls', 'negative', 'unsupported', 'model', 'undefined']) {
+    assert.deepEqual(await scenario(runToolLoop, mode), await scenario(legacy, mode), mode);
+  }
+});
+
+test('doctor HTTP port retains errors, limits, timeout and cancellation against frozen transport', async t => {
+  const http = require('node:http');
+  const current = require('../src/native/binding').doctorLlmLoop;
+  const previous = require('./helpers/frozen-batch34/doctor-llm-loop');
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.url === '/wait') return;
+    if (req.url === '/large') return res.end('x'.repeat(16 * 1024 * 1024 + 1));
+    if (req.url === '/disconnect') { res.write('partial'); return setImmediate(() => res.destroy()); }
+    if (req.url === '/http') { res.statusCode = 502; return res.end('bad\nrelay'); }
+    if (req.url === '/error') { res.statusCode = 400; return res.end('{"error":{"message":"denied"}}'); }
+    if (req.url === '/api-error') return res.end('{"error":{"message":"api failure"}}');
+    res.end('{bad');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  async function scenario(api, mode) {
+    const controller = new AbortController();
+    const abortTimer = mode === 'abort' ? setTimeout(() => controller.abort(), 10) : null;
+    const target = { wireApi: 'responses', url: mode === 'url' ? 'invalid' : `http://127.0.0.1:${server.address().port}/${mode === 'abort' ? 'wait' : mode}` };
+    try { return await api.postJson(target, {}, {}, mode === 'wait' ? 20 : 2000, controller.signal); }
+    catch (e) { return { message: e.message, cancelled: e.cancelled }; }
+    finally { if (abortTimer) clearTimeout(abortTimer); }
+  }
+  for (const mode of ['url', 'http', 'error', 'api-error', 'large', 'disconnect', 'wait', 'abort', 'invalid-json']) {
+    assert.deepEqual(await scenario(current, mode), await scenario(previous, mode), mode);
+  }
+});
+
+test('doctor loop retirement keeps native owner, packaged transport and write anchors', () => {
+  const repo = path.join(__dirname, '..');
+  assert.equal(fs.existsSync(path.join(repo, 'src/doctor/llm-loop.js')), false);
+  const rust = fs.readFileSync(path.join(repo, 'native/addon/src/doctor_llm_loop.rs'), 'utf8');
+  for (const anchor of ['pub fn doctor_llm_loop_api', 'fn next_call', 'fn compact', 'fn absorb', 'fn decode']) assert.ok(rust.includes(anchor));
+  const ports = fs.readFileSync(path.join(repo, 'src/native/management-ports.js'), 'utf8');
+  assert.match(ports, /expose\('doctorLlmLoop'/);
+  assert.match(ports, /loop: binding\.doctorLlmLoop\.runToolLoop/);
+  assert.doesNotMatch(ports, /require\(['"].*doctor\/llm-loop/);
+  assert.match(fs.readFileSync(path.join(repo, 'scripts/desktop-bundle-server.js'), 'utf8'), /src\/native\/doctor-http-ports\.js/);
+  const inventory = JSON.parse(fs.readFileSync(path.join(repo, 'governance/runtime-write-inventory.json')));
+  function check(value) {
+    if (!value || typeof value !== 'object') return;
+    if (value.id === 'doctor-autofix-files') for (const source of value.sources) {
+      assert.ok(fs.readFileSync(path.join(repo, source.file), 'utf8').includes(source.anchor));
+    }
+    Object.values(value).forEach(check);
+  }
+  check(inventory);
 });

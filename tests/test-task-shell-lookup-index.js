@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
-const { databaseConstructor } = require('../src/sqlite/driver');
+const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
 const { fixture } = require('./helpers/task-shell');
 const { mountAir } = require('./helpers/air-host');
 

@@ -52,14 +52,14 @@ test('fake Codex emits resumable native identities without a real model', t => {
   assert.equal(JSON.parse(first).payload.cwd, process.cwd());
   execFileSync(process.execPath, [binary, 'exec', 'resume', 'lab-isolated-test', 'followup'], { env });
   assert.equal(fs.readFileSync(file, 'utf8'), first, 'resume preserves native metadata');
-  const guard = require('../src/chat/codex-rollout-guard').createCodexRolloutGuard({ homeDir: home });
+  const guard = require('../src/native/binding').codexRolloutGuard.createCodexRolloutGuard({ homeDir: home });
   assert.equal(guard.enforce({ cli: 'codex', cliSessionId: 'lab-isolated-test' }).action, 'ok');
 });
 
 test('构建与门禁并行，失败只阻断发布并保留构建等待诊断', () => {
   for (const [file, jobs] of [
     ['release.yml', ['android-apk']],
-    ['desktop-release.yml', ['build', 'standalone']],
+    ['desktop-release.yml', ['build', 'standalone', 'service']],
   ]) {
     const source = fs.readFileSync(path.join(__dirname, '../.github/workflows', file), 'utf8');
     assert.match(source, /clean-install:\s+uses: \.\/\.github\/workflows\/clean-install\.yml/);

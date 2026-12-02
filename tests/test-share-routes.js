@@ -6,7 +6,7 @@ const {
   SHARE_COOKIE_MAX_AGE_SECONDS,
   createShareRoutes,
   mountShareRoutes,
-} = require('../src/routes/share');
+} = require('../src/native/binding').shareRoutes;
 
 function createApp() {
   const routes = new Map();

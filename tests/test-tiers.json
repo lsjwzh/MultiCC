@@ -725,6 +725,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/remote_ime_controller_test.dart",
+      "tier": "flow",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/remote_lan_resolver_test.dart",
       "tier": "core",
       "lane": "flutter"
@@ -1988,6 +1993,16 @@
     },
     {
       "path": "tests/test-bark-devices.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
+      "path": "tests/test-batch35-chat-differential.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
+      "path": "tests/test-batch35-platform-differential.js",
       "tier": "core",
       "lane": "deterministic"
     },
@@ -4871,6 +4886,11 @@
       ]
     },
     {
+      "path": "tests/test-price-table-native-differential.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-price-table.js",
       "tier": "core",
       "lane": "deterministic",
@@ -5361,6 +5381,11 @@
       "lane": "deterministic"
     },
     {
+      "path": "tests/test-quota-sources-native-differential.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-qwen-audio-runtime.js",
       "tier": "other",
       "lane": "deterministic",
@@ -5696,6 +5721,11 @@
       "entrypoints": [
         "npm:test:runtime-batch21"
       ]
+    },
+    {
+      "path": "tests/test-runtime-batch35-tasks-differential.js",
+      "tier": "core",
+      "lane": "deterministic"
     },
     {
       "path": "tests/test-runtime-deps.js",

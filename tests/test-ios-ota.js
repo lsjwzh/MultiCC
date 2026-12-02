@@ -204,7 +204,7 @@ test('wiring: manifest + IPA bypass auth, strangers’ binaries stay hidden, rou
 // 使用真实 HTTP 和 CMS 签名回传覆盖设备采集协议，不依赖真机或苹果账号。
 const express = require('express');
 const { execFileSync } = require('node:child_process');
-const { createIosUdid, parseDevicePlist, TTL_MS } = require('../src/ios-udid');
+const { createIosUdid, parseDevicePlist, TTL_MS } = require('../src/native/binding').iosUdid;
 const DEVICE_ID = '00008110-0012345678901234';
 function deviceXml(challenge, udid = DEVICE_ID) {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>UDID</key><string>${udid}</string><key>CHALLENGE</key><string>${challenge}</string><key>PRODUCT</key><string>iPhone14,7</string><key>VERSION</key><string>18.0</string></dict></plist>`;
@@ -338,7 +338,7 @@ test('UDID：不同用户的外网和内网入口分别生成地址，回传请�
 });
 
 test('UDID：结果页面对设备内容进行 HTML 转义', () => {
-  const { resultPage } = require('../src/ios-udid');
+  const { resultPage } = require('../src/native/binding').iosUdid;
   const html = resultPage({ udid: DEVICE_ID, product: '<img src=x onerror=alert(1)>', version: '"&' });
   assert.ok(!html.includes('<img'));
   assert.ok(html.includes('&lt;img'));
@@ -361,4 +361,99 @@ test('cb0263ed differential: IPA metadata boundaries and byte-exact request-spec
     }
     return rows;
   });
+});
+
+// Batch 34 keeps its own frozen owner; the current owner must never be its oracle.
+const frozenUdid = require('./helpers/frozen-batch34/ios-udid');
+const nativeUdid = require('../src/native/binding').iosUdid;
+test('UDID batch34: frozen parser, page bytes, profile shape and source ownership', () => {
+  const frozenPath = path.join(__dirname, 'helpers/frozen-batch34/ios-udid.js');
+  const original = fs.readFileSync(frozenPath, 'utf8').replace("require('../../../src/native/binding')", "require('./native/binding')");
+  assert.equal(require('node:crypto').createHash('sha256').update(original).digest('hex'),
+    'e8deaea5192797a7a4a3f9fa80a3af1e51201259c63f753d26c810e2c35ad12a');
+  assert.equal(fs.existsSync(path.join(__dirname, '../src/ios-udid.js')), false);
+  const rust = fs.readFileSync(path.join(__dirname, '../native/addon/src/ios_udid.rs'), 'utf8');
+  for (const owner of ['fn parse_device', 'fn cleanup', 'fn callback', 'fn mount', 'pub fn ios_udid_api']) assert.ok(rust.includes(owner));
+  const valid = deviceXml('a'.repeat(64));
+  const outcome = (api, input) => {
+    try { return { value: api.parseDevicePlist(input) }; } catch (e) { return { error: e.message }; }
+  };
+  for (const xml of [valid, valid.replace('18.0', ''), valid.replace('iPhone14,7', 'x'.repeat(81)),
+    valid.replace('</dict>', '<key>EXTRA</key><string>ok</string></dict>'),
+    valid.replace('</dict>', '<key>UDID</key><string>x</string></dict>'),
+    valid.replace('iPhone14,7', '&amp;'), valid.replace('18.0', '\u0001'),
+    valid.replace('18.0', '😀'.repeat(129)), valid.replace('<dict>', '<dict><array>'),
+    valid.replace('http://www.apple', 'https://www.apple'), 'bad', null, undefined,
+    '\uFEFF' + valid + '\u00A0', deviceXml('A'.repeat(64)), deviceXml('b'.repeat(64), 'F'.repeat(40))]) {
+    assert.deepEqual(outcome(nativeUdid, xml), outcome(frozenUdid, xml));
+  }
+  for (const device of [undefined, null, { udid: DEVICE_ID, product: '<&"\ud800', version: '18' },
+    { udid: '<&', product: '', version: '' }]) assert.equal(nativeUdid.resultPage(device), frozenUdid.resultPage(device));
+  const normalize = xml => xml.replace(/<key>PayloadUUID<\/key><string>[^<]+/, '<key>PayloadUUID</key><string>UUID');
+  assert.equal(normalize(nativeUdid.buildProfile('https://a.example/?x=&', 'a'.repeat(64), 'b'.repeat(64))),
+    normalize(frozenUdid.buildProfile('https://a.example/?x=&', 'a'.repeat(64), 'b'.repeat(64))));
+});
+
+async function udidOwnerTrace(api) {
+  let time = 1000;
+  const jobs = [];
+  const routes = new Map(), mounts = [];
+  const app = Object.fromEntries(['get', 'post'].map(method => [method, (route, ...handlers) => {
+    routes.set(route, handlers); mounts.push([method, route, handlers.length]);
+  }]));
+  let failSynchronously = true;
+  const runtime = api.createIosUdid({
+    now: () => time,
+    decode() {
+      if (failSynchronously) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return new Promise((resolve, reject) => jobs.push({ resolve, reject }));
+    },
+  });
+  runtime.mountHostRoutes(app);
+  const legacyMounts = [];
+  runtime.mountRoutes(Object.fromEntries(['get', 'post'].map(method => [method, (route, ...handlers) => legacyMounts.push([method, route, handlers.length])])));
+  const response = () => ({ ...fakeRes(), type(v) { this.headers.type = v; return this; }, sendStatus(v) { this.statusCode = v; return this; } });
+  const invoke = (route, req) => { const res = response(); const returned = routes.get(route)[0](req, res, () => {}); return { res, returned }; };
+  const profile = () => {
+    const { res, returned } = invoke('/ios-ota/udid.mobileconfig', { headers: { host: 'one.example' }, protocol: 'https', get() {} });
+    assert.equal(returned, res, 'profile stays synchronous');
+    return { token: /callback\/([a-f0-9]{64})/.exec(res.body)?.[1], challenge: /<key>Challenge<\/key><string>([a-f0-9]{64})/.exec(res.body)?.[1], res };
+  };
+  const post = (p, extra = {}) => invoke('/ios-ota/udid/callback/:token', { params: { token: p.token }, body: Buffer.from('cms'), ...extra });
+  const rows = [mounts, legacyMounts];
+  const profiles = Array.from({ length: 5 }, profile);
+  const failed = [post(profiles[0]), post(profiles[0])];
+  for (const attempt of failed) {
+    assert.equal(attempt.res.statusCode, 503);
+    assert.ok(attempt.returned instanceof Promise);
+  }
+  await Promise.all(failed.map(attempt => attempt.returned));
+  failSynchronously = false;
+  const running = profiles.slice(0, 4).map(p => post(p));
+  for (const row of running) assert.ok(row.returned instanceof Promise, 'callback stays asynchronous');
+  rows.push(post(profiles[0]).res.statusCode, post(profiles[4]).res.statusCode);
+  jobs[0].reject(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+  jobs[1].reject(new Error('invalid CMS'));
+  jobs[2].resolve(deviceXml('0'.repeat(64)));
+  jobs[3].resolve(deviceXml(profiles[3].challenge));
+  await Promise.all(running.map(r => r.returned));
+  rows.push(running.map(r => [r.res.statusCode, r.res.body]));
+  rows.push(post(profiles[3], { rawBodyError: 413 }).res.statusCode);
+  rows.push(post(profiles[0], { rawBodyError: 413 }).res.statusCode);
+  const retry = post(profiles[0]); jobs[4].resolve(deviceXml(profiles[0].challenge)); await retry.returned;
+  rows.push(retry.res.statusCode, new URL(retry.res.headers.location).origin);
+  const resultToken = new URL(retry.res.headers.location).pathname.split('/').pop();
+  const read = token => invoke('/ios-ota/udid/result/:token', { params: { token } }).res;
+  rows.push(read(resultToken));
+  time += api.TTL_MS;
+  rows.push(read(resultToken), post(profiles[1]).res.statusCode);
+  // At capacity the two tables count together, and expired entries release slots.
+  const capacity = Array.from({ length: 129 }, profile);
+  rows.push(capacity[127].res.statusCode, capacity[128].res.statusCode);
+  time += api.TTL_MS;
+  rows.push(profile().res.statusCode);
+  return JSON.parse(JSON.stringify(rows));
+}
+test('UDID batch34: frozen concurrent slots, rollback, expiry, capacity and host mount order', async () => {
+  assert.deepEqual(await udidOwnerTrace(nativeUdid), await udidOwnerTrace(frozenUdid));
 });

@@ -109,7 +109,7 @@ const path = require('node:path');
 const REPO = ${JSON.stringify(repo)};
 const { createAuthSecurity } = require(path.join(REPO, 'src/native/binding')).authSecurity;
 const { connectAuthControl } = require(path.join(REPO, 'src/native/binding')).gatewayChild;
-const { createTurnLedger } = require(path.join(REPO, 'src/turn-ledger/ledger'));
+const { createTurnLedger } = require(path.join(REPO, 'src/native/binding')).turnLedgerOwner;
 const { normalizeEnvelope } = require(path.join(REPO, 'src/native/binding')).getTurnLedgerContract();
 const { createTurnLedgerHost } = require(path.join(REPO, 'src/native/binding')).hostReadRoutes;
 globalThis.__gatewayAuthSecurity = createAuthSecurity({ secret: process.env.ACCESS_TOKEN });
@@ -250,7 +250,7 @@ main({
   upstream: upstreamSource(path.resolve(process.argv[2] || '')),
   mount(app, { repo }) {
     const legacy = require(path.join(repo, 'tests/helpers/legacy-turn-ledger-routes.js'));
-    const { createTurnLedger } = require(path.join(repo, 'src/turn-ledger/ledger'));
+    const { createTurnLedger } = require(path.join(repo, 'tests/helpers/frozen-batch35-chat/load.cjs'))()('src/turn-ledger/ledger.js');
     const { normalizeEnvelope } = require(path.join(repo, 'tests/helpers/legacy-turn-ledger-contract'));
     const ledger = buildLedger(createTurnLedger, normalizeEnvelope);
     legacy.mountTurnLedgerRoutes(app, {

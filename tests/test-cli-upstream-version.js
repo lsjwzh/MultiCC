@@ -13,7 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
-const upstream = require('../src/cli/cli-upstream-version');
+const upstream = require('../src/native/binding').cliUpstreamVersion;
 
 function fakeResponse(statusCode, body, headers = {}) {
   const res = new EventEmitter();
@@ -392,11 +392,11 @@ test('production Rust transport uses Node trust roots, ignores proxy env and rej
     });
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
     const base = `https://127.0.0.1:${server.address().port}`;
-    const script = `const u=require(process.argv[1]);(async()=>{const out=[];for(const route of ['redirect','gzip','http','loop'])out.push(await u.fetchLatestVersionWithSource('x',{registryBase:process.argv[2]+'/'+route+'/',timeoutMs:1500}));process.stdout.write(JSON.stringify(out));})().catch(()=>process.exit(1));`;
+    const script = `const u=require(process.argv[1]).cliUpstreamVersion;(async()=>{const out=[];for(const route of ['redirect','gzip','http','loop'])out.push(await u.fetchLatestVersionWithSource('x',{registryBase:process.argv[2]+'/'+route+'/',timeoutMs:1500}));process.stdout.write(JSON.stringify(out));})().catch(()=>process.exit(1));`;
     const transportEnv = { ...process.env, NODE_EXTRA_CA_CERTS: ca,
       HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', ALL_PROXY: 'http://127.0.0.1:1',
       http_proxy: 'http://127.0.0.1:1', https_proxy: 'http://127.0.0.1:1', all_proxy: 'http://127.0.0.1:1', NO_PROXY: '', no_proxy: '' };
-    const childArgs = ['-e', script, require.resolve('../src/cli/cli-upstream-version'), base];
+    const childArgs = ['-e', script, require.resolve('../src/native/binding'), base];
     const { stdout } = await promisify(execFile)(process.execPath, childArgs, {
       env: transportEnv,
       timeout: 15_000,

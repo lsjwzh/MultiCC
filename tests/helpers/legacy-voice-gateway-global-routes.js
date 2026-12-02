@@ -30,7 +30,7 @@ function publicBaseUrl(value) {
     return 'http://127.0.0.1:3000';
   }
 }
-const { PROXY_PREFIX } = require('../../src/routes/voice-gateway-proxy');
+const { PROXY_PREFIX } = require('./frozen-leaf-hosts/voice-gateway-proxy');
 
 const NOT_FOUND = new Set(['voice_gateway_not_found', 'voice_launch_source_not_found', 'voice_launch_unknown']);
 // voice_router_not_provisioned / voice_router_id_conflict fall through to 409.

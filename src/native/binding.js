@@ -2847,8 +2847,9 @@ exposeHostApi('releaseHistoryHost', () => getNative().releaseHistoryHostApi({
 }));
 // Host ports retain injected SQLite constructors and Node filesystem/Buffer errors.
 // They can be removed once the public index API no longer accepts those host contracts.
+exposeHostApi('sqliteDriver', () => require('./sqlite-ports'));
 exposeHostApi('searchIndex', () => getNative().searchIndexApi({
-  databaseConstructor: require('../sqlite/driver').databaseConstructor,
+  databaseConstructor: module.exports.sqliteDriver.databaseConstructor,
   fs: require('node:fs'), path, crypto: require('node:crypto'), tokenizer: module.exports.searchTokenizer,
 }));
 // Node ports preserve injectable positional reads, Buffers and error identity.
@@ -2955,24 +2956,7 @@ exposeHostApi('hostOpsHost', () => getNative().hostOpsHostApi({
   createDeveloperToolsRoutes: module.exports.developerTools.createDeveloperToolsRoutes,
   createMacosPrivacyRoutes: module.exports.macosPrivacy.createMacosPrivacyRoutes,
   createOpsTerminalRoutes: module.exports.opsTerminal.createOpsTerminalRoutes,
-  mountHostWriteRoutes: require('../routes/host-write').mountHostWriteRoutes,
-}));
-
-// Node supplies platform IO and existing repository/stream owners only. Admission
-// policy, permit identity, rollback and Promise sequencing are implemented in Rust.
-// Remove these ports when the remaining repository/evidence/process owners expose
-// direct native composition; exec stays async while Node owns child_process.
-exposeHostApi('workspaceAdmission', () => getNative().workspaceAdmissionApi({
-  native: getNative(), fs: require('node:fs'), path, crypto: require('node:crypto'),
-  exec: require('node:util').promisify(require('node:child_process').execFile),
-  createTaskShellStore: module.exports.taskShellPorts.store.createTaskShellStore,
-  createWorkspaceRegistry: require('../workspace/registry').createWorkspaceRegistry,
-  createDeliveryEvidence: require('../task-routing/evidence').createDeliveryEvidence,
-  createWriterEscalation: require('../workspace/writer-escalation').createWriterEscalation,
-  worktreeSubdir: module.exports.gitService.WORKTREE_SUBDIR,
-  captureCodeRevision: module.exports.taskShellPorts.codeRevision.captureCodeRevision,
-  prepareRoleContext: module.exports.taskShellPorts.roles.prepareRoleContext,
-  repoActor: module.exports.repoActor.defaultRepoActor, getWriterGroup,
+  mountHostWriteRoutes: module.exports.hostWrite.mountHostWriteRoutes,
 }));
 
 // Live stream/history callbacks remain host ports until those owners migrate.
@@ -2996,3 +2980,14 @@ if (!migrationWorkerThread.isMainThread && migrationWorkerThread.workerData?.mul
     logger: { info() {}, warn() {}, error() {} },
   });
 }
+
+// Node retains live fetch/environment and the MCP transport (including streams).
+// Remove these ports when external Node callers use a native transport directly.
+exposeHostApi('detachedClient', () => getNative().detachedClientApi({
+  environment: () => process.env, fetch: (...args) => fetch(...args),
+  callBridge: (...args) => require('../../scripts/multicc-router-mcp').callBridge(...args),
+}));
+
+exposeHostApi('iosUdid', () => getNative().iosUdidApi({
+  ...require('./ios-udid-ports'), addon: getNative(),
+}));

@@ -20,8 +20,8 @@ const crypto = require('node:crypto');
 
 const legacyCodex = require('./helpers/legacy-codex-rollout-guard');
 const legacyNative = require('./helpers/legacy-native-session-guard');
-const currentCodex = require('../src/chat/codex-rollout-guard');
-const currentNative = require('../src/chat/native-session-guard');
+const currentCodex = require('../src/native/binding').codexRolloutGuard;
+const currentNative = require('../src/native/binding').nativeSessionGuard;
 
 delete process.env.MULTICC_CODEX_ROLLOUT_MAX_BYTES;
 delete process.env.MULTICC_CODEX_ROLLOUT_ARCHIVE_TTL_DAYS;
@@ -670,3 +670,63 @@ for (let seed = 1; seed <= 80; seed += 1) {
     runDifferential(generated.kind, generated.spec, generated.scenario, `random seed ${seed} (${generated.kind})`);
   });
 }
+
+// Freeze the immediate pre-retirement facade as well as the independent Node
+// filesystem oracle above: host argument/error/freeze contracts are synchronous.
+test('native guard host composition matches the frozen facade', () => {
+  const frozen = require('./helpers/frozen-batch34/native-session-guard');
+  function observe(mod) {
+    const logs = [];
+    const guard = mod.createNativeSessionGuard({ homeDir: os.tmpdir(), env: {}, archiveTtlDays: 0,
+      zcodeSessionHomeFor(id) { logs.push(['home', id]); throw new Error('home failed'); },
+      logger: { warn(...args) { logs.push(args); throw new Error('logger failed'); } } });
+    const skipped = guard.enforce(null, null);
+    const failed = guard.enforce({ cli: 'zcode', id: 17, cliSessionId: 'sid' });
+    const sweep = guard.sweepExpiredArchives(null);
+    assert.throws(() => guard.enforce({ cli: 'zcode', cliSessionId: 'sid' }, null), TypeError);
+    return { skipped, failed, sweep, logs, maxBytes: guard.maxBytes,
+      frozen: [guard, skipped, failed, sweep].map(Object.isFrozen),
+      then: typeof failed.then, handles: guard.handles('constructor') };
+  }
+  assert.deepEqual(observe(currentNative), observe(frozen));
+});
+
+test('native guard preserves getter order and reads only missing environment overrides', () => {
+  const frozen = require('./helpers/frozen-batch34/native-session-guard');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-options-'));
+  function observe(mod, useOverrides) {
+    const reads = [];
+    function observed(source, name) {
+      return new Proxy(source, {
+        get(target, key, receiver) {
+          reads.push(name + '.' + String(key));
+          return Reflect.get(target, key, receiver);
+        },
+      });
+    }
+    const env = observed({ MULTICC_NATIVE_SESSION_MAX_BYTES: '1024',
+      MULTICC_NATIVE_SESSION_ARCHIVE_TTL_DAYS: '1' }, 'env');
+    const deps = observed({ homeDir: home, logger: {}, env, zcodeSessionHomeFor: () => home,
+      ...(useOverrides ? { maxBytes: 2048, archiveTtlDays: 1 } : {}) }, 'deps');
+    const guard = mod.createNativeSessionGuard(deps);
+    guard.enforce(observed({ cli: 'zcode', id: 'test', cliSessionId: 'missing' }, 'record'));
+    guard.sweepExpiredArchives(observed({ nowMs: 1000, force: true }, 'sweep'));
+    return { reads, maxBytes: guard.maxBytes, archiveTtlMs: guard.archiveTtlMs };
+  }
+  try {
+    for (const useOverrides of [true, false]) {
+      assert.deepEqual(observe(currentNative, useOverrides), observe(frozen, useOverrides));
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('native guard production owner is Rust and retired facade stays absent', () => {
+  assert.equal(fs.existsSync(path.join(__dirname, '../src/chat/native-session-guard.js')), false);
+  const owner = fs.readFileSync(path.join(__dirname, '../native/addon/src/native_session_guard_host.rs'), 'utf8');
+  assert.ok(owner.includes('pub fn native_session_guard_host'));
+  assert.ok(owner.includes('RustNativeSessionGuard'));
+  const ports = fs.readFileSync(path.join(__dirname, '../src/native/management-ports.js'), 'utf8');
+  assert.ok(ports.includes("expose('nativeSessionGuard'"));
+});

@@ -31,6 +31,7 @@ globalThis.__shareMachineCalls = calls;
 const fail = operation => JSON.stringify({ status: 503, data: { code: 'machine_native_unavailable', error: '多电脑组件尚未就绪，请更新后手动重启服务' } });
 module.exports = {
   machineRuntimeOwner: native.machineRuntimeOwner,
+  shareRoutesHostApi: native.shareRoutesHostApi,
   workspaceOverview: native.workspaceOverview,
   publicSafetyApi: native.publicSafetyApi,
   apiContractApi: native.apiContractApi,

@@ -28,7 +28,7 @@ const {
   normalizeModelId,
   FIRST_PARTY_PROVIDERS,
   DEFAULT_REMOTE_URL,
-} = require('../src/pricing/price-table');
+} = require('../src/native/binding').priceTable;
 const { createQuotaRuntime } = require('../src/native/binding').quotaRoutesHost;
 
 const REPO_ROOT = path.resolve(__dirname, '..');

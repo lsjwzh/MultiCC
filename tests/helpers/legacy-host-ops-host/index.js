@@ -282,7 +282,7 @@ function createHostOpsHost(deps = {}) {
   require('../frozen-batch32/ops-terminal').createOpsTerminalRoutes(deps.opsTerminal || {}).mountRoutes(app);
   // 前门按真实客户端地址判定本机，并作为 `req.local` 事实传进来；宿主端口自己
   // 看到的是前门的内网回环连接，真实的 isLocalRequest 在这里永远误判。
-  require('../../../src/routes/host-write').mountHostWriteRoutes(app, { ...hostWrite, isLocalRequest: req => req.local === true });
+  require('../frozen-batch33/host-write').mountHostWriteRoutes(app, { ...hostWrite, isLocalRequest: req => req.local === true });
   mountSkillSyncRoutes(app, skillSync);
   const doctorOperations = new Map([
     ['env-doctor-start', input => envDoctor.start(input)],

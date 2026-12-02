@@ -1047,7 +1047,7 @@ async function testAsyncRecorderParity() {
   await newCache.prune(newRecorder.liveKeys());
   assert.ok((await newCache.get('opencode', first))?.summary?.blockedUntilMs > now());
   assert.equal(await newRecorder.recordProviderFailure({ providerId: 'opencode-native:无效/线路', httpStatus: 429 }), null);
-  const { createAutoProviderRuntime } = require('../src/chat/auto-provider-runtime');
+  const { createAutoProviderRuntime } = require('../src/native/binding').autoProviderRuntime;
   const runtime = createAutoProviderRuntime({ providers, providerLimitCache: newCache, now });
   const session = { id: '额度冷却', cli: 'opencode', providerSelection: {
     version: 1, mode: 'auto', sticky: false, maxAttempts: 2,

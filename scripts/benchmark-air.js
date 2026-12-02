@@ -14,7 +14,7 @@ async function host() {
   const fromSource = require('node:module').createRequire(path.join(process.env.AIR_BENCH_ROOT || path.resolve(__dirname, '..'), 'server.js'));
   const binding = fromSource('./src/native/binding');
   const { createTaskShellStore } = binding.taskShellPorts.store;
-  const { createTaskActions } = fromSource('./src/task-shell/task-actions');
+  const { createTaskActions } = binding.taskOrchestration.actions;
   const app = express();
   app.locals.auth = binding.authSecurity.createAuthSecurity({ secret: process.env.ACCESS_TOKEN });
   binding.gatewayChild.connectAuthControl(app.locals.auth);

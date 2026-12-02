@@ -3,8 +3,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createTaskShellStore } = require('../../src/native/binding').taskShellPorts.store;
-const { createTaskShellRuntime } = require('../../src/task-shell/runtime');
-function fixture(t, extra = {}) {
+const { createTaskShellRuntime } = require('../../src/native/binding').taskOrchestration.runtime;
+function fixture(t, extra = {}, runtimeFactory = createTaskShellRuntime) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-shell-test-'));
   const file = path.join(dir, 'shell.sqlite');
   const store = createTaskShellStore(file);
@@ -52,7 +52,7 @@ function fixture(t, extra = {}) {
     },
     ...extra,
   };
-  const runtime = createTaskShellRuntime(ports);
+  const runtime = runtimeFactory(ports);
   const a = runtime.open('a'), b = runtime.open('b');
   return { runtime, store, records, statuses, histories, sends, creations, cancels, barriers, applications, transfers, a, b, file, ports };
 }

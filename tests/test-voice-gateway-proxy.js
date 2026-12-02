@@ -20,7 +20,7 @@ const test = require('node:test');
 const express = require('express');
 const WebSocket = require('ws');
 
-const { createVoiceGatewayWebProxy, wireUpgrade } = require('../src/routes/voice-gateway-proxy');
+const { createVoiceGatewayWebProxy, wireUpgrade } = require('../src/native/binding').voiceGatewayProxy;
 
 function startStubChild() {
   const seenOrigins = [];
@@ -214,5 +214,73 @@ require('node:test')('67f54869 differential: routes/voice-gateway-proxy', async 
       proxy.handleUpgrade({}, { destroy() { outcomes.push('destroy'); } }, Buffer.alloc(0));
     }
     return outcomes;
-  });
+  }, require('../src/native/binding').voiceGatewayProxy);
+});
+
+// Synchronous lifecycle differential: preserve live stream identity and event order.
+test('native proxy matches frozen body replay, errors and upgrade dispatch', async () => {
+  const { compare } = require('./helpers/compare-leaf-hosts');
+  await compare('routes/voice-gateway-proxy.js', api => {
+    const trace = [];
+    const original = http.request;
+    let events;
+    http.request = (options, response) => {
+      trace.push(['request', options]);
+      events = {};
+      return { on(name, cb) { events[name] = cb; }, end(body) { trace.push(['end', body]); }, destroy() { trace.push('request.destroy'); } };
+    };
+    try {
+      assert.throws(() => api.createVoiceGatewayWebProxy(), TypeError);
+      const proxy = api.createVoiceGatewayWebProxy({
+        runtime: { statusGlobal: () => ({ url: 'http://127.0.0.1:9876' }) },
+        log: { warn(...args) { trace.push(['warn', ...args]); } },
+      });
+      assert.ok(Object.isFrozen(proxy));
+      trace.push(Object.keys(proxy));
+      assert.throws(() => api.createVoiceGatewayWebProxy({
+        get runtime() { trace.push('runtime'); return null; },
+        get log() { trace.push('log'); return null; },
+      }), TypeError);
+      let handler;
+      proxy.mountRoutes({ use(prefix, cb) { trace.push(prefix); handler = cb; } });
+      for (const headersSent of [false, true]) {
+        handler({ url: '/api/x?q=1', method: 'POST', headers: { origin: 'remote', referer: 'remote', host: 'remote' }, body: { text: '中文' } }, {
+          headersSent, status(code) { trace.push(code); return this; }, json(body) { trace.push(body); }, end() { trace.push('response.end'); },
+        });
+        events.error(new Error('unreachable'));
+      }
+      let reads = 0;
+      handler({
+        url: '/body', method: 'POST', headers: {},
+        get body() { return { read: ++reads }; },
+      }, {});
+      proxy.handleUpgrade({
+        get url() { trace.push('upgrade.url'); return proxy.PREFIX + '/stream'; },
+        get headers() { trace.push('upgrade.headers'); return {}; },
+      }, { on() {} }, Buffer.alloc(0));
+
+      let dispatch;
+      const req = { url: '/ws/chat' }, socket = {}, head = Buffer.from('head');
+      api.wireUpgrade({ on(event, cb) { trace.push(event); dispatch = cb; } }, {
+        handleUpgrade(r, s, h, cb) { assert.equal(r, req); assert.equal(s, socket); assert.equal(h, head); cb(socket, req); },
+        emit(event, ws, r) { assert.equal(ws, socket); assert.equal(r, req); trace.push(event); },
+      }, proxy);
+      dispatch(req, socket, head);
+      return trace;
+    } finally { http.request = original; }
+  }, require('../src/native/binding').voiceGatewayProxy);
+});
+
+test('proxy lifecycle is native-owned and the retired route is absent', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = path.resolve(__dirname, '..');
+  assert.equal(fs.existsSync(path.join(root, 'src/routes/voice-gateway-proxy.js')), false);
+  const ports = fs.readFileSync(path.join(root, 'src/native/voice-ports.js'), 'utf8');
+  assert.match(ports, /voiceProxyHostApi/);
+  assert.doesNotMatch(ports, /require\(['"]\.\.\/routes\/voice-gateway-proxy/);
+  const owner = fs.readFileSync(path.join(root, 'native/addon/src/voice_proxy_host.rs'), 'utf8');
+  for (const name of ['createVoiceGatewayWebProxy', 'mountRoutes', 'handleUpgrade', 'wireUpgrade']) {
+    assert.ok(owner.includes(name), name);
+  }
 });

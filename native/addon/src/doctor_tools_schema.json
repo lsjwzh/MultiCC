@@ -1,0 +1,253 @@
+[
+  {
+    "name": "session_info",
+    "description": "读取会话记录（状态、cli、provider、cwd、worktree 等，凭据字段已打码）。省略 sessionId 即被诊断会话。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "description": "可选"
+        }
+      }
+    }
+  },
+  {
+    "name": "chat_tail",
+    "description": "读取会话聊天记录最近 N 条（默认 12，最大 40），含 error/tool 标记。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "description": "可选"
+        },
+        "count": {
+          "type": "integer"
+        }
+      }
+    }
+  },
+  {
+    "name": "list_dir",
+    "description": "列目录（只读，限定在仓库/会话 cwd/数据目录/日志目录）。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "目录"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "read_file",
+    "description": "读文本文件（带行号）。大文件用 offset/limit 分段，日志想看末尾用 tail_file。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "文件"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "tail_file",
+    "description": "读文件末尾 N 行，可选 filter 正则只保留匹配行（排查日志首选）。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "文件"
+        },
+        "lines": {
+          "type": "integer"
+        },
+        "filter": {
+          "type": "string",
+          "description": "正则"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "search_text",
+    "description": "在目录下按正则搜索文本（跳过 node_modules/.git，最多 60 条命中）。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "description": "正则"
+        },
+        "path": {
+          "type": "string",
+          "description": "目录，默认会话 cwd"
+        }
+      },
+      "required": [
+        "pattern"
+      ]
+    }
+  },
+  {
+    "name": "run_command",
+    "description": "执行白名单命令（argv 数组，无 shell）。git 只读子命令/ps/pgrep/lsof/df/node --check；autofix 下另允许 git rebase|merge|cherry-pick --abort 与 git worktree prune。where 选择工作目录：main（默认，主仓）或 session（该会话 worktree）。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "where": {
+          "type": "string",
+          "enum": [
+            "main",
+            "session"
+          ]
+        }
+      },
+      "required": [
+        "argv"
+      ]
+    }
+  },
+  {
+    "name": "edit_file",
+    "description": "在 main 主仓（相对路径默认基于主仓）或该会话 worktree 内做精确字符串替换，old 必须唯一。运行数据目录、.git、依赖、其它会话的 worktree、凭据文件不可写。改动服务端代码后需用户手动重启才生效。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "文件"
+        },
+        "old": {
+          "type": "string",
+          "description": "原文"
+        },
+        "new": {
+          "type": "string",
+          "description": "新文"
+        }
+      },
+      "required": [
+        "path",
+        "old",
+        "new"
+      ]
+    }
+  },
+  {
+    "name": "remove_stale_git_lock",
+    "description": "删除陈旧的 .git/index.lock（先确认没有 git 写操作在运行）。where：main（默认）或 session。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "where": {
+          "type": "string",
+          "enum": [
+            "main",
+            "session"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "kill_process",
+    "description": "对 cwd 位于该会话 worktree 内的残留进程发 SIGTERM（不会动服务本体）。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pid": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pid"
+      ]
+    }
+  },
+  {
+    "name": "propose_issue",
+    "description": "穷尽手段仍无法解决时，整理一份 GitHub issue 草稿（标题 + Markdown 正文：现象、已收集的证据、已排除项、复现线索）。不会自动提交——由用户在界面上点击后才会打开 GitHub。之后仍须调用 finish。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "简短标题"
+        },
+        "body": {
+          "type": "string",
+          "description": "Markdown 正文，不要包含任何凭据"
+        }
+      },
+      "required": [
+        "title",
+        "body"
+      ]
+    }
+  },
+  {
+    "name": "finish",
+    "description": "结束诊断并提交报告。必须调用且只调用一次。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "summary": {
+          "type": "string",
+          "description": "一句话结论"
+        },
+        "rootCause": {
+          "type": "string",
+          "description": "根因，没有把握就写「未确认」并说明证据缺口"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fixed": {
+          "type": "boolean",
+          "description": "是否已经修复"
+        },
+        "nextSteps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "需要用户做的事（如手动重启服务）"
+        }
+      },
+      "required": [
+        "summary",
+        "rootCause"
+      ]
+    }
+  }
+]

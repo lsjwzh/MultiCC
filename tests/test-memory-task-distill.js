@@ -179,7 +179,7 @@ test('evidence published hook fires with the correlated task binding', async t =
   const head = await git('rev-parse', 'HEAD');
 
   const events = [];
-  const { createDeliveryEvidence } = require('../src/task-routing/evidence');
+  const { createDeliveryEvidence } = require('../src/native/binding');
   const evidence = createDeliveryEvidence(store, {
     capture: async () => ({ revision: 'code_x', head, repoId: 'repo_x', dirty: false }),
     now: () => 1234,

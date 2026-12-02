@@ -1,5 +1,5 @@
 'use strict';
-const { databaseConstructor } = require('../../src/sqlite/driver');
+const { databaseConstructor } = require('../../src/native/binding').sqliteDriver;
 function makeDatabase(file, tasks, { indexed = false } = {}) {
   const db = new (databaseConstructor())(file);
   try {

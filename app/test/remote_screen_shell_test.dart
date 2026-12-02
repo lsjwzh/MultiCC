@@ -110,10 +110,18 @@ Future<_Service> _open(
     ),
   );
   await tester.pump();
-  await tester.runAsync(
-    () => Future<void>.delayed(const Duration(milliseconds: 30)),
-  );
-  await tester.pump();
+  // 原生首帧解码完成时间取决于测试机负载，不用固定延时猜测。
+  for (
+    var i = 0;
+    i < 100 && find.byType(InteractiveViewer).evaluate().isEmpty;
+    i++
+  ) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump();
+  }
+  expect(find.byType(InteractiveViewer), findsOneWidget, reason: '首帧应完成解码');
   return service;
 }
 
@@ -395,18 +403,18 @@ void main() {
   ) async {
     final service = await _open(tester);
     await _rail(tester, 'keys');
-    expect(find.byKey(const ValueKey('rs-key-text')), findsOneWidget);
+    expect(find.byKey(const ValueKey('rs-ime-input')), findsOneWidget);
     // 舞台**让出**面板那点高度，而不是被遮罩盖住。
     final stage = tester.getSize(find.byType(InteractiveViewer));
     expect(stage.width, 800);
-    expect(stage.height, 600 - remoteKeyPanelHeight(gridOpen: false));
+    expect(stage.height, 600 - remoteKeyPanelHeight(computerKeyboard: false));
     service.input.events.clear();
     // 关键回归：键盘开着的时候点远端输入框还要能点中。早期版本用的是
     // showModalBottomSheet，这一下只会关掉面板，根本到不了远端。
     await tester.tapAt(const Offset(300, 150));
     await tester.pump();
     expect(service.input.events, isNotEmpty);
-    expect(find.byKey(const ValueKey('rs-key-text')), findsOneWidget);
+    expect(find.byKey(const ValueKey('rs-ime-input')), findsOneWidget);
     await _close(tester);
   });
 

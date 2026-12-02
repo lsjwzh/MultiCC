@@ -15,7 +15,7 @@ const {
   scheduleDetachedRestart,
   resolveRestartBinaries,
   requestRustRestart,
-} = require('../src/server-restart');
+} = require('../src/native/binding').serverRestart;
 
 test('restart request asynchronously sends its configuration over stdin and returns the exit status', async () => {
   const child = new EventEmitter();
@@ -159,7 +159,7 @@ test('restart route rejects a changed gateway identity before scheduling', () =>
 });
 
 test('native restart owner matches the frozen batch27 lifecycle with isolated fake ports', async () => {
-  const legacy = require('./helpers/frozen-server-restart-route-batch27');
+  const legacy = require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-server-restart-route-batch27'));
   const native = require('../src/native/binding').serverRestartRoute;
   const saved = { now: Date.now, timeout: global.setTimeout, immediate: global.setImmediate };
   async function scenario(api, kind) {

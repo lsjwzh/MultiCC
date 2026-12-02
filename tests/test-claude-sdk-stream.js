@@ -6,8 +6,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { createSdkStream } = require('../src/chat/claude-sdk-stream');
-const { createStreamRouter } = require('../src/chat/stream-router');
+const { createSdkStream } = require("../src/native/binding").claudeSdkStream;
+const { createStreamRouter } = require("../src/native/binding").streamRouter;
 
 // The lane is exercised against tests/helpers/fake-claude-lane.js: a real
 // child process speaking the same JSONL control protocol. It is deterministic,

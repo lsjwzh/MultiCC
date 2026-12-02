@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createStreamRouter } = require('../src/chat/stream-router');
+const { createStreamRouter } = require("../src/native/binding").streamRouter;
 
 function fixture() {
   const live = new Map(), closes = [];

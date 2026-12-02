@@ -17,7 +17,7 @@ const {
   fanOutAuxVerdictStaleness,
   taskStateSeed,
 } = require('../src/native/binding');
-const { workspaceEntry } = require('../src/session/workspace-service');
+const { workspaceEntry } = require('../src/native/binding').sessionQueries.workspace;
 const { createWorkspaceRuntime } = require('../src/native/binding').workspaceRuntime;
 
 function withHealth(health, run) {

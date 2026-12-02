@@ -33,7 +33,7 @@ const path = require('node:path');
 const barView = require('../../src/native/binding').getQuotaBarView();
 const barState = require('../../src/native/binding').claudeBarState;
 const usageQueue = require('../../src/native/binding').claudeUsageQueue;
-const kimi = require('../../src/routes/kimi-quota');
+const kimi = require('../../src/native/binding').quotaSources.kimi;
 
 const CACHE_FILE = 'quota-bar-cache.json';
 

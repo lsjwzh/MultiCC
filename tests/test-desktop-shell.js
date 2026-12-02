@@ -820,6 +820,7 @@ test('desktop-bundle-server stages a runnable server tree without the APK', { ti
     // without the Command Line Tools (src/portable-git.js looks for it here).
     'install-git.sh',
     'src/native/binding.js', 'src/native/voice-ports.js', 'src/native/cdpd-ports.js', 'src/native/ops-process-ports.js',
+    'src/native/detached-client-entry.js', 'src/native/ios-udid-ports.js', 'src/native/doctor-http-ports.js',
     'plugins/bridges/telegram-client-adapter.js',
     'skills/multicc-artifact/references/registration-rule.md',
     'package.json', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES]) {
@@ -868,7 +869,8 @@ function stubRepoRoot(dir) {
     `${JSON.stringify({ name: 'stub', version: '1.0.0', dependencies: {} }, null, 2)}\n`);
   for (const rel of ['server.js', 'src/paths/index.js', 'public/chat.html', 'public/air.html',
     'scripts/multicc-router-mcp.js', 'scripts/setup-local-asr.sh', 'install-git.sh',
-    'src/native/binding.js', 'src/native/voice-ports.js', 'src/native/cdpd-ports.js', 'src/native/ops-process-ports.js', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES,
+    'src/native/binding.js', 'src/native/voice-ports.js', 'src/native/cdpd-ports.js', 'src/native/ops-process-ports.js',
+    'src/native/detached-client-entry.js', 'src/native/ios-udid-ports.js', 'src/native/doctor-http-ports.js', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES,
     'plugins/bridges/telegram-client-adapter.js',
     'skills/multicc-artifact/references/registration-rule.md',
     'native/core/src/task_planning_status.json']) {
@@ -1026,8 +1028,8 @@ test('packaged dependency gate checks cross-arch trees and detects transitive lo
   writeBundleFile(resources, 'bundle-manifest.json', JSON.stringify({ platform: process.platform, arch: process.arch }));
   const { stageRustKernels } = require('../scripts/stage-rust-kernels');
   const rustFile = stageRustKernels({ repoRoot: ROOT, out: path.join(resources, 'app-server'), logger: { log() {} } });
-  writeBundleFile(resources, 'app-server/src/sqlite/driver.js', fs.readFileSync(path.join(ROOT, 'src/sqlite/driver.js')));
   fs.cpSync(path.join(ROOT, 'src/native'), path.join(resources, 'app-server/src/native'), { recursive: true });
+  assert.ok(fs.existsSync(path.join(resources, 'app-server/src/native/sqlite-ports.js')), 'packaged native ports include SQLite');
   if (process.platform === 'win32') fs.copyFileSync(process.execPath, runtime);
   else {
     // Homebrew Node relies on dylibs relative to its real executable; copying

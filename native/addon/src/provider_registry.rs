@@ -676,3 +676,154 @@ fn detach_response(input: L<'_>) -> Result<L<'_>> {
     }
     Ok(response)
 }
+
+// Detachment orchestration lives beside its existing native planners. Live
+// session/PATCH/default/Aux callbacks are host handles, never serialized.
+mod force_detach_host {
+    use super::{detach_response, detach_scope, detach_session};
+    use crate::event_push_ports::util::*;
+    use napi_derive::napi;
+
+    fn plan<'a>(p: L<'a>, id: L<'a>) -> Result<L<'a>> {
+        let d = p.get(c"deps")?;
+        detach_session(fields(
+            p,
+            &[
+                ("sessionId", id),
+                ("session", call(d.get(c"sessions")?, c"get", &[id])?),
+                ("providerId", d.get(c"providerId")?),
+                ("desiredSession", p.get(c"desiredSession")?),
+            ],
+        )?)
+    }
+    fn outcome<'a>(p: L<'a>, result: L<'a>) -> Result<L<'a>> {
+        let response = detach_response(fields(
+            p,
+            &[
+                ("sessionId", p.get(c"id")?),
+                ("sessionName", p.get(c"plan")?.get(c"sessionName")?),
+                ("result", result),
+                ("fallback", p.get(c"fallback")?),
+            ],
+        )?)?;
+        let retry = response.get(c"retry")?;
+        if retry.truthy()? {
+            p.set(c"fallback", undef(p)?)?;
+            return patch(p, retry);
+        }
+        let failed = response.get(c"failed")?;
+        if failed.truthy()? {
+            push(p.get(c"failed")?, failed)?;
+        } else {
+            push(p.get(c"detached")?, response.get(c"detached")?)?;
+        }
+        undef(p)
+    }
+    fn patch<'a>(p: L<'a>, body: L<'a>) -> Result<L<'a>> {
+        let result = p
+            .get(c"deps")?
+            .get(c"applySessionPatch")?
+            .call_plain(&[p.get(c"id")?, body])?;
+        if callable(result.optional(c"then")?)? {
+            p.set(c"waited", flag(p, true)?)?;
+            then(result, p, |p, a| outcome(p, a[0]))
+        } else {
+            outcome(p, result)
+        }
+    }
+    fn advance(p: L<'_>) -> Result<L<'_>> {
+        let ids = p.get(c"sessionIds")?;
+        let mut index = p.get(c"index")?.number()? as u32;
+        while index < length(ids)? {
+            let id = ids.element(index)?;
+            index += 1;
+            p.set(c"index", num(p, index as f64)?)?;
+            let next = plan(p, id)?;
+            if !next.truthy()? {
+                continue;
+            }
+            p.set(c"id", id)?;
+            p.set(c"plan", next)?;
+            p.set(c"fallback", next.get(c"fallback")?)?;
+            let result = patch(p, next.get(c"patch")?)?;
+            if callable(result.optional(c"then")?)? {
+                return then(result, p, |p, _| advance(p));
+            }
+        }
+        let current = p.get(c"deps")?.get(c"currentReferences")?;
+        if p.get(c"waited")?.truthy()? && length(p.get(c"failed")?)? == 0 && current.truthy()? {
+            let remaining = detach_scope(current.call_plain(&[])?)?;
+            let mut changed = length(remaining.get(c"effects")?)? != 0;
+            if !changed {
+                remaining.get(c"sessionIds")?.for_each(|id| {
+                    if !changed {
+                        changed = plan(p, id)?.truthy()?;
+                    }
+                    Ok(())
+                })?;
+            }
+            if changed {
+                return Err(
+                    error_value(p, "provider references changed during detachment")?.throw_error(),
+                );
+            }
+        }
+        fields(
+            p,
+            &[
+                ("detached", p.get(c"detached")?),
+                ("failed", p.get(c"failed")?),
+            ],
+        )
+    }
+    #[napi]
+    pub fn provider_force_detach_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+        let h = L::new(&env, ports);
+        Ok(defaulted_methods(
+            h,
+            &[("detachProviderReferences", 0, 1, |h, a| {
+                async_result(h, || {
+                    let d = default_object(a[0])?;
+                    // Destructuring captures callbacks once before the first effect.
+                    let deps = obj(h)?;
+                    for key in [
+                        c"providerId",
+                        c"references",
+                        c"sessions",
+                        c"applySessionPatch",
+                        c"clearDefault",
+                        c"clearAuxProvider",
+                        c"currentReferences",
+                    ] {
+                        deps.set(key, d.get(key)?)?;
+                    }
+                    let scope = detach_scope(deps.get(c"references")?)?;
+                    let p = fields(
+                        h,
+                        &[
+                            ("deps", deps),
+                            ("desiredSession", h.get(c"desiredSession")?),
+                            ("sessionIds", scope.get(c"sessionIds")?),
+                            ("index", num(h, 0.)?),
+                            ("detached", array(h)?),
+                            ("failed", array(h)?),
+                            ("waited", flag(h, false)?),
+                        ],
+                    )?;
+                    scope.get(c"effects")?.for_each(|effect| {
+                        if effect.get(c"kind")?.is_string("default")? {
+                            deps.get(c"clearDefault")?
+                                .call_plain(&[effect.get(c"cli")?])?;
+                        } else {
+                            deps.get(c"clearAuxProvider")?
+                                .call_plain(&[deps.get(c"providerId")?])?;
+                        }
+                        push(p.get(c"detached")?, effect)
+                    })?;
+                    advance(p)
+                })
+            })],
+        )?
+        .raw())
+    }
+}

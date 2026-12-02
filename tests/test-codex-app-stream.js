@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { createCodexAppStream } = require('../src/chat/codex-app-stream');
+const { createCodexAppStream } = require("../src/native/binding").codexAppStream;
 const { writeFakeAppServer } = require('./helpers/fake-codex-app-server');
 
 test('process close retains the frozen timeout, stop, tracking and listener behavior', async () => {
@@ -296,7 +296,7 @@ test('idle shutdown fences a new send until exit, then resumes on a fresh child'
 
 test('a close deadline cannot erase the old child or permit an early workspace handoff', { timeout: 8000 }, async () => {
   const { stream, root } = createFixture('join-timeout', { FAKE_CODEX_IGNORE_TERM: '1' });
-  const router = require('../src/chat/stream-router').createStreamRouter(stream, stream, stream);
+  const router = require("../src/native/binding").streamRouter.createStreamRouter(stream, stream, stream);
   const w = { id: 'join-workspace', path: root };
   router.ensure('join-timeout', { streamBackend: 'app-server', cwd: root });
   try {

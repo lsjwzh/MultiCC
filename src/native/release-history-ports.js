@@ -11,7 +11,7 @@ function createApkInfoHandler(deps) {
 }
 function createIosOtaInfoHandler(deps) { return getNative().releaseAssetIosHandler(deps); }
 const assetPorts = { createApkInfoHandler, createIosOtaInfoHandler,
-  createIosUdid: () => require('../ios-udid').createIosUdid() };
+  createIosUdid: () => require('./binding').iosUdid.createIosUdid() };
 function mountSystemHostRoutes(app, deps) { getNative().releaseAssetMount(app, deps, assetPorts, false); }
 function mountApkDownload(app, deps) { getNative().releaseAssetMount(app, deps, assetPorts, true); }
 

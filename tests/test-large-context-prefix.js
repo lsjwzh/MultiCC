@@ -16,7 +16,7 @@ const { createFolderMemoryService } = require('../src/native/binding').folderMem
 const { readMemoryFolder } = require('../src/native/binding').curatedMemoryStore;
 const { estimateTokens, verifySnapshot } = require('../src/native/binding').taskShellContext;
 const { historySnapshot } = require('../src/native/binding').taskShellPorts.historyContext;
-const { boundedSnapshot, boundedHandoff } = require('../src/task-shell/context-plan');
+const { boundedSnapshot, boundedHandoff } = require('../src/native/binding').taskOrchestration.context;
 const { prepareManagedContext } = require('../src/native/binding').managedContext;
 const {
   createHostPrompts,

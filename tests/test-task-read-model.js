@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { createTaskReadModel } = require('../src/native/binding').taskReadModel;
-const { CompatDatabase } = require('../src/sqlite/driver');
+const { CompatDatabase } = require('../src/native/binding').sqliteDriver;
 const { getNative } = require('../src/native/binding');
 const { oracle, fixtures, initialize } = require('./helpers/task-read-model');
 let addon = null;
@@ -177,11 +177,11 @@ run('独占写锁使刷新明确失败，解锁后重试且无部分发布', asy
   // SQLite file locks must be exercised across processes: independently linked
   // SQLite libraries in one process do not provide a valid lock-contention probe.
   const holder = spawn(process.execPath, ['-e', `
-    const D=require(process.argv[1]).CompatDatabase,db=new D(process.argv[2]);
+    const D=require(process.argv[1]).sqliteDriver.CompatDatabase,db=new D(process.argv[2]);
     db.exec('BEGIN EXCLUSIVE');process.stdout.write('locked');
     let done=false;function close(){if(done)return;done=true;clearTimeout(timer);db.exec('ROLLBACK');db.close();process.stdin.destroy();}
     const timer=setTimeout(close,2000);process.stdin.once('data',close);
-  `, require.resolve('../src/sqlite/driver'), file], { stdio: ['pipe', 'pipe', 'pipe'] });
+  `, require.resolve('../src/native/binding'), file], { stdio: ['pipe', 'pipe', 'pipe'] });
   const exited = new Promise(resolve => holder.once('exit', resolve));
   try {
     await new Promise((resolve, reject) => { holder.stdout.once('data', resolve); holder.once('error', reject); holder.once('exit', () => reject(new Error('lock_holder_exited'))); });
@@ -203,7 +203,7 @@ run('源文件被移走或原子替换时拒绝刷新，不继续使用旧文件
 });
 run('并发提交整批更新时每份读取快照只看到一个完整代次', async t => {
   const data = fixtures(300), { file, model, refresh } = await setup(t, data);
-  const Writer = require('../src/sqlite/driver').CompatDatabase, writer = new Writer(file);
+  const Writer = require('../src/native/binding').sqliteDriver.CompatDatabase, writer = new Writer(file);
   const put = writer.prepare('UPDATE shell_records SET body=? WHERE id=?');
   try { for (let generation = 1; generation <= 5; generation++) {
     const reading = refresh({ force: true });

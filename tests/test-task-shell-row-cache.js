@@ -98,7 +98,7 @@ test('容量判定读到的是当下的事实：别的连接改了 record 表，
   const file = path.join(dir, 'shell.sqlite');
   const readerStore = createTaskShellStore(file), writerStore = createTaskShellStore(file);
   t.after(() => { readerStore.close(); writerStore.close(); fs.rmSync(dir, { recursive: true, force: true }); });
-  const { createWorkspaceRegistry } = require('../src/workspace/registry');
+  const { createWorkspaceRegistry } = require('../src/native/binding').workspaceRegistry;
   const reader = createWorkspaceRegistry(readerStore, { residentLimit: 2 });
   const writer = createWorkspaceRegistry(writerStore, { residentLimit: 2 });
   const ws = writer.register({ ownerId: 's3', dirId: 'd1', path: '/wt/s3', branch: 'b3' });
@@ -112,15 +112,19 @@ test('容量判定读到的是当下的事实：别的连接改了 record 表，
 });
 
 test('热路径必须走缓存版（防止以后悄悄退回 store.list）', () => {
-  const runtime = fs.readFileSync(path.join(__dirname, '..', 'src', 'task-shell', 'runtime.js'), 'utf8');
+  const runtime = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'task_orchestration', 'runtime.rs'), 'utf8');
   const taskFirst = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'task_shell_ports', 'first.rs'), 'utf8');
-  const registry = fs.readFileSync(path.join(__dirname, '..', 'src', 'workspace', 'registry.js'), 'utf8');
+  const registry = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'workspace_registry.rs'), 'utf8');
   // 容量判定是逐条问的（一轮 Air 快照 251 次）：退回裸 list 就是每张卡片两遍整表
   // JSON.parse，线上实测 176ms。
-  assert.match(registry, /store\.cachedList\(prefix \+ kind\)/);
-  assert.doesNotMatch(registry, /const list = kind => store\.list\(/);
+  assert.match(registry, /store\.get\(c"cachedList"\)\?\.truthy\(\)\?/);
+  assert.doesNotMatch(registry, /call\(store, c"list",/);
   // listTasks 是 /api/air 每轮都要走的读投影入口。
-  assert.match(runtime, /listTasks: \(\) => store\.cachedList\('task'\)/);
+  const listTasks = runtime.match(/\("listTasks", 0, 0, \|s, _\| \{([\s\S]*?)\n\s*\}\),/);
+  assert.ok(listTasks, 'Rust exports the listTasks hot path');
+  assert.match(listTasks[1], /c"cachedList"/);
+  assert.match(listTasks[1], /text\(s, "task"\)\?/);
+  assert.doesNotMatch(listTasks[1], /c"list"|rows\(/);
   assert.match(taskFirst, /call\(store, c"cachedList", &\[text\(f, "task"\)\?\]\)/);
   assert.match(taskFirst, /call\(store, c"cachedEntries", &\[text\(f, "task-first:indexed"\)\?\]\)/);
   assert.doesNotMatch(taskFirst, /call\(store, c"list",/);
@@ -161,6 +165,20 @@ test('cachedById 与 cachedList 共用同一份解析结果，并随内容失效
 });
 
 test('taskAccess 逐卡取行走缓存，不再逐卡单行读 task', () => {
-  const actions = fs.readFileSync(path.join(__dirname, '..', 'src', 'task-shell', 'task-actions.js'), 'utf8');
-  assert.match(actions, /store\.cachedById\('task'\)\.get\(id\)/);
+  const { createTaskActions } = require('../src/native/binding').taskOrchestration.actions;
+  const task = { id: 'cached', taskFirst: true }, cached = new Map([[task.id, task]]);
+  let cachedReads = 0;
+  const actions = createTaskActions({
+    store: {
+      cachedById(kind) { assert.equal(kind, 'task'); cachedReads++; return cached; },
+      get() { assert.fail('a cached task access must not perform a single-row read'); },
+      rule(input) { return input.action === 'ownerPlan' ? null : input; },
+    },
+    getTask: () => null,
+    getRecord: () => assert.fail('this task has no session references'),
+    ports: {},
+  });
+  const result = actions.taskAccess({ id: task.id, taskFirst: false });
+  assert.equal(cachedReads, 1);
+  assert.equal(result.task.taskFirst, true, 'the cached row supplies access facts');
 });

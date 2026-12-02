@@ -11,11 +11,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { fixture } = require('./helpers/task-shell');
 const { fakeApp, mountHost } = require('./helpers/task-shell-host');
-const { createTaskOperations } = require('../src/task-shell/task-operations');
+const { createTaskOperations } = require('../src/native/binding').taskOrchestration.operations;
 const { createClient } = require('../public/task-shell-client');
 const { createOrchestrationRuntime } = require('../src/orchestration/host');
 const { createProductionQuestionHost } = require('../src/session-work');
-const { createQueuedTurnPreparation } = require('../src/chat/admission-progress');
+const { createQueuedTurnPreparation } = require('../src/native/binding').admissionProgress;
 
 test('真实发送接口在模型路由和工作区准备期间已经返回，重复请求只执行一次', async t => {
   let queue, releaseRouting, releaseWorkspace;

@@ -1,21 +1,10 @@
-// 键盘面板：按需弹出的底部面板（文字 + 修饰键 + 键位网格）。
-//
-// 常驻键盘条是画面被压缩的主因之一；改成「点侧栏键盘才出来」后，键盘只在真要
-// 打字时吃掉下半屏。
-//
-// **非模态**是这个面板最重要的属性：远控打字的真实循环是「看屏 → 点远端输入框
-// → 打字 → 再点另一个框」。早期版本用 showModalBottomSheet，遮罩会把画面压暗
-// 并吞掉所有点击（点一下只是关掉面板），等于每切一个输入框都要开关一次面板。
-// 现在面板只占底部那条，上面的画面照常可点，页面把舞台按面板高度等比缩小（而
-// 不是盖住），所以「点哪打哪」的坐标映射自动保持正确。
-//
-// 高度由页面给（[height] 口径见 remote_screen_screen.dart）：默认只有输入行 +
-// 修饰键两行，键位网格要点开才铺；打字时画面只让出必要的那点高度。
-// 收起后如果还有粘住的修饰键，屏幕底部留一条 32dp 的浮条，保证「⌘ 还按着」
-// 这件事一直看得见。
+// 输入法和电脑键盘各占一页。输入法沿用手机原生键盘，电脑键盘不叠加系统键盘。
+// 面板保持非模态，上方远端画面仍可点击；高度由页面统一让出。
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../i18n.dart';
+import '../services/remote_ime_controller.dart';
 import '../services/sticky_modifiers.dart';
 
 const Color _kSheetBg = Color(0xFF161b26);
@@ -24,17 +13,13 @@ const Color _kText = Color(0xFFdce6f1);
 const Color _kMuted = Color(0xFF8a9aab);
 const Color _kAccent = Color(0xFF2ba67a);
 
-/// 面板本体高度（不含系统键盘与底部安全区）。页面按这个值**让出**舞台高度，
-/// 所以它必须和 build 里的行高对得上：上下内边距 8 + 输入行约 40 + 间距 4 +
-/// 修饰键行 38 = 90。留一点余量：宁可面板里空几像素，也不要 RenderFlex 溢出。
-/// 网格展开时多出来的高度全给网格（Expanded 吃掉剩余空间）。
-double remoteKeyPanelHeight({required bool gridOpen}) => gridOpen ? 288 : 100;
+double remoteKeyPanelHeight({required bool computerKeyboard}) =>
+    computerKeyboard ? 288 : 52;
 
-class RemoteKeySheet extends StatelessWidget {
+class RemoteKeySheet extends StatefulWidget {
   const RemoteKeySheet({
     super.key,
-    required this.textController,
-    required this.onSend,
+    required this.ime,
     required this.sticky,
     required this.onSticky,
     required this.onSpec,
@@ -45,183 +30,230 @@ class RemoteKeySheet extends StatelessWidget {
     required this.remapLabel,
     required this.remapSpec,
     required this.onClose,
-    required this.gridOpen,
-    required this.onToggleGrid,
+    required this.computerKeyboard,
+    required this.onMode,
     this.onPaste,
     this.bottomInset = 0,
   });
 
-  final TextEditingController textController;
-  final VoidCallback onSend;
+  final RemoteImeController ime;
   final StickyModifiers sticky;
-  final void Function(StickyModifierKey chip) onSticky;
-
-  /// 点一下发一次和弦。
-  final void Function(String spec) onSpec;
-
-  /// 按住连发（退格 / 方向键）：按下立即一发，之后由页面计时器续发。
-  final void Function(String spec) onRepeatStart;
+  final ValueChanged<StickyModifierKey> onSticky;
+  final ValueChanged<String> onSpec, onRepeatStart;
   final VoidCallback onRepeatStop;
-
-  /// `[label, spec]` 全表；网格里直接铺开，不再有「更多」二级折叠。
   final List<List<String>> specs;
   final Set<String> repeatSpecs;
-  final String Function(String label) remapLabel;
-  final String Function(String spec) remapSpec;
+  final String Function(String) remapLabel, remapSpec;
   final VoidCallback onClose;
-
-  /// 键位网格展开中：收起时只留输入行 + 修饰键，画面少让出 170dp。
-  final bool gridOpen;
-  final VoidCallback onToggleGrid;
-
-  /// 「粘贴到远端」：粘贴几乎总发生在打字的上下文里，所以入口放在输入框旁边，
-  /// 而不是只藏在「更多」面板的剪贴板一节里。
+  final bool computerKeyboard;
+  final ValueChanged<bool> onMode;
   final VoidCallback? onPaste;
-
-  /// 系统键盘高度 + 底部安全区（由页面算好传进来）。
   final double bottomInset;
+
+  @override
+  State<RemoteKeySheet> createState() => _RemoteKeySheetState();
+}
+
+class _RemoteKeySheetState extends State<RemoteKeySheet> {
+  final FocusNode _imeFocus = FocusNode();
+  int? _repeatPointer;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncFocus();
+  }
+
+  @override
+  void didUpdateWidget(RemoteKeySheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.computerKeyboard != widget.computerKeyboard) _syncFocus();
+  }
+
+  void _syncFocus() {
+    if (widget.computerKeyboard || !widget.ime.enabled) {
+      _imeFocus.unfocus();
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !widget.computerKeyboard && widget.ime.enabled) {
+          _imeFocus.requestFocus();
+          SystemChannels.textInput.invokeMethod<void>('TextInput.show');
+        }
+      });
+    }
+  }
+
+  void _selectMode(bool computer) {
+    if (computer) {
+      // 先停止接收，再清除焦点，避免系统收键盘时补交未确认的候选。
+      widget.ime.enabled = false;
+      _imeFocus.unfocus();
+    }
+    _repeatPointer = null;
+    widget.onRepeatStop();
+    widget.onMode(computer);
+    if (!computer) _syncFocus();
+  }
+
+  @override
+  void dispose() {
+    _imeFocus.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
-      child: Container(
+      padding: EdgeInsets.only(bottom: widget.bottomInset),
+      child: DecoratedBox(
         decoration: const BoxDecoration(
           color: _kSheetBg,
           border: Border(top: BorderSide(color: _kLine)),
           borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
         ),
-        padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // 第一行：打字 + 粘贴 + 发送 + 网格开关 + 收起。标题行被并进来了 ——
-            // 面板每多一行 chrome，画面就少一行，而这里的每一像素都是远端画面。
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    key: const ValueKey('rs-key-text'),
-                    controller: textController,
-                    autofocus: true,
-                    style: const TextStyle(color: _kText, fontSize: 13),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      hintText: t('rsTypePlaceholder'),
-                      hintStyle: const TextStyle(
-                        color: _kMuted,
-                        fontSize: 12.5,
-                      ),
-                      filled: true,
-                      fillColor: const Color(0xFF10141c),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(6),
-                        borderSide: const BorderSide(color: _kLine),
-                      ),
-                    ),
-                    onSubmitted: (_) => onSend(),
-                  ),
-                ),
-                if (onPaste != null) ...[
-                  const SizedBox(width: 6),
-                  OutlinedButton(
-                    key: const ValueKey('rs-key-paste'),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: _kText,
-                      side: const BorderSide(color: _kLine),
-                      backgroundColor: const Color(0xFF10141c),
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      minimumSize: const Size(0, 36),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    onPressed: onPaste,
-                    child: Text(
-                      t('rsKeyPaste'),
-                      style: const TextStyle(fontSize: 12.5),
-                    ),
-                  ),
-                ],
-                const SizedBox(width: 6),
-                FilledButton(
-                  key: const ValueKey('rs-key-send'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xFF1267b5),
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    minimumSize: const Size(0, 36),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  onPressed: onSend,
-                  child: Text(
-                    t('rsSend'),
-                    style: const TextStyle(fontSize: 12.5),
-                  ),
-                ),
-                IconButton(
-                  key: const ValueKey('rs-key-grid'),
-                  onPressed: onToggleGrid,
-                  visualDensity: VisualDensity.compact,
-                  color: gridOpen ? _kAccent : _kMuted,
-                  tooltip: gridOpen ? t('rsKeyGridHide') : t('rsKeyGridShow'),
-                  icon: Icon(
-                    gridOpen
-                        ? Icons.keyboard_arrow_down_rounded
-                        : Icons.keyboard_arrow_up_rounded,
-                    size: 20,
-                  ),
-                ),
-                IconButton(
-                  key: const ValueKey('rs-key-close'),
-                  onPressed: onClose,
-                  visualDensity: VisualDensity.compact,
-                  color: _kMuted,
-                  tooltip: t('rsCollapse'),
-                  icon: const Icon(Icons.close_rounded, size: 18),
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            // 第二行：修饰键 + 常用键位。网格收起时常用键跟着横排一行（旧键盘条
-            // 的位置），真要找 F 键或 Home/End 才点开网格。
-            SizedBox(
-              height: 38,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
+        child: LayoutBuilder(
+          builder: (context, constraints) => Column(
+            children: [
+              SizedBox(
+                height: 52,
                 child: Row(
                   children: [
-                    for (final chip in StickyModifiers.definitions) _mod(chip),
-                    if (!gridOpen)
-                      for (final spec in specs.take(_inlineKeys))
-                        Padding(
-                          padding: const EdgeInsets.only(left: 4),
-                          child: _specChip(spec),
-                        ),
+                    Expanded(
+                      child: _tab('rs-ime-tab', t('rsInputMethod'), false),
+                    ),
+                    Expanded(
+                      child: _tab(
+                        'rs-computer-tab',
+                        t('rsComputerKeyboard'),
+                        true,
+                      ),
+                    ),
+                    if (widget.onPaste != null)
+                      IconButton(
+                        key: const ValueKey('rs-key-paste'),
+                        tooltip: t('rsKeyPaste'),
+                        onPressed: widget.onPaste,
+                        icon: const Icon(Icons.content_paste_rounded, size: 19),
+                        color: _kMuted,
+                      ),
+                    IconButton(
+                      key: const ValueKey('rs-key-close'),
+                      tooltip: t('rsCollapse'),
+                      onPressed: () {
+                        widget.ime.enabled = false;
+                        widget.onRepeatStop();
+                        _imeFocus.unfocus();
+                        widget.onClose();
+                      },
+                      icon: const Icon(Icons.cancel_rounded),
+                      color: _kMuted,
+                    ),
                   ],
                 ),
               ),
-            ),
-            if (gridOpen) ...[
-              const SizedBox(height: 4),
-              Expanded(
-                child: SingleChildScrollView(
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [for (final spec in specs) _specChip(spec)],
+              if (!widget.computerKeyboard)
+                // 保持原生输入连接但不放置第二个可见编辑框。中文预编辑由系统候选栏显示。
+                SizedBox(
+                  height: 0,
+                  child: OverflowBox(
+                    alignment: Alignment.topLeft,
+                    maxHeight: 1,
+                    minHeight: 1,
+                    child: Opacity(
+                      opacity: 0,
+                      child: ExcludeSemantics(
+                        child: IgnorePointer(
+                          child: TextField(
+                            key: const ValueKey('rs-ime-input'),
+                            controller: widget.ime,
+                            focusNode: _imeFocus,
+                            keyboardType: TextInputType.multiline,
+                            textInputAction: TextInputAction.newline,
+                            maxLines: null,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            smartDashesType: SmartDashesType.disabled,
+                            smartQuotesType: SmartQuotesType.disabled,
+                            enableInteractiveSelection: false,
+                            showCursor: false,
+                            onTapOutside: (_) {},
+                            onEditingComplete: () {},
+                            decoration: null,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
-              ),
+              if (widget.computerKeyboard && constraints.maxHeight >= 100) ...[
+                SizedBox(
+                  height: 48,
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    child: Row(
+                      children: [
+                        for (final chip in StickyModifiers.definitions)
+                          _mod(chip),
+                      ],
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
+                    child: Align(
+                      alignment: Alignment.topLeft,
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          for (final spec in widget.specs) _specChip(spec),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );
   }
 
-  /// 网格收起时内联显示的键位数量（回车 / 退格 / Tab / Esc / 方向键这一段）。
-  static const int _inlineKeys = 8;
+  Widget _tab(String key, String label, bool computer) {
+    final selected = widget.computerKeyboard == computer;
+    return Semantics(
+      selected: selected,
+      child: TextButton(
+        key: ValueKey(key),
+        onPressed: () => _selectMode(computer),
+        style: TextButton.styleFrom(
+          foregroundColor: selected ? _kAccent : _kText,
+        ),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 5),
+          decoration: BoxDecoration(
+            border: Border(
+              bottom: BorderSide(
+                color: selected ? _kAccent : Colors.transparent,
+                width: 2,
+              ),
+            ),
+          ),
+          child: Text(
+            label,
+            maxLines: 1,
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget _mod(StickyModifierKey chip) {
-    final state = sticky.stateOf(chip.id);
+    final state = widget.sticky.stateOf(chip.id);
     final lit = state != StickyModifierState.off;
     return Padding(
       padding: const EdgeInsets.only(right: 4),
@@ -237,9 +269,9 @@ class RemoteKeySheet extends StatelessWidget {
               : const Color(0xFF10141c),
           side: BorderSide(color: lit ? _kAccent : _kLine),
           padding: const EdgeInsets.symmetric(horizontal: 10),
-          minimumSize: const Size(0, 34),
+          minimumSize: const Size(44, 40),
         ),
-        onPressed: () => onSticky(chip),
+        onPressed: () => widget.onSticky(chip),
         child: Text(
           chip.label,
           style: TextStyle(
@@ -254,16 +286,34 @@ class RemoteKeySheet extends StatelessWidget {
   }
 
   Widget _specChip(List<String> spec) {
-    final label = remapLabel(spec[0]);
-    final normalized = remapSpec(spec[1]);
-    final button = _key(label, () => onSpec(normalized));
-    if (!repeatSpecs.contains(normalized)) return button;
-    return Listener(
-      onPointerDown: (_) => onRepeatStart(normalized),
-      onPointerUp: (_) => onRepeatStop(),
-      onPointerCancel: (_) => onRepeatStop(),
-      child: button,
+    final label = widget.remapLabel(spec[0]);
+    final normalized = widget.remapSpec(spec[1]);
+    if (!widget.repeatSpecs.contains(normalized)) {
+      return _key(label, () => widget.onSpec(normalized));
+    }
+    return Semantics(
+      button: true,
+      label: label,
+      onTap: () => widget.onSpec(normalized),
+      child: Listener(
+        key: ValueKey('rs-repeat-$normalized'),
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: (event) {
+          if (_repeatPointer != null) return;
+          _repeatPointer = event.pointer;
+          widget.onRepeatStart(normalized);
+        },
+        onPointerUp: (event) => _endRepeat(event.pointer),
+        onPointerCancel: (event) => _endRepeat(event.pointer),
+        child: ExcludeSemantics(child: _key(label, () {})),
+      ),
     );
+  }
+
+  void _endRepeat(int pointer) {
+    if (_repeatPointer != pointer) return;
+    _repeatPointer = null;
+    widget.onRepeatStop();
   }
 
   Widget _key(String label, VoidCallback onTap) {
@@ -273,7 +323,7 @@ class RemoteKeySheet extends StatelessWidget {
         side: const BorderSide(color: _kLine),
         backgroundColor: const Color(0xFF10141c),
         padding: const EdgeInsets.symmetric(horizontal: 12),
-        minimumSize: const Size(44, 34),
+        minimumSize: const Size(44, 40),
       ),
       onPressed: onTap,
       child: Text(label, style: const TextStyle(fontSize: 12.5)),

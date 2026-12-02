@@ -3,7 +3,7 @@
 const path = require('node:path'), os = require('node:os');
 const { Worker, parentPort, workerData, isMainThread } = require('node:worker_threads');
 const { createAirReadIndex } = require('../../tests/helpers/legacy-air-read-index');
-const { databaseConstructor } = require('../../src/sqlite/driver');
+const { databaseConstructor } = require('../../src/native/binding').sqliteDriver;
 const { IncrementalModel } = require('./node-model');
 const { project } = require('./fixtures');
 

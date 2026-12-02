@@ -23,7 +23,7 @@ test('X1 executes in B, classifies to C despite partial failure, then continues 
   assert.equal(f.runtime.view(f.a.id).currentTaskId, 'tsk_listing');
   assert.equal(f.creations.length, 0, 'execution is created lazily after attribution');
   assert.deepEqual((await f.runtime.detail(f.a.id, 'tsk_listing')).messages.map(m => m.id), ['u', 'a']);
-  const restarted = require('../src/task-shell/runtime').createTaskShellRuntime(f.ports);
+  const restarted = require('../src/native/binding').taskOrchestration.runtime.createTaskShellRuntime(f.ports);
   f.statuses.set('a', { busy: false });
   const continued = await restarted.send(f.a.id, { text: '继续', clientMsgId: 'continue' });
   assert.equal(continued.taskId, 'tsk_listing');

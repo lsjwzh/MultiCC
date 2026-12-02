@@ -10,8 +10,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { fixture } = require('./helpers/task-shell');
-const { createTaskOperations } = require('../src/task-shell/task-operations');
-const { createAttributionDecisions } = require('../src/task-shell/attribution-decisions');
+const { createTaskOperations } = require('../src/native/binding').taskOrchestration.operations;
+const { createAttributionDecisions } = require('../src/native/binding').taskOrchestration.decisions;
 const {
   buildTaskAttributionSystemPrompt,
   parseTaskAttribution,

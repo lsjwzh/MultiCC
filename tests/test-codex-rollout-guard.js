@@ -10,7 +10,7 @@ const {
   DEFAULT_MAX_ROLLOUT_BYTES,
   DEFAULT_ARCHIVE_TTL_DAYS,
   ARCHIVE_DIRNAME,
-} = require('../src/chat/codex-rollout-guard');
+} = require('../src/native/binding').codexRolloutGuard;
 const { createCodexSessionHomeRuntime } = require('../src/native/binding').codexSessionHome;
 
 // The guard protects `codex exec resume` from oversized rollouts (observed:

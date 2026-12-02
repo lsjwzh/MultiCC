@@ -22,7 +22,7 @@ const { createSearchIndex, SCHEMA_VERSION } = require('../src/native/binding').s
 const { createSearchRuntime } = require('../src/native/binding').searchRuntime;
 const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
 const { createTaskSearchRoutes } = require('../src/native/binding').taskSearchRoutes;
-const { databaseConstructor } = require('../src/sqlite/driver');
+const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
 
 const logger = { warn() {}, log() {} };
 

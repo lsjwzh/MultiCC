@@ -11,7 +11,7 @@ const assert = require('node:assert/strict');
 
 const { DEFAULT_LIMIT, createResidentPool, selectEvictions } = require('../src/native/binding').residentPool;
 const { createResidentPoolComposition } = require('../src/native/binding').residentPool;
-const { createStreamRouter } = require('../src/chat/stream-router');
+const { createStreamRouter } = require("../src/native/binding").streamRouter;
 
 // Only the ORDER of lastUsedAt matters to the policy, so the tests use one base
 // and express age as an offset from it.

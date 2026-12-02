@@ -749,7 +749,7 @@ function createChatHistoryRuntime(rawDeps) {
         if (persisted.cli === 'opencode') {
           if (!opencodeContextReader) {
             opencodeContextReader = deps.opencodeContextReader
-              || require('../chat/opencode-context').createOpencodeContextReader({
+              || require('./frozen-batch33/opencode-context').createOpencodeContextReader({
                 logger: deps.logger,
               });
           }

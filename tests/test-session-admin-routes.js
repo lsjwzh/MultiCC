@@ -21,7 +21,7 @@ const {
   latestStringAssistant,
   createSessionAdminRuntime,
 } = require('../src/native/binding').sessionAdmin;
-const { HOST_PATH } = require('../src/routes/session-admin-host');
+const { HOST_PATH } = require("../src/native/binding").sessionAdminRoute;
 
 function createFakeApp() {
   const routes = new Map();
@@ -496,7 +496,7 @@ test('server delegates to the runtime and the module registers no public route',
   const root = path.join(__dirname, '..');
   const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
   const moduleSource = fs.readFileSync(path.join(root, 'native', 'addon', 'src', 'session_admin_host.rs'), 'utf8');
-  const hostSource = fs.readFileSync(path.join(root, 'src', 'routes', 'session-admin-host.js'), 'utf8');
+  const hostSource = fs.readFileSync(path.join(root, 'native', 'addon', 'src', 'session_admin_route.rs'), 'utf8');
   assert.match(server, /const sessionAdmin = createSessionAdminRuntime\(\{/);
   assert.match(server, /sessionAdmin\.mountRoutes\(app, \{ unattendedApp: orchestrationHost\.app \}\);/);
   assert.doesNotMatch(server, /const sessionQuery = createSessionQueryService/);
@@ -510,15 +510,18 @@ test('server delegates to the runtime and the module registers no public route',
     const registration = `app.${method}('${route}'`;
     assert.equal(moduleSource.includes(registration), false, `${route} is not registered in Node`);
   }
-  assert.match(hostSource, /app\.post\(HOST_PATH/);
+  assert.match(hostSource, /c"post"/);
   assert.match(hostSource, /unknown host operation/);
-  assert.match(hostSource, /if \(!isLocal\(req\)\) return res\.status\(404\)\.json\(\{ error: 'not found' \}\)/);
+  assert.match(hostSource, /error\(a\[1\], 404, "not found", false\)/);
 });
 
 // Batch-28 in-process differential: the frozen factory is independent of the
 // native owner; keep this in the existing registered npm test entry.
 test('native runtime matches the frozen synchronous factory and live ports', async () => {
-  const legacyCreate = require('./helpers/legacy-session-admin-runtime').createSessionAdminRuntime;
+  const legacyCreate = require('./helpers/frozen-runtime-batch35-tasks/load').createLoader({
+    'src/routes/task-goal.js': require('./helpers/frozen-batch35-chat/load.cjs')()('src/routes/task-goal.js'),
+    'src/routes/session-admin-host.js': require('./helpers/frozen-batch35-chat/load.cjs')()('src/routes/session-admin-host.js'),
+  })('tests/helpers/legacy-session-admin-runtime.js').createSessionAdminRuntime;
   const fixture = createFixture();
   const native = fixture.runtime;
   const legacy = legacyCreate(fixture.deps);

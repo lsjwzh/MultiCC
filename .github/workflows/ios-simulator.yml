@@ -1,0 +1,104 @@
+name: iOS 模拟器试用包
+
+# Appetize 接受模拟器 .app 压缩包，不接受 App Store 的 .ipa。
+# 专用分支可直接构建，避免为了试用而改动默认分支或发布到 App Store。
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'multicc/ios-simulator/**'
+    paths:
+      - 'app/**'
+      - '.github/workflows/ios-simulator.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-simulator-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '16.4'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.32.2'
+          cache: true
+      - name: 设置产物目录
+        run: echo "SIMULATOR_OUTPUT=$RUNNER_TEMP/ios-simulator" >> "$GITHUB_ENV"
+      - name: 构建并检查模拟器包
+        run: bash app/scripts/build-ios-simulator.sh "$SIMULATOR_OUTPUT"
+
+      - name: 选择可用的 iPhone 模拟器
+        id: simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/simulators.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          devices = json.loads((Path(os.environ['RUNNER_TEMP']) / 'simulators.json').read_text())
+          candidates = [
+              (runtime, device) for runtime, entries in devices['devices'].items()
+              if runtime.endswith('.iOS-18-5')
+              for device in entries
+              if device.get('isAvailable') and device['name'].startswith('iPhone')
+          ]
+          if not candidates:
+              raise SystemExit('云端没有可用的 iOS 18.5 iPhone 模拟器运行时')
+          runtime, device = sorted(candidates, key=lambda item: (item[1]['name'] != 'iPhone 16', item[1]['name']))[0]
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f"udid={device['udid']}\n")
+              output.write(f"state={device['state']}\n")
+          Path(os.environ['SIMULATOR_OUTPUT'], 'simulator.json').write_text(
+              json.dumps({'runtime': runtime, 'device': device}, ensure_ascii=False, indent=2) + '\n'
+          )
+          print(f"模拟器：{device['name']} / {runtime}")
+          PY
+
+      - name: 安装、启动并保存首屏
+        shell: bash
+        env:
+          SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
+          SIMULATOR_STATE: ${{ steps.simulator.outputs.state }}
+        run: |
+          set -euo pipefail
+          if [ "$SIMULATOR_STATE" != 'Booted' ]; then
+            xcrun simctl boot "$SIMULATOR_UDID"
+          fi
+          xcrun simctl bootstatus "$SIMULATOR_UDID" -b
+          xcrun simctl install "$SIMULATOR_UDID" app/build/ios/iphonesimulator/Runner.app
+          xcrun simctl launch --terminate-running-process "$SIMULATOR_UDID" com.multicc.multiccApp \
+            | tee "$SIMULATOR_OUTPUT/launch.txt"
+          app_pid=$(awk '/com.multicc.multiccApp: [0-9]+/ {print $NF}' "$SIMULATOR_OUTPUT/launch.txt")
+          test -n "$app_pid"
+          sleep 15
+          kill -0 "$app_pid"
+          xcrun simctl io "$SIMULATOR_UDID" screenshot "$SIMULATOR_OUTPUT/first-launch.png"
+          echo 'App 进程启动后仍在运行；首屏截图已保存。远控连接、输入法与手势仍需交互验证。' \
+            > "$SIMULATOR_OUTPUT/smoke-result.txt"
+
+      - name: 保存试用包与运行证据
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator-${{ github.sha }}
+          path: ${{ runner.temp }}/ios-simulator/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 关闭模拟器
+        if: ${{ always() && steps.simulator.outputs.udid != '' }}
+        env:
+          SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
+        run: xcrun simctl shutdown "$SIMULATOR_UDID"

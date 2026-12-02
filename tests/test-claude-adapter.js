@@ -449,8 +449,8 @@ test('Rust startup cleanup matches frozen bytes and completes before the SDK chi
     assert.equal(ticked, true, 'file work yields the host event loop');
     assert.deepEqual(fs.readFileSync(files[1]), fs.readFileSync(files[0]), `bytes ${i}`);
   }
-  const source = fs.readFileSync(path.join(__dirname, '../src/chat/claude-sdk-stream.js'), 'utf8');
-  assert.match(source, /await cfg\.beforeSpawn\?\./, 'SDK startup waits for the asynchronous preparation port');
+  const source = fs.readFileSync(path.join(__dirname, '../native/addon/src/claude_sdk_stream/lifecycle.rs'), 'utf8');
+  assert.match(source, /c"beforeSpawn"/, 'SDK startup waits for the asynchronous preparation port');
   const backend = fs.readFileSync(path.join(__dirname, '../native/addon/src/turn_engine/streaming/backend.rs'), 'utf8');
   assert.match(backend, /st\.callback\("invalidate", 1,[\s\S]{0,140}call\(cleaned, c"then", &\[cb\]\)/,
     '异步清理完成后才使旧准备失效，并将该 Promise 返回给 SDK');

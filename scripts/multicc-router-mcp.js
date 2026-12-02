@@ -384,7 +384,7 @@ const TOOLS = [
   {
     name: 'wait_for_external_result',
     title: 'Wait for external result',
-    description: 'Register durable callback or delay wake-up. Callback URL returned once on creation.',
+    description: '登记需要本会话接手的回调或延时提醒。保存返回的 wait_id，若结果已从其他途径处理，用 cancel_external_wait 撤回未领取的提醒。回调地址只在创建时返回一次。',
     inputSchema: EXTERNAL_WAIT_SCHEMA,
     annotations: {
       readOnlyHint: false,
@@ -408,7 +408,7 @@ const TOOLS = [
   {
     name: 'cancel_external_wait',
     title: 'Cancel external wait',
-    description: 'Cancel a pending external wait created by this session.',
+    description: '按 wait_id 取消本会话通过 wait_for_external_result 登记的等待；已触发但尚未领取的提醒也可撤回。',
     inputSchema: EXTERNAL_WAIT_ID_SCHEMA,
     annotations: {
       readOnlyHint: false,
@@ -420,7 +420,7 @@ const TOOLS = [
   {
     name: 'detached_result',
     title: '读取或确认后台作业结果',
-    description: '读取本会话 run-detached 作业的状态、最终结果和 result_version。处理完结果后，再用同一 operation_id 和 acknowledge_version 确认收件，撤回仍在排队的通知。只查询不会撤回通知；leased 表示投递已开始。',
+    description: '读取本会话 run-detached 作业的状态、最终结果和 result_version。处理完结果后，再用同一 operation_id 和 acknowledge_version 确认收件，撤回仍在排队的通知。此确认也撤回绑定到该作业的未领取轮询。独立登记的脚本提醒需按等待编号另行撤回。只查询会保留通知，leased 表示投递已开始。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

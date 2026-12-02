@@ -20,6 +20,19 @@ const { synchronizeCodexProfileRoute } = require('../src/native/binding');
 const { getNative } = require('../src/native/binding');
 const { recordsOf } = require('./helpers/session-records');
 
+// Keep the old executor independent: only the already-native switch operations
+// are shared. The frozen host and tools never load the replacement host API.
+function frozenSwitchRuntime(options) {
+  const binding = require('../src/native/binding');
+  return getNative().cliSwitchPortsApi({
+    native: getNative(), capability: binding.cliCapability,
+    installSpecs: binding.cliTools.OFFICIAL_INSTALL_SPECS,
+    mountHost: require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch34/cli-switch-host')).createSwitchHost,
+    handoffId: () => 'handoff_fixed',
+    appendNotice(options, id, message) { options.appendMessage(id, message); },
+  }).createCliSwitchRuntime(options);
+}
+
 function createResponse() {
   return {
     statusCode: 200,
@@ -55,7 +68,7 @@ function createHarness(overrides = {}) {
       if (overrides.settleError) throw overrides.settleError;
     },
   };
-  const runtime = createCliSwitchRuntime({
+  const runtime = (overrides.createRuntime || createCliSwitchRuntime)({
     records,
     chatSessions,
     sessionPersistence: overrides.sessionPersistence || {
@@ -324,10 +337,12 @@ test('Git snapshot is bounded and failure falls back to the persisted branch', a
   assert.deepEqual(await harness.runtime.cliSwitchGitSnapshot(harness.session), {
     branch: 'multicc/s1', head: 'abc123', changes: ['M file.js'],
   });
-  harness = createHarness({ gitWorktreeSnapshot: async () => { throw new Error('/secret/path'); } });
-  assert.deepEqual(await harness.runtime.cliSwitchGitSnapshot(harness.session), {
-    branch: 'multicc/s1', head: null, changes: [],
-  });
+  for (const readSnapshot of [async () => { throw new Error('/secret/path'); }, async () => null]) {
+    harness = createHarness({ gitWorktreeSnapshot: readSnapshot });
+    assert.deepEqual(await harness.runtime.cliSwitchGitSnapshot(harness.session), {
+      branch: 'multicc/s1', head: null, changes: [],
+    });
+  }
 });
 
 test('route validation preserves missing, system, terminal and unsupported responses', async () => {
@@ -1617,7 +1632,7 @@ test('an unreadable automatic handoff reservation defers instead of assuming the
 });
 
 function reservedRuntimeHarness() {
-  const { createAutoProviderRuntime } = require('../src/chat/auto-provider-runtime');
+  const { createAutoProviderRuntime } = require('../src/native/binding').autoProviderRuntime;
   const catalog = [
     { id: 'claude-provider', name: 'Claude', appType: 'claude', apiFormat: 'anthropic', compatibleClis: ['claude'] },
     { id: 'codex-line', name: 'Codex', appType: 'codex', apiFormat: 'openai_responses', compatibleClis: ['codex'] },
@@ -2270,7 +2285,7 @@ test('codex install job declares non-interactive env; npm lanes are untouched', 
 });
 
 test('homebrew owner detection follows the real path and refuses unsafe names', () => {
-  const { homebrewOwnerOf, takeoverCommand } = require('../src/cli/tools-host').homebrewTakeover;
+  const { homebrewOwnerOf, takeoverCommand } = require('../src/native/binding').cliTools.homebrewTakeover;
   const links = {
     '/opt/homebrew/bin/gemini': '/opt/homebrew/Cellar/gemini-cli/0.29.5/bin/gemini',
     '/opt/homebrew/bin/codex': '/opt/homebrew/Caskroom/codex/0.40.0/codex-aarch64-apple-darwin',
@@ -2300,7 +2315,7 @@ test('homebrew owner detection follows the real path and refuses unsafe names', 
 });
 
 test('homebrew takeover keeps the runtime protected even behind an unrelated formula', () => {
-  const { homebrewOwnerOf } = require('../src/cli/tools-host').homebrewTakeover;
+  const { homebrewOwnerOf } = require('../src/native/binding').cliTools.homebrewTakeover;
   assert.equal(homebrewOwnerOf('/opt/homebrew/bin/node', {
     realpath: () => '/opt/homebrew/Cellar/custom-cli/1/bin/node',
   }), null);
@@ -2312,7 +2327,7 @@ test('homebrew takeover keeps the runtime protected even behind an unrelated for
 });
 
 test('homebrew command bridging preserves UTF-16 and leaves unsupported commands untouched', () => {
-  const { takeoverCommand, isNpmGlobalInstall } = require('../src/cli/tools-host').homebrewTakeover;
+  const { takeoverCommand, isNpmGlobalInstall } = require('../src/native/binding').cliTools.homebrewTakeover;
   const owner = { kind: 'formula', name: 'cli' };
   const command = '\ufeffnpm\tinstall -g cli \ud800';
   assert.equal(takeoverCommand(owner, command), `brew uninstall --formula cli && ${command}`);
@@ -2510,7 +2525,7 @@ test('线路准备与冻结入口保留返回值、输入展开顺序和失败�
 });
 
 test('Homebrew 归属与接管命令保留冻结版的路径和对象语义', () => {
-  const current = require('../src/cli/tools-host').homebrewTakeover;
+  const current = require('../src/native/binding').cliTools.homebrewTakeover;
   const previous = require('./helpers/frozen-file-batch8/homebrew-takeover');
   for (const cmd of ['', 'not-in-test-path', './bin/tool', '/opt/homebrew/bin/tool']) {
     for (const target of ['', '/opt/homebrew/Cellar/tool/1/bin/tool', '/tmp/tool']) {
@@ -2522,4 +2537,317 @@ test('Homebrew 归属与接管命令保留冻结版的路径和对象语义', ()
     const owner = { kind: 'formula', name: 'tool' };
     assert.equal(current.takeoverCommand(owner, command), previous.takeoverCommand(owner, command));
   }
+});
+
+test('CLI tools Rust 宿主与独立冻结版保持挂载、缓存、互斥和回滚语义', async t => {
+  const current = require('../src/native/binding').cliTools;
+  const frozen = require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch34/tools-host'));
+  assert.deepEqual(current.OFFICIAL_INSTALL_SPECS, frozen.OFFICIAL_INSTALL_SPECS);
+  assert.ok(Object.isFrozen(current.OFFICIAL_INSTALL_SPECS));
+  for (const spec of Object.values(current.OFFICIAL_INSTALL_SPECS)) assert.ok(Object.isFrozen(spec));
+  async function trace(api) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-tools-b34-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const envFile = path.join(dir, '.env');
+    const original = 'OTHER=1\r\nCODEX_CMD=/fixture/codex\r\nCODEX_CMD=/second\r\n';
+    fs.writeFileSync(envFile, original);
+    const env = { CODEX_CMD: '/fixture/codex' };
+    const effects = [], routes = new Map(), jobs = [], children = [];
+    let releaseProxy, proxyFails = false, spawnFails = false;
+    const apiHost = api.createCliToolsHost({
+      supportedClis: ['claude', 'codex', 'codex-exp'],
+      records: { values: () => [null, { id: 's', cli: 'codex' }] },
+      chatSessions: new Map([['s', {}]]),
+      hasLiveBackgroundTasks: () => { throw new Error('must short circuit'); },
+      clock: () => 1000, envFile, env,
+      cliCommands: { claude: '/fixture/claude', codex: '/fixture/codex', 'codex-exp': '/fixture/codex' },
+      cliAvailabilitySummary: () => ({ codex: { available: true }, claude: { available: true } }),
+      refreshCliEnvironment: async opts => { effects.push(['refresh', opts || null]); },
+      homebrewOwnerOf: () => null,
+      bundledClaudeCodeVersion: null,
+      execFileVersion(cmd, args, opts, done) {
+        effects.push(['probe', cmd, args, opts.maxBuffer]);
+        done(null, 'fixture 1.0.0', '');
+        done(null, 'fixture 9.0.0', ''); // A duplicate callback cannot change the cache.
+      },
+      fetchLatestVersionWithSource: async pkg => ({ version: '2.0.0', registry: 'fixture' }),
+      getChildProxyEnv: value => {
+        effects.push(['proxy']);
+        if (proxyFails) throw new Error('proxy failure');
+        return new Promise(resolve => { releaseProxy = () => resolve({ ...value, FIXTURE_PROXY: 'yes' }); });
+      },
+      spawnProcess(cmd, args, opts) {
+        effects.push(['spawn', cmd, args, opts.env.FIXTURE_PROXY]);
+        if (spawnFails) throw new Error('spawn failure');
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+        child.kill = signal => effects.push(['kill', signal]);
+        children.push(child); return child;
+      },
+    });
+    assert.ok(Object.isFrozen(apiHost));
+    const mountResult = apiHost.mountRoutes({
+      get: (url, handler) => routes.set(`GET ${url}`, handler),
+      post: (url, handler) => routes.set(`POST ${url}`, handler),
+    }, handler => handler);
+    assert.equal(mountResult, undefined);
+    async function invoke(key, params = {}, query = {}) {
+      const res = createResponse();
+      const pending = routes.get(key)({ params, query }, res);
+      assert.ok(pending instanceof Promise, key);
+      await pending;
+      if (res.body.jobId && !jobs.includes(res.body.jobId)) jobs.push(res.body.jobId);
+      return { status: res.statusCode, body: res.body };
+    }
+    const out = [Array.from(routes.keys())];
+    out.push(await invoke('GET /api/cli/install-specs'));
+    out.push(await invoke('GET /api/cli/versions'));
+    out.push(await invoke('GET /api/cli/versions'));
+    out.push(await invoke('GET /api/cli/versions', {}, { refresh: '1' }));
+    out.push(await invoke('POST /api/cli/:cli/install', { cli: 'unknown' }));
+    out.push(await invoke('GET /api/cli/install-status/:jobId', { jobId: 'missing' }));
+    const pending = invoke('POST /api/cli/:cli/upgrade', { cli: 'codex' });
+    assert.equal(children.length, 0);
+    // The lock must exist before the first await, including sibling lanes.
+    out.push(await invoke('POST /api/cli/:cli/upgrade', { cli: 'codex-exp' }));
+    releaseProxy(); out.push(await pending);
+    children[0].stdout.emit('data', '汉😀\ud800');
+    children[0].stderr.emit('data', 'stderr');
+    children[0].emit('error', new Error('child failure'));
+    children[0].emit('exit', 0, null); // Late success cannot overwrite failure.
+    out.push(await invoke('GET /api/cli/install-status/:jobId', { jobId: jobs[0] }));
+    proxyFails = true;
+    out.push(await invoke('POST /api/cli/:cli/upgrade', { cli: 'codex' }));
+    out.push(await invoke('GET /api/cli/install-status/:jobId', { jobId: jobs[1] }));
+    proxyFails = false; spawnFails = true;
+    const failedSpawn = invoke('POST /api/cli/:cli/upgrade', { cli: 'codex' });
+    releaseProxy(); out.push(await failedSpawn);
+    out.push(await invoke('GET /api/cli/install-status/:jobId', { jobId: jobs[2] }));
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => { if (to === envFile) throw new Error('rename failure'); return rename(from, to); };
+    try { out.push(await invoke('POST /api/cli/:cli/unpin', { cli: 'codex' })); }
+    finally { fs.renameSync = rename; }
+    assert.equal(fs.readFileSync(envFile, 'utf8'), original);
+    assert.equal(env.CODEX_CMD, '/fixture/codex');
+    assert.deepEqual(fs.readdirSync(dir), ['.env']);
+    out.push(await invoke('POST /api/cli/:cli/unpin', { cli: 'codex' }));
+    out.push(await invoke('POST /api/cli/:cli/unpin', { cli: 'codex' }));
+    out.push(fs.readFileSync(envFile, 'utf8'), { ...env }, effects);
+    // Random job identity is intentionally nondeterministic; all references to
+    // each identity retain their position, including mutex and status responses.
+    return JSON.parse(JSON.stringify(out, (_key, value) =>
+      typeof value === 'string' && jobs.includes(value) ? `job-${jobs.indexOf(value)}` : value));
+  }
+  assert.deepEqual(await trace(current), await trace(frozen));
+});
+
+test('CLI tools 退役入口由 Rust 宿主与现有生产端口接线', () => {
+  const root = path.join(__dirname, '..');
+  assert.equal(fs.existsSync(path.join(root, 'src/cli/tools-host.js')), false);
+  const ports = fs.readFileSync(path.join(root, 'src/native/provider-cli-ports.js'), 'utf8');
+  assert.match(ports, /exposeHostApi\('cliTools', \(\) => getNative\(\)\.cliToolsHostApi/);
+  const host = fs.readFileSync(path.join(root, 'native/addon/src/cli_tools_host.rs'), 'utf8');
+  for (const anchor of ['fn collect', 'fn launch', 'fn unpin', 'fn watch', 'cli_tools_host_api']) assert.ok(host.includes(anchor));
+  const inventory = JSON.parse(fs.readFileSync(path.join(root, 'governance/runtime-write-inventory.json'), 'utf8'));
+  const entry = inventory.entries.find(item => item.id === 'cli-tools-env-pin');
+  assert.ok(entry);
+  for (const source of entry.sources) assert.ok(fs.readFileSync(path.join(root, source.file), 'utf8').includes(source.anchor));
+});
+
+test('CLI tools 冻结差分保留更新监视器的单次挂载、unref 和失败日志', async () => {
+  async function trace(api) {
+    const effects = [], callbacks = [];
+    const host = api.createCliToolsHost({
+      supportedClis: [], records: new Map(), chatSessions: new Map(),
+      clock: () => 1000, bundledClaudeCodeVersion: null, cliCommands: {},
+      refreshCliEnvironment: async () => { effects.push('refresh'); },
+      cliAvailabilitySummary: () => { throw new Error('availability failure'); },
+      logger: { warn: message => effects.push(message) },
+    });
+    const timeout = global.setTimeout, interval = global.setInterval;
+    const schedule = kind => (fn, ms) => {
+      callbacks.push(fn); effects.push([kind, ms]);
+      return { unref() { effects.push(['unref', kind]); } };
+    };
+    global.setTimeout = schedule('timeout'); global.setInterval = schedule('interval');
+    try {
+      assert.equal(host.startUpdateWatch(), true);
+      assert.equal(host.startUpdateWatch(), true);
+      assert.equal(callbacks.length, 2);
+      const pending = callbacks[0]();
+      assert.ok(pending instanceof Promise);
+      assert.equal(effects.includes('refresh'), false, '首次探测通过 microtask 启动');
+      await pending;
+      return effects;
+    } finally { global.setTimeout = timeout; global.setInterval = interval; }
+  }
+  assert.deepEqual(await trace(require('../src/native/binding').cliTools),
+    await trace(require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch34/tools-host'))));
+});
+
+
+test('CLI switch 宿主与独立冻结版保持同步响应、错误字段和本地请求边界', async () => {
+  const current = require('../src/native/binding').cliSwitchHost;
+  const frozen = require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch34/cli-switch-host'));
+  async function trace(api) {
+    const seen = [], routes = [];
+    const error = Object.assign(new Error('safe failure'), { status: 409, code: 'CONFLICT', safe: true });
+    const options = {
+      isLocal: req => req.local !== false,
+      facts(id) { seen.push(['facts', id]); if (id === 'throw') throw error; return { id }; },
+      noop(id) { seen.push(['noop', id]); return { ok: true }; },
+      switch(id, cli, fresh) {
+        seen.push(['switch', id, cli, fresh]);
+        if (id === 'throw') throw error;
+        if (id === 'reject') return Promise.reject(error);
+        return Promise.resolve({ ok: true });
+      },
+    };
+    api.mountCliSwitchHostRoute({ post(path, handler) { routes.push([path, handler]); } }, options);
+    options.facts = options.noop = options.switch = () => { throw new Error('replaced after mount'); };
+    const results = [];
+    let serializationAttempts = 0;
+    const recovered = routes[0][1]({ body: { op: 'facts', sessionId: 's' } }, {
+      json(value) {
+        if (++serializationAttempts === 1) throw new TypeError('serialization failed');
+        return value;
+      },
+    });
+    results.push({ serializationAttempts, recovered });
+    for (const req of [
+      { local: false, body: { op: 'switch' } }, { body: [] },
+      { body: { op: 'facts', sessionId: 9 } }, { body: { op: 'facts', sessionId: 'throw' } },
+      { body: { op: 'noop', sessionId: 's' } }, { body: { op: 'switch' } },
+      ...['s', 'throw', 'reject'].map(sessionId => ({ body: { op: 'switch', sessionId, targetCli: 'codex', fresh: '1' } })),
+      { body: { op: 'switch', sessionId: 's', targetCli: 'codex', fresh: true } },
+    ]) {
+      const res = createResponse();
+      const pending = routes[0][1](req, res);
+      const synchronous = res.body !== undefined;
+      await pending;
+      results.push({ synchronous, status: res.statusCode, body: res.body });
+    }
+    const failures = [null, false, 0, '', 'bad', {}, error,
+      { status: 600, code: 2, message: 'private' },
+      { status: 401, safe: true, message: 'safe' }].map(e => api.hostFailure(e));
+    return { path: routes[0][0], seen, results, failures };
+  }
+  assert.deepEqual(await trace(current), await trace(frozen));
+});
+
+test('CLI switch Rust 与冻结宿主保持排队、预检冲突、单飞及提交顺序', async () => {
+  const realNow = Date.now;
+  Date.now = () => 1700000000000;
+  async function trace(createRuntime) {
+    const out = [];
+    const h = createHarness({ createRuntime });
+    out.push(await h.invoke({ body: { cli: 'claude' } }));
+    out.push(await h.invoke({ body: { cli: 'codex' } }));
+    out.push(h.runtime.consumePendingCliHandoff('s1'));
+    out.push(h.runtime.consumePendingCliHandoff('s1'));
+    out.push(h.effects);
+
+    const queued = createHarness({ createRuntime });
+    queued.chat.isStreaming = true;
+    out.push(await queued.invoke({ body: { cli: 'codex' } }));
+    queued.chat.isStreaming = false;
+    out.push(await queued.runtime.applyPendingConfiguration('s1'));
+    out.push(queued.session, queued.effects);
+
+    let finish, started;
+    const ready = new Promise(resolve => { started = resolve; });
+    const conflict = createHarness({ createRuntime, prepareCliSwitchRoute: () => {
+      started(); return new Promise(resolve => { finish = resolve; });
+    } });
+    const pending = conflict.invoke({ body: { cli: 'codex' } });
+    await ready;
+    conflict.session.model = 'new choice';
+    finish({ probeHandled: true, nativeSessionExists: null });
+    out.push(await pending, conflict.session, conflict.effects);
+
+    let release;
+    const locked = createHarness({ createRuntime });
+    const first = locked.runtime.withConfigurationPreparation('s1', () => new Promise(resolve => { release = resolve; }));
+    out.push(locked.runtime.withConfigurationPreparation('s1', () => 'must not run'));
+    await Promise.resolve();
+    release(42);
+    out.push(await first);
+    out.push(await locked.runtime.withConfigurationPreparation('s1', () => 43));
+    await assert.rejects(locked.runtime.withConfigurationPreparation('s1', () => { throw new Error('prepare failed'); }), /prepare failed/);
+    out.push(await locked.runtime.withConfigurationPreparation('s1', () => 44));
+    // Staged configuration uses the wall clock; compare its presence separately
+    // and normalize only that timestamp, not any state, result or effect.
+    function normalize(value) {
+      if (typeof value === 'string') return value.replace(/"updatedAt":"\d{4}-\d\d-\d\dT[^"]+"/g, '"updatedAt":"<wall-clock>"');
+      if (Array.isArray(value)) return value.map(normalize);
+      if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => {
+        if (k === 'updatedAt' && typeof v === 'string') {
+          assert.ok(Number.isFinite(Date.parse(v))); return [k, '<wall-clock>'];
+        }
+        return [k, normalize(v)];
+      }));
+      return value;
+    }
+    return normalize(out);
+  }
+  try {
+    assert.deepEqual(await trace(createCliSwitchRuntime), await trace(frozenSwitchRuntime));
+  } finally { Date.now = realNow; }
+});
+
+test('CLI switch 冻结差分保留自动预约和事务失败后的发布边界', async () => {
+  const realNow = Date.now;
+  Date.now = () => 1700000000000;
+  async function trace(createRuntime) {
+    const out = [];
+    let h, fail = true;
+    h = createHarness({ createRuntime, sessionPersistence: { mutate(source, action) {
+      const before = JSON.parse(JSON.stringify(h.session));
+      try {
+        const result = action();
+        if (fail && source === 'http.switch-cli') throw new Error('disk full');
+        return result;
+      } catch (error) {
+        for (const key of Object.keys(h.session)) delete h.session[key];
+        Object.assign(h.session, before);
+        throw error;
+      }
+    } } });
+    const before = JSON.stringify(h.session);
+    await assert.rejects(h.invoke({ body: { cli: 'codex' } }), /disk full/);
+    assert.equal(JSON.stringify(h.session), before);
+    assert.equal(h.effects.some(effect => /^(stream-close|message|chat|workspace):/.test(effect)), false);
+    out.push([...h.effects]);
+    fail = false;
+    out.push(await h.invoke({ body: { cli: 'codex' } }), h.session, h.effects);
+    for (const planner of [() => ({ cli: 'codex', providerId: 'codex-default' }),
+      async () => ({ cli: 'codex', providerId: 'codex-default' }), () => null]) {
+      const auto = createHarness({ createRuntime, planAutoCliSwitch: planner,
+        pendingAutoCliSwitch: (_id, cli) => cli !== 'codex' });
+      auto.session.providerSelection = { mode: 'auto', cliSwitch: true };
+      out.push(await auto.runtime.applyPendingConfiguration('s1'), auto.session, auto.effects);
+    }
+    return out;
+  }
+  try {
+    assert.deepEqual(await trace(createCliSwitchRuntime), await trace(frozenSwitchRuntime));
+  } finally { Date.now = realNow; }
+});
+
+test('CLI switch 生产入口完全由 Rust 接管，冻结入口只供测试', () => {
+  const binding = require('../src/native/binding');
+  assert.deepEqual(Object.keys(binding.cliSwitchHost).sort(),
+    Object.keys(require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch34/cli-switch-host'))).sort());
+  assert.equal(fs.existsSync(path.join(__dirname, '../src/routes/cli-switch-host.js')), false);
+  const ports = fs.readFileSync(path.join(__dirname, '../src/native/provider-cli-ports.js'), 'utf8');
+  assert.match(ports, /cliSwitchHostApi\(binding\)/);
+  assert.match(ports, /mountHost: binding\.cliSwitchHost\.createSwitchHost/);
+  const owner = fs.readFileSync(path.join(__dirname, '../native/addon/src/cli_switch_host.rs'), 'utf8');
+  for (const label of ['http.stage-cli-switch', 'http.switch-cli-noop', 'http.switch-cli',
+    'runtime.auto-provider-cli-switch', 'runtime.apply-pending-configuration']) assert.ok(owner.includes('"' + label + '"'));
+  const frozen = fs.readFileSync(path.join(__dirname, 'helpers/frozen-batch34/cli-switch-host.js'), 'utf8')
+    .replaceAll("require('../../../src/native/binding')", "require('../native/binding')")
+    .replace("require('./tools-host')", "require('../cli/tools-host')");
+  assert.equal(require('node:crypto').createHash('sha256').update(frozen).digest('hex'),
+    'fc5c47e94f06f0c829736e6b28ae75c6a4b1051ba201ada05c2b2301c3d84343');
 });

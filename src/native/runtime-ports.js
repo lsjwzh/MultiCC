@@ -3,6 +3,167 @@
 // Adapters for live Node handles. Native APIs keep the policies and state;
 // these ports can retire as their socket, Promise and timer owners move.
 module.exports = function installRuntimePorts(binding, exposeHostApi, getNative, getSessionDto, getApiContract) {
+  // Batch 35: V8 callbacks, native lane handles and child_process remain IO ports.
+  // Rust owns routing, resident state, turn evidence and administrative operations.
+  exposeHostApi('serverProcesses', () => getNative().serverProcessesApi({ process }));
+  exposeHostApi('handoffEnv', () => getNative().handoffEnvApi({}));
+  exposeHostApi('autoProviderRouting', () => getNative().autoProviderRoutingHostApi({
+    native: getNative(), vault: binding.secretsVault, secretAudit: binding.secretAudit,
+    ...binding.autoProviderConfig, createJevClient: binding.jevClient.createJevClient,
+  }));
+  exposeHostApi('turnLedgerOwner', () => getNative().turnLedgerOwnerApi({
+    ...binding.getTurnLedgerContract(), ...binding.getTurnState(), ...binding.classifyVocab,
+  }));
+  exposeHostApi('turnHookInstaller', () => getNative().turnHookInstallerApi({
+    path: require('node:path'), process, homedir: require('node:os').homedir,
+    spawn: require('node:child_process').spawn,
+    scriptSource: require('node:path').resolve(__dirname, '../../scripts/multicc-turn-hook.js'),
+  }));
+  exposeHostApi('taskGoal', () => getNative().taskGoalApi(binding.classifyVocab));
+  exposeHostApi('sessionAdminRoute', () => getNative().sessionAdminRouteApi({
+    GOAL_STATES: binding.classifyVocab.GOAL_STATES,
+    providerSelectionDto: binding.autoProviderConfig.providerSelectionDto,
+    isLocal: binding.requestLocality.isLocalRequest,
+  }));
+  exposeHostApi('streamRouter', () => getNative().streamRouterApi(binding.workspaceResidency));
+  exposeHostApi('claudeSdkStream', () => getNative().claudeSdkStreamApi({
+    RustClaudeLane: getNative().RustClaudeLane, randomUUID: require('node:crypto').randomUUID,
+    writerGroup: binding.getWriterGroup(), ...binding.cliResultCompletion, ...binding.claudeSdkRoute,
+    ...binding.claudeSdkConfig, envDigest: binding.secretsVault.envDigest,
+    ...binding.getMonitorAdmission(), ...binding.backgroundHold, ...binding.missingResumeRecovery,
+    bundledClaudeCodeBinary: binding.cliCapability.bundledClaudeCodeBinary,
+  }));
+  exposeHostApi('codexAppStream', () => getNative().codexAppStreamApi({
+    spawn: require('node:child_process').spawn, process, writerGroup: binding.getWriterGroup(),
+    closer: binding.getProcessCloser().createProcessCloser({ timeoutMs: 2500, code: 'CODEX_APP_STREAM_CLOSE_TIMEOUT' }),
+    ...binding.codexResidentRoute, envDigest: binding.secretsVault.envDigest,
+    agy: getNative().agyResidentProtocol(),
+  }));
+  // Express/OS service identities remain ports until native gateway composition owns them.
+  exposeHostApi('hostWrite', () => getNative().hostWriteRoutesApi({ addon: getNative(), power: binding.hostPower }));
+  // Git observations, repo-actor callbacks and Promise notifications stay on the
+  // Node event loop until those host ports move. Rust owns the journal and facts.
+  binding.createDeliveryEvidence = (store, {
+    capture = binding.taskShellPorts.codeRevision.captureCodeRevision, now = Date.now, onIntegrationPublished = null,
+  } = {}) => {
+    const { observeCodeRevision } = binding.taskShellPorts.codeRevision;
+    const { defaultRepoActor } = binding.repoActor;
+    const journal = getNative().deliveryEvidenceJournal({
+      store, facts: binding.createTaskFactsRepository(store), now, onPublished: onIntegrationPublished,
+      digest: value => require('node:crypto').createHash('sha256').update(value).digest('hex'),
+      notify: (callback, info) => Promise.resolve().then(() => callback(info)).catch(() => {}),
+    });
+    async function finalize(turnId, result, observation = null) {
+      const plan = journal.finalizePlan(turnId, result);
+      if ('value' in plan) return plan.value;
+      let code = null, error = null;
+      try {
+        if (observation) { code = observation.code; error = observation.error; }
+        else code = await capture(plan.path);
+      } catch (cause) { error = journal.observationError(cause); }
+      return journal.finalize(turnId, result, code, error);
+    }
+    function hooks(sessionId) {
+      return {
+        async prepared(input, execGit) {
+          let code = null;
+          try { code = await observeCodeRevision(input.worktreePath, execGit); } catch (_) {}
+          journal.prepared(sessionId, input, code);
+        },
+        async published(operationId, execGit) {
+          const entry = journal.journal(operationId);
+          journal.checkHead(await execGit(entry.dirPath, ['rev-parse', entry.baseRef]), entry.integrationHead);
+          const code = await observeCodeRevision(entry.dirPath, execGit);
+          return journal.published(sessionId, operationId, entry, code);
+        },
+      };
+    }
+    async function recover(sessionId) {
+      const outcomes = [];
+      for (const entry of journal.pending(sessionId)) {
+        outcomes.push(await defaultRepoActor.run(entry.dirPath, 'integration-reconcile', async ({ execGit }) => {
+          try { return await hooks(sessionId).published(entry.id, execGit); }
+          catch (_) { return { operationId: entry.id, state: 'unverified' }; }
+        }));
+      }
+      return outcomes;
+    }
+    async function verifyBaseline(integration, cwd) {
+      if (!integration) return null;
+      return defaultRepoActor.run(cwd, 'integration-baseline', async ({ execGit }) => {
+        const head = await execGit(cwd, ['rev-parse', integration.baseRef]);
+        const dir = await execGit(cwd, ['rev-parse', '--git-common-dir']);
+        const common = require('node:fs').realpathSync(require('node:path').resolve(cwd, dir));
+        return journal.baseline(integration, head, common);
+      });
+    }
+    const { begin, attempt, summary, recordWriterBarrier, recordSeparationApplication, deliveryFinalized } = journal;
+    return { begin, attempt, finalize, hooks, recover, summary, verifyBaseline, recordWriterBarrier, recordSeparationApplication, deliveryFinalized };
+  };
+  // Signals and OS snapshots remain Node ports until the supervisor moves.
+  binding.createWriterEscalation = ({
+    table = binding.serverProcesses.processTable, log = () => {},
+    termGraceMs = 1500, killGraceMs = 1500, signal,
+  } = {}) => {
+    const { sameProcess, protectedAncestors, descendants } = binding.serverProcesses;
+    function send(record, name) {
+      try { process.kill(record.pid, name); return true; }
+      catch (error) {
+        if (error.code === 'ESRCH') return false;
+        if (error.code !== 'EPERM') throw error;
+        log('writer_signal_denied', { pid: record.pid, signal: name, code: error.code });
+        return false;
+      }
+    }
+    return getNative().writerEscalation({ pid: process.pid, sameProcess, protectedAncestors, descendants,
+      table, log, termGraceMs, killGraceMs, signal: signal || send, add: (left, right) => left + right });
+  };
+  // Node supplies platform IO and existing repository/stream owners only. Admission
+  // policy, permit identity, rollback and Promise sequencing are implemented in Rust.
+  // Remove these ports when the remaining repository/evidence/process owners expose
+  // direct native composition; exec stays async while Node owns child_process.
+  exposeHostApi('workspaceRegistry', () => getNative().workspaceRegistryApi({ crypto: require('node:crypto') }));
+  exposeHostApi('workspaceAdmission', () => getNative().workspaceAdmissionApi({
+    native: getNative(), fs: require('node:fs'), path: require('node:path'), crypto: require('node:crypto'),
+    exec: require('node:util').promisify(require('node:child_process').execFile),
+    createTaskShellStore: binding.taskShellPorts.store.createTaskShellStore,
+    createWorkspaceRegistry: binding.workspaceRegistry.createWorkspaceRegistry,
+    createDeliveryEvidence: binding.createDeliveryEvidence,
+    createWriterEscalation: binding.createWriterEscalation,
+    worktreeSubdir: binding.gitService.WORKTREE_SUBDIR,
+    captureCodeRevision: binding.taskShellPorts.codeRevision.captureCodeRevision,
+    prepareRoleContext: binding.taskShellPorts.roles.prepareRoleContext,
+    repoActor: binding.repoActor.defaultRepoActor, getWriterGroup: binding.getWriterGroup,
+  }));
+
+  // Preserve the JS Error prototype and live catalog/routing ports until the
+  // native host owns the remaining provider catalog and chat event loop.
+  exposeHostApi('admissionProgress', () => getNative().admissionProgress({ sanitize: binding.apiErrorPolicy.sanitizeMessage }));
+  exposeHostApi('autoRouteNotes', () => getNative().autoRouteNotes({ selectionKey: binding.autoProviderConfig.selectionKey }));
+  exposeHostApi('autoProviderRuntime', () => {
+    class AutoProviderError extends Error {
+      constructor(message, code = 'AUTO_PROVIDER_UNAVAILABLE') {
+        super(message);
+        this.name = 'AutoProviderError';
+        this.code = code;
+      }
+    }
+    const catalog = binding.getNativeOpenCodeCatalog();
+    const native = getNative();
+    const createAutoProviderRuntime = native.autoProviderHost({
+      AutoProviderError, RustAutoProviderRuntime: native.RustAutoProviderRuntime,
+      retryNotBefore: native.autoProviderRetryNotBefore, ...binding.autoProviderConfig,
+      nativePrefix: catalog.NATIVE_OPENCODE_PREFIX, nativeOpenCodeId: catalog.nativeOpenCodeId,
+      syntheticNativeOpenCodeProvider: catalog.syntheticNativeOpenCodeProvider,
+      vendorSet: binding.nativeVendor.VENDOR_NATIVE_SET, syntheticVendorProvider: binding.nativeVendor.syntheticVendorProvider,
+      peekOpenCodeModels: binding.openCodeModels.peekOpenCodeModels, staleDefault: binding.providerLimitCache.STALE_MS_DEFAULT,
+      limitState: binding.getAutoProviderPolicy().limitState, ...binding.getAutoProviderPricing(),
+      sharedPriceTable: () => binding.priceTable.sharedPriceTable(),
+      createRouting: binding.autoProviderRouting.createAutoProviderRouting,
+      createRoutingAdmissionPhase: binding.admissionProgress.createRoutingAdmissionPhase,
+    });
+    return { createAutoProviderRuntime, AutoProviderError };
+  });
   binding.createWaitInjector = () => getNative().waitInjectorOwner({
     process, prefix: binding.SESSION_DELIVERY_SYSTEM_PREFIX,
     add: (left, right) => left + right,
@@ -21,8 +182,8 @@ module.exports = function installRuntimePorts(binding, exposeHostApi, getNative,
       decideMissingResume: binding.missingResumeRecovery.decideMissingResume,
       envDigest: binding.secretsVault.envDigest,
     });
-    return require('../chat/stream-router').createStreamRouter(lane,
-      require('../chat/claude-sdk-stream').createSdkStream(), require('../chat/codex-app-stream').createCodexAppStream());
+    return binding.streamRouter.createStreamRouter(lane,
+      binding.claudeSdkStream.createSdkStream(), binding.codexAppStream.createCodexAppStream());
   });
   exposeHostApi('proxyBroadcast', () => getNative().proxyBroadcastApi({
     ...binding.getQuotaBarView(), ...binding.claudeBarState,
@@ -121,8 +282,8 @@ module.exports = function installRuntimePorts(binding, exposeHostApi, getNative,
   exposeHostApi('turnLedgerRuntime', () => {
     const fs = require('node:fs');
     return getNative().turnLedgerRuntimeApi({
-      native: getNative(), createLedger: require('../turn-ledger/ledger').createTurnLedger,
-      createInstaller: require('../turn-ledger/hook-install').createHookInstaller,
+      native: getNative(), createLedger: binding.turnLedgerOwner.createTurnLedger,
+      createInstaller: binding.turnHookInstaller.createHookInstaller,
       normalize: binding.getTurnLedgerContract().normalizeEnvelope, supportsEffort: binding.cliCapability.supportsEffort,
       now: () => Date.now(), node: process.execPath, increment: value => value + 1,
       codexHome: () => process.env.CODEX_HOME || require('node:path').join(require('node:os').homedir(), '.codex'),
@@ -226,10 +387,10 @@ module.exports = function installRuntimePorts(binding, exposeHostApi, getNative,
   // Node adapters until those owners move behind the native host boundary.
   // Runtime policy, projection and mounting order are owned by session_admin_host.rs.
   exposeHostApi('sessionAdmin', () => getNative().sessionAdminHostApi({
-    ...require('../routes/session-admin-host'),
-    ...require('../routes/task-goal'),
-    createSessionQueryService: require('../session/query-service').createSessionQueryService,
-    createWorkspaceService: require('../session/workspace-service').createWorkspaceService,
+    ...binding.sessionAdminRoute,
+    ...binding.taskGoal,
+    createSessionQueryService: binding.sessionQueries.query.createSessionQueryService,
+    createWorkspaceService: binding.sessionQueries.workspace.createWorkspaceService,
     classifyDisplay: binding.classifyVocab.classifyDisplay,
     taskShortCode: binding.taskDomainHost.taskShortCode,
     auxVerdictStaleness: binding.auxVerdictStaleness,
@@ -458,7 +619,7 @@ module.exports = function installRuntimePorts(binding, exposeHostApi, getNative,
     const ports = {
       native: getNative(), prefix: binding.SESSION_DELIVERY_SYSTEM_PREFIX,
       scope: payload => binding.providerAttemptRuntime.scopeHostProviderEvent(payload),
-      tag: () => require('../unattended/native-host').kernel.tag(),
+      tag: () => binding.unattendedHost.kernel.tag(),
       shellPorts(api, getTaskShells = () => null) {
         Object.assign(api, {
           guardAdmission: (...args) => getTaskShells()?.guardAdmission(...args),
@@ -490,7 +651,7 @@ module.exports = function installRuntimePorts(binding, exposeHostApi, getNative,
   // The supervisor consumes live Promise, queue and timer ports. Boot migration,
   // persistence and rearming order are handled by the native runtime factory.
   exposeHostApi('unattendedRuntime', () => {
-    const unattended = require('../unattended/native-host');
+    const unattended = binding.unattendedHost;
     return getNative().unattendedRuntimeApi({ kernel: unattended.kernel, connect({
       persistedSessions, loadHistory, setTaskState, userInputSignalHost, getAuxQueue,
       taskContextHost, waitInjector, deliverInjection, withdrawQueued, triggerPush,
