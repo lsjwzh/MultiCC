@@ -60,6 +60,23 @@ test('员工会话投影 CAS 验证磁盘、失败回滚并支持重放', t => {
   service.stop(); secondService.stop(); freshService.stop();
 });
 
+test('员工会话 CAS 拒绝过期的非员工字段和目标中的其他改动', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-session-employee-fields-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const records = recordsOf([['s1', { id:'s1', taskBoundTaskId:'tsk_1', label:'原名称' }]]);
+  const service = createSessionPersistence({ records, file:path.join(dir, 'sessions.json'), root:dir });
+  t.after(() => service.stop());
+  const owner = sessionRecordsOwner(records);
+  service.mutate('test.seed', () => {});
+  const before = owner.loadEmployeeAssignmentSession('s1');
+  const after = { ...before, assigneeEmployeeId:'emp_1', assigneeSnapshot:{id:'emp_1'}, employeeAssignmentVersion:1 };
+  assert.equal(owner.compareAndSetEmployeeAssignmentSession('s1', before, { ...after, label:'篡改' }).status, 'invalid_employee_assignment');
+  service.mutate('test.rename', map => { map.get('s1').label = '新名称'; });
+  assert.equal(owner.compareAndSetEmployeeAssignmentSession('s1', before, after).status, 'session_cas_conflict');
+  assert.equal(owner.loadEmployeeAssignmentSession('s1').label, '新名称');
+  assert.equal(owner.loadEmployeeAssignmentSession('s1').assigneeEmployeeId, undefined);
+});
+
 test('required mutation saves a detached snapshot before retaining memory changes', () => {
   const records = recordsOf([['s1', { id: 's1', label: 'before' }]]);
   const writes = [];
