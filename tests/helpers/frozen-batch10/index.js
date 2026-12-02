@@ -16,7 +16,13 @@ function from(filename, fallback = Module.createRequire(filename)) {
     const relative = path.relative(root, absolute);
     const key = relative.endsWith('.js') ? relative.slice(0, -3) : relative;
     const source = path.join(__dirname, key + '.js.txt');
-    if (key.startsWith('..' + path.sep) || !fs.existsSync(source)) return fallback(id);
+    if (key.startsWith('..' + path.sep) || !fs.existsSync(source)) {
+      // `src/paths.js` moved into the Rust app-paths module; frozen sources
+      // that still import it resolve to the live binding export, whose
+      // surface (createPaths, resolveDataDir, assertTestDir, ...) is unchanged.
+      if (key === 'paths') return require('../../../src/native/binding').appPaths;
+      return fallback(id);
+    }
     return frozen(key);
   };
 }
