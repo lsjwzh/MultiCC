@@ -860,12 +860,8 @@ printf 'HAS_AGY=%s\nAGY_VER=%s\nHAS_NODE=%s\nNODE_VER=%s\n' "$HAS_AGY" "$AGY_VER
                 }
             }
             let auth_ok = !host_keychain_locked;
-            let ok = has_agy
-                && has_node
-                && mutagen_ok
-                && host_runtime_ok
-                && host_account_ok
-                && auth_ok;
+            let ok =
+                has_agy && has_node && mutagen_ok && host_runtime_ok && host_account_ok && auth_ok;
             let mut issues = Vec::new();
             if !has_agy {
                 issues.push(format!("远端未找到 `{agy_bin}` 命令"));

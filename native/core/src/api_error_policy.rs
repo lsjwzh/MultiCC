@@ -1371,7 +1371,10 @@ fn text_fallback_category(message: &JsValue) -> &'static str {
     }
     if test(&INVALID_SESSION, TEXT_FALLBACK_INVALID_SESSION_SOURCE)
         || test(&NO_SESSION, TEXT_FALLBACK_NO_SESSION_SOURCE)
-        || test(&AGY_NO_CONVERSATION, TEXT_FALLBACK_AGY_NO_CONVERSATION_SOURCE)
+        || test(
+            &AGY_NO_CONVERSATION,
+            TEXT_FALLBACK_AGY_NO_CONVERSATION_SOURCE,
+        )
         || test(&SESSION_BUSY, TEXT_FALLBACK_SESSION_BUSY_SOURCE)
         || test(&CONFIG, TEXT_FALLBACK_CONFIG_SOURCE)
     {
@@ -1402,7 +1405,12 @@ fn model_entitlement_text(message: &JsValue) -> bool {
 // User action and route identity.
 // ---------------------------------------------------------------------------
 
-fn user_action(category: &str, code: &str, retry_after_ms: Option<f64>, rejection: &JsValue) -> String {
+fn user_action(
+    category: &str,
+    code: &str,
+    retry_after_ms: Option<f64>,
+    rejection: &JsValue,
+) -> String {
     if category == "billing_quota" && truthy_value(rejection) {
         let kind = get(rejection, "kind");
         let scope = get(rejection, "scope");

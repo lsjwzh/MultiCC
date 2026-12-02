@@ -482,7 +482,11 @@ pub fn has_isolated_macos_keychain(_account_dir: &Path) -> bool {
 /// `User interaction is not allowed`），需重新网页授权登录升级为独立钥匙串后才能用于 SSH 借用。
 #[cfg(target_os = "macos")]
 pub fn is_shared_macos_keychain(account_dir: &Path) -> bool {
-    if account_dir.join(".gemini").join("oauth_creds.json").is_file() {
+    if account_dir
+        .join(".gemini")
+        .join("oauth_creds.json")
+        .is_file()
+    {
         return false;
     }
     let keychains_dir = account_dir.join("Library").join("Keychains");
@@ -498,7 +502,11 @@ pub fn is_shared_macos_keychain(_account_dir: &Path) -> bool {
 /// stdout 重定向到 null，绝不读取或输出密钥明文；仅识别 `User interaction is not allowed`（exit 36）。
 #[cfg(target_os = "macos")]
 pub fn verify_macos_keychain_readable(account_dir: &Path) -> Result<(), String> {
-    if account_dir.join(".gemini").join("oauth_creds.json").is_file() {
+    if account_dir
+        .join(".gemini")
+        .join("oauth_creds.json")
+        .is_file()
+    {
         return Ok(());
     }
     let Ok(output) = std::process::Command::new("/usr/bin/security")

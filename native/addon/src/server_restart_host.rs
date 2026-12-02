@@ -12,6 +12,144 @@ fn failure<'a>(p: L<'a>, message: &str, code: &str) -> Result<L<'a>> {
     e.set(c"code", text(p, code)?)?;
     Err(e.throw_error())
 }
+fn is_executable_file(fs: L<'_>, file: L<'_>) -> Result<bool> {
+    let mode = fs.get(c"constants")?.get(c"X_OK")?;
+    Ok(fs
+        .catch(|| call(fs, c"accessSync", &[file, mode]))?
+        .is_some())
+}
+fn resolve_restart_binaries<'a>(p: L<'a>, options: L<'a>) -> Result<L<'a>> {
+    let fs = p.get(c"fs")?;
+    let path = p.get(c"path")?;
+    let process = p.get(c"process")?;
+    let addon = options.get(c"addon")?;
+    let root = options.get(c"rootDir")?;
+    let data = options.get(c"dataDir")?;
+    let mode = options.get(c"mode")?;
+    let platform = {
+        let value = options.get(c"platform")?;
+        if value.undefined()? {
+            process.get(c"platform")?
+        } else {
+            value
+        }
+    };
+    let arch = {
+        let value = options.get(c"arch")?;
+        if value.undefined()? {
+            process.get(c"arch")?
+        } else {
+            value
+        }
+    };
+    let windows = eq(platform, "win32")?;
+    let supervisor = text(
+        p,
+        if windows {
+            "restart-supervisor.exe"
+        } else {
+            "restart-supervisor"
+        },
+    )?;
+    let gateway = text(
+        p,
+        if windows {
+            "multicc-gateway.exe"
+        } else {
+            "multicc-gateway"
+        },
+    )?;
+    let dir = call(path, c"dirname", &[call(path, c"resolve", &[addon])?])?;
+    let primary_binary = join_path(p, &[dir, supervisor])?;
+    let primary_gateway = join_path(p, &[dir, gateway])?;
+    if is_executable_file(fs, primary_binary)? {
+        return fields(
+            p,
+            &[("binary", primary_binary), ("gateway", primary_gateway)],
+        );
+    }
+    if eq(mode, "source")? || eq(mode, "background")? {
+        let target = cat(p, &[platform, text(p, "-")?, arch])?;
+        let first_base = join_path(p, &[root, text(p, "data")?, text(p, "rust-source")?])?;
+        let second_base = join_path(p, &[data, text(p, "rust-source")?])?;
+        let bases: &[L<'a>] = if first_base.equals(second_base)? {
+            &[first_base]
+        } else {
+            &[first_base, second_base]
+        };
+        let mut best: Option<(L<'a>, L<'a>, bool, f64)> = None;
+        for base in bases {
+            let entries = p.catch(|| {
+                call(
+                    fs,
+                    c"readdirSync",
+                    &[*base, fields(p, &[("withFileTypes", flag(p, true)?)])?],
+                )
+            })?;
+            let Some(entries) = entries else { continue };
+            for index in 0..length(entries)? {
+                let entry = entries.element(index)?;
+                if !call(entry, c"isDirectory", &[])?.truthy()? {
+                    continue;
+                }
+                let candidate = join_path(p, &[*base, entry.get(c"name")?, target])?;
+                let binary = join_path(p, &[candidate, supervisor])?;
+                if !is_executable_file(fs, binary)? {
+                    continue;
+                }
+                let gateway_path = join_path(p, &[candidate, gateway])?;
+                let has_gateway = is_executable_file(fs, gateway_path)?;
+                let mtime = fs
+                    .catch(|| call(fs, c"statSync", &[binary])?.get(c"mtimeMs")?.number())?
+                    .unwrap_or(0.);
+                let better = match best {
+                    None => true,
+                    Some((_, _, best_gateway, best_mtime)) => {
+                        if has_gateway != best_gateway {
+                            has_gateway
+                        } else {
+                            mtime > best_mtime
+                        }
+                    }
+                };
+                if better {
+                    best = Some((binary, gateway_path, has_gateway, mtime));
+                }
+            }
+        }
+        if let Some((binary, gateway_path, _, _)) = best {
+            return fields(p, &[("binary", binary), ("gateway", gateway_path)]);
+        }
+        let release = join_path(
+            p,
+            &[
+                root,
+                text(p, "native")?,
+                text(p, "target")?,
+                text(p, "release")?,
+            ],
+        )?;
+        let release_binary = join_path(p, &[release, supervisor])?;
+        if is_executable_file(fs, release_binary)? {
+            return fields(
+                p,
+                &[
+                    ("binary", release_binary),
+                    ("gateway", join_path(p, &[release, gateway])?),
+                ],
+            );
+        }
+    }
+    call(
+        fs,
+        c"accessSync",
+        &[primary_binary, fs.get(c"constants")?.get(c"X_OK")?],
+    )?;
+    fields(
+        p,
+        &[("binary", primary_binary), ("gateway", primary_gateway)],
+    )
+}
 fn write_script<'a>(p: L<'a>, root: L<'a>, fs: L<'a>) -> Result<L<'a>> {
     let fs = with_default(fs, p.get(c"fs")?)?;
     let logs = join_path(p, &[root, text(p, "logs")?])?;
@@ -721,6 +859,9 @@ pub fn server_restart_host_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi
         &[
             ("runCliRequest", 0, 0, |p, _| run_cli(p)),
             ("scheduleRustRestart", 1, 1, |p, a| schedule(p, a[0])),
+            ("resolveRestartBinaries", 1, 1, |p, a| {
+                resolve_restart_binaries(p, a[0])
+            }),
             ("requestRustRestart", 1, 1, |p, a| request(p, a[0])),
             ("preflightRestart", 0, 1, |p, a| preflight(p, a[0], false)),
             ("writeRestartScript", 1, 2, |p, a| {

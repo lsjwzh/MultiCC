@@ -276,7 +276,7 @@ fn signal(r: &Record, name: &str, snapshot: &[Record]) -> io::Result<bool> {
         if e.raw_os_error() == Some(libc::ESRCH) {
             return Ok(false);
         }
-        return Err(e);
+        Err(e)
     }
     #[cfg(windows)]
     {
