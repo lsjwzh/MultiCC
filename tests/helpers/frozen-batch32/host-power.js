@@ -3,7 +3,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { getNative, createUnlockPassword, createUnlockProbe, MAX_UNLOCK_PASSWORD_LENGTH } = require('../../../src/native/binding');
+// The unlock password/probe leaves moved into platform bundles; the frozen host
+// reads the same ports through the bundle namespaces.
+const binding = require('../../../src/native/binding');
+const { getNative } = binding;
+const { createUnlockPassword, MAX_PASSWORD_LENGTH: MAX_UNLOCK_PASSWORD_LENGTH } = binding.macosUnlockPassword;
+const { createUnlockProbe } = binding.macosUnlockProbe;
 
 function createPowerPreferences({ dir = process.env.MULTICC_AGENT_DIR || path.join(os.homedir(), '.multicc', 'agent') } = {}) {
   return getNative().hostPowerPreferences(fs, path, dir, process.pid);
