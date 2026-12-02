@@ -119,7 +119,7 @@ pub(super) fn page<'a>(v: L<'a>, page: L<'a>) -> Result<L<'a>> {
     )?;
     let job = then(job, p, |p, _| {
         let predicate = function(p, "opencodeSettled", 0, 0, |p, _| {
-            then(call(p.get(c"page")?,c"evaluate",&[text(p,"JSON.stringify({u:location.href,r:document.readyState,h:document.documentElement?document.documentElement.outerHTML.length:0})")?])?,p,|p,a|{let js=p.catch(||parse(a[0]))?.unwrap_or(null(p)?);let u=js.optional(c"u")?;if !js.truthy()?||!u.truthy()?{return null(p)}if matches(u,r"auth\.opencode\.ai/authorize")?&&js.get(c"h")?.number()?>200.{return Ok(u)}if matches(u,r"/workspace/[^/?#]+")?&&js.get(c"r")?.is_string("complete")?{return Ok(u)}null(p)})
+            then(call(p.get(c"page")?,c"evaluate",&[text(p,"JSON.stringify({u:location.href,r:document.readyState,h:document.documentElement?document.documentElement.outerHTML.length:0})")?])?,p,|p,a|{let js=p.catch(||parse(a[0]))?.unwrap_or(null(p)?);let u=js.optional(c"u")?;if !js.truthy()?||!u.truthy()?{return null(p)}else if matches(u,r"auth\.opencode\.ai/authorize")?&&js.get(c"h")?.number()?>200.{return Ok(u)}else if matches(u,r"/workspace/[^/?#]+")?&&js.get(c"r")?.is_string("complete")?{return Ok(u)}null(p)})
         })?;
         call(
             p.get(c"page")?,

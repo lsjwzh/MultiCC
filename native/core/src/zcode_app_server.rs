@@ -56,13 +56,7 @@ fn token_count(value: Option<&Value>) -> i64 {
     let n = match value {
         Some(Value::Number(num)) => num.as_f64().unwrap_or(0.0),
         Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
-        Some(Value::Bool(b)) => {
-            if *b {
-                1.0
-            } else {
-                0.0
-            }
-        }
+        Some(Value::Bool(b)) => f64::from(*b),
         _ => 0.0,
     };
     if n.is_finite() && n > 0.0 {
@@ -241,7 +235,7 @@ impl ZcodeTurnMapper {
     }
 
     fn flush(&mut self, out: &mut Vec<Value>) {
-        let ids: Vec<String> = self.open_order.drain(..).collect();
+        let ids: Vec<String> = std::mem::take(&mut self.open_order);
         for id in ids {
             self.open_set.remove(&id);
             let text_val = self.reasoning.remove(&id).unwrap_or_default();
