@@ -102,9 +102,13 @@ test('429 surfaces Retry-After (seconds / http-date / retry-after-ms), clamped',
   const retry = (headers) => mockFetch({ 'platform.claude.com': { status: 429, headers, body: 'slow down' } });
   const login = (headers) => oauth.exchangeCode(retry(headers).fetch, { code: 'c', state: 's', codeVerifier: 'v' }).catch(e => e);
   let err = await login({ 'Retry-After': '30' });
+  assert.ok(err instanceof oauth.ClaudeOAuthError && err instanceof Error);
   assert.equal(err.status, 429);
   assert.equal(err.retryAfterMs, 30000);
   assert.equal(err.retryable, false, '429 is not retryable immediately');
+  const getter = Object.getOwnPropertyDescriptor(oauth.ClaudeOAuthError.prototype, 'retryable');
+  assert.equal(getter.enumerable, false);
+  assert.equal(getter.get.call({ status: 502 }), true);
 
   err = await login({ 'Retry-After': '1' });
   assert.equal(err.retryAfterMs, 5000, 'clamped to the 5s floor');

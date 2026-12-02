@@ -17,6 +17,15 @@ const path = require('node:path');
 const { PassThrough } = require('node:stream');
 const test = require('node:test');
 
+test('the voice base URL follows the current internal listener port', () => {
+  const { hostVoiceBaseUrl } = require('../src/native/binding').getNative();
+  let port = 3000;
+  const readBase = hostVoiceBaseUrl(() => port);
+  assert.equal(readBase(), 'http://127.0.0.1:3000');
+  port = 3104;
+  assert.equal(readBase(), 'http://127.0.0.1:3104');
+});
+
 const {
   GLOBAL_VOICE_GATEWAY_ID,
   createVoiceGatewayService,

@@ -171,13 +171,20 @@ fn define_error_subclass<'a>(
             )?,
         ],
     )?;
+    configure_class_base(ctor, err_ctor)?;
+    Ok(ctor)
+}
+
+fn configure_class_base<'a>(ctor: L<'a>, base: L<'a>) -> Result<()> {
+    let p = ctor;
+    let obj_ctor = p.global()?.get(c"Object")?;
     let proto = ctor.get(c"prototype")?;
     call(
         obj_ctor,
         c"setPrototypeOf",
-        &[proto, err_ctor.get(c"prototype")?],
+        &[proto, base.get(c"prototype")?],
     )?;
-    call(obj_ctor, c"setPrototypeOf", &[ctor, err_ctor])?;
+    call(obj_ctor, c"setPrototypeOf", &[ctor, base])?;
     call(
         obj_ctor,
         c"defineProperty",
@@ -195,7 +202,7 @@ fn define_error_subclass<'a>(
             )?,
         ],
     )?;
-    Ok(ctor)
+    Ok(())
 }
 
 fn run_error_ctor<const N: usize>(
@@ -208,7 +215,7 @@ fn run_error_ctor<const N: usize>(
     })
 }
 
-fn run_error_ctor_with_target<const N: usize>(
+pub(crate) fn run_error_ctor_with_target<const N: usize>(
     env: sys::napi_env,
     info: sys::napi_callback_info,
     init: impl for<'a> FnOnce(L<'a>, &[L<'a>; N], L<'a>) -> Result<L<'a>>,

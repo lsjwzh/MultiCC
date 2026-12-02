@@ -1,5 +1,9 @@
 //! Claude official PKCE login and read-only account endpoints.
-use crate::host_api::*;
+use crate::{
+    host_api::*,
+    host_bridge_ports::{errors, run_error_ctor_with_target},
+    host_methods::{arg, env as handle_env},
+};
 use napi_derive::napi;
 mod listener;
 
@@ -357,9 +361,42 @@ pub fn claude_oauth_retryable(env: Env, error: Unknown<'_>) -> Result<bool> {
     let status = L::new(&env, error).get(c"status")?;
     Ok(status.nullish()? || status.number()? >= 500.)
 }
+
+unsafe extern "C" fn claude_oauth_ctor(
+    env: sys::napi_env,
+    info: sys::napi_callback_info,
+) -> sys::napi_value {
+    run_error_ctor_with_target::<2>(env, info, |p, a, target| {
+        let error = errors::reflect_construct(p.global()?.get(c"Error")?, target, &[a[0]])?;
+        initialize_claude_oauth_error(handle_env(p), arg(error)?, arg(a[1])?)?;
+        Ok(error)
+    })
+}
+
 #[napi]
 pub fn claude_official_oauth_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
+    if p.get(c"ClaudeOAuthError")?.undefined()? {
+        let ctor = errors::class(
+            p,
+            c"ClaudeOAuthError",
+            2.,
+            c"Error",
+            Some(claude_oauth_ctor),
+        )?;
+        errors::define_getter(
+            ctor.get(c"prototype")?,
+            "retryable",
+            c"get retryable",
+            |error| {
+                flag(
+                    error,
+                    claude_oauth_retryable(handle_env(error), arg(error)?)?,
+                )
+            },
+        )?;
+        p.set(c"ClaudeOAuthError", ctor)?;
+    }
     let api = defaulted_methods(
         p,
         &[

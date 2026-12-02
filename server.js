@@ -1251,7 +1251,7 @@ getNative().hostRetireLegacyDefaultCli({ readEnvFile, writeEnvFile, env: process
 const voiceHost = createVoiceHost({
   app, server, wss, records: persistedSessions, directories, sessionPersistence,
   runtimeRoot: MULTICC_PATHS.voiceRuntimesDir,
-  getBaseUrl: () => `http://127.0.0.1:${PORT}`,
+  getBaseUrl: getNative().hostVoiceBaseUrl(() => PORT),
   uploadVoice: upload.voice, voiceAsr, ttsService, readEnvFile, writeEnvFile,
   getAuxQueue: () => auxQueue,
   reportFailure: controlFailures.voiceSettings,
@@ -1274,7 +1274,9 @@ const sessionDelivery = require('./src/native/binding').getSessionDeliveryApi().
   log: message => console.log('[multicc/delivery]', message),
 });
 const authHealth = nativeBinding.refreshHealth.createRefreshHealthStore({ root: OFFICIAL_ACCOUNTS_ROOT, logger }); const claudeOAuthRefresh = createClaudeOAuthRefresher({ logger, health: authHealth, healthKey: 'claude-cli' });
-const codexOAuthRefresh = createCodexOAuthRefresher({ logger }); const officialAccounts = createOfficialAccountStore({ onCredentialWritten: id => limitRecorder.releaseProviderFailure({ providerId: require('./src/native/binding').officialCatalog.accountProviderId('claude', id) }) }); const cliLogin = require('./src/native/binding').officialCliLogin.createCliLoginDetector({ accounts: officialAccounts }); const codexAccountRefresh = createCodexAccountRefreshSupervisor({ accounts: officialAccounts, logger }); const claudeAccountRefresh = require('./src/native/binding').claudeAccountsRefresh.createClaudeAccountRefreshSupervisor({ accounts: officialAccounts, logger, health: authHealth }); const claudeAccountCredentials = createClaudeAccountCredentialService({ accounts: officialAccounts, logger, exclusive: claudeAccountRefresh.exclusive, onNeedsRefresh: id => claudeAccountRefresh.checkAccount(id, 'read-miss') }); cliLogin.start(); claudeAccountRefresh.start(); // each own-token account is refreshed by the claude CLI under its own CLAUDE_CONFIG_DIR // the CLI's own login is only detected (panel reminder), never copied: a copy would share its single-use refresh token // multi-account: per-account credentials (the shared refreshers only watch ~/.codex + the Keychain)
+const codexOAuthRefresh = createCodexOAuthRefresher({ logger }); const officialAccounts = createOfficialAccountStore({
+  onCredentialWritten: getNative().hostClaudeCredentialWritten({ catalog: nativeBinding.officialCatalog, limitRecorder }),
+}); const cliLogin = require('./src/native/binding').officialCliLogin.createCliLoginDetector({ accounts: officialAccounts }); const codexAccountRefresh = createCodexAccountRefreshSupervisor({ accounts: officialAccounts, logger }); const claudeAccountRefresh = require('./src/native/binding').claudeAccountsRefresh.createClaudeAccountRefreshSupervisor({ accounts: officialAccounts, logger, health: authHealth }); const claudeAccountCredentials = createClaudeAccountCredentialService({ accounts: officialAccounts, logger, exclusive: claudeAccountRefresh.exclusive, onNeedsRefresh: id => claudeAccountRefresh.checkAccount(id, 'read-miss') }); cliLogin.start(); claudeAccountRefresh.start(); // each own-token account is refreshed by the claude CLI under its own CLAUDE_CONFIG_DIR // the CLI's own login is only detected (panel reminder), never copied: a copy would share its single-use refresh token // multi-account: per-account credentials (the shared refreshers only watch ~/.codex + the Keychain)
 const apiErrorHost = createApiErrorHost({ replay: chatReplay,
   policy: apiErrorPolicy, logger, persistedSessions, setTaskState, chatBroadcast,
   setSessionStatus, isShuttingDown: () => authSecurity.shuttingDown(),

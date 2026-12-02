@@ -9,7 +9,7 @@ const RUNTIME_UNAVAILABLE_MESSAGE: &str = "SQLite 不可用，需要与当前平
 struct ThisFnData {
     state_ref: sys::napi_ref,
     require_new: bool,
-    run: Box<dyn for<'a> Fn(L<'a>, L<'a>, &[L<'a>]) -> Result<L<'a>>>,
+    run: Box<dyn for<'a> Fn(L<'a>, L<'a>, L<'a>, &[L<'a>]) -> Result<L<'a>>>,
 }
 
 unsafe extern "C" fn finalize_this_fn(env: sys::napi_env, data: *mut c_void, _hint: *mut c_void) {
@@ -59,7 +59,7 @@ unsafe extern "C" fn call_this_fn(
             sys::napi_get_reference_value(env, data.state_ref, &mut state_raw)
         })?;
         let state_val = L::from_raw(env, state_raw);
-        if data.require_new {
+        let target = if data.require_new {
             let mut new_target_raw = std::ptr::null_mut();
             napi::check_status!(unsafe {
                 sys::napi_get_new_target(env, info, &mut new_target_raw)
@@ -69,13 +69,16 @@ unsafe extern "C" fn call_this_fn(
                     state_val.type_error("Class constructor cannot be invoked without 'new'")
                 );
             }
-        }
+            L::from_raw(env, new_target_raw)
+        } else {
+            undef(state_val)?
+        };
         let this_val = L::from_raw(env, this_raw);
         let args: Vec<L<'_>> = raw_args
             .into_iter()
             .map(|raw| L::from_raw(env, raw))
             .collect();
-        Ok((data.run)(state_val, this_val, &args)?.raw())
+        Ok((data.run)(state_val, this_val, target, &args)?.raw())
     };
     match exec() {
         Ok(v) => v,
@@ -91,13 +94,31 @@ unsafe extern "C" fn call_this_fn(
     }
 }
 
-fn create_this_fn<'a>(
+pub(super) fn create_this_fn<'a>(
     p: L<'a>,
     name: &'static CStr,
     length: f64,
     state_val: L<'a>,
     require_new: bool,
     run: impl for<'b> Fn(L<'b>, L<'b>, &[L<'b>]) -> Result<L<'b>> + 'static,
+) -> Result<L<'a>> {
+    create_target_fn(
+        p,
+        name,
+        length,
+        state_val,
+        require_new,
+        move |state, this, _, args| run(state, this, args),
+    )
+}
+
+pub(super) fn create_target_fn<'a>(
+    p: L<'a>,
+    name: &'static CStr,
+    length: f64,
+    state_val: L<'a>,
+    require_new: bool,
+    run: impl for<'b> Fn(L<'b>, L<'b>, L<'b>, &[L<'b>]) -> Result<L<'b>> + 'static,
 ) -> Result<L<'a>> {
     let env_raw = p.env();
     let mut state_ref = std::ptr::null_mut();
