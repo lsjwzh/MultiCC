@@ -22,6 +22,7 @@ const PAGE = `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <link rel="stylesheet" href="/chat-remote-screen.css" /></head><body style="margin:0">
 <script>
   window.__inputs = [];
+  window.MultiCCChatAnnotator = { open() { window.__annotationVisible = !document.fullscreenElement; } };
   const W = 1470, H = 956;
   let jpeg = null;
   async function frame() {
@@ -42,6 +43,7 @@ const PAGE = `<!doctype html><html lang="zh"><head><meta charset="utf-8">
     if (u.includes('/api/system/agent-permissions')) return json({ ok: true, applicable: true, accessibility: true, screenRecording: true });
     if (u.includes('/api/remote-screen/wake')) return json({ ok: true, canWake: false });
     if (u.includes('/api/remote-screen/input')) { window.__inputs.push(JSON.parse(opts.body || '{}')); return json({ ok: true }); }
+    if (u.includes('/api/remote-screen/snapshot')) return json({ url: '/fixture-snapshot.jpg' });
     if (u.includes('/api/remote-screen/frame')) {
       const blob = await frame();
       return new Response(opts.method === 'HEAD' ? null : blob, {
@@ -183,5 +185,93 @@ test('desktop mouse: no rail (the real wheel already scrolls)', async t => {
     await sleep(200);
     assert.equal(await page.evaluate(`document.querySelector('.rs-overlay').classList.contains('rs-control')
       && document.querySelector('.rs-wheel').hidden`), true);
+  });
+});
+
+test('桌面工具：面板不挤画面，缩放和平移不穿透，交还后停止控制', async t => {
+  if (!findChromeBinary()) return t.skip('Chrome required');
+  await withCdpHarness({ routes: buildRoutes(), screenshotDir: process.env.MULTICC_REMOTE_UI_EVIDENCE }, async page => {
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    await page.navigate('/?rs=control');
+    assert.ok(await page.waitFor(`document.querySelector('.rs-img')?.naturalWidth > 0`, { timeoutMs: 15000 }));
+    const click = async selector => {
+      const p = await page.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}; })()`);
+      await mouse(page, 'mousePressed', p.x, p.y);
+      await mouse(page, 'mouseReleased', p.x, p.y);
+    };
+    const height = () => page.evaluate(`document.querySelector('.rs-stage').clientHeight`);
+    const stageHeight = await height();
+    assert.ok(stageHeight > 740, '精简顶栏之外的高度都给画面');
+    assert.equal(await page.evaluate(`document.querySelector('.rs-keybar').hidden`), true);
+    await click('.rs-tools-toggle');
+    await click('.rs-right-click');
+    await mouse(page, 'mousePressed', 640, 300);
+    await mouse(page, 'mouseReleased', 640, 300);
+    await sleep(150);
+    assert.ok((await takeInputs(page)).some(x => x.op === 'click' && x.button === 'right'), '从控制中心选右键后，下一次画面点击立即发送右键');
+    await click('.rs-keyboard-toggle');
+    assert.equal(await page.evaluate(`document.querySelector('.rs-keybar').hidden`), false);
+    assert.equal(await height(), stageHeight, '键盘浮出，不缩小画面');
+    await click('[data-mod="shift"]');
+    assert.equal(await page.evaluate(`document.querySelector('[data-mod="shift"]').dataset.state`), 'once');
+    await mouse(page, 'mousePressed', 640, 300);
+    await mouse(page, 'mouseReleased', 640, 300);
+    await sleep(150);
+    assert.ok((await takeInputs(page)).some(x => x.op === 'pointer' && x.mask === 1 && x.mods?.includes('shift')), '键盘的 Shift 能配合画面点击');
+    await click('[data-mod="shift"]');
+    await click('.rs-keyboard-toggle');
+    assert.equal(await page.evaluate(`document.querySelector('[data-mod="shift"]').dataset.state`), 'off', '收起键盘释放修饰键');
+    await click('.rs-view-toggle');
+    await click('.rs-scale-preset:nth-last-child(2)'); // 200%
+    assert.equal(await page.evaluate(`document.querySelector('.rs-zoom-value').textContent`), '200%');
+    assert.equal(await height(), stageHeight, '画面菜单不占舞台高度');
+    await click('.rs-pan-toggle');
+    assert.equal(await page.evaluate(`document.querySelector('.rs-pan-notice').hidden`), false);
+    await takeInputs(page);
+    const before = await page.evaluate(`document.querySelector('.rs-zoom').style.transform`);
+    await mouse(page, 'mousePressed', 600, 400);
+    await mouse(page, 'mouseMoved', 720, 480);
+    await mouse(page, 'mouseReleased', 720, 480);
+    assert.notEqual(await page.evaluate(`document.querySelector('.rs-zoom').style.transform`), before);
+    await sleep(150);
+    assert.deepEqual((await takeInputs(page)).filter(x => x.op !== 'status'), [], '平移没有远端输入');
+    await click('.rs-pan-notice');
+    await mouse(page, 'mousePressed', 640, 400);
+    await mouse(page, 'mouseReleased', 640, 400);
+    await sleep(150);
+    assert.ok((await takeInputs(page)).some(x => x.op === 'pointer' && x.mask === 1), '退出平移后能直接点击远端');
+    await click('.rs-view-toggle');
+    await click('.rs-fit');
+    assert.equal(await page.evaluate(`document.querySelector('.rs-zoom').style.transform`), '');
+    await click('.rs-view-toggle');
+    await click('.rs-toolbar-hide');
+    assert.equal(await page.evaluate(`document.querySelector('.rs-head').hidden`), true);
+    assert.ok(await height() > stageHeight, '收起顶栏让出画面');
+    await click('.rs-toolbar-peek');
+    assert.equal(await height(), stageHeight);
+    await click('.rs-fullscreen');
+    assert.ok(await page.waitFor(`document.fullscreenElement?.classList.contains('rs-overlay')`), '实际进入浏览器全屏');
+    await click('.rs-fullscreen');
+    assert.ok(await page.waitFor(`!document.fullscreenElement`), '实际退出全屏');
+    await click('.rs-fullscreen');
+    assert.ok(await page.waitFor(`!!document.fullscreenElement`));
+    await click('.rs-tools-toggle');
+    await click('.rs-annotate');
+    assert.ok(await page.waitFor(`window.__annotationVisible === true`), '全屏中打开标注时先退出，标注器才能显示');
+    await click('.rs-tools-toggle');
+    if (process.env.MULTICC_REMOTE_UI_EVIDENCE) console.log('桌面界面截图：' + await page.screenshot('remote-desktop-tools'));
+    await click('.rs-release');
+    await sleep(150);
+    assert.equal(await page.evaluate(`document.querySelector('.rs-overlay').classList.contains('rs-control')`), false);
+    assert.ok((await takeInputs(page)).some(x => x.op === 'release'));
+    await mouse(page, 'mousePressed', 640, 400);
+    await mouse(page, 'mouseReleased', 640, 400);
+    await sleep(150);
+    assert.deepEqual(await takeInputs(page), [], '交还后点击不再操作远端');
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await click('.rs-view-toggle');
+    assert.equal(await page.evaluate(`(() => { const p=document.querySelector('.rs-view-panel').getBoundingClientRect(); return p.left>=0 && p.right<=innerWidth && p.bottom<=innerHeight; })()`), true, '窄屏画面面板仍在视口内');
+    await click('.rs-close');
+    assert.equal(await page.evaluate(`!!document.querySelector('.rs-overlay')`), false);
   });
 });

@@ -109,6 +109,27 @@ const kev = (type, extra = {}) => ({
 });
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+test('桌面工具独占本地指针、滚轮和键盘，但已发出的按键仍能释放', async () => {
+  let panelOpen = false;
+  const h = inputHarness({ extra: { keyboardBlocked: () => panelOpen } });
+  const toolbarTarget = { closest: selector => selector.includes('.rs-head') ? {} : null };
+  h.fire('pointerdown', pev('pointerdown', 1, 100, 100, { pointerType: 'mouse', target: toolbarTarget }));
+  h.fire('wheel', { deltaX: 0, deltaY: 80, target: toolbarTarget, preventDefault() {}, stopPropagation() {} });
+  h.fireDoc('keydown', kev('keydown', { key: 'Enter', code: 'Enter', target: toolbarTarget }));
+  h.fireDoc('compositionend', { data: '不会发到远端', target: toolbarTarget });
+  await pause(80);
+  assert.deepEqual(h.sent.pointer, []);
+  assert.deepEqual(h.sent.wheel, []);
+  assert.deepEqual(h.sent.key, []);
+  h.fireDoc('keydown', kev('keydown'));
+  panelOpen = true;
+  h.fireDoc('keyup', kev('keyup'));
+  assert.deepEqual(h.sent.key, [[1, 97], [0, 97]], '打开面板不能丢掉已发出按键的 up');
+  h.fireDoc('keydown', kev('keydown'));
+  assert.equal(h.sent.key.length, 2, '焦点仍在远端画布时，打开面板也暂停物理键盘转发');
+  h.input.dispose();
+});
+
 test('two fingers only pinch locally: the Mac receives no pointer at all', () => {
   const h = inputHarness();
   h.fire('pointerdown', pev('pointerdown', 1, 100, 100));
@@ -164,14 +185,24 @@ test('a tap inside slop is a click at the down point; a drag is never a click', 
 });
 
 test('right-once turns the next tap into a right click and is consumed once', () => {
-  let armed = true;
-  const h = inputHarness({ extra: { rightOnce: () => armed, onRightUsed: () => { armed = false; } } });
-  h.fire('pointerdown', pev('pointerdown', 1, 70, 80));
-  h.fire('pointerup', pev('pointerup', 1, 70, 80));
-  assert.deepEqual(h.sent.pointer, [[4, 70, 80], [0, 70, 80]]);
-  h.fire('pointerdown', pev('pointerdown', 1, 90, 80));
-  h.fire('pointerup', pev('pointerup', 1, 90, 80));
-  assert.deepEqual(h.sent.pointer.slice(2), [[1, 90, 80], [0, 90, 80]]);
+  for (const pointerType of ['touch', 'mouse']) {
+    let armed = true;
+    const h = inputHarness({ extra: { rightOnce: () => armed, onRightUsed: () => { armed = false; } } });
+    const point = (type, x) => pev(type, 1, x, 80, { pointerType });
+    h.fire('pointerdown', point('pointerdown', 70));
+    h.fire('pointerup', point('pointerup', 70));
+    assert.deepEqual(h.sent.pointer, [[4, 70, 80], [0, 70, 80]]);
+    h.fire('pointerdown', point('pointerdown', 90));
+    h.fire('pointerup', point('pointerup', 90));
+    assert.deepEqual(h.sent.pointer.slice(2), [[1, 90, 80], [0, 90, 80]]);
+    armed = true;
+    h.fire('pointerdown', point('pointerdown', 70));
+    h.fire('pointermove', point('pointermove', 100));
+    h.fire('pointerup', point('pointerup', 100));
+    assert.deepEqual(h.sent.pointer.slice(-3), [[1, 70, 80], [1, 100, 80], [0, 100, 80]], '拖动仍使用左键');
+    assert.equal(armed, true, '拖动不会消耗下一次右键');
+    h.input.dispose();
+  }
 });
 
 test('desktop mouse presses left/middle/right immediately with the RFB mask bits', () => {
@@ -399,7 +430,7 @@ test('chat.html loads the shared input layer between the viewer and the host', (
 test('the keybar and text box stay usable in every control mode, including stream modes', () => {
   const { probe } = webHarness();
   const state = {
-    control: false, chips: [], hint: { textContent: '' }, keybar: { hidden: true },
+    control: false, panel: 'keyboard', chips: [], hint: { textContent: '' }, keybar: { hidden: true },
     modeBtn: { textContent: '', classList: { toggle() {} } }, rfb: { viewOnly: true }, unhalt: {},
   };
   probe.set(state);
@@ -410,8 +441,12 @@ test('the keybar and text box stay usable in every control mode, including strea
   assert.equal(state.keybar.hidden, true, 'view-only hides the keybar');
   clearInterval(state.haltTimer);
   state.rfb = null;
+  state.panel = 'keyboard';
   probe.setControl(true);
   assert.equal(state.keybar.hidden, false, 'compatibility / H.264 modes show it too');
+  state.panel = null;
+  probe.setControl(true);
+  assert.equal(state.keybar.hidden, true, 'the keyboard stays tucked away until explicitly opened');
   clearInterval(state.haltTimer);
 });
 
