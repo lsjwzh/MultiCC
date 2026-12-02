@@ -9,8 +9,8 @@ function installManagementPorts(binding, expose) {
   // Child-process streams remain Node ports until native supervision owns them.
   // Rust owns probes, bounded jobs, auditing and Express route registration.
   expose('opsTerminal', () => native().opsTerminalApi({
-    ...require('./ops-process-ports'), platform: process.platform, log: console, get now() { return Date.now; },
-    runGit: require('./ops-process-ports').execGitFile, refreshEnv: binding.windowsEnv.refresh,
+    ...binding.runtimeBridgePorts.make('opsProcess'), platform: process.platform, log: console, get now() { return Date.now; },
+    runGit: binding.runtimeBridgePorts.make('opsProcess').execGitFile, refreshEnv: binding.windowsEnv.refresh,
     findGit() {
       if (process.platform === 'win32') binding.windowsEnv.augmentPath(process.env);
       return binding.cliCommands.findExecutableOnPath('git', { isWindows: process.platform === 'win32' });
@@ -74,7 +74,7 @@ function installManagementPorts(binding, expose) {
     },
   }));
   expose('doctorLlmLoop', () => native().doctorLlmLoopApi({
-    createPost: require('./doctor-http-ports').createPost,
+    createPost: binding.runtimeBridgePorts.make('doctorPost').createPost,
     parseResponsesStream: binding.auxHttp.parseResponsesStream,
   }));
   // Environment probing remains a port until its owner migrates; run

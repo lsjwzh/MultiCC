@@ -276,7 +276,7 @@ test('proxy lifecycle is native-owned and the retired route is absent', () => {
   const path = require('node:path');
   const root = path.resolve(__dirname, '..');
   assert.equal(fs.existsSync(path.join(root, 'src/routes/voice-gateway-proxy.js')), false);
-  const ports = fs.readFileSync(path.join(root, 'src/native/voice-ports.js'), 'utf8');
+  const ports = fs.readFileSync(path.join(root, 'native/addon/src/runtime_bridge_ports/voice.rs'), 'utf8');
   assert.match(ports, /voiceProxyHostApi/);
   assert.doesNotMatch(ports, /require\(['"]\.\.\/routes\/voice-gateway-proxy/);
   const owner = fs.readFileSync(path.join(root, 'native/addon/src/voice_proxy_host.rs'), 'utf8');

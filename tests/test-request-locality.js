@@ -141,7 +141,6 @@ test('locality checks stay limited to authentication and sensitive host controls
     'src/native/management-ports.js',
     'src/native/platform-ports.js',
     'src/native/runtime-ports.js',
-    'src/native/voice-ports.js',
     // One host port per migrated route group: each internal listener accepts
     // loopback calls only, so a request forwarded from a real client is 404.
   ]);

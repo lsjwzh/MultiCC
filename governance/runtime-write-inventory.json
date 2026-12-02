@@ -790,8 +790,8 @@
       "migrationStrategy": "Preserve HOME then USERPROFILE cwd and the existing account identity. Node only holds child streams and process-group cancellation until Rust supervision owns those handles; package managers and Git retain ownership of their files.",
       "sources": [
         {
-          "file": "src/native/ops-process-ports.js",
-          "anchor": "return process.env.HOME || process.env.USERPROFILE || undefined;"
+          "file": "native/addon/src/runtime_bridge_ports/ops.rs",
+          "anchor": "fn home_dir("
         },
         {
           "file": "native/addon/src/ops_terminal/probe.rs",
@@ -828,8 +828,8 @@
       "migrationStrategy": "Preserve the caller-selected path and first exact uncommented pin entry. Failed write/rename cleans the temporary file and retains live environment and caches. Move process/filesystem ports only after Node handle ownership is retired.",
       "sources": [
         {
-          "file": "src/native/provider-cli-ports.js",
-          "anchor": "envFile: path.join(__dirname, '..', '..', '.env'),"
+          "file": "native/addon/src/runtime_bridge_ports/provider.rs",
+          "anchor": "c\"envFile\""
         },
         {
           "file": "native/addon/src/cli_tools_host.rs",

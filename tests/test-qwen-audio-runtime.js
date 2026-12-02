@@ -563,19 +563,19 @@ test('batch31 supervisor lifecycle differentially preserves restart budgets, hea
 test('batch31 supervisor is retired and the packaged voice port binds its Rust owner', () => {
   const root = path.join(__dirname, '..');
   assert.equal(fs.existsSync(path.join(root, 'src/voice/qwen-audio-supervisor.js')), false);
-  const ports = fs.readFileSync(path.join(root, 'src/native/voice-ports.js'), 'utf8');
+  const ports = fs.readFileSync(path.join(root, 'native/addon/src/runtime_bridge_ports/voice.rs'), 'utf8');
   assert.match(ports, /qwenAudioSupervisorApi/);
-  assert.match(ports, /supervisor: binding\.qwenAudioSupervisor\.createQwenAudioSupervisor/);
+  assert.match(ports, /c"supervisor",\s*c"qwenAudioSupervisor",\s*c"createQwenAudioSupervisor"/);
   assert.doesNotMatch(ports, /legacy-qwen|scheduleRestart|restartTimes|lifecycleChain/);
   const owner = fs.readFileSync(path.join(root, 'native/addon/src/qwen_audio_supervisor.rs'), 'utf8');
   for (const fn of ['fn start', 'fn stop', 'fn validate', 'fn schedule_restart', 'fn read_health', 'fn reconcile_all', 'fn environment']) {
     assert.ok(owner.includes(fn), fn);
   }
   const binding = fs.readFileSync(path.join(root, 'src/native/binding.js'), 'utf8');
-  assert.match(binding, /installVoicePorts/);
+  assert.match(binding, /runtimeBridgePorts\.make/);
   assert.ok(binding.trimEnd().split('\n').length <= 3000);
   const bundle = fs.readFileSync(path.join(root, 'scripts/desktop-bundle-server.js'), 'utf8');
-  assert.match(bundle, /src\/native\/voice-ports\.js/);
+  assert.match(bundle, /src\/native\/binding\.js/);
 });
 
 test('batch31 installer public helpers match the independent frozen implementation', () => {
@@ -685,9 +685,9 @@ test('batch31 installer lifecycle matches frozen rollback, stale locks and activ
 test('batch31 Qwen installer production owner and packaged port are native', () => {
   const root = path.join(__dirname, '..');
   assert.equal(fs.existsSync(path.join(root, 'src/voice/qwen-audio-installer.js')), false);
-  const ports = fs.readFileSync(path.join(root, 'src/native/voice-ports.js'), 'utf8');
+  const ports = fs.readFileSync(path.join(root, 'native/addon/src/runtime_bridge_ports/voice.rs'), 'utf8');
   assert.match(ports, /qwenAudioInstallerApi/);
-  assert.match(ports, /installer: binding\.qwenAudioInstaller\.createQwenAudioInstaller/);
+  assert.match(ports, /c"installer",\s*c"qwenAudioInstaller",\s*c"createQwenAudioInstaller"/);
   assert.doesNotMatch(ports, /legacy-qwen|performInstall|downloadWithRetry|acquireLock/);
   const owner = fs.readFileSync(path.join(root, 'native/addon/src/qwen_audio_installer.rs'), 'utf8');
   for (const name of ['fn acquire', 'fn stale', 'fn perform', 'fn retry_attempt', 'fn activate']) {

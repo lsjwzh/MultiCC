@@ -822,13 +822,23 @@ test('core runner covers every selected path and expands declared variants', () 
   ]) {
     assert.ok(core.some(entry => entry.path === path && entry.lane === 'deterministic'), `${path} must stay core`);
   }
-  assert.equal(core.length, 513, 'the reviewed core set changed; re-audit the release tier');
-  assert.equal(plan.entries.length, 513);
+  // Batch 36 adds three deterministic differential suites over ten frozen port
+  // modules: fake SDK handles/streams/timers and manifest reads only. The
+  // scenarios neither bind sockets nor contact live providers or processes.
+  for (const path of [
+    'tests/test-runtime-bridge-cpr.js',
+    'tests/test-runtime-bridge-ports.js',
+    'tests/test-runtime-bridge-streams.js',
+  ]) {
+    assert.ok(core.some(entry => entry.path === path && entry.lane === 'deterministic'), `${path} must stay core`);
+  }
+  assert.equal(core.length, 516, 'the reviewed core set changed; re-audit the release tier');
+  assert.equal(plan.entries.length, 516);
   assert.deepEqual(
     [...new Set(plan.entries.map(entry => entry.lane))].sort(),
     [...RELEASE_CORE_LANES].sort(),
   );
-  assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 431);
+  assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 434);
   assert.equal(core.filter(entry => entry.lane === 'isolated').length, 50);
   assert.equal(core.filter(entry => entry.lane === 'flutter').length, 32,
     'the reviewed non-UI Flutter core set changed; re-audit it before release');
@@ -838,8 +848,8 @@ test('core runner covers every selected path and expands declared variants', () 
   )).sort();
   const plannedPaths = plan.commands.flatMap(command => command.paths).sort();
   assert.deepEqual(plannedPaths, expectedPaths, 'the runner must neither skip nor add manifest paths');
-  assert.equal(plan.commands.length, 484,
-    '481 Node entries, two extra variant executions, and one batched Flutter command are expected');
+  assert.equal(plan.commands.length, 487,
+    '484 Node entries, two extra variant executions, and one batched Flutter command are expected');
 
   const presentationSuites = new Map([
     ['tests/test-chat-history-ordering.js', 'other'],

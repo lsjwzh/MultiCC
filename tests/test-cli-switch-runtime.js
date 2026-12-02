@@ -2644,8 +2644,8 @@ test('CLI tools Rust 宿主与独立冻结版保持挂载、缓存、互斥和�
 test('CLI tools 退役入口由 Rust 宿主与现有生产端口接线', () => {
   const root = path.join(__dirname, '..');
   assert.equal(fs.existsSync(path.join(root, 'src/cli/tools-host.js')), false);
-  const ports = fs.readFileSync(path.join(root, 'src/native/provider-cli-ports.js'), 'utf8');
-  assert.match(ports, /exposeHostApi\('cliTools', \(\) => getNative\(\)\.cliToolsHostApi/);
+  const ports = fs.readFileSync(path.join(root, 'native/addon/src/runtime_bridge_ports/provider.rs'), 'utf8');
+  assert.match(ports, /c"cliToolsHostApi"/);
   const host = fs.readFileSync(path.join(root, 'native/addon/src/cli_tools_host.rs'), 'utf8');
   for (const anchor of ['fn collect', 'fn launch', 'fn unpin', 'fn watch', 'cli_tools_host_api']) assert.ok(host.includes(anchor));
   const inventory = JSON.parse(fs.readFileSync(path.join(root, 'governance/runtime-write-inventory.json'), 'utf8'));
@@ -2839,9 +2839,9 @@ test('CLI switch 生产入口完全由 Rust 接管，冻结入口只供测试', 
   assert.deepEqual(Object.keys(binding.cliSwitchHost).sort(),
     Object.keys(require('./helpers/frozen-batch35-platform/load').loadFile(require.resolve('./helpers/frozen-batch34/cli-switch-host'))).sort());
   assert.equal(fs.existsSync(path.join(__dirname, '../src/routes/cli-switch-host.js')), false);
-  const ports = fs.readFileSync(path.join(__dirname, '../src/native/provider-cli-ports.js'), 'utf8');
-  assert.match(ports, /cliSwitchHostApi\(binding\)/);
-  assert.match(ports, /mountHost: binding\.cliSwitchHost\.createSwitchHost/);
+  const ports = fs.readFileSync(path.join(__dirname, '../native/addon/src/runtime_bridge_ports/provider.rs'), 'utf8');
+  assert.match(ports, /c"cliSwitchHostApi",\s*binding\(p\)/);
+  assert.match(ports, /bound\(p,\s*c"cliSwitchHost"\)\?\.get\(c"createSwitchHost"\)/);
   const owner = fs.readFileSync(path.join(__dirname, '../native/addon/src/cli_switch_host.rs'), 'utf8');
   for (const label of ['http.stage-cli-switch', 'http.switch-cli-noop', 'http.switch-cli',
     'runtime.auto-provider-cli-switch', 'runtime.apply-pending-configuration']) assert.ok(owner.includes('"' + label + '"'));

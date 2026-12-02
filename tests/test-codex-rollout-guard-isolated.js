@@ -49,11 +49,23 @@ const codexSessionHome = createCodexSessionHomeRuntime({
 }).codexSessionHome;
 
 const THREAD_ID = 'fake-thread-guard-e2e';
-const fakeCodex = path.join(testRoot, 'fake-codex-guard.sh');
+const invocationLog = path.join(testRoot, 'codex-invocations.jsonl');
+const serverOutputLog = path.join(testRoot, 'server-output.log');
+const socketEventLog = path.join(testRoot, 'socket-events.jsonl');
+const fakeCodex = path.join(testRoot, 'fake-codex-guard.js');
 fs.writeFileSync(fakeCodex, [
-  '#!/bin/sh',
-  `echo '{"type":"thread.started","thread_id":"${THREAD_ID}"}'`,
-  'echo \'{"type":"turn.completed","usage":{"input_tokens":1}}\'',
+  `#!${process.execPath}`,
+  "const fs = require('node:fs');",
+  'const args = process.argv.slice(2);',
+  "const resumeIndex = args.indexOf('resume');",
+  // Only capture identities and resume arguments, not prompts or credentials.
+  `fs.appendFileSync(${JSON.stringify(invocationLog)}, JSON.stringify({`,
+  '  sessionId: process.env.MULTICC_SESSION_ID, turnId: process.env.MULTICC_TURN_ID,',
+  '  command: args[0], resumeIndex, resumeTarget: resumeIndex < 0 ? null : args[resumeIndex + 1],',
+  "}) + '\\n');",
+  `console.log(JSON.stringify({ type: 'thread.started', thread_id: ${JSON.stringify(THREAD_ID)} }));`,
+  "console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'ROLLOUT_GUARD_DONE' } }));",
+  "console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }));",
   '',
 ].join('\n'), { mode: 0o755 });
 
@@ -103,13 +115,13 @@ async function waitFor(check, message, tries = 60, delayMs = 500) {
   throw new Error(message);
 }
 
-async function waitIdle(base, sid, tries = 30) {
-  for (let i = 0; i < tries; i += 1) {
-    const v = await (await fetch(`${base}/api/sessions/${sid}/liveness?probe=0`)).json();
-    if (v.state === 'idle') return v;
-    await new Promise(r => setTimeout(r, 500));
-  }
-  throw new Error('turn never settled to idle');
+function jsonLines(file) {
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(JSON.parse);
+}
+
+function turnEvents(sid) {
+  return jsonLines(path.join(dataDir, 'chat_history', 'turn-events', `${sid}.events.jsonl`));
 }
 
 async function main() {
@@ -133,8 +145,13 @@ async function main() {
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  child.stdout.on('data', chunk => { serverOut += chunk.toString(); });
-  child.stderr.on('data', chunk => { serverOut += chunk.toString(); });
+  const captureOutput = chunk => {
+    const text = chunk.toString();
+    serverOut += text;
+    fs.appendFileSync(serverOutputLog, text);
+  };
+  child.stdout.on('data', captureOutput);
+  child.stderr.on('data', captureOutput);
 
   let failed = 0;
   const check = (name, cond) => {
@@ -166,21 +183,66 @@ async function main() {
     const sid = sess.id || (sess.session && sess.session.id);
     assert.ok(sid, 'codex chat session create returned an id');
 
+    const socketEvents = [];
     ws = new WebSocket(`${base}/ws/chat?session=${encodeURIComponent(sid)}`);
+    ws.on('message', data => {
+      const event = JSON.parse(String(data));
+      socketEvents.push(event);
+      fs.appendFileSync(socketEventLog, JSON.stringify(event) + '\n');
+    });
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('ws connect timeout')), 10_000);
       ws.once('open', () => { clearTimeout(timer); resolve(); });
       ws.once('error', reject);
     });
 
+    async function sendAndWaitForTurn(text) {
+      const clientMsgId = randomUUID();
+      const socketCursor = socketEvents.length;
+      const sequenceCursor = turnEvents(sid).at(-1)?.seq || 0;
+      const invocationCursor = jsonLines(invocationLog).length;
+      const outputOffset = serverOut.length;
+      const events = () => turnEvents(sid).filter(row => row.seq > sequenceCursor).map(row => row.event);
+      ws.send(JSON.stringify({ type: 'user_message', text, taskShell: true, clientMsgId }));
+      // Queue/history clientMsgId is the receipt id, not the original UUID.
+      const routed = await waitFor(() => socketEvents.slice(socketCursor).find(event =>
+        event.type === 'task_shell_routed' && event.clientMsgId === clientMsgId),
+      `turn ${clientMsgId} was never routed`);
+      assert.equal(routed.sessionId, sid, 'routed turn stays in the target session');
+      assert.ok(routed.receiptId, 'routed turn has a receipt id');
+      const queued = await waitFor(() => events().find(event =>
+        event.type === 'session_queue' && event.event === 'queued'
+          && event.clientMsgId === routed.receiptId), `receipt ${routed.receiptId} was never queued`);
+      assert.ok(queued.entryId, 'queued turn has an entry id');
+      const user = await waitFor(() => events().find(event =>
+        event.type === 'chat_msg_meta' && event.role === 'user'
+          && event.clientMsgId === routed.receiptId && event.message?.turnId),
+      `receipt ${routed.receiptId} has no user turn`);
+      const turnId = user.message.turnId;
+      const invocations = () => jsonLines(invocationLog).slice(invocationCursor)
+        .filter(call => call.sessionId === sid && call.turnId === turnId);
+      await waitFor(() => invocations().length > 0, `turn ${turnId} never spawned fake codex`);
+      await waitFor(() => events().some(event => event.type === 'session_queue'
+        && event.event === 'started' && event.entryId === queued.entryId),
+      `queue entry ${queued.entryId} never started`);
+      await waitFor(() => events().some(event => event.type === 'result' && event.turnId === turnId),
+        `turn ${turnId} never reported a result`);
+      await waitFor(() => events().some(event => event.type === 'session_queue'
+        && event.event === 'completed' && event.entryId === queued.entryId),
+      `queue entry ${queued.entryId} never completed`);
+      // stdout and the durable event file use separate channels; await the log too.
+      // Accept either boolean here so first=false still fails the real assertion.
+      await waitFor(() => /Spawning codex \(turn \d+, first=(?:true|false)/.test(serverOut.slice(outputOffset)),
+        `turn ${turnId} never logged its spawn`);
+      return { clientMsgId, receiptId: routed.receiptId, entryId: queued.entryId,
+        turnId, invocations: invocations(), output: serverOut.slice(outputOffset) };
+    }
+
     // Turn 1: fake codex establishes the native thread; server persists it.
-    ws.send(JSON.stringify({ type: 'user_message', text: 'first turn', taskShell: true, clientMsgId: randomUUID() }));
-    const captured = await waitFor(
-      () => persistedCliSessionId(sid) === THREAD_ID,
-      'turn 1 never captured the fake native session id',
-    ).catch(() => null);
-    await waitIdle(base, sid);
-    check('turn 1 captured the fake native session id', captured === true);
+    await sendAndWaitForTurn('first turn');
+    await waitFor(() => persistedCliSessionId(sid) === THREAD_ID,
+      'turn 1 never captured the fake native session id');
+    check('turn 1 captured the fake native session id', persistedCliSessionId(sid) === THREAD_ID);
 
     // Plant an over-budget rollout for that thread (budget is 1KB in this run).
     const sessionHome = codexSessionHome(sid);
@@ -190,23 +252,19 @@ async function main() {
     fs.writeFileSync(rollout, 'x'.repeat(4096));
 
     // Turn 2: the guard must fire before the spawn decision.
-    ws.send(JSON.stringify({ type: 'user_message', text: 'second turn must not resume', taskShell: true, clientMsgId: randomUUID() }));
-    await waitFor(
-      () => serverOut.includes('codex_rollout_archived'),
-      'the codex rollout guard never fired for turn 2',
-    ).catch(() => null);
-    await waitIdle(base, sid);
-
-    check('server logged codex_rollout_archived', serverOut.includes('codex_rollout_archived'));
+    const secondTurn = await sendAndWaitForTurn('second turn must not resume');
+    check('server logged codex_rollout_archived', secondTurn.output.includes('codex_rollout_archived'));
     check('oversized rollout removed from sessions tree', !fs.existsSync(rollout));
     const archived = path.join(sessionHome, 'multicc-archived-rollouts', path.basename(rollout));
     check('rollout preserved in archive dir', fs.existsSync(archived));
     // indexOf === -1 must not silently degrade slice() into a one-char tail and
     // turn the two post-archive checks vacuous.
-    const archiveIndex = serverOut.indexOf('codex_rollout_archived');
-    const afterArchive = archiveIndex === -1 ? '' : serverOut.slice(archiveIndex);
+    const archiveIndex = secondTurn.output.indexOf('codex_rollout_archived');
+    const afterArchive = archiveIndex === -1 ? '' : secondTurn.output.slice(archiveIndex);
     check('no spawn after the archive resumes the old thread',
-      archiveIndex !== -1 && !afterArchive.includes(`resume ${THREAD_ID}`));
+      archiveIndex !== -1 && !afterArchive.includes(`resume ${THREAD_ID}`)
+        && secondTurn.invocations.length > 0
+        && secondTurn.invocations.every(call => call.resumeIndex === -1));
     check('the post-archive turn spawned as a fresh first turn',
       /Spawning codex \(turn \d+, first=true/.test(afterArchive));
     // The fake codex reports the SAME thread id again, so the server captures
@@ -214,21 +272,26 @@ async function main() {
     const recaptured = await waitFor(
       () => persistedCliSessionId(sid) === THREAD_ID,
       'the fresh thread id was never captured back',
-    ).catch(() => null);
+    );
     check('the fresh thread id was captured back', recaptured === true);
 
     // 上一轮的文件已归档，当前线程没有 rollout；本轮必须自动重建。
-    ws.send(JSON.stringify({ type: 'user_message', text: '历史缺失后继续', taskShell: true, clientMsgId: randomUUID() }));
-    await waitFor(() => serverOut.includes('codex_rollout_missing_recovered'), '缺失历史未触发重建');
-    await waitIdle(base, sid);
-    const afterMissing = serverOut.slice(serverOut.indexOf('codex_rollout_missing_recovered'));
+    const thirdTurn = await sendAndWaitForTurn('历史缺失后继续');
+    const missingIndex = thirdTurn.output.indexOf('codex_rollout_missing_recovered');
+    check('缺失历史触发重建', missingIndex !== -1);
+    const afterMissing = missingIndex === -1 ? '' : thirdTurn.output.slice(missingIndex);
     check('历史缺失后按首轮启动', /Spawning codex \(turn \d+, first=true/.test(afterMissing));
-    check('历史缺失后不再恢复旧线程', !afterMissing.includes(`resume ${THREAD_ID}`));
+    check('历史缺失后不再恢复旧线程', missingIndex !== -1
+      && !afterMissing.includes(`resume ${THREAD_ID}`)
+      && thirdTurn.invocations.length > 0
+      && thirdTurn.invocations.every(call => call.resumeIndex === -1));
+    await waitFor(() => persistedCliSessionId(sid) === THREAD_ID, '缺失历史重建后的新线程身份未保存');
     check('新线程身份已重新保存', persistedCliSessionId(sid) === THREAD_ID);
 
   } finally {
     try { if (ws) ws.close(); } catch (_) {}
     child.kill('SIGKILL');
+    console.log(`rollout guard diagnostics: ${testRoot} (server-output.log, socket-events.jsonl, codex-invocations.jsonl, data/chat_history/turn-events)`);
   }
 
   console.log(`\nrollout guard e2e: ${failed === 0 ? 'all checks passed' : failed + ' FAILED'}`);
