@@ -15,6 +15,8 @@ const runtime = snapshot('routes/task-board.js', 'legacy-task-board-runtime.js',
   '../task-worktree': require('./frozen-da8f52ee/task-worktree'),
   './task-planning': require('./legacy-task-routes/planning'),
   '../task-display-attribution': require('./legacy-task-display-attribution'),
+  // src/session-work/index.js retired in batch 42; it only re-exported the legacy host API.
+  '../session-work': require('../../src/native/binding').loadLegacyHostApi('sessionWork', module),
   '../task-board/runtime-helpers': require('./legacy-task-board-runtime-helpers'),
   '../task-board/turn-context': context, '../task-board/cold-start-seed': seed,
   './frozen-host-ports/task-board-repository': require('./frozen-host-ports/task-board-repository'),

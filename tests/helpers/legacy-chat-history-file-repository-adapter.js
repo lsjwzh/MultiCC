@@ -1,6 +1,6 @@
 'use strict';
 
-const { createPaths } = require('../../paths');
+const { createPaths } = require('../../native/binding').appPaths;
 const { getNative } = require('../../native/runtime');
 const { reportFailure } = require('../../state/store');
 

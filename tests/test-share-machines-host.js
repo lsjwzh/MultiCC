@@ -38,6 +38,8 @@ module.exports = {
   sessionDtoApi: native.sessionDtoApi,
   requestLocalityApi: native.requestLocalityApi,
   capturedRoutesApi: native.capturedRoutesApi,
+  // shareMachinesHost is served through the host bridge ports bundle since batch 37.
+  hostInstallManagementPorts: native.hostInstallManagementPorts,
   protocolVersion: () => 1,
   buildSearchIndex() {}, computeUsage() {}, cprClaudeQuota() {},
   machineOperation(root, operation, raw) {
