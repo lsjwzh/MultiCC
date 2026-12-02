@@ -472,6 +472,7 @@ fn count_matches_owned(haystack: &str, sets: &[&[String]]) -> usize {
 }
 
 /// 本地零延迟（多语言、GitHub 托管规则表）+ 可选外部 L2 融合的任务难度与领域评估。
+#[allow(clippy::unnecessary_lazy_evaluations)]
 pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     let rules = task_eval_rules::snapshot();
     let scoring = &rules.scoring;

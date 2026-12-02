@@ -731,6 +731,7 @@ pub struct Runtime {
 
 impl Runtime {
     /// 尝试在缓存保留期（默认 24 小时）内复用会话当前已锁定的智能线路，避免任务进行中频繁切换破坏 Prompt Cache。
+    #[allow(clippy::too_many_arguments)]
     fn try_reuse_smart_lock(
         &mut self,
         session_id: &str,

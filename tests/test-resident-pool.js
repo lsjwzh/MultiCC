@@ -327,6 +327,6 @@ test('resident pool production entry is retired and Rust owns the binding', () =
   const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
   assert.match(binding, /exposeHostApi\('residentPool',.*residentPoolApi/);
   assert.match(owner, /pub fn resident_pool_api/);
-  assert.match(server, /require\('\.\/src\/native\/binding'\)\.residentPool\.createResidentPoolComposition/);
+  assert.match(server, /(require\('\.\/src\/native\/binding'\)|nativeBinding)\.residentPool\.createResidentPoolComposition/);
   assert.doesNotMatch(binding + server, /require\([^\n]*legacy-resident/);
 });

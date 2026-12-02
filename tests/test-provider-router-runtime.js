@@ -712,7 +712,13 @@ test('server is a thin runtime consumer and keeps CC-Switch import read-only', (
   assert.match(server, /onShadowDiff: getNative\(\)\.createProviderShadowRecorder\(metrics, logger\)/);
   assert.match(server, /onTransportRotate:\s*event\s*=>/);
   assert.match(server, /multicc_provider_dispatcher_rotations_total/);
-  assert.match(server, /codexProxyMounts\.codex\?\.close\?\.\(\)/);
+  // Shutdown of the mounted Codex protocol proxy is owned by the Rust server
+  // host (startup.rs closeCodex), reached through the codexProxyMounts port.
+  const serverHost = fs.readFileSync(
+    path.join(__dirname, '..', 'native', 'addon', 'src', 'server_host', 'startup.rs'),
+    'utf8',
+  );
+  assert.match(serverHost, /\("closeCodex", \|p, _\| \{[\s\S]{0,160}c"codexProxyMounts"\)\?\.get\(c"codex"\)\?[\s\S]{0,200}close\.call\(mount, &\[\]\)/);
   // 出口是线路级选项：Claude 与 Codex 两条协议代理必须共用同一个解析器。
   assert.match(server, /codexProxy:\s*\{\s*resolveUpstreamAgent:\s*claudeEgressResolver\.resolveUpstreamAgent\s*\}/);
   assert.equal(server.includes('installProviderFetchPolicy'), false);
