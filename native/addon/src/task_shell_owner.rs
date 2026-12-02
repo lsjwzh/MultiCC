@@ -1534,50 +1534,29 @@ fn update_receipt_text<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         fields(s, &[("ok", flag(s, true)?), ("updated", flag(s, false)?)])
     }
 }
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+use multicc_core::task_first_migration::{FnvHasher, MigrationSignatureBuilder};
 
-fn fnv_bytes(hash: &mut u64, bytes: &[u8]) {
-    for &b in bytes {
-        *hash ^= u64::from(b);
-        *hash = hash.wrapping_mul(FNV_PRIME);
-    }
-}
-fn fnv_bool(hash: &mut u64, value: bool) {
-    fnv_bytes(hash, &[if value { 1 } else { 0 }, 0xff]);
-}
-fn fnv_val(hash: &mut u64, value: L<'_>) -> Result<()> {
+fn fnv_val(hash: &mut FnvHasher, value: L<'_>) -> Result<()> {
     match value.kind()? {
-        sys::ValueType::napi_undefined => fnv_bytes(hash, &[0, 0xff]),
-        sys::ValueType::napi_null => fnv_bytes(hash, &[1, 0xff]),
-        sys::ValueType::napi_boolean => {
-            fnv_bytes(hash, &[2, if value.is_true()? { 1 } else { 0 }, 0xff]);
-        }
-        sys::ValueType::napi_number => {
-            fnv_bytes(hash, &[3]);
-            fnv_bytes(hash, &value.number()?.to_le_bytes());
-            fnv_bytes(hash, &[0xff]);
-        }
+        sys::ValueType::napi_undefined => hash.write_undefined(),
+        sys::ValueType::napi_null => hash.write_null(),
+        sys::ValueType::napi_boolean => hash.write_bool_tag(value.is_true()?),
+        sys::ValueType::napi_number => hash.write_number(value.number()?),
         sys::ValueType::napi_string => {
-            fnv_bytes(hash, &[4]);
             if let Some(js) = value.string()? {
-                let bytes = js.utf8_lossy_bytes();
-                fnv_bytes(hash, &(bytes.len() as u64).to_le_bytes());
-                fnv_bytes(hash, &bytes);
+                hash.write_str_bytes(&js.utf8_lossy_bytes());
+            } else {
+                hash.write_str_bytes(&[]);
             }
-            fnv_bytes(hash, &[0xff]);
         }
         _ => {
-            fnv_bytes(hash, &[5]);
             let s = fold_string(value)?;
-            fnv_bytes(hash, &(s.len() as u64).to_le_bytes());
-            fnv_bytes(hash, s.as_bytes());
-            fnv_bytes(hash, &[0xff]);
+            hash.write_other_str(&s);
         }
     }
     Ok(())
 }
-/// 计算 migrateTaskSessions 的完整失效签名：
+/// 计算 migrateTaskSessions 的完整失效签名（核心哈希逻辑由 `multicc_core::task_first_migration` 拥有）：
 /// 覆盖 store.epoch(['task','task-first:indexed'])、board revision + deletedTaskIds、
 /// directories 集合、以及 records 中影响迁移/绑定的全部字段。
 /// 任一依赖端口不具备可观测接口（例如测试 mock store 无 epoch）时返回 None（不短路）。
@@ -1593,34 +1572,28 @@ fn migration_signature(s: L<'_>) -> Result<Option<String>> {
         &[text(s, "task")?, text(s, "task-first:indexed")?],
     )?;
     let store_epoch = fold_string(call(st, c"epoch", &[kinds])?)?;
+    let mut builder = MigrationSignatureBuilder::new(store_epoch);
 
-    let mut board_hash = FNV_OFFSET;
-    let mut deleted_count: u64 = 0;
     let b = board(s)?;
     if b.truthy()? && object(b)? {
-        fnv_val(&mut board_hash, b.optional(c"revision")?)?;
+        fnv_val(builder.board_hasher(), b.optional(c"revision")?)?;
         let deleted = b.optional(c"deletedTaskIds")?;
         if deleted.is_array()? {
-            deleted.for_each(|id| {
-                deleted_count += 1;
-                fnv_val(&mut board_hash, id)
-            })?;
+            deleted.for_each(|id| fnv_val(builder.note_deleted_id(), id))?;
         } else if !deleted.nullish()? {
             return Ok(None);
         }
     }
 
-    let mut dir_hash = FNV_OFFSET;
-    let mut dir_count: u64 = 0;
     let dirs = s.get(c"deps")?.get(c"directories")?;
     if dirs.truthy()? {
         if !callable(dirs.get(c"entries")?)? {
             return Ok(None);
         }
         call(dirs, c"entries", &[])?.for_each(|entry| {
-            dir_count += 1;
-            fnv_val(&mut dir_hash, entry.element(0)?)?;
-            fnv_bool(&mut dir_hash, entry.element(1)?.truthy()?);
+            let h = builder.note_directory();
+            fnv_val(h, entry.element(0)?)?;
+            h.write_flag(entry.element(1)?.truthy()?);
             Ok(())
         })?;
     }
@@ -1629,27 +1602,23 @@ fn migration_signature(s: L<'_>) -> Result<Option<String>> {
     if !records.truthy()? || !callable(records.get(c"values")?)? {
         return Ok(None);
     }
-    let mut rec_hash = FNV_OFFSET;
-    let mut rec_count: u64 = 0;
     call(records, c"values", &[])?.for_each(|r| {
-        rec_count += 1;
+        let h = builder.note_record();
         if r.truthy()? && object(r)? {
-            fnv_val(&mut rec_hash, r.optional(c"id")?)?;
-            fnv_val(&mut rec_hash, r.optional(c"kind")?)?;
-            fnv_val(&mut rec_hash, r.optional(c"type")?)?;
-            fnv_val(&mut rec_hash, r.optional(c"dirId")?)?;
-            fnv_val(&mut rec_hash, r.optional(c"taskBoundTaskId")?)?;
-            fnv_bool(&mut rec_hash, r.optional(c"taskExecutionSlot")?.truthy()?);
-            fnv_bool(&mut rec_hash, r.optional(c"experimentalMode")?.truthy()?);
+            fnv_val(h, r.optional(c"id")?)?;
+            fnv_val(h, r.optional(c"kind")?)?;
+            fnv_val(h, r.optional(c"type")?)?;
+            fnv_val(h, r.optional(c"dirId")?)?;
+            fnv_val(h, r.optional(c"taskBoundTaskId")?)?;
+            h.write_flag(r.optional(c"taskExecutionSlot")?.truthy()?);
+            h.write_flag(r.optional(c"experimentalMode")?.truthy()?);
         } else {
-            fnv_bytes(&mut rec_hash, &[0, 0xff]);
+            h.write_undefined();
         }
         Ok(())
     })?;
 
-    Ok(Some(format!(
-        "{store_epoch}|{board_hash:016x}:{deleted_count}|{dir_hash:016x}:{dir_count}|{rec_hash:016x}:{rec_count}"
-    )))
+    Ok(Some(builder.finish()))
 }
 fn clone_migration_result(r: L<'_>) -> Result<L<'_>> {
     let migrated = call(r.get(c"migrated")?, c"slice", &[])?;

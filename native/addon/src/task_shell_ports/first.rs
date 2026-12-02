@@ -1,4 +1,8 @@
 use super::*;
+use crate::task_first_migration::{
+    adopt_range_with_planner, index_plan_with_planner, promote as promote_task,
+    RustTaskFirstPlanner,
+};
 
 fn perf(p: L<'_>) -> Result<L<'_>> {
     call(p.global()?.get(c"performance")?, c"now", &[])
@@ -16,9 +20,15 @@ fn yield_tick(f: L<'_>, step: for<'b> fn(L<'b>, L<'b>) -> Result<L<'b>>) -> Resu
 fn owner(f: L<'_>) -> Result<L<'_>> {
     f.get(c"owner")
 }
+fn opt_string(v: L<'_>) -> Result<Option<String>> {
+    Ok(v.string()?.map(|s| s.to_string_lossy()))
+}
 fn is_deleted<'a>(f: L<'a>, id: L<'a>) -> Result<bool> {
-    if f.get(c"bulk")?.truthy()? {
-        return call(f.get(c"deleted")?, c"has", &[id])?.truthy();
+    let planner = RustTaskFirstPlanner::from_live(f.get(c"planner")?)?;
+    if planner.inner.borrow().bulk_deleted() {
+        return Ok(opt_string(id)?
+            .as_deref()
+            .is_some_and(|s| planner.inner.borrow().is_deleted_bulk(s)));
     }
     let ports = owner(f)?.get(c"ports")?;
     let fun = ports.get(c"isDeletedTask")?;
@@ -31,15 +41,22 @@ fn is_deleted<'a>(f: L<'a>, id: L<'a>) -> Result<bool> {
 fn deleted_result<'a>(f: L<'a>, found: L<'a>) -> Result<L<'a>> {
     let valid = found.is_array()?;
     if valid {
+        let planner = RustTaskFirstPlanner::from_live(f.get(c"planner")?)?;
         found.for_each(|id| {
-            call(f.get(c"deleted")?, c"add", &[id])?;
+            if let Some(s) = opt_string(id)? {
+                planner.inner.borrow_mut().add_deleted(s);
+            }
             Ok(())
         })?;
     }
     flag(f, valid)
 }
 fn load_deleted<'a>(f: L<'a>, ids: L<'a>) -> Result<L<'a>> {
-    if !f.get(c"bulk")?.truthy()? {
+    let bulk = RustTaskFirstPlanner::from_live(f.get(c"planner")?)?
+        .inner
+        .borrow()
+        .bulk_deleted();
+    if !bulk {
         return resolve(flag(f, false)?);
     }
     let attempt = async_result(f, || {
@@ -54,18 +71,26 @@ fn load_deleted<'a>(f: L<'a>, ids: L<'a>) -> Result<L<'a>> {
 fn warmed<'a>(f: L<'a>, _: L<'a>) -> Result<L<'a>> {
     let store = owner(f)?.get(c"store")?;
     let all = map(f)?;
-    let known = map(f)?;
-    let indexed = set(f)?;
+    let bulk = callable(owner(f)?.get(c"ports")?.get(c"deletedAmong")?)?;
+    let planner_live = RustTaskFirstPlanner::create(f, bulk)?;
+    let planner = RustTaskFirstPlanner::from_live(planner_live)?;
     call(store, c"cachedList", &[text(f, "task")?])?.for_each(|task| {
-        call(all, c"set", &[task.get(c"id")?, task])?;
+        let id = task.get(c"id")?;
+        call(all, c"set", &[id, task])?;
+        if let Some(id_str) = opt_string(id)? {
+            let session_str = opt_string(task.optional(c"sessionId")?)?;
+            let task_first = task.optional(c"taskFirst")?.truthy()?;
+            planner
+                .inner
+                .borrow_mut()
+                .register_task(id_str, session_str, task_first);
+        }
         Ok(())
     })?;
     call(store, c"cachedEntries", &[text(f, "task-first:indexed")?])?.for_each(|pair| {
-        call(indexed, c"add", &[at(pair, 0)?])?;
-        Ok(())
-    })?;
-    call(all, c"values", &[])?.for_each(|task| {
-        call(known, c"set", &[task.get(c"sessionId")?, task])?;
+        if let Some(id_str) = opt_string(at(pair, 0)?)? {
+            planner.inner.borrow_mut().register_indexed(id_str);
+        }
         Ok(())
     })?;
     let input = f.get(c"records")?;
@@ -74,61 +99,57 @@ fn warmed<'a>(f: L<'a>, _: L<'a>) -> Result<L<'a>> {
     } else {
         list(input)?
     };
-    for (key, value) in [
-        (c"all", all),
-        (c"known", known),
-        (c"indexed", indexed),
-        (c"rows", rows),
-    ] {
+    for (key, value) in [(c"all", all), (c"planner", planner_live), (c"rows", rows)] {
         f.set(key, value)?;
     }
-    f.set(
-        c"bulk",
-        flag(f, callable(owner(f)?.get(c"ports")?.get(c"deletedAmong")?)?)?,
-    )?;
     let bound = array(f)?;
     rows.for_each(|record| {
         push(bound, record.optional(c"taskBoundTaskId")?)?;
-        push(
-            bound,
-            call(known, c"get", &[record.optional(c"id")?])?.optional(c"id")?,
-        )
+        let known_id = opt_string(record.optional(c"id")?)?
+            .as_deref()
+            .and_then(|sid| planner.inner.borrow().known_task(sid).map(|m| m.id.clone()));
+        let known_val = match known_id {
+            Some(id) => text(f, &id)?,
+            None => undef(f)?,
+        };
+        push(bound, known_val)
     })?;
     then(load_deleted(f, bound)?, f, |f, bulk| {
-        f.set(c"bulk", bulk)?;
+        let planner = RustTaskFirstPlanner::from_live(f.get(c"planner")?)?;
+        planner.inner.borrow_mut().set_bulk_deleted(bulk.truthy()?);
         adopt_chunk(f, undef(f)?)
     })
 }
 fn adopt_chunk<'a>(f: L<'a>, _: L<'a>) -> Result<L<'a>> {
     let rows = f.get(c"rows")?;
-    let total = len(rows)? as f64;
-    let mut i = f.get(c"offset")?.number()?;
+    let total = len(rows)? as usize;
+    let mut i = f.get(c"offset")?.number()? as usize;
     if i < total {
         let start = perf(f)?.number()?;
-        let deleted = function(f, "", 1, 1, |f, a| flag(f, is_deleted(f, a[0])?))?;
         while i < total {
-            call(
-                native(f.get(c"ports")?)?,
-                c"taskFirstAdopt",
-                &[
-                    owner(f)?,
-                    slice(rows, i, Some(i + 32.))?,
-                    f.get(c"all")?,
-                    f.get(c"known")?,
-                    f.get(c"indexed")?,
-                    deleted,
-                    f.get(c"errors")?,
-                ],
+            let next = (i + 32).min(total);
+            adopt_range_with_planner(
+                owner(f)?,
+                f.get(c"planner")?,
+                rows,
+                i,
+                next,
+                f.get(c"all")?,
+                f.get(c"errors")?,
             )?;
-            i += 32.;
+            i = next;
             if i < total && perf(f)?.number()? - start >= 4. {
-                f.set(c"offset", num(f, i)?)?;
+                f.set(c"offset", num(f, i as f64)?)?;
                 return yield_tick(f, adopt_chunk);
             }
         }
-        f.set(c"offset", num(f, i)?)?;
+        f.set(c"offset", num(f, i as f64)?)?;
     }
-    if f.get(c"bulk")?.truthy()? {
+    let bulk = RustTaskFirstPlanner::from_live(f.get(c"planner")?)?
+        .inner
+        .borrow()
+        .bulk_deleted();
+    if bulk {
         then(
             load_deleted(f, list(call(f.get(c"all")?, c"keys", &[])?)?)?,
             f,
@@ -139,7 +160,8 @@ fn adopt_chunk<'a>(f: L<'a>, _: L<'a>) -> Result<L<'a>> {
     }
 }
 fn begin_index<'a>(f: L<'a>, bulk: L<'a>) -> Result<L<'a>> {
-    f.set(c"bulk", bulk)?;
+    let planner = RustTaskFirstPlanner::from_live(f.get(c"planner")?)?;
+    planner.inner.borrow_mut().set_bulk_deleted(bulk.truthy()?);
     f.set(c"iterator", call(f.get(c"all")?, c"values", &[])?)?;
     f.set(c"chunkStart", perf(f)?)?;
     index_next(f)
@@ -170,24 +192,28 @@ fn indexed<'a>(f: L<'a>, result: L<'a>) -> Result<L<'a>> {
         return Err(error.throw_error());
     }
     let task = f.get(c"task")?;
+    let task_id = task.get(c"id")?;
     call(
         owner(f)?.get(c"store")?,
         c"set",
         &[
             text(f, "task-first:indexed")?,
-            task.get(c"id")?,
+            task_id,
             fields(
                 f,
                 &[
-                    ("taskId", task.get(c"id")?),
+                    ("taskId", task_id),
                     ("sessionId", task.get(c"sessionId")?),
                     ("version", num(f, 1.)?),
                 ],
             )?,
         ],
     )?;
-    call(f.get(c"indexed")?, c"add", &[task.get(c"id")?])?;
-    push(f.get(c"migrated")?, task.get(c"id")?)?;
+    if let Some(id_str) = opt_string(task_id)? {
+        let planner = RustTaskFirstPlanner::from_live(f.get(c"planner")?)?;
+        planner.inner.borrow_mut().register_indexed(id_str);
+    }
+    push(f.get(c"migrated")?, task_id)?;
     undef(f)
 }
 fn index_one(f: L<'_>) -> Result<Option<L<'_>>> {
@@ -197,14 +223,9 @@ fn index_one(f: L<'_>) -> Result<Option<L<'_>>> {
     }
     push(f.get(c"tasks")?, original)?;
     let result = (|| {
-        let plan = call(
-            native(f.get(c"ports")?)?,
-            c"taskFirstIndexPlan",
-            &[owner(f)?, original, f.get(c"indexed")?],
-        )?;
-        let task = plan.get(c"task")?;
+        let (task, needs_index) = index_plan_with_planner(owner(f)?, f.get(c"planner")?, original)?;
         f.set(c"task", task)?;
-        if plan.get(c"index")?.truthy()? {
+        if needs_index {
             let pending = async_result(f, || {
                 then(f.get(c"indexTask")?.call_plain(&[task])?, f, indexed)
             })?;
@@ -282,13 +303,7 @@ pub(super) fn api(p: L<'_>) -> Result<L<'_>> {
                     &[
                         (
                             "promote",
-                            function(host, "promote", 1, 1, |f, a| {
-                                call(
-                                    native(f.get(c"ports")?)?,
-                                    c"taskFirstPromote",
-                                    &[owner(f)?, a[0]],
-                                )
-                            })?,
+                            function(host, "promote", 1, 1, |f, a| promote_task(owner(f)?, a[0]))?,
                         ),
                         (
                             "migrate",
@@ -307,7 +322,6 @@ pub(super) fn api(p: L<'_>) -> Result<L<'_>> {
                                         ("errors", array(h)?),
                                         ("migrated", array(h)?),
                                         ("tasks", array(h)?),
-                                        ("deleted", set(h)?),
                                         ("offset", num(h, 0.)?),
                                     ],
                                 )?;

@@ -1,10 +1,12 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 use super::HISTORY_PAGE;
 use multicc_core::{
+    chat_history_cache::TranscriptCache,
     chat_history_file::{self, encode_rows},
     durable_state,
     js::{self, JsString, JsValue as V},
@@ -71,9 +73,23 @@ fn transcript_stem(session: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn gateway_transcript_cache() -> &'static Mutex<TranscriptCache> {
+    static CACHE: OnceLock<Mutex<TranscriptCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TranscriptCache::default()))
+}
+
 fn read_messages(path: &Path, session: &str) -> Result<Vec<V>, String> {
-    let mut messages = chat_history_file::read_transcript(path)
-        .map_err(|error| format!("cannot read chat history: {error}"))?;
+    let mut messages = match gateway_transcript_cache().lock().ok().map(|mut cache| {
+        match cache.get_or_load(path) {
+            Ok(entry) => Ok(entry.messages.to_vec()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }) {
+        Some(result) => result,
+        None => chat_history_file::read_transcript(path),
+    }
+    .map_err(|error| format!("cannot read chat history: {error}"))?;
     messages.retain(|message| matches!(message, V::Object(_)));
     for (index, message) in messages.iter_mut().enumerate() {
         legacy_message_id(message, session, index);
@@ -365,7 +381,16 @@ pub(super) fn resolve_cwd(
 
 pub fn write_history(path: &Path, messages: &[V]) -> Result<(), state_file::WriteFailure> {
     let (bytes, _) = encode_rows(messages);
-    state_file::write_bytes_atomic_traced(path, &bytes, state_file::FILE_MODE, state_file::DIR_MODE)
+    let result = state_file::write_bytes_atomic_traced(
+        path,
+        &bytes,
+        state_file::FILE_MODE,
+        state_file::DIR_MODE,
+    );
+    if let Ok(mut cache) = gateway_transcript_cache().lock() {
+        cache.invalidate(path);
+    }
+    result
 }
 
 pub fn optional_text(value: &V, field: &str) -> Option<String> {
