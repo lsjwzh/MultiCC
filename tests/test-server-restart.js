@@ -13,6 +13,7 @@ const {
   preflightRestart,
   writeRestartScript,
   scheduleDetachedRestart,
+  resolveRestartBinaries,
   requestRustRestart,
 } = require('../src/server-restart');
 
@@ -326,4 +327,45 @@ test('generated delayed script invokes the manual entry safely in a quoted direc
   assert.equal(result.status, 0, result.stderr);
   assert.ok(Date.now() - started >= 1800);
   assert.equal(fs.readFileSync(path.join(root, 'restart-result'), 'utf8'), 'restart');
+});
+
+test('resolveRestartBinaries falls back when the startup rust-source cache dir was pruned', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-restart-fallback-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const target = `${process.platform}-${process.arch}`;
+  const supervisor = process.platform === 'win32' ? 'restart-supervisor.exe' : 'restart-supervisor';
+  const gateway = process.platform === 'win32' ? 'multicc-gateway.exe' : 'multicc-gateway';
+  const prunedAddon = path.join(root, 'data', 'rust-source', 'old-pruned', target, 'multicc_core.node');
+
+  const releaseDir = path.join(root, 'native', 'target', 'release');
+  fs.mkdirSync(releaseDir, { recursive: true });
+  fs.writeFileSync(path.join(releaseDir, supervisor), '#!/bin/sh\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(releaseDir, gateway), '#!/bin/sh\n', { mode: 0o755 });
+
+  // Desktop/standalone mode never leaves its packaged addon directory.
+  assert.throws(
+    () => resolveRestartBinaries({ addon: prunedAddon, rootDir: root, dataDir: root, mode: 'desktop' }),
+    error => error && error.code === 'ENOENT',
+  );
+
+  // Source mode falls back to native/target/release when no rust-source cache survives.
+  assert.deepEqual(
+    resolveRestartBinaries({ addon: prunedAddon, rootDir: root, dataDir: root, mode: 'source' }),
+    { binary: path.join(releaseDir, supervisor), gateway: path.join(releaseDir, gateway) },
+  );
+
+  // Source mode prefers the newest intact rust-source directory that includes multicc-gateway.
+  const newerPartial = path.join(root, 'data', 'rust-source', 'partial-new', target);
+  fs.mkdirSync(newerPartial, { recursive: true });
+  fs.writeFileSync(path.join(newerPartial, supervisor), '#!/bin/sh\n', { mode: 0o755 });
+
+  const intact = path.join(root, 'data', 'rust-source', 'intact-hash', target);
+  fs.mkdirSync(intact, { recursive: true });
+  fs.writeFileSync(path.join(intact, supervisor), '#!/bin/sh\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(intact, gateway), '#!/bin/sh\n', { mode: 0o755 });
+
+  assert.deepEqual(
+    resolveRestartBinaries({ addon: prunedAddon, rootDir: root, dataDir: root, mode: 'source' }),
+    { binary: path.join(intact, supervisor), gateway: path.join(intact, gateway) },
+  );
 });
