@@ -397,6 +397,10 @@ function createTaskShellHost(deps) {
     if (typeof sweepTimer.unref === 'function') sweepTimer.unref();
   }
   return {
+    // 历史保留事实查询直通存储端口；Rust owner 同样只做转发（task_shell_owner.rs）。
+    retentionStart: () => store.retentionStart(),
+    retentionActivity: id => store.retentionActivity(id),
+    retentionVisit: id => store.retentionVisit(id),
     mountRoutes: app => {
       mountTaskShellHostRoute(app, { getRuntime, open,
         taskEntry: (id, options) => getRuntime().bindPlannedTask(id, options),

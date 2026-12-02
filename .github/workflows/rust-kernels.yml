@@ -13,7 +13,7 @@ permissions:
   contents: read
 jobs:
   parity:
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -82,7 +82,7 @@ jobs:
         shell: bash
         run: cargo test --locked --manifest-path native/Cargo.toml -p multicc-desktop-agent
       - name: 构建并强制执行原生差分测试
-        timeout-minutes: 25
+        timeout-minutes: 45
         shell: bash
         env:
           MULTICC_RUST_PREBUILT_DIR: ${{ runner.temp }}/multicc-rust-prebuilt

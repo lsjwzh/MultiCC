@@ -285,7 +285,7 @@ fn signal(r: &Record, name: &str, snapshot: &[Record]) -> io::Result<bool> {
         if name == "SIGKILL" {
             command.arg("/F");
         }
-        return command.status().map(|s| s.success());
+        command.status().map(|s| s.success())
     }
     #[cfg(not(any(unix, windows)))]
     {
