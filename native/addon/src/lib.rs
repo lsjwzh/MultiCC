@@ -340,6 +340,7 @@ mod task_shell_owner;
 pub mod task_short_code;
 mod task_state_store;
 pub mod task_store;
+mod terminal_host;
 pub mod terminal_target;
 mod tmux_recovery;
 pub mod transcript_prune;
