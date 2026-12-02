@@ -1,4 +1,4 @@
-use crate::route_response::*;
+use crate::host_api::*;
 use napi_derive::napi;
 
 /// The CLI catalogue and every view derived from it, as one JSON document.
@@ -102,11 +102,23 @@ pub fn cli_availability_summary(
     providers: Unknown<'_>,
     available: Unknown<'_>,
 ) -> Result<sys::napi_value> {
-    let clis = L::new(&env, clis);
-    let commands = L::new(&env, commands);
-    let bundled = L::new(&env, bundled);
-    let providers = L::new(&env, providers);
-    let available = L::new(&env, available);
+    Ok(availability(
+        L::new(&env, clis),
+        L::new(&env, commands),
+        L::new(&env, bundled),
+        L::new(&env, providers),
+        |command| L::new(&env, available).call_plain(&[command]),
+    )?
+    .raw())
+}
+
+fn availability<'a>(
+    clis: L<'a>,
+    commands: L<'a>,
+    bundled: L<'a>,
+    providers: L<'a>,
+    available: impl Fn(L<'a>) -> Result<L<'a>>,
+) -> Result<L<'a>> {
     let summary = fields(clis, &[])?;
     clis.for_each(|cli| {
         let value = if cli.is_string("claude")? {
@@ -119,9 +131,41 @@ pub fn cli_availability_summary(
             })?
             .unwrap_or(flag(clis, false)?)
         } else {
-            available.call_plain(&[commands.get_key(cli)?])?
+            available(commands.get_key(cli)?)?
         };
         summary.set_key(cli, fields(clis, &[("available", value)])?)
     })?;
-    Ok(summary.raw())
+    Ok(summary)
+}
+
+#[napi]
+pub fn host_cli_availability(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let cli_commands = p.get(c"cliCommands")?;
+    let options = fields(p, &[("isWindows", p.get(c"isWindows")?)])?;
+    let resolver_options = spread(options)?;
+    resolver_options.set(c"seed", p.get(c"seed")?)?;
+    let commands = call(cli_commands, c"createCommandResolver", &[resolver_options])?;
+    let owner = fields(
+        p,
+        &[("ports", p), ("commands", commands), ("options", options)],
+    )?;
+    Ok(function(owner, "cliAvailabilitySummary", 0, 0, |owner, _| {
+        let p = owner.get(c"ports")?;
+        let commands = owner.get(c"commands")?.call_plain(&[])?;
+        availability(
+            p.get(c"clis")?,
+            commands,
+            p.get(c"bundledClaudeCodeBinary")?,
+            p.get(c"providers")?,
+            |command| {
+                call(
+                    p.get(c"cliCommands")?,
+                    c"isCommandAvailable",
+                    &[command, owner.get(c"options")?],
+                )
+            },
+        )
+    })?
+    .raw())
 }

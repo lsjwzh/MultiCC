@@ -6,6 +6,64 @@ use napi_derive::napi;
 use std::ffi::CStr;
 const HOST_PATH: &str = "/api/__host/directory";
 
+#[napi]
+pub fn host_directory_fs_port(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let fs = p.get(c"fs")?;
+    let api = methods(
+        fs,
+        &[
+            ("exists", 1, |fs, a| call(fs, c"existsSync", a)),
+            ("isDirectory", 1, |fs, a| {
+                Ok(fs
+                    .catch(|| call(call(fs, c"statSync", a)?, c"isDirectory", &[]))?
+                    .unwrap_or(flag(fs, false)?))
+            }),
+            ("mkdirp", 1, |fs, a| {
+                call(
+                    fs,
+                    c"mkdirSync",
+                    &[a[0], fields(fs, &[("recursive", flag(fs, true)?)])?],
+                )?;
+                undef(fs)
+            }),
+            ("readDirents", 1, |fs, a| {
+                let entries = call(
+                    fs,
+                    c"readdirSync",
+                    &[a[0], fields(fs, &[("withFileTypes", flag(fs, true)?)])?],
+                )?;
+                let project = function(fs, "projectDirent", 1, 1, |fs, a| {
+                    let entry = a[0];
+                    fields(
+                        fs,
+                        &[
+                            ("name", entry.get(c"name")?),
+                            ("isDirectory", call(entry, c"isDirectory", &[])?),
+                            ("isSymbolicLink", call(entry, c"isSymbolicLink", &[])?),
+                        ],
+                    )
+                })?;
+                call(entries, c"map", &[project])
+            }),
+            ("writeFileExclusive", 2, |fs, a| {
+                let options = fields(fs, &[("flag", text(fs, "wx")?)])?;
+                match call(fs, c"writeFileSync", &[a[0], a[1], options]) {
+                    Ok(_) => flag(fs, true),
+                    Err(error) => match fs.exception_value()? {
+                        Some(cause) if cause.get(c"code")?.is_string("EEXIST")? => flag(fs, false),
+                        Some(cause) => Err(cause.throw_error()),
+                        None => Err(error),
+                    },
+                }
+            }),
+        ],
+    )?;
+    api.set(c"homedir", p.get(c"homedir")?)?;
+    api.set(c"sampleRoot", p.get(c"sampleRoot")?)?;
+    Ok(api.raw())
+}
+
 fn host<'a>(s: L<'a>, owner: &CStr, method: &CStr, args: &[L<'a>]) -> Result<L<'a>> {
     call(s.get(owner)?, method, args)
 }
