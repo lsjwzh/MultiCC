@@ -7,6 +7,45 @@ use std::ffi::CStr;
 const HOST_PATH: &str = "/api/__host/directory";
 
 #[napi]
+pub fn host_directory_git_port(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let push = p.get(c"gitPush")?;
+    let run = p.get(c"run")?;
+    let api = methods(
+        push,
+        &[
+            ("pushState", 3, |push, a| {
+                call(push, c"directoryPushState", a)
+            }),
+            ("push", 2, |push, a| call(push, c"pushDirectory", a)),
+            ("invalidatePushCache", 2, |push, a| {
+                call(push, c"invalidate", a)
+            }),
+        ],
+    )?;
+    let status = function(run, "statusPorcelain", 1, 1, |run, a| {
+        let args = run.from_value(&V::Array(vec![V::from("status"), V::from("--porcelain")]))?;
+        run.call_plain(&[a[0], args, fields(run, &[("raw", flag(run, true)?)])?])
+    })?;
+    let stage = function(run, "stageAll", 1, 1, |run, a| {
+        let args = run.from_value(&V::Array(vec![V::from("add"), V::from("-A")]))?;
+        run.call_plain(&[a[0], args])
+    })?;
+    let commit = function(run, "commit", 2, 2, |run, a| {
+        let args = run.from_value(&V::Array(vec![V::from("commit"), V::from("-m")]))?;
+        args.set_element(2, a[1])?;
+        run.call_plain(&[a[0], args])
+    })?;
+    api.set(c"statusPorcelain", status)?;
+    api.set(c"stageAll", stage)?;
+    api.set(c"commit", commit)?;
+    for name in [c"baseBranch", c"ensureReady", c"unmarkReady"] {
+        api.set(name, p.get(name)?)?;
+    }
+    Ok(api.raw())
+}
+
+#[napi]
 pub fn host_directory_fs_port(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     let fs = p.get(c"fs")?;

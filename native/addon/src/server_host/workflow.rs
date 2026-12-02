@@ -7,6 +7,175 @@ use crate::{
 use napi_derive::napi;
 
 #[napi]
+pub fn host_provider_revision_resolver(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(function(
+        L::new(&env, ports),
+        "resolveProviderRevision",
+        1,
+        1,
+        |p, a| {
+            let attempt = a[0];
+            let cli = attempt.get(c"cli")?;
+            let id = attempt.get(c"providerId")?;
+            let protocol = attempt.get(c"protocol")?;
+            let model = attempt.get(c"model")?;
+            let summary = if attempt.get(c"providerId")?.is_string("_default_")? {
+                null(p)?
+            } else {
+                let router = p.get(c"router")?;
+                let get_summary = router.get(c"getProviderSummary")?;
+                get_summary.call(router, &[undef(p)?, attempt.get(c"providerId")?])?
+            };
+            p.get(c"createRevision")?.call_plain(&[fields(
+                p,
+                &[
+                    ("cli", cli),
+                    ("providerId", id),
+                    ("protocol", protocol),
+                    ("model", model),
+                    ("summary", summary),
+                ],
+            )?])
+        },
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_workspace_budgets(env: Env, environment: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, environment);
+    let out = fields(p, &[])?;
+    for (field, variable, default) in [
+        (c"executionLimit", c"MULTICC_WORKSPACE_RUN_LIMIT", 64.),
+        (c"residentLimit", c"MULTICC_WORKSPACE_RESIDENT_LIMIT", 128.),
+        (c"restoreLimit", c"MULTICC_WORKSPACE_RESTORE_LIMIT", 2.),
+        (
+            c"staleUncertainMs",
+            c"MULTICC_WORKSPACE_STALE_UNCERTAIN_MS",
+            300000.,
+        ),
+        (
+            c"stuckBlockedMs",
+            c"MULTICC_WORKSPACE_STUCK_BLOCKED_MS",
+            1800000.,
+        ),
+        (
+            c"stuckSilenceMs",
+            c"MULTICC_WORKSPACE_STUCK_SILENCE_MS",
+            600000.,
+        ),
+    ] {
+        let value = fallback(p.get(variable)?, V::Number(default))?.explicit_number()?;
+        out.set(field, num(p, value)?)?;
+    }
+    Ok(out.raw())
+}
+
+#[napi]
+pub fn host_workspace_state_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(methods(
+        p,
+        &[
+            ("getState", 1, |p, a| {
+                call(p.get(c"chatSessions")?, c"get", a)
+            }),
+            ("streamBusy", 1, |p, a| {
+                let status = call(p.get(c"chatStream")?, c"status", a)?;
+                flag(p, status.optional(c"busy")?.truthy()?)
+            }),
+            ("closePersistent", 1, |p, a| {
+                call(p.get(c"chatStream")?, c"closeAndWait", a)
+            }),
+            ("parkPersistent", 2, |p, a| {
+                call(p.get(c"chatStream")?, c"parkWorkspace", a)
+            }),
+            ("claimPersistent", 3, |p, a| {
+                call(p.get(c"chatStream")?, c"claimWorkspace", a)
+            }),
+            ("updateCwd", 2, |p, a| {
+                let state = call(p.get(c"chatSessions")?, c"get", &a[..1])?;
+                if state.truthy()? {
+                    state.assign(c"cwd", a[1])?;
+                }
+                undef(p)
+            }),
+            ("hasBackground", 1, |p, a| {
+                call(p.get(c"backgroundTasks")?, c"hasProcessBackgroundTasks", a)
+            }),
+            ("reapBackground", 2, |p, a| {
+                call(p.get(c"backgroundTasks")?, c"reapSessionShadows", a)
+            }),
+            ("backgroundSilence", 1, |p, a| {
+                call(p.get(c"backgroundTasks")?, c"backgroundSilenceMs", a)
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_register_chat_admission(env: Env, ports: Unknown<'_>) -> Result<()> {
+    let p = L::new(&env, ports);
+    let listener = function(p, "", 3, 3, |p, a| {
+        let pending = call(p.get(c"chatTurnEngine")?, c"admitChatWork", a)?;
+        let context = fields(p, &[("logger", p.get(c"logger")?), ("id", a[0])])?;
+        let report = function(context, "", 1, 1, |c, a| {
+            let detail = fields(
+                c,
+                &[
+                    ("sessionId", c.get(c"id")?),
+                    ("error", a[0].get(c"message")?),
+                ],
+            )?;
+            call(
+                c.get(c"logger")?,
+                c"error",
+                &[text(c, "chat_work_admission_failed")?, detail],
+            )?;
+            undef(c)
+        })?;
+        call(pending, c"catch", &[report])?;
+        undef(p)
+    })?;
+    call(p.get(c"bus")?, c"on", &[text(p, "chat:run")?, listener])?;
+    Ok(())
+}
+
+#[napi]
+pub fn host_orchestration_delivery_settings(
+    env: Env,
+    ports: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let worker_interval = p.get(c"workerInterval")?.explicit_number()?;
+    let worker_interval = if worker_interval == 0. || worker_interval.is_nan() {
+        1000.
+    } else {
+        worker_interval.max(100.)
+    };
+    let held = function(
+        p.get(c"chatStream")?,
+        "heldForBackground",
+        1,
+        1,
+        |stream, a| {
+            let held =
+                stream.catch(|| call(stream, c"heldTurn", a)?.optional(c"held")?.is_true())?;
+            flag(stream, held.unwrap_or(false))
+        },
+    )?;
+    Ok(fields(
+        p,
+        &[
+            ("heldForBackground", held),
+            ("workerIntervalMs", num(p, worker_interval)?),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
 pub fn host_task_graph_memory(env: Env, memory: Unknown<'_>) -> Result<sys::napi_value> {
     let memory = L::new(&env, memory);
     Ok(function(memory, "readTaskMemory", 2, 2, |memory, a| {

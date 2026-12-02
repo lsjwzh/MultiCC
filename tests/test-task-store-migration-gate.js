@@ -68,6 +68,35 @@ test('启动闸门使用数据目录，空仓储无需读取网络策略或打�
   assert.equal(fs.existsSync(file + '.migration.json'), false);
 });
 
+test('启动迁移页限制监听地址并保留 Worker 进度握手', () => {
+  const { taskMigrationPage } = require('../src/native/binding').getNative();
+  const events = [];
+  let options;
+  class Worker {
+    constructor(file, { workerData }) {
+      assert.equal(file, '/host/binding.js');
+      options = workerData;
+      this.flag = new Int32Array(workerData.signal);
+      Atomics.store(this.flag, 0, 1);
+    }
+    on(event) { events.push(event); }
+    postMessage(message) {
+      events.push(message);
+      if (message.type === 'stop') Atomics.store(this.flag, 0, 2);
+    }
+    unref() { events.push('unref'); }
+  }
+  const page = taskMigrationPage({ filename: '/host/binding.js', loadWorker: () => Worker },
+    { file: '/data/task.sqlite', port: 5678, host: '0.0.0.0' });
+  assert.equal(options.host, '127.0.0.1');
+  assert.equal(options.port, 5678);
+  assert.equal(options.behindGateway, false);
+  assert.equal(options.progressFile, '/data/task.sqlite.migration.json');
+  page.fail({ retrying: true });
+  page.stop();
+  assert.deepEqual(events, ['error', { type: 'failure', failure: { retrying: true } }, { type: 'stop' }, 'unref']);
+});
+
 function freePort() {
   return new Promise(resolve => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
 }
@@ -275,7 +304,9 @@ test('迁移页面 Rust 所有者与冻结入口：完整响应、失败重置�
 test('迁移页面入口已退役，生产绑定仅启动原生所有者的传输工作线程', () => {
   assert.equal(fs.existsSync(path.join(__dirname, '../src/task-shell/migration-page-worker.js')), false);
   const binding = fs.readFileSync(path.join(__dirname, '../src/native/binding.js'), 'utf8');
-  assert.match(binding, /new Worker\(__filename/);
+  assert.match(binding, /getNative\(\)\.taskMigrationPage\(\{[\s\S]*?filename: __filename/);
+  const launcher = fs.readFileSync(path.join(__dirname, '../native/addon/src/migration_gate.rs'), 'utf8');
+  assert.match(launcher, /fn task_migration_page[\s\S]*?ctor\.construct/);
   assert.match(binding, /getNative\(\)\.migrationPageWorker/);
   const owner = fs.readFileSync(path.join(__dirname, '../native/addon/src/migration_page_worker.rs'), 'utf8');
   assert.match(owner, /task_store_progress_api/);

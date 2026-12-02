@@ -1066,23 +1066,9 @@ exposeHostApi('gatewayChild', () => {
 });
 
 exposeHostApi('migrationGate', () => {
-  function startPage({ file, port, host, behindGateway = false }) {
-    const signal = new SharedArrayBuffer(4), flag = new Int32Array(signal);
-    let worker;
-    try {
-      const { Worker } = require('node:worker_threads');
-      worker = new Worker(__filename, {
-        workerData: { multiccMigrationPage: true, signal, port, host: ['127.0.0.1', '::1', 'localhost'].includes(host) ? host : '127.0.0.1',
-          behindGateway, progressFile: file + '.migration.json' },
-      });
-    } catch { return null; }
-    worker.on('error', () => {});
-    Atomics.wait(flag, 0, 0, 3000);
-    if (Atomics.load(flag, 0) !== 1) { worker.terminate(); return null; }
-    return { fail(failure) { worker.postMessage({ type: 'failure', failure }); }, stop() {
-      worker.postMessage({ type: 'stop' }); Atomics.wait(flag, 0, 1, 3000); worker.unref();
-    } };
-  }
+  const startPage = ({ file, port, host, behindGateway = false }) => getNative().taskMigrationPage({
+    filename: __filename, loadWorker: () => require('node:worker_threads').Worker,
+  }, { file, port, host, behindGateway });
   function runTaskStoreMigrationGate({ file, port, host, addon, logger = console, openPage = startPage, sleep }) {
     const native = getNative();
     return native.taskMigrationGate({ file, port, host, addon, logger, openPage, sleep }, addon === native);
