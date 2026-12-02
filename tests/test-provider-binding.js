@@ -94,6 +94,27 @@ test('every production chat CLI can cross the narrow binding boundary', () => {
 const legacy = require('./helpers/legacy-provider-binding');
 const current = require('../src/native/binding').providerBinding;
 
+test('provider metadata can be inspected without an installed addon', () => {
+  const { execFileSync } = require('node:child_process');
+  const path = require('node:path');
+  const script = `
+    const binding = require(process.argv[1]).providerBinding;
+    const result = Object.fromEntries(['SUPPORTED_CLIS', 'ROLE_KINDS', 'AGENT_ROLES'].map(key => [key, [...binding[key]]]));
+    result.code = new binding.ProviderBindingError('test').code;
+    console.log(JSON.stringify(result));
+  `;
+  const output = execFileSync(process.execPath, ['-e', script, require.resolve('../src/native/binding')], {
+    encoding: 'utf8',
+    env: { ...process.env, MULTICC_RUST_ADDON: path.join(__dirname, 'missing-provider-addon.node') },
+  });
+  assert.deepEqual(JSON.parse(output), {
+    SUPPORTED_CLIS: [...current.SUPPORTED_CLIS],
+    ROLE_KINDS: [...current.ROLE_KINDS],
+    AGENT_ROLES: [...current.AGENT_ROLES],
+    code: 'INVALID_PROVIDER_BINDING',
+  });
+});
+
 function outcome(api, input) {
   try {
     const binding = api.createProviderBinding(input);

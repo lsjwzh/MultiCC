@@ -10,6 +10,24 @@ const { DEFAULT_TRIGGER_PROMPT, createSessionTriggers } = require('../src/native
 const { createEventsRuntime } = require('../src/native/binding').signalPorts.eventsHost;
 const { createChatHostRuntime } = require('../src/native/binding').chatHostRuntime;
 
+test('chat run admission forwards existing inputs and logs async refusal', async () => {
+  const { hostRegisterChatAdmission } = require('../src/native/binding').getNative();
+  const bus = new EventEmitter();
+  const calls = [];
+  const options = { reason: 'trigger' };
+  hostRegisterChatAdmission({
+    bus,
+    chatTurnEngine: { async admitChatWork(...args) { calls.push(args); throw new Error('busy'); } },
+    logger: { error: (...args) => calls.push(args) },
+  });
+  bus.emit('chat:run', 'session', 'text', options);
+  await Promise.resolve();
+  assert.deepEqual(calls, [
+    ['session', 'text', options],
+    ['chat_work_admission_failed', { sessionId: 'session', error: 'busy' }],
+  ]);
+});
+
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }

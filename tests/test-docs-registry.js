@@ -27,6 +27,17 @@ function reset() { reg._resetForTests([]); }
 
 const { createDocsMemoryHost } = require('../src/native/binding').docsMemoryHost;
 
+test('docs host resolves directory paths from current session and directory records', () => {
+  const { hostDocsSessionDirectory } = require('../src/native/binding').getNative();
+  const records = new Map([['s', { dirId: 'd' }]]);
+  const directories = new Map([['d', { path: '/project' }]]);
+  const resolve = hostDocsSessionDirectory({ records, directories });
+  assert.equal(resolve('s'), '/project');
+  assert.equal(resolve('unknown'), null);
+  directories.delete('d');
+  assert.equal(resolve('s'), null);
+});
+
 /** The host port the front door calls; `handle(body)` runs one operation. */
 function host(overrides = {}) {
   return createDocsMemoryHost({
