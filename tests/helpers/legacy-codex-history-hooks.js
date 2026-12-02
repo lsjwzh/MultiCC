@@ -29,7 +29,7 @@
 const {
   normalizeResponsesHistory,
   repairRejectedResponsesHistory,
-} = require('../../src/model-history-converter');
+} = require('../../src/native/binding').modelHistoryConverter;
 
 // The ChatGPT Codex backend answers an unresolvable store:false item reference
 // with 404, not the 400 this family was originally pinned to — same

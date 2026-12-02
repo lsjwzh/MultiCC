@@ -13,6 +13,7 @@ mod platform;
 mod quota;
 mod release_history;
 mod runtime;
+mod sqlite;
 mod telegram;
 mod tui_chat;
 mod turn_engine;
@@ -287,4 +288,9 @@ pub fn host_install_platform_ports(
     expose: Unknown<'_>,
 ) -> Result<sys::napi_value> {
     Ok(platform::install(anchor(&env, ports_arg)?, L::new(&env, expose))?.raw())
+}
+
+#[napi]
+pub fn host_sqlite_driver(env: Env, ports_arg: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(sqlite::create(anchor(&env, ports_arg)?)?.raw())
 }

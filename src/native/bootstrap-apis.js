@@ -156,6 +156,40 @@ function bootstrapApi(key, create, unavailable) {
     case 'orchestrationHost':
       return { createOrchestrationRuntime: forward('createOrchestrationRuntime',0), publicWait: forward('publicWait',1),
         get DEFAULTS() { return ready().DEFAULTS; } };
+    case 'sqliteDriver': {
+      const RUNTIME_REQUIREMENT = '与当前平台和架构匹配的 Rust SQLite 模块';
+      const sqliteUnavailableMessage = () => 'SQLite 不可用，需要' + RUNTIME_REQUIREMENT
+        + '；请安装完整 MultiCC 包，源码运行先执行 npm run build:rust 并配置 MULTICC_RUST_PREBUILT_DIR。';
+      class SqliteUnavailableError extends Error {
+        constructor(cause) {
+          super('Rust SQLite 模块不可用；请安装与平台和架构匹配的完整 MultiCC 包，源码运行请先执行 npm run build:rust 并设置 MULTICC_RUST_PREBUILT_DIR。');
+          this.code = 'SQLITE_RUNTIME_UNAVAILABLE';
+          this.name = 'SqliteUnavailableError';
+          if (cause) this.cause = cause;
+        }
+      }
+      const fail = () => { throw new SqliteUnavailableError(unavailable?.cause || unavailable); };
+      class CompatStatement { constructor() { fail(); } }
+      class CompatDatabase { constructor() { fail(); } }
+      const createSqliteRuntime = ({ existsSync = require('node:fs').existsSync } = {}) => {
+        const getStatus = file => {
+          const dbPath = String(file || ''), dbFound = !!dbPath && existsSync(dbPath);
+          return { available: false, dbFound, dbPath, reason: dbFound ? 'native-runtime-unavailable' : 'database-not-found',
+            message: dbFound ? sqliteUnavailableMessage() : 'CC-Switch database was not found at ' + dbPath + '.' };
+        };
+        return { getStatus,
+          probe: () => ({ available: false, reason: 'native-runtime-unavailable', cause: new SqliteUnavailableError() }),
+          openReadonly: file => {
+            const s = getStatus(file);
+            throw Object.assign(new Error(s.message), { reason: s.reason,
+              code: s.dbFound ? 'SQLITE_NATIVE_RUNTIME_UNAVAILABLE' : 'CC_SWITCH_DB_NOT_FOUND' });
+          } };
+      };
+      return { createSqliteRuntime, RUNTIME_REQUIREMENT, sqliteUnavailableMessage,
+        CompatDatabase, CompatStatement, DEFAULT_TIMEOUT_MS: 5000, SqliteUnavailableError,
+        databaseConstructor: () => CompatDatabase, isSqliteAvailable: () => false,
+        loadSqliteModule: fail, normalizeError: fail };
+    }
     default: throw unavailable;
   }
 }

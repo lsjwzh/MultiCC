@@ -1632,3 +1632,39 @@ pub(super) fn worktree_orphan_scan<'a>(p: L<'a>) -> Result<L<'a>> {
         ],
     )
 }
+
+pub(super) fn tunnel_sakurafrp<'a>(p: L<'a>) -> Result<L<'a>> {
+    let b = binding(p)?;
+    let process_pattern = function(p, "processPattern", 1, 1, |p, a| {
+        if a[0].kind()? == sys::ValueType::napi_string {
+            return call(native(p)?, c"sakuraProcessPattern", &[a[0]]);
+        }
+        let re = p.global()?.get(c"RegExp")?.construct(&[
+            text(p, r"[.*+?^${}()|[\]\\]")?,
+            text(p, "g")?,
+        ])?;
+        let replaced = call(a[0], c"replace", &[re, text(p, r"\$&")?])?;
+        cat(p, &[text(p, "^")?, replaced, text(p, "([[:space:]]|$)")?])
+    })?;
+    fields(
+        p,
+        &[
+            ("findSakuraLauncher", b.get(c"findSakuraLauncher")?),
+            ("restartSakuraLauncher", b.get(c"restartSakuraLauncher")?),
+            ("processPattern", process_pattern),
+            ("diagnoseSakurafrp", b.get(c"diagnoseSakurafrp")?),
+        ],
+    )
+}
+
+pub(super) fn ws_native_queue<'a>(p: L<'a>) -> Result<L<'a>> {
+    let install = function(p, "installNativeQueue", 5, 5, |p, a| {
+        let assign = binding(p)?.get(c"assignHostProperty")?;
+        call(
+            native(p)?,
+            c"installWsQueue",
+            &[a[0], a[1], a[2], a[3], a[4], assign],
+        )
+    })?;
+    fields(p, &[("installNativeQueue", install)])
+}

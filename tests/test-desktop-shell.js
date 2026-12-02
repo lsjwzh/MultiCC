@@ -1028,7 +1028,7 @@ test('packaged dependency gate checks cross-arch trees and detects transitive lo
   const { stageRustKernels } = require('../scripts/stage-rust-kernels');
   const rustFile = stageRustKernels({ repoRoot: ROOT, out: path.join(resources, 'app-server'), logger: { log() {} } });
   fs.cpSync(path.join(ROOT, 'src/native'), path.join(resources, 'app-server/src/native'), { recursive: true });
-  assert.ok(fs.existsSync(path.join(resources, 'app-server/src/native/sqlite-ports.js')), 'packaged native ports include SQLite');
+  assert.ok(fs.existsSync(path.join(resources, 'app-server/src/native/binding.js')), 'packaged native ports include binding');
   if (process.platform === 'win32') fs.copyFileSync(process.execPath, runtime);
   else {
     // Homebrew Node relies on dylibs relative to its real executable; copying

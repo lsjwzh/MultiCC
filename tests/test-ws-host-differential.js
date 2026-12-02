@@ -21,7 +21,7 @@
 const crypto = require('node:crypto');
 const assert = require('node:assert');
 const { installWsBackpressure } = require('./helpers/legacy-ws-backpressure');
-const { installNativeQueue } = require('../src/ws/native-queue');
+const { installNativeQueue } = require('../src/native/binding').wsNativeQueue;
 const { getNative } = require('../src/native/binding');
 
 let pass = 0, fail = 0;

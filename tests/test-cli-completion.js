@@ -196,7 +196,7 @@ test('Rust completion tracker permits host reentry and preserves iterable cleanu
 
 test('native completion rules match legacy values, UTF-16 truncation and error types', () => {
   const { completion } = require('../src/cli-adapters/completion');
-  const { isMainResult, resultCompletion } = require('../src/cli-adapters/result-completion');
+  const { isMainResult, resultCompletion } = require('../src/native/binding').cliResultCompletion;
   const { isProxyFailureCompatibleWithCompletion } = require('../src/native/binding').adapterCompletion;
   const source = Object.freeze({ marker: Symbol('source') });
   for (const state of ['completed', 'failed', 'cancelled', 'unknown']) {
@@ -230,7 +230,7 @@ test('native completion rules match legacy values, UTF-16 truncation and error t
 });
 
 test('native completion reads preserve getter order, short circuits, coercion and thrown identity', () => {
-  const { resultCompletion } = require('../src/cli-adapters/result-completion');
+  const { resultCompletion } = require('../src/native/binding').cliResultCompletion;
   const sentinel = new Error('getter sentinel');
   function compare(native, legacy, make) {
     const execute = fn => {

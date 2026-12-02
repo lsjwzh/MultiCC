@@ -13,7 +13,7 @@ const { createChatTurnEngine } = require('../src/native/binding').chatTurnEngine
 const { createClaudeAdapter } = require('../src/native/binding');
 const { createAdapterCompletion } = require('../src/cli-adapters/completion');
 const { createBackgroundHold } = require('../src/native/binding').backgroundHold;
-const { isMainResult } = require('../src/cli-adapters/result-completion');
+const { isMainResult } = require('../src/native/binding').cliResultCompletion;
 const { detectErrorEnvelope } = require('../src/chat/api-error-policy');
 const { createTestChatHub } = require('./helpers/native-chat-hub');
 

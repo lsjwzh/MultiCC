@@ -11,7 +11,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { findSakuraLauncher, restartSakuraLauncher, processPattern, diagnoseSakurafrp } = require('../src/tunnel-sakurafrp');
+const { findSakuraLauncher, restartSakuraLauncher, processPattern, diagnoseSakurafrp } = require('../src/native/binding').tunnelSakurafrp;
 
 // Without an injected diagnoseFn, checkProvider falls back to reading the real
 // machine's natfrp log — tests must stay hermetic, so silence diagnosis unless
@@ -1040,5 +1040,5 @@ test('cb0263ed differential: launcher polling, missing processes, tail boundary 
         readdirSync: () => ['natfrp-service.20201125.log'], readFileSync: () => content }));
     }
     return traces;
-  });
+  }, require('../src/native/binding').tunnelSakurafrp);
 });

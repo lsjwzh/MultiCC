@@ -1227,7 +1227,8 @@ test('storage uses the Rust driver; the npm addon remains a development oracle',
   assert.ok(manifest.devDependencies['better-sqlite3'], 'the cross-driver oracle must stay available to tests');
 
   assert.equal(fs.existsSync(path.join(root, 'src/sqlite/driver.js')), false);
-  const driver = fs.readFileSync(path.join(root, 'src/native/sqlite-ports.js'), 'utf8');
+  assert.equal(fs.existsSync(path.join(root, 'src/native/sqlite-ports.js')), false);
+  const driver = fs.readFileSync(path.join(root, 'native/addon/src/host_bridge_ports/sqlite.rs'), 'utf8');
   assert.match(driver, /RustDatabase/);
   assert.match(driver, /sqliteCompatApi/);
   const sqliteCompat = fs.readFileSync(path.join(root, 'native/addon/src/sqlite_compat.rs'), 'utf8');

@@ -350,6 +350,12 @@ pub(super) fn install<'a>(p: L<'a>, expose: L<'a>) -> Result<L<'a>> {
     expose_lazy(st, expose, "worktreeOrphanScan", |p, _| {
         super::misc::worktree_orphan_scan(p)
     })?;
+    expose_lazy(st, expose, "tunnelSakurafrp", |p, _| {
+        super::misc::tunnel_sakurafrp(p)
+    })?;
+    expose_lazy(st, expose, "wsNativeQueue", |p, _| {
+        super::misc::ws_native_queue(p)
+    })?;
 
     undef(p)
 }
