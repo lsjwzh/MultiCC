@@ -18,6 +18,7 @@ mod egress_ip_monitor;
 mod event_push_ports;
 mod folder_memory;
 mod gateway_chat_bridge;
+mod host_bridge_ports;
 mod host_ops_host;
 mod im_channels;
 mod memory_browser;

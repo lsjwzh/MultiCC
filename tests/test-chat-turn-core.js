@@ -41,7 +41,7 @@ const {
   normalizeClaudeToolResultContent,
   recoverDispatchFromHistory,
   deriveCloseTurnFacts,
-} = require('../src/chat/turn-engine-ports');
+} = require('../src/native/binding').chatTurnEngine;
 const { createProviderAttemptRuntime } = require('../src/native/binding').providerAttemptRuntime;
 
 function runtimeRouteProof(sessionId, turnId) {
@@ -273,16 +273,16 @@ test('provider-cause evidence outranks the proxy generic status at turn close', 
 });
 
 test('attempt semantic DLP runs before Claude and adapter state mutation', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
-  const claudeStart = source.indexOf('function applyClaudeChatEvent(');
-  const claudeEnd = source.indexOf('function applyAdapterChatEvent(', claudeStart);
+  const source = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'host_bridge_ports', 'turn_engine.rs'), 'utf8');
+  const claudeStart = source.indexOf('let apply_claude_event =');
+  const claudeEnd = source.indexOf('let apply_adapter_event =', claudeStart);
   const claudeBody = source.slice(claudeStart, claudeEnd);
   assert.ok(claudeStart >= 0 && claudeEnd > claudeStart);
   // The Claude decision body is native: assert the scrub port is wired and
   // that the native reducer scrubs before it mutates transcript/tool state.
-  assert.match(source, /scrub: \(attempt, event\) => attemptRuntime\.scrubAttemptStructure\(attempt, event\)/,
+  assert.match(source, /"scrub"[\s\S]{0,140}c"scrubAttemptStructure"/,
     'the Claude lane must hand semantic DLP to the native reducer as a port');
-  assert.match(claudeBody, /chatApplyClaudeEvent\(/);
+  assert.match(claudeBody, /c"chatApplyClaudeEvent"/);
   const nativeSource = fs.readFileSync(
     path.join(__dirname, '..', 'native', 'addon', 'src', 'chat_events.rs'), 'utf8');
   const nativeEntry = nativeSource.slice(nativeSource.indexOf('pub(crate) fn apply_claude_event'));
@@ -299,7 +299,7 @@ test('attempt semantic DLP runs before Claude and adapter state mutation', () =>
   assert.ok(adapterStart >= 0 && adapterEnd > adapterStart);
   assert.ok(adapterBody.indexOf('c"scrub"') < adapterBody.indexOf('c"currentToolCalls"'),
     'adapter-normalized tool input must be scrubbed before tool state changes');
-  assert.match(source, /chatApplyAdapterEvent\(/,
+  assert.match(source, /c"chatApplyAdapterEvent"/,
     'the adapter lane must hand every event to the native reducer');
 });
 
@@ -1361,7 +1361,7 @@ test('production lifecycle uses append return, runner ownership and one guarded 
   // concatenated host + engine source so host-only negatives and engine positives
   // both resolve.
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8')
-    + '\n' + fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
+    + '\n' + fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'host_bridge_ports', 'turn_engine.rs'), 'utf8');
   assert.equal(source.includes('cs._killReason'), false, 'kill reason must not be session-global');
   assert.doesNotMatch(source, /function (?:persistFinalAssistantResult|recordDurableTurnUsage|runDurablePostTurn)\(/,
     'host lifecycle composition must live outside the God file');
@@ -1383,13 +1383,13 @@ test('production lifecycle uses append return, runner ownership and one guarded 
   assert.match(streamPorts, /c"persistFinalAssistantResult"/);
   // The durable-result branch is native and two-phase: the engine starts the
   // write, awaits the durable verdict and hands it back to the Rust commit entry.
-  assert.match(source, /requestFinalPersist: \(sessionName, cs, turn, runner, message, options, forward, wasMapped, evt\) => requestFinalPersist\(/);
+  assert.match(source, /"requestFinalPersist"[\s\S]{0,160}c"requestFinalPersist"/);
   assert.match(finalizeHostSource, /chat_commit_turn_finalization\(/);
   const nativeEvents = fs.readFileSync(
     path.join(__dirname, '..', 'native', 'addon', 'src', 'chat_events.rs'), 'utf8');
   assert.match(nativeEvents, /if durable \{[\s\S]{0,600}cs\.assign\(c"_resultSaved"/);
   assert.match(streamPorts, /fn post[\s\S]{0,220}c"runDurablePostTurn"/);
-  assert.match(source, /isCurrentTurnRunner\(cs, turn, runner\)/);
+  assert.match(source, /c"isCurrentTurnRunner"\)\?\s*\.call_plain\(&\[a\[0\], a\[1\], a\[2\]\]\)/);
   const launch = fs.readFileSync(path.join(__dirname, '../native/addon/src/turn_engine/invocation.rs'), 'utf8');
   const execution = fs.readFileSync(path.join(__dirname, '../native/addon/src/turn_engine/execution.rs'), 'utf8');
   assert.match(launch, /preparation::handed_off/);
@@ -1469,7 +1469,7 @@ test('chat core modules import no runtime I/O dependencies', () => {
 });
 
 test('hard turn-control paths terminalize the provider attempt before teardown or history mutation', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'host_bridge_ports', 'turn_engine.rs'), 'utf8');
   // Resume-mismatch teardown is a native decision now; the JS module only wires
   // the attempt and process effects as ports.
   const rust = fs.readFileSync(
@@ -1485,7 +1485,7 @@ test('hard turn-control paths terminalize the provider attempt before teardown o
   }
   assert.ok(adapterBody.indexOf('forward_error(') < adapterBody.indexOf('finish_attempt('),
     'the owned error remains visible before the attempt becomes terminal');
-  assert.match(source, /finishProviderAttempt: \(runner, outcome, facts\) =>/,
+  assert.match(source, /"finishProviderAttempt"[\s\S]{0,160}c"finishProviderAttempt"/,
     'the adapter reducer must close the provider attempt through a host port');
 
   const { getNative } = require('../src/native/binding');
@@ -1536,7 +1536,7 @@ test('reasoning spans are measured so think time reaches the wall-clock', () => 
   );
   assert.match(source, /tool\.assign\(c"endedAt", number\(anchor, now\(anchor\)\?\)\?\)\?;/);
 
-  const { closeOpenThinkingTool } = require(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'));
+  const { closeOpenThinkingTool } = require('../src/native/binding').chatTurnEngine;
 
   // A lane that never emits the closing frame still gets a measured span when
   // the turn's result lands — reasoning cannot outlive the turn.
@@ -1864,9 +1864,9 @@ test('close facts judge a recovered Codex disconnect only after the durable appe
   assert.equal(after.kind, 'normal');
   assert.equal(after.diag.resultSaved, true);
   // Structural guard: the derivation must sit after the awaited durable commit.
-  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
-  const commit = source.indexOf('await commitAdapterResult(');
-  const derive = source.indexOf('native.chatFinishProcessClose(closePorts, closeContext)');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'host_bridge_ports', 'turn_engine.rs'), 'utf8');
+  const commit = source.indexOf('let committed = call(eng.get(c"driver")?, c"commit"');
+  const derive = source.indexOf('c"chatFinishProcessClose"', commit);
   assert.ok(commit >= 0 && derive > commit, 'close facts are derived after the pending append settles');
 });
 

@@ -556,12 +556,14 @@ test('聊天回合、历史路由和离线工具均可解析原生修剪入口',
     }
   }
   assert.ok(found.has('scripts/compact-transcript.js'));
-  // The history factory now receives its lazy pruning port via installManagementPorts.
+  // The history factory now receives its lazy pruning port via hostInstallManagementPorts.
   const binding = require('../src/native/binding');
-  const ports = Object.create(binding);
-  ports.getNative = () => ({ chatHistoryRuntimeApi: options => options });
+  const nativeMock = { chatHistoryRuntimeApi: options => options };
   let historyPorts;
-  require('../src/native/management-ports').installManagementPorts(ports, (name, create) => {
+  binding.getNative().hostInstallManagementPorts({
+    binding, native: nativeMock, getNative: () => nativeMock, process, require,
+    rootDir: path.resolve(__dirname, '..'),
+  }, (name, create) => {
     if (name === 'chatHistoryRuntime') historyPorts = create();
   });
   assert.strictEqual(historyPorts.pruning(), prune);

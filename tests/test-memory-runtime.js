@@ -338,7 +338,7 @@ test('pending gate wraps rejection and an older completion cannot erase a newer 
 test('host composition resolves history and rebound workspace broadcasting lazily', () => {
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   const turnEngine = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'),
+    path.join(__dirname, '..', 'native', 'addon', 'src', 'host_bridge_ports', 'turn_engine.rs'),
     'utf8',
   );
   // The queue-wait protocol lives in Rust; turn-engine only
@@ -353,7 +353,7 @@ test('host composition resolves history and rebound workspace broadcasting lazil
     /workspaceBroadcast:\s*\(dirId, payload\)\s*=>\s*workspaceBroadcast\(dirId, payload\)/);
   assert.match(server, /const memoryRuntime = createMemoryRuntime[\s\S]*chatHistoryRuntime = createChatHistoryRuntime/);
   assert.match(turnEngine,
-    /createQueuedTurnPreparation\(\{\s*prepareRouting:[\s\S]*getPendingMemory:\s*getPendingMemoryDistill,\s*broadcast:/);
+    /c"createQueuedTurnPreparation"[\s\S]*?"prepareRouting"[\s\S]*?"getPendingMemory",\s*deps\.get\(c"getPendingMemoryDistill"\)\?[\s\S]*?"broadcast"/);
   assert.match(admissionProgress, /fn queued[\s\S]*getPendingMemory[\s\S]*recover\(memory[\s\S]*prepareRouting[\s\S]*finish_queue/);
   assert.match(admissionProgress, /fn finish_queue[\s\S]*message_admission_progress[\s\S]*memory_distill[\s\S]*deliver\(/);
 });

@@ -97,7 +97,7 @@ function readServerCode() {
     'native/addon/src/api_error_host.rs',
     'native/addon/src/api_error_host/decision.rs',
     'native/addon/src/api_error_host/decision/notices.rs',
-    'src/chat/turn-engine-ports.js',
+    'native/addon/src/host_bridge_ports/turn_engine.rs',
   ];
   return relativePaths.map(relativePath => fs.readFileSync(
     path.join(__dirname, '..', relativePath), 'utf8',

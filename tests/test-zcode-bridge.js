@@ -10,8 +10,8 @@ const { createZcodeAdapter } = require('../src/native/binding').cliAdapters;
 const { ensureCliStates } = require('../src/native/binding').cliSwitchState;
 const { captureNativeSessionId } = require('./helpers/legacy-native-session-state');
 
-const BRIDGE = path.join(__dirname, '..', 'src', 'cli-adapters', 'zcode-bridge.cjs');
-const TERMINAL_BRIDGE = path.join(__dirname, '..', 'src', 'cli-adapters', 'zcode-terminal.cjs');
+const { gatewayPath } = require('../src/native/binding');
+const GATEWAY = gatewayPath();
 
 function writeFakeEngine(root, captureEnv = 'ZCODE_TEST_CAPTURE') {
   const engine = path.join(root, 'fake-zcode.cjs');
@@ -51,8 +51,8 @@ test('bridge passes the turn straight to the vendor default config when the mode
   delete env.BIGMODEL_API_KEY;
   delete env.ANTHROPIC_API_KEY;
   delete env.ANTHROPIC_AUTH_TOKEN;
-  const result = spawnSync(process.execPath, [
-    BRIDGE, '--session', 'sess_old', '--model', 'bigmodel/glm-5.2', 'hello',
+  const result = spawnSync(GATEWAY, [
+    'zcode-bridge', '--session', 'sess_old', '--model', 'bigmodel/glm-5.2', 'hello',
   ], { encoding: 'utf8', env });
 
   assert.equal(result.status, 0, result.stderr);
@@ -74,8 +74,8 @@ test('bridge fails loudly on a model mismatch instead of silently using the vend
   const settings = writeVendorConfig(root, 'bigmodel/glm-5.2');
 
   const env = { ...process.env, ZCODE_ENGINE: engine, ZCODE_SETTINGS: settings, ZCODE_TEST_CAPTURE: capture };
-  const result = spawnSync(process.execPath, [
-    BRIDGE, '--model', 'bigmodel/glm-5-turbo', 'hello',
+  const result = spawnSync(GATEWAY, [
+    'zcode-bridge', '--model', 'bigmodel/glm-5-turbo', 'hello',
   ], { encoding: 'utf8', env });
 
   assert.equal(result.status, 0, result.stderr);
@@ -95,8 +95,8 @@ test('bridge tolerates an unreadable vendor config and lets the engine report na
   const missing = path.join(root, 'does-not-exist.json');
 
   const env = { ...process.env, ZCODE_ENGINE: engine, ZCODE_SETTINGS: missing, ZCODE_TEST_CAPTURE: capture };
-  const result = spawnSync(process.execPath, [
-    BRIDGE, '--model', 'bigmodel/glm-5.2', 'hello',
+  const result = spawnSync(GATEWAY, [
+    'zcode-bridge', '--model', 'bigmodel/glm-5.2', 'hello',
   ], { encoding: 'utf8', env });
 
   assert.equal(result.status, 0, result.stderr);
@@ -114,7 +114,7 @@ test('ZCode bridge runs with vendor defaults and no MultiCC provider key', t => 
   delete env.BIGMODEL_API_KEY;
   delete env.ANTHROPIC_API_KEY;
   delete env.ANTHROPIC_AUTH_TOKEN;
-  const result = spawnSync(process.execPath, [BRIDGE, 'hello'], { encoding: 'utf8', env });
+  const result = spawnSync(GATEWAY, ['zcode-bridge', 'hello'], { encoding: 'utf8', env });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(fs.readFileSync(capture, 'utf8')).args.includes('--settings'), false);
 });
@@ -125,8 +125,8 @@ test('ZCode terminal launcher skips the override when the persisted model matche
   const { engine, capture } = writeFakeEngine(root);
   const settings = writeVendorConfig(root, 'bigmodel/glm-5.2');
 
-  const result = spawnSync(process.execPath, [
-    TERMINAL_BRIDGE,
+  const result = spawnSync(GATEWAY, [
+    'zcode-terminal',
     '--engine', engine,
     '--model', 'bigmodel/glm-5.2',
     '--resume', 'sess_terminal',
@@ -147,8 +147,8 @@ test('ZCode terminal launcher refuses a mismatched model', t => {
   const { engine, capture } = writeFakeEngine(root);
   const settings = writeVendorConfig(root, 'bigmodel/glm-5.2');
 
-  const result = spawnSync(process.execPath, [
-    TERMINAL_BRIDGE,
+  const result = spawnSync(GATEWAY, [
+    'zcode-terminal',
     '--engine', engine,
     '--model', 'bigmodel/glm-5-turbo',
   ], {
@@ -162,9 +162,9 @@ test('ZCode terminal launcher refuses a mismatched model', t => {
 
 // 守护：bridge 是被 multicc 直接 exec 的（spawn(command)，靠 shebang），丢了
 // 执行位就是 spawn EACCES（exit -13），每次 turn 秒挂。2026-07-25 实测事故。
-test('bridge scripts keep their executable bit (multicc spawns them directly)', t => {
+test('gateway binary keeps its executable bit (multicc spawns it directly)', t => {
   if (process.platform === 'win32') return t.skip('exec bit is meaningless on Windows');
-  for (const file of [BRIDGE, TERMINAL_BRIDGE]) {
+  for (const file of [GATEWAY]) {
     const mode = fs.statSync(file).mode;
     assert.notEqual(mode & 0o111, 0, `${path.basename(file)} lost its executable bit`);
   }
@@ -197,7 +197,7 @@ test('legacy ZCode error markers are repaired on state hydration; genuine IDs st
   const invocation = adapter.buildInvocation({ historyHandle: { isFirstTurn: !record.cliSessionId, cliSessionId: record.cliSessionId },
     spawnOpts: {}, contextLayers: [], userText: 'hello', suffix: '', rolePrompt: 'role evidence' });
   assert.match(invocation.payload, /role evidence/);
-  const result = spawnSync(process.execPath, [invocation.cmd, ...invocation.args, invocation.payload], {
+  const result = spawnSync(invocation.cmd, [...invocation.args, invocation.payload], {
     encoding: 'utf8', env: { ...process.env, ZCODE_ENGINE: engine, ZCODE_TEST_CAPTURE: capture },
   });
   assert.equal(result.status, 0, result.stderr);
@@ -231,7 +231,7 @@ test('successful engine output without a real session ID fails instead of invent
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const engine = path.join(root, 'engine.cjs');
   fs.writeFileSync(engine, 'console.log(JSON.stringify({response:"unattributed reply"}))');
-  const result = spawnSync(process.execPath, [BRIDGE, 'hello'], { encoding: 'utf8', env: { ...process.env, ZCODE_ENGINE: engine } });
+  const result = spawnSync(GATEWAY, ['zcode-bridge', 'hello'], { encoding: 'utf8', env: { ...process.env, ZCODE_ENGINE: engine } });
   assert.equal(result.status, 0);
   const events = result.stdout.trim().split('\n').map(JSON.parse);
   assert.deepEqual(events.map(e => e.type), ['error']);
@@ -253,7 +253,7 @@ test('bridge preserves unknown and failed native endings instead of inventing st
     [{ projection: { status: 'idle' } }, 'failed'],
   ]) {
     fs.writeFileSync(engine, `console.log(${JSON.stringify(JSON.stringify({ sessionId: 'sess_test', ...native }))})`);
-    const result = spawnSync(process.execPath, [BRIDGE, 'hello'], { encoding: 'utf8', env: { ...process.env, ZCODE_ENGINE: engine } });
+    const result = spawnSync(GATEWAY, ['zcode-bridge', 'hello'], { encoding: 'utf8', env: { ...process.env, ZCODE_ENGINE: engine } });
     const tracker = adapter.createCompletionTracker();
     for (const event of result.stdout.trim().split('\n').map(JSON.parse)) tracker.observe(event, adapter.decodeEvent(event));
     assert.equal(tracker.finish({ kind: 'process', code: result.status }).state, expected, JSON.stringify(native));
@@ -309,7 +309,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
     model: 'zai/glm-5.2',
     provider: { zai: { kind: 'anthropic', options: { baseURL: 'https://api.z.ai/api/anthropic' }, models: { 'glm-5.2': {} } } },
   }));
-  const res = spawnSync(process.execPath, [BRIDGE, '--session', 'sess_00000000-0000-4000-8000-000000000001', 'hello'], {
+  const res = spawnSync(GATEWAY, ['zcode-bridge', '--session', 'sess_00000000-0000-4000-8000-000000000001', 'hello'], {
     cwd: root,
     encoding: 'utf8',
     env: { ...process.env, ZCODE_ENGINE: engine, ZCODE_SETTINGS: settings },

@@ -530,9 +530,9 @@ test('doctor tool retirement has native ownership and no production legacy depen
   assert.match(rust, /fn guard_write/);
   assert.match(rust, /fn search_next/);
   assert.match(rust, /get\(c"promises"\)/);
-  const ports = fs.readFileSync(path.join(repo, 'src/native/management-ports.js'), 'utf8');
-  assert.match(ports, /expose\('doctorTools'/);
-  assert.match(ports, /createTools: binding\.doctorTools\.createDoctorTools/);
+  const ports = fs.readFileSync(path.join(repo, 'native/addon/src/host_bridge_ports/management.rs'), 'utf8');
+  assert.match(ports, /expose_lazy\(p, expose, "doctorTools"/);
+  assert.match(ports, /"createTools",\s*b\.get\(c"doctorTools"\)\?\s*\.get\(c"createDoctorTools"\)\?/);
   assert.doesNotMatch(ports, /require\(['"].*doctor\/tools/);
   assert.ok(fs.readFileSync(path.join(repo, 'src/native/binding.js'), 'utf8').split('\n').length - 1 <= 3000);
 });
@@ -648,9 +648,9 @@ test('doctor loop retirement keeps native owner, packaged transport and write an
   assert.equal(fs.existsSync(path.join(repo, 'src/doctor/llm-loop.js')), false);
   const rust = fs.readFileSync(path.join(repo, 'native/addon/src/doctor_llm_loop.rs'), 'utf8');
   for (const anchor of ['pub fn doctor_llm_loop_api', 'fn next_call', 'fn compact', 'fn absorb', 'fn decode']) assert.ok(rust.includes(anchor));
-  const ports = fs.readFileSync(path.join(repo, 'src/native/management-ports.js'), 'utf8');
-  assert.match(ports, /expose\('doctorLlmLoop'/);
-  assert.match(ports, /loop: binding\.doctorLlmLoop\.runToolLoop/);
+  const ports = fs.readFileSync(path.join(repo, 'native/addon/src/host_bridge_ports/management.rs'), 'utf8');
+  assert.match(ports, /expose_lazy\(p, expose, "doctorLlmLoop"/);
+  assert.match(ports, /\("loop", b\.get\(c"doctorLlmLoop"\)\?\.get\(c"runToolLoop"\)\?\)/);
   assert.doesNotMatch(ports, /require\(['"].*doctor\/llm-loop/);
   assert.equal(fs.existsSync(path.join(repo, 'src/native/doctor-http-ports.js')), false);
   assert.match(fs.readFileSync(path.join(repo, 'native/addon/src/runtime_bridge_ports/doctor.rs'), 'utf8'), /fn post</);

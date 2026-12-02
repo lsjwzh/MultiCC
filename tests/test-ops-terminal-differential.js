@@ -14,7 +14,7 @@ test('native terminal owns the retired API and ships its process-only port', () 
   assert.equal(fs.existsSync(path.join(__dirname, '../src/routes/ops-terminal.js')), false);
   assert.doesNotMatch(read('tests/helpers/frozen-batch32/ops-terminal.js'), /\.opsTerminal|opsTerminalApi/);
   assert.match(read('native/addon/src/lib.rs'), /mod ops_terminal;/);
-  assert.match(read('src/native/management-ports.js'), /expose\('opsTerminal', \(\) => native\(\)\.opsTerminalApi/);
+  assert.match(read('native/addon/src/host_bridge_ports/management.rs'), /expose_lazy\(p, expose, "opsTerminal"[\s\S]*?opsTerminalApi/);
   assert.match(read('src/native/binding.js'), /createOpsTerminalRoutes: module\.exports\.opsTerminal\.createOpsTerminalRoutes/);
   assert.equal(fs.existsSync(path.join(__dirname, '../src/native/ops-process-ports.js')), false);
   assert.match(read('native/addon/src/runtime_bridge_ports/ops.rs'), /fn start</);

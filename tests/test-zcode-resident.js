@@ -20,7 +20,8 @@ const { createZcodeAdapter } = require('../src/native/binding').cliAdapters;
 const { createBackgroundTaskTracker } = require('../src/native/binding').zcodeAppServer;
 const { writeFakeZcodeAppServer } = require('./helpers/fake-zcode-app-server');
 
-const BRIDGE = path.join(__dirname, '../src/cli-adapters/zcode-bridge.cjs');
+const { gatewayPath } = require('../src/native/binding');
+const GATEWAY = gatewayPath();
 
 function fixture(name, env = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `multicc-zcode-resident-${name}-`));
@@ -43,7 +44,7 @@ function fixture(name, env = {}) {
 
 // Raw driver: one bridge child, turns written as stdin lines.
 function startBridge(t, fx, args = []) {
-  const child = spawn(process.execPath, [BRIDGE, '--resident', ...args], {
+  const child = spawn(GATEWAY, ['zcode-bridge', '--resident', ...args], {
     cwd: fx.root, env: fx.env, stdio: ['pipe', 'pipe', 'pipe'],
   });
   // A failed assertion must not leave the bridge (and its engine) running.
@@ -267,7 +268,7 @@ function streamFixture(name, env) {
   const fx = fixture(name, env);
   const stream = createCodexAppStream();
   stream.ensure(name, {
-    cmd: BRIDGE, cwd: fx.root, baseArgs: ['--resident'], env: fx.env,
+    cmd: GATEWAY, cwd: fx.root, baseArgs: ['zcode-bridge', '--resident'], env: fx.env,
     streamBackend: 'zcode-app-server', idleMs: 60_000,
   });
   return { ...fx, stream };
@@ -344,7 +345,7 @@ test('the zcode adapter declares the resident lane', () => {
   assert.equal(inv.streamBackend, 'zcode-app-server');
   assert.equal(inv.nativeKey, 'cliSessionId');
   assert.equal(inv.clientAllocatesNativeId, false);
-  assert.deepEqual(inv.streamArgs, ['--session', 'sess_abc', '--model', 'zai/glm-5.2', '--resident']);
+  assert.deepEqual(inv.streamArgs, ['zcode-bridge', '--session', 'sess_abc', '--model', 'zai/glm-5.2', '--resident']);
   assert.deepEqual(inv.turnOptions, { model: 'zai/glm-5.2' });
 });
 

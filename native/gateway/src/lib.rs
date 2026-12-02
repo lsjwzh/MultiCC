@@ -19,6 +19,7 @@ pub mod auth_control;
 pub mod backoff;
 pub mod chat_bridge;
 pub mod claude_relay_client;
+pub mod claude_sdk_bridge;
 pub mod cli_bin;
 pub mod cli_relay_attachments;
 pub mod cli_relay_bridge;
@@ -48,6 +49,8 @@ pub mod ws_probe;
 pub mod ws_registry;
 pub mod ws_remote_screen;
 pub mod ws_tls;
+pub mod zcode_bridge;
+pub mod zcode_terminal;
 
 static RESTART_GENERATION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 

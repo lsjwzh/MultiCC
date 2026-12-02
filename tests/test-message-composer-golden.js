@@ -316,8 +316,8 @@ function todayBuildChatArgs(adapter, persisted, promptText, o) {
     return result;
   }
   if (adapter.name === 'zcode') {
-    const result = !o.isFirstTurn && persisted.cliSessionId
-      ? ['--session', persisted.cliSessionId] : [];
+    const result = ['zcode-bridge'];
+    if (!o.isFirstTurn && persisted.cliSessionId) result.push('--session', persisted.cliSessionId);
     if (persisted.model) result.push('--model', persisted.model);
     const payload = o.isFirstTurn && o.rolePrompt
       ? `[Role prompt]\n${o.rolePrompt}\n[End of role prompt]\n\n${promptText}`
@@ -622,9 +622,9 @@ console.log('── Suite 7: turn-plan layer ──');
   const path = require('node:path');
   const root = path.join(__dirname, '..');
   const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
-  const engine = fs.readFileSync(path.join(root, 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
+  const engine = fs.readFileSync(path.join(root, 'native', 'addon', 'src', 'host_bridge_ports', 'turn_engine.rs'), 'utf8');
   assert(server.includes('buildPlanPrompt: buildPlanProgressPrompt'), '7g server.js injects the builder');
-  assert(/buildPlanPrompt,/.test(engine), '7g turn-engine forwards it into the composer deps');
+  assert(/"buildPlanPrompt",\s*deps\.get\(c"buildPlanPrompt"\)\?/.test(engine), '7g turn-engine forwards it into the composer deps');
   assert(server.includes('markPlanContextReset,'), '7g server.js injects the reset marker');
   const services = fs.readFileSync(path.join(root, 'native/addon/src/turn_engine/services.rs'), 'utf8');
   assert(/let reset = p.get\(c"markPlanContextReset"\)\?;[\s\S]{0,100}reset.call_plain\(&\[s\]\)/.test(services), '7g turn-engine consumes the reset marker at the prune site');
@@ -706,7 +706,8 @@ console.log('── Suite 9: opts.voice layer ──');
 
   const fs = require('node:fs');
   const path = require('node:path');
-  const engine = fs.readFileSync(path.join(__dirname, '..', 'src', 'chat', 'turn-engine-ports.js'), 'utf8');
+  const engine = fs.readFileSync(path.join(__dirname, '..', 'native', 'addon', 'src', 'host_bridge_ports', 'turn_engine.rs'), 'utf8');
+  assert(/c"chatHandleSocketMessage"/.test(engine), '9f turn-engine delegates socket messages to native chatHandleSocketMessage');
   let delivered;
   require('../src/native/binding').getNative().chatHandleSocketMessage({
     taskContextHost: { deliverSessionMessage(_session, _text, opts) { delivered = opts; } },

@@ -119,13 +119,13 @@ async function test(name, fn) {
   await test('production host delegates events, dedup marks, teardown and shutdown', () => {
     const root = path.join(__dirname, '..');
     const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
-    const source = fs.readFileSync(path.join(root, 'src/native/runtime-ports.js'), 'utf8').split("exposeHostApi('backgroundTaskRuntime'")[1];
-    const turnEngine = fs.readFileSync(path.join(root, 'src/chat/turn-engine-ports.js'), 'utf8');
+    const source = fs.readFileSync(path.join(root, 'native/addon/src/host_bridge_ports/runtime.rs'), 'utf8');
+    const turnEngine = fs.readFileSync(path.join(root, 'native/addon/src/host_bridge_ports/turn_engine.rs'), 'utf8');
     const lifecycle = fs.readFileSync(path.join(root, 'native/addon/src/lifecycle/close.rs'), 'utf8');
     assert.match(server, /createBackgroundTaskRuntime\s*\(\s*\{/);
     const stream = fs.readFileSync(path.join(root, 'native/addon/src/turn_engine/streaming/backend.rs'), 'utf8');
     assert.match(stream, /c"getBackgroundTaskRuntime"[\s\S]{0,200}c"handleEvent"/);
-    assert.match(turnEngine, /getBackgroundTaskRuntime\(\)\.markTaskOutputAwaiting\(/);
+    assert.match(turnEngine, /c"getBackgroundTaskRuntime"[\s\S]{0,120}c"markTaskOutputAwaiting"/);
     assert.match(server, /backgroundTaskRuntime\.stopSession\(/);
     assert.match(lifecycle, /let background = runtime\(s, c"backgroundTaskRuntime"\)[\s\S]*call\(background, c"stopAll"/);
     // SDK 0.3.289 control channel: the host must keep wiring both so a lane that
@@ -133,8 +133,8 @@ async function test(name, fn) {
     // still falls back (the runtime treats them as optional by design).
     assert.match(server, /fetchTaskOutput:\s*chatStream\.getTaskOutput/);
     assert.match(server, /stopTask:\s*chatStream\.stopTask/);
-    assert.match(source, /deps\.fetchTaskOutput/);
-    assert.match(source, /deps\.stopTask/);
+    assert.match(source, /c"fetchTaskOutput"/);
+    assert.match(source, /c"stopTask"/);
     assert.doesNotMatch(server, /function\s+(?:handleBackgroundTaskEvent|startMonitorShadow|stopMonitorShadow)\b/);
     assert.doesNotMatch(source, /require\(['"](?:fs|child_process|(?:\.\.\/)+server)/);
   });

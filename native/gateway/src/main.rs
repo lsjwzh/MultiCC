@@ -59,6 +59,23 @@ fn main() {
             .expect("tokio runtime");
         std::process::exit(runtime.block_on(multicc_gateway::codex_bridge::serve(&args[1..])));
     }
+    if args.first().map(String::as_str) == Some("claude-sdk-bridge") {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        std::process::exit(runtime.block_on(multicc_gateway::claude_sdk_bridge::serve(&args[1..])));
+    }
+    if args.first().map(String::as_str) == Some("zcode-bridge") {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        std::process::exit(runtime.block_on(multicc_gateway::zcode_bridge::serve(&args[1..])));
+    }
+    if args.first().map(String::as_str) == Some("zcode-terminal") {
+        std::process::exit(multicc_gateway::zcode_terminal::run(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("agy-remote-bridge") {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
