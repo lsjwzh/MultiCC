@@ -191,11 +191,16 @@ fn create<'a>(p: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
 #[napi]
 pub fn state_store_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
-    writer::capture_fs(p)?;
-    let api = fields(
+    let error = crate::host_bridge_ports::errors::class(
         p,
-        &[("CorruptedStateError", p.get(c"CorruptedStateError")?)],
+        c"CorruptedStateError",
+        2.,
+        c"Error",
+        Some(corrupted_state_ctor),
     )?;
+    p.set(c"CorruptedStateError", error)?;
+    writer::capture_fs(p)?;
+    let api = fields(p, &[("CorruptedStateError", error)])?;
     api.spread_from(defaulted_methods(
         p,
         &[
@@ -234,4 +239,22 @@ pub fn state_store_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value>
         ],
     )?)?;
     Ok(api.raw())
+}
+
+unsafe extern "C" fn corrupted_state_ctor(
+    env: sys::napi_env,
+    info: sys::napi_callback_info,
+) -> sys::napi_value {
+    use crate::host_bridge_ports::{errors, run_error_ctor_with_target};
+    run_error_ctor_with_target::<2>(env, info, |p, a, target| {
+        let instance = errors::reflect_construct(p.global()?.get(c"Error")?, target, &[a[0]])?;
+        instance.assign(c"name", text(p, "CorruptedStateError")?)?;
+        let meta = if a[1].truthy()? {
+            a[1]
+        } else {
+            fields(p, &[])?
+        };
+        call(p.global()?.get(c"Object")?, c"assign", &[instance, meta])?;
+        Ok(instance)
+    })
 }

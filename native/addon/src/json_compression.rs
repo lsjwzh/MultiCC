@@ -1,7 +1,10 @@
 //! Header and response eligibility rules for the Express compatibility host.
-use crate::route_response::*;
+use crate::{host_api::*, js_iteration::read, runtime_bridge_ports::comparison};
 use multicc_core::js::JsString;
 use napi_derive::napi;
+use std::ffi::CStr;
+
+const DEFAULT_MIN_BYTES: f64 = 1024.;
 
 fn word(unit: u16) -> bool {
     u8::try_from(unit).is_ok_and(|c| c.is_ascii_alphanumeric() || c == b'_')
@@ -73,7 +76,7 @@ pub fn response_json_eligible(
     if L::new(&env, body).nullish()? || res.get(c"headersSent")?.truthy()? {
         return Ok(false);
     }
-    if call(ports, c"below200", &[res.get(c"statusCode")?])?.truthy()?
+    if comparison::lt(res.get(c"statusCode")?, num(res, 200.)?)?
         || res.get(c"statusCode")?.is_number(204.)?
         || res.get(c"statusCode")?.is_number(304.)?
     {
@@ -85,13 +88,20 @@ pub fn response_json_eligible(
     json(res, ports)
 }
 
+fn buffer_operation<'a>(chunk: L<'a>, encoding: L<'a>, method: &CStr) -> Result<L<'a>> {
+    let buffer = chunk.global()?.get(c"Buffer")?;
+    let conversion = buffer.get(method)?;
+    conversion.call(
+        buffer,
+        &[string(chunk)?, fallback(encoding, "utf8".into())?],
+    )
+}
+
 /// Express and Buffer stay in the host. Rust installs and restores the
 /// one-shot end hook and owns all response eligibility and header decisions.
-#[napi]
-pub fn json_compression_middleware(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
-    use crate::host_methods::{arg, env as scope, function};
-    let p = L::new(&env, ports);
-    Ok(function(p, "jsonCompression", 3, 3, |p, a| {
+fn middleware(p: L<'_>) -> Result<L<'_>> {
+    use crate::host_methods::{arg, env as scope};
+    function(p, "jsonCompression", 3, 3, |p, a| {
         let (req, res, next) = (a[0], a[1], a[2]);
         if req.get(c"method")?.is_string("HEAD")?
             || !call(req.get(c"path")?, c"startsWith", &[text(p, "/api/")?])?.truthy()?
@@ -127,11 +137,23 @@ pub fn json_compression_middleware(env: Env, ports: Unknown<'_>) -> Result<sys::
             response_json_vary(scope(p), arg(res)?, arg(p)?)?;
             if !s.get(c"gzip")?.truthy()?
                 || !response_json_eligible(scope(p), arg(res)?, arg(chunk)?, arg(p)?)?
-                || !call(p, c"largeEnough", &[chunk, encoding])?.truthy()?
             {
                 return end.call(res, &[chunk, encoding, callback]);
             }
-            let body = call(p, c"buffer", &[chunk, encoding])?;
+            let buffer = p.global()?.get(c"Buffer")?;
+            let size = if call(buffer, c"isBuffer", &[chunk])?.truthy()? {
+                chunk.get(c"length")?
+            } else {
+                buffer_operation(chunk, encoding, c"byteLength")?
+            };
+            if !comparison::ge(size, p.get(c"minBytes")?)? {
+                return end.call(res, &[chunk, encoding, callback]);
+            }
+            let body = if call(p.global()?.get(c"Buffer")?, c"isBuffer", &[chunk])?.truthy()? {
+                chunk
+            } else {
+                buffer_operation(chunk, encoding, c"from")?
+            };
             let pending = fields(
                 s,
                 &[
@@ -160,12 +182,50 @@ pub fn json_compression_middleware(env: Env, ports: Unknown<'_>) -> Result<sys::
                 };
                 s.get(c"end")?.call(res, &[body, s.get(c"callback")?])
             })?;
-            call(p, c"gzip", &[body, done])?;
+            call(
+                p.get(c"zlib")?,
+                c"gzip",
+                &[body, fields(p, &[("level", p.get(c"level")?)])?, done],
+            )?;
             Ok(res)
         })?;
         res.assign(c"end", hook)?;
         next.call_plain(&[])?;
         p.from_value(&V::Undefined)
-    })?
+    })
+}
+
+#[napi]
+pub fn json_compression_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let create = function(p, "createJsonCompression", 0, 1, |p, a| {
+        let options = default_object(a[0])?;
+        let min = with_default(read(options, c"minBytes")?, num(p, DEFAULT_MIN_BYTES)?)?;
+        let zlib = p.get(c"zlib")?;
+        let level = read(options, c"level")?;
+        let level = if level.undefined()? {
+            zlib.get(c"constants")?.get(c"Z_DEFAULT_COMPRESSION")?
+        } else {
+            level
+        };
+        middleware(fields(
+            p,
+            &[
+                ("get", p.get(c"get")?),
+                ("set", p.get(c"set")?),
+                ("zlib", zlib),
+                ("minBytes", min),
+                ("level", level),
+            ],
+        )?)
+    })?;
+    Ok(fields(
+        p,
+        &[
+            ("DEFAULT_MIN_BYTES", num(p, DEFAULT_MIN_BYTES)?),
+            ("createJsonCompression", create),
+            ("jsonCompression", create.call_plain(&[])?),
+        ],
+    )?
     .raw())
 }

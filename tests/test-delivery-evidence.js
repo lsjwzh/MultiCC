@@ -421,6 +421,20 @@ test('delivery baseline verification keeps its await boundary and failure scope'
   }
 });
 
+test('delivery awaits a native promise without calling its overridden then', async () => {
+  const verified = Promise.resolve({ effectValid: true });
+  Object.defineProperty(verified, 'then', {
+    get() { throw new Error('Await must use the native promise directly'); },
+  });
+  const options = { cwd: '.', admission: {
+    deliveryEvidence: () => ({ integration: { id: 'merge' } }),
+    verifyBaseline: () => verified,
+  } };
+  for (const view of [deliveryView, legacyDeliveryView]) {
+    assert.equal((await view(options)).integration.baselineCurrent, true);
+  }
+});
+
 test('delivery view keeps falsey evidence IDs, live error values and UTF-16 truncation', async () => {
   const summary = { code: { toString() { return 'x'.repeat(99) + '😀'; } } };
   for (const view of [deliveryView, legacyDeliveryView]) {
