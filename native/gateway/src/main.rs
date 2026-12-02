@@ -2,6 +2,8 @@
 //! Node server on a loopback internal port and forwards each connection with a
 //! PROXY v1 header. See docs/gateway.md.
 
+mod turn_hook;
+
 fn usage() {
     println!(
         "usage:
@@ -23,6 +25,10 @@ launches; the listening log reports the actual port."
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some(multicc_core::turn_hook::COMMAND) {
+        turn_hook::run();
+        return;
+    }
     if args.first().map(String::as_str) == Some(multicc_core::acp_bridge::MODEL_ERROR_COMMAND) {
         let lane = args.get(1).map(String::as_str).unwrap_or("");
         let model = args.get(2).map(String::as_str).unwrap_or("");
