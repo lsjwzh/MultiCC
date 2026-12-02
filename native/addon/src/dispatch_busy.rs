@@ -2,11 +2,29 @@
 use crate::{host_methods::function, route_response::*};
 use napi_derive::napi;
 
+fn workspace_occupied<'a>(lookup: L<'a>, id: L<'a>) -> Result<L<'a>> {
+    let admission = lookup.call_plain(&[])?;
+    if admission.nullish()? || !call(admission, c"occupied", &[id])?.truthy()? {
+        return flag(lookup, false);
+    }
+    let workspace = call(admission, c"identify", &[id])?;
+    if workspace.truthy()? && !call(admission, c"hasActiveLease", &[id])?.truthy()? {
+        let reason = call(admission, c"capacityReason", &[workspace.get(c"id")?])?;
+        if reason.is_string("workspace_execution_capacity")?
+            || reason.is_string("workspace_restore_capacity")?
+        {
+            return Ok(reason);
+        }
+    }
+    flag(lookup, true)
+}
+
 #[napi]
 pub fn create_dispatch_busy_reasons(env: Env, probes: Unknown<'_>) -> Result<sys::napi_value> {
     let probes = L::new(&env, probes);
     let check = function(probes, "dispatchTargetBusyReasons", 1, 1, |probes, args| {
         let id = args[0];
+        let workspace_admission = probes.get(c"workspaceAdmission")?;
         let reasons = probes.from_value(&V::Array(Vec::new()))?;
         let mut count = 0;
         for (key, busy, failed) in [
@@ -23,7 +41,12 @@ pub fn create_dispatch_busy_reasons(env: Env, probes: Unknown<'_>) -> Result<sys
                 "task_shell_busy_check_failed",
             ),
         ] {
-            let reason = match probes.get(key)?.call_plain(&[id]) {
+            let outcome = if key == c"occupied" && !workspace_admission.undefined()? {
+                workspace_occupied(workspace_admission, id)
+            } else {
+                probes.get(key)?.call_plain(&[id])
+            };
+            let reason = match outcome {
                 Ok(result)
                     if key == c"occupied"
                         && result.kind()? == sys::ValueType::napi_string

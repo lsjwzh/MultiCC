@@ -1,7 +1,8 @@
 //! The OS owns the secret. Policy only needs its type and UTF-16 length.
 use napi_derive::napi;
 
-const SERVICE: &str = "com.multicc.agent.unlock";
+pub(crate) const SERVICE: &str = "com.multicc.agent.unlock";
+pub(crate) const MAX_PASSWORD_LENGTH: f64 = 2048.;
 
 #[napi]
 pub fn unlock_password_error(available: bool, length: f64) -> Option<String> {
@@ -9,7 +10,7 @@ pub fn unlock_password_error(available: bool, length: f64) -> Option<String> {
         "This setting is only available on macOS"
     } else if length <= 0.0 {
         "unlock password is required"
-    } else if length > 2048.0 {
+    } else if length > MAX_PASSWORD_LENGTH {
         "unlock password is too long"
     } else {
         return None;
