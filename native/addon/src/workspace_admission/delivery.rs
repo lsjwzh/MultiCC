@@ -358,34 +358,23 @@ pub(super) fn before<'a>(p: L<'a>, descriptor: L<'a>) -> Result<L<'a>> {
                 })?;
                 then(work, c, |c, _| {
                     let p = c.get(c"p")?;
-                    disarm(p, c.get(c"id")?)?;
-                    c.get(c"descriptor")?
-                        .get(c"opts")?
-                        .set(c"workspacePermit", c.get(c"permit")?)?;
-                    methods(c, &[("complete", 1, complete)])
+                    let acquired = employee_locks::acquire(p, c.get(c"id")?, c.get(c"permit")?)?;
+                    if acquired.nullish()? {
+                        admitted(c, &mut [])
+                    } else {
+                        then(acquired, c, admitted)
+                    }
                 })
             })?;
             recover(work, c, |c, a| {
                 let p = c.get(c"p")?;
-                let l = c.get(c"lease")?;
-                let materialized = c.get(c"materialized")?.truthy()?;
-                let reason = text(
-                    c,
-                    if materialized {
-                        "prelaunch_failed"
-                    } else {
-                        "materialization_failed"
-                    },
-                )?;
-                if !materialized
-                    && !a[0].get(c"code")?.is_string("workspace_busy")?
-                    && exists(p, c.get(c"workspace")?.get(c"path")?)?
-                {
-                    rc(p, c"retain", &[l, reason])?;
+                c.set(c"deliveryError", a[0])?;
+                let cleanup = employee_locks::release(p, c.get(c"permit")?, false)?;
+                if cleanup.nullish()? {
+                    cleanup_failed(c, &mut [])
+                } else {
+                    then(cleanup, c, cleanup_failed)
                 }
-                let _ = release_prelaunch(p, c.get(c"id")?, c.get(c"workspace")?, l, reason);
-                delete(p.get(c"active")?, c.get(c"id")?)?;
-                Err(a[0].throw_error())
             })
         },
     )
@@ -428,6 +417,57 @@ fn release_prelaunch<'a>(
         }
     }
 }
+fn admitted<'a>(c: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
+    let p = c.get(c"p")?;
+    let permit = c.get(c"permit")?;
+    if permit.optional(c"employeeLockAttempted")?.truthy()? {
+        if closed(p)? || !active(p, c.get(c"id")?)?.equals(permit)? {
+            return Err(fail(p, "workspace_admission_stale")?);
+        }
+        let own = c.get(c"lease")?;
+        let current = lease(p, own.get(c"workspaceId")?)?;
+        if !current.optional(c"id")?.equals(own.get(c"id")?)?
+            || !in_strings(current.optional(c"state")?, &["reserved", "materializing"])?
+        {
+            return Err(fail(p, "workspace_admission_stale")?);
+        }
+    }
+    disarm(p, c.get(c"id")?)?;
+    c.get(c"descriptor")?
+        .get(c"opts")?
+        .set(c"workspacePermit", c.get(c"permit")?)?;
+    methods(c, &[("complete", 1, complete)])
+}
+fn cleanup_failed<'a>(c: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
+    let p = c.get(c"p")?;
+    let l = c.get(c"lease")?;
+    let error = c.get(c"deliveryError")?;
+    let materialized = c.get(c"materialized")?.truthy()?;
+    let reason = text(
+        c,
+        if materialized {
+            "prelaunch_failed"
+        } else {
+            "materialization_failed"
+        },
+    )?;
+    if !closed(p)? {
+        let current = lease(p, l.get(c"workspaceId")?)?;
+        if current.optional(c"id")?.equals(l.get(c"id")?)? {
+            if !materialized
+                && !error.get(c"code")?.is_string("workspace_busy")?
+                && exists(p, c.get(c"workspace")?.get(c"path")?)?
+            {
+                rc(p, c"retain", &[l, reason])?;
+            }
+            release_prelaunch(p, c.get(c"id")?, c.get(c"workspace")?, l, reason)?;
+        }
+    }
+    if active(p, c.get(c"id")?)?.equals(c.get(c"permit")?)? {
+        delete(p.get(c"active")?, c.get(c"id")?)?;
+    }
+    Err(error.throw_error())
+}
 fn complete<'a>(c: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let p = c.get(c"p")?;
     let w = c.get(c"workspace")?.get(c"id")?;
@@ -442,18 +482,28 @@ fn complete<'a>(c: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     }
     let current = lease(p, w)?;
     if in_strings(current.optional(c"state")?, &["reserved", "materializing"])? {
-        release_prelaunch(
-            p,
-            c.get(c"id")?,
-            c.get(c"workspace")?,
-            l,
-            text(c, "prelaunch_rejected")?,
-        )?;
-        if active(p, c.get(c"id")?)?.equals(c.get(c"permit")?)? {
-            delete(p.get(c"active")?, c.get(c"id")?)?;
-        }
+        let cleanup = employee_locks::release(p, c.get(c"permit")?, false)?;
+        return if cleanup.nullish()? {
+            complete_released(c, &mut [])
+        } else {
+            then(cleanup, c, complete_released)
+        };
     } else if current.truthy()? && !current.get(c"state")?.is_string("released")? {
         transition(p, l, "uncertain")?;
+    }
+    undef(c)
+}
+fn complete_released<'a>(c: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
+    let p = c.get(c"p")?;
+    release_prelaunch(
+        p,
+        c.get(c"id")?,
+        c.get(c"workspace")?,
+        c.get(c"lease")?,
+        text(c, "prelaunch_rejected")?,
+    )?;
+    if active(p, c.get(c"id")?)?.equals(c.get(c"permit")?)? {
+        delete(p.get(c"active")?, c.get(c"id")?)?;
     }
     undef(c)
 }

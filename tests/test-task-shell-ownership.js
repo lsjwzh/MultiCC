@@ -230,6 +230,42 @@ test('manual fork is durable, idempotent, independent and preserves the original
   assert.equal(restarted.taskAccess(task.id).ownerShellId, f.a.id);
 });
 
+test('fork inherits the employee SOP and custom roles, and can explicitly become a free task', async t => {
+  const f = fixture(t, { captureForkBaseline: async () => ({ commit: 'a'.repeat(40) }) });
+  const source = f.runtime.adopt(f.a.id, 'a');
+  const employee = { assigneeEmployeeId: 'emp_0000000000000001',
+    assigneeSnapshot: { name: '质检', avatar: '🐱' },
+    employeeRoleBinding: { name: '质检', prompt: '核对证据', employeeId: 'emp_0000000000000001', locked: true } };
+  f.store.set('task', source.id, { ...f.store.get('task', source.id), ...employee });
+  f.runtime.roles.update(source.id, { expectedVersion: 0, clientMsgId: 'custom-role',
+    bindings: [{ name: '临时', prompt: '记录批次' }] });
+  const inherited = await f.runtime.forkTask(source.id, { clientMsgId: 'employee-fork' });
+  const task = f.store.get('task', inherited.taskId);
+  for (const [key, value] of Object.entries(employee)) assert.deepEqual(task[key], value);
+  assert.deepEqual(f.runtime.roles.current(task.id).bindings.map(role => role.name), ['质检', '临时']);
+  await assert.rejects(f.runtime.forkTask(source.id, { clientMsgId: 'employee-fork', assigneeEmployeeId: null }),
+    { code: 'idempotency_conflict' });
+  const free = await f.runtime.forkTask(source.id, { clientMsgId: 'free-fork', assigneeEmployeeId: null });
+  const freeTask = f.store.get('task', free.taskId);
+  assert.equal(freeTask.assigneeEmployeeId, undefined);
+  assert.deepEqual(f.runtime.roles.current(freeTask.id).bindings.map(role => role.name), ['临时']);
+  const legacyReceipt = f.store.list('fork').find(receipt => receipt.taskId === inherited.taskId);
+  delete legacyReceipt.fingerprint;
+  f.store.set('fork', legacyReceipt.id, legacyReceipt);
+  assert.deepEqual(await f.runtime.forkTask(source.id, { clientMsgId: 'employee-fork', assigneeEmployeeId: null }), inherited,
+    'older fork receipts without an employee selection fingerprint remain replayable');
+});
+
+test('fork of an explicitly unassigned task never revives a stale session employee', async t => {
+  const f = fixture(t, { captureForkBaseline: async () => ({ commit: 'a'.repeat(40) }) });
+  const source = f.runtime.adopt(f.a.id, 'a');
+  f.store.set('task', source.id, { ...f.store.get('task', source.id), assigneeEmployeeId: null });
+  Object.assign(f.records.get('a'), { taskBoundTaskId: source.id, assigneeEmployeeId: 'emp_0000000000000001',
+    assigneeSnapshot: { name: '旧员工' } });
+  const fork = await f.runtime.forkTask(source.id, { clientMsgId: 'stale-employee-fork' });
+  assert.equal(f.store.get('task', fork.taskId).assigneeEmployeeId, undefined);
+});
+
 test('fork creation failure retains the same task and snapshot on retry', async t => {
   let fail = true;
   const f = fixture(t, { captureForkBaseline: async () => ({ commit: 'b'.repeat(40) }), createExecution: async () => {

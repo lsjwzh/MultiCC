@@ -12,6 +12,82 @@ const { createOrchestrationSqliteStore } = require('../src/native/binding').orch
 const Database = require('better-sqlite3');
 const crypto = require('node:crypto');
 
+test('SQLite opt-in claim commits fence atomically and never recovers an unconfirmed launcher', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-outbox-handoff-'));
+  const file = path.join(dir, 'state.sqlite');
+  let fail = false;
+  const store = createOrchestrationSqliteStore({ file, hooks: { beforeCommit() { if (fail) throw new Error('claim injected failure'); } } });
+  const db = new Database(file);
+  t.after(async () => { db.close(); await store.close({ exportRollback: false }); fs.rmSync(dir, { recursive: true, force: true }); });
+  const outbox = createOutbox({ store });
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='orchestration_handoff_fences'").get().n, 0);
+  assert.deepEqual(await outbox.recoverExpired(), { recovered: 0, deadLettered: 0 });
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='orchestration_handoff_fences'").get().n, 0);
+  await outbox.enqueue({ id:'e1', sessionId:'s1', payload:{ type:'session.work', message:'hello' } });
+  await outbox.enqueue({ id:'blocked', sessionId:'s1', payload:{ type:'session.work', message:'later' } });
+  await outbox.enqueue({ id:'e2', sessionId:'s2', payload:{ type:'session.work', message:'other' } });
+  await outbox.enqueue({ id:'plain', sessionId:'s3', payload:{ type:'session.work', message:'plain' } });
+  fail = true;
+  await assert.rejects(outbox.claim({ workerId:'worker', handoffFence:true, leaseForMs:1 }), /claim injected failure/);
+  assert.equal(db.prepare("SELECT state FROM orchestration_outbox WHERE id='e1'").get().state, 'pending');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM orchestration_handoff_fences').get().n, 0);
+  fail = false;
+  const [first] = await outbox.claim({ workerId:'worker', handoffFence:true, leaseForMs:1 });
+  assert.equal(first.id, 'e1');
+  assert.equal(typeof first.launcherId, 'string');
+  const fence = db.prepare("SELECT state,launcher_id,token_hash FROM orchestration_handoff_fences WHERE entry_id='e1'").get();
+  assert.equal(fence.state, 'launch_reserved');
+  assert.equal(fence.launcher_id, first.launcherId);
+  assert.equal(fence.token_hash, crypto.createHash('sha256').update(first.leaseToken).digest('hex'));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal((await outbox.ack('e1', first.leaseToken)).code, 'handoff_fenced');
+  assert.equal((await outbox.fail('e1', first.leaseToken, 'failed')).code, 'handoff_fenced');
+  assert.equal((await outbox.defer('e1', first.leaseToken, 'later')).code, 'handoff_fenced');
+  assert.deepEqual(await outbox.recoverExpired(), { recovered: 0, deadLettered: 0 });
+  const [other] = await outbox.claim({ workerId:'other', handoffFence:true });
+  assert.equal(other.id, 'e2', 'expired protected lease must not block another session');
+  const [plain] = await outbox.claim({ workerId:'plain', leaseForMs:1 });
+  assert.equal(plain.id, 'plain', 'protected lease must still block later work in its own session');
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(await outbox.recoverExpired(), { recovered: 1, deadLettered: 0 });
+  assert.equal(db.prepare("SELECT state FROM orchestration_outbox WHERE id='plain'").get().state, 'pending');
+  assert.equal(db.prepare("SELECT state FROM orchestration_outbox WHERE id='e1'").get().state, 'leased');
+});
+
+test('fallback recovery conflicts when another connection fences its observed lease', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-outbox-fence-race-'));
+  const file = path.join(dir, 'state.sqlite');
+  let now = 1000;
+  const store = createOrchestrationSqliteStore({ file, hooks: { beforeCommit() {} } });
+  const db = new Database(file);
+  t.after(async () => { db.close(); await store.close({ exportRollback: false }); fs.rmSync(dir, { recursive: true, force: true }); });
+  const initial = createOutbox({ store, now: () => now });
+  await initial.enqueue({ id:'seed', sessionId:'seed', payload:'seed' });
+  await initial.enqueue({ id:'target', sessionId:'target', payload:'target' });
+  await initial.claim({ workerId:'seed', handoffFence:true });
+  const [target] = await initial.claim({ workerId:'worker', leaseForMs:10 });
+  now = 2000;
+  let wrote = false;
+  const racing = createOutbox({ store, now: () => now, backoff: () => {
+    if (!wrote) {
+      wrote = true;
+      db.prepare("INSERT INTO orchestration_handoff_fences VALUES (?, ?, ?, ?, 'launch_reserved', NULL, ?)")
+        .run('target', 'target', crypto.createHash('sha256').update(target.leaseToken).digest('hex'), 'racer', now);
+    }
+    return 1;
+  } });
+  await assert.rejects(racing.recoverExpired(), error =>
+    error.code === 'ORCHESTRATION_SQLITE_CONFLICT' || /HANDOFF_FENCED/.test(error.message));
+  assert.equal(wrote, true);
+  assert.equal(db.prepare("SELECT state FROM orchestration_outbox WHERE id='target'").get().state, 'leased');
+});
+
+test('opt-in outbox fencing fails closed on a non-native store', async t => {
+  const { outbox } = fixture(t);
+  await outbox.enqueue({ id:'e1', sessionId:'s1', payload:{ type:'session.work', message:'hello' } });
+  await assert.rejects(outbox.claim({ workerId:'worker', handoffFence:true }), /handoff_fence_native_required/);
+});
+
 test('SQLite claim selects twice without running a queued microtask between passes', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-outbox-claim-synchronous-'));
   const store = createOrchestrationSqliteStore({ file: path.join(dir, 'state.sqlite') });

@@ -22,6 +22,8 @@
         const name = node('input'), prompt = node('textarea'), remove = node('button', t('airRoleEditorRemove'));
         name.value = binding.name; name.maxLength = 80; name.required = true;
         prompt.value = binding.prompt; prompt.rows = 4; prompt.maxLength = 40000; prompt.required = true;
+        name.readOnly = prompt.readOnly = binding.locked === true;
+        if (binding.locked) { remove.disabled = true; remove.textContent = '🔒'; section.dataset.employeeId = binding.employeeId || ''; }
         remove.type = 'button'; remove.onclick = () => section.remove();
         nameLabel.append(name); promptLabel.append(prompt); section.append(nameLabel, promptLabel, remove); rows.append(section);
       }
@@ -41,7 +43,7 @@
       add.onclick = () => row(); close.onclick = () => dialog.close();
       let request = null;
       form.onsubmit = async event => {
-        event.preventDefault(); const bindings = [...rows.children].map(r => ({ name: r.querySelector('input').value, prompt: r.querySelector('textarea').value }));
+        event.preventDefault(); const bindings = [...rows.children].map(r => ({ name: r.querySelector('input').value, prompt: r.querySelector('textarea').value, ...(r.dataset.employeeId ? { employeeId: r.dataset.employeeId, locked: true } : {}) }));
         if (draft) {
           save.disabled = true; error.textContent = '';
           try { await draftSave(bindings); dialog.close(); }

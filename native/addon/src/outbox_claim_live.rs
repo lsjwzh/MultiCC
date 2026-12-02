@@ -120,12 +120,22 @@ fn now<'a>(policy: L<'a>) -> Result<L<'a>> {
     let at = policy.get(c"now")?.call_plain(&[])?.explicit_number()?;
     policy.from_value(&V::Number(at))
 }
-fn has_expired(draft: L<'_>, at: L<'_>) -> Result<bool> {
+fn protected(policy: L<'_>, item: L<'_>) -> Result<bool> {
+    let ids = policy.optional(c"protectedLeaseIds")?;
+    if !ids.is_array()? {
+        return Ok(false);
+    }
+    ids.get(c"includes")?
+        .call(ids, &[item.get(c"id")?])?
+        .truthy()
+}
+fn has_expired(draft: L<'_>, policy: L<'_>, at: L<'_>) -> Result<bool> {
     let leased = rows(draft, true)?;
     let len = leased.get(c"length")?.number()? as u32;
     for index in 0..len {
         let item = leased.element(index)?;
-        if item.get(c"state")?.is_string("leased")?
+        if !protected(policy, item)?
+            && item.get(c"state")?.is_string("leased")?
             && item
                 .get(c"leasedUntil")?
                 .number()?
@@ -142,7 +152,8 @@ pub(crate) fn recover_rows<'a>(leased: L<'a>, policy: L<'a>, at: L<'a>) -> Resul
     let leased = sorted(draft, leased)?;
     let (mut recovered, mut dead_lettered) = (0, 0);
     leased.for_each(|item| {
-        if !item.get(c"state")?.is_string("leased")?
+        if protected(policy, item)?
+            || !item.get(c"state")?.is_string("leased")?
             || item.get(c"leasedUntil")?.number()? > at.number()?
         {
             return Ok(());
@@ -260,7 +271,7 @@ pub fn outbox_claim_live(
     let draft = L::new(&env, draft);
     let policy = L::new(&env, policy);
     let first = now(policy)?;
-    if !has_expired(snapshot, first)? && candidates(snapshot, policy, first)?.is_empty() {
+    if !has_expired(snapshot, policy, first)? && candidates(snapshot, policy, first)?.is_empty() {
         return Ok(draft.from_value(&V::Array(Vec::new()))?.raw());
     }
     let at = now(policy)?;
@@ -297,6 +308,16 @@ pub fn outbox_claim_live(
         let result = draft.from_value(&V::object(Vec::<(&str, V)>::new()))?;
         result.spread_from(copy)?;
         result.set(c"leaseToken", token)?;
+        if policy.optional(c"handoffFence")?.is_true()?
+            && item
+                .optional(c"payload")?
+                .optional(c"type")?
+                .is_string("session.work")?
+        {
+            let launcher = multicc_core::random_id::random_uuid_v4()
+                .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+            result.set(c"launcherId", draft.from_value(&V::string(&launcher))?)?;
+        }
         output.set_element(index as u32, result)?;
     }
     Ok(output.raw())

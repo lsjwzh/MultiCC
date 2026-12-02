@@ -206,6 +206,8 @@ class AirSidebar extends StatelessWidget {
                     label: '定时任务',
                     onTap: onOpenSchedules,
                   ),
+                  _NavRow(semanticKey: 'air-nav-employees', icon: Icons.people_outline,
+                    label: t('airEmployees'), onTap: () => onOpenDestination(WorkspaceDestination.employees)),
                   const _Caption('任务'),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),

@@ -38,6 +38,10 @@ fn prepare_state<'a>(ports: L<'a>, assign: Option<L<'a>>) -> Result<L<'a>> {
             ("isFirstTurn", ports.get(c"isFirstTurn")?),
             ("fallback", read(opts, c"taskContextSeed")?),
             ("memory", memory),
+            (
+                "employeeSkillPolicy",
+                turn.optional(c"employeeSkillPolicy")?,
+            ),
         ],
     )?;
     if !input.get(c"receiptId")?.truthy()? || !host.optional(c"prepareTaskContext")?.truthy()? {

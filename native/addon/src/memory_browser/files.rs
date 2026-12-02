@@ -41,6 +41,35 @@ fn ancestor<'a>(s: L<'a>, mut current: L<'a>) -> Result<L<'a>> {
     Ok(s.catch(|| fs(s, c"realpathSync", &[current]))?
         .unwrap_or(null(s)?))
 }
+
+// Check both the lexical employee subtree and its canonical target. The
+// latter catches another in-store symlink pointing into an employee folder.
+fn employee_scope<'a>(s: L<'a>, target: L<'a>, near: L<'a>) -> Result<bool> {
+    let employee = path(s, c"join", &[s.get(c"root")?, text(s, "_employees")?])?;
+    if inside(s, employee, target)? {
+        return Ok(true);
+    }
+    if !exists(s, employee)? {
+        return Ok(false);
+    }
+    let real = fs(s, c"realpathSync", &[employee])?;
+    if !near.truthy()? {
+        return Err(s.type_error("employee memory path could not be verified"));
+    }
+    inside(s, real, near)
+}
+
+fn protected_result(s: L<'_>) -> Result<L<'_>> {
+    fields(
+        s,
+        &[
+            ("valid", flag(s, true)?),
+            ("employeeScope", flag(s, true)?),
+            ("code", text(s, "employee_memory_protected")?),
+            ("error", text(s, "请使用员工专用记忆接口修改员工记忆")?),
+        ],
+    )
+}
 pub(super) fn facts<'a>(s: L<'a>, rel: L<'a>) -> Result<L<'a>> {
     let root = s.get(c"root")?;
     let value = if rel.nullish()? {
@@ -62,6 +91,10 @@ pub(super) fn facts<'a>(s: L<'a>, rel: L<'a>) -> Result<L<'a>> {
             ("resolved", resolved),
             ("rootReal", real),
             ("ancestorReal", near),
+            (
+                "employeeScope",
+                flag(s, near.truthy()? && employee_scope(s, resolved, near)?)?,
+            ),
             ("exists", fs(s, c"existsSync", &[resolved])?),
             (
                 "parentExists",
@@ -308,6 +341,9 @@ pub(super) fn write<'a>(s: L<'a>, rel: L<'a>, content: L<'a>) -> Result<L<'a>> {
     if !abs.truthy()? {
         return fields(s, &[("valid", flag(s, false)?)]);
     }
+    if employee_scope(s, abs, ancestor(s, abs)?)? {
+        return protected_result(s);
+    }
     let missing = !exists(s, path(s, c"dirname", &[abs])?)?;
     let out = fields(
         s,
@@ -337,6 +373,9 @@ pub(super) fn delete<'a>(s: L<'a>, rel: L<'a>) -> Result<L<'a>> {
     let abs = resolve(s, rel)?;
     if !abs.truthy()? {
         return fields(s, &[("valid", flag(s, false)?)]);
+    }
+    if employee_scope(s, abs, ancestor(s, abs)?)? {
+        return protected_result(s);
     }
     let out = fields(s, &[("valid", flag(s, true)?)])?;
     if let Err(e) = fs(s, c"unlinkSync", &[abs]) {

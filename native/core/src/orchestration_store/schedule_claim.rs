@@ -45,6 +45,22 @@ pub(super) fn commit(store: &mut Store, input: &Value) -> Result<Value> {
     let reject = |code: &str| -> Result<Value> {
         Ok(json!({"result":{"ok":false,"code":code},"state":header(&tx)?}))
     };
+    if super::schedule_handoff::protected(&tx, entry_id)? {
+        let valid = input["handoffFence"] == true
+            && input["leaseToken"]
+                .as_str()
+                .zip(input["launcherId"].as_str())
+                .zip(input["at"].as_i64())
+                .is_some_and(|((token, launcher), at)| {
+                    super::schedule_handoff::validate_reserved_claim(
+                        &tx, entry_id, session, token, launcher, at,
+                    )
+                    .is_ok()
+                });
+        if !valid {
+            return reject("handoff_fenced");
+        }
+    }
     let Some(raw) = record::get_json(&tx, "outbox", entry_id, &[])? else {
         return reject("delivery_not_leased");
     };
@@ -159,10 +175,12 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
         .filter(|s| !s.is_empty())
         .ok_or("workerId required")?;
     let at = input["at"].as_i64().ok_or("claim clock required")?;
-    let tx = store
-        .connection
-        .as_mut()
-        .ok_or("database closed")?
+    let fenced = input["handoffFence"] == true;
+    let db = store.connection.as_mut().ok_or("database closed")?;
+    if fenced {
+        super::schedule_handoff::initialize(db)?;
+    }
+    let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
     let Some(raw) = record::get_json(&tx, "sessionSchedules", session, &[])? else {
@@ -216,7 +234,15 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
         return Err(err("invalid selected outbox entry"));
     };
     let id = id.to_string_lossy();
+    if super::schedule_handoff::protected(&tx, &id)? {
+        return Ok(Value::Null);
+    }
     let token = random_id::random_uuid_v4().map_err(err)?;
+    let launcher = if fenced {
+        Some(random_id::random_uuid_v4().map_err(err)?)
+    } else {
+        None
+    };
     let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
     let attempt = js_to_number(&field(&item, "attempts")) + 1.0;
     if !attempt.is_finite() || !(1.0..=9_007_199_254_740_991.0).contains(&attempt) {
@@ -237,6 +263,11 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
         return Err(err("selected delivery could not be claimed"));
     }
     write_record_json(&tx, "outbox", &id, &record::encode(&item)?)?;
+    if let Some(launcher) = launcher.as_deref() {
+        super::schedule_handoff::begin_in_transaction(
+            &tx, &item, &id, session, &token, launcher, at,
+        )?;
+    }
     write_record_json(
         &tx,
         "sessionSchedules",
@@ -245,9 +276,11 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
     )?;
     advance_revision(&tx, &json!(at))?;
     tx.commit().map_err(err)?;
-    Ok(
-        json!({"entryId":id,"attempt":attempt,"leaseToken":token,"payloadJson":record::encode(&payload)?}),
-    )
+    let mut result = json!({"entryId":id,"attempt":attempt,"leaseToken":token,"payloadJson":record::encode(&payload)?});
+    if let Some(launcher) = launcher {
+        result["launcherId"] = json!(launcher);
+    }
+    Ok(result)
 }
 
 pub(super) fn release_chat(store: &mut Store, input: &Value) -> Result<Value> {
@@ -263,6 +296,9 @@ pub(super) fn release_chat(store: &mut Store, input: &Value) -> Result<Value> {
         .ok_or("database closed")?
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
+    if super::schedule_handoff::protected(&tx, entry)? {
+        return Err("handoff_fenced".into());
+    }
     let raw_item = record::get_json(&tx, "outbox", entry, &[])?.ok_or("delivery_not_leased")?;
     let raw_schedule = record::get_json(&tx, "sessionSchedules", session, &[])?
         .ok_or("active_delivery_mismatch")?;
@@ -346,15 +382,61 @@ pub(super) fn handoff(store: &mut Store, input: &Value) -> Result<Value> {
     let reject = |code: &str| -> Result<Value> {
         Ok(json!({"result":{"acknowledged":{"ok":false,"code":code}},"state":header(&tx)?}))
     };
+    let fenced = super::schedule_handoff::protected(&tx, entry)?;
+    let mut fenced_at = None;
+    if fenced {
+        if input["handoffFence"] != true {
+            return reject("handoff_fenced");
+        }
+        let Some(token) = input["leaseToken"].as_str() else {
+            return reject("lease_lost");
+        };
+        let Some(launcher) = input["launcherId"].as_str() else {
+            return reject("handoff_fenced");
+        };
+        let Some(receipt) = input["receiptId"].as_str() else {
+            return reject("handoff_receipt_required");
+        };
+        let Some(timestamp) = input["at"].as_i64() else {
+            return reject("handoff_clock_required");
+        };
+        let replayed = match super::schedule_handoff::authorize_handoff_in_transaction(
+            &tx, entry, session, token, launcher, receipt,
+        ) {
+            Ok(value) => value,
+            Err(_) => return reject("handoff_fenced"),
+        };
+        if replayed {
+            let Some(raw) = record::get_json(&tx, "outbox", entry, &[])? else {
+                return reject("not_found");
+            };
+            let item = record::parse(&raw)?;
+            if !is(&field(&item, "sessionId"), session) || !is(&field(&item, "state"), "delivered")
+            {
+                return reject("handoff_fenced");
+            }
+            return Ok(
+                json!({"result":{"acknowledged":{"ok":true,"duplicate":true},"started":null},"state":header(&tx)?}),
+            );
+        }
+        fenced_at = Some(timestamp);
+    }
     let Some(raw) = record::get_json(&tx, "outbox", entry, &[])? else {
         return reject("not_found");
     };
     let mut item = record::parse(&raw)?;
     let id = V::string(entry);
+    let lease_valid = if let Some(timestamp) = fenced_at {
+        input["leaseToken"].as_str().is_some_and(|token| {
+            super::schedule_handoff::same_handoff_lease(&item, token, timestamp)
+        })
+    } else {
+        lease_matches(&item, input["leaseToken"].as_str(), at)
+    };
     if field(&item, "id") != id
         || !is(&field(&item, "sessionId"), session)
         || !is(&field(&item, "state"), "leased")
-        || !lease_matches(&item, input["leaseToken"].as_str(), at)
+        || !lease_valid
     {
         return reject("lease_lost");
     }
@@ -391,6 +473,9 @@ pub(super) fn handoff(store: &mut Store, input: &Value) -> Result<Value> {
         return reject("active_delivery_mismatch");
     }
     advance_revision(&tx, &input["updatedAt"])?;
+    if let Some(at) = fenced_at {
+        super::schedule_handoff::finish_handoff_in_transaction(&tx, entry, at)?;
+    }
     let result = V::object(vec![
         (
             "acknowledged",

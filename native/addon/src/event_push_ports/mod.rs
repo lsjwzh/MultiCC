@@ -7,6 +7,7 @@ mod business;
 mod business_receipts;
 mod business_request;
 mod channels;
+mod employee_distill;
 mod engine;
 mod engine_chains;
 mod engine_rules;

@@ -2,6 +2,7 @@
 //! The host supplies existing repository/stream callbacks and Node IO primitives;
 //! no source evaluation or JS policy fallback is used.
 mod delivery;
+mod employee_locks;
 mod maintenance;
 mod release;
 mod separation;
@@ -273,6 +274,31 @@ fn tick_drains(p: L<'_>) -> Result<()> {
     let entries = list(p.get(c"active")?)?;
     entries.for_each(|pair| {
         let permit = pair.element(1)?;
+        match employee_locks::heartbeat(p, permit) {
+            Ok(work) if !work.nullish()? => {
+                let context = fields(p, &[("p", p), ("sessionId", pair.element(0)?)])?;
+                recover(work, context, |context, a| {
+                    event(
+                        context.get(c"p")?,
+                        "employee_lease_heartbeat_failed",
+                        &[
+                            ("sessionId", context.get(c"sessionId")?),
+                            ("error", a[0].optional(c"code")?),
+                        ],
+                    )?;
+                    undef(context)
+                })?;
+            }
+            Ok(_) => {}
+            Err(error) => event(
+                p,
+                "employee_lease_heartbeat_failed",
+                &[
+                    ("sessionId", pair.element(0)?),
+                    ("error", text(p, &error.reason)?),
+                ],
+            )?,
+        }
         if permit.get(c"terminal")?.truthy()? {
             release::drain(p, pair.element(0)?, permit)?;
         }
@@ -424,6 +450,15 @@ fn create<'a>(ports: L<'a>, d: L<'a>) -> Result<L<'a>> {
                     c"recover",
                     &[function(p, "observe", 0, 0, |p, _| text(p, "unknown"))?],
                 )?;
+                let recovery = employee_locks::recover_stale(p)?;
+                recover(recovery, p, |p, a| {
+                    event(
+                        p,
+                        "employee_lease_recovery_failed",
+                        &[("error", a[0].optional(c"code")?)],
+                    )?;
+                    undef(p)
+                })?;
                 undef(p)
             }),
             ("recordWriterActivity", 2, 2, |p, a| {

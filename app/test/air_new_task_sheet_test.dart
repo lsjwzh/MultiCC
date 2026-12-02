@@ -85,6 +85,7 @@ AirNewTaskSubmit _recorder(
       required String cli,
       required AirTaskRuntime runtime,
       required List<AirRoleBinding> roles,
+      String? assigneeEmployeeId,
       Map<String, dynamic>? unattended,
     }) async {
       directoryIds?.add(directoryId);
@@ -286,6 +287,7 @@ void main() {
                   required String cli,
                   required AirTaskRuntime runtime,
                   required List<AirRoleBinding> roles,
+                  String? assigneeEmployeeId,
                   Map<String, dynamic>? unattended,
                 }) async => true,
           ),
@@ -317,6 +319,7 @@ void main() {
                   required String cli,
                   required AirTaskRuntime runtime,
                   required List<AirRoleBinding> roles,
+                  String? assigneeEmployeeId,
                   Map<String, dynamic>? unattended,
                 }) async => true,
           ),

@@ -96,7 +96,7 @@ test('mounting registers exactly POST /api/__host/secrets-vault', () => {
 test('the host port only answers loopback requests and never touches the vault otherwise', async () => {
   const { vault, calls } = fakeVault();
   const app = mount({ vault, isLocal: () => false });
-  for (const body of [{ op: 'list' }, { op: 'reveal', name: 'A_KEY' }]) {
+  for (const body of [{ op: 'list' }, { op: 'reveal', name: 'A_KEY' }, { op: 'redact-memory', text: 'secret' }]) {
     const response = await respond(app, body);
     assert.equal(response.statusCode, 404);
     assert.deepEqual(response.body, { error: 'not found' });
@@ -216,6 +216,14 @@ test('a throwing vault operation surfaces as the host failure status', async () 
   const response = await respond(mount({ vault }), { op: 'list' });
   assert.equal(response.statusCode, 500);
   assert.deepEqual(response.body, { error: 'host operation failed' });
+});
+
+test('redaction host fails without leaking the input when the vault is unavailable', async () => {
+  const { vault } = fakeVault({ redactMemoryText() { throw new Error('unavailable'); } });
+  const response = await respond(mount({ vault }), { op: 'redact-memory', text: 'private-input' });
+  assert.equal(response.statusCode, 500);
+  assert.deepEqual(response.body, { error: 'host operation failed' });
+  assert.ok(!JSON.stringify(response.body).includes('private-input'));
 });
 
 test('only reveal returns the value; list/upsert/rename strip it', async () => {

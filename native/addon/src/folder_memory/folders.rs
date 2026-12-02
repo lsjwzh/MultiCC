@@ -63,6 +63,13 @@ pub(super) fn cli<'a>(o: L<'a>, id: L<'a>) -> Result<L<'a>> {
     }
     join(o, &[root(o)?, text(o, "_cli")?, id])
 }
+pub(super) fn employee<'a>(o: L<'a>, id: L<'a>) -> Result<L<'a>> {
+    let id = segment(id)?;
+    if id.nullish()? {
+        return Ok(id);
+    }
+    join(o, &[root(o)?, text(o, "_employees")?, id])
+}
 pub(super) fn scoped<'a>(o: L<'a>, id: L<'a>, area: &str, child: L<'a>) -> Result<L<'a>> {
     let id = segment(id)?;
     let child = segment(child)?;
@@ -113,12 +120,19 @@ pub(super) fn scope_dir<'a>(o: L<'a>, r: L<'a>, scope: L<'a>, opts: L<'a>) -> Re
         }
         return scoped(o, r.get(c"dirId")?, "tasks", t);
     }
+    if scope.is_string("employee")? {
+        let mut emp = opts.optional(c"employeeId")?;
+        if !emp.truthy()? {
+            emp = r.optional(c"assigneeEmployeeId")?;
+        }
+        return employee(o, emp);
+    }
     session(o, r)
 }
 pub(super) fn limit(scope: L<'_>) -> Result<L<'_>> {
     num(
         scope,
-        if scope.is_string("task")? {
+        if scope.is_string("task")? || scope.is_string("employee")? {
             65536.
         } else if scope.is_string("machine")?
             || scope.is_string("cli")?

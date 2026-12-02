@@ -1098,6 +1098,9 @@ pub fn legacy_session_detail(record: &Value, runtime: &Value, facts: &Value) -> 
     out.insert("rolePrompt".into(), or_null(record.get("rolePrompt")));
     out.insert("rolePresetId".into(), or_null(record.get("rolePresetId")));
     out.insert("memory".into(), or_null(record.get("memory")));
+    if let Some(employee) = record.get("assigneeEmployeeId").and_then(Value::as_str) {
+        out.insert("assigneeEmployeeId".into(), employee.into());
+    }
     out.insert("provider".into(), or_null(record.get("provider")));
     out.insert(
         "providerSelection".into(),

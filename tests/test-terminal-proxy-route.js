@@ -9,6 +9,8 @@
 // `unexpected status 409 Conflict`。这里的用例就是那件事的回归钉子。
 
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { StringDecoder } = require('node:string_decoder');
 const test = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -17,6 +19,122 @@ const { createProviderAttemptRuntime } = require('../src/native/binding').provid
 const { getNative } = require('../src/native/binding');
 // Frozen independently from the deleted production module before this batch.
 const { createTerminalProxyRoutes: legacyTerminalRoutes } = require('./helpers/legacy-terminal-route');
+
+function terminalHostFixture({ code = 'codex', alive = false, loginFlow } = {}) {
+  const id = 'terminal';
+  const record = { id, kind: 'terminal', cli: code, dirId: 'd', provider: 'relay', createdAt: 100, loginFlow,
+    loginEnv: { PRIORITY: 'login' } };
+  const persistedSessions = new Map([[id, record]]);
+  const sessions = new Map();
+  const workspaceStatus = new Map();
+  const calls = [], timers = [], captures = [];
+  const previousActivity = new Date(500);
+  let poll;
+  const schedule = kind => (fn, delay) => {
+    const handle = { fn, delay, kind };
+    timers.push(handle);
+    return handle;
+  };
+  const create = getNative().terminalSessionFactory({
+    sessions, persistedSessions, invalidSessions: new Map(), path, StringDecoder,
+    cwdForSession: () => '/missing', existsSync: () => false, homeDir: () => '/home/test',
+    providerFor: () => ({
+      name: code, needsAsyncSessionIdCapture: code === 'codex',
+      buildTerminalCmd: session => { calls.push(['build', session.model]); return 'run'; },
+    }),
+    providerRouterRuntime: { resolveSpawnEnv: () => ({
+      env: { PRIORITY: 'provider', COMMAND_CODE_API_KEY: 'inherited' },
+      qualifiedModel: 'relay-model', codexHome: '/codex-home',
+    }) },
+    getSecretsVault: () => ({ applyEnvOverlay(env) { env.EXTRA = 'vault'; } }),
+    getTerminalProxyRoutes: () => ({ sessionSegment: () => 'terminal-route' }),
+    providers: { applyCodexProxyConfig(env, options) { env.TERMINAL_ROUTE = options.sessionId; } },
+    cliCommands: {}, getPort: () => 3100, terminalLoginCommand: flow => flow ? 'login' : null,
+    saveSessions: reason => calls.push(['save', reason]),
+    tmuxHasSession: async () => alive, tmuxSessionName: session => `multi-${session}`,
+    tmuxCreateSession: async (...args) => { calls.push(['create', ...args]); alive = true; },
+    turnLedgerRuntime: { prepareTerminal: session => session },
+    tmuxPaneTty: async () => '/dev/fake', tmuxPaneActivity: async () => previousActivity,
+    startOutputCapture: async () => {
+      const stream = new EventEmitter();
+      captures.push(stream);
+      return { stream, fifoPath: `/fifo-${captures.length}` };
+    },
+    stopOutputCapture: async () => calls.push(['stop-output']),
+    pollCodexSessionId(find, current, finish) { poll = { find, current, finish }; return { kind: 'poll' }; },
+    sessionPolicy: { findCodexSessionId: async (...args) => { calls.push(['find', ...args]); return 'native-id'; } },
+    broadcastTo: (_clients, frame) => calls.push(['emit', frame.type, frame.data]),
+    pushOnOutput: (_session, text) => calls.push(['push', text]),
+    getWorkspaceStatus: () => workspaceStatus,
+    setSessionStatus: (session, status) => { workspaceStatus.set(session, status); calls.push(['status', status.status]); },
+    cleanupPushMonitor: () => calls.push(['cleanup-push']),
+    workspaceBroadcast: (_dir, event) => calls.push(['workspace', event]),
+    displayNameOf: cli => cli, logger: { log() {}, warn() {}, error() {} },
+    setTimeout: schedule('timeout'), setInterval: schedule('interval'),
+    clearTimeout: timer => calls.push(['clear-timeout', timer.delay]),
+    clearInterval: timer => calls.push(['clear-interval', timer.delay]),
+  });
+  return { id, record, persistedSessions, sessions, calls, timers, captures, previousActivity,
+    create, poll: () => poll, setAlive: value => { alive = value; } };
+}
+
+test('terminal host preserves launch pins, polls Codex identity and reconnects without losing UTF-8', async () => {
+  const f = terminalHostFixture();
+  const session = await f.create(f.id);
+  assert.equal(f.sessions.get(f.id), session);
+  const launch = f.calls.find(call => call[0] === 'create');
+  assert.deepEqual(launch.slice(1, 6), [f.id, '/home/test', 80, 24, 'run']);
+  assert.deepEqual(launch[6], {
+    PRIORITY: 'login', COMMAND_CODE_API_KEY: 'inherited', EXTRA: 'vault', TERMINAL_ROUTE: 'terminal-route',
+  });
+  assert.ok(f.calls.some(call => call[0] === 'build' && call[1] === 'relay-model'));
+  const poll = f.poll();
+  assert.equal(poll.current(), true);
+  assert.equal(await poll.find(), 'native-id');
+  assert.equal(f.calls.find(call => call[0] === 'find')[3], '/codex-home/sessions');
+  poll.finish('native-id');
+  assert.equal(f.record.cliSessionId, 'native-id');
+  assert.equal(session.cliSessionId, 'native-id');
+  assert.equal(poll.current(), false);
+
+  const output = Buffer.from('你好');
+  f.captures[0].emit('data', output.subarray(0, 2));
+  assert.equal(f.calls.some(call => call[0] === 'emit'), false);
+  f.captures[0].emit('data', output.subarray(2));
+  assert.deepEqual(f.calls.slice(-3), [['emit', 'output', '你好'], ['push', '你好'], ['status', 'running']]);
+  await f.timers.find(timer => timer.delay === 2000).fn();
+  assert.deepEqual(f.calls.at(-1), ['status', 'idle']);
+
+  f.captures[0].emit('end');
+  await f.timers.find(timer => timer.delay === 500).fn();
+  assert.equal(session.fifoPath, '/fifo-2');
+  f.captures[1].emit('data', Buffer.from('再见'));
+  assert.deepEqual(f.calls.slice(-2), [['emit', 'output', '再见'], ['push', '再见']]);
+  f.setAlive(false);
+  await f.timers.find(timer => timer.kind === 'interval').fn();
+  await f.timers.filter(timer => timer.delay === 500).at(-1).fn();
+  assert.equal(f.sessions.has(f.id), false);
+  assert.equal(f.persistedSessions.has(f.id), true);
+  assert.match(f.calls.find(call => call[1] === 'exit')[2], /codex process exited/);
+});
+
+test('terminal host runs login commands, skips respawn on recovery and removes expired login records', async () => {
+  const f = terminalHostFixture({ code: 'commandcode', loginFlow: 'commandcode-login' });
+  await f.create(f.id);
+  const launch = f.calls.find(call => call[0] === 'create');
+  assert.equal(launch[5], 'login');
+  assert.equal(launch[6].COMMAND_CODE_API_KEY, '');
+  assert.equal(f.calls.some(call => call[0] === 'build'), false);
+  const recovered = await f.create(f.id);
+  assert.equal(f.calls.filter(call => call[0] === 'create').length, 1);
+  assert.equal(recovered.lastActivity, f.previousActivity);
+  assert.equal(recovered.spawnedProvider, undefined);
+  f.setAlive(false);
+  f.captures[1].emit('end');
+  await f.timers.find(timer => timer.delay === 500).fn();
+  assert.equal(f.persistedSessions.has(f.id), false);
+  assert.deepEqual(f.calls.at(-1), ['workspace', { type: 'session_deleted', sessionId: f.id }]);
+});
 
 function createTerminalProxyRoutes(options) {
   const native = getNative();
@@ -158,8 +276,8 @@ test('the production server validates and uses the addon-backed terminal route b
   for (const command of ['providerTerminalValidate', 'providerTerminalSessionSegment', 'providerTerminalLookup']) {
     assert.match(server, new RegExp(`\\b${command}\\b`), `server must wire ${command}`);
   }
-  assert.match(server, /terminalProxyRoutes\.sessionSegment\(persisted\)/,
-    'terminal process configuration must consume the addon-owned route segment');
+  assert.match(server, /terminalSessionFactory\(\{[^}]*getTerminalProxyRoutes:\s*\(\)\s*=>\s*terminalProxyRoutes/,
+    'terminal creation must receive the same addon-owned route bridge');
   assert.match(server, /resolveTerminalRoute:\s*\w+\s*=>\s*terminalProxyRoutes\.lookup\(\w+\)/,
     'proxy authorization must resolve the same terminal store');
 });

@@ -3,6 +3,7 @@
 use crate::event_push_ports::util::*;
 use napi_derive::napi;
 use std::ffi::CStr;
+mod cascade;
 mod relocate;
 mod restart;
 fn deps(p: L<'_>) -> Result<L<'_>> {

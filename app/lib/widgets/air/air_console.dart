@@ -169,6 +169,8 @@ class _AirConsoleBodyState extends State<AirConsoleBody> {
   // 两个地方各判一遍，迟早分叉。
   AirDirectoryTaskFilter _status = AirDirectoryTaskFilter.open;
   String _dir = 'all';
+  String _assignee = 'all';
+  Map<String, String> _employeeNames = const {};
 
   /// 顶上展开的是哪一格。null = 都收起（第一眼只看数字，同 Web）。
   _ConsoleTile? _tile;
@@ -326,6 +328,7 @@ class _AirConsoleBodyState extends State<AirConsoleBody> {
   Future<void> _load() async {
     if (_loading) return;
     _loading = true;
+    unawaited(_loadEmployees());
     try {
       final snapshot = await _sync.refresh();
       if (!mounted) return;
@@ -354,6 +357,22 @@ class _AirConsoleBodyState extends State<AirConsoleBody> {
       });
     }
     await _loadAuxConfig(manage);
+  }
+
+  /// 快照可能只包含当前页任务，筛选项须从完整员工名册读取。
+  /// 包含已归档员工，才能继续筛选其历史任务；旧服务不可用时退回任务快照。
+  Future<void> _loadEmployees() async {
+    try {
+      final employees = await _service.listEmployees(includeArchived: true);
+      if (!mounted) return;
+      setState(() => _employeeNames = {
+        for (final employee in employees)
+          if (employee['id'] is String && (employee['id'] as String).isNotEmpty)
+            employee['id'] as String: '${employee['avatar'] ?? '👤'} ${employee['name'] ?? employee['id']}',
+      });
+    } catch (_) {
+      // 老服务可能没有员工接口，已有任务提供可用的筛选项。
+    }
   }
 
   ManageService _manage() =>
@@ -576,6 +595,7 @@ class _AirConsoleBodyState extends State<AirConsoleBody> {
     final rows = _tasks
         .where(status.matches)
         .where((task) => _dir == 'all' || task.dirId == _dir)
+        .where((task) => _assignee == 'all' || (_assignee == 'free' ? (task.assigneeEmployeeId ?? '').isEmpty : task.assigneeEmployeeId == _assignee))
         .toList();
     if (!querying) return _sortTasks(rows);
     // 有全文结果就按相关度排（标题没命中、正文命中的任务因此能被找到）；没有
@@ -682,6 +702,7 @@ class _AirConsoleBodyState extends State<AirConsoleBody> {
             'page': _taskPage,
             if (_tile == _ConsoleTile.all) ...{
               'dirId': _dir == 'all' ? null : _dir,
+              'assignee': _assignee == 'all' ? null : _assignee,
               'query': _search.ids == null ? _query.trim() : '',
               if (_search.ids != null) 'ids': _search.ids!.join(','),
               'sort': _taskSort.name,
@@ -911,6 +932,14 @@ class _AirConsoleBodyState extends State<AirConsoleBody> {
                         searchController: _searchController,
                         status: _status,
                         dir: _dir,
+                        assignee: _assignee,
+                        assignees: {
+                          for (final task in tasks)
+                            if ((task.assigneeEmployeeId ?? '').isNotEmpty)
+                              task.assigneeEmployeeId!: '${task.assigneeAvatar ?? '👤'} ${task.assigneeName ?? task.assigneeEmployeeId}',
+                          ..._employeeNames,
+                        },
+                        onAssignee: (value) => setState(() { _assignee = value; _taskPage = 1; }),
                         fullText: _fullText,
                         directories: data?.directories ?? const [],
                         directoryName: _directoryName,
@@ -1840,6 +1869,9 @@ class _TileDrawer extends StatelessWidget {
     required this.searchController,
     required this.status,
     required this.dir,
+    required this.assignee,
+    required this.assignees,
+    required this.onAssignee,
     required this.fullText,
     required this.directories,
     required this.directoryName,
@@ -1875,6 +1907,9 @@ class _TileDrawer extends StatelessWidget {
   final TextEditingController searchController;
   final AirDirectoryTaskFilter status;
   final String dir;
+  final String assignee;
+  final Map<String, String> assignees;
+  final ValueChanged<String> onAssignee;
   final bool fullText;
   final List<AirDirectory> directories;
   final String Function(String) directoryName;
@@ -2011,6 +2046,10 @@ class _TileDrawer extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        _Picker<String>(pickerKey: const ValueKey('air-console-assignee'),
+          value: assignee, items: {'all': t('airEmpFilterAll'), 'free': t('airEmpFilterFree'), ...assignees,
+            if (assignee != 'all' && assignee != 'free' && !assignees.containsKey(assignee)) assignee: assignee}, onChanged: onAssignee),
+        const SizedBox(height: 8),
         _Picker<bool>(
           pickerKey: const ValueKey('air-console-scope'),
           value: fullText,

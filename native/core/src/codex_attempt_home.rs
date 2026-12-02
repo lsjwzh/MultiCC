@@ -723,3 +723,69 @@ pub fn create(input: Create) -> Result<Lease> {
     }
     Ok(lease)
 }
+
+/// 按虚拟员工技能白名单在目标目录建立子集软链，仅暴露 `allowed` 中的技能子目录。
+pub fn link_filtered_skills(
+    src_skills_dir: &Path,
+    dst_skills_dir: &Path,
+    allowed: &[String],
+) -> Result<usize, String> {
+    if !src_skills_dir.exists() {
+        return Ok(0);
+    }
+    fs::create_dir_all(dst_skills_dir)
+        .map_err(|e| format!("create filtered skills dir failed: {e}"))?;
+    let mut linked = 0usize;
+    for skill in allowed {
+        let name = skill.trim();
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            continue;
+        }
+        let src = src_skills_dir.join(name);
+        if !src.exists() {
+            continue;
+        }
+        let dst = dst_skills_dir.join(name);
+        if !dst.exists() {
+            link(&src, &dst).map_err(|e| e.to_string())?;
+            linked += 1;
+        }
+    }
+    Ok(linked)
+}
+
+#[cfg(test)]
+mod skill_filter_tests {
+    use super::link_filtered_skills;
+    use std::fs;
+
+    #[test]
+    fn links_only_allowlisted_skills_and_skips_traversal() {
+        let base = std::env::temp_dir().join(format!(
+            "multicc-skill-filter-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src_skills");
+        let dst = base.join("dst_skills");
+        fs::create_dir_all(src.join("vmos-tiktok")).unwrap();
+        fs::create_dir_all(src.join("jd-orders")).unwrap();
+        fs::create_dir_all(src.join("secret-skill")).unwrap();
+
+        let n = link_filtered_skills(
+            &src,
+            &dst,
+            &[
+                "vmos-tiktok".into(),
+                "../secret-skill".into(),
+                "non-existent".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        assert!(dst.join("vmos-tiktok").exists());
+        assert!(!dst.join("jd-orders").exists());
+        assert!(!dst.join("secret-skill").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+}

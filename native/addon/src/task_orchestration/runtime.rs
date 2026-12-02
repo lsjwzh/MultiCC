@@ -1734,7 +1734,13 @@ fn settle<'a>(s: L<'a>, sid: L<'a>, rid: L<'a>, input: L<'a>) -> Result<L<'a>> {
                         ("runtime", spread(old.get(c"runtime")?)?),
                     ],
                 )?;
+                inherit_employee(next, old)?;
                 set(s, "task", next.get(c"id")?, next)?;
+                if old.optional(c"assigneeEmployeeId")?.truthy()?
+                    || get(s, "task-role:binding", old.get(c"id")?)?.truthy()?
+                {
+                    optional(s.get(c"roles")?, c"inherit", &[old.get(c"id")?, next_id])?;
+                }
             } else if next.get(c"ownerShellId")?.truthy()?
                 && !next
                     .get(c"ownerShellId")?
@@ -2660,6 +2666,7 @@ pub(super) fn create<'a>(p: L<'a>, ports: L<'a>) -> Result<L<'a>> {
     let action_deps = patch(
         shared,
         &[
+            ("roles", roles),
             ("shell", function(s, "shell", 1, 1, |s, a| shell(s, a[0]))?),
             ("open", function(s, "open", 1, 1, |s, a| open(s, a[0]))?),
             (

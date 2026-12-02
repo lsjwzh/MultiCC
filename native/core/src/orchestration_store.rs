@@ -16,6 +16,7 @@ pub use schedule_admit_live::project_schedule;
 pub mod schedule_background;
 mod schedule_claim;
 pub mod schedule_guard;
+mod schedule_handoff;
 mod schedule_identity;
 mod schedule_metadata;
 mod schedule_recover;
@@ -152,15 +153,24 @@ fn claim_metadata(connection: &Connection) -> Result<Value> {
         .as_array()
         .ok_or_else(|| err("claim metadata rows missing"))?;
     let mut leased = Vec::new();
+    let mut protected = Vec::new();
     for (key, raw) in keys.iter().zip(rows) {
         let raw = raw
             .as_str()
             .ok_or_else(|| err("claim metadata row invalid"))?;
         if record::parse(raw)?.get("state") == Some(&crate::js::JsValue::string("leased")) {
             leased.push(key.clone());
+            if let Some(id) = key.as_str() {
+                if schedule_handoff::protected(connection, id)? {
+                    protected.push(key.clone());
+                }
+            }
         }
     }
     result["leasedKeys"] = json!(leased);
+    if !protected.is_empty() {
+        result["protectedLeaseIds"] = json!(protected);
+    }
     Ok(result)
 }
 pub(super) fn err(e: impl std::fmt::Display) -> String {
@@ -717,6 +727,7 @@ impl Store {
             "materialize" => self.materialize(input),
             "keys" => self.keys(input),
             "select" | "selectKeys" | "count" => query::select(self.conn()?, input, op),
+            "handoffProtectedLeases" => schedule_handoff::protected_ids(self.conn()?),
             "sessionWorkState" if input["action"] == "read" && input["encoding"] == "json" => {
                 session_work_state::encoded_read(self.conn()?, input)
             }
@@ -743,6 +754,7 @@ impl Store {
                         | "select"
                         | "selectKeys"
                         | "count"
+                        | "handoffProtectedLeases"
                         | "sessionWorkState"
                 )
             })
@@ -983,10 +995,19 @@ impl Store {
         self.redacted = false;
         let mut count = 0;
         let mut bytes = 0;
-        for entry in input["changes"]
+        let changes = input["changes"]
             .as_array()
-            .ok_or_else(|| err("changes required"))?
-        {
+            .ok_or_else(|| err("changes required"))?;
+        let handoff_plans = if input["handoffFenceClaim"] == true {
+            let plans = input["handoffClaims"]
+                .as_array()
+                .ok_or("handoff_claims_required")?;
+            schedule_handoff::validate_claim_plans(self.conn()?, changes, plans)?;
+            Some(plans)
+        } else {
+            None
+        };
+        for entry in changes {
             let collection = entry["collection"]
                 .as_str()
                 .ok_or_else(|| err("collection required"))?;
@@ -1027,6 +1048,9 @@ impl Store {
             }
             count += 1;
         }
+        if let Some(plans) = handoff_plans {
+            schedule_handoff::apply_claim_plans(self.conn()?, plans)?;
+        }
         for (key, field) in [
             ("stateSchemaVersion", "schemaVersion"),
             ("revision", "revision"),
@@ -1048,7 +1072,13 @@ impl Store {
             .is_some_and(|draft| draft.collecting)
             && matches!(
                 op,
-                "inspect" | "keys" | "materialize" | "select" | "selectKeys" | "count"
+                "inspect"
+                    | "keys"
+                    | "materialize"
+                    | "select"
+                    | "selectKeys"
+                    | "count"
+                    | "handoffProtectedLeases"
             )
             || (self
                 .draft_footprint
@@ -1081,6 +1111,7 @@ impl Store {
                 | "keys"
                 | "materialize"
                 | "claimMetadata"
+                | "handoffProtectedLeases"
                 | "waitCancelCheck"
                 | "scheduleSettlePlan"
                 | "operationAdmitPlan"
@@ -1272,6 +1303,7 @@ impl Store {
                 }
                 Ok(json!({"state":state,"dataVersion":version}))
             }
+            "handoffProtectedLeases" => schedule_handoff::protected_ids(self.conn()?),
             "inspect" => self.inspect(input),
             "keys" => self.keys(input),
             "materialize" => self.materialize(input),
@@ -1352,6 +1384,7 @@ impl Store {
             "scheduleClaimChat" => schedule_claim::claim_chat(self, input),
             "scheduleReleaseChat" => schedule_claim::release_chat(self, input),
             "scheduleHandoff" => schedule_claim::handoff(self, input),
+            "scheduleHandoffFenceExperimental" => schedule_handoff::command(self, input),
             "scheduleCompleteTokenExperimental" => {
                 schedule_admit_live::completion_token(self, input)
             }

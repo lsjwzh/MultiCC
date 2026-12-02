@@ -77,6 +77,9 @@ pub(super) fn recover(connection: &Connection, input: &Value) -> Result<(RecordC
         if js::js_to_number(&until) > at {
             continue;
         }
+        if super::schedule_handoff::protected(connection, &id)? {
+            continue;
+        }
         let attempts = js::js_to_number(&attempts);
         let raw = record::get_json(connection, "outbox", &id, &[])?
             .ok_or_else(|| err("missing leased outbox record"))?;
@@ -147,6 +150,15 @@ fn process(connection: &Connection, input: &Value) -> Result<(Vec<(String, Strin
     let id = input["id"]
         .as_str()
         .ok_or_else(|| err("outbox id required"))?;
+    if super::schedule_handoff::protected(connection, id)? {
+        return Ok((
+            changes,
+            JsValue::object(vec![
+                ("ok", false.into()),
+                ("code", "handoff_fenced".into()),
+            ]),
+        ));
+    }
     let target_index = changes.iter().position(|(key, _)| key == id);
     let raw = if let Some(index) = target_index {
         Some(changes[index].1.clone())

@@ -18,6 +18,7 @@ import '../marquee_text.dart';
 import '../run_config/run_config_presets.dart';
 import '../voice_composer.dart';
 import 'air_role_editor.dart';
+import 'air_employee_picker.dart';
 import 'air_task_config.dart';
 import 'air_task_status.dart';
 
@@ -385,6 +386,8 @@ class AirTaskTile extends StatelessWidget {
     final detail = airTaskDetail(task);
     final subtitle = [
       if (directoryName.isNotEmpty) directoryName,
+      if ((task.assigneeEmployeeId ?? '').isNotEmpty)
+        '${task.assigneeAvatar ?? '👤'} ${task.assigneeName ?? task.assigneeEmployeeId}',
       if ((task.providerName ?? '').isNotEmpty) task.providerName!,
       if (detail.isNotEmpty) detail,
       if ((task.resource['path']?.toString() ?? '').isNotEmpty)
@@ -733,6 +736,7 @@ typedef AirComposerSubmit =
       required String cli,
       required AirTaskRuntime runtime,
       required List<AirRoleBinding> roles,
+      String? assigneeEmployeeId,
       Map<String, dynamic>? unattended,
     });
 
@@ -809,6 +813,7 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
   // 随任务一起写下去；建完就清空 —— 一个任务的上下文不该悄悄漏进下一个任务
   // （同 Web Air 的 quickRoles / quickRuntime）。
   List<AirRoleBinding> _roles = const [];
+  Map<String, dynamic>? _employee;
   AirTaskRuntime _runtime = const AirTaskRuntime();
 
   /// 已经传上去的附件（服务端路径 + 展示名）。创建时按 Web 的写法拼进正文，
@@ -1155,6 +1160,7 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
       cli: _runtime.cli,
       runtime: _runtime,
       roles: _roles,
+      assigneeEmployeeId: _employee?['id'] as String?,
       unattended: _readUnattended(),
     );
     if (!sent || !mounted) return;
@@ -1164,6 +1170,7 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
     setState(() {
       _controller.clear();
       _roles = const [];
+      _employee = null;
       _runtimeDirty = false;
       _runtime = AirTaskRuntime(cli: _runtime.cli);
       _followLastRuntime();
@@ -1309,6 +1316,9 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
                   onTap: widget.busy ? null : _editRuntime,
                 ),
               ),
+              AirEmployeePicker(settings: widget.settings, httpClient: widget.httpClient,
+                value: _employee, enabled: !widget.busy,
+                onChanged: (employee) => setState(() => _employee = employee)),
               Tooltip(
                 message: '新任务的角色上下文（写入第一条消息）',
                 child: _Pill(
@@ -1321,6 +1331,9 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
               ),
             ],
           ),
+          if (_employee != null) Padding(padding: const EdgeInsets.only(top: 6),
+            child: Text('🔒 ${_employee!['name']} · ${t('airEmpPrompt')}',
+              style: const TextStyle(fontSize: 11.5, color: AppColors.muted))),
           if (_attachments.isNotEmpty || _uploading || _attachError.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 8),

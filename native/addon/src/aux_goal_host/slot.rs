@@ -1,5 +1,24 @@
 //! Each task retains its slot until both history entries have been persisted.
 use super::*;
+
+fn employee_distill(task: L<'_>) -> Result<bool> {
+    task.get(c"type")?.is_string("employee_memory_distill")
+}
+
+fn redact_employee<'a>(o: L<'a>, value: L<'a>) -> Result<L<'a>> {
+    let vault = d(o)?.optional(c"secretsVault")?;
+    if !vault.truthy()?
+        || !callable(vault.optional(c"redactMemoryText")?)?
+        || value.kind()? != sys::ValueType::napi_string
+    {
+        return Err(o.type_error("employee memory redaction unavailable"));
+    }
+    let value = call(vault, c"redactMemoryText", &[value])?;
+    if value.kind()? != sys::ValueType::napi_string {
+        return Err(o.type_error("employee memory redaction unavailable"));
+    }
+    Ok(value)
+}
 pub(super) fn http<'a>(o: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let task = a[0];
     let target = a[1];
@@ -27,6 +46,30 @@ pub(super) fn http<'a>(o: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
 }
 pub(super) fn execute<'a>(o: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let queue = q(o)?;
+    if employee_distill(a[0])? {
+        let clean = o.catch(|| {
+            let task = a[0];
+            let prompt = redact_employee(o, task.get(c"prompt")?)?;
+            let system = task.optional(c"systemPrompt")?;
+            let clean_system = if system.nullish()? {
+                None
+            } else {
+                Some(redact_employee(o, system)?)
+            };
+            task.set(c"prompt", prompt)?;
+            if let Some(system) = clean_system {
+                task.set(c"systemPrompt", system)?;
+            }
+            Ok(())
+        })?;
+        if clean.is_none() {
+            return call(
+                o.global()?.get(c"Promise")?,
+                c"reject",
+                &[error_value(o, "employee memory redaction unavailable")?],
+            );
+        }
+    }
     let target = match call(queue, c"resolveHttpTarget", &[]) {
         Ok(v) => v,
         Err(e) => {
@@ -54,7 +97,14 @@ fn persist(ctx: L<'_>) -> Result<L<'_>> {
         ctx,
         &[
             ("role", text(ctx, "user")?),
-            ("content", task.get(c"prompt")?),
+            (
+                "content",
+                if employee_distill(task)? {
+                    text(ctx, "[员工结单经验处理]")?
+                } else {
+                    task.get(c"prompt")?
+                },
+            ),
             ("ts", task.get(c"ts")?),
             ("taskType", task.get(c"type")?),
             ("taskId", task.get(c"id")?),
@@ -243,7 +293,12 @@ pub(super) fn run<'a>(o: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 add_number(queue.get(c"totalProcessed")?, 1.)?,
             )?;
             queue.set(c"lastTaskTime", date_now(o)?)?;
-            ctx.set(c"value", a[0])?;
+            let value = if employee_distill(ctx.get(c"task")?)? {
+                redact_employee(o, a[0])?
+            } else {
+                a[0]
+            };
+            ctx.set(c"value", value)?;
             persist(ctx)
         })?;
         let handled = recover(worked, ctx, |ctx, a| {
@@ -254,10 +309,15 @@ pub(super) fn run<'a>(o: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 num(ctx, date_now(o)?.number()? - ctx.get(c"start")?.number()?)?,
             )?;
             ctx.set(c"failed", flag(ctx, true)?)?;
-            ctx.set(c"error", a[0])?;
-            ctx.set(c"public", safe(root(o)?, a[0], text(ctx, "aux failed")?)?)?;
+            let cause = if employee_distill(task)? {
+                error_value(ctx, "employee memory distillation failed")?
+            } else {
+                a[0]
+            };
+            ctx.set(c"error", cause)?;
+            ctx.set(c"public", safe(root(o)?, cause, text(ctx, "aux failed")?)?)?;
             let failure = if !task.get(c"cancelled")?.truthy()? {
-                call(q(o)?, c"recordFail", &[a[0], task])?
+                call(q(o)?, c"recordFail", &[cause, task])?
             } else {
                 null(o)?
             };

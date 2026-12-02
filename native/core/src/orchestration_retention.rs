@@ -347,8 +347,17 @@ fn task_predicate() -> String {
         task_reference("operation", &["spec.taskId", "spec.options.taskId", "result.taskId"]),
         task_reference("wait", &["metadata.taskId"]))
 }
-fn outbox_predicate() -> String {
+fn handoff_table_exists(connection: &Connection) -> Result<bool> {
+    connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_handoff_fences')", [], |r| r.get(0)).map_err(sql_error)
+}
+fn outbox_predicate(protect_handoffs: bool) -> String {
+    let fence = if protect_handoffs {
+        "AND NOT EXISTS (SELECT 1 FROM orchestration_handoff_fences AS fence WHERE fence.entry_id=candidate.id AND fence.state!='cancelled')"
+    } else {
+        ""
+    };
     format!("candidate.state IN ('delivered','cancelled')
+        {fence}
         AND typeof(candidate.updated_at) IN ('integer','real') AND candidate.updated_at > 0 AND candidate.updated_at <= ?1
         AND ((candidate.state = 'delivered' AND ({})) OR (candidate.state = 'cancelled' AND ({})))
         AND NOT EXISTS (SELECT 1 FROM orchestration_session_schedules AS schedule WHERE ({}))
@@ -458,7 +467,7 @@ pub fn report(
         eligible_outbox: count_eligible(
             connection,
             "orchestration_outbox",
-            &outbox_predicate(),
+            &outbox_predicate(handoff_table_exists(connection)?),
             outbox_cutoff,
         )?,
         deleted_tasks: 0,
@@ -677,7 +686,7 @@ pub fn prune_batch(
         ScanTable {
             table: "orchestration_outbox",
             index: "idx_orchestration_outbox_retention_scan",
-            predicate: &outbox_predicate(),
+            predicate: &outbox_predicate(handoff_table_exists(&transaction)?),
             cursor_key: "retentionCursorOutbox",
             state_filter: "state IN ('delivered','cancelled')",
         },
@@ -767,6 +776,37 @@ mod tests {
         assert_eq!(result.eligible_outbox, 1);
         assert_eq!(result.revision, 0);
         assert_eq!(result.total_tasks, 5);
+    }
+
+    #[test]
+    fn retention_skips_active_handoff_fence_without_failing_other_cleanup() {
+        let mut connection = database();
+        delivery(&connection, "protected", "delivered", json!({}));
+        delivery(&connection, "free", "delivered", json!({}));
+        connection.execute_batch("CREATE TABLE orchestration_handoff_fences(entry_id TEXT PRIMARY KEY,state TEXT NOT NULL);
+            INSERT INTO orchestration_handoff_fences VALUES ('protected','cancel_pending');
+            CREATE TRIGGER test_handoff_delete BEFORE DELETE ON orchestration_outbox WHEN OLD.id='protected' BEGIN SELECT RAISE(ABORT,'HANDOFF_FENCED'); END;").unwrap();
+        let policy = RetentionPolicy::default();
+        assert_eq!(
+            report(&connection, &policy, 45 * DAY_MS)
+                .unwrap()
+                .eligible_outbox,
+            1
+        );
+        assert_eq!(
+            prune_batch(&mut connection, &policy, 45 * DAY_MS)
+                .unwrap()
+                .deleted_outbox,
+            1
+        );
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT count(*) FROM orchestration_outbox WHERE id='protected'"
+            )
+            .unwrap(),
+            1
+        );
     }
     #[test]
     fn recovery_edges_and_idempotency_operations_protect_records() {

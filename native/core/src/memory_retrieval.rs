@@ -85,7 +85,7 @@ pub fn is_pinned_rule(scope: &str, file_name: &str, excerpt: &str) -> bool {
 /// on pinned rules, query hits, or 1-hop wikilinks instead of dumping unrelated
 /// entries into every cold start.
 pub fn is_scope_default_indexed(scope: &str, file_name: &str) -> bool {
-    matches!(scope, "own" | "task")
+    matches!(scope, "own" | "task" | "employee")
         && matches!(
             file_name.to_ascii_lowercase().as_str(),
             "memory.md" | "agents.md" | "claude.md"
@@ -209,6 +209,8 @@ pub fn select_entries(input: &V) -> V {
             900.0
         } else if scope == "task" {
             400.0
+        } else if scope == "employee" {
+            280.0
         } else {
             100.0
         };

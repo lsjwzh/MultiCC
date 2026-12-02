@@ -259,6 +259,15 @@ impl TaskStore {
     }
 
     pub fn workspace_acquire(&mut self, input: &Value) -> Result<Value> {
+        self.workspace_acquire_inner(input, None)
+    }
+
+    /// 仅改派恢复路径可提供已验证的 session 栅栏令牌。
+    pub(super) fn workspace_acquire_inner(
+        &mut self,
+        input: &Value,
+        recovery_token: Option<&str>,
+    ) -> Result<Value> {
         let workspace = text(&input["workspaceId"]);
         let session = text(&input["sessionId"]);
         let request = text(&input["requestId"]);
@@ -269,6 +278,16 @@ impl TaskStore {
             return Err("workspace_identity_missing".into());
         }
         self.atomic(|store| {
+            let fence = store.get("task-employee:session-fence", session)?;
+            let workspace_fence = store.get("task-employee:workspace-fence", workspace)?;
+            if !fence.is_null() || !workspace_fence.is_null() {
+                if fence.is_null() || workspace_fence.is_null() || fence != workspace_fence
+                    || recovery_token.is_none() || recovery_token != fence["token"].as_str() {
+                    return Err("workspace_busy".into());
+                }
+            } else if recovery_token.is_some() {
+                return Err("employee_assignment_fence_missing".into());
+            }
             let hash = format!("{:x}", Sha256::digest(format!("{session}\0{request}").as_bytes()));
             let operation_id = &hash[..32];
             let previous = store.get(OPERATION, operation_id)?;

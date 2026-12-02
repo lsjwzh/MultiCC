@@ -194,6 +194,7 @@ Future<void> _pumpDirectory(WidgetTester tester, SettingsService settings) async
                   required String cli,
                   required AirTaskRuntime runtime,
                   required List<AirRoleBinding> roles,
+                  String? assigneeEmployeeId,
                   Map<String, dynamic>? unattended,
                 }) async => true,
           ),

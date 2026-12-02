@@ -31,6 +31,7 @@ pub(super) fn create<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
             ("logger", logger),
             ("resolveDir", resolve),
             ("readConclusion", conclusion),
+            ("onAchievement", d.get(c"onAchievement")?),
             ("subscribers", set(p)?),
             ("goalMemory", map(p)?),
             ("recent", array(p)?),
@@ -235,6 +236,11 @@ fn observe<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         let event = guarded(p, kind, a[0], data, obj(p)?, null(p)?)?;
         if event.truthy()? {
             push(emitted, event)?;
+            let on_achievement = p.get(c"onAchievement")?;
+            if eq(kind, "task.achieved")? && callable(on_achievement)? {
+                let segment = call(transitions, c"segmentKey", &[a[2]])?;
+                p.catch(|| on_achievement.call_plain(&[event, segment]))?;
+            }
         }
     }
     Ok(emitted)

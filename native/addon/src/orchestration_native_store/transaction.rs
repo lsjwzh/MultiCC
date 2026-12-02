@@ -44,6 +44,7 @@ fn setup_cow<'a>(f: L<'a>, claim: L<'a>) -> Result<L<'a>> {
         &[
             ("materialize", v.get(c"materialize")?),
             ("query", v.get(c"query")?),
+            ("protectedLeaseIds", v.get(c"protectedLeaseIds")?),
         ],
     )?;
     if !claim.undefined()? {
@@ -308,13 +309,31 @@ pub(super) fn mutate_in_slot<'a>(s: L<'a>, mutator: L<'a>) -> Result<L<'a>> {
 fn command(f: L<'_>) -> Result<L<'_>> {
     let s = f.get(c"s")?;
     ensure_open(s)?;
+    let name = f.get(c"name")?;
+    let fenced_claim = name.is_string("outboxClaim")?
+        && f.get(c"args")?
+            .element(0)?
+            .optional(c"handoffFence")?
+            .is_true()?;
+    if fenced_claim {
+        request(
+            s,
+            "scheduleHandoffFenceExperimental",
+            fields(s, &[("action", text(s, "initialize")?)])?,
+        )?;
+    }
     let expected = s.get(c"revision")?;
     let header = request(s, "begin", fields(s, &[])?)?;
     let out = (|| {
-        let name = f.get(c"name")?;
         let mut metadata = null(s)?;
         if name.is_string("outboxClaim")? {
             if let Some(r) = s.catch(|| request(s, "claimMetadata", fields(s, &[])?))? {
+                let protected = r.optional(c"protectedLeaseIds")?;
+                if protected.is_array()? && protected.get(c"length")?.truthy()? {
+                    f.get(c"args")?
+                        .element(0)?
+                        .set(c"protectedLeaseIds", protected)?;
+                }
                 metadata = r
             }
         }
@@ -355,18 +374,43 @@ fn command(f: L<'_>) -> Result<L<'_>> {
         let change = finish_cow(f)?;
         if change.get(c"changed")?.truthy()? {
             change.set(c"expectedRevision", expected)?;
-            request(
-                s,
-                "prepare",
-                fields(
-                    f,
-                    &[
-                        ("expectedRevision", expected),
-                        ("state", change.get(c"state")?),
-                        ("changes", collect_changes(f, change)?),
-                    ],
-                )?,
+            let input = fields(
+                f,
+                &[
+                    ("expectedRevision", expected),
+                    ("state", change.get(c"state")?),
+                    ("changes", collect_changes(f, change)?),
+                ],
             )?;
+            if fenced_claim {
+                let claims = array(s, &[])?;
+                if !out.is_array()? {
+                    return Err(s.type_error("handoff_claim_result_invalid"));
+                }
+                out.for_each(|item| {
+                    if item
+                        .optional(c"payload")?
+                        .optional(c"type")?
+                        .is_string("session.work")?
+                    {
+                        let row = fields(
+                            s,
+                            &[
+                                ("entryId", item.get(c"id")?),
+                                ("sessionId", item.get(c"sessionId")?),
+                                ("leaseToken", item.get(c"leaseToken")?),
+                                ("launcherId", item.get(c"launcherId")?),
+                                ("at", item.get(c"leasedAt")?),
+                            ],
+                        )?;
+                        call(claims, c"push", &[row])?;
+                    }
+                    Ok(())
+                })?;
+                input.set(c"handoffFenceClaim", flag(s, true)?)?;
+                input.set(c"handoffClaims", claims)?;
+            }
+            request(s, "prepare", input)?;
             hook(s, c"beforeCommit", change)?;
             let r = request(s, "commit", fields(s, &[])?)?;
             committed(s, r, change)?;

@@ -197,7 +197,7 @@ impl Snapshot {
         if !options.is_object() {
             return Err("read_model_invalid_options".into());
         }
-        for field in ["status", "sort", "dirId", "query"] {
+        for field in ["status", "sort", "dirId", "query", "assignee"] {
             if !options[field].is_null() && !options[field].is_string() {
                 return Err("read_model_invalid_options".into());
             }
@@ -222,6 +222,7 @@ impl Snapshot {
             .map_err(|_| "read_model_unsupported_query")?
             .to_lowercase();
         let dir = text(options, "dirId");
+        let assignee = text(options, "assignee");
         let day = number(&options["dayStart"])?;
         let pins: HashMap<_, _> = strings(&self.metadata, "taskPins")
             .into_iter()
@@ -243,6 +244,16 @@ impl Snapshot {
             let id = text(card, "id");
             if !dir.is_empty() && dir != text(card, "dirId") {
                 continue;
+            }
+            if !assignee.is_empty() && assignee != "all" {
+                let card_emp = text(card, "assigneeEmployeeId");
+                if assignee == "free" {
+                    if !card_emp.is_empty() {
+                        continue;
+                    }
+                } else if card_emp != assignee {
+                    continue;
+                }
             }
             if options["ids"].is_array() && !rank.contains_key(id) {
                 continue;

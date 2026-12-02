@@ -65,6 +65,7 @@ pub(super) fn retrieve<'a>(
         ("machine", c"machineDir"),
         ("cli", c"cliDir"),
         ("shared", c"sharedDir"),
+        ("employee", c"employeeDir"),
         ("task", c"taskDir"),
         ("own", c"sessionDir"),
     ] {
@@ -73,6 +74,25 @@ pub(super) fn retrieve<'a>(
                 "machine" => call(f, key, &[]),
                 "cli" => call(f, key, &[r.get(c"cli")?]),
                 "shared" => call(f, key, &[r.get(c"dirId")?]),
+                "employee" => {
+                    let emp = r.optional(c"assigneeEmployeeId")?;
+                    if emp.truthy()? && f.get(key)?.truthy()? {
+                        call(f, key, &[emp])
+                    } else if emp.truthy()? {
+                        let id = folders::segment(emp)?;
+                        if id.nullish()? {
+                            null(owner)
+                        } else {
+                            call(
+                                owner.get(c"ports")?.get(c"path")?,
+                                c"join",
+                                &[root, text(owner, "_employees")?, id],
+                            )
+                        }
+                    } else {
+                        null(owner)
+                    }
+                }
                 "task" => call(f, key, &[r.get(c"dirId")?, task]),
                 _ => call(f, key, &[r]),
             }
@@ -81,6 +101,7 @@ pub(super) fn retrieve<'a>(
                 "machine" => folders::machine(owner),
                 "cli" => folders::cli(owner, r.get(c"cli")?),
                 "shared" => folders::shared(owner, r.get(c"dirId")?),
+                "employee" => folders::employee(owner, r.optional(c"assigneeEmployeeId")?),
                 "task" => folders::scoped(owner, r.get(c"dirId")?, "tasks", task),
                 _ => folders::session(owner, r),
             }

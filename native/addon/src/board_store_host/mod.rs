@@ -224,7 +224,7 @@ fn execute_async<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         })
     })
 }
-fn persist<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
+fn persist_mode<'a>(s: L<'a>, a: &mut [L<'a>], strict: bool) -> Result<L<'a>> {
     let repo = s.get(c"repo")?;
     let file = repo.optional(c"nativeFile")?;
     let result = if file.truthy()? {
@@ -236,7 +236,10 @@ fn persist<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 &[
                     ("file", file),
                     ("expectedRevision", a[0]),
-                    ("onConflict", text(s, "preserve")?),
+                    (
+                        "onConflict",
+                        text(s, if strict { "reject" } else { "preserve" })?,
+                    ),
                 ],
             )?,
             true,
@@ -253,7 +256,13 @@ fn persist<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
             &[
                 snapshot(s, &mut [])?,
                 a[0],
-                fields(s, &[("onConflict", text(s, "preserve")?)])?,
+                fields(
+                    s,
+                    &[(
+                        "onConflict",
+                        text(s, if strict { "reject" } else { "preserve" })?,
+                    )],
+                )?,
             ],
         )?;
         let rev = r.optional(c"revision")?;
@@ -271,6 +280,9 @@ fn persist<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         check(s, text(s, "persist")?)?;
     }
     Ok(result)
+}
+fn persist<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
+    persist_mode(s, a, false)
 }
 fn snapshot<'a>(s: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
     sync::send(s, c"snapshot", fields(s, &[])?, true)
@@ -370,6 +382,10 @@ fn open<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 undef(s)
             }),
             ("persist", 1, persist),
+            ("persistStrict", 1, |s, a| persist_mode(s, a, true)),
+            ("loadPersisted", 0, |s, _| {
+                call(s.get(c"repo")?, c"load", &[])
+            }),
             ("transaction", 1, transaction::run),
             ("replaceTracked", 2, proxy::replace_tracked),
             ("rawOf", 1, |s, a| {

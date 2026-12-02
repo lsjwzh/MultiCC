@@ -437,6 +437,9 @@ class AirTask {
     this.worktreeChanges,
     this.manualTodo = false,
     this.todoIgnored = false,
+    this.assigneeEmployeeId,
+    this.assigneeName,
+    this.assigneeAvatar,
   });
 
   final String id;
@@ -485,36 +488,45 @@ class AirTask {
   /// 由 [AirSnapshot.fromJson] 回填到每一行上；任务有新动静后服务端会把它从
   /// 清单里拿掉，客户端不自己失效。
   final bool todoIgnored;
+  final String? assigneeEmployeeId;
+  final String? assigneeName;
+  final String? assigneeAvatar;
 
   static AirTask fromJson(
     Map<String, dynamic> json, {
     bool manualTodo = false,
     bool todoIgnored = false,
-  }) => AirTask(
-    id: '${json['id']}',
-    dirId: '${json['dirId']}',
-    title: '${json['title'] ?? ''}',
-    status: '${json['status'] ?? ''}',
-    recordType: '${json['recordType'] ?? ''}',
-    updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
-    lastMessageAt:
-        (json['lastMessageAt'] as num?)?.toInt() ??
-        (json['updatedAt'] as num?)?.toInt() ??
-        0,
-    readOnly: json['readOnly'] == true,
-    workflowStage: json['workflowStage'] as String?,
-    sessionId: json['sessionId'] as String?,
-    sourceSessionId: json['sourceSessionId'] as String?,
-    providerName: json['providerName'] as String?,
-    runState: json['runState'] as String?,
-    goalState: json['goalState'] as String?,
-    resource: (json['resource'] as Map?)?.cast<String, dynamic>() ?? const {},
-    worktreeChanges: AirWorktreeChanges.fromJson(
-      (json['worktreeChanges'] as Map?)?.cast<String, dynamic>(),
-    ),
-    manualTodo: manualTodo,
-    todoIgnored: todoIgnored,
-  );
+  }) {
+    final assignee = (json['assignee'] as Map?)?.cast<String, dynamic>();
+    return AirTask(
+      id: '${json['id']}',
+      dirId: '${json['dirId']}',
+      title: '${json['title'] ?? ''}',
+      status: '${json['status'] ?? ''}',
+      recordType: '${json['recordType'] ?? ''}',
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
+      lastMessageAt:
+          (json['lastMessageAt'] as num?)?.toInt() ??
+          (json['updatedAt'] as num?)?.toInt() ??
+          0,
+      readOnly: json['readOnly'] == true,
+      workflowStage: json['workflowStage'] as String?,
+      sessionId: json['sessionId'] as String?,
+      sourceSessionId: json['sourceSessionId'] as String?,
+      providerName: json['providerName'] as String?,
+      runState: json['runState'] as String?,
+      goalState: json['goalState'] as String?,
+      resource: (json['resource'] as Map?)?.cast<String, dynamic>() ?? const {},
+      worktreeChanges: AirWorktreeChanges.fromJson(
+        (json['worktreeChanges'] as Map?)?.cast<String, dynamic>(),
+      ),
+      manualTodo: manualTodo,
+      todoIgnored: todoIgnored,
+      assigneeEmployeeId: json['assigneeEmployeeId'] as String?,
+      assigneeName: assignee?['name'] as String?,
+      assigneeAvatar: assignee?['avatar'] as String?,
+    );
+  }
 
   /// 乐观更新用：只改用户手动那几格（待办 / 忽略）或刚在本地确认的目标状态，
   /// 其余字段原样带过。
@@ -538,6 +550,9 @@ class AirTask {
         worktreeChanges: worktreeChanges,
         manualTodo: manualTodo ?? this.manualTodo,
         todoIgnored: todoIgnored ?? this.todoIgnored,
+        assigneeEmployeeId: assigneeEmployeeId,
+        assigneeName: assigneeName,
+        assigneeAvatar: assigneeAvatar,
       );
 
   /// 「完成」在 Air 里有两个词：工作流阶段走 done，归档走 archived。
@@ -824,17 +839,22 @@ class AirSession {
 /// 任务的一个角色绑定：名字 + 说明。一个任务最多 8 个，上限由服务端把关
 /// （src/task-shell/role-bindings.js），这里不重复实现一遍。
 class AirRoleBinding {
-  const AirRoleBinding({required this.name, required this.prompt});
+  const AirRoleBinding({required this.name, required this.prompt, this.locked = false, this.employeeId});
 
   final String name;
   final String prompt;
+  final bool locked;
+  final String? employeeId;
 
   static AirRoleBinding fromJson(Map<String, dynamic> json) => AirRoleBinding(
     name: '${json['name'] ?? ''}',
     prompt: '${json['prompt'] ?? ''}',
+    locked: json['locked'] == true,
+    employeeId: json['employeeId'] as String?,
   );
 
-  Map<String, dynamic> toJson() => {'name': name, 'prompt': prompt};
+  Map<String, dynamic> toJson() => {'name': name, 'prompt': prompt,
+    if (locked) 'locked': true, if (employeeId != null) 'employeeId': employeeId};
 }
 
 /// 任务当前的角色绑定，连同它的版本号。写回时必须带上这个版本 —— 没有它就
@@ -1329,6 +1349,7 @@ class AirService {
     String? cli,
     String? model,
     String? rolePrompt,
+    String? assigneeEmployeeId,
     Map<String, dynamic> runtime = const {},
   }) async {
     final result = await _post('/api/air/tasks', {
@@ -1339,10 +1360,28 @@ class AirService {
       // 空的不发：传空串会把目录的默认模型顶成「空模型」，而不是「跟随默认」。
       if (model != null && model.isNotEmpty) 'model': model,
       if (rolePrompt != null && rolePrompt.isNotEmpty) 'rolePrompt': rolePrompt,
+      if (assigneeEmployeeId != null && assigneeEmployeeId.isNotEmpty)
+        'assigneeEmployeeId': assigneeEmployeeId,
       // runtime 放最后：输入区那条路把模型装在 runtime 里，两处都有值时以它为准。
       ...runtime,
     });
     return '${result['taskId']}';
+  }
+
+  /// 获取虚拟员工列表（路线 B Rust Gateway 原生路由 `/api/employees`）。
+  Future<List<Map<String, dynamic>>> listEmployees({
+    bool includeArchived = false,
+  }) async {
+    final path = includeArchived
+        ? '/api/employees?includeArchived=1'
+        : '/api/employees';
+    final res = await _get(path);
+    final raw = res['employees'];
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map((e) => e.cast<String, dynamic>())
+        .toList();
   }
 
   /// 在第一条消息发送前为新任务对应的会话写入 `cliAccounts`（对齐 Web `air.js`：

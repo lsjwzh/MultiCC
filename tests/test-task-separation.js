@@ -37,6 +37,12 @@ test('only explicit low relevance with a title produces a suggestion; locked ide
 });
 test('proposing splits the task identity immediately but makes no execution, cursor or history changes', async t => {
   const f = await setup(t), shell = f.runtime.view(f.a.id);
+  const employee = { assigneeEmployeeId: 'emp_0000000000000001',
+    assigneeSnapshot: { name: '质检' },
+    employeeRoleBinding: { name: '质检', prompt: '核对证据', employeeId: 'emp_0000000000000001', locked: true } };
+  f.store.set('task', f.source.id, { ...f.source, ...employee });
+  f.runtime.roles.update(f.source.id, { expectedVersion: 0, clientMsgId: 'split-role',
+    bindings: [{ name: '临时', prompt: '记录批次' }] });
   const p = await f.propose(); assert.equal(p.state, 'pending');
   assert.deepEqual(await f.propose(), p);
   const task = f.store.get('task', p.taskId);
@@ -44,6 +50,8 @@ test('proposing splits the task identity immediately but makes no execution, cur
   assert.equal(task.ready, false, 'shares the conversation execution until a separate decision');
   assert.equal(task.ownerShellId, f.a.id);
   assert.equal(task.separatedFromTaskId, f.source.id);
+  for (const [field, value] of Object.entries(employee)) assert.deepEqual(task[field], value);
+  assert.deepEqual(f.runtime.roles.current(task.id).bindings.map(role => role.name), ['质检', '临时']);
   assert.equal(task.sessionId, `task-${p.taskId.slice(4)}`);
   assert.ok(f.store.get('link', `${f.a.id}:${task.id}`), 'stays linked to the conversation');
   const after = f.runtime.view(f.a.id);

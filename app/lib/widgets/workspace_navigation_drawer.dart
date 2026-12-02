@@ -8,6 +8,7 @@ import '../theme.dart';
 enum WorkspaceDestination {
   overview,
   cron,
+  employees,
   memory,
   docs,
   voice,
@@ -26,6 +27,7 @@ extension WorkspaceDestinationPresentation on WorkspaceDestination {
   String get labelKey => switch (this) {
     WorkspaceDestination.overview => 'overview',
     WorkspaceDestination.cron => 'cronTasks',
+    WorkspaceDestination.employees => 'airEmployees',
     WorkspaceDestination.memory => 'memoryGraph',
     WorkspaceDestination.docs => 'docsServices',
     WorkspaceDestination.voice => 'voiceSettings',
@@ -43,6 +45,7 @@ extension WorkspaceDestinationPresentation on WorkspaceDestination {
   IconData get icon => switch (this) {
     WorkspaceDestination.overview => Icons.dashboard_outlined,
     WorkspaceDestination.cron => Icons.schedule_rounded,
+    WorkspaceDestination.employees => Icons.people_outline,
     WorkspaceDestination.memory => Icons.hub_outlined,
     WorkspaceDestination.docs => Icons.travel_explore_outlined,
     WorkspaceDestination.voice => Icons.mic_none_rounded,
@@ -87,6 +90,7 @@ class WorkspaceNavigationDrawer extends StatelessWidget {
   static const workspaceDestinations = <WorkspaceDestination>[
     WorkspaceDestination.overview,
     WorkspaceDestination.cron,
+    WorkspaceDestination.employees,
     WorkspaceDestination.memory,
     WorkspaceDestination.docs,
   ];
