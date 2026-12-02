@@ -21,6 +21,50 @@ const { sessionRuntimeIsChatStateBusy: isChatStateBusy, sessionRuntimeProcessAli
 const { createStateOwner } = require('../src/native/binding').stateOwner;
 const { createChatSessions } = require('../src/native/binding').chatSessions;
 
+test('session status and background callbacks defer to the current runtime owners', () => {
+  const { hostSessionRunState, hostBackgroundSessionPorts } = require('../src/native/binding').getNative();
+  let work;
+  let background;
+  const runState = hostSessionRunState(() => work);
+  const ports = hostBackgroundSessionPorts(() => background);
+  assert.equal(runState('s'), 'idle');
+  assert.equal(ports.hasLiveBackgroundTasks('s'), false);
+  assert.equal(ports.reapBackgroundTasks('s', 'shutdown'), 0);
+  assert.deepEqual(ports.getActiveBackgroundTasks('s'), []);
+  work = { getRunState: id => id === 's' && 'running' };
+  const active = [{}];
+  background = {
+    hasProcessBackgroundTasks: id => id === 's' ? true : 1,
+    reapSessionShadows(id, options) { assert.deepEqual([id, options], ['s', { reason: 'shutdown' }]); return 2; },
+    listActiveBackgroundTasks: () => active,
+  };
+  assert.equal(runState('s'), 'running');
+  assert.equal(runState('unknown'), 'idle');
+  assert.equal(ports.hasLiveBackgroundTasks('s'), true);
+  assert.equal(ports.hasLiveBackgroundTasks('unknown'), false);
+  assert.equal(ports.reapBackgroundTasks('s', 'shutdown'), 2);
+  assert.equal(ports.getActiveBackgroundTasks('s'), active);
+});
+
+test('chat annotation and progress preserve late ownership and listener identity', async () => {
+  const { EventEmitter } = require('node:events');
+  const { hostChatTurnAnnotation, hostChatProgressSubscription } = require('../src/native/binding').getNative();
+  let history;
+  const annotate = hostChatTurnAnnotation(() => history);
+  assert.notEqual(await annotate(), await annotate());
+  assert.deepEqual(await annotate(), []);
+  history = { annotateTurn(...args) { assert.equal(this, history); return args; } };
+  assert.deepEqual(await annotate('s', { note: 'test' }, 3), ['s', { note: 'test' }, 3]);
+  const bus = new EventEmitter();
+  const seen = [];
+  const subscribe = hostChatProgressSubscription(bus);
+  const remove = subscribe(value => seen.push(value));
+  bus.emit('chat:stream-progress', 1);
+  remove();
+  bus.emit('chat:stream-progress', 2);
+  assert.deepEqual(seen, [1]);
+});
+
 test('host readiness short-circuits startup and shutdown before reading migration state', () => {
   const { hostServerReadiness } = require('../src/native/binding').getNative();
   const seen = [];

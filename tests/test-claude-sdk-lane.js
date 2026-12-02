@@ -9,6 +9,41 @@ const { randomUUID } = require('node:crypto');
 const prepareTurn = require('./helpers/claude-turn');
 const { processSpawnArgs } = require('../src/native/binding');
 
+test('Claude SDK config reads settings and cleans the private temporary directory', t => {
+  const os = require('node:os');
+  const binding = require('../src/native/binding');
+  const native = binding.getNative();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-sdk-config-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const settingsFile = path.join(root, 'settings.json');
+  const settings = { env: { HOME: root }, defaultMode: 'default' };
+  fs.writeFileSync(settingsFile, JSON.stringify(settings));
+  const cfg = { cwd: root, env: {}, sdkOptions: { model: 'test' }, sessionId: 'test-session', settingsFile };
+  const expected = native.claudeSdkFingerprint(cfg, null, JSON.parse(JSON.stringify(settings)));
+  assert.equal(binding.claudeSdkConfig.fingerprint(cfg), expected);
+  const lane = binding.claudeSdkConfig.laneOptions(cfg, true, {});
+  t.after(() => lane.dispose());
+  const dir = path.dirname(lane.config.settingsPath);
+  assert.equal(fs.existsSync(dir), true);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.equal(lane.config.resume, true);
+  assert.deepEqual(lane.config.settings, settings);
+  lane.dispose();
+  assert.equal(fs.existsSync(dir), false);
+
+  const fault = new Error('chmod failed');
+  const actions = [];
+  assert.throws(() => native.claudeSdkPrepareLane({ ...cfg, settingsFile: null }, false, {}, {
+    path, tmpdir: () => root,
+    fs: {
+      mkdtempSync: prefix => prefix + 'fixture',
+      chmodSync() { throw fault; },
+      rmSync: (file, options) => actions.push([file, options]),
+    },
+  }), error => error === fault);
+  assert.deepEqual(actions, [[path.join(root, 'multicc-sdk-fixture'), { recursive: true, force: true }]]);
+});
+
 function sdkProcess(invocation, cwd, env) {
   return new Promise((resolve, reject) => {
     const child = spawn(invocation.cmd, processSpawnArgs(invocation), {
