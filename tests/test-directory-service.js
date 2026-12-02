@@ -23,6 +23,26 @@ const { createFsDirectoryRepository } = require('../src/native/binding');
 const { createDirectoryTable } = require('../src/native/binding').directoryRecords;
 const { createStateOwner } = require('../src/native/binding').stateOwner;
 
+test('the production directory fs port preserves dirent types and exclusive writes', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const { hostDirectoryFsPort } = require('../src/native/binding').getNative();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-directory-fs-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const port = hostDirectoryFsPort({ fs, homedir: os.homedir, sampleRoot: () => root });
+  const dir = path.join(root, 'nested', 'child');
+  const file = path.join(dir, 'example');
+  assert.equal(port.isDirectory(dir), false);
+  assert.equal(port.mkdirp(dir), undefined);
+  assert.equal(port.isDirectory(dir), true);
+  assert.equal(port.writeFileExclusive(file, 'original'), true);
+  assert.equal(port.writeFileExclusive(file, 'replacement'), false);
+  assert.equal(port.exists(file), true);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original');
+  assert.deepEqual(port.readDirents(dir), [{ name: 'example', isDirectory: false, isSymbolicLink: false }]);
+  assert.throws(() => port.writeFileExclusive(path.join(dir, 'absent', 'child'), 'text'), { code: 'ENOENT' });
+});
+
 test('Git readiness probes before mutations, records success and rechecks invalidations', async () => {
   const { directoryGitReadiness } = require('../src/native/binding').getNative();
   const calls = [];

@@ -11,6 +11,20 @@ const assert = require('node:assert/strict');
 const express = require('express');
 const { createAuthRuntime } = require('../src/native/binding').authRuntime;
 
+test('server legacy auth switches are independent and default to off', () => {
+  const { hostLegacyAuthFlags } = require('../src/native/binding').getNative();
+  assert.deepEqual(hostLegacyAuthFlags({}), {
+    allowLegacyTokenQuery: false, allowLegacyWsToken: false, allowLegacyWsCookie: false,
+  });
+  assert.deepEqual(hostLegacyAuthFlags({
+    MULTICC_ALLOW_LEGACY_TOKEN_QUERY: ' yes ',
+    MULTICC_ALLOW_LEGACY_WS_TOKEN: '0',
+    MULTICC_ALLOW_LEGACY_WS_COOKIE: 'TRUE',
+  }), {
+    allowLegacyTokenQuery: true, allowLegacyWsToken: false, allowLegacyWsCookie: true,
+  });
+});
+
 // A controllable harness. `state` lets each test flip the mutable host inputs
 // (access token, shutdown flag, whether the peer is loopback) between requests.
 function buildHarness(overrides = {}) {
