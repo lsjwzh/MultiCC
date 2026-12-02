@@ -33,7 +33,7 @@ const os = require('os');
 const fs = require('fs');
 const { StringDecoder } = require('string_decoder');
 const { spawn, execFile } = require('child_process');
-const { createUploadSuite } = nativeBinding;
+const { createUploadSuite } = nativeBinding.uploadMiddleware;
 const chokidar = require('chokidar');
 const cron = require('node-cron');
 const upload = createUploadSuite();
@@ -265,16 +265,7 @@ const chatTurnPreparationRuntime = createTurnRuntimeStore({ owner: stateOwner })
 let orchestrationRuntime = null; let sessionWorkHost = null; let sessionHibernationRuntime = null; let workspaceAdmission = null; let worktreeOrphanScanner = null;
 // Resolve the live owners on each probe, including during startup.
 const dispatchTargetBusyReasons = getNative().createDispatchBusyReasons({
-  occupied: sid => {
-    if (!workspaceAdmission?.occupied(sid)) return false;
-    const workspace = workspaceAdmission.identify(sid);
-    const capacity = workspace && !workspaceAdmission.hasActiveLease(sid)
-      ? workspaceAdmission.capacityReason(workspace.id)
-      : null;
-    return capacity === 'workspace_execution_capacity' || capacity === 'workspace_restore_capacity'
-      ? capacity
-      : true;
-  },
+  workspaceAdmission: () => workspaceAdmission,
   runActive: sid => sessionWorkHost?.isRunActive(sid),
   leased: sid => defaultRepoActor.isLeased(sid),
   shellBusy: sid => taskShellHost.isWorkspaceBusy(sid),
@@ -1780,7 +1771,7 @@ const codexUsageHost = createCodexUsageHost({
   logger,
 });
 
-const chatErrors = require('./src/native/binding').createErrorPersister({ appendChatMessage: appendChatMessage }); // errors reach history, not only the live line
+const chatErrors = nativeBinding.chatErrorPersistence.createErrorPersister({ appendChatMessage }); // errors reach history, not only the live line
 const subscribeDispatchProgress = createDispatchProgressSubscription({
   bus,
   cliOf: id => persistedSessions.get(id)?.cli || '',
@@ -2430,7 +2421,7 @@ const onListening = getNative().hostServerListening({
   seedTokenUsage: seedTokenUsageFromHistory, backfillReportedModels, skillSync: skillSyncRuntime,
   triggers: triggerRuntime, events: eventsHost, hibernation: sessionHibernationRuntime, taskBoard: taskBoardRuntime,
   startOrphanScanner: () => {
-    worktreeOrphanScanner = nativeBinding.createWorktreeOrphanScanner({
+    worktreeOrphanScanner = nativeBinding.worktreeOrphanScan.createWorktreeOrphanScanner({
       records: persistedSessions, directories, repoActor: defaultRepoActor, logger,
       deleteOrphans: process.env.MULTICC_WORKTREE_ORPHAN_DELETE === '1',
       listTaskWorktreePaths: () => Object.values(taskBoardRuntime?.getBoard?.()?.tasks || {}).map(task => task?.worktreePath),
@@ -2446,7 +2437,7 @@ const onListening = getNative().hostServerListening({
   logHousekeeping, logHousekeepingInterval: LOG_HOUSEKEEPING_INTERVAL_MS, artifacts, docsRegistry,
   trackTimer: trackServiceTimer, setTimeout, setInterval, shutdownCoordinator,
   createAssistRetention: () => new (getNative().AssistSnapshotRetention)(MULTICC_PATHS.assistDir),
-  startRuntimeHomesJanitor: nativeBinding.startRuntimeHomesJanitor, runtimeHomesDefaultTtl: nativeBinding.DEFAULT_RUNTIME_HOME_TTL_DAYS,
+  startRuntimeHomesJanitor: nativeBinding.runtimeHomesJanitor.startRuntimeHomesJanitor, runtimeHomesDefaultTtl: nativeBinding.runtimeHomesJanitor.DEFAULT_TTL_DAYS,
   claudeRefresh: claudeOAuthRefresh, claudeSurface: claudeOAuthSurface, claudeRefreshInterval: CLAUDE_OAUTH_CHECK_INTERVAL_MS,
   codexRefresh: codexOAuthRefresh, codexAccounts: codexAccountRefresh, codexRefreshInterval: CODEX_OAUTH_CHECK_INTERVAL_MS,
   setServiceReady: ready => { serviceReady = ready; },

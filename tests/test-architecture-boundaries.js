@@ -178,6 +178,28 @@ test('dispatch checks every veto in order and only diagnoses a busy target', () 
   assert.deepEqual(check(['workspace_restore_capacity', false, false, false, null]), [
     'workspace_restore_capacity',
   ]);
+  const getterError = new Error('occupied probe getter failed');
+  const broken = createDispatchBusyReasons({ get occupied() { throw getterError; } });
+  assert.throws(() => broken('s'), error => error === getterError);
+  let admission = null;
+  let leased = false;
+  let reason = 'workspace_restore_capacity';
+  const idle = () => false;
+  const live = createDispatchBusyReasons({
+    workspaceAdmission: () => admission, runActive: idle, leased: idle, shellBusy: idle, stuckHint: idle,
+  });
+  assert.deepEqual(live('s'), []);
+  admission = {
+    occupied: () => true,
+    identify: () => ({ id: 'workspace' }),
+    hasActiveLease: () => leased,
+    capacityReason(id) { assert.equal(id, 'workspace'); return reason; },
+  };
+  assert.deepEqual(live('s'), ['workspace_restore_capacity']);
+  reason = 'workspace_execution_capacity';
+  assert.deepEqual(live('s'), ['workspace_execution_capacity']);
+  leased = true;
+  assert.deepEqual(live('s'), ['workspace_occupied']);
 });
 
 test('the classify-derived busy predicate exempts transient assessing work', () => {

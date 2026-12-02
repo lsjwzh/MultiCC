@@ -287,6 +287,7 @@ pub mod vault_store;
 
 pub mod claude_account_refresh;
 pub mod log_housekeeping;
+pub mod runtime_home_retention;
 
 pub mod session_share;
 

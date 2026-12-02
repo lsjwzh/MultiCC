@@ -1,6 +1,51 @@
 //! Only collection enumeration propagates. A vanished child is skipped locally.
 use crate::route_response::*;
+use multicc_core::runtime_home_retention::{self, COLLECTIONS};
+use napi::{
+    bindgen_prelude::{AsyncTask, ToNapiValue},
+    Task,
+};
 use napi_derive::napi;
+
+pub struct SweepHomes {
+    root: String,
+    cutoff: f64,
+}
+
+impl Task for SweepHomes {
+    type Output = u32;
+    type JsValue = u32;
+
+    fn compute(&mut self) -> Result<u32> {
+        runtime_home_retention::sweep(self.root.as_ref(), self.cutoff)
+            .map_err(|error| napi::Error::from_reason(error.to_string()))
+    }
+
+    fn resolve(&mut self, _: Env, removed: u32) -> Result<u32> {
+        Ok(removed)
+    }
+}
+
+pub(crate) fn sweep_async(root: L<'_>, cutoff: f64) -> Result<L<'_>> {
+    let task = AsyncTask::new(SweepHomes {
+        root: root.coerce_string()?.to_string_lossy(),
+        cutoff,
+    });
+    let promise = unsafe { AsyncTask::to_napi_value(root.env(), task) }?;
+    Ok(L::from_raw(root.env(), promise))
+}
+
+pub(crate) fn bounded_root<'a>(path: L<'a>, raw: L<'a>) -> Result<L<'a>> {
+    let err = || raw.type_error("runtime homes janitor requires a bounded absolute root");
+    if !call(path, c"isAbsolute", &[raw])?.truthy()? {
+        return Err(err());
+    }
+    let root = call(path, c"resolve", &[raw])?;
+    if root.equals(call(path, c"parse", &[root])?.get(c"root")?)? {
+        return Err(err());
+    }
+    Ok(root)
+}
 
 #[napi]
 pub fn host_start_runtime_home_sweep(
@@ -92,26 +137,9 @@ pub fn runtime_home_sweeper(
     let p = L::new(&env, ports);
     let path = p.get(c"path")?;
     let raw = L::new(&env, raw);
-    let err = || p.type_error("runtime homes janitor requires a bounded absolute root");
-    if !call(path, c"isAbsolute", &[raw])?.truthy()? {
-        return Err(err());
-    }
-    let root = call(path, c"resolve", &[raw])?;
-    if root.equals(call(path, c"parse", &[root])?.get(c"root")?)? {
-        return Err(err());
-    }
+    let root = bounded_root(path, raw)?;
     let ttl = runtime_home_ttl(L::new(&env, ttl).explicit_number()?);
-    let names = V::Array(
-        [
-            "codex-session-homes",
-            "codex-homes",
-            "codex-attempt-homes",
-            "zcode-homes",
-        ]
-        .into_iter()
-        .map(V::from)
-        .collect(),
-    );
+    let names = V::Array(COLLECTIONS.into_iter().map(V::from).collect());
     let owner = fields(
         p,
         &[
