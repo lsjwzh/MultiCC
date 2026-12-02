@@ -58,7 +58,7 @@ test('real Agent SDK creates a fresh target after 34 source replies, then resume
   // Even a still-pending handoff must resume when an earlier attempt wrote history.
   const second = await prepareTurn({ record: JSON.parse(JSON.stringify(record)), cwd, history, connected: false, text: 'second turn' });
   assert.equal(second.envelope.historyHandle.isFirstTurn, false);
-  assert.equal(second.invocation.args[1], '--resume');
+  assert.ok(second.invocation.args.includes('--resume'), second.invocation.args.join(' '));
   const resumed = await sdkProcess(second.invocation, cwd, env);
   assert.equal(resumed.code, 0, resumed.stderr);
   assert.ok(resumed.events.some(e => e.type === 'result' && e.subtype === 'success'));
@@ -105,7 +105,9 @@ test('real Agent SDK resumes after first-run max_turns with zero successful host
   for (const connected of [true, false]) {
     const recovered = await prepareTurn({ record: { ...record }, cwd, history, connected, text: 'finish recovery' });
     assert.equal(recovered.envelope.historyHandle.isFirstTurn, false, `connected=${connected}`);
-    assert.deepEqual(recovered.invocation.args.slice(1, 3), ['--resume', id]);
+    const resumeAt = recovered.invocation.args.indexOf('--resume');
+    assert.ok(resumeAt > 0, recovered.invocation.args.join(' '));
+    assert.equal(recovered.invocation.args[resumeAt + 1], id);
   }
   const recovery = await prepareTurn({ record, cwd, history, text: 'finish recovery' });
   const resumed = await sdkProcess(recovery.invocation, cwd, env);

@@ -404,7 +404,10 @@ fn release_prelaunch<'a>(
         Ok(_) => Ok(true),
         Err(e) => {
             let err = caught_value(p, e)?;
-            if err.optional(c"code")?.is_string("workspace_writer_active")? {
+            if err
+                .optional(c"code")?
+                .is_string("workspace_writer_active")?
+            {
                 if let Err(te) = transition(p, l, "uncertain") {
                     let _ = caught_value(p, te)?;
                 }

@@ -1639,10 +1639,10 @@ pub(super) fn tunnel_sakurafrp<'a>(p: L<'a>) -> Result<L<'a>> {
         if a[0].kind()? == sys::ValueType::napi_string {
             return call(native(p)?, c"sakuraProcessPattern", &[a[0]]);
         }
-        let re = p.global()?.get(c"RegExp")?.construct(&[
-            text(p, r"[.*+?^${}()|[\]\\]")?,
-            text(p, "g")?,
-        ])?;
+        let re = p
+            .global()?
+            .get(c"RegExp")?
+            .construct(&[text(p, r"[.*+?^${}()|[\]\\]")?, text(p, "g")?])?;
         let replaced = call(a[0], c"replace", &[re, text(p, r"\$&")?])?;
         cat(p, &[text(p, "^")?, replaced, text(p, "([[:space:]]|$)")?])
     })?;
