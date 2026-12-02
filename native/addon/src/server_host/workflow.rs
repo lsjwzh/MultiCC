@@ -7,6 +7,104 @@ use crate::{
 use napi_derive::napi;
 
 #[napi]
+pub fn host_migrate_legacy_memos(env: Env, ports: Unknown<'_>) -> Result<()> {
+    let p = L::new(&env, ports);
+    let done = call(p.get(c"memo")?, c"migrateLegacy", &[])?.get(c"done")?;
+    let report = function(
+        p.get(c"console")?,
+        "reportMemoMigration",
+        1,
+        1,
+        |logger, a| {
+            let message = call(
+                text(logger, "[memo] migration failed: ")?,
+                c"concat",
+                &[a[0].get(c"message")?],
+            )?;
+            call(logger, c"log", &[message])?;
+            undef(logger)
+        },
+    )?;
+    call(done, c"catch", &[report])?;
+    Ok(())
+}
+
+#[napi]
+pub fn host_provider_limit_stale_ms(env: Env, value: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, value);
+    let value = p.explicit_number()?;
+    if value == 0. || value.is_nan() {
+        Ok(undef(p)?.raw())
+    } else {
+        Ok(num(p, value)?.raw())
+    }
+}
+
+#[napi]
+pub fn host_router_session_cwd(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(
+        function(L::new(&env, ports), "resolveSessionCwd", 1, 1, |p, a| {
+            let record = call(p.get(c"records")?, c"get", a)?;
+            if record.truthy()? {
+                p.get(c"cwdForSession")?.call_plain(&[record])
+            } else {
+                null(p)
+            }
+        })?
+        .raw(),
+    )
+}
+
+#[napi]
+pub fn host_docs_session_directory(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(function(L::new(&env, ports), "resolveDir", 1, 1, |p, a| {
+        let directories = p.get(c"directories")?;
+        let get = directories.get(c"get")?;
+        let record = call(p.get(c"records")?, c"get", a)?;
+        let directory = get.call(directories, &[record.optional(c"dirId")?])?;
+        fallback(directory.optional(c"path")?, V::Null)
+    })?
+    .raw())
+}
+
+#[napi]
+pub fn host_wait_poll_command(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(function(L::new(&env, ports), "exec", 2, 2, |p, a| {
+        let request = fields(p, &[("ports", p), ("cmd", a[0]), ("cwd", a[1])])?;
+        let executor = function(request, "startWaitPollCommand", 1, 1, |request, a| {
+            let p = request.get(c"ports")?;
+            let source = p.get(c"childProcess")?.call_plain(&[])?;
+            let options = fields(
+                p,
+                &[
+                    ("cwd", request.get(c"cwd")?),
+                    ("timeout", num(p, 20000.)?),
+                    ("maxBuffer", num(p, 1048576.)?),
+                    ("env", p.get(c"process")?.get(c"env")?),
+                ],
+            )?;
+            let done = function(a[0], "waitPollFinished", 3, 3, |resolve, a| {
+                let out = fallback(a[1], V::from(""))?;
+                let stderr = fallback(a[2], V::from(""))?;
+                let code = if a[0].truthy()? {
+                    fallback(a[0].get(c"code")?, V::Number(1.))?
+                } else {
+                    num(resolve, 0.)?
+                };
+                resolve.call_plain(&[fields(
+                    resolve,
+                    &[("stdout", out), ("stderr", stderr), ("code", code)],
+                )?])
+            })?;
+            call(source, c"exec", &[request.get(c"cmd")?, options, done])?;
+            undef(p)
+        })?;
+        p.global()?.get(c"Promise")?.construct(&[executor])
+    })?
+    .raw())
+}
+
+#[napi]
 pub fn host_provider_revision_resolver(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     Ok(function(
         L::new(&env, ports),

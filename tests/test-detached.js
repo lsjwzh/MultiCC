@@ -107,8 +107,7 @@ async function testWaitInjectorIntegration() {
   waitInjector.init({
     inject: (session, text) => { injected = { session, text }; return Promise.resolve(); },
     isBusy: () => false,
-    exec: (cmd, cwd) => new Promise(r => cp.exec(cmd, { cwd, timeout: 20000, maxBuffer: 1 << 20, env: process.env },
-      (e, so, se) => r({ stdout: so || '', stderr: se || '', code: e ? (e.code || 1) : 0 }))),
+    exec: require('../src/native/binding').getNative().hostWaitPollCommand({ process, childProcess: () => cp }),
     log: () => {},
   });
   // Mirror what POST /api/sessions/:id/run-detached does.
