@@ -9,6 +9,41 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+
+test('server CLI availability excludes aliases and refreshes executable probes', () => {
+  const { hostClientChatClis, hostCliAvailability } = require('../src/native/binding').getNative();
+  const supported = ['claude', 'claude-exp', 'codex'];
+  const clis = hostClientChatClis(supported, cli => cli === 'claude-exp');
+  assert.deepEqual(clis, ['claude', 'codex']);
+  assert.ok(Object.isFrozen(clis));
+  assert.equal(supported.length, 3);
+  const seed = { codex: 'old-codex' };
+  let executable = 'old-codex';
+  let bundled = null;
+  let relay = false;
+  const summary = hostCliAvailability({
+    clis, isWindows: false, seed, bundledClaudeCodeBinary: () => bundled,
+    providers: { hasCliRelayProvider(cli) { assert.equal(cli, 'claude'); return relay; } },
+    cliCommands: {
+      createCommandResolver(options) {
+        assert.deepEqual(options, { isWindows: false, seed });
+        return () => ({ codex: executable });
+      },
+      isCommandAvailable(command, options) {
+        assert.deepEqual(options, { isWindows: false });
+        return command === 'new-codex';
+      },
+    },
+  });
+  assert.deepEqual(summary(), { claude: { available: false }, codex: { available: false } });
+  executable = 'new-codex';
+  relay = true;
+  assert.deepEqual(summary(), { claude: { available: true }, codex: { available: true } });
+  relay = false;
+  bundled = '/bundled/claude';
+  assert.equal(summary().claude.available, true);
+});
+
 const {
   CAPABILITIES,
   DEFAULT_CAPABILITY,

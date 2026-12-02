@@ -3,6 +3,68 @@ use multicc_core::session_persistence::{host_retry_delay_ms, DEFAULT_MAX_RETRIES
 use napi_derive::napi;
 
 #[napi]
+pub fn host_client_chat_clis(
+    env: Env,
+    supported: Unknown<'_>,
+    is_alias: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    let supported = L::new(&env, supported);
+    let predicate = function(
+        L::new(&env, is_alias),
+        "isClientCli",
+        1,
+        1,
+        |is_alias, a| flag(is_alias, !is_alias.call_plain(a)?.truthy()?),
+    )?;
+    let clients = call(supported, c"filter", &[predicate])?;
+    Ok(call(supported.global()?.get(c"Object")?, c"freeze", &[clients])?.raw())
+}
+
+#[napi]
+pub fn host_agent_resources_reporter(env: Env, logger: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(
+        function(L::new(&env, logger), "reportError", 2, 2, |logger, a| {
+            let detail = fields(logger, &[])?;
+            detail.spread_from(a[1])?;
+            detail.set(
+                c"error",
+                if a[0].truthy()? {
+                    a[0].get(c"message")?
+                } else {
+                    a[0]
+                },
+            )?;
+            call(
+                logger,
+                c"error",
+                &[text(logger, "agent_resources_failure")?, detail],
+            )?;
+            undef(logger)
+        })?
+        .raw(),
+    )
+}
+
+#[napi]
+pub fn host_legacy_auth_flags(env: Env, vars: Unknown<'_>) -> Result<sys::napi_value> {
+    let vars = L::new(&env, vars);
+    let result = obj(vars)?;
+    for (name, key) in [
+        (
+            c"allowLegacyTokenQuery",
+            c"MULTICC_ALLOW_LEGACY_TOKEN_QUERY",
+        ),
+        (c"allowLegacyWsToken", c"MULTICC_ALLOW_LEGACY_WS_TOKEN"),
+        (c"allowLegacyWsCookie", c"MULTICC_ALLOW_LEGACY_WS_COOKIE"),
+    ] {
+        let value = fallback(vars.get(key)?, V::from(""))?;
+        let enabled = multicc_core::network_policy::env_enabled(&s(value)?);
+        result.set(name, flag(vars, enabled)?)?;
+    }
+    Ok(result.raw())
+}
+
+#[napi]
 pub fn host_scoped_request_authorizer(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     Ok(function(p, "authorizeScopedRequest", 1, 1, |p, a| {

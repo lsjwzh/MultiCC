@@ -24,6 +24,31 @@ fn warn<'a>(p: L<'a>, name: &str, error: L<'a>) -> Result<L<'a>> {
 }
 
 #[napi]
+pub fn host_workspace_startup_progress(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    if !p.get(c"enabled")?.is_string("1")? {
+        return Ok(undef(p)?.raw());
+    }
+    Ok(function(
+        p.get(c"console")?,
+        "workspaceStartupProgress",
+        1,
+        1,
+        |logger, a| {
+            let json = call(logger.global()?.get(c"JSON")?, c"stringify", a)?;
+            let message = call(
+                text(logger, "[multicc-workspace-startup] ")?,
+                c"concat",
+                &[json],
+            )?;
+            call(logger, c"log", &[message])?;
+            undef(logger)
+        },
+    )?
+    .raw())
+}
+
+#[napi]
 pub fn host_startup_repositories(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     let migrate = then(undef(p)?, p, |p, _| {

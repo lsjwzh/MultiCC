@@ -89,7 +89,7 @@ const {
   buildHandoffCheckpoint,
   renderHandoffPrompt,
 } = nativeBinding.cliSwitchState;
-const CLIENT_CHAT_CLIS = Object.freeze(SUPPORTED_CHAT_CLIS.filter(cli => !isAlias(cli)));
+const CLIENT_CHAT_CLIS = getNative().hostClientChatClis(SUPPORTED_CHAT_CLIS, isAlias);
 // MULTICC_DATA_DIR owns state; stores use atomic writes.
 const stateStore = require('./src/native/binding').stateStore;
 const { createSessionRecords, createTaskStateStore } = require('./src/native/binding').sessionRecordsHost;
@@ -230,7 +230,7 @@ const {
   normalizeRedirect,
   escapeHtmlAttribute,
 } = nativeBinding.authSecurity;
-const { envEnabled, resolveNetworkPolicy, selectListenPort } = getNetworkPolicy();
+const { resolveNetworkPolicy, selectListenPort } = getNetworkPolicy();
 const { isLocalRequest, isPrivateRequestPeer } = require('./src/native/binding').requestLocality;
 const { createObservability, installConsoleRedaction } = require('./src/native/binding').observability;
 const { mountWsConnectionRouter } = require('./src/native/binding').wsConnectionRouter;
@@ -264,7 +264,7 @@ let chatHistoryService = null;
 const chatTurnPreparationRuntime = createTurnRuntimeStore({ owner: stateOwner });
 let orchestrationRuntime = null; let sessionWorkHost = null; let sessionHibernationRuntime = null; let workspaceAdmission = null; let worktreeOrphanScanner = null;
 // Resolve the live owners on each probe, including during startup.
-const dispatchTargetBusyReasons = getNative().createDispatchBusyReasons({
+const { dispatchTargetBusyReasons, dispatchTargetBusy } = getNative().createDispatchBusyChecks({
   workspaceAdmission: () => workspaceAdmission,
   runActive: sid => sessionWorkHost?.isRunActive(sid),
   leased: sid => defaultRepoActor.isLeased(sid),
@@ -305,10 +305,7 @@ const agentResources = createAgentResourcesRuntime({
   listInstalledSkills,
   listClaudeHistory,
   removeClaudeHistorySession,
-  reportError: (error, fields) => logger.error('agent_resources_failure', {
-    ...fields,
-    error: error && error.message,
-  }),
+  reportError: getNative().hostAgentResourcesReporter(logger),
 });
 const agentCommanderPrompt = agentResources.agentCommanderPrompt;
 const agentCommanderPreset = agentResources.agentCommanderPreset;
@@ -334,9 +331,7 @@ let fleetSharingRuntime = null;
 const authSecurity = createAuthSecurity({ secret: networkPolicy.accessToken });
 connectAuthControl(authSecurity);
 const machines = require('./src/native/binding').machines.createMachineRuntime({ root: MULTICC_PATHS.root, authSecurity, getWss: () => wss });
-const ALLOW_LEGACY_TOKEN_QUERY = envEnabled(process.env.MULTICC_ALLOW_LEGACY_TOKEN_QUERY);
-const ALLOW_LEGACY_WS_TOKEN = envEnabled(process.env.MULTICC_ALLOW_LEGACY_WS_TOKEN);
-const ALLOW_LEGACY_WS_COOKIE = envEnabled(process.env.MULTICC_ALLOW_LEGACY_WS_COOKIE);
+const { allowLegacyTokenQuery, allowLegacyWsToken, allowLegacyWsCookie } = getNative().hostLegacyAuthFlags(process.env);
 
 const { httpParseCookies: parseCookies } = getNative();
 
@@ -360,7 +355,7 @@ const authRuntime = createAuthRuntime({
   getShuttingDown: () => authSecurity.shuttingDown(),
   authorizeScopedRequest: getNative().hostScopedRequestAuthorizer({ machines, getFleet: () => fleetSharingRuntime }),
   authorizeProviderRelayRequestAsync: input => providerRelayShares.authorize(input),
-  allowLegacyTokenQuery: ALLOW_LEGACY_TOKEN_QUERY,
+  allowLegacyTokenQuery,
 });
 authRuntime.mountRoutes(app);
 // 借道模型与配额公开入口由 Rust 前门接管；Node 装配授权、目录与额度宿主事实。
@@ -456,16 +451,11 @@ const { commands: cliCommands, registry: cliAdapterRegistry } = createCliAdapter
 });
 const CLAUDE_CMD = cliCommands.claude;
 
-function cliCommandAvailable(command) {
-  return require('./src/native/binding').cliCommands.isCommandAvailable(command, { isWindows });
-}
-
 // Re-resolve when the environment moved: a just-installed CLI must show up.
-const commandsForAvailability = require('./src/native/binding').cliCommands.createCommandResolver({ isWindows, seed: cliCommands });
-function cliAvailabilitySummary() {
-  return getNative().cliAvailabilitySummary(CLIENT_CHAT_CLIS, commandsForAvailability(),
-    bundledClaudeCodeBinary, providers, cliCommandAvailable);
-}
+const cliAvailabilitySummary = getNative().hostCliAvailability({
+  cliCommands: nativeBinding.cliCommands, isWindows, seed: cliCommands,
+  clis: CLIENT_CHAT_CLIS, bundledClaudeCodeBinary, providers,
+});
 
 function providerFor(session) {
   return cliAdapterRegistry.get(session?.cli);
@@ -477,14 +467,6 @@ const {
   applyMaxClientSize, tmuxKillSession, tmuxCaptureSnapshot, tmuxPaneTty, tmuxPaneActivity,
   tmuxWriteInput, startOutputCapture, stopOutputCapture,
 } = require('./src/native/binding').tmux;
-
-// Recover existing tmux sessions on startup (survives server restart)
-async function recoverTmuxSessions() {
-  return getNative().recoverTmuxSessions({
-    list: tmuxListSessions, prefix: TMUX_PREFIX, sessions, persistedSessions, invalidSessions,
-    createSession, logger: console,
-  });
-}
 
 // ── git worktree helpers ──
 // Every session runs in an isolated git worktree under <dir>/.multicc-worktrees/<sessionId>
@@ -661,15 +643,7 @@ const directoryModule = createDirectoryModule({
     destroyCascade: destroySessionCascade,
   },
   events: { append: appendEvent },
-  fsPort: {
-    homedir: () => os.homedir(),
-    exists: (p) => fs.existsSync(p),
-    isDirectory: (p) => { try { return fs.statSync(p).isDirectory(); } catch (_) { return false; } },
-    mkdirp: (p) => { fs.mkdirSync(p, { recursive: true }); }, sampleRoot: () => MULTICC_PATHS.sampleWorkspacesDir,
-    readDirents: (p) => fs.readdirSync(p, { withFileTypes: true })
-      .map(e => ({ name: e.name, isDirectory: e.isDirectory(), isSymbolicLink: e.isSymbolicLink() })),
-    writeFileExclusive: (p, content) => { try { fs.writeFileSync(p, content, { flag: 'wx' }); return true; } catch (e) { if (e.code === 'EEXIST') return false; throw e; } },
-  },
+  fsPort: getNative().hostDirectoryFsPort({ fs, homedir: os.homedir, sampleRoot: () => MULTICC_PATHS.sampleWorkspacesDir }),
   helpers: { resolveCwd, isHomeOrAbove, realPathOf, friendlyDirReason, dirReasonFix },
   // The native owner snapshots both live tables and writes the journal + both
   // files itself; boot replay finishes a torn delete rather than leaving the
@@ -682,8 +656,9 @@ const directoryModule = createDirectoryModule({
 function saveDirectories() { directoryModule.repo.save(); }
 getNative().hostSaveSchemaMigration({ state: _state, saveDirectories, persistence: sessionPersistence, directories, records: persistedSessions, console });
 
-const workspaceStartupProgress = process.env.MULTICC_WORKSPACE_STARTUP_PROGRESS === '1'
-  ? progress => console.log('[multicc-workspace-startup] ' + JSON.stringify(progress)) : undefined;
+const workspaceStartupProgress = getNative().hostWorkspaceStartupProgress({
+  enabled: process.env.MULTICC_WORKSPACE_STARTUP_PROGRESS, console,
+});
 const initWorktrees = () => initializeSessionWorktrees({ records: persistedSessions, directories, invalidSessions,
   realPathOf, isHomeOrAbove, ensureDirGitReady, addWorktree: gitWorktreeAdd, existsSync: fs.existsSync,
   tmuxHasSession, tmuxKillSession, saveDirectories, saveSessions: savePersistedSessionsBestEffort,
@@ -1450,9 +1425,6 @@ const {
   maybeSchedulePeriodicMemoryReview,
   trackPendingDistill: _trackPendingMemoryDistill,
 } = memoryRuntime;
-function dispatchTargetBusy(sid, item = null) {
-  return dispatchTargetBusyReasons(sid, item).length > 0;
-}
 const taskBoardRuntime = createTaskBoardRuntime({
   ...require('./src/native/binding').taskLifecycleHost.createTaskLifecycleHost({ records: persistedSessions, getBoard: () => taskBoardRuntime.getBoard(), getShell: () => taskShellHost, getHistory: id => loadChatHistory(id), getState: id => chatSessions.get(id), getRunState: id => sessionWorkHost.getRunState(id), isSessionBusy: sid => dispatchTargetBusy(sid), dropHistoryMessages: (id, ids, options) => chatHistoryRuntime.dropMessages(id, ids, options), canDeleteHistory: id => chatHistoryRuntime.deletionVerdict(id), deleteHistory: id => chatHistoryRuntime.removeSession(id), destroySession: destroySessionCascade, directories, persist: () => savePersistedSessionsBestEffort('task-delete'), mutate: (source, fn) => sessionPersistence.mutate(source, fn),
     // Late-bound: taskStates is composed below; deletion only runs at runtime.
@@ -2073,10 +2045,7 @@ const heldTurnInjection = require('./src/native/binding').heldTurnInjection.crea
   log: message => console.log('[multicc/held-turn]', message),
 });
 
-const notifyRemoteEvent = event => {
-  if (!event?.masterMachineId) return;
-  gatewayChild.notifyCrossMachineEvent(event, PORT).catch(() => {});
-};
+const notifyRemoteEvent = getNative().hostRemoteEventNotifier({ gateway: gatewayChild, getPort: () => PORT });
 
 orchestrationRuntime = createOrchestrationRuntime({
   file: MULTICC_PATHS.orchestrationFile, databaseFile: MULTICC_PATHS.orchestrationDbFile,
@@ -2212,8 +2181,8 @@ mountWsConnectionRouter(wss, { machines, wsHost,
   handleChatWs: (ws, req, urlObj) => chatTurnEngine.handleChatWs(ws, req, urlObj),
   getShuttingDown: () => authSecurity.shuttingDown(),
   getAccessToken: () => authSecurity.accessToken(),
-  allowLegacyWsCookie: ALLOW_LEGACY_WS_COOKIE,
-  allowLegacyWsToken: ALLOW_LEGACY_WS_TOKEN,
+  allowLegacyWsCookie,
+  allowLegacyWsToken,
   fs,
   path,
   os,
@@ -2261,11 +2230,14 @@ require('./src/native/binding').signalPorts.eventsHost.createEventsRuntime({
 const teardownTriggers = triggerRuntime.teardownSession;
 
 const startupRepoReady = getNative().hostStartupRepositories({
-  console, migrateProviderProtocols: providers.migrateLegacyProviderProtocols, initWorktrees, recoverTmuxSessions,
+  console, migrateProviderProtocols: providers.migrateLegacyProviderProtocols, initWorktrees,
   reconcileWorkspaces: () => sessionHibernationRuntime.reconcileStartup(workspaceStartupProgress),
   ensureFirstDirectory: () => getNative().ensureFirstRunDirectory(_state, directories, directoryModule, MULTICC_PATHS, logger),
   migrateCommander: () => commanderStartup.migrate(directories, taskShellHost, logger),
   commanderFailure: error => commanderStartup.fail(directories, logger, error),
+  recoverTmuxSessions: getNative().hostTmuxRecovery({
+    list: tmuxListSessions, prefix: TMUX_PREFIX, sessions, persistedSessions, invalidSessions, createSession, logger: console,
+  }),
 });
 
 // Scheduled tasks (定时任务): every rule owns one fixed Air task and enters it through the
