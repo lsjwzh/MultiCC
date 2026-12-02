@@ -314,11 +314,9 @@ pub(super) fn execute<'a>(f: L<'a>, args: L<'a>, begin: bool) -> Result<L<'a>> {
     let is_smart = routing_cfg.truthy()?
         && (routing_cfg.get(c"provider")?.is_string("smart")?
             || routing_cfg.get(c"tiering")?.is_string("intelligence")?);
-    let has_external_jev = routing_cfg.truthy()?
-        && (!is_smart
-            || routing_cfg.get(c"gateway")?.truthy()?
-            || routing_cfg.get(c"endpoint")?.truthy()?);
-    let decision = if has_external_jev && !background {
+    let wants_verdict = routing_cfg.truthy()?
+        && (!is_smart || !routing_cfg.get(c"evaluator")?.is_string("local")?);
+    let decision = if wants_verdict && !background {
         let r = f.get(c"routing")?;
         let verdict = call(
             r,
@@ -334,18 +332,28 @@ pub(super) fn execute<'a>(f: L<'a>, args: L<'a>, begin: bool) -> Result<L<'a>> {
                 ],
             )?],
         )?;
-        call(
-            r,
-            c"resolveTier",
-            &[fields(
-                f,
-                &[
-                    ("selection", selection),
-                    ("verdict", verdict),
-                    ("tiers", or(tiers, undef(f)?)?),
-                ],
-            )?],
-        )?
+        // Aux 语义判定 verdict 直接透传给 Rust smart_routing（避免走旧 Jev resolveTier 契约）
+        if is_smart && verdict.truthy()? && verdict.optional(c"source")?.is_string("aux")? {
+            verdict
+        } else if is_smart
+            && !routing_cfg.get(c"gateway")?.truthy()?
+            && !routing_cfg.get(c"endpoint")?.truthy()?
+        {
+            null(f)?
+        } else {
+            call(
+                r,
+                c"resolveTier",
+                &[fields(
+                    f,
+                    &[
+                        ("selection", selection),
+                        ("verdict", verdict),
+                        ("tiers", or(tiers, undef(f)?)?),
+                    ],
+                )?],
+            )?
+        }
     } else {
         null(f)?
     };

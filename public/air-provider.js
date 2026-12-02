@@ -906,16 +906,17 @@
 
     const grid = make('div', null, 'air-global-auto-grid');
 
-    const strategyLabel = make('label');
-    strategyLabel.append(make('span', '切换模式'));
-    const strategySelect = make('select');
-    strategySelect.id = 'air-global-auto-strategy';
-    const optSmart = make('option', '智能切换（智能水平表 + 任务难度 + 额度）');
-    optSmart.value = 'smart';
-    const optSeq = make('option', '顺序切换（按顺序依次回退 · 预留）');
-    optSeq.value = 'sequential';
-    strategySelect.append(optSmart, optSeq);
-    strategyLabel.append(strategySelect);
+    const evalLabel = make('label');
+    evalLabel.append(make('span', '任务判定引擎'));
+    const evalSelect = make('select');
+    evalSelect.id = 'air-global-auto-evaluator';
+    for (const [val, label] of [
+      ['aux', 'Aux 辅助模型（默认，失败自动回退本地多语言规则）'],
+      ['local', '仅本地多语言规则（零延迟，不调用 Aux）'],
+    ]) {
+      const opt = make('option', label); opt.value = val; evalSelect.append(opt);
+    }
+    evalLabel.append(evalSelect);
 
     const prefLabel = make('label');
     prefLabel.append(make('span', '智能偏好'));
@@ -939,6 +940,21 @@
     scopeSelect.append(scAll, scPreset);
     scopeLabel.append(scopeSelect);
 
+    const reevalLabel = make('label');
+    reevalLabel.append(make('span', '任务中重评间隔（保护缓存）'));
+    const reevalSelect = make('select');
+    reevalSelect.id = 'air-global-auto-reeval';
+    for (const [ms, label] of [
+      [24 * 60 * 60 * 1000, '24 小时无活动后重评（默认）'],
+      [12 * 60 * 60 * 1000, '12 小时后重评'],
+      [6 * 60 * 60 * 1000, '6 小时后重评'],
+      [60 * 60 * 1000, '1 小时后重评'],
+      [0, '每轮都重新智能评估'],
+    ]) {
+      const opt = make('option', label); opt.value = String(ms); reevalSelect.append(opt);
+    }
+    reevalLabel.append(reevalSelect);
+
     const presetLabel = make('label');
     presetLabel.id = 'air-global-auto-preset-wrap';
     presetLabel.hidden = true;
@@ -949,7 +965,7 @@
 
     scopeSelect.onchange = () => { presetLabel.hidden = scopeSelect.value !== 'preset'; };
 
-    grid.append(strategyLabel, prefLabel, scopeLabel, presetLabel);
+    grid.append(evalLabel, prefLabel, reevalLabel, scopeLabel, presetLabel);
 
     const flags = make('div', null, 'air-global-auto-flags');
     const makeFlag = (id, text, checked) => {
@@ -968,7 +984,7 @@
     const actions = make('div', null, 'air-global-auto-actions');
     const saveBtn = button('保存全局自动策略', saveGlobalAuto, 'primary');
     saveBtn.id = 'air-global-auto-save';
-    const syncBtn = button('同步 GitHub 智能水平表', syncIntelligenceCatalog);
+    const syncBtn = button('同步 GitHub 智能表与规则', syncIntelligenceCatalog);
     syncBtn.id = 'air-global-auto-sync';
     const meta = make('span', '智能水平表：读取中…', 'air-global-auto-meta');
     meta.id = 'air-global-auto-meta';
@@ -985,12 +1001,21 @@
     previewOut.id = 'air-global-auto-preview-out';
     previewRow.append(previewInput, previewBtn, previewOut);
 
-    body.append(enableRow, grid, flags, actions, previewRow);
+    const healthBar = make('div', null, 'air-global-auto-actions');
+    healthBar.id = 'air-global-auto-health-bar';
+    healthBar.hidden = true;
+    const healthText = make('span', '', 'air-global-auto-meta');
+    healthText.id = 'air-global-auto-health-text';
+    const healthClearBtn = button('清除异常冷却', clearRouteHealth);
+    healthClearBtn.id = 'air-global-auto-health-clear';
+    healthBar.append(healthText, healthClearBtn);
+
+    body.append(enableRow, grid, flags, actions, healthBar, previewRow);
     section.append(head, body);
     return section;
   }
 
-  function paintIntelligenceMeta(info, effectiveCount) {
+  function paintIntelligenceMeta(info, effectiveCount, rulesInfo, auxStatus) {
     const node = el('air-global-auto-meta');
     if (!node) return;
     if (!info || info.ok === false) {
@@ -1000,8 +1025,18 @@
       return;
     }
     const sourceName = info.source === 'github' ? 'GitHub' : info.source === 'cache' ? '本地缓存' : '内置快照';
+    const rules = rulesInfo || info.taskEvalRules;
+    const rulesPart = rules && rules.revision
+      ? ` · 多语言规则 rev.${rules.revision}（${(rules.languages || []).length} 语种）`
+      : '';
+    const aux = auxStatus || info.auxStatus;
+    const auxPart = aux
+      ? (aux.configured
+        ? ` · Aux 已就绪${aux.model ? `（${aux.model}）` : ''}`
+        : ' · Aux 未配置（将自动由本地规则兜底）')
+      : '';
     const poolPart = typeof effectiveCount === 'number' ? ` · 当前可用候选 ${effectiveCount} 条` : '';
-    node.textContent = `智能水平表 rev.${info.revision || 1}（${info.modelCount || 0} 个模型 · ${sourceName}）${poolPart}`;
+    node.textContent = `智能水平表 rev.${info.revision || 1}（${info.modelCount || 0} 个模型 · ${sourceName}）${rulesPart}${auxPart}${poolPart}`;
   }
 
   function paintGlobalAuto(payload) {
@@ -1011,8 +1046,9 @@
     const setChecked = (id, v) => { const n = el(id); if (n) n.checked = !!v; };
     const setVal = (id, v) => { const n = el(id); if (n) n.value = v; };
     setChecked('air-global-auto-enabled', cfg.enabled);
-    setVal('air-global-auto-strategy', cfg.strategy || 'smart');
+    setVal('air-global-auto-evaluator', cfg.smart?.evaluator === 'local' ? 'local' : 'aux');
     setVal('air-global-auto-preference', cfg.smart?.preference || 'balanced');
+    setVal('air-global-auto-reeval', String(cfg.smart?.reevalIntervalMs ?? (24 * 60 * 60 * 1000)));
     setVal('air-global-auto-scope', cfg.scope || 'all_available');
     setChecked('air-global-auto-effort', cfg.smart?.allowAutoEffort !== false);
     setChecked('air-global-auto-cross-cli', cfg.allowCrossCli !== false);
@@ -1033,7 +1069,45 @@
       }
       presetSel.value = cfg.presetId || '';
     }
-    paintIntelligenceMeta(payload.intelligenceCatalog, payload.effectiveCandidates);
+    paintIntelligenceMeta(payload.intelligenceCatalog, payload.effectiveCandidates, payload.taskEvalRules, payload.auxStatus);
+    paintRouteHealth(payload.routeHealth);
+  }
+
+  function paintRouteHealth(health) {
+    const bar = el('air-global-auto-health-bar');
+    const text = el('air-global-auto-health-text');
+    const clearBtn = el('air-global-auto-health-clear');
+    if (!bar || !text) return;
+    const active = Array.isArray(health?.active) ? health.active : [];
+    const recovered = Array.isArray(health?.recentlyRecovered) ? health.recentlyRecovered : [];
+    if (!active.length && !recovered.length) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const parts = [];
+    if (active.length) {
+      parts.push(`当前 ${active.length} 条线路短暂避让：${active.slice(0, 3).map(item => item.contextNote || `${item.providerName || item.providerId} ${item.faultLabel}`).join('；')}`);
+    }
+    if (recovered.length) {
+      parts.push(`近期已自动恢复：${recovered.slice(0, 2).map(item => item.contextNote || `${item.providerName || item.providerId} 已恢复`).join('；')}`);
+    }
+    text.textContent = parts.join(' · ');
+    if (clearBtn) clearBtn.hidden = active.length === 0;
+  }
+
+  async function clearRouteHealth() {
+    const btn = el('air-global-auto-health-clear');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await context.api('/api/route-health/clear', {}, 'POST');
+      paintRouteHealth(res);
+      context.notice('已清除线路异常冷却状态');
+    } catch (error) {
+      context.notice(error.message || '清除失败');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function readGlobalAutoForm() {
@@ -1041,16 +1115,19 @@
     return {
       version: 1,
       enabled: !!el('air-global-auto-enabled')?.checked,
-      strategy: el('air-global-auto-strategy')?.value || 'smart',
+      strategy: 'smart',
       scope,
       presetId: scope === 'preset' ? (el('air-global-auto-preset')?.value || null) : null,
       allowCrossCli: el('air-global-auto-cross-cli')?.checked !== false,
       allowCrossTrust: !!el('air-global-auto-cross-trust')?.checked,
       smart: {
+        evaluator: el('air-global-auto-evaluator')?.value === 'local' ? 'local' : 'aux',
+        auxTimeoutMs: globalAutoState?.smart?.auxTimeoutMs || 2500,
         preference: el('air-global-auto-preference')?.value || 'balanced',
         allowAutoEffort: el('air-global-auto-effort')?.checked !== false,
         preferMaxQuota: true,
         sticky: true,
+        reevalIntervalMs: Math.max(0, Number(el('air-global-auto-reeval')?.value ?? (24 * 60 * 60 * 1000))),
       },
       sequential: globalAutoState?.sequential || { order: [], sticky: true, preferMaxQuota: true },
     };
@@ -1110,7 +1187,28 @@
         text: text || '帮我重构核心路由状态机并排查并发边界 case',
         config: readGlobalAutoForm(),
       }, 'POST');
-      if (out) out.textContent = res.reasonSummary || '试算完成';
+      if (out) {
+        const d = res.demand || {};
+        let prefix = '';
+        if (d.source === 'aux') {
+          const ms = Number.isFinite(Number(d.latencyMs)) ? ` · ${Math.round(Number(d.latencyMs))}ms` : '';
+          const why = d.reason ? `（${d.reason}）` : '';
+          prefix = `【Aux 语义判定${ms}${why}】`;
+        } else if (d.source === 'local_fallback') {
+          const reasonMap = {
+            aux_unconfigured: 'Aux 未配置',
+            aux_timeout: 'Aux 超时',
+            aux_provider_unavailable: 'Aux Provider 不可用',
+            aux_request_failed: 'Aux 调用失败',
+          };
+          const why = reasonMap[d.fallbackReason] || d.fallbackReason || 'Aux 不可用';
+          prefix = `【本地规则兜底 · ${why}】`;
+        } else {
+          prefix = '【本地多语言规则】';
+        }
+        out.textContent = `${prefix}${res.reasonSummary || '试算完成'}`;
+      }
+      if (res.routeHealth) paintRouteHealth(res.routeHealth);
     } catch (error) {
       if (out) out.textContent = `试算失败：${error.message}`;
     } finally {

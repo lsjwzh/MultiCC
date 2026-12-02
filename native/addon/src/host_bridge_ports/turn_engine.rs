@@ -878,6 +878,7 @@ fn create_chat_turn_engine<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                         ("isCliAvailable", deps.get(c"isCliAvailable")?),
                         ("emit", emit),
                         ("hasLiveBackgroundTasks", has_bg_fn),
+                        ("getAuxQueue", deps.get(c"getAuxQueue")?),
                     ],
                 )?],
             )?

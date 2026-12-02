@@ -207,8 +207,10 @@ struct Preset {
     pick: String,
     tiering: String,
     smart_preference: String,
+    evaluator: String,
     allow_auto_effort: bool,
     prefer_max_quota: bool,
+    reeval_interval_ms: Option<i64>,
     max_attempts: i64,
     sticky: bool,
     recent: bool,
@@ -265,6 +267,15 @@ impl Preset {
             Some("quota_saver") => "quota_saver".to_owned(),
             _ => "balanced".to_owned(),
         };
+        let evaluator = match object
+            .get("evaluator")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            Some("local") => "local".to_owned(),
+            Some("jev") => "jev".to_owned(),
+            _ => "aux".to_owned(),
+        };
         let allow_auto_effort = object
             .get("allowAutoEffort")
             .and_then(Value::as_bool)
@@ -273,6 +284,8 @@ impl Preset {
             .get("preferMaxQuota")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let reeval_interval_ms = int_like(object.get("reevalIntervalMs"))
+            .filter(|v| (0..=30 * 24 * 60 * 60 * 1000).contains(v));
         // A preset's attempt budget is its candidate count: the runtime keeps
         // switching until every enabled line has failed, so a stored 2..4 (or
         // any other legacy value) is ignored instead of being preserved.
@@ -313,8 +326,10 @@ impl Preset {
             pick,
             tiering,
             smart_preference,
+            evaluator,
             allow_auto_effort,
             prefer_max_quota,
+            reeval_interval_ms,
             max_attempts,
             sticky,
             recent,
@@ -337,11 +352,17 @@ impl Preset {
                 Value::String(self.smart_preference.clone()),
             );
         }
+        if self.evaluator != "aux" {
+            object.insert("evaluator".into(), Value::String(self.evaluator.clone()));
+        }
         if !self.allow_auto_effort {
             object.insert("allowAutoEffort".into(), Value::Bool(false));
         }
         if !self.prefer_max_quota {
             object.insert("preferMaxQuota".into(), Value::Bool(false));
+        }
+        if let Some(ms) = self.reeval_interval_ms {
+            object.insert("reevalIntervalMs".into(), json!(ms));
         }
         object.insert("maxAttempts".into(), json!(self.max_attempts));
         object.insert("sticky".into(), Value::Bool(self.sticky));

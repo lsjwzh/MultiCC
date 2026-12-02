@@ -9,30 +9,48 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 const MAX_LIST_ITEMS: usize = 64;
+pub const DEFAULT_REEVAL_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+const MAX_REEVAL_INTERVAL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+pub const DEFAULT_AUX_TIMEOUT_MS: u64 = 2_500;
+const MIN_AUX_TIMEOUT_MS: u64 = 500;
+const MAX_AUX_TIMEOUT_MS: u64 = 10_000;
 const ALLOWED_STRATEGIES: [&str; 2] = ["smart", "sequential"];
 const ALLOWED_SCOPES: [&str; 3] = ["all_available", "preset", "selected"];
 const ALLOWED_PREFERENCES: [&str; 3] = ["quality", "balanced", "quota_saver"];
+const ALLOWED_EVALUATORS: [&str; 2] = ["aux", "local"];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalSmartOptions {
     #[serde(default = "default_preference")]
     pub preference: String,
+    /// 智能任务评估来源：`aux`（默认，Aux 辅助模型优先、本地规则兜底）或 `local`（仅本地多语言规则）。
+    #[serde(default = "default_evaluator")]
+    pub evaluator: String,
+    /// Aux 语义判定超时上限（毫秒），默认 2500ms，超时立即回退本地规则。
+    #[serde(default = "default_aux_timeout_ms")]
+    pub aux_timeout_ms: u64,
     #[serde(default = "default_true")]
     pub allow_auto_effort: bool,
     #[serde(default = "default_true")]
     pub prefer_max_quota: bool,
     #[serde(default = "default_true")]
     pub sticky: bool,
+    /// 任务中重新触发智能判定的缓存保留间隔（毫秒），默认 24 小时；0 表示每轮重评。
+    #[serde(default = "default_reeval_interval_ms")]
+    pub reeval_interval_ms: u64,
 }
 
 impl Default for GlobalSmartOptions {
     fn default() -> Self {
         Self {
             preference: default_preference(),
+            evaluator: default_evaluator(),
+            aux_timeout_ms: DEFAULT_AUX_TIMEOUT_MS,
             allow_auto_effort: true,
             prefer_max_quota: true,
             sticky: true,
+            reeval_interval_ms: DEFAULT_REEVAL_INTERVAL_MS,
         }
     }
 }
@@ -120,6 +138,15 @@ fn default_scope() -> String {
 }
 fn default_preference() -> String {
     "balanced".to_string()
+}
+fn default_evaluator() -> String {
+    "aux".to_string()
+}
+fn default_aux_timeout_ms() -> u64 {
+    DEFAULT_AUX_TIMEOUT_MS
+}
+fn default_reeval_interval_ms() -> u64 {
+    DEFAULT_REEVAL_INTERVAL_MS
 }
 
 fn clean_list(raw: Option<&Value>, lowercase: bool) -> Vec<String> {
@@ -209,8 +236,46 @@ pub fn normalize(raw: &Value) -> Result<GlobalAutoConfig, String> {
     if !ALLOWED_PREFERENCES.contains(&preference.as_str()) {
         return Err(format!("不支持的智能偏好：{preference}"));
     }
+    let reeval_interval_ms = match smart_obj.and_then(|s| s.get("reevalIntervalMs")) {
+        None | Some(Value::Null) => DEFAULT_REEVAL_INTERVAL_MS,
+        Some(v) => {
+            let Some(ms) = v.as_u64() else {
+                return Err("smart.reevalIntervalMs 必须是非负整数（毫秒）".to_string());
+            };
+            if ms > MAX_REEVAL_INTERVAL_MS {
+                return Err("smart.reevalIntervalMs 不能超过 30 天".to_string());
+            }
+            ms
+        }
+    };
+    let evaluator = smart_obj
+        .and_then(|s| s.get("evaluator"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_evaluator);
+    if !ALLOWED_EVALUATORS.contains(&evaluator.as_str()) {
+        return Err(format!(
+            "不支持的智能判定来源：{evaluator}（仅支持 aux / local）"
+        ));
+    }
+    let aux_timeout_ms = match smart_obj.and_then(|s| s.get("auxTimeoutMs")) {
+        None | Some(Value::Null) => DEFAULT_AUX_TIMEOUT_MS,
+        Some(v) => {
+            let Some(ms) = v.as_u64() else {
+                return Err("smart.auxTimeoutMs 必须是正整数（毫秒）".to_string());
+            };
+            if !(MIN_AUX_TIMEOUT_MS..=MAX_AUX_TIMEOUT_MS).contains(&ms) {
+                return Err("smart.auxTimeoutMs 必须在 500 到 10000 毫秒之间".to_string());
+            }
+            ms
+        }
+    };
     let smart = GlobalSmartOptions {
         preference,
+        evaluator,
+        aux_timeout_ms,
         allow_auto_effort: smart_obj
             .and_then(|s| s.get("allowAutoEffort"))
             .and_then(Value::as_bool)
@@ -223,6 +288,7 @@ pub fn normalize(raw: &Value) -> Result<GlobalAutoConfig, String> {
             .and_then(|s| s.get("sticky"))
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        reeval_interval_ms,
     };
 
     let seq_obj = obj.get("sequential").and_then(Value::as_object);
@@ -442,8 +508,11 @@ pub fn build_selection(
             "version": 1,
             "provider": "smart",
             "tiering": "intelligence",
+            "evaluator": config.smart.evaluator,
+            "auxTimeoutMs": config.smart.aux_timeout_ms,
             "preference": config.smart.preference,
             "allowAutoEffort": config.smart.allow_auto_effort,
+            "reevalIntervalMs": config.smart.reeval_interval_ms,
             "onUnknown": "strong",
             "tiers": [],
             "escalation": {}

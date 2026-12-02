@@ -971,7 +971,7 @@ async fn prepare_turn(
     };
     let provider = match runner {
         TurnRunner::Claude(_) => {
-            provider::Provider::load(&app.data_root, &state.stored.record).await
+            provider::Provider::load(&app.data_root, &app.home_dir, &state.stored.record).await
         }
         TurnRunner::Codex(_) => {
             provider::Provider::load_codex(&app.data_root, &app.home_dir, &state.stored.record)

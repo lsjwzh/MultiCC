@@ -87,6 +87,207 @@ fn routing<'a>(s: L<'a>, session: L<'a>, providers: L<'a>) -> Result<L<'a>> {
         ],
     )
 }
+fn aux_fallback<'a>(s: L<'a>, code: &str, latency_ms: f64) -> Result<L<'a>> {
+    fields(
+        s,
+        &[
+            ("ok", flag(s, false)?),
+            ("source", text(s, "aux")?),
+            ("code", text(s, code)?),
+            ("latencyMs", num(s, latency_ms)?),
+        ],
+    )?
+    .freeze()
+}
+
+fn prepare_aux<'a>(
+    s: L<'a>,
+    sid: L<'a>,
+    hash: L<'a>,
+    message: L<'a>,
+    config: L<'a>,
+    inflight: L<'a>,
+    health_notes: L<'a>,
+) -> Result<L<'a>> {
+    let built = parse(native(
+        s.get(c"api")?,
+        c"smartRoutingBuildAuxPrompt",
+        &[fields(
+            s,
+            &[
+                ("text", message),
+                ("routeHealthNotes", nullable(health_notes)?),
+            ],
+        )?],
+    )?)?;
+    if built.get(c"shortCircuit")?.truthy()? {
+        return null(s);
+    }
+    let started = s.get(c"now")?.call_plain(&[])?.explicit_number()?;
+    let frame = fields(
+        s,
+        &[
+            ("state", s),
+            ("sessionId", sid),
+            ("hash", hash),
+            ("started", num(s, started)?),
+            ("timer", null(s)?),
+        ],
+    )?;
+    let getter = s.get(c"getAuxQueue")?;
+    let queue = if callable(getter)? {
+        s.catch(|| getter.call_plain(&[]))?.unwrap_or(null(s)?)
+    } else {
+        null(s)?
+    };
+    if !queue.truthy()? || !callable(queue.optional(c"enqueue")?)? {
+        let verdict = aux_fallback(s, "aux_unconfigured", 0.0)?;
+        remember(frame, verdict)?;
+        let promise_ctor = s.global()?.get(c"Promise")?;
+        return call(promise_ctor, c"resolve", &[verdict]);
+    }
+    let timeout_ms = config
+        .optional(c"auxTimeoutMs")?
+        .number()
+        .ok()
+        .filter(|n| n.is_finite() && *n >= 500.0 && *n <= 10_000.0)
+        .unwrap_or(2500.0);
+    let request = fields(
+        s,
+        &[
+            ("type", text(s, "smart_route_eval")?),
+            ("systemPrompt", built.get(c"systemPrompt")?),
+            ("prompt", built.get(c"prompt")?),
+            (
+                "meta",
+                fields(
+                    s,
+                    &[
+                        ("timeout", num(s, timeout_ms)?),
+                        ("maxTokens", num(s, 256.0)?),
+                        ("interactive", flag(s, true)?),
+                        ("sessionId", sid),
+                    ],
+                )?,
+            ),
+        ],
+    )?;
+    let work = call(queue, c"enqueue", &[request])?;
+    let timeout_frame = fields(
+        s,
+        &[("frame", frame), ("delay", num(s, timeout_ms + 150.0)?)],
+    )?;
+    let timeout_promise = s.global()?.get(c"Promise")?.construct(&[function(
+        timeout_frame,
+        "auxTimeout",
+        1,
+        1,
+        |tf, a| {
+            let resolve = a[0];
+            let on_timeout = function(resolve, "fire", 0, 0, |res, _| {
+                res.call_plain(&[fields(res, &[("__auxTimeout", flag(res, true)?)])?])?;
+                undef(res)
+            })?;
+            let set_timeout = tf.global()?.get(c"setTimeout")?;
+            let timer = set_timeout.call_plain(&[on_timeout, tf.get(c"delay")?])?;
+            let unref = timer.optional(c"unref")?;
+            if callable(unref)? {
+                let _ = tf.catch(|| unref.call(timer, &[]));
+            }
+            tf.get(c"frame")?.set(c"timer", timer)?;
+            undef(tf)
+        },
+    )?])?;
+    let promise_ctor = s.global()?.get(c"Promise")?;
+    let pair = array(s)?;
+    call(pair, c"push", &[work, timeout_promise])?;
+    let raced = call(promise_ctor, c"race", &[pair])?;
+    let result = then(raced, frame, |f, a| {
+        let elapsed = (f
+            .get(c"state")?
+            .get(c"now")?
+            .call_plain(&[])?
+            .explicit_number()?
+            - f.get(c"started")?.explicit_number()?)
+        .max(0.0);
+        let ans = a[0];
+        if ans.truthy()? && ans.optional(c"__auxTimeout")?.truthy()? {
+            let verdict = aux_fallback(f, "aux_timeout", elapsed)?;
+            return remember(f, verdict);
+        }
+        if ans.truthy()? && ans.optional(c"cancelled")?.truthy()? {
+            let verdict = aux_fallback(f, "aux_cancelled", elapsed)?;
+            return remember(f, verdict);
+        }
+        let raw_text = if ans.kind()? == sys::ValueType::napi_string {
+            ans
+        } else if ans.truthy()? {
+            let t = ans.optional(c"text")?;
+            if t.truthy()? {
+                string(t)?
+            } else {
+                let r = ans.optional(c"result")?;
+                if r.truthy()? {
+                    string(r)?
+                } else {
+                    text(f, "")?
+                }
+            }
+        } else {
+            text(f, "")?
+        };
+        let parsed = parse(native(
+            f.get(c"state")?.get(c"api")?,
+            c"smartRoutingParseAuxVerdict",
+            &[raw_text, num(f, elapsed)?],
+        )?)?;
+        let verdict = parsed.freeze()?;
+        remember(f, verdict)
+    })?;
+    let result = recover(result, frame, |f, _| {
+        let elapsed = (f
+            .get(c"state")?
+            .get(c"now")?
+            .call_plain(&[])?
+            .explicit_number()?
+            - f.get(c"started")?.explicit_number()?)
+        .max(0.0);
+        let verdict = aux_fallback(f, "aux_request_failed", elapsed)?;
+        remember(f, verdict)
+    })?;
+    let promise = call(
+        result,
+        c"finally",
+        &[function(frame, "completeAux", 0, 0, |f, _| {
+            let timer = f.get(c"timer")?;
+            if timer.truthy()? {
+                let clear = f.global()?.get(c"clearTimeout")?;
+                if callable(clear)? {
+                    let _ = f.catch(|| clear.call_plain(&[timer]));
+                }
+            }
+            let map = f.get(c"state")?.get(c"inflight")?;
+            let sid = f.get(c"sessionId")?;
+            let current = call(map, c"get", &[sid])?;
+            if current.truthy()? && current.get(c"promise")?.equals(f.get(c"promise")?)? {
+                call(map, c"delete", &[sid])?;
+            }
+            undef(f)
+        })?],
+    )?;
+    frame.set(c"promise", promise)?;
+    call(
+        inflight,
+        c"set",
+        &[sid, fields(s, &[("hash", hash), ("promise", promise)])?],
+    )?;
+    while inflight.get(c"size")?.number()? > s.get(c"store")?.get(c"maxEntries")?.number()? {
+        let first = call(call(inflight, c"keys", &[])?, c"next", &[])?.get(c"value")?;
+        call(inflight, c"delete", &[first])?;
+    }
+    Ok(promise)
+}
+
 fn prepare<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let o = default_object(a[0])?;
     let session = o.get(c"session")?;
@@ -138,6 +339,27 @@ fn prepare<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         return existing.get(c"promise");
     }
     let config = scope.get(c"routing")?;
+    let is_smart = config.get(c"provider")?.is_string("smart")?
+        || config.get(c"tiering")?.is_string("intelligence")?;
+    if is_smart {
+        let eval_val = config.get(c"evaluator")?;
+        if eval_val.is_string("local")? {
+            return null(s);
+        }
+        let has_gateway = config.get(c"gateway")?.truthy()? || config.get(c"endpoint")?.truthy()?;
+        let use_jev = eval_val.is_string("jev")? || (eval_val.nullish()? && has_gateway);
+        if !use_jev {
+            return prepare_aux(
+                s,
+                sid,
+                hash,
+                message,
+                config,
+                inflight,
+                o.optional(c"routeHealthNotes")?,
+            );
+        }
+    }
     let mut tiers = config.get(c"tiers")?;
     if config.get(c"tiering")?.is_string("price")? {
         let resolver = s.get(c"resolveLadder")?;
@@ -301,6 +523,7 @@ fn create<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
             ("now", now),
             ("logger", logger),
             ("jev", jev),
+            ("getAuxQueue", o.get(c"getAuxQueue")?),
             ("resolveLadder", o.get(c"resolveLadder")?),
             ("inflight", p.global()?.get(c"Map")?.construct(&[])?),
         ],

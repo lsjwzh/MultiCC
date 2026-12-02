@@ -79,6 +79,9 @@ const VAULT_NAME_PATTERN: &str = r"^[A-Za-z0-9_.-]{1,64}$";
 const DEFAULT_ROUTING_TIMEOUT_MS: i64 = 2_500;
 const MIN_ROUTING_TIMEOUT_MS: i64 = 250;
 const MAX_ROUTING_TIMEOUT_MS: i64 = 10_000;
+/// 智能切换默认重评间隔：24 小时（主要依据 Prompt Cache 保留周期，任务中默认锁定缓存，超期再重新智能判定）。
+pub const DEFAULT_SMART_REEVAL_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+const MAX_SMART_REEVAL_INTERVAL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const AUTO_CLIS: [&str; 15] = [
     "claude",
     "claude-exp",
@@ -101,6 +104,10 @@ const CLI_SWITCH_POLICIES: [&str; 2] = ["failover", "routing"];
 const ROUTING_TIERINGS: [&str; 3] = ["manual", "price", "intelligence"];
 const ROUTING_PROVIDERS: [&str; 2] = ["jev", "smart"];
 const ROUTING_PREFERENCES: [&str; 3] = ["quality", "balanced", "quota_saver"];
+const ROUTING_EVALUATORS: [&str; 3] = ["aux", "local", "jev"];
+pub const DEFAULT_SMART_AUX_TIMEOUT_MS: i64 = 2_500;
+const MIN_SMART_AUX_TIMEOUT_MS: i64 = 500;
+const MAX_SMART_AUX_TIMEOUT_MS: i64 = 10_000;
 
 // ── small JavaScript semantics ──────────────────────────────────────────────
 //
@@ -1006,6 +1013,20 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
             ));
         }
         let allow_auto_effort = !value_is(get(input, "allowAutoEffort"), &Value::Bool(false));
+        let reeval_interval_ms = match get(input, "reevalIntervalMs") {
+            None => DEFAULT_SMART_REEVAL_INTERVAL_MS as f64,
+            Some(value) if value.is_null() => DEFAULT_SMART_REEVAL_INTERVAL_MS as f64,
+            Some(value) => js_number(value),
+        };
+        if !is_safe_integer(reeval_interval_ms)
+            || reeval_interval_ms < 0.0
+            || reeval_interval_ms > MAX_SMART_REEVAL_INTERVAL_MS as f64
+        {
+            return RoutingOutcome::Failed(fail_with_code(
+                "routing.reevalIntervalMs must be between 0 and 30 days".to_string(),
+                "invalid_provider_routing",
+            ));
+        }
         let on_unknown = match get(input, "onUnknown") {
             None => "strong".to_string(),
             Some(value) if value.is_null() => "strong".to_string(),
@@ -1017,6 +1038,35 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
                 "invalid_provider_routing",
             ));
         }
+        let has_explicit_gateway =
+            get(input, "gateway").is_some_and(truthy) || get(input, "endpoint").is_some_and(truthy);
+        let evaluator = match get(input, "evaluator") {
+            None => if has_explicit_gateway { "jev" } else { "aux" }.to_string(),
+            Some(value) if value.is_null() || value_is_empty_string(Some(value)) => {
+                if has_explicit_gateway { "jev" } else { "aux" }.to_string()
+            }
+            Some(value) => js_trim(&js_string(value)).to_lowercase(),
+        };
+        if !ROUTING_EVALUATORS.contains(&evaluator.as_str()) {
+            return RoutingOutcome::Failed(fail_with_code(
+                "routing.evaluator must be aux, local or jev".to_string(),
+                "invalid_provider_routing",
+            ));
+        }
+        let aux_timeout_ms = match get(input, "auxTimeoutMs") {
+            None => DEFAULT_SMART_AUX_TIMEOUT_MS as f64,
+            Some(value) if value.is_null() => DEFAULT_SMART_AUX_TIMEOUT_MS as f64,
+            Some(value) => js_number(value),
+        };
+        if !is_safe_integer(aux_timeout_ms)
+            || aux_timeout_ms < MIN_SMART_AUX_TIMEOUT_MS as f64
+            || aux_timeout_ms > MAX_SMART_AUX_TIMEOUT_MS as f64
+        {
+            return RoutingOutcome::Failed(fail_with_code(
+                "routing.auxTimeoutMs must be between 500 and 10000 ms".to_string(),
+                "invalid_provider_routing",
+            ));
+        }
         let mut value = Map::new();
         value.insert("version".to_string(), json!(1));
         value.insert("provider".to_string(), Value::String("smart".to_string()));
@@ -1024,15 +1074,19 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
             "tiering".to_string(),
             Value::String("intelligence".to_string()),
         );
+        value.insert("evaluator".to_string(), Value::String(evaluator));
+        value.insert("auxTimeoutMs".to_string(), json!(aux_timeout_ms as i64));
         value.insert("preference".to_string(), Value::String(preference));
         value.insert(
             "allowAutoEffort".to_string(),
             Value::Bool(allow_auto_effort),
         );
+        value.insert(
+            "reevalIntervalMs".to_string(),
+            json!(reeval_interval_ms as i64),
+        );
         value.insert("onUnknown".to_string(), Value::String(on_unknown));
-        // 若用户额外配置了外部 Jev 网关作为 L2 语义增强，做合法校验并透传；未配置时完全本地零依赖运行。
-        let has_explicit_gateway =
-            get(input, "gateway").is_some_and(truthy) || get(input, "endpoint").is_some_and(truthy);
+        // 若用户额外配置了外部 Jev 网关作为语义增强，做合法校验并透传；默认走 Aux（失败本地规则兜底）。
         if has_explicit_gateway {
             let target = match validate_routing_target_value(facts, Some(input)) {
                 Ok(v) => v,

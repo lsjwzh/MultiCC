@@ -5,14 +5,21 @@
 //! 1. 零延迟本地任务评估（支持可选外部 L2 分类器融合，失败无缝回退）；
 //! 2. 时间加权额度健康度（区分 5h 快重置窗口 vs 7d 紧缺窗口、Agy 模型组桶、中转站余额与并发预留）；
 //! 3. 模型 + 推理强度联合打分（额度吃紧优先降强度/切宽裕账号，再降模型，带粘性防抖与跨 CLI 切换惩罚）。
-use crate::{auto_provider_policy, cli_capability, intelligence_catalog};
+use crate::{
+    auto_provider_policy, cli_capability, intelligence_catalog,
+    route_health::RouteHealthSignal,
+    task_eval_rules::{self, PhraseSet},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
 pub const DEFAULT_STICKY_HYSTERESIS: f64 = 7.0;
 pub const DEFAULT_CROSS_CLI_PENALTY: f64 = 14.0;
+pub const DEFAULT_SMART_EVALUATOR: &str = "aux";
+pub const DEFAULT_AUX_EVAL_TIMEOUT_MS: u64 = 2500;
 const MAX_EXPANDED_MODELS_PER_PROVIDER: usize = 8;
+const MAX_AUX_PROMPT_CHARS: usize = 2400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,9 +91,29 @@ impl SmartPreference {
 #[serde(rename_all = "camelCase")]
 pub struct ExternalVerdict {
     pub ok: bool,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub tier: Option<TaskTier>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub effort_hint: Option<String>,
+    #[serde(default)]
+    pub escalated_by_retry: Option<bool>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub latency_ms: Option<f64>,
+    #[serde(default)]
     pub tier_index: Option<usize>,
+    #[serde(default)]
     pub tier_count: Option<usize>,
+    #[serde(default)]
     pub complexity_score: Option<f64>,
+    #[serde(default)]
     pub confidence: Option<f64>,
 }
 
@@ -107,6 +134,9 @@ pub struct TaskEvalInput {
     pub turn_count: usize,
     #[serde(default)]
     pub external_verdict: Option<ExternalVerdict>,
+    /// 近期 CLI/Provider 异常分析与额度刷新恢复摘要，供 Aux 判定构建上下文使用。
+    #[serde(default)]
+    pub route_health_notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,160 +153,354 @@ pub struct TaskDemand {
     pub effort_hint: Option<String>,
     pub confidence: f64,
     pub source: String,
+    #[serde(default)]
+    pub detected_languages: Vec<String>,
+    #[serde(default)]
+    pub rules_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
 }
 
-fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| haystack.contains(needle))
+/// 仅对空文本或极短纯寒暄短路免调 Aux；正常语义请求均交由 Aux 辅助模型判断。
+pub fn should_short_circuit_aux(input: &TaskEvalInput) -> bool {
+    let trimmed = input.text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if input.has_images
+        || input.attachment_count > 0
+        || input.previous_failed
+        || input.context_tokens >= 4000
+        || trimmed.contains("```")
+    {
+        return false;
+    }
+    let char_count = trimmed.chars().count();
+    if char_count <= 6 {
+        let lower = trimmed.to_lowercase();
+        let trivial = [
+            "hi",
+            "hey",
+            "hello",
+            "ok",
+            "okay",
+            "yes",
+            "no",
+            "thx",
+            "thanks",
+            "ping",
+            "test",
+            "你好",
+            "您好",
+            "在吗",
+            "好的",
+            "收到",
+            "谢谢",
+            "嗯",
+            "哦",
+            "好",
+            "行",
+            "继续",
+            "はい",
+            "ありがとう",
+            "안녕",
+            "감사",
+            "merci",
+            "danke",
+            "hola",
+        ];
+        if trivial.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+    false
 }
 
-fn count_matches(haystack: &str, needles: &[&str]) -> usize {
-    needles
-        .iter()
-        .filter(|needle| haystack.contains(*needle))
-        .count()
-}
+/// 构造给 Aux 辅助模型使用的紧凑语义评估 `(system_prompt, user_prompt)`。
+pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
+    let system_prompt = concat!(
+        "你是 MultiCC 的任务难度与路由评估器。请根据用户消息的真实语义、技术深度与推理需求，",
+        "评估它适合什么智能档位的 AI 模型处理，并严格只返回一个单行 JSON 对象（不要输出 Markdown 代码块或任何解释）。\n",
+        "JSON 字段定义：\n",
+        "- tier: 必选，取值 simple | standard | complex | frontier\n",
+        "  * simple (0-39): 简短问答、翻译润色、概念解释、简单命令或轻度文本处理\n",
+        "  * standard (40-64): 常规代码编写、单文件功能修改、普通报错排查、常见文案\n",
+        "  * complex (65-84): 多模块重构、疑难 Bug 定位、算法/性能优化、复杂接口或脚本设计\n",
+        "  * frontier (85-100): 大规模系统架构、并发/分布式/安全核心设计、极难根因分析、极高可靠要求\n",
+        "- domain: 必选，取值 coding | architecture | debug | writing | quick | general\n",
+        "- complexity: 必选，0 到 100 的整数\n",
+        "- confidence: 必选，0.0 到 1.0 的小数\n",
+        "- effortHint: 可选，仅当用户明显要求深度思考(high)或快速简答(low)时填写 \"high\"|\"low\"，否则 null\n",
+        "- escalatedByRetry: 布尔值，若用户在纠错、指出上次不对或要求重做，填 true，否则 false\n",
+        "- reason: 不超过 20 个字的简短中文判定理由"
+    )
+    .to_string();
 
-/// 本地零延迟 + 可选外部 L2 融合的任务难度与领域评估。
-pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     let raw = input.text.trim();
-    let lower = raw.to_ascii_lowercase();
+    let chars: Vec<char> = raw.chars().collect();
+    let clipped = if chars.len() > MAX_AUX_PROMPT_CHARS {
+        let head: String = chars[..1600].iter().collect();
+        let tail: String = chars[chars.len() - 600..].iter().collect();
+        format!(
+            "{head}\n...[已省略中间 {} 字符]...\n{tail}",
+            chars.len() - 2200
+        )
+    } else {
+        raw.to_string()
+    };
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    if input.context_tokens > 0 {
+        meta_parts.push(format!("contextTokens={}", input.context_tokens));
+    }
+    if input.attachment_count > 0 {
+        meta_parts.push(format!("attachments={}", input.attachment_count));
+    }
+    if input.has_images {
+        meta_parts.push("hasImages=true".to_string());
+    }
+    if input.turn_count > 1 {
+        meta_parts.push(format!("turn={}", input.turn_count));
+    }
+    if input.previous_failed {
+        meta_parts.push("previousFailed=true".to_string());
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    if !meta_parts.is_empty() {
+        sections.push(format!("元信息：{}", meta_parts.join(", ")));
+    }
+    if !input.route_health_notes.is_empty() {
+        let joined = input
+            .route_health_notes
+            .iter()
+            .take(5)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("；");
+        if !joined.is_empty() {
+            sections.push(format!("当前线路运行/异常参考：{joined}"));
+        }
+    }
+    sections.push(format!("用户消息：\n{clipped}"));
+    let user_prompt = sections.join("\n");
+    (system_prompt, user_prompt)
+}
+
+fn extract_first_json_object(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let start = bytes.iter().position(|&b| b == b'{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, &b) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&trimmed[start..=start + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_tier_str(raw: &str) -> Option<TaskTier> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "simple" | "easy" | "low" | "trivial" | "quick" => Some(TaskTier::Simple),
+        "standard" | "normal" | "medium" | "moderate" => Some(TaskTier::Standard),
+        "complex" | "hard" | "high" | "advanced" => Some(TaskTier::Complex),
+        "frontier" | "expert" | "extreme" | "very_hard" | "max" => Some(TaskTier::Frontier),
+        _ => None,
+    }
+}
+
+fn normalize_domain_str(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "coding" | "code" | "dev" | "programming" => Some("coding".to_string()),
+        "architecture" | "arch" | "design" | "system" => Some("architecture".to_string()),
+        "debug" | "debugging" | "bug" | "troubleshoot" => Some("debug".to_string()),
+        "writing" | "write" | "docs" | "doc" | "translate" => Some("writing".to_string()),
+        "quick" | "chat" | "qa" | "simple" => Some("quick".to_string()),
+        "general" | "other" => Some("general".to_string()),
+        _ => None,
+    }
+}
+
+fn default_complexity_for_tier(tier: TaskTier) -> f64 {
+    match tier {
+        TaskTier::Simple => 24.0,
+        TaskTier::Standard => 52.0,
+        TaskTier::Complex => 74.0,
+        TaskTier::Frontier => 92.0,
+    }
+}
+
+/// 严格解析 Aux 辅助模型返回的语义评估 JSON，失败时返回错误码以便回退本地规则。
+pub fn parse_aux_eval_response(
+    raw: &str,
+    latency_ms: Option<f64>,
+) -> Result<ExternalVerdict, &'static str> {
+    let slice = extract_first_json_object(raw).ok_or("aux_parse_no_json")?;
+    let val: Value = serde_json::from_str(slice).map_err(|_| "aux_parse_invalid_json")?;
+    let obj = val.as_object().ok_or("aux_parse_not_object")?;
+
+    let tier = obj
+        .get("tier")
+        .and_then(Value::as_str)
+        .and_then(parse_tier_str);
+    let complexity_opt = obj
+        .get("complexity")
+        .or_else(|| obj.get("complexityScore"))
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .map(|n| {
+            if n <= 1.0 && n > 0.0 && obj.get("complexityScore").is_some() {
+                (n * 100.0).clamp(0.0, 100.0)
+            } else {
+                n.clamp(0.0, 100.0)
+            }
+        });
+    let resolved_tier = match (tier, complexity_opt) {
+        (Some(t), _) => t,
+        (None, Some(c)) => {
+            let th = &task_eval_rules::snapshot().scoring.tier_thresholds;
+            if c >= th.frontier {
+                TaskTier::Frontier
+            } else if c >= th.complex {
+                TaskTier::Complex
+            } else if c >= th.standard {
+                TaskTier::Standard
+            } else {
+                TaskTier::Simple
+            }
+        }
+        (None, None) => return Err("aux_parse_missing_tier"),
+    };
+    let complexity = complexity_opt.unwrap_or_else(|| default_complexity_for_tier(resolved_tier));
+    let domain = obj
+        .get("domain")
+        .and_then(Value::as_str)
+        .and_then(normalize_domain_str);
+    let confidence = obj
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite())
+        .map(|c| c.clamp(0.0, 1.0))
+        .unwrap_or(0.85);
+    let effort_hint = obj
+        .get("effortHint")
+        .or_else(|| obj.get("effort"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "low" | "medium" | "high"));
+    let escalated_by_retry = obj.get("escalatedByRetry").and_then(Value::as_bool);
+    let reason = obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(120).collect::<String>());
+    let tier_index = match resolved_tier {
+        TaskTier::Simple => 0,
+        TaskTier::Standard => 1,
+        TaskTier::Complex => 2,
+        TaskTier::Frontier => 3,
+    };
+
+    Ok(ExternalVerdict {
+        ok: true,
+        source: Some("aux".to_string()),
+        tier: Some(resolved_tier),
+        domain,
+        effort_hint,
+        escalated_by_retry,
+        reason,
+        code: Some("aux_semantic".to_string()),
+        latency_ms,
+        tier_index: Some(tier_index),
+        tier_count: Some(4),
+        complexity_score: Some(complexity),
+        confidence: Some(confidence),
+    })
+}
+
+/// 构造一条 Aux 降级标记，供 `evaluate_task` 无缝回退到本地多语言规则并保留降级原因。
+pub fn aux_fallback_verdict(code: impl Into<String>, latency_ms: Option<f64>) -> ExternalVerdict {
+    ExternalVerdict {
+        ok: false,
+        source: Some("aux".to_string()),
+        code: Some(code.into()),
+        latency_ms,
+        ..Default::default()
+    }
+}
+
+fn contains_any_owned(haystack: &str, sets: &[&[String]]) -> bool {
+    sets.iter()
+        .any(|list| list.iter().any(|needle| haystack.contains(needle.as_str())))
+}
+
+fn count_matches_owned(haystack: &str, sets: &[&[String]]) -> usize {
+    sets.iter()
+        .map(|list| {
+            list.iter()
+                .filter(|needle| haystack.contains(needle.as_str()))
+                .count()
+        })
+        .sum()
+}
+
+/// 本地零延迟（多语言、GitHub 托管规则表）+ 可选外部 L2 融合的任务难度与领域评估。
+#[allow(clippy::unnecessary_lazy_evaluations)]
+pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
+    let rules = task_eval_rules::snapshot();
+    let scoring = &rules.scoring;
+    let raw = input.text.trim();
+    // 使用 Unicode lowercase 以正确匹配西/法/德等带变音符号语言
+    let lower = raw.to_lowercase();
     let char_count = raw.chars().count();
     let line_count = raw.lines().count();
     let code_blocks = raw.matches("```").count() / 2;
 
-    // 领域识别
-    let arch_hits = count_matches(
-        &lower,
-        &[
-            "架构",
-            "系统设计",
-            "方案设计",
-            "设计方案",
-            "状态机",
-            "分布式",
-            "协议设计",
-            "边界case",
-            "边界 case",
-            "迁移方案",
-            "重构整个",
-            "全链路",
-            "并发控制",
-            "architecture",
-            "system design",
-            "state machine",
-            "distributed",
-            "rfc",
-            "schema design",
-            "migration plan",
-            "edge case",
-        ],
-    );
-    let debug_hits = count_matches(
-        &lower,
-        &[
-            "报错",
-            "崩溃",
-            "死锁",
-            "竞态",
-            "内存泄漏",
-            "排查",
-            "根因",
-            "调试",
-            "闪退",
-            "堆栈",
-            "异常",
-            "panic",
-            "segfault",
-            "deadlock",
-            "race condition",
-            "oom",
-            "memory leak",
-            "stack trace",
-            "traceback",
-            "typeerror",
-            "referenceerror",
-            "nullpointer",
-            "debug",
-            "root cause",
-            "bug",
-        ],
-    );
-    let coding_hits = count_matches(
-        &lower,
-        &[
-            "实现",
-            "重构",
-            "优化",
-            "编写",
-            "代码",
-            "函数",
-            "接口",
-            "单测",
-            "测试",
-            "脚本",
-            "数据库",
-            "sql",
-            "rust",
-            "typescript",
-            "python",
-            "flutter",
-            "react",
-            "api",
-            "implement",
-            "refactor",
-            "optimize",
-            "function",
-            "endpoint",
-            "unit test",
-            "patch",
-            "diff",
-            "module",
-            "crate",
-        ],
-    );
-    let quick_hits = count_matches(
-        &lower,
-        &[
-            "翻译",
-            "润色",
-            "格式化",
-            "拼写",
-            "重命名",
-            "一句话",
-            "简短",
-            "解释一下",
-            "啥意思",
-            "translate",
-            "typo",
-            "format",
-            "rename",
-            "summarize briefly",
-            "tl;dr",
-            "hello",
-            "hi",
-            "你好",
-            "在吗",
-            "测试一下",
-        ],
-    );
-    let writing_hits = count_matches(
-        &lower,
-        &[
-            "文档",
-            "周报",
-            "邮件",
-            "文章",
-            "公告",
-            "readme",
-            "changelog",
-            "prd",
-            "报告",
-            "documentation",
-            "blog",
-            "email",
-            "report",
-        ],
-    );
+    let detected = task_eval_rules::detect_languages(raw);
+    let mut active_sets: Vec<&PhraseSet> = Vec::with_capacity(detected.len() + 1);
+    active_sets.push(&rules.common);
+    for lang in &detected {
+        if let Some(set) = rules.languages.get(*lang) {
+            active_sets.push(set);
+        }
+    }
+
+    let collect = |pick: fn(&PhraseSet) -> &[String]| -> Vec<&[String]> {
+        active_sets.iter().map(|set| pick(set)).collect()
+    };
+
+    let arch_hits = count_matches_owned(&lower, &collect(|s| &s.architecture));
+    let debug_hits = count_matches_owned(&lower, &collect(|s| &s.debug));
+    let coding_hits = count_matches_owned(&lower, &collect(|s| &s.coding));
+    let quick_hits = count_matches_owned(&lower, &collect(|s| &s.quick));
+    let writing_hits = count_matches_owned(&lower, &collect(|s| &s.writing));
 
     let domain = if arch_hits > 0 {
         "architecture"
@@ -293,7 +517,7 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     };
 
     // 复杂度打分（0..=100）
-    let mut score: f64 = 42.0;
+    let mut score: f64 = scoring.base_score;
 
     // 长度与结构
     if char_count <= 24 && code_blocks == 0 && input.attachment_count == 0 {
@@ -333,115 +557,41 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     score += (coding_hits.min(3) as f64) * 5.0;
 
     // 高难度短句底线保护（避免短句承载高难任务被误判）
-    let frontier_signal = contains_any(
-        &lower,
-        &[
-            "从零设计",
-            "完整架构",
-            "底层内核",
-            "安全审计",
-            "并发死锁",
-            "形式化",
-            "全链路重构",
-            "security audit",
-            "formal proof",
-            "kernel",
-            "compiler",
-        ],
-    );
-    let complex_signal = arch_hits > 0
-        || contains_any(
-            &lower,
-            &[
-                "重构",
-                "根因",
-                "性能优化",
-                "跨模块",
-                "边界",
-                "竞态",
-                "内存泄漏",
-                "排查",
-                "refactor",
-                "root cause",
-                "race condition",
-                "memory leak",
-                "multi-file",
-                "migrate",
-                "redesign",
-            ],
-        );
+    let frontier_signal = contains_any_owned(&lower, &collect(|s| &s.frontier_signals));
+    let complex_signal =
+        arch_hits > 0 || contains_any_owned(&lower, &collect(|s| &s.complex_signals));
 
     if frontier_signal {
-        score = score.max(88.0);
+        score = score.max(scoring.frontier_min_score);
     } else if complex_signal {
-        score = score.max(72.0);
+        score = score.max(scoring.complex_min_score);
     } else if quick_hits > 0
         && coding_hits == 0
         && debug_hits == 0
         && code_blocks == 0
         && char_count < 160
     {
-        score = score.min(34.0);
+        score = score.min(scoring.quick_max_score);
     }
 
     // 显式用户意图提示
     let mut effort_hint: Option<String> = None;
-    if contains_any(
-        &lower,
-        &[
-            "深度思考",
-            "仔细想想",
-            "用最强",
-            "全面深入",
-            "彻底排查",
-            "ultrathink",
-            "think hard",
-            "deeply",
-            "max effort",
-        ],
-    ) {
-        score += 16.0;
+    if contains_any_owned(&lower, &collect(|s| &s.explicit_high)) {
+        score += scoring.explicit_high_bonus;
         effort_hint = Some("high".to_string());
-    } else if contains_any(
-        &lower,
-        &[
-            "简单回答",
-            "一句话",
-            "快速给个",
-            "简短说",
-            "briefly",
-            "quick answer",
-        ],
-    ) && !complex_signal
+    } else if contains_any_owned(&lower, &collect(|s| &s.explicit_low))
+        && !complex_signal
         && !frontier_signal
     {
-        score -= 12.0;
+        score -= scoring.explicit_low_penalty;
         effort_hint = Some("low".to_string());
     }
 
     // 纠错 / 重试只升不降保护
-    let retry_phrase = contains_any(
-        &lower,
-        &[
-            "还是不对",
-            "还是不行",
-            "没解决",
-            "错了",
-            "有bug",
-            "有 bug",
-            "再仔细查",
-            "重新排查",
-            "still broken",
-            "doesn't work",
-            "didn't work",
-            "not working",
-            "still failing",
-            "wrong answer",
-        ],
-    );
+    let retry_phrase = contains_any_owned(&lower, &collect(|s| &s.retry_phrases));
     let escalated_by_retry = input.previous_failed || (input.turn_count > 0 && retry_phrase);
     if escalated_by_retry {
-        score = (score + 16.0).max(74.0);
+        score = (score + scoring.retry_escalation_bonus).max(scoring.retry_escalation_min_score);
         if effort_hint.as_deref() == Some("low") {
             effort_hint = None;
         }
@@ -456,57 +606,140 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
             0.68
         };
     let mut source = "local".to_string();
+    let mut final_domain = domain.to_string();
+    let mut final_escalated = escalated_by_retry;
+    let mut final_reason: Option<String> = None;
+    let mut fallback_reason: Option<String> = None;
+    let mut latency_ms: Option<f64> = None;
+    let mut aux_tier_override: Option<TaskTier> = None;
 
-    // 可选外部 L2 分类器融合
-    if let Some(ext) = input.external_verdict.as_ref().filter(|v| v.ok) {
-        let ext_score = if let Some(raw_score) = ext.complexity_score.filter(|s| s.is_finite()) {
-            // 兼容 0..1、0..5 或 0..100 的不同分数刻度
-            if raw_score <= 1.0 {
-                raw_score * 100.0
-            } else if raw_score <= 5.0 {
-                (raw_score / 5.0) * 100.0
+    // 外部语义判定融合：优先 Aux 主导（失败无缝回退本地），兼容 Jev L2 融合
+    if let Some(ext) = input.external_verdict.as_ref() {
+        latency_ms = ext.latency_ms;
+        let is_aux = ext.source.as_deref() == Some("aux");
+        if is_aux {
+            if ext.ok {
+                let mut aux_tier = ext.tier.unwrap_or_else(|| {
+                    let c = ext.complexity_score.unwrap_or(score).clamp(0.0, 100.0);
+                    if c >= scoring.tier_thresholds.frontier {
+                        TaskTier::Frontier
+                    } else if c >= scoring.tier_thresholds.complex {
+                        TaskTier::Complex
+                    } else if c >= scoring.tier_thresholds.standard {
+                        TaskTier::Standard
+                    } else {
+                        TaskTier::Simple
+                    }
+                });
+                let mut aux_score = ext
+                    .complexity_score
+                    .filter(|s| s.is_finite())
+                    .map(|s| s.clamp(0.0, 100.0))
+                    .unwrap_or_else(|| default_complexity_for_tier(aux_tier));
+                if ext.escalated_by_retry == Some(true) {
+                    final_escalated = true;
+                }
+                // 只升不降安全护栏：明确重试/纠错时至少 Standard
+                if final_escalated {
+                    aux_score = aux_score.max(scoring.retry_escalation_min_score);
+                    if aux_tier == TaskTier::Simple {
+                        aux_tier = TaskTier::Standard;
+                    }
+                }
+                score = aux_score;
+                aux_tier_override = Some(aux_tier);
+                if let Some(d) = ext.domain.as_ref().filter(|s| !s.is_empty()) {
+                    final_domain = d.clone();
+                }
+                if let Some(hint) = ext.effort_hint.as_ref().filter(|s| !s.is_empty()) {
+                    effort_hint = Some(hint.clone());
+                }
+                if final_escalated && effort_hint.as_deref() == Some("low") {
+                    effort_hint = None;
+                }
+                confidence = ext
+                    .confidence
+                    .filter(|c| c.is_finite())
+                    .map(|c| c.clamp(0.0, 1.0))
+                    .unwrap_or(0.85);
+                final_reason = ext.reason.clone();
+                source = "aux".to_string();
             } else {
-                raw_score.clamp(0.0, 100.0)
+                // Aux 不可用/超时/解析失败：无缝回退本地多语言规则结果，并记录降级原因
+                source = "local_fallback".to_string();
+                fallback_reason = ext
+                    .code
+                    .clone()
+                    .or_else(|| Some("aux_unavailable".to_string()));
             }
-        } else if let (Some(idx), Some(count)) = (ext.tier_index, ext.tier_count) {
-            if count > 1 {
-                ((idx as f64) / ((count - 1) as f64)) * 90.0 + 5.0
+        } else if ext.ok {
+            let ext_score = if let Some(raw_score) = ext.complexity_score.filter(|s| s.is_finite())
+            {
+                if raw_score <= 1.0 {
+                    raw_score * 100.0
+                } else if raw_score <= 5.0 {
+                    (raw_score / 5.0) * 100.0
+                } else {
+                    raw_score.clamp(0.0, 100.0)
+                }
+            } else if let (Some(idx), Some(count)) = (ext.tier_index, ext.tier_count) {
+                if count > 1 {
+                    ((idx as f64) / ((count - 1) as f64)) * 90.0 + 5.0
+                } else {
+                    50.0
+                }
             } else {
-                50.0
-            }
-        } else {
-            score
-        };
-        let ext_conf = ext
-            .confidence
-            .filter(|c| c.is_finite())
-            .unwrap_or(0.5)
-            .clamp(0.0, 1.0);
-        if ext_conf < 0.5 {
-            // 低置信度保守上浮
-            score = score.max(ext_score) + 6.0;
-        } else {
-            // 高置信度加权融合，但不低于本地强信号底线
-            let blended = score * 0.4 + ext_score * 0.6;
-            score = if frontier_signal || complex_signal || escalated_by_retry {
-                score.max(blended)
-            } else {
-                blended
+                score
             };
-            confidence = confidence.max(ext_conf);
+            let ext_conf = ext
+                .confidence
+                .filter(|c| c.is_finite())
+                .unwrap_or(0.5)
+                .clamp(0.0, 1.0);
+            if ext_conf < 0.5 {
+                score = score.max(ext_score) + 6.0;
+            } else {
+                let blended = score * 0.4 + ext_score * 0.6;
+                score = if frontier_signal || complex_signal || escalated_by_retry {
+                    score.max(blended)
+                } else {
+                    blended
+                };
+                confidence = confidence.max(ext_conf);
+            }
+            source = "hybrid".to_string();
         }
-        source = "hybrid".to_string();
     }
 
     let complexity = score.clamp(0.0, 100.0);
-    let tier = if complexity >= 86.0 {
-        TaskTier::Frontier
-    } else if complexity >= 68.0 {
-        TaskTier::Complex
-    } else if complexity >= 40.0 {
-        TaskTier::Standard
-    } else {
-        TaskTier::Simple
+    let tier = aux_tier_override.unwrap_or_else(|| {
+        if complexity >= scoring.tier_thresholds.frontier {
+            TaskTier::Frontier
+        } else if complexity >= scoring.tier_thresholds.complex {
+            TaskTier::Complex
+        } else if complexity >= scoring.tier_thresholds.standard {
+            TaskTier::Standard
+        } else {
+            TaskTier::Simple
+        }
+    });
+    let (required_score, floor_score) = match tier {
+        TaskTier::Simple => (
+            scoring.tier_required_scores.simple,
+            scoring.tier_floor_scores.simple,
+        ),
+        TaskTier::Standard => (
+            scoring.tier_required_scores.standard,
+            scoring.tier_floor_scores.standard,
+        ),
+        TaskTier::Complex => (
+            scoring.tier_required_scores.complex,
+            scoring.tier_floor_scores.complex,
+        ),
+        TaskTier::Frontier => (
+            scoring.tier_required_scores.frontier,
+            scoring.tier_floor_scores.frontier,
+        ),
     };
 
     let min_context_tokens = input.context_tokens.saturating_add((char_count as u64) / 2);
@@ -514,15 +747,20 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     TaskDemand {
         tier,
         complexity,
-        required_score: tier.required_score(),
-        floor_score: tier.floor_score(),
-        domain: domain.to_string(),
+        required_score,
+        floor_score,
+        domain: final_domain,
         needs_vision: input.has_images,
         min_context_tokens,
-        escalated_by_retry,
+        escalated_by_retry: final_escalated,
         effort_hint,
         confidence,
         source,
+        detected_languages: detected.into_iter().map(str::to_string).collect(),
+        rules_revision: rules.revision,
+        reason: final_reason,
+        fallback_reason,
+        latency_ms,
     }
 }
 
@@ -945,6 +1183,9 @@ pub struct SmartCandidateInput {
     pub in_flight_turns: usize,
     #[serde(default)]
     pub claude_workflow: Option<bool>,
+    /// 该候选线路的动态异常健康信号（由 `route_health` 结合最新额度刷新计算）。
+    #[serde(default)]
+    pub route_health: Option<RouteHealthSignal>,
 }
 
 fn default_true() -> bool {
@@ -1013,6 +1254,10 @@ pub struct SmartPick {
     pub remaining_percent: Option<f64>,
     pub matched_model_key: Option<String>,
     pub match_kind: String,
+    #[serde(default)]
+    pub health_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1032,6 +1277,8 @@ pub struct SmartSelectResult {
     pub alternatives: Vec<SmartPick>,
     pub skipped: Vec<SkippedCandidate>,
     pub reason_summary: String,
+    #[serde(default)]
+    pub health_notes: Vec<String>,
 }
 
 fn candidate_models(c: &SmartCandidateInput) -> Vec<Option<String>> {
@@ -1344,15 +1591,25 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     utility -= total_cost_factor * 0.8;
                 }
 
-                // 3) 粘性防抖 & 跨 CLI 切换成本
+                // 3) 粘性防抖、线路动态异常软降权 & 跨 CLI 切换成本
+                let rhealth = c
+                    .route_health
+                    .clone()
+                    .unwrap_or_else(RouteHealthSignal::healthy);
                 let is_sticky_provider = req.sticky
                     && req.sticky_provider_id.as_deref() == Some(c.provider_id.as_str())
                     && req
                         .sticky_cli
                         .as_deref()
                         .is_none_or(|sc| sc == c.cli.as_str());
-                if is_sticky_provider && health.pressure < 0.72 {
+                // 若线路正处于异常冷却期，取消粘性加分并施加动态软降权（绝不永久判死刑）
+                if is_sticky_provider && health.pressure < 0.72 && rhealth.state != "cooling_down" {
                     utility += req.sticky_hysteresis;
+                }
+                if rhealth.penalty > 0.0 {
+                    utility -= rhealth.penalty;
+                } else if rhealth.recovered_by_refresh {
+                    utility += 1.0;
                 }
                 if c.cli != req.home_cli {
                     utility -= req.cross_cli_penalty;
@@ -1381,6 +1638,8 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                         remaining_percent: health.effective_remaining_pct.map(|v| v.round()),
                         matched_model_key: resolved.matched_key.clone(),
                         match_kind: resolved.match_kind.to_string(),
+                        health_state: rhealth.state,
+                        health_note: rhealth.context_note,
                     },
                     c.priority,
                 ));
@@ -1399,6 +1658,19 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
     let chosen = scored.first().map(|(p, _)| p.clone());
     let alternatives: Vec<SmartPick> = scored.into_iter().skip(1).take(4).map(|(p, _)| p).collect();
 
+    let mut health_notes: Vec<String> = Vec::new();
+    for c in &req.candidates {
+        if let Some(note) = c
+            .route_health
+            .as_ref()
+            .and_then(|h| h.context_note.as_ref())
+        {
+            if !health_notes.contains(note) {
+                health_notes.push(note.clone());
+            }
+        }
+    }
+
     let reason_summary = match &chosen {
         Some(pick) => {
             let model_label = pick.model.as_deref().unwrap_or("默认模型");
@@ -1411,8 +1683,21 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                 Some(rem) => format!(" · 额度余量 {rem:.0}%"),
                 None => String::new(),
             };
+            let health_part = if !health_notes.is_empty() {
+                format!(
+                    "；状态参考：{}",
+                    health_notes
+                        .iter()
+                        .take(2)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("；")
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "{}任务（需≥{:.0}分）→ {} / {}{}（智能 {:.0} 分{}）",
+                "{}任务（需≥{:.0}分）→ {} / {}{}（智能 {:.0} 分{}）{}",
                 demand.tier.zh_label(),
                 demand.required_score,
                 pick.provider_name,
@@ -1420,6 +1705,7 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                 effort_part,
                 pick.effective_intelligence,
                 quota_part,
+                health_part,
             )
         }
         None => "当前候选池中没有可用的线路（全部已耗尽、冷却或受限）".to_string(),
@@ -1431,6 +1717,7 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
         alternatives,
         skipped,
         reason_summary,
+        health_notes,
     }
 }
 
@@ -1509,6 +1796,7 @@ mod tests {
             guard_blocked_reason: None,
             in_flight_turns: 0,
             claude_workflow: None,
+            route_health: None,
         }
     }
 
@@ -1658,5 +1946,194 @@ mod tests {
             .skipped
             .iter()
             .any(|s| s.provider_id == "codex-1" && s.reason == "background_task_lane_locked"));
+    }
+
+    #[test]
+    fn multilingual_rules_evaluate_ja_ko_es_fr_de_prompts() {
+        let ja_complex = evaluate_task(&TaskEvalInput {
+            text: "分散システムのアーキテクチャ移行計画とデッドロック原因調査をお願い".to_string(),
+            ..Default::default()
+        });
+        assert!(ja_complex.detected_languages.contains(&"ja".to_string()));
+        assert!(matches!(
+            ja_complex.tier,
+            TaskTier::Complex | TaskTier::Frontier
+        ));
+
+        let ja_simple = evaluate_task(&TaskEvalInput {
+            text: "これを一言で翻訳して".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(ja_simple.tier, TaskTier::Simple);
+
+        let ko_complex = evaluate_task(&TaskEvalInput {
+            text: "분산 시스템 아키텍처 리팩토링 및 데드락 원인 분석".to_string(),
+            ..Default::default()
+        });
+        assert!(ko_complex.detected_languages.contains(&"ko".to_string()));
+        assert!(matches!(
+            ko_complex.tier,
+            TaskTier::Complex | TaskTier::Frontier
+        ));
+
+        let fr_debug = evaluate_task(&TaskEvalInput {
+            text: "Veuillez déboguer cette fuite mémoire et concevoir l'architecture".to_string(),
+            ..Default::default()
+        });
+        assert!(fr_debug.detected_languages.contains(&"fr".to_string()));
+        assert!(matches!(
+            fr_debug.tier,
+            TaskTier::Complex | TaskTier::Frontier
+        ));
+
+        let de_simple = evaluate_task(&TaskEvalInput {
+            text: "Bitte kurz übersetzen: Guten Morgen".to_string(),
+            ..Default::default()
+        });
+        assert!(de_simple.detected_languages.contains(&"de".to_string()));
+        assert_eq!(de_simple.tier, TaskTier::Simple);
+    }
+
+    #[test]
+    fn aux_semantic_verdict_leads_decision_and_falls_back_cleanly() {
+        // 1. Markdown 包裹 JSON 的严格解析
+        let raw = "```json\n{\"tier\":\"complex\",\"domain\":\"architecture\",\"complexity\":78,\"confidence\":0.92,\"effortHint\":\"high\",\"escalatedByRetry\":false,\"reason\":\"涉及跨服务状态一致性设计\"}\n```";
+        let verdict = parse_aux_eval_response(raw, Some(420.0)).expect("should parse aux json");
+        assert!(verdict.ok);
+        assert_eq!(verdict.source.as_deref(), Some("aux"));
+        assert_eq!(verdict.tier, Some(TaskTier::Complex));
+        assert_eq!(verdict.domain.as_deref(), Some("architecture"));
+        assert_eq!(verdict.effort_hint.as_deref(), Some("high"));
+
+        // 2. Aux 语义判定主导（即使表面文本不带英文/中文规则关键词）
+        let demand = evaluate_task(&TaskEvalInput {
+            text: "把这两套业务流合并一下，别丢老数据".to_string(),
+            external_verdict: Some(verdict),
+            ..Default::default()
+        });
+        assert_eq!(demand.source, "aux");
+        assert_eq!(demand.tier, TaskTier::Complex);
+        assert_eq!(demand.domain, "architecture");
+        assert_eq!(demand.effort_hint.as_deref(), Some("high"));
+        assert_eq!(demand.reason.as_deref(), Some("涉及跨服务状态一致性设计"));
+        assert_eq!(demand.latency_ms, Some(420.0));
+        assert!(demand.fallback_reason.is_none());
+
+        // 3. 安全护栏：明确重试/纠错时，即使 Aux 误判 Simple 也不允许低于 Standard
+        let weak_aux = parse_aux_eval_response(
+            r#"{"tier":"simple","domain":"quick","complexity":20,"confidence":0.8,"reason":"短句"}"#,
+            Some(210.0),
+        )
+        .unwrap();
+        let guarded = evaluate_task(&TaskEvalInput {
+            text: "还是不行，刚才报错了".to_string(),
+            turn_count: 2,
+            previous_failed: true,
+            external_verdict: Some(weak_aux),
+            ..Default::default()
+        });
+        assert_eq!(guarded.source, "aux");
+        assert!(guarded.escalated_by_retry);
+        assert_ne!(guarded.tier, TaskTier::Simple);
+
+        // 4. Aux 超时/失败时无缝回退本地多语言规则并保留降级原因
+        let fallback = evaluate_task(&TaskEvalInput {
+            text: "从零设计高并发分布式事务架构".to_string(),
+            external_verdict: Some(aux_fallback_verdict("aux_timeout", Some(2500.0))),
+            ..Default::default()
+        });
+        assert_eq!(fallback.source, "local_fallback");
+        assert_eq!(fallback.fallback_reason.as_deref(), Some("aux_timeout"));
+        assert!(matches!(
+            fallback.tier,
+            TaskTier::Complex | TaskTier::Frontier
+        ));
+
+        // 5. 非法 JSON 拒绝解析
+        assert!(parse_aux_eval_response("I think this is hard", None).is_err());
+        assert!(parse_aux_eval_response("{\"reason\":\"missing tier\"}", None).is_err());
+
+        // 6. 短路仅针对空文本与极短寒暄，正常问题交给 Aux
+        assert!(should_short_circuit_aux(&TaskEvalInput {
+            text: "你好".to_string(),
+            ..Default::default()
+        }));
+        assert!(!should_short_circuit_aux(&TaskEvalInput {
+            text: "帮我看看这段代码为什么慢".to_string(),
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn route_health_soft_penalizes_409_without_permanent_ban_and_injects_aux_context() {
+        use crate::route_health::{FaultReport, RouteHealthLedger};
+
+        let mut ledger = RouteHealthLedger::default();
+        let t0 = 1_760_000_000_000.0;
+
+        // 智谱返回 409 负载冲突
+        ledger.record_failure(
+            &FaultReport {
+                cli: "claude".to_string(),
+                provider_id: "zhipu".to_string(),
+                provider_name: Some("智谱 GLM".to_string()),
+                model: Some("glm-5".to_string()),
+                http_status: Some(409),
+                message: Some("409 Conflict: high concurrency".to_string()),
+                ..Default::default()
+            },
+            t0,
+        );
+
+        let mut c_zhipu = mk_candidate(0, "claude", "zhipu", "claude-sonnet-4-6", Some(10.0), None);
+        c_zhipu.provider_name = "智谱 GLM".to_string();
+        c_zhipu.route_health = Some(ledger.evaluate_route(
+            "claude",
+            "zhipu",
+            Some("claude-sonnet-4-6"),
+            t0 + 20_000.0,
+        ));
+
+        let mut c_backup =
+            mk_candidate(1, "claude", "backup", "claude-sonnet-4-6", Some(15.0), None);
+        c_backup.provider_name = "备用线路".to_string();
+        c_backup.route_health = Some(ledger.evaluate_route(
+            "claude",
+            "backup",
+            Some("claude-sonnet-4-6"),
+            t0 + 20_000.0,
+        ));
+
+        // 1. 冷却期内自动避让智谱，选健康备选线路，并在摘要中说明避让原因
+        let mut req = base_req(
+            "帮我写一个 Rust HTTP 客户端工具函数",
+            vec![c_zhipu.clone(), c_backup.clone()],
+        );
+        req.sticky_provider_id = Some("zhipu".to_string());
+        let picked = select_best(&req);
+        assert_eq!(picked.chosen.as_ref().unwrap().provider_id, "backup");
+        assert!(picked.reason_summary.contains("智谱 GLM"));
+
+        // 2. Aux 上下文构建必须携带当前线路异常参考
+        let (_, aux_user_prompt) = build_aux_eval_prompt(&TaskEvalInput {
+            text: "帮我写一个 Rust HTTP 客户端工具函数".to_string(),
+            route_health_notes: picked.health_notes.clone(),
+            ..Default::default()
+        });
+        assert!(aux_user_prompt.contains("当前线路运行/异常参考"));
+        assert!(aux_user_prompt.contains("智谱 GLM"));
+
+        // 3. 绝不永久判死刑：即便只有智谱在冷却，全池无其他线路时仍可选中兜底；冷却过后恢复优先
+        let only_zhipu = select_best(&base_req("帮我写一个工具函数", vec![c_zhipu.clone()]));
+        assert_eq!(only_zhipu.chosen.as_ref().unwrap().provider_id, "zhipu");
+
+        c_zhipu.route_health = Some(ledger.evaluate_route(
+            "claude",
+            "zhipu",
+            Some("claude-sonnet-4-6"),
+            t0 + 10.0 * 60_000.0,
+        ));
+        let recovered = select_best(&base_req("帮我写一个工具函数", vec![c_zhipu, c_backup]));
+        assert_eq!(recovered.chosen.as_ref().unwrap().provider_id, "zhipu");
     }
 }

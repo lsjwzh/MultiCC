@@ -1,0 +1,130 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "updatedAt": "2026-12-02T00:00:00Z",
+  "scoring": {
+    "baseScore": 42.0,
+    "tierThresholds": {
+      "standard": 40.0,
+      "complex": 68.0,
+      "frontier": 86.0
+    },
+    "tierRequiredScores": {
+      "simple": 62.0,
+      "standard": 78.0,
+      "complex": 88.0,
+      "frontier": 94.0
+    },
+    "tierFloorScores": {
+      "simple": 50.0,
+      "standard": 68.0,
+      "complex": 78.0,
+      "frontier": 85.0
+    },
+    "frontierMinScore": 88.0,
+    "complexMinScore": 72.0,
+    "quickMaxScore": 34.0,
+    "retryEscalationMinScore": 74.0,
+    "retryEscalationBonus": 16.0,
+    "explicitHighBonus": 16.0,
+    "explicitLowPenalty": 12.0
+  },
+  "common": {
+    "architecture": ["rfc", "adr", "ddd", "cqrs", "raft", "paxos", "dag", "fsm", "erd"],
+    "debug": ["panic", "segfault", "oom", "traceback", "stacktrace", "typeerror", "referenceerror", "nullpointer", "deadlock", "sigsegv", "econnrefused", "etimedout", "502", "503", "504"],
+    "coding": ["sql", "rust", "typescript", "javascript", "python", "golang", "flutter", "react", "vue", "api", "sdk", "cli", "json", "yaml", "toml", "grpc", "graphql", "docker", "k8s", "regex", "diff"],
+    "quick": ["tl;dr", "tldr", "ok", "thx"],
+    "writing": ["readme", "changelog", "prd", "spec", "markdown"],
+    "frontierSignals": ["formal proof", "lock-free", "zero-copy", "byzantine"],
+    "complexSignals": ["multi-file", "cross-module", "race condition", "memory leak", "root cause"],
+    "explicitHigh": ["ultrathink", "max effort", "deep dive"],
+    "explicitLow": ["one-liner"],
+    "retryPhrases": ["still failing", "still broken", "not fixed"]
+  },
+  "languages": {
+    "zh": {
+      "architecture": ["架构", "系统设计", "方案设计", "设计方案", "状态机", "分布式", "协议设计", "边界case", "边界 case", "迁移方案", "重构整个", "全链路", "并发控制", "技术选型"],
+      "debug": ["报错", "崩溃", "死锁", "竞态", "内存泄漏", "排查", "根因", "调试", "闪退", "堆栈", "异常", "卡死", "超时", "失败原因", "修一下bug", "定位问题"],
+      "coding": ["实现", "重构", "优化", "编写", "代码", "函数", "接口", "单测", "测试", "脚本", "数据库", "模块", "组件", "迁移", "补丁", "修复"],
+      "quick": ["翻译", "润色", "格式化", "拼写", "重命名", "一句话", "简短", "解释一下", "啥意思", "什么意思", "你好", "在吗", "测试一下", "帮我看下这句"],
+      "writing": ["文档", "周报", "邮件", "文章", "公告", "报告", "总结文档", "发布说明", "手册"],
+      "frontierSignals": ["从零设计", "完整架构", "底层内核", "安全审计", "并发死锁", "形式化", "全链路重构", "核心引擎设计"],
+      "complexSignals": ["重构", "根因", "性能优化", "跨模块", "边界", "竞态", "内存泄漏", "排查", "迁移方案", "高并发"],
+      "explicitHigh": ["深度思考", "仔细想想", "用最强", "全面深入", "彻底排查", "认真分析"],
+      "explicitLow": ["简单回答", "一句话", "快速给个", "简短说", "随便给个"],
+      "retryPhrases": ["还是不对", "还是不行", "没解决", "错了", "有bug", "有 bug", "再仔细查", "重新排查", "依然报错", "没有生效"]
+    },
+    "en": {
+      "architecture": ["architecture", "system design", "state machine", "distributed", "schema design", "migration plan", "edge case", "protocol design", "technical design"],
+      "debug": ["debug", "root cause", "stack trace", "bug", "crash", "exception", "memory leak", "race condition", "deadlock", "hang", "freeze", "troubleshoot", "diagnose"],
+      "coding": ["implement", "refactor", "optimize", "function", "endpoint", "unit test", "integration test", "patch", "module", "crate", "component", "migrate", "algorithm", "query"],
+      "quick": ["translate", "typo", "format", "rename", "summarize briefly", "hello", "hi", "what does this mean", "quick question", "rephrase", "spell check"],
+      "writing": ["documentation", "blog", "email", "report", "release notes", "proposal", "handbook", "memo"],
+      "frontierSignals": ["security audit", "kernel", "compiler", "from scratch architecture", "distributed consensus", "cryptographic"],
+      "complexSignals": ["refactor", "root cause", "performance tuning", "migrate", "redesign", "concurrency", "investigate", "edge cases"],
+      "explicitHigh": ["think hard", "deeply", "thoroughly", "best model", "carefully analyze"],
+      "explicitLow": ["briefly", "quick answer", "short answer", "keep it short"],
+      "retryPhrases": ["doesn't work", "didn't work", "not working", "wrong answer", "try again", "still fails", "still wrong"]
+    },
+    "ja": {
+      "architecture": ["アーキテクチャ", "システム設計", "設計方針", "状態遷移", "分散システム", "移行計画", "エッジケース", "プロトコル設計"],
+      "debug": ["エラー", "クラッシュ", "デッドロック", "競合状態", "メモリリーク", "原因調査", "デバッグ", "スタックトレース", "例外", "バグ"],
+      "coding": ["実装", "リファクタ", "最適化", "コード", "関数", "テスト", "単体テスト", "モジュール", "修正", "スクリプト"],
+      "quick": ["翻訳", "整形", "誤字", "リネーム", "一言で", "簡単に説明", "どういう意味", "こんにちは", "要約して"],
+      "writing": ["ドキュメント", "議事録", "メール", "報告書", "リリースノート", "記事"],
+      "frontierSignals": ["ゼロから設計", "セキュリティ監査", "カーネル", "コンパイラ", "全体設計"],
+      "complexSignals": ["リファクタ", "根本原因", "性能改善", "並行処理", "メモリリーク", "原因調査", "移行"],
+      "explicitHigh": ["深く考えて", "詳しく分析", "最強モデル", "徹底的に"],
+      "explicitLow": ["簡潔に", "手短に", "一言で"],
+      "retryPhrases": ["まだ動かない", "治っていない", "間違っている", "エラーが出る", "解決していない"]
+    },
+    "ko": {
+      "architecture": ["아키텍처", "시스템 설계", "설계 방안", "상태 머신", "분산 시스템", "마이그레이션 계획", "경계 조건", "프로토콜 설계"],
+      "debug": ["오류", "에러", "크래시", "데드락", "경쟁 상태", "메모리 누수", "원인 분석", "디버깅", "스택 트레이스", "버그", "예외"],
+      "coding": ["구현", "리팩토링", "최적화", "코드", "함수", "테스트", "단위 테스트", "모듈", "수정", "스크립트"],
+      "quick": ["번역", "포맷팅", "오타", "이름 변경", "한 줄로", "간단히 설명", "무슨 뜻", "안녕", "요약"],
+      "writing": ["문서", "보고서", "이메일", "릴리스 노트", "회의록", "블로그"],
+      "frontierSignals": ["처음부터 설계", "보안 감사", "커널", "컴파일러", "전체 아키텍처"],
+      "complexSignals": ["리팩토링", "근본 원인", "성능 최적화", "동시성", "메모리 누수", "원인 분석", "마이그레이션"],
+      "explicitHigh": ["깊이 생각", "철저히 분석", "최고 모델", "자세히 분석"],
+      "explicitLow": ["간단히", "짧게", "한 줄로"],
+      "retryPhrases": ["여전히 안 됨", "해결 안 됨", "틀렸어", "계속 오류", "안 고쳐짐"]
+    },
+    "es": {
+      "architecture": ["arquitectura", "diseño de sistema", "máquina de estados", "distribuido", "plan de migración", "casos borde"],
+      "debug": ["error", "fallo", "bloqueo", "condición de carrera", "fuga de memoria", "depurar", "causa raíz", "excepción"],
+      "coding": ["implementar", "refactorizar", "optimizar", "código", "función", "prueba unitaria", "módulo", "corregir"],
+      "quick": ["traducir", "formatear", "ortografía", "renombrar", "resumen breve", "hola", "qué significa"],
+      "writing": ["documentación", "informe", "correo", "notas de versión", "artículo"],
+      "frontierSignals": ["auditoría de seguridad", "diseñar desde cero", "núcleo", "compilador"],
+      "complexSignals": ["refactorizar", "causa raíz", "rendimiento", "concurrencia", "migración", "investigar"],
+      "explicitHigh": ["piensa profundamente", "analiza a fondo", "mejor modelo"],
+      "explicitLow": ["brevemente", "respuesta corta", "en una frase"],
+      "retryPhrases": ["sigue sin funcionar", "no funciona", "todavía falla", "incorrecto"]
+    },
+    "fr": {
+      "architecture": ["architecture", "conception système", "machine à états", "distribué", "plan de migration", "cas limites"],
+      "debug": ["erreur", "plantage", "interblocage", "fuite mémoire", "déboguer", "cause racine", "exception"],
+      "coding": ["implémenter", "refactoriser", "optimiser", "code", "fonction", "test unitaire", "module", "corriger"],
+      "quick": ["traduire", "formater", "orthographe", "renommer", "en une phrase", "bonjour", "que signifie"],
+      "writing": ["documentation", "rapport", "e-mail", "notes de version", "article"],
+      "frontierSignals": ["audit de sécurité", "concevoir de zéro", "noyau", "compilateur"],
+      "complexSignals": ["refactoriser", "cause racine", "performance", "concurrence", "migration"],
+      "explicitHigh": ["réfléchis profondément", "analyse approfondie", "meilleur modèle"],
+      "explicitLow": ["brièvement", "réponse courte", "en bref"],
+      "retryPhrases": ["ne fonctionne toujours pas", "toujours cassé", "pas résolu", "incorrect"]
+    },
+    "de": {
+      "architecture": ["architektur", "systemdesign", "zustandsautomat", "verteiltes system", "migrationsplan", "grenzfälle"],
+      "debug": ["fehler", "absturz", "deadlock", "speicherleck", "debuggen", "ursache", "ausnahme"],
+      "coding": ["implementieren", "refaktorieren", "optimieren", "funktion", "unittests", "modul", "beheben"],
+      "quick": ["übersetzen", "formatieren", "rechtschreibung", "umbenennen", "kurz erklären", "hallo", "was bedeutet"],
+      "writing": ["dokumentation", "bericht", "e-mail", "release notes", "artikel"],
+      "frontierSignals": ["sicherheitsaudit", "von grund auf entwerfen", "kernel", "compiler"],
+      "complexSignals": ["refaktorieren", "ursache", "performance", "nebenläufigkeit", "migration"],
+      "explicitHigh": ["tief nachdenken", "gründlich analysieren", "bestes modell"],
+      "explicitLow": ["kurz antworten", "in einem satz", "knapp"],
+      "retryPhrases": ["funktioniert immer noch nicht", "nicht behoben", "falsch", "weiterhin fehler"]
+    }
+  }
+}

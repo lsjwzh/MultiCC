@@ -22,6 +22,7 @@ use serde_json::{json, Map, Value};
 
 use crate::auto_provider_policy::{choose_candidate, failover_safety};
 use crate::js::serde::{js_string, js_to_number, truthy, truthy_opt};
+use crate::route_health::{FaultReport, RouteHealthLedger};
 use crate::smart_routing::{
     self, ExternalVerdict, SmartCandidateInput, SmartPreference, SmartSelectRequest, TaskEvalInput,
 };
@@ -181,6 +182,24 @@ fn smart_allow_auto_effort(selection: &Value) -> bool {
         != Some(&Value::Bool(false))
 }
 
+fn smart_reeval_interval_ms(selection: &Value) -> f64 {
+    field(Some(selection), "routing")
+        .and_then(|r| field(Some(r), "reevalIntervalMs"))
+        .map(js_to_number)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .unwrap_or(crate::auto_provider_config::DEFAULT_SMART_REEVAL_INTERVAL_MS as f64)
+}
+
+#[derive(Clone, Debug)]
+struct SmartSessionLock {
+    cli: String,
+    provider_id: String,
+    model: Option<String>,
+    effort: Option<String>,
+    decided_at_ms: f64,
+    last_active_at_ms: f64,
+}
+
 fn extract_model_options(candidate: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let sources = [
@@ -202,8 +221,68 @@ fn extract_model_options(candidate: &Value) -> Vec<String> {
     out
 }
 
+fn extract_fault_report(
+    cli: &str,
+    decision: &Value,
+    attempt: &Value,
+    current: Option<&Value>,
+) -> Option<FaultReport> {
+    let provider_id = field(Some(attempt), "providerId")
+        .filter(|v| truthy(v))
+        .map(js_string)
+        .or_else(|| {
+            field(current, "providerId")
+                .filter(|v| truthy(v))
+                .map(js_string)
+        })?;
+    if provider_id.trim().is_empty() {
+        return None;
+    }
+    let provider_name = field(current, "providerName")
+        .filter(|v| truthy(v))
+        .map(js_string);
+    let model = field(Some(attempt), "model")
+        .filter(|v| truthy(v))
+        .map(js_string)
+        .or_else(|| field(current, "model").filter(|v| truthy(v)).map(js_string));
+    let err = field(Some(decision), "error").unwrap_or(decision);
+    let http_status = field(Some(err), "status")
+        .or_else(|| field(Some(err), "httpStatus"))
+        .or_else(|| field(Some(err), "statusCode"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)))
+        .and_then(|n| u16::try_from(n).ok());
+    let category = field(Some(err), "category")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let code = field(Some(err), "code")
+        .or_else(|| field(Some(decision), "reason"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let message = field(Some(err), "message")
+        .or_else(|| field(Some(err), "detail"))
+        .or_else(|| field(Some(decision), "message"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let retry_after_ms = field(Some(err), "retryAfterMs")
+        .or_else(|| field(Some(decision), "delayMs"))
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite() && *n > 0.0);
+    Some(FaultReport {
+        cli: cli.to_string(),
+        provider_id,
+        provider_name,
+        model,
+        http_status,
+        category,
+        code,
+        message,
+        retry_after_ms,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn choose_smart(
+    health_ledger: &mut RouteHealthLedger,
     candidates: &[Value],
     home_cli: &str,
     selection: &Value,
@@ -221,10 +300,37 @@ fn choose_smart(
         .filter(|v| truthy(v))
         .map(js_string)
         .collect();
-    let external = if field(Some(routing_decision), "source").and_then(Value::as_str) == Some("jev")
-    {
+    let dec_source = field(Some(routing_decision), "source").and_then(Value::as_str);
+    let external = if dec_source == Some("aux") {
+        let ok = field(Some(routing_decision), "ok") == Some(&Value::Bool(true));
+        let tier = field(Some(routing_decision), "tier")
+            .and_then(Value::as_str)
+            .and_then(|s| match s {
+                "simple" => Some(smart_routing::TaskTier::Simple),
+                "standard" => Some(smart_routing::TaskTier::Standard),
+                "complex" => Some(smart_routing::TaskTier::Complex),
+                "frontier" => Some(smart_routing::TaskTier::Frontier),
+                _ => None,
+            });
         Some(ExternalVerdict {
-            ok: true,
+            ok,
+            source: Some("aux".to_string()),
+            tier,
+            domain: field(Some(routing_decision), "domain")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            effort_hint: field(Some(routing_decision), "effortHint")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            escalated_by_retry: field(Some(routing_decision), "escalatedByRetry")
+                .and_then(Value::as_bool),
+            reason: field(Some(routing_decision), "reason")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            code: field(Some(routing_decision), "code")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            latency_ms: field(Some(routing_decision), "latencyMs").and_then(Value::as_f64),
             tier_index: field(Some(routing_decision), "tierIndex")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize),
@@ -234,6 +340,21 @@ fn choose_smart(
             complexity_score: field(Some(routing_decision), "complexityScore")
                 .and_then(Value::as_f64),
             confidence: field(Some(routing_decision), "confidence").and_then(Value::as_f64),
+        })
+    } else if dec_source == Some("jev") {
+        Some(ExternalVerdict {
+            ok: true,
+            source: Some("jev".to_string()),
+            tier_index: field(Some(routing_decision), "tierIndex")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            tier_count: field(Some(routing_decision), "tierCount")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            complexity_score: field(Some(routing_decision), "complexityScore")
+                .and_then(Value::as_f64),
+            confidence: field(Some(routing_decision), "confidence").and_then(Value::as_f64),
+            ..Default::default()
         })
     } else {
         None
@@ -273,21 +394,24 @@ fn choose_smart(
             } else {
                 None
             };
-            // 若调用方未提供完整 limitEntry，从已归一化的 usedPercent 合成简易快照
-            let limit_entry = field(Some(c), "limitEntry")
-                .filter(|v| truthy(v))
-                .cloned()
-                .or_else(|| {
-                    field(Some(c), "usedPercent")
-                        .and_then(Value::as_f64)
-                        .map(|u| {
-                            json!({
-                                "fetchedAt": now_ms,
-                                "status": "ok",
-                                "summary": { "usedPercentage": u }
-                            })
+            // 若调用方提供真实 limitEntry（含刷新时间戳），先与异常健康账本做因果对齐（充值/刷新后自动解冻）
+            let real_limit_entry = field(Some(c), "limitEntry").filter(|v| truthy(v)).cloned();
+            if let Some(ref entry) = real_limit_entry {
+                health_ledger.reconcile_with_limit_entry(&cli, &provider_id, entry, now_ms);
+            }
+            let route_health =
+                health_ledger.evaluate_route(&cli, &provider_id, model.as_deref(), now_ms);
+            let limit_entry = real_limit_entry.or_else(|| {
+                field(Some(c), "usedPercent")
+                    .and_then(Value::as_f64)
+                    .map(|u| {
+                        json!({
+                            "fetchedAt": now_ms,
+                            "status": "ok",
+                            "summary": { "usedPercentage": u }
                         })
-                });
+                    })
+            });
             SmartCandidateInput {
                 index: idx,
                 cli,
@@ -305,8 +429,14 @@ fn choose_smart(
                 guard_blocked_reason,
                 in_flight_turns: 0,
                 claude_workflow: field(Some(c), "claudeWorkflow").and_then(Value::as_bool),
+                route_health: Some(route_health),
             }
         })
+        .collect();
+
+    let health_notes: Vec<String> = inputs
+        .iter()
+        .filter_map(|c| c.route_health.as_ref().and_then(|h| h.context_note.clone()))
         .collect();
 
     let req = SmartSelectRequest {
@@ -317,6 +447,7 @@ fn choose_smart(
             text: prompt_text.to_string(),
             previous_failed,
             external_verdict: external,
+            route_health_notes: health_notes,
             ..Default::default()
         },
         candidates: inputs,
@@ -350,6 +481,7 @@ fn choose_smart(
 
     let routing_summary = json!({
         "source": "smart",
+        "evaluatorSource": result.demand.source,
         "tier": result.demand.tier.as_str(),
         "tierLabel": result.demand.tier.zh_label(),
         "complexity": result.demand.complexity,
@@ -357,6 +489,9 @@ fn choose_smart(
         "domain": result.demand.domain,
         "escalated": result.demand.escalated_by_retry,
         "confidence": result.demand.confidence,
+        "evalReason": result.demand.reason,
+        "fallbackReason": result.demand.fallback_reason,
+        "evalLatencyMs": result.demand.latency_ms,
         "reasonSummary": result.reason_summary,
         "effectiveIntelligence": result.chosen.as_ref().map(|p| p.effective_intelligence),
         "chosenEffort": result.chosen.as_ref().and_then(|p| p.effort.clone()),
@@ -588,11 +723,218 @@ pub struct Runtime {
     seed_lane: BTreeMap<String, Value>,
     hops: BTreeMap<String, i64>,
     hop_request: BTreeMap<String, String>,
+    smart_locks: BTreeMap<String, SmartSessionLock>,
+    health: RouteHealthLedger,
     turns: BTreeMap<u64, Turn>,
     next_turn: u64,
 }
 
 impl Runtime {
+    /// 尝试在缓存保留期（默认 24 小时）内复用会话当前已锁定的智能线路，避免任务进行中频繁切换破坏 Prompt Cache。
+    #[allow(clippy::too_many_arguments)]
+    fn try_reuse_smart_lock(
+        &mut self,
+        session_id: &str,
+        home_cli: &str,
+        selection: &Value,
+        candidates: &[Value],
+        prompt_text: &str,
+        now_ms: f64,
+        attempted: &[Value],
+    ) -> Option<(Value, Value)> {
+        let interval = smart_reeval_interval_ms(selection);
+        if interval <= 0.0 {
+            return None;
+        }
+        let lock = self.smart_locks.get(session_id)?.clone();
+        if lock.cli != home_cli {
+            return None;
+        }
+        let anchor = if lock.last_active_at_ms.is_finite() && lock.last_active_at_ms > 0.0 {
+            lock.last_active_at_ms
+        } else {
+            lock.decided_at_ms
+        };
+        let idle_ms = now_ms - anchor;
+        // 超过缓存保留时间（或时钟回拨超过 10 分钟），触发重新智能判定
+        if !idle_ms.is_finite() || idle_ms >= interval || idle_ms < -600_000.0 {
+            return None;
+        }
+        // 本轮若包含显式高强度提示或纠错/重试信号，允许提前破锁重评
+        if !prompt_text.trim().is_empty() {
+            let demand = smart_routing::evaluate_task(&TaskEvalInput {
+                text: prompt_text.to_string(),
+                turn_count: 1,
+                ..Default::default()
+            });
+            if demand.escalated_by_retry || demand.effort_hint.as_deref() == Some("high") {
+                return None;
+            }
+        }
+        let candidate = candidates.iter().find(|c| {
+            lane_of(c, home_cli) == lock.cli
+                && field(Some(c), "providerId").map(js_string).as_deref()
+                    == Some(lock.provider_id.as_str())
+                && field(Some(c), "enabled") != Some(&Value::Bool(false))
+                && !is_exhausted(c)
+                && !contains_value(attempted, &provider_id_of(c))
+        })?;
+        // 锁定线路若当前处于异常冷却期，提前破锁触发重新判定
+        let lock_health =
+            self.health
+                .evaluate_route(&lock.cli, &lock.provider_id, lock.model.as_deref(), now_ms);
+        if lock_health.state == "cooling_down" {
+            return None;
+        }
+        // 锁定线路若已接近耗尽（>= 90%），提前破锁重评切换宽裕线路
+        if field(Some(candidate), "usedPercent")
+            .and_then(Value::as_f64)
+            .is_some_and(|u| u >= crate::auto_provider_policy::NEAR_LIMIT_PERCENT)
+        {
+            return None;
+        }
+        let mut reused = candidate.clone();
+        if let Some(obj) = reused.as_object_mut() {
+            if let Some(m) = &lock.model {
+                obj.insert("model".to_string(), Value::String(m.clone()));
+            }
+            if let Some(e) = &lock.effort {
+                obj.insert("effort".to_string(), Value::String(e.clone()));
+            }
+        }
+        if let Some(entry) = self.smart_locks.get_mut(session_id) {
+            entry.last_active_at_ms = now_ms;
+        }
+        let remaining_hours = ((interval - idle_ms.max(0.0)) / 3_600_000.0).max(0.1);
+        let provider_label = field(Some(&reused), "providerName")
+            .filter(|v| truthy(v))
+            .map(js_string)
+            .unwrap_or_else(|| lock.provider_id.clone());
+        let model_label = lock
+            .model
+            .as_deref()
+            .or_else(|| field(Some(&reused), "model").and_then(Value::as_str))
+            .unwrap_or("默认模型");
+        let summary = format!(
+            "缓存保护期内复用当前线路：{} / {}（约 {:.1} 小时后重新智能评估）",
+            provider_label, model_label, remaining_hours
+        );
+        let decision = json!({
+            "source": "smart_cached",
+            "cacheLocked": true,
+            "decidedAt": lock.decided_at_ms,
+            "lastActiveAt": now_ms,
+            "reevalIntervalMs": interval,
+            "reasonSummary": summary,
+            "chosenEffort": lock.effort,
+        });
+        Some((reused, decision))
+    }
+
+    /// 判断当前会话这一轮是否需要触发智能判定（如 Aux 语义评估）。
+    /// 当会话处于 24h Prompt Cache 锁定窗口内且未触发显式高强度或纠错升级时返回 `false`，
+    /// 避免任务进行中产生无谓的 Aux 延迟或破坏缓存。
+    pub fn needs_smart_eval(&self, request: &Value) -> bool {
+        let session_id = field_text(Some(request), "sessionId").unwrap_or_default();
+        let selection = field(Some(request), "selection").unwrap_or(&Value::Null);
+        if !is_smart_routing(selection) {
+            return false;
+        }
+        let prompt_text = field(Some(request), "promptText")
+            .or_else(|| field(Some(request), "text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let eval_input = TaskEvalInput {
+            text: prompt_text.to_string(),
+            turn_count: 1,
+            ..Default::default()
+        };
+        if smart_routing::should_short_circuit_aux(&eval_input) {
+            return false;
+        }
+        let interval = smart_reeval_interval_ms(selection);
+        if interval <= 0.0 || session_id.is_empty() {
+            return true;
+        }
+        let now_ms = field(Some(request), "now").map(js_to_number).unwrap_or(0.0);
+        let lock_ts = self
+            .smart_locks
+            .get(&session_id)
+            .map(|l| l.last_active_at_ms.max(l.decided_at_ms))
+            .or_else(|| {
+                let last = field(Some(request), "lastRoute")?;
+                field(Some(last), "lastActiveAt")
+                    .or_else(|| field(Some(last), "decidedAt"))
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite() && *n > 0.0)
+            });
+        let Some(last_ts) = lock_ts else {
+            return true;
+        };
+        let idle = now_ms - last_ts;
+        if !(idle >= -600_000.0 && idle < interval) {
+            return true;
+        }
+        // 若当前锁定线路正处于异常冷却期，立即破锁触发重新判定
+        if let Some(lock) = self.smart_locks.get(&session_id) {
+            let sig = self.health.evaluate_route(
+                &lock.cli,
+                &lock.provider_id,
+                lock.model.as_deref(),
+                now_ms,
+            );
+            if sig.state == "cooling_down" {
+                return true;
+            }
+        }
+        // 在 24h 锁内，仅当用户显式要求深度思考或明确纠错/重试时提前破锁重评
+        let demand = smart_routing::evaluate_task(&eval_input);
+        demand.escalated_by_retry || demand.effort_hint.as_deref() == Some("high")
+    }
+
+    /// 返回当前活跃的线路异常/恢复摘要，供 Aux 评估上下文构建与缓存指纹使用。
+    pub fn health_context_notes(&self, now_ms: f64) -> Vec<String> {
+        let snap = self.health.status_snapshot(now_ms);
+        let mut notes = Vec::new();
+        for key in ["active", "recentlyRecovered"] {
+            if let Some(arr) = snap.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(note) = item.get("contextNote").and_then(Value::as_str) {
+                        if !note.is_empty() && !notes.iter().any(|n| n == note) {
+                            notes.push(note.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        notes
+    }
+
+    fn record_smart_lock(&mut self, session_id: &str, cli: &str, picked: &Value, now_ms: f64) {
+        let Some(pid) = field(Some(picked), "providerId")
+            .filter(|v| truthy(v))
+            .map(js_string)
+        else {
+            return;
+        };
+        let model = field(Some(picked), "model")
+            .filter(|v| truthy(v))
+            .map(js_string);
+        let effort = field(Some(picked), "effort")
+            .filter(|v| truthy(v))
+            .map(js_string);
+        self.smart_locks.insert(
+            session_id.to_string(),
+            SmartSessionLock {
+                cli: cli.to_string(),
+                provider_id: pid,
+                model,
+                effort,
+                decided_at_ms: now_ms,
+                last_active_at_ms: now_ms,
+            },
+        );
+    }
     /// `syncSelection` first half: reset this session's route state when its
     /// policy key changed, then say what host fact (if any) the second half
     /// needs.
@@ -621,6 +963,7 @@ impl Runtime {
         self.seed_lane.remove(&session_id);
         self.hops.remove(&session_id);
         self.hop_request.remove(&session_id);
+        self.smart_locks.remove(&session_id);
         self.selection_key.insert(session_id.clone(), key.clone());
         if !truthy(&last) {
             // seedFromPool also needs a `lastGoodRoute` lookup; JavaScript owns
@@ -657,7 +1000,35 @@ impl Runtime {
             let matches = strict_eq(field(Some(&last), "selectionKey"), Some(&key));
             if matches {
                 if let Some(provider) = field(Some(candidate), "providerId") {
-                    self.sticky.insert(session_id, js_string(provider));
+                    let pid = js_string(provider);
+                    self.sticky.insert(session_id.clone(), pid.clone());
+                    if is_smart_routing(&selection) {
+                        let decided_at = field(Some(&last), "decidedAt")
+                            .or_else(|| field(Some(&last), "lastActiveAt"))
+                            .map(js_to_number)
+                            .filter(|n| n.is_finite() && *n > 0.0);
+                        if let Some(ts) = decided_at {
+                            let active_ts = field(Some(&last), "lastActiveAt")
+                                .map(js_to_number)
+                                .filter(|n| n.is_finite() && *n > 0.0)
+                                .unwrap_or(ts);
+                            self.smart_locks.insert(
+                                session_id,
+                                SmartSessionLock {
+                                    cli: cli.clone(),
+                                    provider_id: pid,
+                                    model: field(Some(&last), "model")
+                                        .filter(|v| truthy(v))
+                                        .map(js_string),
+                                    effort: field(Some(&last), "effort")
+                                        .filter(|v| truthy(v))
+                                        .map(js_string),
+                                    decided_at_ms: ts,
+                                    last_active_at_ms: active_ts,
+                                },
+                            );
+                        }
+                    }
                 }
             }
             return record(vec![("action", text("none"))]);
@@ -993,9 +1364,25 @@ impl Runtime {
             .unwrap_or_else(crate::auth_runtime::now_ms);
         let mut decision_for_plan = decision.clone();
         let picked = if smart_mode {
+            // 缓存保护期内当前 CLI 线路健康，直接留在原 CLI 保护 Prompt Cache，不触发跨 CLI 切换
+            if self
+                .try_reuse_smart_lock(
+                    &session_id,
+                    &cli,
+                    &selection,
+                    &reachable,
+                    &prompt_text,
+                    now_ms,
+                    &[],
+                )
+                .is_some()
+            {
+                return envelope(Value::Null, Vec::new());
+            }
             let allow_cross = cli_switch(&selection).as_deref() == Some("routing");
             if allow_cross {
                 let (picked, _, smart_decision) = choose_smart(
+                    &mut self.health,
                     &reachable,
                     &cli,
                     &selection,
@@ -1013,6 +1400,7 @@ impl Runtime {
             } else {
                 let home_list = lane_list(&|lane| lane == cli);
                 let (home_pick, _, _) = choose_smart(
+                    &mut self.health,
                     &home_list,
                     &cli,
                     &selection,
@@ -1030,6 +1418,7 @@ impl Runtime {
                 }
                 let other_list = lane_list(&|lane| lane != cli);
                 let (other_pick, _, smart_decision) = choose_smart(
+                    &mut self.health,
                     &other_list,
                     &cli,
                     &selection,
@@ -1391,6 +1780,20 @@ impl Runtime {
             .unwrap_or(false);
         self.with_turn(handle, |runtime, turn| {
             let mut effects = Vec::new();
+            // 对本次失败归因并记录到自适应健康账本（409 负载冲突短冷却、请求侧错误不惩罚）
+            let fail_ts = if now.is_finite() && now > 0.0 {
+                now
+            } else {
+                turn.now_ms
+            };
+            if let Some(report) =
+                extract_fault_report(&turn.cli, &decision, &attempt, turn.current.as_ref())
+            {
+                let analysis = runtime.health.record_failure(&report, fail_ts);
+                if analysis.penalize {
+                    runtime.smart_locks.remove(&turn.session_id);
+                }
+            }
             let (ok, reason) = safety(&decision, &attempt);
             if !ok {
                 let current = turn.current.clone();
@@ -1534,6 +1937,14 @@ impl Runtime {
         };
         self.with_turn(handle, |runtime, turn| {
             let mut effects = Vec::new();
+            if let Some(report) =
+                extract_fault_report(&turn.cli, &decision, &attempt, turn.current.as_ref())
+            {
+                let analysis = runtime.health.record_failure(&report, turn.now_ms);
+                if analysis.penalize {
+                    runtime.smart_locks.remove(&turn.session_id);
+                }
+            }
             let (ok, reason) = safety(&decision, &attempt);
             let reason = reason.unwrap_or_default();
             let unsafe_handoff = !ok && UNSAFE_HANDOFF_REASONS.contains(&reason.as_str());
@@ -1729,6 +2140,21 @@ impl Runtime {
                     .sticky
                     .insert(turn.session_id.clone(), js_string(&provider));
             }
+            // 成功响应立即清零该线路与 CLI 的异常冷却计数
+            let model_opt = field(Some(&attempt), "model")
+                .filter(|v| truthy(v))
+                .map(js_string)
+                .or_else(|| {
+                    field(turn.current.as_ref(), "model")
+                        .filter(|v| truthy(v))
+                        .map(js_string)
+                });
+            runtime.health.record_success(
+                &turn.cli,
+                &js_string(&provider),
+                model_opt.as_deref(),
+                turn.now_ms,
+            );
             runtime.hops.remove(&turn.session_id);
             let current = turn.current.clone();
             runtime.publish(
@@ -1778,6 +2204,7 @@ impl Runtime {
         self.seed_lane.remove(session_id);
         self.hops.remove(session_id);
         self.hop_request.remove(session_id);
+        self.smart_locks.remove(session_id);
         let stale: Vec<u64> = self
             .turns
             .iter()
@@ -1838,21 +2265,60 @@ impl Runtime {
             ])
         });
         let (picked, skipped) = if turn.smart_mode && turn.pending.is_none() {
-            let (picked, skipped, smart_decision) = choose_smart(
-                &turn.candidates,
-                &turn.cli,
-                &turn.selection,
-                &turn.prompt_text,
-                turn.now_ms,
-                &turn.routing,
-                &turn.attempted,
-                sticky.as_str(),
-                false,
-                false,
-                turn.physical_attempt > 0,
-            );
-            turn.routing = smart_decision;
-            (picked, skipped)
+            if turn.physical_attempt == 0 {
+                if let Some((reused, cached_decision)) = self.try_reuse_smart_lock(
+                    &turn.session_id,
+                    &turn.cli,
+                    &turn.selection,
+                    &turn.candidates,
+                    &turn.prompt_text,
+                    turn.now_ms,
+                    &turn.attempted,
+                ) {
+                    turn.routing = cached_decision;
+                    (Some(reused), Value::Array(Vec::new()))
+                } else {
+                    let (picked, skipped, smart_decision) = choose_smart(
+                        &mut self.health,
+                        &turn.candidates,
+                        &turn.cli,
+                        &turn.selection,
+                        &turn.prompt_text,
+                        turn.now_ms,
+                        &turn.routing,
+                        &turn.attempted,
+                        sticky.as_str(),
+                        false,
+                        false,
+                        false,
+                    );
+                    if let Some(ref chosen) = picked {
+                        self.record_smart_lock(&turn.session_id, &turn.cli, chosen, turn.now_ms);
+                    }
+                    turn.routing = smart_decision;
+                    (picked, skipped)
+                }
+            } else {
+                let (picked, skipped, smart_decision) = choose_smart(
+                    &mut self.health,
+                    &turn.candidates,
+                    &turn.cli,
+                    &turn.selection,
+                    &turn.prompt_text,
+                    turn.now_ms,
+                    &turn.routing,
+                    &turn.attempted,
+                    sticky.as_str(),
+                    false,
+                    false,
+                    true,
+                );
+                if let Some(ref chosen) = picked {
+                    self.record_smart_lock(&turn.session_id, &turn.cli, chosen, turn.now_ms);
+                }
+                turn.routing = smart_decision;
+                (picked, skipped)
+            }
         } else {
             let knobs = Choose {
                 attempted: turn.attempted.clone(),
@@ -2892,5 +3358,113 @@ mod tests {
         runtime.clear_session("s");
         assert_eq!(runtime.snapshot("s"), Value::Null);
         assert!(!runtime.turn_initial(handle)["error"].is_null());
+    }
+
+    #[test]
+    fn smart_mode_locks_route_during_24h_cache_window_and_reevaluates_after_expiry_or_escalation() {
+        let mut runtime = Runtime::default();
+        let selection = json!({
+            "version": 1,
+            "mode": "auto",
+            "protocol": "anthropic",
+            "maxAttempts": 2,
+            "sticky": true,
+            "preferMaxQuota": true,
+            "allowCrossTrust": true,
+            "routing": {
+                "version": 1,
+                "provider": "smart",
+                "tiering": "intelligence",
+                "preference": "balanced",
+                "allowAutoEffort": true,
+                "reevalIntervalMs": 86_400_000
+            }
+        });
+        let candidates = vec![
+            json!({ "providerId": "p-haiku", "providerName": "Haiku", "cli": "claude", "model": "claude-haiku-4-5", "priority": 1, "enabled": true, "usedPercent": 10.0, "trustDomain": "official" }),
+            json!({ "providerId": "p-opus", "providerName": "Opus", "cli": "claude", "model": "claude-opus-4-6", "priority": 2, "enabled": true, "usedPercent": 10.0, "trustDomain": "official" }),
+        ];
+
+        let t0 = 1_700_000_000_000.0;
+        // 1) 新任务首轮：简单翻译 → 智能判定选 p-haiku
+        let h1 = runtime.begin_turn(&json!({
+            "sessionId": "s-cache", "turnId": "t1", "cli": "claude",
+            "selection": selection, "candidates": candidates,
+            "promptText": "帮我翻译一下 Good morning", "now": t0
+        }))["value"]["handle"]
+            .as_u64()
+            .unwrap();
+        let init1 = runtime.turn_initial(h1);
+        assert_eq!(init1["value"]["providerId"], json!("p-haiku"));
+        assert_eq!(
+            runtime.snapshot("s-cache")["routing"]["source"],
+            json!("smart")
+        );
+
+        // 2) 1 小时后（24h 缓存保护期内）普通续聊 → 锁定复用 p-haiku，不破坏 Prompt Cache
+        let t1 = t0 + 3_600_000.0;
+        let h2 = runtime.begin_turn(&json!({
+            "sessionId": "s-cache", "turnId": "t2", "cli": "claude",
+            "selection": selection, "candidates": candidates,
+            "promptText": "请帮我写一个 JSON 校验工具函数并补齐单元测试", "now": t1
+        }))["value"]["handle"]
+            .as_u64()
+            .unwrap();
+        let init2 = runtime.turn_initial(h2);
+        assert_eq!(init2["value"]["providerId"], json!("p-haiku"));
+        assert_eq!(
+            runtime.snapshot("s-cache")["routing"]["source"],
+            json!("smart_cached")
+        );
+        assert_eq!(
+            runtime.snapshot("s-cache")["routing"]["cacheLocked"],
+            json!(true)
+        );
+
+        // 3) 距上次活跃 25 小时后（超过 24h 缓存保留期）→ 自动触发重新智能判定，升级到 p-opus
+        let t2 = t1 + 25.0 * 3_600_000.0;
+        let h3 = runtime.begin_turn(&json!({
+            "sessionId": "s-cache", "turnId": "t3", "cli": "claude",
+            "selection": selection, "candidates": candidates,
+            "promptText": "请从零设计分布式锁与状态机重构方案，排查并发死锁和边界 case", "now": t2
+        }))["value"]["handle"]
+            .as_u64()
+            .unwrap();
+        let init3 = runtime.turn_initial(h3);
+        assert_eq!(init3["value"]["providerId"], json!("p-opus"));
+        assert_eq!(
+            runtime.snapshot("s-cache")["routing"]["source"],
+            json!("smart")
+        );
+
+        // 4) 缓存期内如果用户发纠错词且要求升级（例如先切回 p-haiku 再在 1 小时后纠错）→ 提前破锁重评
+        let t3 = t2 + 25.0 * 3_600_000.0;
+        let h4 = runtime.begin_turn(&json!({
+            "sessionId": "s-cache", "turnId": "t4", "cli": "claude",
+            "selection": selection, "candidates": candidates,
+            "promptText": "帮我翻译一下 hello", "now": t3
+        }))["value"]["handle"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            runtime.turn_initial(h4)["value"]["providerId"],
+            json!("p-haiku")
+        );
+
+        let h5 = runtime.begin_turn(&json!({
+            "sessionId": "s-cache", "turnId": "t5", "cli": "claude",
+            "selection": selection, "candidates": candidates,
+            "promptText": "还是不对，有 bug，请排查根因", "now": t3 + 60_000.0
+        }))["value"]["handle"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            runtime.turn_initial(h5)["value"]["providerId"],
+            json!("p-opus")
+        );
+        assert_eq!(
+            runtime.snapshot("s-cache")["routing"]["source"],
+            json!("smart")
+        );
     }
 }

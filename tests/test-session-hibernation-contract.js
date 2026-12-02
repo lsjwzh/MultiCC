@@ -30,7 +30,11 @@ test('host composition gates every real ingress and keeps view paths passive', (
   const engine = read('native/addon/src/host_bridge_ports/turn_engine.rs');
   const cron = read('native/addon/src/recurring/schedule.rs');
   const board = read('native/addon/src/task_board_runtime/projection/view.rs');
-  assert.match(server, /reconcileStartup\(workspaceStartupProgress\).*initWorktrees/s);
+  // The Rust server host owns the startup order: workspace reconciliation
+  // (reconcileWorkspaces -> reconcileStartup) runs before initWorktrees.
+  const startup = read('native/addon/src/server_host/startup.rs');
+  assert.match(server, /initWorktrees,[\s\S]{0,300}reconcileWorkspaces: \(\) => sessionHibernationRuntime\.reconcileStartup\(workspaceStartupProgress\)/);
+  assert.match(startup, /c"reconcileWorkspaces"[\s\S]{0,400}c"initWorktrees"/);
   assert.match(engine, /getSessionHibernation/);
   const admission = read('native/addon/src/chat_work_admission.rs');
   assert.match(admission, /c"getSessionHibernation"/);

@@ -43,61 +43,55 @@ pub(super) struct Provider {
     env: Value,
     codex_credential: Option<Value>,
     protocol: &'static str,
+    data_root: std::path::PathBuf,
 }
 
 impl Provider {
-    pub async fn load(root: &Path, record: &V) -> Result<Option<Self>, String> {
-        match selection(record)? {
-            None => {
+    pub async fn load(root: &Path, home: &Path, record: &V) -> Result<Option<Self>, String> {
+        let effective_selection = match selection(record)? {
+            Some(sel) => Some(sel),
+            None if super::optional_text(record, "provider").is_none() => {
                 // 未显式锁定 provider 时，自动检查全局自动 Provider 策略
-                if super::optional_text(record, "provider").is_none() {
-                    let root_owned = root.to_owned();
-                    let record_json = js::to_serde(record);
-                    let global_sel = tokio::task::spawn_blocking(move || {
-                        let defaults =
-                            multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
-                                root_owned.join("provider-defaults.json"),
-                            );
-                        let snap = js::to_serde(&defaults.snapshot());
-                        let cfg = snap
-                            .get("globalAuto")
-                            .and_then(|v| multicc_core::global_auto_provider::normalize(v).ok())?;
-                        if !cfg.enabled {
-                            return None;
-                        }
-                        let list = catalog(&root_owned).ok()?;
-                        let presets = std::fs::read(root_owned.join("run-config-presets.json"))
-                            .ok()
-                            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                            .and_then(|v| v.get("presets").and_then(Value::as_array).cloned())
-                            .unwrap_or_default();
-                        let cli = record_json["cli"].as_str().unwrap_or("claude");
-                        multicc_core::global_auto_provider::build_selection(
-                            &cfg, &list, &presets, cli,
-                        )
-                    })
-                    .await
-                    .map_err(|error| error.to_string())?;
-                    if let Some(sel) = global_sel {
-                        let root_owned = root.to_owned();
-                        let record_json = js::to_serde(record);
-                        return tokio::task::spawn_blocking(move || {
-                            choose(&root_owned, &record_json, &sel).map(Some)
-                        })
-                        .await
-                        .map_err(|error| error.to_string())?;
+                let root_owned = root.to_owned();
+                let record_json = js::to_serde(record);
+                tokio::task::spawn_blocking(move || {
+                    let defaults =
+                        multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
+                            root_owned.join("provider-defaults.json"),
+                        );
+                    let snap = js::to_serde(&defaults.snapshot());
+                    let cfg = snap
+                        .get("globalAuto")
+                        .and_then(|v| multicc_core::global_auto_provider::normalize(v).ok())?;
+                    if !cfg.enabled {
+                        return None;
                     }
-                }
-                Self::load_fixed(root, record).await
+                    let list = catalog(&root_owned).ok()?;
+                    let presets = std::fs::read(root_owned.join("run-config-presets.json"))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .and_then(|v| v.get("presets").and_then(Value::as_array).cloned())
+                        .unwrap_or_default();
+                    let cli = record_json["cli"].as_str().unwrap_or("claude");
+                    multicc_core::global_auto_provider::build_selection(&cfg, &list, &presets, cli)
+                })
+                .await
+                .map_err(|error| error.to_string())?
             }
-            Some(selection) => {
-                let root = root.to_owned();
-                let record = js::to_serde(record);
-                tokio::task::spawn_blocking(move || choose(&root, &record, &selection).map(Some))
-                    .await
-                    .map_err(|error| error.to_string())?
-            }
-        }
+            None => None,
+        };
+        let Some(sel) = effective_selection else {
+            return Self::load_fixed(root, record).await;
+        };
+        let record_json = js::to_serde(record);
+        // 仅在智能模式、使用 Aux 判定源且未处于 24h 缓存保护锁内时异步调 Aux（锁内零开销）
+        let external_verdict = prepare_aux_verdict(root, home, &record_json, &sel).await;
+        let root_owned = root.to_owned();
+        tokio::task::spawn_blocking(move || {
+            choose(&root_owned, &record_json, &sel, external_verdict).map(Some)
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     pub async fn load_fixed(root: &Path, record: &V) -> Result<Option<Self>, String> {
@@ -109,13 +103,18 @@ impl Provider {
         tokio::task::spawn_blocking(move || {
             let list = catalog(&root)?;
             let provider = lookup(&list, &id)?.clone();
-            Self::configured(provider, id, model).map(Some)
+            Self::configured(provider, id, model, &root).map(Some)
         })
         .await
         .map_err(|error| error.to_string())?
     }
 
-    fn configured(mut provider: Value, id: String, model: Option<String>) -> Result<Self, String> {
+    fn configured(
+        mut provider: Value,
+        id: String,
+        model: Option<String>,
+        data_root: &Path,
+    ) -> Result<Self, String> {
         let config = &provider["settingsConfig"];
         let config = match config.as_str() {
             Some(raw) => {
@@ -189,6 +188,7 @@ impl Provider {
             env,
             codex_credential: None,
             protocol: "claude",
+            data_root: data_root.to_path_buf(),
         })
     }
 
@@ -206,7 +206,7 @@ impl Provider {
                 .into_iter()
                 .find(|provider| provider["id"] == id && provider["appType"] == "codex")
                 .ok_or("provider_not_found")?;
-            Self::configured_codex(provider, id, model, &home).map(Some)
+            Self::configured_codex(provider, id, model, &home, &root).map(Some)
         })
         .await
         .map_err(|error| error.to_string())?
@@ -217,6 +217,7 @@ impl Provider {
         id: String,
         model: Option<String>,
         home: &Path,
+        data_root: &Path,
     ) -> Result<Self, String> {
         if let Some(raw) = provider["settingsConfig"].as_str() {
             provider["settingsConfig"] =
@@ -282,6 +283,7 @@ impl Provider {
             env: Value::Null,
             codex_credential,
             protocol: "codex",
+            data_root: data_root.to_path_buf(),
         })
     }
 
@@ -377,12 +379,29 @@ pub(super) fn remembered_route(record: &V, route: &super::route::Route) -> Optio
     let selection_key = multicc_core::auto_provider_selection_key::key_of(&js::to_serde(
         record.get("providerSelection")?,
     ));
+    let now = auth_runtime::now_ms() as f64;
+    let prev = record.get("autoProviderLastRoute");
+    let same_provider = prev
+        .and_then(|p| p.get("providerId"))
+        .is_some_and(|p| p == &super::property(&route.scope, "providerId"));
+    let decided_at = if same_provider {
+        prev.and_then(|p| p.get("decidedAt"))
+            .and_then(|v| match v {
+                V::Number(n) if n.is_finite() && *n > 0.0 => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(now)
+    } else {
+        now
+    };
     Some(V::object(vec![
         ("cli", super::property(&route.scope, "cli")),
         ("providerId", super::property(&route.scope, "providerId")),
         ("providerName", route.provider_name.clone()),
         ("model", route.model.clone()),
         ("selectionKey", V::from(selection_key)),
+        ("decidedAt", V::Number(decided_at)),
+        ("lastActiveAt", V::Number(now)),
     ]))
 }
 
@@ -471,7 +490,125 @@ pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
     Ok(Some(normalized))
 }
 
-fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, String> {
+async fn prepare_aux_verdict(
+    root: &Path,
+    home: &Path,
+    record: &Value,
+    selection: &Value,
+) -> Option<multicc_core::smart_routing::ExternalVerdict> {
+    let routing = selection.get("routing")?;
+    let smart = routing["provider"].as_str() == Some("smart")
+        || routing["tiering"].as_str() == Some("intelligence");
+    if !smart {
+        return None;
+    }
+    let evaluator = routing["evaluator"].as_str().unwrap_or("aux");
+    if !evaluator.eq_ignore_ascii_case("aux") {
+        return None;
+    }
+    let prompt_text = record["lastPromptText"]
+        .as_str()
+        .or_else(|| record["promptText"].as_str())
+        .unwrap_or("");
+    if prompt_text.trim().is_empty() {
+        return None;
+    }
+    // 若在 24h 缓存保护窗口内且未触发显式高强度/纠错升级，跳过 Aux 调用保护缓存与延迟
+    let reeval_interval = routing["reevalIntervalMs"]
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .unwrap_or(multicc_core::auto_provider_config::DEFAULT_SMART_REEVAL_INTERVAL_MS as f64);
+    if reeval_interval > 0.0 {
+        if let Some(ts) = record["autoProviderLastRoute"]["lastActiveAt"]
+            .as_f64()
+            .or_else(|| record["autoProviderLastRoute"]["decidedAt"].as_f64())
+            .filter(|n| n.is_finite() && *n > 0.0)
+        {
+            let now = auth_runtime::now_ms();
+            let idle = now - ts;
+            if idle >= -600_000.0 && idle < reeval_interval {
+                let locked_pid = record["autoProviderLastRoute"]["providerId"]
+                    .as_str()
+                    .unwrap_or("");
+                let locked_model = record["autoProviderLastRoute"]["model"].as_str();
+                let lock_cooling = !locked_pid.is_empty()
+                    && multicc_core::route_health::evaluate_route(
+                        Some(root),
+                        "claude",
+                        locked_pid,
+                        locked_model,
+                        now,
+                    )
+                    .state
+                        == "cooling_down";
+                let quick_check = multicc_core::smart_routing::evaluate_task(
+                    &multicc_core::smart_routing::TaskEvalInput {
+                        text: prompt_text.to_string(),
+                        turn_count: 1,
+                        ..Default::default()
+                    },
+                );
+                let escalate = lock_cooling
+                    || quick_check.escalated_by_retry
+                    || quick_check.effort_hint.as_deref() == Some("high");
+                if !escalate {
+                    return None;
+                }
+            }
+        }
+    }
+    let timeout_ms = routing["auxTimeoutMs"]
+        .as_u64()
+        .unwrap_or(multicc_core::smart_routing::DEFAULT_AUX_EVAL_TIMEOUT_MS);
+    let session_id = record["id"].as_str();
+    let root_for_health = root.to_path_buf();
+    let health_notes = tokio::task::spawn_blocking(move || {
+        let now = auth_runtime::now_ms();
+        let limits_file = root_for_health.join("provider-limit-cache.db");
+        if let Ok(store) = provider_limit_store::Store::open_existing(&limits_file) {
+            if let Ok(snap) = store.snapshot() {
+                let snap_json = js::to_serde(&snap);
+                if let Some(map) = snap_json.get("entries").and_then(Value::as_object) {
+                    for (k, entry) in map {
+                        if let Some((cli, pid)) = k.split_once(':') {
+                            multicc_core::route_health::sync_limit_entry(
+                                Some(&root_for_health),
+                                cli,
+                                pid,
+                                entry,
+                                now,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        multicc_core::route_health::active_context_notes(Some(&root_for_health), now)
+    })
+    .await
+    .unwrap_or_default();
+    let eval_input = multicc_core::smart_routing::TaskEvalInput {
+        text: prompt_text.to_string(),
+        route_health_notes: health_notes,
+        ..Default::default()
+    };
+    crate::app::smart_eval::evaluate_for_smart(
+        root,
+        home,
+        session_id,
+        &eval_input,
+        evaluator,
+        timeout_ms,
+    )
+    .await
+}
+
+fn choose(
+    root: &Path,
+    record: &Value,
+    selection: &Value,
+    external_verdict: Option<multicc_core::smart_routing::ExternalVerdict>,
+) -> Result<Provider, String> {
     let list = catalog(root)?;
     let limits_file = root.join("provider-limit-cache.db");
     let entries = if limits_file
@@ -499,6 +636,7 @@ fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, St
                 config.clone(),
                 id.to_owned(),
                 row["model"].as_str().map(ToOwned::to_owned),
+                root,
             )
         }) else {
             continue;
@@ -553,6 +691,67 @@ fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, St
             .as_str()
             .or_else(|| record["promptText"].as_str())
             .unwrap_or("");
+        let reeval_interval = selection["routing"]["reevalIntervalMs"]
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .unwrap_or(multicc_core::auto_provider_config::DEFAULT_SMART_REEVAL_INTERVAL_MS as f64);
+        // 缓存保留期内（默认 24 小时）：若上次智能线路仍健康且未接近耗尽，直接复用以保护 Prompt Cache
+        if reeval_interval > 0.0 {
+            if let Some(last_id) = sticky {
+                let last_active = record["autoProviderLastRoute"]["lastActiveAt"]
+                    .as_f64()
+                    .or_else(|| record["autoProviderLastRoute"]["decidedAt"].as_f64())
+                    .filter(|n| n.is_finite() && *n > 0.0);
+                if let Some(ts) = last_active {
+                    let idle = now - ts;
+                    if idle >= -600_000.0 && idle < reeval_interval {
+                        let demand = multicc_core::smart_routing::evaluate_task(
+                            &multicc_core::smart_routing::TaskEvalInput {
+                                text: prompt_text.to_string(),
+                                turn_count: 1,
+                                ..Default::default()
+                            },
+                        );
+                        let escalate = demand.escalated_by_retry
+                            || demand.effort_hint.as_deref() == Some("high");
+                        if !escalate {
+                            let locked_model = record["autoProviderLastRoute"]["model"].as_str();
+                            let lock_healthy = multicc_core::route_health::evaluate_route(
+                                Some(root),
+                                "claude",
+                                last_id,
+                                locked_model,
+                                now,
+                            )
+                            .state
+                                != "cooling_down";
+                            if lock_healthy {
+                                if let Some(pos) = candidates.iter().position(|c| {
+                                    c["providerId"].as_str() == Some(last_id)
+                                        && c["limitState"] != "exhausted"
+                                        && c["usedPercent"].as_f64().is_none_or(|u| {
+                                            u < auto_provider_policy::NEAR_LIMIT_PERCENT
+                                        })
+                                }) {
+                                    let mut reused = providers
+                                        .into_iter()
+                                        .nth(pos)
+                                        .ok_or_else(|| "provider_selection_failed".to_string())?;
+                                    if let Some(m) =
+                                        record["autoProviderLastRoute"]["model"].as_str()
+                                    {
+                                        if !m.is_empty() {
+                                            reused.model = Some(m.to_string());
+                                        }
+                                    }
+                                    return Ok(reused);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let smart_candidates: Vec<multicc_core::smart_routing::SmartCandidateInput> = candidates
             .iter()
             .enumerate()
@@ -563,6 +762,17 @@ fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, St
                     .get("entries")
                     .and_then(|map| map.get(&key))
                     .map(js::to_serde);
+                if let Some(ref e) = entry {
+                    multicc_core::route_health::sync_limit_entry(Some(root), "claude", &id, e, now);
+                }
+                let model_opt = c["model"].as_str().map(ToOwned::to_owned);
+                let route_health_sig = multicc_core::route_health::evaluate_route(
+                    Some(root),
+                    "claude",
+                    &id,
+                    model_opt.as_deref(),
+                    now,
+                );
                 let models: Vec<String> = providers
                     .get(idx)
                     .map(|p| {
@@ -580,7 +790,7 @@ fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, St
                     provider_id: id.clone(),
                     provider_name: providers.get(idx).map(|p| p.name.clone()).unwrap_or(id),
                     enabled: true,
-                    model: c["model"].as_str().map(ToOwned::to_owned),
+                    model: model_opt,
                     model_options: models,
                     auto_model: c["autoModel"] == true,
                     effort: c["effort"].as_str().map(ToOwned::to_owned),
@@ -594,8 +804,13 @@ fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, St
                         .then(|| c["limitReason"].as_str().unwrap_or("exhausted").to_string()),
                     in_flight_turns: 0,
                     claude_workflow: c["claudeWorkflow"].as_bool(),
+                    route_health: Some(route_health_sig),
                 }
             })
+            .collect();
+        let health_notes: Vec<String> = smart_candidates
+            .iter()
+            .filter_map(|c| c.route_health.as_ref().and_then(|h| h.context_note.clone()))
             .collect();
         let req = multicc_core::smart_routing::SmartSelectRequest {
             home_cli: "claude".to_string(),
@@ -603,6 +818,8 @@ fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, St
             stale_after_ms: 5.0 * 60_000.0,
             task: multicc_core::smart_routing::TaskEvalInput {
                 text: prompt_text.to_string(),
+                external_verdict,
+                route_health_notes: health_notes,
                 ..Default::default()
             },
             candidates: smart_candidates,
@@ -767,13 +984,50 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         result = exchange.open() => result,
     } {
         Ok(value) => value,
-        Err(error) => return upstream_error(error),
+        Err(error) => {
+            multicc_core::route_health::record_failure(
+                Some(&state.provider.data_root),
+                &multicc_core::route_health::FaultReport {
+                    cli: state.provider.protocol.to_string(),
+                    provider_id: state.provider.id.clone(),
+                    provider_name: Some(state.provider.name.clone()),
+                    model: state.provider.model.clone(),
+                    message: Some(error.clone()),
+                    ..Default::default()
+                },
+                auth_runtime::now_ms(),
+            );
+            return upstream_error(error);
+        }
     };
     let status = opened["status"]
         .as_u64()
         .and_then(|n| u16::try_from(n).ok())
         .and_then(|n| StatusCode::from_u16(n).ok())
         .unwrap_or(StatusCode::BAD_GATEWAY);
+    if status.as_u16() >= 400 {
+        multicc_core::route_health::record_failure(
+            Some(&state.provider.data_root),
+            &multicc_core::route_health::FaultReport {
+                cli: state.provider.protocol.to_string(),
+                provider_id: state.provider.id.clone(),
+                provider_name: Some(state.provider.name.clone()),
+                model: state.provider.model.clone(),
+                http_status: Some(status.as_u16()),
+                message: Some(format!("HTTP {}", status.as_u16())),
+                ..Default::default()
+            },
+            auth_runtime::now_ms(),
+        );
+    } else if status.is_success() {
+        multicc_core::route_health::record_success(
+            Some(&state.provider.data_root),
+            state.provider.protocol,
+            &state.provider.id,
+            state.provider.model.as_deref(),
+            auth_runtime::now_ms(),
+        );
+    }
     if status.is_redirection() {
         return upstream_error("UPSTREAM_REDIRECT_REFUSED".into());
     }

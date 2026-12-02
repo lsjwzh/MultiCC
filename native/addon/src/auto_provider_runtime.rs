@@ -156,4 +156,18 @@ impl RustAutoProviderRuntime {
     pub fn clear_session(&self, session_id: String) {
         self.state.borrow_mut().clear_session(&session_id);
     }
+
+    /// `needsSmartEval(request)` — 是否需要触发 Aux 等智能语义判定（24h 锁内免调用返回 false）。
+    #[napi]
+    pub fn needs_smart_eval(&self, env: Env, request: Unknown<'_>) -> Result<bool> {
+        let request = data(env, request)?;
+        Ok(self.state.borrow().needs_smart_eval(&request))
+    }
+
+    /// `healthContextNotes(nowMs)` — 返回当前活跃的线路异常/恢复摘要数组（JSON）。
+    #[napi]
+    pub fn health_context_notes(&self, now_ms: f64) -> Result<String> {
+        let notes = self.state.borrow().health_context_notes(now_ms);
+        serde_json::to_string(&notes).map_err(|error| reason(error.to_string()))
+    }
 }

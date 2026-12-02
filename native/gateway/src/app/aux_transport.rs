@@ -11,7 +11,7 @@ use std::{path::Path, time::Duration};
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
-pub(super) fn config(root: &Path) -> Value {
+pub(crate) fn config(root: &Path) -> Value {
     let v = provider_store::read(&root.join("aux-config.json"))
         .ok()
         .flatten()
@@ -22,6 +22,25 @@ pub(super) fn config(root: &Path) -> Value {
         "anthropic"
     });
     json!({"protocol":if protocol.eq_ignore_ascii_case("openai"){"openai"}else{"anthropic"},"providerId":v["providerId"],"model":v["model"].as_str().map(str::trim).filter(|s|!s.is_empty())})
+}
+
+/// 返回 Aux 辅助模型配置摘要（不含密钥），供智能路由面板展示就绪状态。
+pub(crate) fn status_summary(root: &Path) -> Value {
+    let cfg = config(root);
+    let provider_id = cfg["providerId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = cfg["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    json!({
+        "configured": provider_id.is_some(),
+        "protocol": cfg["protocol"],
+        "providerId": provider_id,
+        "model": model,
+    })
 }
 pub(super) fn set_config(root: &Path, home: &Path, v: &Value) -> (u16, Value) {
     let fail = |s: &str| (400, json!({"ok":false,"error":s}));
@@ -67,10 +86,14 @@ fn prepare(home: &Path, a: &AuxProvider, model: &str, job: &Value) -> Result<Req
         .map_err(|_| "Aux Provider 专用出口配置无效")?;
     let prompt = &job["prompt"];
     let system = &job["systemPrompt"];
+    let max_tokens = job["meta"]["maxTokens"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .unwrap_or(128000);
     let mut headers = std::collections::BTreeMap::new();
     let mut body = match a.wire.as_str() {
         "messages" => {
-            let mut b = json!({"model":model,"max_tokens":128000,"messages":[{"role":"user","content":prompt}]});
+            let mut b = json!({"model":model,"max_tokens":max_tokens,"messages":[{"role":"user","content":prompt}]});
             if multicc_core::js::serde::truthy(system) {
                 b["system"] = system.clone();
             }
@@ -85,7 +108,7 @@ fn prepare(home: &Path, a: &AuxProvider, model: &str, job: &Value) -> Result<Req
                 m.push(json!({"role":"system","content":system}));
             }
             m.push(json!({"role":"user","content":prompt}));
-            json!({"model":model,"max_tokens":128000,"messages":m})
+            json!({"model":model,"max_tokens":max_tokens,"messages":m})
         }
         _ => return Err("不支持的 Aux wire API".into()),
     };
@@ -413,6 +436,58 @@ pub(super) async fn execute(
         Err(e) => Err(e),
     };
     (meta, result)
+}
+
+/// 轻量直调 Aux 辅助模型（专为路由任务语义评估等低延迟短输出场景设计）。
+/// 不入后台持久队列，强制遵守 `timeout_ms` 上限与 `max_tokens` 输出上限，超时或未配置立即返回错误码。
+pub(crate) async fn execute_quick(
+    root: std::path::PathBuf,
+    home: std::path::PathBuf,
+    system_prompt: String,
+    prompt: String,
+    timeout_ms: u64,
+    max_tokens: u64,
+) -> Result<String, String> {
+    let clamped_timeout = timeout_ms.clamp(500, 10_000);
+    let job = json!({
+        "prompt": prompt,
+        "systemPrompt": system_prompt,
+        "meta": {
+            "timeout": clamped_timeout,
+            "maxTokens": max_tokens.clamp(64, 1024),
+        }
+    });
+    let prepared = tokio::task::spawn_blocking(move || {
+        let cfg = config(&root);
+        let provider_id = text(&cfg["providerId"]).trim().to_string();
+        if provider_id.is_empty() {
+            return Err("aux_unconfigured".to_string());
+        }
+        let a = aux_provider(&root, &home, text(&cfg["protocol"]), &provider_id)
+            .map_err(|_| "aux_provider_unavailable".to_string())?;
+        let model = cfg["model"].as_str().unwrap_or(&a.model);
+        if model.is_empty() {
+            return Err("aux_model_missing".to_string());
+        }
+        let wire = a.wire.clone();
+        let req = prepare(&home, &a, model, &job).map_err(|_| "aux_prepare_failed".to_string())?;
+        Ok((wire, req))
+    })
+    .await
+    .map_err(|_| "aux_transport_unavailable".to_string())??;
+
+    let (wire, req) = prepared;
+    match tokio::time::timeout(
+        Duration::from_millis(clamped_timeout + 150),
+        send(req, &wire, clamped_timeout),
+    )
+    .await
+    {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(err)) if err == "timeout" => Err("aux_timeout".to_string()),
+        Ok(Err(_)) => Err("aux_request_failed".to_string()),
+        Err(_) => Err("aux_timeout".to_string()),
+    }
 }
 
 #[cfg(test)]

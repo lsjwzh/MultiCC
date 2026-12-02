@@ -188,6 +188,7 @@ fn runtime<'a>(h: L<'a>, options: L<'a>) -> Result<L<'a>> {
                     ("resolveApiKey", o.get(c"resolveApiKey")?),
                     ("ttlMs", o.get(c"routingTtlMs")?),
                     ("resolveLadder", resolve),
+                    ("getAuxQueue", o.get(c"getAuxQueue")?),
                 ],
             )?],
         )?
@@ -233,24 +234,58 @@ fn runtime<'a>(h: L<'a>, options: L<'a>) -> Result<L<'a>> {
             }),
             ("planTurnAsync", 1, 1, |f, a| snapshot_turn(f, a[0], false)),
             ("prepareAdmissionAsync", 1, 1, |f, a| {
-                let routing = a[0]
-                    .optional(c"session")?
-                    .optional(c"providerSelection")?
-                    .optional(c"routing")?;
+                let session = a[0].optional(c"session")?;
+                let raw_sel = session.optional(c"providerSelection")?;
+                let routing = raw_sel.optional(c"routing")?;
                 if !routing.truthy()? {
-                    return null(f);
-                }
-                // 纯智能模式（本地评估，未显式配置外部 Jev 网关）无需发 HTTP 预判
-                let is_smart = routing.get(c"provider")?.is_string("smart")?
-                    || routing.get(c"tiering")?.is_string("intelligence")?;
-                let has_gateway =
-                    routing.get(c"gateway")?.truthy()? || routing.get(c"endpoint")?.truthy()?;
-                if is_smart && !has_gateway {
                     return null(f);
                 }
                 let prompt = coalesce(a[0].get(c"text")?, text(f, "")?)?;
                 if !call(string(prompt)?, c"trim", &[])?.truthy()? {
                     return null(f);
+                }
+                let is_smart = routing.get(c"provider")?.is_string("smart")?
+                    || routing.get(c"tiering")?.is_string("intelligence")?;
+                if is_smart {
+                    let has_gateway =
+                        routing.get(c"gateway")?.truthy()? || routing.get(c"endpoint")?.truthy()?;
+                    let eval_val = routing.get(c"evaluator")?;
+                    if eval_val.is_string("local")? {
+                        return null(f);
+                    }
+                    let use_jev =
+                        eval_val.is_string("jev")? || (eval_val.nullish()? && has_gateway);
+                    if !use_jev {
+                        // 默认 Aux 模式：先查 24h Prompt Cache 锁定状态与寒暄短路，锁内免调 Aux
+                        let check_req = fields(
+                            f,
+                            &[
+                                (
+                                    "sessionId",
+                                    coalesce(session.optional(c"id")?, text(f, "")?)?,
+                                ),
+                                ("selection", raw_sel),
+                                ("promptText", prompt),
+                                ("now", clock(f)?),
+                                (
+                                    "lastRoute",
+                                    coalesce(
+                                        session.optional(c"autoProviderLastRoute")?,
+                                        null(f)?,
+                                    )?,
+                                ),
+                            ],
+                        )?;
+                        let needed = call(f.get(c"state")?, c"needsSmartEval", &[check_req])?;
+                        if !needed.truthy()? {
+                            return null(f);
+                        }
+                        let raw_notes =
+                            call(f.get(c"state")?, c"healthContextNotes", &[clock(f)?])?;
+                        let notes = json_call(raw_notes, c"parse", raw_notes)?;
+                        let enriched = copy(a[0], &[("routeHealthNotes", notes)])?;
+                        return f.get(c"prepareWithSnapshot")?.call_plain(&[enriched]);
+                    }
                 }
                 f.get(c"prepareWithSnapshot")?.call_plain(&[a[0]])
             }),
