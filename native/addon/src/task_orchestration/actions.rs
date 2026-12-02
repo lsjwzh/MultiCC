@@ -1274,12 +1274,12 @@ fn sync_employee_projections<'a>(
     let emp_id = or!(task.get(c"assigneeEmployeeId")?, null(s)?)?;
     let snapshot = or!(task.get(c"assigneeSnapshot")?, null(s)?)?;
     let version = coalesce!(task.get(c"employeeAssignmentVersion")?, num(s, 0.)?)?;
-    if d(s)?.get(c"ports")?.optional(c"syncSessionEmployee")?.truthy()? {
-        opt(
-            s,
-            c"syncSessionEmployee",
-            &[sid, emp_id, snapshot, version],
-        )?;
+    if d(s)?
+        .get(c"ports")?
+        .optional(c"syncSessionEmployee")?
+        .truthy()?
+    {
+        opt(s, c"syncSessionEmployee", &[sid, emp_id, snapshot, version])?;
     } else {
         record.set(c"assigneeEmployeeId", emp_id)?;
         record.set(c"assigneeSnapshot", snapshot)?;
@@ -1344,8 +1344,8 @@ fn finish_assign_employee<'a>(f: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let board_task = dep(s, c"getTask", &[id])?;
     if version_ok && employee_same(task.get(c"assigneeEmployeeId")?, target)? {
         let record_matches = employee_same(record.get(c"assigneeEmployeeId")?, target)?;
-        let board_matches = !board_task.truthy()?
-            || employee_same(board_task.get(c"assigneeEmployeeId")?, target)?;
+        let board_matches =
+            !board_task.truthy()? || employee_same(board_task.get(c"assigneeEmployeeId")?, target)?;
         if !record_matches || !board_matches {
             sync_employee_projections(s, task, sid, record)?;
         }
@@ -1356,8 +1356,14 @@ fn finish_assign_employee<'a>(f: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 ("ok", flag(s, true)?),
                 ("taskId", id),
                 ("sessionId", sid),
-                ("assigneeEmployeeId", or!(task.get(c"assigneeEmployeeId")?, null(s)?)?),
-                ("assigneeSnapshot", or!(task.get(c"assigneeSnapshot")?, null(s)?)?),
+                (
+                    "assigneeEmployeeId",
+                    or!(task.get(c"assigneeEmployeeId")?, null(s)?)?,
+                ),
+                (
+                    "assigneeSnapshot",
+                    or!(task.get(c"assigneeSnapshot")?, null(s)?)?,
+                ),
                 (
                     "employeeAssignmentVersion",
                     coalesce!(current_version, num(s, 0.)?)?,
@@ -1387,7 +1393,14 @@ fn finish_assign_employee<'a>(f: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                     null(s)?
                 },
             ),
-            ("expectedVersion", if expected.undefined()? { null(s)? } else { expected }),
+            (
+                "expectedVersion",
+                if expected.undefined()? {
+                    null(s)?
+                } else {
+                    expected
+                },
+            ),
         ],
     )?;
     let result = rule(
@@ -1398,7 +1411,10 @@ fn finish_assign_employee<'a>(f: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 ("action", text(s, "assignEmployee")?),
                 ("taskId", id),
                 ("record", record),
-                ("directory", opt(s, c"getDirectory", &[task.get(c"dirId")?])?),
+                (
+                    "directory",
+                    opt(s, c"getDirectory", &[task.get(c"dirId")?])?,
+                ),
                 ("now", clock(s)?),
                 ("input", rule_input),
             ],

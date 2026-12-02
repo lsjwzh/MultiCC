@@ -9,6 +9,22 @@ const { createCleanup } = require('../src/native/binding').artifacts;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+test('artifact retention adapts live rows once before sync and async scanning', async () => {
+  const { artifactRetentionHostValue } = require('../src/native/binding').getNative();
+  const calls = [];
+  const result = Promise.resolve(['retained']);
+  const native = {
+    retainedArtifactIds(rows, roots) { calls.push([JSON.parse(rows), roots]); return ['retained']; },
+    retainedArtifactIdsAsync(rows, roots) { calls.push([JSON.parse(rows), roots]); return result; },
+  };
+  const entries = [{ url: 2, permanent: 1, relatedArtifactIds: ['one', null, 9] }];
+  const roots = ['/artifact-root'];
+  assert.deepEqual(artifactRetentionHostValue(entries, roots, native, false), new Set(['retained']));
+  assert.equal(artifactRetentionHostValue(entries, roots, native, true), result);
+  assert.deepEqual(await result, ['retained']);
+  assert.deepEqual(calls, Array(2).fill([[{ url: null, permanent: true, relatedArtifactIds: ['one'] }], roots]));
+});
+
 function artifactDir(root, id, mtimeMs) {
   const dir = path.join(root, id);
   fs.mkdirSync(dir, { recursive: true });

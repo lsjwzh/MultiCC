@@ -1,10 +1,62 @@
 //! Live JS views of the Rust catalogue. Static rows have stable, frozen
 //! identities. Picker lists are mutable copies, as expected by UI callers.
+use crate::host_api::{async_result, function, then, undef};
 use crate::{host_methods::method, route_response::*};
 use multicc_core::{cli_capability as cli, effort_catalog, js::JsString};
 use napi::{bindgen_prelude::ToNapiValue, check_status};
 use napi_derive::napi;
 use std::ffi::CStr;
+
+#[napi]
+pub fn cli_watch_effort_catalog(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(function(p, "watchEffortCatalog", 1, 1, |p, a| {
+        async_result(p, || {
+            let ctx = fields(p, &[("ports", p), ("file", a[0])])?;
+            let reload = function(ctx, "reloadEfforts", 0, 0, |ctx, _| {
+                let p = ctx.get(c"ports")?;
+                let pending = call(
+                    p.get(c"native")?,
+                    c"cliReloadEffortCatalog",
+                    &[ctx.get(c"file")?],
+                )?;
+                let refreshed = call(pending, c"then", &[p.get(c"refreshEfforts")?])?;
+                let warn = function(p.get(c"logger")?, "effortCacheWarning", 1, 1, |log, a| {
+                    call(
+                        log,
+                        c"warn",
+                        &[
+                            text(log, "[multicc] 强度目录缓存不可用：")?,
+                            a[0].get(c"message")?,
+                        ],
+                    )?;
+                    undef(log)
+                })?;
+                call(refreshed, c"catch", &[warn])
+            })?;
+            let fs = p.get(c"fs")?;
+            let options = fields(
+                p,
+                &[
+                    ("persistent", flag(p, false)?),
+                    ("interval", num(p, 1000.)?),
+                ],
+            )?;
+            call(fs, c"watchFile", &[a[0], options, reload])?;
+            let watch = fields(ctx, &[("file", a[0]), ("fs", fs), ("reload", reload)])?;
+            then(reload.call_plain(&[])?, watch, |watch, _| {
+                function(watch, "stop", 0, 0, |w, _| {
+                    call(
+                        w.get(c"fs")?,
+                        c"unwatchFile",
+                        &[w.get(c"file")?, w.get(c"reload")?],
+                    )
+                })
+            })
+        })
+    })?
+    .raw())
+}
 
 fn keys(obj: L<'_>) -> Result<L<'_>> {
     call(obj.global()?.get(c"Object")?, c"keys", &[obj])

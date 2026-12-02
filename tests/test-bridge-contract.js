@@ -205,6 +205,41 @@ for (let i = 0; i < bridges.length; i++) {
 // hanging or corrupting persistedSessions). We drive each bridge with its
 // current config file (which is empty in the tmp dir) and expect a rejection.
 (async () => {
+  const { hostBridgeClearHistory, hostMountChatBridges } = require('../src/native/binding').getNative();
+  const names = ['wechat', 'feishu', 'telegram', 'discord', 'slack'];
+  const mounted = [];
+  const chat = {};
+  const chats = new Map([['s', chat]]);
+  const reset = Promise.resolve('cleared');
+  const clear = hostBridgeClearHistory({
+    chatSessions: chats,
+    history: { clearHistory(id, options, state) {
+      assert.equal(id, 's');
+      assert.deepEqual(options, { keep: 0 });
+      assert.equal(state, chat);
+      return reset;
+    } },
+  });
+  hostMountChatBridges({
+    app: { use(route, router) { mounted.push([route, router]); } },
+    bridges: Object.fromEntries(names.map(name => [name, {
+      router: name,
+      init(options) {
+        assert.equal(options.port, 4300);
+        assert.equal(options.clearBridgeHistory, clear);
+        assert.equal(options.savePersistedSessions(), `bridge.${name}-session-state`);
+        mounted.push(name);
+      },
+    }])),
+    chatSessions: chats,
+    clearBridgeHistory: clear,
+    save: source => source,
+    port: 4300,
+  });
+  assert.deepEqual(mounted, names.flatMap(name => [name, [`/api/${name}`, name]]));
+  assert.equal(clear('s'), reset);
+  ok(true, 'host mounts bridges in order, preserves the reset owner and saves with the platform tag');
+
   for (let i = 0; i < bridges.length; i++) {
     let msg;
     try { await modules[i].startBridge(); msg = null; }

@@ -78,6 +78,31 @@ const test = require('node:test');
 const legacyBattery = require('./helpers/legacy-host-battery');
 const battery = require('../src/native/binding').hostBattery;
 
+test('production battery reader facade caches one object per native generation', async () => {
+  const { hostBatteryCachedReader } = require('../src/native/binding').getNative();
+  const unavailable = Object.freeze({ available: false });
+  let starts = 0;
+  let generation = 1;
+  let reading = { percent: 42 };
+  const read = hostBatteryCachedReader({
+    unavailable,
+    createReader() {
+      starts++;
+      return { read: async () => ({ generation, reading }) };
+    },
+  });
+  assert.equal(starts, 0);
+  const first = await read();
+  reading = { percent: 51 };
+  assert.strictEqual(await read(), first);
+  assert.equal(starts, 1);
+  generation++;
+  assert.strictEqual(await read(), reading);
+  generation++;
+  reading = null;
+  assert.strictEqual(await read(), unavailable);
+});
+
 test('pmset readings match the 49fc8188 parser and preserve the shared unavailable value', () => {
   for (const percent of ['0', '100', '101', '-1', '1000', '1.5', '５', '']) {
     for (const space of ['', '\uFEFF', '\u0085', '\t', '\u2028']) {
