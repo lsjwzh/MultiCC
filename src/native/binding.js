@@ -725,14 +725,14 @@ exposeHostApi('cliAdapters', () => {
 });
 
 exposeHostApi('artifactRetention', () => {
-  const rows = entries => JSON.stringify(entries.map(({ url, permanent, relatedArtifactIds }) => ({
-    url: typeof url === 'string' ? url : null, permanent: !!permanent,
-    relatedArtifactIds: Array.isArray(relatedArtifactIds) ? relatedArtifactIds.filter(id => typeof id === 'string') : [],
-  })));
+  const recognize = (entries, roots, asyncScan) => {
+    const native = getNative();
+    return native.artifactRetentionHostValue(entries, roots, native, asyncScan);
+  };
   return {
     artifactIdFromUrl: url => typeof url === 'string' ? getNative().artifactIdFromRegistryUrl(url) ?? null : null,
-    permanentArtifactIds: (entries, roots) => new Set(getNative().retainedArtifactIds(rows(entries), roots)),
-    permanentArtifactIdsAsync: (entries, roots) => getNative().retainedArtifactIdsAsync(rows(entries), roots),
+    permanentArtifactIds: (entries, roots) => recognize(entries, roots, false),
+    permanentArtifactIdsAsync: (entries, roots) => recognize(entries, roots, true),
   };
 });
 
@@ -1482,11 +1482,7 @@ exposeHostApi('taskDistill', () => {
     similar: (a, b) => getNative().similarTaskMemory(String(a || '').trim(), String(b || '').trim()),
     mergeAutoSection: (content, candidate, { maxAutoLines = 24 } = {}) =>
       getNative().mergeTaskMemory(String(content || '').trim(), `- ${candidate}`, () => String(candidate || ''), () => +(-maxAutoLines)),
-    createTaskMemoryDistiller(deps) {
-      const max = Number.isInteger(deps.maxAutoLines) && deps.maxAutoLines > 0 ? deps.maxAutoLines : 24;
-      return { record: getNative().taskMemoryRecorder({ deps, max, path: deps.path || path,
-        fs: deps.fs && deps.fs !== fs ? deps.fs : undefined, logger: deps.logger || console }) };
-    },
+    createTaskMemoryDistiller: deps => getNative().createTaskMemoryDistiller(deps, { fs, path, logger: console }),
   };
 });
 
@@ -1887,13 +1883,7 @@ exposeHostApi('cliCapability', () => {
     return native.cliBundledClaudeBinary(process.env.MULTICC_CLAUDE_BIN, process.platform,
       process.arch, resolve, path, fs.existsSync);
   }
-  async function watchEffortCatalog(file) {
-    const reload = () => native.cliReloadEffortCatalog(file).then(catalog.refreshEfforts)
-      .catch(err => console.warn('[multicc] 强度目录缓存不可用：', err.message));
-    fs.watchFile(file, { persistent: false, interval: 1000 }, reload);
-    await reload();
-    return () => fs.unwatchFile(file, reload);
-  }
+  const watchEffortCatalog = native.cliWatchEffortCatalog({ native, fs, logger: console, refreshEfforts: catalog.refreshEfforts });
   return native.cliCatalogQueries(native, {
     bundledClaudeCodeBinary, ...catalog.api, get EFFORTS() { return catalog.efforts(); }, watchEffortCatalog,
   });
@@ -2234,15 +2224,10 @@ exposeHostApi('apiErrorPolicy', () => {
 // fallback shared by the old CommonJS entry. Rust owns probe scheduling.
 const hostBatteryUnavailable = Object.freeze({ available: false });
 function createHostBatteryReader() {
-  let reader, generation, reading;
+  let read;
   return async function readBattery() {
-    reader ??= new (getNative().HostBatteryReader)();
-    const sample = await reader.read();
-    if (sample.generation !== generation) {
-      generation = sample.generation;
-      reading = sample.reading ?? hostBatteryUnavailable;
-    }
-    return reading;
+    read ??= getNative().hostBatteryCachedReader({ createReader: () => new (getNative().HostBatteryReader)(), unavailable: hostBatteryUnavailable });
+    return read();
   };
 }
 module.exports.createHostBatteryReader = createHostBatteryReader;
