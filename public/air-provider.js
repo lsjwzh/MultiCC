@@ -883,6 +883,241 @@
     } catch (error) { context.notice(error.message); }
   }
 
+  // ── 全局自动 Provider（智能切换 / 顺序切换预留） ─────────────────────────
+  let globalAutoState = null;
+  let globalAutoPresets = [];
+
+  function globalAutoCard() {
+    const section = make('section', null, 'admin-panel air-global-auto');
+    section.id = 'air-global-auto-card';
+    const head = make('div', null, 'admin-panel-head');
+    head.append(
+      make('h3', '全局自动 Provider'),
+      make('span', '新建任务未单独锁定线路时，按智能水平表、任务难度与额度自动选模型和强度', 'air-global-auto-sub'),
+    );
+    const body = make('div', null, 'air-global-auto-body');
+    body.id = 'air-global-auto-body';
+
+    const enableRow = make('label', null, 'air-global-auto-check');
+    const enableBox = document.createElement('input');
+    enableBox.type = 'checkbox';
+    enableBox.id = 'air-global-auto-enabled';
+    enableRow.append(enableBox, make('span', '启用全局自动 Provider（已单独配置线路的老会话不受影响）'));
+
+    const grid = make('div', null, 'air-global-auto-grid');
+
+    const strategyLabel = make('label');
+    strategyLabel.append(make('span', '切换模式'));
+    const strategySelect = make('select');
+    strategySelect.id = 'air-global-auto-strategy';
+    const optSmart = make('option', '智能切换（智能水平表 + 任务难度 + 额度）');
+    optSmart.value = 'smart';
+    const optSeq = make('option', '顺序切换（按顺序依次回退 · 预留）');
+    optSeq.value = 'sequential';
+    strategySelect.append(optSmart, optSeq);
+    strategyLabel.append(strategySelect);
+
+    const prefLabel = make('label');
+    prefLabel.append(make('span', '智能偏好'));
+    const prefSelect = make('select');
+    prefSelect.id = 'air-global-auto-preference';
+    for (const [val, label] of [
+      ['balanced', '均衡（推荐：按难度匹配智能与额度）'],
+      ['quality', '质量优先（优先高智能与高推理强度）'],
+      ['quota_saver', '省额度优先（保护紧张窗口与低耗档位）'],
+    ]) {
+      const opt = make('option', label); opt.value = val; prefSelect.append(opt);
+    }
+    prefLabel.append(prefSelect);
+
+    const scopeLabel = make('label');
+    scopeLabel.append(make('span', '候选范围'));
+    const scopeSelect = make('select');
+    scopeSelect.id = 'air-global-auto-scope';
+    const scAll = make('option', '全部可用线路'); scAll.value = 'all_available';
+    const scPreset = make('option', '引用已保存预设'); scPreset.value = 'preset';
+    scopeSelect.append(scAll, scPreset);
+    scopeLabel.append(scopeSelect);
+
+    const presetLabel = make('label');
+    presetLabel.id = 'air-global-auto-preset-wrap';
+    presetLabel.hidden = true;
+    presetLabel.append(make('span', '引用预设'));
+    const presetSelect = make('select');
+    presetSelect.id = 'air-global-auto-preset';
+    presetLabel.append(presetSelect);
+
+    scopeSelect.onchange = () => { presetLabel.hidden = scopeSelect.value !== 'preset'; };
+
+    grid.append(strategyLabel, prefLabel, scopeLabel, presetLabel);
+
+    const flags = make('div', null, 'air-global-auto-flags');
+    const makeFlag = (id, text, checked) => {
+      const lbl = make('label', null, 'air-global-auto-check');
+      const box = document.createElement('input');
+      box.type = 'checkbox'; box.id = id; box.checked = checked;
+      lbl.append(box, make('span', text));
+      return lbl;
+    };
+    flags.append(
+      makeFlag('air-global-auto-effort', '自动调整推理强度（effort）', true),
+      makeFlag('air-global-auto-cross-cli', '允许跨 CLI 切换', true),
+      makeFlag('air-global-auto-cross-trust', '允许官方账号与第三方中转站混切', false),
+    );
+
+    const actions = make('div', null, 'air-global-auto-actions');
+    const saveBtn = button('保存全局自动策略', saveGlobalAuto, 'primary');
+    saveBtn.id = 'air-global-auto-save';
+    const syncBtn = button('同步 GitHub 智能水平表', syncIntelligenceCatalog);
+    syncBtn.id = 'air-global-auto-sync';
+    const meta = make('span', '智能水平表：读取中…', 'air-global-auto-meta');
+    meta.id = 'air-global-auto-meta';
+    actions.append(saveBtn, syncBtn, meta);
+
+    const previewRow = make('div', null, 'air-global-auto-preview');
+    const previewInput = document.createElement('input');
+    previewInput.type = 'text';
+    previewInput.id = 'air-global-auto-preview-input';
+    previewInput.placeholder = '输入一句任务描述试算选型，例如：重构分布式状态机并排查死锁';
+    const previewBtn = button('试算选型', previewGlobalAuto);
+    previewBtn.id = 'air-global-auto-preview-btn';
+    const previewOut = make('p', '', 'air-global-auto-preview-out');
+    previewOut.id = 'air-global-auto-preview-out';
+    previewRow.append(previewInput, previewBtn, previewOut);
+
+    body.append(enableRow, grid, flags, actions, previewRow);
+    section.append(head, body);
+    return section;
+  }
+
+  function paintIntelligenceMeta(info, effectiveCount) {
+    const node = el('air-global-auto-meta');
+    if (!node) return;
+    if (!info || info.ok === false) {
+      node.textContent = info?.error
+        ? `智能表同步失败（继续使用本地版本）：${info.error}`
+        : '智能水平表：使用本地内置版本';
+      return;
+    }
+    const sourceName = info.source === 'github' ? 'GitHub' : info.source === 'cache' ? '本地缓存' : '内置快照';
+    const poolPart = typeof effectiveCount === 'number' ? ` · 当前可用候选 ${effectiveCount} 条` : '';
+    node.textContent = `智能水平表 rev.${info.revision || 1}（${info.modelCount || 0} 个模型 · ${sourceName}）${poolPart}`;
+  }
+
+  function paintGlobalAuto(payload) {
+    if (!payload || !payload.config) return;
+    globalAutoState = payload.config;
+    const cfg = payload.config;
+    const setChecked = (id, v) => { const n = el(id); if (n) n.checked = !!v; };
+    const setVal = (id, v) => { const n = el(id); if (n) n.value = v; };
+    setChecked('air-global-auto-enabled', cfg.enabled);
+    setVal('air-global-auto-strategy', cfg.strategy || 'smart');
+    setVal('air-global-auto-preference', cfg.smart?.preference || 'balanced');
+    setVal('air-global-auto-scope', cfg.scope || 'all_available');
+    setChecked('air-global-auto-effort', cfg.smart?.allowAutoEffort !== false);
+    setChecked('air-global-auto-cross-cli', cfg.allowCrossCli !== false);
+    setChecked('air-global-auto-cross-trust', cfg.allowCrossTrust === true);
+    const wrap = el('air-global-auto-preset-wrap');
+    if (wrap) wrap.hidden = (cfg.scope || 'all_available') !== 'preset';
+    const presetSel = el('air-global-auto-preset');
+    if (presetSel) {
+      presetSel.replaceChildren();
+      const empty = make('option', globalAutoPresets.length ? '请选择预设…' : '暂无已保存预设');
+      empty.value = '';
+      presetSel.append(empty);
+      for (const p of globalAutoPresets) {
+        if (!p || !p.id || p.recent) continue;
+        const opt = make('option', `${p.name}（${(p.candidates || []).length} 条）`);
+        opt.value = p.id;
+        presetSel.append(opt);
+      }
+      presetSel.value = cfg.presetId || '';
+    }
+    paintIntelligenceMeta(payload.intelligenceCatalog, payload.effectiveCandidates);
+  }
+
+  function readGlobalAutoForm() {
+    const scope = el('air-global-auto-scope')?.value || 'all_available';
+    return {
+      version: 1,
+      enabled: !!el('air-global-auto-enabled')?.checked,
+      strategy: el('air-global-auto-strategy')?.value || 'smart',
+      scope,
+      presetId: scope === 'preset' ? (el('air-global-auto-preset')?.value || null) : null,
+      allowCrossCli: el('air-global-auto-cross-cli')?.checked !== false,
+      allowCrossTrust: !!el('air-global-auto-cross-trust')?.checked,
+      smart: {
+        preference: el('air-global-auto-preference')?.value || 'balanced',
+        allowAutoEffort: el('air-global-auto-effort')?.checked !== false,
+        preferMaxQuota: true,
+        sticky: true,
+      },
+      sequential: globalAutoState?.sequential || { order: [], sticky: true, preferMaxQuota: true },
+    };
+  }
+
+  async function loadGlobalAuto() {
+    try {
+      const [cfgRes, presetsRes] = await Promise.all([
+        context.api('/api/global-auto-provider'),
+        context.api('/api/run-config/presets').catch(() => ({ presets: [] })),
+      ]);
+      globalAutoPresets = Array.isArray(presetsRes?.presets) ? presetsRes.presets : [];
+      paintGlobalAuto(cfgRes);
+    } catch (_) {
+      paintIntelligenceMeta(null);
+    }
+  }
+
+  async function saveGlobalAuto() {
+    const btn = el('air-global-auto-save');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await context.api('/api/global-auto-provider', { config: readGlobalAutoForm() }, 'PUT');
+      paintGlobalAuto(res);
+      context.notice('全局自动 Provider 策略已保存');
+    } catch (error) {
+      context.notice(error.message || '保存失败');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function syncIntelligenceCatalog() {
+    const btn = el('air-global-auto-sync');
+    const meta = el('air-global-auto-meta');
+    if (btn) btn.disabled = true;
+    if (meta) meta.textContent = '正在从 GitHub 同步模型智能水平表…';
+    try {
+      const res = await context.api('/api/intelligence-catalog/refresh', {}, 'POST');
+      paintIntelligenceMeta(res);
+      context.notice(res.ok === false ? `同步失败：${res.error || '请检查网络'}` : (res.updated ? `已更新到智能水平表 rev.${res.revision}` : `当前已是最新智能水平表 rev.${res.revision}`));
+    } catch (error) {
+      paintIntelligenceMeta({ ok: false, error: error.message });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function previewGlobalAuto() {
+    const btn = el('air-global-auto-preview-btn');
+    const out = el('air-global-auto-preview-out');
+    const text = (el('air-global-auto-preview-input')?.value || '').trim();
+    if (btn) btn.disabled = true;
+    if (out) out.textContent = '正在评估任务难度与各线路额度…';
+    try {
+      const res = await context.api('/api/global-auto-provider/preview', {
+        text: text || '帮我重构核心路由状态机并排查并发边界 case',
+        config: readGlobalAutoForm(),
+      }, 'POST');
+      if (out) out.textContent = res.reasonSummary || '试算完成';
+    } catch (error) {
+      if (out) out.textContent = `试算失败：${error.message}`;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function speedTest(provider, control) {
     control.disabled = true; control.textContent = t('airProviderSpeedTesting');
     try {
@@ -1310,6 +1545,7 @@
     const defaults = make('section', null, 'admin-panel');
     const defaultsHead = make('div', null, 'admin-panel-head'); defaultsHead.append(make('h3', t('airProviderDefaultsTitle')));
     const defaultsBody = make('div', null, 'air-provider-defaults'); defaultsBody.id = 'air-provider-defaults'; defaults.append(defaultsHead, defaultsBody);
+    const globalAuto = globalAutoCard();
     const toolbar = make('div', null, 'air-provider-toolbar');
     const tabs = make('div', null, 'air-provider-tabs');
     for (const [value, label] of protocols) { const tab = button(label, () => setProtocol(value), 'air-provider-tab'); tab.dataset.protocol = value; tabs.append(tab); }
@@ -1324,8 +1560,9 @@
     // 而且要等真正展开才画：它开四个接口，默认折叠的那一格不该替用户付这笔。
     const advancedBody = make('div'); advancedBody.id = 'air-provider-advanced-body';
     advanced.append(note, advancedBody);
-    page.append(intro, defaults, toolbar, cards, agySection, quotaGuardCard(), advanced);
+    page.append(intro, defaults, globalAuto, toolbar, cards, agySection, quotaGuardCard(), advanced);
     el('admin-content').replaceChildren(page);
+    void loadGlobalAuto();
     void loadQuotaGuard();
     void loadAgyAccounts();
     setProtocol(activeProtocol);

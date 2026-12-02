@@ -16,18 +16,21 @@
   const MODE_FIXED = 'fixed';
   const MODE_AUTO = 'auto';
   const PICK_ORDER = 'order';
+  const PICK_SMART = 'smart';
   const PICK_DIFFICULTY = 'difficulty';
+  const SMART_PREFERENCES = Object.freeze(['quality', 'balanced', 'quota_saver']);
   // 档位只有三档：简单 / 中等 / 复杂。服务端只认 tiers 键（t1/t2/…），这三档在
   // 保存时按「弱→强」压成 t1..tn，最多三条。
   const TIERS = Object.freeze(['simple', 'medium', 'complex']);
   const TIER_KEYS = Object.freeze({ simple: 't1', medium: 't2', complex: 't3' });
-  // 行里「自动（Jev 挑）」那一项在下拉里的值：它不是一个真实模型，保存时折成
+  // 行里「自动（智能选）」那一项在下拉里的值：它不是一个真实模型，保存时折成
   // candidate.autoModel。
   const AUTO_MODEL_VALUE = '__auto_model__';
   // auto-provider-editor.js 存预设用的 localStorage 键（那个模块没导出这个常量）。
   const PRESET_KEY = 'multicc.autoProvider.presets.v1';
   const DEFAULT_TIERING = 'manual';
   const PRICE_TIERING = 'price';
+  const INTELLIGENCE_TIERING = 'intelligence';
   const MAX_ATTEMPTS = 4;
   const MIN_ATTEMPTS = 2;
   const NATIVE_PREFIX = 'opencode-native:';
@@ -397,15 +400,17 @@
     if (rows.length < 2) {
       return fail('自动挑选至少要两条线路（现在只有 1 条能用的）。', 'insufficient_candidates');
     }
-    const difficulty = draft.pick === PICK_DIFFICULTY;
-    const manual = difficulty && draft.tiering !== 'price';
+    const smart = draft.pick === PICK_SMART
+      || (draft.pick === PICK_DIFFICULTY && draft.tiering === INTELLIGENCE_TIERING);
+    const difficulty = smart || draft.pick === PICK_DIFFICULTY;
+    const manual = !smart && difficulty && draft.tiering !== 'price';
     const candidates = [];
     for (const row of rows) {
       const cli = clean(row.cli);
       if (!cli) return fail('每一行都要有一个 CLI。', 'invalid_provider_candidate');
       const candidate = { providerId: clean(row.providerId), cli };
       const model = clean(row.model);
-      // 「自动（Jev 挑）」只在按难度下存在：按顺序没有 Jev，就只有具体模型。
+      // 「自动选模型」只在智能切换或按难度下存在：按顺序就只有具体模型。
       if (difficulty && row.autoModel === true) candidate.autoModel = true;
       else if (model) candidate.model = model;
       if (clean(row.effort)) candidate.effort = clean(row.effort);
@@ -440,12 +445,22 @@
       // The pool is the attempt budget; `draft.maxAttempts` is ignored.
       maxAttempts: Math.max(MIN_ATTEMPTS, candidates.length),
       sticky: draft.sticky !== false,
+      preferMaxQuota: draft.preferMaxQuota !== false,
       // 混用官方账号与别人配的线路是允许的，默认就这样跑：跨信任域时一律带上
       // allowCrossTrust（服务端只有在它为 true 时才放行跨信任池）。
       allowCrossTrust: crossesTrust(candidates, providers),
       cliSwitch: difficulty ? 'routing' : 'failover',
     };
-    if (difficulty) {
+    if (smart) {
+      const pref = SMART_PREFERENCES.includes(draft.smartPreference) ? draft.smartPreference : 'balanced';
+      selection.routing = {
+        version: 1,
+        provider: 'smart',
+        tiering: INTELLIGENCE_TIERING,
+        preference: pref,
+        allowAutoEffort: draft.allowAutoEffort !== false,
+      };
+    } else if (difficulty) {
       const routing = routingOf(draft);
       selection.routing = {
         version: 1,
@@ -507,7 +522,8 @@
     const native = (catalog && catalog.nativeRouteLabel ? catalog.nativeRouteLabel(next.cli) : '')
       || openCodeRouteName(next.cli, next.provider, next.model);
     if (auto) {
-      const pickLabel = selection.cliSwitch === 'routing' ? PICK_DIFFICULTY : PICK_ORDER;
+      const isSmart = !!(selection.routing && (selection.routing.provider === 'smart' || selection.routing.tiering === INTELLIGENCE_TIERING));
+      const pickLabel = isSmart ? PICK_SMART : (selection.cliSwitch === 'routing' ? PICK_DIFFICULTY : PICK_ORDER);
       const count = (selection.candidates || []).filter(candidate => candidate && candidate.enabled !== false).length;
       const currentAuto = current.providerSelection && current.providerSelection.mode === 'auto';
       const route = currentAuto ? '' : clean(input.currentRoute);
@@ -533,7 +549,7 @@
   }
 
   function currentRouteLabel(pick, count, presetName) {
-    const pickLabel = pick === PICK_DIFFICULTY ? '按难度' : '按顺序';
+    const pickLabel = pick === PICK_SMART ? '智能切换' : (pick === PICK_DIFFICULTY ? '按难度' : '按顺序');
     return `⚡ 自动 · ${presetName ? `${presetName} · ` : ''}${pickLabel} · ${count} 条`;
   }
 
@@ -976,7 +992,10 @@
     let effortValue = null;
     const preferences = controls.reasoningPreferences(doc, config, tt);
     let pick = PICK_ORDER;
-    let tiering = DEFAULT_TIERING;
+    let tiering = INTELLIGENCE_TIERING;
+    let smartPreference = 'balanced';
+    let allowAutoEffort = true;
+    let preferMaxQuota = true;
     let rows = [];
     let maxAttempts = MIN_ATTEMPTS;
     let sticky = true;
@@ -1178,15 +1197,27 @@
 
     function initialPick() {
       const selection = config.providerSelection;
-      return selection && selection.mode === 'auto' && selection.cliSwitch === 'routing' ? PICK_DIFFICULTY : PICK_ORDER;
+      if (!selection || selection.mode !== 'auto') return PICK_ORDER;
+      if (selection.routing && (selection.routing.provider === 'smart' || selection.routing.tiering === INTELLIGENCE_TIERING)) {
+        return PICK_SMART;
+      }
+      // 历史上配置了按难度/按价格但未手动标档位的会话，直接升级展示为智能切换
+      if (selection.cliSwitch === 'routing') {
+        const hasManualTiers = Array.isArray(selection.routing?.tiers) && selection.routing.tiers.length >= 2;
+        return hasManualTiers ? PICK_DIFFICULTY : PICK_SMART;
+      }
+      return PICK_ORDER;
     }
 
     function initialTiering() {
       const selection = config.providerSelection;
       if (selection && selection.mode === 'auto' && selection.routing) {
-        return selection.routing.tiering === 'price' ? PRICE_TIERING : DEFAULT_TIERING;
+        if (selection.routing.provider === 'smart' || selection.routing.tiering === INTELLIGENCE_TIERING) {
+          return INTELLIGENCE_TIERING;
+        }
+        return selection.routing.tiering === 'price' ? INTELLIGENCE_TIERING : DEFAULT_TIERING;
       }
-      return DEFAULT_TIERING;
+      return INTELLIGENCE_TIERING;
     }
 
     // ── 骨架 ────────────────────────────────────────────────────────────────
@@ -1403,16 +1434,35 @@
     pickHead.append(el(doc, 'h3', null, tt('runConfigPickHead', '怎么挑')), el(doc, 'p', null, tt('runConfigPickNote', '线路之间可以跨 CLI')));
     const pickList = el(doc, 'div', 'rc-radios');
     const orderRow = radio(doc, 'rc-pick-order', tt('runConfigPickOrder', '按顺序'), tt('runConfigPickOrderDetail', '一直用第 1 条；额度用完或报错才往下换'));
-    const difficultyRow = radio(doc, 'rc-pick-difficulty', tt('runConfigPickDifficulty', '按难度'), tt('runConfigPickDifficultyDetail', '每条消息先让 Jev 判断难易，再挑线路和模型'));
+    const difficultyRow = radio(doc, 'rc-pick-smart', tt('runConfigPickSmart', '智能切换'), tt('runConfigPickSmartDetail', '根据模型智能水平表、任务难度和当前额度，自动选模型与推理强度（免 Key 开箱即用）'));
     pickList.append(orderRow.node, difficultyRow.node);
+    const smartBox = el(doc, 'div', 'rc-smart-box');
+    const prefRow = el(doc, 'div', 'rc-tier-row');
+    prefRow.append(el(doc, 'span', null, tt('runConfigSmartPrefLabel', '策略偏好')));
+    const prefSeg = segment(doc, 'rc-smart-prefs', tt('runConfigSmartPrefLabel', '策略偏好'));
+    const prefQuality = segButton(doc, prefSeg, 'rc-pref-quality', tt('runConfigSmartPrefQuality', '质量优先'), tt('runConfigSmartPrefQualityHint', '优先高智能模型与高强度'));
+    const prefBalanced = segButton(doc, prefSeg, 'rc-pref-balanced', tt('runConfigSmartPrefBalanced', '均衡（推荐）'), tt('runConfigSmartPrefBalancedHint', '按任务难度匹配智能与额度'));
+    const prefSaver = segButton(doc, prefSeg, 'rc-pref-saver', tt('runConfigSmartPrefSaver', '省额度'), tt('runConfigSmartPrefSaverHint', '优先低耗档位并保护紧张额度'));
+    prefRow.append(prefSeg);
+    const autoEffortLabel = el(doc, 'label', 'rc-check rc-smart-effort-check');
+    const autoEffortBox = el(doc, 'input');
+    autoEffortBox.type = 'checkbox';
+    autoEffortBox.checked = true;
+    autoEffortLabel.append(autoEffortBox, el(doc, 'span', null, tt('runConfigSmartAutoEffort', '按任务难度与额度自动调整推理强度')));
+    const catalogBar = el(doc, 'div', 'rc-smart-catalog');
+    const catalogStatus = el(doc, 'span', 'rc-smart-catalog-status', tt('runConfigCatalogLoading', '智能水平表：读取中…'));
+    const catalogSyncBtn = el(doc, 'button', 'rc-smart-catalog-sync', tt('runConfigCatalogSync', '同步 GitHub 智能表'));
+    catalogSyncBtn.type = 'button';
+    catalogBar.append(catalogStatus, catalogSyncBtn);
+    smartBox.append(prefRow, autoEffortLabel, catalogBar);
     const jevHost = el(doc, 'div', 'rc-jev-host');
     const tierRow = el(doc, 'div', 'rc-tier-row');
     tierRow.append(el(doc, 'span', null, tt('runConfigTierLabel', '档位')));
     const tierSeg = segment(doc, 'rc-tiers', tt('runConfigTierLabel', '档位'));
-    const tierPrice = segButton(doc, tierSeg, 'rc-tier-price', tt('runConfigTierPrice', '交给 Jev'), tt('runConfigTierPriceHint', '由 Jev 按难度挑，不用逐行标'));
+    const tierPrice = segButton(doc, tierSeg, 'rc-tier-price', tt('runConfigTierSmart', '智能水平表'), tt('runConfigTierSmartHint', '按智能表、任务难度与额度自动选'));
     const tierManual = segButton(doc, tierSeg, 'rc-tier-manual', tt('runConfigTierManual', '我自己标'), tt('runConfigTierManualHint', '每行标一个简单 / 中等 / 复杂'));
     tierRow.append(tierSeg);
-    autoSection.append(presetBar, pickHead, pickList, jevHost, tierRow);
+    autoSection.append(presetBar, pickHead, pickList, smartBox, jevHost, tierRow);
 
     const poolHead = el(doc, 'div', 'air-config-section-head');
     const poolTitle = el(doc, 'h3', null, tt('runConfigPoolHead', '线路池'));
@@ -2080,26 +2130,73 @@
       paintSubMeta();
     }
 
+    let catalogMetaLoaded = false;
+    function renderCatalogStatus(info) {
+      if (!info || info.ok === false) {
+        catalogStatus.textContent = info?.error
+          ? tt('runConfigCatalogSyncError', '智能表同步失败（继续使用本地版本）：{error}', { error: clean(info.error) })
+          : tt('runConfigCatalogLocal', '智能水平表：使用本地内置版本');
+        return;
+      }
+      const sourceName = info.source === 'github' ? 'GitHub' : info.source === 'cache' ? '本地缓存' : '内置快照';
+      catalogStatus.textContent = tt('runConfigCatalogReady', '智能水平表 rev.{rev} · {count} 个模型 · {source}', {
+        rev: info.revision || 1,
+        count: info.modelCount || 0,
+        source: sourceName,
+      });
+    }
+    function loadCatalogMeta() {
+      if (catalogMetaLoaded) return;
+      catalogMetaLoaded = true;
+      request('/api/intelligence-catalog', undefined, 'GET').then(
+        info => { if (!closed) renderCatalogStatus(info); },
+        () => { if (!closed) renderCatalogStatus(null); },
+      );
+    }
+    catalogSyncBtn.onclick = () => {
+      catalogSyncBtn.disabled = true;
+      catalogStatus.textContent = tt('runConfigCatalogSyncing', '正在从 GitHub 同步智能水平表…');
+      request('/api/intelligence-catalog/refresh', {}, 'POST').then(
+        info => {
+          if (closed) return;
+          catalogSyncBtn.disabled = false;
+          renderCatalogStatus(info);
+        },
+        cause => {
+          if (closed) return;
+          catalogSyncBtn.disabled = false;
+          renderCatalogStatus({ ok: false, error: cause?.message || String(cause) });
+        },
+      );
+    };
+
     // ── 渲染：自动挑选 ───────────────────────────────────────────────────────
     function renderAuto() {
+      const isSmart = pick === PICK_SMART || (pick === PICK_DIFFICULTY && tiering === INTELLIGENCE_TIERING);
+      const isLegacyManual = pick === PICK_DIFFICULTY && tiering === DEFAULT_TIERING;
       orderRow.set(pick === PICK_ORDER);
-      difficultyRow.set(pick === PICK_DIFFICULTY);
+      difficultyRow.set(isSmart || isLegacyManual);
       orderRow.node.setAttribute('aria-checked', String(pick === PICK_ORDER));
-      difficultyRow.node.setAttribute('aria-checked', String(pick === PICK_DIFFICULTY));
-      const difficulty = pick === PICK_DIFFICULTY;
-      show(jevHost, difficulty);
-      show(tierRow, difficulty);
-      tierPrice.setAttribute('aria-checked', String(tiering === PRICE_TIERING));
+      difficultyRow.node.setAttribute('aria-checked', String(isSmart || isLegacyManual));
+      show(smartBox, isSmart);
+      show(jevHost, isLegacyManual);
+      show(tierRow, isLegacyManual);
+      if (isSmart) loadCatalogMeta();
+      prefQuality.setAttribute('aria-checked', String(smartPreference === 'quality'));
+      prefBalanced.setAttribute('aria-checked', String(smartPreference === 'balanced'));
+      prefSaver.setAttribute('aria-checked', String(smartPreference === 'quota_saver'));
+      autoEffortBox.checked = allowAutoEffort;
+      tierPrice.setAttribute('aria-checked', String(tiering !== DEFAULT_TIERING));
       tierManual.setAttribute('aria-checked', String(tiering === DEFAULT_TIERING));
-      if (difficulty && !jev) {
+      if (isLegacyManual && !jev) {
         jev = jevPanel(doc, {
           routingKey: typeof fetch === 'function' && aiApi.routingKeyApi ? aiApi.routingKeyApi() : null,
           onChange: () => renderFooter(),
         });
         jevHost.append(jev.element);
       }
-      poolNote.textContent = difficulty && tiering === PRICE_TIERING
-        ? tt('runConfigPoolNoteJev', '交给 Jev：不用标档位')
+      poolNote.textContent = isSmart
+        ? tt('runConfigPoolNoteSmart', '智能切换：自动综合智能水平表、任务难度与额度，无需手动标档位')
         : tt('runConfigPoolNote', '拖动排序');
       renderPool();
     }
@@ -2123,14 +2220,25 @@
       }));
       const models = rowModelChoices(row).map(value => ({ value, label: value === '__custom__'
         ? tt('runConfigModelCustom', '自定义…') : aiApi.modelChoiceLabel(value, row.providerId, modelState(row.cli)) }));
-      if (pick === PICK_DIFFICULTY) models.unshift({ value: AUTO_MODEL_VALUE, label: tt('runConfigAutoModel', '自动（Jev 挑）') });
+      const isSmart = pick === PICK_SMART || (pick === PICK_DIFFICULTY && tiering === INTELLIGENCE_TIERING);
+      if (isSmart || pick === PICK_DIFFICULTY) {
+        models.unshift({
+          value: AUTO_MODEL_VALUE,
+          label: isSmart ? tt('runConfigAutoModelSmart', '自动（智能选）') : tt('runConfigAutoModel', '自动（Jev 挑）'),
+        });
+      }
       const tiers = pick === PICK_DIFFICULTY && tiering === DEFAULT_TIERING
         ? TIERS.map(value => ({ value, label: tierLabelOf(value) })) : [];
       if (tiers.length && !TIERS.includes(row.tier)) row.tier = 'medium';
       const efforts = accounts.effortOptions(aiApi, row.cli, row.model || providerById(row.cli, row.providerId)?.model)
         .filter(choice => choice.value).map(choice => ({ value: choice.value, label: controls.effortChoiceLabel(choice) }));
-      if (!accounts.awaitingAgy(row.cli) && !efforts.some(choice => choice.value === row.effort)) row.effort = '';
-      if (efforts.length) efforts.unshift({ value: '', label: tt('runConfigRowEffortDefault', '推理强度（跟随会话）') });
+      if (!accounts.awaitingAgy(row.cli) && row.effort !== 'auto' && !efforts.some(choice => choice.value === row.effort)) row.effort = '';
+      if (efforts.length) {
+        if (isSmart) {
+          efforts.unshift({ value: 'auto', label: tt('runConfigRowEffortAuto', '推理强度（智能自动）') });
+        }
+        efforts.unshift({ value: '', label: tt('runConfigRowEffortDefault', '推理强度（跟随会话）') });
+      }
       const showWorkflow = canonicalChoiceCli(row.cli) === 'claude' && !providerById(row.cli, row.providerId)?.cliRelay && efforts.some(c => c.value === 'xhigh');
       if (!showWorkflow) row.claudeWorkflow = false;
       return { key: row, id: row.providerId, cli: row.cli, cliTitle: cliChoiceLabel(row.cli), clis, efforts, effort: row.effort, workflowEnabled: !!row.claudeWorkflow,
@@ -2326,8 +2434,11 @@
     let savingPreset = false;
     async function savePreset() {
       if (savingPreset) return;
-      const built = buildAutoSelection({ rows, pick, tiering, routing: jev ? jev.read() : null,
-        providers: allProviders(), maxAttempts, sticky });
+      const built = buildAutoSelection({
+        rows, pick, tiering, smartPreference, allowAutoEffort, preferMaxQuota,
+        routing: jev ? jev.read() : null,
+        providers: allProviders(), maxAttempts, sticky,
+      });
       if (!built.ok) { presetStatus.textContent = built.error; return; }
       // 悬空供应商的池子存下去就是又一份坏预设：先把线路目录补齐，拒绝保存并
       // 一次列出所有被删的线路（原生线路不算，目录拿不到不算）。
@@ -2353,7 +2464,8 @@
       const subagent = collectSubagent();
       const entry = {
         id: existing?.id || `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-        name, protocol, pick, tiering, maxAttempts: built.value.maxAttempts,
+        name, protocol, pick, tiering, smartPreference, allowAutoEffort, preferMaxQuota,
+        maxAttempts: built.value.maxAttempts,
         sticky: sticky !== false, savedAt: Date.now(),
         candidates: built.value.candidates.map(candidate => ({
           providerId: candidate.providerId, cli: candidate.cli, model: candidate.model || null,
@@ -2581,8 +2693,16 @@
         return;
       }
       rows = kept;
-      if (preset.pick === PICK_ORDER || preset.pick === PICK_DIFFICULTY) pick = preset.pick;
-      if (preset.tiering === PRICE_TIERING || preset.tiering === DEFAULT_TIERING) tiering = preset.tiering;
+      if (preset.pick === PICK_ORDER || preset.pick === PICK_SMART || preset.pick === PICK_DIFFICULTY) {
+        // 老的「按难度 + 按价格」预设自动平滑升级为智能切换
+        pick = (preset.pick === PICK_DIFFICULTY && preset.tiering !== DEFAULT_TIERING) ? PICK_SMART : preset.pick;
+      }
+      if (preset.tiering === INTELLIGENCE_TIERING || preset.tiering === DEFAULT_TIERING || preset.tiering === PRICE_TIERING) {
+        tiering = preset.tiering === PRICE_TIERING ? INTELLIGENCE_TIERING : preset.tiering;
+      }
+      if (SMART_PREFERENCES.includes(preset.smartPreference)) smartPreference = preset.smartPreference;
+      if (preset.allowAutoEffort != null) allowAutoEffort = preset.allowAutoEffort !== false;
+      if (preset.preferMaxQuota != null) preferMaxQuota = preset.preferMaxQuota !== false;
       if (preset.maxAttempts) maxAttempts = Number(preset.maxAttempts);
       if (preset.sticky != null) sticky = preset.sticky !== false;
       // 预设里的子任务设置。有这一段就是这套池子的显式选择；没有（老预设）
@@ -2687,7 +2807,8 @@
         return;
       }
       const built = buildAutoSelection({
-        rows, pick, tiering, routing: jev ? jev.read() : null,
+        rows, pick, tiering, smartPreference, allowAutoEffort, preferMaxQuota,
+        routing: jev ? jev.read() : null,
         providers: allProviders(), maxAttempts, sticky,
       });
       if (!built.ok) throw new Error(built.error);
@@ -2773,20 +2894,30 @@
     orderRow.node.onclick = () => {
       if (pick === PICK_ORDER) return;
       pick = PICK_ORDER;
-      // 按顺序没有 Jev，就没有「自动（Jev 挑）」这一项 —— 老行折回「线路默认」。
-      rows = rows.map(row => ({ ...row, autoModel: false, model: row.autoModel ? '' : row.model }));
+      // 按顺序没有智能模型/强度选择，折回线路默认。
+      rows = rows.map(row => ({
+        ...row,
+        autoModel: false,
+        model: row.autoModel ? '' : row.model,
+        effort: row.effort === 'auto' ? '' : row.effort,
+      }));
       renderAuto();
       renderFooter();
     };
     difficultyRow.node.onclick = () => {
-      if (pick === PICK_DIFFICULTY) return;
-      pick = PICK_DIFFICULTY;
+      if (pick === PICK_SMART && tiering === INTELLIGENCE_TIERING) return;
+      pick = PICK_SMART;
+      tiering = INTELLIGENCE_TIERING;
       renderAuto();
       renderFooter();
     };
+    prefQuality.onclick = () => { smartPreference = 'quality'; renderAuto(); renderFooter(); };
+    prefBalanced.onclick = () => { smartPreference = 'balanced'; renderAuto(); renderFooter(); };
+    prefSaver.onclick = () => { smartPreference = 'quota_saver'; renderAuto(); renderFooter(); };
+    autoEffortBox.onchange = () => { allowAutoEffort = autoEffortBox.checked; renderFooter(); };
     tierPrice.onclick = () => {
-      if (tiering === PRICE_TIERING) return;
-      tiering = PRICE_TIERING;
+      pick = PICK_SMART;
+      tiering = INTELLIGENCE_TIERING;
       renderAuto();
       renderFooter();
     };
@@ -2988,6 +3119,10 @@
       mode = MODE_AUTO;
       pick = initialPick();
       tiering = initialTiering();
+      const rt = config.providerSelection.routing;
+      if (rt && SMART_PREFERENCES.includes(rt.preference)) smartPreference = rt.preference;
+      if (rt && rt.allowAutoEffort != null) allowAutoEffort = rt.allowAutoEffort !== false;
+      preferMaxQuota = config.providerSelection.preferMaxQuota !== false;
       rows = initialRows();
       maxAttempts = Number(config.providerSelection.maxAttempts) || MIN_ATTEMPTS;
       sticky = config.providerSelection.sticky !== false;
@@ -3002,6 +3137,7 @@
     CLI_PROTOCOLS,
     CREDENTIAL_CLIS,
     DEFAULT_TIERING,
+    INTELLIGENCE_TIERING,
     MAX_ATTEMPTS,
     MIN_ATTEMPTS,
     MODE_AUTO,
@@ -3009,8 +3145,10 @@
     NATIVE_PREFIX,
     PICK_DIFFICULTY,
     PICK_ORDER,
+    PICK_SMART,
     PRESET_KEY,
     PRICE_TIERING,
+    SMART_PREFERENCES,
     SUBAGENT_GUIDE_KEY,
     TIERS,
     TIER_KEYS,

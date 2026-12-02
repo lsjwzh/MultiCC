@@ -1,0 +1,532 @@
+//! 全局自动 Provider 配置归一化与候选池构建内核。
+//!
+//! 持久化在 `provider-defaults.json` 的 `globalAuto` 字段下，与原有的
+//! `claude` / `codex` / `subagent` 键完全正交兼容：
+//! * `strategy: "smart"` —— 基于智能水平表 + 任务难度 + 额度健康度自动选模型与强度（本期主线）；
+//! * `strategy: "sequential"` —— 按顺序失败切换（预留接口与数据结构，便于后续无缝扩展）。
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+
+const MAX_LIST_ITEMS: usize = 64;
+const ALLOWED_STRATEGIES: [&str; 2] = ["smart", "sequential"];
+const ALLOWED_SCOPES: [&str; 3] = ["all_available", "preset", "selected"];
+const ALLOWED_PREFERENCES: [&str; 3] = ["quality", "balanced", "quota_saver"];
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalSmartOptions {
+    #[serde(default = "default_preference")]
+    pub preference: String,
+    #[serde(default = "default_true")]
+    pub allow_auto_effort: bool,
+    #[serde(default = "default_true")]
+    pub prefer_max_quota: bool,
+    #[serde(default = "default_true")]
+    pub sticky: bool,
+}
+
+impl Default for GlobalSmartOptions {
+    fn default() -> Self {
+        Self {
+            preference: default_preference(),
+            allow_auto_effort: true,
+            prefer_max_quota: true,
+            sticky: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalSequentialOptions {
+    #[serde(default)]
+    pub order: Vec<String>,
+    #[serde(default = "default_true")]
+    pub sticky: bool,
+    #[serde(default = "default_true")]
+    pub prefer_max_quota: bool,
+}
+
+impl Default for GlobalSequentialOptions {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            sticky: true,
+            prefer_max_quota: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalAutoConfig {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_strategy")]
+    pub strategy: String,
+    #[serde(default = "default_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    #[serde(default)]
+    pub allowed_clis: Vec<String>,
+    #[serde(default)]
+    pub excluded_providers: Vec<String>,
+    #[serde(default)]
+    pub selected_providers: Vec<String>,
+    #[serde(default = "default_true")]
+    pub allow_cross_cli: bool,
+    #[serde(default)]
+    pub allow_cross_trust: bool,
+    #[serde(default)]
+    pub smart: GlobalSmartOptions,
+    #[serde(default)]
+    pub sequential: GlobalSequentialOptions,
+}
+
+impl Default for GlobalAutoConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            enabled: false,
+            strategy: default_strategy(),
+            scope: default_scope(),
+            preset_id: None,
+            allowed_clis: Vec::new(),
+            excluded_providers: Vec::new(),
+            selected_providers: Vec::new(),
+            allow_cross_cli: true,
+            allow_cross_trust: false,
+            smart: GlobalSmartOptions::default(),
+            sequential: GlobalSequentialOptions::default(),
+        }
+    }
+}
+
+fn default_version() -> u32 {
+    1
+}
+fn default_true() -> bool {
+    true
+}
+fn default_strategy() -> String {
+    "smart".to_string()
+}
+fn default_scope() -> String {
+    "all_available".to_string()
+}
+fn default_preference() -> String {
+    "balanced".to_string()
+}
+
+fn clean_list(raw: Option<&Value>, lowercase: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(items) = raw.and_then(Value::as_array) {
+        for item in items.iter().take(MAX_LIST_ITEMS) {
+            if let Some(text) = item.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 180) {
+                let normalized = if lowercase {
+                    text.to_ascii_lowercase()
+                } else {
+                    text.to_string()
+                };
+                if seen.insert(normalized.clone()) {
+                    out.push(normalized);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 严格校验并归一化全局自动 Provider 配置（拒绝未知策略/越界字段，永不保存密钥）。
+pub fn normalize(raw: &Value) -> Result<GlobalAutoConfig, String> {
+    if raw.is_null() {
+        return Ok(GlobalAutoConfig::default());
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err("globalAuto 配置必须是 JSON 对象".to_string());
+    };
+    let enabled = obj
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let strategy = obj
+        .get("strategy")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_strategy);
+    if !ALLOWED_STRATEGIES.contains(&strategy.as_str()) {
+        return Err(format!("不支持的全局自动策略：{strategy}（仅支持 smart / sequential）"));
+    }
+    let scope = obj
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_scope);
+    if !ALLOWED_SCOPES.contains(&scope.as_str()) {
+        return Err(format!("不支持的全局候选范围：{scope}"));
+    }
+    let preset_id = obj
+        .get("presetId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_string);
+    if enabled && scope == "preset" && preset_id.is_none() {
+        return Err("选择「引用预设」时必须指定 presetId".to_string());
+    }
+    let allowed_clis = clean_list(obj.get("allowedClis"), true);
+    let excluded_providers = clean_list(obj.get("excludedProviders"), false);
+    let selected_providers = clean_list(obj.get("selectedProviders"), false);
+    let allow_cross_cli = obj
+        .get("allowCrossCli")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let allow_cross_trust = obj
+        .get("allowCrossTrust")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let smart_obj = obj.get("smart").and_then(Value::as_object);
+    let preference = smart_obj
+        .and_then(|s| s.get("preference"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_preference);
+    if !ALLOWED_PREFERENCES.contains(&preference.as_str()) {
+        return Err(format!("不支持的智能偏好：{preference}"));
+    }
+    let smart = GlobalSmartOptions {
+        preference,
+        allow_auto_effort: smart_obj
+            .and_then(|s| s.get("allowAutoEffort"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        prefer_max_quota: smart_obj
+            .and_then(|s| s.get("preferMaxQuota"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        sticky: smart_obj
+            .and_then(|s| s.get("sticky"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    };
+
+    let seq_obj = obj.get("sequential").and_then(Value::as_object);
+    let sequential = GlobalSequentialOptions {
+        order: clean_list(seq_obj.and_then(|s| s.get("order")), false),
+        sticky: seq_obj
+            .and_then(|s| s.get("sticky"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        prefer_max_quota: seq_obj
+            .and_then(|s| s.get("preferMaxQuota"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    };
+
+    Ok(GlobalAutoConfig {
+        version: 1,
+        enabled,
+        strategy,
+        scope,
+        preset_id,
+        allowed_clis,
+        excluded_providers,
+        selected_providers,
+        allow_cross_cli,
+        allow_cross_trust,
+        smart,
+        sequential,
+    })
+}
+
+fn provider_cli(provider: &Value) -> String {
+    match provider["appType"].as_str() {
+        Some("codex") => "codex".to_string(),
+        Some(other) if !other.is_empty() => other.to_string(),
+        _ => "claude".to_string(),
+    }
+}
+
+/// 根据全局自动策略和当前可用线路/预设，生成标准 `providerSelection`（供新会话或试算使用）。
+///
+/// * 若全局自动未开启，返回 `None`；
+/// * 若可用候选少于 2 条（例如用户只配了 1 条线路），返回 `None`（由调用方平滑降级到静态默认，避免报错卡死）。
+pub fn build_selection(
+    config: &GlobalAutoConfig,
+    providers: &[Value],
+    presets: &[Value],
+    home_cli: &str,
+) -> Option<Value> {
+    if !config.enabled {
+        return None;
+    }
+
+    let excluded: HashSet<&str> = config.excluded_providers.iter().map(String::as_str).collect();
+    let allowed_clis: HashSet<&str> = config.allowed_clis.iter().map(String::as_str).collect();
+    let selected: HashSet<&str> = config.selected_providers.iter().map(String::as_str).collect();
+
+    let mut candidates: Vec<Value> = Vec::new();
+
+    if config.scope == "preset" {
+        let preset_id = config.preset_id.as_deref()?;
+        let preset = presets
+            .iter()
+            .find(|p| p["id"].as_str() == Some(preset_id))?;
+        let existing_ids: HashSet<String> = providers
+            .iter()
+            .filter_map(|p| p["id"].as_str().map(str::to_string))
+            .collect();
+        if let Some(list) = preset["candidates"].as_array() {
+            for row in list {
+                let Some(pid) = row["providerId"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                // 跳过已被删除的托管线路（原生线路如 `agy-native:agy` 保留）
+                let is_native = pid.contains("-native:");
+                if !is_native && !existing_ids.contains(pid) {
+                    continue;
+                }
+                let cli = row["cli"].as_str().unwrap_or(home_cli).to_string();
+                if !config.allow_cross_cli && cli != home_cli {
+                    continue;
+                }
+                if !allowed_clis.is_empty() && !allowed_clis.contains(cli.as_str()) {
+                    continue;
+                }
+                let composite = format!("{cli}:{pid}");
+                if excluded.contains(pid) || excluded.contains(composite.as_str()) {
+                    continue;
+                }
+                let mut item = json!({
+                    "providerId": pid,
+                    "cli": cli,
+                    "model": row["model"].clone(),
+                    "priority": (candidates.len() as i64) + 1,
+                    "enabled": true,
+                });
+                if row["autoModel"] == true {
+                    item["autoModel"] = json!(true);
+                    item["model"] = Value::Null;
+                }
+                if let Some(eff) = row["effort"].as_str().filter(|s| !s.is_empty()) {
+                    item["effort"] = json!(eff);
+                } else if config.strategy == "smart" && config.smart.allow_auto_effort {
+                    item["effort"] = json!("auto");
+                }
+                candidates.push(item);
+            }
+        }
+    } else {
+        let mut seen = HashSet::new();
+        for p in providers {
+            let Some(pid) = p["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let cli = provider_cli(p);
+            if !config.allow_cross_cli && cli != home_cli {
+                continue;
+            }
+            if !allowed_clis.is_empty() && !allowed_clis.contains(cli.as_str()) {
+                continue;
+            }
+            let composite = format!("{cli}:{pid}");
+            if excluded.contains(pid) || excluded.contains(composite.as_str()) {
+                continue;
+            }
+            if config.scope == "selected"
+                && !selected.contains(pid)
+                && !selected.contains(composite.as_str())
+            {
+                continue;
+            }
+            if !seen.insert(composite) {
+                continue;
+            }
+            let has_multiple_models = p["modelOptions"]
+                .as_array()
+                .is_some_and(|m| m.len() >= 2);
+            let mut item = json!({
+                "providerId": pid,
+                "cli": cli,
+                "priority": (candidates.len() as i64) + 1,
+                "enabled": true,
+            });
+            if config.strategy == "smart" && has_multiple_models {
+                item["autoModel"] = json!(true);
+                item["model"] = Value::Null;
+            } else {
+                item["model"] = p["model"].clone();
+            }
+            if config.strategy == "smart" && config.smart.allow_auto_effort {
+                item["effort"] = json!("auto");
+            }
+            candidates.push(item);
+            if candidates.len() >= 12 {
+                break;
+            }
+        }
+    }
+
+    // 信任域过滤：默认不混切官方与第三方（以第一条候选的信任域为基准，或当 allowCrossTrust=true 时全保留）
+    if !config.allow_cross_trust && candidates.len() >= 2 {
+        let official_of = |pid: &str| -> Option<bool> {
+            providers
+                .iter()
+                .find(|p| p["id"].as_str() == Some(pid))
+                .map(|p| p["isOfficial"] == true)
+        };
+        if let Some(first_official) = candidates[0]["providerId"]
+            .as_str()
+            .and_then(official_of)
+        {
+            candidates.retain(|c| {
+                c["providerId"]
+                    .as_str()
+                    .and_then(official_of)
+                    .is_none_or(|is_off| is_off == first_official)
+            });
+            for (idx, c) in candidates.iter_mut().enumerate() {
+                c["priority"] = json!((idx as i64) + 1);
+            }
+        }
+    }
+
+    if candidates.len() < 2 {
+        return None;
+    }
+
+    let protocol = candidates
+        .first()
+        .and_then(|c| c["cli"].as_str())
+        .map(|cli| {
+            if cli.starts_with("codex") {
+                "openai_responses"
+            } else {
+                "anthropic"
+            }
+        })
+        .unwrap_or("anthropic");
+
+    let mut selection = json!({
+        "version": 1,
+        "mode": "auto",
+        "protocol": protocol,
+        "candidates": candidates,
+        "maxAttempts": candidates.len(),
+        "sticky": if config.strategy == "smart" { config.smart.sticky } else { config.sequential.sticky },
+        "preferMaxQuota": if config.strategy == "smart" { config.smart.prefer_max_quota } else { config.sequential.prefer_max_quota },
+        "allowCrossTrust": config.allow_cross_trust,
+        "cliSwitch": if config.strategy == "smart" && config.allow_cross_cli { "routing" } else { "failover" },
+    });
+
+    if config.strategy == "smart" {
+        selection["routing"] = json!({
+            "version": 1,
+            "provider": "smart",
+            "tiering": "intelligence",
+            "preference": config.smart.preference,
+            "allowAutoEffort": config.smart.allow_auto_effort,
+            "onUnknown": "strong",
+            "tiers": [],
+            "escalation": {}
+        });
+    }
+    if let Some(pid) = &config.preset_id {
+        if config.scope == "preset" {
+            selection["presetId"] = json!(pid);
+        }
+    }
+    Some(selection)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_smart_and_reserved_sequential_modes() {
+        let cfg = normalize(&json!({
+            "enabled": true,
+            "strategy": "smart",
+            "scope": "all_available",
+            "allowedClis": ["Claude", "codex", "claude"],
+            "smart": { "preference": "quota_saver", "allowAutoEffort": true }
+        }))
+        .unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.strategy, "smart");
+        assert_eq!(cfg.allowed_clis, vec!["claude", "codex"]);
+        assert_eq!(cfg.smart.preference, "quota_saver");
+
+        let seq = normalize(&json!({
+            "enabled": true,
+            "strategy": "sequential",
+            "sequential": { "order": ["p1", "p2"], "sticky": false }
+        }))
+        .unwrap();
+        assert_eq!(seq.strategy, "sequential");
+        assert_eq!(seq.sequential.order, vec!["p1", "p2"]);
+        assert!(!seq.sequential.sticky);
+
+        assert!(normalize(&json!({ "enabled": true, "strategy": "magic" })).is_err());
+        assert!(normalize(&json!({ "enabled": true, "scope": "preset" })).is_err());
+    }
+
+    #[test]
+    fn builds_smart_selection_respecting_trust_and_deleted_preset_lines() {
+        let providers = vec![
+            json!({ "id": "off-claude", "appType": "claude", "isOfficial": true, "model": "claude-opus-4-6", "modelOptions": ["claude-opus-4-6", "claude-sonnet-4-6"] }),
+            json!({ "id": "off-codex", "appType": "codex", "isOfficial": true, "model": "gpt-5.4", "modelOptions": ["gpt-5.4", "gpt-5.4-mini"] }),
+            json!({ "id": "relay-1", "appType": "claude", "isOfficial": false, "model": "claude-sonnet-4-6" }),
+        ];
+        let cfg = normalize(&json!({
+            "enabled": true,
+            "strategy": "smart",
+            "allowCrossCli": true,
+            "allowCrossTrust": false
+        }))
+        .unwrap();
+        let sel = build_selection(&cfg, &providers, &[], "claude").unwrap();
+        assert_eq!(sel["routing"]["provider"], "smart");
+        assert_eq!(sel["routing"]["tiering"], "intelligence");
+        assert_eq!(sel["candidates"].as_array().unwrap().len(), 2);
+        assert!(sel["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["providerId"] != "relay-1"));
+
+        // 引用预设时自动剔除已删除的线路
+        let presets = vec![json!({
+            "id": "p1",
+            "candidates": [
+                { "providerId": "gone-id", "cli": "claude" },
+                { "providerId": "off-claude", "cli": "claude", "model": "claude-opus-4-6" },
+                { "providerId": "off-codex", "cli": "codex", "model": "gpt-5.4" },
+            ]
+        })];
+        let preset_cfg = normalize(&json!({
+            "enabled": true,
+            "strategy": "smart",
+            "scope": "preset",
+            "presetId": "p1",
+            "allowCrossCli": true
+        }))
+        .unwrap();
+        let psel = build_selection(&preset_cfg, &providers, &presets, "claude").unwrap();
+        assert_eq!(psel["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(psel["presetId"], "p1");
+    }
+}

@@ -206,9 +206,11 @@ pub(super) fn pool<'a>(
                         limit.get(c"reason")?
                     },
                 ),
+                ("usedPercent", coalesce(limit.get(c"usedPercent")?, null(f)?)?),
+                ("limitEntry", coalesce(usage, null(f)?)?),
                 (
-                    "usedPercent",
-                    coalesce(limit.get(c"usedPercent")?, null(f)?)?,
+                    "modelOptions",
+                    coalesce(provider.optional(c"modelOptions")?, array(f)?)?,
                 ),
                 ("cli", cli),
             ],
@@ -218,8 +220,11 @@ pub(super) fn pool<'a>(
         push(base, candidate)
     })?;
     let routing = selection.get(c"routing")?;
-    let priced = routing.truthy()? && routing.get(c"tiering")?.is_string("price")?;
-    let expands = routing.truthy()? && auto;
+    let smart = routing.truthy()?
+        && (routing.get(c"provider")?.is_string("smart")?
+            || routing.get(c"tiering")?.is_string("intelligence")?);
+    let priced = !smart && routing.truthy()? && routing.get(c"tiering")?.is_string("price")?;
+    let expands = !smart && routing.truthy()? && auto;
     let mut candidates = base;
     if priced || expands {
         let opts = fields(f, &[("priceTable", pricing(f)?)])?;

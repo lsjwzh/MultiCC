@@ -791,3 +791,29 @@ test('胶囊在未打开配置面板时读取共享预设，并保留本机离�
     assert.equal(label(localRows), '⚡ 自动 · 离线预设 · 按顺序 · 2 条');
   } finally { delete global.window; }
 });
+
+test('buildAutoSelection：智能切换走 intelligence 智能水平表，无需 Jev Key 且支持自动强度', () => {
+  const result = run.buildAutoSelection({
+    pick: run.PICK_SMART,
+    tiering: run.INTELLIGENCE_TIERING,
+    smartPreference: 'quota_saver',
+    allowAutoEffort: true,
+    rows: [
+      { providerId: 'a', cli: 'claude', autoModel: true, effort: 'auto' },
+      { providerId: 'b', cli: 'codex', model: 'gpt-5.4', effort: 'auto' },
+    ],
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.value.cliSwitch, 'routing');
+  assert.equal(result.value.routing.provider, 'smart');
+  assert.equal(result.value.routing.tiering, 'intelligence');
+  assert.equal(result.value.routing.preference, 'quota_saver');
+  assert.equal(result.value.routing.allowAutoEffort, true);
+  assert.equal(result.value.routing.gateway, undefined);
+  assert.equal(result.value.candidates[0].autoModel, true);
+  assert.equal(result.value.candidates[0].effort, 'auto');
+  assert.equal(result.value.candidates[0].tier, undefined);
+
+  const pill = run.pillModel({ next: { providerSelection: result.value } });
+  assert.equal(pill.text, '⚡ 自动 · 智能切换 · 2 条');
+});

@@ -481,10 +481,72 @@ fn prepare<'a>(env: &'a Env, deps: L<'a>, input: L<'a>, path: L<'a>) -> Result<L
     let opts = obj(input)?;
     opts.set(c"cli", cli)?;
     opts.set(c"providers", providers)?;
+    let raw_selection = i.get(c"providerSelection")?;
+    let provider_arg = i.get(c"provider")?;
+    // 未显式指定 provider 和 providerSelection 的普通新建会话，若全局自动 Provider 开启则自动套用
+    let effective_raw_selection = if raw_selection.nullish()?
+        && provider_arg.undefined()?
+        && !login.truthy()?
+    {
+        let global_auto = deps
+            .get(c"providerDefaults")?
+            .get(c"globalAuto")?;
+        if global_auto.truthy()? && global_auto.get(c"enabled")?.truthy()? {
+            let mut serde_providers: Vec<serde_json::Value> = Vec::new();
+            for app_type in ["claude", "codex"] {
+                if let Ok(list) = call(providers, c"listProviders", &[text(input, app_type)?]) {
+                    if let Ok(raw_json) = call(
+                        input.global()?.get(c"JSON")?,
+                        c"stringify",
+                        &[list],
+                    ) {
+                        if let Ok(s) = raw_json.coerce_string() {
+                            if let Ok(serde_json::Value::Array(items)) =
+                                serde_json::from_str::<serde_json::Value>(&s.to_string_lossy())
+                            {
+                                serde_providers.extend(items);
+                            }
+                        }
+                    }
+                }
+            }
+            let global_json = call(input.global()?.get(c"JSON")?, c"stringify", &[global_auto])
+                .ok()
+                .and_then(|v| v.coerce_string().ok())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s.to_string_lossy()).ok());
+            let built = global_json
+                .as_ref()
+                .and_then(|v| multicc_core::global_auto_provider::normalize(v).ok())
+                .and_then(|cfg| {
+                    let home = cli_str.as_deref().unwrap_or("claude");
+                    multicc_core::global_auto_provider::build_selection(
+                        &cfg,
+                        &serde_providers,
+                        &[],
+                        home,
+                    )
+                });
+            if let Some(sel_val) = built {
+                let sel_str = sel_val.to_string();
+                call(
+                    input.global()?.get(c"JSON")?,
+                    c"parse",
+                    &[text(input, &sel_str)?],
+                )
+                .unwrap_or(raw_selection)
+            } else {
+                raw_selection
+            }
+        } else {
+            raw_selection
+        }
+    } else {
+        raw_selection
+    };
     let selection = port(
         deps,
         "validateProviderSelection",
-        &[i.get(c"providerSelection")?, opts],
+        &[effective_raw_selection, opts],
     )?;
     if !selection.get(c"ok")?.truthy()? {
         early!(fail(input, selection.get(c"error")?));

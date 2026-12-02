@@ -310,7 +310,15 @@ pub(super) fn execute<'a>(f: L<'a>, args: L<'a>, begin: bool) -> Result<L<'a>> {
             || opts.get(c"bgToolUseIds")?.optional(c"length")?.truthy()?);
     let tiers = ladder.get(c"tiers")?;
     let id = session.get(c"id")?;
-    let decision = if selection.get(c"routing")?.truthy()? && !background {
+    let routing_cfg = selection.get(c"routing")?;
+    let is_smart = routing_cfg.truthy()?
+        && (routing_cfg.get(c"provider")?.is_string("smart")?
+            || routing_cfg.get(c"tiering")?.is_string("intelligence")?);
+    let has_external_jev = routing_cfg.truthy()?
+        && (!is_smart
+            || routing_cfg.get(c"gateway")?.truthy()?
+            || routing_cfg.get(c"endpoint")?.truthy()?);
+    let decision = if has_external_jev && !background {
         let r = f.get(c"routing")?;
         let verdict = call(
             r,
@@ -341,6 +349,10 @@ pub(super) fn execute<'a>(f: L<'a>, args: L<'a>, begin: bool) -> Result<L<'a>> {
     } else {
         null(f)?
     };
+    let prompt_text = coalesce(
+        args.get(if begin { c"promptText" } else { c"text" })?,
+        text(f, "")?,
+    )?;
     let request = fields(
         f,
         &[
@@ -349,6 +361,8 @@ pub(super) fn execute<'a>(f: L<'a>, args: L<'a>, begin: bool) -> Result<L<'a>> {
             ("selection", selection),
             ("candidates", candidates),
             ("ladder", tiers),
+            ("promptText", prompt_text),
+            ("now", clock(f)?),
             (
                 "byPrice",
                 flag(f, ladder.get(c"byPrice")?.is_true()? || tiers.truthy()?)?,
