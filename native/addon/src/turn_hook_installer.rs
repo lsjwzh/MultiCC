@@ -1,7 +1,16 @@
 //! Stable terminal hooks and bounded Codex trust RPC. No implicit trust grants.
 use crate::host_api::*;
 use napi_derive::napi;
-const WRAPPER: &str = "#!/bin/sh\n# multicc terminal turn hook — installed by multicc; see scripts/multicc-turn-hook.js\n[ -n \"$MULTICC_TURN_HOOK_SPOOL\" ] || exit 0\nexec \"${MULTICC_TURN_HOOK_NODE:-node}\" \"$(dirname \"$0\")/multicc-turn-hook.js\" 2>/dev/null || exit 0\n";
+const WORKER_PATH_FILE: &str = "multicc-turn-hook.gateway";
+const WRAPPER: &str = concat!(
+    "#!/bin/sh\n# multicc terminal turn hook\n",
+    "[ -n \"$MULTICC_TURN_HOOK_SPOOL\" ] || exit 0\n",
+    "dir=$(dirname \"$0\")\n",
+    "worker=$(cat \"$dir/multicc-turn-hook.gateway\" 2>/dev/null)\n",
+    "if [ -x \"$worker\" ]; then exec \"$worker\" turn-hook 2>/dev/null; fi\n",
+    "[ -r \"$dir/multicc-turn-hook.js\" ] || exit 0\n",
+    "exec \"${MULTICC_TURN_HOOK_NODE:-node}\" \"$dir/multicc-turn-hook.js\" 2>/dev/null || exit 0\n",
+);
 const CLAUDE: &[(&str, Option<&str>)] = &[
     ("SessionStart", None),
     ("UserPromptSubmit", None),
@@ -43,6 +52,7 @@ fn default_bin(p: L<'_>) -> Result<L<'_>> {
 fn install<'a>(s: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
     let fs = s.get(c"fs")?;
     let dir = s.get(c"binDir")?;
+    let worker = s.get(c"gatewayPath")?;
     if fs.undefined()? {
         let io = |e: std::io::Error| napi::Error::from_reason(e.to_string());
         let dir = std::path::PathBuf::from(fold_string(dir)?);
@@ -54,12 +64,14 @@ fn install<'a>(s: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
             builder.mode(0o700);
         }
         builder.create(&dir).map_err(io)?;
-        let source =
-            std::fs::read(fold_string(s.get(c"ports")?.get(c"scriptSource")?)?).map_err(io)?;
         let wrapper = std::path::PathBuf::from(fold_string(s.get(c"wrapperPath")?)?);
-        for (file, content) in [
-            (dir.join("multicc-turn-hook.js"), source),
-            (wrapper, WRAPPER.as_bytes().to_vec()),
+        for (file, content, mode) in [
+            (
+                dir.join(WORKER_PATH_FILE),
+                fold_string(worker)?.into_bytes(),
+                0o600,
+            ),
+            (wrapper, WRAPPER.as_bytes().to_vec(), 0o755),
         ] {
             if std::fs::read(&file).ok().as_deref() != Some(content.as_slice()) {
                 let temp = std::path::PathBuf::from(format!(
@@ -71,7 +83,7 @@ fn install<'a>(s: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))
+                    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode))
                         .map_err(io)?;
                 }
                 std::fs::rename(&temp, &file).map_err(io)?;
@@ -79,7 +91,7 @@ fn install<'a>(s: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))
                     .map_err(io)?;
             }
         }
@@ -93,14 +105,13 @@ fn install<'a>(s: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
             fields(s, &[("recursive", flag(s, true)?), ("mode", num(s, 448.)?)])?,
         ],
     )?;
-    let script = call(
-        fs,
-        c"readFileSync",
-        &[s.get(c"ports")?.get(c"scriptSource")?, text(s, "utf8")?],
-    )?;
-    for (file, content) in [
-        (path(s, &[dir, text(s, "multicc-turn-hook.js")?])?, script),
-        (s.get(c"wrapperPath")?, text(s, WRAPPER)?),
+    for (file, content, mode) in [
+        (
+            path(s, &[dir, text(s, WORKER_PATH_FILE)?])?,
+            worker,
+            num(s, 384.)?,
+        ),
+        (s.get(c"wrapperPath")?, text(s, WRAPPER)?, num(s, 493.)?),
     ] {
         let current = s.catch(|| call(fs, c"readFileSync", &[file, text(s, "utf8")?]))?;
         if !current.is_some_and(|v| v.equals(content).unwrap_or(false)) {
@@ -115,11 +126,11 @@ fn install<'a>(s: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
             call(
                 fs,
                 c"writeFileSync",
-                &[temp, content, fields(s, &[("mode", num(s, 493.)?)])?],
+                &[temp, content, fields(s, &[("mode", mode)])?],
             )?;
             call(fs, c"renameSync", &[temp, file])?;
         }
-        call(fs, c"chmodSync", &[file, num(s, 493.)?])?;
+        call(fs, c"chmodSync", &[file, mode])?;
     }
     s.get(c"wrapperPath")
 }
@@ -526,6 +537,7 @@ fn create<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         (c"fs", p.get(c"fs")?),
         (c"spawn", p.get(c"spawn")?),
         (c"binDir", default_bin(p)?),
+        (c"gatewayPath", p.get(c"gatewayPath")?),
         (c"codexCmd", text(p, "codex")?),
         (c"rpcTimeoutMs", num(p, 15000.)?),
     ] {

@@ -604,7 +604,7 @@
       "classification": "external-owner",
       "owner": "Rust terminal turn hooks (native/addon/src/turn_hook_installer.rs)",
       "rationale": "Codex trusts a hook by the hash of its command string and persists that trust in the user's CODEX_HOME, so the terminal turn-hook wrapper must live at a fixed per-user path that survives checkout moves and data-root changes.",
-      "migrationStrategy": "Contents are fully derived (wrapper + copy of scripts/multicc-turn-hook.js) and rewritten idempotently on each terminal launch; moving the path would invalidate every granted Codex hook trust, so it stays put and holds nothing else.",
+      "migrationStrategy": "Each terminal launch installs the wrapper and a private file containing the native gateway path. The wrapper stays at its fixed path to preserve Codex hook trust. An existing scripted hook can serve older installations when the gateway is unavailable.",
       "sources": [
         {
           "file": "native/addon/src/turn_hook_installer.rs",
