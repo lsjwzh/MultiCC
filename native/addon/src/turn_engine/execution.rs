@@ -144,27 +144,39 @@ fn begin<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     fields(p, &[("context", context)])
 }
 
-fn route<'a>(p: L<'a>, c: L<'a>, auto: L<'a>) -> Result<L<'a>> {
-    let launch = invocation::route(p, c, auto)?;
-    if launch.is_true()? {
-        return outcome(launch);
-    }
-    if !launch.is_false()? {
-        let child = p.get(c"spawnProcessTurn")?.call_plain(&[c, launch, auto])?;
-        let cs = c.get(c"cs")?;
-        cs.assign(c"claudeProc", child)?;
-        if cs.get(c"claudeProc")?.truthy()? {
-            let accepted =
-                preparation::handed_off(p, &mut [c.get(c"preparation")?, text(c, "cli-process")?])?;
-            return outcome(accepted);
+fn next<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
+    let c = a[0];
+    if c.get(c"awaitingEmployeePolicy")?.is_true()? {
+        let record = c.get(c"persisted")?;
+        let id = c.get(c"policyEmployeeId")?;
+        let policy = a[1];
+        if !record.optional(c"assigneeEmployeeId")?.equals(id)?
+            || !record.get(c"cli")?.equals(c.get(c"policyCli")?)?
+            || !policy.optional(c"employeeId")?.equals(id)?
+        {
+            return Err(napi::Error::from_reason(
+                "employee assignment changed while preparing skill policy",
+            ));
         }
+        c.set(c"awaitingEmployeePolicy", flag(c, false)?)?;
+        c.get(c"turn")?.set(c"employeeSkillPolicy", policy)?;
         c.get(c"preparation")?
-            .set(c"failure", text(c, "process-runner-rejected")?)?;
+            .set(c"failure", text(c, "preparation-failed")?)?;
+        return begin_invocation(p, c);
     }
-    fields(
-        c,
-        &[("settle", flag(c, true)?), ("result", flag(c, false)?)],
-    )
+    if c.get(c"awaitingQuota")?.is_true()? {
+        c.set(c"awaitingQuota", flag(c, false)?)?;
+        return route(p, c, a[1]);
+    }
+    let step = task_start::prepare(p, a)?;
+    if step.get(c"waiting")?.is_true()? {
+        return Ok(step);
+    }
+    if !step.get(c"accepted")?.truthy()? {
+        return outcome(flag(c, false)?);
+    }
+    c.set(c"durableMessageProof", step.get(c"proof")?)?;
+    begin_with_employee_policy(p, c)
 }
 
 fn begin_with_employee_policy<'a>(p: L<'a>, c: L<'a>) -> Result<L<'a>> {
@@ -200,39 +212,27 @@ fn begin_invocation<'a>(p: L<'a>, c: L<'a>) -> Result<L<'a>> {
     }
 }
 
-fn next<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
-    let c = a[0];
-    if c.get(c"awaitingEmployeePolicy")?.is_true()? {
-        let record = c.get(c"persisted")?;
-        let id = c.get(c"policyEmployeeId")?;
-        let policy = a[1];
-        if !record.optional(c"assigneeEmployeeId")?.equals(id)?
-            || !record.get(c"cli")?.equals(c.get(c"policyCli")?)?
-            || !policy.optional(c"employeeId")?.equals(id)?
-        {
-            return Err(napi::Error::from_reason(
-                "employee assignment changed while preparing skill policy",
-            ));
+fn route<'a>(p: L<'a>, c: L<'a>, auto: L<'a>) -> Result<L<'a>> {
+    let launch = invocation::route(p, c, auto)?;
+    if launch.is_true()? {
+        return outcome(launch);
+    }
+    if !launch.is_false()? {
+        let child = p.get(c"spawnProcessTurn")?.call_plain(&[c, launch, auto])?;
+        let cs = c.get(c"cs")?;
+        cs.assign(c"claudeProc", child)?;
+        if cs.get(c"claudeProc")?.truthy()? {
+            let accepted =
+                preparation::handed_off(p, &mut [c.get(c"preparation")?, text(c, "cli-process")?])?;
+            return outcome(accepted);
         }
-        c.set(c"awaitingEmployeePolicy", flag(c, false)?)?;
-        c.get(c"turn")?.set(c"employeeSkillPolicy", policy)?;
         c.get(c"preparation")?
-            .set(c"failure", text(c, "preparation-failed")?)?;
-        return begin_invocation(p, c);
+            .set(c"failure", text(c, "process-runner-rejected")?)?;
     }
-    if c.get(c"awaitingQuota")?.is_true()? {
-        c.set(c"awaitingQuota", flag(c, false)?)?;
-        return route(p, c, a[1]);
-    }
-    let step = task_start::prepare(p, a)?;
-    if step.get(c"waiting")?.is_true()? {
-        return Ok(step);
-    }
-    if !step.get(c"accepted")?.truthy()? {
-        return outcome(flag(c, false)?);
-    }
-    c.set(c"durableMessageProof", step.get(c"proof")?)?;
-    begin_with_employee_policy(p, c)
+    fields(
+        c,
+        &[("settle", flag(c, true)?), ("result", flag(c, false)?)],
+    )
 }
 
 #[napi]

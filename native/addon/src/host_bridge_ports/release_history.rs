@@ -5,11 +5,14 @@ fn create_apk_info_handler<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let ctx = state(p, &[("deps", a[0])])?;
     function(ctx, "apkInfoHandler", 3, 3, |ctx, a| {
         let req_ctx = state(ctx, &[("res", a[1]), ("next", a[2])])?;
+        // The retired JS handler read `res.json` before consulting the service;
+        // keep that getter order (test-system-routes.js pins the trace).
+        req_ctx.set(c"json", req_ctx.get(c"res")?.get(c"json")?)?;
         let job = async_result(ctx, || {
             call(native(ctx)?, c"releaseAssetApkInfo", &[ctx.get(c"deps")?])
         })?;
         let ok = then(job, req_ctx, |rc, a| {
-            call(rc.get(c"res")?, c"json", &[a[0]])
+            crate::js_live::invoke(rc.get(c"res")?, rc.get(c"json")?, &[a[0]], "res.json")
         })?;
         recover(ok, req_ctx, |rc, a| rc.get(c"next")?.call_plain(&[a[0]]))
     })
