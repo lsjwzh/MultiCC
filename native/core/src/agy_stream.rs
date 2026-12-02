@@ -26,8 +26,10 @@ const AGY_LABEL: &str = "Antigravity";
 const USAGE_SOURCE: &str = "agy_stream";
 
 static MISSING_CONVERSATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\bconversation\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|\[ID\]|[^\s\r\n]+)\s+not found\b"#)
-        .expect("valid agy missing conversation regex")
+    Regex::new(
+        r#"(?i)\bconversation\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|\[ID\]|[^\s\r\n]+)\s+not found\b"#,
+    )
+    .expect("valid agy missing conversation regex")
 });
 
 /// 判断 `agy` 报错是否表示 `--conversation <id>` 指定的原生会话在当前账号或远端主机上不存在。
@@ -1232,7 +1234,13 @@ mod tests {
         .map(String::from);
         assert_eq!(
             strip_conversation_arg(&args),
-            ["--output-format", "stream-json", "--model", "gemini-4-neon", "-p"]
+            [
+                "--output-format",
+                "stream-json",
+                "--model",
+                "gemini-4-neon",
+                "-p"
+            ]
         );
 
         let eq_args = ["--model", "m", "--conversation=abc", "-p"].map(String::from);

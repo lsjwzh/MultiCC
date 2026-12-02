@@ -300,7 +300,7 @@ fn base64_bytes(text: &str) -> Vec<u8> {
     while clean.len() % 4 == 1 {
         clean.pop();
     }
-    while clean.len() % 4 != 0 {
+    while !clean.len().is_multiple_of(4) {
         clean.push('=');
     }
     STANDARD.decode(clean).unwrap_or_default()

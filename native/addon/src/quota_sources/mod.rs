@@ -182,7 +182,14 @@ pub fn quota_initialize_chrome_error(
     let tried = L::new(&env, tried);
     error.set(c"name", text(error, "ChromeUnavailableError")?)?;
     error.set(c"code", text(error, "chrome_unavailable")?)?;
-    error.set(c"tried", if tried.is_array()? { tried } else { array(error)? })
+    error.set(
+        c"tried",
+        if tried.is_array()? {
+            tried
+        } else {
+            array(error)?
+        },
+    )
 }
 #[napi]
 pub fn quota_sources_api(env: Env, ports_value: Unknown<'_>) -> Result<sys::napi_value> {

@@ -186,7 +186,8 @@ fn retry_missing_conversation(st: Stream<'_>, evt: L<'_>) -> Result<bool> {
             next_env.set(c"historyHandle", next_handle)?;
             prepared.set(c"invocationEnvelope", next_env)?;
         }
-        st.turn.assign(c"agyConversationRecovered", flag(s, true)?)?;
+        st.turn
+            .assign(c"agyConversationRecovered", flag(s, true)?)?;
         if s.catch(|| {
             st.port(
                 c"runChatTurnStreaming",
@@ -208,7 +209,10 @@ fn retry_missing_conversation(st: Stream<'_>, evt: L<'_>) -> Result<bool> {
             st.log(
                 c"warn",
                 "agy_missing_conversation_recovered",
-                &[("sessionId", st.session), ("turnId", st.turn.get(c"turnId")?)],
+                &[
+                    ("sessionId", st.session),
+                    ("turnId", st.turn.get(c"turnId")?),
+                ],
             )?;
             st.port(
                 c"chatBroadcast",

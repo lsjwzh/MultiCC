@@ -283,6 +283,6 @@ pub mod log_housekeeping;
 
 pub mod session_share;
 
-pub mod server_processes;
 pub mod handoff_env;
 pub mod resident_app;
+pub mod server_processes;
