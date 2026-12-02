@@ -54,25 +54,49 @@ test('artifact cleanup refuses a symlinked root instead of deleting through it',
   assert.equal(fs.existsSync(victim), true);
 });
 
-test('server resolves pins from the docs registry for every artifact cleanup tick', () => {
+test('host startup resolves pins for every artifact cleanup tick and skips failed pin reads', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  // Contract: every cleanup tick passes the keep-list in, and a read failure
-  // only warns + skips (never crashes the server). Match the source and the
-  // failure sentinel rather than the full statement shape so formatting/
-  // line-budget merges don't break this test again. The docs registry
-  // contributes its `permanent` rows — 置顶 alone no longer keeps a file alive,
-  // which is exactly the split test-docs-registry.js pins down.
-  assert.match(source,
-    /artifacts\.cleanupAsync\(undefined, await docsRegistry\.listPermanentArtifactIdsAsync\(\)\)/);
-  assert.match(source, /artifact_cleanup_pin_read_failed/);
-  assert.match(source, /cleanupArtifacts\(\);/);
-  assert.match(source,
-    /setInterval\(\s*(?:cleanupArtifacts|\(\)\s*=>\s*cleanupArtifacts\(\))\s*,\s*6\s*\*\s*3600\s*\*\s*1000\s*\)/,
-    'schedule cleanupArtifacts every six hours');
-  // The `/artifacts` serving chain retired to the Rust front door's dual-root
-  // static mount (docs/gateway.md §62): the server must not register the old
-  // mount again. The cleanup timer above is all that still uses this module.
   assert.doesNotMatch(source, /artifacts\.mount\(/);
+  const { hostServerListening } = require('../src/native/binding').getNative();
+  const noop = () => {};
+  const asyncNoop = async () => {};
+  const owner = { start: noop };
+  const sweeper = { sweep: asyncNoop, PROVIDER_LOG_WATCHDOG_INTERVAL_MS: 4000 };
+  const calls = [], timers = [];
+  let pins = ['first'];
+  const onListening = hostServerListening({
+    logger: { info: noop, warn: event => calls.push(event) }, console: { log: noop },
+    bindHost: '::1', networkPolicy: {}, environment: {}, getPort: () => 3000, lanDiscovery: { reconcile: noop },
+    seedTokenUsage: noop, backfillReportedModels: asyncNoop,
+    skillSync: owner, triggers: owner, events: owner, hibernation: owner, taskBoard: { sweepExpiredTasks: asyncNoop },
+    startOrphanScanner: noop, voiceHost: { prepareBoot: noop }, qwenAudio: { reconcileAll: asyncNoop },
+    createResidentPool: () => ({ sweep: noop, policy: () => ({ sweepMs: 1000 }) }),
+    scanAndReclassify: noop, scanInterval: 10000,
+    processingWatchdog: sweeper, stalledTurnRecovery: sweeper, providerLogWatchdog: sweeper,
+    processingInterval: 2000, stalledInterval: 3000,
+    logHousekeeping: { runOnce: asyncNoop }, logHousekeepingInterval: 5000,
+    docsRegistry: { async listPermanentArtifactIdsAsync() {
+      if (!pins) throw new Error('registry missing');
+      return pins;
+    } },
+    artifacts: { async cleanupAsync(ttl, keep) { calls.push([ttl, keep]); } },
+    trackTimer: noop, setInterval: (fn, delay) => timers.push({ fn, delay }), setTimeout: noop,
+    createAssistRetention: () => assert.fail('gateway owns assist retention'),
+    startRuntimeHomesJanitor: noop, runtimeHomesDefaultTtl: 14,
+    claudeRefresh: { check: asyncNoop }, claudeSurface: { afterRefresh: noop }, claudeRefreshInterval: 6000,
+    codexRefresh: { check: asyncNoop }, codexAccounts: { checkAll: asyncNoop }, codexRefreshInterval: 7000,
+    setServiceReady: ready => calls.push(ready),
+  });
+  onListening(true);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [true, [undefined, ['first']]]);
+  const tick = timers.find(timer => timer.delay === 6 * 3600 * 1000);
+  assert.ok(tick, 'schedule cleanup every six hours');
+  pins = ['second'];
+  await tick.fn();
+  pins = null;
+  assert.equal(await tick.fn(), 0);
+  assert.deepEqual(calls, [true, [undefined, ['first']], [undefined, ['second']], 'artifact_cleanup_pin_read_failed']);
 });
 
 test('permanent artifacts keep transitive, relative and declared intermediates without retaining unrelated tasks', t => {
