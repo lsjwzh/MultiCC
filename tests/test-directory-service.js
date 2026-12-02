@@ -23,6 +23,50 @@ const { createFsDirectoryRepository } = require('../src/native/binding');
 const { createDirectoryTable } = require('../src/native/binding').directoryRecords;
 const { createStateOwner } = require('../src/native/binding').stateOwner;
 
+test('Git readiness probes before mutations, records success and rechecks invalidations', async () => {
+  const { directoryGitReadiness } = require('../src/native/binding').getNative();
+  const calls = [];
+  let deny = true;
+  const { ensureDirGitReady, unmarkReady } = directoryGitReadiness({
+    logger: { log: () => calls.push('log') },
+    isHomeOrAbove: () => false,
+    existsSync: () => true,
+    directoryWriteDenied: () => deny,
+    dirSuitability: async () => { calls.push('suitability'); return { ok: true }; },
+    gitIsRepo: async () => { calls.push('repo'); return false; },
+    gitRun: async (_path, args) => {
+      calls.push(args[0]);
+      if (args[0] === 'add') throw new Error('nothing could be staged');
+    },
+    gitEnsureExcluded: async () => calls.push('exclude'),
+    gitHasCommit: async () => { calls.push('has-commit'); return false; },
+    gitBaseBranch: async () => { calls.push('branch'); return 'main'; },
+  });
+  const dir = { id: 'repo', path: '/workspace' };
+  assert.deepEqual(await ensureDirGitReady(dir), { ok: false, reason: 'permission-denied: /workspace' });
+  assert.deepEqual(calls, []);
+  deny = false;
+  assert.deepEqual(await ensureDirGitReady(dir), { ok: true });
+  assert.deepEqual(calls, ['suitability', 'repo', 'log', 'init', 'exclude', 'has-commit', 'add', 'commit', 'branch']);
+  assert.deepEqual(dir, { id: 'repo', path: '/workspace', baseBranch: 'main', gitInitialized: true });
+  deny = true;
+  assert.deepEqual(await ensureDirGitReady(dir), { ok: true });
+  unmarkReady(dir.id);
+  assert.equal((await ensureDirGitReady(dir)).ok, false);
+});
+
+test('Git permission failures retain the path reported by Git', async () => {
+  const { directoryGitReadiness } = require('../src/native/binding').getNative();
+  const { ensureDirGitReady } = directoryGitReadiness({
+    isHomeOrAbove: () => false, existsSync: () => true, directoryWriteDenied: () => false,
+    dirSuitability: () => ({ ok: true }),
+    gitIsRepo() { throw Object.assign(new Error('denied'), { code: 'GIT_PERMISSION_DENIED', path: '/parent' }); },
+  });
+  assert.deepEqual(await ensureDirGitReady({ id: 'r', path: '/parent/project' }), {
+    ok: false, reason: 'permission-denied: /parent',
+  });
+});
+
 function makeWorld({
   dirs = [], sessions = [], fsDirs = new Set(), fsFiles = new Set(), mkdirError = null,
 } = {}) {

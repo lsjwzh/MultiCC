@@ -11,8 +11,6 @@
 // runner has already vanished, which is the stuck state this route is for.
 
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const test = require('node:test');
 
 const { createSessionLifecycleRuntime } = require('../src/native/binding').sessionLifecycle;
@@ -138,16 +136,55 @@ function liveChatSession() {
   };
 }
 
-test('persisted cascade terminalizes a provider attempt before signalling its process', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  const start = source.indexOf('async function destroySessionCascade(');
-  const end = source.indexOf('\n// Notes/events store', start);
-  const body = source.slice(start, end);
-  const terminal = body.indexOf('providerAttemptRuntime.finishAttempt(');
-  const reap = body.indexOf('backgroundTaskRuntime.reapSessionShadows(');
-  const signal = body.indexOf("chat.claudeProc.kill('SIGTERM')");
-  assert.ok(start >= 0 && terminal >= 0 && reap > terminal && signal > reap,
-    'hard deletion must terminalize admission and reap background shadows before signalling the child');
+test('persisted cascade waits for worktree, terminal, provider and history teardown in order', async () => {
+  const { sessionCascadeDisposer } = require('../src/native/binding').getNative();
+  const record = { id: 's', worktreePath: '/repo/worktree', branch: 'multicc/s' };
+  const records = new Map([['s', record]]);
+  const calls = [];
+  const note = name => (...args) => { calls.push(name); return args[0]; };
+  const sessions = new Map([['s', {
+    exitCheckTimer: 1, captureTimer: 2, clients: new Set([{ terminate: note('client') }]),
+  }]]);
+  const chatSessions = new Map([['s', {
+    _activeRunner: { providerAttempt: {} }, claudeProc: { kill: note('signal') },
+  }]]);
+  const invalidSessions = new Map([['s', 'stale']]);
+  const workspaceStatus = new Map([['s', {}]]);
+  let ownsWorktree = true;
+  const destroy = sessionCascadeDisposer({
+    persistedSessions: records, invalidSessions, chatSessions, getSessions: () => sessions,
+    getHistoryService: () => ({ assertCanDeleteSession: note('preflight') }),
+    slotOwnsWorktree: () => ownsWorktree,
+    async gitWorktreeRemove(_path, _worktree, _branch, options) {
+      assert.equal(options.force, true);
+      calls.push('worktree');
+      return { ok: true, operationId: 'op', queueDepth: 1 };
+    },
+    clearInterval: timer => calls.push(timer), cleanupPushMonitor: note('push'),
+    stopOutputCapture: async () => calls.push('stop-output'), tmuxKillSession: async () => calls.push('tmux'),
+    assignKillReason: note('reason'), getProviderAttempts: () => ({ finishAttempt: note('attempt') }),
+    getBackgroundTasks: () => ({ reapSessionShadows: note('reap'), stopSession: note('background') }),
+    getChatStream: () => ({ close: note('stream') }), chatReplay: { drop: note('replay') },
+    getWaitInjector: () => ({ cancelForSession: note('wait') }),
+    getOrchestration: () => ({ cancelForSession: async () => calls.push('orchestration') }),
+    getShare: () => ({ removeForSession: note('share') }),
+    getHistoryRuntime: () => ({ removeSession: async () => calls.push('history') }),
+    teardownTriggers: note('triggers'), purgeNotesForSession: note('notes'), getWorkspaceStatus: () => workspaceStatus,
+  });
+  const result = await destroy(record, { path: '/repo', baseBranch: 'main' }, { force: true, removeRecord: false });
+  assert.deepEqual(result, { ok: true, operationId: 'op', queueDepth: 1, backup: null });
+  assert.deepEqual(calls, [
+    'preflight', 'worktree', 1, 2, 'push', 'stop-output', 'tmux', 'client',
+    'reason', 'attempt', 'reap', 'signal', 'stream', 'replay', 'background', 'wait',
+    'orchestration', 'share', 'history', 'triggers', 'notes',
+  ]);
+  assert.equal(records.get('s'), record);
+  for (const map of [sessions, chatSessions, invalidSessions, workspaceStatus]) assert.equal(map.has('s'), false);
+  ownsWorktree = false;
+  assert.deepEqual(await destroy(record, { path: '/repo' }), {
+    ok: true, operationId: null, queueDepth: 0, backup: null,
+  });
+  assert.equal(calls.filter(call => call === 'worktree').length, 1);
 });
 
 test('restart-spawn 404s when the session is unknown', async () => {

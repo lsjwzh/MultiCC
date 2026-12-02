@@ -299,8 +299,8 @@ const NO_TOOLS = 'Command failed: git init\n'
       'wiring: server.js takes the write probe from src/directories');
     ok(!/^function directoryWriteDenied/m.test(server),
       'wiring: server.js does not keep a second copy of the probe');
-    ok(/e\.code === 'GIT_PERMISSION_DENIED'\) return \{ ok: false, reason: 'permission-denied: '/.test(server),
-      'wiring: ensureDirGitReady translates GIT_PERMISSION_DENIED into the permission-denied reason');
+    ok(/directoryGitReadiness\(\{[^}]*directoryWriteDenied/.test(server),
+      'wiring: the native readiness flow receives the directory write probe');
 
     const dirMod = read('native/addon/src/directory_helpers.rs');
     ok(/\("directoryWriteDenied", 1, 2, write_denied\)/.test(dirMod), 'wiring: native directory helpers export the write probe');

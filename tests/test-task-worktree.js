@@ -198,14 +198,18 @@ test('cleanupWorktree merges, removes, then clears the task fields — each step
   assert.equal((await busy.service.cleanupWorktree('tsk-1')).code, 'run_active');
 });
 
-test('server.js gates session worktree destruction on slot ownership (loaned task worktrees survive)', () => {
-  const root = path.join(__dirname, '..');
-  const source = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
-  assert.match(source, /slotOwnsWorktree/, 'guard imported and used');
-  const cascade = source.slice(source.indexOf('async function destroySessionCascade'));
-  const guardAt = cascade.indexOf('slotOwnsWorktree');
-  const removeAt = cascade.indexOf('gitWorktreeRemove(');
-  assert.ok(guardAt >= 0 && removeAt > guardAt, 'ownership guard evaluated before worktree removal');
+test('cascade rejects referenced worktrees before reaching Git or runtime cleanup', async () => {
+  const { sessionCascadeDisposer } = require('../src/native/binding').getNative();
+  const record = { id: 'owner', worktreePath: '/repo/worktree', branch: 'multicc/owner' };
+  const loan = { id: 'loan', workspaceOwnerSessionId: record.id };
+  const destroy = sessionCascadeDisposer({
+    persistedSessions: new Map([[record.id, record], [loan.id, loan]]),
+    getHistoryService: () => assert.fail('history must remain untouched'),
+    gitWorktreeRemove: () => assert.fail('Git must remain untouched'),
+  });
+  assert.deepEqual(await destroy(record, { path: '/repo' }, { force: true }), {
+    ok: false, blocked: true, code: 'shell_workspace_referenced', reasons: ['shell_workspace_referenced'],
+  });
 });
 
 const { createSessionHibernationRuntime } = require('../src/native/binding').sessionHibernation;
