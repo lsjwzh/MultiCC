@@ -1456,7 +1456,7 @@ pub(super) fn error_presenter<'a>(p: L<'a>) -> Result<L<'a>> {
 
 fn map_upload_error_fn<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let err = a[0];
-    let err_cls = binding(p)?.get(c"UploadPolicyError")?;
+    let err_cls = p.get(c"UploadPolicyError")?;
     if !err.nullish()? && err.instance_of(err_cls)? {
         return fields(
             p,
@@ -1476,9 +1476,10 @@ fn map_upload_error_fn<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
 }
 
 pub(super) fn upload_middleware<'a>(p: L<'a>) -> Result<L<'a>> {
-    let b = binding(p)?;
-    let map_fn = function(p, "mapUploadError", 1, 1, map_upload_error_fn)?;
-    let send_fn = function(p, "sendUploadError", 2, 2, |p, a| {
+    let api = leaf_hosts::upload_policy(p)?;
+    api.set(c"ports", ports(p)?)?;
+    let map_fn = function(api, "mapUploadError", 1, 1, map_upload_error_fn)?;
+    let send_fn = function(api, "sendUploadError", 2, 2, |p, a| {
         let mut ma = [a[1]];
         let mapped = map_upload_error_fn(p, &mut ma)?;
         let s = call(a[0], c"status", &[mapped.get(c"status")?])?;
@@ -1506,10 +1507,10 @@ pub(super) fn upload_middleware<'a>(p: L<'a>) -> Result<L<'a>> {
     fields(
         p,
         &[
-            ("UPLOAD_LIMITS", b.get(c"UPLOAD_LIMITS")?),
-            ("UploadPolicyError", b.get(c"UploadPolicyError")?),
-            ("createAdmissionGate", b.get(c"createAdmissionGate")?),
-            ("createUploadSuite", b.get(c"createUploadSuite")?),
+            ("UPLOAD_LIMITS", api.get(c"UPLOAD_LIMITS")?),
+            ("UploadPolicyError", api.get(c"UploadPolicyError")?),
+            ("createAdmissionGate", api.get(c"createAdmissionGate")?),
+            ("createUploadSuite", api.get(c"createUploadSuite")?),
             ("mapUploadError", map_fn),
             ("sendUploadError", send_fn),
             ("voiceMimeAllowed", mime_fn),
@@ -1520,7 +1521,6 @@ pub(super) fn upload_middleware<'a>(p: L<'a>) -> Result<L<'a>> {
 // ── Batch 39 retired JS leaf facades ────────────────────────────────────────
 
 pub(super) fn chat_error_persistence<'a>(p: L<'a>) -> Result<L<'a>> {
-    let b = binding(p)?;
     let is_rec = function(p, "isRecoverableReconnect", 1, 1, |p, a| {
         let s = if a[0].truthy()? {
             js_string(p, a[0])?
@@ -1533,30 +1533,52 @@ pub(super) fn chat_error_persistence<'a>(p: L<'a>) -> Result<L<'a>> {
     fields(
         p,
         &[
-            ("createErrorPersister", b.get(c"createErrorPersister")?),
+            (
+                "createErrorPersister",
+                function(p, "createErrorPersister", 1, 1, leaf_hosts::error_persister)?,
+            ),
             ("isRecoverableReconnect", is_rec),
         ],
     )
 }
 
 pub(super) fn macos_unlock_password<'a>(p: L<'a>) -> Result<L<'a>> {
-    let b = binding(p)?;
     fields(
         p,
         &[
-            ("createUnlockPassword", b.get(c"createUnlockPassword")?),
-            ("SERVICE", text(p, "com.multicc.agent.unlock")?),
-            ("MAX_PASSWORD_LENGTH", b.get(c"MAX_UNLOCK_PASSWORD_LENGTH")?),
+            (
+                "createUnlockPassword",
+                function(
+                    p,
+                    "createUnlockPassword",
+                    0,
+                    1,
+                    leaf_hosts::devices::unlock_password,
+                )?,
+            ),
+            ("SERVICE", text(p, crate::unlock_keychain::SERVICE)?),
+            (
+                "MAX_PASSWORD_LENGTH",
+                num(p, crate::unlock_keychain::MAX_PASSWORD_LENGTH)?,
+            ),
         ],
     )
 }
 
 pub(super) fn macos_unlock_probe<'a>(p: L<'a>) -> Result<L<'a>> {
-    let b = binding(p)?;
     fields(
         p,
         &[
-            ("createUnlockProbe", b.get(c"createUnlockProbe")?),
+            (
+                "createUnlockProbe",
+                function(
+                    p,
+                    "createUnlockProbe",
+                    0,
+                    1,
+                    leaf_hosts::devices::unlock_probe,
+                )?,
+            ),
             ("PROBE_SECONDS", num(p, 8.0)?),
             ("PROBE_TIMEOUT_MS", num(p, 10000.0)?),
         ],
@@ -1564,37 +1586,54 @@ pub(super) fn macos_unlock_probe<'a>(p: L<'a>) -> Result<L<'a>> {
 }
 
 pub(super) fn fcm_transport<'a>(p: L<'a>) -> Result<L<'a>> {
-    let b = binding(p)?;
-    fields(p, &[("createFcmTransport", b.get(c"createFcmTransport")?)])
+    fields(
+        p,
+        &[(
+            "createFcmTransport",
+            function(
+                p,
+                "createFcmTransport",
+                0,
+                1,
+                leaf_hosts::fcm::create_transport,
+            )?,
+        )],
+    )
 }
 
 pub(super) fn ark_quota_host<'a>(p: L<'a>) -> Result<L<'a>> {
-    call(binding(p)?, c"createArkQuotaHost", &[])
+    leaf_hosts::devices::ark_quota(p)
 }
 
 pub(super) fn runtime_homes_janitor<'a>(p: L<'a>) -> Result<L<'a>> {
-    let b = binding(p)?;
     let names = js_freeze(strings(
         p,
-        &[
-            "codex-session-homes",
-            "codex-homes",
-            "codex-attempt-homes",
-            "zcode-homes",
-        ],
+        &multicc_core::runtime_home_retention::COLLECTIONS,
     )?)?;
     fields(
         p,
         &[
             (
                 "createRuntimeHomesJanitor",
-                b.get(c"createRuntimeHomesJanitor")?,
+                function(
+                    p,
+                    "createRuntimeHomesJanitor",
+                    0,
+                    1,
+                    leaf_hosts::runtime_sweeper,
+                )?,
             ),
             (
                 "startRuntimeHomesJanitor",
-                b.get(c"startRuntimeHomesJanitor")?,
+                function(
+                    p,
+                    "startRuntimeHomesJanitor",
+                    1,
+                    1,
+                    leaf_hosts::start_runtime_sweep,
+                )?,
             ),
-            ("DEFAULT_TTL_DAYS", b.get(c"DEFAULT_RUNTIME_HOME_TTL_DAYS")?),
+            ("DEFAULT_TTL_DAYS", num(p, leaf_hosts::RUNTIME_TTL_DAYS)?),
             ("HOME_DIR_NAMES", names),
         ],
     )
@@ -1612,7 +1651,6 @@ pub(super) fn task_facts<'a>(p: L<'a>) -> Result<L<'a>> {
 }
 
 pub(super) fn worktree_orphan_scan<'a>(p: L<'a>) -> Result<L<'a>> {
-    let b = binding(p)?;
     let parse_list = function(p, "parseWorktreeList", 1, 1, |p, a| {
         let s = if a[0].truthy()? {
             js_string(p, a[0])?
@@ -1626,7 +1664,13 @@ pub(super) fn worktree_orphan_scan<'a>(p: L<'a>) -> Result<L<'a>> {
         &[
             (
                 "createWorktreeOrphanScanner",
-                b.get(c"createWorktreeOrphanScanner")?,
+                function(
+                    p,
+                    "createWorktreeOrphanScanner",
+                    0,
+                    1,
+                    leaf_hosts::orphans::create_scanner,
+                )?,
             ),
             ("parseWorktreeList", parse_list),
         ],
@@ -1634,7 +1678,6 @@ pub(super) fn worktree_orphan_scan<'a>(p: L<'a>) -> Result<L<'a>> {
 }
 
 pub(super) fn tunnel_sakurafrp<'a>(p: L<'a>) -> Result<L<'a>> {
-    let b = binding(p)?;
     let process_pattern = function(p, "processPattern", 1, 1, |p, a| {
         if a[0].kind()? == sys::ValueType::napi_string {
             return call(native(p)?, c"sakuraProcessPattern", &[a[0]]);
@@ -1649,10 +1692,37 @@ pub(super) fn tunnel_sakurafrp<'a>(p: L<'a>) -> Result<L<'a>> {
     fields(
         p,
         &[
-            ("findSakuraLauncher", b.get(c"findSakuraLauncher")?),
-            ("restartSakuraLauncher", b.get(c"restartSakuraLauncher")?),
+            (
+                "findSakuraLauncher",
+                function(
+                    p,
+                    "findSakuraLauncher",
+                    0,
+                    1,
+                    leaf_hosts::devices::find_sakura,
+                )?,
+            ),
+            (
+                "restartSakuraLauncher",
+                function(
+                    p,
+                    "restartSakuraLauncher",
+                    1,
+                    2,
+                    leaf_hosts::devices::restart_sakura,
+                )?,
+            ),
             ("processPattern", process_pattern),
-            ("diagnoseSakurafrp", b.get(c"diagnoseSakurafrp")?),
+            (
+                "diagnoseSakurafrp",
+                function(
+                    p,
+                    "diagnoseSakurafrp",
+                    0,
+                    1,
+                    leaf_hosts::devices::diagnose_sakura,
+                )?,
+            ),
         ],
     )
 }

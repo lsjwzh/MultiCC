@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createRuntimeHomesJanitor, DEFAULT_TTL_DAYS, HOME_DIR_NAMES } = require('../src/native/binding').runtimeHomesJanitor;
+const { createRuntimeHomesJanitor, startRuntimeHomesJanitor, DEFAULT_TTL_DAYS, HOME_DIR_NAMES } = require('../src/native/binding').runtimeHomesJanitor;
 
 const DAY = 24 * 3600 * 1000;
 
@@ -23,6 +23,21 @@ test('runtime homes startup sweeps immediately and tracks the same scheduled cal
   const track = handle => calls.push(handle);
   assert.equal(hostStartRuntimeHomeSweep(sweep, schedule, track), sweep);
   assert.deepEqual(calls, ['sweep', [sweep, 6 * 3600 * 1000], timer]);
+});
+
+test('scheduled runtime home cleanup starts a native worker and reports its removals', { timeout: 5000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'homes-native-sweep-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stale = makeHome(root, 'codex-homes', 'stale', [30 * DAY]);
+  const fresh = makeHome(root, 'codex-homes', 'fresh', [DAY]);
+  const unrelated = makeHome(root, 'assist', 'stale', [30 * DAY]);
+  const cleanup = new Promise(resolve => {
+    startRuntimeHomesJanitor({ homesRoot: root, trackTimer: clearInterval, log: resolve });
+  });
+  assert.match(await cleanup, /cleaned up 1 stale CLI session home/);
+  assert.equal(fs.existsSync(stale), false);
+  assert.equal(fs.existsSync(fresh), true);
+  assert.equal(fs.existsSync(unrelated), true);
 });
 
 function makeHome(root, collection, id, ages) {

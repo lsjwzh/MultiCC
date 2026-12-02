@@ -219,7 +219,7 @@ fn quota_ports<'a>(p: L<'a>) -> Result<L<'a>> {
     let claude = qs.get(c"claude")?;
     let aliyun = qs.get(c"aliyun")?;
     let managed = qs.get(c"managed")?;
-    let ark = call(b, c"getArkQuotaHost", &[])?;
+    let ark = b.get(c"arkQuotaHost")?;
     let queue = b.get(c"claudeUsageQueue")?;
     let bar_state = b.get(c"claudeBarState")?;
     let login_url = fields(
