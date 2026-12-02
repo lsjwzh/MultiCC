@@ -1,3 +1,7 @@
+[build]
+# Limit concurrent compiler jobs to keep builds responsive on shared machines.
+jobs = 2
+
 # Linux x64 releases must also run on VMs without AVX/AVX2. Rust's target
 # baseline does not control C dependencies such as bundled SQLite: pin both.
 # Function-level SIMD with runtime feature detection remains available.
