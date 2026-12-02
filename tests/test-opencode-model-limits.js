@@ -6,11 +6,26 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const frozen = require('./helpers/frozen-opencode-model-limits');
+const binding = require('../src/native/binding');
 const {
   FALLBACK_LIMIT,
   createOpencodeModelLimitResolver,
   resolveOpenCodeModelLimit,
-} = require('../src/native/binding').openCodeModelLimits;
+} = binding.openCodeModelLimits;
+
+test('the fallback cache path follows the current HOME and falls back to the platform home', () => {
+  const { opencodeLimitDefaultPath } = binding.getNative();
+  const process = { env: { HOME: 'first-home' } };
+  let calls = 0;
+  const locate = opencodeLimitDefaultPath({ process, path, homedir: () => { calls++; return 'platform-home'; } });
+  assert.equal(locate(), path.join('first-home', '.cache', 'opencode', 'models.json'));
+  process.env.HOME = 'second-home';
+  assert.equal(locate(), path.join('second-home', '.cache', 'opencode', 'models.json'));
+  assert.equal(calls, 0);
+  process.env.HOME = '';
+  assert.equal(locate(), path.join('platform-home', '.cache', 'opencode', 'models.json'));
+  assert.equal(calls, 1);
+});
 
 test('catalog lookup keeps exact ids, individual getter reads and inherited entries', () => {
   for (const context of [0, null, 1, 65536, 1.5, 1e21, '7']) {

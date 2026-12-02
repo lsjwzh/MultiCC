@@ -282,6 +282,11 @@ fn attempt_fields<'a>(p: L<'a>, r: L<'a>) -> Result<L<'a>> {
 #[napi]
 pub fn provider_attempt_runtime_api(env: Env, error: Unknown<'_>) -> Result<sys::napi_value> {
     let error = L::new(&env, error);
+    let error = if error.undefined()? {
+        crate::host_bridge_ports::errors::provider_attempt(error)?
+    } else {
+        error
+    };
     let marker = error
         .global()?
         .get(c"Symbol")?

@@ -195,6 +195,12 @@ fn guard<'a>(p: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
 #[napi]
 pub fn turn_request_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
+    if p.get(c"TurnRequestError")?.undefined()? {
+        p.set(
+            c"TurnRequestError",
+            crate::host_bridge_ports::errors::turn_request(p)?,
+        )?;
+    }
     let resident: Vec<_> = cli_capability::CAPABILITIES
         .iter()
         .map(|(id, _)| *id)
