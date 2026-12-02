@@ -16,6 +16,7 @@ use napi_derive::napi;
 
 use crate::js_iteration::IteratorRecord;
 use crate::js_live::LiveValue as L;
+use crate::{host_api, host_methods::function, route_response as host};
 
 /// Hand a plain value back to JS.
 fn write(env: &Env, value: &JsValue) -> Result<sys::napi_value> {
@@ -193,6 +194,60 @@ impl<'env> Walk<'env> {
 #[napi]
 pub fn artifact_id_from_registry_url(url: Option<String>) -> Option<String> {
     multicc_core::docs_memory_routes::artifact_id_from_url(url.as_deref())
+}
+
+#[napi]
+pub fn artifact_retention_host_value(
+    env: Env,
+    entries: Unknown<'_>,
+    roots: Unknown<'_>,
+    native: Unknown<'_>,
+    async_scan: bool,
+) -> Result<sys::napi_value> {
+    let entries = L::new(&env, entries);
+    let native = L::new(&env, native);
+    let method = native.get(if async_scan {
+        c"retainedArtifactIdsAsync"
+    } else {
+        c"retainedArtifactIds"
+    })?;
+    let project = function(entries, "artifactRetentionRow", 1, 1, |p, a| {
+        let entry = a[0];
+        let url = entry.get(c"url")?;
+        let permanent = entry.get(c"permanent")?;
+        let related = entry.get(c"relatedArtifactIds")?;
+        let related = if related.is_array()? {
+            let string_only = function(p, "isString", 1, 1, |p, a| {
+                host::flag(p, a[0].kind()? == sys::ValueType::napi_string)
+            })?;
+            host::call(related, c"filter", &[string_only])?
+        } else {
+            host_api::array(p)?
+        };
+        host::fields(
+            p,
+            &[
+                (
+                    "url",
+                    if url.kind()? == sys::ValueType::napi_string {
+                        url
+                    } else {
+                        host::null(p)?
+                    },
+                ),
+                ("permanent", host::flag(p, permanent.truthy()?)?),
+                ("relatedArtifactIds", related),
+            ],
+        )
+    })?;
+    let rows = host::call(entries, c"map", &[project])?;
+    let rows = host_api::json_call(entries, c"stringify", rows)?;
+    let result = method.call(native, &[rows, L::new(&env, roots)])?;
+    if async_scan {
+        Ok(result.raw())
+    } else {
+        Ok(entries.global()?.get(c"Set")?.construct(&[result])?.raw())
+    }
 }
 
 #[napi]

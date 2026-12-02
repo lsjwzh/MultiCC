@@ -9,6 +9,19 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createDispatchTargeting } = require('../src/native/binding').dispatchTargeting;
 
+test('bound title resolver follows the current board and empty fallbacks', () => {
+  const { hostBoundTaskTitle } = require('../src/native/binding').getNative();
+  let runtime;
+  const title = hostBoundTaskTitle(() => runtime);
+  assert.equal(title('t'), '');
+  const board = { tasks: { t: { title: 'Current' } } };
+  runtime = { getBoard() { return board; } };
+  assert.equal(title('t'), 'Current');
+  assert.equal(title('missing'), '');
+  board.tasks.t.title = '';
+  assert.equal(title('t'), '');
+});
+
 function makeFactory(records, chatSessions, effort = () => 'normal', isTargetBusy = () => false, boundTaskTitleFor = null) {
   return createDispatchTargeting({
     records: new Map(records.map(r => [r.id, r])),

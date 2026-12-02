@@ -259,6 +259,9 @@ const turnProgress = createTurnProgress();
 chatSessions.setForgetHook(turnProgress.forgetSession);
 let chatHistoryRuntime = null;
 let chatHistoryService = null;
+const { loadChatHistory, viewChatHistory, chatLastActivity, scheduleIncrementalSave, appendChatMessage, snapshotTaskHistory } = getNative().hostChatHistoryPorts({
+  runtime: () => chatHistoryRuntime, service: () => chatHistoryService, context: () => taskContextHost,
+});
 // This runtime deliberately owns preparation only. The established streaming
 // and per-process runners keep their existing lifecycle after spawn is accepted.
 const chatTurnPreparationRuntime = createTurnRuntimeStore({ owner: stateOwner });
@@ -652,7 +655,7 @@ const workspaceStartupProgress = getNative().hostWorkspaceStartupProgress({ enab
 const {
   dispatchTargetHintFor,
   buildDispatchContextPrompt,
-} = createDispatchTargeting({ records: persistedSessions, chatSessions, normalizeEffort, isTargetBusy: dispatchTargetBusy, pendingUserInput, boundTaskTitleFor: id => taskBoardRuntime?.getBoard()?.tasks?.[id]?.title || '' });
+} = createDispatchTargeting({ records: persistedSessions, chatSessions, normalizeEffort, isTargetBusy: dispatchTargetBusy, pendingUserInput, boundTaskTitleFor: getNative().hostBoundTaskTitle(() => taskBoardRuntime) });
 
 // Gateway/dispatch orchestration (native/addon/src/gateway_host.rs): the gateway
 // system prompt, confirm/cancel control, dispatch admission and the turn-end
@@ -1597,9 +1600,8 @@ chatHistoryRuntime = createChatHistoryRuntime({
   auxSessionId: AUX_SESSION_ID,
   maxMessages: CHAT_HISTORY_SOFT_CAP,
   historyPageSize: CHAT_HISTORY_PAGE,
-  retentionPolicy: sessionId => sessionId === AUX_SESSION_ID
-    ? AUX_HISTORY_MAX
-    : CHAT_HISTORY_SOFT_CAP,
+  ...getNative().hostChatHistoryPolicy({ records: persistedSessions, projectHistoryUsage, auxSessionId: AUX_SESSION_ID,
+    auxLimit: AUX_HISTORY_MAX, historyLimit: CHAT_HISTORY_SOFT_CAP }),
   cliSwitchGitSnapshot,
   clearAllNativeCliStates,
   buildHandoffCheckpoint,
@@ -1608,9 +1610,7 @@ chatHistoryRuntime = createChatHistoryRuntime({
   getSessionRunState: id => sessionWorkHost?.getRunState(id) || 'idle',
   getActiveBackgroundTasks: id => backgroundTaskRuntime?.listActiveBackgroundTasks(id) || [],
   chatStream, cwdForSession,
-  projectMessages: (sessionId, messages) => projectHistoryUsage(messages, {
-    perTurn: persistedSessions.get(sessionId)?.cli === 'codex-exp',
-  }), taskShortCode, logger,
+  taskShortCode, logger,
 });
 chatHistoryService = chatHistoryRuntime.service;
 createReleaseHistoryHost({ chatHistory: chatHistoryRuntime, apkDistribution, iosOta }).mountRoute(app);
@@ -1626,19 +1626,6 @@ require('./src/native/binding').hostOpsHost.createHostOpsHost({
   envDoctor,
   doctor,
 }).mountRoute(app);
-
-function loadChatHistory(sessionId) { return chatHistoryRuntime.load(sessionId); }
-function snapshotTaskHistory(sessionId, taskId, activeTurnId = null) {
-  return chatHistoryService.taskContextSnapshot(sessionId, taskId, activeTurnId);
-}
-function viewChatHistory(sessionId) { return chatHistoryRuntime.viewHistory(sessionId); }
-function chatLastActivity(sessionId, activeChat) {
-  return chatHistoryRuntime.lastActivity(sessionId, activeChat);
-}
-function scheduleIncrementalSave(sessionId, state) {
-  return chatHistoryRuntime.scheduleIncrementalSave(sessionId, state);
-}
-function appendChatMessage(id,m){return taskContextHost.appendMessage(id,m)}
 
 // The host coordinator owns result/usage/post-turn ordering.
 const {
@@ -1692,52 +1679,12 @@ const usageLimitPoller = require('./src/native/binding').usageLimitWiring.create
 });
 
 // All bridge resets share the session history queue and its retention rules.
-const clearBridgeHistory = id => chatHistoryRuntime.clearHistory(id, { keep: 0 }, chatSessions.get(id));
-
-// ── WeChat Bridge ──
-// Must come after chatSessions/chatBroadcast are declared (TDZ would crash otherwise).
-wechatBridge.init({
-  persistedSessions,
-  chatSessions,
-  clearBridgeHistory,
-  savePersistedSessions: () => savePersistedSessionsBestEffort('bridge.wechat-session-state'),
-  chatBroadcast,
-  port: PORT,
+const clearBridgeHistory = getNative().hostBridgeClearHistory({ history: chatHistoryRuntime, chatSessions });
+getNative().hostMountChatBridges({
+  app, persistedSessions, chatSessions, clearBridgeHistory, chatBroadcast, port: PORT,
+  save: savePersistedSessionsBestEffort,
+  bridges: { wechat: wechatBridge, feishu: feishuBridge, telegram: telegramBridge, discord: discordBridge, slack: slackBridge },
 });
-app.use('/api/wechat', wechatBridge.router);
-
-// ── Feishu Bridge ──
-// Same gateway-process architecture as WeChat, but speaks the Feishu open
-// platform via @larksuiteoapi/node-sdk WebSocket long connection.
-feishuBridge.init({
-  persistedSessions,
-  chatSessions,
-  clearBridgeHistory,
-  savePersistedSessions: () => savePersistedSessionsBestEffort('bridge.feishu-session-state'),
-  chatBroadcast,
-  port: PORT,
-});
-app.use('/api/feishu', feishuBridge.router);
-
-// ── Telegram / Discord / Slack Bridges ──
-// Same gateway-process architecture as WeChat/Feishu; each speaks its platform
-// over a NAT-friendly long connection (Telegram long-polling, Discord Gateway
-// WS, Slack Socket Mode) and drives its own __<platform>_gateway__ chat session.
-for (const [mount, bridge] of [
-  ['/api/telegram', telegramBridge],
-  ['/api/discord', discordBridge],
-  ['/api/slack', slackBridge],
-]) {
-  bridge.init({
-    persistedSessions,
-    chatSessions,
-    clearBridgeHistory,
-    savePersistedSessions: () => savePersistedSessionsBestEffort(`bridge.${mount.slice(5)}-session-state`),
-    chatBroadcast,
-    port: PORT,
-  });
-  app.use(mount, bridge.router);
-}
 
 // Push subscription routes and terminal notification state share one lifecycle.
 // Aux is resolved lazily because its queue is initialized during startup below.
@@ -1834,8 +1781,7 @@ mountServerCoreHostRoute(app, {
   gitQueueDepth,
   waitInjector,
   getOrchestrationRuntime: () => orchestrationRuntime,
-  isReady: () => serviceReady && !authSecurity.shuttingDown() && commanderMigrationState.snapshot().ready,
-  readinessDetails: () => ({ commanderMigration: commanderMigrationState.snapshot() }),
+  ...getNative().hostServerReadiness({ serviceReady: () => serviceReady, authSecurity, commanderMigration: commanderMigrationState }),
   defaultRepoActor,
 });
 
