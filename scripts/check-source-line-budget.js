@@ -857,8 +857,9 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // 首启与设置中的 macOS 远程控制授权共七个双语键。
     // 反重力（agy）登录与分享入口精简及同步源词典既有 attachEditor 键（净增 39 组双语键），
     // 重跑 scripts/generate-i18n.js 实测 11082/724029。
-    maxLines: 11082,
-    maxBytes: 724029,
+    // 主线已合入的双语词条重新生成后实测 11164 行 / 727293 字节。
+    maxLines: 11164,
+    maxBytes: 727293,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });

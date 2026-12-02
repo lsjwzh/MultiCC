@@ -4,6 +4,54 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createProcessingWatchdog } = require('../src/native/binding').signalPorts.processingWatchdog;
 
+test('the host watchdog probe counts EPERM as alive and ESRCH as dead', () => {
+  const { hostPidProbe } = require('../src/native/binding').getNative();
+  const errors = new Map([[2, 'EPERM'], [3, 'ESRCH'], [4, undefined]]);
+  const hostProcess = {
+    kill(pid, signal) {
+      assert.equal(this, hostProcess);
+      assert.equal(signal, 0);
+      if (errors.has(pid)) throw Object.assign(new Error('probe failed'), { code: errors.get(pid) });
+    },
+  };
+  const isAlive = hostPidProbe(hostProcess);
+  assert.deepEqual([1, 2, 3, 4].map(isAlive), [true, true, false, false]);
+});
+
+test('watchdog and housekeeping environment preserve empty defaults and JS numeric values', () => {
+  const { hostWatchdogEnv } = require('../src/native/binding').getNative();
+  const options = hostWatchdogEnv({
+    MULTICC_STALL_SILENT_MS: '',
+    MULTICC_STALLED_CONFIRMATIONS: '0',
+    MULTICC_STALLED_AUTO_CANCEL: '1',
+    MULTICC_PROVIDER_LOG_INTERVAL_MS: 'invalid',
+    MULTICC_LOG_KEEP_TAIL_BYTES: '0x100',
+  }, 93);
+  assert.deepEqual(options, {
+    stalled: { stallSilentMs: 93, startingGraceMs: undefined, confirmations: 0, cooldownMs: undefined, autoCancel: true },
+    providerLog: { intervalMs: NaN, minSilenceMs: undefined },
+    housekeeping: { retainDays: undefined, keepTailBytes: 256 },
+  });
+});
+
+test('the host failure reporter preserves counters and caps logged labels', () => {
+  const { hostControlFailureReporter } = require('../src/native/binding').getNative();
+  const calls = [];
+  const report = hostControlFailureReporter({
+    metrics: { inc: name => calls.push(name) },
+    logger: { error: (event, fields) => calls.push([event, fields]) },
+  });
+  report('tunnel', 'x'.repeat(100), 'compensation_failed');
+  report('host_write', undefined, null);
+  assert.deepEqual(calls, [
+    'multicc_host_control_failures_total',
+    'multicc_host_control_compensation_failures_total',
+    ['host_control_failure', { component: 'tunnel', stage: 'x'.repeat(80), category: 'compensation_failed' }],
+    'multicc_host_control_failures_total',
+    ['host_control_failure', { component: 'host_write', stage: 'unknown', category: 'operation_failed' }],
+  ]);
+});
+
 function fixture(options = {}) {
   let at = options.at ?? 100_000;
   const record = {
