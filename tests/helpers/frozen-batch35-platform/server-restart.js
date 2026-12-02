@@ -4,52 +4,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-function isExecutableFile(file) {
-  try { fs.accessSync(file, fs.constants.X_OK); return true; }
-  catch (_) { return false; }
-}
-
-function resolveRestartBinaries({ addon, rootDir, dataDir, mode, platform = process.platform, arch = process.arch }) {
-  const supervisorName = platform === 'win32' ? 'restart-supervisor.exe' : 'restart-supervisor';
-  const gatewayName = platform === 'win32' ? 'multicc-gateway.exe' : 'multicc-gateway';
-  const primaryDir = path.dirname(path.resolve(addon));
-  const primaryBinary = path.join(primaryDir, supervisorName);
-  const primaryGateway = path.join(primaryDir, gatewayName);
-  if (isExecutableFile(primaryBinary)) return { binary: primaryBinary, gateway: primaryGateway };
-
-  // Source-checkout startups load from a hashed `data/rust-source/<hash>/<target>/`
-  // cache directory. If a newer build or cleanup removed that directory while this
-  // process stayed alive, fall back to the newest intact binary set on disk.
-  if (mode === 'source' || mode === 'background') {
-    const target = `${platform}-${arch}`;
-    const candidates = [];
-    for (const base of new Set([path.join(rootDir, 'data', 'rust-source'), path.join(dataDir, 'rust-source')])) {
-      let entries = [];
-      try { entries = fs.readdirSync(base, { withFileTypes: true }); }
-      catch (_) { continue; }
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const dir = path.join(base, entry.name, target);
-        const binary = path.join(dir, supervisorName);
-        if (!isExecutableFile(binary)) continue;
-        const gateway = path.join(dir, gatewayName);
-        let mtimeMs = 0;
-        try { mtimeMs = fs.statSync(binary).mtimeMs; } catch (_) {}
-        candidates.push({ binary, gateway, hasGateway: isExecutableFile(gateway), mtimeMs });
-      }
-    }
-    candidates.sort((a, b) => Number(b.hasGateway) - Number(a.hasGateway) || b.mtimeMs - a.mtimeMs);
-    if (candidates.length) return { binary: candidates[0].binary, gateway: candidates[0].gateway };
-
-    const releaseDir = path.join(rootDir, 'native', 'target', 'release');
-    const releaseBinary = path.join(releaseDir, supervisorName);
-    if (isExecutableFile(releaseBinary)) return { binary: releaseBinary, gateway: path.join(releaseDir, gatewayName) };
-  }
-
-  fs.accessSync(primaryBinary, fs.constants.X_OK);
-  return { binary: primaryBinary, gateway: primaryGateway };
-}
-
 // Thin host bridge: the independent Rust executable owns the restart policy.
 function scheduleRustRestart({ spawn, rootDir, dataDir, port, targetPort = port, host = '127.0.0.1', env = process.env }) {
   const addon = env.MULTICC_RUST_ADDON || path.join(env.MULTICC_RUST_PREBUILT_DIR || path.join(rootDir, 'native', 'prebuilt'),
@@ -59,9 +13,12 @@ function scheduleRustRestart({ spawn, rootDir, dataDir, port, targetPort = port,
     throw Object.assign(new Error('restart requires a verified gateway parent'), { code: 'RESTART_GATEWAY_INVALID' });
   }
   if (typeof host !== 'string' || !host || host.length > 253) throw Object.assign(new Error('restart bind address is invalid'), { code: 'RESTART_BIND_UNSUPPORTED' });
+  const dir = path.dirname(path.resolve(addon));
+  const binary = path.join(dir, process.platform === 'win32' ? 'restart-supervisor.exe' : 'restart-supervisor');
+  const gateway = path.join(dir, process.platform === 'win32' ? 'multicc-gateway.exe' : 'multicc-gateway');
+  fs.accessSync(binary, fs.constants.X_OK);
   const mode = env.MULTICC_DESKTOP === '1' ? (env.MULTICC_DESKTOP_SHELL === '1' ? 'desktop' : 'standalone')
     : env.MULTICC_SOURCE_FOREGROUND === '1' ? 'source' : 'background';
-  const { binary, gateway } = resolveRestartBinaries({ addon, rootDir, dataDir, mode });
   const generation = crypto.randomBytes(24).toString('hex');
   const logs = path.join(dataDir, 'logs');
   fs.mkdirSync(logs, { recursive: true });
@@ -268,7 +225,6 @@ function scheduleDetachedRestart(options = {}) {
 
 module.exports = {
   scheduleRustRestart,
-  resolveRestartBinaries,
   requestRustRestart,
   BASH_PATH,
   MANAGER_NAME,

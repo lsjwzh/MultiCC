@@ -940,8 +940,10 @@ test('B35 nine migrated APIs preserve frozen export names and function arities',
     const oldApi = make(true, kind);
     const newApi = make(false, kind);
     const expected = Object.keys(oldApi).sort();
-    // runCliRequest is the new executable bridge, in addition to the old API.
-    assert.deepEqual(Object.keys(newApi).filter(name => name !== 'runCliRequest').sort(), expected, kind);
+    // runCliRequest is the new executable bridge, and resolveRestartBinaries was
+    // added by fix(restart) cache fallback, in addition to the frozen API.
+    const extraExports = new Set(['runCliRequest', 'resolveRestartBinaries']);
+    assert.deepEqual(Object.keys(newApi).filter(name => !extraExports.has(name)).sort(), expected, kind);
     for (const name of expected) {
       assert.equal(typeof newApi[name], typeof oldApi[name], kind + '.' + name);
       if (typeof oldApi[name] === 'function') assert.equal(newApi[name].length, oldApi[name].length, kind + '.' + name + '.length');

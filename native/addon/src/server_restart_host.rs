@@ -388,43 +388,7 @@ fn schedule<'a>(p: L<'a>, options: L<'a>) -> Result<L<'a>> {
             "RESTART_BIND_UNSUPPORTED",
         );
     }
-    let path = p.get(c"path")?;
     let fs = p.get(c"fs")?;
-    let dir = call(path, c"dirname", &[call(path, c"resolve", &[addon])?])?;
-    let windows = eq(proc.get(c"platform")?, "win32")?;
-    let binary = join_path(
-        p,
-        &[
-            dir,
-            text(
-                p,
-                if windows {
-                    "restart-supervisor.exe"
-                } else {
-                    "restart-supervisor"
-                },
-            )?,
-        ],
-    )?;
-    let gateway = join_path(
-        p,
-        &[
-            dir,
-            text(
-                p,
-                if windows {
-                    "multicc-gateway.exe"
-                } else {
-                    "multicc-gateway"
-                },
-            )?,
-        ],
-    )?;
-    call(
-        fs,
-        c"accessSync",
-        &[binary, fs.get(c"constants")?.get(c"X_OK")?],
-    )?;
     let mode = if eq(env.get(c"MULTICC_DESKTOP")?, "1")? {
         if eq(env.get(c"MULTICC_DESKTOP_SHELL")?, "1")? {
             "desktop"
@@ -436,6 +400,20 @@ fn schedule<'a>(p: L<'a>, options: L<'a>) -> Result<L<'a>> {
     } else {
         "background"
     };
+    let resolved = resolve_restart_binaries(
+        p,
+        fields(
+            p,
+            &[
+                ("addon", addon),
+                ("rootDir", root),
+                ("dataDir", data),
+                ("mode", text(p, mode)?),
+            ],
+        )?,
+    )?;
+    let binary = resolved.get(c"binary")?;
+    let gateway = resolved.get(c"gateway")?;
     let generation = call(
         call(p.get(c"crypto")?, c"randomBytes", &[num(p, 24.)?])?,
         c"toString",

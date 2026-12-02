@@ -1572,6 +1572,14 @@ fn refill<'a>(s: L<'a>, sid: L<'a>, options: L<'a>) -> Result<L<'a>> {
         set(s, "snapshot", snapshot.get(c"hash")?, snapshot)?;
     }
     set(s, "receipt", receipt.get(c"id")?, receipt)?;
+    let store = s.get(c"store")?;
+    if callable(store.get(c"retentionReferences")?)? {
+        let ref_ids = map(
+            filter(snapshots, |v| Ok(length(v.get(c"messages")?)? > 0))?,
+            |v| v.get(c"taskId"),
+        )?;
+        call(store, c"retentionReferences", &[task.get(c"id")?, ref_ids])?;
+    }
     let out = fields(
         s,
         &[
