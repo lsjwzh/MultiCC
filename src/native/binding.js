@@ -162,8 +162,9 @@ const resolveOpenCodeModelLimit = (catalog, id) => getNative().openCodeModelLimi
 const catalogIntrinsics = { parse: JSON.parse, values: Object.values,
   iterator: Array.prototype[Symbol.iterator], min: Math.min };
 function createOpencodeModelLimitResolver(deps = {}) {
-  const defaultPath = () => path.join(process.env.HOME || require('node:os').homedir(), '.cache', 'opencode', 'models.json');
-  return getNative().createOpencodeLimitResolver(deps, require('node:fs'), defaultPath, catalogIntrinsics);
+  const native = getNative();
+  const defaultPath = native.opencodeLimitDefaultPath({ process, path, homedir: () => require('node:os').homedir() });
+  return native.createOpencodeLimitResolver(deps, require('node:fs'), defaultPath, catalogIntrinsics);
 }
 let fallbackModelLimit;
 const openCodeModelLimits = {
@@ -598,25 +599,13 @@ exposeHostApi('observability', () => {
 
 exposeHostApi('jevClient', () => getNative().jevClientApi(module.exports.outbound.outboundFetch));
 
-exposeHostApi('providerAttemptRuntime', () => {
-  class ProviderAttemptError extends Error {
-    constructor(message, code) {
-      super(message);
-      this.name = 'ProviderAttemptError';
-      this.code = code || 'PROVIDER_ATTEMPT_INVALID';
-    }
-  }
-  return getNative().providerAttemptRuntimeApi(ProviderAttemptError);
-});
+exposeHostApi('providerAttemptRuntime', () => getNative().providerAttemptRuntimeApi(undefined));
 
 exposeHostApi('autoProviderConfig', () => getNative().providerSelectionHost());
 
-exposeHostApi('turnRequestHost', () => {
-  class TurnRequestError extends TypeError {
-    constructor(code, message) { super(message); this.name = 'TurnRequestError'; this.code = code; }
-  }
-  return getNative().turnRequestHost({ TurnRequestError, assertProviderBinding: module.exports.providerBinding.assertProviderBinding });
-});
+exposeHostApi('turnRequestHost', () => getNative().turnRequestHost({
+  assertProviderBinding: module.exports.providerBinding.assertProviderBinding,
+}));
 
 // Node provides SDK constructors, child processes and the V8 method receiver.
 exposeHostApi('bindingIo', () => getNative().hostBindingIo({
@@ -748,19 +737,9 @@ exposeHostApi('claudeSdkConfig', () => {
 });
 
 exposeHostApi('workspaceResidency', () => ({
-  createWorkspaceResidency({ status, pending, closeAndWait }) {
-    const native = getNative();
-    const ports = {
-      entries: new Map(), status: name => status(name), pending: name => pending(name), closeAndWait,
-      setActivity(entry, callback) { entry.onActivity = callback; }, setParked(entry) { entry.parked = true; },
-      busy: () => Object.assign(new Error('workspace_busy'), { code: 'workspace_busy', backpressure: true }),
-      location(value) {
-        if (!value) return null;
-        try { return require('node:fs').realpathSync(value); } catch { return path.resolve(value); }
-      },
-    };
-    return native.workspaceResidencyApi(ports, native.workspaceResidency(ports));
-  },
+  createWorkspaceResidency: options => getNative().createWorkspaceResidency(options, {
+    loadFs: () => require('node:fs'), path,
+  }),
 }));
 
 exposeHostApi('egressIpPolicy', () => getNative().egressIpPolicyApi(module.exports.egressIpMonitor));
@@ -796,34 +775,12 @@ exposeHostApi('proxyPolicy', () => {
 });
 
 exposeHostApi('modelConnectWatch', () => {
-  const scope = new (require('node:async_hooks').AsyncLocalStorage)();
-  const { channel } = require('node:diagnostics_channel');
-  let owner;
-  const timers = () => owner ??= getNative().modelConnectTimers({ schedule: getNative().scheduleRequestTimer });
-  channel('undici:request:create').subscribe(({ request }) => { if (scope.getStore()) timers().begin(request, scope.getStore()); });
-  // HTTP/2 skips sendHeaders. Both transports publish bodySent or headers.
-  for (const name of ['undici:client:sendHeaders', 'undici:request:bodySent', 'undici:request:headers', 'undici:request:error']) {
-    channel(name).subscribe(({ request }) => owner?.end(request));
-  }
-  channel('http.client.request.start').subscribe(({ request }) => {
-    if (!scope.getStore()?.stall?.isArmed()) return;
-    const end = () => timers().end(request);
-    function watchSocket(socket) {
-      if (!socket.connecting) return;
-      timers().begin(request, scope.getStore());
-      const connected = socket.encrypted ? 'secureConnect' : 'connect';
-      const done = () => {
-        end();
-        for (const event of [connected, 'error', 'close']) socket.removeListener(event, done);
-      };
-      for (const event of [connected, 'error', 'close']) socket.once(event, done);
-    }
-    if (request.socket) watchSocket(request.socket);
-    else request.once('socket', watchSocket);
-    request.once('error', end);
-    request.once('close', end);
+  const native = getNative();
+  return native.modelConnectWatchApi({
+    AsyncLocalStorage: require('node:async_hooks').AsyncLocalStorage,
+    channel: require('node:diagnostics_channel').channel,
+    schedule: native.scheduleRequestTimer,
   });
-  return { withModelConnectWatch: (context, fn) => scope.run(context, fn) };
 });
 
 let cliEnvironment;
@@ -900,18 +857,7 @@ exposeHostApi('orchestrationNativeStore', () => getNative().orchestrationNativeS
   getOutboxConflictError: () => module.exports.outboxRuntime.OutboxConflictError,
   commandOverride: () => module.exports.getNative === getNative ? undefined : module.exports.getNative(),
 }));
-exposeHostApi('outboxRuntime', () => {
-  class OutboxConflictError extends Error {
-    constructor(id) {
-      super(`outbox item ${id} already exists with different content`);
-      this.name = 'OutboxConflictError';
-      this.code = 'OUTBOX_PAYLOAD_CONFLICT';
-      this.statusCode = 409;
-      this.outboxId = id;
-    }
-  }
-  return getNative().outboxRuntimeApi(require('node:crypto'), OutboxConflictError);
-});
+exposeHostApi('outboxRuntime', () => getNative().outboxRuntimeApi(require('node:crypto'), undefined));
 exposeHostApi('routerMcp', () => getNative().routerMcpApi({ path, homedir: require('node:os').homedir }));
 exposeHostApi('cliCommands', () => getCliEnvironment().cliCommands);
 exposeHostApi('windowsEnv', () => getCliEnvironment().windowsEnv);

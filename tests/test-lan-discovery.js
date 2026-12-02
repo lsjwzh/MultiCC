@@ -193,6 +193,32 @@ test('queued stop waits for advertisement and a later reconcile rereads the bind
   await runtime.stop();
 });
 
+test('LAN discovery reads the current listener and admission state', () => {
+  const { hostLanDiscoveryState } = require('../src/native/binding').getNative();
+  let port = 3000;
+  const networkPolicy = { allowRemote: false };
+  const server = { listening: false };
+  const authSecurity = {
+    token: '', stopping: false,
+    accessToken() { return this.token; },
+    shuttingDown() { return this.stopping; },
+  };
+  const readState = hostLanDiscoveryState({
+    host: '0.0.0.0', getPort: () => port, networkPolicy, server, authSecurity,
+  });
+  assert.deepEqual(readState(), {
+    host: '0.0.0.0', port: 3000, allowRemote: false, accessToken: '', listening: false, shuttingDown: false,
+  });
+  port = 3001;
+  networkPolicy.allowRemote = true;
+  server.listening = true;
+  authSecurity.token = 'test-token';
+  authSecurity.stopping = true;
+  assert.deepEqual(readState(), {
+    host: '0.0.0.0', port: 3001, allowRemote: true, accessToken: 'test-token', listening: true, shuttingDown: true,
+  });
+});
+
 test('server composition publishes after listen and shuts discovery down with the host', () => {
   const root = path.join(__dirname, '..');
   const serverSource = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
