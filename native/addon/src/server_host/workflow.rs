@@ -8,6 +8,37 @@ use crate::{
 use napi_derive::napi;
 
 #[napi]
+pub fn host_voice_base_url(env: Env, get_port: Unknown<'_>) -> Result<sys::napi_value> {
+    let get_port = L::new(&env, get_port);
+    Ok(function(get_port, "getBaseUrl", 0, 0, |get_port, _| {
+        cat(
+            get_port,
+            &[
+                text(get_port, "http://127.0.0.1:")?,
+                get_port.call_plain(&[])?,
+            ],
+        )
+    })?
+    .raw())
+}
+
+#[napi]
+pub fn host_claude_credential_written(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(function(p, "onCredentialWritten", 1, 1, |p, a| {
+        let recorder = p.get(c"limitRecorder")?;
+        let release = recorder.get(c"releaseProviderFailure")?;
+        let provider = call(
+            p.get(c"catalog")?,
+            c"accountProviderId",
+            &[text(p, "claude")?, a[0]],
+        )?;
+        release.call(recorder, &[fields(p, &[("providerId", provider)])?])
+    })?
+    .raw())
+}
+
+#[napi]
 pub fn host_request_peer_gate(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     Ok(
         function(L::new(&env, ports), "isRequestPeerAllowed", 1, 1, |p, a| {

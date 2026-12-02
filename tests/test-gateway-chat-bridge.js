@@ -2,13 +2,27 @@
 
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { EventEmitter } = require('node:events');
 const net = require('node:net');
 const test = require('node:test');
 const {
-  FrameError, KIND, connectChatBridge, decodeToNode, encodeClose, encodePing, encodeSend,
+  BridgeSocket, FrameError, KIND, connectChatBridge, decodeToNode, encodeClose, encodePing, encodeSend,
   encodeTerminate, sign, validCloseCode,
 } = require('../src/native/binding').gatewayChatBridge;
 const corpus = require('../native/core/tests/fixtures/chat-bridge-corpus.json');
+
+test('the native bridge constructors keep their host prototypes and initialization', () => {
+  class Socket extends BridgeSocket {}
+  const peer = { name: 'peer' };
+  const socket = new Socket({}, {}, peer);
+  assert.ok(socket instanceof EventEmitter && socket instanceof BridgeSocket && socket instanceof Socket);
+  assert.equal(socket.readyState, 1);
+  assert.equal(Object.getOwnPropertyDescriptor(socket, '_peer').value, peer);
+  const cause = new Error('source');
+  const frameError = new FrameError('invalid frame', { cause });
+  assert.ok(frameError instanceof Error && frameError instanceof FrameError);
+  assert.equal(frameError.cause, cause);
+});
 
 // The Node end of the /ws/chat bridge. Two layers are checked here:
 //  1. the codec against the byte corpus native/core/src/chat_bridge.rs

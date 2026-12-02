@@ -3,6 +3,7 @@
 use crate::route_response::{fields, flag, num, text, Env, Result, Unknown, L, V};
 use napi::sys;
 use napi_derive::napi;
+mod constructors;
 
 const DOMAIN_DEFINITIONS: &[(&str, u16, &str, &str)] = &[
     ("bad_request", 400, "invalid_request", "request_error"),

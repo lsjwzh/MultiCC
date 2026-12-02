@@ -363,10 +363,12 @@ function testRevokedParkAndRelease() {
   // different modules — a rename on either side would otherwise leave the
   // account parked forever with every unit test still green.
   const { createOfficialAccountStore } = require('../src/native/binding').officialAccounts;
-  const { accountProviderId } = require('../src/native/binding').officialCatalog;
+  const binding = require('../src/native/binding');
+  const officialCatalog = binding.officialCatalog;
+  const { accountProviderId } = officialCatalog;
   const store = createOfficialAccountStore({
     root: tmpDir('hook'),
-    onCredentialWritten: id => recorder.releaseProviderFailure({ providerId: accountProviderId('claude', id) }),
+    onCredentialWritten: binding.getNative().hostClaudeCredentialWritten({ catalog: officialCatalog, limitRecorder: recorder }),
   });
   const account = store.createClaudeAccount({ label: '被吊销' });
   const accountId = accountProviderId('claude', account.id);
