@@ -1475,7 +1475,7 @@
         true,
         {
           "error": "TypeError",
-          "message": "Cannot destructure property 'records' of '(intermediate value)(intermediate value)(intermediate value)' as it is null."
+          "message": "Cannot convert undefined or null to object"
         },
         {
           "error": "TypeError",

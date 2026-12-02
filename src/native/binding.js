@@ -2598,7 +2598,8 @@ exposeHostApi('relayModelCatalog', () => getNative().relayModelCatalogApi({
   officialAccountId: provider => module.exports.officialAccounts.officialAccountIdFromProvider(provider),
 }));
 
-require('./voice-ports').installVoiceServicePorts(module.exports, exposeHostApi, getNative);
+exposeHostApi('runtimeBridgePorts', () => getNative().runtimeBridgePortsApi({ native: getNative(), binding: module.exports, require, resolve: require.resolve, moduleDir: __dirname, process }));
+for (const key of ['voiceCorrector', 'voiceMiner', 'voiceLearner', 'asrLocal', 'voiceAsr', 'ttsService', 'voiceConfig', 'voiceLaunchRegistry', 'voiceGatewayDomain', 'voiceGatewayHost', 'voiceRuntimeHost', 'asrModelInstaller', 'voiceSettingsHost', 'voiceRouter']) exposeHostApi(key, () => module.exports.runtimeBridgePorts.make(key));
 
 exposeHostApi('rolloutPath', () => getNative().rolloutPathApi(getNative(), (deps = {}) => {
   const { fs, path, sessionsDirFor, now = Date.now, missTtlMs } = deps;
@@ -2802,7 +2803,7 @@ exposeHostApi('signalPorts', () => getNative().signalPortsApi({
   distill: module.exports.taskDistill, shortCodes: module.exports.taskDomainHost.taskCodeRegistryState,
 }));
 
-require('./provider-cli-ports').installProviderCliPorts(module.exports, exposeHostApi);
+for (const key of ['rustCpr', 'providerRouterRuntime', 'providerRouterPort', 'providerOAuthRecovery', 'providerProxyGuard', 'providerStallWatch', 'cliKeyAccounts', 'sessionProbe', 'cliTools', 'cliSwitchHost', 'cliSwitch', 'sessionPolicy']) exposeHostApi(key, () => module.exports.runtimeBridgePorts.make(key));
 
 
 exposeHostApi('memoRuntime', () => getNative().memoRuntimeApi({
@@ -2826,22 +2827,21 @@ exposeHostApi('cliSwitchState', () => getNative().cliSwitchStateApi({
   nativeVendorOf: module.exports.nativeVendor.nativeVendorOf,
   nativeOpenCodeId: getNativeOpenCodeCatalog().nativeOpenCodeId,
 }));
-// Includes createSessionHibernation and DEFAULT_DURABLE_STALE_MS from the Rust
-// composition owner; hibernation-host retains only V8 coordination and IO ports.
-exposeHostApi('sessionHibernation', () => require('./hibernation-host')(getNative()));
-exposeHostApi('secretTools', () => require('./router-io').secretTools(getNative(), module.exports.secretAudit));
-exposeHostApi('routerToolHost', () => require('./router-io').routerToolHost(getNative(), module.exports));
-exposeHostApi('routerToolRuntime', () => require('./router-runtime-ports')(getNative(), module.exports.secretAudit));
+// Rust owns port orchestration; Node supplies module lookup and SDK handles.
+exposeHostApi('sessionHibernation', () => module.exports.runtimeBridgePorts.make('sessionHibernation'));
+exposeHostApi('secretTools', () => module.exports.runtimeBridgePorts.make('secretTools'));
+exposeHostApi('routerToolHost', () => module.exports.runtimeBridgePorts.make('routerToolHost'));
+exposeHostApi('routerToolRuntime', () => module.exports.runtimeBridgePorts.make('routerToolRuntime'));
 
 exposeHostApi('fileTransferHost', () => getNative().fileTransferHostApi({
   fs: require('node:fs'), isLocal: module.exports.requestLocality.isLocalRequest,
 }));
 exposeHostApi('commanderMigration', () => getNative().commanderMigrationApi({}));
-require('./voice-ports').installVoicePorts(module.exports, exposeHostApi, getNative);
+for (const key of ['voiceGatewayProxy', 'qwenAudioSupervisor', 'qwenAudioInstaller', 'voiceRoutes', 'voiceHost']) exposeHostApi(key, () => module.exports.runtimeBridgePorts.make(key));
 exposeHostApi('taskSearchRoutes', () => getNative().taskSearchRoutesApi({
   createBackend: module.exports.taskSearch.createTaskSearchBackend,
 }));
-exposeHostApi('apkDistribution', () => getNative().apkDistributionApi(require('./apk-https')));
+exposeHostApi('apkDistribution', () => module.exports.runtimeBridgePorts.make('apkDistribution'));
 exposeHostApi('releaseHistoryHost', () => getNative().releaseHistoryHostApi({
   ...require('./release-history-ports'), isLocal: module.exports.requestLocality.isLocalRequest,
 }));
@@ -2905,7 +2905,7 @@ exposeHostApi('hostReadRoutes', () => getNative().hostReadRoutesApi({
   batteryReader: module.exports.createHostBatteryReader, uptime: () => process.uptime(),
   trace: limit => module.exports.codexProxyTrace.codexProxyTrace().snapshot(limit),
 }));
-exposeHostApi('cdpd', () => getNative().cdpdApi(require('./cdpd-ports')()));
+exposeHostApi('cdpd', () => getNative().cdpdApi(module.exports.runtimeBridgePorts.make('cdpdPorts')));
 exposeHostApi('skillSyncRuntime', () => getNative().skillSyncRuntimeApi({
   sanitize: getPublicSafety().sanitizePublicText,
   agent: module.exports.macosAgentProvision.sharedMacosAgentProvisioner,

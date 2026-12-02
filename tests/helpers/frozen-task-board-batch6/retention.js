@@ -45,8 +45,13 @@ function retentionCandidates({ board, shellTasks, dirId, records, pinnedIds, exc
 
 function createTaskRetention(deps) {
   const flights = new Map();
-  function candidates(dirId, listShellTasks, excludedIds = [], ignoreTaskBusy = false) {
-    return retentionCandidates({ board: deps.getBoard(), shellTasks: listShellTasks(), dirId,
+  function candidates(dirId, listShellTasks, excludedIds = [], ignoreTaskBusy = false, targetId = null) {
+    let shellTasks = listShellTasks();
+    if (targetId != null) {
+      const match = shellTasks.find(shell => shell.id === targetId);
+      shellTasks = match ? [match] : [];
+    }
+    return retentionCandidates({ board: deps.getBoard(), shellTasks, dirId,
       records: deps.records, pinnedIds: deps.getPinnedTaskIds(), excludedIds,
       getRunState: deps.getRunState, isSessionBusy: deps.isSessionBusy,
       taskDirId: deps.taskDirId, taskLineageIds: deps.taskLineageIds })
@@ -60,7 +65,7 @@ function createTaskRetention(deps) {
       try { await deps.prepareDelete(task, [task.id], { force: false, automatic: true }); }
       catch (_) { continue; }
       // The read-only Git check can yield; a pin or run may have changed.
-      if (!candidates(dirId, listShellTasks).some(item => item.id === candidate.id)) continue;
+      if (!candidates(dirId, listShellTasks, [], false, candidate.id).some(item => item.id === candidate.id)) continue;
       safe.push({ id: task.id, title: task.title || task.id, lastInteractionAt: candidate.at });
       if (safe.length === MAX_BATCH_DELETE) break;
     }
@@ -82,16 +87,16 @@ function createTaskRetention(deps) {
       for (const id of ids) {
         // Recheck the complete predicate, including Git and ignored files, at
         // execution time. Never turn a refusal into a force delete.
-        const item = candidates(dirId, listShellTasks).find(value => value.id === id);
+        const item = candidates(dirId, listShellTasks, [], false, id).find(value => value.id === id);
         const task = item && deps.getBoard().tasks?.[id];
         if (!task) { skipped.push({ id, reason: 'no_longer_eligible' }); continue; }
         try {
           await deps.prepareDelete(task, [id], { force: false, automatic: true });
-          if (!candidates(dirId, listShellTasks).some(value => value.id === id)) {
+          if (!candidates(dirId, listShellTasks, [], false, id).some(value => value.id === id)) {
             skipped.push({ id, reason: 'no_longer_eligible' }); continue;
           }
           await deps.deleteById(id, { force: false, automatic: true,
-            guard: () => candidates(dirId, listShellTasks, [], true).some(value => value.id === id) });
+            guard: () => candidates(dirId, listShellTasks, [], true, id).some(value => value.id === id) });
           deleted.push(id);
         } catch (error) { skipped.push({ id, reason: error.code || 'delete_failed' }); }
       }

@@ -652,7 +652,8 @@ test('doctor loop retirement keeps native owner, packaged transport and write an
   assert.match(ports, /expose\('doctorLlmLoop'/);
   assert.match(ports, /loop: binding\.doctorLlmLoop\.runToolLoop/);
   assert.doesNotMatch(ports, /require\(['"].*doctor\/llm-loop/);
-  assert.match(fs.readFileSync(path.join(repo, 'scripts/desktop-bundle-server.js'), 'utf8'), /src\/native\/doctor-http-ports\.js/);
+  assert.equal(fs.existsSync(path.join(repo, 'src/native/doctor-http-ports.js')), false);
+  assert.match(fs.readFileSync(path.join(repo, 'native/addon/src/runtime_bridge_ports/doctor.rs'), 'utf8'), /fn post</);
   const inventory = JSON.parse(fs.readFileSync(path.join(repo, 'governance/runtime-write-inventory.json')));
   function check(value) {
     if (!value || typeof value !== 'object') return;

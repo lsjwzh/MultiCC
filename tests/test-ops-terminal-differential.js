@@ -16,8 +16,8 @@ test('native terminal owns the retired API and ships its process-only port', () 
   assert.match(read('native/addon/src/lib.rs'), /mod ops_terminal;/);
   assert.match(read('src/native/management-ports.js'), /expose\('opsTerminal', \(\) => native\(\)\.opsTerminalApi/);
   assert.match(read('src/native/binding.js'), /createOpsTerminalRoutes: module\.exports\.opsTerminal\.createOpsTerminalRoutes/);
-  assert.doesNotMatch(read('src/native/ops-process-ports.js'), /function (probeEnv|createOpsTerminalRoutes|installAdvice|snapshot|append)/);
-  assert.match(read('scripts/desktop-bundle-server.js'), /'src\/native\/ops-process-ports.js'/);
+  assert.equal(fs.existsSync(path.join(__dirname, '../src/native/ops-process-ports.js')), false);
+  assert.match(read('native/addon/src/runtime_bridge_ports/ops.rs'), /fn start</);
   assert.match(read('scripts/standalone-bundle.js'), /require\('\.\/desktop-bundle-server'\)/);
   assert.deepEqual(Object.keys(current).sort(), Object.keys(frozen).sort());
   assert.deepEqual(current.GIT_INSTALL_COMMANDS, frozen.GIT_INSTALL_COMMANDS);

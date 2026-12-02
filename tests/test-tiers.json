@@ -5728,6 +5728,21 @@
       "lane": "deterministic"
     },
     {
+      "path": "tests/test-runtime-bridge-cpr.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
+      "path": "tests/test-runtime-bridge-ports.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
+      "path": "tests/test-runtime-bridge-streams.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-runtime-deps.js",
       "tier": "flow",
       "lane": "deterministic",

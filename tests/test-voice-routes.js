@@ -754,10 +754,10 @@ test('batch31 voice route owner is native and the retired production module is a
   const root = path.join(__dirname, '..');
   assert.equal(fs.existsSync(path.join(root, 'src/routes/voice.js')), false);
   const binding = fs.readFileSync(path.join(root, 'src/native/binding.js'), 'utf8');
-  assert.match(binding, /installVoicePorts/);
-  const ports = fs.readFileSync(path.join(root, 'src/native/voice-ports.js'), 'utf8');
+  assert.match(binding, /runtimeBridgePorts\.make/);
+  const ports = fs.readFileSync(path.join(root, 'native/addon/src/runtime_bridge_ports/voice.rs'), 'utf8');
   assert.match(ports, /voiceRoutesApi/);
-  assert.match(ports, /mountVoiceRoutes: binding\.voiceRoutes\.mountVoiceRoutes/);
+  assert.match(ports, /c"mountVoiceRoutes",\s*c"voiceRoutes",\s*c"mountVoiceRoutes"/);
   const owner = fs.readFileSync(path.join(root, 'native/addon/src/voice_routes.rs'), 'utf8');
   assert.match(owner, /fn cloud\(/);
   assert.match(owner, /c"finally"/);

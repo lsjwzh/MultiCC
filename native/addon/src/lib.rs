@@ -31,6 +31,7 @@ mod qwen_audio_installer;
 mod qwen_audio_supervisor;
 mod resident_provider_routes;
 mod router_mcp;
+mod runtime_bridge_ports;
 mod session_memory_runtime;
 mod session_policy;
 mod signal_ports;
