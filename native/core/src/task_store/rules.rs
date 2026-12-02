@@ -505,7 +505,10 @@ impl TaskStore {
                 return Err(fail("invalid_employee_input", "无效的员工 ID", 400));
             }
             task["assigneeEmployeeId"] = json!(emp_id);
-            task["assigneeSnapshot"] = input.get("assigneeSnapshot").cloned().unwrap_or(Value::Null);
+            task["assigneeSnapshot"] = input
+                .get("assigneeSnapshot")
+                .cloned()
+                .unwrap_or(Value::Null);
             task["employeeRoleBinding"] = input
                 .get("employeeRoleBinding")
                 .cloned()
@@ -604,7 +607,13 @@ mod assign_employee_tests {
         assert_eq!(unassigned["employeeAssignmentVersion"], 2);
         assert!(unassigned["task"]["assigneeEmployeeId"].is_null());
         assert_eq!(unassigned["roleBindings"]["version"], 2);
-        assert_eq!(unassigned["roleBindings"]["bindings"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            unassigned["roleBindings"]["bindings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[test]
