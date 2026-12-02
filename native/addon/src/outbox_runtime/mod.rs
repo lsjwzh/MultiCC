@@ -139,6 +139,11 @@ pub fn outbox_runtime_api(
 ) -> Result<sys::napi_value> {
     let crypto = L::new(&env, crypto);
     let ctor = L::new(&env, conflict);
+    let ctor = if ctor.undefined()? {
+        crate::host_bridge_ports::errors::outbox_conflict(crypto)?
+    } else {
+        ctor
+    };
     let p = fields(crypto, &[("crypto", crypto), ("conflict", ctor)])?;
     let out = fields(p, &[("OutboxConflictError", ctor)])?;
     out.spread_from(defaulted_methods(

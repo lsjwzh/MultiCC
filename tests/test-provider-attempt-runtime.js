@@ -1847,6 +1847,7 @@ test('native replay fence preserves lazy getters, exceptions and array callbacks
 const legacyAttemptIdentity = (() => {
 const crypto = require('node:crypto');
 const { ProviderAttemptError } = require('../src/native/binding').providerAttemptRuntime;
+
 const clean = value => value == null ? '' : String(value).trim();
 function required(value, label) {
   const text = clean(value);

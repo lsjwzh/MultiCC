@@ -246,6 +246,33 @@ fn file_limit<'a>(state: L<'a>, id: L<'a>) -> Result<L<'a>> {
     })?)
 }
 #[napi]
+pub fn opencode_limit_default_path(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let ports = L::new(&env, ports);
+    Ok(
+        crate::host_methods::function(ports, "defaultPath", 0, 0, |p, _| {
+            use crate::route_response::{call, text};
+            let configured = p.get(c"process")?.get(c"env")?.get(c"HOME")?;
+            let home = if configured.truthy()? {
+                configured
+            } else {
+                p.get(c"homedir")?.call_plain(&[])?
+            };
+            call(
+                p.get(c"path")?,
+                c"join",
+                &[
+                    home,
+                    text(p, ".cache")?,
+                    text(p, "opencode")?,
+                    text(p, "models.json")?,
+                ],
+            )
+        })?
+        .raw(),
+    )
+}
+
+#[napi]
 pub fn create_opencode_limit_resolver(
     env: Env,
     deps: Unknown<'_>,

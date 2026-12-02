@@ -6,6 +6,7 @@
 //! - `src/native/management-ports.js`
 //! - `src/native/runtime-ports.js`
 //! - `src/chat/turn-engine-ports.js`
+pub(crate) mod errors;
 mod ios_udid;
 mod leaf_hosts;
 mod management;
@@ -128,6 +129,16 @@ fn define_error_ctor<'a>(
     length: f64,
     cb: sys::napi_callback,
 ) -> Result<L<'a>> {
+    define_error_subclass(p, name, length, c"Error", cb)
+}
+
+fn define_error_subclass<'a>(
+    p: L<'a>,
+    name: &'static CStr,
+    length: f64,
+    base: &CStr,
+    cb: sys::napi_callback,
+) -> Result<L<'a>> {
     let env_raw = p.env();
     let mut raw_fn = std::ptr::null_mut();
     napi::check_status!(unsafe {
@@ -142,7 +153,7 @@ fn define_error_ctor<'a>(
     })?;
     let ctor = L::from_raw(env_raw, raw_fn);
     let obj_ctor = p.global()?.get(c"Object")?;
-    let err_ctor = p.global()?.get(c"Error")?;
+    let err_ctor = p.global()?.get(base)?;
     call(
         obj_ctor,
         c"defineProperty",
@@ -192,6 +203,16 @@ fn run_error_ctor<const N: usize>(
     info: sys::napi_callback_info,
     init: impl for<'a> FnOnce(L<'a>, &[L<'a>; N], L<'a>) -> Result<L<'a>>,
 ) -> sys::napi_value {
+    run_error_ctor_with_target::<N>(env, info, |anchor, args, target| {
+        init(anchor, args, target.get(c"prototype")?)
+    })
+}
+
+fn run_error_ctor_with_target<const N: usize>(
+    env: sys::napi_env,
+    info: sys::napi_callback_info,
+    init: impl for<'a> FnOnce(L<'a>, &[L<'a>; N], L<'a>) -> Result<L<'a>>,
+) -> sys::napi_value {
     let exec = || -> Result<sys::napi_value> {
         let mut argc = N;
         let mut raw_args = [std::ptr::null_mut(); N];
@@ -217,8 +238,7 @@ fn run_error_ctor<const N: usize>(
         if new_target_raw.is_null() {
             return Err(anchor.type_error("Class constructor cannot be invoked without 'new'"));
         }
-        let proto = L::from_raw(env, new_target_raw).get(c"prototype")?;
-        Ok(init(anchor, &args, proto)?.raw())
+        Ok(init(anchor, &args, L::from_raw(env, new_target_raw))?.raw())
     };
     match exec() {
         Ok(v) => v,

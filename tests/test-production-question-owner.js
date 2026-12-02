@@ -19,11 +19,10 @@ test('server uses the production question composition with the Rust scheduler', 
 
 function fixture(t, pending) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-production-question-'));
-  let work;
+  let work, input;
   const runtime = createOrchestrationRuntime({ file: path.join(dir, 'state.json'), databaseFile: path.join(dir, 'state.sqlite'), now: () => 123,
     runChatTurn: async () => false, rustQuestionOwner: true,
-    getSessionRecoveryState: id => work.recoveryState(id), getSessionRecoveryFacts: id => work.recoveryFacts(id),
-    getSessionRecoveryStateAsync: id => work.recoveryStateAsync(id),
+    ...getNative().hostSessionRecoveryPorts({ getWork: () => work, get input() { return input; } }),
     onSchedulerEvent: event => work.onSchedulerEvent(event), isBusy: () => true });
   const { store } = runtime;
   t.after(async () => { try { await runtime.dispose(); } finally { fs.rmSync(dir, { recursive: true, force: true }); } });
@@ -32,9 +31,9 @@ function fixture(t, pending) {
   const events = [];
   const getState = () => record.taskState;
   const setState = (_id, patch) => { record.taskState = { ...record.taskState, ...patch }; };
-  const { host: input } = createProductionQuestionHost({ getStore: () => store,
+  input = createProductionQuestionHost({ getStore: () => store,
     getSession: () => session, getRecord: () => record, getState, setState, now: () => 123,
-    onResolved: (id, requestId) => events.push({ id, requestId }) });
+    onResolved: (id, requestId) => events.push({ id, requestId }) }).host;
   const noop = () => {};
   work = createProductionWorkHost({ runtime: () => runtime, getRecord: () => record,
     getChatSession: () => session, getTaskState: value => value.taskState, setTaskState: setState,

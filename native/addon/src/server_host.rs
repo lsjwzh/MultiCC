@@ -29,6 +29,44 @@ pub fn host_v1_error_responder(env: Env, ports: Unknown<'_>) -> Result<sys::napi
 }
 
 #[napi]
+pub fn host_session_not_found(env: Env, send_error: Unknown<'_>) -> Result<sys::napi_value> {
+    let send_error = L::new(&env, send_error);
+    Ok(function(send_error, "v1NotFound", 2, 2, |send, args| {
+        send.call_plain(&[
+            args[0],
+            args[1],
+            num(send, 404.)?,
+            text(send, "session not found")?,
+            text(send, "session_not_found")?,
+        ])
+    })?
+    .raw())
+}
+
+#[napi]
+pub fn host_lan_discovery_state(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let ports = L::new(&env, ports);
+    Ok(function(ports, "readState", 0, 0, |p, _| {
+        let host = p.get(c"host")?;
+        let port = p.get(c"getPort")?.call_plain(&[])?;
+        let allow_remote = p.get(c"networkPolicy")?.get(c"allowRemote")?;
+        let auth = p.get(c"authSecurity")?;
+        fields(
+            p,
+            &[
+                ("host", host),
+                ("port", port),
+                ("allowRemote", allow_remote),
+                ("accessToken", call(auth, c"accessToken", &[])?),
+                ("listening", p.get(c"server")?.get(c"listening")?),
+                ("shuttingDown", call(auth, c"shuttingDown", &[])?),
+            ],
+        )
+    })?
+    .raw())
+}
+
+#[napi]
 pub fn host_server_paths(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     let cwd_for_session = function(p, "cwdForSession", 1, 1, |p, a| {
@@ -123,8 +161,11 @@ pub fn host_server_ws(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
 
 #[napi]
 pub fn host_control_failure_reporter(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
-    let p = L::new(&env, ports);
-    Ok(function(p, "reportHostControlFailure", 3, 3, |p, a| {
+    Ok(control_failure_reporter(L::new(&env, ports))?.raw())
+}
+
+fn control_failure_reporter(ports: L<'_>) -> Result<L<'_>> {
+    function(ports, "reportHostControlFailure", 3, 3, |p, a| {
         let metrics = p.get(c"metrics")?;
         call(
             metrics,
@@ -161,8 +202,24 @@ pub fn host_control_failure_reporter(env: Env, ports: Unknown<'_>) -> Result<sys
             ],
         )?;
         undefined(p)
-    })?
-    .raw())
+    })
+}
+
+#[napi]
+pub fn host_control_failure_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let report = control_failure_reporter(L::new(&env, ports))?;
+    let result = fields(report, &[])?;
+    for (name, component) in [
+        ("voiceSettings", "voice_settings"),
+        ("tunnel", "tunnel"),
+        ("hostWrite", "host_write"),
+    ] {
+        let callback = function(report, name, 2, 2, move |report, args| {
+            report.call_plain(&[text(report, component)?, args[0], args[1]])
+        })?;
+        result.define_key(text(report, name)?, callback)?;
+    }
+    Ok(result.raw())
 }
 
 #[napi]
