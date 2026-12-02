@@ -1,6 +1,9 @@
 //! Startup recovery is best effort. The host owns all three session tables;
 //! the cursor retains only the iterator and the id being recovered across await.
-use crate::{host_methods::function, route_response::*};
+use crate::{
+    host_methods::{async_result, function},
+    route_response::*,
+};
 use napi_derive::napi;
 
 fn undefined(p: L<'_>) -> Result<L<'_>> {
@@ -103,10 +106,25 @@ fn advance(cursor: L<'_>) -> Result<L<'_>> {
 
 #[napi]
 pub fn recover_tmux_sessions(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
-    let ports = L::new(&env, ports);
+    Ok(recover(L::new(&env, ports))?.raw())
+}
+
+#[napi]
+pub fn host_tmux_recovery(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(function(
+        L::new(&env, ports),
+        "recoverTmuxSessions",
+        0,
+        0,
+        |ports, _| async_result(ports, || recover(ports)),
+    )?
+    .raw())
+}
+
+fn recover(ports: L<'_>) -> Result<L<'_>> {
     let promise = ports.global()?.get(c"Promise")?;
     let Some(names) = ports.catch(|| ports.get(c"list")?.call_plain(&[]))? else {
-        return Ok(call(promise, c"resolve", &[undefined(ports)?])?.raw());
+        return call(promise, c"resolve", &[undefined(ports)?]);
     };
     let listed = call(promise, c"resolve", &[names])?;
     let begin = function(ports, "", 1, 1, |p, args| {
@@ -118,5 +136,5 @@ pub fn recover_tmux_sessions(env: Env, ports: Unknown<'_>) -> Result<sys::napi_v
     })?;
     let recovery = call(listed, c"then", &[begin])?;
     let finish = function(ports, "", 1, 1, |p, _| undefined(p))?;
-    Ok(call(recovery, c"catch", &[finish])?.raw())
+    call(recovery, c"catch", &[finish])
 }

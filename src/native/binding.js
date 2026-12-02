@@ -1088,16 +1088,8 @@ exposeHostApi('migrationGate', () => {
     return native.taskMigrationGate({ file, port, host, addon, logger, openPage, sleep }, addon === native);
   }
   function runAtBoot(env = process.env) {
-    const file = module.exports.appPaths.createPaths({ dataDir: env.MULTICC_DATA_DIR }).taskShellDbFile;
-    return runTaskStoreMigrationGate({ file, addon: getNative(), openPage() {
-      try {
-        const { port, host } = getNetworkPolicy().resolveNetworkPolicy(env);
-        const gateway = module.exports.gatewayChild;
-        if (!gateway.isGatewayChild(env)) return startPage({ file, port, host });
-        const internal = gateway.internalPort(env);
-        return internal ? startPage({ file, port: internal, host: '127.0.0.1', behindGateway: true }) : null;
-      } catch { return null; }
-    } });
+    return getNative().taskMigrationGateAtBoot({ environment: env, appPaths: module.exports.appPaths,
+      getNetworkPolicy, getGateway: () => module.exports.gatewayChild, startPage, logger: console });
   }
   return { runTaskStoreMigrationGate, startPage, runAtBoot };
 });

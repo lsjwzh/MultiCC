@@ -21,8 +21,29 @@ fn workspace_occupied<'a>(lookup: L<'a>, id: L<'a>) -> Result<L<'a>> {
 
 #[napi]
 pub fn create_dispatch_busy_reasons(env: Env, probes: Unknown<'_>) -> Result<sys::napi_value> {
-    let probes = L::new(&env, probes);
-    let check = function(probes, "dispatchTargetBusyReasons", 1, 1, |probes, args| {
+    Ok(reasons_fn(L::new(&env, probes))?.raw())
+}
+
+#[napi]
+pub fn create_dispatch_busy_checks(env: Env, probes: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, probes);
+    let reasons = reasons_fn(p)?;
+    let busy = function(reasons, "dispatchTargetBusy", 1, 1, |reasons, a| {
+        let result = reasons.call_plain(a)?;
+        flag(reasons, result.get(c"length")?.number()? > 0.0)
+    })?;
+    Ok(fields(
+        p,
+        &[
+            ("dispatchTargetBusyReasons", reasons),
+            ("dispatchTargetBusy", busy),
+        ],
+    )?
+    .raw())
+}
+
+fn reasons_fn(probes: L<'_>) -> Result<L<'_>> {
+    function(probes, "dispatchTargetBusyReasons", 1, 1, |probes, args| {
         let id = args[0];
         let workspace_admission = probes.get(c"workspaceAdmission")?;
         let reasons = probes.from_value(&V::Array(Vec::new()))?;
@@ -81,6 +102,5 @@ pub fn create_dispatch_busy_reasons(env: Env, probes: Unknown<'_>) -> Result<sys
             }
         }
         Ok(reasons)
-    })?;
-    Ok(check.raw())
+    })
 }

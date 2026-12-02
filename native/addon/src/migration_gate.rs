@@ -1,7 +1,71 @@
 //! Blocking pre-boot migration. The Rust page owner uses an independent Node transport worker;
 //! the normal HTTP host may start only after that worker relinquishes the port.
-use crate::{route_response::*, task_store};
+use crate::{
+    host_methods::{arg, function},
+    route_response::*,
+    task_store,
+};
 use napi_derive::napi;
+
+#[napi]
+pub fn task_migration_gate_at_boot(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let environment = p.get(c"environment")?;
+    let paths = call(
+        p.get(c"appPaths")?,
+        c"createPaths",
+        &[fields(
+            p,
+            &[("dataDir", environment.get(c"MULTICC_DATA_DIR")?)],
+        )?],
+    )?;
+    let file = paths.get(c"taskShellDbFile")?;
+    let context = fields(
+        p,
+        &[("ports", p), ("file", file), ("environment", environment)],
+    )?;
+    let open = function(context, "openPage", 0, 0, |ctx, _| {
+        Ok(ctx
+            .catch(|| {
+                let p = ctx.get(c"ports")?;
+                let environment = ctx.get(c"environment")?;
+                let policy = p.get(c"getNetworkPolicy")?.call_plain(&[])?;
+                let policy = call(policy, c"resolveNetworkPolicy", &[environment])?;
+                let port = policy.get(c"port")?;
+                let host = policy.get(c"host")?;
+                let gateway = p.get(c"getGateway")?.call_plain(&[])?;
+                let file = ctx.get(c"file")?;
+                let page = if call(gateway, c"isGatewayChild", &[environment])?.truthy()? {
+                    let internal = call(gateway, c"internalPort", &[environment])?;
+                    if !internal.truthy()? {
+                        return null(ctx);
+                    }
+                    fields(
+                        ctx,
+                        &[
+                            ("file", file),
+                            ("port", internal),
+                            ("host", text(ctx, "127.0.0.1")?),
+                            ("behindGateway", flag(ctx, true)?),
+                        ],
+                    )?
+                } else {
+                    fields(ctx, &[("file", file), ("port", port), ("host", host)])?
+                };
+                p.get(c"startPage")?.call_plain(&[page])
+            })?
+            .unwrap_or(null(ctx)?))
+    })?;
+    let options = fields(
+        p,
+        &[
+            ("file", file),
+            ("logger", p.get(c"logger")?),
+            ("openPage", open),
+        ],
+    )?;
+    task_migration_gate(env, arg(options)?, true)
+}
 
 #[napi]
 pub fn task_migration_gate(
