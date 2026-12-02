@@ -436,7 +436,12 @@ test('server composition gives profile routes the live chat-state reader', () =>
   assert.ok(start >= 0 && end > start);
   const composition = source.slice(start, end);
   assert.match(composition, /getChatStream: \(\) => chatStream, getChatState: id => chatSessions\.get\(id\),/);
-  assert.match(composition, /hasLiveBackgroundTasks: id => backgroundTaskRuntime\?\.hasProcessBackgroundTasks\(id\) === true/);
+  // The live-task reader is a Rust host port: server.js destructures it from
+  // hostBackgroundSessionPorts and passes the same reader to every route host.
+  assert.match(composition, /hasLiveBackgroundTasks,/);
+  assert.match(source, /const \{ hasLiveBackgroundTasks, reapBackgroundTasks, getActiveBackgroundTasks \} = getNative\(\)\.hostBackgroundSessionPorts\(\(\) => backgroundTaskRuntime\)/);
+  const workflow = fs.readFileSync(path.join(__dirname, '../native/addon/src/server_host/workflow.rs'), 'utf8');
+  assert.match(workflow, /\("hasLiveBackgroundTasks", 1, \|p, a\| \{[\s\S]{0,200}call\(owner, c"hasProcessBackgroundTasks", a\)\?\.is_true\(\)/);
 });
 
 test('in-process applySessionPatch (provider force-delete) runs the same PATCH path', () => {
