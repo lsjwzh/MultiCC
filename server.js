@@ -266,6 +266,8 @@ const { loadChatHistory, viewChatHistory, chatLastActivity, scheduleIncrementalS
 // and per-process runners keep their existing lifecycle after spawn is accepted.
 const chatTurnPreparationRuntime = createTurnRuntimeStore({ owner: stateOwner });
 let orchestrationRuntime = null; let sessionWorkHost = null; let sessionHibernationRuntime = null; let workspaceAdmission = null; let worktreeOrphanScanner = null;
+const getSessionRunState = getNative().hostSessionRunState(() => sessionWorkHost);
+const { hasLiveBackgroundTasks, reapBackgroundTasks, getActiveBackgroundTasks } = getNative().hostBackgroundSessionPorts(() => backgroundTaskRuntime);
 // Resolve the live owners on each probe, including during startup.
 const { dispatchTargetBusyReasons, dispatchTargetBusy } = getNative().createDispatchBusyChecks({
   workspaceAdmission: () => workspaceAdmission,
@@ -335,6 +337,7 @@ const authSecurity = createAuthSecurity({ secret: networkPolicy.accessToken });
 connectAuthControl(authSecurity);
 const machines = require('./src/native/binding').machines.createMachineRuntime({ root: MULTICC_PATHS.root, authSecurity, getWss: () => wss });
 const { allowLegacyTokenQuery, allowLegacyWsToken, allowLegacyWsCookie } = getNative().hostLegacyAuthFlags(process.env);
+const isRequestPeerAllowed = getNative().hostRequestPeerGate({ networkPolicy, isPrivateRequestPeer });
 
 const { httpParseCookies: parseCookies } = getNative();
 
@@ -347,7 +350,7 @@ routerToolHost.mount(app);
 const authRuntime = createAuthRuntime({
   express,
   authSecurity,
-  isLocalRequest, isRequestPeerAllowed: req => !networkPolicy.lanOnly || isPrivateRequestPeer(req),
+  isLocalRequest, isRequestPeerAllowed,
   parseCookies,
   normalizeRedirect,
   escapeHtmlAttribute,
@@ -839,7 +842,7 @@ const classifyStateMachine = createClassifyStateMachine({
   loadChatHistory: (...args) => loadChatHistory(...args),
   viewChatHistory: (...args) => viewChatHistory(...args),
   appendChatMessage: (...args) => appendChatMessage(...args),
-  annotateChatTurn: async (...args) => (chatHistoryRuntime ? await chatHistoryRuntime.annotateTurn(...args) : []),
+  annotateChatTurn: getNative().hostChatTurnAnnotation(() => chatHistoryRuntime),
   getAuxRunLog: () => auxRunLog,
   // 目录建议（「更适合另一个目录」）的清单来源；只读快照，token 截断在 task-attribution。
   getDirectories: () => [...directories.values()],
@@ -1012,7 +1015,7 @@ const cliSwitchRuntime = createCliSwitchRuntime({ clearReplay: chatReplay.clear,
   cliStateSummary,
   gitWorktreeSnapshot,
   cwdForSession,
-  getChatStream: () => chatStream, hasLiveBackgroundTasks: id => backgroundTaskRuntime?.hasProcessBackgroundTasks(id) === true, getPreparation: id => chatTurnPreparationRuntime.snapshot(id),
+  getChatStream: () => chatStream, hasLiveBackgroundTasks, getPreparation: id => chatTurnPreparationRuntime.snapshot(id),
   cancelClassify, planAutoCliSwitch: args => chatTurnEngine.autoProviderRuntime.planTurnAsync(args),
   pendingAutoCliSwitch: (id, cli) => chatTurnEngine.autoProviderRuntime.pendingCliSwitch(id, cli),
   clearAutoProviderSession: id => chatTurnEngine.autoProviderRuntime.clearSession(id),
@@ -1050,7 +1053,7 @@ const { applySessionPatch, previewSessionPatch } = createSessionProfileRoutes({
   providerRouterRuntime,
   // chatStream / providerRoutes are composed further down this file; resolve
   // them lazily or mounting would hit the const TDZ before boot finishes.
-  getChatStream: () => chatStream, getChatState: id => chatSessions.get(id), hasLiveBackgroundTasks: id => backgroundTaskRuntime?.hasProcessBackgroundTasks(id) === true, getPreparation: id => chatTurnPreparationRuntime.snapshot(id),
+  getChatStream: () => chatStream, getChatState: id => chatSessions.get(id), hasLiveBackgroundTasks, getPreparation: id => chatTurnPreparationRuntime.snapshot(id),
   validProviderId: (...args) => validProviderId(...args),
   asyncHandler,
   appendEvent,
@@ -1154,7 +1157,7 @@ sessionGitRuntime.mountRoutes(app);
 const sessionLifecycleRuntime = createSessionLifecycleRuntime({ replay: chatReplay,
   sessions, chatSessions, persistedSessions, directories, invalidSessions,
   sessionPersistence,
-  getChatStream: () => chatStream, hasLiveBackgroundTasks: id => backgroundTaskRuntime?.hasProcessBackgroundTasks(id) === true, reapBackgroundTasks: (id, reason) => backgroundTaskRuntime?.reapSessionShadows(id, { reason }) || 0,
+  getChatStream: () => chatStream, hasLiveBackgroundTasks, reapBackgroundTasks,
   // sessionWorkHost is composed further down this file; forward lazily past the TDZ.
   getSessionWorkHost: () => sessionWorkHost,
   asyncHandler,
@@ -1431,10 +1434,11 @@ const taskBoardRuntime = createTaskBoardRuntime({
   isSystemInjected: msg => isSystemInjectedMsg(msg),
   resolveSessionQueue: (...args) => sessionWorkHost.resolveTask(...args),
   getCommanderMigrationStatus: dirId => commanderMigrationState.statusFor(dirId),
-  getSessionRunState: sid => sessionWorkHost?.getRunState(sid) || 'idle', isTaskShellSession: id => taskShellHost.owns(id), taskShellTaskAccess: task => taskShellHost.taskAccess(task), taskShellTaskEntry: id => taskShellHost.taskEntry(id),
+  getSessionRunState, isTaskShellSession: id => taskShellHost.owns(id), taskShellTaskAccess: task => taskShellHost.taskAccess(task), taskShellTaskEntry: id => taskShellHost.taskEntry(id),
   taskShortCode,
   // M3 per-task worktree service ports (taskWorktree on the runtime).
-  directories, gitWorktreeAdd, gitWorktreeRemove, gitRelocateWorktree, gitMergeBack: (dir, session, opts) => gitMergeBack(dir, session, { ...opts, evidence: workspaceAdmission?.mergeHooks(session.id) }), existsSync: fs.existsSync,
+  directories, gitWorktreeAdd, gitWorktreeRemove, gitRelocateWorktree,
+  gitMergeBack: getNative().hostTaskGitMerge({ gitMergeBack, getAdmission: () => workspaceAdmission }), existsSync: fs.existsSync,
   // Air 任务「移动」：会话工作区搬迁走 session-lifecycle 的同一实现（含 carry）；
   // taskShellHost 在本 runtime 之后组合，惰性解析绕过 TDZ。
   relocateSessionWorkspace: (id, dirId, opts) => sessionLifecycleRuntime.relocateSessionWorkspace(id, dirId, opts),
@@ -1469,7 +1473,7 @@ const taskShellHost = require('./src/native/binding').taskShellHost.createTaskSh
   file: MULTICC_PATHS.taskShellDbFile, records: persistedSessions, directories, createSessionRecord,
   snapshotTaskHistory, loadHistory: viewChatHistory, getTaskBoard: () => taskBoardRuntime, appendHistory: (id, m) => chatHistoryRuntime.appendMessage(id, m), hideHistory: (...args) => chatHistoryRuntime.hideMessages(...args),
   displayHistory: (id, hidden) => chatHistoryRuntime.projectedMessages(id, hidden), getChatState: id => chatSessions.get(id),
-  subscribeChat: listener => { bus.on('chat:stream-progress', listener); return () => bus.off('chat:stream-progress', listener); },
+  subscribeChat: getNative().hostChatProgressSubscription(bus),
   getWorkHost: () => sessionWorkHost, getScheduler: () => orchestrationRuntime?.sessionScheduler,
   recentEvents, pendingUserInput, pendingUserInputAsync: id => userInputSignalHost.pendingAsync(id),
   deliver: (...args) => taskContextHost.deliverSessionMessage(...args), dispatch: (...args) => dispatchToSession(...args),
@@ -1607,8 +1611,8 @@ chatHistoryRuntime = createChatHistoryRuntime({
   buildHandoffCheckpoint,
   rememberActiveCliState,
   sessionPersistence,
-  getSessionRunState: id => sessionWorkHost?.getRunState(id) || 'idle',
-  getActiveBackgroundTasks: id => backgroundTaskRuntime?.listActiveBackgroundTasks(id) || [],
+  getSessionRunState,
+  getActiveBackgroundTasks,
   chatStream, cwdForSession,
   taskShortCode, logger,
 });
@@ -1845,7 +1849,7 @@ const airSync = require('./src/native/binding').airRoutes.mountAirRoutes(app, {
   providerName: sessionProviderName,
   effectiveModel: effectiveSessionModel,
   effectiveEffort: effectiveSessionEffort, mergeStateCached,
-  serializeSubagent, getSessionRunState: id => sessionWorkHost?.getRunState(id) || 'idle', cronSessionIds: () => cronTasks.sessionIds(),
+  serializeSubagent, getSessionRunState, cronSessionIds: () => cronTasks.sessionIds(),
 });
 airNotices.bindPublisher(() => airSync.publishStatus());
 
@@ -2073,7 +2077,7 @@ mountWsConnectionRouter(wss, { machines, wsHost,
   share,
   parseCookies,
   isLocalRequest,
-  isRequestPeerAllowed: req => !networkPolicy.lanOnly || isPrivateRequestPeer(req),
+  isRequestPeerAllowed,
   authSecurity,
   voiceAsr,
   ttsService,
@@ -2171,7 +2175,7 @@ cronTasks.init({
   sendTaskMessage: (id, text, options) => taskShellHost.sendTaskMessage(id, text, options),
   resolveTaskId: sessionId => taskShellHost.artifactTaskId(sessionId),
   taskSummary: id => taskShellHost.taskSummary(id),
-  notifyBroken: info => pushRuntime.notify(info?.sessionId || info?.taskId || 'cron', 'error', info?.message), taskBoard: () => taskBoardRuntime,
+  notifyBroken: getNative().hostCronBrokenNotifier(pushRuntime), taskBoard: () => taskBoardRuntime,
 });
 // In-process external-tunnel monitor (replaces phtunnel-monitor.sh watchdog).
 tunnel.init();

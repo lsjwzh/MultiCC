@@ -1,7 +1,92 @@
 //! Configuration identity excludes the live model and rotating local relay credentials.
 //! V8 serializes the original option values to preserve JSON key order and omission rules.
-use crate::{host_methods::function, js_live::spread, route_response::*};
+use crate::{
+    host_api::json_call,
+    host_methods::{arg, function},
+    js_live::spread,
+    route_response::*,
+};
 use napi_derive::napi;
+
+fn read_settings<'a>(cfg: L<'a>, ports: L<'a>) -> Result<L<'a>> {
+    if !cfg.get(c"settingsFile")?.truthy()? {
+        return fields(cfg, &[]);
+    }
+    let contents = call(
+        ports.get(c"fs")?,
+        c"readFileSync",
+        &[cfg.get(c"settingsFile")?, text(cfg, "utf8")?],
+    )?;
+    json_call(cfg, c"parse", contents)
+}
+
+#[napi]
+pub fn claude_sdk_fingerprint_from_file(
+    env: Env,
+    config: Unknown<'_>,
+    ports: Unknown<'_>,
+) -> Result<String> {
+    let config = L::new(&env, config);
+    let ports = L::new(&env, ports);
+    let route = ports
+        .get(c"managedRoute")?
+        .call_plain(&[config.get(c"env")?])?;
+    let settings = read_settings(config, ports)?;
+    claude_sdk_fingerprint(
+        Env::from_raw(config.env()),
+        arg(config)?,
+        arg(route)?,
+        arg(settings)?,
+    )
+}
+
+#[napi]
+pub fn claude_sdk_prepare_lane(
+    env: Env,
+    config: Unknown<'_>,
+    started: Unknown<'_>,
+    relay: Unknown<'_>,
+    ports: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    let config = L::new(&env, config);
+    let started = L::new(&env, started);
+    let ports = L::new(&env, ports);
+    let fs = ports.get(c"fs")?;
+    let path = ports.get(c"path")?;
+    let settings = read_settings(config, ports)?;
+    let tmpdir = ports.get(c"tmpdir")?.call_plain(&[])?;
+    let prefix = call(path, c"join", &[tmpdir, text(ports, "multicc-sdk-")?])?;
+    let dir = call(fs, c"mkdtempSync", &[prefix])?;
+    let owner = fields(ports, &[("fs", fs), ("dir", dir)])?;
+    let dispose = function(owner, "dispose", 0, 0, |p, _| {
+        let options = fields(
+            p,
+            &[("recursive", flag(p, true)?), ("force", flag(p, true)?)],
+        )?;
+        call(p.get(c"fs")?, c"rmSync", &[p.get(c"dir")?, options])
+    })?;
+    let prepared = (|| {
+        call(fs, c"chmodSync", &[dir, num(ports, 0o700 as f64)?])?;
+        let file = call(path, c"join", &[dir, text(ports, "settings.json")?])?;
+        let temp = fields(ports, &[("path", file), ("dispose", dispose)])?;
+        claude_sdk_lane_options(
+            Env::from_raw(config.env()),
+            arg(config)?,
+            started.truthy()?,
+            relay,
+            arg(settings)?,
+            arg(temp)?,
+        )
+    })();
+    match prepared {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let cause = ports.exception_value()?;
+            dispose.call_plain(&[])?;
+            Err(cause.map_or(error, |value| value.throw_error()))
+        }
+    }
+}
 
 #[napi]
 pub fn claude_sdk_fingerprint(

@@ -458,6 +458,29 @@ test('工作树唤醒端口与冻结版保留失败码和字段访问顺序', as
   assert.deepEqual(await trace(current), await trace(old));
 });
 
+test('工作树宿主保留唤醒失败码与当前合并证据', async () => {
+  const { hostWakeSyncResult, hostTaskGitMerge } = require('../src/native/binding').getNative();
+  assert.deepEqual(hostWakeSyncResult({}, 'repo', 'worktree', 'main'), { ok: false, code: 'wake_sync_unavailable' });
+  assert.deepEqual(hostWakeSyncResult({ wakeSyncResult() { throw Error('broken'); } }, 'repo', {}, 'main'),
+    { ok: false, code: 'wake_sync_failed' });
+  const result = Promise.resolve({ ok: true });
+  const native = { wakeSyncResult(...args) {
+    assert.equal(this, native);
+    assert.deepEqual(args, ['repo', 'worktree', 'main']);
+    return result;
+  } };
+  assert.equal(hostWakeSyncResult(native, 'repo', 'worktree', 'main'), result);
+  let admission;
+  const merge = hostTaskGitMerge({ getAdmission: () => admission, gitMergeBack: (...args) => args });
+  const session = { id: 's' };
+  const options = { evidence: 'old', squash: true };
+  assert.deepEqual(merge('/repo', session, options), ['/repo', session, { evidence: undefined, squash: true }]);
+  const evidence = {};
+  admission = { mergeHooks(id) { assert.equal(id, 's'); return evidence; } };
+  assert.equal(merge('/repo', session, options)[2].evidence, evidence);
+  assert.equal(options.evidence, 'old');
+});
+
 // Frozen composition is independent of the new Rust wiring; both deliberately
 // use the already-migrated lifecycle owner so this compares this batch's seam.
 test('Rust hibernation composition matches frozen blocker, close and recovery contracts', async t => {
