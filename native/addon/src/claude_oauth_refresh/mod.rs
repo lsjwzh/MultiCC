@@ -189,7 +189,16 @@ fn create<'a>(ports: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
     }
     for (k, default) in [
         (c"now", p.global()?.get(c"Date")?.get(c"now")?),
-        (c"run", ports.get(c"defaultRun")?),
+        (
+            c"run",
+            function(
+                ports.get(c"execFile")?,
+                "defaultRun",
+                3,
+                3,
+                command::default_run,
+            )?,
+        ),
         (c"readFile", ports.get(c"defaultRead")?),
     ] {
         let v = o.get(k)?;

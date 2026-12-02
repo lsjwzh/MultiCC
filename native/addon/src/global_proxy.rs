@@ -62,6 +62,33 @@ fn refresh(p: L<'_>) -> Result<L<'_>> {
         )
     })
 }
+
+fn restore_agents(state: L<'_>) -> Result<()> {
+    let ports = state.get(c"owner")?.get(c"ports")?;
+    let shared = state.get(c"shared")?;
+    let previous = state.get(c"previous")?;
+    for (target, property, applied, saved) in [
+        (ports.global()?, c"fetch", c"outboundFetch", c"fetch"),
+        (
+            ports.get(c"http")?,
+            c"globalAgent",
+            c"outboundAgent",
+            c"http",
+        ),
+        (
+            ports.get(c"https")?,
+            c"globalAgent",
+            c"outboundAgent",
+            c"https",
+        ),
+    ] {
+        if target.get(property)?.equals(shared.get(applied)?)? {
+            target.assign(property, previous.get(saved)?)?;
+        }
+    }
+    Ok(())
+}
+
 fn install<'a>(p: L<'a>, options: L<'a>) -> Result<L<'a>> {
     let options = default_object(options)?;
     let ports = p.get(c"ports")?;
@@ -80,10 +107,23 @@ fn install<'a>(p: L<'a>, options: L<'a>) -> Result<L<'a>> {
             ("log", log),
         ],
     )?;
-    let previous = call(ports, c"agents", &[])?;
+    let global = ports.global()?;
+    let http = ports.get(c"http")?;
+    let https = ports.get(c"https")?;
+    let previous = fields(
+        ports,
+        &[
+            ("fetch", global.get(c"fetch")?),
+            ("http", http.get(c"globalAgent")?),
+            ("https", https.get(c"globalAgent")?),
+        ],
+    )?;
     state.set(c"previous", previous)?;
     if !options.get(c"apply")?.truthy()? {
-        call(ports, c"installAgents", &[shared])?;
+        global.assign(c"fetch", shared.get(c"outboundFetch")?)?;
+        let agent = shared.get(c"outboundAgent")?;
+        https.assign(c"globalAgent", agent)?;
+        http.assign(c"globalAgent", agent)?;
     }
     let report = function(state, "report", 1, 1, |s, a| {
         let error = a[0].get(c"message")?.coerce_string()?.to_string_lossy();
@@ -126,11 +166,7 @@ fn install<'a>(p: L<'a>, options: L<'a>) -> Result<L<'a>> {
                 function(state, "stop", 0, 0, |s, _| {
                     call(s.global()?, c"clearInterval", &[s.get(c"timer")?])?;
                     if !s.get(c"options")?.get(c"apply")?.truthy()? {
-                        call(
-                            s.get(c"owner")?.get(c"ports")?,
-                            c"restoreAgents",
-                            &[s.get(c"shared")?, s.get(c"previous")?],
-                        )?;
+                        restore_agents(s)?;
                     }
                     s.from_value(&V::Undefined)
                 })?,

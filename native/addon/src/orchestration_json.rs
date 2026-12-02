@@ -1,6 +1,7 @@
 //! Single-file orchestration snapshots. Each factory call owns one immutable
 //! revision and one FIFO promise tail. V8 retains the live callbacks and errors.
 mod disk;
+mod errors;
 mod queue;
 mod state;
 use crate::{

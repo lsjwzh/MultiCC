@@ -2,7 +2,7 @@
 //! supplies module lookup and isolate-local objects; it owns no port policy.
 mod apk;
 mod cdpd;
-mod comparison;
+pub(crate) mod comparison;
 mod cpr;
 mod doctor;
 mod errors;
