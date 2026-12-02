@@ -184,9 +184,12 @@ const MIGRATION_DEBT = Object.freeze({
   // Merge with the latest main further reduced this to 3332 lines / 169269 bytes.
   // 2026-11-23 Move account selector (Command Code / OpenCode / Antigravity) to
   // run-config-controls.js; measured 3090 lines / 155175 bytes, ratchet down.
+  // 2026-12-02 v2.26.7 gate: the account-aware intelligence catalog (live tier
+  // options per account, rejected-thinking retry) landed on main through
+  // public/run-config.js; measured 3184 lines / 161986 bytes, ratchet up.
   'public/run-config.js': Object.freeze({
-    ceiling: 3046,
-    byteCeiling: 154184,
+    ceiling: 3184,
+    byteCeiling: 161986,
     target: 3000,
     reason: 'extract the model field (select + search + custom + status + refresh button) into its own module to return under 3k',
   }),

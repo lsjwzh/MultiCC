@@ -1031,8 +1031,8 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
         );
         value.insert("onUnknown".to_string(), Value::String(on_unknown));
         // 若用户额外配置了外部 Jev 网关作为 L2 语义增强，做合法校验并透传；未配置时完全本地零依赖运行。
-        let has_explicit_gateway = get(input, "gateway").is_some_and(truthy)
-            || get(input, "endpoint").is_some_and(truthy);
+        let has_explicit_gateway =
+            get(input, "gateway").is_some_and(truthy) || get(input, "endpoint").is_some_and(truthy);
         if has_explicit_gateway {
             let target = match validate_routing_target_value(facts, Some(input)) {
                 Ok(v) => v,

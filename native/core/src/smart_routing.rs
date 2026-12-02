@@ -5,11 +5,7 @@
 //! 1. 零延迟本地任务评估（支持可选外部 L2 分类器融合，失败无缝回退）；
 //! 2. 时间加权额度健康度（区分 5h 快重置窗口 vs 7d 紧缺窗口、Agy 模型组桶、中转站余额与并发预留）；
 //! 3. 模型 + 推理强度联合打分（额度吃紧优先降强度/切宽裕账号，再降模型，带粘性防抖与跨 CLI 切换惩罚）。
-use crate::{
-    auto_provider_policy,
-    cli_capability,
-    intelligence_catalog,
-};
+use crate::{auto_provider_policy, cli_capability, intelligence_catalog};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -65,18 +61,13 @@ impl TaskTier {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SmartPreference {
     Quality,
+    #[default]
     Balanced,
     QuotaSaver,
-}
-
-impl Default for SmartPreference {
-    fn default() -> Self {
-        Self::Balanced
-    }
 }
 
 impl SmartPreference {
@@ -139,7 +130,10 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 }
 
 fn count_matches(haystack: &str, needles: &[&str]) -> usize {
-    needles.iter().filter(|needle| haystack.contains(*needle)).count()
+    needles
+        .iter()
+        .filter(|needle| haystack.contains(*needle))
+        .count()
 }
 
 /// 本地零延迟 + 可选外部 L2 融合的任务难度与领域评估。
@@ -154,43 +148,133 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     let arch_hits = count_matches(
         &lower,
         &[
-            "架构", "系统设计", "方案设计", "设计方案", "状态机", "分布式", "协议设计",
-            "边界case", "边界 case", "迁移方案", "重构整个", "全链路", "并发控制",
-            "architecture", "system design", "state machine", "distributed", "rfc",
-            "schema design", "migration plan", "edge case",
+            "架构",
+            "系统设计",
+            "方案设计",
+            "设计方案",
+            "状态机",
+            "分布式",
+            "协议设计",
+            "边界case",
+            "边界 case",
+            "迁移方案",
+            "重构整个",
+            "全链路",
+            "并发控制",
+            "architecture",
+            "system design",
+            "state machine",
+            "distributed",
+            "rfc",
+            "schema design",
+            "migration plan",
+            "edge case",
         ],
     );
     let debug_hits = count_matches(
         &lower,
         &[
-            "报错", "崩溃", "死锁", "竞态", "内存泄漏", "排查", "根因", "调试", "闪退",
-            "堆栈", "异常", "panic", "segfault", "deadlock", "race condition", "oom",
-            "memory leak", "stack trace", "traceback", "typeerror", "referenceerror",
-            "nullpointer", "debug", "root cause", "bug",
+            "报错",
+            "崩溃",
+            "死锁",
+            "竞态",
+            "内存泄漏",
+            "排查",
+            "根因",
+            "调试",
+            "闪退",
+            "堆栈",
+            "异常",
+            "panic",
+            "segfault",
+            "deadlock",
+            "race condition",
+            "oom",
+            "memory leak",
+            "stack trace",
+            "traceback",
+            "typeerror",
+            "referenceerror",
+            "nullpointer",
+            "debug",
+            "root cause",
+            "bug",
         ],
     );
     let coding_hits = count_matches(
         &lower,
         &[
-            "实现", "重构", "优化", "编写", "代码", "函数", "接口", "单测", "测试", "脚本",
-            "数据库", "sql", "rust", "typescript", "python", "flutter", "react", "api",
-            "implement", "refactor", "optimize", "function", "endpoint", "unit test",
-            "patch", "diff", "module", "crate",
+            "实现",
+            "重构",
+            "优化",
+            "编写",
+            "代码",
+            "函数",
+            "接口",
+            "单测",
+            "测试",
+            "脚本",
+            "数据库",
+            "sql",
+            "rust",
+            "typescript",
+            "python",
+            "flutter",
+            "react",
+            "api",
+            "implement",
+            "refactor",
+            "optimize",
+            "function",
+            "endpoint",
+            "unit test",
+            "patch",
+            "diff",
+            "module",
+            "crate",
         ],
     );
     let quick_hits = count_matches(
         &lower,
         &[
-            "翻译", "润色", "格式化", "拼写", "重命名", "一句话", "简短", "解释一下", "啥意思",
-            "translate", "typo", "format", "rename", "summarize briefly", "tl;dr",
-            "hello", "hi", "你好", "在吗", "测试一下",
+            "翻译",
+            "润色",
+            "格式化",
+            "拼写",
+            "重命名",
+            "一句话",
+            "简短",
+            "解释一下",
+            "啥意思",
+            "translate",
+            "typo",
+            "format",
+            "rename",
+            "summarize briefly",
+            "tl;dr",
+            "hello",
+            "hi",
+            "你好",
+            "在吗",
+            "测试一下",
         ],
     );
     let writing_hits = count_matches(
         &lower,
         &[
-            "文档", "周报", "邮件", "文章", "公告", "readme", "changelog", "prd", "报告",
-            "documentation", "blog", "email", "report",
+            "文档",
+            "周报",
+            "邮件",
+            "文章",
+            "公告",
+            "readme",
+            "changelog",
+            "prd",
+            "报告",
+            "documentation",
+            "blog",
+            "email",
+            "report",
         ],
     );
 
@@ -252,17 +336,38 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     let frontier_signal = contains_any(
         &lower,
         &[
-            "从零设计", "完整架构", "底层内核", "安全审计", "并发死锁", "形式化",
-            "全链路重构", "security audit", "formal proof", "kernel", "compiler",
+            "从零设计",
+            "完整架构",
+            "底层内核",
+            "安全审计",
+            "并发死锁",
+            "形式化",
+            "全链路重构",
+            "security audit",
+            "formal proof",
+            "kernel",
+            "compiler",
         ],
     );
     let complex_signal = arch_hits > 0
         || contains_any(
             &lower,
             &[
-                "重构", "根因", "性能优化", "跨模块", "边界", "竞态", "内存泄漏", "排查",
-                "refactor", "root cause", "race condition", "memory leak", "multi-file",
-                "migrate", "redesign",
+                "重构",
+                "根因",
+                "性能优化",
+                "跨模块",
+                "边界",
+                "竞态",
+                "内存泄漏",
+                "排查",
+                "refactor",
+                "root cause",
+                "race condition",
+                "memory leak",
+                "multi-file",
+                "migrate",
+                "redesign",
             ],
         );
 
@@ -270,7 +375,12 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
         score = score.max(88.0);
     } else if complex_signal {
         score = score.max(72.0);
-    } else if quick_hits > 0 && coding_hits == 0 && debug_hits == 0 && code_blocks == 0 && char_count < 160 {
+    } else if quick_hits > 0
+        && coding_hits == 0
+        && debug_hits == 0
+        && code_blocks == 0
+        && char_count < 160
+    {
         score = score.min(34.0);
     }
 
@@ -279,15 +389,29 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     if contains_any(
         &lower,
         &[
-            "深度思考", "仔细想想", "用最强", "全面深入", "彻底排查", "ultrathink",
-            "think hard", "deeply", "max effort",
+            "深度思考",
+            "仔细想想",
+            "用最强",
+            "全面深入",
+            "彻底排查",
+            "ultrathink",
+            "think hard",
+            "deeply",
+            "max effort",
         ],
     ) {
         score += 16.0;
         effort_hint = Some("high".to_string());
     } else if contains_any(
         &lower,
-        &["简单回答", "一句话", "快速给个", "简短说", "briefly", "quick answer"],
+        &[
+            "简单回答",
+            "一句话",
+            "快速给个",
+            "简短说",
+            "briefly",
+            "quick answer",
+        ],
     ) && !complex_signal
         && !frontier_signal
     {
@@ -299,9 +423,20 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     let retry_phrase = contains_any(
         &lower,
         &[
-            "还是不对", "还是不行", "没解决", "错了", "有bug", "有 bug", "再仔细查",
-            "重新排查", "still broken", "doesn't work", "didn't work", "not working",
-            "still failing", "wrong answer",
+            "还是不对",
+            "还是不行",
+            "没解决",
+            "错了",
+            "有bug",
+            "有 bug",
+            "再仔细查",
+            "重新排查",
+            "still broken",
+            "doesn't work",
+            "didn't work",
+            "not working",
+            "still failing",
+            "wrong answer",
         ],
     );
     let escalated_by_retry = input.previous_failed || (input.turn_count > 0 && retry_phrase);
@@ -312,13 +447,14 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
         }
     }
 
-    let mut confidence: f64 = if frontier_signal || complex_signal || (quick_hits > 0 && char_count < 120) {
-        0.82
-    } else if char_count == 0 {
-        0.4
-    } else {
-        0.68
-    };
+    let mut confidence: f64 =
+        if frontier_signal || complex_signal || (quick_hits > 0 && char_count < 120) {
+            0.82
+        } else if char_count == 0 {
+            0.4
+        } else {
+            0.68
+        };
     let mut source = "local".to_string();
 
     // 可选外部 L2 分类器融合
@@ -341,7 +477,11 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
         } else {
             score
         };
-        let ext_conf = ext.confidence.filter(|c| c.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
+        let ext_conf = ext
+            .confidence
+            .filter(|c| c.is_finite())
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0);
         if ext_conf < 0.5 {
             // 低置信度保守上浮
             score = score.max(ext_score) + 6.0;
@@ -369,9 +509,7 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
         TaskTier::Simple
     };
 
-    let min_context_tokens = input
-        .context_tokens
-        .saturating_add((char_count as u64) / 2);
+    let min_context_tokens = input.context_tokens.saturating_add((char_count as u64) / 2);
 
     TaskDemand {
         tier,
@@ -415,13 +553,25 @@ fn estimate_window_duration_ms(window: &Value, remaining_ms: f64) -> f64 {
     if label.contains("5h") || label.contains("5小时") || label.contains("session") {
         return 5.0 * 3_600_000.0;
     }
-    if label.contains("1wk") || label.contains("week") || label.contains("7d") || label.contains("周") {
+    if label.contains("1wk")
+        || label.contains("week")
+        || label.contains("7d")
+        || label.contains("周")
+    {
         return 7.0 * 24.0 * 3_600_000.0;
     }
-    if label.contains("1m") || label.contains("month") || label.contains("30d") || label.contains("月") {
+    if label.contains("1m")
+        || label.contains("month")
+        || label.contains("30d")
+        || label.contains("月")
+    {
         return 30.0 * 24.0 * 3_600_000.0;
     }
-    if let Some(dur) = window.get("durationMs").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0) {
+    if let Some(dur) = window
+        .get("durationMs")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
         return dur;
     }
     // 未声明周期时按剩余重置时间推断合理量级
@@ -454,6 +604,7 @@ fn bucket_matches_group(bucket: &str, group_name: &str) -> bool {
 }
 
 /// 统一评估单条线路（可带 Agy 分组桶与并发在途数）的时间感知额度健康度。
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_quota_health(
     limit_entry: Option<&Value>,
     now_ms: f64,
@@ -488,10 +639,15 @@ pub fn evaluate_quota_health(
     let verdict: Value = auto_provider_policy::limit_state(&probe.to_string())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({ "state": "unknown", "reason": "limit_unknown", "usedPercent": null }));
+        .unwrap_or_else(
+            || json!({ "state": "unknown", "reason": "limit_unknown", "usedPercent": null }),
+        );
 
     let state = verdict["state"].as_str().unwrap_or("unknown").to_string();
-    let reason = verdict["reason"].as_str().unwrap_or("limit_unknown").to_string();
+    let reason = verdict["reason"]
+        .as_str()
+        .unwrap_or("limit_unknown")
+        .to_string();
 
     if state == "exhausted" {
         return QuotaHealth {
@@ -507,7 +663,9 @@ pub fn evaluate_quota_health(
         };
     }
 
-    let summary = limit_entry.and_then(|e| e.get("summary")).and_then(Value::as_object);
+    let summary = limit_entry
+        .and_then(|e| e.get("summary"))
+        .and_then(Value::as_object);
     let inflight_virtual_used = (in_flight_turns.min(8) as f64) * 4.0;
 
     // 收集所有有效窗口（含 Agy 按模型分组桶）
@@ -530,13 +688,13 @@ pub fn evaluate_quota_health(
                                 if !(0.0..=1.0).contains(&rem) {
                                     continue;
                                 }
-                                let reset_ms = b
-                                    .get("resetMs")
-                                    .and_then(Value::as_f64)
-                                    .or_else(|| {
+                                let reset_ms =
+                                    b.get("resetMs").and_then(Value::as_f64).or_else(|| {
                                         b.get("reset_time")
                                             .and_then(Value::as_str)
-                                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                            .and_then(|s| {
+                                                chrono::DateTime::parse_from_rfc3339(s).ok()
+                                            })
                                             .map(|dt| dt.timestamp_millis() as f64)
                                     });
                                 if let Some(reset) = reset_ms {
@@ -545,7 +703,9 @@ pub fn evaluate_quota_health(
                                     }
                                 }
                                 let used_pct = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
-                                let rem_ms = reset_ms.map(|r| (r - now_ms).max(60_000.0)).unwrap_or(5.0 * 3_600_000.0);
+                                let rem_ms = reset_ms
+                                    .map(|r| (r - now_ms).max(60_000.0))
+                                    .unwrap_or(5.0 * 3_600_000.0);
                                 let dur = estimate_window_duration_ms(b, rem_ms);
                                 windows.push((used_pct, reset_ms, dur));
                                 has_subscription_window = true;
@@ -559,16 +719,25 @@ pub fn evaluate_quota_health(
         // 2) 通用多窗口结构 `summary.windows`
         if let Some(list) = summary.get("windows").and_then(Value::as_array) {
             for win in list {
-                let Some(used) = win.get("usedPercent").and_then(Value::as_f64).filter(|v| v.is_finite()) else {
+                let Some(used) = win
+                    .get("usedPercent")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                else {
                     continue;
                 };
-                let reset_ms = win.get("resetMs").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+                let reset_ms = win
+                    .get("resetMs")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0);
                 if let Some(reset) = reset_ms {
                     if reset <= now_ms {
                         continue;
                     }
                 }
-                let rem_ms = reset_ms.map(|r| (r - now_ms).max(60_000.0)).unwrap_or(5.0 * 3_600_000.0);
+                let rem_ms = reset_ms
+                    .map(|r| (r - now_ms).max(60_000.0))
+                    .unwrap_or(5.0 * 3_600_000.0);
                 let dur = estimate_window_duration_ms(win, rem_ms);
                 windows.push((used.clamp(0.0, 100.0), reset_ms, dur));
                 has_subscription_window = true;
@@ -577,10 +746,19 @@ pub fn evaluate_quota_health(
 
         // 3) 单窗口汇总 `summary.usedPercentage`
         if windows.is_empty() {
-            if let Some(used) = summary.get("usedPercentage").and_then(Value::as_f64).filter(|v| v.is_finite()) {
-                let reset_ms = summary.get("resetsAtMs").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+            if let Some(used) = summary
+                .get("usedPercentage")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+            {
+                let reset_ms = summary
+                    .get("resetsAtMs")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0);
                 if reset_ms.is_none_or(|r| r > now_ms) {
-                    let rem_ms = reset_ms.map(|r| (r - now_ms).max(60_000.0)).unwrap_or(5.0 * 3_600_000.0);
+                    let rem_ms = reset_ms
+                        .map(|r| (r - now_ms).max(60_000.0))
+                        .unwrap_or(5.0 * 3_600_000.0);
                     let dur = estimate_window_duration_ms(&Value::Object(summary.clone()), rem_ms);
                     windows.push((used.clamp(0.0, 100.0), reset_ms, dur));
                     has_subscription_window = true;
@@ -643,7 +821,8 @@ pub fn evaluate_quota_health(
             max_pressure = max_pressure.max(win_pressure);
 
             // 快过期且余量明显高于剩余时间比例的订阅窗口，给予主动消耗加分
-            if time_left_ratio <= 0.25 && rem_ratio >= 0.20 && (rem_ratio / time_left_ratio) >= 1.6 {
+            if time_left_ratio <= 0.25 && rem_ratio >= 0.20 && (rem_ratio / time_left_ratio) >= 1.6
+            {
                 let bonus = ((rem_ratio / time_left_ratio - 1.4) * 3.0).clamp(0.0, 6.5);
                 best_expiring_bonus = best_expiring_bonus.max(bonus);
             }
@@ -669,8 +848,14 @@ pub fn evaluate_quota_health(
 
     // 4) 余额型中转站（summary.available / summary.total）
     if let Some(summary) = summary {
-        let available = summary.get("available").and_then(Value::as_f64).filter(|v| v.is_finite());
-        let total = summary.get("total").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+        let available = summary
+            .get("available")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite());
+        let total = summary
+            .get("total")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
         if let Some(avail) = available {
             let pressure = if avail <= 0.5 {
                 0.90
@@ -935,14 +1120,22 @@ fn preference_weights(pref: SmartPreference) -> (f64, f64, f64) {
 /// 智能联合选型主入口：基于智能水平表 + 任务难度 + 额度健康度，选出最优 `(cli, provider, model, effort)`。
 pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
     let demand = evaluate_task(&req.task);
-    let attempted: HashSet<&str> = req.attempted_provider_ids.iter().map(String::as_str).collect();
+    let attempted: HashSet<&str> = req
+        .attempted_provider_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
     let mut skipped: Vec<SkippedCandidate> = Vec::new();
 
     // 若禁止跨信任域且存在明确的粘性/主线路信任域，确定本池允许的信任域
     let pinned_trust_official: Option<bool> = if !req.allow_cross_trust {
         req.sticky_provider_id
             .as_deref()
-            .and_then(|sid| req.candidates.iter().find(|c| c.provider_id == sid && c.enabled))
+            .and_then(|sid| {
+                req.candidates
+                    .iter()
+                    .find(|c| c.provider_id == sid && c.enabled)
+            })
             .map(|c| c.is_official)
     } else {
         None
@@ -1103,15 +1296,13 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     Some(&demand.domain),
                 );
                 // 通用能力级别（用于判断是否“杀鸡用牛刀”，避免把轻量模型在 quick 领域的专长分误判为过配）
-                let general_score = intelligence_catalog::effective_score(
-                    model_str,
-                    effort_opt.as_deref(),
-                    None,
-                );
+                let general_score =
+                    intelligence_catalog::effective_score(model_str, effort_opt.as_deref(), None);
                 let cost_mult =
                     intelligence_catalog::effort_cost_multiplier(model_str, effort_opt.as_deref());
                 let rel_cost = resolved.profile.relative_cost.unwrap_or(1.5);
-                let total_cost_factor = (cost_mult * (0.65 + rel_cost.ln_1p() * 0.45)).clamp(0.4, 6.0);
+                let total_cost_factor =
+                    (cost_mult * (0.65 + rel_cost.ln_1p() * 0.45)).clamp(0.4, 6.0);
 
                 // 1) 智能匹配分
                 let mut utility = 100.0 - capability_penalty;
@@ -1125,7 +1316,8 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     // 高于需求 6 分以上的通用过配部分，随额度紧张程度、模型成本与强度倍率扣分
                     let overshoot = (general_score - demand.required_score - 6.0).max(0.0);
                     let pressure_amp = 1.0 + pool_avg_pressure * 0.9 + health.pressure * 0.8;
-                    utility -= overshoot * waste_weight * pressure_amp * (0.5 + total_cost_factor * 0.4);
+                    utility -=
+                        overshoot * waste_weight * pressure_amp * (0.5 + total_cost_factor * 0.4);
                 }
 
                 // 显式强度提示微调
@@ -1244,8 +1436,8 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
 
 /// JSON 入口，供 gateway / addon 跨边界调用。
 pub fn select_best_json(input: &str) -> Result<String, String> {
-    let request: SmartSelectRequest =
-        crate::json_lenient::from_str(input).map_err(|e| format!("invalid_smart_select_request: {e}"))?;
+    let request: SmartSelectRequest = crate::json_lenient::from_str(input)
+        .map_err(|e| format!("invalid_smart_select_request: {e}"))?;
     let result = select_best(&request);
     serde_json::to_string(&result).map_err(|e| e.to_string())
 }
@@ -1289,7 +1481,9 @@ mod tests {
     ) -> SmartCandidateInput {
         let now = 1_700_000_000_000.0;
         let limit_entry = used_pct.map(|u| {
-            let reset = reset_offset_ms.map(|off| now + off).unwrap_or(now + 3.0 * 3_600_000.0);
+            let reset = reset_offset_ms
+                .map(|off| now + off)
+                .unwrap_or(now + 3.0 * 3_600_000.0);
             json!({
                 "fetchedAt": now - 10_000.0,
                 "status": "ok",
@@ -1323,7 +1517,10 @@ mod tests {
         let c_haiku = mk_candidate(0, "claude", "p-haiku", "claude-haiku-4-5", Some(10.0), None);
         let c_opus = mk_candidate(1, "claude", "p-opus", "claude-opus-4-6", Some(10.0), None);
 
-        let simple = select_best(&base_req("帮我翻译一下 Hello World", vec![c_haiku.clone(), c_opus.clone()]));
+        let simple = select_best(&base_req(
+            "帮我翻译一下 Hello World",
+            vec![c_haiku.clone(), c_opus.clone()],
+        ));
         assert_eq!(simple.demand.tier, TaskTier::Simple);
         assert_eq!(simple.chosen.as_ref().unwrap().provider_id, "p-haiku");
 
@@ -1331,10 +1528,16 @@ mod tests {
             "请帮我设计整个分布式锁与状态机重构方案，需要分析并发死锁和全部边界 case",
             vec![c_haiku, c_opus],
         ));
-        assert!(matches!(complex.demand.tier, TaskTier::Complex | TaskTier::Frontier));
+        assert!(matches!(
+            complex.demand.tier,
+            TaskTier::Complex | TaskTier::Frontier
+        ));
         let pick = complex.chosen.as_ref().unwrap();
         assert_eq!(pick.provider_id, "p-opus");
-        assert!(matches!(pick.effort.as_deref(), Some("high" | "max" | "medium")));
+        assert!(matches!(
+            pick.effort.as_deref(),
+            Some("high" | "max" | "medium")
+        ));
     }
 
     #[test]
@@ -1349,7 +1552,10 @@ mod tests {
         }));
         let b = mk_candidate(1, "claude", "acct-b", "claude-opus-4-6", Some(15.0), None);
 
-        let res = select_best(&base_req("重构核心路由模块并分析并发边界", vec![a.clone(), b]));
+        let res = select_best(&base_req(
+            "重构核心路由模块并分析并发边界",
+            vec![a.clone(), b],
+        ));
         assert_eq!(res.chosen.as_ref().unwrap().provider_id, "acct-b");
 
         // 若只有吃紧的 A 账号：复杂任务应避免选耗额最高的 max，降档到 low/medium/high
@@ -1376,19 +1582,32 @@ mod tests {
             "summary": { "windows": [{ "window": "1wk", "usedPercent": 65.0, "resetMs": now + 5.0 * 86_400_000.0 }] }
         }));
 
-        let res = select_best(&base_req("帮我写一个 JSON 校验工具函数并补上单测", vec![b, a]));
+        let res = select_best(&base_req(
+            "帮我写一个 JSON 校验工具函数并补上单测",
+            vec![b, a],
+        ));
         assert_eq!(res.chosen.as_ref().unwrap().provider_id, "expiring-5h");
     }
 
     #[test]
     fn retry_escalation_upgrades_short_followup_and_avoids_weak_model() {
         let c_haiku = mk_candidate(0, "claude", "p-haiku", "claude-haiku-4-5", Some(10.0), None);
-        let c_sonnet = mk_candidate(1, "claude", "p-sonnet", "claude-sonnet-4-6", Some(10.0), None);
+        let c_sonnet = mk_candidate(
+            1,
+            "claude",
+            "p-sonnet",
+            "claude-sonnet-4-6",
+            Some(10.0),
+            None,
+        );
         let mut req = base_req("还是不对，有 bug", vec![c_haiku, c_sonnet]);
         req.task.turn_count = 2;
         let res = select_best(&req);
         assert!(res.demand.escalated_by_retry);
-        assert!(matches!(res.demand.tier, TaskTier::Complex | TaskTier::Frontier));
+        assert!(matches!(
+            res.demand.tier,
+            TaskTier::Complex | TaskTier::Frontier
+        ));
         assert_eq!(res.chosen.as_ref().unwrap().provider_id, "p-sonnet");
     }
 
@@ -1417,7 +1636,8 @@ mod tests {
 
     #[test]
     fn cross_trust_and_background_lock_are_strictly_enforced() {
-        let mut official = mk_candidate(0, "claude", "off-1", "claude-sonnet-4-6", Some(10.0), None);
+        let mut official =
+            mk_candidate(0, "claude", "off-1", "claude-sonnet-4-6", Some(10.0), None);
         official.is_official = true;
         let mut relay = mk_candidate(1, "claude", "relay-1", "claude-opus-5-5", Some(5.0), None);
         relay.is_official = false;
@@ -1430,7 +1650,13 @@ mod tests {
         req.background_active = true;
         let res = select_best(&req);
         assert_eq!(res.chosen.as_ref().unwrap().provider_id, "off-1");
-        assert!(res.skipped.iter().any(|s| s.provider_id == "relay-1" && s.reason == "cross_trust_blocked"));
-        assert!(res.skipped.iter().any(|s| s.provider_id == "codex-1" && s.reason == "background_task_lane_locked"));
+        assert!(res
+            .skipped
+            .iter()
+            .any(|s| s.provider_id == "relay-1" && s.reason == "cross_trust_blocked"));
+        assert!(res
+            .skipped
+            .iter()
+            .any(|s| s.provider_id == "codex-1" && s.reason == "background_task_lane_locked"));
     }
 }

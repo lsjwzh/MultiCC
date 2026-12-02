@@ -206,7 +206,10 @@ pub(super) fn pool<'a>(
                         limit.get(c"reason")?
                     },
                 ),
-                ("usedPercent", coalesce(limit.get(c"usedPercent")?, null(f)?)?),
+                (
+                    "usedPercent",
+                    coalesce(limit.get(c"usedPercent")?, null(f)?)?,
+                ),
                 ("limitEntry", coalesce(usage, null(f)?)?),
                 (
                     "modelOptions",

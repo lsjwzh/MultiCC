@@ -177,8 +177,7 @@ fn smart_preference_of(selection: &Value) -> SmartPreference {
 }
 
 fn smart_allow_auto_effort(selection: &Value) -> bool {
-    field(Some(selection), "routing")
-        .and_then(|r| field(Some(r), "allowAutoEffort"))
+    field(Some(selection), "routing").and_then(|r| field(Some(r), "allowAutoEffort"))
         != Some(&Value::Bool(false))
 }
 
@@ -253,9 +252,7 @@ fn choose_smart(
                 .map(js_string)
                 .unwrap_or_else(|| provider_id.clone());
             let enabled = field(Some(c), "enabled") != Some(&Value::Bool(false));
-            let model = field(Some(c), "model")
-                .filter(|v| truthy(v))
-                .map(js_string);
+            let model = field(Some(c), "model").filter(|v| truthy(v)).map(js_string);
             let effort = field(Some(c), "effort")
                 .filter(|v| truthy(v))
                 .map(js_string);
@@ -281,13 +278,15 @@ fn choose_smart(
                 .filter(|v| truthy(v))
                 .cloned()
                 .or_else(|| {
-                    field(Some(c), "usedPercent").and_then(Value::as_f64).map(|u| {
-                        json!({
-                            "fetchedAt": now_ms,
-                            "status": "ok",
-                            "summary": { "usedPercentage": u }
+                    field(Some(c), "usedPercent")
+                        .and_then(Value::as_f64)
+                        .map(|u| {
+                            json!({
+                                "fetchedAt": now_ms,
+                                "status": "ok",
+                                "summary": { "usedPercentage": u }
+                            })
                         })
-                    })
                 });
             SmartCandidateInput {
                 index: idx,
@@ -991,7 +990,7 @@ impl Runtime {
         let now_ms = field(Some(request), "now")
             .map(js_to_number)
             .filter(|n| n.is_finite() && *n > 0.0)
-            .unwrap_or_else(|| crate::auth_runtime::now_ms() as f64);
+            .unwrap_or_else(crate::auth_runtime::now_ms);
         let mut decision_for_plan = decision.clone();
         let picked = if smart_mode {
             let allow_cross = cli_switch(&selection).as_deref() == Some("routing");
@@ -1278,7 +1277,7 @@ impl Runtime {
         let now_ms = field(Some(request), "now")
             .map(js_to_number)
             .filter(|n| n.is_finite() && *n > 0.0)
-            .unwrap_or_else(|| crate::auth_runtime::now_ms() as f64);
+            .unwrap_or_else(crate::auth_runtime::now_ms);
         let (candidates, other_lanes): (Vec<Value>, Vec<Value>) = pool
             .into_iter()
             .partition(|candidate| lane_of(candidate, &cli) == cli);

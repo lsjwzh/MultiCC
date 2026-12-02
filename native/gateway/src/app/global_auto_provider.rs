@@ -12,7 +12,9 @@ use multicc_core::{
     js,
     provider_defaults_store::ProviderDefaultsStore,
     provider_limit_store, provider_store,
-    smart_routing::{self, SmartCandidateInput, SmartPreference, SmartSelectRequest, TaskEvalInput},
+    smart_routing::{
+        self, SmartCandidateInput, SmartPreference, SmartSelectRequest, TaskEvalInput,
+    },
 };
 use serde_json::{json, Value};
 
@@ -69,7 +71,8 @@ pub fn get(data_root: &Path) -> (u16, Value) {
     let config = read_config(data_root);
     let providers = read_providers(data_root);
     let presets = read_presets(data_root);
-    let active_selection = global_auto_provider::build_selection(&config, &providers, &presets, "claude");
+    let active_selection =
+        global_auto_provider::build_selection(&config, &providers, &presets, "claude");
     let effective_candidates = active_selection
         .as_ref()
         .and_then(|s| s["candidates"].as_array())
@@ -190,9 +193,13 @@ pub fn preview(data_root: &Path, body: &Value) -> (u16, Value) {
             let meta = providers
                 .iter()
                 .find(|p| p["id"].as_str() == Some(pid.as_str()));
-            let app_type = meta
-                .and_then(|p| p["appType"].as_str())
-                .unwrap_or(if cli.starts_with("codex") { "codex" } else { "claude" });
+            let app_type =
+                meta.and_then(|p| p["appType"].as_str())
+                    .unwrap_or(if cli.starts_with("codex") {
+                        "codex"
+                    } else {
+                        "claude"
+                    });
             let limit_entry = entries_map
                 .and_then(|m| m.get(&format!("{app_type}:{pid}")))
                 .cloned();

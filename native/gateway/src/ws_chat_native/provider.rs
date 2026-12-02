@@ -54,9 +54,10 @@ impl Provider {
                     let root_owned = root.to_owned();
                     let record_json = js::to_serde(record);
                     let global_sel = tokio::task::spawn_blocking(move || {
-                        let defaults = multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
-                            root_owned.join("provider-defaults.json"),
-                        );
+                        let defaults =
+                            multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
+                                root_owned.join("provider-defaults.json"),
+                            );
                         let snap = js::to_serde(&defaults.snapshot());
                         let cfg = snap
                             .get("globalAuto")
@@ -71,7 +72,9 @@ impl Provider {
                             .and_then(|v| v.get("presets").and_then(Value::as_array).cloned())
                             .unwrap_or_default();
                         let cli = record_json["cli"].as_str().unwrap_or("claude");
-                        multicc_core::global_auto_provider::build_selection(&cfg, &list, &presets, cli)
+                        multicc_core::global_auto_provider::build_selection(
+                            &cfg, &list, &presets, cli,
+                        )
                     })
                     .await
                     .map_err(|error| error.to_string())?;
@@ -575,10 +578,7 @@ fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, St
                     index: idx,
                     cli: "claude".to_string(),
                     provider_id: id.clone(),
-                    provider_name: providers
-                        .get(idx)
-                        .map(|p| p.name.clone())
-                        .unwrap_or(id),
+                    provider_name: providers.get(idx).map(|p| p.name.clone()).unwrap_or(id),
                     enabled: true,
                     model: c["model"].as_str().map(ToOwned::to_owned),
                     model_options: models,
@@ -590,12 +590,8 @@ fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, St
                         .is_some_and(|p| p.provider["isOfficial"] == true),
                     cli_available: true,
                     limit_entry: entry,
-                    guard_blocked_reason: (c["limitState"] == "exhausted").then(|| {
-                        c["limitReason"]
-                            .as_str()
-                            .unwrap_or("exhausted")
-                            .to_string()
-                    }),
+                    guard_blocked_reason: (c["limitState"] == "exhausted")
+                        .then(|| c["limitReason"].as_str().unwrap_or("exhausted").to_string()),
                     in_flight_turns: 0,
                     claude_workflow: c["claudeWorkflow"].as_bool(),
                 }

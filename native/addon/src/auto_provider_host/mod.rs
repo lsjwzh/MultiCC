@@ -243,8 +243,8 @@ fn runtime<'a>(h: L<'a>, options: L<'a>) -> Result<L<'a>> {
                 // 纯智能模式（本地评估，未显式配置外部 Jev 网关）无需发 HTTP 预判
                 let is_smart = routing.get(c"provider")?.is_string("smart")?
                     || routing.get(c"tiering")?.is_string("intelligence")?;
-                let has_gateway = routing.get(c"gateway")?.truthy()?
-                    || routing.get(c"endpoint")?.truthy()?;
+                let has_gateway =
+                    routing.get(c"gateway")?.truthy()? || routing.get(c"endpoint")?.truthy()?;
                 if is_smart && !has_gateway {
                     return null(f);
                 }

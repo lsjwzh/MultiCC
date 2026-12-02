@@ -5,10 +5,8 @@ use std::fs;
 
 #[test]
 fn persists_global_auto_preserving_legacy_defaults_and_previews_smart_choice() {
-    let root = std::env::temp_dir().join(format!(
-        "multicc-global-auto-test-{}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("multicc-global-auto-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
 

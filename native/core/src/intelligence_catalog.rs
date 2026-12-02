@@ -131,7 +131,10 @@ fn validate_profile(profile: &ModelProfile) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn compile(catalog: IntelligenceCatalog, source: &'static str) -> Result<CompiledCatalog, &'static str> {
+fn compile(
+    catalog: IntelligenceCatalog,
+    source: &'static str,
+) -> Result<CompiledCatalog, &'static str> {
     if catalog.schema_version != SCHEMA_VERSION
         || catalog.revision == 0
         || catalog.updated_at.trim().is_empty()
@@ -167,8 +170,8 @@ fn compile(catalog: IntelligenceCatalog, source: &'static str) -> Result<Compile
         {
             return Err("智能水平表别名规则无效或指向不存在的模型");
         }
-        let regex = Regex::new(&format!("(?i){}", alias.pattern))
-            .map_err(|_| "智能水平表别名正则无效")?;
+        let regex =
+            Regex::new(&format!("(?i){}", alias.pattern)).map_err(|_| "智能水平表别名正则无效")?;
         compiled_aliases.push((regex, alias.target.clone()));
     }
     Ok(CompiledCatalog {
@@ -533,7 +536,10 @@ mod tests {
 
         let unknown = resolve_model("custom-private-llm-v9");
         assert_eq!(unknown.match_kind, "unknown");
-        assert_eq!(unknown.profile.base_score, snap.defaults.unknown_model_score);
+        assert_eq!(
+            unknown.profile.base_score,
+            snap.defaults.unknown_model_score
+        );
     }
 
     #[test]
@@ -558,7 +564,8 @@ mod tests {
 
     #[test]
     fn overrides_take_precedence_without_touching_active_catalog() {
-        let dir = std::env::temp_dir().join(format!("multicc-intel-override-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("multicc-intel-override-{}", std::process::id()));
         let file = dir.join("model-intelligence-overrides.json");
         let mut models = BTreeMap::new();
         models.insert(
