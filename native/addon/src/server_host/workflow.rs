@@ -7,6 +7,168 @@ use crate::{
 use napi_derive::napi;
 
 #[napi]
+pub fn host_bound_task_title(env: Env, get_runtime: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(function(
+        L::new(&env, get_runtime),
+        "boundTaskTitleFor",
+        1,
+        1,
+        |lookup, a| {
+            let runtime = lookup.call_plain(&[])?;
+            let tasks = if runtime.nullish()? {
+                undef(lookup)?
+            } else {
+                call(runtime, c"getBoard", &[])?.optional(c"tasks")?
+            };
+            let title = if tasks.nullish()? {
+                undef(lookup)?
+            } else {
+                tasks.get_key(a[0])?.optional(c"title")?
+            };
+            fallback(title, V::from(""))
+        },
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_chat_history_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(defaulted_methods(
+        p,
+        &[
+            ("loadChatHistory", 1, 1, |p, a| {
+                call(p.get(c"runtime")?.call_plain(&[])?, c"load", a)
+            }),
+            ("viewChatHistory", 1, 1, |p, a| {
+                call(p.get(c"runtime")?.call_plain(&[])?, c"viewHistory", a)
+            }),
+            ("chatLastActivity", 2, 2, |p, a| {
+                call(p.get(c"runtime")?.call_plain(&[])?, c"lastActivity", a)
+            }),
+            ("scheduleIncrementalSave", 2, 2, |p, a| {
+                call(
+                    p.get(c"runtime")?.call_plain(&[])?,
+                    c"scheduleIncrementalSave",
+                    a,
+                )
+            }),
+            ("appendChatMessage", 2, 2, |p, a| {
+                call(p.get(c"context")?.call_plain(&[])?, c"appendMessage", a)
+            }),
+            ("snapshotTaskHistory", 2, 3, |p, a| {
+                let turn = with_default(a[2], null(p)?)?;
+                call(
+                    p.get(c"service")?.call_plain(&[])?,
+                    c"taskContextSnapshot",
+                    &[a[0], a[1], turn],
+                )
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_chat_history_policy(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(methods(
+        L::new(&env, ports),
+        &[
+            ("retentionPolicy", 1, |p, a| {
+                p.get(if a[0].equals(p.get(c"auxSessionId")?)? {
+                    c"auxLimit"
+                } else {
+                    c"historyLimit"
+                })
+            }),
+            ("projectMessages", 2, |p, a| {
+                let record = call(p.get(c"records")?, c"get", &a[..1])?;
+                let per_turn = record.optional(c"cli")?.is_string("codex-exp")?;
+                let options = fields(p, &[("perTurn", flag(p, per_turn)?)])?;
+                p.get(c"projectHistoryUsage")?.call_plain(&[a[1], options])
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_bridge_clear_history(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(
+        function(L::new(&env, ports), "clearBridgeHistory", 1, 1, |p, a| {
+            let history = p.get(c"history")?;
+            let clear = history.get(c"clearHistory")?;
+            let options = fields(p, &[("keep", num(p, 0.)?)])?;
+            let active_chat = call(p.get(c"chatSessions")?, c"get", a)?;
+            clear.call(history, &[a[0], options, active_chat])
+        })?
+        .raw(),
+    )
+}
+
+#[napi]
+pub fn host_mount_chat_bridges(env: Env, ports: Unknown<'_>) -> Result<()> {
+    let p = L::new(&env, ports);
+    let bridges = p.get(c"bridges")?;
+    for (key, name) in [
+        (c"wechat", "wechat"),
+        (c"feishu", "feishu"),
+        (c"telegram", "telegram"),
+        (c"discord", "discord"),
+        (c"slack", "slack"),
+    ] {
+        let bridge = bridges.get(key)?;
+        let source = text(p, &format!("bridge.{name}-session-state"))?;
+        let ctx = fields(p, &[("save", p.get(c"save")?), ("source", source)])?;
+        let save = function(ctx, "savePersistedSessions", 0, 0, |ctx, _| {
+            ctx.get(c"save")?.call_plain(&[ctx.get(c"source")?])
+        })?;
+        let config = fields(
+            p,
+            &[
+                ("persistedSessions", p.get(c"persistedSessions")?),
+                ("chatSessions", p.get(c"chatSessions")?),
+                ("clearBridgeHistory", p.get(c"clearBridgeHistory")?),
+                ("savePersistedSessions", save),
+                ("chatBroadcast", p.get(c"chatBroadcast")?),
+                ("port", p.get(c"port")?),
+            ],
+        )?;
+        call(bridge, c"init", &[config])?;
+        let app = p.get(c"app")?;
+        app.get(c"use")?.call(
+            app,
+            &[text(p, &format!("/api/{name}"))?, bridge.get(c"router")?],
+        )?;
+    }
+    Ok(())
+}
+
+#[napi]
+pub fn host_server_readiness(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(methods(
+        L::new(&env, ports),
+        &[
+            ("isReady", 0, |p, _| {
+                let ready = p.get(c"serviceReady")?.call_plain(&[])?;
+                if !ready.truthy()? {
+                    return Ok(ready);
+                }
+                if call(p.get(c"authSecurity")?, c"shuttingDown", &[])?.truthy()? {
+                    return flag(p, false);
+                }
+                call(p.get(c"commanderMigration")?, c"snapshot", &[])?.get(c"ready")
+            }),
+            ("readinessDetails", 0, |p, _| {
+                let migration = call(p.get(c"commanderMigration")?, c"snapshot", &[])?;
+                fields(p, &[("commanderMigration", migration)])
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
 pub fn host_migrate_legacy_memos(env: Env, ports: Unknown<'_>) -> Result<()> {
     let p = L::new(&env, ports);
     let done = call(p.get(c"memo")?, c"migrateLegacy", &[])?.get(c"done")?;

@@ -8,6 +8,33 @@ const path = require('node:path');
 const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
 const { buildReplayMessages, createChatHistoryRuntime } = require('../src/native/binding').chatHistoryRuntime;
 
+test('host history callbacks follow current owners and preserve snapshot defaults', () => {
+  const { hostChatHistoryPorts, hostChatHistoryPolicy } = require('../src/native/binding').getNative();
+  let runtime = null;
+  let service = null;
+  let context = null;
+  const api = hostChatHistoryPorts({ runtime: () => runtime, service: () => service, context: () => context });
+  runtime = { load(id) { return [id, this === runtime]; } };
+  service = { taskContextSnapshot(...args) { return args; } };
+  context = { appendMessage(...args) { return args; } };
+  const message = { role: 'assistant' };
+  assert.deepEqual(api.loadChatHistory('s'), ['s', true]);
+  assert.deepEqual(api.snapshotTaskHistory('s', 't'), ['s', 't', null]);
+  assert.deepEqual(api.snapshotTaskHistory('s', 't', 'turn'), ['s', 't', 'turn']);
+  assert.deepEqual(api.appendChatMessage('s', message), ['s', message]);
+
+  const records = new Map([['s', { cli: 'codex-exp' }]]);
+  const policy = hostChatHistoryPolicy({
+    records, auxSessionId: 'aux', auxLimit: 2, historyLimit: 50,
+    projectHistoryUsage: (...args) => args,
+  });
+  assert.equal(policy.retentionPolicy('aux'), 2);
+  assert.equal(policy.retentionPolicy('s'), 50);
+  assert.deepEqual(policy.projectMessages('s', [message]), [[message], { perTurn: true }]);
+  records.delete('s');
+  assert.deepEqual(policy.projectMessages('s', [message]), [[message], { perTurn: false }]);
+});
+
 test('reconnect promotes a persisted interim into the one live streaming tail', () => {
   const messages = buildReplayMessages([{
     id: 'interim-1', role: 'assistant', content: 'first batch', _interim: true, ts: 10,
