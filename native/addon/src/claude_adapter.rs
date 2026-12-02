@@ -236,6 +236,10 @@ pub fn claude_adapter_invocation(
     )?;
     let args = input.from_value(&V::Array(vec![]))?;
     push(args, &[ports.get(c"bridge")?])?;
+    let package_root = ports.optional(c"packageRoot")?;
+    if package_root.truthy()? {
+        push(args, &[text(input, "--package-root")?, package_root])?;
+    }
     let flag = if input.get(c"historyHandle")?.get(c"isFirstTurn")?.truthy()? {
         "--session-id"
     } else {

@@ -319,21 +319,19 @@ async fn dispose_child(child: &mut Child, max_ms: u64) {
     tokio::pin!(escalated);
     let deadline = tokio::time::sleep(Duration::from_millis(max_ms));
     tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = child.wait() => return,
-            _ = &mut escalated => {
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(max_ms.saturating_sub(KILL_ESCALATE_MS)),
-                    child.wait(),
-                ).await;
-                return;
-            }
-            _ = &mut deadline => {
-                let _ = child.start_kill();
-                return;
-            }
+    // Every branch returns, so a single select is enough (no loop).
+    tokio::select! {
+        _ = child.wait() => {}
+        _ = &mut escalated => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(max_ms.saturating_sub(KILL_ESCALATE_MS)),
+                child.wait(),
+            )
+            .await;
+        }
+        _ = &mut deadline => {
+            let _ = child.start_kill();
         }
     }
 }
@@ -365,6 +363,9 @@ struct RpcErr {
 enum EngineMsg {
     Line(String),
     StderrChunk(String),
+    /// Matched by every receive loop; the batch 37 reader tasks do not emit it yet
+    /// (channel close is reported as `None` instead).
+    #[allow(dead_code)]
     Closed(Option<i32>, Option<String>),
 }
 
@@ -625,7 +626,7 @@ where
             "session/resume",
             params,
             HANDSHAKE_TIMEOUT_MS,
-            |e| on_event(e),
+            &mut *on_event,
             sig_rx.as_deref_mut(),
         )
         .await
@@ -641,7 +642,7 @@ where
                     "session/resume",
                     fallback_params,
                     HANDSHAKE_TIMEOUT_MS,
-                    |e| on_event(e),
+                    &mut *on_event,
                     sig_rx,
                 )
                 .await?
@@ -654,7 +655,7 @@ where
         "session/create",
         json!({ "workspace": workspace, "mode": DEFAULT_MODE }),
         HANDSHAKE_TIMEOUT_MS,
-        |e| on_event(e),
+        &mut *on_event,
         sig_rx,
     )
     .await?;
@@ -1318,7 +1319,7 @@ async fn run_resident(
             }
             if let Some(cur) = current.as_mut() {
                 cur.accepted = true;
-                let buffered: Vec<Value> = cur.buffered.drain(..).collect();
+                let buffered: Vec<Value> = std::mem::take(&mut cur.buffered);
                 for ev in buffered {
                     if current.is_some() {
                         route_event(ev, &mut current, &sid, &tasks, stopping, hold_max);

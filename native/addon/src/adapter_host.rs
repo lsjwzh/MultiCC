@@ -34,6 +34,16 @@ pub fn create_claude_adapter(
     );
     ports.set(c"displayName", h.get(c"displayName")?)?;
     ports.set(c"home", h.get(c"homedir")?)?;
+    // Package root of the Node host: lets the gateway bridge locate the SDK-bundled
+    // Claude binary even when the addon/gateway live outside the package tree.
+    if let Some(root) = h
+        .optional(c"packageRoot")?
+        .string()?
+        .map(|s| s.to_string_lossy())
+        .filter(|s| !s.is_empty())
+    {
+        ports.set(c"packageRoot", text(h, &root)?)?;
+    }
     Ok(fields(
         h,
         &[

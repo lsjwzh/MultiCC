@@ -637,7 +637,7 @@ function createAutoProviderHandoff(options) { return getNative().createAutoProvi
 function createClaudeAdapter(deps = {}) {
   return getNative().createClaudeAdapter(deps, 'claude-sdk-bridge', gatewayPath(), {
     displayName: module.exports.cliCapability.displayNameOf('claude'),
-    homedir: require('node:os').homedir, nodeExecutable: process.execPath,
+    homedir: require('node:os').homedir, nodeExecutable: process.execPath, packageRoot: path.join(__dirname, '..', '..'),
   });
 }
 const codexAdapter = {
