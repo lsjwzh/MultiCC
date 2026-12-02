@@ -233,12 +233,19 @@ fn runtime<'a>(h: L<'a>, options: L<'a>) -> Result<L<'a>> {
             }),
             ("planTurnAsync", 1, 1, |f, a| snapshot_turn(f, a[0], false)),
             ("prepareAdmissionAsync", 1, 1, |f, a| {
-                if !a[0]
+                let routing = a[0]
                     .optional(c"session")?
                     .optional(c"providerSelection")?
-                    .optional(c"routing")?
-                    .truthy()?
-                {
+                    .optional(c"routing")?;
+                if !routing.truthy()? {
+                    return null(f);
+                }
+                // 纯智能模式（本地评估，未显式配置外部 Jev 网关）无需发 HTTP 预判
+                let is_smart = routing.get(c"provider")?.is_string("smart")?
+                    || routing.get(c"tiering")?.is_string("intelligence")?;
+                let has_gateway = routing.get(c"gateway")?.truthy()?
+                    || routing.get(c"endpoint")?.truthy()?;
+                if is_smart && !has_gateway {
                     return null(f);
                 }
                 let prompt = coalesce(a[0].get(c"text")?, text(f, "")?)?;

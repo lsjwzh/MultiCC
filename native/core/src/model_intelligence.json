@@ -1,0 +1,408 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "updatedAt": "2026-12-02T00:00:00Z",
+  "defaults": {
+    "unknownModelScore": 66.0,
+    "effortDelta": {
+      "": 0.0,
+      "off": -10.0,
+      "none": -10.0,
+      "minimal": -7.0,
+      "low": -4.0,
+      "medium": 0.0,
+      "high": 4.5,
+      "xhigh": 7.0,
+      "max": 8.5,
+      "ultra": 9.5
+    },
+    "effortCostMultiplier": {
+      "": 1.0,
+      "off": 0.55,
+      "none": 0.55,
+      "minimal": 0.65,
+      "low": 0.78,
+      "medium": 1.0,
+      "high": 1.45,
+      "xhigh": 1.95,
+      "max": 2.5,
+      "ultra": 3.1
+    }
+  },
+  "aliases": [
+    { "pattern": "^claude-opus-5", "target": "claude-opus-5-5" },
+    { "pattern": "^claude-sonnet-5", "target": "claude-sonnet-5-5" },
+    { "pattern": "^claude-haiku-5", "target": "claude-haiku-5-5" },
+    { "pattern": "^claude-opus-4-6", "target": "claude-opus-4-6" },
+    { "pattern": "^claude-opus-4", "target": "claude-opus-4-6" },
+    { "pattern": "^claude-sonnet-4-6", "target": "claude-sonnet-4-6" },
+    { "pattern": "^claude-sonnet-4", "target": "claude-sonnet-4-6" },
+    { "pattern": "^claude-haiku-4", "target": "claude-haiku-4-5" },
+    { "pattern": "^opus$", "target": "claude-opus-4-6" },
+    { "pattern": "^sonnet$", "target": "claude-sonnet-4-6" },
+    { "pattern": "^haiku$", "target": "claude-haiku-4-5" },
+    { "pattern": "^gpt-5\\.4-pro", "target": "gpt-5.4-pro" },
+    { "pattern": "^gpt-5\\.4-codex", "target": "gpt-5.4" },
+    { "pattern": "^gpt-5\\.4-mini", "target": "gpt-5.4-mini" },
+    { "pattern": "^gpt-5\\.4", "target": "gpt-5.4" },
+    { "pattern": "^gpt-5\\.3-codex", "target": "gpt-5.3-codex" },
+    { "pattern": "^gpt-5\\.2-codex", "target": "gpt-5.2-codex" },
+    { "pattern": "^gpt-5-codex", "target": "gpt-5.2-codex" },
+    { "pattern": "^gpt-5-mini", "target": "gpt-5.4-mini" },
+    { "pattern": "^gpt-5-nano", "target": "gpt-5-nano" },
+    { "pattern": "^o3-pro", "target": "o3-pro" },
+    { "pattern": "^o3$", "target": "o3" },
+    { "pattern": "^o4-mini", "target": "o4-mini" },
+    { "pattern": "^gemini-4-neon", "target": "gemini-4-neon" },
+    { "pattern": "^gemini-4-hydrogen", "target": "gemini-4-hydrogen" },
+    { "pattern": "^gemini-4-carbon", "target": "gemini-4-carbon" },
+    { "pattern": "^gemini-4-argon", "target": "gemini-4-argon" },
+    { "pattern": "^gemini-3\\.8-flash", "target": "gemini-3.8-flash" },
+    { "pattern": "^gemini-2\\.5-pro", "target": "gemini-2.5-pro" },
+    { "pattern": "^gemini-2\\.5-flash", "target": "gemini-2.5-flash" },
+    { "pattern": "^deepseek-v4-pro", "target": "deepseek-v4-pro" },
+    { "pattern": "^deepseek-v4", "target": "deepseek-v4-pro" },
+    { "pattern": "^deepseek-r1", "target": "deepseek-r1" },
+    { "pattern": "^deepseek-chat", "target": "deepseek-v3" },
+    { "pattern": "^deepseek-flash", "target": "deepseek-flash" },
+    { "pattern": "^glm-5\\.3", "target": "glm-5.3" },
+    { "pattern": "^glm-5\\.2", "target": "glm-5.2" },
+    { "pattern": "^kimi-k3\\.1", "target": "kimi-k3.1-pro" },
+    { "pattern": "^kimi-k3", "target": "kimi-k3" },
+    { "pattern": "^kimi-k2", "target": "kimi-k2.7-code" },
+    { "pattern": "^qwen3\\.7-max", "target": "qwen3.7-max" },
+    { "pattern": "^qwen3\\.7-plus", "target": "qwen3.7-plus" },
+    { "pattern": "^qwen3\\.6-flash", "target": "qwen3.6-flash" },
+    { "pattern": "^minimax-m3\\.1-flash", "target": "minimax-m3.1-flash" },
+    { "pattern": "^minimax-m3", "target": "minimax-m3" },
+    { "pattern": "^grok-4", "target": "grok-4" },
+    { "pattern": "^gpt-oss-120b", "target": "gpt-oss-120b" }
+  ],
+  "models": {
+    "claude-opus-5-5": {
+      "family": "claude-opus",
+      "baseScore": 95.0,
+      "domains": { "coding": 96.0, "reasoning": 95.0, "architecture": 97.0, "debug": 96.0, "quick": 82.0, "writing": 95.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.0, "max": 5.0 },
+      "effortCostMultiplier": { "low": 0.72, "medium": 1.0, "high": 1.45, "xhigh": 2.0, "max": 2.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 5.5
+    },
+    "claude-sonnet-5-5": {
+      "family": "claude-sonnet",
+      "baseScore": 87.0,
+      "domains": { "coding": 89.0, "reasoning": 86.0, "architecture": 86.0, "debug": 88.0, "quick": 88.0, "writing": 88.0 },
+      "effortDelta": { "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 6.0, "max": 7.0 },
+      "effortCostMultiplier": { "low": 0.75, "medium": 1.0, "high": 1.4, "xhigh": 1.9, "max": 2.3 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 2.2
+    },
+    "claude-haiku-5-5": {
+      "family": "claude-haiku",
+      "baseScore": 71.0,
+      "domains": { "coding": 72.0, "reasoning": 68.0, "architecture": 65.0, "debug": 70.0, "quick": 90.0, "writing": 74.0 },
+      "contextWindow": 200000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 0.5
+    },
+    "claude-opus-4-6": {
+      "family": "claude-opus",
+      "baseScore": 92.0,
+      "domains": { "coding": 94.0, "reasoning": 93.0, "architecture": 95.0, "debug": 94.0, "quick": 80.0, "writing": 93.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.5, "max": 7.0 },
+      "effortCostMultiplier": { "low": 0.72, "medium": 1.0, "high": 1.5, "max": 2.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 5.0
+    },
+    "claude-sonnet-4-6": {
+      "family": "claude-sonnet",
+      "baseScore": 84.0,
+      "domains": { "coding": 86.0, "reasoning": 83.0, "architecture": 83.0, "debug": 85.0, "quick": 87.0, "writing": 85.0 },
+      "effortDelta": { "low": -4.0, "medium": 0.0, "high": 4.5, "max": 6.5 },
+      "effortCostMultiplier": { "low": 0.75, "medium": 1.0, "high": 1.45, "max": 2.3 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 2.0
+    },
+    "claude-haiku-4-5": {
+      "family": "claude-haiku",
+      "baseScore": 67.0,
+      "domains": { "coding": 68.0, "reasoning": 64.0, "architecture": 60.0, "debug": 66.0, "quick": 89.0, "writing": 70.0 },
+      "contextWindow": 200000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 0.45
+    },
+    "gpt-5.4-pro": {
+      "family": "gpt-5",
+      "baseScore": 94.0,
+      "domains": { "coding": 95.0, "reasoning": 96.0, "architecture": 95.0, "debug": 95.0, "quick": 78.0, "writing": 92.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.5, "max": 6.0, "ultra": 6.0 },
+      "effortCostMultiplier": { "low": 0.75, "medium": 1.0, "high": 1.5, "xhigh": 2.1, "max": 2.6, "ultra": 3.2 },
+      "contextWindow": 400000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 5.2
+    },
+    "gpt-5.4": {
+      "family": "gpt-5",
+      "baseScore": 90.0,
+      "domains": { "coding": 92.0, "reasoning": 91.0, "architecture": 91.0, "debug": 92.0, "quick": 83.0, "writing": 89.0 },
+      "effortDelta": { "none": -10.0, "minimal": -7.0, "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 7.0, "max": 8.0, "ultra": 8.5 },
+      "effortCostMultiplier": { "none": 0.55, "minimal": 0.65, "low": 0.78, "medium": 1.0, "high": 1.45, "xhigh": 1.95, "max": 2.5, "ultra": 3.0 },
+      "contextWindow": 400000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 2.8
+    },
+    "gpt-5.3-codex": {
+      "family": "gpt-5-codex",
+      "baseScore": 89.0,
+      "domains": { "coding": 92.0, "reasoning": 89.0, "architecture": 90.0, "debug": 92.0, "quick": 82.0, "writing": 84.0 },
+      "effortDelta": { "none": -10.0, "minimal": -7.0, "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 7.0, "max": 8.0, "ultra": 8.5 },
+      "effortCostMultiplier": { "none": 0.55, "minimal": 0.65, "low": 0.78, "medium": 1.0, "high": 1.45, "xhigh": 1.95, "max": 2.5, "ultra": 3.0 },
+      "contextWindow": 400000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 2.5
+    },
+    "gpt-5.2-codex": {
+      "family": "gpt-5-codex",
+      "baseScore": 86.0,
+      "domains": { "coding": 89.0, "reasoning": 86.0, "architecture": 86.0, "debug": 88.0, "quick": 82.0, "writing": 81.0 },
+      "effortDelta": { "none": -10.0, "minimal": -7.0, "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 6.5, "max": 7.5, "ultra": 8.0 },
+      "contextWindow": 400000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 2.0
+    },
+    "gpt-5.4-mini": {
+      "family": "gpt-5-mini",
+      "baseScore": 76.0,
+      "domains": { "coding": 78.0, "reasoning": 76.0, "architecture": 73.0, "debug": 77.0, "quick": 90.0, "writing": 78.0 },
+      "effortDelta": { "none": -8.0, "minimal": -6.0, "low": -3.0, "medium": 0.0, "high": 4.0, "xhigh": 6.0 },
+      "contextWindow": 400000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 0.6
+    },
+    "gpt-5-nano": {
+      "family": "gpt-5-nano",
+      "baseScore": 62.0,
+      "domains": { "coding": 62.0, "reasoning": 60.0, "architecture": 56.0, "debug": 61.0, "quick": 92.0, "writing": 65.0 },
+      "contextWindow": 200000,
+      "capabilities": ["tools"],
+      "relativeCost": 0.2
+    },
+    "o3-pro": {
+      "family": "o3",
+      "baseScore": 92.0,
+      "domains": { "coding": 91.0, "reasoning": 96.0, "architecture": 94.0, "debug": 93.0, "quick": 70.0, "writing": 86.0 },
+      "contextWindow": 200000,
+      "capabilities": ["tools", "vision"],
+      "relativeCost": 6.0
+    },
+    "o3": {
+      "family": "o3",
+      "baseScore": 87.0,
+      "domains": { "coding": 87.0, "reasoning": 91.0, "architecture": 89.0, "debug": 88.0, "quick": 75.0, "writing": 82.0 },
+      "contextWindow": 200000,
+      "capabilities": ["tools", "vision"],
+      "relativeCost": 2.5
+    },
+    "o4-mini": {
+      "family": "o4-mini",
+      "baseScore": 77.0,
+      "domains": { "coding": 79.0, "reasoning": 80.0, "architecture": 74.0, "debug": 78.0, "quick": 87.0, "writing": 75.0 },
+      "contextWindow": 200000,
+      "capabilities": ["tools", "vision"],
+      "relativeCost": 0.7
+    },
+    "gemini-4-neon": {
+      "family": "gemini-4",
+      "baseScore": 93.0,
+      "domains": { "coding": 93.0, "reasoning": 94.0, "architecture": 94.0, "debug": 93.0, "quick": 83.0, "writing": 92.0 },
+      "effortDelta": { "low": -4.5, "medium": 0.0, "high": 4.5, "xhigh": 6.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 3.5
+    },
+    "gemini-4-hydrogen": {
+      "family": "gemini-4",
+      "baseScore": 90.0,
+      "domains": { "coding": 90.0, "reasoning": 91.0, "architecture": 90.0, "debug": 90.0, "quick": 84.0, "writing": 89.0 },
+      "effortDelta": { "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 6.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 2.6
+    },
+    "gemini-4-carbon": {
+      "family": "gemini-4",
+      "baseScore": 84.0,
+      "domains": { "coding": 85.0, "reasoning": 84.0, "architecture": 83.0, "debug": 84.0, "quick": 88.0, "writing": 84.0 },
+      "effortDelta": { "low": -3.5, "medium": 0.0, "high": 4.0 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 1.3
+    },
+    "gemini-4-argon": {
+      "family": "gemini-4",
+      "baseScore": 79.0,
+      "domains": { "coding": 79.0, "reasoning": 79.0, "architecture": 77.0, "debug": 79.0, "quick": 90.0, "writing": 80.0 },
+      "effortDelta": { "low": -3.0, "medium": 0.0, "high": 3.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 0.8
+    },
+    "gemini-3.8-flash": {
+      "family": "gemini-flash",
+      "baseScore": 73.0,
+      "domains": { "coding": 73.0, "reasoning": 72.0, "architecture": 68.0, "debug": 72.0, "quick": 92.0, "writing": 75.0 },
+      "effortDelta": { "low": -3.0, "medium": 0.0, "high": 3.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 0.35
+    },
+    "gemini-2.5-pro": {
+      "family": "gemini-2.5",
+      "baseScore": 84.0,
+      "domains": { "coding": 84.0, "reasoning": 86.0, "architecture": 85.0, "debug": 84.0, "quick": 82.0, "writing": 84.0 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 1.5
+    },
+    "gemini-2.5-flash": {
+      "family": "gemini-2.5",
+      "baseScore": 70.0,
+      "domains": { "coding": 70.0, "reasoning": 69.0, "architecture": 65.0, "debug": 69.0, "quick": 91.0, "writing": 72.0 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 0.3
+    },
+    "deepseek-v4-pro": {
+      "family": "deepseek",
+      "baseScore": 86.0,
+      "domains": { "coding": 88.0, "reasoning": 87.0, "architecture": 85.0, "debug": 87.0, "quick": 84.0, "writing": 85.0 },
+      "contextWindow": 256000,
+      "capabilities": ["tools", "prompt_cache"],
+      "relativeCost": 0.7
+    },
+    "deepseek-r1": {
+      "family": "deepseek",
+      "baseScore": 83.0,
+      "domains": { "coding": 83.0, "reasoning": 87.0, "architecture": 84.0, "debug": 84.0, "quick": 74.0, "writing": 80.0 },
+      "contextWindow": 128000,
+      "capabilities": ["tools"],
+      "relativeCost": 0.65
+    },
+    "deepseek-v3": {
+      "family": "deepseek",
+      "baseScore": 78.0,
+      "domains": { "coding": 80.0, "reasoning": 77.0, "architecture": 76.0, "debug": 79.0, "quick": 86.0, "writing": 79.0 },
+      "contextWindow": 128000,
+      "capabilities": ["tools", "prompt_cache"],
+      "relativeCost": 0.35
+    },
+    "deepseek-flash": {
+      "family": "deepseek",
+      "baseScore": 69.0,
+      "domains": { "coding": 70.0, "reasoning": 67.0, "architecture": 64.0, "debug": 69.0, "quick": 91.0, "writing": 71.0 },
+      "contextWindow": 128000,
+      "capabilities": ["tools"],
+      "relativeCost": 0.15
+    },
+    "glm-5.3": {
+      "family": "glm",
+      "baseScore": 83.0,
+      "domains": { "coding": 85.0, "reasoning": 82.0, "architecture": 82.0, "debug": 84.0, "quick": 85.0, "writing": 83.0 },
+      "contextWindow": 256000,
+      "capabilities": ["tools", "vision"],
+      "relativeCost": 0.6
+    },
+    "glm-5.2": {
+      "family": "glm",
+      "baseScore": 77.0,
+      "domains": { "coding": 78.0, "reasoning": 76.0, "architecture": 75.0, "debug": 77.0, "quick": 86.0, "writing": 78.0 },
+      "contextWindow": 200000,
+      "capabilities": ["tools"],
+      "relativeCost": 0.4
+    },
+    "kimi-k3.1-pro": {
+      "family": "kimi",
+      "baseScore": 85.0,
+      "domains": { "coding": 86.0, "reasoning": 85.0, "architecture": 84.0, "debug": 85.0, "quick": 84.0, "writing": 87.0 },
+      "contextWindow": 256000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 0.75
+    },
+    "kimi-k3": {
+      "family": "kimi",
+      "baseScore": 80.0,
+      "domains": { "coding": 81.0, "reasoning": 80.0, "architecture": 79.0, "debug": 80.0, "quick": 86.0, "writing": 82.0 },
+      "contextWindow": 256000,
+      "capabilities": ["tools", "prompt_cache"],
+      "relativeCost": 0.45
+    },
+    "kimi-k2.7-code": {
+      "family": "kimi",
+      "baseScore": 79.0,
+      "domains": { "coding": 83.0, "reasoning": 78.0, "architecture": 77.0, "debug": 82.0, "quick": 85.0, "writing": 76.0 },
+      "contextWindow": 256000,
+      "capabilities": ["tools", "prompt_cache"],
+      "relativeCost": 0.4
+    },
+    "qwen3.7-max": {
+      "family": "qwen",
+      "baseScore": 85.0,
+      "domains": { "coding": 86.0, "reasoning": 86.0, "architecture": 84.0, "debug": 85.0, "quick": 83.0, "writing": 86.0 },
+      "contextWindow": 256000,
+      "capabilities": ["tools", "vision"],
+      "relativeCost": 0.8
+    },
+    "qwen3.7-plus": {
+      "family": "qwen",
+      "baseScore": 79.0,
+      "domains": { "coding": 80.0, "reasoning": 79.0, "architecture": 77.0, "debug": 79.0, "quick": 87.0, "writing": 81.0 },
+      "contextWindow": 256000,
+      "capabilities": ["tools", "vision"],
+      "relativeCost": 0.4
+    },
+    "qwen3.6-flash": {
+      "family": "qwen",
+      "baseScore": 68.0,
+      "domains": { "coding": 69.0, "reasoning": 66.0, "architecture": 63.0, "debug": 68.0, "quick": 91.0, "writing": 71.0 },
+      "contextWindow": 128000,
+      "capabilities": ["tools"],
+      "relativeCost": 0.15
+    },
+    "minimax-m3": {
+      "family": "minimax",
+      "baseScore": 81.0,
+      "domains": { "coding": 82.0, "reasoning": 80.0, "architecture": 79.0, "debug": 81.0, "quick": 85.0, "writing": 83.0 },
+      "contextWindow": 256000,
+      "capabilities": ["tools"],
+      "relativeCost": 0.5
+    },
+    "minimax-m3.1-flash": {
+      "family": "minimax",
+      "baseScore": 70.0,
+      "domains": { "coding": 71.0, "reasoning": 68.0, "architecture": 65.0, "debug": 70.0, "quick": 91.0, "writing": 73.0 },
+      "contextWindow": 256000,
+      "capabilities": ["tools"],
+      "relativeCost": 0.2
+    },
+    "grok-4": {
+      "family": "grok",
+      "baseScore": 88.0,
+      "domains": { "coding": 88.0, "reasoning": 89.0, "architecture": 87.0, "debug": 88.0, "quick": 84.0, "writing": 87.0 },
+      "contextWindow": 256000,
+      "capabilities": ["tools", "vision"],
+      "relativeCost": 2.2
+    },
+    "gpt-oss-120b": {
+      "family": "gpt-oss",
+      "baseScore": 75.0,
+      "domains": { "coding": 76.0, "reasoning": 76.0, "architecture": 73.0, "debug": 75.0, "quick": 84.0, "writing": 75.0 },
+      "contextWindow": 128000,
+      "capabilities": ["tools"],
+      "relativeCost": 0.35
+    }
+  }
+}

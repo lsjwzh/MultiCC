@@ -37,6 +37,7 @@ pub mod event_routes;
 pub mod express;
 pub mod external_workspaces;
 pub mod file_transfer;
+pub mod global_auto_provider;
 mod host_battery;
 pub mod host_ops_routes;
 mod host_power;
@@ -159,6 +160,17 @@ pub enum Route {
     PresetsOptions,
     PresetsMerge,
     PresetsMergeOptions,
+    IntelligenceCatalogGet,
+    IntelligenceCatalogOptions,
+    IntelligenceCatalogRefreshPost,
+    IntelligenceCatalogRefreshOptions,
+    IntelligenceCatalogOverridesPut,
+    IntelligenceCatalogOverridesOptions,
+    GlobalAutoProviderGet,
+    GlobalAutoProviderPut,
+    GlobalAutoProviderOptions,
+    GlobalAutoProviderPreviewPost,
+    GlobalAutoProviderPreviewOptions,
     DownloadTicket,
     DownloadTicketOptions,
     Download,
@@ -643,6 +655,23 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
         ("run-config/presets", "OPTIONS") => Some(Route::PresetsOptions),
         ("run-config/presets/merge", "POST") => Some(Route::PresetsMerge),
         ("run-config/presets/merge", "OPTIONS") => Some(Route::PresetsMergeOptions),
+        ("intelligence-catalog", "GET" | "HEAD") => Some(Route::IntelligenceCatalogGet),
+        ("intelligence-catalog", "OPTIONS") => Some(Route::IntelligenceCatalogOptions),
+        ("intelligence-catalog/refresh", "POST") => Some(Route::IntelligenceCatalogRefreshPost),
+        ("intelligence-catalog/refresh", "OPTIONS") => {
+            Some(Route::IntelligenceCatalogRefreshOptions)
+        }
+        ("intelligence-catalog/overrides", "PUT") => Some(Route::IntelligenceCatalogOverridesPut),
+        ("intelligence-catalog/overrides", "OPTIONS") => {
+            Some(Route::IntelligenceCatalogOverridesOptions)
+        }
+        ("global-auto-provider", "GET" | "HEAD") => Some(Route::GlobalAutoProviderGet),
+        ("global-auto-provider", "PUT") => Some(Route::GlobalAutoProviderPut),
+        ("global-auto-provider", "OPTIONS") => Some(Route::GlobalAutoProviderOptions),
+        ("global-auto-provider/preview", "POST") => Some(Route::GlobalAutoProviderPreviewPost),
+        ("global-auto-provider/preview", "OPTIONS") => {
+            Some(Route::GlobalAutoProviderPreviewOptions)
+        }
         ("auth/download-ticket", "POST") => Some(Route::DownloadTicket),
         ("auth/download-ticket", "OPTIONS") => Some(Route::DownloadTicketOptions),
         ("download", "GET" | "HEAD") => Some(Route::Download),
@@ -1371,6 +1400,11 @@ pub async fn handle(
         Route::SecretsDelete => return secrets_vault::remove(&app, &ctx, host).await,
         Route::SecretsReveal => return secrets_vault::reveal(&app, &ctx, host).await,
         Route::PresetsOptions | Route::QuotaGuardOptions => return options(&ctx, "GET,HEAD,PUT"),
+        Route::IntelligenceCatalogOptions => return options(&ctx, "GET,HEAD"),
+        Route::IntelligenceCatalogRefreshOptions => return options(&ctx, "POST"),
+        Route::IntelligenceCatalogOverridesOptions => return options(&ctx, "PUT"),
+        Route::GlobalAutoProviderOptions => return options(&ctx, "GET,HEAD,PUT"),
+        Route::GlobalAutoProviderPreviewOptions => return options(&ctx, "POST"),
         Route::PresetsMergeOptions | Route::DownloadTicketOptions => return options(&ctx, "POST"),
         Route::SubagentDefaultsOptions => return options(&ctx, "GET,HEAD"),
         Route::SubagentDefaultsSyncOptions => return options(&ctx, "POST"),
@@ -1512,6 +1546,20 @@ pub async fn handle(
             return account_subscription::get(&app, "claude", &ctx).await
         }
         Route::CodexSubscriptionGet => return account_subscription::get(&app, "codex", &ctx).await,
+        Route::IntelligenceCatalogGet => {
+            let full = ctx.original_url.contains("models=1") || ctx.original_url.contains("full=1");
+            let payload = crate::intelligence_catalog_update::status_payload(full);
+            return express::json(&ctx, 200, &payload, &[]);
+        }
+        Route::IntelligenceCatalogRefreshPost => {
+            let (status, payload) = crate::intelligence_catalog_update::refresh_now(&app).await;
+            return express::json(&ctx, status, &payload, &[]);
+        }
+        Route::IntelligenceCatalogOverridesPut => {
+            let (status, payload) =
+                crate::intelligence_catalog_update::save_overrides_request(&app, &body);
+            return express::json(&ctx, status, &payload, &[]);
+        }
         _ => {}
     }
     let worker = Arc::clone(&app);
@@ -1561,6 +1609,9 @@ pub async fn handle(
             Route::PresetsGet => run_config_presets::get(root),
             Route::PresetsPut => run_config_presets::put(root, &body),
             Route::PresetsMerge => run_config_presets::merge(root, &body),
+            Route::GlobalAutoProviderGet => global_auto_provider::get(root),
+            Route::GlobalAutoProviderPut => global_auto_provider::put(root, &body),
+            Route::GlobalAutoProviderPreviewPost => global_auto_provider::preview(root, &body),
             Route::UploadStats => uploads::stats(),
             Route::UploadCleanup => uploads::cleanup(),
             _ => unreachable!("answered above"),

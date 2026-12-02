@@ -144,14 +144,19 @@ impl Candidate {
         } else {
             trimmed(object.get("effort"))
         })
-        .filter(|level| match cli.as_deref() {
-            Some(lane) => {
-                crate::cli_capability::supports_effort(lane, model.as_deref().unwrap_or(""), level)
-            }
-            None => crate::cli_capability::effort_catalog()
-                .efforts
-                .values()
-                .any(|spec| spec.levels.contains(level)),
+        .filter(|level| {
+            level == "auto"
+                || match cli.as_deref() {
+                    Some(lane) => crate::cli_capability::supports_effort(
+                        lane,
+                        model.as_deref().unwrap_or(""),
+                        level,
+                    ),
+                    None => crate::cli_capability::effort_catalog()
+                        .efforts
+                        .values()
+                        .any(|spec| spec.levels.contains(level)),
+                }
         });
         Some(Candidate {
             effort,
@@ -201,6 +206,9 @@ struct Preset {
     protocol: String,
     pick: String,
     tiering: String,
+    smart_preference: String,
+    allow_auto_effort: bool,
+    prefer_max_quota: bool,
     max_attempts: i64,
     sticky: bool,
     recent: bool,
@@ -232,6 +240,7 @@ impl Preset {
 
         let pick = match object.get("pick").and_then(Value::as_str).map(str::trim) {
             Some("order") => "order".to_owned(),
+            Some("smart") => "smart".to_owned(),
             Some("difficulty") => "difficulty".to_owned(),
             _ => {
                 let has_tier = candidates.iter().any(|candidate| candidate.tier.is_some());
@@ -244,8 +253,26 @@ impl Preset {
         };
         let tiering = match object.get("tiering").and_then(Value::as_str).map(str::trim) {
             Some("manual") => "manual".to_owned(),
-            _ => "price".to_owned(),
+            Some("price") => "price".to_owned(),
+            _ => "intelligence".to_owned(),
         };
+        let smart_preference = match object
+            .get("smartPreference")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            Some("quality") => "quality".to_owned(),
+            Some("quota_saver") => "quota_saver".to_owned(),
+            _ => "balanced".to_owned(),
+        };
+        let allow_auto_effort = object
+            .get("allowAutoEffort")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let prefer_max_quota = object
+            .get("preferMaxQuota")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         // A preset's attempt budget is its candidate count: the runtime keeps
         // switching until every enabled line has failed, so a stored 2..4 (or
         // any other legacy value) is ignored instead of being preserved.
@@ -285,6 +312,9 @@ impl Preset {
             protocol,
             pick,
             tiering,
+            smart_preference,
+            allow_auto_effort,
+            prefer_max_quota,
             max_attempts,
             sticky,
             recent,
@@ -301,6 +331,18 @@ impl Preset {
         object.insert("protocol".into(), Value::String(self.protocol.clone()));
         object.insert("pick".into(), Value::String(self.pick.clone()));
         object.insert("tiering".into(), Value::String(self.tiering.clone()));
+        if self.smart_preference != "balanced" {
+            object.insert(
+                "smartPreference".into(),
+                Value::String(self.smart_preference.clone()),
+            );
+        }
+        if !self.allow_auto_effort {
+            object.insert("allowAutoEffort".into(), Value::Bool(false));
+        }
+        if !self.prefer_max_quota {
+            object.insert("preferMaxQuota".into(), Value::Bool(false));
+        }
         object.insert("maxAttempts".into(), json!(self.max_attempts));
         object.insert("sticky".into(), Value::Bool(self.sticky));
         object.insert("recent".into(), Value::Bool(self.recent));
@@ -609,7 +651,7 @@ mod tests {
         assert_eq!(preset["savedAt"], 1720000000000i64);
         assert_eq!(preset["sticky"], true);
         assert_eq!(preset["recent"], false);
-        assert_eq!(preset["tiering"], "price");
+        assert_eq!(preset["tiering"], "intelligence");
         // p-b carries a valid tier, so the missing pick becomes difficulty.
         assert_eq!(preset["pick"], "difficulty");
         // The candidate count is the attempt budget, so the stored 99 is ignored.
@@ -642,8 +684,21 @@ mod tests {
         }]}));
         assert_eq!(plain["presets"][0]["pick"], "order");
         assert_eq!(plain["presets"][0]["maxAttempts"], 2);
-        assert_eq!(plain["presets"][0]["tiering"], "price");
+        assert_eq!(plain["presets"][0]["tiering"], "intelligence");
         assert_eq!(plain["presets"][0]["savedAt"], 0);
+
+        let smart = norm(json!({ "presets": [{
+            "id": "smart-1", "name": "Smart", "protocol": "anthropic",
+            "pick": "smart", "smartPreference": "quota_saver", "allowAutoEffort": true,
+            "candidates": [
+                { "providerId": "p1", "cli": "claude", "model": "claude-opus-4-6", "effort": "auto" },
+                { "providerId": "p2", "cli": "codex", "model": "gpt-5.4", "effort": "auto" },
+            ],
+        }]}));
+        assert_eq!(smart["presets"][0]["pick"], "smart");
+        assert_eq!(smart["presets"][0]["tiering"], "intelligence");
+        assert_eq!(smart["presets"][0]["smartPreference"], "quota_saver");
+        assert_eq!(smart["presets"][0]["candidates"][0]["effort"], "auto");
     }
 
     // c) 先按 id 去重，再对具名条目按 name 去重；recent 不参与名字去重。

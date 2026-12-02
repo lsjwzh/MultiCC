@@ -1,0 +1,269 @@
+//! `/api/global-auto-provider` 与 `/api/global-auto-provider/preview`。
+//!
+//! 持久化在 `<data_root>/provider-defaults.json` 的 `globalAuto` 键下，保留原有
+//! `claude` / `codex` / `subagent` 字段不变；试算接口直接复用 Rust
+//! `global_auto_provider::build_selection` 与 `smart_routing::select_best`，
+//! 让用户在设置页即可实时验证智能选型结果。
+use std::path::Path;
+
+use multicc_core::{
+    auth_runtime,
+    global_auto_provider::{self, GlobalAutoConfig},
+    js,
+    provider_defaults_store::ProviderDefaultsStore,
+    provider_limit_store, provider_store,
+    smart_routing::{self, SmartCandidateInput, SmartPreference, SmartSelectRequest, TaskEvalInput},
+};
+use serde_json::{json, Value};
+
+use crate::intelligence_catalog_update;
+
+const DEFAULTS_FILE: &str = "provider-defaults.json";
+const PROVIDERS_FILE: &str = "providers.json";
+const PRESETS_FILE: &str = "run-config-presets.json";
+const LIMITS_FILE: &str = "provider-limit-cache.db";
+
+fn read_config(data_root: &Path) -> GlobalAutoConfig {
+    let store = ProviderDefaultsStore::open(data_root.join(DEFAULTS_FILE));
+    let snap = js::to_serde(&store.snapshot());
+    snap.get("globalAuto")
+        .and_then(|v| global_auto_provider::normalize(v).ok())
+        .unwrap_or_default()
+}
+
+fn read_providers(data_root: &Path) -> Vec<Value> {
+    match provider_store::read(&data_root.join(PROVIDERS_FILE)) {
+        Ok(Some(v)) => v
+            .as_array()
+            .or_else(|| v.get("providers").and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn read_presets(data_root: &Path) -> Vec<Value> {
+    let Ok(bytes) = std::fs::read(data_root.join(PRESETS_FILE)) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("presets").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
+}
+
+fn read_limit_entries(data_root: &Path) -> Value {
+    let file = data_root.join(LIMITS_FILE);
+    if !file.exists() {
+        return Value::Null;
+    }
+    provider_limit_store::Store::open_existing(&file)
+        .ok()
+        .and_then(|s| s.snapshot().ok())
+        .map(|v| js::to_serde(&v))
+        .unwrap_or(Value::Null)
+}
+
+/// `GET /api/global-auto-provider`
+pub fn get(data_root: &Path) -> (u16, Value) {
+    let config = read_config(data_root);
+    let providers = read_providers(data_root);
+    let presets = read_presets(data_root);
+    let active_selection = global_auto_provider::build_selection(&config, &providers, &presets, "claude");
+    let effective_candidates = active_selection
+        .as_ref()
+        .and_then(|s| s["candidates"].as_array())
+        .map(Vec::len)
+        .unwrap_or(0);
+    (
+        200,
+        json!({
+            "ok": true,
+            "config": config,
+            "effectiveCandidates": effective_candidates,
+            "intelligenceCatalog": intelligence_catalog_update::status_payload(false),
+        }),
+    )
+}
+
+/// `PUT /api/global-auto-provider`
+pub fn put(data_root: &Path, body: &Value) -> (u16, Value) {
+    let source = body.get("config").unwrap_or(body);
+    let normalized = match global_auto_provider::normalize(source) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            return (
+                400,
+                json!({
+                    "ok": false,
+                    "error": error,
+                    "code": "invalid_global_auto_provider"
+                }),
+            );
+        }
+    };
+    let mut store = ProviderDefaultsStore::open(data_root.join(DEFAULTS_FILE));
+    let mut next = js::to_serde(&store.snapshot());
+    if !next.is_object() {
+        next = json!({ "claude": null, "codex": null });
+    }
+    let serialized = serde_json::to_value(&normalized).unwrap_or(Value::Null);
+    if let Some(obj) = next.as_object_mut() {
+        obj.insert("globalAuto".to_string(), serialized);
+    }
+    if let Err(code) = store.commit(js::from_serde(&next)) {
+        return (
+            500,
+            json!({
+                "ok": false,
+                "error": "全局自动 Provider 配置保存失败",
+                "code": code
+            }),
+        );
+    }
+    get(data_root)
+}
+
+/// `POST /api/global-auto-provider/preview`
+pub fn preview(data_root: &Path, body: &Value) -> (u16, Value) {
+    let text = body
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("帮我重构核心路由状态机并分析全部并发边界 case");
+    let home_cli = body
+        .get("cli")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("claude");
+    let config = match body.get("config") {
+        Some(raw) if raw.is_object() => match global_auto_provider::normalize(raw) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                return (
+                    400,
+                    json!({
+                        "ok": false,
+                        "error": error,
+                        "code": "invalid_global_auto_provider"
+                    }),
+                )
+            }
+        },
+        _ => read_config(data_root),
+    };
+    let mut preview_cfg = config.clone();
+    preview_cfg.enabled = true;
+    let providers = read_providers(data_root);
+    let presets = read_presets(data_root);
+    let Some(selection) =
+        global_auto_provider::build_selection(&preview_cfg, &providers, &presets, home_cli)
+    else {
+        return (
+            200,
+            json!({
+                "ok": true,
+                "demand": smart_routing::evaluate_task(&TaskEvalInput {
+                    text: text.to_string(),
+                    ..Default::default()
+                }),
+                "chosen": null,
+                "alternatives": [],
+                "reasonSummary": "当前范围内可用线路不足 2 条，无法组成自动切换池（请先配置至少 2 条线路或放宽信任域/CLI 限制）",
+            }),
+        );
+    };
+
+    let limit_snapshot = read_limit_entries(data_root);
+    let entries_map = limit_snapshot.get("entries").and_then(Value::as_object);
+    let now = auth_runtime::now_ms() as f64;
+    let candidates: Vec<SmartCandidateInput> = selection["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(idx, row)| {
+            let pid = row["providerId"].as_str().unwrap_or("").to_string();
+            let cli = row["cli"].as_str().unwrap_or(home_cli).to_string();
+            let meta = providers
+                .iter()
+                .find(|p| p["id"].as_str() == Some(pid.as_str()));
+            let app_type = meta
+                .and_then(|p| p["appType"].as_str())
+                .unwrap_or(if cli.starts_with("codex") { "codex" } else { "claude" });
+            let limit_entry = entries_map
+                .and_then(|m| m.get(&format!("{app_type}:{pid}")))
+                .cloned();
+            let model_options: Vec<String> = meta
+                .and_then(|p| p["modelOptions"].as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            SmartCandidateInput {
+                index: idx,
+                cli,
+                provider_id: pid.clone(),
+                provider_name: meta
+                    .and_then(|p| p["name"].as_str())
+                    .map(str::to_string)
+                    .unwrap_or(pid),
+                enabled: true,
+                model: row["model"]
+                    .as_str()
+                    .or_else(|| meta.and_then(|p| p["model"].as_str()))
+                    .map(str::to_string),
+                model_options,
+                auto_model: row["autoModel"] == true,
+                effort: row["effort"].as_str().map(str::to_string),
+                priority: row["priority"].as_i64().unwrap_or(idx as i64 + 1),
+                is_official: meta.is_some_and(|p| p["isOfficial"] == true),
+                cli_available: true,
+                limit_entry,
+                guard_blocked_reason: None,
+                in_flight_turns: 0,
+                claude_workflow: None,
+            }
+        })
+        .collect();
+
+    let result = smart_routing::select_best(&SmartSelectRequest {
+        home_cli: home_cli.to_string(),
+        now_ms: now,
+        stale_after_ms: 5.0 * 60_000.0,
+        task: TaskEvalInput {
+            text: text.to_string(),
+            ..Default::default()
+        },
+        candidates,
+        attempted_provider_ids: vec![],
+        sticky_cli: None,
+        sticky_provider_id: None,
+        sticky: preview_cfg.smart.sticky,
+        prefer_max_quota: preview_cfg.smart.prefer_max_quota,
+        allow_auto_effort: preview_cfg.smart.allow_auto_effort,
+        allow_cross_cli: preview_cfg.allow_cross_cli,
+        allow_cross_trust: preview_cfg.allow_cross_trust,
+        background_active: false,
+        preference: SmartPreference::parse(Some(&preview_cfg.smart.preference)),
+        sticky_hysteresis: smart_routing::DEFAULT_STICKY_HYSTERESIS,
+        cross_cli_penalty: smart_routing::DEFAULT_CROSS_CLI_PENALTY,
+    });
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "demand": result.demand,
+            "chosen": result.chosen,
+            "alternatives": result.alternatives,
+            "skipped": result.skipped,
+            "reasonSummary": result.reason_summary,
+        }),
+    )
+}

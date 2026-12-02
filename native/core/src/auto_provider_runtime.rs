@@ -22,6 +22,9 @@ use serde_json::{json, Map, Value};
 
 use crate::auto_provider_policy::{choose_candidate, failover_safety};
 use crate::js::serde::{js_string, js_to_number, truthy, truthy_opt};
+use crate::smart_routing::{
+    self, ExternalVerdict, SmartCandidateInput, SmartPreference, SmartSelectRequest, TaskEvalInput,
+};
 
 /// Failure reasons that forbid switching the physical route inside the current
 /// logical turn (the replay fence is already closed).
@@ -151,6 +154,238 @@ fn cli_switch(selection: &Value) -> Option<String> {
 
 fn routing_configured(selection: &Value) -> bool {
     truthy_opt(field(Some(selection), "routing"))
+}
+
+fn is_smart_routing(selection: &Value) -> bool {
+    let Some(routing) = field(Some(selection), "routing").filter(|v| truthy(v)) else {
+        return false;
+    };
+    let provider = field(Some(routing), "provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let tiering = field(Some(routing), "tiering")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    provider == "smart" || tiering == "intelligence"
+}
+
+fn smart_preference_of(selection: &Value) -> SmartPreference {
+    let pref = field(Some(selection), "routing")
+        .and_then(|r| field(Some(r), "preference"))
+        .and_then(Value::as_str);
+    SmartPreference::parse(pref)
+}
+
+fn smart_allow_auto_effort(selection: &Value) -> bool {
+    field(Some(selection), "routing")
+        .and_then(|r| field(Some(r), "allowAutoEffort"))
+        != Some(&Value::Bool(false))
+}
+
+fn extract_model_options(candidate: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let sources = [
+        field(Some(candidate), "modelOptions"),
+        field(Some(candidate), "provider").and_then(|p| field(Some(p), "modelOptions")),
+    ];
+    for src in sources.into_iter().flatten() {
+        if let Some(items) = src.as_array() {
+            for item in items {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let owned = s.to_string();
+                    if !out.contains(&owned) {
+                        out.push(owned);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_smart(
+    candidates: &[Value],
+    home_cli: &str,
+    selection: &Value,
+    prompt_text: &str,
+    now_ms: f64,
+    routing_decision: &Value,
+    attempted: &[Value],
+    sticky_provider_id: Option<&str>,
+    allow_cross_cli: bool,
+    background_active: bool,
+    previous_failed: bool,
+) -> (Option<Value>, Value, Value) {
+    let attempted_ids: Vec<String> = attempted
+        .iter()
+        .filter(|v| truthy(v))
+        .map(js_string)
+        .collect();
+    let external = if field(Some(routing_decision), "source").and_then(Value::as_str) == Some("jev")
+    {
+        Some(ExternalVerdict {
+            ok: true,
+            tier_index: field(Some(routing_decision), "tierIndex")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            tier_count: field(Some(routing_decision), "tierCount")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            complexity_score: field(Some(routing_decision), "complexityScore")
+                .and_then(Value::as_f64),
+            confidence: field(Some(routing_decision), "confidence").and_then(Value::as_f64),
+        })
+    } else {
+        None
+    };
+
+    let inputs: Vec<SmartCandidateInput> = candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let cli = lane_of(c, home_cli);
+            let provider_id = field(Some(c), "providerId")
+                .map(js_string)
+                .unwrap_or_default();
+            let provider_name = field(Some(c), "providerName")
+                .filter(|v| truthy(v))
+                .map(js_string)
+                .unwrap_or_else(|| provider_id.clone());
+            let enabled = field(Some(c), "enabled") != Some(&Value::Bool(false));
+            let model = field(Some(c), "model")
+                .filter(|v| truthy(v))
+                .map(js_string);
+            let effort = field(Some(c), "effort")
+                .filter(|v| truthy(v))
+                .map(js_string);
+            let auto_model = truthy_opt(field(Some(c), "autoModel"));
+            let priority = field(Some(c), "priority")
+                .and_then(Value::as_i64)
+                .unwrap_or((idx as i64) + 1);
+            let is_official = field(Some(c), "trustDomain")
+                .and_then(Value::as_str)
+                .is_some_and(|d| d == "official");
+            let guard_blocked_reason = if is_exhausted(c) {
+                Some(
+                    field(Some(c), "limitReason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("exhausted")
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            // 若调用方未提供完整 limitEntry，从已归一化的 usedPercent 合成简易快照
+            let limit_entry = field(Some(c), "limitEntry")
+                .filter(|v| truthy(v))
+                .cloned()
+                .or_else(|| {
+                    field(Some(c), "usedPercent").and_then(Value::as_f64).map(|u| {
+                        json!({
+                            "fetchedAt": now_ms,
+                            "status": "ok",
+                            "summary": { "usedPercentage": u }
+                        })
+                    })
+                });
+            SmartCandidateInput {
+                index: idx,
+                cli,
+                provider_id,
+                provider_name,
+                enabled,
+                model,
+                model_options: extract_model_options(c),
+                auto_model,
+                effort,
+                priority,
+                is_official,
+                cli_available: true,
+                limit_entry,
+                guard_blocked_reason,
+                in_flight_turns: 0,
+                claude_workflow: field(Some(c), "claudeWorkflow").and_then(Value::as_bool),
+            }
+        })
+        .collect();
+
+    let req = SmartSelectRequest {
+        home_cli: home_cli.to_string(),
+        now_ms,
+        stale_after_ms: 5.0 * 60_000.0,
+        task: TaskEvalInput {
+            text: prompt_text.to_string(),
+            previous_failed,
+            external_verdict: external,
+            ..Default::default()
+        },
+        candidates: inputs,
+        attempted_provider_ids: attempted_ids,
+        sticky_cli: Some(home_cli.to_string()),
+        sticky_provider_id: sticky_provider_id.map(str::to_string),
+        sticky: sticky_enabled(selection),
+        prefer_max_quota: prefers_max_quota(selection),
+        allow_auto_effort: smart_allow_auto_effort(selection),
+        allow_cross_cli,
+        allow_cross_trust: truthy_opt(field(Some(selection), "allowCrossTrust")),
+        background_active,
+        preference: smart_preference_of(selection),
+        sticky_hysteresis: smart_routing::DEFAULT_STICKY_HYSTERESIS,
+        cross_cli_penalty: smart_routing::DEFAULT_CROSS_CLI_PENALTY,
+    };
+
+    let result = smart_routing::select_best(&req);
+    let skipped = Value::Array(
+        result
+            .skipped
+            .iter()
+            .map(|row| {
+                record(vec![
+                    ("providerId", Value::String(row.provider_id.clone())),
+                    ("reason", Value::String(row.reason.clone())),
+                ])
+            })
+            .collect(),
+    );
+
+    let routing_summary = json!({
+        "source": "smart",
+        "tier": result.demand.tier.as_str(),
+        "tierLabel": result.demand.tier.zh_label(),
+        "complexity": result.demand.complexity,
+        "requiredScore": result.demand.required_score,
+        "domain": result.demand.domain,
+        "escalated": result.demand.escalated_by_retry,
+        "confidence": result.demand.confidence,
+        "reasonSummary": result.reason_summary,
+        "effectiveIntelligence": result.chosen.as_ref().map(|p| p.effective_intelligence),
+        "chosenEffort": result.chosen.as_ref().and_then(|p| p.effort.clone()),
+        "quotaPressure": result.chosen.as_ref().map(|p| p.quota_pressure),
+    });
+
+    let picked = result.chosen.and_then(|pick| {
+        let mut base = candidates.get(pick.candidate_index)?.clone();
+        if let Some(obj) = base.as_object_mut() {
+            if let Some(model) = pick.model {
+                obj.insert("model".to_string(), Value::String(model));
+            }
+            if let Some(effort) = pick.effort {
+                obj.insert("effort".to_string(), Value::String(effort));
+            }
+            obj.insert(
+                "effectiveIntelligence".to_string(),
+                json!(pick.effective_intelligence),
+            );
+            obj.insert(
+                "smartReason".to_string(),
+                Value::String(result.reason_summary.clone()),
+            );
+        }
+        Some(base)
+    });
+
+    (picked, skipped, routing_summary)
 }
 
 /// The CLI a lane runs: `claude-exp` is the Claude CLI behind another adapter,
@@ -333,6 +568,9 @@ struct Turn {
     ladder: Value,
     by_price: bool,
     price_tiered: bool,
+    smart_mode: bool,
+    prompt_text: String,
+    now_ms: f64,
     attempted: Vec<Value>,
     pending: Option<Value>,
     current: Option<Value>,
@@ -744,13 +982,79 @@ impl Runtime {
                 }
             }
         }
-        let picked = match cli_switch(&selection).as_deref() {
-            Some("routing") => choose_list(reachable.clone()),
-            _ => {
-                if choose_list(lane_list(&|lane| lane == cli)).is_some() {
+        let smart_mode = is_smart_routing(&selection);
+        let prompt_text = field(Some(request), "promptText")
+            .or_else(|| field(Some(request), "text"))
+            .filter(|v| truthy(v))
+            .map(js_string)
+            .unwrap_or_default();
+        let now_ms = field(Some(request), "now")
+            .map(js_to_number)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .unwrap_or_else(|| crate::auth_runtime::now_ms() as f64);
+        let mut decision_for_plan = decision.clone();
+        let picked = if smart_mode {
+            let allow_cross = cli_switch(&selection).as_deref() == Some("routing");
+            if allow_cross {
+                let (picked, _, smart_decision) = choose_smart(
+                    &reachable,
+                    &cli,
+                    &selection,
+                    &prompt_text,
+                    now_ms,
+                    &decision,
+                    &[],
+                    sticky.as_str(),
+                    true,
+                    false,
+                    false,
+                );
+                decision_for_plan = smart_decision;
+                picked
+            } else {
+                let home_list = lane_list(&|lane| lane == cli);
+                let (home_pick, _, _) = choose_smart(
+                    &home_list,
+                    &cli,
+                    &selection,
+                    &prompt_text,
+                    now_ms,
+                    &decision,
+                    &[],
+                    sticky.as_str(),
+                    false,
+                    false,
+                    false,
+                );
+                if home_pick.is_some() {
                     return envelope(Value::Null, Vec::new());
                 }
-                choose_list(lane_list(&|lane| lane != cli))
+                let other_list = lane_list(&|lane| lane != cli);
+                let (other_pick, _, smart_decision) = choose_smart(
+                    &other_list,
+                    &cli,
+                    &selection,
+                    &prompt_text,
+                    now_ms,
+                    &decision,
+                    &[],
+                    None,
+                    true,
+                    false,
+                    false,
+                );
+                decision_for_plan = smart_decision;
+                other_pick
+            }
+        } else {
+            match cli_switch(&selection).as_deref() {
+                Some("routing") => choose_list(reachable.clone()),
+                _ => {
+                    if choose_list(lane_list(&|lane| lane == cli)).is_some() {
+                        return envelope(Value::Null, Vec::new());
+                    }
+                    choose_list(lane_list(&|lane| lane != cli))
+                }
             }
         };
         let Some(picked) = picked else {
@@ -760,7 +1064,11 @@ impl Runtime {
             return envelope(Value::Null, Vec::new());
         }
         let reason_code = if cli_switch(&selection).as_deref() == Some("routing") {
-            "auto_cli_routing"
+            if smart_mode {
+                "auto_cli_smart_routing"
+            } else {
+                "auto_cli_routing"
+            }
         } else {
             "auto_cli_failover"
         };
@@ -770,7 +1078,7 @@ impl Runtime {
             &cli,
             &picked,
             reason_code,
-            &decision,
+            &decision_for_plan,
             price_tiered,
             &mut effects,
         );
@@ -799,6 +1107,7 @@ impl Runtime {
             ("providerId", provider_id_of(picked)),
             ("providerName", or_null(field(Some(picked), "providerName"))),
             ("model", or_null(field(Some(picked), "model"))),
+            ("effort", or_null(field(Some(picked), "effort"))),
             ("reasonCode", text(reason_code)),
             ("planned", Value::Bool(true)),
         ]);
@@ -960,6 +1269,16 @@ impl Runtime {
         let price_tiered = field(Some(request), "priceTiered")
             .map(truthy)
             .unwrap_or(false);
+        let smart_mode = is_smart_routing(&selection);
+        let prompt_text = field(Some(request), "promptText")
+            .or_else(|| field(Some(request), "text"))
+            .filter(|v| truthy(v))
+            .map(js_string)
+            .unwrap_or_default();
+        let now_ms = field(Some(request), "now")
+            .map(js_to_number)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .unwrap_or_else(|| crate::auth_runtime::now_ms() as f64);
         let (candidates, other_lanes): (Vec<Value>, Vec<Value>) = pool
             .into_iter()
             .partition(|candidate| lane_of(candidate, &cli) == cli);
@@ -1004,6 +1323,9 @@ impl Runtime {
             ladder,
             by_price,
             price_tiered,
+            smart_mode,
+            prompt_text,
+            now_ms,
             attempted,
             pending,
             current: None,
@@ -1516,17 +1838,35 @@ impl Runtime {
                 ("model", or_null(field(Some(pending), "model"))),
             ])
         });
-        let knobs = Choose {
-            attempted: turn.attempted.clone(),
-            preferred_tier: turn.preferred_tier.clone(),
-            ladder: turn.ladder.clone(),
-            pinned,
-            sticky_provider_id: sticky,
-            prefer_cli: Value::Null,
-            by_price: turn.by_price,
-            by_quota: prefers_max_quota(&turn.selection),
+        let (picked, skipped) = if turn.smart_mode && turn.pending.is_none() {
+            let (picked, skipped, smart_decision) = choose_smart(
+                &turn.candidates,
+                &turn.cli,
+                &turn.selection,
+                &turn.prompt_text,
+                turn.now_ms,
+                &turn.routing,
+                &turn.attempted,
+                sticky.as_str(),
+                false,
+                false,
+                turn.physical_attempt > 0,
+            );
+            turn.routing = smart_decision;
+            (picked, skipped)
+        } else {
+            let knobs = Choose {
+                attempted: turn.attempted.clone(),
+                preferred_tier: turn.preferred_tier.clone(),
+                ladder: turn.ladder.clone(),
+                pinned,
+                sticky_provider_id: sticky,
+                prefer_cli: Value::Null,
+                by_price: turn.by_price,
+                by_quota: prefers_max_quota(&turn.selection),
+            };
+            choose(&turn.candidates, &knobs)
         };
-        let (picked, skipped) = choose(&turn.candidates, &knobs);
         let Some(picked) = picked else {
             turn.selection_failure_reason = Some("candidate_pool_exhausted".to_string());
             let current = turn.current.clone();
