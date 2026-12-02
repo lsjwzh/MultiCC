@@ -826,7 +826,7 @@ exit 0
         std::fs::create_dir_all(&host_home).unwrap();
         std::fs::create_dir_all(&client_ws).unwrap();
         std::fs::create_dir_all(&bin_dir).unwrap();
-        let fake_router_script = bin_dir.join("multicc-router-mcp.js");
+        let fake_router_script = bin_dir.join("router-override.js");
         std::fs::write(&fake_router_script, "// mock router mcp\n").unwrap();
 
         let created = multicc_core::agy_accounts::create_account_with_egress(

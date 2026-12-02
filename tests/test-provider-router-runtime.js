@@ -710,8 +710,16 @@ test('server is a thin runtime consumer and keeps CC-Switch import read-only', (
   assert.equal(/require\(['"]cli-provider-router['"]\)/.test(server), false);
   assert.match(server, /providerRouterRuntime\.mountProtocolProxies/);
   assert.match(server, /onShadowDiff: getNative\(\)\.createProviderShadowRecorder\(metrics, logger\)/);
-  assert.match(server, /onTransportRotate:\s*event\s*=>/);
-  assert.match(server, /multicc_provider_dispatcher_rotations_total/);
+  assert.match(server, /onTransportRotate: getNative\(\)\.hostProviderDispatcherRotation\(\{ metrics, logger \}\)/);
+  const { hostProviderDispatcherRotation } = require('../src/native/binding').getNative();
+  const events = [];
+  const rotate = hostProviderDispatcherRotation({
+    metrics: { inc: name => events.push(name) },
+    logger: { warn: (name, event) => events.push([name, event]) },
+  });
+  const rotation = { provider: 'provider-a' };
+  rotate(rotation);
+  assert.deepEqual(events, ['multicc_provider_dispatcher_rotations_total', ['provider_dispatcher_rotated', rotation]]);
   // Shutdown of the mounted Codex protocol proxy is owned by the Rust server
   // host (startup.rs closeCodex), reached through the codexProxyMounts port.
   const serverHost = fs.readFileSync(

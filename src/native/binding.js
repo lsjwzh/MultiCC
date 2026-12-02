@@ -27,17 +27,6 @@ let autoProviderPolicy;
 function getAutoProviderPolicy() { return autoProviderPolicy ??= getNative().autoProviderPolicyApi(getNative()); }
 let retryPolicy;
 function getRetryPolicy() { return retryPolicy ??= getNative().retryPolicyApi(module.exports.apiErrorPolicy.policyPorts); }
-function createTaskFactsRepository(store) {
-  const api = getNative().taskFactRepository({
-    store, equal: require('node:util').isDeepStrictEqual, increment: n => n + 1,
-  });
-  function recordEvaluation(id, { expectedVersion, evaluation, eventId }) {
-    return api.evaluate(id, expectedVersion, evaluation, eventId);
-  }
-  return Object.freeze({ appendFact: api.appendFact, createProposal: api.createProposal, recordEvaluation,
-    pendingEvents: api.pendingEvents, acknowledge: api.acknowledge, getProposal: api.getProposal, getFact: api.getFact });
-}
-
 let sessionNotices;
 function getSessionNotices() { return sessionNotices ??= getNative().sessionNoticesApi(getNative()); }
 let networkPolicy;
@@ -471,7 +460,7 @@ function orchestrationJsonPorts(factory, ports) {
   return jsonStorePorts.get(factory);
 }
 
-module.exports = { createTaskFactsRepository, getTurnProgress, getWriterGroup, getVendorLogin, getMonitorControl, getProcessCloser, getAutoProviderPricing, getAutoProviderPolicy, getRetryPolicy, getSessionNotices, getNetworkPolicy, getSessionDto, getApiContract, getPublicSafety, getTranscriptPruning, planClaudeExpiredRefresh, invokeNativeCommand, commandEnvelope, orchestrationJsonPorts, getTurnEventReplay, createCandidateStore, syncWorktreeOnWake, prepareCliSwitchRoute, synchronizeCodexProfileRoute,
+module.exports = { getTurnProgress, getWriterGroup, getVendorLogin, getMonitorControl, getProcessCloser, getAutoProviderPricing, getAutoProviderPolicy, getRetryPolicy, getSessionNotices, getNetworkPolicy, getSessionDto, getApiContract, getPublicSafety, getTranscriptPruning, planClaudeExpiredRefresh, invokeNativeCommand, commandEnvelope, orchestrationJsonPorts, getTurnEventReplay, createCandidateStore, syncWorktreeOnWake, prepareCliSwitchRoute, synchronizeCodexProfileRoute,
   getTurnState, quickCommitMessage, createFsDirectoryRepository, createNativeProviderStore, getHostPrompts, getTaskRelations, openCodeModelLimits, getMonitorAdmission, getNativeOpenCodeCatalog, voiceSpeech, getTaskStoreMigrationProgress, getEventPolicy, getQuotaBarView, providerLimitSnapshot, connectProviderLimitSync, getPushNotificationCopy, getTurnLedgerContract, rerankSearchHits, searchTokenizer, addonPath, gatewayPath, getNative, getSessionDeliveryApi, SESSION_DELIVERY_SYSTEM_PREFIX, assignHostProperty, pendingDesiredSession, findProviderReferences, record, status, runNative, nativeCode, deliveryClassForItem,
   installAuxHealthProvider, auxVerdictStaleness, fanOutAuxVerdictStaleness, taskStateSeed, taskStatePayload,
   artifactReference, getContextSelection, decodeRecoveryEvents, providerInvocation, createAutoProviderHandoff,
@@ -758,7 +747,7 @@ exposeHostApi('cliAdapters', () => {
     displayNameOf, supportsEffort, effortOf, classifyProviderError, errorFields, isZcodeSessionId,
     createCompletionTracker, createStepCompletionTracker, createProtocolCompletionTracker,
     createResultCompletionTracker, isMainResult, resultCompletion,
-    routerScript: path.join(__dirname, '../../scripts/multicc-router-mcp.js'),
+    routerScript: path.join(__dirname, 'detached-client-entry.js'),
     piExtensionPath: path.join(__dirname, '../cli-adapters/pi-router-extension.mjs'),
     appendTerminalArg: (cmd, flag, value) => cmd + ` ${flag} ${value}`,
   });
@@ -2674,12 +2663,20 @@ if (!migrationWorkerThread.isMainThread && migrationWorkerThread.workerData?.mul
   });
 }
 
+exposeHostApi('routerMcpTransport', () => getNative().routerMcpTransport({ process }));
 exposeHostApi('detachedClient', () => getNative().detachedClientApi({
   environment: () => process.env, fetch: (...args) => fetch(...args),
-  callBridge: (...args) => require('../../scripts/multicc-router-mcp').callBridge(...args),
+  callBridge: (...args) => module.exports.routerMcpTransport.callBridge(...args),
 }));
 exposeHostApi('tuiChatMirror', () => getNative().hostTuiChatPorts(hostBridgePorts()));
 exposeHostApi('chatTurnEngine', () => getNative().hostChatTurnEngine(hostBridgePorts()));
 exposeHostApi('iosUdid', () => getNative().iosUdidApi({
   ...getNative().hostIosUdidPorts(hostBridgePorts()), addon: getNative(),
 }));
+
+if (migrationWorkerThread.isMainThread && require.main === module) {
+  const { Readable, Writable } = require('node:stream');
+  void import('@agentclientprotocol/sdk').then(acp => getNative().runVoiceAcpAgent({
+    acp, process, Readable, Writable, createBridge: module.exports.voiceAcpBridge.createVoiceAcpBridge,
+  }));
+}

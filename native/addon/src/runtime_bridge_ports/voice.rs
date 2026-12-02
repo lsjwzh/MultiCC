@@ -77,10 +77,7 @@ pub(super) fn api<'a>(p: L<'a>, key: &str) -> Result<L<'a>> {
             getter(input, "voice", p, |p, _| b(p, c"voiceConfig"))?;
             getter(input, "asrLocal", p, |p, _| b(p, c"asrLocal"))?;
             getter(input, "runtimeEnv", p, |p, _| process(p)?.get(c"env"))?;
-            input.set(
-                c"acpAgentPath",
-                path(p, &["../voice/multicc-acp-agent.mjs"])?,
-            )?;
+            input.set(c"acpAgentPath", path(p, &["binding.js"])?)?;
             for (key, source, method) in [
                 (c"mountVoiceRoutes", c"voiceRoutes", c"mountVoiceRoutes"),
                 (
@@ -248,10 +245,7 @@ pub(super) fn api<'a>(p: L<'a>, key: &str) -> Result<L<'a>> {
                 c"isLocalRequest",
                 member(p, c"requestLocality", c"isLocalRequest")?,
             )?;
-            input.set(
-                c"acpAgentPath",
-                path(p, &["..", "voice", "multicc-acp-agent.mjs"])?,
-            )?;
+            input.set(c"acpAgentPath", path(p, &["binding.js"])?)?;
             c"voiceGatewayHostApi"
         }
         "voiceRuntimeHost" | "voiceSettingsHost" => {

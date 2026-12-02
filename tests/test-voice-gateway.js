@@ -194,7 +194,7 @@ function mountHost(overrides = {}) {
         return operation(records);
       },
     },
-    acpAgentPath: overrides.acpAgentPath || '/opt/multicc/multicc-acp-agent.mjs',
+    acpAgentPath: overrides.acpAgentPath || '/opt/multicc/src/native/binding.js',
     nodePath: overrides.nodePath || '/usr/bin/node',
     getBaseUrl: overrides.getBaseUrl || (() => 'http://127.0.0.1:3456'),
     runtime,
@@ -255,7 +255,7 @@ test('host list op returns gateway projections plus launch facts', async () => {
     gateways: [],
     launch: {
       command: '/usr/bin/node',
-      script: '/opt/multicc/multicc-acp-agent.mjs',
+      script: '/opt/multicc/src/native/binding.js',
       baseUrl: 'http://127.0.0.1:3456',
     },
   });
@@ -288,7 +288,7 @@ test('host inspect op returns the gateway or the failure code without leaking th
   assert.equal(res.body.record, undefined);
   assert.deepEqual(res.body.launch, {
     command: '/usr/bin/node',
-    script: '/opt/multicc/multicc-acp-agent.mjs',
+    script: '/opt/multicc/src/native/binding.js',
     baseUrl: 'http://127.0.0.1:3456',
   });
 
@@ -325,7 +325,7 @@ test('host ensure op mirrors the service outcome and reconciles with the parsed 
   assert.equal(res.body.gateway.id, voiceGatewayId('dir-1'));
   assert.deepEqual(res.body.launch, {
     command: '/usr/bin/node',
-    script: '/opt/multicc/multicc-acp-agent.mjs',
+    script: '/opt/multicc/src/native/binding.js',
     baseUrl: 'http://127.0.0.1:3456',
   });
   assert.deepEqual(harness.reconcileCalls, [['dir-1', { installIfNeeded: true }]]);
@@ -692,50 +692,56 @@ test('ACP bridge bounds per-process session mappings and releases capacity on cl
   await bridge.stop();
 });
 
-test('stdio ACP agent speaks the official v1 initialize contract', async () => {
+test('stdio ACP agent speaks the official v1 initialize contract', async t => {
   const { PROTOCOL_VERSION } = await import('@agentclientprotocol/sdk');
-  const script = path.join(__dirname, '..', 'src', 'voice', 'multicc-acp-agent.mjs');
-  const child = childProcess.spawn(process.execPath, [script, '--directory-id', 'dir-1'], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, MULTICC_BASE_URL: 'http://127.0.0.1:3000' },
-  });
-  const responsePromise = new Promise((resolve, reject) => {
-    let stdout = '';
-    let stderr = '';
-    const timer = setTimeout(() => reject(new Error(`ACP initialize timeout: ${stderr}`)), 5000);
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.stdout.on('data', chunk => {
-      stdout += chunk;
-      const newline = stdout.indexOf('\n');
-      if (newline < 0) return;
-      clearTimeout(timer);
-      resolve(JSON.parse(stdout.slice(0, newline)));
+  const script = require.resolve('../src/native/binding');
+  for (const mode of ['directory', 'global', 'unsupported protocol']) {
+    await t.test(mode, { timeout: 10000 }, async t => {
+      const args = mode === 'directory' ? ['--directory-id', 'dir-1'] : [];
+      const child = childProcess.spawn(process.execPath, [script, ...args], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, MULTICC_DIRECTORY_ID: '', MULTICC_BASE_URL: 'http://127.0.0.1:3000' },
+      });
+      t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+      const exited = new Promise(resolve => child.once('exit', resolve));
+      const pending = new Promise((resolve, reject) => {
+        let stdout = '';
+        let stderr = '';
+        child.stderr.on('data', chunk => { stderr += chunk; });
+        child.stdout.on('data', chunk => {
+          stdout += chunk;
+          const newline = stdout.indexOf('\n');
+          if (newline >= 0) resolve(JSON.parse(stdout.slice(0, newline)));
+        });
+        child.once('error', reject);
+        child.once('exit', code => {
+          if (!stdout.includes('\n')) reject(new Error(`ACP agent exited ${code}: ${stderr}`));
+        });
+      });
+      child.stdin.write(`${JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'initialize',
+        params: {
+          protocolVersion: mode === 'unsupported protocol' ? PROTOCOL_VERSION + 1 : PROTOCOL_VERSION,
+          clientCapabilities: {}, clientInfo: { name: 'test-client', version: '1.0.0' },
+        },
+      })}\n`);
+      const response = await pending;
+      assert.equal(response.id, 1);
+      if (mode === 'unsupported protocol') {
+        assert.ok(response.error);
+      } else {
+        assert.equal(response.result.protocolVersion, PROTOCOL_VERSION);
+        assert.deepEqual(response.result.agentCapabilities.sessionCapabilities, { resume: {}, close: {} });
+        assert.deepEqual(response.result._meta.multicc, {
+          ...(mode === 'directory' ? { directoryId: 'dir-1' } : { routing: 'voice-launch' }),
+          taskAuthority: 'multicc-task-board', qwenExternalMcp: 'ignored',
+        });
+      }
+      if (mode === 'directory') child.kill('SIGTERM');
+      else child.stdin.end();
+      assert.equal(await exited, 0);
     });
-    child.once('error', reject);
-    child.once('exit', code => {
-      if (code && !stdout.includes('\n')) reject(new Error(`ACP agent exited ${code}: ${stderr}`));
-    });
-  });
-  child.stdin.write(`${JSON.stringify({
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'initialize',
-    params: {
-      protocolVersion: PROTOCOL_VERSION,
-      clientCapabilities: {},
-      clientInfo: { name: 'test-client', version: '1.0.0' },
-    },
-  })}\n`);
-  const response = await responsePromise;
-  assert.equal(response.id, 1);
-  assert.equal(response.result.protocolVersion, PROTOCOL_VERSION);
-  assert.deepEqual(response.result.agentCapabilities.sessionCapabilities, {
-    resume: {},
-    close: {},
-  });
-  assert.equal(response.result._meta.multicc.taskAuthority, 'multicc-task-board');
-  child.kill('SIGTERM');
-  await new Promise(resolve => child.once('exit', resolve));
+  }
 });
 
 test('official ACP client completes a real stdio prompt through the Commander transport', async () => {
@@ -789,7 +795,7 @@ test('official ACP client completes a real stdio prompt through the Commander tr
     server.listen(0, '127.0.0.1', resolve);
   });
   const address = server.address();
-  const script = path.join(__dirname, '..', 'src', 'voice', 'multicc-acp-agent.mjs');
+  const script = require.resolve('../src/native/binding');
   const child = childProcess.spawn(process.execPath, [script, '--directory-id', 'dir-1'], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {

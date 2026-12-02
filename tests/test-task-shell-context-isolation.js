@@ -2,7 +2,7 @@
 
 // Task-shell semantic context isolation + on-demand supplementary context, driven
 // through the REAL production path: a fake Codex CLI acts as a minimal MCP client
-// that spawns the real scripts/multicc-router-mcp.js over stdio and issues a genuine
+// that spawns the packaged Router MCP entry over stdio and issues a genuine
 // tools/call get_task_context. The server therefore observes an actual tool call
 // reaching refillContext (not merely a prompt hint). No live model, user history or
 // production service is used or restarted; everything runs against a temp data dir.
@@ -35,7 +35,7 @@ const dataDir = assertTestDir(path.join(root, 'data'));
 const project = path.join(root, 'project');
 const project2 = path.join(root, 'project2');
 const fake = path.join(root, 'fake-codex.js');
-const mcpScript = path.join(__dirname, '..', 'scripts', 'multicc-router-mcp.js');
+const mcpScript = require.resolve('../src/native/detached-client-entry');
 const invocations = path.join(root, 'invocations.jsonl');
 const mcpCalls = path.join(root, 'mcp-calls.jsonl');
 const nativeDir = path.join(root, 'native');
