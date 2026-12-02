@@ -42,13 +42,10 @@ test('public REST session guard hides internal execution slots on base and neste
     ['slot-secret', { id: 'slot-secret', kind: 'chat', taskExecutionSlot: true }],
   ]);
   const app = express();
+  const { hostSessionNotFound, hostV1ErrorResponder } = getNative();
   mountPublicSessionAccessGuard(app, {
     records,
-    v1NotFound: (req, res) => res.status(404).json(createErrorDto({
-      ...requestContext(req, res),
-      message: 'session not found',
-      code: 'session_not_found',
-    })),
+    v1NotFound: hostSessionNotFound(hostV1ErrorResponder({ createErrorDto, requestContext })),
   });
   app.get('/api/sessions/:id', (req, res) => res.json({ reached: req.params.id }));
   app.get('/api/sessions/:id/restart', (req, res) => res.json({ reached: req.params.id }));

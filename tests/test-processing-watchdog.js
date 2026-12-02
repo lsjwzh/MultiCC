@@ -35,20 +35,23 @@ test('watchdog and housekeeping environment preserve empty defaults and JS numer
 });
 
 test('the host failure reporter preserves counters and caps logged labels', () => {
-  const { hostControlFailureReporter } = require('../src/native/binding').getNative();
+  const { hostControlFailurePorts } = require('../src/native/binding').getNative();
   const calls = [];
-  const report = hostControlFailureReporter({
+  const report = hostControlFailurePorts({
     metrics: { inc: name => calls.push(name) },
     logger: { error: (event, fields) => calls.push([event, fields]) },
   });
-  report('tunnel', 'x'.repeat(100), 'compensation_failed');
-  report('host_write', undefined, null);
+  report.tunnel('x'.repeat(100), 'compensation_failed');
+  report.hostWrite(undefined, null);
+  report.voiceSettings('read', 'unavailable');
   assert.deepEqual(calls, [
     'multicc_host_control_failures_total',
     'multicc_host_control_compensation_failures_total',
     ['host_control_failure', { component: 'tunnel', stage: 'x'.repeat(80), category: 'compensation_failed' }],
     'multicc_host_control_failures_total',
     ['host_control_failure', { component: 'host_write', stage: 'unknown', category: 'operation_failed' }],
+    'multicc_host_control_failures_total',
+    ['host_control_failure', { component: 'voice_settings', stage: 'read', category: 'unavailable' }],
   ]);
 });
 

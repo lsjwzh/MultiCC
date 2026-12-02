@@ -366,7 +366,9 @@ test('native dispatch admission keeps an existing conflicting outbox and inserts
   await assert.rejects(createOperationService({ store }).admitDispatch({ operationId: 'op_conflict', ownerSessionId: 'owner',
     spec: { chatId: 'target', targetId: 'agent', message: 'hello' } }),
   error => error instanceof OutboxConflictError
-    && error.code === 'OUTBOX_PAYLOAD_CONFLICT' && error.outboxId === 'operation:op_conflict:request');
+    && error.code === 'OUTBOX_PAYLOAD_CONFLICT' && error.outboxId === 'operation:op_conflict:request'
+    && error.statusCode === 409
+    && error.message === 'outbox item operation:op_conflict:request already exists with different content');
   assert.deepEqual(await store.snapshot(), before);
 });
 

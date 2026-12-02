@@ -1,6 +1,10 @@
 //! One registry per stream router. Live Map keys and callbacks retain JS
 //! identity. Each claim snapshots entries before the first asynchronous close.
-use crate::{host_methods::function, js_iteration::read, route_response::*};
+use crate::{
+    host_methods::{arg, function},
+    js_iteration::read,
+    route_response::*,
+};
 use napi_derive::napi;
 
 fn entry<'a>(p: L<'a>, name: L<'a>) -> Result<L<'a>> {
@@ -9,6 +13,84 @@ fn entry<'a>(p: L<'a>, name: L<'a>) -> Result<L<'a>> {
 fn busy(p: L<'_>) -> Result<napi::Error> {
     Ok(call(p, c"busy", &[])?.throw_error())
 }
+
+#[napi]
+pub fn create_workspace_residency(
+    env: Env,
+    options: Unknown<'_>,
+    io: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    let options = L::new(&env, options);
+    let io = L::new(&env, io);
+    let status = options.get(c"status")?;
+    let pending = options.get(c"pending")?;
+    let close = options.get(c"closeAndWait")?;
+    let ports = fields(
+        options,
+        &[
+            ("entries", options.global()?.get(c"Map")?.construct(&[])?),
+            (
+                "status",
+                function(status, "status", 1, 1, |status, a| status.call_plain(a))?,
+            ),
+            (
+                "pending",
+                function(pending, "pending", 1, 1, |pending, a| pending.call_plain(a))?,
+            ),
+            ("closeAndWait", close),
+            (
+                "setActivity",
+                function(options, "setActivity", 2, 2, |p, a| {
+                    a[0].assign(c"onActivity", a[1])?;
+                    p.from_value(&V::Undefined)
+                })?,
+            ),
+            (
+                "setParked",
+                function(options, "setParked", 1, 1, |p, a| {
+                    a[0].assign(c"parked", flag(p, true)?)?;
+                    p.from_value(&V::Undefined)
+                })?,
+            ),
+            (
+                "busy",
+                function(options, "busy", 0, 0, |p, _| {
+                    let code = text(p, "workspace_busy")?;
+                    let err = p.global()?.get(c"Error")?.construct(&[code])?;
+                    err.assign(c"code", code)?;
+                    err.assign(c"backpressure", flag(p, true)?)?;
+                    Ok(err)
+                })?,
+            ),
+            (
+                "location",
+                function(io, "location", 1, 1, |p, a| {
+                    let value = a[0];
+                    if !value.truthy()? {
+                        return null(p);
+                    }
+                    let real = p.catch(|| {
+                        call(
+                            p.get(c"loadFs")?.call_plain(&[])?,
+                            c"realpathSync",
+                            &[value],
+                        )
+                    })?;
+                    match real {
+                        Some(real) => Ok(real),
+                        None => call(p.get(c"path")?, c"resolve", &[value]),
+                    }
+                })?,
+            ),
+        ],
+    )?;
+    let owner = L::from_raw(
+        env.raw(),
+        workspace_residency(Env::from_raw(env.raw()), arg(ports)?)?,
+    );
+    workspace_residency_api(Env::from_raw(env.raw()), arg(ports)?, arg(owner)?)
+}
+
 fn assert_send<'a>(p: L<'a>, name: L<'a>) -> Result<()> {
     if entry(p, name)?.optional(c"parked")?.truthy()? {
         return Err(busy(p)?);
