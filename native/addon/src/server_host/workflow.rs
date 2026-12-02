@@ -2,9 +2,152 @@
 use crate::{
     event_push_ports::util::{cat, matches, or, slice},
     host_api::*,
+    host_methods::variadic_method,
     js_iteration::IteratorRecord,
 };
 use napi_derive::napi;
+
+#[napi]
+pub fn host_request_peer_gate(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(
+        function(L::new(&env, ports), "isRequestPeerAllowed", 1, 1, |p, a| {
+            if !p.get(c"networkPolicy")?.get(c"lanOnly")?.truthy()? {
+                return flag(p, true);
+            }
+            p.get(c"isPrivateRequestPeer")?.call_plain(a)
+        })?
+        .raw(),
+    )
+}
+
+#[napi]
+pub fn host_session_run_state(env: Env, owner: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(function(
+        L::new(&env, owner),
+        "getSessionRunState",
+        1,
+        1,
+        |get_owner, a| {
+            let owner = get_owner.call_plain(&[])?;
+            let state = if owner.nullish()? {
+                undef(get_owner)?
+            } else {
+                call(owner, c"getRunState", a)?
+            };
+            fallback(state, V::from("idle"))
+        },
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_chat_turn_annotation(env: Env, owner: Unknown<'_>) -> Result<sys::napi_value> {
+    let lookup = L::new(&env, owner);
+    Ok(
+        variadic_method(&env, lookup, "annotateChatTurn", 0, |lookup, a| {
+            async_result(lookup, || {
+                let history = lookup.call_plain(&[])?;
+                if history.truthy()? {
+                    call(history, c"annotateTurn", a)
+                } else {
+                    array(lookup)
+                }
+            })
+        })?
+        .raw(),
+    )
+}
+
+#[napi]
+pub fn host_background_session_ports(env: Env, owner: Unknown<'_>) -> Result<sys::napi_value> {
+    let lookup = L::new(&env, owner);
+    Ok(methods(
+        lookup,
+        &[
+            ("hasLiveBackgroundTasks", 1, |p, a| {
+                let owner = p.call_plain(&[])?;
+                flag(
+                    p,
+                    !owner.nullish()? && call(owner, c"hasProcessBackgroundTasks", a)?.is_true()?,
+                )
+            }),
+            ("reapBackgroundTasks", 2, |p, a| {
+                let owner = p.call_plain(&[])?;
+                if owner.nullish()? {
+                    return num(p, 0.);
+                }
+                let options = fields(p, &[("reason", a[1])])?;
+                fallback(
+                    call(owner, c"reapSessionShadows", &[a[0], options])?,
+                    V::Number(0.),
+                )
+            }),
+            ("getActiveBackgroundTasks", 1, |p, a| {
+                let owner = p.call_plain(&[])?;
+                if !owner.nullish()? {
+                    let tasks = call(owner, c"listActiveBackgroundTasks", a)?;
+                    if tasks.truthy()? {
+                        return Ok(tasks);
+                    }
+                }
+                array(p)
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_task_git_merge(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(function(L::new(&env, ports), "gitMergeBack", 3, 3, |p, a| {
+        let merge = p.get(c"gitMergeBack")?;
+        let options = spread(a[2])?;
+        let admission = p.get(c"getAdmission")?.call_plain(&[])?;
+        let evidence = if admission.nullish()? {
+            undef(p)?
+        } else {
+            call(admission, c"mergeHooks", &[a[1].get(c"id")?])?
+        };
+        options.set(c"evidence", evidence)?;
+        merge.call_plain(&[a[0], a[1], options])
+    })?
+    .raw())
+}
+
+#[napi]
+pub fn host_chat_progress_subscription(env: Env, bus: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(
+        function(L::new(&env, bus), "subscribeChat", 1, 1, |bus, a| {
+            let event = text(bus, "chat:stream-progress")?;
+            call(bus, c"on", &[event, a[0]])?;
+            let ctx = fields(bus, &[("bus", bus), ("event", event), ("listener", a[0])])?;
+            function(ctx, "unsubscribe", 0, 0, |p, _| {
+                call(
+                    p.get(c"bus")?,
+                    c"off",
+                    &[p.get(c"event")?, p.get(c"listener")?],
+                )
+            })
+        })?
+        .raw(),
+    )
+}
+
+#[napi]
+pub fn host_cron_broken_notifier(env: Env, push: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(function(L::new(&env, push), "notifyBroken", 1, 1, |p, a| {
+        let notify = p.get(c"notify")?;
+        let info = a[0];
+        let session = info.optional(c"sessionId")?;
+        let id = if session.truthy()? {
+            session
+        } else {
+            fallback(info.optional(c"taskId")?, V::from("cron"))?
+        };
+        notify.call(p, &[id, text(p, "error")?, info.optional(c"message")?])
+    })?
+    .raw())
+}
 
 #[napi]
 pub fn host_bound_task_title(env: Env, get_runtime: Unknown<'_>) -> Result<sys::napi_value> {
