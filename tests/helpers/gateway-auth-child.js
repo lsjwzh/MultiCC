@@ -82,6 +82,10 @@ const runtime = factory({ express, authSecurity: security, isLocalRequest,
 });
 runtime.mountRoutes(app);
 app.use(express.json({ limit: '50mb' }));
+if (process.env.MULTICC_TEST_EMPLOYEE_MEMORY === '1' && gateway.isGatewayChild()) {
+  const { secretsVault, vaultRoutesHost } = require('../../src/native/binding');
+  vaultRoutesHost.mountSecretsVaultHostRoute(app, { vault: secretsVault });
+}
 legacyServices?.mountManagement(app);
 if (process.env.MULTICC_TEST_SOURCE_ROUTES === '1') {
   const path = require('node:path');
