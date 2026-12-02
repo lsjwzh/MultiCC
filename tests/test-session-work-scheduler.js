@@ -19,6 +19,19 @@ const { createSessionWorkScheduler: legacyScheduler } = require('./helpers/legac
 const { isUserTypedWork: legacyUserTyped } = require('./helpers/legacy-session-work-user-input');
 const { addonPath, getNative } = require('../src/native/binding');
 
+test('host scheduler forwards every event even if the receipt update fails', () => {
+  const calls = [];
+  const onSchedulerEvent = getNative().hostSchedulerEvents({
+    updateReceiptText: (...args) => { calls.push(['receipt', ...args]); throw new Error('receipt missing'); },
+    onSchedulerEvent: event => calls.push(['forward', event]),
+  });
+  const edit = { type: 'queued_edited', sessionId: 's', receiptId: 'r', message: '' };
+  const invalid = { ...edit, message: false };
+  onSchedulerEvent(edit);
+  onSchedulerEvent(invalid);
+  assert.deepEqual(calls, [['receipt', 's', 'r', ''], ['forward', edit], ['forward', invalid]]);
+});
+
 test('user input classification preserves legacy values, lazy reads and errors', () => {
   const classify = payload => getNative().sessionWorkIsUserTyped(payload);
   const values = [undefined, null, false, 0, NaN, '', 1, 'x', Symbol('x'), 1n,

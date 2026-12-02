@@ -1050,8 +1050,7 @@ test('wiring source guard: server.js creates one owner and wires every reader', 
   assert.match(server, /const turnProgress = createTurnProgress\(\);/);
   assert.match(server, /chatSessions\.setForgetHook\(turnProgress\.forgetSession\)/);
   assert.match(server, /owner: turnProgress\.owner/);
-  assert.match(server, /heartbeatPhase/);
-  assert.match(server, /type: 'progress_heartbeat'/);
+  assert.match(server, /onHeartbeat: getNative\(\)\.hostTurnHeartbeat/);
   assert.match(server, /timelineField: turnProgress\.timeline\.field/);
   assert.match(server, /turnTiming: turnProgress\.timing\(\)/);
   assert.match(server, /turnTimeline: turnProgress\.timeline/);
@@ -1074,4 +1073,26 @@ test('wiring source guard: server.js creates one owner and wires every reader', 
   assert.doesNotMatch(sources, /require\(['"]\.\/?(?:progress-heartbeat|turn-timing|turn-timeline|delivery-probe)['"]\)/);
   assert.doesNotMatch(sources, /require\(['"]\.\.\/chat\/(?:progress-heartbeat|turn-timing|turn-timeline|delivery-probe)['"]\)/);
   assert.doesNotMatch(sources, /cs\.turnTimeline\b/);
+});
+
+test('server heartbeat callback stops stale turns and publishes the projected wire event', () => {
+  const { hostTurnHeartbeat } = require('../src/native/binding').getNative();
+  const calls = [];
+  const onHeartbeat = hostTurnHeartbeat({
+    chatSessions: new Map([['s', { isStreaming: true, _activeTurn: { turnId: 'live' } }]]),
+    stop: (...args) => calls.push(['stop', ...args]),
+    metrics: { inc: key => calls.push(['inc', key]), set: (...args) => calls.push(['set', ...args]) },
+    logger: { info: (...args) => calls.push(['log', ...args]) },
+    chatBroadcast: (...args) => calls.push(['broadcast', ...args]),
+  });
+  const event = { sessionId: 's', turnId: 'live', phase: 'waiting', silentMs: 1550 };
+  onHeartbeat({ ...event, turnId: 'old' });
+  onHeartbeat(event);
+  assert.deepEqual(calls, [
+    ['stop', 's', 'old'],
+    ['inc', 'multicc_chat_progress_heartbeats_total'],
+    ['set', 'multicc_chat_silent_turn_seconds', 2],
+    ['log', 'chat_progress_heartbeat', event],
+    ['broadcast', 's', { sessionId: 's', turnId: 'live', silentMs: 1550, type: 'progress_heartbeat', heartbeatPhase: 'waiting' }],
+  ]);
 });

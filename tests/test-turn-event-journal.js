@@ -251,19 +251,26 @@ test('journal without a dir (or with junk events) is a silent no-op', () => {
   assert.deepEqual(journal.read('s'), []);
 });
 
-test('server.js wires the journal into the single chatBroadcast funnel', async () => {
+test('the host chat broadcaster journals the annotated payload before both fan-outs', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   assert.match(source, /sharedTurnEventJournal\(MULTICC_PATHS\)/, 'singleton bound to package paths');
-  const broadcast = source.slice(
-    source.indexOf('function chatBroadcast(sessionName, payload)'),
-    source.indexOf('function chatBroadcast(sessionName, payload)') + 700
-  );
-  const noteIdx = broadcast.indexOf('turnEventJournal.note(sessionName, payload)');
-  const emitIdx = broadcast.indexOf("bus.emit('chat:stream-progress'");
-  const hostIdx = broadcast.indexOf('taskContextHost.broadcast');
-  assert.ok(noteIdx !== -1, 'journal note() present in chatBroadcast');
-  assert.ok(emitIdx > noteIdx, 'journaled before bus fan-out');
-  assert.ok(hostIdx > noteIdx, 'journaled before taskContextHost fan-out (subagent/monitor events)');
+  assert.match(source, /const chatBroadcast = getNative\(\)\.hostChatBroadcast/);
+  const { hostChatBroadcast } = require('../src/native/binding').getNative();
+  const calls = [];
+  const scoped = {};
+  const annotated = { type: 'assistant' };
+  const note = label => (id, event) => { assert.equal(event, annotated); calls.push([label, id]); };
+  const broadcast = hostChatBroadcast({
+    scopeHostProviderEvent: () => { calls.push('scope'); return scoped; },
+    getChatErrors: () => ({ annotate(id, event) {
+      assert.equal(event, scoped); calls.push(['annotate', id]); return annotated;
+    } }),
+    turnEventJournal: { note: note('journal') },
+    bus: { emit: (topic, ...args) => note(topic)(...args) },
+    getTaskContextHost: () => ({ broadcast: note('host') }),
+  });
+  broadcast('s', {});
+  assert.deepEqual(calls, ['scope', ['annotate', 's'], ['journal', 's'], ['chat:stream-progress', 's'], ['host', 's']]);
 });
 
 require('node:test')('67f54869 differential: chat/turn-event-journal', async () => {

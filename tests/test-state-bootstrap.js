@@ -13,6 +13,24 @@ const {
   bootstrapState,
 } = require('../src/native/binding').stateBootstrap;
 
+test('boot session normalization saves migrations and always runs both normalizers', () => {
+  const { hostMarkMigratedSessions, hostNormalizeBootSessions } = require('../src/native/binding').getNative();
+  const state = {};
+  hostMarkMigratedSessions(state, { loadMigrated: true });
+  assert.equal(state.needsSave, true);
+  state.needsSave = false;
+  const calls = [];
+  const records = new Map([['first', { id: 'first' }], ['second', { id: 'second' }]]);
+  hostNormalizeBootSessions({
+    state, records,
+    normalizeOfficialProviderId: value => value,
+    normalizeOfficialSessionReferences(record, normalize) { calls.push(normalize('official-' + record.id)); return record.id === 'first'; },
+    ensureCliStates(record) { calls.push('cli-' + record.id); return false; },
+  });
+  assert.equal(state.needsSave, true);
+  assert.deepEqual(calls, ['official-first', 'cli-first', 'official-second', 'cli-second']);
+});
+
 test('host startup clears truthy Claude markers while logging only their names', () => {
   const { hostClearInheritedClaudeEnv } = require('../src/native/binding').getNative();
   const environment = { ANTHROPIC_BASE_URL: 'inherited', ANTHROPIC_API_KEY: '', CLAUDE_CODE_SIMPLE: '1', OTHER: 'keep' };
