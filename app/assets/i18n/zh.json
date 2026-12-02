@@ -2578,6 +2578,7 @@
   "airProviderTrendOpen": "查看余量走势详情",
   "airProviderTrendDetailTitle": "余量走势",
   "airProviderTrendRange24h": "最近 24 小时",
+  "airProviderTrendRange3d": "最近 3 天",
   "airProviderTrendRange7d": "最近 7 天",
   "airProviderTrendRange30d": "最近 30 天",
   "airProviderTrendEmpty": "还没有足够的历史采样，稍后会自动出现走势。",

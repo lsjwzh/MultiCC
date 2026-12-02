@@ -2602,6 +2602,11 @@ pub(super) fn install<'a>(p: L<'a>, expose: L<'a>) -> Result<L<'a>> {
                 let inst = j
                     .get(c"create")?
                     .call_plain(&[fields(j, &[("dir", dir_fn)])?])?;
+                crate::turn_event_journal::start_maintenance(
+                    j,
+                    native(j)?,
+                    dir_fn.call_plain(&[])?,
+                )?;
                 j.set(c"shared", inst)?;
             }
             j.get(c"shared")

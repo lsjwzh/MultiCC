@@ -2578,6 +2578,7 @@
   "airProviderTrendOpen": "View quota trend details",
   "airProviderTrendDetailTitle": "Quota trend",
   "airProviderTrendRange24h": "Last 24 hours",
+  "airProviderTrendRange3d": "Last 3 days",
   "airProviderTrendRange7d": "Last 7 days",
   "airProviderTrendRange30d": "Last 30 days",
   "airProviderTrendEmpty": "Not enough history yet; the trend will appear after a few samples.",
