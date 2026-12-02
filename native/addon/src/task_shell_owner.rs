@@ -676,7 +676,10 @@ fn create_execution<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         let input = spread(a[1])?;
         if t.get(c"assigneeEmployeeId")?.truthy()? {
             input.set(c"assigneeEmployeeId", t.get(c"assigneeEmployeeId")?)?;
-            input.set(c"assigneeSnapshot", or(t.get(c"assigneeSnapshot")?, null(s)?)?)?;
+            input.set(
+                c"assigneeSnapshot",
+                or(t.get(c"assigneeSnapshot")?, null(s)?)?,
+            )?;
         }
         input.spread_from(fields(
             s,
@@ -1863,7 +1866,10 @@ fn create<'a>(ports: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 or(get(s, "task", a[0])?.optional(c"title")?, null(s)?)
             }),
             ("taskEmployeeId", 1, 1, |s, a| {
-                or(get(s, "task", a[0])?.optional(c"assigneeEmployeeId")?, null(s)?)
+                or(
+                    get(s, "task", a[0])?.optional(c"assigneeEmployeeId")?,
+                    null(s)?,
+                )
             }),
             ("artifactTaskId", 1, 1, |s, a| {
                 let owner_id = call(runtime(s)?, c"owns", a)?.optional(c"id")?;

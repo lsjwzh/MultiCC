@@ -139,8 +139,15 @@ struct EmployeeMemoryLock(fs::File);
 impl EmployeeMemoryLock {
     fn try_acquire(file: &Path) -> io::Result<Self> {
         use fs2::FileExt;
-        let dir = file.parent().filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "employee memory directory is required"))?;
+        let dir = file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "employee memory directory is required",
+                )
+            })?;
         fs::create_dir_all(dir)?;
         let mut options = fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -173,11 +180,13 @@ pub fn employee_action(file: &Path, op: &str, value: JsString, needle: JsString,
                 ("error", "员工记忆正在修改，请重试".into()),
             ]);
         }
-        Err(_) => return V::object(vec![
-            ("ok", false.into()),
-            ("code", "employee_memory_lock_error".into()),
-            ("error", "无法锁定员工记忆".into()),
-        ]),
+        Err(_) => {
+            return V::object(vec![
+                ("ok", false.into()),
+                ("code", "employee_memory_lock_error".into()),
+                ("error", "无法锁定员工记忆".into()),
+            ])
+        }
     };
     action(file, op, value, needle, limit)
 }
@@ -297,7 +306,11 @@ pub fn action(file: &Path, op: &str, value: JsString, needle: JsString, limit: V
 #[cfg(test)]
 mod employee_lock_tests {
     use super::*;
-    use std::{process::{Child, Command, Stdio}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+    use std::{
+        process::{Child, Command, Stdio},
+        thread,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
 
     struct Worker(Child);
     impl Drop for Worker {
@@ -309,7 +322,9 @@ mod employee_lock_tests {
 
     #[test]
     fn lock_child() {
-        let Some(dir) = std::env::var_os("MULTICC_EMPLOYEE_LOCK_TEST_DIR") else { return };
+        let Some(dir) = std::env::var_os("MULTICC_EMPLOYEE_LOCK_TEST_DIR") else {
+            return;
+        };
         let dir = PathBuf::from(dir);
         let _guard = EmployeeMemoryLock::try_acquire(&dir.join(FILE)).unwrap();
         fs::write(dir.join("ready"), b"ready").unwrap();
@@ -325,11 +340,17 @@ mod employee_lock_tests {
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "curated_memory::employee_lock_tests::lock_child"])
             .env("MULTICC_EMPLOYEE_LOCK_TEST_DIR", dir)
-            .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
         let mut worker = Worker(child);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !dir.join("ready").exists() {
-            assert!(worker.0.try_wait().unwrap().is_none(), "lock child exited before acquiring lock");
+            assert!(
+                worker.0.try_wait().unwrap().is_none(),
+                "lock child exited before acquiring lock"
+            );
             assert!(Instant::now() < deadline, "lock child did not become ready");
             thread::sleep(Duration::from_millis(10));
         }
@@ -338,28 +359,59 @@ mod employee_lock_tests {
 
     #[test]
     fn employee_actions_fail_fast_across_processes_and_release_on_exit() {
-        let dir = std::env::temp_dir().join(format!("employee-memory-lock-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = std::env::temp_dir().join(format!(
+            "employee-memory-lock-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join(FILE);
         let mut worker = spawn_worker(&dir);
         let started = Instant::now();
-        let result = employee_action(&file, "add", "交付前先核对验收清单".into(), "".into(), 65536.0.into());
+        let result = employee_action(
+            &file,
+            "add",
+            "交付前先核对验收清单".into(),
+            "".into(),
+            65536.0.into(),
+        );
         assert_eq!(result.get("code"), Some(&V::from("employee_memory_busy")));
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(!file.exists());
         worker.0.kill().unwrap();
         worker.0.wait().unwrap();
-        let result = employee_action(&file, "add", "交付前先核对验收清单".into(), "".into(), 65536.0.into());
+        let result = employee_action(
+            &file,
+            "add",
+            "交付前先核对验收清单".into(),
+            "".into(),
+            65536.0.into(),
+        );
         assert_eq!(result.get("ok"), Some(&V::from(true)));
         assert!(dir.join(".employee-memory.lock").exists());
 
         let mut worker = spawn_worker(&dir);
-        let result = employee_action(&file, "add", "第二条应等到锁释放".into(), "".into(), 65536.0.into());
+        let result = employee_action(
+            &file,
+            "add",
+            "第二条应等到锁释放".into(),
+            "".into(),
+            65536.0.into(),
+        );
         assert_eq!(result.get("code"), Some(&V::from("employee_memory_busy")));
         assert_eq!(entries(&file).unwrap().len(), 1);
         fs::write(dir.join("stop"), b"stop").unwrap();
         assert!(worker.0.wait().unwrap().success());
-        let result = employee_action(&file, "add", "第二条应等到锁释放".into(), "".into(), 65536.0.into());
+        let result = employee_action(
+            &file,
+            "add",
+            "第二条应等到锁释放".into(),
+            "".into(),
+            65536.0.into(),
+        );
         assert_eq!(result.get("ok"), Some(&V::from(true)));
         assert_eq!(entries(&file).unwrap().len(), 2);
         let _ = fs::remove_dir_all(dir);
@@ -368,11 +420,28 @@ mod employee_lock_tests {
     #[cfg(unix)]
     #[test]
     fn employee_lock_rejects_symlink() {
-        let dir = std::env::temp_dir().join(format!("employee-memory-symlink-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = std::env::temp_dir().join(format!(
+            "employee-memory-symlink-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir_all(&dir).unwrap();
-        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join(".employee-memory.lock")).unwrap();
-        let result = employee_action(&dir.join(FILE), "add", "交付前核对验收清单".into(), "".into(), 65536.0.into());
-        assert_eq!(result.get("code"), Some(&V::from("employee_memory_lock_error")));
+        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join(".employee-memory.lock"))
+            .unwrap();
+        let result = employee_action(
+            &dir.join(FILE),
+            "add",
+            "交付前核对验收清单".into(),
+            "".into(),
+            65536.0.into(),
+        );
+        assert_eq!(
+            result.get("code"),
+            Some(&V::from("employee_memory_lock_error"))
+        );
         assert!(!dir.join(FILE).exists());
         let _ = fs::remove_dir_all(dir);
     }

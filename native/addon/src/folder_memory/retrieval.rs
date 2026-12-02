@@ -83,7 +83,11 @@ pub(super) fn retrieve<'a>(
                         if id.nullish()? {
                             null(owner)
                         } else {
-                            call(owner.get(c"ports")?.get(c"path")?, c"join", &[root, text(owner, "_employees")?, id])
+                            call(
+                                owner.get(c"ports")?.get(c"path")?,
+                                c"join",
+                                &[root, text(owner, "_employees")?, id],
+                            )
                         }
                     } else {
                         null(owner)

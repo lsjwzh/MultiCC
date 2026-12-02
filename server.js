@@ -1,6 +1,8 @@
 'use strict';
 
-const { connectAuthControl, applySourceAddonEnv } = require('./src/native/binding').gatewayChild;
+const nativeBinding = require('./src/native/binding');
+const { connectAuthControl, applySourceAddonEnv } = nativeBinding.gatewayChild;
+const { getNative } = nativeBinding;
 applySourceAddonEnv(__dirname);
 
 {
@@ -11,6 +13,7 @@ applySourceAddonEnv(__dirname);
   }
 }
 
+// The startup file can set the native addon path before its first load.
 const _envPath = require('path').join(__dirname, '.env');
 try {
   require('fs').readFileSync(_envPath, 'utf8').split('\n').forEach(line => {
@@ -18,18 +21,7 @@ try {
     if (m && !process.env[m[1]]) process.env[m[1]] = m[2];
   });
 } catch (_) { /* .env not found, skip */ }
-// Start every child from clean routing env; per-session providers re-apply theirs.
-const { ANTHROPIC_ROUTING_KEYS } = require('./src/native/binding').providersHost;
-for (const k of ANTHROPIC_ROUTING_KEYS) {
-  if (process.env[k]) { console.log(`[multicc] stripping inherited ${k} so claude uses the OAuth subscription`); delete process.env[k]; }
-}
-// Also strip parent Claude SDK markers: SIMPLE mode removes Agent/Task tools.
-for (const k of [
-  'CLAUDE_CODE_SIMPLE',
-  'CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_ENTRYPOINT',
-  'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ID',]) {
-  if (process.env[k]) { console.log(`[multicc] stripping leaked ${k} so spawned claude keeps the full tool set`); delete process.env[k]; }
-}
+getNative().hostClearInheritedClaudeEnv(process.env, nativeBinding.providersHost.ANTHROPIC_ROUTING_KEYS, console);
 require('./src/native/binding').migrationGate.runAtBoot();
 require('./src/native/binding').globalProxy.installGlobalProxy();
 const express = require('express');
@@ -41,7 +33,6 @@ const os = require('os');
 const fs = require('fs');
 const { StringDecoder } = require('string_decoder');
 const { spawn, execFile } = require('child_process');
-const nativeBinding = require('./src/native/binding');
 const { createUploadSuite } = nativeBinding;
 const chokidar = require('chokidar');
 const cron = require('node-cron');
@@ -74,7 +65,7 @@ const {
   summarizeHistoryUsage,
 } = require('./src/native/binding').codexUsage;
 const { createProviderRouterRuntime } = require('./src/native/binding').providerRouterRuntime;
-const { appPaths: { createPaths }, getNative, findProviderReferences, messageComposer, bootstrapState,
+const { appPaths: { createPaths }, findProviderReferences, messageComposer, bootstrapState,
   synchronizeCodexProfileRoute, installAuxHealthProvider, fanOutAuxVerdictStaleness, getNetworkPolicy, createSessionPersistence, getSessionNotices } = require('./src/native/binding');
 const { createCliAdapters } = require('./src/native/binding').cliAdapters;
 
@@ -233,6 +224,7 @@ const {
   toWaitDto,
   withApiMeta,
 } = require('./src/native/binding').getApiContract();
+const v1Error = getNative().hostV1ErrorResponder({ createErrorDto, requestContext });
 const {
   createAuthSecurity,
   normalizeRedirect,
@@ -286,6 +278,7 @@ const dispatchTargetBusyReasons = getNative().createDispatchBusyReasons({
 });
 const observability = createObservability({ service: 'multicc' });
 const { logger, metrics } = observability; const messageSearchRuntime = () => getSharedSearchRuntime({ dataDir: MULTICC_PATHS.root, logger }); // 消息全文索引（src/search/runtime.js）：进程内单例、按数据目录记忆化，首个 message-search 请求或启动时那次 .start() 才真正建库开扫
+const reportHostControlFailure = getNative().hostControlFailureReporter({ logger, metrics });
 const apiErrorPolicy = createApiErrorPolicyRuntime({ logger, metrics });
 const routerToolHost = createRouterToolHost({
   express, isLocalRequest, logger,
@@ -763,6 +756,10 @@ const {
 } = notesStore;
 loadNotes();
 
+const { cwdForSession, resolveCwd } = getNative().hostServerPaths({
+  fs, path, homeDir: os.homedir, resolveSessionCwd,
+  sessionOptions: { directories, dataRoot: MULTICC_PATHS.root, existsSync: fs.existsSync, homeDir: os.homedir, moduleDir: __dirname },
+});
 const directoryModule = createDirectoryModule({
   repository: { file: DIRECTORIES_FILE, map: directories, owner: stateOwner, uiLayoutFile: MULTICC_PATHS.uiLayoutFile },
   git: {
@@ -813,11 +810,6 @@ const initWorktrees = () => initializeSessionWorktrees({ records: persistedSessi
   realPathOf, isHomeOrAbove, ensureDirGitReady, addWorktree: gitWorktreeAdd, existsSync: fs.existsSync,
   tmuxHasSession, tmuxKillSession, saveDirectories, saveSessions: savePersistedSessionsBestEffort,
   auxSessionId: AUX_SESSION_ID, log: console, onProgress: workspaceStartupProgress });
-function cwdForSession(session) {
-  const cwd = resolveSessionCwd(session, { directories, dataRoot: MULTICC_PATHS.root, existsSync: fs.existsSync, homeDir: os.homedir, moduleDir: __dirname });
-  if (session?.type === 'gateway') try { fs.mkdirSync(cwd, { recursive: true }); } catch (_) {}
-  return cwd;
-}
 
 // Dispatch targeting: sibling list and Commander prompt over live registry,
 // chat state, effort and the canonical busy predicate.
@@ -858,16 +850,11 @@ const {
 // ── Session management ──
 // { id, tmuxName, ttyPath, outputStream, fifoPath, clients: Set<ws>, createdAt, lastActivity, cwd, exitCheckTimer }
 const sessions = new Map();
+const { sendWs, broadcastTo, terminalBroadcast } = getNative().hostServerWs({ sessions, WebSocket, createWsEnvelope });
 
 // Publish the three core Maps to the shared state registry (same references).
 // Extracted modules read these via require('./src/native/binding').stateContainer — no bespoke injection.
 Object.assign(state, { sessions, directories, persistedSessions });
-
-function resolveCwd(current, arg) {
-  if (!arg || arg === '~') return os.homedir();
-  if (arg.startsWith('~/') || arg.startsWith('~\\')) return path.join(os.homedir(), arg.slice(2));
-  return path.resolve(current, arg);
-}
 
 async function createSession(id) {
   // REST creates sessions.
@@ -1334,10 +1321,6 @@ const workspaceBroadcast = workspaceRuntime.broadcast;
 const setSessionSummary = workspaceRuntime.setSummary;
 const setSessionStatus = workspaceRuntime.setStatus;
 
-function v1Error(req, res, status, message, code) {
-  return res.status(status).json(createErrorDto({ ...requestContext(req, res), message, code }));
-}
-
 // Agent presets, installed skills and Claude history share one read/cleanup boundary.
 mountAgentResourcesHostRoute(app, { runtime: agentResources });
 
@@ -1441,6 +1424,7 @@ cliSwitchRuntime.startUpdateWatch();
 // PATCH + fork profile routes: label/model/effort/agent/rolePrompt/memory/provider/
 // subagent edits, and Happier-parity transcript fork. Handler logic lives in
 // native/addon/src/session_profile.rs; only host wiring stays here.
+const newChatMsgId = getNative().hostChatMessageIdFactory(() => Date.now());
 const { applySessionPatch, previewSessionPatch } = createSessionProfileRoutes({
   persistedSessions,
   directories,
@@ -1663,15 +1647,6 @@ webpush.setVapidDetails('mailto:multicc@localhost', vapidKeys.pubKey, vapidKeys.
 // push.js sends through the instance configured by setVapidDetails() above.
 const push = require('./src/native/binding').pushService;
 const tunnel = require('./src/native/binding').tunnelMonitor;
-function reportHostControlFailure(component, stage, category) {
-  metrics.inc('multicc_host_control_failures_total');
-  if (category === 'compensation_failed') metrics.inc('multicc_host_control_compensation_failures_total');
-  logger.error('host_control_failure', {
-    component,
-    stage: String(stage || 'unknown').slice(0, 80),
-    category: String(category || 'operation_failed').slice(0, 80),
-  });
-}
 tunnel.setFailureReporter((stage, category) => {
   reportHostControlFailure('tunnel', stage, category);
 });
@@ -1768,26 +1743,6 @@ const hostWriteDeps = {
   log: message => console.log(message),
   reportFailure: (stage, category) => reportHostControlFailure('host_write', stage, category),
 };
-
-// WS fan-out remains host-owned because terminal, chat, workspace and Aux all use it.
-function sendWs(client, payload, context) {
-  client.send(JSON.stringify(createWsEnvelope(payload, context)));
-}
-
-function broadcastTo(clients, payload) {
-  const json = JSON.stringify(createWsEnvelope(payload));
-  for (const client of clients) {
-    if (client.readyState === WebSocket.OPEN) {
-      try { client.send(json); } catch (_) {}
-    }
-  }
-}
-
-function terminalBroadcast(sessionId, payload) {
-  const session = sessions.get(sessionId);
-  if (!session) return;
-  broadcastTo(session.clients, payload);
-}
 
 // Queue, provider/model configuration and goal-quality routes share one
 // lifecycle. The host supplies ports; this subsystem owns its mutable config.
@@ -2035,10 +1990,6 @@ const CHAT_HISTORY_SOFT_CAP = 10000;
 const CHAT_HISTORY_PAGE = 5;
 
 // Chat history owns persistence, display visibility, pagination and checkpoints.
-let _chatMsgIdSeq = 0;
-function newChatMsgId() {
-  return 'm' + Date.now().toString(36) + '-' + (_chatMsgIdSeq++).toString(36);
-}
 chatHistoryRuntime = createChatHistoryRuntime({
   history: chatHistoryRepository,
   ...createTaskHistoryRetention({ getBoard: () => taskBoardRuntime.getBoard(), getRecord: id => persistedSessions.get(id), loadHistory: id => chatHistoryRepository.readStrict(id, { allowEmpty: true }) }),
@@ -2586,29 +2537,24 @@ const processingWatchdog = createProcessingWatchdog({
   getStreamStatus: id => chatStream.status(id),
   getPreparation: id => chatTurnPreparationRuntime.snapshot(id),
   getSchedulerStatus: id => orchestrationRuntime.sessionScheduler.status(id),
-  isPidAlive(pid) {
-    try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
-  },
+  isPidAlive: getNative().hostPidProbe(process),
   cancelTurn: (id, options) => sessionWorkHost.cancelActiveTurn(id, options), settleRecoveredQuestion: id => sessionWorkHost.settleRecoveredQuestion(id),
   logger,
 });
 // Companion to the dead-runner watchdog: observes the liveness `stalled` verdict.
 // Silence is negative evidence, so destructive recovery is explicit opt-in only.
-const envNumber = (value, fallback) => (value ? Number(value) : fallback);
+const watchdogEnv = getNative().hostWatchdogEnv(process.env, livenessRuntime.thresholds.stallSilentMs);
 const stalledTurnRecovery = createStalledTurnRecovery({
   listRecords: () => persistedSessions.entries(), getTaskState, getChatSession: id => chatSessions.get(id),
   getStreamStatus: id => chatStream.status(id), assessLiveness: id => livenessRuntime.assess(id), getTurnStatus: id => turnProgressHeartbeat.status(id),
-  stallSilentMs: envNumber(process.env.MULTICC_STALL_SILENT_MS, livenessRuntime.thresholds.stallSilentMs), startingGraceMs: envNumber(process.env.MULTICC_STALLED_STARTING_GRACE_MS),
-  confirmations: envNumber(process.env.MULTICC_STALLED_CONFIRMATIONS), cooldownMs: envNumber(process.env.MULTICC_STALLED_COOLDOWN_MS),
-  autoCancel: process.env.MULTICC_STALLED_AUTO_CANCEL === '1',
+  ...watchdogEnv.stalled,
   cancelTurn: (id, options) => sessionWorkHost.cancelActiveTurn(id, options), logger,
 });
 const providerLogWatchdog = createProviderLogWatchdog({ replay: chatReplay, listRecords: () => persistedSessions.entries(), getChatSession: id => chatSessions.get(id),
   broadcast: (id, evt) => chatBroadcast(id, evt), cancelTurn: (id, options) => sessionWorkHost.cancelActiveTurn(id, options),
-  intervalMs: envNumber(process.env.MULTICC_PROVIDER_LOG_INTERVAL_MS), minSilenceMs: envNumber(process.env.MULTICC_PROVIDER_LOG_MIN_SILENCE_MS), logger,
+  ...watchdogEnv.providerLog, logger,
   recordLimit: limitRecorder.recordSession });
-const logHousekeeping = createLogHousekeeping({ logsDir: path.join(__dirname, 'logs'), logger,
-  retainDays: envNumber(process.env.MULTICC_LOG_RETAIN_DAYS), keepTailBytes: envNumber(process.env.MULTICC_LOG_KEEP_TAIL_BYTES) });
+const logHousekeeping = createLogHousekeeping({ logsDir: path.join(__dirname, 'logs'), logger, ...watchdogEnv.housekeeping });
 routerToolHost.configure({ records: persistedSessions, dispatchToSession, createTask: input => taskShellHost.createTask(input), orchestrationRuntime, taskBoard: taskBoardRuntime, dataRoot: MULTICC_PATHS.root,
   recordUserInput: signal => sessionWorkHost.recordInputAsync(signal), listSecrets: () => secretsVault.list(), secretTools: createSecretTools({ vault: secretsVault, resolveSessionCwd: id => { const rec = persistedSessions.get(id); return rec ? cwdForSession(rec) : null; } }),
   cancelActiveTurn: (id, opts) => sessionWorkHost.cancelActiveTurn(id, opts), onDispatchCancelled: id => cancelDispatchRun(id), subscribeDispatchProgress, recordRouterAdmission, imageBridge: createOfficialImageBridgeRuntime({ paths: MULTICC_PATHS, resolveSessionCwd: cwdForSession, providers, officialAccounts, registerArtifact: docsRegistry.register, codexCommand: cliCommands.codex }), getTaskContext: (context, query) => taskShellHost.refillContext(context.sessionId, { ...query, receiptId: context.requestId }) });
@@ -2882,7 +2828,7 @@ app.use(safeErrorHandler(logger));
     trackServiceTimer(setInterval(() => processingWatchdog.sweep()
       .catch(error => logger.warn('processing_watchdog_sweep_failed', { error: error.message })), PROCESS_WATCHDOG_INTERVAL_MS));
     trackServiceTimer(setInterval(() => stalledTurnRecovery.sweep()
-      .catch(error => logger.warn('stalled_turn_recovery_sweep_failed', { error: error.message })), envNumber(process.env.MULTICC_STALLED_INTERVAL_MS, STALLED_RECOVERY_INTERVAL_MS)));
+      .catch(error => logger.warn('stalled_turn_recovery_sweep_failed', { error: error.message })), Number(process.env.MULTICC_STALLED_INTERVAL_MS || STALLED_RECOVERY_INTERVAL_MS)));
     trackServiceTimer(setInterval(() => providerLogWatchdog.sweep()
       .catch(error => logger.warn('provider_log_watchdog_sweep_failed', { error: error.message })), providerLogWatchdog.PROVIDER_LOG_WATCHDOG_INTERVAL_MS));
     logHousekeeping.runOnce().catch(err => logger.warn('log_housekeeping_failed', { error: err.message }));
@@ -2898,7 +2844,7 @@ app.use(safeErrorHandler(logger));
       shutdownCoordinator.onClose(() => retention.stop());
     }
     const { startRuntimeHomesJanitor, DEFAULT_RUNTIME_HOME_TTL_DAYS } = require('./src/native/binding');
-    startRuntimeHomesJanitor({ ttlDays: envNumber(process.env.MULTICC_RUNTIME_HOME_TTL_DAYS, DEFAULT_RUNTIME_HOME_TTL_DAYS), trackTimer: trackServiceTimer, log: (message) => logger.info('runtime_home_cleanup', { message }) });
+    startRuntimeHomesJanitor({ ttlDays: Number(process.env.MULTICC_RUNTIME_HOME_TTL_DAYS || DEFAULT_RUNTIME_HOME_TTL_DAYS), trackTimer: trackServiceTimer, log: (message) => logger.info('runtime_home_cleanup', { message }) });
     // Keep the official OAuth credential alive. The check is a credential read;
     // it only runs the CLI once the expiry is close, so the router never has to
     // report "run `claude` once to refresh the Keychain" to a user. Boot counts

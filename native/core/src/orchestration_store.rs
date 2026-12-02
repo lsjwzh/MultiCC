@@ -161,12 +161,16 @@ fn claim_metadata(connection: &Connection) -> Result<Value> {
         if record::parse(raw)?.get("state") == Some(&crate::js::JsValue::string("leased")) {
             leased.push(key.clone());
             if let Some(id) = key.as_str() {
-                if schedule_handoff::protected(connection, id)? { protected.push(key.clone()); }
+                if schedule_handoff::protected(connection, id)? {
+                    protected.push(key.clone());
+                }
             }
         }
     }
     result["leasedKeys"] = json!(leased);
-    if !protected.is_empty() { result["protectedLeaseIds"] = json!(protected); }
+    if !protected.is_empty() {
+        result["protectedLeaseIds"] = json!(protected);
+    }
     Ok(result)
 }
 pub(super) fn err(e: impl std::fmt::Display) -> String {
@@ -995,10 +999,14 @@ impl Store {
             .as_array()
             .ok_or_else(|| err("changes required"))?;
         let handoff_plans = if input["handoffFenceClaim"] == true {
-            let plans = input["handoffClaims"].as_array().ok_or("handoff_claims_required")?;
+            let plans = input["handoffClaims"]
+                .as_array()
+                .ok_or("handoff_claims_required")?;
             schedule_handoff::validate_claim_plans(self.conn()?, changes, plans)?;
             Some(plans)
-        } else { None };
+        } else {
+            None
+        };
         for entry in changes {
             let collection = entry["collection"]
                 .as_str()
@@ -1064,7 +1072,13 @@ impl Store {
             .is_some_and(|draft| draft.collecting)
             && matches!(
                 op,
-                "inspect" | "keys" | "materialize" | "select" | "selectKeys" | "count" | "handoffProtectedLeases"
+                "inspect"
+                    | "keys"
+                    | "materialize"
+                    | "select"
+                    | "selectKeys"
+                    | "count"
+                    | "handoffProtectedLeases"
             )
             || (self
                 .draft_footprint

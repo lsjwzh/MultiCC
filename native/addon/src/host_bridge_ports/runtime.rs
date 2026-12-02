@@ -1634,7 +1634,17 @@ pub(super) fn install<'a>(p: L<'a>, expose: L<'a>) -> Result<L<'a>> {
     })?;
     expose_lazy(p, expose, "workspaceAdmission", |p, _| {
         let b = binding(p)?;
-        let employee_paths = call(b.get(c"appPaths")?, c"createPaths", &[fields(p, &[("dataDir", process(p)?.get(c"env")?.get(c"MULTICC_DATA_DIR")?)])?])?;
+        let employee_paths = call(
+            b.get(c"appPaths")?,
+            c"createPaths",
+            &[fields(
+                p,
+                &[(
+                    "dataDir",
+                    process(p)?.get(c"env")?.get(c"MULTICC_DATA_DIR")?,
+                )],
+            )?],
+        )?;
         let tsp = b.get(c"taskShellPorts")?;
         let exec = call(
             require(p, "node:util")?,

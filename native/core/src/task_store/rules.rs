@@ -50,18 +50,26 @@ fn binding_input(v: &Value) -> Result<Value> {
 
 fn employee_bindings(task: &Value, bindings: &Value, input: &Value) -> Result<Value> {
     let role = &task["employeeRoleBinding"];
-    let custom: Vec<Value> = array(bindings).iter().filter(|b| {
-        // Only the server-owned snapshot may carry a locked employee role.
-        !(truth(&b["locked"]) && b["employeeId"].is_string())
-            && !(role.is_object() && b["name"] == role["name"] && b["prompt"] == role["prompt"])
-    }).cloned().collect();
-    let normalized = binding_input(&json!({"expectedVersion":input["expectedVersion"],"clientMsgId":input["clientMsgId"],"bindings":custom}))?;
+    let custom: Vec<Value> = array(bindings)
+        .iter()
+        .filter(|b| {
+            // Only the server-owned snapshot may carry a locked employee role.
+            !(truth(&b["locked"]) && b["employeeId"].is_string())
+                && !(role.is_object() && b["name"] == role["name"] && b["prompt"] == role["prompt"])
+        })
+        .cloned()
+        .collect();
+    let normalized = binding_input(
+        &json!({"expectedVersion":input["expectedVersion"],"clientMsgId":input["clientMsgId"],"bindings":custom}),
+    )?;
     let mut custom = array(&normalized).to_vec();
     if role.is_object() && role["employeeId"] == task["assigneeEmployeeId"] {
         custom.insert(0, role.clone());
     }
     // Reuse the role contract for total limits; restore trusted metadata afterwards.
-    binding_input(&json!({"expectedVersion":input["expectedVersion"],"clientMsgId":input["clientMsgId"],"bindings":custom}))?;
+    binding_input(
+        &json!({"expectedVersion":input["expectedVersion"],"clientMsgId":input["clientMsgId"],"bindings":custom}),
+    )?;
     Ok(json!(custom))
 }
 fn public_relation(r: &Value) -> Value {
@@ -192,7 +200,11 @@ impl TaskStore {
         let saved = self.get("task-role:binding", id)?;
         if !saved.is_null() {
             let mut current = saved;
-            current["bindings"] = employee_bindings(&task, &current["bindings"], &json!({"expectedVersion":0,"clientMsgId":"current"}))?;
+            current["bindings"] = employee_bindings(
+                &task,
+                &current["bindings"],
+                &json!({"expectedVersion":0,"clientMsgId":"current"}),
+            )?;
             return Ok(current);
         }
         let prompt = [
@@ -204,8 +216,14 @@ impl TaskStore {
         .find(|v| truth(v))
         .cloned()
         .unwrap_or(json!(""));
-        let bindings = if truth(&prompt) { json!([{"name":"原有角色","prompt":prompt}]) } else { json!([]) };
-        Ok(json!({"taskId":id,"version":0,"bindings":employee_bindings(&task, &bindings, &json!({"expectedVersion":0,"clientMsgId":"current"}))?}))
+        let bindings = if truth(&prompt) {
+            json!([{"name":"原有角色","prompt":prompt}])
+        } else {
+            json!([])
+        };
+        Ok(
+            json!({"taskId":id,"version":0,"bindings":employee_bindings(&task, &bindings, &json!({"expectedVersion":0,"clientMsgId":"current"}))?}),
+        )
     }
     fn materialize_role(&mut self, value: &Value) -> Result<Value> {
         let id = format!("role_{}", hash(value));
@@ -279,9 +297,12 @@ impl TaskStore {
             "roleInherit" => self.atomic(|s| {
                 let source = s.current_role(text(&v["sourceTaskId"]), v)?;
                 let task = s.get("task", id)?;
-                let bindings = employee_bindings(&task, &source["bindings"], &json!({"expectedVersion":0,"clientMsgId":"inherit"}))?;
-                let value =
-                    json!({"taskId":id,"version":source["version"],"bindings":bindings});
+                let bindings = employee_bindings(
+                    &task,
+                    &source["bindings"],
+                    &json!({"expectedVersion":0,"clientMsgId":"inherit"}),
+                )?;
+                let value = json!({"taskId":id,"version":source["version"],"bindings":bindings});
                 let old = s.get("task-role:binding", id)?;
                 if !old.is_null() && old != value {
                     return Err(conflict("role_binding_conflict"));

@@ -44,7 +44,13 @@ fn create<'a>(p: L<'a>, deps: L<'a>) -> Result<L<'a>> {
                 ("logger", state.get(c"logger")?),
                 (
                     "onAchievement",
-                    function(state, "onAchievement", 2, 2, super::employee_distill::enqueue)?,
+                    function(
+                        state,
+                        "onAchievement",
+                        2,
+                        2,
+                        super::employee_distill::enqueue,
+                    )?,
                 ),
                 (
                     "dirIdOf",

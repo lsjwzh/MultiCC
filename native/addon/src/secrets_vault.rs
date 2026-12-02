@@ -170,7 +170,10 @@ fn load(p: L<'_>) -> Result<L<'_>> {
             insert(p, name.string()?.expect("String"), row)
         })
     })?;
-    p.set(c"redactionReady", flag(p, loaded.is_some() && fully_loaded.get())?)?;
+    p.set(
+        c"redactionReady",
+        flag(p, loaded.is_some() && fully_loaded.get())?,
+    )?;
     undef(p)
 }
 fn date(p: L<'_>) -> Result<L<'_>> {

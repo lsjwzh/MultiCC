@@ -60,12 +60,15 @@ fn employee_scope<'a>(s: L<'a>, target: L<'a>, near: L<'a>) -> Result<bool> {
 }
 
 fn protected_result(s: L<'_>) -> Result<L<'_>> {
-    fields(s, &[
-        ("valid", flag(s, true)?),
-        ("employeeScope", flag(s, true)?),
-        ("code", text(s, "employee_memory_protected")?),
-        ("error", text(s, "请使用员工专用记忆接口修改员工记忆")?),
-    ])
+    fields(
+        s,
+        &[
+            ("valid", flag(s, true)?),
+            ("employeeScope", flag(s, true)?),
+            ("code", text(s, "employee_memory_protected")?),
+            ("error", text(s, "请使用员工专用记忆接口修改员工记忆")?),
+        ],
+    )
 }
 pub(super) fn facts<'a>(s: L<'a>, rel: L<'a>) -> Result<L<'a>> {
     let root = s.get(c"root")?;
@@ -88,7 +91,10 @@ pub(super) fn facts<'a>(s: L<'a>, rel: L<'a>) -> Result<L<'a>> {
             ("resolved", resolved),
             ("rootReal", real),
             ("ancestorReal", near),
-            ("employeeScope", flag(s, near.truthy()? && employee_scope(s, resolved, near)?)?),
+            (
+                "employeeScope",
+                flag(s, near.truthy()? && employee_scope(s, resolved, near)?)?,
+            ),
             ("exists", fs(s, c"existsSync", &[resolved])?),
             (
                 "parentExists",

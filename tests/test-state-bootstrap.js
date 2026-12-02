@@ -13,6 +13,48 @@ const {
   bootstrapState,
 } = require('../src/native/binding').stateBootstrap;
 
+test('host startup clears truthy Claude markers while logging only their names', () => {
+  const { hostClearInheritedClaudeEnv } = require('../src/native/binding').getNative();
+  const environment = { ANTHROPIC_BASE_URL: 'inherited', ANTHROPIC_API_KEY: '', CLAUDE_CODE_SIMPLE: '1', OTHER: 'keep' };
+  const messages = [];
+  hostClearInheritedClaudeEnv(environment, ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY'], { log: message => messages.push(message) });
+  assert.deepEqual(environment, { ANTHROPIC_API_KEY: '', OTHER: 'keep' });
+  assert.deepEqual(messages, [
+    '[multicc] stripping inherited ANTHROPIC_BASE_URL so claude uses the OAuth subscription',
+    '[multicc] stripping leaked CLAUDE_CODE_SIMPLE so spawned claude keeps the full tool set',
+  ]);
+});
+
+test('host CWD handling keeps platform resolution and gateway directory creation', () => {
+  const { hostServerPaths } = require('../src/native/binding').getNative();
+  const home = path.resolve('home');
+  const cwd = path.resolve('workspace');
+  const sessionOptions = {};
+  const calls = [];
+  const { resolveCwd, cwdForSession } = hostServerPaths({
+    path, homeDir: () => home, sessionOptions,
+    fs: { mkdirSync(dir, options) { calls.push([dir, options]); throw new Error('read-only'); } },
+    resolveSessionCwd(session, options) { assert.equal(options, sessionOptions); return session.cwd; },
+  });
+  assert.equal(resolveCwd(cwd, undefined), home);
+  assert.equal(resolveCwd(cwd, '~/project'), path.join(home, 'project'));
+  assert.equal(resolveCwd(cwd, '~\\project'), path.join(home, 'project'));
+  assert.equal(resolveCwd(cwd, 'project'), path.resolve(cwd, 'project'));
+  assert.equal(cwdForSession({ type: 'chat', cwd }), cwd);
+  assert.equal(cwdForSession({ type: 'gateway', cwd }), cwd);
+  assert.deepEqual(calls, [[cwd, { recursive: true }]]);
+});
+
+test('host message IDs preserve base 36 format and sequence across clock changes', () => {
+  const { hostChatMessageIdFactory } = require('../src/native/binding').getNative();
+  let time = 36;
+  const next = hostChatMessageIdFactory(() => time);
+  assert.equal(next(), 'm10-0');
+  for (let i = 1; i < 36; i++) next();
+  time = 35;
+  assert.equal(next(), 'mz-10');
+});
+
 function createHarness(t, overrides = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-state-bootstrap-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

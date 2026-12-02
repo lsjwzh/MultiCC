@@ -5,6 +5,46 @@ use multicc_core::{dotenv::parse_line, js::is_js_whitespace};
 use napi_derive::napi;
 use std::{collections::HashSet, fs, path::Path};
 
+#[napi]
+pub fn host_clear_inherited_claude_env(
+    env: Env,
+    environment: Unknown<'_>,
+    routing_keys: Unknown<'_>,
+    logger: Unknown<'_>,
+) -> Result<()> {
+    let environment = L::new(&env, environment);
+    let logger = L::new(&env, logger);
+    let reflect = environment.global()?.get(c"Reflect")?;
+    let clear = |key: L<'_>, kind: &str, reason: &str| -> Result<()> {
+        if environment.get_key(key)?.truthy()? {
+            let name = key.coerce_string()?.to_string_lossy();
+            let message = format!("[multicc] stripping {kind} {name} so {reason}");
+            call(logger, c"log", &[text(logger, &message)?])?;
+            if !call(reflect, c"deleteProperty", &[environment, key])?.truthy()? {
+                return Err(environment.type_error("Cannot delete inherited environment key"));
+            }
+        }
+        Ok(())
+    };
+    L::new(&env, routing_keys)
+        .for_each(|key| clear(key, "inherited", "claude uses the OAuth subscription"))?;
+    for name in [
+        "CLAUDE_CODE_SIMPLE",
+        "CLAUDECODE",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_EXECPATH",
+        "CLAUDE_CODE_SESSION_ID",
+    ] {
+        clear(
+            text(environment, name)?,
+            "leaked",
+            "spawned claude keeps the full tool set",
+        )?;
+    }
+    Ok(())
+}
+
 fn read(file: L<'_>) -> Result<String> {
     Ok(fs::read(file.coerce_string()?.to_string_lossy())
         .map(|b| String::from_utf8_lossy(&b).into_owned())
