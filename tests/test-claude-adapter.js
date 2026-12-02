@@ -75,12 +75,13 @@ function adapter() {
 }
 
 test('claude chat invokes the Agent SDK bridge with first-turn and resume identity', () => {
+  const pkgRoot = path.resolve(__dirname, '..');
   const instance = adapter();
   const first = instance.buildInvocation(envelope());
   assert.equal(instance.name, 'claude');
   assert.equal(first.cmd, process.execPath);
   assert.deepEqual(first.args, [
-    '/opt/claude-agent-sdk-bridge.mjs', '--session-id', SESSION_UUID,
+    '/opt/claude-agent-sdk-bridge.mjs', '--package-root', pkgRoot, '--session-id', SESSION_UUID,
     '--model', 'claude-opus-5', '--effort', 'high', '--agent', 'reviewer',
     '--system-prompt', 'IMG\n\nreviewer', '--disallowed-tools-json', '["WebSearch"]',
     '--max-turns', '4', '--router-node', '/opt/node',
@@ -91,8 +92,8 @@ test('claude chat invokes the Agent SDK bridge with first-turn and resume identi
   assert.equal(first.streamBackend, undefined, 'the SDK options are what route it to the resident lane');
 
   const resumed = instance.buildInvocation(envelope({ first: false }));
-  assert.deepEqual(resumed.args.slice(0, 3), [
-    '/opt/claude-agent-sdk-bridge.mjs', '--resume', SESSION_UUID,
+  assert.deepEqual(resumed.args.slice(0, 5), [
+    '/opt/claude-agent-sdk-bridge.mjs', '--package-root', pkgRoot, '--resume', SESSION_UUID,
   ]);
   assert.equal(resumed.args.includes('--session-id'), false);
 });
@@ -326,8 +327,9 @@ test('accepted turns allocate Claude UUIDs after CLI switches and without a WebS
     assert.match(result.preparedId || '', UUID_RE, `connected=${connected}`);
     assert.deepEqual(result.saved, [result.preparedId]);
     const invocation = adapter().buildInvocation(envelope({ sessionId: result.preparedId }));
-    assert.equal(invocation.args[1], '--session-id');
-    assert.match(invocation.args[2], UUID_RE);
+    const sidIdx = invocation.args.indexOf('--session-id');
+    assert.ok(sidIdx > 0);
+    assert.match(invocation.args[sidIdx + 1], UUID_RE);
   }
 });
 
@@ -356,7 +358,8 @@ test('a legacy claude -p session carries its streaming identity into the SDK lan
   const { invocation } = await prepareTurn({ record, cwd: '/tmp', history });
   assert.equal(record.cliSessionId, SESSION_UUID, 'the streaming id becomes the SDK identity');
   assert.equal(record._streamSessionId, undefined, 'the retired key is gone');
-  assert.deepEqual(invocation.args.slice(1, 3), ['--resume', SESSION_UUID],
+  const resumeIdx = invocation.args.indexOf('--resume');
+  assert.deepEqual(invocation.args.slice(resumeIdx, resumeIdx + 2), ['--resume', SESSION_UUID],
     'history-bearing sessions resume the same transcript instead of starting over');
 });
 
@@ -377,8 +380,9 @@ test('source CLI display replies cannot make a new Claude Exp target resume', as
         pendingCliHandoff: { status: 'pending', toCli: 'claude-exp', reusedTarget: false } };
       const { invocation, envelope: prepared } = await prepareTurn({ record, cwd: '/tmp/exp-history-unit', history, connected });
       assert.equal(prepared.historyHandle.isFirstTurn, true, `connected=${connected}, reserved=${!!nativeId}`);
-      assert.equal(invocation.args[1], '--session-id');
-      assert.match(invocation.args[2], UUID_RE);
+      const sidIdx = invocation.args.indexOf('--session-id');
+      assert.ok(sidIdx > 0);
+      assert.match(invocation.args[sidIdx + 1], UUID_RE);
       assert.equal(invocation.args.includes('--resume'), false);
       if (nativeId) assert.equal(record.cliSessionId, nativeId, 'repair keeps the reserved identity');
     }
@@ -386,7 +390,7 @@ test('source CLI display replies cannot make a new Claude Exp target resume', as
   const reused = { id: 'old-exp-target', kind: 'chat', cli: 'claude-exp', cliSessionId: SESSION_UUID,
     pendingCliHandoff: { status: 'pending', toCli: 'claude-exp', reusedTarget: true } };
   const { invocation } = await prepareTurn({ record: reused, cwd: configDir, history });
-  assert.equal(invocation.args[1], '--resume', 'missing established history must not silently restart');
+  assert.ok(invocation.args.includes('--resume'), 'missing established history must not silently restart');
 });
 
 test('a pending new target resumes after SDK history exists; unknown/reused history fails closed', t => {
@@ -423,6 +427,8 @@ function frozenClaudeAdapter() {
   legacy.paths = Module._nodeModulePaths(path.dirname(filename));
   legacy.require = function (id) {
     if (id === '../message-composer') return require('./helpers/legacy-message-composer');
+    if (id === './result-completion') return require('../src/native/binding').cliResultCompletion;
+    if (id === './completion') return require('../src/native/binding').cliCompletion;
     return Module.prototype.require.call(this, id);
   };
   legacy._compile(source, filename);
@@ -447,7 +453,22 @@ test('Rust Claude adapter matches frozen argv, SDK settings, debug calls and eve
       assert.equal(decoded[0][0].raw, events[0], 'raw event identity survives the native boundary');
       return { invocation, terminal, decoded, trace };
     };
-    assert.deepEqual(run(createClaudeAdapter), run(frozen), JSON.stringify({ first, effort, tools }));
+    const actual = run(createClaudeAdapter);
+    const expected = run(frozen);
+    const pkgRoot = path.resolve(__dirname, '..');
+    assert.deepEqual(actual.invocation.args.slice(1, 3), ['--package-root', pkgRoot]);
+    actual.invocation.args = [actual.invocation.args[0], ...actual.invocation.args.slice(3)];
+    for (const entry of actual.trace) {
+      if (entry[0] === 'debug') {
+        for (let i = 1; i < entry.length; i++) {
+          if (Array.isArray(entry[i])) {
+            assert.deepEqual(entry[i].slice(1, 3), ['--package-root', pkgRoot]);
+            entry[i] = [entry[i][0], ...entry[i].slice(3)];
+          }
+        }
+      }
+    }
+    assert.deepEqual(actual, expected, JSON.stringify({ first, effort, tools }));
   }
 });
 

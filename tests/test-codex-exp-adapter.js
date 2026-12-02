@@ -201,6 +201,7 @@ function frozenCodexAdapter() {
   legacy.require = function (id) {
     if (id === '../upstream-error') return require('./helpers/frozen-batch10').frozen('upstream-error');
     if (id === '../message-composer') return require('./helpers/legacy-message-composer');
+    if (id === './completion') return require('../src/native/binding').cliCompletion;
     return Module.prototype.require.call(this, id);
   };
   legacy._compile(source, filename);
@@ -276,7 +277,8 @@ function frozenCodexAppAdapter() {
   legacy.paths = Module._nodeModulePaths(path.dirname(filename));
   const originalRequire = legacy.require.bind(legacy);
   legacy.require = name => name === '../native/binding' ? { codexAdapter: frozenCodexAdapter() }
-    : name === '../message-composer' ? require('./helpers/legacy-message-composer') : originalRequire(name);
+    : name === '../message-composer' ? require('./helpers/legacy-message-composer')
+    : name === './completion' ? require('../src/native/binding').cliCompletion : originalRequire(name);
   legacy._compile(source, filename);
   return legacy.exports;
 }

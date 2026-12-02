@@ -42,6 +42,8 @@ function load(name) {
       if (rel === './system') return `require(${JSON.stringify(require.resolve('../frozen-file-batch17/system'))})`;
       if (rel === '../http/error-map') return `require(${JSON.stringify(require.resolve('../frozen-file-batch13/error-map'))})`;
       if (rel === '../notify-settings') return `require(${JSON.stringify(path.join(FROZEN, '../legacy-host-read-routes.js'))})`;
+      if (rel === '../macos-unlock-password') return `require(${JSON.stringify(require.resolve('../../../src/native/binding'))}).macosUnlockPassword`;
+      if (rel === '../macos-unlock-probe') return `require(${JSON.stringify(require.resolve('../../../src/native/binding'))}).macosUnlockProbe`;
       const frozen = path.resolve(FROZEN, rel);
       if (fs.existsSync(`${frozen}.js`)) {
         // A retirered module may require a sibling that also has a frozen copy
