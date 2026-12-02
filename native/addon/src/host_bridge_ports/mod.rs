@@ -8,6 +8,9 @@
 //! - `src/chat/turn-engine-ports.js`
 mod ios_udid;
 mod management;
+mod misc;
+mod platform;
+mod quota;
 mod release_history;
 mod runtime;
 mod telegram;
@@ -275,4 +278,13 @@ pub fn host_install_runtime_ports(
     expose: Unknown<'_>,
 ) -> Result<sys::napi_value> {
     Ok(runtime::install(anchor(&env, ports_arg)?, L::new(&env, expose))?.raw())
+}
+
+#[napi]
+pub fn host_install_platform_ports(
+    env: Env,
+    ports_arg: Unknown<'_>,
+    expose: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    Ok(platform::install(anchor(&env, ports_arg)?, L::new(&env, expose))?.raw())
 }

@@ -899,7 +899,7 @@ test('agent: installer build, client/server protocol and chrome watchdog', { ski
 
 // ── Auto-provisioning: installing/updating MultiCC installs/updates the agent ──
 const { createMacosAgentProvisioner } = require('../src/native/binding').macosAgentProvision;
-const { sourceHash, readShippedBuild } = require('../src/macos-agent-build');
+const { sourceHash, readShippedBuild } = require('../src/native/binding').macosAgentBuild;
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
@@ -978,7 +978,7 @@ test('agent build number: agent-build.json pins the shipped Agent sources (bump 
   // install-agent.sh hashes the same files in the same order.
   const installer = fs.readFileSync(INSTALLER, 'utf8');
   const hashed = installer.match(/SUM="\$\(cat ([^|]+)\|/)[1].match(/macos-agent\/([\w.]+)/g).map(m => m.slice('macos-agent/'.length));
-  assert.deepEqual(['MultiCCAgent.swift', ...hashed], require('../src/macos-agent-build').AGENT_SOURCE_FILES);
+  assert.deepEqual(['MultiCCAgent.swift', ...hashed], require('../src/native/binding').macosAgentBuild.AGENT_SOURCE_FILES);
 });
 
 test('agent provisioning: copies sharing one Agent never downgrade it and never replace another copy\'s same build', async () => {

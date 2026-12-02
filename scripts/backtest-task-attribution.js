@@ -7,7 +7,7 @@ const {
   corpusFromAuxRuns,
   createFakeAuxModel,
   runHistoryBacktest,
-} = require('../src/classify/history-backtest');
+} = require('../src/native/binding').historyBacktest;
 
 function loadCorpus(file) {
   const text = fs.readFileSync(file, 'utf8');

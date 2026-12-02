@@ -9,7 +9,7 @@ const {
   createUploadSuite,
   mapUploadError,
   voiceMimeAllowed,
-} = require('../src/upload-middleware');
+} = require('../src/native/binding').uploadMiddleware;
 
 async function withServer(configure, run) {
   const app = express();
@@ -148,5 +148,5 @@ test('cb0263ed differential: upload names, error class and idempotent admission 
     receive({}, res, next); receive({}, res, next);
     handlers.close(); handlers.finish(); receive({}, res, next);
     return results;
-  });
+  }, require('../src/native/binding').uploadMiddleware);
 });

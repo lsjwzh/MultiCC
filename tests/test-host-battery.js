@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { parsePmset, createBatteryReader } = require('../src/host-battery');
+const { parsePmset, createBatteryReader } = require('../src/native/binding').hostBattery;
 const { createHostReadHost } = require('../src/native/binding').hostReadRoutes;
 
 const BATT = `Now drawing from 'Battery Power'\n -InternalBattery-0 (id=6488163)\t7%; discharging; 0:21 remaining present: true\n\tBattery Warning: Early\n`;
@@ -76,7 +76,7 @@ const DESKTOP = `Now drawing from 'AC Power'\n`;
 
 const test = require('node:test');
 const legacyBattery = require('./helpers/legacy-host-battery');
-const battery = require('../src/host-battery');
+const battery = require('../src/native/binding').hostBattery;
 
 test('pmset readings match the 49fc8188 parser and preserve the shared unavailable value', () => {
   for (const percent of ['0', '100', '101', '-1', '1000', '1.5', '５', '']) {
