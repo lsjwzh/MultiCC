@@ -13,7 +13,7 @@
 // message sanitization, error-only classification and native session capture.
 const {
   detectErrorEnvelope, sanitizeMessage, isErrorOnlyText,
-} = require('../../src/chat/api-error-policy');
+} = require('../../src/native/binding').apiErrorPolicy;
 const { redactProviderRouteCapability } = require('./frozen-batch10').frozen('observability');
 
 function appendAdapterAssistantText(current, text, options = {}) {

@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createAdapterCompletion, isCompleted } = require('../src/cli-adapters/completion');
+const { createAdapterCompletion, isCompleted } = require('../src/native/binding').cliCompletion;
 const { settleAdapterCompletion, canPersistAdapterCompletion, finalizeCompletionStream } = require('../src/native/binding').adapterCompletion;
 const { clearErrorFlagsForSucceededTurn, evaluatePostTurn } = require('../src/native/binding').turnLifecycle;
 const { planTurnFinalization, resolveTurnFinalization } = require('../src/native/binding').finalizationPlan;
@@ -119,7 +119,7 @@ function legacyTracker({ observe, close, fallback = false } = {}) {
 }
 
 test('Rust completion tracker matches legacy traces and opaque tool identities', () => {
-  const { createCompletionTracker } = require('../src/cli-adapters/completion');
+  const { createCompletionTracker } = require('../src/native/binding').cliCompletion;
   const ids = ['a', 'b', NaN, 0, -0, {}, {}, Symbol('a'), Symbol('a'), undefined, 1n];
   const evidence = ['unknown', 'completed', 'failed', 'cancelled'].map(state => legacyCompletion(state, state));
   const symbol = Symbol('evidence');
@@ -158,7 +158,7 @@ test('Rust completion tracker matches legacy traces and opaque tool identities',
 });
 
 test('Rust completion tracker permits host reentry and preserves iterable cleanup and exceptions', () => {
-  const { createCompletionTracker } = require('../src/cli-adapters/completion');
+  const { createCompletionTracker } = require('../src/native/binding').cliCompletion;
   function run(create) {
     const reads = [];
     let entered = false;
@@ -195,8 +195,8 @@ test('Rust completion tracker permits host reentry and preserves iterable cleanu
 });
 
 test('native completion rules match legacy values, UTF-16 truncation and error types', () => {
-  const { completion } = require('../src/cli-adapters/completion');
-  const { isMainResult, resultCompletion } = require('../src/cli-adapters/result-completion');
+  const { completion } = require('../src/native/binding').cliCompletion;
+  const { isMainResult, resultCompletion } = require('../src/native/binding').cliResultCompletion;
   const { isProxyFailureCompatibleWithCompletion } = require('../src/native/binding').adapterCompletion;
   const source = Object.freeze({ marker: Symbol('source') });
   for (const state of ['completed', 'failed', 'cancelled', 'unknown']) {
@@ -230,7 +230,7 @@ test('native completion rules match legacy values, UTF-16 truncation and error t
 });
 
 test('native completion reads preserve getter order, short circuits, coercion and thrown identity', () => {
-  const { resultCompletion } = require('../src/cli-adapters/result-completion');
+  const { resultCompletion } = require('../src/native/binding').cliResultCompletion;
   const sentinel = new Error('getter sentinel');
   function compare(native, legacy, make) {
     const execute = fn => {
@@ -798,7 +798,7 @@ test('persistent Claude ignores child/background results and joins its native pr
 
 test('步骤完成跟踪器与冻结入口在进程和流边界上保持一致', () => {
   const before = require('./helpers/frozen-host-ports/cli-adapters-step-completion').createStepCompletionTracker;
-  const current = require('../src/cli-adapters/completion').createStepCompletionTracker;
+  const current = require('../src/native/binding').cliCompletion.createStepCompletionTracker;
   for (const streamBoundary of [undefined, false, 1]) for (const kind of ['stream', 'process']) {
     for (const reason of ['stop', 'tool-calls', null]) {
       const run = create => {

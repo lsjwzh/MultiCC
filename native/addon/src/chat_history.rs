@@ -15,7 +15,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ffi::CStr,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 fn object<'a>(a: L<'a>, fields: &[(&CStr, L<'a>)]) -> Result<L<'a>> {
@@ -236,6 +236,7 @@ fn drop_thinking_copies(value: L<'_>) -> Result<L<'_>> {
 #[derive(Clone)]
 struct PendingAppend {
     session: Value,
+    session_key: JsString,
     messages: Value,
     event: Value,
     after: Value,
@@ -257,12 +258,47 @@ struct CommittedState {
     bytes: u64,
     ends: Vec<u64>,
 }
+#[derive(Clone)]
+struct CacheEntry {
+    value: Value,
+    bytes: u64,
+    last_used: u64,
+}
 /// 尾部增量账本窗口：截断重写永远发生在末尾的 interim/dedup 区。
 const COMMITTED_TAIL_WINDOW: usize = 64;
+/// 会话历史内存缓存默认上限：同时按条目数与原始 JSON 字节预算双控，
+/// 避免冷会话无限常驻 V8 堆（96 MB JSON 展开到 V8 堆约 200–300 MB）。
+const DEFAULT_CACHE_MAX_ENTRIES: usize = 64;
+const DEFAULT_CACHE_MAX_BYTES: u64 = 96 * 1024 * 1024;
+/// 无文件端口（如内存 mock）时按条数做 O(1) 字节估算，严禁 JSON.stringify。
+const FALLBACK_BYTES_PER_MESSAGE: u64 = 512;
+
+fn configured_positive_u64(value: L<'_>, env_key: &str, default: u64) -> Result<u64> {
+    if !value.nullish()? {
+        if let Some(n) = value.number_value()? {
+            if n.is_finite() && n.fract() == 0.0 && (1.0..=9_007_199_254_740_991.0).contains(&n) {
+                return Ok(n as u64);
+            }
+        }
+    }
+    if let Some(parsed) = std::env::var(env_key)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+    {
+        return Ok(parsed);
+    }
+    Ok(default)
+}
+
 #[napi]
 pub struct RustChatHistory {
     values: Values,
-    cache: RefCell<HashMap<JsString, Value>>,
+    cache: RefCell<HashMap<JsString, CacheEntry>>,
+    cache_bytes: Cell<u64>,
+    cache_tick: Cell<u64>,
+    max_cache_entries: usize,
+    max_cache_bytes: u64,
     missing_ids: RefCell<HashSet<JsString>>,
     pending_appends: RefCell<HashMap<u64, PendingAppend>>,
     committed: RefCell<HashMap<JsString, CommittedState>>,
@@ -281,10 +317,134 @@ impl<'a> History<'a> {
     fn repository(&self, name: &CStr, args: &[L<'a>]) -> Result<L<'a>> {
         method(self.ports.get(c"history")?, name, args)
     }
-    fn set_cache(&self, key: JsString, messages: L<'a>) -> Result<()> {
-        let stored = self.owner.values.capture(self.env, messages)?;
-        self.owner.cache.borrow_mut().insert(key, stored);
+    fn next_tick(&self) -> u64 {
+        let next = self.owner.cache_tick.get().wrapping_add(1);
+        self.owner.cache_tick.set(next);
+        next
+    }
+    fn remove_cache_entry(&self, key: &JsString) {
+        if let Some(old) = self.owner.cache.borrow_mut().remove(key) {
+            let total = self.owner.cache_bytes.get().saturating_sub(old.bytes);
+            self.owner.cache_bytes.set(total);
+        }
+    }
+    fn estimate_bytes(
+        &self,
+        session_key: &JsString,
+        messages: L<'a>,
+        known_bytes: Option<u64>,
+    ) -> Result<u64> {
+        if let Some(bytes) = known_bytes {
+            return Ok(bytes.max(1));
+        }
+        // 只读仓库公开的静态 root 字段并在 Rust 内计算路径，避免额外调用
+        // `history.fileFor(...)` 改变宿主端口可观察调用轨迹。
+        let history = self.ports.get(c"history")?;
+        if let Some(root_js) = history.optional(c"root")?.string()? {
+            let root = root_js.to_string_lossy();
+            if !root.is_empty() {
+                let path = multicc_core::chat_history_file::transcript_path(
+                    Path::new(&root),
+                    &session_key.to_string_lossy(),
+                );
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    if meta.len() > 0 {
+                        return Ok(meta.len());
+                    }
+                }
+            }
+        }
+        let count = if messages.is_array()? {
+            length(messages)? as u64
+        } else {
+            0
+        };
+        Ok(count.saturating_mul(FALLBACK_BYTES_PER_MESSAGE).max(1))
+    }
+    fn is_pinned_for_eviction(&self, key: &JsString, pin_port: Option<L<'a>>) -> Result<bool> {
+        if self.owner.missing_ids.borrow().contains(key) {
+            return Ok(true);
+        }
+        if self
+            .owner
+            .pending_appends
+            .borrow()
+            .values()
+            .any(|pending| &pending.session_key == key)
+        {
+            return Ok(true);
+        }
+        let Some(port) = pin_port else {
+            return Ok(false);
+        };
+        let session = self.anchor.from_value(&J::String(key.clone()))?;
+        // 端口异常时保守视为 pinned，绝不因驱逐检查打断正常读写。
+        match self.anchor.catch(|| port.call_plain(&[session]))? {
+            Some(value) => Ok(value.truthy()?),
+            None => Ok(true),
+        }
+    }
+    fn evict_if_needed(&self, keep_key: &JsString) -> Result<()> {
+        let over_budget = || {
+            self.owner.cache.borrow().len() > self.owner.max_cache_entries
+                || self.owner.cache_bytes.get() > self.owner.max_cache_bytes
+        };
+        if !over_budget() {
+            return Ok(());
+        }
+        let mut candidates: Vec<(JsString, u64)> = self
+            .owner
+            .cache
+            .borrow()
+            .iter()
+            .map(|(k, entry)| (k.clone(), entry.last_used))
+            .collect();
+        candidates.sort_by_key(|(_, last_used)| *last_used);
+        let pin_value = self.ports.get(c"isSessionPinned")?;
+        let pin_port = if pin_value.kind()? == sys::ValueType::napi_function {
+            Some(pin_value)
+        } else {
+            None
+        };
+        for (candidate, _) in candidates {
+            if !over_budget() {
+                break;
+            }
+            if &candidate == keep_key {
+                continue;
+            }
+            if self.is_pinned_for_eviction(&candidate, pin_port)? {
+                continue;
+            }
+            self.remove_cache_entry(&candidate);
+            self.owner.committed.borrow_mut().remove(&candidate);
+        }
         Ok(())
+    }
+    fn set_cache(&self, key: JsString, messages: L<'a>, known_bytes: Option<u64>) -> Result<()> {
+        let bytes = self.estimate_bytes(&key, messages, known_bytes)?;
+        let stored = self.owner.values.capture(self.env, messages)?;
+        let last_used = self.next_tick();
+        {
+            let mut cache = self.owner.cache.borrow_mut();
+            let prev_bytes = cache.get(&key).map(|entry| entry.bytes).unwrap_or(0);
+            cache.insert(
+                key.clone(),
+                CacheEntry {
+                    value: stored,
+                    bytes,
+                    last_used,
+                },
+            );
+            let total = self
+                .owner
+                .cache_bytes
+                .get()
+                .saturating_sub(prev_bytes)
+                .saturating_add(bytes);
+            self.owner.cache_bytes.set(total);
+        }
+        self.evict_if_needed(&key)
     }
     fn protect(&self, session: L<'a>, message: L<'a>) -> Result<bool> {
         self.port(c"isMessageProtected", &[string(session)?, message])?
@@ -385,7 +545,15 @@ impl<'a> History<'a> {
     fn current(&self, session: L<'a>) -> Result<L<'a>> {
         let session = string(session)?;
         let id = key(session)?;
-        let cached = self.owner.cache.borrow().get(&id).cloned();
+        let cached = {
+            let mut cache = self.owner.cache.borrow_mut();
+            if let Some(entry) = cache.get_mut(&id) {
+                entry.last_used = self.next_tick();
+                Some(entry.value.clone())
+            } else {
+                None
+            }
+        };
         if let Some(value) = cached {
             return self.owner.values.read(self.env, self.anchor, &value);
         }
@@ -407,7 +575,7 @@ impl<'a> History<'a> {
             }
         }
         let normalized = self.normalize_with_ownership(source, session, owned)?;
-        self.set_cache(id, normalized)?;
+        self.set_cache(id, normalized, None)?;
         Ok(normalized)
     }
     fn emit(&self, event: L<'a>, after: L<'a>) -> Result<()> {
@@ -432,7 +600,7 @@ impl<'a> History<'a> {
         self.owner.missing_ids.borrow_mut().remove(&id);
         // 同步写不产字节回执：账本失效，下一笔异步写整份重写后重建。
         self.owner.committed.borrow_mut().remove(&id);
-        self.set_cache(id, snapshot)?;
+        self.set_cache(id, snapshot, None)?;
         let payload = object(self.anchor, &[(c"sessionId", session)])?;
         payload.spread_from(event)?;
         self.emit(payload, after)
@@ -568,7 +736,12 @@ impl<'a> History<'a> {
         let Some(state) = state else {
             return Ok(None);
         };
-        let cached = self.owner.cache.borrow().get(session_key).cloned();
+        let cached = self
+            .owner
+            .cache
+            .borrow()
+            .get(session_key)
+            .map(|entry| entry.value.clone());
         let Some(cached) = cached else {
             return Ok(None);
         };
@@ -668,6 +841,7 @@ impl<'a> History<'a> {
             next,
             PendingAppend {
                 session: self.owner.values.capture(self.env, session)?,
+                session_key,
                 messages: self.owner.values.capture(self.env, messages)?,
                 event: self.owner.values.capture(self.env, event)?,
                 after: self.owner.values.capture(self.env, after)?,
@@ -834,8 +1008,20 @@ impl<'a> History<'a> {
                 return Err(error);
             }
         };
+        let committed_bytes = (|| -> Result<Option<u64>> {
+            if meta.kind()? != sys::ValueType::napi_object {
+                return Ok(None);
+            }
+            let bytes = meta.optional(c"bytes")?.explicit_number()?;
+            if bytes.is_finite() && bytes >= 0.0 {
+                Ok(Some(bytes as u64))
+            } else {
+                Ok(None)
+            }
+        })()
+        .unwrap_or(None);
         self.owner.missing_ids.borrow_mut().remove(&session_key);
-        if let Err(error) = self.set_cache(session_key.clone(), messages) {
+        if let Err(error) = self.set_cache(session_key.clone(), messages, committed_bytes) {
             self.owner.pending_appends.borrow_mut().insert(id, pending);
             return Err(error);
         }
@@ -1251,10 +1437,9 @@ impl<'a> History<'a> {
             }
             "invalidate" => {
                 let cache_key = key(session)?;
-                self.owner.cache.borrow_mut().remove(&cache_key);
+                self.remove_cache_entry(&cache_key);
                 self.owner.committed.borrow_mut().remove(&cache_key);
-                let missing_key = key(session)?;
-                self.owner.missing_ids.borrow_mut().remove(&missing_key);
+                self.owner.missing_ids.borrow_mut().remove(&cache_key);
                 Ok(undefined)
             }
             "ensurePersistedIds" => {
@@ -1284,8 +1469,9 @@ impl<'a> History<'a> {
                 self.assert_delete(session)?;
                 let deleted = self.repository(c"deleteSession", &[session])?;
                 let cache_key = key(session)?;
-                self.owner.cache.borrow_mut().remove(&cache_key);
+                self.remove_cache_entry(&cache_key);
                 self.owner.committed.borrow_mut().remove(&cache_key);
+                self.owner.missing_ids.borrow_mut().remove(&cache_key);
                 self.emit(
                     object(
                         self.anchor,
@@ -1449,9 +1635,26 @@ impl<'a> History<'a> {
 impl RustChatHistory {
     #[napi(constructor)]
     pub fn new(env: Env, anchor: Unknown<'_>) -> Result<Self> {
+        let anchor = L::new(&env, anchor);
+        let ports = anchor.get(c"ports")?;
+        let max_cache_entries = configured_positive_u64(
+            ports.optional(c"cacheMaxEntries")?,
+            "MULTICC_CHAT_HISTORY_CACHE_MAX_SESSIONS",
+            DEFAULT_CACHE_MAX_ENTRIES as u64,
+        )?
+        .min(usize::MAX as u64) as usize;
+        let max_cache_bytes = configured_positive_u64(
+            ports.optional(c"cacheMaxBytes")?,
+            "MULTICC_CHAT_HISTORY_CACHE_MAX_BYTES",
+            DEFAULT_CACHE_MAX_BYTES,
+        )?;
         Ok(Self {
-            values: Values::new(L::new(&env, anchor))?,
+            values: Values::new(anchor)?,
             cache: RefCell::default(),
+            cache_bytes: Cell::new(0),
+            cache_tick: Cell::new(0),
+            max_cache_entries,
+            max_cache_bytes,
             missing_ids: RefCell::default(),
             pending_appends: RefCell::default(),
             committed: RefCell::default(),

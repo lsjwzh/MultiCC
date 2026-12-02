@@ -55,7 +55,7 @@ test('原生 JSON 接入携带默认或显式模型与恢复 ID，认证失败�
   const events = adapter.decodeEvent({ type: 'error', message: 'Authentication required' });
   assert.equal(events[0].type, 'error');
   assert.ok(!events.some(event => event.type === 'complete'));
-  const { decideApiErrorPolicy } = require('../src/chat/api-error-policy');
+  const { decideApiErrorPolicy } = require('../src/native/binding').apiErrorPolicy;
   const verdict = decideApiErrorPolicy(events[0].error, { phase: 'before_first_token' });
   assert.equal(verdict.action, 'fail_fast');
   assert.equal(verdict.error.category, 'authentication_permission');

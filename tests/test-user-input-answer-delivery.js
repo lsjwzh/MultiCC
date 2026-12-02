@@ -7,7 +7,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { createOrchestrationSqliteStore } = require('../src/native/binding').orchestrationSqlite;
 const { createOutbox } = require('../src/native/binding').outboxRuntime;
-const { createSessionWorkScheduler } = require('../src/session-work');
+const { createSessionWorkScheduler } = require('../src/native/binding').sessionWork;
 
 async function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-user-input-answer-'));

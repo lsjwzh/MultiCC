@@ -6,6 +6,7 @@
 }
 .rs-overlay.rs-control { box-shadow: inset 0 0 0 3px #ff3b30; }
 .rs-head {
+  position: relative; z-index: 5; flex-shrink: 0; background: #17191e;
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   padding: 8px 12px; padding-top: max(8px, env(safe-area-inset-top)); border-bottom: 1px solid #2a2a2c;
 }
@@ -105,3 +106,43 @@
 .rs-wake-hint { padding: 6px 12px; color: #ffcc00; }
 .rs-wake-hint:empty { display: none; }
 .rs-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+/* 网页与桌面共用：画面留在原位，工具按需浮出。 */
+.rs-overlay [hidden] { display: none !important; }
+.rs-overlay .rs-btn:focus-visible { outline: 2px solid #8fc4ff; outline-offset: 2px; }
+.rs-overlay .rs-btn:hover:not(:disabled) { border-color: #8b95a8; background: #3a404b; }
+.rs-btn.selected { background: #234567; border-color: #6598d3; }
+.rs-panel {
+  position: absolute; top: calc(100% + 8px); right: 12px; box-sizing: border-box;
+  width: min(360px, calc(100vw - 24px)); max-height: calc(100dvh - 120px); overflow: auto;
+  padding: 16px; background: #20242c; border: 1px solid #424a59; border-radius: 14px;
+  box-shadow: 0 12px 40px #0008;
+}
+.rs-tool-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rs-tool-group + .rs-tool-group { margin-top: 16px; padding-top: 14px; border-top: 1px solid #3a414d; }
+.rs-tool-label { flex-basis: 100%; color: #a7b4c8; font-size: 12px; font-weight: 600; }
+.rs-panel-note { color: #a7b4c8; font-size: 12px; line-height: 1.6; margin: 12px 0 16px; }
+.rs-zoom-value { min-width: 48px; text-align: center; font-variant-numeric: tabular-nums; }
+.rs-panel .rs-hint { padding: 14px 0 0; margin-top: 14px; border-top: 1px solid #3a414d; line-height: 1.6; }
+.rs-keybar {
+  position: absolute; z-index: 6; bottom: max(12px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
+  box-sizing: border-box; width: min(860px, calc(100% - 24px)); max-height: 50%; overflow: auto;
+  padding: 14px; background: #20242cf5; border: 1px solid #424a59; border-radius: 14px; box-shadow: 0 8px 40px #0008;
+}
+.rs-toolbar-peek {
+  position: absolute; z-index: 5; top: max(6px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+  border-radius: 0 0 12px 12px; background: #20242cee; box-shadow: 0 4px 20px #0005;
+}
+.rs-control .rs-toolbar-peek { border-color: #e37a73; }
+.rs-pan-surface { position: absolute; inset: 0; z-index: 1; cursor: grab; touch-action: none; }
+.rs-pan-surface:active { cursor: grabbing; }
+.rs-pan-notice { position: absolute; z-index: 4; bottom: 16px; left: 50%; transform: translateX(-50%); background: #234567; }
+@media (max-width: 680px) {
+  .rs-head { gap: 5px; padding: 6px 8px; padding-top: max(6px, env(safe-area-inset-top)); }
+  .rs-title { font-size: 12px; }
+  .rs-status { min-width: 80px; }
+  .rs-head > .rs-btn { min-height: 36px; padding: 5px 8px; }
+  .rs-panel { right: 8px; max-height: calc(100dvh - 160px); }
+  .rs-keybar { max-height: 55%; }
+  .rs-pan-notice { max-width: calc(100% - 24px); white-space: normal; }
+}

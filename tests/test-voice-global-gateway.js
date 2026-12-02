@@ -23,10 +23,10 @@ const {
 } = require('../src/native/binding').voiceGatewayDomain;
 const { createQwenAudioSupervisor } = require('../src/native/binding').qwenAudioSupervisor;
 const { createVoiceLaunchRegistry } = require('../src/native/binding').voiceLaunchRegistry;
-const { VOICE_ROUTER_ID, createVoiceRouterProvisioner } = require('../src/voice/router');
+const { VOICE_ROUTER_ID, createVoiceRouterProvisioner } = require('../src/native/binding').voiceRouter;
 const { createVoiceRuntimeHost, HOST_PATH } = require('../src/native/binding').voiceRuntimeHost;
 const { createGatewayHost } = require('../src/native/binding').gatewayHost;
-const { resolveDirectoryCommander } = require('../src/task-board/core');
+const { resolveDirectoryCommander } = require('../src/native/binding').taskBoardCore;
 
 const REPO_ROOT = path.join(__dirname, '..');
 

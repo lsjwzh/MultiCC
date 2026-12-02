@@ -105,20 +105,36 @@
    * results() 返回 { query, hits, messageHits } 或 null；null 一律表示「用你自己的
    * 本地过滤」。
    */
-  function attach(input, {
-    request, filters = () => ({}), fullText = () => false, onChange = () => ({}),
-    delay = DEFAULT_DELAY, limit = DEFAULT_LIMIT, minLength = 1,
-  } = {}) {
+  function attach(input, options = {}) {
     if (!input || typeof input.addEventListener !== 'function') {
       throw new TypeError('task-search attach requires an input element');
     }
-    if (typeof request !== 'function') throw new TypeError('task-search attach requires request()');
+    const search = createSearch({ ...options, readQuery: () => input.value });
+    input.addEventListener('input', search.refresh);
+    if (input.value) search.refresh();
+    return {
+      ...search,
+      destroy() {
+        input.removeEventListener('input', search.refresh);
+        search.destroy();
+      },
+    };
+  }
+
+  function createSearch({
+    readQuery, request, filters = () => ({}), fullText = () => false, revision = () => undefined,
+    onChange = () => ({}), delay = DEFAULT_DELAY, limit = DEFAULT_LIMIT, minLength = 1,
+  }) {
+    if (typeof request !== 'function') throw new TypeError('task-search requires request()');
     const cache = new Map();
     let timer = null;
     let current = null;
     let disposed = false;
 
-    const readQuery = () => String(input.value || '').trim();
+    let activeKey;
+    let activeRevision;
+    let pending;
+    const queryText = () => String(readQuery() || '').trim();
 
     function remember(key, hits, messageHits) {
       if (cache.size >= MAX_CACHE) cache.delete(cache.keys().next().value);
@@ -135,52 +151,62 @@
       }
     }
 
-    function schedule() {
+    function schedule(force) {
       if (disposed) return;
-      const text = readQuery();
+      const text = queryText();
+      const full = !!fullText(), scope = filters();
+      const key = cacheKey(text, scope, limit, full);
+      const version = revision();
+      const sameQuery = activeKey === key;
+      // 快照可能比搜索更频繁。同一查询先让在途请求完成，再追最新的数据版本。
+      if (!force && sameQuery && (pending || activeRevision === version)) return;
+      if (activeRevision !== version) cache.clear();
+      activeKey = key;
+      activeRevision = version;
+      pending = null;
       if (timer) { clearTimeout(timer); timer = null; }
       if (text.length < minLength) {
         current = null;
         onChange();
         return;
       }
-      const full = !!fullText();
-      const key = cacheKey(text, filters(), limit, full);
       const cached = cache.get(key);
       // 已经有这个词的结果（比如退格退回刚搜过的查询）就立刻生效，不再等防抖。
-      current = cached ? { query: text, ...cached } : null;
-      onChange();
+      if (cached || !sameQuery) {
+        current = cached ? { query: text, ...cached } : null;
+        onChange();
+      }
       if (cached) return;
+      const attempt = pending = Symbol();
       timer = setTimeout(async () => {
         timer = null;
         // 两条语料并行：任务板那次失败仍是 null（回落到本地标题筛选），会话那次失败
         // 只是没有会话命中 —— 搜索框不该因为一半接口不可用就整个空掉。
         const [hits, messageHits] = await Promise.all([
-          fetchResults(searchPath(text, filters(), limit), null),
+          fetchResults(searchPath(text, scope, limit), null),
           full ? fetchResults(messagePath(text, { limit }), []) : Promise.resolve([]),
         ]);
-        if (disposed) return;
+        if (disposed || activeRevision !== version || (activeKey === key && pending !== attempt)) return;
         if (hits || messageHits.length) remember(key, hits, messageHits);
         // 输入已经变了：这次结果只进缓存，不驱动重画 —— 下一个词的重画由它自己的
         // 那次 oninput 负责，否则会把新查询的界面覆盖成旧查询的结果。
-        if (readQuery() !== text) return;
+        if (activeKey !== key || queryText() !== text) return;
+        pending = null;
         current = hits || messageHits.length ? { query: text, hits: hits || [], messageHits } : null;
         onChange();
+        if (revision() !== version) schedule(false);
       }, delay);
     }
 
-    input.addEventListener('input', schedule);
-    if (readQuery()) schedule();
-
     return {
       results: () => current,
-      refresh: schedule,
-      clear() { current = null; cache.clear(); },
+      sync: () => schedule(false),
+      refresh: () => schedule(true),
+      clear() { activeKey = undefined; current = null; cache.clear(); },
       destroy() {
         disposed = true;
         if (timer) clearTimeout(timer);
         timer = null;
-        input.removeEventListener('input', schedule);
       },
     };
   }
@@ -219,6 +245,7 @@
 
   return {
     attach,
+    createSearch,
     snippetNode,
     fillSnippet,
     rankedTasks,

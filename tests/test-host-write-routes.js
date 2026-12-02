@@ -870,14 +870,13 @@ test('unlock authorization can be re-checked without retyping the password', asy
 test('tunnel applyConfig requires durable save before publishing memory', () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-host-write-tunnel-'));
   const previousDataDir = process.env.MULTICC_DATA_DIR;
-  const modulePath = require.resolve('../src/tunnel');
+  const binding = require('../src/native/binding');
   process.env.MULTICC_DATA_DIR = dataDir;
-  delete require.cache[modulePath];
   const configPath = path.join(dataDir, 'tunnel-config.json');
   fs.mkdirSync(configPath);
   let tunnel;
   try {
-    tunnel = require('../src/tunnel');
+    tunnel = binding.loadLegacyHostApi('tunnelMonitor', null);
     const before = JSON.parse(JSON.stringify(tunnel.getStatus().config));
     assert.throws(
       () => tunnel.applyConfig({ phddns: { enabled: true, url: 'https://example.test' } }),
@@ -887,9 +886,9 @@ test('tunnel applyConfig requires durable save before publishing memory', () => 
     assert.equal(tunnel.getStatus().monitorRunning, false);
   } finally {
     if (tunnel) tunnel.stop();
-    delete require.cache[modulePath];
     if (previousDataDir === undefined) delete process.env.MULTICC_DATA_DIR;
     else process.env.MULTICC_DATA_DIR = previousDataDir;
+    binding.loadLegacyHostApi('tunnelMonitor', null);
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -898,12 +897,11 @@ test('tunnel applyConfig compensates durable state when scheduler publish fails'
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-host-write-scheduler-'));
   const previousDataDir = process.env.MULTICC_DATA_DIR;
   const originalSetInterval = global.setInterval;
-  const modulePath = require.resolve('../src/tunnel');
+  const binding = require('../src/native/binding');
   process.env.MULTICC_DATA_DIR = dataDir;
-  delete require.cache[modulePath];
   let tunnel;
   try {
-    tunnel = require('../src/tunnel');
+    tunnel = binding.loadLegacyHostApi('tunnelMonitor', null);
     const before = JSON.parse(JSON.stringify(tunnel.getStatus().config));
     let calls = 0;
     global.setInterval = () => {
@@ -921,15 +919,15 @@ test('tunnel applyConfig compensates durable state when scheduler publish fails'
   } finally {
     global.setInterval = originalSetInterval;
     if (tunnel) tunnel.stop();
-    delete require.cache[modulePath];
     if (previousDataDir === undefined) delete process.env.MULTICC_DATA_DIR;
     else process.env.MULTICC_DATA_DIR = previousDataDir;
+    binding.loadLegacyHostApi('tunnelMonitor', null);
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
 
 test('PhDDNS restart reports launch failure instead of a false success', async () => {
-  const tunnel = require('../src/tunnel');
+  const tunnel = require('../src/native/binding').tunnelMonitor;
   const commands = [];
   await assert.rejects(
     tunnel.restartPhddns({
@@ -950,12 +948,11 @@ test('PhDDNS restart reports launch failure instead of a false success', async (
 test('Funnel persistence compensation failure marks only a bounded degraded status', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-host-write-funnel-comp-'));
   const previousDataDir = process.env.MULTICC_DATA_DIR;
-  const modulePath = require.resolve('../src/tunnel');
+  const binding = require('../src/native/binding');
   process.env.MULTICC_DATA_DIR = dataDir;
-  delete require.cache[modulePath];
   let tunnel;
   try {
-    tunnel = require('../src/tunnel');
+    tunnel = binding.loadLegacyHostApi('tunnelMonitor', null);
     const reports = [];
     tunnel.setFailureReporter((stage, category) => reports.push({ stage, category }));
     let commands = 0;
@@ -986,9 +983,9 @@ test('Funnel persistence compensation failure marks only a bounded degraded stat
       tunnel.stop();
       tunnel.setFailureReporter(null);
     }
-    delete require.cache[modulePath];
     if (previousDataDir === undefined) delete process.env.MULTICC_DATA_DIR;
     else process.env.MULTICC_DATA_DIR = previousDataDir;
+    binding.loadLegacyHostApi('tunnelMonitor', null);
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -996,12 +993,11 @@ test('Funnel persistence compensation failure marks only a bounded degraded stat
 test('tunnel config exposes natapp/cpolar/sakurafrp providers with default schema', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-tunnel-providers-'));
   const previousDataDir = process.env.MULTICC_DATA_DIR;
-  const modulePath = require.resolve('../src/tunnel');
+  const binding = require('../src/native/binding');
   process.env.MULTICC_DATA_DIR = dataDir;
-  delete require.cache[modulePath];
   let tunnel;
   try {
-    tunnel = require('../src/tunnel');
+    tunnel = binding.loadLegacyHostApi('tunnelMonitor', null);
     const status = tunnel.getStatus();
     assert.deepEqual(status.config.natapp, {
       enabled: false, monitorOnly: false, url: '', authtoken: '', port: 3000, startCmd: 'natapp -authtoken={authtoken}',
@@ -1022,9 +1018,9 @@ test('tunnel config exposes natapp/cpolar/sakurafrp providers with default schem
     assert.deepEqual(await tunnel.restartNow('nope'), { ok: false, error: 'unknown provider' });
   } finally {
     if (tunnel) tunnel.stop();
-    delete require.cache[modulePath];
     if (previousDataDir === undefined) delete process.env.MULTICC_DATA_DIR;
     else process.env.MULTICC_DATA_DIR = previousDataDir;
+    binding.loadLegacyHostApi('tunnelMonitor', null);
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -1032,12 +1028,11 @@ test('tunnel config exposes natapp/cpolar/sakurafrp providers with default schem
 test('SakuraFrp settings round-trip through the HTTP boundary and durable reload', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-sakurafrp-roundtrip-'));
   const previousDataDir = process.env.MULTICC_DATA_DIR;
-  const modulePath = require.resolve('../src/tunnel');
+  const binding = require('../src/native/binding');
   process.env.MULTICC_DATA_DIR = dataDir;
-  delete require.cache[modulePath];
   let tunnel;
   try {
-    tunnel = require('../src/tunnel');
+    tunnel = binding.loadLegacyHostApi('tunnelMonitor', null);
     const { routes } = createHarness({
       tunnel,
       getAccessToken: () => 'configured-access-token',
@@ -1064,8 +1059,7 @@ test('SakuraFrp settings round-trip through the HTTP boundary and durable reload
     );
 
     tunnel.stop();
-    delete require.cache[modulePath];
-    tunnel = require('../src/tunnel');
+    tunnel = binding.loadLegacyHostApi('tunnelMonitor', null);
     tunnel.init();
     assert.deepEqual(tunnel.getStatus().config.sakurafrp, expected);
 
@@ -1075,9 +1069,9 @@ test('SakuraFrp settings round-trip through the HTTP boundary and durable reload
     assert.match(ui, /result\.message \|\| result\.error \|\| result\.code \|\| `HTTP \$\{response\.status\}`/);
   } finally {
     if (tunnel) tunnel.stop();
-    delete require.cache[modulePath];
     if (previousDataDir === undefined) delete process.env.MULTICC_DATA_DIR;
     else process.env.MULTICC_DATA_DIR = previousDataDir;
+    binding.loadLegacyHostApi('tunnelMonitor', null);
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -1085,12 +1079,11 @@ test('SakuraFrp settings round-trip through the HTTP boundary and durable reload
 test('tunnel config reports persistence and runtime rollback failures by safe stage', () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-host-write-config-comp-'));
   const previousDataDir = process.env.MULTICC_DATA_DIR;
-  const modulePath = require.resolve('../src/tunnel');
+  const binding = require('../src/native/binding');
   process.env.MULTICC_DATA_DIR = dataDir;
-  delete require.cache[modulePath];
   let tunnel;
   try {
-    tunnel = require('../src/tunnel');
+    tunnel = binding.loadLegacyHostApi('tunnelMonitor', null);
     const reports = [];
     tunnel.setFailureReporter((stage, category) => reports.push({ stage, category }));
     let persistCalls = 0;
@@ -1126,9 +1119,9 @@ test('tunnel config reports persistence and runtime rollback failures by safe st
       tunnel.stop();
       tunnel.setFailureReporter(null);
     }
-    delete require.cache[modulePath];
     if (previousDataDir === undefined) delete process.env.MULTICC_DATA_DIR;
     else process.env.MULTICC_DATA_DIR = previousDataDir;
+    binding.loadLegacyHostApi('tunnelMonitor', null);
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

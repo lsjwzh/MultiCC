@@ -33,7 +33,7 @@ const {
   CLASSIFY_DISPLAY,
   CLASSIFY_STATES,
   PHASE_LABELS,
-} = require('../src/classify/vocab');
+} = require('../src/native/binding').classifyVocab;
 
 test('state letter is the single source of truth (D/W/B/E/P); C retires to W', () => {
   const cases = [
@@ -255,8 +255,11 @@ test('isGoalState is the guard every reader goes through', () => {
 test('classify C is retired: no dispatch branch persists it, it falls through to W', () => {
   const root = path.join(__dirname, '..');
   const files = [path.join(root, 'server.js')];
-  for (const entry of fs.readdirSync(path.join(root, 'src', 'classify'), { withFileTypes: true })) {
-    if (entry.isFile() && entry.name.endsWith('.js')) files.push(path.join(root, 'src', 'classify', entry.name));
+  const classifyDir = path.join(root, 'src', 'classify');
+  if (fs.existsSync(classifyDir)) {
+    for (const entry of fs.readdirSync(classifyDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.js')) files.push(path.join(classifyDir, entry.name));
+    }
   }
   // The old `if (state === 'continue')` branch that persisted classifyState 'C'
   // and parked the CLI idle must be gone entirely — from server.js AND from any

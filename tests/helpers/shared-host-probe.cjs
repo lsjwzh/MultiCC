@@ -32,7 +32,7 @@ const probes = {
   gitService(m) {
     return [m.WORKTREE_SUBDIR, m.isPermissionDeniedGitError(new Error('permission denied')),
       m.isDeveloperToolsMissingGitError(new Error('xcrun: error: invalid active developer path')),
-      m.defaultRepoActor instanceof require('../../src/repo-actor').RepoActor];
+      m.defaultRepoActor instanceof require('../../src/native/binding').repoActor.RepoActor];
   },
   taskBoardCore(m) {
     const board = m.createEmptyBoard();
@@ -98,11 +98,12 @@ function observe(name, api) {
 module.exports = { observe };
 if (require.main === module) {
   const fs = require('node:fs');
+  const binding = require('../../src/native/binding');
   const entries = JSON.parse(fs.readFileSync(process.argv[2]));
   const output = {};
   for (const [name, entry] of Object.entries(entries)) {
-    const file = typeof entry === 'string' ? entry : entry.entry;
-    output[name] = attempt(() => observe(name, require(path.resolve(file))));
+    const file = path.resolve(typeof entry === 'string' ? entry : entry.entry);
+    output[name] = attempt(() => observe(name, fs.existsSync(file) ? require(file) : binding[name]));
   }
   const content = JSON.stringify(output);
   if (process.argv[3]) fs.writeFileSync(process.argv[3], content+'\n');

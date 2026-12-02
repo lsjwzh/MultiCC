@@ -12,7 +12,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const { resolveDataDir } = require('../src/paths');
+const { resolveDataDir } = require('../src/native/binding').appPaths;
 const { deriveToolTiming, diffToolTiming } = require('../src/native/binding').getTurnEventReplay();
 
 function main(argv) {

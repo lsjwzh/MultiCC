@@ -15,7 +15,7 @@ const test = require('node:test');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'annotlive-test-'));
 process.env.MULTICC_DATA_DIR = tmp;
 const live = require('../src/native/binding').signalPorts.annotation;
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 assertTestDir(tmp);
 
 const CFG = path.join(tmp, 'annotation-live.json');

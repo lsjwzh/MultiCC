@@ -7,7 +7,7 @@ const { fixture } = require('./helpers/task-shell');
 const { createRouterToolRuntime } = require('../src/native/binding').routerToolRuntime;
 const { createGatewayHost } = require('../src/native/binding').gatewayHost;
 const { createTaskContextHost } = require('../src/native/binding').taskContextHost;
-const { createOrchestrationRuntime } = require('../src/orchestration/host');
+const { createOrchestrationRuntime } = require('../src/native/binding').orchestrationHost;
 
 function integrated(t) {
   let gateway;

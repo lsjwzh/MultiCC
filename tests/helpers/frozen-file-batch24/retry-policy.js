@@ -1,6 +1,6 @@
 'use strict';
 
-const { decideApiErrorPolicy } = require('../../../src/chat/api-error-policy');
+const { decideApiErrorPolicy } = require('../../../src/native/binding').apiErrorPolicy;
 const { getNative } = require('../../../src/native/runtime');
 
 const DEFAULT_LIMITS = Object.freeze({

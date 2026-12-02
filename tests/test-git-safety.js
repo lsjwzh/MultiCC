@@ -22,7 +22,7 @@ const {
   gitWorktreeMergeState,
   gitWorktreeCommitAll,
   gitRun,
-} = require('../src/git/service');
+} = require('../src/native/binding').gitService;
 
 const execFileAsync = promisify(execFile);
 
@@ -113,7 +113,7 @@ test('a user-provided commit message works without the default message generator
   const script = `const binding = require('./src/native/binding');
     delete binding.getNative().quickCommitMessageValue;
     require('node:assert/strict').throws(() => binding.quickCommitMessage(' M app.js'), /提交说明生成模块不可用/);
-    require('./src/git/service').gitWorktreeCommitAll(process.argv[1], '本地提交')
+    require('./src/native/binding').gitService.gitWorktreeCommitAll(process.argv[1], '本地提交')
     .then(ok => process.exit(ok ? 0 : 2), () => process.exit(3));`;
   const result = await execFileAsync(process.execPath, ['-e', script, dir.path], {
     cwd: path.resolve(__dirname, '..'),

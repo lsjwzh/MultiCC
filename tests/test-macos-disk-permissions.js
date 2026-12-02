@@ -24,8 +24,8 @@ const ok = (c, m) => { if (c) { pass++; console.log('✅', m); } else { fail++; 
 
 const {
   isPermissionDeniedGitError, isDeveloperToolsMissingGitError, gitIsRepo,
-} = require('../src/git/service');
-const { defaultRepoActor } = require('../src/repo-actor');
+} = require('../src/native/binding').gitService;
+const { defaultRepoActor } = require('../src/native/binding').repoActor;
 const {
   friendlyDirReason, macPermissionTargets, macPermissionGuidance, directoryWriteDenied,
   developerToolsGuidance,

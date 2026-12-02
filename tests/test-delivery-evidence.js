@@ -5,7 +5,7 @@ const { execFileSync } = require('node:child_process');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 const { createDeliveryEvidence } = require('../src/native/binding');
 const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
-const { gitMergeBack } = require('../src/git/service');
+const { gitMergeBack } = require('../src/native/binding').gitService;
 const { deliveryView } = require('../src/native/binding');
 
 function fixture(t, extra = {}) {

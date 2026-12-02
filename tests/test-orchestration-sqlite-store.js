@@ -8,7 +8,7 @@ const test = require('node:test');
 const { spawnSync } = require('node:child_process');
 const Database = require('better-sqlite3');
 const { createOperationService } = require('../src/native/binding').orchestrationServices;
-const { createOrchestrationRuntime } = require('../src/orchestration/host');
+const { createOrchestrationRuntime } = require('../src/native/binding').orchestrationHost;
 const { createOrchestrationStore } = require('../src/native/binding').orchestrationJson;
 const {
   OrchestrationSqliteConflictError,
@@ -16,7 +16,7 @@ const {
   createOrchestrationSqliteStore,
 } = require('../src/native/binding').orchestrationSqlite;
 const { createWaitService } = require('../src/native/binding').orchestrationServices;
-const { createSessionWorkScheduler } = require('../src/session-work');
+const { createSessionWorkScheduler } = require('../src/native/binding').sessionWork;
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -1227,7 +1227,8 @@ test('storage uses the Rust driver; the npm addon remains a development oracle',
   assert.ok(manifest.devDependencies['better-sqlite3'], 'the cross-driver oracle must stay available to tests');
 
   assert.equal(fs.existsSync(path.join(root, 'src/sqlite/driver.js')), false);
-  const driver = fs.readFileSync(path.join(root, 'src/native/sqlite-ports.js'), 'utf8');
+  assert.equal(fs.existsSync(path.join(root, 'src/native/sqlite-ports.js')), false);
+  const driver = fs.readFileSync(path.join(root, 'native/addon/src/host_bridge_ports/sqlite.rs'), 'utf8');
   assert.match(driver, /RustDatabase/);
   assert.match(driver, /sqliteCompatApi/);
   const sqliteCompat = fs.readFileSync(path.join(root, 'native/addon/src/sqlite_compat.rs'), 'utf8');

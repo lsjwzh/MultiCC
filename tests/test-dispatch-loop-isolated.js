@@ -14,7 +14,7 @@ const path = require('node:path');
 const Database = require('better-sqlite3');
 const WebSocket = require('ws');
 const { randomUUID } = require('node:crypto');
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 const { _loadDatabaseState } = require('./helpers/orchestration-sqlite-oracle');
 
 const ROOT = path.join(__dirname, '..');

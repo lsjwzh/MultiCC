@@ -10,7 +10,7 @@ const express = require('express');
 // Isolate the vault store before router-tool-host (→ secrets-vault) resolves
 // its STORE path: the spawnProcess env-injection test below writes entries.
 process.env.MULTICC_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'rth-test-'));
-const { isLocalRequest } = require('../src/request-locality');
+const { isLocalRequest } = require('../src/native/binding').requestLocality;
 const { createRouterToolHost } = require('../src/native/binding').routerToolHost;
 const vault = require('../src/native/binding').secretsVault;
 

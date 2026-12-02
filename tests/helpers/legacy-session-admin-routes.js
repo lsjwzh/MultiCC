@@ -14,7 +14,7 @@
 
 const { createSessionQueryService } = require('./frozen-file-batch21/query-service');
 const { createWorkspaceService } = require('./frozen-file-batch21/workspace-service');
-const { isTerminalLetter, isSettledLetter, classifyDisplay, GOAL_STATES } = require('../../src/classify/vocab');
+const { isTerminalLetter, isSettledLetter, classifyDisplay, GOAL_STATES } = require('../../src/native/binding').classifyVocab;
 const { taskShortCode } = require('./frozen-batch10').frozen('native/task-domain');
 const { auxVerdictStaleness } = require('./legacy-aux-verdict-health');
 const { providerSelectionDto } = require('./frozen-b10-network/auto-provider-config');

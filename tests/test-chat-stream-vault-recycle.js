@@ -15,7 +15,7 @@ const path = require('path');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-vault-recycle-'));
 process.env.MULTICC_DATA_DIR = path.join(tmp, 'data');
 fs.mkdirSync(process.env.MULTICC_DATA_DIR);
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 assertTestDir(process.env.MULTICC_DATA_DIR);
 const vault = require('../src/native/binding').secretsVault;
 const stream = require('../src/native/binding').chatStream;

@@ -30,6 +30,8 @@ fn create<'a>(base: L<'a>, d: L<'a>) -> Result<L<'a>> {
         c"canDeleteSession",
         c"isMessageProtected",
         c"referencingTasks",
+        c"cacheMaxEntries",
+        c"cacheMaxBytes",
     ] {
         options.set(key, d.get(key)?)?;
     }
@@ -48,6 +50,15 @@ fn create<'a>(base: L<'a>, d: L<'a>) -> Result<L<'a>> {
             function(p, "", count, count, move |p, a| run(p, op, a))?,
         )?;
     }
+    options.set(
+        c"isSessionPinned",
+        function(p, "", 1, 1, |p, a| {
+            if !p.get(c"runtime")?.truthy()? {
+                return flag(p, false);
+            }
+            run(p, "isSessionPinned", a)
+        })?,
+    )?;
     let owned = call(
         base.get(c"serviceApi")?,
         c"createChatHistoryServiceWithOwner",

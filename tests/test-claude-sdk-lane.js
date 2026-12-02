@@ -40,7 +40,7 @@ test('real Agent SDK creates a fresh target after 34 source replies, then resume
   const history = Array.from({ length: 34 }, () => ({ role: 'assistant', content: 'source Claude reply' }));
   const first = await prepareTurn({ record, cwd, history, connected: true, text: 'remember SDK_FIRST_MARKER' });
   assert.equal(first.envelope.historyHandle.isFirstTurn, true);
-  assert.equal(first.invocation.args[1], '--session-id');
+  assert.ok(first.invocation.args.includes('--session-id'), first.invocation.args.join(' '));
 
   // Reproduce the production symptom with the real SDK before testing recovery.
   const bad = { ...first.invocation, args: first.invocation.args.map(a => a === '--session-id' ? '--resume' : a) };
@@ -75,7 +75,7 @@ test('real Agent SDK resumes after first-run max_turns with zero successful host
   const record = { id: 'sdk-interrupted', kind: 'chat', cli: 'claude-exp', cliSessionId: null,
     model: 'claude-sonnet-4-6' };
   const first = await prepareTurn({ record, cwd, connected: true, text: 'read SDK_INTERRUPTED_MARKER' });
-  assert.equal(first.invocation.args[1], '--session-id');
+  assert.ok(first.invocation.args.includes('--session-id'), first.invocation.args.join(' '));
   // The retired Goal budget no longer reaches the envelope (maxTurns is 0), so
   // cap the run at the CLI layer to reproduce an interrupted first run. The
   // adapter ends its args with `--`; flags must go before it. This test pins

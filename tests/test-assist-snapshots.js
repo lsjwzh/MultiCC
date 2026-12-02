@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createAssistSweep, DEFAULT_MAX_AGE_MS } = require('./helpers/legacy-assist-snapshots');
-const { createPaths } = require('../src/paths');
+const { createPaths } = require('../src/native/binding').appPaths;
 
 const DAY = 24 * 3600 * 1000;
 

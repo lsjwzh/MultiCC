@@ -22,7 +22,7 @@ function gatewayBinary() {
 
 const net = require('node:net');
 const { spawn } = require('node:child_process');
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 
 const root = assertTestDir(fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-zcode-boot-')));
 const dataDir = path.join(root, 'data');

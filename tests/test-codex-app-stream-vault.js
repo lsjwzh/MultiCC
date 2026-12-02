@@ -11,7 +11,7 @@ const test = require('node:test');
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-vault-test-'));
 process.env.MULTICC_DATA_DIR = dataDir;
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 assertTestDir(dataDir);
 const vault = require('../src/native/binding').secretsVault;
 const { createCodexAppStream } = require("../src/native/binding").codexAppStream;

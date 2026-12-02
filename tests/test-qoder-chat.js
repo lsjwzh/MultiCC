@@ -10,7 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const WebSocket = require('ws');
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 const { waitServerReady } = require('./helpers/wait-server-ready');
 const { createQoderAdapter } = require('../src/native/binding').cliAdapters;
 

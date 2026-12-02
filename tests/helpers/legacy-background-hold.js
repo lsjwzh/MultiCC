@@ -6,7 +6,7 @@
 
 'use strict';
 
-const { isMainResult } = require('../../src/cli-adapters/result-completion');
+const { isMainResult } = require('../../src/native/binding').cliResultCompletion;
 
 // A resident Claude turn ends at the CLI's main `result`, but background work it
 // started (Agent, run_in_background Bash, Monitor) completes later and the CLI

@@ -11,7 +11,7 @@ const {
   routingRelevanceScore,
   routingTerms,
   resolveDirectoryCommander,
-} = require('../src/task-board/core');
+} = require('../src/native/binding').taskBoardCore;
 
 function rec(overrides = {}) {
   return {

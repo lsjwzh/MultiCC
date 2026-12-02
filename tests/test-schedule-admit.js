@@ -10,7 +10,7 @@ const { OutboxConflictError } = require('../src/native/binding').outboxRuntime;
 const Database = require('better-sqlite3');
 const { normalizeJson } = require('./helpers/frozen-e960f6eb/outbox');
 const { createOrchestrationSqliteStore } = require('../src/native/binding').orchestrationSqlite;
-const { createSessionWorkScheduler } = require('../src/session-work');
+const { createSessionWorkScheduler } = require('../src/native/binding').sessionWork;
 const kinds = new Set(['answer', 'approval', 'callback', 'continuation', 'retry', 'resume']);
 
 // Frozen pre-migration preparation, retained only as a differential oracle.

@@ -819,7 +819,7 @@ function exposeHostApi(key, create) {
   legacyHostApis.set(key, current => {
     // Explicit require.cache eviction creates a fresh realm-local owner (for
     // example an isolated tunnel with a different data directory).
-    if (legacyModule && legacyModule !== current) api = undefined;
+    if (current === null || (legacyModule && legacyModule !== current)) api = undefined;
     legacyModule = current;
     return load();
   });
@@ -2844,7 +2844,7 @@ exposeHostApi('releaseHistoryHost', () => getNative().releaseHistoryHostApi({
 }));
 // Host ports retain injected SQLite constructors and Node filesystem/Buffer errors.
 // They can be removed once the public index API no longer accepts those host contracts.
-exposeHostApi('sqliteDriver', () => require('./sqlite-ports'));
+exposeHostApi('sqliteDriver', () => getNative().hostSqliteDriver(hostBridgePorts()));
 exposeHostApi('searchIndex', () => getNative().searchIndexApi({
   databaseConstructor: module.exports.sqliteDriver.databaseConstructor,
   fs: require('node:fs'), path, crypto: require('node:crypto'), tokenizer: module.exports.searchTokenizer,
@@ -2945,7 +2945,7 @@ function exposeBundle(names, install) {
     enumerable: true, configurable: true, get() { load(); return module.exports[name]; },
   });
 }
-exposeBundle(['priceTable', 'cliUpstreamVersion', 'egressFetch', 'codexOfficialOAuth', 'windowsStandaloneUpdate', 'serverRestart', 'updateRunner', 'shareRoutes', 'sessionGitHost', 'environmentDoctor', 'createQuotaPorts', 'workspaceInventory', 'historyBacktest', 'macosAgentBuild', 'hostBattery', 'iosOta', 'gitQueue', 'errorPresenter', 'uploadMiddleware', 'chatErrorPersistence', 'macosUnlockPassword', 'macosUnlockProbe', 'fcmTransport', 'arkQuotaHost', 'runtimeHomesJanitor', 'taskFacts', 'worktreeOrphanScan'], (p, ex) => getNative().hostInstallPlatformPorts(p, ex));
+exposeBundle(['priceTable', 'cliUpstreamVersion', 'egressFetch', 'codexOfficialOAuth', 'windowsStandaloneUpdate', 'serverRestart', 'updateRunner', 'shareRoutes', 'sessionGitHost', 'environmentDoctor', 'createQuotaPorts', 'workspaceInventory', 'historyBacktest', 'macosAgentBuild', 'hostBattery', 'iosOta', 'gitQueue', 'errorPresenter', 'uploadMiddleware', 'chatErrorPersistence', 'macosUnlockPassword', 'macosUnlockProbe', 'fcmTransport', 'arkQuotaHost', 'runtimeHomesJanitor', 'taskFacts', 'worktreeOrphanScan', 'tunnelSakurafrp', 'wsNativeQueue'], (p, ex) => getNative().hostInstallPlatformPorts(p, ex));
 exposeBundle(['quotaSources', 'opsTerminal', 'macosPrivacy', 'developerTools', 'subagentDefaultsHost', 'providerForceDetach', 'providerReassign', 'providersHostRoutes', 'doctorTools', 'doctorLlmLoop', 'doctorService', 'taskRoutesHost', 'taskGraphRoutes', 'taskOrchestration', 'sessionQueries', 'unattendedHost', 'taskShellHost', 'taskGraphContext', 'taskLifecycleHost', 'detached', 'createSessionShareStore', 'share', 'claudeAccountsRefresh', 'officialCliLogin', 'claudeOAuthRoutes', 'cliAuthRoutes', 'accountRoutesHost', 'sessionGitRuntime', 'sessionRoutesHost', 'shareMachinesHost', 'officialAccountRoutes', 'accountCredentials', 'orchestrationRoutesHost', 'serverRestartRoute', 'updateRoute', 'authRuntime', 'skills', 'opencodeContext', 'chatHistoryRuntime', 'agentResources', 'vaultRoutesHost', 'sessionBundleRoutes', 'nativeSessionGuard', 'codexRolloutGuard', 'sessionLifecycle', 'sessionProfileRoutes', 'sessionCreateRoutes', 'balanceRoutesHost', 'quotaRoutesHost'], (p, ex) => getNative().hostInstallManagementPorts(p, ex));
 
 exposeHostApi('tokenUsage', () => getNative().tokenUsageApi({

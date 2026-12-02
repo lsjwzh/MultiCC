@@ -29,7 +29,7 @@ const {
   claimDurableUsage,
   evaluatePostTurn,
   claimPostTurn,
-} = require('../src/chat');
+} = require('../src/native/binding').chatApi;
 const { createProviderBinding } = require('../src/native/binding').providerBinding;
 const { redactProviderRouteCapability } = require('../src/native/binding').observability;
 const {
@@ -262,7 +262,7 @@ test('provider-cause evidence outranks the proxy generic status at turn close', 
 
   // The policy then classifies the specific record: a quota wall is never a
   // short retry, with or without the relay status riding along.
-  const { normalizeApiError } = require('../src/chat/api-error-policy');
+  const { normalizeApiError } = require('../src/native/binding').apiErrorPolicy;
   const quotaText = 'You have exceeded the 5-hour usage quota. It will reset at 2026-09-20 18:11:35 +0800 CST.';
   for (const raw of [
     { source: 'codex_event', provider: 'codex', message: quotaText },
@@ -777,7 +777,7 @@ function retryOutcome(api, make) {
 }
 
 test('retry facade agrees with frozen policy across classifications, caps and scheduling', () => {
-  const current = require('../src/chat');
+  const current = require('../src/native/binding').chatApi;
   const { exercise } = require('./helpers/retry-policy-fixture');
   for (const event of ['completed', 'api-error', 'interrupted', 'codex-stream-disconnect', 'empty-exit', 'provider-route-failed', 'handoff-resume-failed']) for (const cli of ['claude', 'codex', 'CoDeX']) for (const attempt of [0, 1, 10]) for (const blocked of [false, true]) {
     const input = { event, cli, attempt, blocked };
@@ -792,7 +792,7 @@ test('retry facade agrees with frozen policy across classifications, caps and sc
 });
 
 test('retry facade preserves live getters, spreads, numeric conversion and clock failures', () => {
-  const current = require('../src/chat');
+  const current = require('../src/native/binding').chatApi;
   const compare = make => assert.deepEqual(retryOutcome(current, make), retryOutcome(frozenRetryPolicy, make));
   for (const value of [undefined, null, false, true, 0, 1n, Symbol('input'), '']) {
     compare(() => [value]);
@@ -837,7 +837,11 @@ test('retry API-error scheduling retains classifier identity and nullable delay 
     const loaded = new Module(file, module);
     loaded.filename = file;
     const actual = Module.createRequire(file);
-    loaded.require = id => id.endsWith('/api-error-policy') ? { decideApiErrorPolicy: classify } : actual(id);
+    loaded.require = id => id.endsWith('/api-error-policy')
+      ? { decideApiErrorPolicy: classify }
+      : id.endsWith('/native/binding')
+        ? { ...actual(id), apiErrorPolicy: { decideApiErrorPolicy: classify } }
+        : actual(id);
     loaded._compile(fs.readFileSync(file, 'utf8'), file);
     return loaded.exports;
   }

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
-const core = require('../src/task-board/core');
+const core = require('../src/native/binding').taskBoardCore;
 const { createTaskBoardRuntime } = require('../src/native/binding').taskBoardRuntime;
 const { mkRuntime } = require('./helpers/task-board-runtime');
 

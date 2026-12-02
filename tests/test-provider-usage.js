@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const test = require('node:test');
 
-const { assertTestDir, createPaths } = require('../src/paths');
+const { assertTestDir, createPaths } = require('../src/native/binding').appPaths;
 
 const dataDir = assertTestDir(fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-provider-usage-')));
 process.env.MULTICC_DATA_DIR = dataDir;

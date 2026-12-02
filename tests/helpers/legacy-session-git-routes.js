@@ -14,7 +14,7 @@
 const path = require('path');
 const {
   classifyDisplay, isProcessingLetter, isBackgroundLetter,
-} = require("../../src/classify/vocab");
+} = require("../../src/native/binding").classifyVocab;
 const { isChatStateBusy } = require("./session-runtime-busy-oracle");
 
 const LOADING_MERGE_STATE = Object.freeze({

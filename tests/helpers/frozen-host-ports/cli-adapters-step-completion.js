@@ -1,6 +1,6 @@
 'use strict';
 
-const { createCompletionTracker } = require('../../../src/cli-adapters/completion');
+const { createCompletionTracker } = require('../../../src/native/binding').cliCompletion;
 const { getNative } = require('../../../src/native/runtime');
 
 // OpenCode v1.18.2 session/prompt.ts keeps sampling after tool calls even if

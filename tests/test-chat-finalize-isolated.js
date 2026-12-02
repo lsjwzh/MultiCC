@@ -14,7 +14,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const WebSocket = require('ws');
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 
 const ROOT = path.join(__dirname, '..');
 const TOKEN = 'isolated-chat-finalize-token';

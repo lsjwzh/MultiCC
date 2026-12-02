@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
-const { createPaths } = require('../src/paths');
+const { createPaths } = require('../src/native/binding').appPaths;
 const { getNative } = require('../src/native/binding');
 const { reportFailure } = require('../src/native/binding').stateStore;
 

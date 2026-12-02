@@ -450,7 +450,7 @@
     // ── 指针：分流到框选 / 捏合 / 鼠标 / 触屏 ───────────────────────────────
     // 画面上的小控件（滚轮条、复位按钮）自己收事件：输入层完全让开。
     _isUi(target) {
-      return !!(target && target.closest && target.closest('.rs-wheel, .rs-zoombadge'));
+      return !!(target && target.closest && target.closest('.rs-wheel, .rs-zoombadge, .rs-pan-surface, .rs-pan-notice, .rs-head, .rs-keybar, .rs-toolbar-peek'));
     }
 
     _isRail(target) {
@@ -643,6 +643,12 @@
       else return;
       const pt = adapter.point(ev.clientX, ev.clientY);
       if (!pt) return;
+      // 工具栏的“下一次右键”也适用于鼠标：轻点才消耗，移动超过阈值仍是左键拖动。
+      if (mask === 1 && this._opts.rightOnce?.()) {
+        this._primary = { id: ev.pointerId, mouse: false, mask: 0, pressed: false, rightFired: false,
+          lastCx: ev.clientX, lastCy: ev.clientY, downCx: ev.clientX, downCy: ev.clientY, timer: 0 };
+        return;
+      }
       this._primary = { id: ev.pointerId, mouse: true, mask, pressed: true,
         lastCx: ev.clientX, lastCy: ev.clientY, downCx: ev.clientX, downCy: ev.clientY, rightFired: false };
       this._press(mask, ev.clientX, ev.clientY, pt);
@@ -867,7 +873,7 @@
 
     // ── 滚轮：两轴都累积到 40px 一格 ────────────────────────────────────────
     _wheelEvent(ev) {
-      if (this._disposed || !this._control() || this._blocked() || this._isRail(ev.target)) return;
+      if (this._disposed || !this._control() || this._blocked() || this._isUi(ev.target)) return;
       const adapter = this._adapter();
       if (!adapter || (!ev.deltaX && !ev.deltaY)) return;
       ev.preventDefault?.();
@@ -913,7 +919,7 @@
     // ── 键盘（流式模式自己映射；兼容模式仍走文本框 / 键栏）──────────────────
     _keyDown(ev) {
       const adapter = this._adapter();
-      if (!adapter || this._typingTarget(ev.target)) return;
+      if (!adapter || this._typingTarget(ev.target) || this._isUi(ev.target) || this._opts.keyboardBlocked?.()) return;
       const modKs = MOD_CODES[ev.code];
       if (adapter.kind === 'http') return; // 兼容模式不接物理键盘
       if (modKs) {
@@ -965,7 +971,7 @@
       this._composing = false;
       const adapter = this._adapter();
       if (!adapter || adapter.kind === 'http') return;
-      if (this._typingTarget(ev.target)) return;
+      if (this._typingTarget(ev.target) || this._isUi(ev.target) || this._opts.keyboardBlocked?.()) return;
       if (ev.data) this.sendText(ev.data);
       if (ev.target === this._ime) { try { ev.target.value = ''; } catch {} }
     }

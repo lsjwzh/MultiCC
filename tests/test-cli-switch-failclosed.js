@@ -10,7 +10,7 @@ const os = require('os');
 const path = require('path');
 const WebSocket = require('ws');
 const { randomUUID } = require('crypto');
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 const isolatedHostEnv = require('./helpers/isolated-host-env');
 const gitIdentity = require('./helpers/git-test-identity');
 

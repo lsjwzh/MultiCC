@@ -673,6 +673,7 @@ test('the directory task list keeps its filters, shares page scrolling, paginate
       status: 'active', runState: 'idle', updatedAt: 1000 + i, lastMessageAt: 3000 - i,
       resource: { residency: 'planned', lease: 'idle' } }));
     await page.navigate('/air?view=overview');
+    assert.ok(await page.waitFor(`document.querySelector('#console-task-filters [data-filter="all"]') !== null`));
     await page.evaluate(`document.querySelector('#console-task-filters [data-filter="all"]').click()`);
     // 不截条数：45 条一页（50）就放得下，全在，没有「加载更多」。
     assert.ok(await page.waitFor(`document.querySelectorAll('#console-task-list .admin-recent-row').length===45`), '45 条全在');

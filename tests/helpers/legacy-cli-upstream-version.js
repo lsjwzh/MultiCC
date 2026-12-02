@@ -33,7 +33,7 @@ const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
 
-const { npmPackages } = require('../../src/cli/cli-capability');
+const { npmPackages } = require('../../src/native/binding').cliCapability;
 
 const NPM_PACKAGES = Object.freeze(npmPackages());
 

@@ -18,7 +18,7 @@ const path = require('node:path');
 
 const { createMemoFilePort, createMemoModule, MEMO_MAX_BYTES } = require('../src/native/binding').memoRuntime;
 const { createDocsMemoryHost } = require('../src/native/binding').docsMemoryHost;
-const { assertTestDir, createPaths } = require('../src/paths');
+const { assertTestDir, createPaths } = require('../src/native/binding').appPaths;
 
 test('memo controller keeps memos in the store and delivers over the fake turn port', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-memo-http-'));

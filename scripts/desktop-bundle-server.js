@@ -246,7 +246,7 @@ function stageServer({ repoRoot, out, install = true, npmEnv = {}, logger = cons
   }
 
   // 4) sanity gate — a silent missing file here becomes "app won't start" there
-  for (const must of ['server.js', 'src/paths/index.js', 'src/native/binding.js', 'src/native/detached-client-entry.js',
+  for (const must of ['server.js', 'src/native/binding.js', 'src/native/detached-client-entry.js',
     'public/air.html', 'public/chat.html',
     'scripts/multicc-router-mcp.js', 'scripts/setup-local-asr.sh', 'install-git.sh',
     ...MACOS_AGENT_FILES,

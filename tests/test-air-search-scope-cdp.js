@@ -110,9 +110,39 @@ test('the task search box finds conversation-only hits, and the scope switch nar
       '会话命中回来了');
     assert.deepEqual(asked.slice(before + 1), [], '这一档刚问过，退回来走缓存就够了');
 
-    // 控制台那份搜索共用同一套口径：它没有摆开关的位置，就固定按最宽的那档来。
+    // 控制台也默认搜对话。分页带来的快照重画不能把已经出现的正文命中切回标题匹配。
     await page.evaluate(`document.getElementById('overview').click()`);
     assert.ok(await page.waitFor(`document.getElementById('console-center').hidden===false`));
     assert.equal(await page.evaluate(`document.getElementById('console-task-scope')?.value`), 'full');
+    await page.evaluate(`(() => {
+      const input = document.getElementById('console-home-search');
+      input.focus();
+      input.value = ${JSON.stringify(QUERY)};
+      input.dispatchEvent(new Event('input'));
+    })()`);
+    const ids = `[...document.querySelectorAll('#console-task-list [data-task-id]')].map(row => row.dataset.taskId)`;
+    assert.ok(await page.waitFor(`${ids}.includes('tsk-arch')`));
+    const expected = await page.evaluate(ids);
+    const beforeRepaint = asked.length;
+    await page.evaluate(`(() => {
+      window.rowsAfterRefresh = [];
+      const home = document.getElementById('console-home');
+      new MutationObserver(() => {
+        if (!home.isConnected) window.rowsAfterRefresh.push(${ids});
+      }).observe(document.getElementById('console-content'), { childList: true, subtree: true });
+      window.MultiCCAirLive.page('regression-refresh', { status: 'all', limit: 1 });
+    })()`);
+    assert.ok(await page.waitFor('window.rowsAfterRefresh.length > 0'));
+    await page.evaluate(`new Promise(done => setTimeout(done, 350))`);
+    for (const rows of await page.evaluate('window.rowsAfterRefresh')) {
+      assert.deepEqual(rows, expected, '快照重画期间保留全文命中和顺序');
+    }
+    assert.equal(asked.length, beforeRepaint, '同一查询不会随分页刷新重复检索');
+    await page.evaluate(`(() => {
+      const input = document.getElementById('console-home-search');
+      input.value = '';
+      input.dispatchEvent(new Event('input'));
+    })()`);
+    assert.ok(await page.waitFor(`${ids}.includes('t1') && !${ids}.includes('tsk-arch')`));
   });
 });

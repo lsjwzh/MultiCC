@@ -6,7 +6,7 @@ const { createAutoProviderRuntime } = require('../src/native/binding').autoProvi
 const { createAutoProviderRouting } = require("../src/native/binding").autoProviderRouting;
 const { selectionKey } = require('../src/native/binding').autoProviderConfig;
 const { failoverSafety } = require('../src/native/binding').getAutoProviderPolicy();
-const { decideApiErrorPolicy: evaluateApiError } = require('../src/chat/api-error-policy');
+const { decideApiErrorPolicy: evaluateApiError } = require('../src/native/binding').apiErrorPolicy;
 
 function fixture({
   emptyFetchedAt = 0, thirdFetchedAt = null, maxAttempts = 3, backgroundActive = false,

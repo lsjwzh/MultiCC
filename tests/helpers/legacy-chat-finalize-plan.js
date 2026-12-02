@@ -5,7 +5,7 @@
 // runner finality) the host used before the planning composition moved to
 // native/core/src/chat_finalize.rs.
 
-const { completion, isCompleted } = require('../../src/cli-adapters/completion');
+const { completion, isCompleted } = require('../../src/native/binding').cliCompletion;
 const { decideRetry } = require('./frozen-file-batch24/retry-policy');
 const { decideRunnerFinality } = require('./frozen-d6c814fe/chat/host-coordinator');
 

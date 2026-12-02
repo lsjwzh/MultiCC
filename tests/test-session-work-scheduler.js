@@ -13,8 +13,8 @@ const {
   FREEZE_REASON_CLASSIFY,
   createSessionWorkScheduler,
   runStateForFreezeReason,
-} = require('../src/session-work');
-const { runStateForClassify } = require('../src/classify/vocab');
+} = require('../src/native/binding').sessionWork;
+const { runStateForClassify } = require('../src/native/binding').classifyVocab;
 const { createSessionWorkScheduler: legacyScheduler } = require('./helpers/legacy-session-work-selection');
 const { isUserTypedWork: legacyUserTyped } = require('./helpers/legacy-session-work-user-input');
 const { addonPath, getNative } = require('../src/native/binding');

@@ -3,7 +3,7 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const http = require('node:http'), { once } = require('node:events');
 const { performance, monitorEventLoopDelay } = require('node:perf_hooks');
 const express = require('express'), WebSocket = require('ws');
-const { mountAirRoutes } = require('../src/workspace/air-routes');
+const { mountAirRoutes } = require('../src/native/binding').airRoutes;
 
 test('真实 HTTP/WS：1277 张卡、20 客户端、重连补齐、健康检查与消息心跳并行', async t => {
   const app = express(), server = http.createServer(app), wss = new WebSocket.WebSocketServer({ noServer: true });

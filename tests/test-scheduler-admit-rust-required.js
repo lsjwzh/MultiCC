@@ -7,7 +7,7 @@ const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const test = require('node:test');
 const { createOrchestrationSqliteStore } = require('../src/native/binding').orchestrationSqlite;
-const { createSessionWorkScheduler } = require('../src/session-work');
+const { createSessionWorkScheduler } = require('../src/native/binding').sessionWork;
 
 // These two tests reproduce the constraints on real SQLite without claiming
 // that a simulated worker delay is a production implementation.
@@ -87,11 +87,9 @@ test('pre-snapshot worker yield can change answer task ownership', async t => {
 });
 
 test('scheduler admission is a synchronous Rust domain command without Node canonicalization', () => {
-  const bridge = fs.readFileSync(path.join(__dirname, '../src/session-work/index.js'), 'utf8');
-  assert.match(bridge, /loadLegacyHostApi\('sessionWork'/);
+  assert.equal(fs.existsSync(path.join(__dirname, '../src/session-work/index.js')), false);
   const owner = fs.readFileSync(path.join(__dirname, '../native/addon/src/session_work_host.rs'), 'utf8');
   assert.match(owner, /session_work_scheduler::session_work_scheduler_api\(env\)/);
-  assert.doesNotMatch(bridge, /draft\.|compactJson|admitOutboxItem|stableEntryId/);
   assert.equal(fs.existsSync(path.join(__dirname, '../src/session-work/scheduler.js')), false);
   const command = fs.readFileSync(path.join(__dirname, '../native/addon/src/session_work_scheduler/operations.rs'), 'utf8');
   assert.match(command, /c"executeScheduleAdmit"/);

@@ -6,7 +6,7 @@ const test = require('node:test');
 const {
   createTurnFinalizationExecutor,
   planTurnFinalization,
-} = require('../src/chat');
+} = require('../src/native/binding').chatApi;
 
 function createHarness(options = {}) {
   const calls = [];

@@ -14,7 +14,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
-const { assertTestDir, createPaths } = require('../src/paths');
+const { assertTestDir, createPaths } = require('../src/native/binding').appPaths;
 
 const dataDir = assertTestDir(fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-relay-quota-')));
 process.env.MULTICC_DATA_DIR = dataDir;

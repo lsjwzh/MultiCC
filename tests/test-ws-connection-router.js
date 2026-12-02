@@ -536,5 +536,5 @@ require('node:test')('67f54869 differential: ws/native-queue', async () => {
     try { api.installNativeQueue(Object.freeze({ send() {} }), host, 'frozen', {}); }
     catch (error) { sent.push([error.name, error.message]); }
     return [sent, registry.size, installed === api.installNativeQueue(ws, host, 'id'), installed.stats()];
-  });
+  }, require('../src/native/binding').wsNativeQueue);
 });

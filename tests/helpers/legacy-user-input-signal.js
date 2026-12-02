@@ -1,7 +1,7 @@
 'use strict';
 
 // Frozen session question rules used as a differential oracle.
-const { applyUserInputEvidence } = require('../../src/classify/vocab');
+const { applyUserInputEvidence } = require('../../src/native/binding').classifyVocab;
 const SECRET_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
 function createUserInputSignalHost({

@@ -188,7 +188,7 @@ test('C01 C02: immutable completed exchanges, provenance and tools; no active or
 });
 
 test('long history supplies only a bounded snapshot to the cold-start seed', t => {
-  const { createChatHistoryService } = require('../src/session/chat-history-service/index');
+  const { createChatHistoryService } = require('../src/native/binding').chatHistoryService;
   const f = fixture(t);
   const task = f.runtime.adopt(f.a.id, 'a');
   f.store.set('task', task.id, { ...task, adopted: false });
@@ -901,7 +901,7 @@ test('two-phase snapshot_live ignores discarded old content/tools getters and in
 });
 
 test('cold-cache taskContextSnapshot and handoffCheckpoint read tail from disk without loading V8 cache', t => {
-  const { createChatHistoryService } = require('../src/session/chat-history-service/index');
+  const { createChatHistoryService } = require('../src/native/binding').chatHistoryService;
   const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
   const dataDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-cold-snap-')));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));

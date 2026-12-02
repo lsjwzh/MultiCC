@@ -317,7 +317,7 @@ const envelope = require('../src/native/binding').getEventPolicy().envelope;
 test('envelope: conclusion = last non-empty assistant reply, clipped and redacted', () => {
   // The conclusion is computed inside the history runtime, against the cached
   // history, so drive the real service rather than a plain array.
-  const { createChatHistoryService } = require('../src/session/chat-history-service/index');
+  const { createChatHistoryService } = require('../src/native/binding').chatHistoryService;
   const conclusionOf = (history) => {
     let n = 0;
     const service = createChatHistoryService({

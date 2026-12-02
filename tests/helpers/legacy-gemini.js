@@ -1,7 +1,7 @@
 'use strict';
 
 const { createAcpAdapter } = require('./legacy-acp-adapter');
-const { displayNameOf } = require('../../src/cli/cli-capability');
+const { displayNameOf } = require('../../src/native/binding').cliCapability;
 
 // Gemini CLI over ACP (`gemini --experimental-acp`). The model is fixed per
 // process with `-m`; resume uses session/load (Gemini advertises loadSession,

@@ -4,7 +4,7 @@
 
 const crypto = require('node:crypto');
 const { getNative } = require('../../src/native/runtime');
-const { isResident } = require('../../src/cli/cli-capability');
+const { isResident } = require('../../src/native/binding').cliCapability;
 const {
   createExactSecretStreamRedactor, redactProviderRouteCapability, maybeRouteCapability,
 } = require('./frozen-batch10').frozen('observability');

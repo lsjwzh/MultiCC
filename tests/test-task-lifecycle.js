@@ -5,12 +5,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { mkRuntime } = require('./helpers/task-board-runtime');
 const { fixture } = require('./helpers/task-shell');
-const core = require('../src/task-board/core');
+const core = require('../src/native/binding').taskBoardCore;
 const { createTaskBoardRuntime } = require('../src/native/binding').taskBoardRuntime;
 const { createTaskLifecycleHost } = require('../src/native/binding').taskLifecycleHost;
 const { createTaskRetention, retentionCandidates, lastInteraction } = require('../src/native/binding').taskRetention;
 const createTaskHistoryRetention = deps => require('../src/native/binding').getNative().createTaskHistoryRetention(deps);
-const { createChatHistoryService } = require('../src/session/chat-history-service/index');
+const { createChatHistoryService } = require('../src/native/binding').chatHistoryService;
 const { recordsOf, resetTaskState } = require('./helpers/session-records');
 const { retiredRoutes } = require('./helpers/task-board-ports');
 

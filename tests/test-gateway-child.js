@@ -23,7 +23,7 @@ const {
   raiseSigint,
   startChatBridge,
 } = require('../src/native/binding').gatewayChild;
-const { isLocalRequest, isPrivateRequestPeer } = require('../src/request-locality');
+const { isLocalRequest, isPrivateRequestPeer } = require('../src/native/binding').requestLocality;
 
 const quietLogger = { info() {}, warn() {}, error() {} };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));

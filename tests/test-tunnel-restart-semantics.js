@@ -11,7 +11,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { findSakuraLauncher, restartSakuraLauncher, processPattern, diagnoseSakurafrp } = require('../src/tunnel-sakurafrp');
+const { findSakuraLauncher, restartSakuraLauncher, processPattern, diagnoseSakurafrp } = require('../src/native/binding').tunnelSakurafrp;
 
 // Without an injected diagnoseFn, checkProvider falls back to reading the real
 // machine's natfrp log — tests must stay hermetic, so silence diagnosis unless
@@ -27,18 +27,17 @@ function withFreshTunnel(fn) {
   return async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-tunnel-semantics-'));
     const previousDataDir = process.env.MULTICC_DATA_DIR;
-    const modulePath = require.resolve('../src/tunnel');
+    const binding = require('../src/native/binding');
     process.env.MULTICC_DATA_DIR = dataDir;
-    delete require.cache[modulePath];
     let tunnel;
     try {
-      tunnel = require('../src/tunnel');
+      tunnel = binding.loadLegacyHostApi('tunnelMonitor', null);
       await fn(tunnel, dataDir);
     } finally {
       if (tunnel) tunnel.stop();
-      delete require.cache[modulePath];
       if (previousDataDir === undefined) delete process.env.MULTICC_DATA_DIR;
       else process.env.MULTICC_DATA_DIR = previousDataDir;
+      binding.loadLegacyHostApi('tunnelMonitor', null);
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
   };
@@ -48,22 +47,21 @@ function withPreloadedLedger(contents, fn) {
   return async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-tunnel-ledger-preload-'));
     const previousDataDir = process.env.MULTICC_DATA_DIR;
-    const modulePath = require.resolve('../src/tunnel');
+    const binding = require('../src/native/binding');
     process.env.MULTICC_DATA_DIR = dataDir;
     fs.writeFileSync(
       path.join(dataDir, 'tunnel-repair-ledger.json'),
       typeof contents === 'string' ? contents : JSON.stringify(contents),
     );
-    delete require.cache[modulePath];
     let tunnel;
     try {
-      tunnel = require('../src/tunnel');
+      tunnel = binding.loadLegacyHostApi('tunnelMonitor', null);
       await fn(tunnel);
     } finally {
       if (tunnel) tunnel.stop();
-      delete require.cache[modulePath];
       if (previousDataDir === undefined) delete process.env.MULTICC_DATA_DIR;
       else process.env.MULTICC_DATA_DIR = previousDataDir;
+      binding.loadLegacyHostApi('tunnelMonitor', null);
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
   };
@@ -592,13 +590,12 @@ test('runtime restart history is pruned to the advertised one-hour bounded windo
 test('persistent Funnel repair cooldown survives a module reload', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-tunnel-ledger-reload-'));
   const previousDataDir = process.env.MULTICC_DATA_DIR;
-  const modulePath = require.resolve('../src/tunnel');
+  const binding = require('../src/native/binding');
   process.env.MULTICC_DATA_DIR = dataDir;
   let first;
   let second;
   try {
-    delete require.cache[modulePath];
-    first = require('../src/tunnel');
+    first = binding.loadLegacyHostApi('tunnelMonitor', null);
     first.applyConfig({
       failThreshold: 1,
       tailscale: { enabled: true, monitorOnly: false, funnel: true, funnelPort: 3000, url: '' },
@@ -609,8 +606,7 @@ test('persistent Funnel repair cooldown survives a module reload', async () => {
       });
     }
     first.stop();
-    delete require.cache[modulePath];
-    second = require('../src/tunnel');
+    second = binding.loadLegacyHostApi('tunnelMonitor', null);
     second.loadConfig();
     let secondRepairs = 0;
     for (let i = 0; i < 3; i++) {
@@ -625,9 +621,9 @@ test('persistent Funnel repair cooldown survives a module reload', async () => {
   } finally {
     if (first) first.stop();
     if (second) second.stop();
-    delete require.cache[modulePath];
     if (previousDataDir === undefined) delete process.env.MULTICC_DATA_DIR;
     else process.env.MULTICC_DATA_DIR = previousDataDir;
+    binding.loadLegacyHostApi('tunnelMonitor', null);
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -1040,5 +1036,5 @@ test('cb0263ed differential: launcher polling, missing processes, tail boundary 
         readdirSync: () => ['natfrp-service.20201125.log'], readFileSync: () => content }));
     }
     return traces;
-  });
+  }, require('../src/native/binding').tunnelSakurafrp);
 });

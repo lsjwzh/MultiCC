@@ -12,7 +12,7 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const Database = require('better-sqlite3');
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 const { _loadDatabaseState } = require('./helpers/orchestration-sqlite-oracle');
 
 const ROOT = path.join(__dirname, '..');

@@ -32,7 +32,7 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
 const SERVER = require('../src/native/binding').getPushNotificationCopy();
 const WEB = require('../public/shared/notification-copy.js');
-const { CLASSIFY_DISPLAY } = require('../src/classify/vocab.js');
+const { CLASSIFY_DISPLAY } = require('../src/native/binding').classifyVocab;
 const ZH = require('../app/assets/i18n/zh.json');
 const EN = require('../app/assets/i18n/en.json');
 

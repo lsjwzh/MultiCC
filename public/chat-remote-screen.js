@@ -91,6 +91,7 @@
     s.status.textContent = text || '';
     s.status.classList.toggle('err', !!isError);
     if (isError) s.errAt = Date.now();
+    if (isError && s.toolbarHidden) setToolbarHidden(false);
   }
 
   async function input(body, onUnsupported) {
@@ -633,6 +634,7 @@
       key() {},
       press: keys => input(withMods({ op: 'press', keys })),
       type: text => input({ op: 'type', text }),
+      flush: () => drained,
     };
   }
 
@@ -659,6 +661,11 @@
         : tr('rsZoomOneX', '1×');
       if (s.zoomBadge.dataset) s.zoomBadge.dataset.scale = String(zoom.scale);
     }
+    if (s.zoomValue) s.zoomValue.textContent = Math.round(zoom.scale * 100) + '%';
+    if (s.zoomOut) s.zoomOut.disabled = zoom.scale <= 1;
+    if (s.zoomIn) s.zoomIn.disabled = zoom.scale >= 5;
+    if (s.panBtn) s.panBtn.disabled = zoom.scale <= 1;
+    if (zoom.scale <= 1 && s.panOn) setPanMode(false);
   }
   function clampPan() {
     const st = s && s.stage;
@@ -668,6 +675,7 @@
   }
   function clearTransform() { zoom.scale = 1; zoom.tx = 0; zoom.ty = 0; applyZoom(); }
   function resetZoom() {
+    s?.input?.releaseAll();
     if (s?.region) {
       s.region = null; s.regionEpoch++; s.regionLoading = true;
       s.paused = false; s.pauseBtn.textContent = '⏸ ' + tr('rsPause', '暂停');
@@ -680,6 +688,7 @@
   // 截原图后裁剪，选区以独立图像 fit 显示，不复用低分辨率全屏像素。
   function setBoxSel(on) {
     if (!s || s.closed || s.regionLoading) return;
+    if (on) { setPanMode(false); setPanel(null); }
     s.boxSelOn = on;
     s.boxBtn.classList.toggle('rs-boxon', on);
     s.stage.classList.toggle('rs-boxsel', on);
@@ -907,7 +916,7 @@
   function placeWheel() {
     const rail = s && s.wheel;
     if (!rail) return;
-    const show = !!(s.control && !s.boxSelOn) && touchDevice();
+    const show = !!(s.control && !s.boxSelOn && !s.panOn) && touchDevice();
     rail.hidden = !show;
     if (!show) return;
     const W = s.stage.clientWidth, H = s.stage.clientHeight;
@@ -939,23 +948,194 @@
     s.modeBtn.textContent = on ? '🖱 ' + tr('rsControl', '可操作') : '👁 ' + tr('rsViewOnly', '只看');
     s.modeBtn.classList.toggle('on', on);
     ov.classList.toggle('rs-control', on);
+    if (s.keyboardBtn) s.keyboardBtn.disabled = !on;
+    if (s.rightBtn) s.rightBtn.disabled = !on;
+    if (!on) {
+      if (s.panel === 'keyboard') setPanel(null);
+      s.rightOnce = false;
+      s.rightBtn?.classList.toggle('on', false);
+    }
+    if (s.peek) s.peek.textContent = (on ? tr('rsControl', '可操作') : tr('rsViewOnly', '只看')) + ' · ' + tr('rsShowToolbar', '展开工具栏');
     placeWheel();
     paintChips();
     if (s.rfb) {
       // 流畅模式：noVNC 恒为只看——指针 / 键盘 / 手势全部由 chat-remote-input.js
       // 这一层发（noVNC 自己的手势会把捏合译成 Ctrl+滚轮，还会改写 ⌘/⌥）。
       s.rfb.viewOnly = true;
-      s.keybar.hidden = !on;
+      s.keybar.hidden = !on || s.panel !== 'keyboard';
       s.hint.textContent = on
-        ? tr('rsRfbCtrlHint', '直接在本画面上点击 / 拖动 / 打字；双指捏合可放大精确定位，右下角「1×」复位；想停止操作，点聊天输入框旁的 ■ 停止按钮')
+        ? tr('rsDesktopInputHint', '点击、拖动和滚轮直接操作远端；“画面”中可放大或移动视野。系统拦截的组合键可通过“键盘”发送。')
         : tr('rsViewHint', '只看模式：不会向本机发送任何操作。「✎ 标注」可冻结画面后标注对话');
       startHaltPoll(on);
       return;
     }
-    s.keybar.hidden = !on;
+    s.keybar.hidden = !on || s.panel !== 'keyboard';
     s.hint.textContent = on
-      ? tr('rsControlHint', '点击=单击，拖动=拖拽，滚轮=滚动，长按=右键；双指捏合可放大精确定位，右下角「1×」复位；想停止操作，点聊天输入框旁的 ■ 停止按钮')
+      ? tr('rsDesktopInputHint', '点击、拖动和滚轮直接操作远端；“画面”中可放大或移动视野。系统拦截的组合键可通过“键盘”发送。')
       : tr('rsViewHint', '只看模式：不会向本机发送任何操作。「✎ 标注」可冻结画面后标注对话');
+  }
+
+  // 桌面工具按需展开，浮层不改变舞台尺寸，也不接管远端的键鼠输入。
+  function setPanel(name) {
+    if (!s) return;
+    if (name === 'keyboard' && !s.control) return;
+    s.input?.releaseAll();
+    if (name) { setToolbarHidden(false); setPanMode(false); if (s.boxSelOn) setBoxSel(false); }
+    s.panel = name;
+    for (const [key, panel, button] of s.panels || []) {
+      panel.hidden = key !== name;
+      button.setAttribute('aria-expanded', String(key === name));
+      button.classList.toggle('selected', key === name);
+    }
+  }
+
+  function setToolbarHidden(hidden) {
+    if (!s?.head) return;
+    s.toolbarHidden = hidden;
+    if (hidden) setPanel(null);
+    s.head.hidden = hidden;
+    s.peek.hidden = !hidden;
+    s.peek.setAttribute('aria-expanded', String(!hidden));
+  }
+
+  function setViewScale(scale) {
+    if (!s || s.regionLoading) return;
+    s.input?.releaseAll();
+    const next = Math.max(1, Math.min(5, scale));
+    const ratio = next / zoom.scale;
+    zoom.tx = s.stage.clientWidth / 2 - (s.stage.clientWidth / 2 - zoom.tx) * ratio;
+    zoom.ty = s.stage.clientHeight / 2 - (s.stage.clientHeight / 2 - zoom.ty) * ratio;
+    zoom.scale = next;
+    clampPan(); applyZoom();
+  }
+
+  function setPanMode(on) {
+    if (!s?.panSurface) return;
+    s.input?.releaseAll();
+    s.panOn = on && zoom.scale > 1;
+    s.panDrag = null;
+    s.panSurface.hidden = !s.panOn;
+    s.panNotice.hidden = !s.panOn;
+    s.panBtn.classList.toggle('selected', s.panOn);
+    s.panBtn.setAttribute('aria-pressed', String(s.panOn));
+    placeWheel();
+  }
+
+  async function toggleFullscreen() {
+    const current = s, overlay = ov;
+    if (!current || current.fullscreenPending) return;
+    current.input?.releaseAll();
+    current.fullscreenPending = true;
+    try {
+      if (document.fullscreenElement === overlay) await document.exitFullscreen();
+      else await overlay.requestFullscreen();
+    } catch {
+      if (s === current) status(tr('rsFullscreenFailed', '无法进入全屏，请使用浏览器或桌面窗口的全屏按钮'), true);
+    } finally {
+      current.fullscreenPending = false;
+      // 请求返回前关闭了远控时，不让已经移除的画面占住全屏。
+      if (s !== current && document.fullscreenElement === overlay) void document.exitFullscreen().catch(() => {});
+    }
+  }
+
+  function buildTools(head, title, statusEl, releaseBtn) {
+    s.head = head;
+    s.panels = [];
+    const panel = (name, label, node) => {
+      node.id = 'rs-panel-' + name;
+      node.hidden = true;
+      node.setAttribute('aria-label', label);
+      const button = btn(label, '', () => setPanel(s.panel === name ? null : name), 'rs-' + name + '-toggle');
+      button.setAttribute('aria-controls', node.id);
+      button.setAttribute('aria-expanded', 'false');
+      s.panels.push([name, node, button]);
+      return button;
+    };
+    const view = el('div', 'rs-panel rs-view-panel');
+    const tools = el('div', 'rs-panel rs-tools-panel');
+    s.viewBtn = panel('view', tr('rsViewTools', '画面'), view);
+    s.toolsBtn = panel('tools', tr('rsTools', '控制中心'), tools);
+    s.keyboardBtn = panel('keyboard', tr('rsKeyboard', '键盘'), s.keybar);
+    const group = (parent, label, ...nodes) => {
+      const section = el('div', 'rs-tool-group');
+      section.append(el('div', 'rs-tool-label', label), ...nodes);
+      parent.appendChild(section);
+    };
+    s.zoomValue = el('output', 'rs-zoom-value', '100%');
+    s.zoomOut = btn('−', tr('rsZoomOut', '缩小画面'), () => setViewScale(zoom.scale / 1.25), 'rs-zoom-out');
+    s.zoomIn = btn('+', tr('rsZoomIn', '放大画面'), () => setViewScale(zoom.scale * 1.25), 'rs-zoom-in');
+    s.panBtn = btn(tr('rsPanView', '拖动画面'), '', () => { setPanel(null); setPanMode(!s.panOn); }, 'rs-pan-toggle');
+    s.panBtn.setAttribute('aria-pressed', 'false');
+    group(view, tr('rsViewScale', '画面大小'),
+      btn(tr('rsFitWindow', '适应窗口'), '', () => resetZoom(), 'rs-fit'),
+      s.zoomOut, s.zoomValue, s.zoomIn,
+      ...[1.5, 2, 3].map(value => btn(value * 100 + '%', '', () => setViewScale(value), 'rs-scale-preset')));
+    view.appendChild(el('p', 'rs-panel-note', tr('rsScaleHint', '倍率以适应窗口为 100%；放大后可拖动画面查看其他位置。')));
+    s.boxBtn.textContent = tr('rsBoxZoomLabel', '框选清晰化');
+    group(view, tr('rsViewNavigate', '查看位置'), s.panBtn, s.boxBtn);
+    group(tools, tr('rsSessionTools', '连接与画面'), s.streamBtn, s.pauseBtn, s.wakeBtn);
+    group(tools, tr('rsInputTools', '远端操作'), s.rightBtn, releaseBtn);
+    group(tools, tr('rsAssistTools', '协作'),
+      btn('✎ ' + tr('rsAnnotate', '标注'), tr('rsAnnotateTitle', '冻结画面后标注'), annotate, 'rs-annotate'));
+    tools.appendChild(s.hint);
+    s.fullscreenBtn = btn(tr('rsFullscreen', '全屏'), '', () => { void toggleFullscreen(); }, 'rs-fullscreen');
+    s.fullscreenBtn.hidden = !ov.requestFullscreen;
+    s.onFullscreen = () => {
+      if (!s) return;
+      s.input?.releaseAll();
+      s.fullscreenBtn.textContent = document.fullscreenElement === ov ? tr('rsExitFullscreen', '退出全屏') : tr('rsFullscreen', '全屏');
+      s.fullscreenBtn.setAttribute('aria-pressed', String(document.fullscreenElement === ov));
+      clampPan(); applyZoom();
+    };
+    document.addEventListener('fullscreenchange', s.onFullscreen);
+    s.peek = btn(tr('rsShowToolbar', '展开工具栏'), '', () => { setToolbarHidden(false); s.toolsBtn.focus(); }, 'rs-toolbar-peek');
+    s.peek.hidden = true;
+    head.append(title, statusEl, s.modeBtn, s.viewBtn, s.keyboardBtn, s.toolsBtn,
+      s.fullscreenBtn, s.unhalt,
+      btn('⌃', tr('rsHideToolbar', '收起工具栏'), () => { setToolbarHidden(true); s.peek.focus(); }, 'rs-toolbar-hide'),
+      btn('✕', tr('rsClose', '关闭'), close, 'rs-close'), view, tools);
+    s.keybar.prepend(el('span', 'rs-tool-label', tr('rsKeyboardHint', '文字与快捷键 · 收起时释放按住的键')));
+    s.keybar.appendChild(btn('✕', tr('rsCloseKeyboard', '收起键盘'), () => { setPanel(null); s.keyboardBtn.focus(); }));
+    s.onLocalKey = ev => {
+      if (ev.key !== 'Escape' || !s || (!s.panel && !s.panOn && !s.boxSelOn)) return;
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      if (s.panel) { setPanel(null); s.toolsBtn.focus(); }
+      setPanMode(false);
+      if (s.boxSelOn) setBoxSel(false);
+    };
+    document.addEventListener('keydown', s.onLocalKey, true);
+    ov.addEventListener('pointerdown', ev => {
+      if (s?.panel && s.panel !== 'keyboard' && s.stage.contains(ev.target) && !ev.target.closest('.rs-zoombadge, .rs-wheel')) {
+        setPanel(null); ev.preventDefault(); ev.stopImmediatePropagation();
+      }
+    }, true);
+
+    s.panSurface = el('div', 'rs-pan-surface');
+    s.panSurface.hidden = true;
+    s.panNotice = btn(tr('rsPanActive', '正在移动画面 · 点此恢复远端操作'), '', () => setPanMode(false), 'rs-pan-notice');
+    s.panNotice.hidden = true;
+    const surface = s.panSurface;
+    surface.addEventListener('pointerdown', ev => {
+      ev.preventDefault();
+      if (s.panDrag || ev.button !== 0) return;
+      s.panDrag = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
+      surface.setPointerCapture(ev.pointerId);
+    });
+    surface.addEventListener('pointermove', ev => {
+      const drag = s.panDrag;
+      if (!drag || drag.id !== ev.pointerId) return;
+      zoom.tx += ev.clientX - drag.x; zoom.ty += ev.clientY - drag.y;
+      drag.x = ev.clientX; drag.y = ev.clientY;
+      clampPan(); applyZoom();
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) surface.addEventListener(type, ev => {
+      if (s?.panDrag?.id === ev.pointerId) s.panDrag = null;
+    });
+    surface.addEventListener('wheel', ev => {
+      ev.preventDefault(); zoom.tx -= ev.deltaX; zoom.ty -= ev.deltaY; clampPan(); applyZoom();
+    }, { passive: false });
+    s.stage.append(surface, s.panNotice);
+    applyZoom();
   }
 
   // 修饰键芯片状态：一次性 = on，锁定 = lock（CSS 两种样式）。
@@ -974,18 +1154,25 @@
   async function annotate() {
     const annotator = global.MultiCCChatAnnotator;
     if (!annotator || s.regionLoading) return;
+    const current = s;
+    s.input?.releaseAll();
     status(tr('rsSnapping', '正在冻结画面…'));
     try {
+      // 标注器挂在 body 下，必须先退出远控的 fullscreen top layer 才可见。
+      if (document.fullscreenElement === ov) await document.exitFullscreen();
+      if (s !== current) return;
+      setPanel(null);
       const res = await fetch(tok('/api/remote-screen/snapshot'), { method: 'POST',
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(s.viewRegion || {}) });
       const data = await res.json().catch(() => ({}));
+      if (s !== current) return;
       if (!res.ok || !data.url) { status(errText(data), true); return; }
       annotator.open(data.url, tr('rsTitle', '本机屏幕'));
       clearTimeout(s.resumeTimer);
       // 流畅模式下流还在跑，标注器关了不需要重新起轮询。
       if (!s.rfb) s.resumeTimer = setTimeout(loop, 600);
     } catch (error) {
-      status(String(error.message || error), true);
+      if (s === current) status(String(error.message || error), true);
     }
   }
 
@@ -1000,7 +1187,8 @@
     s.rightBtn = btn(tr('rsRightClick', '右键'), tr('rsRightClickHint', '下一次点击按右键发送（触屏用）'), () => {
       s.rightOnce = !s.rightOnce;
       s.rightBtn.classList.toggle('on', s.rightOnce);
-    });
+      setPanel(null);
+    }, 'rs-right-click');
     s.boxBtn = btn('⛶', tr('rsBoxZoomTitle', '圈选一块区域局部放大'), () => setBoxSel(!s.boxSelOn));
     s.streamBtn = btn('', tr('rsStreamTitle', '切换画面模式：高清（H.264，省流量更清晰）/ 流畅（兼容模式，本地画光标）'), () => { void switchStream(); });
     const pauseBtn = btn('⏸ ' + tr('rsPause', '暂停'), '', async () => {
@@ -1032,12 +1220,12 @@
     s.wakeHint = el('span', 'rs-wake-hint');
     s.unhalt = btn(tr('rsUnhalt', '解除急停'), tr('rsUnhaltTitle', '本机用户按过 Esc：确认可以继续后再解除'), () => input({ op: 'resume' }), 'warn');
     s.unhalt.hidden = true;
-    const releaseBtn = btn(tr('rsRelease', '交还'), tr('rsReleaseTitle', '释放操作租约，让其它会话的 agent 立刻可以操作电脑'), () => input({ op: 'release' }));
-    head.append(title, statusEl,
-      s.modeBtn, s.rightBtn, s.boxBtn, s.streamBtn,
-      btn('✎ ' + tr('rsAnnotate', '标注'), tr('rsAnnotateTitle', '冻结当前画面并打开标注器：开「实时透传」则标记直接在本机执行，关则录入输入框与 agent 对话'), annotate, 'primary'),
-      pauseBtn, s.wakeBtn, s.unhalt, releaseBtn,
-      btn('✕', tr('rsClose', '关闭'), close, 'rs-close'));
+    const releaseBtn = btn(tr('rsRelease', '交还'), tr('rsReleaseTitle', '释放操作租约，让其它会话的 agent 立刻可以操作电脑'), async () => {
+      const current = s, adapter = adapterFor();
+      setControl(false); setPanel(null);
+      await adapter?.flush?.();
+      if (s === current) void input({ op: 'release' });
+    }, 'rs-release');
     updateStreamBtn();
     const stage = el('div', 'rs-stage');
     s.stage = stage;
@@ -1060,7 +1248,7 @@
     s.wheel = buildWheel();
     stage.appendChild(s.wheel);
     if (typeof ResizeObserver === 'function') {
-      s.wheelRO = new ResizeObserver(() => placeWheel());
+      s.wheelRO = new ResizeObserver(() => { s?.input?.releaseAll(); clampPan(); applyZoom(); placeWheel(); });
       s.wheelRO.observe(stage);
     }
     resetZoom();
@@ -1094,7 +1282,8 @@
       stage,
       modifier: () => (ctrlMod() ? 'ctrl' : 'cmd'),
       control: () => !!(s && s.control),
-      blocked: () => !!(s && s.regionLoading),
+      blocked: () => !!(s && (s.regionLoading || s.panOn)),
+      keyboardBlocked: () => s?.panel === 'view' || s?.panel === 'tools',
       disabled: () => !s || s.closed,
       adapter: adapterFor,
       rightOnce: peekRightOnce,
@@ -1112,7 +1301,8 @@
       onTap: (cx, cy) => ripple(cx, cy),
       onChips: paintChips,
     });
-    ov.append(head, s.wakeHint, s.permBar, stage, s.hint, s.keybar);
+    buildTools(head, title, statusEl, releaseBtn);
+    ov.append(head, s.peek, s.wakeHint, s.permBar, stage, s.keybar);
     void refreshWake();
     const current = s;
     s.wakeTimer = setInterval(() => { void refreshWake(current); }, 5000);
@@ -1139,6 +1329,8 @@
       s.closed = true;
       // 先放掉所有按住的按钮 / 键，再拆 DOM 与连接（输入层要靠 s 里的 adapter 发包）。
       s.input?.dispose();
+      document.removeEventListener('fullscreenchange', s.onFullscreen);
+      document.removeEventListener('keydown', s.onLocalKey, true);
       clearTimeout(s.resumeTimer);
       clearInterval(s.haltTimer);
       clearInterval(s.permTimer);
@@ -1147,6 +1339,7 @@
       if (s.rfb) { s.rfbIntent = true; try { s.rfb.disconnect(); } catch {} }
       if (s.lastUrl) URL.revokeObjectURL(s.lastUrl);
     }
+    if (document.fullscreenElement === ov) void document.exitFullscreen().catch(() => {});
     s = null;
     ov.remove();
     ov = null;

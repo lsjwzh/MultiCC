@@ -8,7 +8,7 @@ const path = require('path');
 const test = require('node:test');
 
 const inventory = require('../governance/runtime-write-inventory.json');
-const { assertTestDir, createPaths } = require('../src/paths');
+const { assertTestDir, createPaths } = require('../src/native/binding').appPaths;
 const { validateInventory } = require('../scripts/check-runtime-write-inventory');
 
 test('runtime write inventory is current and every exception has ownership and a migration strategy', () => {

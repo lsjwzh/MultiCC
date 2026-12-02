@@ -11,7 +11,7 @@
 // Unchanged kernels that were already native before this batch (route
 // redaction, error-envelope detection, completion persistence, recordResultEvent)
 // are imported, exactly as the old code imported them.
-const { detectErrorEnvelope, envelopeSourceFor } = require('../../src/chat/api-error-policy');
+const { detectErrorEnvelope, envelopeSourceFor } = require('../../src/native/binding').apiErrorPolicy;
 const { redactProviderRouteCapability } = require('./frozen-batch10').frozen('observability');
 const { recordResultEvent } = require('./frozen-d6c814fe/chat/turn-lifecycle');
 const { canPersistAdapterCompletion } = require('./legacy-adapter-completion');

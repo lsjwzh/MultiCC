@@ -24,14 +24,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 
-const { createProductionQuestionHost, createProductionWorkHost, createSessionWorkScheduler } = require('../src/session-work');
+const { createProductionQuestionHost, createProductionWorkHost, createSessionWorkScheduler } = require('../src/native/binding').sessionWork;
 const { createClassifyStateMachine } = require('../src/native/binding').signalPorts.attribution;
 const { createTaskStateStore } = require('../src/native/binding').sessionRecordsHost;
 const { createTaskBoardRuntime } = require('../src/native/binding').taskBoardRuntime;
 const { createOrchestrationSqliteStore } = require('../src/native/binding').orchestrationSqlite;
 const { createOutbox } = require('../src/native/binding').outboxRuntime;
 const { createOrchestrationRoutes } = require('../src/native/binding').orchestrationRoutesHost;
-const { classifyDisplay } = require('../src/classify/vocab');
+const { classifyDisplay } = require('../src/native/binding').classifyVocab;
 const { createSessionPersistence } = require('../src/native/binding');
 const { recordsOf } = require('./helpers/session-records');
 const { createTestChatHub } = require('./helpers/native-chat-hub');

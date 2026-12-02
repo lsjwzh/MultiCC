@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizeResponsesHistory, preprocessResponsesHistory, repairRejectedResponsesHistory, stripReasoningContent, stripUnresolvedItemReferences } = require('../src/model-history-converter');
+const { normalizeResponsesHistory, preprocessResponsesHistory, repairRejectedResponsesHistory, stripReasoningContent, stripUnresolvedItemReferences } = require('../src/native/binding').modelHistoryConverter;
 
 test('all observed history types survive preprocessing and valid IDs remain unchanged', () => {
   const body = { input: [
@@ -207,7 +207,7 @@ test('a search web_search_call without queries gets it filled from the single qu
 });
 
 test('the request hook that serves every third-party route repairs the search items', () => {
-  const { createCodexHistoryHooks } = require('../src/providers/codex-history-hooks');
+  const { createCodexHistoryHooks } = require('../src/native/binding').codexHistoryHooks;
   const hooks = createCodexHistoryHooks();
   const body = { model: 'deepseek-v4-flash', input: [
     { type: 'web_search_call', status: 'completed', action: { type: 'search', query: 'wb 961296912' } },
@@ -336,7 +336,7 @@ test('an array-too-long content rejection repairs by stripping every reasoning i
 
 // The checked-in oracle is byte-identical to 30393d6e:src/model-history-converter.js.
 const original = require('./helpers/legacy-model-history-converter');
-const migrated = require('../src/model-history-converter');
+const migrated = require('../src/native/binding').modelHistoryConverter;
 
 function referencesIn(input, result) {
   const paths = new Map();

@@ -9,7 +9,7 @@ const {
   turnOutcomeForClassify, runStateForClassify, CLASSIFY_STATES,
   isProcessingLetter, isWaitForUserLetter, isTerminalLetter, isAbnormalLetter,
   isOutcomeLetter,
-} = require('../../src/classify/vocab');
+} = require('../../src/native/binding').classifyVocab;
 const { isUserTypedWork } = require('./legacy-session-work-user-input');
 const unattendedKernel = require('./frozen-unattended/kernel');
 

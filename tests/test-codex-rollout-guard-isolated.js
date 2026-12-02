@@ -18,7 +18,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { createCodexSessionHomeRuntime } = require('../src/native/binding').codexSessionHome;
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 const WebSocket = require('ws');
 
 const ROOT = path.join(__dirname, '..');

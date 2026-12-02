@@ -30,7 +30,7 @@ const {
   protocolOf,
   transportOf,
   updateOf,
-} = require('../src/cli/cli-capability');
+} = require('../src/native/binding').cliCapability;
 
 const ROOT = path.join(__dirname, '..');
 // The historical shape of the bug. `turn-engine.js` alone spelled it out at four
@@ -275,7 +275,7 @@ test('an adapter error label follows the display table, and the parsers accept e
   assert.match(source('app/lib/providers/chat_provider.dart'), /\(\?:Codex\|Codex Exp\|Codex Exec\) 出错：Reconnecting/);
   assert.match(source('native/core/src/api_error_policy.rs'), /codex\\s\*\(\?:exec\\s\*\|exp\\s\*\)\?\(\?:error\|出错\)/);
   // 行为断言，比上面的字面量检查更硬：两种拼法都要被认成纯错误信封。
-  const { isErrorOnlyText } = require('../src/chat/api-error-policy.js');
+  const { isErrorOnlyText } = require('../src/native/binding').apiErrorPolicy;
   for (const text of [
     'Codex 出错：Selected model is at capacity.',
     'Codex Exec 出错：Selected model is at capacity.',
@@ -319,7 +319,7 @@ test('Pi is a providerless per-turn CLI with its own install artifact', () => {
 });
 
 test('宿主启动从缓存恢复，同一进程后续切换到更高修订的档位', async t => {
-  const cap = require('../src/cli/cli-capability');
+  const cap = require('../src/native/binding').cliCapability;
   const native = require('../src/native/binding').getNative();
   const pi = require('../src/native/binding').cliAdapters.createPiAdapter();
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'effort-catalog-'));
@@ -352,7 +352,7 @@ test('宿主启动从缓存恢复，同一进程后续切换到更高修订的�
 
 test('Rust 目录所有查询与冻结 JS 一致，静态行保持引用，选择器返回新副本', () => {
   const old = require('./helpers/legacy-cli-capability');
-  const cap = require('../src/cli/cli-capability');
+  const cap = require('../src/native/binding').cliCapability;
   assert.deepEqual(Object.keys(cap).sort(), [...Object.keys(old), 'bundledClaudeCodeBinary'].sort());
   const inputs = [...old.knownClis(), ...Object.keys(old.ALIASES), undefined, null, 0,
     false, Symbol('cli'), '  NEW  ', 'constructor', '__proto__', '\u0085Pi', '\uFEFFPI',

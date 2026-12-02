@@ -10,7 +10,7 @@ const {
   gitWorktreeAdd,
   gitWorktreeDetach,
   gitWorktreeValidate,
-} = require('../src/git/service');
+} = require('../src/native/binding').gitService;
 const { initializeSessionWorktrees } = require('../src/native/binding').sessionHibernation;
 const { createSessionHibernation } = require('../src/native/binding').sessionHibernation;
 const { recordsOf, resetTaskState } = require('./helpers/session-records');
@@ -382,8 +382,8 @@ test('启动缺失任务分支后，经生产唤醒组合恢复原会话工作�
 });
 
 test('生产任务清理删除已合并分支后，重启及唤醒保留会话与历史', async t => {
-  const { gitWorktreeRemove, gitMergeBack, gitWorktreeMergeState } = require('../src/git/service');
-  const { defaultRepoActor } = require('../src/repo-actor');
+  const { gitWorktreeRemove, gitMergeBack, gitWorktreeMergeState } = require('../src/native/binding').gitService;
+  const { defaultRepoActor } = require('../src/native/binding').repoActor;
   const { createTaskLifecycleHost } = require('../src/native/binding').taskLifecycleHost;
   const { createSessionPersistence } = require('../src/native/binding');
   const { mkRuntime } = require('./helpers/task-board-runtime');

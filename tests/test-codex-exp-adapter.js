@@ -6,11 +6,11 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
-const { createAdapterCompletion } = require('../src/cli-adapters/completion');
+const { createAdapterCompletion } = require('../src/native/binding').cliCompletion;
 const { addUsage, appServerUsage, createCodexExpAdapter, isReconnectProgress, requestUserInputEvent } = require('../src/native/binding').codexAppAdapter;
 const { appendAdapterAssistantText } = require('../src/native/binding').chatTurnEngine;
 const createSessionRecordFactory = deps => require('../src/native/binding').getNative().sessionCreateRecordFactory(deps, require('node:path'));
-const { isResidentSession } = require('../src/cli/cli-capability');
+const { isResidentSession } = require('../src/native/binding').cliCapability;
 const { SUPPORTED_CHAT_CLIS } = require('../src/native/binding').cliSwitchState;
 
 function envelope({ first = true, threadId = null } = {}) {
@@ -201,6 +201,8 @@ function frozenCodexAdapter() {
   legacy.require = function (id) {
     if (id === '../upstream-error') return require('./helpers/frozen-batch10').frozen('upstream-error');
     if (id === '../message-composer') return require('./helpers/legacy-message-composer');
+    if (id === './completion') return require('../src/native/binding').cliCompletion;
+    if (id === '../cli/cli-capability') return require('../src/native/binding').cliCapability;
     return Module.prototype.require.call(this, id);
   };
   legacy._compile(source, filename);
@@ -276,7 +278,9 @@ function frozenCodexAppAdapter() {
   legacy.paths = Module._nodeModulePaths(path.dirname(filename));
   const originalRequire = legacy.require.bind(legacy);
   legacy.require = name => name === '../native/binding' ? { codexAdapter: frozenCodexAdapter() }
-    : name === '../message-composer' ? require('./helpers/legacy-message-composer') : originalRequire(name);
+    : name === '../message-composer' ? require('./helpers/legacy-message-composer')
+    : name === './completion' ? require('../src/native/binding').cliCompletion
+    : name === '../cli/cli-capability' ? require('../src/native/binding').cliCapability : originalRequire(name);
   legacy._compile(source, filename);
   return legacy.exports;
 }

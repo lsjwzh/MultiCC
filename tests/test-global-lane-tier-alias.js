@@ -34,7 +34,7 @@ const providers = require('../src/native/binding').providersHost;
 const { createProviderBinding } = require('../src/native/binding').providerBinding;
 const { createProviderAttemptRuntime } = require('../src/native/binding').providerAttemptRuntime;
 const { createProviderInvocationFactory } = require('../src/native/binding').providerInvocation;
-const { normalizeTurnRequest, createTurnLifecycle } = require('../src/chat');
+const { normalizeTurnRequest, createTurnLifecycle } = require('../src/native/binding').chatApi;
 const { createKimiAdapter } = require('../src/native/binding').cliAdapters;
 
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));

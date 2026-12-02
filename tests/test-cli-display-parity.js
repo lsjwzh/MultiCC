@@ -49,7 +49,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
-const CAP = require('../src/cli/cli-capability.js');
+const CAP = require('../src/native/binding').cliCapability;
 const CATALOG = require('../public/provider-catalog.js');
 
 function read(rel) { return fs.readFileSync(path.join(ROOT, rel), 'utf8'); }

@@ -30,7 +30,7 @@ const addonPath = process.env.MULTICC_RUST_ADDON || path.join(
 const binary = path.join(path.dirname(addonPath), process.platform === 'win32' ? 'multicc-gateway.exe' : 'multicc-gateway');
 const fixture = path.resolve(__dirname, 'helpers/gateway-auth-child.js');
 const { bridgeMachineSocket } = require('./helpers/legacy-ws-machines');
-const { installNativeQueue } = require('../src/ws/native-queue');
+const { installNativeQueue } = require('../src/native/binding').wsNativeQueue;
 const auth = require('../src/native/binding').authSecurity;
 const { getNative } = require('../src/native/binding');
 

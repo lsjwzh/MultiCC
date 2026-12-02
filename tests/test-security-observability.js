@@ -17,7 +17,7 @@ const {
   createExactSecretStreamRedactor, createLogger, createMetrics, redact, redactProviderRouteCapability,
 } = require('../src/native/binding').observability;
 const { atomicWriteJson, secureRuntimeData } = require('../src/native/binding').runtimeSecurity;
-const { createPaths } = require('../src/paths');
+const { createPaths } = require('../src/native/binding').appPaths;
 const { installWsBackpressure } = require('./helpers/legacy-ws-backpressure');
 const { requestIdMiddleware, cleanIncomingId, makeRequestId } = require('../src/native/binding').httpErrors;
 

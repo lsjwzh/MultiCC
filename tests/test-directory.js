@@ -7,7 +7,7 @@
 const { spawn, execSync } = require('child_process');
 const fs = require('fs'); const os = require('os'); const path = require('path');
 const net = require('net');
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 
 let port;
 let base;

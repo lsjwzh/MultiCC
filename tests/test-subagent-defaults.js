@@ -19,7 +19,7 @@ const { mountSubagentDefaultsHostRoute, HOST_PATH } = require('../src/native/bin
 const { HOST_PATH: PROVIDERS_HOST_PATH } = require('../src/native/binding').providersHostRoutes;
 const { createProviderRoutes } = require('../src/native/binding').providerManagement;
 const createSessionRecordFactory = deps => require('../src/native/binding').getNative().sessionCreateRecordFactory(deps, require('node:path'));
-const { isResidentSession } = require('../src/cli/cli-capability');
+const { isResidentSession } = require('../src/native/binding').cliCapability;
 const { getNative } = require('../src/native/binding');
 const withSubagentSource = (next, previous, inherited) =>
   getNative().sessionSubagentWithSource(next, previous, inherited);

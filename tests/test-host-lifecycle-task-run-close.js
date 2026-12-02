@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createHostLifecycle } = require('../src/native/binding').lifecycle;
-const { isResidentSession } = require('../src/cli/cli-capability');
+const { isResidentSession } = require('../src/native/binding').cliCapability;
 
 function loadHostLifecycle() {
   let coordinator;

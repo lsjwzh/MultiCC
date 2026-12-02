@@ -20,7 +20,7 @@ const {
   createVoiceGatewayService,
 } = require('../src/native/binding').voiceGatewayDomain;
 const { createQwenAudioSupervisor } = require('../src/native/binding').qwenAudioSupervisor;
-const { VOICE_ROUTER_ID } = require('../src/voice/router');
+const { VOICE_ROUTER_ID } = require('../src/native/binding').voiceRouter;
 const { createVoiceHost } = require('../src/native/binding').voiceHost;
 
 function tempDir(prefix) {

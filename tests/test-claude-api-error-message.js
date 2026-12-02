@@ -11,10 +11,10 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createChatTurnEngine } = require('../src/native/binding').chatTurnEngine;
 const { createClaudeAdapter } = require('../src/native/binding');
-const { createAdapterCompletion } = require('../src/cli-adapters/completion');
+const { createAdapterCompletion } = require('../src/native/binding').cliCompletion;
 const { createBackgroundHold } = require('../src/native/binding').backgroundHold;
-const { isMainResult } = require('../src/cli-adapters/result-completion');
-const { detectErrorEnvelope } = require('../src/chat/api-error-policy');
+const { isMainResult } = require('../src/native/binding').cliResultCompletion;
+const { detectErrorEnvelope } = require('../src/native/binding').apiErrorPolicy;
 const { createTestChatHub } = require('./helpers/native-chat-hub');
 
 const noop = () => {};

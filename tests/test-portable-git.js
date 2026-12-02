@@ -14,7 +14,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
-const portableGit = require('../src/portable-git');
+const portableGit = require('../src/native/binding').portableGit;
 
 const SCRIPT = path.join(__dirname, '..', 'install-git.sh');
 

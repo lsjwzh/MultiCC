@@ -12,7 +12,7 @@ const {
   gitWorktreeAdd,
   gitWorktreeDetach,
   gitWorktreeValidate,
-} = require('../src/git/service');
+} = require('../src/native/binding').gitService;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NOW = Date.parse('2026-09-20T00:00:00.000Z');

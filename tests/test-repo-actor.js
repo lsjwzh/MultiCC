@@ -6,7 +6,7 @@ const fsp = fs.promises;
 const os = require('os');
 const path = require('path');
 const test = require('node:test');
-const { RepoActor } = require('../src/repo-actor');
+const { RepoActor } = require('../src/native/binding').repoActor;
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -130,7 +130,7 @@ test('active check fails closed with operation metadata', async t => {
 });
 
 test('core git/tmux adapters contain no synchronous child-process calls', () => {
-  for (const file of ['src/git/service/index.js', 'src/repo-actor/index.js', 'native/addon/src/host_bridge_ports/misc.rs', 'native/addon/src/host_bridge_ports/runtime.rs']) {
+  for (const file of ['native/addon/src/host_bridge_ports/misc.rs', 'native/addon/src/host_bridge_ports/runtime.rs']) {
     const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
     assert.equal(/\bexec(?:File)?Sync\b/.test(source), false, `${file} still has a sync child process`);
   }

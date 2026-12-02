@@ -7,7 +7,7 @@
 // idempotency have unit coverage in tests/test-cron-fanout-migration.js.
 const assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
-const { createPaths, assertTestDir } = require('../src/paths');
+const { createPaths, assertTestDir } = require('../src/native/binding').appPaths;
 const { writeJsonAtomic } = require('../src/native/binding').stateStore;
 const { waitServerReady } = require('./helpers/wait-server-ready');
 const root = assertTestDir(fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-cron-fanout-upgrade-')));

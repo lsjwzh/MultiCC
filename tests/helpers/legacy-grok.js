@@ -1,7 +1,7 @@
 'use strict';
 
 const { createAcpAdapter } = require('./legacy-acp-adapter');
-const { displayNameOf } = require('../../src/cli/cli-capability');
+const { displayNameOf } = require('../../src/native/binding').cliCapability;
 
 // Grok Build (@xai-official/grok) over ACP (`grok agent stdio`). Model and
 // reasoning effort are launch flags of `grok agent` and must precede the
