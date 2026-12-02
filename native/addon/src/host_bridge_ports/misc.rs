@@ -1640,14 +1640,47 @@ pub(super) fn runtime_homes_janitor<'a>(p: L<'a>) -> Result<L<'a>> {
 }
 
 pub(super) fn task_facts<'a>(p: L<'a>) -> Result<L<'a>> {
-    let b = binding(p)?;
-    fields(
-        p,
-        &[(
-            "createTaskFactsRepository",
-            b.get(c"createTaskFactsRepository")?,
-        )],
-    )
+    let create = function(p, "createTaskFactsRepository", 1, 1, |p, a| {
+        let increment = function(p, "increment", 1, 1, |_, a| add_number(a[0], 1.))?;
+        let api = call(
+            native(p)?,
+            c"taskFactRepository",
+            &[fields(
+                p,
+                &[
+                    ("store", a[0]),
+                    ("equal", require(p, "node:util")?.get(c"isDeepStrictEqual")?),
+                    ("increment", increment),
+                ],
+            )?],
+        )?;
+        let record = function(api, "recordEvaluation", 2, 2, |api, a| {
+            let evaluation = a[1];
+            call(
+                api,
+                c"evaluate",
+                &[
+                    a[0],
+                    evaluation.get(c"expectedVersion")?,
+                    evaluation.get(c"evaluation")?,
+                    evaluation.get(c"eventId")?,
+                ],
+            )
+        })?;
+        js_freeze(fields(
+            p,
+            &[
+                ("appendFact", api.get(c"appendFact")?),
+                ("createProposal", api.get(c"createProposal")?),
+                ("recordEvaluation", record),
+                ("pendingEvents", api.get(c"pendingEvents")?),
+                ("acknowledge", api.get(c"acknowledge")?),
+                ("getProposal", api.get(c"getProposal")?),
+                ("getFact", api.get(c"getFact")?),
+            ],
+        )?)
+    })?;
+    fields(p, &[("createTaskFactsRepository", create)])
 }
 
 pub(super) fn worktree_orphan_scan<'a>(p: L<'a>) -> Result<L<'a>> {

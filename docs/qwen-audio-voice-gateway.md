@@ -110,7 +110,7 @@ response into that Fleet's Qwen `config.env`:
 DASHSCOPE_API_KEY=your-dashscope-key
 AGENT_PROTOCOL=acp
 ACP_COMMAND=/absolute/path/to/node
-ACP_ARGS=["/absolute/path/to/multicc/src/voice/multicc-acp-agent.mjs","--directory-id","<directory-id>"]
+ACP_ARGS=["/absolute/path/to/multicc/src/native/binding.js","--directory-id","<directory-id>"]
 ACP_LABEL=MultiCC Commander
 ACP_WORKSPACE=/absolute/path/to/the/fleet
 MULTICC_BASE_URL=http://127.0.0.1:3000
