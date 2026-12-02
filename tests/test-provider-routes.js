@@ -658,6 +658,30 @@ test('probeExec runs the loopback route and sanitizes the probe output', async (
   assert.doesNotMatch(JSON.stringify(sanitized.body), /probe-secret|\/Users\/alice/);
 });
 
+test('provider probe collects both streams, handles spawn failure and reaps a slow child', async t => {
+  const { spawn } = require('node:child_process');
+  const { tmpdir } = require('node:os');
+  const { bindingIo, getNative } = require('../src/native/binding');
+  const output = await bindingIo.probeProviderChild(process.execPath, ['-e', 'process.stdout.write("out"); process.stderr.write("err");'], process.env);
+  assert.match(output, /out/);
+  assert.match(output, /err/);
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'multicc-provider-probe-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const missing = path.join(dir, 'missing-probe-child');
+  assert.equal(await bindingIo.probeProviderChild(missing, [], process.env), null);
+
+  let child;
+  const short = getNative().hostBindingIo({
+    spawn(...args) { child = spawn(...args); return child; },
+    setTimeout(callback, timeout) {
+      assert.equal(timeout, 25000);
+      return setTimeout(callback, 50);
+    },
+  });
+  await short.probeProviderChild(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], process.env);
+  assert.equal(child.signalCode, 'SIGKILL');
+});
+
 test('native probe sanitization preserves legacy response bytes and UTF-16 boundaries', () => {
   const { sanitizeProbeResult } = require('../src/native/binding').providersHostRoutes;
   const legacy = require('./helpers/legacy-provider-routes').sanitizeProbeResult;
