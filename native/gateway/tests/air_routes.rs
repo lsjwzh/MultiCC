@@ -304,6 +304,7 @@ fn world() -> Value {
             "sessionId": "s1", "configuration": null, "roleBindings": null, "session": null})),
         "reconcile": ok(json!([{"artifactId": "report", "state": "published"}])),
         "roles": ok(json!([{"roleId": "reviewer", "memberId": "m_1"}])),
+        "employee": ok(json!({"ok": true, "taskId": "tsk_1", "assigneeEmployeeId": "emp_1234567890123456", "employeeAssignmentVersion": 1})),
         "pins-read": ok(json!(["tsk_1", "tsk_2"])),
         "pins-replace": ok(json!(["tsk_1"])),
         "pins-toggle": ok(json!(["tsk_2"])),
@@ -845,6 +846,21 @@ fn task_create_open_reconcile_and_roles_wrap_their_payloads() {
     assert_eq!(call["op"], "roles");
     assert_eq!(call["taskId"], "tsk_1");
     assert_eq!(call["body"], json!({"roleId": "reviewer"}));
+
+    let emp = gateway.send(
+        "POST",
+        "/api/air/tasks/tsk_1/employee",
+        &json!({"assigneeEmployeeId": "emp_1234567890123456"}),
+    );
+    assert_eq!(emp.status, 200);
+    assert_eq!(emp.json()["assigneeEmployeeId"], "emp_1234567890123456");
+    let call = gateway.calls().pop().unwrap();
+    assert_eq!(call["op"], "employee");
+    assert_eq!(call["taskId"], "tsk_1");
+    assert_eq!(
+        call["body"],
+        json!({"assigneeEmployeeId": "emp_1234567890123456"})
+    );
 }
 
 #[test]
@@ -869,6 +885,12 @@ fn options_and_head_follow_the_express_automation() {
     assert_eq!(
         gateway
             .options("/api/air/tasks/tsk_1/roles")
+            .header("allow"),
+        Some("POST")
+    );
+    assert_eq!(
+        gateway
+            .options("/api/air/tasks/tsk_1/employee")
             .header("allow"),
         Some("POST")
     );

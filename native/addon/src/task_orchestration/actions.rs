@@ -262,6 +262,19 @@ fn entry_finish<'a>(f: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
             null(s)?,
         )?,
     )?;
+    for name in [
+        "assigneeEmployeeId",
+        "assigneeSnapshot",
+        "employeeAssignmentVersion",
+    ] {
+        let from_task = prop(task, name)?;
+        let value = if !from_task.undefined()? {
+            from_task
+        } else {
+            coalesce!(prop(lifecycle, name)?, null(s)?)?
+        };
+        put(display, name, value)?;
+    }
     display.spread_from(access)?;
     let code = d(s)?.get(c"ports")?.get(c"taskShortCode")?;
     let out = fields(
@@ -1237,6 +1250,288 @@ fn standalone_defaults<'a>(f: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         },
     )
 }
+
+fn employee_same(a: L<'_>, b: L<'_>) -> Result<bool> {
+    let a_str = if a.kind()? == sys::ValueType::napi_string {
+        Some(fold_string(a)?)
+    } else {
+        None
+    };
+    let b_str = if b.kind()? == sys::ValueType::napi_string {
+        Some(fold_string(b)?)
+    } else {
+        None
+    };
+    Ok(a_str == b_str)
+}
+
+fn sync_employee_projections<'a>(
+    s: L<'a>,
+    task: L<'a>,
+    sid: L<'a>,
+    record: L<'a>,
+) -> Result<L<'a>> {
+    let emp_id = or!(task.get(c"assigneeEmployeeId")?, null(s)?)?;
+    let snapshot = or!(task.get(c"assigneeSnapshot")?, null(s)?)?;
+    let version = coalesce!(task.get(c"employeeAssignmentVersion")?, num(s, 0.)?)?;
+    if d(s)?.get(c"ports")?.optional(c"syncSessionEmployee")?.truthy()? {
+        opt(
+            s,
+            c"syncSessionEmployee",
+            &[sid, emp_id, snapshot, version],
+        )?;
+    } else {
+        record.set(c"assigneeEmployeeId", emp_id)?;
+        record.set(c"assigneeSnapshot", snapshot)?;
+        record.set(c"employeeAssignmentVersion", version)?;
+    }
+    let indexed = dep(s, c"indexTask", &[task])?;
+    if indexed.optional(c"ok")?.is_false()? {
+        return Err(fail(s, "task_index_failed")?);
+    }
+    Ok(indexed)
+}
+
+fn finish_assign_employee<'a>(f: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
+    let s = frame_owner(f)?;
+    let id = f.get(c"id")?;
+    let sid = f.get(c"sid")?;
+    if opt(s, c"isTaskLifecycleBusy", &[id])?.truthy()?
+        || opt(s, c"hasBackground", &[sid])?.truthy()?
+        || opt(s, c"isWorkspaceBusy", &[sid])?.truthy()?
+        || opt(s, c"getLiveState", &[sid])?
+            .optional(c"isStreaming")?
+            .truthy()?
+    {
+        return Err(failure(
+            s,
+            "task_busy",
+            "任务正在运行中，请等待本轮结束后再切换虚拟员工",
+            409.,
+        )?);
+    }
+    let task = get(s, "task", id)?;
+    let record = dep(s, c"getRecord", &[sid])?;
+    if !task.truthy()? || !record.truthy()? {
+        return Err(failure(s, "task_not_found", "Task not found", 404.)?);
+    }
+    let target = f.get(c"employeeId")?;
+    let input = f.get(c"input")?;
+    let bundle = a[0];
+    if target.truthy()? && bundle.optional(c"ok")?.is_false()? {
+        let code = fold_string(or!(bundle.optional(c"code")?, text(s, "employee_error")?)?)?;
+        let message = fold_string(or!(bundle.optional(c"error")?, text(s, &code)?)?)?;
+        let status = bundle.optional(c"status")?.explicit_number()?;
+        return Err(failure(
+            s,
+            &code,
+            &message,
+            if status.is_finite() { status } else { 400. },
+        )?);
+    }
+    let current_version = task.get(c"employeeAssignmentVersion")?;
+    let expected = input.get(c"expectedVersion")?;
+    let version_ok = if expected.nullish()? {
+        true
+    } else {
+        let cur = if current_version.nullish()? {
+            0.
+        } else {
+            current_version.explicit_number()?
+        };
+        expected.explicit_number()? == cur
+    };
+    let board_task = dep(s, c"getTask", &[id])?;
+    if version_ok && employee_same(task.get(c"assigneeEmployeeId")?, target)? {
+        let record_matches = employee_same(record.get(c"assigneeEmployeeId")?, target)?;
+        let board_matches = !board_task.truthy()?
+            || employee_same(board_task.get(c"assigneeEmployeeId")?, target)?;
+        if !record_matches || !board_matches {
+            sync_employee_projections(s, task, sid, record)?;
+        }
+        let roles = optional(d(s)?.get(c"roles")?, c"current", &[id])?;
+        return fields(
+            s,
+            &[
+                ("ok", flag(s, true)?),
+                ("taskId", id),
+                ("sessionId", sid),
+                ("assigneeEmployeeId", or!(task.get(c"assigneeEmployeeId")?, null(s)?)?),
+                ("assigneeSnapshot", or!(task.get(c"assigneeSnapshot")?, null(s)?)?),
+                (
+                    "employeeAssignmentVersion",
+                    coalesce!(current_version, num(s, 0.)?)?,
+                ),
+                ("roleBindings", or!(roles, null(s)?)?),
+                ("unchanged", flag(s, record_matches && board_matches)?),
+            ],
+        );
+    }
+    let rule_input = fields(
+        s,
+        &[
+            ("assigneeEmployeeId", target),
+            (
+                "assigneeSnapshot",
+                if target.truthy()? {
+                    or!(bundle.get(c"snapshot")?, null(s)?)?
+                } else {
+                    null(s)?
+                },
+            ),
+            (
+                "employeeRoleBinding",
+                if target.truthy()? {
+                    or!(bundle.get(c"employeeRoleBinding")?, null(s)?)?
+                } else {
+                    null(s)?
+                },
+            ),
+            ("expectedVersion", if expected.undefined()? { null(s)? } else { expected }),
+        ],
+    )?;
+    let result = rule(
+        s,
+        fields(
+            s,
+            &[
+                ("action", text(s, "assignEmployee")?),
+                ("taskId", id),
+                ("record", record),
+                ("directory", opt(s, c"getDirectory", &[task.get(c"dirId")?])?),
+                ("now", clock(s)?),
+                ("input", rule_input),
+            ],
+        )?,
+    )?;
+    let updated_task = result.get(c"task")?;
+    sync_employee_projections(s, updated_task, sid, record)?;
+    fields(
+        s,
+        &[
+            ("ok", flag(s, true)?),
+            ("taskId", id),
+            ("sessionId", sid),
+            (
+                "assigneeEmployeeId",
+                or!(updated_task.get(c"assigneeEmployeeId")?, null(s)?)?,
+            ),
+            (
+                "assigneeSnapshot",
+                or!(updated_task.get(c"assigneeSnapshot")?, null(s)?)?,
+            ),
+            (
+                "employeeAssignmentVersion",
+                result.get(c"employeeAssignmentVersion")?,
+            ),
+            ("roleBindings", result.get(c"roleBindings")?),
+            ("unchanged", flag(s, false)?),
+        ],
+    )
+}
+
+fn assign_employee<'a>(s: L<'a>, id: L<'a>, input: L<'a>) -> Result<L<'a>> {
+    async_result(s, || {
+        if id.kind()? != sys::ValueType::napi_string || !call(id, c"trim", &[])?.truthy()? {
+            return Err(failure(s, "invalid_input", "taskId required", 400.)?);
+        }
+        let raw_employee = input.get(c"assigneeEmployeeId")?;
+        let target = if raw_employee.nullish()? {
+            null(s)?
+        } else if raw_employee.kind()? == sys::ValueType::napi_string {
+            let trimmed = call(raw_employee, c"trim", &[])?;
+            if trimmed.truthy()? {
+                trimmed
+            } else {
+                null(s)?
+            }
+        } else {
+            return Err(failure(
+                s,
+                "invalid_employee_input",
+                "assigneeEmployeeId must be a string or null",
+                400.,
+            )?);
+        };
+        let task = get(s, "task", id)?;
+        if !task.truthy()? {
+            return Err(failure(s, "task_not_found", "Task not found", 404.)?);
+        }
+        if access(s, task)?.get(c"readOnly")?.truthy()? {
+            return Err(failure(
+                s,
+                "task_board_read_only",
+                "Return to the original conversation or fork an independent task",
+                409.,
+            )?);
+        }
+        let sid = task.get(c"sessionId")?;
+        let record = if sid.truthy()? {
+            dep(s, c"getRecord", &[sid])?
+        } else {
+            null(s)?
+        };
+        if !task.get(c"taskFirst")?.is_true()?
+            || !sid.truthy()?
+            || !record.truthy()?
+            || !record.get(c"taskBoundTaskId")?.equals(id)?
+        {
+            return Err(failure(
+                s,
+                "employee_assignment_session_mismatch",
+                "仅独立任务支持关联虚拟员工",
+                409.,
+            )?);
+        }
+        if opt(s, c"isTaskLifecycleBusy", &[id])?.truthy()?
+            || opt(s, c"hasBackground", &[sid])?.truthy()?
+            || opt(s, c"isWorkspaceBusy", &[sid])?.truthy()?
+            || opt(s, c"getLiveState", &[sid])?
+                .optional(c"isStreaming")?
+                .truthy()?
+        {
+            return Err(failure(
+                s,
+                "task_busy",
+                "任务正在运行中，请等待本轮结束后再切换虚拟员工",
+                409.,
+            )?);
+        }
+        let f = frame(
+            s,
+            &[
+                ("id", id),
+                ("sid", sid),
+                ("task", task),
+                ("record", record),
+                ("employeeId", target),
+                ("input", input),
+            ],
+        )?;
+        then(dep(s, c"getExecution", &[sid])?, f, |f, a| {
+            let s = frame_owner(f)?;
+            if !a[0].optional(c"busy")?.is_false()? {
+                return Err(failure(
+                    s,
+                    "task_busy",
+                    "任务正在运行中，请等待本轮结束后再切换虚拟员工",
+                    409.,
+                )?);
+            }
+            let target = f.get(c"employeeId")?;
+            if target.truthy()? {
+                let store = b(s, c"employeeStore")?;
+                then(
+                    call(store, c"taskDefaultsAsync", &[target, fields(s, &[])?])?,
+                    f,
+                    finish_assign_employee,
+                )
+            } else {
+                finish_assign_employee(f, &mut [null(s)?])
+            }
+        })
+    })
+}
 pub(super) fn create<'a>(p: L<'a>, deps: L<'a>) -> Result<L<'a>> {
     let deps = capture(
         deps,
@@ -1289,6 +1584,9 @@ pub(super) fn create<'a>(p: L<'a>, deps: L<'a>) -> Result<L<'a>> {
             }),
             ("createStandalone", 0, 1, |s, a| {
                 standalone(s, default_object(a[0])?)
+            }),
+            ("assignEmployee", 1, 2, |s, a| {
+                assign_employee(s, a[0], default_object(a[1])?)
             }),
         ],
     )

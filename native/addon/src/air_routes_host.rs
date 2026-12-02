@@ -178,6 +178,11 @@ fn invoke<'a>(p: L<'a>, b: L<'a>) -> Result<L<'a>> {
             c"updateRoleBindings",
             &[b.get(c"taskId")?, b.get(c"body")?],
         ),
+        "employee" => call(
+            shell(p)?,
+            c"assignEmployee",
+            &[b.get(c"taskId")?, b.get(c"body")?],
+        ),
         "pins-read" | "pins-replace" | "pins-toggle" | "todos-read" | "todos-replace"
         | "todos-toggle" | "todos-ignore" => lists::operation(p, b, &op),
         "sync" | "page" => {
@@ -221,7 +226,7 @@ fn finish_write<'a>(ctx: L<'a>, ok: bool, v: L<'a>) -> Result<L<'a>> {
     ) || (ok
         && matches!(
             op.as_str(),
-            "create-task" | "reclaim" | "reconcile" | "roles"
+            "create-task" | "reclaim" | "reconcile" | "roles" | "employee"
         ))
     {
         invalidate(p, false)?;

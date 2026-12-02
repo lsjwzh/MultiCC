@@ -5629,5 +5629,9 @@
   "airEmpRefresh": "Refresh",
   "airEmpMemoryRemove": "Remove memory",
   "airEmpRemember": "Save to employee memory",
-  "airEmpMemorySaved": "Saved to employee memory"
+  "airEmpMemorySaved": "Saved to employee memory",
+  "airEmpAssignBtn": "Assign employee",
+  "airEmpAssignNote": "Changing or clearing the assigned employee takes effect on the next turn while preserving task history. Unavailable while running.",
+  "airEmpAssignSave": "Save assignment",
+  "airEmpViewProfile": "View profile"
 }

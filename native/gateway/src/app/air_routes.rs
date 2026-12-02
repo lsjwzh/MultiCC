@@ -9,6 +9,7 @@
 //! * `GET|HEAD /api/air/tasks/:id/open`
 //! * `POST     /api/air/tasks/:id/delivery/reconcile`
 //! * `POST     /api/air/tasks/:id/roles`
+//! * `POST     /api/air/tasks/:id/employee`
 //! * `GET|HEAD /api/air/pins` / `POST /api/air/pins` / `POST /api/air/pins/toggle`
 //! * `GET|HEAD /api/air/todos` / `POST /api/air/todos` / `POST /api/air/todos/toggle`
 //! * `POST     /api/air/todos/ignore`
@@ -64,6 +65,7 @@ pub enum Route {
     TaskOpenGet,
     ReconcilePost,
     RolesPost,
+    EmployeePost,
     PinsGet,
     PinsPost,
     PinsTogglePost,
@@ -154,6 +156,11 @@ static LAYERS: &[Layer] = &[
         segs: &[Lit("air"), Lit("tasks"), Param, Lit("roles")],
         method: "POST",
         kind: Route::RolesPost,
+    },
+    Layer {
+        segs: &[Lit("air"), Lit("tasks"), Param, Lit("employee")],
+        method: "POST",
+        kind: Route::EmployeePost,
     },
     Layer {
         segs: &[Lit("air"), Lit("pins")],
@@ -619,6 +626,26 @@ async fn answer(
                 .map(|value| ok_field("roleBindings", value)),
             )
         }
+        Route::EmployeePost => {
+            let id = match decoded(ctx, part(&parts, 2)) {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+            finish(
+                ctx,
+                call(
+                    ctx,
+                    host,
+                    payload(
+                        "employee",
+                        vec![("taskId", json!(id)), ("body", body.clone())],
+                    ),
+                    AIR,
+                    false,
+                )
+                .await,
+            )
+        }
         Route::PinsGet => finish(
             ctx,
             call(ctx, host, payload("pins-read", vec![]), AIR, false)
@@ -754,6 +781,10 @@ mod tests {
         assert_eq!(
             claim(&post, "/api/air/tasks/tsk_1/roles"),
             Some(Route::RolesPost)
+        );
+        assert_eq!(
+            claim(&post, "/api/air/tasks/tsk_1/employee"),
+            Some(Route::EmployeePost)
         );
         assert_eq!(claim(&get, "/api/air/pins"), Some(Route::PinsGet));
         assert_eq!(claim(&post, "/api/air/pins"), Some(Route::PinsPost));

@@ -55,7 +55,9 @@ fn employee_bindings(task: &Value, bindings: &Value, input: &Value) -> Result<Va
         .filter(|b| {
             // Only the server-owned snapshot may carry a locked employee role.
             !(truth(&b["locked"]) && b["employeeId"].is_string())
-                && !(role.is_object() && b["name"] == role["name"] && b["prompt"] == role["prompt"])
+                && !(role.is_object()
+                    && b["prompt"] == role["prompt"]
+                    && (b["name"] == role["name"] || b["name"] == "原有角色"))
         })
         .cloned()
         .collect();
@@ -312,6 +314,7 @@ impl TaskStore {
                 }
                 Ok(value)
             }),
+            "assignEmployee" => self.atomic(|s| s.assign_employee(id, v)),
             "directoryCount" | "directoryCapacity" => {
                 let count = self.directory_task_count(&v["dirId"])?;
                 Ok(if action == "directoryCount" {
@@ -443,5 +446,201 @@ impl TaskStore {
         self.touch_retention(text(&to["id"]), "referencedAt", super::now())?;
         self.put("relation-op",&operation,&json!({"id":operation,"shellId":shell_id,"clientMsgId":input["clientMsgId"],"relationId":id,"status":"applied","fingerprint":id,"createdAt":v["now"]}))?;
         Ok(json!({"ok":true,"relation":public_relation(&record),"created":true}))
+    }
+
+    fn assign_employee(&mut self, id: &str, v: &Value) -> Result<Value> {
+        let input = &v["input"];
+        let mut task = self.get("task", id)?;
+        if task.is_null() || task["id"] != id {
+            return Err(fail("task_not_found", "Task not found", 404));
+        }
+        if task["status"] == "archived" || task["deleting"] == true {
+            return Err(conflict("task_not_writable"));
+        }
+        let session_id = text(&task["sessionId"]).to_string();
+        if task["taskFirst"] != true
+            || session_id.is_empty()
+            || v["record"]["id"] != session_id
+            || v["record"]["taskBoundTaskId"] != id
+        {
+            return Err(conflict("employee_assignment_session_mismatch"));
+        }
+        let receipt_ids = self.ids_where(
+            "SELECT id FROM shell_records WHERE kind='receipt' AND task_ref=?1",
+            &[&id],
+        )?;
+        for receipt_id in receipt_ids {
+            let receipt = self.get("receipt", &receipt_id)?;
+            match text(&receipt["status"]) {
+                "failed" | "rejected" => {}
+                "accepted" if receipt["decision"] != "queued" => {}
+                _ => return Err(conflict("employee_assignment_receipt_pending")),
+            }
+        }
+        let current_version = match task.get("employeeAssignmentVersion") {
+            None | Some(Value::Null) => 0,
+            Some(val) => val
+                .as_u64()
+                .filter(|n| *n < 9_007_199_254_740_991)
+                .ok_or_else(|| conflict("invalid_employee_assignment_version"))?,
+        };
+        if let Some(expected) = input.get("expectedVersion").filter(|val| !val.is_null()) {
+            let Some(expected_u64) = expected.as_u64() else {
+                return Err(conflict("invalid_employee_assignment_version"));
+            };
+            if expected_u64 != current_version {
+                return Err(conflict("employee_assignment_version_conflict"));
+            }
+        }
+        let target_id = input
+            .get("assigneeEmployeeId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let previous_role = self.current_role(id, v)?;
+        let next_version = current_version + 1;
+        if let Some(emp_id) = target_id {
+            if !crate::employee_store::is_valid_employee_id(&emp_id) {
+                return Err(fail("invalid_employee_input", "无效的员工 ID", 400));
+            }
+            task["assigneeEmployeeId"] = json!(emp_id);
+            task["assigneeSnapshot"] = input.get("assigneeSnapshot").cloned().unwrap_or(Value::Null);
+            task["employeeRoleBinding"] = input
+                .get("employeeRoleBinding")
+                .cloned()
+                .unwrap_or(Value::Null);
+        } else {
+            task["assigneeEmployeeId"] = Value::Null;
+            task["assigneeSnapshot"] = Value::Null;
+            task["employeeRoleBinding"] = Value::Null;
+        }
+        task["employeeAssignmentVersion"] = json!(next_version);
+        self.put("task", id, &task)?;
+
+        let bindings = employee_bindings(
+            &task,
+            &previous_role["bindings"],
+            &json!({"expectedVersion": previous_role["version"], "clientMsgId": "assign-employee"}),
+        )?;
+        let role = json!({
+            "taskId": id,
+            "version": previous_role["version"].as_u64().unwrap_or(0) + 1,
+            "bindings": bindings,
+        });
+        self.put("task-role:binding", id, &role)?;
+        Ok(json!({
+            "task": task,
+            "roleBindings": role,
+            "employeeAssignmentVersion": next_version,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod assign_employee_tests {
+    use super::*;
+
+    fn seed_task(store: &mut TaskStore) {
+        store
+            .put(
+                "task",
+                "tsk_1",
+                &json!({"id":"tsk_1","sessionId":"task-1","taskFirst":true,"title":"任务","runtime":{}}),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn assign_reassign_and_unassign_updates_task_and_role_atomically() {
+        let mut store = TaskStore::open(":memory:").unwrap();
+        seed_task(&mut store);
+        let record = json!({"id":"task-1","taskBoundTaskId":"tsk_1","rolePrompt":"岗位 SOP"});
+        let dir = json!({});
+
+        // Assign employee whose rolePrompt matches existing rolePrompt -> deduplicates 原有角色
+        let res = store
+            .rule(&json!({
+                "action": "assignEmployee",
+                "taskId": "tsk_1",
+                "record": record,
+                "directory": dir,
+                "input": {
+                    "assigneeEmployeeId": "emp_1234567890123456",
+                    "assigneeSnapshot": {"id":"emp_1234567890123456","name":"主程序员","avatar":"👨‍💻"},
+                    "employeeRoleBinding": {"name":"主程序员","prompt":"岗位 SOP","employeeId":"emp_1234567890123456","locked":true}
+                }
+            }))
+            .unwrap();
+        assert_eq!(res["employeeAssignmentVersion"], 1);
+        assert_eq!(res["task"]["assigneeEmployeeId"], "emp_1234567890123456");
+        assert_eq!(res["roleBindings"]["version"], 1);
+        assert_eq!(res["roleBindings"]["bindings"].as_array().unwrap().len(), 1);
+        assert_eq!(res["roleBindings"]["bindings"][0]["name"], "主程序员");
+        assert_eq!(res["roleBindings"]["bindings"][0]["locked"], true);
+
+        // Version conflict is rejected
+        let err = store
+            .rule(&json!({
+                "action": "assignEmployee",
+                "taskId": "tsk_1",
+                "record": record,
+                "directory": dir,
+                "input": {"assigneeEmployeeId": null, "expectedVersion": 0}
+            }))
+            .unwrap_err();
+        assert!(err.contains("employee_assignment_version_conflict"));
+
+        // Unassign clears employee and bumps both versions
+        let unassigned = store
+            .rule(&json!({
+                "action": "assignEmployee",
+                "taskId": "tsk_1",
+                "record": record,
+                "directory": dir,
+                "input": {"assigneeEmployeeId": null, "expectedVersion": 1}
+            }))
+            .unwrap();
+        assert_eq!(unassigned["employeeAssignmentVersion"], 2);
+        assert!(unassigned["task"]["assigneeEmployeeId"].is_null());
+        assert_eq!(unassigned["roleBindings"]["version"], 2);
+        assert_eq!(unassigned["roleBindings"]["bindings"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn assign_employee_rejects_pending_receipt_and_mismatched_session() {
+        let mut store = TaskStore::open(":memory:").unwrap();
+        seed_task(&mut store);
+        let dir = json!({});
+        let bad_record = json!({"id":"task-1","taskBoundTaskId":"tsk_other"});
+        assert!(store
+            .rule(&json!({
+                "action": "assignEmployee",
+                "taskId": "tsk_1",
+                "record": bad_record,
+                "directory": dir,
+                "input": {"assigneeEmployeeId": null}
+            }))
+            .unwrap_err()
+            .contains("employee_assignment_session_mismatch"));
+
+        let record = json!({"id":"task-1","taskBoundTaskId":"tsk_1"});
+        store
+            .put(
+                "receipt",
+                "rcpt_1",
+                &json!({"id":"rcpt_1","taskId":"tsk_1","status":"delivering","decision":"continue"}),
+            )
+            .unwrap();
+        assert!(store
+            .rule(&json!({
+                "action": "assignEmployee",
+                "taskId": "tsk_1",
+                "record": record,
+                "directory": dir,
+                "input": {"assigneeEmployeeId": null}
+            }))
+            .unwrap_err()
+            .contains("employee_assignment_receipt_pending"));
     }
 }
