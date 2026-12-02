@@ -747,7 +747,7 @@ exposeHostApi('cliAdapters', () => {
     displayNameOf, supportsEffort, effortOf, classifyProviderError, errorFields, isZcodeSessionId,
     createCompletionTracker, createStepCompletionTracker, createProtocolCompletionTracker,
     createResultCompletionTracker, isMainResult, resultCompletion,
-    routerScript: path.join(__dirname, '../../scripts/multicc-router-mcp.js'),
+    routerScript: path.join(__dirname, 'detached-client-entry.js'),
     piExtensionPath: path.join(__dirname, '../cli-adapters/pi-router-extension.mjs'),
     appendTerminalArg: (cmd, flag, value) => cmd + ` ${flag} ${value}`,
   });
@@ -2663,9 +2663,10 @@ if (!migrationWorkerThread.isMainThread && migrationWorkerThread.workerData?.mul
   });
 }
 
+exposeHostApi('routerMcpTransport', () => getNative().routerMcpTransport({ process }));
 exposeHostApi('detachedClient', () => getNative().detachedClientApi({
   environment: () => process.env, fetch: (...args) => fetch(...args),
-  callBridge: (...args) => require('../../scripts/multicc-router-mcp').callBridge(...args),
+  callBridge: (...args) => module.exports.routerMcpTransport.callBridge(...args),
 }));
 exposeHostApi('tuiChatMirror', () => getNative().hostTuiChatPorts(hostBridgePorts()));
 exposeHostApi('chatTurnEngine', () => getNative().hostChatTurnEngine(hostBridgePorts()));

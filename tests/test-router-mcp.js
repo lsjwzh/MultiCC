@@ -4,7 +4,6 @@ const assert = require('node:assert/strict');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const http = require('http');
-const path = require('path');
 const readline = require('readline');
 const test = require('node:test');
 
@@ -32,7 +31,7 @@ function clientFor(port, originDispatchId = '', imageBridge = false) {
   if (imageBridge) env.MULTICC_IMAGE_BRIDGE = '1';
   else delete env.MULTICC_IMAGE_BRIDGE;
   const child = spawn(process.execPath, [
-    path.join(__dirname, '..', 'scripts', 'multicc-router-mcp.js'),
+    require.resolve('../src/native/detached-client-entry'),
   ], {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -40,6 +39,12 @@ function clientFor(port, originDispatchId = '', imageBridge = false) {
   const pending = new Map();
   const notifications = [];
   const lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  child.once('exit', (code, signal) => {
+    for (const waiter of pending.values()) {
+      waiter.reject(new Error(`Router MCP exited: ${signal || code}`));
+    }
+    pending.clear();
+  });
   lines.on('line', line => {
     const message = JSON.parse(line);
     if (message.id == null) {
@@ -60,7 +65,11 @@ function clientFor(port, originDispatchId = '', imageBridge = false) {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
   }
+  function notify(method, params) {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+  }
   async function stop() {
+    if (child.exitCode !== null || child.signalCode !== null) return;
     child.stdin.end();
     await new Promise(resolve => {
       child.once('exit', resolve);
@@ -69,8 +78,28 @@ function clientFor(port, originDispatchId = '', imageBridge = false) {
       }, 500).unref();
     });
   }
-  return { call, notifications, stop };
+  return { call, notify, notifications, stop };
 }
+
+test('stdio MCP handles ping and cancellation while a router call is waiting', { timeout: 10000 }, async t => {
+  let opened;
+  const received = new Promise(resolve => { opened = resolve; });
+  const server = http.createServer(req => {
+    req.resume();
+    req.on('end', () => opened());
+  });
+  const client = clientFor(await listen(server));
+  t.after(async () => { await client.stop(); await close(server); });
+  const dispatch = client.call('tools/call', {
+    name: 'dispatch_master', arguments: { target_session_id: 'worker', message: 'work', mode: 'sync' },
+  });
+  await received;
+  assert.deepEqual((await client.call('ping')).result, {});
+  client.notify('notifications/cancelled', { requestId: 1 });
+  const response = await dispatch;
+  assert.equal(response.result.structuredContent.code, 'router_call_interrupted');
+  assert.equal(response.result.structuredContent.recovery_tool, 'dispatch_status');
+});
 
 test('stdio MCP advertises scoped tools and bridges calls with the capability', async t => {
   const requests = [];
@@ -387,7 +416,7 @@ test('detached client is Rust-owned with a packaged CommonJS process entry', () 
   const root = path.resolve(__dirname, '..');
   assert.equal(fs.existsSync(path.join(root, 'src/cli-adapters/detached-client.js')), false);
   const frozenSource = fs.readFileSync(path.join(root, 'tests/helpers/frozen-batch34/detached-client.js'), 'utf8')
-    .replace('../../../scripts/multicc-router-mcp', '../../scripts/multicc-router-mcp');
+    .replace('./router-transport', '../../scripts/multicc-router-mcp');
   assert.equal(require('node:crypto').createHash('sha256').update(frozenSource).digest('hex'),
     '72a6935099ad72d7454a2f3900f7c955e1737d2d2e7b57f72c45a0632208597e');
   const native = fs.readFileSync(path.join(root, 'native/addon/src/detached_client.rs'), 'utf8');

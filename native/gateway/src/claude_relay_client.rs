@@ -405,7 +405,7 @@ mod tests {
         std::fs::create_dir_all(&client_ws).unwrap();
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::write(client_ws.join("note.txt"), "claude-from-client-disk").unwrap();
-        let fake_router_script = bin_dir.join("multicc-router-mcp.js");
+        let fake_router_script = bin_dir.join("router-override.js");
         std::fs::write(&fake_router_script, "// mock router mcp\n").unwrap();
 
         let client_secret_cap = "claude_client_cap_secret_xyz";
