@@ -19,6 +19,11 @@
   let detailData = null;
   let listVersion = 0;
   let detailVersion = 0;
+  let taskRequestVersion = 0;
+  let countVersion = 0;
+  let lastCursor = null;
+  let taskPage = null;
+  let taskCounts = {};
   let editing = null; // null | 'new' | EmployeeRecord
   let contextRef = null;
   let styleNode = null;
@@ -87,23 +92,70 @@
       .join('\n');
   }
 
+  function pageUrl(id, page, status = 'all', limit = 20) {
+    const query = new URLSearchParams({ assignee: id, status, page: String(page), limit: String(limit) });
+    return `/api/air/page?${query}`;
+  }
+
+  async function loadCounts(ctx, list, version) {
+    let cursor = 0;
+    async function worker() {
+      while (cursor < list.length) {
+        const emp = list[cursor++];
+        try {
+          const page = await ctx.api(pageUrl(emp.id, 1, 'recent', 1));
+          if (version !== countVersion) return;
+          if (!Number.isSafeInteger(page?.total) || page.total < 0) throw new Error('invalid task count');
+          taskCounts[emp.id] = { total: page.total };
+        } catch (error) {
+          if (version !== countVersion) return;
+          taskCounts[emp.id] = { error: error?.message || '' };
+        }
+        if (!editing) paint(document.getElementById('admin-content'));
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, list.length) }, worker));
+  }
+
+  async function loadTaskPage(id, page = 1) {
+    const version = ++taskRequestVersion;
+    const ctx = contextRef;
+    taskPage = { loading: true, page };
+    if (!editing) paint(document.getElementById('admin-content'));
+    try {
+      const result = await ctx.api(pageUrl(id, page));
+      if (version !== taskRequestVersion || selectedId !== id) return;
+      if (!Array.isArray(result?.tasks) || !Number.isSafeInteger(result.total) || result.total < 0
+          || !Number.isSafeInteger(result.page) || !Number.isSafeInteger(result.pages)) throw new Error('invalid task page');
+      taskPage = result;
+    } catch (error) {
+      if (version !== taskRequestVersion || selectedId !== id) return;
+      taskPage = { error: error?.message || '', page };
+    }
+    if (!editing) paint(document.getElementById('admin-content'));
+  }
+
   async function loadList(ctx) {
     contextRef = ctx || contextRef;
     if (!contextRef) return;
     const version = ++listVersion;
+    countVersion++;
+    taskCounts = {};
     try {
       const res = await contextRef.api(`/api/employees${includeArchived ? '?includeArchived=1' : ''}`);
       if (version !== listVersion) return;
       employees = Array.isArray(res?.employees) ? res.employees : [];
+      taskCounts = {};
       pendingMap = res?.pendingSuggestions || {};
       activeLeases = Array.isArray(res?.activeLeases) ? res.activeLeases : [];
       root.MultiCCAirEmployeePicker?.setCache?.(employees);
+      void loadCounts(contextRef, employees, ++countVersion);
     } catch (error) {
       if (version !== listVersion) return;
       employees = employees || [];
       contextRef.notice?.(t('airEmpLoadFail') + (error?.message ? `：${error.message}` : ''));
     }
-    paint(document.getElementById('admin-content'));
+    if (!editing) paint(document.getElementById('admin-content'));
   }
 
   async function loadDetail(id) {
@@ -112,6 +164,7 @@
     detailData = null;
     editing = null;
     const version = ++detailVersion;
+    void loadTaskPage(id);
     try {
       const detail = await contextRef.api(`/api/employees/${encodeURIComponent(id)}`);
       if (version !== detailVersion || selectedId !== id) return;
@@ -153,16 +206,6 @@
     const iSkills = make('input'); iSkills.value = (cur.allowedSkills || []).join(', '); fSkills.append(iSkills);
     row2.append(fSp, fSkills);
 
-    const row3 = make('div', null, 'air-emp-row2');
-    const fSecP = make('label', t('airEmpSecretsPolicy'), 'air-emp-field');
-    const sSecP = make('select');
-    sSecP.append(new Option(t('airEmpSecretsInherit'), 'inherit'), new Option(t('airEmpSecretsAllow'), 'allowlist'));
-    sSecP.value = cur.secretsPolicy || 'inherit';
-    fSecP.append(sSecP);
-    const fSecrets = make('label', t('airEmpAllowedSecrets'), 'air-emp-field');
-    const iSecrets = make('input'); iSecrets.value = (cur.allowedSecrets || []).join(', '); fSecrets.append(iSecrets);
-    row3.append(fSecP, fSecrets);
-
     const fLocks = make('label', t('airEmpResourceLocks'), 'air-emp-field');
     const iLocks = make('textarea'); iLocks.rows = 2; iLocks.value = formatLocks(cur.resourceLocks); fLocks.append(iLocks);
 
@@ -170,7 +213,7 @@
     const submit = make('button', t('airEmpSave'), 'primary'); submit.type = 'submit';
     actions.append(submit, btn(t('airEmpCancel'), () => { editing = null; paint(host); }));
 
-    form.append(row1, fPrompt, row2, row3, fLocks, actions);
+    form.append(row1, fPrompt, row2, make('small', t('airEmpSkillsPolicyHint')), make('small', t('airEmpSecretsUnavailable')), fLocks, actions);
     form.onsubmit = async ev => {
       ev.preventDefault();
       const payload = {
@@ -181,8 +224,6 @@
         rolePrompt: iPrompt.value,
         skillsPolicy: sSp.value,
         allowedSkills: parseCsv(iSkills.value),
-        secretsPolicy: sSecP.value,
-        allowedSecrets: parseCsv(iSecrets.value),
         resourceLocks: parseLocks(iLocks.value, cur.resourceLocks),
       };
       try {
@@ -211,7 +252,7 @@
     if (!emp) return make('p', t('airEmpLoadFail'), 'admin-empty');
     const wrap = make('div', null, 'air-emp');
     const bar = make('div', null, 'air-emp-bar');
-    bar.append(btn(`← ${t('airEmpBack')}`, () => { detailVersion++; selectedId = null; detailData = null; paint(host); }));
+    bar.append(btn(`← ${t('airEmpBack')}`, () => { detailVersion++; taskRequestVersion++; selectedId = null; detailData = null; taskPage = null; paint(host); }));
     const right = make('div', null, 'air-emp-actions');
     right.append(btn(t('airEmpEdit'), () => { editing = emp; paint(host); }));
     right.append(btn(emp.archivedAt ? t('airEmpRestore') : t('airEmpArchive'), async () => {
@@ -306,7 +347,9 @@
       for (const lease of leases) {
         const row = make('div', null, 'air-emp-item');
         row.append(make('span', `🔒 ${lease.resourceKey} · ${lease.taskId}`));
+        if (lease.migrationProtected) row.append(make('small', t('airEmpLegacyLockWarning')));
         row.append(btn(t('airEmpLockRelease'), async () => {
+          if (lease.migrationProtected && (typeof root.confirm !== 'function' || !root.confirm(t('airEmpLegacyLockConfirm')))) return;
           await contextRef.api(`/api/employees/${encodeURIComponent(emp.id)}/locks/release`, { resourceKey: lease.resourceKey }, 'POST');
           await loadList(contextRef);
           await loadDetail(emp.id);
@@ -316,20 +359,32 @@
     }
     wrap.append(lockPanel);
 
-    // 4. 名下标准 Air 任务（直接从当前快照投影）
+    // 4. 名下标准 Air 任务从服务端筛选，不能把首页最近任务缓存当成全量。
     const taskPanel = make('section', null, 'air-emp-panel');
-    const myTasks = (contextRef?.data?.tasks || []).filter(tk => tk.assigneeEmployeeId === emp.id);
-    taskPanel.append(make('h3', `${t('airEmpTasksTitle')} (${myTasks.length})`));
-    if (!myTasks.length) {
+    taskPanel.append(make('h3', `${t('airEmpTasksTitle')}${Number.isSafeInteger(taskPage?.total) ? ` (${taskPage.total})` : ''}`));
+    if (!taskPage || taskPage.loading) {
+      taskPanel.append(make('small', t('loading')));
+    } else if (taskPage.error !== undefined) {
+      taskPanel.append(make('small', t('airAdminLoadFailed', { message: taskPage.error })),
+        btn(t('retry'), () => loadTaskPage(emp.id, taskPage.page)));
+    } else if (!taskPage.tasks.length) {
       taskPanel.append(make('small', t('airEmpTasksEmpty')));
     } else {
-      for (const tk of myTasks) {
+      for (const tk of taskPage.tasks) {
         const row = make('div', null, 'air-emp-item');
         row.style.cursor = 'pointer';
         row.append(make('strong', tk.title || tk.id), make('small', tk.status || ''));
         row.onclick = () => contextRef.navigate?.(tk.dirId || contextRef.directoryId, tk.id);
         taskPanel.append(row);
       }
+    }
+    if (taskPage && !taskPage.loading && taskPage.error === undefined && taskPage.pages > 1) {
+      const actions = make('div', null, 'air-emp-actions');
+      const prev = btn(t('airTaskPagePrev'), () => loadTaskPage(emp.id, taskPage.page - 1));
+      const next = btn(t('airTaskPageNext'), () => loadTaskPage(emp.id, taskPage.page + 1));
+      prev.disabled = taskPage.page <= 1; next.disabled = taskPage.page >= taskPage.pages;
+      actions.append(prev, make('small', t('airTaskPageOf', { page: taskPage.page, total: taskPage.pages })), next);
+      taskPanel.append(actions);
     }
     wrap.append(taskPanel);
     return wrap;
@@ -364,7 +419,6 @@
       return;
     }
     const grid = make('div', null, 'air-emp-grid');
-    const allTasks = contextRef?.data?.tasks || [];
     for (const emp of list) {
       const card = make('div', null, `air-emp-card${emp.archivedAt ? ' is-archived' : ''}`);
       card.onclick = () => void loadDetail(emp.id);
@@ -375,8 +429,11 @@
       head.append(copy);
       card.append(head);
       const chips = make('div', null, 'air-emp-chips');
-      const taskCnt = allTasks.filter(tk => tk.assigneeEmployeeId === emp.id && tk.status !== 'archived').length;
-      chips.append(make('span', `${t('airEmpTasksTitle')} ${taskCnt}`, 'air-emp-chip'));
+      const count = taskCounts[emp.id];
+      const countLabel = count?.error !== undefined ? t('airAdminLoadFailed', { message: count.error })
+        : count ? String(count.total) : t('loading');
+      chips.append(make('span', `${t('airEmpTasksTitle')} ${countLabel}`, 'air-emp-chip'));
+      if (count?.error !== undefined) chips.append(btn(t('retry'), event => { event.stopPropagation(); return loadList(contextRef); }));
       if (pendingMap[emp.id]) {
         chips.append(make('span', `💡 ${pendingMap[emp.id]}`, 'air-emp-chip is-pending'));
       }
@@ -391,7 +448,15 @@
 
   function render(host, context) {
     contextRef = context;
-    paint(host);
+    const cursor = context?.data?.cursor || null;
+    if (employees && cursor && lastCursor && cursor !== lastCursor) {
+      taskCounts = {};
+      void loadCounts(context, employees, ++countVersion);
+      if (selectedId && detailData) void loadTaskPage(selectedId, taskPage?.page || 1);
+    }
+    lastCursor = cursor;
+    // 页面可能因任务摘要推送重绘；保留正在编辑的未提交输入。
+    if (!(editing && host?.querySelector?.('.air-emp-form'))) paint(host);
     if (employees == null) void loadList(context);
   }
   function refresh() {

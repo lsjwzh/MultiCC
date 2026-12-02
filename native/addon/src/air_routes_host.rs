@@ -122,6 +122,15 @@ fn invoke<'a>(p: L<'a>, b: L<'a>) -> Result<L<'a>> {
     match op.as_str() {
         "archive-inactive" => archive::archive(p),
         "snapshot" => timing::snapshot_value(p, b.get(c"ifNoneMatch")?),
+        "employees-changed" => {
+            let live = p.get(c"live")?;
+            if live.truthy()? {
+                call(live, c"invalidate", &[null(p)?])?;
+                call(live, c"flush", &[])
+            } else {
+                undef(p)
+            }
+        }
         "task-detail-scope" | "task-open" => {
             let open = op == "task-open";
             let visit = b.get(c"visit")?;

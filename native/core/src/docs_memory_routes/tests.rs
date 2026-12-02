@@ -426,6 +426,7 @@ fn memory_path_verdict_rejects_every_escape_shape() {
         resolved: resolved.into(),
         real_root: real_root.map(str::to_string),
         existing_ancestor_real: ancestor.map(str::to_string),
+        employee_scope: false,
         exists: true,
         parent_exists: true,
         name: "a.md".into(),

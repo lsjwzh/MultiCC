@@ -114,15 +114,6 @@ const MIGRATION_DEBT = Object.freeze({
     target: 3000,
     reason: 'extract the vendor-quota cluster (the ark/kimi/qoder/agy fetchers, their in-flight and backoff state, and their *QuotaView getters) into its own collaborator to return under 3k',
   }),
-  // public/air.js 2026-12-02 重新入列：worktree/Air「对齐最新」统一同步入口 +
-  // 「归档旧任务」收口到全局控制台（50d921881、917f64ada）把它抬过 3000，
-  // 实测 3004 行 / 167511 字节；该拆的仍是 renderDirectoryOverview 那份目录渲染。
-  'public/air.js': Object.freeze({
-    ceiling: 3004,
-    byteCeiling: 167511,
-    target: 3000,
-    reason: 'extract the directory overview rendering (renderDirectoryOverview and its cascade) into its own module to return under 3k',
-  }),
   // public/chat.js 越过 3000：2026-09-27 产出链接优化（fixupLocalFileLinks +
   // stripServerOrigin：agent 输出的本地文件链接改走 /api/download，不再 404）和
   // FIFO 暂存消息双击改正文（createEditHandler + configure 的 onEdit）各加了十几行。
@@ -857,9 +848,9 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // 首启与设置中的 macOS 远程控制授权共七个双语键。
     // 反重力（agy）登录与分享入口精简及同步源词典既有 attachEditor 键（净增 39 组双语键），
     // 重跑 scripts/generate-i18n.js 实测 11082/724029。
-    // 虚拟员工体系（路线 B）新增双语键，生成词典实测 11208 行 / 730019 字节。
-    maxLines: 11208,
-    maxBytes: 730019,
+    // 虚拟员工体系（路线 B）与技能、密钥和设备锁说明，生成词典实测 11220 行 / 731439 字节。
+    maxLines: 11270,
+    maxBytes: 733887,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });

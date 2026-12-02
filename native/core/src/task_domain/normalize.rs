@@ -361,6 +361,7 @@ pub fn normalize(raw: &Value, host: Host) -> Value {
                 "planningRevision",
                 "assigneeEmployeeId",
                 "assigneeSnapshot",
+                "employeeAssignmentVersion",
             ] {
                 if let Some(v) = t.get(k) {
                     task[k] = v.clone();

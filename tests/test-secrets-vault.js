@@ -35,6 +35,27 @@ test('memory redaction host uses the live vault and never returns known secret v
   assert.equal(host({ op: 'redact-memory', text: secret }).text, secret, 'the live vault reflects removals');
 });
 
+test('memory redaction fails closed after a vault load error and recovers after a valid reload', () => {
+  const host = require('../src/native/binding').vaultRoutesHost.createSecretsVaultHost(vault);
+  try {
+    for (const damaged of ['{', '{}', '[{"name":"BROKEN"}]']) {
+      fs.writeFileSync(vault.STORE, damaged);
+      vault._loadForTests();
+      assert.throws(() => host({ op: 'redact-memory', text: '原始待写文本' }), /vault unavailable for memory redaction/);
+    }
+    fs.writeFileSync(vault.STORE, JSON.stringify([{ name: 'KEY', value: 'known-private-secret' }]));
+    vault._loadForTests();
+    assert.ok(!host({ op: 'redact-memory', text: 'known-private-secret' }).text.includes('known-private-secret'));
+    fs.unlinkSync(vault.STORE);
+    vault._loadForTests();
+    assert.equal(host({ op: 'redact-memory', text: '无保险箱文件的全新安装' }).ok, true);
+  } finally {
+    fs.writeFileSync(vault.STORE, '[]');
+    vault._loadForTests();
+    reset();
+  }
+});
+
 test('upsert creates, lists metadata only, and updates keep createdAt', () => {
   reset();
   const r1 = vault.upsert({ name: 'OPENAI_API_KEY', value: 'sk-test-1', description: '主账号' });

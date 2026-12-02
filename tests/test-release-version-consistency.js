@@ -835,7 +835,8 @@ test('core runner covers every selected path and expands declared variants', () 
   // 2026-12-02 chat history LRU byte cap + task shell migrateTaskSessions memo
   // (tests/test-chat-history-cache-lru.js, tests/test-task-shell-migrate-memo.js):
   // fake SDK handles and temp dirs only, join existing architecture/task-shells
-  // commands. 516 + 2 = 521 entries, 434 + 2 = 436 deterministic, 487 + 2 = 489 commands.
+  // commands. The three employee suites bring the combined total to 521 entries,
+  // 439 deterministic entries, and 492 commands.
   assert.equal(core.length, 521, 'the reviewed core set changed; re-audit the release tier');
   assert.equal(plan.entries.length, 521);
   // The employee picker, chat memory and route contract are hermetic core regressions.

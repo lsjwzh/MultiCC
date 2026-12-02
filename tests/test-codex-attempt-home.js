@@ -54,6 +54,85 @@ function treeText(directory) {
 
 test.after(restoreEnvironment);
 
+test('Codex proxy attempt uses the employee skill view and preserves unrestricted routes', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const binding = require('../src/native/binding');
+  binding.employeeStore.taskDefaults('emp_missing', {}); // initialize the Rust store schema
+  const db = new DatabaseSync(path.join(process.env.MULTICC_DATA_DIR, 'employees.sqlite'));
+  const id = 'emp_1234567890123456';
+  db.prepare('INSERT INTO employees(id,name,avatar,skills_policy,allowed_skills,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)')
+    .run(id, '员工', '👤', 'allowlist', JSON.stringify(['allowed']), 1, 1, 1);
+  db.close(); // Do not retain a Node SQLite WAL handle while the Rust SQLite library reads.
+  const provider = providers.createProvider({ appType: 'codex', name: 'Skill view fixture', baseUrl: 'https://example.test/v1', authToken: 'fixture-key' });
+  const { env } = providers.buildChildEnv({}, { cli: 'codex', provider: provider.id });
+  const source = env.CODEX_HOME;
+  fs.mkdirSync(path.join(source, 'skills', 'allowed'), { recursive: true });
+  fs.mkdirSync(path.join(source, 'skills', 'other'), { recursive: true });
+  fs.writeFileSync(path.join(source, 'skills', 'allowed', 'SKILL.md'), 'allowed');
+  fs.writeFileSync(path.join(source, 'skills', 'other', 'SKILL.md'), 'other');
+  try {
+    const policy = await binding.employeeStore.skillPolicy(id);
+    assert.deepEqual(policy.allowedSkills, ['allowed']);
+    assert.equal(providers.applyCodexProxyConfig(env, { providerId: provider.id, sessionId: 'pr1.skills.fixture', port: 3000, employeeSkillPolicy: policy }), true);
+    assert.equal(fs.existsSync(path.join(env.CODEX_HOME, 'skills', 'allowed', 'SKILL.md')), true);
+    assert.equal(fs.existsSync(path.join(env.CODEX_HOME, 'skills', 'other')), false);
+    providers.releaseCodexProxyConfig(env);
+    const update = new DatabaseSync(path.join(process.env.MULTICC_DATA_DIR, 'employees.sqlite'));
+    update.prepare('UPDATE employees SET skills_policy=?, version=? WHERE id=?').run('all', 2, id);
+    update.close();
+    const all = await binding.employeeStore.skillPolicy(id);
+    assert.equal(all.allowedSkills, null);
+    assert.notEqual(all.key, policy.key);
+    assert.equal(providers.applyCodexProxyConfig(env, { providerId: provider.id, sessionId: 'pr1.skills.fixture', port: 3000, employeeSkillPolicy: all }), true);
+    assert.equal(fs.existsSync(path.join(env.CODEX_HOME, 'skills', 'other', 'SKILL.md')), true);
+  } finally {
+    providers.releaseCodexProxyConfig(env);
+    const cleanup = new DatabaseSync(path.join(process.env.MULTICC_DATA_DIR, 'employees.sqlite'));
+    cleanup.prepare('DELETE FROM employees WHERE id=?').run(id);
+    cleanup.close();
+  }
+  await assert.rejects(binding.employeeStore.skillPolicy(id), /employee skill policy is unavailable/);
+});
+
+test('employee policy lookup waits for a locked database without blocking the event loop', { timeout: 10000 }, async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const binding = require('../src/native/binding');
+  const file = path.join(process.env.MULTICC_DATA_DIR, 'employees.sqlite');
+  await binding.employeeStore.taskDefaultsAsync('emp_missing', {});
+  const id = 'emp_1234567890123457';
+  const db = new DatabaseSync(file);
+  db.prepare('INSERT INTO employees(id,name,created_at,updated_at) VALUES(?,?,?,?)').run(id, '员工', 1, 1);
+  db.close();
+  const child = spawn(process.execPath, ['-e', `
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(process.argv[1]);
+    // WAL allows readers during BEGIN IMMEDIATE. Switch to rollback journal and
+    // take an exclusive lock so Rust's read really must wait for this process.
+    db.exec('PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE');
+    process.stdout.write('ready');
+    process.stdin.once('data', () => { db.exec('ROLLBACK'); db.close(); });
+  `, file], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const exited = once(child, 'exit');
+  try {
+    await once(child.stdout, 'data');
+    let settled = false;
+    const pending = binding.employeeStore.skillPolicy(id).finally(() => { settled = true; });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(settled, false, 'database lock should keep the worker pending');
+    child.stdin.end('release');
+    const policy = await pending;
+    assert.equal(policy.employeeId, id);
+  } finally {
+    if (child.exitCode == null && !child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end('release');
+    await exited;
+    const cleanup = new DatabaseSync(file);
+    cleanup.prepare('DELETE FROM employees WHERE id=?').run(id);
+    cleanup.close();
+  }
+});
+
 test('official follow-main subagent validates and materializes through the host relay', () => {
   const { sessionSubagentNormalize: normalizeSubagentInput } = require('../src/native/binding').getNative();
   const { resolveSubagent } = require('../public/chat-ai-config');

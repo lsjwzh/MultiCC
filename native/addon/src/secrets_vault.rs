@@ -108,21 +108,32 @@ fn save(p: L<'_>) -> Result<L<'_>> {
 fn load(p: L<'_>) -> Result<L<'_>> {
     owner(p)?.entries.borrow_mut().clear();
     owner(p)?.values.drain(&crate::host_methods::env(p))?;
-    p.catch(|| -> Result<()> {
+    let fully_loaded = std::cell::Cell::new(true);
+    let loaded = p.catch(|| -> Result<()> {
         let file = p.get(c"STORE")?.coerce_string()?.to_string_lossy();
-        let bytes = std::fs::read(file).map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        let bytes = match std::fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(napi::Error::from_reason(error.to_string())),
+        };
+        if std::str::from_utf8(&bytes).is_err() {
+            fully_loaded.set(false);
+        }
         let raw = json_call(p, c"parse", text(p, &String::from_utf8_lossy(&bytes))?)?;
         if !raw.is_array()? {
+            fully_loaded.set(false);
             return Ok(());
         }
         raw.for_each(|item| {
             if !item.truthy()? || !object(item)? {
+                fully_loaded.set(false);
                 return Ok(());
             }
             let name = string(fallback(item.get(c"name")?, "".into())?)?;
             if !matches(p, c"LEGACY_NAME_RE", name)?
                 || item.get(c"value")?.kind()? != sys::ValueType::napi_string
             {
+                fully_loaded.set(false);
                 return Ok(());
             }
             let description = item.get(c"description")?;
@@ -159,6 +170,7 @@ fn load(p: L<'_>) -> Result<L<'_>> {
             insert(p, name.string()?.expect("String"), row)
         })
     })?;
+    p.set(c"redactionReady", flag(p, loaded.is_some() && fully_loaded.get())?)?;
     undef(p)
 }
 fn date(p: L<'_>) -> Result<L<'_>> {
@@ -426,6 +438,9 @@ pub fn secrets_vault_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value
         c"redactMemoryText",
         function(p, "redactMemoryText", 1, 1, |p, a| {
             use multicc_core::exact_secret::{normalize_secrets, redact_fragments};
+            if !p.get(c"redactionReady")?.truthy()? {
+                return Err(p.type_error("vault unavailable for memory redaction"));
+            }
             let input = a[0].coerce_string()?;
             let mut secrets = Vec::new();
             let env = crate::host_methods::env(p);

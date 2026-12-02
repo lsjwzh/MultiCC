@@ -7,6 +7,9 @@ module.exports = function installEmployeePort(exports, exposeHostApi, getNative)
     const dbPath = () => exports.appPaths.createPaths({ dataDir: process.env.MULTICC_DATA_DIR }).employeesDbFile;
     const parse = raw => { try { return JSON.parse(raw); } catch (_) { return null; } };
     return {
+      async skillPolicy(id) {
+        return JSON.parse(await native.employeeSkillPolicyAsync(dbPath(), String(id)));
+      },
       get(id) {
         if (!id || typeof id !== 'string' || typeof native.employeeGet !== 'function') return null;
         return parse(native.employeeGet(dbPath(), id));
@@ -18,6 +21,10 @@ module.exports = function installEmployeePort(exports, exposeHostApi, getNative)
       taskDefaults(employeeId, runtime) {
         if (typeof native.employeeTaskDefaults !== 'function') return { ok: false, code: 'employee_native_unavailable', status: 503 };
         return parse(native.employeeTaskDefaults(dbPath(), String(employeeId), JSON.stringify(runtime || {}))) || { ok: false, code: 'employee_native_unavailable', status: 503 };
+      },
+      async taskDefaultsAsync(employeeId, runtime) {
+        if (typeof native.employeeTaskDefaultsAsync !== 'function') return { ok: false, code: 'employee_native_unavailable', status: 503 };
+        return parse(await native.employeeTaskDefaultsAsync(dbPath(), String(employeeId), JSON.stringify(runtime || {}))) || { ok: false, code: 'employee_native_unavailable', status: 503 };
       },
       heartbeatLocks(taskId, now = Date.now()) {
         if (typeof native.employeeHeartbeatLocks !== 'function') return 0;

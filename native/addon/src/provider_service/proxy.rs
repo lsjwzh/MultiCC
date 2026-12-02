@@ -193,6 +193,10 @@ pub(super) fn codex<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         if session.truthy()? {
             params.set(c"sessionsDir", session.get(c"sessionsDir")?)?;
         }
+        let policy = opts.optional(c"employeeSkillPolicy")?;
+        if policy.truthy()? && !policy.get(c"allowedSkills")?.nullish()? {
+            params.set(c"allowedSkills", policy.get(c"allowedSkills")?)?;
+        }
         let active = port(p, c"attemptHome", &[home, params])?;
         lease = Some(active);
         let attempt = active.get(c"home")?;

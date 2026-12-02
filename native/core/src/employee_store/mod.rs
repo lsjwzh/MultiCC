@@ -1,13 +1,14 @@
 //! 虚拟员工权威仓储（路线 B）：独立 `employees.sqlite`，保存员工档案、
 //! 全局缓存失效 epoch、待采纳经验建议与持久设备租约互斥锁。
 pub mod distill;
+pub mod distill_jobs;
 pub mod leases;
 pub mod suggestions;
 pub mod task_policy;
 #[cfg(test)]
 mod tests;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -18,7 +19,8 @@ pub use leases::{LeaseConflict, ResourceLease};
 pub use suggestions::EmployeeMemorySuggestion;
 
 pub const FILE_NAME: &str = "employees.sqlite";
-pub const SCHEMA_VERSION: i64 = 1;
+// v4 adds durable, fenced distillation segments.
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub const MAX_NAME_UTF16: usize = 40;
 pub const MAX_AVATAR_UTF16: usize = 16;
@@ -40,6 +42,8 @@ pub enum EmployeeError {
     VersionConflict { expected: i64, actual: i64 },
     AlreadyExists(String),
     SecurityBlocked(String),
+    AssignmentBusy,
+    AssignmentFenceMismatch,
     Storage(String),
 }
 
@@ -48,7 +52,10 @@ impl EmployeeError {
         match self {
             Self::InvalidInput(_) => 400,
             Self::NotFound(_) => 404,
-            Self::VersionConflict { .. } | Self::AlreadyExists(_) => 409,
+            Self::VersionConflict { .. }
+            | Self::AlreadyExists(_)
+            | Self::AssignmentBusy
+            | Self::AssignmentFenceMismatch => 409,
             Self::SecurityBlocked(_) => 422,
             Self::Storage(_) => 500,
         }
@@ -61,17 +68,24 @@ impl EmployeeError {
             Self::VersionConflict { .. } => "employee_version_conflict",
             Self::AlreadyExists(_) => "employee_already_exists",
             Self::SecurityBlocked(_) => "memory_security_blocked",
+            Self::AssignmentBusy => "employee_assignment_busy",
+            Self::AssignmentFenceMismatch => "employee_assignment_fence_mismatch",
             Self::Storage(_) => "employee_store_error",
         }
     }
 
     pub fn message(&self) -> String {
         match self {
-            Self::InvalidInput(m) | Self::NotFound(m) | Self::AlreadyExists(m)
-            | Self::SecurityBlocked(m) | Self::Storage(m) => m.clone(),
+            Self::InvalidInput(m)
+            | Self::NotFound(m)
+            | Self::AlreadyExists(m)
+            | Self::SecurityBlocked(m)
+            | Self::Storage(m) => m.clone(),
             Self::VersionConflict { expected, actual } => {
                 format!("员工档案版本冲突：期望 v{expected}，当前为 v{actual}，请刷新后重试")
             }
+            Self::AssignmentBusy => "任务正在改派或仍持有设备锁".into(),
+            Self::AssignmentFenceMismatch => "员工改派栅栏不匹配".into(),
         }
     }
 }
@@ -192,8 +206,16 @@ fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-fn normalize_policy(raw: Option<&str>, allowed: &[&str], default: &str, field: &str) -> Result<String, EmployeeError> {
-    let val = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default);
+fn normalize_policy(
+    raw: Option<&str>,
+    allowed: &[&str],
+    default: &str,
+    field: &str,
+) -> Result<String, EmployeeError> {
+    let val = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default);
     if allowed.contains(&val) {
         Ok(val.to_string())
     } else {
@@ -206,7 +228,9 @@ fn normalize_policy(raw: Option<&str>, allowed: &[&str], default: &str, field: &
 fn normalize_skills(val: Option<&Value>) -> Result<Vec<String>, EmployeeError> {
     let Some(v) = val else { return Ok(Vec::new()) };
     let Some(arr) = v.as_array() else {
-        return Err(EmployeeError::InvalidInput("allowedSkills 必须是字符串数组".into()));
+        return Err(EmployeeError::InvalidInput(
+            "allowedSkills 必须是字符串数组".into(),
+        ));
     };
     if arr.len() > MAX_SKILLS {
         return Err(EmployeeError::InvalidInput(format!(
@@ -217,14 +241,18 @@ fn normalize_skills(val: Option<&Value>) -> Result<Vec<String>, EmployeeError> {
     let mut seen = HashSet::new();
     for item in arr {
         let Some(s) = item.as_str() else {
-            return Err(EmployeeError::InvalidInput("allowedSkills 元素必须是字符串".into()));
+            return Err(EmployeeError::InvalidInput(
+                "allowedSkills 元素必须是字符串".into(),
+            ));
         };
         let trimmed = s.trim();
         if trimmed.is_empty() || trimmed.len() > 120 {
             return Err(EmployeeError::InvalidInput("技能名称为空或过长".into()));
         }
         if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
-            return Err(EmployeeError::InvalidInput(format!("技能名称包含非法路径字符：{trimmed}")));
+            return Err(EmployeeError::InvalidInput(format!(
+                "技能名称包含非法路径字符：{trimmed}"
+            )));
         }
         if seen.insert(trimmed.to_string()) {
             out.push(trimmed.to_string());
@@ -241,7 +269,10 @@ fn is_valid_secret_name(name: &str) -> bool {
     if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
         return false;
     }
-    if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
         return false;
     }
     !crate::vault_store::EXCLUDED
@@ -252,7 +283,9 @@ fn is_valid_secret_name(name: &str) -> bool {
 fn normalize_secrets(val: Option<&Value>) -> Result<Vec<String>, EmployeeError> {
     let Some(v) = val else { return Ok(Vec::new()) };
     let Some(arr) = v.as_array() else {
-        return Err(EmployeeError::InvalidInput("allowedSecrets 必须是字符串数组".into()));
+        return Err(EmployeeError::InvalidInput(
+            "allowedSecrets 必须是字符串数组".into(),
+        ));
     };
     if arr.len() > MAX_SECRETS {
         return Err(EmployeeError::InvalidInput(format!(
@@ -263,7 +296,9 @@ fn normalize_secrets(val: Option<&Value>) -> Result<Vec<String>, EmployeeError> 
     let mut seen = HashSet::new();
     for item in arr {
         let Some(s) = item.as_str() else {
-            return Err(EmployeeError::InvalidInput("allowedSecrets 元素必须是字符串".into()));
+            return Err(EmployeeError::InvalidInput(
+                "allowedSecrets 元素必须是字符串".into(),
+            ));
         };
         let trimmed = s.trim();
         if !is_valid_secret_name(trimmed) {
@@ -289,7 +324,9 @@ pub fn is_valid_lock_key(key: &str) -> bool {
 fn normalize_resource_locks(val: Option<&Value>) -> Result<Vec<ResourceLockSpec>, EmployeeError> {
     let Some(v) = val else { return Ok(Vec::new()) };
     let Some(arr) = v.as_array() else {
-        return Err(EmployeeError::InvalidInput("resourceLocks 必须是数组".into()));
+        return Err(EmployeeError::InvalidInput(
+            "resourceLocks 必须是数组".into(),
+        ));
     };
     if arr.len() > MAX_RESOURCE_LOCKS {
         return Err(EmployeeError::InvalidInput(format!(
@@ -327,7 +364,9 @@ fn normalize_resource_locks(val: Option<&Value>) -> Result<Vec<ResourceLockSpec>
                 ttl_minutes,
             }
         } else {
-            return Err(EmployeeError::InvalidInput("resourceLocks 元素格式无效".into()));
+            return Err(EmployeeError::InvalidInput(
+                "resourceLocks 元素格式无效".into(),
+            ));
         };
         if !is_valid_lock_key(&spec.key) {
             return Err(EmployeeError::InvalidInput(format!(
@@ -431,7 +470,7 @@ impl EmployeeStore {
         Self::init_conn(conn)
     }
 
-    fn init_conn(conn: Connection) -> Result<Self, EmployeeError> {
+    fn init_conn(mut conn: Connection) -> Result<Self, EmployeeError> {
         conn.busy_timeout(Duration::from_millis(5_000))
             .map_err(|e| EmployeeError::Storage(e.to_string()))?;
         conn.execute_batch(
@@ -440,7 +479,6 @@ impl EmployeeStore {
              PRAGMA foreign_keys = ON;",
         )
         .map_err(|e| EmployeeError::Storage(e.to_string()))?;
-
         let current_ver: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(|e| EmployeeError::Storage(e.to_string()))?;
@@ -449,7 +487,27 @@ impl EmployeeStore {
                 "employees.sqlite schema 版本过新（v{current_ver} > v{SCHEMA_VERSION}）"
             )));
         }
-        conn.execute_batch(
+        if current_ver == SCHEMA_VERSION {
+            return Ok(Self { conn });
+        }
+        // Migrations serialize with old writers and are committed as a unit.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| EmployeeError::Storage(e.to_string()))?;
+        let locked_ver: i64 = tx
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| EmployeeError::Storage(e.to_string()))?;
+        if locked_ver > SCHEMA_VERSION {
+            return Err(EmployeeError::Storage(format!(
+                "employees.sqlite schema 版本过新（v{locked_ver} > v{SCHEMA_VERSION}）"
+            )));
+        }
+        if locked_ver == SCHEMA_VERSION {
+            tx.commit()
+                .map_err(|e| EmployeeError::Storage(e.to_string()))?;
+            return Ok(Self { conn });
+        }
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS employees (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -498,14 +556,56 @@ impl EmployeeStore {
                 expires_at INTEGER NOT NULL,
                 heartbeat_at INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_erl_task ON employee_resource_leases(task_id);
-            CREATE INDEX IF NOT EXISTS idx_erl_emp ON employee_resource_leases(employee_id);",
+            CREATE TABLE IF NOT EXISTS employee_assignment_barriers (
+                task_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                token TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );",
         )
         .map_err(|e| EmployeeError::Storage(e.to_string()))?;
-        if current_ver < SCHEMA_VERSION {
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(|e| EmployeeError::Storage(e.to_string()))?;
+        // Existing leases may still be held by an older process which cannot
+        // renew after migration. Keep them indefinitely until manually released.
+        // The old name remains readable, but all old INSERT/UPDATE/DELETE fail
+        // on the view even when an older process opened its connection earlier.
+        if locked_ver < 3 {
+            tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_erl_task ON employee_resource_leases(task_id);
+             CREATE INDEX IF NOT EXISTS idx_erl_emp ON employee_resource_leases(employee_id);
+             ALTER TABLE employee_resource_leases RENAME TO employee_resource_leases_v3;
+             ALTER TABLE employee_resource_leases_v3 ADD COLUMN owner_token TEXT NOT NULL DEFAULT '';
+             UPDATE employee_resource_leases_v3
+                SET owner_token = 'migrated', expires_at = 253402300799999;
+             CREATE VIEW employee_resource_leases AS SELECT resource_key, task_id, session_id,
+                employee_id, hold_on_waiting, ttl_ms, acquired_at, expires_at, heartbeat_at
+                FROM employee_resource_leases_v3;",
+        ).map_err(|e| EmployeeError::Storage(e.to_string()))?;
         }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS employee_distill_segments (
+                id TEXT PRIMARY KEY,
+                employee_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                segment_key TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                conclusion TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('pending', 'leased', 'completed')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                available_at INTEGER NOT NULL,
+                lease_token TEXT,
+                lease_until INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(employee_id, task_id, segment_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_employee_distill_ready
+                ON employee_distill_segments(state, available_at, lease_until);",
+        )
+        .map_err(|e| EmployeeError::Storage(e.to_string()))?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(|e| EmployeeError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| EmployeeError::Storage(e.to_string()))?;
         Ok(Self { conn })
     }
 
@@ -687,11 +787,15 @@ impl EmployeeStore {
             .transaction()
             .map_err(|e| EmployeeError::Storage(e.to_string()))?;
         let exists: Option<i64> = tx
-            .query_row("SELECT 1 FROM employees WHERE id = ?1", params![&id], |r| r.get(0))
+            .query_row("SELECT 1 FROM employees WHERE id = ?1", params![&id], |r| {
+                r.get(0)
+            })
             .optional()
             .map_err(|e| EmployeeError::Storage(e.to_string()))?;
         if exists.is_some() {
-            return Err(EmployeeError::AlreadyExists(format!("员工 ID 已存在：{id}")));
+            return Err(EmployeeError::AlreadyExists(format!(
+                "员工 ID 已存在：{id}"
+            )));
         }
         tx.execute(
             "INSERT INTO employees(
@@ -718,7 +822,8 @@ impl EmployeeStore {
         )
         .map_err(|e| EmployeeError::Storage(e.to_string()))?;
         Self::bump_epoch_tx(&tx)?;
-        tx.commit().map_err(|e| EmployeeError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| EmployeeError::Storage(e.to_string()))?;
 
         Ok(EmployeeRecord {
             id,
@@ -855,14 +960,19 @@ impl EmployeeStore {
             });
         }
         Self::bump_epoch_tx(&tx)?;
-        tx.commit().map_err(|e| EmployeeError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| EmployeeError::Storage(e.to_string()))?;
 
         cur.version = next_ver;
         cur.updated_at = now;
         Ok(cur)
     }
 
-    pub fn set_archived(&mut self, id: &str, archived: bool) -> Result<EmployeeRecord, EmployeeError> {
+    pub fn set_archived(
+        &mut self,
+        id: &str,
+        archived: bool,
+    ) -> Result<EmployeeRecord, EmployeeError> {
         let Some(mut cur) = self.get(id)? else {
             return Err(EmployeeError::NotFound(format!("找不到虚拟员工：{id}")));
         };
@@ -879,7 +989,8 @@ impl EmployeeStore {
         )
         .map_err(|e| EmployeeError::Storage(e.to_string()))?;
         Self::bump_epoch_tx(&tx)?;
-        tx.commit().map_err(|e| EmployeeError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| EmployeeError::Storage(e.to_string()))?;
         cur.archived_at = next_archived;
         cur.version = next_ver;
         cur.updated_at = now;

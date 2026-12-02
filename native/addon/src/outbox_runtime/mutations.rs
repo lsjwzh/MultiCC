@@ -91,7 +91,16 @@ pub(super) fn claim<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         ] {
             policy.set(k, v)?;
         }
+        if read(opts, c"handoffFence")?.is_true()? {
+            policy.set(c"handoffFence", flag(p, true)?)?;
+        }
         let store = p.get(c"store")?;
+        if policy.optional(c"handoffFence")?.is_true()?
+            && (!read(store, c"backend")?.is_string("sqlite")?
+                || !callable(read(store, c"runNativeCommandSync")?)?)
+        {
+            return Err(p.type_error("handoff_fence_native_required"));
+        }
         if callable(read(store, c"runNativeCommandSync")?)? {
             let v = call(
                 store,
@@ -231,8 +240,13 @@ fn clear(item: L<'_>) -> Result<()> {
 }
 fn complete<'a>(p: L<'a>, action: Mutation, params: L<'a>, draft: L<'a>) -> Result<L<'a>> {
     let at = at(p)?;
+    let policy = spread(p)?;
+    let read_protected = read(draft, c"protectedLeaseIds")?;
+    if callable(read_protected)? {
+        policy.set(c"protectedLeaseIds", read_protected.call(draft, &[])?)?;
+    }
     let leased = queries::rows(draft, fields(p, &[("state", text(p, "leased")?)])?)?;
-    let (recovered, dead) = recover_rows(leased, p, at)?;
+    let (recovered, dead) = recover_rows(leased, policy, at)?;
     if action == Mutation::Recover {
         return fields(
             p,
@@ -246,6 +260,10 @@ fn complete<'a>(p: L<'a>, action: Mutation, params: L<'a>, draft: L<'a>) -> Resu
     let rejected = |reason| fields(p, &[("ok", flag(p, false)?), ("code", text(p, reason)?)]);
     if !item.truthy()? {
         return rejected("not_found");
+    }
+    let protected = policy.optional(c"protectedLeaseIds")?;
+    if protected.is_array()? && call(protected, c"includes", &[params.get(c"id")?])?.truthy()? {
+        return rejected("handoff_fenced");
     }
     if !read(item, c"state")?.is_string("leased")?
         || !token_equal(

@@ -239,6 +239,17 @@ pub(super) fn install(s: L<'_>, api: L<'_>) -> Result<()> {
                             ("leaseToken", i.get(c"leaseToken")?),
                         ],
                     )?;
+                    let launcher = i.optional(c"launcherId")?;
+                    if launcher.truthy()? {
+                        req.set(c"handoffFence", flag(s, true)?)?;
+                        req.set(c"launcherId", launcher)?;
+                        // The caller reaches confirmHandoff only after the
+                        // persisted-delivery probe succeeds. Bind that durable
+                        // evidence to the exact outbox entry and launcher.
+                        if op == "scheduleHandoff" {
+                            req.set(c"receiptId", i.get(c"id")?)?;
+                        }
+                    }
                     if op == "scheduleClaim" {
                         req.set(c"lineageJson", json(i.get(c"turnLineage")?)?)?
                     }
@@ -247,6 +258,41 @@ pub(super) fn install(s: L<'_>, api: L<'_>) -> Result<()> {
                         num(s, f.get(c"clock")?.call_plain(&[])?.explicit_number()?)?,
                     )?;
                     req.set(c"updatedAt", now(s)?)?;
+                    if op == "scheduleHandoff" && launcher.truthy()? {
+                        let capture = frame(s, &[("req", req)])?;
+                        let receipt = fields(
+                            s,
+                            &[
+                                ("action", text(s, "recordReceipt")?),
+                                ("entryId", i.get(c"id")?),
+                                ("sessionId", i.get(c"sessionId")?),
+                                ("leaseToken", i.get(c"leaseToken")?),
+                                ("launcherId", launcher),
+                                ("receiptId", i.get(c"id")?),
+                                ("at", req.get(c"at")?),
+                            ],
+                        )?;
+                        return yes(
+                            capture,
+                            request_async(s, "scheduleHandoffFenceExperimental", receipt)?,
+                            |f, _| {
+                                let s = f.get(c"s")?;
+                                yes(
+                                    s,
+                                    request_async(s, "scheduleHandoff", f.get(c"req")?)?,
+                                    |s, r| {
+                                        revision(s, r)?;
+                                        let raw = r.get(c"resultJson")?;
+                                        if raw.kind()? == sys::ValueType::napi_string {
+                                            parse(raw)
+                                        } else {
+                                            r.get(c"result")
+                                        }
+                                    },
+                                )
+                            },
+                        );
+                    }
                     yes(s, request_async(s, op, req)?, |s, r| {
                         revision(s, r)?;
                         let raw = r.get(c"resultJson")?;

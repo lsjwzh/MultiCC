@@ -792,6 +792,18 @@ fn fork_record<'a>(f: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
             ("runtime", runtime_fields(record, false)?),
         ],
     )?;
+    if f.get(c"input")?.get(c"assigneeEmployeeId")?.kind()? != sys::ValueType::napi_null {
+        if source.optional(c"assigneeEmployeeId")?.truthy()? {
+            inherit_employee(task, source)?;
+        } else if source.get(c"assigneeEmployeeId")?.undefined()?
+            && record
+                .optional(c"taskBoundTaskId")?
+                .equals(source.get(c"id")?)?
+            && record.optional(c"assigneeEmployeeId")?.truthy()?
+        {
+            inherit_employee(task, record)?;
+        }
+    }
     f.set(c"task", task)?;
     f.set(c"snapshot", snapshot)?;
     transaction(s, f, |f, _| {
@@ -803,12 +815,22 @@ fn fork_record<'a>(f: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
         let snap = f.get(c"snapshot")?;
         set(s, "snapshot", snap.get(c"hash")?, snap)?;
         save_identity(s, task)?;
+        if task.optional(c"assigneeEmployeeId")?.truthy()?
+            || get(s, "task-role:binding", f.get(c"id")?)?.truthy()?
+        {
+            optional(
+                d(s)?.get(c"roles")?,
+                c"inherit",
+                &[f.get(c"id")?, task.get(c"id")?],
+            )?;
+        }
         let receipt = fields(
             s,
             &[
                 ("id", f.get(c"key")?),
                 ("taskId", task.get(c"id")?),
                 ("sourceTaskId", f.get(c"id")?),
+                ("fingerprint", f.get(c"fingerprint")?),
                 ("status", text(s, "creating")?),
             ],
         )?;
@@ -835,12 +857,27 @@ fn fork<'a>(s: L<'a>, id: L<'a>, input: L<'a>) -> Result<L<'a>> {
             return Err(failure(s, "invalid_input", "clientMsgId required", 400.)?);
         }
         let key = id_hash(s, "fork_", arr(s, &[id, client])?, 40.)?;
+        let selection = if input.get(c"assigneeEmployeeId")?.kind()? == sys::ValueType::napi_null {
+            "free"
+        } else {
+            "inherit"
+        };
+        let fingerprint = hash(s, arr(s, &[id, text(s, selection)?])?)?;
         let pending = call(s.get(c"flights")?, c"get", &[key])?;
         if pending.truthy()? {
-            return Ok(pending);
+            return then(
+                pending,
+                frame(s, &[("id", id), ("input", input)])?,
+                |f, _| fork(frame_owner(f)?, f.get(c"id")?, f.get(c"input")?),
+            );
         }
         let run = async_result(s, || {
             let receipt = get(s, "fork", key)?;
+            if receipt.optional(c"fingerprint")?.truthy()?
+                && !receipt.get(c"fingerprint")?.equals(fingerprint)?
+            {
+                return Err(fail(s, "idempotency_conflict")?);
+            }
             if receipt.optional(c"result")?.truthy()? {
                 return receipt.get(c"result");
             }
@@ -860,10 +897,12 @@ fn fork<'a>(s: L<'a>, id: L<'a>, input: L<'a>) -> Result<L<'a>> {
                     ("kind", text(s, "fork")?),
                     ("id", id),
                     ("key", key),
+                    ("fingerprint", fingerprint),
                     ("receipt", receipt),
                     ("task", task),
                     ("source", source),
                     ("shell", owner),
+                    ("input", input),
                 ],
             )?;
             if task.truthy()? {
@@ -957,6 +996,13 @@ fn create_record<'a>(f: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
                     ("runtime", f.get(c"runtime")?),
                 ],
             )?;
+            let employee = f.get(c"employeeId")?;
+            if employee.truthy()? {
+                let bundle = f.get(c"employeeBundle")?;
+                task.set(c"assigneeEmployeeId", employee)?;
+                task.set(c"assigneeSnapshot", bundle.get(c"snapshot")?)?;
+                task.set(c"employeeRoleBinding", bundle.get(c"employeeRoleBinding")?)?;
+            }
             save_identity(s, task)?;
             f.set(c"task", task)?;
             let receipt = fields(
@@ -987,82 +1033,209 @@ fn standalone<'a>(s: L<'a>, input: L<'a>) -> Result<L<'a>> {
                 400.,
             )?);
         }
-        let runtime = runtime_fields(input, true)?;
-        if !runtime.get(c"cli")?.truthy()? {
-            runtime.set(c"cli", text(s, "claude")?)?;
+        let raw_runtime = runtime_fields(input, true)?;
+        let raw_employee = input.get(c"assigneeEmployeeId")?;
+        let employee = if raw_employee.kind()? == sys::ValueType::napi_string {
+            let value = call(raw_employee, c"trim", &[])?;
+            if value.truthy()? {
+                value
+            } else {
+                null(s)?
+            }
+        } else {
+            null(s)?
+        };
+        if !employee.truthy()? {
+            return standalone_free(s, input, raw_runtime);
         }
-        then(
-            opt(s, c"validateTaskRuntime", &[input.get(c"dirId")?, runtime])?,
-            frame(
-                s,
-                &[
-                    ("input", input),
-                    ("runtime", runtime),
-                    ("kind", text(s, "create")?),
-                ],
-            )?,
-            |f, a| {
-                let s = frame_owner(f)?;
-                let input = f.get(c"input")?;
-                let runtime = f.get(c"runtime")?;
-                if a[0].optional(c"ok")?.is_false()? {
-                    return Err(failure(
-                        s,
-                        "invalid_configuration",
-                        &fold_string(or!(
-                            a[0].get(c"error")?,
-                            text(s, "Invalid AI configuration")?,
-                        )?)?,
-                        400.,
-                    )?);
-                }
-                let key = id_hash(
-                    s,
-                    "create_",
-                    arr(s, &[input.get(c"dirId")?, input.get(c"clientMsgId")?])?,
-                    40.,
-                )?;
-                let fingerprint = hash(
-                    s,
-                    arr(s, &[call(input.get(c"title")?, c"trim", &[])?, runtime])?,
-                )?;
-                let pending = call(s.get(c"flights")?, c"get", &[key])?;
-                if pending.truthy()? {
-                    return then(pending, f, |f, _| {
-                        standalone(frame_owner(f)?, f.get(c"input")?)
-                    });
-                }
-                f.set(c"key", key)?;
-                f.set(c"fingerprint", fingerprint)?;
-                let run = async_result(s, || {
-                    let receipt = get(s, "task-create", key)?;
-                    if receipt.truthy()? && !receipt.get(c"fingerprint")?.equals(fingerprint)? {
-                        return Err(fail(s, "idempotency_conflict")?);
-                    }
-                    if receipt.optional(c"result")?.truthy()? {
-                        return receipt.get(c"result");
-                    }
-                    let task = if receipt.truthy()? {
-                        get(s, "task", receipt.get(c"taskId")?)?
-                    } else {
-                        null(s)?
-                    };
-                    f.set(c"task", task)?;
-                    f.set(c"receipt", receipt)?;
-                    if !task.truthy()? && capacity(s, input.get(c"dirId")?)? {
-                        then(
-                            port(s, c"ensureTaskSlot", &[input.get(c"dirId")?])?,
-                            f,
-                            create_record,
-                        )
-                    } else {
-                        create_record(f, &mut [])
-                    }
-                })?;
-                flight(s, key, run)
-            },
-        )
+        let key = id_hash(
+            s,
+            "create_",
+            arr(s, &[input.get(c"dirId")?, input.get(c"clientMsgId")?])?,
+            40.,
+        )?;
+        let title = call(input.get(c"title")?, c"trim", &[])?;
+        let fingerprint = hash(s, arr(s, &[title, raw_runtime, employee])?)?;
+        let f = frame(
+            s,
+            &[
+                ("input", input),
+                ("inputRuntime", raw_runtime),
+                ("employeeId", employee),
+                ("key", key),
+                ("fingerprint", fingerprint),
+                ("kind", text(s, "create")?),
+            ],
+        )?;
+        let pending = call(s.get(c"flights")?, c"get", &[key])?;
+        if pending.truthy()? {
+            return then(pending, f, |f, _| {
+                standalone(frame_owner(f)?, f.get(c"input")?)
+            });
+        }
+        let run = async_result(s, || {
+            let receipt = get(s, "task-create", key)?;
+            if receipt.truthy()? && !receipt.get(c"fingerprint")?.equals(fingerprint)? {
+                return Err(fail(s, "idempotency_conflict")?);
+            }
+            if receipt.optional(c"result")?.truthy()? {
+                return receipt.get(c"result");
+            }
+            let task = if receipt.truthy()? {
+                get(s, "task", receipt.get(c"taskId")?)?
+            } else {
+                null(s)?
+            };
+            f.set(c"task", task)?;
+            f.set(c"receipt", receipt)?;
+            if task.truthy()? {
+                return materialize(f);
+            }
+            let store = b(s, c"employeeStore")?;
+            then(
+                call(store, c"taskDefaultsAsync", &[employee, raw_runtime])?,
+                f,
+                standalone_defaults,
+            )
+        })?;
+        flight(s, key, run)
     })
+}
+
+// Preserve the existing free-task validation and replay order unchanged.
+fn standalone_free<'a>(s: L<'a>, input: L<'a>, runtime: L<'a>) -> Result<L<'a>> {
+    if !runtime.get(c"cli")?.truthy()? {
+        runtime.set(c"cli", text(s, "claude")?)?;
+    }
+    then(
+        opt(s, c"validateTaskRuntime", &[input.get(c"dirId")?, runtime])?,
+        frame(
+            s,
+            &[
+                ("input", input),
+                ("runtime", runtime),
+                ("kind", text(s, "create")?),
+            ],
+        )?,
+        |f, a| {
+            let s = frame_owner(f)?;
+            let input = f.get(c"input")?;
+            let runtime = f.get(c"runtime")?;
+            if a[0].optional(c"ok")?.is_false()? {
+                return Err(failure(
+                    s,
+                    "invalid_configuration",
+                    &fold_string(or!(
+                        a[0].get(c"error")?,
+                        text(s, "Invalid AI configuration")?,
+                    )?)?,
+                    400.,
+                )?);
+            }
+            let key = id_hash(
+                s,
+                "create_",
+                arr(s, &[input.get(c"dirId")?, input.get(c"clientMsgId")?])?,
+                40.,
+            )?;
+            let fingerprint = hash(
+                s,
+                arr(s, &[call(input.get(c"title")?, c"trim", &[])?, runtime])?,
+            )?;
+            let pending = call(s.get(c"flights")?, c"get", &[key])?;
+            if pending.truthy()? {
+                return then(pending, f, |f, _| {
+                    standalone(frame_owner(f)?, f.get(c"input")?)
+                });
+            }
+            f.set(c"key", key)?;
+            f.set(c"fingerprint", fingerprint)?;
+            let run = async_result(s, || {
+                let receipt = get(s, "task-create", key)?;
+                if receipt.truthy()? && !receipt.get(c"fingerprint")?.equals(fingerprint)? {
+                    return Err(fail(s, "idempotency_conflict")?);
+                }
+                if receipt.optional(c"result")?.truthy()? {
+                    return receipt.get(c"result");
+                }
+                let task = if receipt.truthy()? {
+                    get(s, "task", receipt.get(c"taskId")?)?
+                } else {
+                    null(s)?
+                };
+                f.set(c"task", task)?;
+                f.set(c"receipt", receipt)?;
+                if !task.truthy()? && capacity(s, input.get(c"dirId")?)? {
+                    then(
+                        port(s, c"ensureTaskSlot", &[input.get(c"dirId")?])?,
+                        f,
+                        create_record,
+                    )
+                } else {
+                    create_record(f, &mut [])
+                }
+            })?;
+            flight(s, key, run)
+        },
+    )
+}
+
+fn standalone_defaults<'a>(f: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
+    let s = frame_owner(f)?;
+    let input = f.get(c"input")?;
+    let employee = f.get(c"employeeId")?;
+    let bundle = a[0];
+    if employee.truthy()? && bundle.optional(c"ok")?.is_false()? {
+        let code = fold_string(or!(bundle.optional(c"code")?, text(s, "employee_error")?)?)?;
+        let message = fold_string(or!(bundle.optional(c"error")?, text(s, &code)?)?)?;
+        let status = bundle.optional(c"status")?.explicit_number()?;
+        return Err(failure(
+            s,
+            &code,
+            &message,
+            if status.is_finite() { status } else { 400. },
+        )?);
+    }
+    let runtime = if employee.truthy()? {
+        bundle.get(c"runtime")?
+    } else {
+        f.get(c"inputRuntime")?
+    };
+    if !runtime.get(c"cli")?.truthy()? {
+        runtime.set(c"cli", text(s, "claude")?)?;
+    }
+    f.set(c"runtime", runtime)?;
+    f.set(c"employeeBundle", bundle)?;
+    then(
+        opt(s, c"validateTaskRuntime", &[input.get(c"dirId")?, runtime])?,
+        f,
+        |f, a| {
+            let s = frame_owner(f)?;
+            let input = f.get(c"input")?;
+            let runtime = f.get(c"runtime")?;
+            if a[0].optional(c"ok")?.is_false()? {
+                return Err(failure(
+                    s,
+                    "invalid_configuration",
+                    &fold_string(or!(
+                        a[0].get(c"error")?,
+                        text(s, "Invalid AI configuration")?,
+                    )?)?,
+                    400.,
+                )?);
+            }
+            let _ = runtime;
+            if capacity(s, input.get(c"dirId")?)? {
+                then(
+                    port(s, c"ensureTaskSlot", &[input.get(c"dirId")?])?,
+                    f,
+                    create_record,
+                )
+            } else {
+                create_record(f, &mut [])
+            }
+        },
+    )
 }
 pub(super) fn create<'a>(p: L<'a>, deps: L<'a>) -> Result<L<'a>> {
     let deps = capture(
@@ -1079,6 +1252,7 @@ pub(super) fn create<'a>(p: L<'a>, deps: L<'a>) -> Result<L<'a>> {
             c"shell",
             c"open",
             c"chatScope",
+            c"roles",
         ],
     )?;
     let s = state(p, deps)?;

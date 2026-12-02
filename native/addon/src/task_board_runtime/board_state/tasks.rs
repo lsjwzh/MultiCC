@@ -43,11 +43,18 @@ pub(super) fn register<'e>(p: L<'e>, input: L<'e>) -> Result<L<'e>> {
             c"forkedFromTaskId",
             fallback(input.get(c"forkedFromTaskId")?, V::Null)?,
         )?;
-        if input.get(c"assigneeEmployeeId")?.truthy()? {
+        // 缺字段沿用原值；显式 null 表示解绑，必须同步清除旧员工。
+        if !input.get(c"assigneeEmployeeId")?.undefined()? {
             task.assign(c"assigneeEmployeeId", input.get(c"assigneeEmployeeId")?)?;
         }
-        if input.get(c"assigneeSnapshot")?.truthy()? {
+        if !input.get(c"assigneeSnapshot")?.undefined()? {
             task.assign(c"assigneeSnapshot", input.get(c"assigneeSnapshot")?)?;
+        }
+        if !input.get(c"employeeAssignmentVersion")?.undefined()? {
+            task.assign(
+                c"employeeAssignmentVersion",
+                input.get(c"employeeAssignmentVersion")?,
+            )?;
         }
         if input.get(c"ownerShellId")?.truthy()?
             && !input.get(c"forkedFromTaskId")?.truthy()?

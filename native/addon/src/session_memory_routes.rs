@@ -413,25 +413,27 @@ fn curate<'a>(deps: L<'a>, folder: L<'a>, record: L<'a>, req: L<'a>, res: L<'a>)
     let action = lower(body.optional(c"action")?, "")?;
     let mut content = body.optional(c"content")?;
     if name == "employee" && (action.is_string("add")? || action.is_string("replace")?) {
+        if content.kind()? != sys::ValueType::napi_string {
+            return error(res, 400, "员工记忆内容必须是字符串", false);
+        }
         let vault = deps.optional(c"secretsVault")?;
         if !vault.truthy()? || !callable(vault, c"redactMemoryText")? {
             return error(res, 503, "保险箱暂不可用，无法安全写入员工记忆", false);
         }
-        if content.kind()? == sys::ValueType::napi_string {
-            let Some(clean) = deps.catch(|| call(vault, c"redactMemoryText", &[content]))? else {
-                return error(res, 503, "保险箱暂不可用，无法安全写入员工记忆", false);
-            };
-            if clean.kind()? != sys::ValueType::napi_string {
-                return error(res, 503, "保险箱暂不可用，无法安全写入员工记忆", false);
-            }
-            content = clean;
+        let Some(clean) = deps.catch(|| call(vault, c"redactMemoryText", &[content]))? else {
+            return error(res, 503, "保险箱暂不可用，无法安全写入员工记忆", false);
+        };
+        if clean.kind()? != sys::ValueType::napi_string {
+            return error(res, 503, "保险箱暂不可用，无法安全写入员工记忆", false);
         }
+        content = clean;
     }
     let params = fields(
         res,
         &[
             ("dir", dir),
             ("action", action),
+            ("scope", scope),
             ("content", content),
             ("oldText", req.get(c"body")?.optional(c"oldText")?),
             ("charLimit", call(folder, c"curatedLimit", &[scope])?),
@@ -439,7 +441,15 @@ fn curate<'a>(deps: L<'a>, folder: L<'a>, record: L<'a>, req: L<'a>, res: L<'a>)
     )?;
     let result = apply.call(deps, &[params])?;
     if !result.get(c"ok")?.truthy()? {
-        return send(res, Some(400), result);
+        let code = result.optional(c"code")?;
+        let status = if code.is_string("employee_memory_busy")? {
+            409
+        } else if code.is_string("employee_memory_lock_error")? {
+            500
+        } else {
+            400
+        };
+        return send(res, Some(status), result);
     }
     let event = deps.get(c"appendEvent")?;
     let dir_id = record.get(c"dirId")?;

@@ -269,6 +269,16 @@ impl TaskStore {
                 },
             )
         };
+        // 收据会冻结角色快照，必须与改派栅栏写入处于同一 SQLite 写事务。
+        // 已存在的幂等收据在上方按原协议直接返回，不在此处重建或篡改。
+        let execution = self.get("task", &task_id)?;
+        let session = text(&execution["sessionId"]);
+        let binding = self.get("workspace:binding", session)?;
+        if !self.get("task-employee:session-fence", session)?.is_null()
+            || !self.get("task-employee:workspace-fence", text(&binding["workspaceId"]))?.is_null()
+        {
+            return Err(conflict("employee_assignment_pending"));
+        }
         if intent == "answer" {
             self.put("answer", &answer_key, &json!({"receiptId":receipt_id}))?;
         }

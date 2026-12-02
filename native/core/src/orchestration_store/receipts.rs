@@ -383,7 +383,9 @@ pub(super) fn compact(connection: &Connection, limit: usize) -> Result<Value> {
                         "terminal body reference does not match its original",
                     ));
                 }
-                if *is_terminal && !already {
+                let fenced =
+                    collection == "outbox" && super::schedule_handoff::protected(connection, key)?;
+                if *is_terminal && !already && !fenced {
                     let raw: String = connection
                         .query_row(
                             &format!("SELECT data_json FROM {table} WHERE id=?1"),

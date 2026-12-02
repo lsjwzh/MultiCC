@@ -11,10 +11,14 @@ mod chat_delivery;
 mod context;
 mod delivery;
 mod delivery_flow;
+mod employee_assignment;
+mod employee_assignment_projection;
+mod employee_assignment_sync;
 mod registry;
 mod retention_activity;
 mod rules;
 mod schedule;
+mod workspace_assignment;
 mod workspace_permit;
 type Result<T> = std::result::Result<T, String>;
 /// v2：引用列 task_ref/receipt_ref（仓储写入时维护）+ 台账独立成类 + 上下文记录分层。

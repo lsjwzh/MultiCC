@@ -120,6 +120,77 @@ test('a moved capability retires the old home so the child cannot keep a dead ro
   assert.deepEqual(routes.stats(), { live: 1, retired: 0 });
 });
 
+test('employee skill policy changes retire a resident home until its reader closes', () => {
+  const providers = createPort();
+  const routes = createCodexResidentRoutes({ providers });
+  const first = childEnv();
+  routes.prepare(first, codexTurn({ employeeSkillPolicy: { key: 'emp_a:1', allowedSkills: ['one'] } }));
+  const close = routes.retain(first.CODEX_HOME);
+  const same = childEnv();
+  routes.prepare(same, codexTurn({ employeeSkillPolicy: { key: 'emp_a:1', allowedSkills: ['one'] } }));
+  assert.equal(same.CODEX_HOME, first.CODEX_HOME);
+  const changed = childEnv();
+  routes.prepare(changed, codexTurn({ employeeSkillPolicy: { key: 'emp_a:2', allowedSkills: [] } }));
+  assert.notEqual(changed.CODEX_HOME, first.CODEX_HOME);
+  assert.deepEqual(providers.calls.codex[1].employeeSkillPolicy.allowedSkills, []);
+  assert.deepEqual(providers.calls.released, []);
+  close();
+  assert.deepEqual(providers.calls.released, [first.CODEX_HOME]);
+});
+
+test('Codex streaming turn resolves its assigned employee policy before route preparation', () => {
+  const native = require('../src/native/binding').getNative();
+  const policy = { employeeId: 'emp_a', key: 'emp_a:1', allowedSkills: ['one'] };
+  const seen = [];
+  const stop = new Error('stop after route preparation');
+  const ports = {
+    getWorkspaceAdmission: () => null,
+    getPort: () => 3000,
+    getClaudeOfficialViaProxy: () => false,
+    providerRouterRuntime: { buildChildEnv: (_, __, env) => ({ env }) },
+    providers: {
+      prepareResidentChildEnv(_env, options) {
+        seen.push(options.employeeSkillPolicy.employeeId);
+        assert.deepEqual(options.employeeSkillPolicy, policy);
+        throw stop;
+      },
+    },
+  };
+  const prepared = { invocation: {}, attempt: {}, routeOverrides: {}, binding: { providerId: 'p' }, proxySessionId: 'pr1.fixture', invocationEnvelope: {} };
+  const input = {
+    sessionName: 'session', cs: {}, persisted: { cli: 'codex-exp', assigneeEmployeeId: 'emp_a' },
+    prepared, provider: {}, turn: { employeeSkillPolicy: policy },
+  };
+  assert.throws(() => native.chatRunStreaming(ports, input), error => error === stop);
+  assert.throws(() => native.chatRunStreaming(ports, input), error => error === stop);
+  assert.deepEqual(seen, ['emp_a', 'emp_a'], '同一轮重试继续使用已准备的策略');
+  input.persisted.assigneeEmployeeId = 'emp_b';
+  assert.throws(() => native.chatRunStreaming(ports, input), /employee skill policy is stale or unavailable/);
+  assert.deepEqual(seen, ['emp_a', 'emp_a'], '换绑后不得使用旧策略创建路线');
+});
+
+test('a policy fetched asynchronously is discarded if the assignment changed meanwhile', () => {
+  const native = require('../src/native/binding').getNative();
+  const execution = native.chatTurnExecution({});
+  const policy = { employeeId: 'emp_a', key: 'emp_a:1', allowedSkills: ['one'] };
+  for (const changed of [null, 'emp_b']) {
+    const context = { awaitingEmployeePolicy: true, policyEmployeeId: 'emp_a', policyCli: 'codex',
+      persisted: { cli: 'codex', assigneeEmployeeId: changed }, turn: {} };
+    assert.throws(() => execution.next(context, policy), /employee assignment changed/);
+    assert.equal(context.turn.employeeSkillPolicy, undefined);
+  }
+});
+
+test('employee policy preparation failure tells the user no CLI was started', () => {
+  const native = require('../src/native/binding').getNative();
+  const notices = [];
+  const execution = native.chatTurnExecution({ chatBroadcast: (session, event) => notices.push([session, event]) });
+  const context = { preparation: { session: 's', failure: 'employee-skill-policy-unavailable', messageDurable: true }, cs: {} };
+  assert.equal(execution.failed(context, new Error('missing employee')), false);
+  assert.equal(notices[0][0], 's');
+  assert.match(notices[0][1].error, /员工技能设置读取失败或员工已变更，本轮未启动/);
+});
+
 test('a home that vanished under the lane is rematerialized instead of reused', () => {
   const providers = createPort();
   const routes = createCodexResidentRoutes({ providers, setTimer: () => ({ unref() {} }) });

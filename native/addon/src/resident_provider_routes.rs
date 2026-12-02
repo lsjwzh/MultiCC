@@ -82,11 +82,14 @@ fn codex<'a>(s: L<'a>, child: L<'a>, o: L<'a>) -> Result<L<'a>> {
         return flag(s, false);
     }
     let model = clean(o.get(c"inheritModel")?)?;
+    let policy = o.optional(c"employeeSkillPolicy")?;
+    let policy_key = clean(policy.optional(c"key")?)?;
     let homes = s.get(c"homes")?;
     let mut entry = call(homes, c"get", &[id])?;
     if entry.truthy()?
         && (!entry.get(c"capability")?.equals(capability)?
             || !entry.get(c"model")?.equals(model)?
+            || !entry.get(c"skillPolicyKey")?.equals(policy_key)?
             || !s
                 .get(c"exists")?
                 .call_plain(&[entry.get(c"holder")?.get(c"CODEX_HOME")?])?
@@ -113,6 +116,7 @@ fn codex<'a>(s: L<'a>, child: L<'a>, o: L<'a>) -> Result<L<'a>> {
             &[
                 ("capability", capability),
                 ("model", model),
+                ("skillPolicyKey", policy_key),
                 ("holder", holder),
                 ("readers", num(s, 0.)?),
                 ("retired", flag(s, false)?),

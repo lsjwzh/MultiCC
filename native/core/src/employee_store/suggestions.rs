@@ -5,6 +5,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const MAX_SUGGESTION_CHARS: usize = 600;
+const MAX_TASK_ID_BYTES: usize = 128;
+const MAX_SEGMENT_KEY_BYTES: usize = 256;
+
+// Task IDs are generated as `tsk_<id>`; achievement segments add `@<start>:<index>`.
+// Validate before persistence without putting untrusted input into error messages.
+pub(super) fn valid_task_id(value: &str) -> bool {
+    value.len() <= MAX_TASK_ID_BYTES
+        && value.strip_prefix("tsk_").is_some_and(|suffix| !suffix.is_empty())
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+}
+
+fn valid_segment_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_SEGMENT_KEY_BYTES
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-.:@".contains(&byte))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -58,9 +74,9 @@ impl EmployeeStore {
         }
         let task_trimmed = task_id.trim();
         let seg_trimmed = segment_key.trim();
-        if task_trimmed.is_empty() || seg_trimmed.is_empty() {
+        if !valid_task_id(task_trimmed) || !valid_segment_key(seg_trimmed) {
             return Err(EmployeeError::InvalidInput(
-                "taskId 与 segmentKey 不能为空".into(),
+                "taskId 或 segmentKey 格式无效".into(),
             ));
         }
         let cleaned = content.trim();
@@ -241,5 +257,49 @@ impl EmployeeStore {
             created_at: row.get(6)?,
             resolved_at: row.get(7)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod identifier_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn creation_accepts_production_identifiers_and_rejects_unbounded_metadata() {
+        let mut store = EmployeeStore::open_in_memory().unwrap();
+        let employee = store.create(&json!({"name": "质检"})).unwrap();
+        let content = "交付前检查验收清单";
+        let task = "tsk_event_1";
+        let key = "tsk_event_1@123:0";
+        let created = store.create_suggestion(&employee.id, task, key, content).unwrap();
+        assert_eq!((&*created.task_id, &*created.segment_key), (task, key));
+        assert_eq!(store.create_suggestion(&employee.id, task, key, content).unwrap().id, created.id);
+
+        let too_long_task = format!("tsk_{}", "a".repeat(MAX_TASK_ID_BYTES - 3));
+        let too_long_segment = "s".repeat(MAX_SEGMENT_KEY_BYTES + 1);
+        for (bad_task, bad_key) in [
+            ("", key),
+            ("tsk_", key),
+            ("ordinary text with a secret", key),
+            ("tsk_token=secret", key),
+            (too_long_task.as_str(), key),
+            (task, ""),
+            (task, "token=secret"),
+            (task, "说明文字"),
+            (task, "line\nbreak"),
+            (task, too_long_segment.as_str()),
+        ] {
+            assert!(matches!(
+                store.create_suggestion(&employee.id, bad_task, bad_key, content),
+                Err(EmployeeError::InvalidInput(_))
+            ));
+        }
+        assert_eq!(store.list_suggestions(&employee.id, None).unwrap().len(), 1);
+        let max_task = format!("tsk_{}", "a".repeat(MAX_TASK_ID_BYTES - 4));
+        let max_segment = "s".repeat(MAX_SEGMENT_KEY_BYTES);
+        let at_limit = store.create_suggestion(&employee.id, &max_task, &max_segment, content).unwrap();
+        assert_eq!(at_limit.task_id, max_task);
+        assert_eq!(at_limit.segment_key, max_segment);
     }
 }

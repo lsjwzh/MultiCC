@@ -1190,6 +1190,43 @@ fn memory_file_writes_and_deletes_validate_first() {
     assert_eq!(gateway.ops_called(), vec!["memory-resolve"]);
 }
 
+#[test]
+fn memory_file_mutations_reject_employee_scope_and_recheck_at_host() {
+    let gateway = Gateway::start("memory-employee-protection");
+    for (rel, employee_scope) in [
+        ("_employees/emp_a/MEMORY.md", false),
+        ("employee-alias/MEMORY.md", true),
+    ] {
+        gateway.world(json!({ "memory-resolve": {
+            "root": fixture_path("/store"), "resolved": fixture_path("/store/a.md"),
+            "rootReal": fixture_path("/store"), "ancestorReal": fixture_path("/store"),
+            "exists": true, "parentExists": true, "name": "MEMORY.md", "employeeScope": employee_scope,
+        }}));
+        gateway.truncate_calls();
+        let put = gateway.put("/api/memory/file", Some(&json!({"rel":rel, "content":"x"}).to_string()));
+        assert_eq!(put.status, 403, "{}", put.text());
+        assert_eq!(put.json()["code"], "employee_memory_protected");
+        assert_eq!(gateway.ops_called(), vec!["memory-resolve"]);
+        gateway.truncate_calls();
+        let delete = gateway.delete("/api/memory/file", Some(&json!({"rel":rel}).to_string()));
+        assert_eq!(delete.status, 403, "{}", delete.text());
+        assert_eq!(gateway.ops_called(), vec!["memory-resolve"]);
+    }
+    // Host resolves again immediately before writing: a newly protected
+    // target must still be refused after the first verdict has succeeded.
+    gateway.world(json!({
+        "memory-resolve": {"root":fixture_path("/store"), "resolved":fixture_path("/store/alias/a.md"),
+            "rootReal":fixture_path("/store"), "ancestorReal":fixture_path("/store"),
+            "exists":true, "parentExists":true, "name":"a.md", "employeeScope":false},
+        "memory-write": {"valid":true, "employeeScope":true, "code":"employee_memory_protected"},
+        "memory-delete": {"valid":true, "employeeScope":true, "code":"employee_memory_protected"}
+    }));
+    let put = gateway.put("/api/memory/file", Some(&json!({"rel":"alias/a.md", "content":"x"}).to_string()));
+    assert_eq!(put.status, 403);
+    let delete = gateway.delete("/api/memory/file", Some(&json!({"rel":"alias/a.md"}).to_string()));
+    assert_eq!(delete.status, 403);
+}
+
 // ── memo + directory events ───────────────────────────────────────────────
 
 #[test]

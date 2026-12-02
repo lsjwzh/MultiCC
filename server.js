@@ -1809,6 +1809,7 @@ const {
   recordApiError,
   recordApiSuccess,
   appendChatMessage,
+  secretsVault,
   loadChatHistory,
   viewChatHistory,
   providers,

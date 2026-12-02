@@ -629,12 +629,19 @@ pub struct MemoryPathFacts {
     /// `realpathSync(cursor)` for the first existing ancestor of `resolved`;
     /// `None` when the walk left the store root or realpath threw.
     pub existing_ancestor_real: Option<String>,
+    /// The host verified this path is inside the employee memory subtree,
+    /// including aliases whose existing ancestor resolves into that subtree.
+    pub employee_scope: bool,
     /// `fs.existsSync(resolved)`.
     pub exists: bool,
     /// `fs.existsSync(path.dirname(resolved))`.
     pub parent_exists: bool,
     /// `path.basename(resolved)`.
     pub name: String,
+}
+
+pub fn memory_employee_scope(rel: &str, facts: &MemoryPathFacts) -> bool {
+    rel.split('/').next() == Some("_employees") || facts.employee_scope
 }
 
 /// `resolveMemoryFilePath(rel)` — the security verdict, byte for byte.

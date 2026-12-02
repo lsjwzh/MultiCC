@@ -7,6 +7,7 @@ use crate::{
     task_board_host::{concat, Host, Properties},
 };
 use napi_derive::napi;
+mod employee_assignment;
 mod tasks;
 
 fn undefined(p: L<'_>) -> Result<L<'_>> {
@@ -259,6 +260,8 @@ pub fn task_board_state_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_va
         ("notify", 3, 3),
         ("updateBoardTask", 2, 3),
         ("registerShellTask", 1, 1),
+        ("compareAndSetEmployeeAssignment", 3, 3),
+        ("getEmployeeAssignmentTask", 1, 1),
         ("markTaskSeen", 1, 1),
         ("archiveTasks", 1, 1),
         ("archiveInactive", 1, 1),
@@ -279,6 +282,10 @@ pub fn task_board_state_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_va
             "notify" => notify(p, a[0], a[1], a[2]),
             "updateBoardTask" => update(p, a[0], a[1], a[2]),
             "registerShellTask" => tasks::register(p, a[0]),
+            "compareAndSetEmployeeAssignment" => {
+                employee_assignment::compare_and_set(p, a[0], a[1], a[2])
+            }
+            "getEmployeeAssignmentTask" => employee_assignment::load(p, a[0]),
             "markTaskSeen" => tasks::mark_seen(p, a[0]),
             "archiveTasks" | "archiveInactive" => {
                 async_result(p, || tasks::archive(p, a[0], name == "archiveInactive"))

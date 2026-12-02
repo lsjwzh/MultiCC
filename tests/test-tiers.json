@@ -3783,6 +3783,15 @@
       ]
     },
     {
+      "path": "tests/test-employee-board-sync.js",
+      "tier": "flow",
+      "lane": "deterministic",
+      "owner": "npm:test:core",
+      "entrypoints": [
+        "npm:test:task-first"
+      ]
+    },
+    {
       "path": "tests/test-employees-route-b.js",
       "tier": "core",
       "lane": "deterministic",

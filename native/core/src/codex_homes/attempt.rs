@@ -312,6 +312,7 @@ pub fn create(
 
 /// `allowed_skills` 只影响本次尝试 HOME 内的技能发现目录，不是文件系统权限沙箱。
 /// None 保持原有完整技能链接；Some（包括空列表）创建仅含指定技能的独立视图。
+#[allow(clippy::too_many_arguments)] // 保持既有 create 参数顺序，只额外增加可选过滤策略。
 pub fn create_with_skill_filter(
     root: &Path,
     source: &Path,

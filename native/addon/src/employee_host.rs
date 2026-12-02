@@ -6,6 +6,29 @@ use napi_derive::napi;
 use serde_json::json;
 use std::path::Path;
 
+/// Resolve the launch policy off the Node event loop. The caller treats the
+/// result as a per-turn snapshot and rejects a changed assignment before use.
+#[napi]
+pub async fn employee_skill_policy_async(db_path: String, id: String) -> napi::Result<String> {
+    tokio::task::spawn_blocking(move || {
+        let path = Path::new(&db_path);
+        if !path.is_file() {
+            return Err(napi::Error::from_reason("employee skill policy store is unavailable"));
+        }
+        let employee = EmployeeStore::open(path)
+            .and_then(|store| store.get(&id))
+            .map_err(|e| napi::Error::from_reason(e.message()))?
+            .ok_or_else(|| napi::Error::from_reason("employee skill policy is unavailable"))?;
+        let hint = build_skill_allowlist_hint(&employee);
+        let allowed = if employee.skills_policy == "allowlist" {
+            json!(employee.allowed_skills)
+        } else {
+            serde_json::Value::Null
+        };
+        Ok(json!({"employeeId": employee.id, "key": format!("{}:{}", employee.id, employee.version), "allowedSkills": allowed, "skillHint": hint}).to_string())
+    }).await.map_err(|e| napi::Error::from_reason(format!("employee skill policy worker failed: {e}")))?
+}
+
 #[napi]
 pub fn employee_get(db_path: String, id: String) -> String {
     let path = Path::new(&db_path);
@@ -43,10 +66,18 @@ pub fn employee_epoch(db_path: String) -> f64 {
 }
 
 #[napi]
-pub fn employee_task_defaults(db_path: String, employee_id: String, runtime_json: String) -> String {
+pub fn employee_task_defaults(
+    db_path: String,
+    employee_id: String,
+    runtime_json: String,
+) -> String {
     let result = (|| {
         let store = EmployeeStore::open(Path::new(&db_path))?;
-        let employee = store.get(&employee_id)?.ok_or_else(|| multicc_core::employee_store::EmployeeError::NotFound(format!("找不到虚拟员工：{employee_id}")))?;
+        let employee = store.get(&employee_id)?.ok_or_else(|| {
+            multicc_core::employee_store::EmployeeError::NotFound(format!(
+                "找不到虚拟员工：{employee_id}"
+            ))
+        })?;
         let runtime = serde_json::from_str(&runtime_json).unwrap_or(json!({}));
         multicc_core::employee_store::task_policy::task_defaults(&employee, &runtime)
     })();
@@ -57,9 +88,22 @@ pub fn employee_task_defaults(db_path: String, employee_id: String, runtime_json
 }
 
 #[napi]
+pub async fn employee_task_defaults_async(
+    db_path: String,
+    employee_id: String,
+    runtime_json: String,
+) -> napi::Result<String> {
+    tokio::task::spawn_blocking(move || employee_task_defaults(db_path, employee_id, runtime_json))
+        .await
+        .map_err(|e| napi::Error::from_reason(format!("employee task defaults worker failed: {e}")))
+}
+
+#[napi]
 pub fn employee_heartbeat_locks(db_path: String, task_id: String, now_ms: f64) -> f64 {
     let path = Path::new(&db_path);
-    if !path.exists() { return 0.0; }
+    if !path.exists() {
+        return 0.0;
+    }
     EmployeeStore::open(path)
         .and_then(|mut store| store.heartbeat_locks(&task_id, now_ms as i64))
         .map(|n| n as f64)
@@ -76,20 +120,24 @@ pub fn employee_acquire_locks(
 ) -> String {
     let path = Path::new(&db_path);
     if !path.exists() {
-        return json!({ "ok": true, "leases": [] }).to_string();
+        return json!({ "ok": false, "code": "employee_store_unavailable", "error": "员工数据库不可用" }).to_string();
     }
     let mut store = match EmployeeStore::open(path) {
         Ok(s) => s,
-        Err(e) => return json!({ "ok": false, "error": e.message(), "code": e.error_code() }).to_string(),
+        Err(e) => {
+            return json!({ "ok": false, "error": e.message(), "code": e.error_code() }).to_string()
+        }
     };
     let emp = match store.get(&employee_id) {
         Ok(Some(e)) => e,
-        Ok(None) => return json!({ "ok": true, "leases": [] }).to_string(),
-        Err(e) => return json!({ "ok": false, "error": e.message(), "code": e.error_code() }).to_string(),
+        Ok(None) => {
+            return json!({ "ok": false, "code": "employee_not_found", "error": "员工档案不存在" })
+                .to_string()
+        }
+        Err(e) => {
+            return json!({ "ok": false, "error": e.message(), "code": e.error_code() }).to_string()
+        }
     };
-    if emp.resource_locks.is_empty() {
-        return json!({ "ok": true, "leases": [] }).to_string();
-    }
     match store.acquire_locks(
         &task_id,
         &session_id,
@@ -121,7 +169,9 @@ pub fn employee_release_locks(
         return 0.0;
     }
     EmployeeStore::open(path)
-        .and_then(|mut store| store.release_locks_for_task(&task_id, is_waiting_user, now_ms as i64))
+        .and_then(|mut store| {
+            store.release_locks_for_task(&task_id, is_waiting_user, now_ms as i64)
+        })
         .map(|n| n as f64)
         .unwrap_or(0.0)
 }
@@ -149,7 +199,9 @@ pub fn employee_create_suggestion(
     let path = Path::new(&db_path);
     let mut store = match EmployeeStore::open(path) {
         Ok(s) => s,
-        Err(e) => return json!({ "ok": false, "error": e.message(), "code": e.error_code() }).to_string(),
+        Err(e) => {
+            return json!({ "ok": false, "error": e.message(), "code": e.error_code() }).to_string()
+        }
     };
     match store.create_suggestion(&employee_id, &task_id, &segment_key, &content) {
         Ok(s) => json!({ "ok": true, "suggestion": s }).to_string(),

@@ -183,9 +183,9 @@ fn employee_memory_file(data_root: &Path, emp_id: &str) -> PathBuf {
         .join(curated_memory::FILE)
 }
 
-fn read_employee_memory_entries(data_root: &Path, emp_id: &str) -> Value {
+fn read_employee_memory_entries(data_root: &Path, emp_id: &str) -> std::io::Result<Value> {
     let file = employee_memory_file(data_root, emp_id);
-    let list = curated_memory::entries(&file).unwrap_or_default();
+    let list = curated_memory::entries(&file)?;
     let entries: Vec<String> = list.iter().map(|s| s.to_string_lossy()).collect();
     let chars: usize = entries.iter().map(|s| s.encode_utf16().count()).sum();
     let limit = EMPLOYEE_MEMORY_CAP_BYTES;
@@ -194,12 +194,16 @@ fn read_employee_memory_entries(data_root: &Path, emp_id: &str) -> Value {
     } else {
         0
     };
-    json!({
+    Ok(json!({
         "file": file.to_string_lossy(),
         "entryCount": entries.len(),
         "entries": entries,
         "usage": { "chars": chars, "limit": limit, "percent": percent }
-    })
+    }))
+}
+
+fn memory_read_error() -> (u16, Value) {
+    (500, json!({ "ok": false, "code": "employee_memory_read_error", "error": "无法读取员工记忆" }))
 }
 
 fn apply_employee_memory_action(
@@ -224,7 +228,7 @@ fn apply_employee_memory_action(
             );
         }
     }
-    let result = curated_memory::action(
+    let result = curated_memory::employee_action(
         &file,
         op,
         JsString::from(content),
@@ -234,7 +238,15 @@ fn apply_employee_memory_action(
     let json_text = multicc_core::js::json_stringify(&result).unwrap_or_else(|| "{}".into());
     let parsed: Value = serde_json::from_str(&json_text).unwrap_or_else(|_| json!({ "ok": false }));
     let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let status = if ok { 200 } else { 400 };
+    let status = if ok {
+        200
+    } else {
+        match parsed.get("code").and_then(Value::as_str) {
+            Some("employee_memory_busy") => 409,
+            Some("employee_memory_lock_error") => 500,
+            _ => 400,
+        }
+    };
     (status, parsed)
 }
 
@@ -304,7 +316,10 @@ pub fn dispatch_sync(
             match store.get(emp_id) {
                 Ok(Some(emp)) => {
                     let epoch = store.epoch().unwrap_or(1);
-                    let memory = read_employee_memory_entries(package_root, emp_id);
+                    let memory = match read_employee_memory_entries(package_root, emp_id) {
+                        Ok(memory) => memory,
+                        Err(_) => return memory_read_error(),
+                    };
                     let suggestions = store.list_suggestions(emp_id, None).unwrap_or_default();
                     let active_leases = store
                         .list_active_leases(Some(emp_id), now_ms())
@@ -350,7 +365,10 @@ pub fn dispatch_sync(
         },
         Route::MemoryGet => match store.get(emp_id) {
             Ok(Some(_)) => {
-                let memory = read_employee_memory_entries(package_root, emp_id);
+                let memory = match read_employee_memory_entries(package_root, emp_id) {
+                    Ok(memory) => memory,
+                    Err(_) => return memory_read_error(),
+                };
                 (200, json!({ "ok": true, "employeeId": emp_id, "memory": memory }))
             }
             Ok(None) => err_response(EmployeeError::NotFound(format!(
@@ -472,6 +490,20 @@ pub fn dispatch_sync(
     }
 }
 
+async fn redact_memory_text(host_port_num: u16, content: &str) -> Result<String, (u16, Value)> {
+    let had_content = !content.trim().is_empty();
+    let answer = crate::host_port::call_with(
+        host_port_num, "/api/__host/secrets-vault", &json!({"op":"redact-memory", "text":content}),
+        std::time::Duration::from_secs(5),
+    ).await;
+    let clean = answer.ok().and_then(|v| {
+        (v.get("ok") == Some(&Value::Bool(true)))
+            .then(|| v.get("text").and_then(Value::as_str).map(str::to_owned)).flatten()
+    });
+    clean.filter(|s| !had_content || !s.trim().is_empty()).ok_or_else(||
+        (503, json!({"ok":false, "code":"memory_redaction_unavailable", "error":"保险箱暂不可用，无法安全写入员工记忆"})))
+}
+
 async fn prepare_memory_payload(
     data_root: &Path,
     route: Route,
@@ -486,6 +518,16 @@ async fn prepare_memory_payload(
         _ => false,
     };
     if needs_redaction {
+        if route == Route::SuggestionsCreate {
+            for key in ["taskId", "segmentKey"] {
+                if let Some(value) = body.get(key).and_then(Value::as_str) {
+                    let clean = redact_memory_text(host_port_num, value).await?;
+                    if clean != value {
+                        return Err((400, json!({"ok":false, "code":"memory_identifier_contains_secret", "error":"建议标识中包含敏感信息"})));
+                    }
+                }
+            }
+        }
         let mut content = body.get("content").and_then(Value::as_str).unwrap_or("").to_string();
         // An unedited acceptance still needs the current vault's redaction, including
         // suggestions written before this protection existed.
@@ -507,18 +549,7 @@ async fn prepare_memory_payload(
                 Err(_) => return Err((500, json!({"ok":false, "error":"employee suggestion lookup failed"}))),
             };
         }
-        let had_content = !content.trim().is_empty();
-        let answer = crate::host_port::call_with(
-            host_port_num, "/api/__host/secrets-vault", &json!({"op":"redact-memory", "text":content}),
-            std::time::Duration::from_secs(5),
-        ).await;
-        let clean = answer.ok().and_then(|v| {
-            (v.get("ok") == Some(&Value::Bool(true)))
-                .then(|| v.get("text").and_then(Value::as_str).map(str::to_owned)).flatten()
-        });
-        let Some(clean) = clean.filter(|s| !had_content || !s.trim().is_empty()) else {
-            return Err((503, json!({"ok":false, "code":"memory_redaction_unavailable", "error":"保险箱暂不可用，无法安全写入员工记忆"})));
-        };
+        let clean = redact_memory_text(host_port_num, &content).await?;
         if let Some(object) = payload.as_object_mut() {
             object.insert("content".into(), Value::String(clean));
         } else {
@@ -526,6 +557,19 @@ async fn prepare_memory_payload(
         }
     }
     Ok(payload)
+}
+
+async fn notify_employee_change(route: Route, status: u16, host_port_num: u16) {
+    if (200..300).contains(&status)
+        && matches!(route, Route::Create | Route::Update | Route::Archive | Route::Restore)
+        && host_port_num != 0
+    {
+        // The read model also reconciles periodically if the host is unavailable.
+        let _ = crate::host_port::call_with(
+            host_port_num, "/api/__host/air", &json!({"op":"employees-changed"}),
+            std::time::Duration::from_secs(2),
+        ).await;
+    }
 }
 
 pub async fn handle(
@@ -557,7 +601,10 @@ pub async fn handle(
     })
     .await;
     match answered {
-        Ok((status, value)) => express::json(ctx, status, &value, &[("Cache-Control", "no-store")]),
+        Ok((status, value)) => {
+            notify_employee_change(route, status, host_port_num).await;
+            express::json(ctx, status, &value, &[("Cache-Control", "no-store")])
+        },
         Err(_) => express::error(ctx, 500, "employee route panicked"),
     }
 }
@@ -566,11 +613,37 @@ pub async fn handle(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn employee_changes_notify_the_air_host_after_success() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0; 2048];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(b"employees-changed".len()).any(|w| w == b"employees-changed") {
+                    break;
+                }
+            }
+            assert!(String::from_utf8_lossy(&request).contains("/api/__host/air"));
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}").await.unwrap();
+        });
+        notify_employee_change(Route::Update, 200, port).await;
+        host.await.unwrap();
+        notify_employee_change(Route::Update, 409, 0).await;
+    }
+
     async fn redaction_host() -> u16 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
+          loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
             let (offset, length) = loop {
@@ -594,6 +667,7 @@ mod tests {
             let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len());
             stream.write_all(header.as_bytes()).await.unwrap();
             stream.write_all(response.as_bytes()).await.unwrap();
+          }
         });
         port
     }
@@ -734,6 +808,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn memory_reads_report_io_errors_instead_of_returning_empty_entries() {
+        let root = temp_dir("memory-read-error");
+        let (_, created) = dispatch_sync(&root, &root, Route::Create, "/api/employees", "/api/employees", &json!({"name":"质检"}));
+        let id = created["employee"]["id"].as_str().unwrap();
+        let base = format!("/api/employees/{id}");
+        let memory = format!("{base}/memory");
+        // A missing file is an empty memory, but a directory at the file path is an I/O error.
+        let (status, value) = dispatch_sync(&root, &root, Route::MemoryGet, &memory, &memory, &json!({}));
+        assert_eq!(status, 200);
+        assert_eq!(value["memory"]["entryCount"], 0);
+        std::fs::create_dir_all(employee_memory_file(&root, id)).unwrap();
+        for (route, path) in [(Route::MemoryGet, &memory), (Route::Get, &base)] {
+            let (status, value) = dispatch_sync(&root, &root, route, path, path, &json!({}));
+            assert_eq!(status, 500);
+            assert_eq!(value["code"], "employee_memory_read_error");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn employee_memory_write_rejects_unsafe_lock_file() {
+        let root = temp_dir("memory-lock-error");
+        let (_, created) = dispatch_sync(&root, &root, Route::Create, "/api/employees", "/api/employees", &json!({"name":"质检"}));
+        let id = created["employee"]["id"].as_str().unwrap();
+        let file = employee_memory_file(&root, id);
+        let dir = file.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join(".employee-memory.lock")).unwrap();
+        let path = format!("/api/employees/{id}/memory/action");
+        let (status, value) = dispatch_sync(&root, &root, Route::MemoryAction, &path, &path,
+            &json!({"action":"add", "content":"完成前核对交付清单"}));
+        assert_eq!(status, 500);
+        assert_eq!(value["code"], "employee_memory_lock_error");
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn manual_writes_redact_and_fail_closed_when_vault_is_unavailable() {
         let root = temp_dir("manual-redaction");
@@ -755,6 +868,19 @@ mod tests {
         let payload = prepare_memory_payload(&root, Route::SuggestionsCreate, &suggestions, &body, redaction_host().await).await.unwrap();
         let (_, suggestion) = dispatch_sync(&root, &root, Route::SuggestionsCreate, &suggestions, &suggestions, &payload);
         assert!(!suggestion.to_string().contains("test-private-secret"));
+
+        for field in ["taskId", "segmentKey"] {
+            let mut body = json!({"taskId":"tsk_a", "segmentKey":"seg-a", "content":"检查配置再交付"});
+            body[field] = "test-private-secret".into();
+            let err = prepare_memory_payload(&root, Route::SuggestionsCreate, &suggestions, &body, redaction_host().await).await.unwrap_err();
+            assert_eq!(err.0, 400);
+            assert_eq!(err.1["code"], "memory_identifier_contains_secret");
+            assert!(!err.1.to_string().contains("test-private-secret"));
+        }
+        let body = json!({"taskId":"tsk_a", "segmentKey":"seg-safe", "content":"检查配置再交付"});
+        assert_eq!(prepare_memory_payload(&root, Route::SuggestionsCreate, &suggestions, &body, 0).await.unwrap_err().0, 503);
+        let (_, listed) = dispatch_sync(&root, &root, Route::SuggestionsGet, &suggestions, &suggestions, &json!({}));
+        assert_eq!(listed["suggestions"].as_array().unwrap().len(), 1);
 
         // A legacy suggestion created before redaction was introduced is sanitized at acceptance.
         let (_, legacy) = dispatch_sync(&root, &root, Route::SuggestionsCreate, &suggestions, &suggestions,

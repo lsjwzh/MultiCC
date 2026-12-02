@@ -425,6 +425,10 @@ pub(super) fn create<'a>(s: L<'a>, header: L<'a>, claim: L<'a>, token: L<'a>) ->
         )?,
     )?;
     v.set(c"materialize", cb(v, 2, |v, a| materialize(v, a[0], a[1]))?)?;
+    v.set(c"protectedLeaseIds", cb(v, 0, |v, _| {
+        active(v)?;
+        read(v, "handoffProtectedLeases", fields(v, &[])?)
+    })?)?;
     v.set(
         c"query",
         cb(v, 4, |v, a| {
