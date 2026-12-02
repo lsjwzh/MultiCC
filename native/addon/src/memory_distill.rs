@@ -1,6 +1,6 @@
 //! JS evaluates public argument coercions at their original points. The core
 //! owns text normalization, set comparison and markdown structure.
-use crate::route_response::*;
+use crate::{host_api::undef, route_response::*};
 use multicc_core::{js::JsString as S, memory_distill};
 use napi_derive::napi;
 fn units(v: L<'_>) -> Result<S> {
@@ -47,13 +47,63 @@ pub fn merge_task_memory(
     .raw())
 }
 
+#[napi]
+pub fn create_task_memory_distiller(
+    env: Env,
+    deps: Unknown<'_>,
+    ports: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    let deps = L::new(&env, deps);
+    let ports = L::new(&env, ports);
+    let max = deps.get(c"maxAutoLines")?;
+    let max = if call(deps.global()?.get(c"Number")?, c"isInteger", &[max])?.is_true()?
+        && deps.get(c"maxAutoLines")?.positive()?
+    {
+        deps.get(c"maxAutoLines")?
+    } else {
+        num(deps, 24.)?
+    };
+    let path = deps.get(c"path")?;
+    let path = if path.truthy()? {
+        path
+    } else {
+        ports.get(c"path")?
+    };
+    let fs = ports.get(c"fs")?;
+    let fs = if deps.get(c"fs")?.truthy()? && !deps.get(c"fs")?.equals(fs)? {
+        deps.get(c"fs")?
+    } else {
+        undef(deps)?
+    };
+    let logger = deps.get(c"logger")?;
+    let logger = if logger.truthy()? {
+        logger
+    } else {
+        ports.get(c"logger")?
+    };
+    let p = fields(
+        deps,
+        &[
+            ("deps", deps),
+            ("max", max),
+            ("path", path),
+            ("fs", fs),
+            ("logger", logger),
+        ],
+    )?;
+    Ok(fields(deps, &[("record", task_memory_record(p)?)])?.raw())
+}
+
 /// Run the host's task-directory lookup against its current memory view. Only
 /// the default filesystem takes the Rust path; injected hosts keep their I/O.
 #[napi]
 pub fn task_memory_recorder(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(task_memory_record(L::new(&env, ports))?.raw())
+}
+
+fn task_memory_record(p: L<'_>) -> Result<L<'_>> {
     use crate::host_methods::function;
-    let p = L::new(&env, ports);
-    Ok(function(p, "record", 1, 1, |p, a| {
+    function(p, "record", 1, 1, |p, a| {
         let request = a[0];
         let dir_id = request.get(c"dirId")?;
         let task_id = request.get(c"taskId")?;
@@ -164,8 +214,7 @@ pub fn task_memory_recorder(env: Env, ports: Unknown<'_>) -> Result<sys::napi_va
                 flag(p, false)
             }
         }
-    })?
-    .raw())
+    })
 }
 
 fn write_memory(path: &std::path::Path, body: &str) -> std::io::Result<()> {

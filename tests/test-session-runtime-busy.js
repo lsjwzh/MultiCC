@@ -21,6 +21,30 @@ const { sessionRuntimeIsChatStateBusy: isChatStateBusy, sessionRuntimeProcessAli
 const { createStateOwner } = require('../src/native/binding').stateOwner;
 const { createChatSessions } = require('../src/native/binding').chatSessions;
 
+test('host readiness short-circuits startup and shutdown before reading migration state', () => {
+  const { hostServerReadiness } = require('../src/native/binding').getNative();
+  const seen = [];
+  let ready = false;
+  let shutdown = false;
+  let state = { ready: false };
+  const api = hostServerReadiness({
+    serviceReady: () => ready,
+    authSecurity: { shuttingDown() { seen.push('shutdown'); return shutdown; } },
+    commanderMigration: { snapshot() { seen.push('migration'); return state; } },
+  });
+  assert.equal(api.isReady(), false);
+  assert.deepEqual(seen, []);
+  ready = true;
+  shutdown = true;
+  assert.equal(api.isReady(), false);
+  assert.deepEqual(seen, ['shutdown']);
+  shutdown = false;
+  assert.equal(api.isReady(), false);
+  state = { ready: true };
+  assert.equal(api.isReady(), true);
+  assert.equal(api.readinessDetails().commanderMigration, state);
+});
+
 function read(rel) { return fs.readFileSync(path.join(ROOT, rel), 'utf8'); }
 
 // Node 写这两个字段的方式：null 表示「还没退出」，数字/字符串才是退出过。

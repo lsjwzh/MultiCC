@@ -1,4 +1,5 @@
 //! Battery probing for the host and value conversion for legacy injected readers.
+use crate::host_api::{async_result, call, function, then};
 use crate::js_live::{fields, LiveValue};
 use multicc_core::{
     host_battery::{self, Battery},
@@ -63,6 +64,37 @@ pub struct HostBatteryReading {
 pub struct HostBatterySample {
     pub generation: u32,
     pub reading: Option<HostBatteryReading>,
+}
+
+#[napi]
+pub fn host_battery_cached_reader(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = LiveValue::new(&env, ports);
+    let state = fields(p, &[("ports", p)])?;
+    Ok(function(state, "readBattery", 0, 0, |s, _| {
+        async_result(s, || {
+            let mut reader = s.get(c"reader")?;
+            if reader.nullish()? {
+                reader = s.get(c"ports")?.get(c"createReader")?.call_plain(&[])?;
+                s.set(c"reader", reader)?;
+            }
+            let pending = call(reader, c"read", &[])?;
+            then(pending, s, |s, a| {
+                let generation = a[0].get(c"generation")?;
+                if !generation.equals(s.get(c"generation")?)? {
+                    s.set(c"generation", generation)?;
+                    let reading = a[0].get(c"reading")?;
+                    let reading = if reading.nullish()? {
+                        s.get(c"ports")?.get(c"unavailable")?
+                    } else {
+                        reading
+                    };
+                    s.set(c"reading", reading)?;
+                }
+                s.get(c"reading")
+            })
+        })
+    })?
+    .raw())
 }
 
 #[napi]
