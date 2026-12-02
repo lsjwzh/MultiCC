@@ -360,7 +360,13 @@
   const agySlot = createQuotaSlot({
     kind: 'agy', id: 'agy-quota-bar', method: 'GET', noCache: true,
     isVisible: () => currentCli === 'agy',
-    getUrl: force => `/api/agy/quota${force ? '?force=1' : ''}`,
+    getUrl: force => {
+      const params = new URLSearchParams();
+      if (currentAgyAccountId) params.set('accountId', currentAgyAccountId);
+      if (force) params.set('force', '1');
+      const qs = params.toString();
+      return `/api/agy/quota${qs ? `?${qs}` : ''}`;
+    },
     idleBar: {
       text: '反重力 余量 · ⟳ 刷新',
       title: '点击通过 agy /usage 拉取反重力账号额度',
@@ -449,6 +455,7 @@
   //     opencode) that arrived as a rate_limit_event.
   // Both arrive already rendered by the server; the slot only gates and paints.
   let currentCli = 'claude';
+  let currentAgyAccountId = '';
   let currentProviderBaseUrl = '';
   let currentProviderId = '';
   let currentProviderAppType = '';
@@ -757,6 +764,17 @@
     // weekly scrape is fetch-on-click, so an auto-scrape would pop needs_login /
     // unavailable states the user did not ask for.
   }
+  function setAgyAccountId(accountId) {
+    const next = String(accountId || '').trim();
+    if (next === currentAgyAccountId) return;
+    currentAgyAccountId = next;
+    agySlot.reset();
+    agySlot.render();
+    if (currentCli === 'agy') {
+      agySlot.clearBackoff();
+      agySlot.refresh();
+    }
+  }
   function setProviderBaseUrl(baseUrl, providerId = '', providerMeta = null) {
     const next = String(baseUrl || '');
     const nextId = String(providerId || '');
@@ -828,7 +846,7 @@
   }
 
   const api = Object.freeze({
-    setCli, setProviderBaseUrl,
+    setCli, setAgyAccountId, setProviderBaseUrl,
     consumeRateLimitEvent, consumeBalanceEvent,
     consumeProviderLimitSnapshot,
     restoreFiveHourRateLimit, restoreBalance, restoreClaudeUsage,
