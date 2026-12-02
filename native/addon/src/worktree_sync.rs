@@ -1,5 +1,9 @@
+use crate::route_response as host;
 use multicc_core::worktree_sync;
-use napi::{bindgen_prelude::AsyncTask, Env, Result, Task};
+use napi::{
+    bindgen_prelude::{AsyncTask, Unknown},
+    sys, Env, Result, Task,
+};
 use napi_derive::napi;
 use std::path::Path;
 
@@ -166,4 +170,43 @@ pub fn wake_sync_result(
         )
     })?;
     Ok(result.unwrap_or(failure).raw())
+}
+
+#[napi]
+pub fn host_wake_sync_result(
+    env: Env,
+    native: Unknown<'_>,
+    repo: Unknown<'_>,
+    worktree: Unknown<'_>,
+    base: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    let addon = host::L::new(&env, native);
+    let status = |code| {
+        host::fields(
+            addon,
+            &[
+                ("ok", host::flag(addon, false)?),
+                ("code", host::text(addon, code)?),
+            ],
+        )
+    };
+    let result = addon.catch(|| {
+        if !addon.get(c"wakeSyncResult")?.truthy()? {
+            return status("wake_sync_unavailable");
+        }
+        host::call(
+            addon,
+            c"wakeSyncResult",
+            &[
+                host::L::new(&env, repo),
+                host::L::new(&env, worktree),
+                host::L::new(&env, base),
+            ],
+        )
+    })?;
+    Ok(match result {
+        Some(value) => value,
+        None => status("wake_sync_failed")?,
+    }
+    .raw())
 }

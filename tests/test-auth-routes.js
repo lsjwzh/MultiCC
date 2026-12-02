@@ -11,6 +11,22 @@ const assert = require('node:assert/strict');
 const express = require('express');
 const { createAuthRuntime } = require('../src/native/binding').authRuntime;
 
+test('host peer gate checks current LAN policy before calling the private peer predicate', () => {
+  const { hostRequestPeerGate } = require('../src/native/binding').getNative();
+  const policy = { lanOnly: false };
+  const seen = [];
+  const request = {};
+  const allowed = hostRequestPeerGate({
+    networkPolicy: policy,
+    isPrivateRequestPeer(req) { seen.push(req); return false; },
+  });
+  assert.equal(allowed(request), true);
+  assert.deepEqual(seen, []);
+  policy.lanOnly = true;
+  assert.equal(allowed(request), false);
+  assert.deepEqual(seen, [request]);
+});
+
 test('gateway ticket metadata is projected once without returning host-only values', () => {
   const { authTicketReader } = require('../src/native/binding').getNative();
   const metadata = { fleetSessionId: 'session', localCallback() {} };
