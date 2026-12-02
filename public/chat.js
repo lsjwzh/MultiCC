@@ -1700,6 +1700,7 @@ async function loadSessionModel() {
   _sessionMemory = memoryToText(info.memory);
   safe('memory-btn', updateMemoryBtn);
   safe('hook-btn', () => window.MultiCCChatHooks?.refresh(_sessionName));
+  safe('agy-account', () => window.MultiCCChatRateLimit?.setAgyAccountId?.(info.cliAccounts?.agy || ''));
   safe('cli-ui', () => applyCliUi(info.cli || 'claude'));
   _sessionCliStates = info.cliStates || {}; _cliAvailability = info.cliAvailability || _cliAvailability;
   _pendingCliHandoff = info.pendingCliHandoff || null;
@@ -1747,6 +1748,9 @@ let _providerDefaults = { claude: null, codex: null };
 // the old provider while that request is pending (or if it fails).
 function applyCliSwitchState(info) {
   if (!info) return;
+  if (info.cliAccounts !== undefined) {
+    window.MultiCCChatRateLimit?.setAgyAccountId?.(info.cliAccounts?.agy || '');
+  }
   if (info.cli) applyCliUi(info.cli);
   _providerList = [];
   _sessionProviderDisplayName = '';

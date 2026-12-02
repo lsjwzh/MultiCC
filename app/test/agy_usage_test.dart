@@ -1,10 +1,66 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multicc_app/i18n.dart';
 import 'package:multicc_app/models/message.dart';
 import 'package:multicc_app/models/usage_readout.dart';
 import 'package:multicc_app/models/vendor_quota.dart';
+import 'package:multicc_app/providers/chat_provider.dart';
+import 'package:multicc_app/services/quota_service.dart';
+import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/widgets/chat_runtime_panels.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _AgyQuotaStub extends QuotaService {
+  _AgyQuotaStub(SettingsService settings) : super(settings: settings);
+
+  final calls = <(String?, bool)>[];
+  final gates = <String, Completer<Map<String, dynamic>?>>{};
+
+  @override
+  Future<Map<String, dynamic>?> fetchAgyQuota({
+    bool force = false,
+    String? accountId,
+  }) {
+    calls.add((accountId, force));
+    final key = accountId ?? '';
+    final gate = gates[key];
+    if (gate != null) return gate.future;
+    return Future.value({
+      'status': 'ok',
+      'bar': {
+        'text': accountId == null
+            ? '反重力 · 本机账号 ⟳'
+            : '反重力 · 账号 $accountId ⟳',
+        'color': accountId == null ? '#f85149' : '#58a6ff',
+        'title': accountId ?? 'local',
+      },
+    });
+  }
+
+  @override
+  Future<Map<String, dynamic>?> fetchClaudeUsage({
+    String? session,
+    bool force = false,
+  }) async => null;
+  @override
+  Future<Map<String, dynamic>?> fetchQoderQuota() async => null;
+  @override
+  Future<Map<String, dynamic>?> fetchOpenCodeQuota() async => null;
+  @override
+  Future<Map<String, dynamic>?> fetchCodexQuota() async => null;
+  @override
+  Future<Map<String, dynamic>?> fetchArkQuota(String? baseUrl) async => null;
+  @override
+  Future<Map<String, dynamic>?> fetchKimiQuota(String? host) async => null;
+  @override
+  Future<Map<String, dynamic>?> fetchIdleBars() async => null;
+  @override
+  Future<String?> fetchProviderBaseUrl(String sessionId) async => null;
+  @override
+  Future<String?> fetchSessionAgyAccountId(String sessionId) async => null;
+}
 
 void main() {
   setUpAll(() => I18n.init('zh'));
@@ -47,5 +103,55 @@ void main() {
     expect(find.text('反重力 · Gemini: 5h 42% 2h · 1wk 98% 6d · 刚刚 ⟳'), findsOneWidget);
     await tester.tap(find.byKey(const Key('agy-quota-bar')));
     expect(taps, 1);
+  });
+
+  test('ChatProvider 按会话 agyAccountId 查询额度并在切换账号时丢弃旧在途响应', () async {
+    SharedPreferences.setMockInitialValues({
+      'multicc_host': 'http://127.0.0.1:1',
+      'multicc_token': '',
+    });
+    final s = await SettingsService.getInstance();
+    final stub = _AgyQuotaStub(s);
+    final localGate = Completer<Map<String, dynamic>?>();
+    stub.gates[''] = localGate;
+
+    final provider = ChatProvider(
+      settings: s,
+      sessionName: 'test-agy-session',
+      sessionCwd: '/tmp/x',
+      quotaService: stub,
+    );
+    addTearDown(provider.dispose);
+
+    // 切到 agy 默认账号（本机）——请求挂起在途
+    provider.applyCliConfig(const SessionCliConfig(cli: SessionCli.agy));
+    expect(stub.calls, [(null, false)]);
+
+    // 切到借道 SSH 账号：应立即按新账号重新拉取
+    provider.applyProviderSwitch(
+      const SessionCliConfig(
+        cli: SessionCli.agy,
+        agyAccountId: '008c8b7ced2cdeb9',
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(stub.calls, [(null, false), ('008c8b7ced2cdeb9', false)]);
+    expect(provider.agyQuotaView?.text, '反重力 · 账号 008c8b7ced2cdeb9 ⟳');
+
+    // 旧在途本机响应迟到，不能覆盖借道账号额度
+    localGate.complete({
+      'status': 'ok',
+      'bar': {
+        'text': '反重力 · 迟到的本机额度 ⟳',
+        'color': '#f85149',
+        'title': 'stale',
+      },
+    });
+    await Future<void>.delayed(Duration.zero);
+    expect(provider.agyQuotaView?.text, '反重力 · 账号 008c8b7ced2cdeb9 ⟳');
+
+    // 手动强制刷新仍携带当前借道账号
+    await provider.refreshAgyQuota(force: true);
+    expect(stub.calls.last, ('008c8b7ced2cdeb9', true));
   });
 }

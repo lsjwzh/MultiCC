@@ -1035,3 +1035,49 @@ test('反重力额度在当前车道显示（含重置倒计时），点击时�
     assert.equal(bar.style.display, 'none');
   } finally { f.cleanup(); }
 });
+
+test('反重力额度按会话账号传 accountId，切换账号时丢弃旧在途响应并立即刷新', async () => {
+  const f = freshClient();
+  try {
+    await flushClient();
+    const calls = [];
+    let releaseLocal;
+    const localGate = new Promise((resolve) => { releaseLocal = resolve; });
+    global.fetch = async (url, opts) => {
+      calls.push([url, opts.method]);
+      if (url === '/api/agy/quota') {
+        await localGate;
+        return { json: async () => ({ status: 'ok', fetchedAt: Date.now(), bar: {
+          text: '反重力 · 本机旧账号 ⟳', title: 'local', color: '#f85149', action: null,
+        } }) };
+      }
+      return { json: async () => ({ status: 'ok', fetchedAt: Date.now(), bar: {
+        text: '反重力 · 借道远端账号 100% ⟳', title: 'remote', color: '#58a6ff', action: null,
+      } }) };
+    };
+    f.C.setCli('agy');
+    assert.deepEqual(calls[0], ['/api/agy/quota', 'GET']);
+
+    // 在途本机请求尚未返回时切到借道 SSH 账号：应立即丢弃旧响应并用 accountId 拉远端额度
+    f.C.setAgyAccountId('008c8b7ced2cdeb9');
+    await flushClient();
+    assert.deepEqual(calls[1], ['/api/agy/quota?accountId=008c8b7ced2cdeb9', 'GET']);
+    const bar = f.element('agy-quota-bar');
+    assert.equal(bar.textContent, '反重力 · 借道远端账号 100% ⟳');
+
+    // 迟到的本机响应不能覆盖远端账号的展示
+    releaseLocal();
+    await flushClient();
+    assert.equal(bar.textContent, '反重力 · 借道远端账号 100% ⟳');
+
+    // 点击强制刷新仍携带 accountId
+    bar.onclick();
+    await flushClient();
+    assert.deepEqual(calls[2], ['/api/agy/quota?accountId=008c8b7ced2cdeb9&force=1', 'GET']);
+
+    // 清空账号恢复默认（不带 accountId）
+    f.C.setAgyAccountId('');
+    await flushClient();
+    assert.deepEqual(calls[3], ['/api/agy/quota', 'GET']);
+  } finally { f.cleanup(); }
+});

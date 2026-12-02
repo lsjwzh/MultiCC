@@ -684,6 +684,8 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   // OpenCode Go subscription usage (GET /api/opencode/quota — CDP scrape of the
   // opencode.ai Zen console). Fetched when the opencode CLI is (re)connected.
   Map<String, dynamic>? _agyQuota;
+  String _agyAccountId = '';
+  int _agyRevision = 0;
   bool _agyLoading = false;
   bool _agyInFlight = false;
   bool _agyDisposed = false;
@@ -1101,7 +1103,15 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
         }
         refreshClaudeUsage();
         refreshQoderQuota();
-        refreshAgyQuota();
+        if (msg['cliAccounts'] is Map) {
+          _setAgyAccountId(
+            (msg['cliAccounts'] as Map)['agy']?.toString(),
+            refreshIfChanged: false,
+          );
+          refreshAgyQuota();
+        } else if (_cli == SessionCli.agy) {
+          unawaited(_syncAgyAccountAndRefresh());
+        }
         refreshOpenCodeQuota();
         refreshCodexQuota();
         if (_providerSelection == null) {
@@ -1137,6 +1147,10 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
         if (pendingConfiguration.syncFromEvent(evt.type, evt.payload)) {
           notifyListeners();
         }
+        if (evt.type == 'session_configuration_applied' &&
+            _cli == SessionCli.agy) {
+          unawaited(_syncAgyAccountAndRefresh(onlyIfChanged: true));
+        }
         break;
 
       case 'system_msg':
@@ -1160,7 +1174,15 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
         // CLI switches the account whose quota is on screen, so fetch the one
         // bar that just became relevant (no-op off its CLI; in-flight guard
         // dedupes the applyCliConfig that often precedes this broadcast).
-        refreshAgyQuota();
+        if (msg['cliAccounts'] is Map) {
+          _setAgyAccountId(
+            (msg['cliAccounts'] as Map)['agy']?.toString(),
+            refreshIfChanged: false,
+          );
+          refreshAgyQuota();
+        } else if (_cli == SessionCli.agy) {
+          unawaited(_syncAgyAccountAndRefresh());
+        }
         refreshOpenCodeQuota();
         refreshCodexQuota();
         if (_providerSelection == null) {
@@ -1820,6 +1842,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     }
     refreshClaudeUsage();
     refreshQoderQuota();
+    _setAgyAccountId(config.agyAccountId, refreshIfChanged: false);
     refreshAgyQuota();
     refreshOpenCodeQuota();
     refreshCodexQuota();
@@ -1909,6 +1932,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     } else {
       _syncActualProviderBaseUrl();
     }
+    _setAgyAccountId(config.agyAccountId);
     final model = _providerSelection == null
         ? config.effectiveModel ?? config.model
         : null;
@@ -2213,14 +2237,52 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     notifyListeners();
   }
 
+  void _setAgyAccountId(String? accountId, {bool refreshIfChanged = true}) {
+    final next = (accountId ?? '').trim();
+    if (next == _agyAccountId) return;
+    _agyAccountId = next;
+    _agyRevision += 1;
+    _agyInFlight = false;
+    _agyLoading = false;
+    _agyErrorAt = 0;
+    _agyQuota = null;
+    if (refreshIfChanged && _cli == SessionCli.agy) {
+      unawaited(refreshAgyQuota());
+    }
+  }
+
+  Future<void> _syncAgyAccountAndRefresh({bool onlyIfChanged = false}) async {
+    final sid = executionSessionName;
+    if (sid.isEmpty) {
+      if (!onlyIfChanged) await refreshAgyQuota();
+      return;
+    }
+    final prev = _agyAccountId;
+    try {
+      final acct = await _quota.fetchSessionAgyAccountId(sid);
+      if (_agyDisposed || sid != executionSessionName) return;
+      _setAgyAccountId(acct, refreshIfChanged: false);
+    } catch (_) {
+      if (_agyDisposed || sid != executionSessionName) return;
+    }
+    if (!onlyIfChanged || _agyAccountId != prev) {
+      await refreshAgyQuota();
+    }
+  }
+
   Future<void> refreshAgyQuota({bool force = false}) async {
     if (_cli != SessionCli.agy || _agyInFlight) return;
     if (!force && _agyErrorAt != 0 && _nowMs() - _agyErrorAt < _vendorQuotaBackoffMs) return;
+    final requestRevision = _agyRevision;
+    final accountId = _agyAccountId;
     _agyInFlight = true;
     _agyLoading = true;
     notifyListeners();
-    final data = await _quota.fetchAgyQuota(force: force);
-    if (_agyDisposed) return;
+    final data = await _quota.fetchAgyQuota(
+      force: force,
+      accountId: accountId.isEmpty ? null : accountId,
+    );
+    if (_agyDisposed || requestRevision != _agyRevision) return;
     _agyInFlight = false;
     _agyLoading = false;
     _agyErrorAt = data?['status'] == 'ok' ? 0 : _nowMs();

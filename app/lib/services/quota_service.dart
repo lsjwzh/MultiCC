@@ -31,8 +31,20 @@ class QuotaService {
   Future<Map<String, dynamic>?> fetchKimiQuota(String? host) =>
       _get('/api/kimi/quota${_hostQuery(host)}');
 
-  Future<Map<String, dynamic>?> fetchAgyQuota({bool force = false}) =>
-      _get('/api/agy/quota${force ? '?force=1' : ''}', timeout: const Duration(seconds: 40));
+  Future<Map<String, dynamic>?> fetchAgyQuota({
+    bool force = false,
+    String? accountId,
+  }) {
+    final acct = (accountId ?? '').trim();
+    final query = <String>[
+      if (acct.isNotEmpty) 'accountId=${Uri.encodeComponent(acct)}',
+      if (force) 'force=1',
+    ];
+    return _get(
+      '/api/agy/quota${query.isEmpty ? '' : '?${query.join('&')}'}',
+      timeout: const Duration(seconds: 40),
+    );
+  }
 
   /// OpenCode Go subscription usage (5h / weekly / monthly) scraped from the
   /// opencode.ai Zen console via the backend's CDP path (`/api/opencode/quota`),
@@ -200,6 +212,19 @@ class QuotaService {
   Future<String?> fetchProviderBaseUrl(String sessionId) async {
     final body = await _get('/api/sessions/$sessionId');
     return body?['providerBaseUrl']?.toString();
+  }
+
+  /// The active session's per-CLI Antigravity account override
+  /// (`GET /api/sessions/:id` → `cliAccounts.agy`), so `/api/agy/quota` queries
+  /// the session's bound account instead of the global default.
+  Future<String?> fetchSessionAgyAccountId(String sessionId) async {
+    final body = await _get('/api/sessions/$sessionId');
+    final accounts = body?['cliAccounts'];
+    if (accounts is Map) {
+      final agy = accounts['agy']?.toString().trim();
+      if (agy != null && agy.isNotEmpty) return agy;
+    }
+    return null;
   }
 
   String _hostQuery(String? host) {
