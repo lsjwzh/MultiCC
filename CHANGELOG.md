@@ -8,7 +8,8 @@ All notable changes to MultiCC are documented in this file.
   - Batch 37: host bridge ports and CLI bridges moved to Rust (`native/addon/src/host_bridge_ports/`, `multicc-core` zcode app server, and the `multicc-gateway` `claude-sdk-bridge` / `zcode-bridge` / `zcode-terminal` subcommands) covering the iOS UDID ports, release history ports, Telegram client adapter, TUI chat ports, management/runtime ports, turn-engine ports, and the ZCode and Claude Agent SDK bridges.
   - Batch 38: platform, quota, and eight utility ports moved to Rust (workspace inventory, classify history backtest, macOS agent build, host battery, iOS OTA, git queue, HTTP error presenter, upload middleware).
   - Batch 39: the ten remaining legacy JS leaf facades (chat error persistence, missing-resume recovery, macOS unlock password and probe, FCM transport, Ark quota routes, runtime homes janitor, task routing delivery view and facts, workspace orphan scan) now call the Rust host bridge ports.
-- Release governance stays at `513` core entries / `484` runner commands; the Android and iOS apps are unchanged at 2.50.3 (207).
+- Later batches that landed on `main` during this release (Batches 40-43: directory and terminal host flows, task run context, session lifecycle cascade) retire the remaining `src/paths`, `src/classify/vocab`, and `src/workspace/air-routes` JS shells; their frozen oracles now read `src/native/binding` or ship a frozen shim.
+- Release governance moves to `521` core entries / `492` runner commands; the Android and iOS apps move to **2.50.4 (build 208)** with the Air employees screen update and refreshed en/zh strings.
 
 ## v2.26.6 - Batches 33-35 Rust runtime migration, restart cache fallback, AGY quota fix, and remote-screen input refit (2026-12-02)
 
