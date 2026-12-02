@@ -6,7 +6,7 @@ const { createTaskShellStore } = require('../src/native/binding').taskShellPorts
 const { createDeliveryEvidence } = require('../src/native/binding');
 const { captureCodeRevision } = require('../src/native/binding').taskShellPorts.codeRevision;
 const { gitMergeBack } = require('../src/git/service');
-const { deliveryView } = require('../src/task-routing/delivery-view');
+const { deliveryView } = require('../src/native/binding');
 
 function fixture(t, extra = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-evidence-'));

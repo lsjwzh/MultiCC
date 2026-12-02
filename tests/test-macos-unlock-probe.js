@@ -5,7 +5,7 @@
 // 弹系统授权框。
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createUnlockProbe, PROBE_SECONDS, PROBE_TIMEOUT_MS } = require('../src/macos-unlock-probe');
+const { createUnlockProbe, PROBE_SECONDS, PROBE_TIMEOUT_MS } = require('../src/native/binding').macosUnlockProbe;
 
 function harness(reply, status = { ok: true, accessibility: true, screenRecording: true }) {
   const calls = [];
@@ -107,5 +107,5 @@ test('cb0263ed differential: permission precedence, malformed replies and comman
       results.push(await probe.probe({ allowUI: true }), await probe.runtimeReady());
     }
     return { results, calls };
-  });
+  }, require('../src/native/binding').macosUnlockProbe);
 });

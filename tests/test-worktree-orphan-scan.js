@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { createWorktreeOrphanScanner, parseWorktreeList } = require('../src/workspace/orphan-scan');
+const { createWorktreeOrphanScanner, parseWorktreeList } = require('../src/native/binding').worktreeOrphanScan;
 
 function git(cwd, args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -112,5 +112,5 @@ test('cb0263ed differential: porcelain preserves UTF-16 and a failed repo leaves
     const [result, simultaneous] = await Promise.all([scan.scan(), scan.scan()]);
     scan.stop();
     return [first, second, scan.start(), simultaneous === result, api.parseWorktreeList(input), calls, result, result === scan.report(), Object.isFrozen(result)];
-  });
+  }, require('../src/native/binding').worktreeOrphanScan);
 });

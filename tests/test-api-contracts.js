@@ -562,15 +562,12 @@ test('/api pricing and vendor-quota routes are owned by the Rust front door; Nod
   const host = fs.readFileSync(path.join(ROOT, 'native', 'addon', 'src', 'quota_routes_host', 'mod.rs'), 'utf8');
   assert.ok(source.includes('nativeBinding.quotaRoutesHost'), 'server.js requires the host port');
   assert.ok(source.includes('mountQuotaHostRoute(app,'), 'server.js still wires it');
-  // All public quota routes and fetcher policy are owned by Rust. The sole
-  // remaining Ark compatibility entry may not register public routes either.
+  // All public quota routes and fetcher policy are owned by Rust.
   for (const retired of ['pricing', 'quota-bars', 'opencode-quota', 'qoder-quota',
-    'codex-quota', 'kimi-quota', 'claude-usage-quota', 'aliyun-quota']) {
+    'codex-quota', 'kimi-quota', 'claude-usage-quota', 'aliyun-quota', 'ark-quota']) {
     assert.equal(fs.existsSync(path.join(ROOT, 'src', 'routes', `${retired}.js`)), false,
       `src/routes/${retired}.js must not come back`);
   }
-  const ark = fs.readFileSync(path.join(ROOT, 'src/routes/ark-quota.js'), 'utf8');
-  assert.equal(/app\.(get|post|put|delete)\(/.test(ark), false, 'Ark compatibility entry must not register routes');
   const mounted = [];
   const app = { post(url, handler) {
     assert.equal(typeof handler, 'function');

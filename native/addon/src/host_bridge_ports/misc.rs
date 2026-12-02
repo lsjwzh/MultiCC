@@ -1516,3 +1516,119 @@ pub(super) fn upload_middleware<'a>(p: L<'a>) -> Result<L<'a>> {
         ],
     )
 }
+
+// ── Batch 39 retired JS leaf facades ────────────────────────────────────────
+
+pub(super) fn chat_error_persistence<'a>(p: L<'a>) -> Result<L<'a>> {
+    let b = binding(p)?;
+    let is_rec = function(p, "isRecoverableReconnect", 1, 1, |p, a| {
+        let s = if a[0].truthy()? {
+            js_string(p, a[0])?
+        } else {
+            text(p, "")?
+        };
+        let trimmed = call(s, c"trim", &[])?;
+        call(native(p)?, c"chatRecoverableReconnect", &[trimmed])
+    })?;
+    fields(
+        p,
+        &[
+            ("createErrorPersister", b.get(c"createErrorPersister")?),
+            ("isRecoverableReconnect", is_rec),
+        ],
+    )
+}
+
+pub(super) fn macos_unlock_password<'a>(p: L<'a>) -> Result<L<'a>> {
+    let b = binding(p)?;
+    fields(
+        p,
+        &[
+            ("createUnlockPassword", b.get(c"createUnlockPassword")?),
+            ("SERVICE", text(p, "com.multicc.agent.unlock")?),
+            ("MAX_PASSWORD_LENGTH", b.get(c"MAX_UNLOCK_PASSWORD_LENGTH")?),
+        ],
+    )
+}
+
+pub(super) fn macos_unlock_probe<'a>(p: L<'a>) -> Result<L<'a>> {
+    let b = binding(p)?;
+    fields(
+        p,
+        &[
+            ("createUnlockProbe", b.get(c"createUnlockProbe")?),
+            ("PROBE_SECONDS", num(p, 8.0)?),
+            ("PROBE_TIMEOUT_MS", num(p, 10000.0)?),
+        ],
+    )
+}
+
+pub(super) fn fcm_transport<'a>(p: L<'a>) -> Result<L<'a>> {
+    let b = binding(p)?;
+    fields(p, &[("createFcmTransport", b.get(c"createFcmTransport")?)])
+}
+
+pub(super) fn ark_quota_host<'a>(p: L<'a>) -> Result<L<'a>> {
+    call(binding(p)?, c"createArkQuotaHost", &[])
+}
+
+pub(super) fn runtime_homes_janitor<'a>(p: L<'a>) -> Result<L<'a>> {
+    let b = binding(p)?;
+    let names = js_freeze(strings(
+        p,
+        &[
+            "codex-session-homes",
+            "codex-homes",
+            "codex-attempt-homes",
+            "zcode-homes",
+        ],
+    )?)?;
+    fields(
+        p,
+        &[
+            (
+                "createRuntimeHomesJanitor",
+                b.get(c"createRuntimeHomesJanitor")?,
+            ),
+            (
+                "startRuntimeHomesJanitor",
+                b.get(c"startRuntimeHomesJanitor")?,
+            ),
+            ("DEFAULT_TTL_DAYS", b.get(c"DEFAULT_RUNTIME_HOME_TTL_DAYS")?),
+            ("HOME_DIR_NAMES", names),
+        ],
+    )
+}
+
+pub(super) fn task_facts<'a>(p: L<'a>) -> Result<L<'a>> {
+    let b = binding(p)?;
+    fields(
+        p,
+        &[(
+            "createTaskFactsRepository",
+            b.get(c"createTaskFactsRepository")?,
+        )],
+    )
+}
+
+pub(super) fn worktree_orphan_scan<'a>(p: L<'a>) -> Result<L<'a>> {
+    let b = binding(p)?;
+    let parse_list = function(p, "parseWorktreeList", 1, 1, |p, a| {
+        let s = if a[0].truthy()? {
+            js_string(p, a[0])?
+        } else {
+            text(p, "")?
+        };
+        call(native(p)?, c"parseOrphanWorktrees", &[s])
+    })?;
+    fields(
+        p,
+        &[
+            (
+                "createWorktreeOrphanScanner",
+                b.get(c"createWorktreeOrphanScanner")?,
+            ),
+            ("parseWorktreeList", parse_list),
+        ],
+    )
+}
