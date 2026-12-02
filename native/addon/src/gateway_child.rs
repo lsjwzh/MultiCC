@@ -1,5 +1,7 @@
 //! The private streaming boundary consumes at most the PROXY v1 header.
 //! Application bytes remain on the original Node socket.
+mod controls;
+mod listener;
 use crate::{
     host_methods::{async_result, function},
     route_response::*,

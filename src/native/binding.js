@@ -823,6 +823,7 @@ function exposeHostApi(key, create) {
   });
   Object.defineProperty(module.exports, key, {
     enumerable: true,
+    configurable: true,
     get: load,
   });
 }
@@ -1384,28 +1385,27 @@ exposeHostApi('gatewayChild', () => {
     }
     delete env.MULTICC_SOURCE_ROOT;
   }
+  let controlAddon, controlPorts;
+  function controls() {
+    const addon = getNative();
+    if (addon !== controlAddon) {
+      controlPorts = addon.gatewayChildControlPorts({
+        auth, source, crossMachineCapability, publicPort: publicGatewayPort,
+        notify: addon.crossMachineNotifyGateway, createLifeline: addon.gatewayLifeline,
+      });
+      controlAddon = addon;
+    }
+    return controlPorts;
+  }
   function connectAuthControl(owner) {
-    if (!auth) return;
-    owner.connectGateway(auth.port, auth.capability);
-    auth.capability = '';
+    if (auth) controls().connectAuth(owner);
   }
   function notifyCrossMachineEvent(event, port = publicGatewayPort) {
-    const gatewayPort = Number(port || publicGatewayPort || 0);
-    if (!gatewayPort || !crossMachineCapability || !event?.masterMachineId) {
-      return Promise.resolve(false);
-    }
-    return getNative().crossMachineNotifyGateway(
-      gatewayPort,
-      crossMachineCapability,
-      typeof event === 'string' ? event : JSON.stringify(event),
-    );
+    if (!crossMachineCapability) return Promise.resolve(false);
+    return controls().notifyCrossMachineEvent(event, port);
   }
   function connectWorkspaceControl(owner, directoryReader, contextReader, authSecurity) {
-    if (!source) return;
-    const args = [source.port, source.capability, directoryReader, contextReader];
-    if (authSecurity) authSecurity.connectWorkspaceGateway(owner, ...args);
-    else owner.connectGateway(...args);
-    source.capability = '';
+    if (source) controls().connectWorkspace(owner, directoryReader, contextReader, authSecurity);
   }
   function startChatBridge({ wss, logger = console, bootstrap = chat,
     connect = module.exports.gatewayChatBridge.connectChatBridge } = {}) {
@@ -1418,68 +1418,14 @@ exposeHostApi('gatewayChild', () => {
   function watchGatewayLifeline({ env = process.env, stdin = process.stdin, logger = console,
     signal = () => raiseSigint(), hasHandler = () => process.listenerCount('SIGINT') > 0, retryMs = 1000 } = {}) {
     if (!isGatewayChild(env) || !stdin || stdin.isTTY) return false;
-    const lost = getNative().gatewayLifeline({ logger, signal, hasHandler, retryMs });
-    for (const name of ['end', 'close', 'error']) stdin.on(name, lost);
-    stdin.resume();
-    return true;
+    return controls().watchLifeline(stdin, { logger, signal, hasHandler, retryMs });
   }
   function listenBehindGateway(httpServer, { port, logger = console, headerTimeoutMs = HEADER_TIMEOUT_MS, onListening } = {}) {
-    const host = '127.0.0.1';
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      logger.error('gateway_child_internal_port_invalid', { port });
-      process.exit(1);
-    }
-    const sockets = new Set(), awaiting = new Set();
-    let closing = false;
-    const Reader = getNative().GatewayProxyReader;
-    const listener = net.createServer({ pauseOnConnect: true }, socket => {
-      const reader = new Reader();
-      sockets.add(socket);
-      awaiting.add(socket);
-      const timer = setTimeout(() => socket.destroy(), headerTimeoutMs);
-      timer.unref();
-      socket.once('close', () => { clearTimeout(timer); sockets.delete(socket); awaiting.delete(socket); });
-      socket.on('error', () => {});
-      function onData(chunk) {
-        const result = reader.feed(chunk, null);
-        if (result === null) return;
-        socket.removeListener('data', onData);
-        clearTimeout(timer);
-        if (!result) return socket.destroy();
-        socket.pause();
-        if (chunk.length > result.offset) socket.unshift(chunk.subarray(result.offset));
-        for (const [name, value] of Object.entries(result.peer)) {
-          Object.defineProperty(socket, name, { value, enumerable: true, configurable: true, writable: false });
-        }
-        awaiting.delete(socket);
-        httpServer.emit('connection', socket);
-        socket.resume();
-      }
-      socket.on('data', onData);
-      socket.resume();
+    const addon = getNative();
+    return addon.gatewayListenBehind({
+      httpServer, port, logger, headerTimeoutMs, onListening, net, process, setTimeout, clearTimeout,
+      Reader: addon.GatewayProxyReader, protocol: GATEWAY_PROTOCOL,
     });
-    Object.defineProperty(httpServer, 'listening', { enumerable: true, configurable: true, get: () => listener.listening && !closing });
-    httpServer.address = () => listener.address();
-    httpServer.close = function close(callback) {
-      const done = typeof callback === 'function' ? callback : () => {};
-      if (closing) return void process.nextTick(done, Object.assign(new Error('Server is not running'), { code: 'ERR_SERVER_NOT_RUNNING' }));
-      closing = true;
-      for (const socket of awaiting) socket.destroy();
-      if (!listener.listening) return void process.nextTick(done);
-      listener.close(() => done());
-      httpServer.closeIdleConnections?.();
-    };
-    listener.once('error', error => {
-      logger.error('gateway_child_listen_failed', { host, port, error: error.message, code: error.code });
-      process.exit(error.code === 'EADDRINUSE' ? 75 : 1);
-    });
-    listener.listen(port, host, () => {
-      httpServer.emit('listening');
-      logger.info('gateway_child_listening', { host, port, protocol: GATEWAY_PROTOCOL });
-      if (typeof onListening === 'function') onListening();
-    });
-    return { listener, get port() { const address = listener.address(); return address && address.port; },
-      close(callback) { httpServer.close(callback); }, connectionCount: () => sockets.size };
   }
   return { GATEWAY_PROTOCOL, applySourceAddonEnv, connectAuthControl, connectWorkspaceControl, startChatBridge,
     notifyCrossMachineEvent, MAX_HEADER_BYTES, HEADER_TIMEOUT_MS, isGatewayChild,
@@ -2938,9 +2884,29 @@ function hostBridgePorts() {
 }
 function exposeBundle(names, install) {
   let done = false;
-  const load = () => { if (!done) { done = true; for (const k of names) delete module.exports[k]; install(hostBridgePorts(), exposeHostApi); } };
+  const load = () => {
+    if (done) return;
+    done = true;
+    for (const k of names) delete module.exports[k];
+    try { install(hostBridgePorts(), exposeHostApi); }
+    catch (err) {
+      if (err.message !== 'rust_backend_unavailable') throw err;
+      // Bootstrap before the addon loads: each name goes through exposeHostApi,
+      // so the names with a bootstrap fallback (waitInjector) keep working, the
+      // rest report rust_backend_unavailable per access, and every access retries
+      // the whole bundle once the addon is available.
+      done = false;
+      for (const name of names) if (!(name in module.exports)) exposeHostApi(name, () => { load(); return module.exports[name]; });
+      throw err;
+    }
+  };
   for (const name of names) Object.defineProperty(module.exports, name, {
-    enumerable: true, configurable: true, get() { load(); return module.exports[name]; },
+    enumerable: true, configurable: true,
+    get() {
+      try { load(); }
+      catch (err) { if (err.message !== 'rust_backend_unavailable') throw err; }
+      return module.exports[name];
+    },
   });
 }
 exposeBundle(['priceTable', 'cliUpstreamVersion', 'egressFetch', 'codexOfficialOAuth', 'windowsStandaloneUpdate', 'serverRestart', 'updateRunner', 'shareRoutes', 'sessionGitHost', 'environmentDoctor', 'createQuotaPorts', 'workspaceInventory', 'historyBacktest', 'macosAgentBuild', 'hostBattery', 'iosOta', 'gitQueue', 'errorPresenter', 'uploadMiddleware', 'chatErrorPersistence', 'macosUnlockPassword', 'macosUnlockProbe', 'fcmTransport', 'arkQuotaHost', 'runtimeHomesJanitor', 'taskFacts', 'worktreeOrphanScan', 'tunnelSakurafrp', 'wsNativeQueue'], (p, ex) => getNative().hostInstallPlatformPorts(p, ex));

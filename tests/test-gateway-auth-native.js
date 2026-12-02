@@ -28,7 +28,7 @@ function request(port, method, url, headers = {}, body = '') {
     req.on('error', reject); req.end(bytes);
   });
 }
-async function start(t, native, { testRoutes = false } = {}) {
+async function start(t, native, { testRoutes = false, employeeMemory = false } = {}) {
   const probe = net.createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening');
   const port = probe.address().port; await new Promise(r => probe.close(r));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-auth-gateway-'));
@@ -37,6 +37,7 @@ async function start(t, native, { testRoutes = false } = {}) {
     MULTICC_GATEWAY_BACKOFF_SCALE: '0.01', MULTICC_RUST_ADDON: addonPath };
   for (const key of Object.keys(env)) if (key.startsWith('MULTICC_GATEWAY_') && key !== 'MULTICC_GATEWAY_BACKOFF_SCALE') delete env[key];
   if (testRoutes) env.MULTICC_GATEWAY_TEST_ROUTES = '1';
+  if (employeeMemory) env.MULTICC_TEST_EMPLOYEE_MEMORY = '1';
   const child = spawn(native ? binary : process.execPath, native ? ['serve', '--cwd', dir, '--node', process.execPath, '--stdin-lifeline', '--', fixture] : [fixture],
     { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'] });
   let logs = ''; child.stdout.on('data', c => { logs += c; }); child.stderr.on('data', c => { logs += c; });
@@ -310,7 +311,7 @@ test('child restart invalidates its tickets and control state without accepting 
 });
 
 test('employee APIs authenticate before storage, own CRUD and persist accepted suggestions in the isolated memory root', { timeout: 30000 }, async t => {
-  const { port, dir } = await start(t, true);
+  const { port, dir } = await start(t, true, { employeeMemory: true });
   const jsonHeaders = { 'content-type': 'application/json' };
   const authorized = { ...jsonHeaders, 'x-access-token': 'fixture-token' };
   const api = async (method, endpoint, value = {}) => request(port, method, endpoint, authorized, JSON.stringify(value));
@@ -360,4 +361,5 @@ test('employee APIs authenticate before storage, own CRUD and persist accepted s
 
   const state = JSON.parse((await request(port, 'GET', '/fixture/state')).body);
   assert.deepEqual(state.hits.filter(p => p.startsWith('/api/employees')), [], 'the Node fixture must never handle native employee APIs');
+  assert.ok(state.hits.includes('/api/__host/secrets-vault'), 'employee memory must use the vault redaction port');
 });
