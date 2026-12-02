@@ -154,7 +154,9 @@ test('factory reads optional log getter twice and preserves a changing result', 
 
 test('compatibility consumers load before an addon is available', () => {
   const {spawnSync}=require('node:child_process');
-  const script="const binding=require('./src/native/binding'); if(binding.waitInjector.SYS_PREFIX !== '🔇' || typeof binding.waitInjector.tick !== 'function') process.exit(2); binding.taskContextHost;";
+  // Bundled host APIs without a bootstrap (taskContextHost) must report the
+  // missing addon explicitly instead of resolving to a silent undefined.
+  const script="const binding=require('./src/native/binding'); if(binding.waitInjector.SYS_PREFIX !== '🔇' || typeof binding.waitInjector.tick !== 'function') process.exit(2); try { binding.taskContextHost; process.exit(3); } catch (e) { if (e.message !== 'rust_backend_unavailable') process.exit(4); }";
   const result=spawnSync(process.execPath,['-e',script],{cwd:require('node:path').resolve(__dirname,'..'),env:{...process.env,MULTICC_RUST_ADDON:'/__multicc_missing__/addon.node'},encoding:'utf8',timeout:10000});
   assert.equal(result.status,0,result.stderr || String(result.error));
 });

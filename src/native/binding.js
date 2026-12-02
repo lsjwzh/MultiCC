@@ -823,6 +823,7 @@ function exposeHostApi(key, create) {
   });
   Object.defineProperty(module.exports, key, {
     enumerable: true,
+    configurable: true,
     get: load,
   });
 }
@@ -2883,9 +2884,29 @@ function hostBridgePorts() {
 }
 function exposeBundle(names, install) {
   let done = false;
-  const load = () => { if (!done) { done = true; for (const k of names) delete module.exports[k]; install(hostBridgePorts(), exposeHostApi); } };
+  const load = () => {
+    if (done) return;
+    done = true;
+    for (const k of names) delete module.exports[k];
+    try { install(hostBridgePorts(), exposeHostApi); }
+    catch (err) {
+      if (err.message !== 'rust_backend_unavailable') throw err;
+      // Bootstrap before the addon loads: each name goes through exposeHostApi,
+      // so the names with a bootstrap fallback (waitInjector) keep working, the
+      // rest report rust_backend_unavailable per access, and every access retries
+      // the whole bundle once the addon is available.
+      done = false;
+      for (const name of names) if (!(name in module.exports)) exposeHostApi(name, () => { load(); return module.exports[name]; });
+      throw err;
+    }
+  };
   for (const name of names) Object.defineProperty(module.exports, name, {
-    enumerable: true, configurable: true, get() { load(); return module.exports[name]; },
+    enumerable: true, configurable: true,
+    get() {
+      try { load(); }
+      catch (err) { if (err.message !== 'rust_backend_unavailable') throw err; }
+      return module.exports[name];
+    },
   });
 }
 exposeBundle(['priceTable', 'cliUpstreamVersion', 'egressFetch', 'codexOfficialOAuth', 'windowsStandaloneUpdate', 'serverRestart', 'updateRunner', 'shareRoutes', 'sessionGitHost', 'environmentDoctor', 'createQuotaPorts', 'workspaceInventory', 'historyBacktest', 'macosAgentBuild', 'hostBattery', 'iosOta', 'gitQueue', 'errorPresenter', 'uploadMiddleware', 'chatErrorPersistence', 'macosUnlockPassword', 'macosUnlockProbe', 'fcmTransport', 'arkQuotaHost', 'runtimeHomesJanitor', 'taskFacts', 'worktreeOrphanScan', 'tunnelSakurafrp', 'wsNativeQueue'], (p, ex) => getNative().hostInstallPlatformPorts(p, ex));
