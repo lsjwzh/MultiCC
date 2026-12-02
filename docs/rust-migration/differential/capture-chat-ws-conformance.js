@@ -33,7 +33,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const WebSocket = require('ws');
-const { assertTestDir } = require('../../../src/paths');
+const { assertTestDir } = require('../../../src/native/binding').appPaths;
 const isolatedHostEnv = require('../../../tests/helpers/isolated-host-env');
 
 const ROOT = path.join(__dirname, '..', '..', '..');
