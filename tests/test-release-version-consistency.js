@@ -808,13 +808,27 @@ test('core runner covers every selected path and expands declared variants', () 
   assert.ok(core.some(entry => entry.path === 'tests/test-search-index-differential.js' && entry.lane === 'deterministic'));
   assert.ok(manifest.tests.some(entry => entry.path === 'app/test/remote_ime_controller_test.dart'
     && entry.tier === 'flow' && entry.lane === 'flutter'));
-  assert.equal(core.length, 508, 'the reviewed core set changed; re-audit the release tier');
-  assert.equal(plan.entries.length, 508);
+  // Re-audited for v2.26.6 (batch 35): five hermetic deterministic differential
+  // suites comparing frozen batch-35 chat streams, platform hosts, price table,
+  // quota sources, and task-shell runtime with Rust bindings using only injected
+  // in-memory ports, fixture URLs, and temporary directories (no network, no
+  // real credentials, no live service).
+  for (const path of [
+    'tests/test-batch35-chat-differential.js',
+    'tests/test-batch35-platform-differential.js',
+    'tests/test-price-table-native-differential.js',
+    'tests/test-quota-sources-native-differential.js',
+    'tests/test-runtime-batch35-tasks-differential.js',
+  ]) {
+    assert.ok(core.some(entry => entry.path === path && entry.lane === 'deterministic'), `${path} must stay core`);
+  }
+  assert.equal(core.length, 513, 'the reviewed core set changed; re-audit the release tier');
+  assert.equal(plan.entries.length, 513);
   assert.deepEqual(
     [...new Set(plan.entries.map(entry => entry.lane))].sort(),
     [...RELEASE_CORE_LANES].sort(),
   );
-  assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 426);
+  assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 431);
   assert.equal(core.filter(entry => entry.lane === 'isolated').length, 50);
   assert.equal(core.filter(entry => entry.lane === 'flutter').length, 32,
     'the reviewed non-UI Flutter core set changed; re-audit it before release');
@@ -824,8 +838,8 @@ test('core runner covers every selected path and expands declared variants', () 
   )).sort();
   const plannedPaths = plan.commands.flatMap(command => command.paths).sort();
   assert.deepEqual(plannedPaths, expectedPaths, 'the runner must neither skip nor add manifest paths');
-  assert.equal(plan.commands.length, 479,
-    '476 Node entries, two extra variant executions, and one batched Flutter command are expected');
+  assert.equal(plan.commands.length, 484,
+    '481 Node entries, two extra variant executions, and one batched Flutter command are expected');
 
   const presentationSuites = new Map([
     ['tests/test-chat-history-ordering.js', 'other'],
