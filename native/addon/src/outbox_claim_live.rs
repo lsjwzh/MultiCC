@@ -1,5 +1,6 @@
 //! Rust-owned outbox claim state machine over a transaction-local host view.
 //! The host supplies only clock, selection/grouping, token and crypto ports.
+use crate::host_api::callable;
 use crate::js_live::LiveValue as L;
 use multicc_core::js::JsValue as V;
 use napi::{bindgen_prelude::Unknown, sys, Env, Result};
@@ -270,6 +271,15 @@ pub fn outbox_claim_live(
     let snapshot = L::new(&env, snapshot);
     let draft = L::new(&env, draft);
     let policy = L::new(&env, policy);
+    // Lease recovery below must skip rows fenced by an unconfirmed launcher.
+    // The claim entry points do not carry the protected id list, so read it
+    // from the live draft the same way the complete/ack/fail path does.
+    if !policy.optional(c"protectedLeaseIds")?.is_array()? {
+        let read_protected = draft.optional(c"protectedLeaseIds")?;
+        if callable(read_protected)? {
+            policy.set(c"protectedLeaseIds", read_protected.call(draft, &[])?)?;
+        }
+    }
     let first = now(policy)?;
     if !has_expired(snapshot, policy, first)? && candidates(snapshot, policy, first)?.is_empty() {
         return Ok(draft.from_value(&V::Array(Vec::new()))?.raw());
