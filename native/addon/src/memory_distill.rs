@@ -1,67 +1,82 @@
-//! JS evaluates public argument coercions at their original points. The core
-//! owns text normalization, set comparison and markdown structure.
-use crate::{host_api::undef, route_response::*};
+//! Keep caller-owned V8 coercions in order while applying the native text
+//! cleanup, similarity metric and markdown structure.
+use crate::host_api::*;
 use multicc_core::{js::JsString as S, memory_distill};
 use napi_derive::napi;
+
+const DEFAULT_MAX_AUTO_LINES: f64 = 24.;
+
 fn units(v: L<'_>) -> Result<S> {
     v.string()?
         .ok_or_else(|| v.type_error("expected memory text"))
 }
-#[napi]
-pub fn clean_task_memory(env: Env, input: Unknown<'_>) -> Result<sys::napi_value> {
-    let v = L::new(&env, input);
-    Ok(
-        v.from_value(&memory_distill::clean(&units(v)?).map_or(V::Null, V::String))?
-            .raw(),
-    )
+
+fn clean(v: L<'_>) -> Result<L<'_>> {
+    let input = if v.nullish()? { text(v, "")? } else { v };
+    v.from_value(&memory_distill::clean(&units(string(input)?)?).map_or(V::Null, V::String))
 }
-#[napi]
-pub fn similar_task_memory(env: Env, a: Unknown<'_>, b: Unknown<'_>) -> Result<bool> {
-    Ok(memory_distill::similar(
-        &units(L::new(&env, a))?,
-        &units(L::new(&env, b))?,
-    ))
+
+fn trimmed(v: L<'_>) -> Result<L<'_>> {
+    call(string(fallback(v, "".into())?)?, c"trim", &[])
 }
-#[napi]
-pub fn merge_task_memory(
-    env: Env,
-    content: Unknown<'_>,
-    line: Unknown<'_>,
-    candidate: Unknown<'_>,
-    start: Unknown<'_>,
-) -> Result<sys::napi_value> {
-    let p = L::new(&env, content);
-    let (body, replaced) = memory_distill::merge(
-        units(p)?.trim(),
-        units(L::new(&env, line))?,
-        || units(L::new(&env, candidate).call_plain(&[])?),
-        || L::new(&env, start).call_plain(&[])?.number(),
+
+fn merge<'a>(p: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
+    let max = with_default(
+        crate::js_iteration::read(default_object(args[2])?, c"maxAutoLines")?,
+        num(p, DEFAULT_MAX_AUTO_LINES)?,
     )?;
-    Ok(fields(
+    let content = trimmed(args[0])?;
+    let candidate = args[1];
+    let line = S::concat(&[&"- ".into(), &candidate.coerce_string()?]);
+    let (body, replaced) = memory_distill::merge(
+        units(content)?.trim(),
+        line,
+        || units(string(fallback(candidate, "".into())?)?),
+        || Ok::<_, napi::Error>(-max.number()?),
+    )?;
+    fields(
         p,
         &[
             ("content", p.from_value(&V::String(body))?),
             ("replaced", flag(p, replaced)?),
         ],
-    )?
-    .raw())
+    )
 }
 
 #[napi]
-pub fn create_task_memory_distiller(
-    env: Env,
-    deps: Unknown<'_>,
-    ports: Unknown<'_>,
-) -> Result<sys::napi_value> {
-    let deps = L::new(&env, deps);
+pub fn task_distill_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let ports = L::new(&env, ports);
+    let api = defaulted_methods(
+        ports,
+        &[
+            ("cleanMemoryCandidate", 1, 1, |_, a| clean(a[0])),
+            ("similar", 2, 2, |p, a| {
+                let left = trimmed(a[0])?;
+                let right = trimmed(a[1])?;
+                flag(p, memory_distill::similar(&units(left)?, &units(right)?))
+            }),
+            ("mergeAutoSection", 2, 3, merge),
+            ("createTaskMemoryDistiller", 1, 1, |p, a| {
+                create_distiller(a[0], p)
+            }),
+        ],
+    )?;
+    api.set(c"AUTO_SECTION", text(ports, memory_distill::SECTION)?)?;
+    api.set(
+        c"DEFAULT_MAX_AUTO_LINES",
+        num(ports, DEFAULT_MAX_AUTO_LINES)?,
+    )?;
+    Ok(api.raw())
+}
+
+fn create_distiller<'a>(deps: L<'a>, ports: L<'a>) -> Result<L<'a>> {
     let max = deps.get(c"maxAutoLines")?;
     let max = if call(deps.global()?.get(c"Number")?, c"isInteger", &[max])?.is_true()?
         && deps.get(c"maxAutoLines")?.positive()?
     {
         deps.get(c"maxAutoLines")?
     } else {
-        num(deps, 24.)?
+        num(deps, DEFAULT_MAX_AUTO_LINES)?
     };
     let path = deps.get(c"path")?;
     let path = if path.truthy()? {
@@ -91,7 +106,7 @@ pub fn create_task_memory_distiller(
             ("logger", logger),
         ],
     )?;
-    Ok(fields(deps, &[("record", task_memory_record(p)?)])?.raw())
+    fields(deps, &[("record", task_memory_record(p)?)])
 }
 
 /// Run the host's task-directory lookup against its current memory view. Only

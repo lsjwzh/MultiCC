@@ -1,5 +1,79 @@
 use super::*;
 
+pub(super) fn default_run<'a>(exec_file: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
+    let options = args[2];
+    let timeout = options.get(c"timeoutMs")?;
+    let cwd = options.get(c"cwd")?;
+    let environment = options.get(c"env")?;
+    let state = fields(
+        exec_file,
+        &[
+            ("execFile", exec_file),
+            ("file", args[0]),
+            ("args", args[1]),
+            (
+                "options",
+                fields(
+                    exec_file,
+                    &[
+                        ("cwd", cwd),
+                        ("env", environment),
+                        ("timeout", timeout),
+                        ("killSignal", text(exec_file, "SIGKILL")?),
+                        ("maxBuffer", num(exec_file, 1_048_576.)?),
+                        ("windowsHide", flag(exec_file, true)?),
+                    ],
+                )?,
+            ),
+        ],
+    )?;
+    let executor = function(state, "runCli", 1, 1, |state, a| {
+        let finished = function(a[0], "onCliExit", 3, 3, |resolve, a| {
+            let error = a[0];
+            let code = if !error.truthy()? {
+                num(resolve, 0.)?
+            } else if call(
+                resolve.global()?.get(c"Number")?,
+                c"isInteger",
+                &[error.get(c"code")?],
+            )?
+            .truthy()?
+            {
+                error.get(c"code")?
+            } else {
+                num(resolve, 1.)?
+            };
+            let stdout = string(fallback(a[1], "".into())?)?;
+            let stderr = string(fallback(a[2], "".into())?)?;
+            let timed_out = flag(resolve, error.optional(c"killed")?.truthy()?)?;
+            let message = error.optional(c"message")?;
+            let message = if message.nullish()? {
+                null(resolve)?
+            } else {
+                message
+            };
+            resolve.call_plain(&[fields(
+                resolve,
+                &[
+                    ("code", code),
+                    ("stdout", stdout),
+                    ("stderr", stderr),
+                    ("timedOut", timed_out),
+                    ("error", message),
+                ],
+            )?])
+        })?;
+        state.get(c"execFile")?.call_plain(&[
+            state.get(c"file")?,
+            state.get(c"args")?,
+            state.get(c"options")?,
+            finished,
+        ])?;
+        undef(state)
+    })?;
+    state.global()?.get(c"Promise")?.construct(&[executor])
+}
+
 fn file(p: L<'_>) -> Result<L<'_>> {
     let raw = async_result(p, || {
         p.get(c"readFile")?

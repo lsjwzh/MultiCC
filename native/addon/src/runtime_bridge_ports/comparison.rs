@@ -91,7 +91,7 @@ pub(super) fn compare<'a>(left: L<'a>, right: L<'a>) -> Result<Option<Ordering>>
     }
     Ok(left.number()?.partial_cmp(&right.number()?))
 }
-pub(super) fn ge<'a>(l: L<'a>, r: L<'a>) -> Result<bool> {
+pub(crate) fn ge<'a>(l: L<'a>, r: L<'a>) -> Result<bool> {
     Ok(matches!(
         compare(l, r)?,
         Some(Ordering::Greater | Ordering::Equal)
@@ -100,6 +100,6 @@ pub(super) fn ge<'a>(l: L<'a>, r: L<'a>) -> Result<bool> {
 pub(super) fn gt<'a>(l: L<'a>, r: L<'a>) -> Result<bool> {
     Ok(compare(l, r)? == Some(Ordering::Greater))
 }
-pub(super) fn lt<'a>(l: L<'a>, r: L<'a>) -> Result<bool> {
+pub(crate) fn lt<'a>(l: L<'a>, r: L<'a>) -> Result<bool> {
     Ok(compare(l, r)? == Some(Ordering::Less))
 }

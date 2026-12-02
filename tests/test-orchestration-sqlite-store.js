@@ -20,6 +20,25 @@ const { createSessionWorkScheduler } = require('../src/native/binding').sessionW
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+test('SQLite error constructors preserve Error inheritance and live metadata', () => {
+  const cause = { source: 'application' };
+  const base = new OrchestrationSqliteError('failure', { cause, code: 'CUSTOM' });
+  assert.ok(base instanceof Error);
+  assert.deepEqual(Object.keys(base), ['name', 'code', 'cause']);
+  assert.equal(base.cause, cause);
+  assert.equal(base.code, 'CUSTOM');
+
+  class Retry extends OrchestrationSqliteConflictError {}
+  const file = { toString: () => 'foo\ud800' };
+  const error = new Retry(file, 4, 5);
+  assert.ok(error instanceof Retry && error instanceof OrchestrationSqliteError && error instanceof Error);
+  assert.equal(Object.getPrototypeOf(OrchestrationSqliteConflictError), OrchestrationSqliteError);
+  assert.equal(error.file, file);
+  assert.equal(error.code, 'ORCHESTRATION_SQLITE_CONFLICT');
+  assert.equal(error.retryable, true);
+  assert.equal(error.message, 'orchestration SQLite revision changed concurrently in foo\ud800 (expected 4, found 5)');
+});
+
 function tempPaths(t, name = 'orchestration') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-orchestration-sqlite-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -364,6 +364,14 @@ fn create<'a>(host: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
 #[napi]
 pub fn codex_image_bridge_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
+    let error = crate::host_bridge_ports::errors::class(
+        p,
+        c"ImageBridgeError",
+        1.,
+        c"Error",
+        Some(image_bridge_error),
+    )?;
+    p.set(c"ImageBridgeError", error)?;
     let api = defaulted_methods(
         p,
         &[
@@ -377,6 +385,20 @@ pub fn codex_image_bridge_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi
         ],
     )?;
     api.set(c"DEFAULT_TIMEOUT_MS", num(p, 240000.)?)?;
-    api.set(c"ImageBridgeError", p.get(c"ImageBridgeError")?)?;
+    api.set(c"ImageBridgeError", error)?;
     Ok(api.raw())
+}
+
+unsafe extern "C" fn image_bridge_error(
+    env: sys::napi_env,
+    info: sys::napi_callback_info,
+) -> sys::napi_value {
+    use crate::host_bridge_ports::{errors, run_error_ctor_with_target};
+    run_error_ctor_with_target::<2>(env, info, |p, a, target| {
+        let message = with_default(a[1], text(p, "image generation is unavailable")?)?;
+        let error = errors::reflect_construct(p.global()?.get(c"Error")?, target, &[message])?;
+        error.assign(c"name", text(p, "ImageBridgeError")?)?;
+        error.assign(c"code", a[0])?;
+        Ok(error)
+    })
 }
