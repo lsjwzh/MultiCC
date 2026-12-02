@@ -30,11 +30,14 @@ fn cache_lock() -> &'static Mutex<BTreeMap<String, CachedVerdict>> {
     EVAL_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn cache_key(session_id: Option<&str>, text: &str) -> String {
+fn cache_key(root: &Path, session_id: Option<&str>, text: &str, health_fp: &str) -> String {
+    let root_hash =
+        auto_provider_routing::text_hash(Some(&Value::String(root.to_string_lossy().into_owned())));
     let hash = auto_provider_routing::text_hash(Some(&Value::String(text.to_string())));
+    let health_sig = auto_provider_routing::text_hash(Some(&Value::String(health_fp.to_string())));
     match session_id.filter(|s| !s.is_empty()) {
-        Some(sid) => format!("{sid}:{hash}"),
-        None => format!("_preview_:{hash}"),
+        Some(sid) => format!("{root_hash}:{sid}:{hash}:{health_sig}"),
+        None => format!("{root_hash}:_preview_:{hash}:{health_sig}"),
     }
 }
 
@@ -102,7 +105,8 @@ pub async fn evaluate_for_smart(
     }
 
     let now_ms = auth_runtime::now_ms();
-    let key = cache_key(session_id, &input.text);
+    let health_fp = multicc_core::route_health::health_fingerprint(Some(root), now_ms);
+    let key = cache_key(root, session_id, &input.text, &health_fp);
     if let Some(hit) = get_cached(&key, now_ms) {
         return Some(hit);
     }

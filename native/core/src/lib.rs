@@ -127,6 +127,7 @@ pub mod restart_probe;
 pub mod restart_process;
 pub mod restart_supervisor;
 pub mod retry_policy;
+pub mod route_health;
 pub mod route_options;
 pub mod run_config_presets;
 pub mod sakura_launcher;

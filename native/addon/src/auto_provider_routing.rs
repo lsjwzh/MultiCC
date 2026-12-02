@@ -90,6 +90,16 @@ pub fn smart_routing_build_aux_prompt(env: Env, request: Unknown<'_>) -> Result<
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize,
         external_verdict: None,
+        route_health_notes: request
+            .get("routeHealthNotes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     let short_circuit = multicc_core::smart_routing::should_short_circuit_aux(&input);
     let (system_prompt, prompt) = if short_circuit {

@@ -414,14 +414,20 @@ pub async fn handle(
     } else {
         None
     };
-    answer(ctx, route, body, host).await
+    answer(app, ctx, route, body, host).await
 }
 
 fn status_of(value: &Value) -> Value {
     status_value(Some(value), "unavailable")
 }
 
-async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Response<Body> {
+async fn answer(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    route: Route,
+    body: &Value,
+    host: u16,
+) -> Response<Body> {
     match route {
         Route::Options => {
             let allow = allow_for(&ctx.path).unwrap_or_default();
@@ -605,7 +611,7 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Resp
                     missing,
                 } => (result, bar, missing),
             };
-            commit_bar(ctx, host, &input, result, bar, !missing).await
+            commit_bar(app, ctx, host, &input, result, bar, !missing).await
         }
     }
 }
@@ -944,6 +950,7 @@ async fn refresh_bar(
 
 /// `cache.record` then `cache.get`, in the retired order.
 async fn commit_bar(
+    app: &Arc<App>,
     ctx: &RequestCtx,
     host: u16,
     input: &BarInput,
@@ -971,6 +978,29 @@ async fn commit_bar(
         Err(response) => return response,
     };
     let cached = value.get("cached").cloned().unwrap_or(Value::Null);
+    // 额度条刷新完成后同步更新线路健康上下文（充值或窗口重置后立即解冻）
+    if cached.is_object() {
+        let cli_owned = cached["appType"]
+            .as_str()
+            .unwrap_or(&input.kind)
+            .to_string();
+        let pid_owned = cached["providerId"].as_str().unwrap_or("").to_string();
+        if !pid_owned.is_empty() {
+            let root_owned = app.data_root.clone();
+            let entry_owned = cached.clone();
+            let now = multicc_core::auth_runtime::now_ms();
+            let _ = tokio::task::spawn_blocking(move || {
+                multicc_core::route_health::sync_limit_entry(
+                    Some(&root_owned),
+                    &cli_owned,
+                    &pid_owned,
+                    &entry_owned,
+                    now,
+                );
+            })
+            .await;
+        }
+    }
     let status = status_of(&result);
     express::json(
         ctx,

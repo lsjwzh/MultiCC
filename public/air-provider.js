@@ -1001,7 +1001,16 @@
     previewOut.id = 'air-global-auto-preview-out';
     previewRow.append(previewInput, previewBtn, previewOut);
 
-    body.append(enableRow, grid, flags, actions, previewRow);
+    const healthBar = make('div', null, 'air-global-auto-actions');
+    healthBar.id = 'air-global-auto-health-bar';
+    healthBar.hidden = true;
+    const healthText = make('span', '', 'air-global-auto-meta');
+    healthText.id = 'air-global-auto-health-text';
+    const healthClearBtn = button('清除异常冷却', clearRouteHealth);
+    healthClearBtn.id = 'air-global-auto-health-clear';
+    healthBar.append(healthText, healthClearBtn);
+
+    body.append(enableRow, grid, flags, actions, healthBar, previewRow);
     section.append(head, body);
     return section;
   }
@@ -1061,6 +1070,44 @@
       presetSel.value = cfg.presetId || '';
     }
     paintIntelligenceMeta(payload.intelligenceCatalog, payload.effectiveCandidates, payload.taskEvalRules, payload.auxStatus);
+    paintRouteHealth(payload.routeHealth);
+  }
+
+  function paintRouteHealth(health) {
+    const bar = el('air-global-auto-health-bar');
+    const text = el('air-global-auto-health-text');
+    const clearBtn = el('air-global-auto-health-clear');
+    if (!bar || !text) return;
+    const active = Array.isArray(health?.active) ? health.active : [];
+    const recovered = Array.isArray(health?.recentlyRecovered) ? health.recentlyRecovered : [];
+    if (!active.length && !recovered.length) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const parts = [];
+    if (active.length) {
+      parts.push(`当前 ${active.length} 条线路短暂避让：${active.slice(0, 3).map(item => item.contextNote || `${item.providerName || item.providerId} ${item.faultLabel}`).join('；')}`);
+    }
+    if (recovered.length) {
+      parts.push(`近期已自动恢复：${recovered.slice(0, 2).map(item => item.contextNote || `${item.providerName || item.providerId} 已恢复`).join('；')}`);
+    }
+    text.textContent = parts.join(' · ');
+    if (clearBtn) clearBtn.hidden = active.length === 0;
+  }
+
+  async function clearRouteHealth() {
+    const btn = el('air-global-auto-health-clear');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await context.api('/api/route-health/clear', {}, 'POST');
+      paintRouteHealth(res);
+      context.notice('已清除线路异常冷却状态');
+    } catch (error) {
+      context.notice(error.message || '清除失败');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function readGlobalAutoForm() {
@@ -1161,6 +1208,7 @@
         }
         out.textContent = `${prefix}${res.reasonSummary || '试算完成'}`;
       }
+      if (res.routeHealth) paintRouteHealth(res.routeHealth);
     } catch (error) {
       if (out) out.textContent = `试算失败：${error.message}`;
     } finally {

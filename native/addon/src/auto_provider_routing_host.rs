@@ -107,11 +107,18 @@ fn prepare_aux<'a>(
     message: L<'a>,
     config: L<'a>,
     inflight: L<'a>,
+    health_notes: L<'a>,
 ) -> Result<L<'a>> {
     let built = parse(native(
         s.get(c"api")?,
         c"smartRoutingBuildAuxPrompt",
-        &[fields(s, &[("text", message)])?],
+        &[fields(
+            s,
+            &[
+                ("text", message),
+                ("routeHealthNotes", nullable(health_notes)?),
+            ],
+        )?],
     )?)?;
     if built.get(c"shortCircuit")?.truthy()? {
         return null(s);
@@ -342,7 +349,15 @@ fn prepare<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         let has_gateway = config.get(c"gateway")?.truthy()? || config.get(c"endpoint")?.truthy()?;
         let use_jev = eval_val.is_string("jev")? || (eval_val.nullish()? && has_gateway);
         if !use_jev {
-            return prepare_aux(s, sid, hash, message, config, inflight);
+            return prepare_aux(
+                s,
+                sid,
+                hash,
+                message,
+                config,
+                inflight,
+                o.optional(c"routeHealthNotes")?,
+            );
         }
     }
     let mut tiers = config.get(c"tiers")?;

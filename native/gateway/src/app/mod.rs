@@ -172,6 +172,10 @@ pub enum Route {
     GlobalAutoProviderOptions,
     GlobalAutoProviderPreviewPost,
     GlobalAutoProviderPreviewOptions,
+    RouteHealthGet,
+    RouteHealthOptions,
+    RouteHealthClearPost,
+    RouteHealthClearOptions,
     DownloadTicket,
     DownloadTicketOptions,
     Download,
@@ -673,6 +677,10 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
         ("global-auto-provider/preview", "OPTIONS") => {
             Some(Route::GlobalAutoProviderPreviewOptions)
         }
+        ("route-health", "GET" | "HEAD") => Some(Route::RouteHealthGet),
+        ("route-health", "OPTIONS") => Some(Route::RouteHealthOptions),
+        ("route-health/clear", "POST") => Some(Route::RouteHealthClearPost),
+        ("route-health/clear", "OPTIONS") => Some(Route::RouteHealthClearOptions),
         ("auth/download-ticket", "POST") => Some(Route::DownloadTicket),
         ("auth/download-ticket", "OPTIONS") => Some(Route::DownloadTicketOptions),
         ("download", "GET" | "HEAD") => Some(Route::Download),
@@ -1406,6 +1414,8 @@ pub async fn handle(
         Route::IntelligenceCatalogOverridesOptions => return options(&ctx, "PUT"),
         Route::GlobalAutoProviderOptions => return options(&ctx, "GET,HEAD,PUT"),
         Route::GlobalAutoProviderPreviewOptions => return options(&ctx, "POST"),
+        Route::RouteHealthOptions => return options(&ctx, "GET,HEAD"),
+        Route::RouteHealthClearOptions => return options(&ctx, "POST"),
         Route::PresetsMergeOptions | Route::DownloadTicketOptions => return options(&ctx, "POST"),
         Route::SubagentDefaultsOptions => return options(&ctx, "GET,HEAD"),
         Route::SubagentDefaultsSyncOptions => return options(&ctx, "POST"),
@@ -1572,6 +1582,44 @@ pub async fn handle(
             let (status, payload) =
                 global_auto_provider::preview_async(&app.data_root, &app.home_dir, &body).await;
             return express::json(&ctx, status, &payload, &[]);
+        }
+        Route::RouteHealthGet => {
+            let root = app.data_root.clone();
+            let snap = tokio::task::spawn_blocking(move || {
+                let now = multicc_core::auth_runtime::now_ms();
+                let mut payload = multicc_core::route_health::status_snapshot(Some(&root), now);
+                payload["ok"] = serde_json::json!(true);
+                payload
+            })
+            .await
+            .unwrap_or_else(|_| serde_json::json!({"ok": false}));
+            return express::json(&ctx, 200, &snap, &[]);
+        }
+        Route::RouteHealthClearPost => {
+            let root = app.data_root.clone();
+            let cli = body
+                .get("cli")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let provider_id = body
+                .get("providerId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let snap = tokio::task::spawn_blocking(move || {
+                let cleared = multicc_core::route_health::clear(
+                    Some(&root),
+                    cli.as_deref(),
+                    provider_id.as_deref(),
+                );
+                let now = multicc_core::auth_runtime::now_ms();
+                let mut payload = multicc_core::route_health::status_snapshot(Some(&root), now);
+                payload["ok"] = serde_json::json!(true);
+                payload["cleared"] = serde_json::json!(cleared);
+                payload
+            })
+            .await
+            .unwrap_or_else(|_| serde_json::json!({"ok": false}));
+            return express::json(&ctx, 200, &snap, &[]);
         }
         _ => {}
     }

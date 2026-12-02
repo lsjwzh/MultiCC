@@ -280,6 +280,11 @@ fn runtime<'a>(h: L<'a>, options: L<'a>) -> Result<L<'a>> {
                         if !needed.truthy()? {
                             return null(f);
                         }
+                        let raw_notes =
+                            call(f.get(c"state")?, c"healthContextNotes", &[clock(f)?])?;
+                        let notes = json_call(raw_notes, c"parse", raw_notes)?;
+                        let enriched = copy(a[0], &[("routeHealthNotes", notes)])?;
+                        return f.get(c"prepareWithSnapshot")?.call_plain(&[enriched]);
                     }
                 }
                 f.get(c"prepareWithSnapshot")?.call_plain(&[a[0]])

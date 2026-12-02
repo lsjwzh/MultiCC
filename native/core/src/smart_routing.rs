@@ -7,6 +7,7 @@
 //! 3. 模型 + 推理强度联合打分（额度吃紧优先降强度/切宽裕账号，再降模型，带粘性防抖与跨 CLI 切换惩罚）。
 use crate::{
     auto_provider_policy, cli_capability, intelligence_catalog,
+    route_health::RouteHealthSignal,
     task_eval_rules::{self, PhraseSet},
 };
 use serde::{Deserialize, Serialize};
@@ -133,6 +134,9 @@ pub struct TaskEvalInput {
     pub turn_count: usize,
     #[serde(default)]
     pub external_verdict: Option<ExternalVerdict>,
+    /// 近期 CLI/Provider 异常分析与额度刷新恢复摘要，供 Aux 判定构建上下文使用。
+    #[serde(default)]
+    pub route_health_notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -266,11 +270,25 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
         meta_parts.push("previousFailed=true".to_string());
     }
 
-    let user_prompt = if meta_parts.is_empty() {
-        format!("用户消息：\n{clipped}")
-    } else {
-        format!("元信息：{}\n用户消息：\n{clipped}", meta_parts.join(", "))
-    };
+    let mut sections: Vec<String> = Vec::new();
+    if !meta_parts.is_empty() {
+        sections.push(format!("元信息：{}", meta_parts.join(", ")));
+    }
+    if !input.route_health_notes.is_empty() {
+        let joined = input
+            .route_health_notes
+            .iter()
+            .take(5)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("；");
+        if !joined.is_empty() {
+            sections.push(format!("当前线路运行/异常参考：{joined}"));
+        }
+    }
+    sections.push(format!("用户消息：\n{clipped}"));
+    let user_prompt = sections.join("\n");
     (system_prompt, user_prompt)
 }
 
@@ -1164,6 +1182,9 @@ pub struct SmartCandidateInput {
     pub in_flight_turns: usize,
     #[serde(default)]
     pub claude_workflow: Option<bool>,
+    /// 该候选线路的动态异常健康信号（由 `route_health` 结合最新额度刷新计算）。
+    #[serde(default)]
+    pub route_health: Option<RouteHealthSignal>,
 }
 
 fn default_true() -> bool {
@@ -1232,6 +1253,10 @@ pub struct SmartPick {
     pub remaining_percent: Option<f64>,
     pub matched_model_key: Option<String>,
     pub match_kind: String,
+    #[serde(default)]
+    pub health_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1251,6 +1276,8 @@ pub struct SmartSelectResult {
     pub alternatives: Vec<SmartPick>,
     pub skipped: Vec<SkippedCandidate>,
     pub reason_summary: String,
+    #[serde(default)]
+    pub health_notes: Vec<String>,
 }
 
 fn candidate_models(c: &SmartCandidateInput) -> Vec<Option<String>> {
@@ -1563,15 +1590,25 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     utility -= total_cost_factor * 0.8;
                 }
 
-                // 3) 粘性防抖 & 跨 CLI 切换成本
+                // 3) 粘性防抖、线路动态异常软降权 & 跨 CLI 切换成本
+                let rhealth = c
+                    .route_health
+                    .clone()
+                    .unwrap_or_else(RouteHealthSignal::healthy);
                 let is_sticky_provider = req.sticky
                     && req.sticky_provider_id.as_deref() == Some(c.provider_id.as_str())
                     && req
                         .sticky_cli
                         .as_deref()
                         .is_none_or(|sc| sc == c.cli.as_str());
-                if is_sticky_provider && health.pressure < 0.72 {
+                // 若线路正处于异常冷却期，取消粘性加分并施加动态软降权（绝不永久判死刑）
+                if is_sticky_provider && health.pressure < 0.72 && rhealth.state != "cooling_down" {
                     utility += req.sticky_hysteresis;
+                }
+                if rhealth.penalty > 0.0 {
+                    utility -= rhealth.penalty;
+                } else if rhealth.recovered_by_refresh {
+                    utility += 1.0;
                 }
                 if c.cli != req.home_cli {
                     utility -= req.cross_cli_penalty;
@@ -1600,6 +1637,8 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                         remaining_percent: health.effective_remaining_pct.map(|v| v.round()),
                         matched_model_key: resolved.matched_key.clone(),
                         match_kind: resolved.match_kind.to_string(),
+                        health_state: rhealth.state,
+                        health_note: rhealth.context_note,
                     },
                     c.priority,
                 ));
@@ -1618,6 +1657,19 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
     let chosen = scored.first().map(|(p, _)| p.clone());
     let alternatives: Vec<SmartPick> = scored.into_iter().skip(1).take(4).map(|(p, _)| p).collect();
 
+    let mut health_notes: Vec<String> = Vec::new();
+    for c in &req.candidates {
+        if let Some(note) = c
+            .route_health
+            .as_ref()
+            .and_then(|h| h.context_note.as_ref())
+        {
+            if !health_notes.contains(note) {
+                health_notes.push(note.clone());
+            }
+        }
+    }
+
     let reason_summary = match &chosen {
         Some(pick) => {
             let model_label = pick.model.as_deref().unwrap_or("默认模型");
@@ -1630,8 +1682,21 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                 Some(rem) => format!(" · 额度余量 {rem:.0}%"),
                 None => String::new(),
             };
+            let health_part = if !health_notes.is_empty() {
+                format!(
+                    "；状态参考：{}",
+                    health_notes
+                        .iter()
+                        .take(2)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("；")
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "{}任务（需≥{:.0}分）→ {} / {}{}（智能 {:.0} 分{}）",
+                "{}任务（需≥{:.0}分）→ {} / {}{}（智能 {:.0} 分{}）{}",
                 demand.tier.zh_label(),
                 demand.required_score,
                 pick.provider_name,
@@ -1639,6 +1704,7 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                 effort_part,
                 pick.effective_intelligence,
                 quota_part,
+                health_part,
             )
         }
         None => "当前候选池中没有可用的线路（全部已耗尽、冷却或受限）".to_string(),
@@ -1650,6 +1716,7 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
         alternatives,
         skipped,
         reason_summary,
+        health_notes,
     }
 }
 
@@ -1728,6 +1795,7 @@ mod tests {
             guard_blocked_reason: None,
             in_flight_turns: 0,
             claude_workflow: None,
+            route_health: None,
         }
     }
 
@@ -1993,5 +2061,78 @@ mod tests {
             text: "帮我看看这段代码为什么慢".to_string(),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn route_health_soft_penalizes_409_without_permanent_ban_and_injects_aux_context() {
+        use crate::route_health::{FaultReport, RouteHealthLedger};
+
+        let mut ledger = RouteHealthLedger::default();
+        let t0 = 1_760_000_000_000.0;
+
+        // 智谱返回 409 负载冲突
+        ledger.record_failure(
+            &FaultReport {
+                cli: "claude".to_string(),
+                provider_id: "zhipu".to_string(),
+                provider_name: Some("智谱 GLM".to_string()),
+                model: Some("glm-5".to_string()),
+                http_status: Some(409),
+                message: Some("409 Conflict: high concurrency".to_string()),
+                ..Default::default()
+            },
+            t0,
+        );
+
+        let mut c_zhipu = mk_candidate(0, "claude", "zhipu", "claude-sonnet-4-6", Some(10.0), None);
+        c_zhipu.provider_name = "智谱 GLM".to_string();
+        c_zhipu.route_health = Some(ledger.evaluate_route(
+            "claude",
+            "zhipu",
+            Some("claude-sonnet-4-6"),
+            t0 + 20_000.0,
+        ));
+
+        let mut c_backup =
+            mk_candidate(1, "claude", "backup", "claude-sonnet-4-6", Some(15.0), None);
+        c_backup.provider_name = "备用线路".to_string();
+        c_backup.route_health = Some(ledger.evaluate_route(
+            "claude",
+            "backup",
+            Some("claude-sonnet-4-6"),
+            t0 + 20_000.0,
+        ));
+
+        // 1. 冷却期内自动避让智谱，选健康备选线路，并在摘要中说明避让原因
+        let mut req = base_req(
+            "帮我写一个 Rust HTTP 客户端工具函数",
+            vec![c_zhipu.clone(), c_backup.clone()],
+        );
+        req.sticky_provider_id = Some("zhipu".to_string());
+        let picked = select_best(&req);
+        assert_eq!(picked.chosen.as_ref().unwrap().provider_id, "backup");
+        assert!(picked.reason_summary.contains("智谱 GLM"));
+
+        // 2. Aux 上下文构建必须携带当前线路异常参考
+        let (_, aux_user_prompt) = build_aux_eval_prompt(&TaskEvalInput {
+            text: "帮我写一个 Rust HTTP 客户端工具函数".to_string(),
+            route_health_notes: picked.health_notes.clone(),
+            ..Default::default()
+        });
+        assert!(aux_user_prompt.contains("当前线路运行/异常参考"));
+        assert!(aux_user_prompt.contains("智谱 GLM"));
+
+        // 3. 绝不永久判死刑：即便只有智谱在冷却，全池无其他线路时仍可选中兜底；冷却过后恢复优先
+        let only_zhipu = select_best(&base_req("帮我写一个工具函数", vec![c_zhipu.clone()]));
+        assert_eq!(only_zhipu.chosen.as_ref().unwrap().provider_id, "zhipu");
+
+        c_zhipu.route_health = Some(ledger.evaluate_route(
+            "claude",
+            "zhipu",
+            Some("claude-sonnet-4-6"),
+            t0 + 10.0 * 60_000.0,
+        ));
+        let recovered = select_best(&base_req("帮我写一个工具函数", vec![c_zhipu, c_backup]));
+        assert_eq!(recovered.chosen.as_ref().unwrap().provider_id, "zhipu");
     }
 }

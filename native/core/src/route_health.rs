@@ -1,0 +1,1200 @@
+//! CLI 与 Provider 异常归因分析、自适应冷却/软降权与额度刷新自愈账本。
+//!
+//! 设计原则：
+//! 1. **先分析再决策**：区分 409/429/529 负载并发冲突（如智谱高峰 409）、上游瞬时波动、
+//!    额度/余额不足、凭据异常、CLI 运行时异常与请求侧错误（请求侧错误不惩罚线路）；
+//! 2. **绝不永久判死刑**：所有异常均采用带上限的短/中冷却与线性衰减软降权，冷却过后自动进入
+//!    半开探测态，全池波动时仍可择优回退，成功一次立即满血清零；
+//! 3. **额度刷新同步更新上下文**：结合 `provider-limit-cache` 的 `fetchedAt`/`updatedAt`/`resetMs`
+//!    与最新余额/窗口状态做时间因果对齐，用户充值、窗口重置或刷新健康后立刻解除旧异常降权；
+//! 4. **反馈给下一次智能判定**：既向 Rust 打分器输出软降权信号，也向 Aux 语义评估器提供精简
+//!    健康上下文摘要与状态指纹，确保异常或恢复后不会命中过期缓存。
+use crate::provider_store;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{LazyLock, RwLock};
+
+const HEALTH_FILE: &str = "route-health.json";
+const MAX_RECORDS: usize = 128;
+const RECORD_RETAIN_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+const REFRESH_NOTE_WINDOW_MS: f64 = 30.0 * 60.0 * 1000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultKind {
+    /// 上游 409 并发冲突、429 限流、529 过载或繁忙排队（如智谱高峰 409）
+    LoadConflict,
+    /// 上游 5xx、网关超时、网络连接波动
+    TransientUpstream,
+    /// 402、余额不足或订阅窗口耗尽（充值或窗口重置即可恢复）
+    QuotaExhausted,
+    /// 401/403 凭据失效或权限异常（重新登录、换 Key 或刷新健康可恢复）
+    AuthError,
+    /// CLI 本地进程启动失败、崩溃或环境不可用（按 CLI 维度隔离）
+    CliRuntimeError,
+    /// 404 或明确提示模型不支持（仅按具体模型隔离，不波及同线路其他模型）
+    ModelUnsupported,
+    /// 用户取消、上下文超长、工具协议错误等请求侧原因（不惩罚线路）
+    RequestSide,
+}
+
+impl FaultKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FaultKind::LoadConflict => "load_conflict",
+            FaultKind::TransientUpstream => "transient_upstream",
+            FaultKind::QuotaExhausted => "quota_exhausted",
+            FaultKind::AuthError => "auth_error",
+            FaultKind::CliRuntimeError => "cli_runtime_error",
+            FaultKind::ModelUnsupported => "model_unsupported",
+            FaultKind::RequestSide => "request_side",
+        }
+    }
+
+    pub fn zh_label(self) -> &'static str {
+        match self {
+            FaultKind::LoadConflict => "负载/并发冲突",
+            FaultKind::TransientUpstream => "上游瞬时波动",
+            FaultKind::QuotaExhausted => "额度/余额不足",
+            FaultKind::AuthError => "凭据/权限异常",
+            FaultKind::CliRuntimeError => "CLI 运行环境异常",
+            FaultKind::ModelUnsupported => "模型暂不支持",
+            FaultKind::RequestSide => "请求侧原因",
+        }
+    }
+
+    /// 返回 `(基础冷却ms, 退避倍率, 冷却上限ms, 冷却期降权分, 半开探测时长ms, 半开初始降权分)`。
+    pub fn recovery_curve(self) -> (f64, f64, f64, f64, f64, f64) {
+        match self {
+            FaultKind::LoadConflict => (90_000.0, 1.8, 10.0 * 60_000.0, 28.0, 5.0 * 60_000.0, 10.0),
+            FaultKind::TransientUpstream => {
+                (60_000.0, 1.8, 8.0 * 60_000.0, 24.0, 4.0 * 60_000.0, 8.0)
+            }
+            FaultKind::QuotaExhausted => (
+                15.0 * 60_000.0,
+                1.6,
+                60.0 * 60_000.0,
+                42.0,
+                10.0 * 60_000.0,
+                12.0,
+            ),
+            FaultKind::AuthError => (
+                20.0 * 60_000.0,
+                1.5,
+                60.0 * 60_000.0,
+                45.0,
+                10.0 * 60_000.0,
+                12.0,
+            ),
+            FaultKind::CliRuntimeError => (
+                3.0 * 60_000.0,
+                1.8,
+                15.0 * 60_000.0,
+                35.0,
+                5.0 * 60_000.0,
+                10.0,
+            ),
+            FaultKind::ModelUnsupported => (
+                15.0 * 60_000.0,
+                1.5,
+                45.0 * 60_000.0,
+                40.0,
+                5.0 * 60_000.0,
+                10.0,
+            ),
+            FaultKind::RequestSide => (0.0, 1.0, 0.0, 0.0, 0.0, 0.0),
+        }
+    }
+
+    pub fn recovers_on_quota_refresh(self) -> bool {
+        matches!(
+            self,
+            FaultKind::QuotaExhausted
+                | FaultKind::AuthError
+                | FaultKind::LoadConflict
+                | FaultKind::TransientUpstream
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaultReport {
+    pub cli: String,
+    pub provider_id: String,
+    #[serde(default)]
+    pub provider_name: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub retry_after_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaultAnalysis {
+    pub kind: FaultKind,
+    pub scope: String, // "provider" | "cli" | "model" | "none"
+    pub summary: String,
+    pub penalize: bool,
+}
+
+/// 根据状态码、错误分类、错误码与文本精准归因异常，特别识别 409 负载冲突与可恢复异常。
+pub fn analyze_fault(report: &FaultReport) -> FaultAnalysis {
+    let cat = report
+        .category
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let code = report
+        .code
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let msg = report
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let status = report.http_status;
+
+    // 1. 明确非 Provider/CLI 自身问题（取消/上下文超限/工具协议错）→ 不惩罚线路
+    if matches!(
+        cat.as_str(),
+        "cancel_shutdown" | "context_token_limit" | "tool_protocol"
+    ) || code.contains("cancel")
+        || code.contains("abort")
+        || msg.contains("context length exceeded")
+        || msg.contains("maximum context length")
+    {
+        return FaultAnalysis {
+            kind: FaultKind::RequestSide,
+            scope: "none".to_string(),
+            summary: "请求侧原因（取消/上下文超限/协议格式），不计入线路故障".to_string(),
+            penalize: false,
+        };
+    }
+
+    // 2. CLI 运行时 / 启动异常（仅隔离该 CLI 车道，不影响同 Provider 其它 CLI）
+    if cat == "adapter_configuration"
+        || code.contains("cli_")
+        || code.contains("spawn")
+        || code.contains("enoent")
+        || msg.contains("cli unavailable")
+        || msg.contains("failed to spawn")
+        || msg.contains("command not found")
+    {
+        return FaultAnalysis {
+            kind: FaultKind::CliRuntimeError,
+            scope: "cli".to_string(),
+            summary: format!("{} CLI 进程/环境异常，短暂避让后自动复测", report.cli),
+            penalize: true,
+        };
+    }
+
+    // 3. 额度/余额耗尽（402 / billing_quota / 余额不足），充值或窗口重置即可恢复
+    let quota_hint = status == Some(402)
+        || cat == "billing_quota"
+        || msg.contains("insufficient")
+        || msg.contains("balance")
+        || msg.contains("quota")
+        || msg.contains("credit")
+        || msg.contains("余额不足")
+        || msg.contains("额度")
+        || msg.contains("欠费")
+        || msg.contains("1113"); // 智谱余额不足常见错误码 1113
+    if quota_hint {
+        return FaultAnalysis {
+            kind: FaultKind::QuotaExhausted,
+            scope: "provider".to_string(),
+            summary: "额度或余额不足，已降权避让（充值、窗口重置或刷新额度后将自动恢复）"
+                .to_string(),
+            penalize: true,
+        };
+    }
+
+    // 4. 负载/并发冲突（重点：智谱/中转站 409 冲突、429 限流、529 过载、高并发繁忙）
+    let load_hint = matches!(status, Some(409 | 429 | 529))
+        || cat == "rate_limit"
+        || code.contains("409")
+        || code.contains("429")
+        || code.contains("overload")
+        || code.contains("busy")
+        || code.contains("conflict")
+        || code.contains("1302") // 智谱并发超限
+        || code.contains("1303")
+        || code.contains("1305")
+        || msg.contains("409")
+        || msg.contains("conflict")
+        || msg.contains("overloaded")
+        || msg.contains("rate limit")
+        || msg.contains("too many requests")
+        || msg.contains("concurrency")
+        || msg.contains("server is busy")
+        || msg.contains("负载")
+        || msg.contains("并发")
+        || msg.contains("繁忙")
+        || msg.contains("拥挤")
+        || msg.contains("限流");
+    if load_hint {
+        let label = match status {
+            Some(409) => "409 负载/并发冲突",
+            Some(429) => "429 限流/并发高峰",
+            Some(529) => "529 服务过载",
+            _ => "上游负载拥挤/限流",
+        };
+        return FaultAnalysis {
+            kind: FaultKind::LoadConflict,
+            scope: "provider".to_string(),
+            summary: format!("{label}（短暂拥挤，冷却片刻后会自动探测恢复）"),
+            penalize: true,
+        };
+    }
+
+    // 5. 凭据/权限异常（401 / 403）
+    if matches!(status, Some(401 | 403))
+        || cat == "authentication_permission"
+        || msg.contains("unauthorized")
+        || msg.contains("invalid api key")
+        || msg.contains("invalid_api_key")
+        || msg.contains("token expired")
+    {
+        return FaultAnalysis {
+            kind: FaultKind::AuthError,
+            scope: "provider".to_string(),
+            summary: "凭据或权限校验失败，已暂避（重新登录/刷新额度成功后自动恢复）".to_string(),
+            penalize: true,
+        };
+    }
+
+    // 6. 模型不支持（404 / unsupported model / model not found）→ 仅隔离该模型
+    let model_hint = status == Some(404)
+        || (cat == "invalid_request_model" && status != Some(409))
+        || msg.contains("model not found")
+        || msg.contains("unsupported model")
+        || msg.contains("does not exist")
+        || msg.contains("模型不存在");
+    if model_hint
+        && report
+            .model
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty())
+    {
+        return FaultAnalysis {
+            kind: FaultKind::ModelUnsupported,
+            scope: "model".to_string(),
+            summary: format!(
+                "模型 {} 暂不可用/不被当前线路支持，不影响该线路其他模型",
+                report.model.as_deref().unwrap_or("")
+            ),
+            penalize: true,
+        };
+    }
+
+    // 7. 上游 5xx / 网络 / 超时 / 其余未知上游失败 → 按瞬时波动短冷却处理
+    FaultAnalysis {
+        kind: FaultKind::TransientUpstream,
+        scope: "provider".to_string(),
+        summary: match status {
+            Some(s) if s >= 500 => format!("上游 HTTP {s} 瞬时错误，短暂冷却后自动恢复"),
+            _ => "上游或网络瞬时波动，短暂冷却后自动恢复".to_string(),
+        },
+        penalize: true,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteHealthRecord {
+    pub key: String,
+    pub scope: String,
+    pub cli: String,
+    pub provider_id: String,
+    #[serde(default)]
+    pub provider_name: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub kind: FaultKind,
+    pub analysis: String,
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    pub consecutive_failures: u32,
+    pub last_failure_at_ms: f64,
+    pub cooldown_until_ms: f64,
+    #[serde(default)]
+    pub last_success_at_ms: Option<f64>,
+    #[serde(default)]
+    pub last_recovered_at_ms: Option<f64>,
+    #[serde(default)]
+    pub recovered_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteHealthSignal {
+    /// `"healthy"` | `"recovering"` | `"cooling_down"`
+    pub state: String,
+    /// 智能打分软降权扣分（0.0..=45.0），绝不永久封杀
+    pub penalty: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_kind: Option<FaultKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<String>,
+    pub cooldown_remaining_ms: f64,
+    pub consecutive_failures: u32,
+    pub recovered_by_refresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_note: Option<String>,
+}
+
+impl RouteHealthSignal {
+    pub fn healthy() -> Self {
+        Self {
+            state: "healthy".to_string(),
+            penalty: 0.0,
+            fault_kind: None,
+            analysis: None,
+            cooldown_remaining_ms: 0.0,
+            consecutive_failures: 0,
+            recovered_by_refresh: false,
+            context_note: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedLedger {
+    version: u32,
+    records: BTreeMap<String, RouteHealthRecord>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RouteHealthLedger {
+    records: BTreeMap<String, RouteHealthRecord>,
+}
+
+fn provider_key(cli: &str, provider_id: &str) -> String {
+    format!(
+        "provider:{}:{}",
+        cli.trim().to_ascii_lowercase(),
+        provider_id.trim()
+    )
+}
+
+fn cli_key(cli: &str) -> String {
+    format!("cli:{}", cli.trim().to_ascii_lowercase())
+}
+
+fn model_key(cli: &str, provider_id: &str, model: &str) -> String {
+    format!(
+        "model:{}:{}:{}",
+        cli.trim().to_ascii_lowercase(),
+        provider_id.trim(),
+        model.trim().to_ascii_lowercase()
+    )
+}
+
+/// 从 `provider-limit-cache` 条目判断该快照是否代表一次有效且健康的刷新（如充值或配额正常）。
+fn limit_entry_refresh_health(entry: &Value, now_ms: f64) -> (Option<f64>, bool, Option<f64>) {
+    if !entry.is_object() {
+        return (None, false, None);
+    }
+    let fetched_at = entry
+        .get("fetchedAt")
+        .or_else(|| entry.get("updatedAt"))
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite() && *n > 0.0);
+    let last_error_at = entry
+        .get("lastErrorAt")
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite() && *n > 0.0);
+    let status = entry
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    let bad_status = matches!(
+        status.as_str(),
+        "exhausted" | "quota_exhausted" | "blocked" | "error" | "auth_error" | "unauthorized"
+    );
+    let has_newer_error = match (fetched_at, last_error_at) {
+        (Some(f), Some(e)) => e > f,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+
+    let summary = entry.get("summary");
+    let windows = summary
+        .and_then(|s| s.get("windows"))
+        .and_then(Value::as_array);
+    let mut all_windows_full = false;
+    let mut passed_reset_at: Option<f64> = None;
+    if let Some(arr) = windows {
+        if !arr.is_empty() {
+            let mut full_count = 0usize;
+            for w in arr {
+                let used = w.get("usedPercent").and_then(Value::as_f64).unwrap_or(0.0);
+                let reset = w
+                    .get("resetMs")
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite() && *n > 0.0);
+                if let Some(r) = reset {
+                    if r <= now_ms {
+                        passed_reset_at = Some(passed_reset_at.map_or(r, |prev| prev.max(r)));
+                    }
+                }
+                if used >= 99.5 && reset.is_none_or(|r| r > now_ms) {
+                    full_count += 1;
+                }
+            }
+            all_windows_full = full_count == arr.len();
+        }
+    }
+
+    // 检查中转站余额字段：若显式 <= 0 则不算健康恢复
+    let zero_balance = summary
+        .and_then(|s| {
+            s.get("balance")
+                .or_else(|| s.get("remaining"))
+                .or_else(|| s.get("remainingUsd"))
+                .or_else(|| s.get("quotaRemaining"))
+        })
+        .and_then(Value::as_f64)
+        .is_some_and(|b| b.is_finite() && b <= 0.0);
+
+    let healthy_refresh = fetched_at.is_some()
+        && !bad_status
+        && !has_newer_error
+        && !all_windows_full
+        && !zero_balance;
+    (fetched_at, healthy_refresh, passed_reset_at)
+}
+
+impl RouteHealthLedger {
+    pub fn record_failure(&mut self, report: &FaultReport, now_ms: f64) -> FaultAnalysis {
+        let analysis = analyze_fault(report);
+        if !analysis.penalize {
+            return analysis;
+        }
+        let key = match analysis.scope.as_str() {
+            "cli" => cli_key(&report.cli),
+            "model" => model_key(
+                &report.cli,
+                &report.provider_id,
+                report.model.as_deref().unwrap_or(""),
+            ),
+            _ => provider_key(&report.cli, &report.provider_id),
+        };
+        let (base_cooldown, backoff, max_cooldown, _, _, _) = analysis.kind.recovery_curve();
+        let prev_count = self
+            .records
+            .get(&key)
+            .filter(|r| {
+                r.consecutive_failures > 0 && now_ms - r.last_failure_at_ms < 2.0 * 3_600_000.0
+            })
+            .map(|r| r.consecutive_failures)
+            .unwrap_or(0);
+        let next_count = prev_count.saturating_add(1).min(8);
+        let computed_cooldown =
+            (base_cooldown * backoff.powi((next_count - 1) as i32)).min(max_cooldown);
+        let cooldown_ms = report
+            .retry_after_ms
+            .filter(|ms| ms.is_finite() && *ms > 0.0)
+            .map(|ms| ms.clamp(15_000.0, max_cooldown))
+            .unwrap_or(computed_cooldown);
+
+        self.records.insert(
+            key.clone(),
+            RouteHealthRecord {
+                key,
+                scope: analysis.scope.clone(),
+                cli: report.cli.trim().to_ascii_lowercase(),
+                provider_id: report.provider_id.trim().to_string(),
+                provider_name: report.provider_name.clone(),
+                model: report.model.clone(),
+                kind: analysis.kind,
+                analysis: analysis.summary.clone(),
+                http_status: report.http_status,
+                consecutive_failures: next_count,
+                last_failure_at_ms: now_ms,
+                cooldown_until_ms: now_ms + cooldown_ms,
+                last_success_at_ms: None,
+                last_recovered_at_ms: None,
+                recovered_reason: None,
+            },
+        );
+        self.prune(now_ms);
+        analysis
+    }
+
+    /// 一次成功调用即可立刻清零该线路与 CLI 的故障冷却（绝不永久判死刑）。
+    pub fn record_success(
+        &mut self,
+        cli: &str,
+        provider_id: &str,
+        model: Option<&str>,
+        now_ms: f64,
+    ) -> bool {
+        let mut changed = false;
+        let keys: Vec<String> = [
+            Some(provider_key(cli, provider_id)),
+            Some(cli_key(cli)),
+            model
+                .filter(|m| !m.trim().is_empty())
+                .map(|m| model_key(cli, provider_id, m)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for key in keys {
+            if let Some(rec) = self.records.get_mut(&key) {
+                if rec.consecutive_failures > 0 || rec.cooldown_until_ms > now_ms {
+                    rec.consecutive_failures = 0;
+                    rec.cooldown_until_ms = 0.0;
+                    rec.last_success_at_ms = Some(now_ms);
+                    rec.last_recovered_at_ms = Some(now_ms);
+                    rec.recovered_reason = Some("请求已恢复成功".to_string());
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// 额度/余额刷新后同步更新健康上下文：若刷新时间晚于故障且额度正常，或窗口已重置，立即解冻恢复。
+    pub fn reconcile_with_limit_entry(
+        &mut self,
+        cli: &str,
+        provider_id: &str,
+        limit_entry: &Value,
+        now_ms: f64,
+    ) -> bool {
+        let (fetched_at, healthy_refresh, passed_reset_at) =
+            limit_entry_refresh_health(limit_entry, now_ms);
+        let pid = provider_id.trim();
+        let cli_norm = cli.trim().to_ascii_lowercase();
+        let mut changed = false;
+        for rec in self.records.values_mut() {
+            if rec.scope != "provider" || rec.provider_id != pid {
+                continue;
+            }
+            if !cli_norm.is_empty() && rec.cli != cli_norm {
+                // 允许相同 provider_id 在同族或跨 CLI（如 claude / claude-exp）共享额度刷新恢复
+                let same_family = rec.cli.starts_with(cli_norm.as_str())
+                    || cli_norm.starts_with(rec.cli.as_str());
+                if !same_family {
+                    continue;
+                }
+            }
+            if rec.consecutive_failures == 0 && rec.cooldown_until_ms <= 0.0 {
+                continue;
+            }
+            if !rec.kind.recovers_on_quota_refresh() {
+                continue;
+            }
+            if healthy_refresh && fetched_at.is_some_and(|f| f > rec.last_failure_at_ms) {
+                rec.consecutive_failures = 0;
+                rec.cooldown_until_ms = 0.0;
+                rec.last_recovered_at_ms = fetched_at.or(Some(now_ms));
+                rec.recovered_reason = Some(match rec.kind {
+                    FaultKind::QuotaExhausted => "额度/余额刷新后已恢复可用".to_string(),
+                    FaultKind::AuthError => "凭据/额度刷新正常，已解除异常降权".to_string(),
+                    _ => "最新状态刷新健康，已解除短暂避让".to_string(),
+                });
+                changed = true;
+            } else if matches!(
+                rec.kind,
+                FaultKind::QuotaExhausted | FaultKind::LoadConflict
+            ) && passed_reset_at
+                .is_some_and(|r| r > rec.last_failure_at_ms && r <= now_ms)
+            {
+                rec.consecutive_failures = 0;
+                rec.cooldown_until_ms = 0.0;
+                rec.last_recovered_at_ms = Some(now_ms);
+                rec.recovered_reason = Some("配额周期已重置，自动恢复可用".to_string());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 评估单条候选线路（结合 provider / cli / model 三层记录）在 `now_ms` 时刻的动态健康信号。
+    pub fn evaluate_route(
+        &self,
+        cli: &str,
+        provider_id: &str,
+        model: Option<&str>,
+        now_ms: f64,
+    ) -> RouteHealthSignal {
+        let mut keys = vec![cli_key(cli), provider_key(cli, provider_id)];
+        if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+            keys.push(model_key(cli, provider_id, m));
+        }
+
+        let mut worst = RouteHealthSignal::healthy();
+        let mut recent_refresh_note: Option<String> = None;
+
+        for key in keys {
+            let Some(rec) = self.records.get(&key) else {
+                continue;
+            };
+            if rec.consecutive_failures == 0 {
+                if let (Some(at), Some(reason)) = (rec.last_recovered_at_ms, &rec.recovered_reason)
+                {
+                    if now_ms - at >= 0.0 && now_ms - at <= REFRESH_NOTE_WINDOW_MS {
+                        recent_refresh_note = Some(format!(
+                            "{}({})：{}",
+                            rec.provider_name.as_deref().unwrap_or(&rec.provider_id),
+                            rec.cli,
+                            reason
+                        ));
+                    }
+                }
+                continue;
+            }
+
+            let (_, _, _, cool_penalty, half_open_ms, half_open_penalty) =
+                rec.kind.recovery_curve();
+            let remaining = rec.cooldown_until_ms - now_ms;
+            let label = rec.provider_name.as_deref().unwrap_or(&rec.provider_id);
+
+            let signal = if remaining > 0.0 {
+                let extra = ((rec.consecutive_failures.saturating_sub(1)) as f64 * 3.0).min(8.0);
+                let penalty = (cool_penalty + extra).min(45.0);
+                let secs = (remaining / 1000.0).ceil() as u64;
+                let note = format!(
+                    "{label}({}) {}（连续{}次，冷却剩余约{}s，过后自动复测）",
+                    rec.cli,
+                    rec.kind.zh_label(),
+                    rec.consecutive_failures,
+                    secs
+                );
+                RouteHealthSignal {
+                    state: "cooling_down".to_string(),
+                    penalty,
+                    fault_kind: Some(rec.kind),
+                    analysis: Some(rec.analysis.clone()),
+                    cooldown_remaining_ms: remaining,
+                    consecutive_failures: rec.consecutive_failures,
+                    recovered_by_refresh: false,
+                    context_note: Some(note),
+                }
+            } else {
+                let elapsed_after = -remaining;
+                if half_open_ms > 0.0 && elapsed_after < half_open_ms {
+                    let ratio = 1.0 - (elapsed_after / half_open_ms);
+                    let penalty = (half_open_penalty * ratio).clamp(0.0, half_open_penalty);
+                    let note = format!(
+                        "{label}({}) 曾报{}，冷却已过进入自动探测恢复期",
+                        rec.cli,
+                        rec.kind.zh_label()
+                    );
+                    RouteHealthSignal {
+                        state: "recovering".to_string(),
+                        penalty,
+                        fault_kind: Some(rec.kind),
+                        analysis: Some(rec.analysis.clone()),
+                        cooldown_remaining_ms: 0.0,
+                        consecutive_failures: rec.consecutive_failures,
+                        recovered_by_refresh: false,
+                        context_note: Some(note),
+                    }
+                } else {
+                    RouteHealthSignal::healthy()
+                }
+            };
+
+            if signal.penalty > worst.penalty {
+                worst = signal;
+            }
+        }
+
+        if worst.state == "healthy" {
+            if let Some(note) = recent_refresh_note {
+                worst.recovered_by_refresh = true;
+                worst.context_note = Some(note);
+            }
+        }
+        worst
+    }
+
+    pub fn clear(&mut self, cli: Option<&str>, provider_id: Option<&str>) -> usize {
+        let before = self.records.len();
+        match (
+            cli.map(str::trim).filter(|s| !s.is_empty()),
+            provider_id.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (None, None) => self.records.clear(),
+            (Some(c), None) => {
+                let c_low = c.to_ascii_lowercase();
+                self.records.retain(|_, r| r.cli != c_low);
+            }
+            (None, Some(p)) => {
+                self.records.retain(|_, r| r.provider_id != p);
+            }
+            (Some(c), Some(p)) => {
+                let c_low = c.to_ascii_lowercase();
+                self.records
+                    .retain(|_, r| !(r.cli == c_low && r.provider_id == p));
+            }
+        }
+        before.saturating_sub(self.records.len())
+    }
+
+    pub fn status_snapshot(&self, now_ms: f64) -> Value {
+        let mut active = Vec::new();
+        let mut recovered = Vec::new();
+        for rec in self.records.values() {
+            let sig = self.evaluate_route(&rec.cli, &rec.provider_id, rec.model.as_deref(), now_ms);
+            let item = json!({
+                "key": rec.key,
+                "scope": rec.scope,
+                "cli": rec.cli,
+                "providerId": rec.provider_id,
+                "providerName": rec.provider_name,
+                "model": rec.model,
+                "faultKind": rec.kind.as_str(),
+                "faultLabel": rec.kind.zh_label(),
+                "analysis": rec.analysis,
+                "httpStatus": rec.http_status,
+                "state": sig.state,
+                "penalty": sig.penalty,
+                "consecutiveFailures": rec.consecutive_failures,
+                "cooldownRemainingMs": sig.cooldown_remaining_ms,
+                "lastFailureAt": rec.last_failure_at_ms,
+                "lastRecoveredAt": rec.last_recovered_at_ms,
+                "recoveredReason": rec.recovered_reason,
+                "contextNote": sig.context_note,
+            });
+            if sig.state == "cooling_down" || sig.state == "recovering" {
+                active.push(item);
+            } else if sig.recovered_by_refresh {
+                recovered.push(item);
+            }
+        }
+        json!({
+            "activeCount": active.len(),
+            "active": active,
+            "recentlyRecovered": recovered,
+        })
+    }
+
+    /// 稳定的健康状态指纹（不含秒级倒计时，仅在新增异常、状态切换或额度刷新恢复时变化）。
+    pub fn stable_fingerprint(&self, now_ms: f64) -> String {
+        let mut parts = Vec::new();
+        for rec in self.records.values() {
+            let sig = self.evaluate_route(&rec.cli, &rec.provider_id, rec.model.as_deref(), now_ms);
+            if sig.state != "healthy" || sig.recovered_by_refresh {
+                parts.push(format!(
+                    "{}:{}:{}:{}:{}",
+                    rec.key,
+                    sig.state,
+                    rec.kind.as_str(),
+                    rec.consecutive_failures,
+                    rec.last_recovered_at_ms.unwrap_or(0.0) as i64
+                ));
+            }
+        }
+        if parts.is_empty() {
+            "clean".to_string()
+        } else {
+            parts.join("|")
+        }
+    }
+
+    fn prune(&mut self, now_ms: f64) {
+        self.records.retain(|_, r| {
+            let latest = r
+                .last_failure_at_ms
+                .max(r.last_recovered_at_ms.unwrap_or(0.0));
+            now_ms - latest <= RECORD_RETAIN_MS
+        });
+        while self.records.len() > MAX_RECORDS {
+            if let Some(oldest) = self
+                .records
+                .iter()
+                .min_by(|a, b| {
+                    a.1.last_failure_at_ms
+                        .partial_cmp(&b.1.last_failure_at_ms)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(k, _)| k.clone())
+            {
+                self.records.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn merge_from(&mut self, other: &RouteHealthLedger) {
+        for (k, incoming) in &other.records {
+            let incoming_ts = incoming
+                .last_failure_at_ms
+                .max(incoming.last_recovered_at_ms.unwrap_or(0.0));
+            let replace = match self.records.get(k) {
+                None => true,
+                Some(cur) => {
+                    let cur_ts = cur
+                        .last_failure_at_ms
+                        .max(cur.last_recovered_at_ms.unwrap_or(0.0));
+                    incoming_ts > cur_ts
+                }
+            };
+            if replace {
+                self.records.insert(k.clone(), incoming.clone());
+            }
+        }
+    }
+}
+
+static GLOBAL_LEDGERS: LazyLock<RwLock<BTreeMap<String, RouteHealthLedger>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
+
+fn bucket_key(data_root: Option<&Path>) -> String {
+    match data_root {
+        Some(p) => p.to_string_lossy().into_owned(),
+        None => "_memory_".to_string(),
+    }
+}
+
+fn health_file(data_root: &Path) -> std::path::PathBuf {
+    data_root.join(HEALTH_FILE)
+}
+
+fn load_file(data_root: &Path) -> Option<RouteHealthLedger> {
+    let raw = provider_store::read(&health_file(data_root))
+        .ok()
+        .flatten()?;
+    let persisted: PersistedLedger = serde_json::from_value(raw).ok()?;
+    Some(RouteHealthLedger {
+        records: persisted.records,
+    })
+}
+
+fn save_file(data_root: &Path, ledger: &RouteHealthLedger) {
+    let payload = PersistedLedger {
+        version: 1,
+        records: ledger.records.clone(),
+    };
+    if let Ok(val) = serde_json::to_value(payload) {
+        let _ = provider_store::atomic_write(&health_file(data_root), &val);
+    }
+}
+
+fn with_ledger_mut<R>(
+    data_root: Option<&Path>,
+    persist: bool,
+    f: impl FnOnce(&mut RouteHealthLedger) -> (R, bool),
+) -> R {
+    let bkey = bucket_key(data_root);
+    let mut map = GLOBAL_LEDGERS.write().unwrap_or_else(|e| e.into_inner());
+    let ledger = map.entry(bkey).or_default();
+    if let Some(root) = data_root {
+        if let Some(disk) = load_file(root) {
+            ledger.merge_from(&disk);
+        }
+    }
+    let (res, dirty) = f(ledger);
+    if persist && dirty {
+        if let Some(root) = data_root {
+            save_file(root, ledger);
+        }
+    }
+    res
+}
+
+/// 进程级异常上报（按 `data_root` 隔离，若提供 `data_root` 自动原子落盘供跨进程共享）。
+pub fn record_failure(
+    data_root: Option<&Path>,
+    report: &FaultReport,
+    now_ms: f64,
+) -> FaultAnalysis {
+    with_ledger_mut(data_root, true, |ledger| {
+        let analysis = ledger.record_failure(report, now_ms);
+        let dirty = analysis.penalize;
+        (analysis, dirty)
+    })
+}
+
+/// 进程级成功自愈上报。
+pub fn record_success(
+    data_root: Option<&Path>,
+    cli: &str,
+    provider_id: &str,
+    model: Option<&str>,
+    now_ms: f64,
+) -> bool {
+    with_ledger_mut(data_root, true, |ledger| {
+        let changed = ledger.record_success(cli, provider_id, model, now_ms);
+        (changed, changed)
+    })
+}
+
+/// 额度/余额刷新后同步更新健康上下文。
+pub fn sync_limit_entry(
+    data_root: Option<&Path>,
+    cli: &str,
+    provider_id: &str,
+    limit_entry: &Value,
+    now_ms: f64,
+) -> bool {
+    with_ledger_mut(data_root, true, |ledger| {
+        let changed = ledger.reconcile_with_limit_entry(cli, provider_id, limit_entry, now_ms);
+        (changed, changed)
+    })
+}
+
+/// 查询某条候选线路当前健康信号（按 `data_root` 隔离，自动合入磁盘最新状态）。
+pub fn evaluate_route(
+    data_root: Option<&Path>,
+    cli: &str,
+    provider_id: &str,
+    model: Option<&str>,
+    now_ms: f64,
+) -> RouteHealthSignal {
+    with_ledger_mut(data_root, false, |ledger| {
+        (
+            ledger.evaluate_route(cli, provider_id, model, now_ms),
+            false,
+        )
+    })
+}
+
+/// 生成供 Aux 评估器使用的当前异常/恢复摘要列表。
+pub fn active_context_notes(data_root: Option<&Path>, now_ms: f64) -> Vec<String> {
+    with_ledger_mut(data_root, false, |ledger| {
+        let mut notes = Vec::new();
+        for rec in ledger.records.values() {
+            let sig =
+                ledger.evaluate_route(&rec.cli, &rec.provider_id, rec.model.as_deref(), now_ms);
+            if let Some(note) = sig.context_note {
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+            if notes.len() >= 6 {
+                break;
+            }
+        }
+        (notes, false)
+    })
+}
+
+/// 返回用于 Aux 缓存隔离的稳定健康指纹（不含秒级倒计时，故障发生或额度刷新恢复时立刻变化）。
+pub fn health_fingerprint(data_root: Option<&Path>, now_ms: f64) -> String {
+    with_ledger_mut(data_root, false, |ledger| {
+        (ledger.stable_fingerprint(now_ms), false)
+    })
+}
+
+pub fn status_snapshot(data_root: Option<&Path>, now_ms: f64) -> Value {
+    with_ledger_mut(data_root, false, |ledger| {
+        (ledger.status_snapshot(now_ms), false)
+    })
+}
+
+pub fn clear(data_root: Option<&Path>, cli: Option<&str>, provider_id: Option<&str>) -> usize {
+    with_ledger_mut(data_root, true, |ledger| {
+        let removed = ledger.clear(cli, provider_id);
+        (removed, true)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zhipu_409_is_classified_as_load_conflict_and_recovers_automatically() {
+        let mut ledger = RouteHealthLedger::default();
+        let t0 = 1_760_000_000_000.0;
+
+        let analysis = ledger.record_failure(
+            &FaultReport {
+                cli: "claude".to_string(),
+                provider_id: "zhipu".to_string(),
+                provider_name: Some("智谱 GLM".to_string()),
+                model: Some("glm-5".to_string()),
+                http_status: Some(409),
+                category: Some("invalid_request_model".to_string()),
+                message: Some("HTTP 409 Conflict: server busy".to_string()),
+                ..Default::default()
+            },
+            t0,
+        );
+        assert_eq!(analysis.kind, FaultKind::LoadConflict);
+        assert!(analysis.penalize);
+
+        // 冷却期内短暂降权（绝非永久死刑）
+        let during = ledger.evaluate_route("claude", "zhipu", Some("glm-5"), t0 + 30_000.0);
+        assert_eq!(during.state, "cooling_down");
+        assert!(during.penalty > 20.0);
+        assert!(during.cooldown_remaining_ms > 0.0);
+
+        // 冷却期（90s）结束后自动进入半开探测恢复期，惩罚显著下降
+        let half_open = ledger.evaluate_route("claude", "zhipu", Some("glm-5"), t0 + 120_000.0);
+        assert_eq!(half_open.state, "recovering");
+        assert!(half_open.penalty < during.penalty);
+
+        // 探测期过后完全恢复健康
+        let healed = ledger.evaluate_route("claude", "zhipu", Some("glm-5"), t0 + 10.0 * 60_000.0);
+        assert_eq!(healed.state, "healthy");
+        assert_eq!(healed.penalty, 0.0);
+
+        // 或者只要有一次成功响应，立刻满血清零
+        ledger.record_failure(
+            &FaultReport {
+                cli: "claude".to_string(),
+                provider_id: "zhipu".to_string(),
+                http_status: Some(409),
+                ..Default::default()
+            },
+            t0 + 11.0 * 60_000.0,
+        );
+        assert!(ledger.record_success(
+            "claude",
+            "zhipu",
+            Some("glm-5"),
+            t0 + 11.0 * 60_000.0 + 5_000.0
+        ));
+        let immediate = ledger.evaluate_route(
+            "claude",
+            "zhipu",
+            Some("glm-5"),
+            t0 + 11.0 * 60_000.0 + 6_000.0,
+        );
+        assert_eq!(immediate.state, "healthy");
+        assert_eq!(immediate.penalty, 0.0);
+    }
+
+    #[test]
+    fn quota_exhaustion_recovers_immediately_when_limit_refreshes_healthy() {
+        let mut ledger = RouteHealthLedger::default();
+        let t0 = 1_760_000_000_000.0;
+
+        let analysis = ledger.record_failure(
+            &FaultReport {
+                cli: "claude".to_string(),
+                provider_id: "relay-1".to_string(),
+                provider_name: Some("中转站A".to_string()),
+                http_status: Some(402),
+                category: Some("billing_quota".to_string()),
+                message: Some("余额不足，请充值".to_string()),
+                ..Default::default()
+            },
+            t0,
+        );
+        assert_eq!(analysis.kind, FaultKind::QuotaExhausted);
+
+        let cooling = ledger.evaluate_route("claude", "relay-1", None, t0 + 60_000.0);
+        assert_eq!(cooling.state, "cooling_down");
+
+        // 旧快照（fetchedAt 早于故障时间）不能误解除冷却
+        let stale_limit = json!({
+            "status": "ok",
+            "fetchedAt": t0 - 10_000.0,
+            "summary": { "balance": 20.0 }
+        });
+        assert!(!ledger.reconcile_with_limit_entry(
+            "claude",
+            "relay-1",
+            &stale_limit,
+            t0 + 60_000.0
+        ));
+        assert_eq!(
+            ledger
+                .evaluate_route("claude", "relay-1", None, t0 + 60_000.0)
+                .state,
+            "cooling_down"
+        );
+
+        // 用户充值并刷新余额后（fetchedAt > failure_at 且余额 > 0），立刻解除冷却并带上恢复上下文
+        let refreshed_limit = json!({
+            "status": "ok",
+            "fetchedAt": t0 + 120_000.0,
+            "summary": { "balance": 50.0 }
+        });
+        assert!(ledger.reconcile_with_limit_entry(
+            "claude",
+            "relay-1",
+            &refreshed_limit,
+            t0 + 125_000.0
+        ));
+        let after = ledger.evaluate_route("claude", "relay-1", None, t0 + 125_000.0);
+        assert_eq!(after.state, "healthy");
+        assert_eq!(after.penalty, 0.0);
+        assert!(after.recovered_by_refresh);
+        assert!(after
+            .context_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("恢复可用"));
+    }
+
+    #[test]
+    fn cli_fault_only_affects_that_cli_and_request_side_faults_never_penalize() {
+        let mut ledger = RouteHealthLedger::default();
+        let t0 = 1_760_000_000_000.0;
+
+        // 用户主动取消或上下文超限不惩罚线路
+        let req_side = ledger.record_failure(
+            &FaultReport {
+                cli: "claude".to_string(),
+                provider_id: "p1".to_string(),
+                category: Some("context_token_limit".to_string()),
+                ..Default::default()
+            },
+            t0,
+        );
+        assert_eq!(req_side.kind, FaultKind::RequestSide);
+        assert!(!req_side.penalize);
+        assert_eq!(
+            ledger
+                .evaluate_route("claude", "p1", None, t0 + 1000.0)
+                .state,
+            "healthy"
+        );
+
+        // Codex CLI 启动异常只降权 codex 车道，不影响 claude 车道
+        let cli_err = ledger.record_failure(
+            &FaultReport {
+                cli: "codex".to_string(),
+                provider_id: "p-shared".to_string(),
+                category: Some("adapter_configuration".to_string()),
+                message: Some("failed to spawn codex binary".to_string()),
+                ..Default::default()
+            },
+            t0,
+        );
+        assert_eq!(cli_err.kind, FaultKind::CliRuntimeError);
+        assert_eq!(
+            ledger
+                .evaluate_route("codex", "p-shared", None, t0 + 10_000.0)
+                .state,
+            "cooling_down"
+        );
+        assert_eq!(
+            ledger
+                .evaluate_route("claude", "p-shared", None, t0 + 10_000.0)
+                .state,
+            "healthy"
+        );
+    }
+}

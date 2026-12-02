@@ -276,3 +276,162 @@ async fn aux_semantic_evaluator_leads_by_default_and_falls_back_to_local_rules()
     let _ = server.await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn route_fault_feeds_next_aux_context_and_recovers_on_quota_refresh() {
+    use axum::{http::StatusCode, routing::post, Router};
+    use multicc_core::{auth_runtime, route_health};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    let root = std::env::temp_dir().join(format!(
+        "multicc-global-auto-health-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let captured_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap_ref = captured_prompts.clone();
+    let router = Router::new().route(
+        "/v1/messages",
+        post(move |body: String| {
+            cap_ref.lock().unwrap().push(body);
+            async move {
+                (
+                    StatusCode::OK,
+                    json!({
+                        "content": [{
+                            "type": "text",
+                            "text": r#"{"tier":"standard","domain":"coding","complexity":55,"confidence":0.9,"effortHint":null,"escalatedByRetry":false,"reason":"常规编码任务"}"#
+                        }]
+                    })
+                    .to_string(),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    fs::write(
+        root.join("providers.json"),
+        serde_json::to_string_pretty(&json!([
+            {
+                "id": "zhipu-main",
+                "name": "智谱主力",
+                "appType": "claude",
+                "isOfficial": true,
+                "model": "claude-sonnet-4-6"
+            },
+            {
+                "id": "backup-sonnet",
+                "name": "备用主力",
+                "appType": "claude",
+                "isOfficial": true,
+                "model": "claude-sonnet-4-6"
+            },
+            {
+                "id": "p-aux-health",
+                "name": "Mock Aux",
+                "appType": "claude",
+                "isOfficial": false,
+                "model": "claude-haiku-4-5",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": base_url,
+                        "ANTHROPIC_API_KEY": "sk-test-aux",
+                        "ANTHROPIC_MODEL": "claude-haiku-4-5"
+                    }
+                }
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("aux-config.json"),
+        serde_json::to_string_pretty(&json!({
+            "protocol": "anthropic",
+            "providerId": "p-aux-health",
+            "model": "claude-haiku-4-5"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. 记录智谱主力发生 409 负载冲突
+    let now = auth_runtime::now_ms();
+    let analysis = route_health::record_failure(
+        Some(&root),
+        &route_health::FaultReport {
+            cli: "claude".to_string(),
+            provider_id: "zhipu-main".to_string(),
+            provider_name: Some("智谱主力".to_string()),
+            model: Some("claude-sonnet-4-6".to_string()),
+            http_status: Some(409),
+            message: Some("HTTP 409 Conflict: high concurrency".to_string()),
+            ..Default::default()
+        },
+        now,
+    );
+    assert_eq!(analysis.kind, route_health::FaultKind::LoadConflict);
+
+    // 2. 下一次智能判定：应自动避让智谱主力选备用主力，且发往 Aux 的上下文中包含智谱 409 异常说明
+    let (st1, res1) = global_auto_provider::preview_async(
+        &root,
+        &root,
+        &json!({
+            "text": "帮我重构一个配置解析器函数",
+            "cli": "claude"
+        }),
+    )
+    .await;
+    assert_eq!(st1, 200);
+    assert_eq!(res1["chosen"]["providerId"], "backup-sonnet");
+    assert_eq!(res1["routeHealth"]["activeCount"], 1);
+    let prompts_after_fault = captured_prompts.lock().unwrap().clone();
+    assert_eq!(prompts_after_fault.len(), 1);
+    assert!(
+        prompts_after_fault[0].contains("智谱主力")
+            && prompts_after_fault[0].contains("负载/并发冲突"),
+        "Aux prompt 必须包含线路异常上下文: {}",
+        prompts_after_fault[0]
+    );
+
+    // 3. 模拟刷新额度/余额成功（fetchedAt 晚于故障时间）→ 同步解冻智谱主力，且下一次 Aux 不命中旧缓存、携带恢复上下文
+    let synced = route_health::sync_limit_entry(
+        Some(&root),
+        "claude",
+        "zhipu-main",
+        &json!({
+            "status": "ok",
+            "fetchedAt": now + 60_000.0,
+            "summary": { "balance": 100.0 }
+        }),
+        now + 60_000.0,
+    );
+    assert!(synced);
+
+    let (st2, res2) = global_auto_provider::preview_async(
+        &root,
+        &root,
+        &json!({
+            "text": "帮我重构一个配置解析器函数",
+            "cli": "claude"
+        }),
+    )
+    .await;
+    assert_eq!(st2, 200);
+    assert_eq!(res2["routeHealth"]["activeCount"], 0);
+    assert_eq!(res2["chosen"]["providerId"], "zhipu-main");
+    // 因健康上下文改变，Aux 缓存指纹失效，重新触发了新的 Aux 判定
+    assert_eq!(captured_prompts.lock().unwrap().len(), 2);
+
+    server.abort();
+    let _ = server.await;
+    route_health::clear(Some(&root), None, None);
+    let _ = fs::remove_dir_all(&root);
+}

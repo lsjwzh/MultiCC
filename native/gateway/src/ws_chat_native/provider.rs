@@ -43,6 +43,7 @@ pub(super) struct Provider {
     env: Value,
     codex_credential: Option<Value>,
     protocol: &'static str,
+    data_root: std::path::PathBuf,
 }
 
 impl Provider {
@@ -102,13 +103,18 @@ impl Provider {
         tokio::task::spawn_blocking(move || {
             let list = catalog(&root)?;
             let provider = lookup(&list, &id)?.clone();
-            Self::configured(provider, id, model).map(Some)
+            Self::configured(provider, id, model, &root).map(Some)
         })
         .await
         .map_err(|error| error.to_string())?
     }
 
-    fn configured(mut provider: Value, id: String, model: Option<String>) -> Result<Self, String> {
+    fn configured(
+        mut provider: Value,
+        id: String,
+        model: Option<String>,
+        data_root: &Path,
+    ) -> Result<Self, String> {
         let config = &provider["settingsConfig"];
         let config = match config.as_str() {
             Some(raw) => {
@@ -182,6 +188,7 @@ impl Provider {
             env,
             codex_credential: None,
             protocol: "claude",
+            data_root: data_root.to_path_buf(),
         })
     }
 
@@ -199,7 +206,7 @@ impl Provider {
                 .into_iter()
                 .find(|provider| provider["id"] == id && provider["appType"] == "codex")
                 .ok_or("provider_not_found")?;
-            Self::configured_codex(provider, id, model, &home).map(Some)
+            Self::configured_codex(provider, id, model, &home, &root).map(Some)
         })
         .await
         .map_err(|error| error.to_string())?
@@ -210,6 +217,7 @@ impl Provider {
         id: String,
         model: Option<String>,
         home: &Path,
+        data_root: &Path,
     ) -> Result<Self, String> {
         if let Some(raw) = provider["settingsConfig"].as_str() {
             provider["settingsConfig"] =
@@ -275,6 +283,7 @@ impl Provider {
             env: Value::Null,
             codex_credential,
             protocol: "codex",
+            data_root: data_root.to_path_buf(),
         })
     }
 
@@ -515,8 +524,23 @@ async fn prepare_aux_verdict(
             .or_else(|| record["autoProviderLastRoute"]["decidedAt"].as_f64())
             .filter(|n| n.is_finite() && *n > 0.0)
         {
-            let idle = auth_runtime::now_ms() - ts;
+            let now = auth_runtime::now_ms();
+            let idle = now - ts;
             if idle >= -600_000.0 && idle < reeval_interval {
+                let locked_pid = record["autoProviderLastRoute"]["providerId"]
+                    .as_str()
+                    .unwrap_or("");
+                let locked_model = record["autoProviderLastRoute"]["model"].as_str();
+                let lock_cooling = !locked_pid.is_empty()
+                    && multicc_core::route_health::evaluate_route(
+                        Some(root),
+                        "claude",
+                        locked_pid,
+                        locked_model,
+                        now,
+                    )
+                    .state
+                        == "cooling_down";
                 let quick_check = multicc_core::smart_routing::evaluate_task(
                     &multicc_core::smart_routing::TaskEvalInput {
                         text: prompt_text.to_string(),
@@ -524,7 +548,8 @@ async fn prepare_aux_verdict(
                         ..Default::default()
                     },
                 );
-                let escalate = quick_check.escalated_by_retry
+                let escalate = lock_cooling
+                    || quick_check.escalated_by_retry
                     || quick_check.effort_hint.as_deref() == Some("high");
                 if !escalate {
                     return None;
@@ -536,8 +561,35 @@ async fn prepare_aux_verdict(
         .as_u64()
         .unwrap_or(multicc_core::smart_routing::DEFAULT_AUX_EVAL_TIMEOUT_MS);
     let session_id = record["id"].as_str();
+    let root_for_health = root.to_path_buf();
+    let health_notes = tokio::task::spawn_blocking(move || {
+        let now = auth_runtime::now_ms();
+        let limits_file = root_for_health.join("provider-limit-cache.db");
+        if let Ok(store) = provider_limit_store::Store::open_existing(&limits_file) {
+            if let Ok(snap) = store.snapshot() {
+                let snap_json = js::to_serde(&snap);
+                if let Some(map) = snap_json.get("entries").and_then(Value::as_object) {
+                    for (k, entry) in map {
+                        if let Some((cli, pid)) = k.split_once(':') {
+                            multicc_core::route_health::sync_limit_entry(
+                                Some(&root_for_health),
+                                cli,
+                                pid,
+                                entry,
+                                now,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        multicc_core::route_health::active_context_notes(Some(&root_for_health), now)
+    })
+    .await
+    .unwrap_or_default();
     let eval_input = multicc_core::smart_routing::TaskEvalInput {
         text: prompt_text.to_string(),
+        route_health_notes: health_notes,
         ..Default::default()
     };
     crate::app::smart_eval::evaluate_for_smart(
@@ -584,6 +636,7 @@ fn choose(
                 config.clone(),
                 id.to_owned(),
                 row["model"].as_str().map(ToOwned::to_owned),
+                root,
             )
         }) else {
             continue;
@@ -662,23 +715,37 @@ fn choose(
                         let escalate = demand.escalated_by_retry
                             || demand.effort_hint.as_deref() == Some("high");
                         if !escalate {
-                            if let Some(pos) = candidates.iter().position(|c| {
-                                c["providerId"].as_str() == Some(last_id)
-                                    && c["limitState"] != "exhausted"
-                                    && c["usedPercent"].as_f64().is_none_or(|u| {
-                                        u < auto_provider_policy::NEAR_LIMIT_PERCENT
-                                    })
-                            }) {
-                                let mut reused = providers
-                                    .into_iter()
-                                    .nth(pos)
-                                    .ok_or_else(|| "provider_selection_failed".to_string())?;
-                                if let Some(m) = record["autoProviderLastRoute"]["model"].as_str() {
-                                    if !m.is_empty() {
-                                        reused.model = Some(m.to_string());
+                            let locked_model = record["autoProviderLastRoute"]["model"].as_str();
+                            let lock_healthy = multicc_core::route_health::evaluate_route(
+                                Some(root),
+                                "claude",
+                                last_id,
+                                locked_model,
+                                now,
+                            )
+                            .state
+                                != "cooling_down";
+                            if lock_healthy {
+                                if let Some(pos) = candidates.iter().position(|c| {
+                                    c["providerId"].as_str() == Some(last_id)
+                                        && c["limitState"] != "exhausted"
+                                        && c["usedPercent"].as_f64().is_none_or(|u| {
+                                            u < auto_provider_policy::NEAR_LIMIT_PERCENT
+                                        })
+                                }) {
+                                    let mut reused = providers
+                                        .into_iter()
+                                        .nth(pos)
+                                        .ok_or_else(|| "provider_selection_failed".to_string())?;
+                                    if let Some(m) =
+                                        record["autoProviderLastRoute"]["model"].as_str()
+                                    {
+                                        if !m.is_empty() {
+                                            reused.model = Some(m.to_string());
+                                        }
                                     }
+                                    return Ok(reused);
                                 }
-                                return Ok(reused);
                             }
                         }
                     }
@@ -695,6 +762,17 @@ fn choose(
                     .get("entries")
                     .and_then(|map| map.get(&key))
                     .map(js::to_serde);
+                if let Some(ref e) = entry {
+                    multicc_core::route_health::sync_limit_entry(Some(root), "claude", &id, e, now);
+                }
+                let model_opt = c["model"].as_str().map(ToOwned::to_owned);
+                let route_health_sig = multicc_core::route_health::evaluate_route(
+                    Some(root),
+                    "claude",
+                    &id,
+                    model_opt.as_deref(),
+                    now,
+                );
                 let models: Vec<String> = providers
                     .get(idx)
                     .map(|p| {
@@ -712,7 +790,7 @@ fn choose(
                     provider_id: id.clone(),
                     provider_name: providers.get(idx).map(|p| p.name.clone()).unwrap_or(id),
                     enabled: true,
-                    model: c["model"].as_str().map(ToOwned::to_owned),
+                    model: model_opt,
                     model_options: models,
                     auto_model: c["autoModel"] == true,
                     effort: c["effort"].as_str().map(ToOwned::to_owned),
@@ -726,8 +804,13 @@ fn choose(
                         .then(|| c["limitReason"].as_str().unwrap_or("exhausted").to_string()),
                     in_flight_turns: 0,
                     claude_workflow: c["claudeWorkflow"].as_bool(),
+                    route_health: Some(route_health_sig),
                 }
             })
+            .collect();
+        let health_notes: Vec<String> = smart_candidates
+            .iter()
+            .filter_map(|c| c.route_health.as_ref().and_then(|h| h.context_note.clone()))
             .collect();
         let req = multicc_core::smart_routing::SmartSelectRequest {
             home_cli: "claude".to_string(),
@@ -736,6 +819,7 @@ fn choose(
             task: multicc_core::smart_routing::TaskEvalInput {
                 text: prompt_text.to_string(),
                 external_verdict,
+                route_health_notes: health_notes,
                 ..Default::default()
             },
             candidates: smart_candidates,
@@ -900,13 +984,50 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         result = exchange.open() => result,
     } {
         Ok(value) => value,
-        Err(error) => return upstream_error(error),
+        Err(error) => {
+            multicc_core::route_health::record_failure(
+                Some(&state.provider.data_root),
+                &multicc_core::route_health::FaultReport {
+                    cli: state.provider.protocol.to_string(),
+                    provider_id: state.provider.id.clone(),
+                    provider_name: Some(state.provider.name.clone()),
+                    model: state.provider.model.clone(),
+                    message: Some(error.clone()),
+                    ..Default::default()
+                },
+                auth_runtime::now_ms(),
+            );
+            return upstream_error(error);
+        }
     };
     let status = opened["status"]
         .as_u64()
         .and_then(|n| u16::try_from(n).ok())
         .and_then(|n| StatusCode::from_u16(n).ok())
         .unwrap_or(StatusCode::BAD_GATEWAY);
+    if status.as_u16() >= 400 {
+        multicc_core::route_health::record_failure(
+            Some(&state.provider.data_root),
+            &multicc_core::route_health::FaultReport {
+                cli: state.provider.protocol.to_string(),
+                provider_id: state.provider.id.clone(),
+                provider_name: Some(state.provider.name.clone()),
+                model: state.provider.model.clone(),
+                http_status: Some(status.as_u16()),
+                message: Some(format!("HTTP {}", status.as_u16())),
+                ..Default::default()
+            },
+            auth_runtime::now_ms(),
+        );
+    } else if status.is_success() {
+        multicc_core::route_health::record_success(
+            Some(&state.provider.data_root),
+            state.provider.protocol,
+            &state.provider.id,
+            state.provider.model.as_deref(),
+            auth_runtime::now_ms(),
+        );
+    }
     if status.is_redirection() {
         return upstream_error("UPSTREAM_REDIRECT_REFUSED".into());
     }

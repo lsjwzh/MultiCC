@@ -163,4 +163,11 @@ impl RustAutoProviderRuntime {
         let request = data(env, request)?;
         Ok(self.state.borrow().needs_smart_eval(&request))
     }
+
+    /// `healthContextNotes(nowMs)` — 返回当前活跃的线路异常/恢复摘要数组（JSON）。
+    #[napi]
+    pub fn health_context_notes(&self, now_ms: f64) -> Result<String> {
+        let notes = self.state.borrow().health_context_notes(now_ms);
+        serde_json::to_string(&notes).map_err(|error| reason(error.to_string()))
+    }
 }

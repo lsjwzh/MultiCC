@@ -11,7 +11,7 @@ use multicc_core::{
     global_auto_provider::{self, GlobalAutoConfig},
     js,
     provider_defaults_store::ProviderDefaultsStore,
-    provider_limit_store, provider_store,
+    provider_limit_store, provider_store, route_health,
     smart_routing::{
         self, ExternalVerdict, SmartCandidateInput, SmartPreference, SmartSelectRequest,
         TaskEvalInput,
@@ -79,6 +79,15 @@ pub fn get(data_root: &Path) -> (u16, Value) {
         .and_then(|s| s["candidates"].as_array())
         .map(Vec::len)
         .unwrap_or(0);
+    let now = auth_runtime::now_ms() as f64;
+    let limit_snapshot = read_limit_entries(data_root);
+    if let Some(entries_map) = limit_snapshot.get("entries").and_then(Value::as_object) {
+        for (k, entry) in entries_map {
+            if let Some((cli, pid)) = k.split_once(':') {
+                route_health::sync_limit_entry(Some(data_root), cli, pid, entry, now);
+            }
+        }
+    }
     (
         200,
         json!({
@@ -88,6 +97,7 @@ pub fn get(data_root: &Path) -> (u16, Value) {
             "intelligenceCatalog": intelligence_catalog_update::status_payload(false),
             "taskEvalRules": crate::task_eval_rules_update::status_payload(),
             "auxStatus": super::aux_transport::status_summary(data_root),
+            "routeHealth": route_health::status_snapshot(Some(data_root), now),
         }),
     )
 }
@@ -173,8 +183,25 @@ pub async fn preview_async(data_root: &Path, home_dir: &Path, body: &Value) -> (
         .unwrap_or(config.smart.evaluator.as_str())
         .to_string();
     let timeout_ms = config.smart.aux_timeout_ms;
+    // 在调用 Aux 构建评估上下文之前，先用最新额度/余额缓存同步健康账本并生成异常/恢复参考摘要
+    let root_for_notes = data_root.to_path_buf();
+    let health_notes = tokio::task::spawn_blocking(move || {
+        let now = auth_runtime::now_ms() as f64;
+        let limit_snapshot = read_limit_entries(&root_for_notes);
+        if let Some(entries_map) = limit_snapshot.get("entries").and_then(Value::as_object) {
+            for (k, entry) in entries_map {
+                if let Some((cli, pid)) = k.split_once(':') {
+                    route_health::sync_limit_entry(Some(&root_for_notes), cli, pid, entry, now);
+                }
+            }
+        }
+        route_health::active_context_notes(Some(&root_for_notes), now)
+    })
+    .await
+    .unwrap_or_default();
     let eval_input = TaskEvalInput {
         text,
+        route_health_notes: health_notes,
         ..Default::default()
     };
     let external = super::smart_eval::evaluate_for_smart(
@@ -279,6 +306,15 @@ fn preview_with_verdict(
             let limit_entry = entries_map
                 .and_then(|m| m.get(&format!("{app_type}:{pid}")))
                 .cloned();
+            if let Some(ref entry) = limit_entry {
+                route_health::sync_limit_entry(Some(data_root), &cli, &pid, entry, now);
+            }
+            let model = row["model"]
+                .as_str()
+                .or_else(|| meta.and_then(|p| p["model"].as_str()))
+                .map(str::to_string);
+            let route_health_sig =
+                route_health::evaluate_route(Some(data_root), &cli, &pid, model.as_deref(), now);
             let model_options: Vec<String> = meta
                 .and_then(|p| p["modelOptions"].as_array())
                 .map(|arr| {
@@ -297,10 +333,7 @@ fn preview_with_verdict(
                     .map(str::to_string)
                     .unwrap_or(pid),
                 enabled: true,
-                model: row["model"]
-                    .as_str()
-                    .or_else(|| meta.and_then(|p| p["model"].as_str()))
-                    .map(str::to_string),
+                model,
                 model_options,
                 auto_model: row["autoModel"] == true,
                 effort: row["effort"].as_str().map(str::to_string),
@@ -311,8 +344,14 @@ fn preview_with_verdict(
                 guard_blocked_reason: None,
                 in_flight_turns: 0,
                 claude_workflow: None,
+                route_health: Some(route_health_sig),
             }
         })
+        .collect();
+
+    let health_notes: Vec<String> = candidates
+        .iter()
+        .filter_map(|c| c.route_health.as_ref().and_then(|h| h.context_note.clone()))
         .collect();
 
     let result = smart_routing::select_best(&SmartSelectRequest {
@@ -322,6 +361,7 @@ fn preview_with_verdict(
         task: TaskEvalInput {
             text: text.to_string(),
             external_verdict,
+            route_health_notes: health_notes,
             ..Default::default()
         },
         candidates,
@@ -348,6 +388,8 @@ fn preview_with_verdict(
             "alternatives": result.alternatives,
             "skipped": result.skipped,
             "reasonSummary": result.reason_summary,
+            "healthNotes": result.health_notes,
+            "routeHealth": route_health::status_snapshot(Some(data_root), now),
             "auxStatus": super::aux_transport::status_summary(data_root),
         }),
     )

@@ -314,6 +314,25 @@ async fn fetch_one(
     if let Ok(recorded) = host(port, json!({ "op":"record", "appType":actual_type, "id":id, "result":success, "now":fetched_at })).await {
         if !recorded["snapshot"].is_null() { success["snapshot"] = recorded["snapshot"].clone(); }
     }
+    // 余额刷新完成后立即同步线路健康上下文（充值恢复后即时解除旧的额度/故障冷却）
+    let refresh_entry = json!({
+        "status": "ok",
+        "fetchedAt": fetched_at as f64,
+        "summary": success["dto"],
+    });
+    let root_owned = app.data_root.clone();
+    let cli_owned = actual_type.to_string();
+    let id_owned = id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        multicc_core::route_health::sync_limit_entry(
+            Some(&root_owned),
+            &cli_owned,
+            &id_owned,
+            &refresh_entry,
+            fetched_at as f64,
+        );
+    })
+    .await;
     Ok(success)
 }
 
