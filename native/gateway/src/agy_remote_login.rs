@@ -778,7 +778,33 @@ exit 0
         let _g_bin = EnvVarGuard::remove("MULTICC_AGY_BIN");
         let _g_cmd = EnvVarGuard::remove("AGY_CMD");
         let _g_home = EnvVarGuard::set("HOME", &host_home);
-        let _g_path = EnvVarGuard::set("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        // Tests run in parallel inside one process, and other suites spawn
+        // `#!/usr/bin/env node` fixtures. Drop only the entries that could
+        // resolve a real `agy` (any .local/bin, or a dir holding agy) instead
+        // of replacing PATH with the bare system dirs, which hides `node`.
+        let finder_path = {
+            let mut dirs: Vec<std::ffi::OsString> = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect();
+            if let Some(path) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path) {
+                    if dir.ends_with(std::path::Path::new(".local/bin"))
+                        || ["agy", "agy.exe", "agy.cmd"]
+                            .iter()
+                            .any(|name| dir.join(name).is_file())
+                    {
+                        continue;
+                    }
+                    let dir = dir.into_os_string();
+                    if !dirs.contains(&dir) {
+                        dirs.push(dir);
+                    }
+                }
+            }
+            std::env::join_paths(dirs).unwrap()
+        };
+        let _g_path = EnvVarGuard::set("PATH", finder_path);
 
         let started = start_local_login(&host_home, &id, &acct_home, None)
             .await
