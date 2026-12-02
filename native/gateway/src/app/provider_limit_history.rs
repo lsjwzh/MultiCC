@@ -66,13 +66,19 @@ pub fn get(
     if !state.ensure(&data_root.join(FILE_NAME)) {
         return provider_limit_history::unavailable_response(now_ms, since, points);
     }
+    let history = state.history.as_mut().expect("opened above");
+    let _ = history.prune(now_ms);
     let identities = provider_catalog::identities(data_root, home, &params.app_type, &params.id);
     let providers = if identities.is_empty() {
         // The adapter answered null without querying the kernel.
         json!({})
     } else {
-        let input = provider_limit_history::kernel_input(&identities, since, points);
-        let history = state.history.as_mut().expect("opened above");
+        let retained_since = if since.is_finite() {
+            since.max((now_ms - DEFAULT_RETENTION_MS) as f64)
+        } else {
+            since
+        };
+        let input = provider_limit_history::kernel_input(&identities, retained_since, points);
         match history.query(&input) {
             // The adapter swallowed query errors into null.
             Ok(output) => provider_limit_history::providers_of(&output),

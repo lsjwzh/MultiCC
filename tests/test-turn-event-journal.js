@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const test = require('node:test');
 
-const { createTurnEventJournal } = require('../src/native/binding').turnEventJournal;
+const { createTurnEventJournal, sharedTurnEventJournal } = require('../src/native/binding').turnEventJournal;
 
 // note() is fire-and-forget by contract, so tests poll read() until the disk
 // catches up instead of poking at the internal append queue.
@@ -63,17 +63,62 @@ test('journal appends client-visible events in note() order with seq and ts', as
   assert.ok(files.every(f => /^[\w.-]+\.events\.jsonl(\.\d)?$/.test(f)), 'no path escapes: ' + files.join(','));
 });
 
-test('part_delta previews are skipped; other high-frequency events are kept', async () => {
+test('journal skips streamed previews and quota telemetry while keeping recovery and tool events', async t => {
   const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const journal = createTurnEventJournal({ dir: () => dir });
+  const preview = { type: 'assistant', message: { textSnapshot: true, content: [{ type: 'text', text: 'preview' }] } };
+  for (const event of [
+    { type: 'part_delta' },
+    { type: 'stream_event' },
+    { type: 'thinking_tokens' },
+    { type: 'system', subtype: 'thinking_tokens' },
+    { type: 'provider_limit_updated' },
+    { type: 'provider_transport_metrics' },
+    preview,
+    { type: 'assistant', text: 'done' },
+    { type: 'assistant', message: { ...preview.message, content: [{ type: 'tool_use', id: 'tool-1' }] } },
+    { type: 'monitor_started', task_id: 'task-1' },
+    { type: 'session_queue', event: 'started' },
+  ]) {
+    journal.note('s', event);
+  }
+  await journal.whenIdle('s');
 
-  journal.note('s', { type: 'part_delta', delta: { type: 'text', text: 'to' } });
-  journal.note('s', { type: 'assistant', text: 'done' });
-  await until(() => journal.read('s').length === 1, 'non-delta append');
+  const events = journal.read('s').map(row => row.event);
+  assert.deepEqual(events.map(event => event.type), ['assistant', 'assistant', 'monitor_started', 'session_queue']);
+  assert.equal(events[1].message.content[0].id, 'tool-1');
+});
 
-  const entries = journal.read('s');
-  assert.equal(entries.length, 1);
-  assert.equal(entries[0].event.type, 'assistant');
+test('shared journal compacts legacy generations at startup and keeps recent recovery rows in order', async t => {
+  const base = tmpDir();
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const dir = path.join(base, 'turn-events');
+  fs.mkdirSync(dir);
+  const active = path.join(dir, 'active.events.jsonl');
+  const old = path.join(dir, 'inactive.events.jsonl.2');
+  const unrelated = path.join(dir, 'backup.jsonl');
+  const now = Date.now();
+  const oldRow = { seq: 1, ts: now - 4 * 86400000, event: { type: 'monitor_started', task_id: 'expired' } };
+  const started = { seq: 2, ts: now - 1000, event: { type: 'monitor_started', task_id: 'recover' } };
+  const noise = { seq: 3, ts: now - 500, event: { type: 'provider_limit_updated' } };
+  const progress = { seq: 4, ts: now, event: { type: 'monitor_progress', task_id: 'recover' } };
+  const write = (file, ...rows) => fs.writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  write(old, oldRow);
+  write(unrelated, oldRow);
+  write(active + '.1', oldRow, started);
+  write(active, noise, progress);
+
+  const journal = sharedTurnEventJournal({ chatHistoryDir: base });
+  journal.note('active', { type: 'monitor_started', task_id: 'new' });
+  await journal.whenIdle('active');
+  await until(() => !fs.existsSync(old) && readJsonl(active + '.1').length === 1
+    && !readJsonl(active).some(row => row.seq === noise.seq), 'startup compaction');
+
+  assert.ok(fs.existsSync(unrelated));
+  const recovered = journal.readAll('active');
+  assert.deepEqual(recovered.slice(0, 2), [started, progress]);
+  assert.equal(recovered[2].event.task_id, 'new', 'concurrent append survives compaction');
 });
 
 test('oversized payloads become type-only stubs, never sliced JSON', async () => {

@@ -28,7 +28,7 @@ const MAX_LABEL: usize = 24;
 const MAX_UNIT: usize = 12;
 const MAX_PROVIDERS: usize = 64;
 const MAX_POINTS: usize = 240;
-pub const DEFAULT_RETENTION_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+pub const DEFAULT_RETENTION_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 const MIN_INTERVAL_MS: i64 = 5 * 60 * 1000;
 const PRUNE_INTERVAL_MS: i64 = 60 * 60 * 1000;
 
@@ -221,17 +221,24 @@ impl History {
         Ok(true)
     }
 
-    fn prune(&mut self, now: i64) -> Result<(), String> {
+    pub fn prune(&mut self, now: i64) -> Result<(), String> {
         if now - self.last_prune_ms < PRUNE_INTERVAL_MS {
             return Ok(());
         }
-        self.last_prune_ms = now;
-        self.connection
+        let removed = self
+            .connection
             .execute(
                 "DELETE FROM provider_quota_samples WHERE sampled_at < ?1",
                 params![now - self.retention_ms],
             )
             .map_err(|e| e.to_string())?;
+        self.last_prune_ms = now;
+        if removed > 0 {
+            // A concurrent reader can keep the WAL open; pruning already committed.
+            let _ = self
+                .connection
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        }
         Ok(())
     }
 
@@ -629,6 +636,36 @@ mod tests {
         assert_eq!(series["last"], 1.0); // last reading usedPercent = 99 → remaining 1
         assert!(parsed["providers"]["claude:nobody"].is_null());
         assert_eq!(parsed["sinceMs"], 0);
+    }
+
+    #[test]
+    fn default_retention_prunes_existing_samples_at_three_days() {
+        let mut history = History::memory();
+        let now = 10 * 24 * 60 * 60 * 1000;
+        let boundary = now - 3 * 24 * 60 * 60 * 1000;
+        for sampled_at in [boundary - MIN_INTERVAL_MS, boundary] {
+            history
+                .record(
+                    &json!({
+                        "appType": "claude",
+                        "providerId": "glm",
+                        "sampledAt": sampled_at,
+                        "summary": { "kind": "balance", "available": true, "total": sampled_at }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+        }
+        assert_eq!(rows(&history), 2);
+        history.prune(now).unwrap();
+        assert_eq!(rows(&history), 1);
+        let retained: i64 = history
+            .connection
+            .query_row("SELECT sampled_at FROM provider_quota_samples", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(retained, boundary);
     }
 
     #[test]

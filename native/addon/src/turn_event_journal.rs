@@ -5,8 +5,191 @@ use napi_derive::napi;
 use std::{
     fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::RwLock,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+const RETENTION_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+const SWEEP_INTERVAL_MS: f64 = 60. * 60. * 1000.;
+
+// A sweep must not replace a file between append and rotation. Appends to
+// independent sessions can still run concurrently on their worker threads.
+static JOURNAL_FILES: RwLock<()> = RwLock::new(());
+
+fn noisy_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "part_delta"
+            | "stream_event"
+            | "thinking_tokens"
+            | "provider_limit_updated"
+            | "provider_transport_metrics"
+            | "proxy_part_delta_dropped"
+            | "provider_attempt_late_ignored"
+            | "progress_heartbeat"
+            | "provider_attempt_proxy_failure_observed"
+            | "role_token_stats"
+            | "provider_token_stats"
+            | "provider_route_event"
+            | "provider_fence_advanced"
+    )
+}
+
+fn noisy_event(event: L<'_>, kind: L<'_>) -> Result<bool> {
+    if kind.kind()? != sys::ValueType::napi_string {
+        return Ok(false);
+    }
+    let kind = fold_string(kind)?;
+    if noisy_kind(&kind) {
+        return Ok(true);
+    }
+    if kind == "system" {
+        return event.get(c"subtype")?.is_string("thinking_tokens");
+    }
+    if kind != "assistant" {
+        return Ok(false);
+    }
+    let message = event.optional(c"message")?;
+    if !event.get(c"textSnapshot")?.is_true()? && !message.optional(c"textSnapshot")?.is_true()? {
+        return Ok(false);
+    }
+    let blocks = message.optional(c"content")?;
+    let mut has_non_text = false;
+    if blocks.is_array()? {
+        blocks.for_each(|block| {
+            has_non_text |= !block.optional(c"type")?.is_string("text")?;
+            Ok(())
+        })?;
+    }
+    Ok(!has_non_text)
+}
+
+fn journal_file(name: &str) -> bool {
+    name.rsplit_once(".events.jsonl")
+        .is_some_and(|(_, suffix)| {
+            suffix.is_empty()
+                || suffix.strip_prefix('.').is_some_and(|generation| {
+                    !generation.is_empty() && generation.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+}
+
+fn keep_line(line: &[u8], cutoff: f64, recently_modified: bool) -> bool {
+    // Only rows without a usable timestamp fall back to the file date.
+    let Ok(row) = multicc_core::json_lenient::from_slice::<serde_json::Value>(line) else {
+        return recently_modified;
+    };
+    if !row["ts"]
+        .as_f64()
+        .map_or(recently_modified, |ts| ts >= cutoff)
+    {
+        return false;
+    }
+    let event = &row["event"];
+    let kind = event["type"].as_str().unwrap_or_default();
+    let message = &event["message"];
+    let text_snapshot = event["textSnapshot"].as_bool() == Some(true)
+        || message["textSnapshot"].as_bool() == Some(true);
+    let has_non_text = message["content"].as_array().is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|block| block["type"].as_str() != Some("text"))
+    });
+    !(noisy_kind(kind)
+        || kind == "system" && event["subtype"].as_str() == Some("thinking_tokens")
+        || kind == "assistant" && text_snapshot && !has_non_text)
+}
+
+fn compact_file(path: &Path, cutoff: Duration) -> io::Result<()> {
+    let _guard = JOURNAL_FILES.write().unwrap_or_else(|err| err.into_inner());
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    let recently_modified = metadata.modified()? >= UNIX_EPOCH + cutoff;
+    let source = fs::read(path)?;
+    let cutoff_ms = cutoff.as_millis() as f64;
+    let mut retained = Vec::new();
+    for line in source.split_inclusive(|byte| *byte == b'\n') {
+        if keep_line(line, cutoff_ms, recently_modified) {
+            retained.extend_from_slice(line);
+        }
+    }
+    if retained.is_empty() {
+        fs::remove_file(path)?;
+    } else if retained.len() != source.len() {
+        multicc_core::state_file::write_bytes_atomic(path, &retained, 0o600, 0o700)?;
+    }
+    Ok(())
+}
+
+pub struct Prune {
+    dir: PathBuf,
+}
+
+impl Task for Prune {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> Result<()> {
+        let cutoff = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .saturating_sub(Duration::from_millis(RETENTION_MS));
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(napi::Error::from_reason(err.to_string())),
+        };
+        let mut failure = None;
+        for entry in entries.flatten() {
+            if journal_file(&entry.file_name().to_string_lossy()) {
+                if let Err(err) = compact_file(&entry.path(), cutoff) {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        failure = Some(err);
+                    }
+                }
+            }
+        }
+        failure.map_or(Ok(()), |err| Err(napi::Error::from_reason(err.to_string())))
+    }
+
+    fn resolve(&mut self, _: Env, _: ()) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[napi]
+pub fn prune_turn_journal(dir: String) -> AsyncTask<Prune> {
+    AsyncTask::new(Prune { dir: dir.into() })
+}
+
+pub(crate) fn start_maintenance<'a>(s: L<'a>, native: L<'a>, dir: L<'a>) -> Result<()> {
+    let ctx = fields(s, &[("native", native), ("dir", dir)])?;
+    let sweep = function(ctx, "pruneTurnJournal", 0, 0, |ctx, _| {
+        let pending = call(
+            ctx.get(c"native")?,
+            c"pruneTurnJournal",
+            &[ctx.get(c"dir")?],
+        )?;
+        recover(pending, ctx, |ctx, args| {
+            call(
+                ctx.global()?.get(c"console")?,
+                c"warn",
+                &[text(ctx, "[multicc/turn-events] cleanup failed")?, args[0]],
+            )?;
+            undef(ctx)
+        })
+    })?;
+    sweep.call_plain(&[])?;
+    let timer = s
+        .global()?
+        .get(c"setInterval")?
+        .call_plain(&[sweep, num(s, SWEEP_INTERVAL_MS)?])?;
+    call(timer, c"unref", &[])?;
+    Ok(())
+}
 
 pub struct Append {
     file: String,
@@ -39,6 +222,7 @@ impl Task for Append {
     type Output = Vec<f64>;
     type JsValue = Vec<f64>;
     fn compute(&mut self) -> Result<Vec<f64>> {
+        let _guard = JOURNAL_FILES.read().unwrap_or_else(|err| err.into_inner());
         let dropped = if self.write().is_ok() { 0. } else { 1. };
         let mut estimate = self.estimate;
         if estimate >= self.limit {
@@ -127,7 +311,7 @@ fn note<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     if if callable(skip)? {
         skip.call_plain(&[kind])?.truthy()?
     } else {
-        kind.is_string("part_delta")?
+        noisy_event(a[1], kind)?
     } {
         return undef(s);
     }

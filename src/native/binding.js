@@ -2045,7 +2045,7 @@ exposeHostApi('providerLimitCache', () => {
     STALE_MS_DEFAULT: 600000, DATABASE_SCHEMA_VERSION: 1 };
 });
 exposeHostApi('quotaHistory', () => {
-  const DEFAULT_RETENTION_MS = 14 * 86400000;
+  const DEFAULT_RETENTION_MS = getNative().quotaHistoryRetentionMs();
   function createProviderQuotaHistory({ file, native, retentionMs = DEFAULT_RETENTION_MS, logger = console } = {}) {
     return getNative().quotaHistoryHost({ file, retentionMs, logger, now: () => Date.now(), native: native || getNative(),
       submit: (handle, data) => runNative(() => handle.record(JSON.stringify(data))),

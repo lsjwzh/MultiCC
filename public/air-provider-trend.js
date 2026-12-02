@@ -349,6 +349,7 @@
   }
 
   function rangeLabel(range) {
+    if (range === '3d') return translate('airProviderTrendRange3d', null, '3 days');
     if (range === '7d') return translate('airProviderTrendRange7d', null, '7 days');
     if (range === '30d') return translate('airProviderTrendRange30d', null, '30 days');
     return translate('airProviderTrendRange24h', null, '24 hours');
@@ -431,11 +432,11 @@
 
     paint('24h', entry);
     if (api) {
-      const query = `appType=${encodeURIComponent(provider.appType)}&id=${encodeURIComponent(provider.id)}&range=7d&points=120`;
+      const query = `appType=${encodeURIComponent(provider.appType)}&id=${encodeURIComponent(provider.id)}&range=3d&points=120`;
       api(`/api/providers/limit-history?${query}`)
         .then(response => {
           const next = normalizeResponse(response).get(keyOf(provider));
-          if (next && body.isConnected !== false) paint('7d', next);
+          if (next && body.isConnected !== false) paint('3d', next);
         })
         .catch(error => {
           body.append(make('p', translate('airProviderTrendLoadFailed', { message: String(error && error.message || error) }, ''), 'air-provider-trend-error'));

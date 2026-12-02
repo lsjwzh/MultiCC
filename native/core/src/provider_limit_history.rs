@@ -95,6 +95,7 @@ pub fn params(original_url: &str) -> Params {
 fn range_ms(range: &str) -> f64 {
     match range {
         "24h" => DAY_MS,
+        "3d" => 3.0 * DAY_MS,
         "7d" => 7.0 * DAY_MS,
         "30d" => 30.0 * DAY_MS,
         "toString" | "valueOf" => f64::NAN,
@@ -196,6 +197,7 @@ mod tests {
     fn since_uses_the_requested_value_clamped_to_ninety_days() {
         let current = NOW as f64;
         assert_eq!(since_ms(&get("/x"), NOW), current - DAY_MS);
+        assert_eq!(since_ms(&get("/x?range=3d"), NOW), current - 3.0 * DAY_MS);
         assert_eq!(since_ms(&get("/x?range=7d"), NOW), current - 7.0 * DAY_MS);
         assert_eq!(since_ms(&get("/x?range=30d"), NOW), current - 30.0 * DAY_MS);
         assert_eq!(since_ms(&get("/x?range=1d"), NOW), current - DAY_MS);
