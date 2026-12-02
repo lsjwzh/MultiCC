@@ -11,6 +11,18 @@ const assert = require('node:assert/strict');
 const express = require('express');
 const { createAuthRuntime } = require('../src/native/binding').authRuntime;
 
+test('gateway ticket metadata is projected once without returning host-only values', () => {
+  const { authTicketReader } = require('../src/native/binding').getNative();
+  const metadata = { fleetSessionId: 'session', localCallback() {} };
+  metadata.localCycle = metadata;
+  const anchor = { slots: Object.assign(Object.create({ inherited: metadata }), { ticket: metadata }) };
+  const read = authTicketReader(anchor);
+  assert.equal(read(null, 'inherited'), null);
+  assert.deepEqual(JSON.parse(read(null, 'ticket')), { fleetSessionId: 'session' });
+  assert.equal(Object.hasOwn(anchor.slots, 'ticket'), false);
+  assert.equal(read(null, 'ticket'), null);
+});
+
 test('server legacy auth switches are independent and default to off', () => {
   const { hostLegacyAuthFlags } = require('../src/native/binding').getNative();
   assert.deepEqual(hostLegacyAuthFlags({}), {

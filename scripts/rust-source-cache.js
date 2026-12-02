@@ -13,6 +13,7 @@ const COMPILED_ASSETS = new Set([
   'native/addon/src/environment_doctor_tools.json',
   'native/addon/src/agent_resources/commander.json',
   'native/addon/src/doctor_tools_schema.json',
+  'native/addon/src/provider_binding_catalog.json',
   'native/addon/src/router_tool_runtime/receipt.txt',
   'native/core/src/quota_bar_view/messages.json',
   'native/core/src/cli_efforts.json',

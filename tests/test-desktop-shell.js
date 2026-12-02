@@ -821,6 +821,7 @@ test('desktop-bundle-server stages a runnable server tree without the APK', { ti
     'install-git.sh',
     'src/native/binding.js',
     'src/native/detached-client-entry.js',
+    'native/addon/src/provider_binding_catalog.json',
     'skills/multicc-artifact/references/registration-rule.md',
     'package.json', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES]) {
     assert.ok(fs.existsSync(path.join(staged, must)), `staged tree missing ${must}`);
@@ -872,14 +873,14 @@ function stubRepoRoot(dir) {
     'src/native/binding.js',
     'src/native/detached-client-entry.js', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES,
     'skills/multicc-artifact/references/registration-rule.md',
-    'native/core/src/task_planning_status.json']) {
+    'native/core/src/task_planning_status.json', 'native/addon/src/provider_binding_catalog.json']) {
     const file = path.join(dir, rel);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, '');
   }
-  const planningAsset = 'native/core/src/task_planning_status.json';
-  fs.mkdirSync(path.dirname(path.join(dir, planningAsset)), { recursive: true });
-  fs.copyFileSync(path.join(__dirname, '..', planningAsset), path.join(dir, planningAsset));
+  for (const asset of ['native/core/src/task_planning_status.json', 'native/addon/src/provider_binding_catalog.json']) {
+    fs.copyFileSync(path.join(__dirname, '..', asset), path.join(dir, asset));
+  }
   return dir;
 }
 

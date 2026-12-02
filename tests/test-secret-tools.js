@@ -13,6 +13,19 @@ const {
   createSecretTools, createRedactor, createCollector, SecretToolError,
 } = require('../src/native/binding').secretTools;
 
+test('secret tool workspace resolver uses current session and the normal cwd owner', () => {
+  const { hostRouterSessionCwd } = require('../src/native/binding').getNative();
+  const record = { id: 's' };
+  const records = new Map([['s', record]]);
+  const cwd = hostRouterSessionCwd({ records, cwdForSession: session => {
+    assert.equal(session, record);
+    return '/workspace';
+  } });
+  assert.equal(cwd('s'), '/workspace');
+  records.delete('s');
+  assert.equal(cwd('s'), null);
+});
+
 const KEY = 'sk-live-Zx9Qm4Tt7Rk2Vn8Ab3Cd';
 const OTHER = 'other-secret-value-1234';
 

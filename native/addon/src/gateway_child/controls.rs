@@ -2,6 +2,66 @@
 use crate::host_api::*;
 use napi_derive::napi;
 
+fn raise_sigint<'a>(process: L<'a>, platform: L<'a>) -> Result<L<'a>> {
+    let signal = text(process, "SIGINT")?;
+    if platform.is_string("win32")? {
+        call(process, c"emit", &[signal, signal])?;
+    } else {
+        call(process, c"kill", &[process.get(c"pid")?, signal])?;
+    }
+    undef(process)
+}
+
+#[napi]
+pub fn gateway_child_raise_sigint(
+    env: Env,
+    process: Unknown<'_>,
+    platform: Unknown<'_>,
+) -> Result<()> {
+    raise_sigint(L::new(&env, process), L::new(&env, platform))?;
+    Ok(())
+}
+
+#[napi]
+pub fn gateway_child_watch_lifeline(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let process = p.get(c"process")?;
+    let signal = p.get(c"signal")?;
+    let signal = if signal.undefined()? {
+        function(process, "raiseSigint", 0, 0, |process, _| {
+            raise_sigint(process, process.get(c"platform")?)
+        })?
+    } else {
+        signal
+    };
+    let has_handler = p.get(c"hasHandler")?;
+    let has_handler = if has_handler.undefined()? {
+        function(process, "hasSigintHandler", 0, 0, |process, _| {
+            flag(
+                process,
+                call(process, c"listenerCount", &[text(process, "SIGINT")?])?.number()? > 0.,
+            )
+        })?
+    } else {
+        has_handler
+    };
+    let options = fields(
+        p,
+        &[
+            ("logger", p.get(c"logger")?),
+            ("signal", signal),
+            ("hasHandler", has_handler),
+            ("retryMs", with_default(p.get(c"retryMs")?, num(p, 1000.)?)?),
+        ],
+    )?;
+    Ok(call(
+        p.get(c"controls")?,
+        c"watchLifeline",
+        &[p.get(c"stdin")?, options],
+    )?
+    .raw())
+}
+
 #[napi]
 pub fn gateway_child_control_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
