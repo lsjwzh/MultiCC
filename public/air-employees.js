@@ -464,18 +464,101 @@
   }
   function listCached() { return employees || []; }
 
-  function renderTaskBadge(element, task, navigate) {
-    if (!element) return;
-    const id = task?.assigneeEmployeeId;
-    element.hidden = !id;
-    if (!id) return;
-    const employee = task.assignee || task.assigneeSnapshot;
-    element.textContent = `${employee?.avatar || '👤'} ${employee?.name || id}`;
-    element.onclick = () => {
-      navigate();
-      void loadDetail(id);
+  function openTaskAssignDialog(task, navigate, options) {
+    const api = options?.api;
+    if (!task?.id || typeof api !== 'function') return;
+    const currentId = task.assigneeEmployeeId || '';
+    const dialog = make('dialog', null, 'air-emp-dialog');
+    const form = make('form', null, 'air-emp-form');
+    const heading = make('h2', t('airEmpPickerLabel'));
+    const note = make('p', t('airEmpAssignNote'));
+    const select = make('select');
+    select.setAttribute('aria-label', t('airEmpPickerLabel'));
+    select.append(new Option(`👤 ${t('airEmpPickerNone')}`, ''));
+    select.disabled = true;
+    const error = make('p');
+    error.setAttribute('role', 'alert');
+    const actions = make('div', null, 'air-emp-actions');
+    const save = make('button', t('airEmpAssignSave'), 'primary');
+    save.type = 'submit';
+    save.disabled = true;
+    const cancel = make('button', t('airEmpCancel'));
+    cancel.type = 'button';
+    cancel.onclick = () => dialog.close();
+    if (currentId && typeof navigate === 'function') {
+      const profile = make('button', t('airEmpViewProfile'));
+      profile.type = 'button';
+      profile.onclick = () => {
+        dialog.close();
+        navigate();
+        void loadDetail(currentId);
+      };
+      actions.append(profile);
+    }
+    actions.append(cancel, save);
+    form.append(heading, note, select, error, actions);
+    dialog.append(form);
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+
+    api('/api/employees').then(res => {
+      if (!dialog.isConnected) return;
+      const list = (Array.isArray(res?.employees) ? res.employees : []).filter(e => !e.archivedAt);
+      root.MultiCCAirEmployeePicker?.setCache?.(list);
+      select.replaceChildren(new Option(`👤 ${t('airEmpPickerNone')}`, ''));
+      for (const emp of list) {
+        select.append(new Option(`${emp.avatar || '👤'} ${emp.name}${emp.title ? ` · ${emp.title}` : ''}`, emp.id));
+      }
+      if (currentId && !list.some(e => e.id === currentId)) {
+        const cur = task.assignee || task.assigneeSnapshot;
+        select.append(new Option(`${cur?.avatar || '👤'} ${cur?.name || currentId}`, currentId));
+      }
+      select.value = currentId;
+      select.disabled = false;
+      save.disabled = false;
+    }).catch(e => {
+      if (dialog.isConnected) error.textContent = e?.message || t('airEmpLoadFail');
+    });
+
+    form.onsubmit = async event => {
+      event.preventDefault();
+      save.disabled = true;
+      error.textContent = '';
+      try {
+        const nextId = select.value || null;
+        await api(`/api/air/tasks/${encodeURIComponent(task.id)}/employee`, { assigneeEmployeeId: nextId });
+        dialog.close();
+        await options?.onAssigned?.();
+      } catch (e) {
+        error.textContent = e?.message || t('airEmpLoadFail');
+      } finally {
+        save.disabled = false;
+      }
     };
   }
 
-  root.MultiCCAirEmployees = { render, refresh, listCached, renderTaskBadge };
+  function renderTaskBadge(element, task, navigate, options) {
+    if (!element) return;
+    const id = task?.assigneeEmployeeId;
+    const canAssign = Boolean(options?.canAssign && typeof options?.api === 'function' && task?.id);
+    element.hidden = !id && !canAssign;
+    if (!id && !canAssign) return;
+    if (id) {
+      const employee = task.assignee || task.assigneeSnapshot;
+      element.textContent = `${employee?.avatar || '👤'} ${employee?.name || id}`;
+    } else {
+      element.textContent = `👤 ${t('airEmpAssignBtn')}`;
+    }
+    element.onclick = () => {
+      if (canAssign) {
+        openTaskAssignDialog(task, navigate, options);
+      } else if (id && typeof navigate === 'function') {
+        navigate();
+        void loadDetail(id);
+      }
+    };
+  }
+
+  root.MultiCCAirEmployees = { render, refresh, listCached, renderTaskBadge, openTaskAssignDialog };
 })(typeof window !== 'undefined' ? window : globalThis);

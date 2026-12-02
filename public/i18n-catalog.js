@@ -5631,7 +5631,11 @@ window.MULTICC_I18N_CATALOG = {
     "airEmpRefresh": "刷新",
     "airEmpMemoryRemove": "移除记忆",
     "airEmpRemember": "记入员工记忆",
-    "airEmpMemorySaved": "已记入员工记忆"
+    "airEmpMemorySaved": "已记入员工记忆",
+    "airEmpAssignBtn": "指派员工",
+    "airEmpAssignNote": "切换或解除虚拟员工会在下一轮自动生效，并保留当前任务历史上下文。任务运行中不可切换。",
+    "airEmpAssignSave": "保存指派",
+    "airEmpViewProfile": "查看员工档案"
   },
   "en": {
     "newDirectory": "New Workspace",
@@ -11264,6 +11268,10 @@ window.MULTICC_I18N_CATALOG = {
     "airEmpRefresh": "Refresh",
     "airEmpMemoryRemove": "Remove memory",
     "airEmpRemember": "Save to employee memory",
-    "airEmpMemorySaved": "Saved to employee memory"
+    "airEmpMemorySaved": "Saved to employee memory",
+    "airEmpAssignBtn": "Assign employee",
+    "airEmpAssignNote": "Changing or clearing the assigned employee takes effect on the next turn while preserving task history. Unavailable while running.",
+    "airEmpAssignSave": "Save assignment",
+    "airEmpViewProfile": "View profile"
   }
 };
