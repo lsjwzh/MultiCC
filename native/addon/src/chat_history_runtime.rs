@@ -2656,6 +2656,32 @@ impl<'a> Runtime<'a> {
                 args.element(4)?,
             ),
             "hasPendingMutations" => self.has_pending_mutations(),
+            "isSessionPinned" => {
+                let session = string(first)?;
+                let cache_key = key(session)?;
+                let has_mutation = match self.owner.mutations.try_borrow() {
+                    Ok(mutations) => mutations
+                        .get(&cache_key)
+                        .is_some_and(|queue| !queue.is_empty()),
+                    Err(_) => true,
+                };
+                if has_mutation {
+                    return boolean(self.anchor, true);
+                }
+                let has_timer = match self.owner.timers.try_borrow() {
+                    Ok(timers) => timers.iter().any(|(id, _)| id == &cache_key),
+                    Err(_) => true,
+                };
+                if has_timer {
+                    return boolean(self.anchor, true);
+                }
+                let chats = self.ports.get(c"chatSessions")?;
+                let live = method(chats, c"get", &[session])?;
+                let streaming = live.truthy()?
+                    && (live.optional(c"isStreaming")?.truthy()?
+                        || live.optional(c"claudeProc")?.truthy()?);
+                boolean(self.anchor, streaming)
+            }
             "resendPendingWrite" => self.resend_pending_write(first),
             "pendingMutationSessions" => self.pending_mutation_sessions(),
             "registerSession" => self.register_session(first),

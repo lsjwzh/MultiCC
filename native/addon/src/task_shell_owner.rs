@@ -1516,15 +1516,158 @@ fn guard<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         )
     }
 }
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+}
+fn fnv_bool(hash: &mut u64, value: bool) {
+    fnv_bytes(hash, &[if value { 1 } else { 0 }, 0xff]);
+}
+fn fnv_val(hash: &mut u64, value: L<'_>) -> Result<()> {
+    match value.kind()? {
+        sys::ValueType::napi_undefined => fnv_bytes(hash, &[0, 0xff]),
+        sys::ValueType::napi_null => fnv_bytes(hash, &[1, 0xff]),
+        sys::ValueType::napi_boolean => {
+            fnv_bytes(hash, &[2, if value.is_true()? { 1 } else { 0 }, 0xff]);
+        }
+        sys::ValueType::napi_number => {
+            fnv_bytes(hash, &[3]);
+            fnv_bytes(hash, &value.number()?.to_le_bytes());
+            fnv_bytes(hash, &[0xff]);
+        }
+        sys::ValueType::napi_string => {
+            fnv_bytes(hash, &[4]);
+            if let Some(js) = value.string()? {
+                let bytes = js.utf8_lossy_bytes();
+                fnv_bytes(hash, &(bytes.len() as u64).to_le_bytes());
+                fnv_bytes(hash, &bytes);
+            }
+            fnv_bytes(hash, &[0xff]);
+        }
+        _ => {
+            fnv_bytes(hash, &[5]);
+            let s = fold_string(value)?;
+            fnv_bytes(hash, &(s.len() as u64).to_le_bytes());
+            fnv_bytes(hash, s.as_bytes());
+            fnv_bytes(hash, &[0xff]);
+        }
+    }
+    Ok(())
+}
+/// 计算 migrateTaskSessions 的完整失效签名：
+/// 覆盖 store.epoch(['task','task-first:indexed'])、board revision + deletedTaskIds、
+/// directories 集合、以及 records 中影响迁移/绑定的全部字段。
+/// 任一依赖端口不具备可观测接口（例如测试 mock store 无 epoch）时返回 None（不短路）。
+fn migration_signature(s: L<'_>) -> Result<Option<String>> {
+    let st = store(s)?;
+    if !callable(st.get(c"epoch")?)? {
+        return Ok(None);
+    }
+    let kinds = array(s)?;
+    call(
+        kinds,
+        c"push",
+        &[text(s, "task")?, text(s, "task-first:indexed")?],
+    )?;
+    let store_epoch = fold_string(call(st, c"epoch", &[kinds])?)?;
+
+    let mut board_hash = FNV_OFFSET;
+    let mut deleted_count: u64 = 0;
+    let b = board(s)?;
+    if b.truthy()? && object(b)? {
+        fnv_val(&mut board_hash, b.optional(c"revision")?)?;
+        let deleted = b.optional(c"deletedTaskIds")?;
+        if deleted.is_array()? {
+            deleted.for_each(|id| {
+                deleted_count += 1;
+                fnv_val(&mut board_hash, id)
+            })?;
+        } else if !deleted.nullish()? {
+            return Ok(None);
+        }
+    }
+
+    let mut dir_hash = FNV_OFFSET;
+    let mut dir_count: u64 = 0;
+    let dirs = s.get(c"deps")?.get(c"directories")?;
+    if dirs.truthy()? {
+        if !callable(dirs.get(c"entries")?)? {
+            return Ok(None);
+        }
+        call(dirs, c"entries", &[])?.for_each(|entry| {
+            dir_count += 1;
+            fnv_val(&mut dir_hash, entry.element(0)?)?;
+            fnv_bool(&mut dir_hash, entry.element(1)?.truthy()?);
+            Ok(())
+        })?;
+    }
+
+    let records = s.get(c"deps")?.get(c"records")?;
+    if !records.truthy()? || !callable(records.get(c"values")?)? {
+        return Ok(None);
+    }
+    let mut rec_hash = FNV_OFFSET;
+    let mut rec_count: u64 = 0;
+    call(records, c"values", &[])?.for_each(|r| {
+        rec_count += 1;
+        if r.truthy()? && object(r)? {
+            fnv_val(&mut rec_hash, r.optional(c"id")?)?;
+            fnv_val(&mut rec_hash, r.optional(c"kind")?)?;
+            fnv_val(&mut rec_hash, r.optional(c"type")?)?;
+            fnv_val(&mut rec_hash, r.optional(c"dirId")?)?;
+            fnv_val(&mut rec_hash, r.optional(c"taskBoundTaskId")?)?;
+            fnv_bool(&mut rec_hash, r.optional(c"taskExecutionSlot")?.truthy()?);
+            fnv_bool(&mut rec_hash, r.optional(c"experimentalMode")?.truthy()?);
+        } else {
+            fnv_bytes(&mut rec_hash, &[0, 0xff]);
+        }
+        Ok(())
+    })?;
+
+    Ok(Some(format!(
+        "{store_epoch}|{board_hash:016x}:{deleted_count}|{dir_hash:016x}:{dir_count}|{rec_hash:016x}:{rec_count}"
+    )))
+}
+fn clone_migration_result(r: L<'_>) -> Result<L<'_>> {
+    let migrated = call(r.get(c"migrated")?, c"slice", &[])?;
+    let tasks = call(r.get(c"tasks")?, c"slice", &[])?;
+    fields(
+        r,
+        &[
+            ("ok", flag(r, true)?),
+            ("migrated", migrated),
+            ("errors", array(r)?),
+            ("tasks", tasks),
+        ],
+    )
+}
 fn migrate<'a>(s: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
     async_result(s, || {
         let rt = runtime(s)?;
+        let before_sig = migration_signature(s)?;
+        if let Some(ref sig) = before_sig {
+            let memo = s.get(c"migrationMemo")?;
+            if memo.truthy()? && memo.get(c"sig")?.is_string(sig)? {
+                return clone_migration_result(memo.get(c"result")?);
+            }
+        }
         let rs = call(
             s.global()?.get(c"Array")?,
             c"from",
             &[call(s.get(c"deps")?.get(c"records")?, c"values", &[])?],
         )?;
-        then(call(rt, c"migrateTaskSessions", &[rs])?, s, |s, a| {
+        let before_val = match before_sig {
+            Some(ref sig) => text(s, sig)?,
+            None => null(s)?,
+        };
+        let frame = fields(s, &[("s", s), ("beforeSig", before_val)])?;
+        then(call(rt, c"migrateTaskSessions", &[rs])?, frame, |f, a| {
+            let s = f.get(c"s")?;
             let r = a[0];
             let ready = s.global()?.get(c"Set")?.construct(&[r.get(c"migrated")?])?;
             let ts = if r.get(c"tasks")?.is_array()? {
@@ -1561,6 +1704,31 @@ fn migrate<'a>(s: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
                         })?,
                     ],
                 )?;
+            }
+            // 仅在结果无错且本次异步迁移期间全局签名保持稳态（before == after）时
+            // 才锁定短路缓存，既杜绝缓存失败态，也杜绝并发新增会话的竞态漏迁。
+            let cacheable = r.truthy()?
+                && object(r)?
+                && r.get(c"ok")?.is_true()?
+                && r.get(c"errors")?.is_array()?
+                && r.get(c"errors")?.get(c"length")?.is_number(0.)?
+                && r.get(c"migrated")?.is_array()?
+                && r.get(c"tasks")?.is_array()?;
+            let before = f.get(c"beforeSig")?;
+            if cacheable && before.truthy()? {
+                if let Some(after) = migration_signature(s)? {
+                    if before.is_string(&after)? {
+                        let stored = clone_migration_result(r)?;
+                        s.set(
+                            c"migrationMemo",
+                            fields(s, &[("sig", text(s, &after)?), ("result", stored)])?,
+                        )?;
+                    } else {
+                        s.set(c"migrationMemo", null(s)?)?;
+                    }
+                }
+            } else {
+                s.set(c"migrationMemo", null(s)?)?;
             }
             Ok(r)
         })

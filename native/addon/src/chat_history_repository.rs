@@ -24,7 +24,7 @@ use napi::{
 };
 use napi_derive::napi;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     ffi::{CStr, CString},
     fs::{self, File, OpenOptions},
@@ -1056,16 +1056,43 @@ impl Task for DeliveryProbeJob {
     }
 }
 
+const DEFAULT_WRITTEN_MAX_ENTRIES: usize = 32;
+const DEFAULT_WRITTEN_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+fn configured_written_limit(value: L<'_>, env_key: &str, default: u64) -> Result<u64> {
+    if !value.nullish()? {
+        if let Some(n) = value.number_value()? {
+            if n.is_finite() && n.fract() == 0.0 && (1.0..=9_007_199_254_740_991.0).contains(&n) {
+                return Ok(n as u64);
+            }
+        }
+    }
+    if let Some(parsed) = std::env::var(env_key)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+    {
+        return Ok(parsed);
+    }
+    Ok(default)
+}
+
 #[derive(Clone)]
 struct Written {
     messages: Value,
     line_ends: Vec<f64>,
     size: f64,
+    bytes: u64,
+    last_used: u64,
 }
 #[napi]
 pub struct RustChatHistoryRepository {
     values: Values,
     written: RefCell<HashMap<PathBuf, Written>>,
+    written_bytes: Cell<u64>,
+    written_tick: Cell<u64>,
+    max_written_entries: usize,
+    max_written_bytes: u64,
     can_append: bool,
     root: PathBuf,
 }
@@ -1181,23 +1208,70 @@ impl<'a> Repository<'a> {
             .map_err(|error| self.throw_io(error, "read", None, None))?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
+    fn next_written_tick(&self) -> u64 {
+        let next = self.owner.written_tick.get().wrapping_add(1);
+        self.owner.written_tick.set(next);
+        next
+    }
     fn forget(&self, file: &Path) -> Result<()> {
-        self.owner.written.borrow_mut().remove(file);
+        if let Some(old) = self.owner.written.borrow_mut().remove(file) {
+            let total = self.owner.written_bytes.get().saturating_sub(old.bytes);
+            self.owner.written_bytes.set(total);
+        }
         Ok(())
+    }
+    fn evict_written_if_needed(&self, keep: &Path) {
+        let mut written = self.owner.written.borrow_mut();
+        while written.len() > self.owner.max_written_entries
+            || self.owner.written_bytes.get() > self.owner.max_written_bytes
+        {
+            let victim = written
+                .iter()
+                .filter(|(path, _)| path.as_path() != keep)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(removed) = written.remove(&victim) {
+                let total = self.owner.written_bytes.get().saturating_sub(removed.bytes);
+                self.owner.written_bytes.set(total);
+            }
+        }
     }
     fn record(&self, file: &Path, messages: L<'a>, line_ends: Vec<f64>) -> Result<()> {
         // slice 在 IO 成功之后调用，与旧实现相同；允许迭代器重入。
         let snapshot = method(messages, c"slice", &[])?;
         let messages = self.owner.values.capture(self.env, snapshot)?;
         let size = line_ends.last().copied().unwrap_or(0.0);
-        self.owner.written.borrow_mut().insert(
-            file.to_path_buf(),
-            Written {
-                messages,
-                line_ends,
-                size,
-            },
-        );
+        let bytes = if size.is_finite() && size > 0.0 {
+            size as u64
+        } else {
+            1
+        };
+        let last_used = self.next_written_tick();
+        {
+            let mut written = self.owner.written.borrow_mut();
+            let prev_bytes = written.get(file).map(|entry| entry.bytes).unwrap_or(0);
+            written.insert(
+                file.to_path_buf(),
+                Written {
+                    messages,
+                    line_ends,
+                    size,
+                    bytes,
+                    last_used,
+                },
+            );
+            let total = self
+                .owner
+                .written_bytes
+                .get()
+                .saturating_sub(prev_bytes)
+                .saturating_add(bytes);
+            self.owner.written_bytes.set(total);
+        }
+        self.evict_written_if_needed(file);
         Ok(())
     }
     fn serialize(
@@ -1267,7 +1341,15 @@ impl<'a> Repository<'a> {
         Ok(())
     }
     fn incremental(&self, file: &Path, messages: L<'a>) -> Result<bool> {
-        let state = self.owner.written.borrow().get(file).cloned();
+        let state = {
+            let mut written = self.owner.written.borrow_mut();
+            if let Some(entry) = written.get_mut(file) {
+                entry.last_used = self.next_written_tick();
+                Some(entry.clone())
+            } else {
+                None
+            }
+        };
         let Some(state) = state else {
             return Ok(false);
         };
@@ -1649,9 +1731,24 @@ impl RustChatHistoryRepository {
             .ok_or_else(|| Error::from_reason("history repository root must be a string"))?
             .to_string_lossy();
         let can_append = ports.get(c"appendEnabled")?.truthy()?;
+        let max_written_entries = configured_written_limit(
+            ports.optional(c"maxWrittenEntries")?,
+            "MULTICC_CHAT_HISTORY_WRITTEN_MAX_FILES",
+            DEFAULT_WRITTEN_MAX_ENTRIES as u64,
+        )?
+        .min(usize::MAX as u64) as usize;
+        let max_written_bytes = configured_written_limit(
+            ports.optional(c"maxWrittenBytes")?,
+            "MULTICC_CHAT_HISTORY_WRITTEN_MAX_BYTES",
+            DEFAULT_WRITTEN_MAX_BYTES,
+        )?;
         Ok(Self {
             values: Values::new(anchor)?,
             written: RefCell::default(),
+            written_bytes: Cell::new(0),
+            written_tick: Cell::new(0),
+            max_written_entries,
+            max_written_bytes,
             can_append,
             root: PathBuf::from(root),
         })
@@ -2478,6 +2575,8 @@ pub fn chat_history_file_repository_create(
         options.from_value(&J::Bool(append_enabled))?,
     )?;
     ports.set(c"reportFailure", options.get(c"reportFailure")?)?;
+    ports.set(c"maxWrittenEntries", options.get(c"maxWrittenEntries")?)?;
+    ports.set(c"maxWrittenBytes", options.get(c"maxWrittenBytes")?)?;
     anchor.set(c"ports", ports)?;
     let owner = RustChatHistoryRepository::new(env, HistoryFacade::unknown(&env, anchor))?;
     let mut anchor_ref = ptr::null_mut();

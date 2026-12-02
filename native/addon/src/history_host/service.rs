@@ -44,6 +44,9 @@ pub fn history_service_with_owner(
             c"referencingTasks",
             function(n, "referencingTasks", 0, 0, |n, _| array(n, &[]))?,
         ),
+        (c"cacheMaxEntries", undefined(n)?),
+        (c"cacheMaxBytes", undefined(n)?),
+        (c"isSessionPinned", null(n)?),
     ] {
         let v = opts.get(k)?;
         ports.set(k, if v.undefined()? { default } else { v })?;

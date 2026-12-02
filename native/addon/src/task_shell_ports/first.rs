@@ -101,26 +101,32 @@ fn warmed<'a>(f: L<'a>, _: L<'a>) -> Result<L<'a>> {
 }
 fn adopt_chunk<'a>(f: L<'a>, _: L<'a>) -> Result<L<'a>> {
     let rows = f.get(c"rows")?;
-    let i = f.get(c"offset")?.number()?;
-    if i < (len(rows)? as f64) {
+    let total = len(rows)? as f64;
+    let mut i = f.get(c"offset")?.number()?;
+    if i < total {
+        let start = perf(f)?.number()?;
         let deleted = function(f, "", 1, 1, |f, a| flag(f, is_deleted(f, a[0])?))?;
-        call(
-            native(f.get(c"ports")?)?,
-            c"taskFirstAdopt",
-            &[
-                owner(f)?,
-                slice(rows, i, Some(i + 32.))?,
-                f.get(c"all")?,
-                f.get(c"known")?,
-                f.get(c"indexed")?,
-                deleted,
-                f.get(c"errors")?,
-            ],
-        )?;
-        f.set(c"offset", num(f, i + 32.)?)?;
-        if i + 32. < len(rows)? as f64 {
-            return yield_tick(f, adopt_chunk);
+        while i < total {
+            call(
+                native(f.get(c"ports")?)?,
+                c"taskFirstAdopt",
+                &[
+                    owner(f)?,
+                    slice(rows, i, Some(i + 32.))?,
+                    f.get(c"all")?,
+                    f.get(c"known")?,
+                    f.get(c"indexed")?,
+                    deleted,
+                    f.get(c"errors")?,
+                ],
+            )?;
+            i += 32.;
+            if i < total && perf(f)?.number()? - start >= 4. {
+                f.set(c"offset", num(f, i)?)?;
+                return yield_tick(f, adopt_chunk);
+            }
         }
+        f.set(c"offset", num(f, i)?)?;
     }
     if f.get(c"bulk")?.truthy()? {
         then(
