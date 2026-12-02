@@ -3,7 +3,7 @@
   "files": [
     {
       "path": "src/task-shell/runtime.js",
-      "sha256": "fa9d276d655ba0b70c9236e4fc69ca57fbca92455d17764e3180b3decd081909",
+      "sha256": "03ea6cce0a1436caa9fd9ec5643dd4362c7ad0a0cff85e09eefad86f6b0fbbdd",
       "lines": 750,
       "callers": [
         "src/native/management-ports.js"
