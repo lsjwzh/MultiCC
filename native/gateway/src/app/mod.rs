@@ -874,7 +874,7 @@ pub struct App {
     /// version-check route reads package.json and .multicc_channel from it.
     pub package_root: PathBuf,
     /// `--node <executable>` passed to `multicc-gateway serve` (used by Host
-    /// CLI relays to spawn `scripts/multicc-router-mcp.js` cleanly).
+    /// CLI relays to spawn the packaged Router MCP entry).
     pub node_bin: Option<String>,
     /// `os.homedir()`: the official-account store lives under it.
     pub home_dir: PathBuf,

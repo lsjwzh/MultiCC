@@ -70,7 +70,7 @@ function adapter() {
     debugLogClaudeInvoke: () => {},
     chatDisallowedTools: ['WebSearch'],
     routerMcpNode: '/opt/node',
-    routerMcpScript: '/opt/multicc-router-mcp.js',
+    routerMcpScript: '/opt/router-override.js',
   });
 }
 
@@ -85,7 +85,7 @@ test('claude chat invokes the Agent SDK bridge with first-turn and resume identi
     '--model', 'claude-opus-5', '--effort', 'high', '--agent', 'reviewer',
     '--system-prompt', 'IMG\n\nreviewer', '--disallowed-tools-json', '["WebSearch"]',
     '--max-turns', '4', '--router-node', '/opt/node',
-    '--router-script', '/opt/multicc-router-mcp.js', '--',
+    '--router-script', '/opt/router-override.js', '--',
   ]);
   assert.equal(first.payload, 'context\n\nhello');
   assert.equal(first.sdkOptions.model, 'claude-opus-5');
