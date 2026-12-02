@@ -1,5 +1,5 @@
 use crate::NativeResult;
-use multicc_core::quota_history::History;
+use multicc_core::quota_history::{History, DEFAULT_RETENTION_MS};
 use napi::{bindgen_prelude::AsyncTask, Env, Result, Task};
 use napi_derive::napi;
 use std::{
@@ -75,6 +75,11 @@ impl RustQuotaHistory {
             query: true,
         })
     }
+}
+
+#[napi]
+pub fn quota_history_retention_ms() -> u32 {
+    DEFAULT_RETENTION_MS as u32
 }
 
 #[napi]

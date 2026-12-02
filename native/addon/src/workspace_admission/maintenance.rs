@@ -162,7 +162,9 @@ pub(super) fn reap(p: L<'_>) -> Result<()> {
     let at = date_now(p)?;
     rc(p, c"snapshot", &[])?.get(c"leases")?.for_each(|l| {
         reap_writers(p, l, at)?;
-        if !l.get(c"state")?.is_string("uncertain")? {
+        let is_uncertain = l.get(c"state")?.is_string("uncertain")?;
+        let is_reserved = l.get(c"state")?.is_string("reserved")?;
+        if !is_uncertain && !is_reserved {
             return Ok(());
         }
         let w = rc(p, c"workspace", &[l.get(c"workspaceId")?])?;
@@ -170,16 +172,47 @@ pub(super) fn reap(p: L<'_>) -> Result<()> {
             return Ok(());
         }
         let age = age(l, at)?;
-        if pid_alive(l.get(c"pid")?)? != Some(false)
-            && age < limit(p, c"staleUncertainMs", 300000.)?
-        {
-            return Ok(());
-        }
+        let mut clear_active = false;
+        let (reason, reclaimed_event, failed_event) = if is_uncertain {
+            if pid_alive(l.get(c"pid")?)? != Some(false)
+                && age < limit(p, c"staleUncertainMs", 300000.)?
+            {
+                return Ok(());
+            }
+            (
+                "reclaimed_stale_uncertain",
+                "workspace_uncertain_lease_reclaimed",
+                "workspace_uncertain_lease_reclaim_failed",
+            )
+        } else {
+            let sid = l.get(c"sessionId")?;
+            let current_permit = active(p, sid)?;
+            let has_matching_permit = current_permit.truthy()?
+                && current_permit
+                    .optional(c"lease")?
+                    .optional(c"id")?
+                    .equals(l.get(c"id")?)?;
+            let orphan_ready =
+                !has_matching_permit && age >= limit(p, c"staleReservedOrphanMs", 5000.)?;
+            let stale_ready = age >= limit(p, c"staleUncertainMs", 300000.)?;
+            if !orphan_ready && !stale_ready {
+                return Ok(());
+            }
+            clear_active = has_matching_permit;
+            (
+                "reclaimed_stale_reserved",
+                "workspace_reserved_lease_reclaimed",
+                "workspace_reserved_lease_reclaim_failed",
+            )
+        };
         let result = (|| {
-            release_lease(p, l, true, text(p, "reclaimed_stale_uncertain")?)?;
+            release_lease(p, l, true, text(p, reason)?)?;
+            if clear_active {
+                let _ = delete(p.get(c"active")?, l.get(c"sessionId")?);
+            }
             event(
                 p,
-                "workspace_uncertain_lease_reclaimed",
+                reclaimed_event,
                 &[
                     ("workspaceId", l.get(c"workspaceId")?),
                     ("sessionId", l.get(c"sessionId")?),
@@ -191,7 +224,7 @@ pub(super) fn reap(p: L<'_>) -> Result<()> {
             let e = caught_value(p, e)?;
             event(
                 p,
-                "workspace_uncertain_lease_reclaim_failed",
+                failed_event,
                 &[
                     ("workspaceId", l.get(c"workspaceId")?),
                     ("code", e.get(c"code")?),

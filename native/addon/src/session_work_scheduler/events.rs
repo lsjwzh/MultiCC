@@ -234,6 +234,13 @@ pub(super) fn settled<'a>(f: L<'a>, op: Op, r: L<'a>) -> Result<L<'a>> {
                     out.set(k, row.get(k)?)?;
                 }
             }
+            if op == Edit {
+                out.set(c"message", row.get(c"text")?)?;
+                let receipt_id = row.optional(c"receiptId")?;
+                if receipt_id.truthy()? {
+                    out.set(c"receiptId", receipt_id)?;
+                }
+            }
             match op {
                 Reorder => "queued_reordered",
                 Edit => "queued_edited",

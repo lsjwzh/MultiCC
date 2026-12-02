@@ -274,3 +274,31 @@ test('taskAccess 只把规则读到的字段送过原生边界，整行任务不
   assert.deepEqual(sizes.map(([action]) => action), ['ownerPlan', 'taskAccess']);
   for (const [action, size] of sizes) assert.ok(size < 2000, `${action} 载荷 ${size} 字节`);
 });
+
+test('updateReceiptText keeps guardAdmission aligned after editing a queued message', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-shell-edit-receipt-'));
+  const record = { id: 'source', kind: 'chat', cli: 'codex', dirId: 'd1', taskState: {} };
+  const deliveries = [];
+  const host = createTaskShellHost({
+    file: path.join(dir, 'shell.sqlite'), records: new Map([[record.id, record]]),
+    getChatState: () => ({ isStreaming: false }), loadHistory: () => [],
+    getWorkHost: () => ({ isRunActive: () => false, getRunState: () => 'idle' }),
+    getScheduler: () => ({ status: async () => ({ state: 'idle', classifyState: 'D', active: null, queued: [] }) }),
+    getTaskBoard: () => ({ registerShellTask: () => ({ ok: true }), getBoard: () => ({ tasks: {} }) }),
+    deliver: async (id, text, options) => { deliveries.push({ id, text, options }); return { ok: true }; },
+  });
+  t.after(() => { host.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  host.open(record.id);
+  const sent = await host.sendFromSession(record.id, 'original text', { clientMsgId: 'cli-edit-1' });
+  assert.equal(sent.ok, true);
+  const { taskId, receiptId } = sent;
+  const opts = { taskId, taskShellReceiptId: receiptId, clientMsgId: receiptId };
+  assert.equal(host.guardAdmission(record.id, 'original text', opts), null);
+  assert.equal(host.guardAdmission(record.id, 'edited text', opts).code, 'task_shell_route_required');
+  const updated = host.updateReceiptText(record.id, receiptId, 'edited text');
+  assert.deepEqual(updated, { ok: true, updated: true });
+  assert.equal(host.guardAdmission(record.id, 'edited text', opts), null);
+  assert.equal(host.guardAdmission(record.id, 'original text', opts).code, 'task_shell_route_required');
+  assert.deepEqual(host.updateReceiptText('other-session', receiptId, 'tampered'), { ok: true, updated: false });
+  assert.equal(host.guardAdmission(record.id, 'edited text', opts), null);
+});

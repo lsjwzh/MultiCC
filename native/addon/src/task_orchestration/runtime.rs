@@ -1868,6 +1868,48 @@ fn admission<'a>(s: L<'a>, sid: L<'a>, text_value: L<'a>, options: L<'a>) -> Res
         ],
     )
 }
+fn update_receipt_text<'a>(
+    s: L<'a>,
+    sid: L<'a>,
+    receipt_id: L<'a>,
+    text_value: L<'a>,
+) -> Result<L<'a>> {
+    let task = owns(s, sid)?;
+    if !task.truthy()? || !receipt_id.truthy()? {
+        return fields(s, &[("ok", flag(s, true)?), ("updated", flag(s, false)?)]);
+    }
+    let updated_text = string(text_value)?;
+    transaction(
+        s,
+        frame(
+            s,
+            &[
+                ("task", task),
+                ("receiptId", receipt_id),
+                ("text", updated_text),
+            ],
+        )?,
+        |f, _| {
+            let s = frame_owner(f)?;
+            let task = f.get(c"task")?;
+            let rid = f.get(c"receiptId")?;
+            let receipt = get(s, "receipt", rid)?;
+            if !receipt.truthy()? || !receipt.get(c"taskId")?.equals(task.get(c"id")?)? {
+                return fields(s, &[("ok", flag(s, true)?), ("updated", flag(s, false)?)]);
+            }
+            let payload = receipt.optional(c"payload")?;
+            if !payload.truthy()? {
+                return fields(s, &[("ok", flag(s, true)?), ("updated", flag(s, false)?)]);
+            }
+            let next_payload = spread(payload)?;
+            next_payload.set(c"text", f.get(c"text")?)?;
+            let next_receipt = spread(receipt)?;
+            next_receipt.set(c"payload", next_payload)?;
+            set(s, "receipt", rid, next_receipt)?;
+            fields(s, &[("ok", flag(s, true)?), ("updated", flag(s, true)?)])
+        },
+    )
+}
 fn explicit_finish<'a>(f: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
     let s = frame_owner(f)?;
     let identity = f.get(c"identity")?;
@@ -2307,6 +2349,9 @@ fn methods_for(s: L<'_>) -> Result<L<'_>> {
             }),
             ("guardAdmission", 2, 3, |s, a| {
                 admission(s, a[0], a[1], default_object(a[2])?)
+            }),
+            ("updateReceiptText", 3, 3, |s, a| {
+                update_receipt_text(s, a[0], a[1], a[2])
             }),
             ("recentTasks", 1, 2, |s, a| {
                 let task = owns(s, a[0])?;

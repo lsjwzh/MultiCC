@@ -182,7 +182,7 @@ test('renderInline draws one path per series with the card values', () => {
   assert.equal(opened, 1);
 });
 
-test('openDetail paints a chart and replaces 24h data with the 7d answer', async () => {
+test('openDetail paints a chart and replaces 24h data with the 3d answer', async () => {
   const document = createDocument();
   const trend = loadModule(document);
   const calls = [];
@@ -196,10 +196,10 @@ test('openDetail paints a chart and replaces 24h data with the 7d answer', async
   assert.equal(dialog.querySelector('h2').textContent, 'GLM · 最近 24 小时');
   assert.match(dialog.textContent, /5 小时/);
   assert.ok(dialog.querySelector('svg'), 'the detail view needs the big chart');
-  assert.match(String(calls[0]), /appType=claude&id=glm&range=7d&points=120/);
+  assert.match(String(calls[0]), /appType=claude&id=glm&range=3d&points=120/);
 
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(dialog.querySelector('h2').textContent, 'GLM · 最近 7 天');
+  assert.equal(dialog.querySelector('h2').textContent, 'GLM · 最近 3 天');
   dialog.close();
   assert.equal(dialog.removed, true);
 });

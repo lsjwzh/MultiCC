@@ -2346,6 +2346,15 @@
       ]
     },
     {
+      "path": "tests/test-chat-history-cache-lru.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:architecture",
+      "entrypoints": [
+        "npm:test:architecture"
+      ]
+    },
+    {
       "path": "tests/test-chat-history-differential.js",
       "tier": "core",
       "lane": "deterministic",
@@ -6967,6 +6976,15 @@
       "tier": "core",
       "lane": "deterministic",
       "owner": "npm:test:core",
+      "entrypoints": [
+        "npm:test:task-shells"
+      ]
+    },
+    {
+      "path": "tests/test-task-shell-migrate-memo.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:task-shells",
       "entrypoints": [
         "npm:test:task-shells"
       ]

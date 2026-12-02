@@ -532,6 +532,14 @@ pub fn schedule_edit_queued_live(
         replacement.spread_from(original_payload)?;
     }
     replacement.set(c"message", text)?;
+    let orig_options = original_payload.optional(c"options")?;
+    let receipt_id = orig_options.optional(c"taskShellReceiptId")?;
+    if orig_options.truthy()? && !orig_options.optional(c"taskText")?.nullish()? {
+        let next_options = draft.from_value(&V::object(Vec::<(&str, V)>::new()))?;
+        next_options.spread_from(orig_options)?;
+        next_options.set(c"taskText", text)?;
+        replacement.set(c"options", next_options)?;
+    }
     item.assign(c"payload", replacement)?;
     item.assign(c"updatedAt", at)?;
     schedule.assign(c"updatedAt", at)?;
@@ -540,6 +548,9 @@ pub fn schedule_edit_queued_live(
     edited.set(c"entryId", entry)?;
     edited.set(c"previous", previous)?;
     edited.set(c"text", text)?;
+    if receipt_id.truthy()? {
+        edited.set(c"receiptId", receipt_id)?;
+    }
     edited.set(c"actor", string_prefix(draft, actor, "user", 80)?)?;
     edited.set(c"at", at)?;
     let public = project.call_plain(&[schedule, queued])?;

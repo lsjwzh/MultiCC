@@ -12,11 +12,7 @@ struct ThisFnData {
     run: Box<dyn for<'a> Fn(L<'a>, L<'a>, &[L<'a>]) -> Result<L<'a>>>,
 }
 
-unsafe extern "C" fn finalize_this_fn(
-    env: sys::napi_env,
-    data: *mut c_void,
-    _hint: *mut c_void,
-) {
+unsafe extern "C" fn finalize_this_fn(env: sys::napi_env, data: *mut c_void, _hint: *mut c_void) {
     if data.is_null() {
         return;
     }
@@ -69,7 +65,9 @@ unsafe extern "C" fn call_this_fn(
                 sys::napi_get_new_target(env, info, &mut new_target_raw)
             })?;
             if new_target_raw.is_null() {
-                return Err(state_val.type_error("Class constructor cannot be invoked without 'new'"));
+                return Err(
+                    state_val.type_error("Class constructor cannot be invoked without 'new'")
+                );
             }
         }
         let this_val = L::from_raw(env, this_raw);
@@ -162,11 +160,7 @@ fn create_this_fn<'a>(
     Ok(f)
 }
 
-fn define_proto_method<'a>(
-    proto: L<'a>,
-    key: &str,
-    fn_val: L<'a>,
-) -> Result<()> {
+fn define_proto_method<'a>(proto: L<'a>, key: &str, fn_val: L<'a>) -> Result<()> {
     let obj_ctor = proto.global()?.get(c"Object")?;
     call(
         obj_ctor,
@@ -188,11 +182,7 @@ fn define_proto_method<'a>(
     Ok(())
 }
 
-fn define_proto_getter<'a>(
-    proto: L<'a>,
-    key: &str,
-    getter_fn: L<'a>,
-) -> Result<()> {
+fn define_proto_getter<'a>(proto: L<'a>, key: &str, getter_fn: L<'a>) -> Result<()> {
     let obj_ctor = proto.global()?.get(c"Object")?;
     call(
         obj_ctor,
@@ -405,19 +395,13 @@ pub(super) fn create<'a>(p: L<'a>) -> Result<L<'a>> {
     )?;
 
     // CompatStatement
-    let compat_statement = create_this_fn(
-        p,
-        c"CompatStatement",
-        2.0,
-        st,
-        true,
-        |s, this_val, args| {
+    let compat_statement =
+        create_this_fn(p, c"CompatStatement", 2.0, st, true, |s, this_val, args| {
             let db = args.first().copied().unwrap_or(undef(s)?);
             let sql = args.get(1).copied().unwrap_or(undef(s)?);
             call(get_compat(s)?, c"initStatement", &[this_val, db, sql])?;
             undef(s)
-        },
-    )?;
+        })?;
     let stmt_proto = compat_statement.get(c"prototype")?;
     define_proto_method(
         stmt_proto,
@@ -509,19 +493,18 @@ pub(super) fn create<'a>(p: L<'a>) -> Result<L<'a>> {
         stmt_proto,
         "columns",
         create_this_fn(p, c"columns", 0.0, st, false, |s, this_val, _args| {
-            call(get_compat(s)?, c"statement", &[this_val, text(s, "columns")?])
+            call(
+                get_compat(s)?,
+                c"statement",
+                &[this_val, text(s, "columns")?],
+            )
         })?,
     )?;
     st.set(c"CompatStatement", compat_statement)?;
 
     // CompatDatabase
-    let compat_database = create_this_fn(
-        p,
-        c"CompatDatabase",
-        1.0,
-        st,
-        true,
-        |s, this_val, args| {
+    let compat_database =
+        create_this_fn(p, c"CompatDatabase", 1.0, st, true, |s, this_val, args| {
             let file = args.first().copied().unwrap_or(undef(s)?);
             let options = match args.get(1).copied() {
                 Some(v) if !v.undefined()? => v,
@@ -529,8 +512,7 @@ pub(super) fn create<'a>(p: L<'a>) -> Result<L<'a>> {
             };
             call(get_compat(s)?, c"initDatabase", &[this_val, file, options])?;
             undef(s)
-        },
-    )?;
+        })?;
     let db_proto = compat_database.get(c"prototype")?;
     define_proto_method(
         db_proto,

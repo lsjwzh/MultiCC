@@ -2573,7 +2573,7 @@ orchestrationRuntime = createOrchestrationRuntime({
   beforeDeliver: async descriptor => { await chatTurnEngine.prepareQueuedTurn(descriptor); return workspaceAdmission.beforeDeliver(descriptor); },
   getSessionRecoveryState: id => sessionWorkHost.recoveryState(id), getSessionRecoveryFacts: id => sessionWorkHost.recoveryFacts(id),
   getSessionRecoveryStateAsync: id => sessionWorkHost.recoveryStateAsync(id), ensureSessionWorkState: id => userInputSignalHost.pendingAsync(id), rustQuestionOwner: true,
-  onSchedulerEvent: event => { sessionWorkHost.onSchedulerEvent(event); },
+  onSchedulerEvent: event => { if (event?.type === 'queued_edited' && event.receiptId && typeof event.message === 'string') { try { taskShellHost.updateReceiptText(event.sessionId, event.receiptId, event.message); } catch (_) {} } sessionWorkHost.onSchedulerEvent(event); },
   workerIntervalMs: Math.max(100, Number(process.env.MULTICC_ORCHESTRATION_WORKER_INTERVAL_MS) || 1000),
   log: message => console.log('[multicc/wait]', message),
 });

@@ -2078,6 +2078,37 @@ test('a pending queued entry can be edited in place but a leased one cannot', as
   assert.equal(tooLate.code, 'queued_entry_already_claimed');
 });
 
+test('editQueued syncs options.taskText and surfaces taskShellReceiptId on queued_edited', async t => {
+  const h = fixture(t);
+  await h.scheduler.admit({
+    sessionId: 's1', text: 'active', idempotencyKey: 'active-sync',
+  });
+  await startClaim(h, await claimOne(h));
+  const staged = await h.scheduler.admit({
+    sessionId: 's1',
+    text: 'original queued text',
+    idempotencyKey: 'sr_receipt_123',
+    options: {
+      clientMsgId: 'sr_receipt_123',
+      taskShellReceiptId: 'sr_receipt_123',
+      taskText: 'original queued text',
+    },
+  });
+  const edited = await h.scheduler.editQueued('s1', staged.entry.id, {
+    text: 'edited queued text',
+    actor: 'user',
+  });
+  assert.equal(edited.ok, true);
+  assert.equal(edited.edited.receiptId, 'sr_receipt_123');
+  const stored = await h.outbox.get(staged.entry.id);
+  assert.equal(stored.payload.message, 'edited queued text');
+  assert.equal(stored.payload.options.taskText, 'edited queued text');
+  const ev = h.events.at(-1);
+  assert.equal(ev.type, 'queued_edited');
+  assert.equal(ev.receiptId, 'sr_receipt_123');
+  assert.equal(ev.message, 'edited queued text');
+});
+
 test('an over-long staged message stays editable as long as the edit does not grow it', async t => {
   const h = fixture(t);
   await h.scheduler.admit({
