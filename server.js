@@ -657,7 +657,7 @@ const directoryModule = createDirectoryModule({
   },
   sessions: {
     listByDir: (dirId) => persistedSessions.listByDir(dirId),
-    seedCommander: dir => { folderMemory.ensureShared(dir.id); return seedCommanderSession(dir); },
+    seedCommander: getNative().hostSeedCommander({ getFolderMemory: () => folderMemory, seed: seedCommanderSession }),
     destroyCascade: destroySessionCascade,
   },
   events: { append: appendEvent },
@@ -821,7 +821,7 @@ const codexProxyMounts = providerRouterRuntime.mountProtocolProxies(app, {
   // 同一条线路级出口：Codex 上游拨号也要能从插件身份出去（键线路同样有 IP 被污染的风险）。
   codexProxy: { resolveUpstreamAgent: claudeEgressResolver.resolveUpstreamAgent },
   getPort: () => PORT, authorizeProxyRequest: providerAttemptRuntime.authorizeProxyRequest, authorizeProxyRequestAsync: providerAttemptRuntime.authorizeProxyRequestAsync, codexOfficialRelay: { resolveAccountAuthFile: id => officialAccounts.codexAuthFile(id) }, // per-account credentials
-  onTransportRotate: event => { metrics.inc('multicc_provider_dispatcher_rotations_total'); logger.warn('provider_dispatcher_rotated', event); },
+  onTransportRotate: getNative().hostProviderDispatcherRotation({ metrics, logger }),
   ...proxyEvents,
   onRejected: event => logger.warn('provider_proxy_route_rejected', event),
   ...createProxyBroadcasters(chatBroadcast, { resolveCli: name => (persistedSessions.get(name) || {}).cli, recordLimit: limitRecorder.recordSession, attemptRuntime: providerAttemptRuntime, audit: (id, event) => turnEventJournal.note(id, event) }),
@@ -1277,8 +1277,7 @@ const { readEnvFile, writeEnvFile, ensureVapidKeys } = hostEnv;
 
 // DEFAULT_CLI belonged to the removed Aux CLI fallback. Migrate persisted
 // installations as well as the in-memory environment to the protocol config.
-if (readEnvFile().DEFAULT_CLI !== undefined) writeEnvFile({ DEFAULT_CLI: null });
-delete process.env.DEFAULT_CLI;
+getNative().hostRetireLegacyDefaultCli({ readEnvFile, writeEnvFile, env: process.env });
 
 // Voice settings and per-Fleet Qwen sidecars share one host-owned lifecycle.
 const voiceHost = createVoiceHost({
@@ -1507,8 +1506,7 @@ const taskShellHost = require('./src/native/binding').taskShellHost.createTaskSh
   taskShortCode,
   taskGraphContext: taskGraphContextOf,
   onStateTargetChanged: id => workspaceRuntime.publishSessionView(id), onSeparationChanged: id => chatBroadcast(id, { type: 'task_separation_updated' }),
-  onAttributionChanged: (id, detail) => chatBroadcast(id, {
-    ...(detail && typeof detail === 'object' ? detail : {}), type: 'task_attribution_updated' }),
+  onAttributionChanged: getNative().hostAttributionBroadcaster(chatBroadcast),
   file: MULTICC_PATHS.taskShellDbFile, records: persistedSessions, directories, createSessionRecord,
   snapshotTaskHistory, loadHistory: viewChatHistory, getTaskBoard: () => taskBoardRuntime, appendHistory: (id, m) => chatHistoryRuntime.appendMessage(id, m), hideHistory: (...args) => chatHistoryRuntime.hideMessages(...args),
   displayHistory: (id, hidden) => chatHistoryRuntime.projectedMessages(id, hidden), getChatState: id => chatSessions.get(id),
@@ -1581,11 +1579,7 @@ mountProviderRelayHostRoute(app, { authRuntime, modelCatalogRuntime: providerRel
 mountCliKeyAccountRoutes(accountRoutesHost.app, { store: require('./src/native/binding').cliKeyAccounts.sharedCliKeyAccountStore(), sessionPersistence });
 mountCommandcodeAuthRoutes(accountRoutesHost.app, {
   directories, createSessionRecord, disposeLoginTerminal,
-  getStatus: () => {
-    const env = { ...process.env };
-    secretsVault.applyEnvOverlay(env, { source: 'commandcode_login' });
-    return readCommandcodeLogin({ env });
-  },
+  getStatus: getNative().hostCommandcodeLoginStatus({ env: process.env, vault: secretsVault, readLogin: readCommandcodeLogin }),
 });
 // GET /api/claude/models is served by the Rust front door (native/gateway, docs/gateway.md §9); ids are extracted from the local claude CLI bundle.
 
@@ -1702,10 +1696,7 @@ const {
   appendMessage: appendChatMessage,
   timelineField: turnProgress.timeline.field,
   persistUsage: accumulateTokenUsage,
-  afterUsageCommit: (sessionId, attribution) => {
-    broadcastProviderTokenStats(sessionId, attribution);
-    broadcastRoleTokenStats(sessionId);
-  },
+  afterUsageCommit: getNative().hostUsageCommitBroadcaster({ providerStats: broadcastProviderTokenStats, roleStats: broadcastRoleTokenStats }),
   getSessionState: (sessionId) => chatSessions.get(sessionId), roleUsageSnapshot: id => roleTokenTracker.snapshot(id),
   consumeHandoff: consumePendingCliHandoff,
   emitTurnComplete: (sessionId, state, completion) => bus.emit('chat:turn-complete', sessionId, state, completion),
@@ -1834,17 +1825,12 @@ const userInputSignalHost = productionQuestion.host;
 const unattendedHost = createUnattendedRuntime({ persistedSessions, saveSessions: savePersistedSessionsBestEffort,
   loadHistory: loadChatHistory, setTaskState, userInputSignalHost, getAuxQueue: () => auxQueue, taskContextHost,
   waitInjector, deliverInjection: (id, text, options) => sessionDelivery.deliverSystem(id, text, { ...options, unattendedSystem: true }),
-  withdrawQueued: (id, entryId) => (orchestrationRuntime
-    ? orchestrationRuntime.sessionScheduler.cancelQueued(id, entryId, { actor: 'unattended', reason: 'paused' })
-    : { ok: false, code: 'scheduler_unavailable' }),
-  triggerPush, chatBroadcast, logger, appendMessage: appendChatMessage, isRunActive: id => sessionWorkHost?.isRunActive(id) === true, hasQueuedDeliveries: id => (sessionWorkHost ? sessionWorkHost.hasQueuedDeliveries(id) : false),
-  // Auto-pool unblock hint; chatTurnEngine is read after initialization.
-  getRetryNotBefore: async id => {
-    const session = persistedSessions.get(id);
-    if (!session) return null;
-    try { return await chatTurnEngine.autoProviderRuntime.retryNotBeforeAsync(session); } catch (_) { return null; }
-  },
-  getTaskState: id => getTaskState(persistedSessions.get(id)), getSchedulerStatus: id => (orchestrationRuntime ? orchestrationRuntime.sessionScheduler.status(id) : null), listSessionIds: () => [...persistedSessions.keys()] });
+  ...getNative().hostUnattendedQueuePorts({
+    records: persistedSessions, getSchedulerRuntime: () => orchestrationRuntime,
+    getWorkHost: () => sessionWorkHost, getTurn: () => chatTurnEngine,
+  }),
+  triggerPush, chatBroadcast, logger, appendMessage: appendChatMessage,
+  getTaskState: id => getTaskState(persistedSessions.get(id)), listSessionIds: () => [...persistedSessions.keys()] });
 sessionWorkHost = createProductionWorkHost({ replay: chatReplay,
   runtime: () => orchestrationRuntime,
   getRecord: id => persistedSessions.get(id),
@@ -2354,14 +2340,11 @@ const onListening = getNative().hostServerListening({
   logger, console, bindHost: BIND_HOST, getPort: () => PORT, networkPolicy, environment: process.env, lanDiscovery,
   seedTokenUsage: seedTokenUsageFromHistory, backfillReportedModels, skillSync: skillSyncRuntime,
   triggers: triggerRuntime, events: eventsHost, hibernation: sessionHibernationRuntime, taskBoard: taskBoardRuntime,
-  startOrphanScanner: () => {
-    worktreeOrphanScanner = nativeBinding.worktreeOrphanScan.createWorktreeOrphanScanner({
-      records: persistedSessions, directories, repoActor: defaultRepoActor, logger,
-      deleteOrphans: process.env.MULTICC_WORKTREE_ORPHAN_DELETE === '1',
-      listTaskWorktreePaths: () => Object.values(taskBoardRuntime?.getBoard?.()?.tasks || {}).map(task => task?.worktreePath),
-    });
-    worktreeOrphanScanner.start();
-  },
+  startOrphanScanner: getNative().hostStartOrphanScanner({
+    records: persistedSessions, directories, repoActor: defaultRepoActor, logger, env: process.env,
+    getTaskBoard: () => taskBoardRuntime, getScannerApi: () => nativeBinding.worktreeOrphanScan,
+    setScanner: scanner => { worktreeOrphanScanner = scanner; },
+  }),
   voiceHost, qwenAudio: qwenAudioSupervisor,
   createResidentPool: () => nativeBinding.residentPool.createResidentPoolComposition({
     chatStream, backgroundTaskRuntime, sessionWorkHost, logger, getWorkspaceAdmission: () => workspaceAdmission,

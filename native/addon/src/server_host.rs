@@ -1,4 +1,5 @@
 //! Assembly for the Node compatibility server over its live process and SDK ports.
+mod callbacks;
 mod setup;
 mod startup;
 mod workflow;
