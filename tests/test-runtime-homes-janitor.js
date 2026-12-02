@@ -14,6 +14,17 @@ const { createRuntimeHomesJanitor, DEFAULT_TTL_DAYS, HOME_DIR_NAMES } = require(
 
 const DAY = 24 * 3600 * 1000;
 
+test('runtime homes startup sweeps immediately and tracks the same scheduled callback', () => {
+  const { hostStartRuntimeHomeSweep } = require('../src/native/binding').getNative();
+  const calls = [];
+  const timer = {};
+  const sweep = () => calls.push('sweep');
+  const schedule = (callback, delay) => { calls.push([callback, delay]); return timer; };
+  const track = handle => calls.push(handle);
+  assert.equal(hostStartRuntimeHomeSweep(sweep, schedule, track), sweep);
+  assert.deepEqual(calls, ['sweep', [sweep, 6 * 3600 * 1000], timer]);
+});
+
 function makeHome(root, collection, id, ages) {
   const dir = path.join(root, collection, id);
   fs.mkdirSync(dir, { recursive: true });

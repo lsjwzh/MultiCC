@@ -51,18 +51,7 @@ fn pid_alive(pid: L<'_>) -> Result<Option<bool>> {
     if !integer(pid)? || pid.number()? <= 0. {
         return Ok(None);
     }
-    match call(
-        pid.global()?.get(c"process")?,
-        c"kill",
-        &[pid, num(pid, 0.)?],
-    ) {
-        Ok(_) => Ok(Some(true)),
-        Err(e) => Ok(Some(
-            caught_value(pid, e)?
-                .optional(c"code")?
-                .is_string("EPERM")?,
-        )),
-    }
+    crate::server_host::probe_pid(pid.global()?.get(c"process")?, pid).map(Some)
 }
 fn age<'a>(l: L<'a>, at: L<'a>) -> Result<f64> {
     Ok(at.number()?

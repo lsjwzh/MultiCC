@@ -102,9 +102,7 @@ function createRuntimeHomesJanitor({ homesRoot, fsImpl = require('node:fs'), now
 }
 function startRuntimeHomesJanitor({ homesRoot, ttlDays, trackTimer, log }) {
   const sweep = createRuntimeHomesJanitor({ homesRoot, ttlDays, log });
-  sweep();
-  trackTimer(setInterval(sweep, 6 * 3600 * 1000));
-  return sweep;
+  return getNative().hostStartRuntimeHomeSweep(sweep, setInterval, trackTimer);
 }
 
 function createUnlockPassword({ platform = process.platform, execFileFn = require('node:child_process').execFile,
