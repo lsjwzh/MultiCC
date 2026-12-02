@@ -1,6 +1,10 @@
 //! One multiplexed private chat stream. Buffers and EventEmitter instances stay
 //! in the caller's realm; the wire grammar is shared with the front door.
-use crate::host_api::*;
+use crate::{
+    host_api::*,
+    host_bridge_ports::errors,
+    host_methods::{arg, env as handle_env},
+};
 use multicc_core::chat_bridge::{self as wire, DecodeError, ToGateway, ToNode};
 use napi_derive::napi;
 mod socket;
@@ -211,6 +215,30 @@ fn sign<'a>(p: L<'a>, s: L<'a>, msg: L<'a>) -> Result<L<'a>> {
 #[napi]
 pub fn gateway_chat_bridge_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
+    if p.get(c"FrameError")?.undefined()? {
+        let base = p.global()?.get(c"Error")?;
+        let state = fields(p, &[("base", base)])?;
+        let ctor = errors::stateful_class(state, base, c"FrameError", 0., |s, target, a| {
+            errors::reflect_construct(s.get(c"base")?, target, a)
+        })?;
+        p.set(c"FrameError", ctor)?;
+    }
+    if p.get(c"BridgeSocket")?.undefined()? {
+        let base = p.get(c"EventEmitter")?;
+        let state = fields(p, &[("base", base)])?;
+        let ctor = errors::stateful_class(state, base, c"BridgeSocket", 3., |s, target, a| {
+            let socket = errors::reflect_construct(s.get(c"base")?, target, &[])?;
+            socket::initialize_gateway_bridge_socket(
+                handle_env(s),
+                arg(socket)?,
+                arg(errors::argument(s, a, 0)?)?,
+                arg(errors::argument(s, a, 1)?)?,
+                arg(errors::argument(s, a, 2)?)?,
+            )?;
+            Ok(socket)
+        })?;
+        p.set(c"BridgeSocket", ctor)?;
+    }
     socket::install(&env, p.get(c"BridgeSocket")?.get(c"prototype")?)?;
     let api = methods(
         p,

@@ -746,26 +746,37 @@ exposeHostApi('egressIpPolicy', () => getNative().egressIpPolicyApi(module.expor
 
 exposeHostApi('proxyPolicy', () => {
   const run = require('node:util').promisify(require('node:child_process').execFile);
-  const ports = { get native() { return getNative(); }, valid(value) {
+  const ports = { process, run, get native() { return getNative(); }, valid(value) {
     try { return ['http:', 'https:'].includes(new URL(value).protocol); } catch { return false; }
   } };
-  function parseMacSystemProxy(text) { return JSON.parse(getNative().outboundSystemProxy(String(text))); }
-  async function readMacSystemProxy() {
-    const { stdout } = await run('/usr/sbin/scutil', ['--proxy'], { timeout: 2000, maxBuffer: 32768 });
-    return parseMacSystemProxy(stdout);
+  let proxyAddon, proxyHost;
+  function systemProxy() {
+    const native = getNative();
+    if (native !== proxyAddon) {
+      proxyHost = native.outboundPlatformProxyPolicy(ports);
+      proxyAddon = native;
+    }
+    return proxyHost;
+  }
+  function parseMacSystemProxy(value) { return systemProxy().parseMacSystemProxy(value); }
+  async function readMacSystemProxy() { return systemProxy().readMacSystemProxy(); }
+  function createProxyPolicy(options = {}) {
+    if (loaded && loadedPath === addonPath()) return systemProxy().createProxyPolicy(options);
+    // Bootstrap tools can construct and close the SDK while the addon is absent.
+    const config = { env: options.env || process.env, platform: options.platform || process.platform,
+      readSystem: options.readSystemProxy || readMacSystemProxy, now: options.now || Date.now, options };
+    let instance;
+    const policy = () => instance ??= getNative().outboundPolicyInstance(ports, config);
+    return {
+      async configuration() { return policy().configuration(); },
+      async proxyForUrl(url) { return policy().proxyForUrl(url); },
+      invalidate() { instance?.invalidate(); },
+    };
   }
   const hasProxyEnv = env => getNative().outboundProxyEnv(env);
   const mergeLoopbackNoProxy = env => getNative().outboundMergeEnv(env);
   return {
-    createProxyPolicy(options = {}) {
-      const config = { env: options.env || process.env, platform: options.platform || process.platform,
-        readSystem: options.readSystemProxy || readMacSystemProxy, now: options.now || Date.now, options };
-      let instance;
-      const policy = () => instance ??= getNative().outboundPolicyInstance(ports, config);
-      return { async configuration() { return policy().configuration(); }, async proxyForUrl(url) { return policy().proxyForUrl(url); },
-        invalidate() { instance?.invalidate(); } };
-    },
-    parseMacSystemProxy, readMacSystemProxy, hasProxyEnv, mergeLoopbackNoProxy,
+    createProxyPolicy, parseMacSystemProxy, readMacSystemProxy, hasProxyEnv, mergeLoopbackNoProxy,
     ensureLoopbackNoProxyEnv: env => env && typeof env === 'object' && hasProxyEnv(env) ? mergeLoopbackNoProxy(env) : env,
     resolveProxyConfig: (env, system) => getNative().outboundResolve(env, system, hasProxyEnv(env), ports.valid),
     cidrToRange: entry => getNative().outboundCidr(String(entry)) ?? null,
@@ -815,40 +826,18 @@ exposeHostApi('claudeSdkRoute', () => getNative().claudeSdkRouteApi({
 exposeHostApi('orchestrationDraft', () => getNative().orchestrationDraftApi({
   ...module.exports.orchestrationJson, isProxy: require('node:util').types.isProxy,
 }));
-exposeHostApi('claudeOfficialOAuth', () => {
-  const native = getNative();
-  class ClaudeOAuthError extends Error {
-    constructor(message, options) {
-      super(message);
-      native.initializeClaudeOauthError(this, options);
-    }
-    get retryable() { return native.claudeOauthRetryable(this); }
-  }
-  return native.claudeOfficialOauthHost({
-    crypto: require('node:crypto'), http: require('node:http'),
-    ClaudeOAuthError, subscriptionFromBody,
-  });
-});
+exposeHostApi('claudeOfficialOAuth', () => getNative().claudeOfficialOauthHost({
+  crypto: require('node:crypto'), http: require('node:http'), subscriptionFromBody,
+}));
 exposeHostApi('egressIpMonitor', () => getNative().egressIpMonitorApi(require('node:https')));
 // Node-only SDK/IO handles; IM gateway state and all control flow live in Rust.
 exposeHostApi('bridgeGateway', () => getNative().bridgeGatewayApi({
   fs: require('node:fs'), path: require('node:path'), os: require('node:os'),
   crypto: require('node:crypto'), WebSocket: require('ws'),
 }));
-exposeHostApi('gatewayChatBridge', () => {
-  const native = getNative();
-  const { EventEmitter } = require('node:events');
-  class FrameError extends Error {}
-  class BridgeSocket extends EventEmitter {
-    constructor(bridge, conn, info) {
-      super();
-      native.initializeGatewayBridgeSocket(this, bridge, conn, info);
-    }
-  }
-  return native.gatewayChatBridgeHost({
-    FrameError, BridgeSocket, net: require('node:net'), crypto: require('node:crypto'),
-  });
-});
+exposeHostApi('gatewayChatBridge', () => getNative().gatewayChatBridgeHost({
+  EventEmitter: require('node:events').EventEmitter, net: require('node:net'), crypto: require('node:crypto'),
+}));
 exposeHostApi('orchestrationNativeStore', () => getNative().orchestrationNativeStoreApi({
   get native() { return module.exports.getNative(); },
   addonPath, promiseThen, AsyncLocalStorage: require('node:async_hooks').AsyncLocalStorage,
@@ -1036,37 +1025,9 @@ function getProviderBindingPorts() {
 exposeHostApi('httpErrors', () => {
   const native = getNative();
   const { safeCode, sanitizeCompatibility, sanitizePublicText } = getPublicSafety();
-  const domain = Symbol('MultiCC.DomainError');
-  const infrastructure = Symbol('MultiCC.InfrastructureError');
-  const http = Symbol('MultiCC.HttpError');
-  function isDomainError(value) { return !!(value && value[domain] === true); }
-  function isInfrastructureError(value) { return !!(value && value[infrastructure] === true); }
-  function isHttpError(value) { return !!(value && value[http] === true); }
-  class DomainError extends Error {
-    constructor(kind, message, { code, publicMessage, compatibility, cause } = {}) {
-      super(native.domainErrorMessage(message, false));
-      native.domainErrorInitialize(this, kind, code, publicMessage, compatibility, cause);
-      Object.defineProperty(this, domain, { value: true });
-    }
-  }
-  class InfrastructureError extends Error {
-    constructor(message, { code, compatibility, cause } = {}) {
-      super(native.domainErrorMessage(message, true));
-      native.infrastructureErrorInitialize(this, code, compatibility, cause);
-      Object.defineProperty(this, infrastructure, { value: true });
-    }
-  }
-  class HttpError extends Error {
-    constructor({ status, code, message, compatibility, cause } = {}) {
-      const normalized = native.httpErrorTrustedStatus(status);
-      super(native.httpErrorMessage(normalized, message, sanitizePublicText));
-      native.httpErrorInitialize(this, normalized, code, compatibility, cause, ports);
-      Object.defineProperty(this, http, { value: true });
-      Object.freeze(this);
-    }
-  }
-  const ports = { HttpError, isHttpError, isDomainError, isInfrastructureError,
-    safeCode, sanitizeCompatibility, sanitizePublicText };
+  const safety = { safeCode, sanitizeCompatibility, sanitizePublicText };
+  const { HttpError, isHttpError, DomainError, InfrastructureError, isDomainError, isInfrastructureError } = native.httpErrorClasses(safety);
+  const ports = { HttpError, isHttpError, isDomainError, isInfrastructureError, ...safety };
   let kinds, definitions;
   function domainErrorMap() { return definitions ??= native.httpErrorDefinitions(ports); }
   const middleware = native.httpErrorsMiddleware({
@@ -1122,12 +1083,7 @@ exposeHostApi('pluginCatalog', () => getNative().pluginCatalogApi({
   version: require('../../package.json').version,
   agent: rootDir => module.exports.macosAgentProvision.sharedMacosAgentProvisioner({ rootDir }).inspect(),
 }));
-exposeHostApi('pluginInstaller', () => {
-  class PluginInstallError extends Error {
-    constructor(code, message) { super(message); this.code = code; }
-  }
-  return getNative().pluginInstallerApi({ process, PluginInstallError, crypto: require('node:crypto') });
-});
+exposeHostApi('pluginInstaller', () => getNative().pluginInstallerApi({ process, crypto: require('node:crypto') }));
 exposeHostApi('pluginsRoutes', () => getNative().pluginsRoutesApi({
   process, catalog: module.exports.pluginCatalog, installer: module.exports.pluginInstaller,
   channel: module.exports.channelHost, registry: module.exports.channelRegistry,
@@ -1206,16 +1162,7 @@ exposeHostApi('airRoutesHost', () => getNative().airRoutesHostApi({
   path: require('node:path'), crypto: require('node:crypto'), process,
 }));
 
-exposeHostApi('usageObserved', () => {
-  class UsageObservedError extends Error {
-    constructor(message, code = 'INVALID_USAGE_OBSERVED') {
-      super(message);
-      this.name = 'UsageObservedError';
-      this.code = code;
-    }
-  }
-  return getNative().usageObservedApi({ binding: getProviderBindingPorts(), UsageObservedError });
-});
+exposeHostApi('usageObserved', () => getNative().usageObservedApi({ binding: getProviderBindingPorts() }));
 exposeHostApi('providerBinding', () => {
   const ports = getProviderBindingPorts();
   const { SUPPORTED_CLIS, ROLE_KINDS, AGENT_ROLES, ProviderBindingError } = ports;

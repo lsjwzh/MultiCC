@@ -10,6 +10,18 @@ const { createOutbound } = require('../src/native/binding').outbound;
 const { createProxyPolicy, bypassProxy, parseMacSystemProxy } = require('../src/native/binding').proxyPolicy;
 const { installGlobalProxy } = require('../src/native/binding').globalProxy;
 
+test('the macOS proxy reader uses the bounded scutil command and the shared parser', async () => {
+  const native = require('../src/native/binding').getNative();
+  const output = 'HTTPEnable : 1\nHTTPProxy : proxy.test\nHTTPPort : 8080';
+  const calls = [];
+  const policy = native.outboundPlatformProxyPolicy({
+    native,
+    async run(...args) { calls.push(args); return { stdout: output }; },
+  });
+  assert.deepEqual(await policy.readMacSystemProxy(), parseMacSystemProxy(output));
+  assert.deepEqual(calls, [['/usr/sbin/scutil', ['--proxy'], { timeout: 2000, maxBuffer: 32768 }]]);
+});
+
 async function fixture(t) {
   const sockets = new Set();
   const hits = [];

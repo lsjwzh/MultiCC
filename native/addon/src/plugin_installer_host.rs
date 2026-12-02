@@ -296,8 +296,30 @@ fn create<'a>(p: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
 #[napi]
 pub fn plugin_installer_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
+    if p.get(c"PluginInstallError")?.undefined()? {
+        let ctor = crate::host_bridge_ports::errors::class(
+            p,
+            c"PluginInstallError",
+            2.,
+            c"Error",
+            Some(plugin_install_ctor),
+        )?;
+        p.set(c"PluginInstallError", ctor)?;
+    }
     let out = defaulted_methods(p, &[("createPluginInstaller", 0, 1, create)])?;
     out.set(c"PluginInstallError", p.get(c"PluginInstallError")?)?;
     out.set(c"MAX_PACKAGE_BYTES", num(p, MAX_SIZE)?)?;
     Ok(out.raw())
+}
+
+unsafe extern "C" fn plugin_install_ctor(
+    env: sys::napi_env,
+    info: sys::napi_callback_info,
+) -> sys::napi_value {
+    use crate::host_bridge_ports::{errors, run_error_ctor_with_target};
+    run_error_ctor_with_target::<2>(env, info, |p, a, target| {
+        let error = errors::reflect_construct(p.global()?.get(c"Error")?, target, &[a[1]])?;
+        error.assign(c"code", a[0])?;
+        Ok(error)
+    })
 }

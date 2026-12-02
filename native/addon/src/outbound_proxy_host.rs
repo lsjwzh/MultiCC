@@ -202,6 +202,130 @@ pub fn outbound_system_proxy(input: String) -> Result<String> {
     serde_json::to_string(&policy::parse_mac_system_proxy(&input))
         .map_err(|e| napi::Error::from_reason(e.to_string()))
 }
+
+fn parse_system_proxy<'a>(p: L<'a>, input: L<'a>) -> Result<L<'a>> {
+    let json = p.global()?.get(c"JSON")?;
+    let parse = json.get(c"parse")?;
+    let native = p.get(c"native")?;
+    let policy = call(native, c"outboundSystemProxy", &[string(input)?])?;
+    parse.call(json, &[policy])
+}
+
+fn read_mac_proxy(p: L<'_>) -> Result<L<'_>> {
+    use crate::host_api::{array, async_result, then};
+    async_result(p, || {
+        let args = array(p)?;
+        args.set_element(0, text(p, "--proxy")?)?;
+        let options = fields(
+            p,
+            &[("timeout", num(p, 2000.)?), ("maxBuffer", num(p, 32768.)?)],
+        )?;
+        let pending = p
+            .get(c"run")?
+            .call_plain(&[text(p, "/usr/sbin/scutil")?, args, options])?;
+        then(pending, p, |p, a| {
+            parse_system_proxy(p, a[0].get(c"stdout")?)
+        })
+    })
+}
+
+fn policy_for_config(p: L<'_>) -> Result<L<'_>> {
+    let cached = p.get(c"instance")?;
+    if !cached.nullish()? {
+        return Ok(cached);
+    }
+    let ports = p.get(c"ports")?;
+    let instance = call(
+        ports.get(c"native")?,
+        c"outboundPolicyInstance",
+        &[ports, p.get(c"config")?],
+    )?;
+    p.set(c"instance", instance)?;
+    Ok(instance)
+}
+
+fn proxy_option<'a>(
+    opts: L<'a>,
+    key: &std::ffi::CStr,
+    fallback: impl FnOnce() -> Result<L<'a>>,
+) -> Result<L<'a>> {
+    let value = opts.get(key)?;
+    if value.truthy()? {
+        Ok(value)
+    } else {
+        fallback()
+    }
+}
+
+#[napi]
+pub fn outbound_platform_proxy_policy(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    use crate::host_api::{async_result, default_object, function, undef};
+    let p = L::new(&env, ports);
+    let parse = function(p, "parseMacSystemProxy", 1, 1, |p, a| {
+        parse_system_proxy(p, a[0])
+    })?;
+    let read = function(p, "readMacSystemProxy", 0, 0, |p, _| read_mac_proxy(p))?;
+    let owner = fields(p, &[("ports", p), ("read", read)])?;
+    let create = function(owner, "createProxyPolicy", 0, 1, |owner, a| {
+        let p = owner.get(c"ports")?;
+        let opts = default_object(a[0])?;
+        let process = p.get(c"process")?;
+        let config = fields(
+            p,
+            &[
+                ("env", proxy_option(opts, c"env", || process.get(c"env"))?),
+                (
+                    "platform",
+                    proxy_option(opts, c"platform", || process.get(c"platform"))?,
+                ),
+                (
+                    "readSystem",
+                    proxy_option(opts, c"readSystemProxy", || owner.get(c"read"))?,
+                ),
+                (
+                    "now",
+                    proxy_option(opts, c"now", || p.global()?.get(c"Date")?.get(c"now"))?,
+                ),
+                ("options", opts),
+            ],
+        )?;
+        let state = fields(
+            p,
+            &[("ports", p), ("config", config), ("instance", undef(p)?)],
+        )?;
+        let configuration = function(state, "configuration", 0, 0, |p, _| {
+            async_result(p, || call(policy_for_config(p)?, c"configuration", &[]))
+        })?;
+        let proxy = function(state, "proxyForUrl", 1, 1, |p, a| {
+            async_result(p, || call(policy_for_config(p)?, c"proxyForUrl", a))
+        })?;
+        let invalidate = function(state, "invalidate", 0, 0, |p, _| {
+            let instance = p.get(c"instance")?;
+            if !instance.nullish()? {
+                call(instance, c"invalidate", &[])?;
+            }
+            undef(p)
+        })?;
+        fields(
+            state,
+            &[
+                ("configuration", configuration),
+                ("proxyForUrl", proxy),
+                ("invalidate", invalidate),
+            ],
+        )
+    })?;
+    Ok(fields(
+        p,
+        &[
+            ("createProxyPolicy", create),
+            ("parseMacSystemProxy", parse),
+            ("readMacSystemProxy", read),
+        ],
+    )?
+    .raw())
+}
+
 fn bypass<'a>(ports: L<'a>, url: L<'a>, entries: L<'a>) -> Result<bool> {
     let native = ports.get(c"native")?;
     let mut host = call(url.get(c"hostname")?, c"toLowerCase", &[])?;
