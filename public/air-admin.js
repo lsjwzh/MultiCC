@@ -97,6 +97,8 @@
   // 当前这一份清单的重画函数。分页结果是异步回来的，那时整页可能已经随快照重建过
   // （旧闭包里的列表已经不在文档上）：回调一律找「现在这一份」，不找发请求那一份。
   let repaintConsoleList = null;
+  // 搜索和筛选同寿命。分页快照会重建输入框，但当前结果和在途请求仍属于同一次搜索。
+  let consoleSearch;
   // 手机原来那一页「最近任务」（?view=recent）并进了控制台的清单。旧书签、旧通知链接
   // 落到这里时先改写成控制台 —— 本模块排在 air.js 前面，它读路由时看到的已经是新地址。
   {
@@ -585,9 +587,14 @@
     listPanel.append(chips, controls, allList, loadMoreButton);
 
     const openRow = (task, extra = {}) => taskRow(task, context, extra);
-    // 全文检索控制器。构造时就会跑一次 onChange，所以先声明成 null：那一刻
-    // paintTaskList 只能走本地筛选，等控制器拿到结果再覆盖（见下面的赋值）。
-    let fullText = null;
+    consoleSearch ??= root.MultiCCTaskSearch?.createSearch({
+      request: path => currentContext.api(path),
+      readQuery: () => consoleView === 'tasks' ? consoleFilter.query : '',
+      fullText: () => consoleFilter.fullText,
+      revision: () => currentContext.data?.cursor,
+      limit: TASK_LIST_LIMIT,
+      onChange: () => repaintConsoleList?.(),
+    });
     const readVisits = () => { try { return JSON.parse(root.localStorage.getItem('air:task-visited-at') || '{}') || {}; } catch (_) { return {}; } };
     function sortRows(rows) {
       const visits = readVisits();
@@ -604,7 +611,7 @@
     function listQuery() {
       const querying = !!consoleFilter.query.trim();
       const filter = querying ? searchFilter(consoleFilter) : consoleFilter;
-      const results = querying ? fullText?.results() : null;
+      const results = querying ? consoleSearch?.results() : null;
       return { querying, filter, results, options: {
         dirId: consoleFilter.dir === 'all' ? '' : consoleFilter.dir, status: filter.status,
         query: results ? '' : filter.query, ids: root.MultiCCAirSync?.searchIds(results),
@@ -687,8 +694,7 @@
     // 不发给服务端 —— 服务端只负责「哪些任务的正文里出现过这些词」。
     scopePick.onchange = () => {
       consoleFilter.fullText = scopePick.value === 'full';
-      fullText?.refresh();
-      paintTaskList();
+      consoleSearch?.sync();
     };
     dirPick.onchange = () => { consoleFilter.dir = dirPick.value; paintTaskList(); };
 
@@ -728,7 +734,7 @@
         try { root.localStorage.setItem(CONSOLE_VIEW_KEY, view); } catch (_) { /* 无痕模式：只在本页记住 */ }
         applyView();
         // 输入框换成了另一份词：全文结果按新词重取，清单与网格按新词重画。
-        fullText?.refresh();
+        consoleSearch?.sync();
         paintFlow(); paintTaskList(); paintDirectories();
       };
       viewSwitch.append(tab);
@@ -899,14 +905,10 @@
       if (consoleView === 'dirs') { consoleHomeQuery = homeSearch.value; paintDirectories(); return; }
       consoleFilter.query = homeSearch.value;
       paintFlow();
-      paintTaskList();
+      if (consoleSearch) consoleSearch.sync();
+      else paintTaskList();
     };
-    fullText = window.MultiCCTaskSearch?.attach(homeSearch, {
-      request: path => context.api(path),
-      limit: TASK_LIST_LIMIT,
-      fullText: () => consoleView !== 'dirs' && consoleFilter.fullText,
-      onChange: () => paintTaskList(),
-    });
+    consoleSearch?.sync();
     paintFlow();
     paintTaskList();
     paintDirectories();
