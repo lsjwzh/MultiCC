@@ -25,7 +25,7 @@ const test = require('node:test');
 
 const { createOrchestrationSqliteStore } = require('../src/native/binding').orchestrationSqlite;
 const { createOutbox, admitOutboxItem } = require('../src/native/binding').outboxRuntime;
-const { createSessionWorkScheduler, createProductionQuestionHost, createProductionWorkHost } = require('../src/session-work');
+const { createSessionWorkScheduler, createProductionQuestionHost, createProductionWorkHost } = require('../src/native/binding').sessionWork;
 const { createUnattendedHost } = require('../src/native/binding').unattendedHost;
 const nativeKernel = require('../src/native/binding').unattendedHost.kernel;
 const { createClassifyStateMachine } = require('../src/native/binding').signalPorts.attribution;

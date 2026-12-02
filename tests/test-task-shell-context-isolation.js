@@ -12,7 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
-const { createPaths, assertTestDir } = require('../src/paths');
+const { createPaths, assertTestDir } = require('../src/native/binding').appPaths;
 const { readJson } = require('../src/native/binding').stateStore;
 const { waitServerReady } = require('./helpers/wait-server-ready');
 

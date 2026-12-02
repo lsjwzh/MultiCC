@@ -16,7 +16,7 @@ const {
 const { observeProxyRequest } = require('../src/native/binding').proxyOutcome;
 const { createProviderProxyAdmission, createProviderProxyGuard } = require('../src/native/binding').providerProxyGuard;
 const { createProviderAttemptRuntime } = require('../src/native/binding').providerAttemptRuntime;
-const { createApiErrorPolicyRuntime } = require('../src/chat/api-error-policy');
+const { createApiErrorPolicyRuntime } = require('../src/native/binding').apiErrorPolicy;
 const { failoverSafety } = require('../src/native/binding').getAutoProviderPolicy();
 const { createAutoProviderRuntime } = require('../src/native/binding').autoProviderRuntime;
 

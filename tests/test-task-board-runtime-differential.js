@@ -265,7 +265,7 @@ async function capture(createRuntime) {
 }
 
 function capturePrompts() {
-  const core = require('../src/task-board/core');
+  const core = require('../src/native/binding').taskBoardCore;
   const board = { modules: { server: { name: '服务端' } }, tasks: {
     a: { id: 'a', moduleId: 'server', title: '甲', status: 'active', areas: ['a', 'b', '', 'd'] },
     b: { id: 'b', moduleId: 'removed', title: '乙', updatedAt: 2, areas: [] },
@@ -598,7 +598,7 @@ test('分类作业区分同步入队异常和异步拒绝，并允许下一轮�
       } },
     }, implementation.createTaskBoardRuntime);
     t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
-    const task = require('../src/task-board/core').createPendingTask(runtime.getBoard(), {
+    const task = require('../src/native/binding').taskBoardCore.createPendingTask(runtime.getBoard(), {
       taskId: 'failure', sessionId: 'sess-1', taskText: '归类错误', now: 1,
     });
     const submit = runId => runtime.onTaskAttributionSettled('sess-1', task.id,
@@ -628,7 +628,7 @@ test('恢复扫描取消已失去上下文的作业，迟到回执不能消费�
       },
     }, implementation.createTaskBoardRuntime);
     t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
-    const task = require('../src/task-board/core').createPendingTask(runtime.getBoard(), {
+    const task = require('../src/native/binding').taskBoardCore.createPendingTask(runtime.getBoard(), {
       taskId: 'stale-job', sessionId: 'sess-1', taskText: '恢复归类', now: 1,
     });
     const submit = runId => runtime.onTaskAttributionSettled('sess-1', task.id,

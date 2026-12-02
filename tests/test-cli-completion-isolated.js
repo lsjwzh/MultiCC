@@ -9,7 +9,7 @@ const path = require('node:path');
 const net = require('node:net');
 const { spawn, execFileSync } = require('node:child_process');
 const WebSocket = require('ws');
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 const isolatedHostEnv = require('./helpers/isolated-host-env');
 const { waitServerReady } = require('./helpers/wait-server-ready');
 

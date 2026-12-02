@@ -14,7 +14,7 @@ const { createClaudeAdapter } = require('../src/native/binding');
 const { createAdapterCompletion } = require('../src/native/binding').cliCompletion;
 const { createBackgroundHold } = require('../src/native/binding').backgroundHold;
 const { isMainResult } = require('../src/native/binding').cliResultCompletion;
-const { detectErrorEnvelope } = require('../src/chat/api-error-policy');
+const { detectErrorEnvelope } = require('../src/native/binding').apiErrorPolicy;
 const { createTestChatHub } = require('./helpers/native-chat-hub');
 
 const noop = () => {};

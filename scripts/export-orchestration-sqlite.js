@@ -7,7 +7,7 @@
 // command covers crash recovery before intentionally starting an older build.
 
 const path = require('path');
-const paths = require('../src/paths');
+const paths = require('../src/native/binding').appPaths;
 
 // Rust streams one consistent read transaction directly into the atomic file.
 // No snapshot or database driver crosses the JavaScript boundary.

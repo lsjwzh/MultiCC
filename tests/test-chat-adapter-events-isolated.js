@@ -17,7 +17,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const WebSocket = require('ws');
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 
 const ROOT = path.join(__dirname, '..');
 const TOKEN = 'isolated-chat-adapter-token';

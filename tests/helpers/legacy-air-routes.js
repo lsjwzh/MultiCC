@@ -11,7 +11,7 @@
 const crypto = require('node:crypto');
 const { core } = require('./load-frozen-task-board');
 const { taskDomain, taskDomainAsync } = require('./frozen-batch10').frozen('native/task-domain');
-const { isAbnormalLetter, isGoalState } = require('../../src/classify/vocab');
+const { isAbnormalLetter, isGoalState } = require('../../src/native/binding').classifyVocab;
 const { createAirPinRuntime, createAirTodoRuntime, createAirTodoIgnoreRuntime } = require('./frozen-batch10').frozen('native/task-domain');
 const { pendingAttention } = require('./legacy-task-attention');
 const { createAirCardCache } = require('./frozen-da8f52ee/workspace/air-card-cache');

@@ -19,7 +19,7 @@ const {
   parseCodexAuth,
   stripOpenAiEnv,
 } = require('../src/native/binding').codexOAuthRefresh;
-const { sanitizeMessage } = require('../src/chat/api-error-policy');
+const { sanitizeMessage } = require('../src/native/binding').apiErrorPolicy;
 
 const T0 = 1_700_000_000_000;
 const HOUR = 3600_000;

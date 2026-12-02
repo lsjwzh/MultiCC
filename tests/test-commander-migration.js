@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const test = require('node:test');
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 const { createTaskBoardRuntime } = require('../src/native/binding').taskBoardRuntime;
 const {
   COMMANDER_LABEL,

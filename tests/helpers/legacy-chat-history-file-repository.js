@@ -3,7 +3,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { createPaths } = require('../../src/paths');
+const { createPaths } = require('../../src/native/binding').appPaths;
 const { atomicWriteText, ensurePrivateDir } = require('../../src/native/binding').runtimeSecurity;
 
 // Transcripts are stored as JSONL — one message per line — so that the common

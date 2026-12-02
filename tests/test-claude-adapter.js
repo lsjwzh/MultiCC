@@ -429,6 +429,7 @@ function frozenClaudeAdapter() {
     if (id === '../message-composer') return require('./helpers/legacy-message-composer');
     if (id === './result-completion') return require('../src/native/binding').cliResultCompletion;
     if (id === './completion') return require('../src/native/binding').cliCompletion;
+    if (id === '../cli/cli-capability') return require('../src/native/binding').cliCapability;
     return Module.prototype.require.call(this, id);
   };
   legacy._compile(source, filename);

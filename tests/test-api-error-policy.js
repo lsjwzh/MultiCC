@@ -19,7 +19,7 @@ const {
   normalizeRejection,
   API_ERROR_SIGNATURES,
   apiErrorSignaturesQuoted,
-} = require('../src/chat/api-error-policy');
+} = require('../src/native/binding').apiErrorPolicy;
 
 const fixture = JSON.parse(fs.readFileSync(
   path.join(__dirname, 'fixtures', 'api-errors-sanitized.json'), 'utf8',

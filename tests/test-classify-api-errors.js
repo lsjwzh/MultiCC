@@ -24,11 +24,11 @@ const http = require('http');
 const https = require('https');
 const fs   = require('fs');
 const path = require('path');
-const { buildClassifySystemPrompt } = require('../src/classify/vocab');
+const { buildClassifySystemPrompt } = require('../src/native/binding').classifyVocab;
 const {
   API_ERROR_SIGNATURES,
   normalizeApiError,
-} = require('../src/chat/api-error-policy');
+} = require('../src/native/binding').apiErrorPolicy;
 
 const BASE = process.env.MULTICC_URL || 'http://localhost:3000';
 
@@ -89,11 +89,11 @@ function readServerCode() {
   const relativePaths = [
     'server.js',
     'native/addon/src/session_records.rs',
-    'src/classify/vocab.js',
+    'native/core/src/classify_vocab.rs',
     'native/addon/src/classify_machine/dispatch.rs',
     'native/addon/src/classify_machine/dispatch/settle.rs',
     'native/addon/src/classify_machine/turn.rs',
-    'src/chat/api-error-policy.js',
+    'native/core/src/api_error_policy.rs',
     'native/addon/src/api_error_host.rs',
     'native/addon/src/api_error_host/decision.rs',
     'native/addon/src/api_error_host/decision/notices.rs',

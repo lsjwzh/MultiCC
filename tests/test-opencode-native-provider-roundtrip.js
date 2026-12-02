@@ -24,7 +24,7 @@ fs.mkdirSync(process.env.HOME, { recursive: true });
 
 const { createProviderRoutes } = require('../src/native/binding').providerManagement;
 const createSessionRecordFactory = deps => require('../src/native/binding').getNative().sessionCreateRecordFactory(deps, require('node:path'));
-const { isResidentSession } = require('../src/cli/cli-capability');
+const { isResidentSession } = require('../src/native/binding').cliCapability;
 
 const NATIVE = 'opencode-native:opencode-go';
 

@@ -89,7 +89,7 @@ test('board response, task-shell detail and explicit task entry use registry dis
   const { mkRuntime } = require('./helpers/task-board-runtime');
   const board = mkRuntime({ taskShortCode: codeFor });
   t.after(() => fs.rmSync(path.dirname(board.file), { recursive: true, force: true }));
-  const { createPendingTask } = require('../src/task-board/core');
+  const { createPendingTask } = require('../src/native/binding').taskBoardCore;
   const card = createPendingTask(board.runtime.getBoard(), { taskId: 'task-display', sessionId: 'sess-1',
     dirId: 'dir-1', taskText: 'Display code', now: 1 });
   let response;

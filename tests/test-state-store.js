@@ -9,7 +9,7 @@ const path = require('path');
 const {
   writeJsonAtomic, readJson, recoverFromBackup, createStore, CorruptedStateError,
 } = require('../src/native/binding').stateStore;
-const paths = require('../src/paths');
+const paths = require('../src/native/binding').appPaths;
 
 let pass = 0, fail = 0;
 function ok(cond, name) {

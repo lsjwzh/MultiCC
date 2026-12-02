@@ -13,12 +13,12 @@ const { randomUUID } = require('node:crypto');
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdk-vault-test-'));
 process.env.MULTICC_DATA_DIR = dataDir;
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 assertTestDir(dataDir);
 const vault = require('../src/native/binding').secretsVault;
 const { createSdkStream } = require("../src/native/binding").claudeSdkStream;
 const { createStreamRouter } = require("../src/native/binding").streamRouter;
-const { bundledClaudeCodeBinary } = require('../src/cli/cli-capability');
+const { bundledClaudeCodeBinary } = require('../src/native/binding').cliCapability;
 const sdkFixture = require('./helpers/claude-sdk-fixture');
 const laneLedger = require('./helpers/claude-lane-ledger');
 

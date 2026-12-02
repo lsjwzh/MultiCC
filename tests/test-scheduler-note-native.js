@@ -6,7 +6,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { createOrchestrationStore } = require('../src/native/binding').orchestrationJson;
 const { createOrchestrationSqliteStore } = require('../src/native/binding').orchestrationSqlite;
-const { createSessionWorkScheduler } = require('../src/session-work');
+const { createSessionWorkScheduler } = require('../src/native/binding').sessionWork;
 
 test('noteQueued creates the schedule and returns the same queue event on JSON and SQLite', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-schedule-note-'));

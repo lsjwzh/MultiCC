@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const core = require('../src/task-board/core');
+const core = require('../src/native/binding').taskBoardCore;
 const { createTaskBoardRuntime } = require('../src/native/binding').taskBoardRuntime;
 
 function fixture(overrides = {}) {

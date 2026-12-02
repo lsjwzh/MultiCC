@@ -8,7 +8,7 @@ const crypto = require('node:crypto');
 const { createFcmDevices } = require('../src/native/binding').eventPushPorts.fcm;
 const { createFcmTransport } = require('../src/native/binding').fcmTransport;
 const { basePush, createPushHost } = require('./helpers/push-host-call');
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 const device = (extra = {}) => ({ id: 'device_1234567890123456', binding: 'binding_12345678901234', token: 'fcm-token-12345678901234567890', projectId: 'multicc-test', ...extra });
 function fixture(t, options = {}) {
   const root = assertTestDir(fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-fcm-')));

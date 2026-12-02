@@ -2,7 +2,7 @@
 'use strict';
 
 const { createSessionStateService } = require('./legacy-session-state-transition');
-const { classifyDisplay, CLASSIFY_STATES } = require('../../src/classify/vocab');
+const { classifyDisplay, CLASSIFY_STATES } = require('../../src/native/binding').classifyVocab;
 
 const EMPTY_STATUS = Object.freeze({
   status: 'idle',

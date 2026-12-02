@@ -26,7 +26,7 @@ const { createVoiceLaunchRegistry } = require('../src/native/binding').voiceLaun
 const { VOICE_ROUTER_ID, createVoiceRouterProvisioner } = require('../src/native/binding').voiceRouter;
 const { createVoiceRuntimeHost, HOST_PATH } = require('../src/native/binding').voiceRuntimeHost;
 const { createGatewayHost } = require('../src/native/binding').gatewayHost;
-const { resolveDirectoryCommander } = require('../src/task-board/core');
+const { resolveDirectoryCommander } = require('../src/native/binding').taskBoardCore;
 
 const REPO_ROOT = path.join(__dirname, '..');
 

@@ -535,7 +535,7 @@ test('finalize planner remains pure and exported from chat index', () => {
   const source = facade.slice(start);
   assert.match(source, /finish::chat_frozen_finalization/);
   assert.doesNotMatch(facade, /std::(?:fs|process|net)\b|(?:reqwest|tokio::process|tokio::net)::/);
-  const chat = require('../src/chat');
+  const chat = require('../src/native/binding').chatApi;
   assert.equal(chat.planTurnFinalization, planTurnFinalization);
   assert.equal(chat.planRetryBlockedFinalization, planRetryBlockedFinalization);
   assert.equal(chat.resolveTurnFinalization, resolveTurnFinalization);

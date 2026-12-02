@@ -14,7 +14,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const WebSocket = require('ws');
-const { assertTestDir, createPaths } = require('../src/paths');
+const { assertTestDir, createPaths } = require('../src/native/binding').appPaths;
 const { readJson } = require('../src/native/binding').stateStore;
 
 const ROOT = path.join(__dirname, '..');

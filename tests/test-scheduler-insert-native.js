@@ -6,7 +6,7 @@ const path = require('node:path');
 const test = require('node:test');
 const Database = require('better-sqlite3');
 const { createOrchestrationSqliteStore } = require('../src/native/binding').orchestrationSqlite;
-const { createSessionWorkScheduler } = require('../src/session-work');
+const { createSessionWorkScheduler } = require('../src/native/binding').sessionWork;
 
 test('immediate insertion persists active-task lineage and keeps the admitted payload unchanged', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-schedule-insert-'));

@@ -9,7 +9,7 @@ const ROOT = path.resolve(__dirname, '..');
 function installCapture() {
   const file = process.env.MULTICC_ROUTE_CAPTURE_FILE;
   if (process.env.NODE_ENV !== 'test' || !file) throw new Error('route capture requires an isolated test process');
-  const { assertTestDir } = require('../src/paths');
+  const { assertTestDir } = require('../src/native/binding').appPaths;
   assertTestDir(file);
   const express = require('express');
   const http = require('node:http');
@@ -79,7 +79,7 @@ async function capture() {
   const { spawn } = require('node:child_process');
   const os = require('node:os');
   const net = require('node:net');
-  const { assertTestDir } = require('../src/paths');
+  const { assertTestDir } = require('../src/native/binding').appPaths;
   const { sourcePaths, probeAddon } = require('./rust-source-cache');
   const { fingerprint, prebuiltDir } = sourcePaths(ROOT);
   const binaryDir = path.join(prebuiltDir, `${process.platform}-${process.arch}`);

@@ -320,7 +320,7 @@ test('ACP lane refuses a retired model before spawning the agent', () => {
 
   // The structured category is what keeps the turn from being retried: an
   // unclassified ("unknown") error is retryable and would loop every ~20s.
-  const { normalizeApiError } = require('../src/chat/api-error-policy.js');
+  const { normalizeApiError } = require('../src/native/binding').apiErrorPolicy;
   const classified = normalizeApiError(event.error, {
     source: 'opencode_event', provider: 'opencode', phase: 'before_first_token',
   });

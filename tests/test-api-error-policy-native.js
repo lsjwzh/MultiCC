@@ -14,7 +14,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const legacy = require('./helpers/legacy-api-error-policy');
-const current = require('../src/chat/api-error-policy');
+const current = require('../src/native/binding').apiErrorPolicy;
 
 const NOW = 1_790_000_000_000;
 const fixture = JSON.parse(fs.readFileSync(

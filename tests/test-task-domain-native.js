@@ -13,7 +13,7 @@ const { getNative, nativeCode } = require('../src/native/binding');
 const { boardRule } = require('../src/native/binding').taskBoardBridge;
 const planning = require('../src/native/binding').taskPlanning;
 const { mkRuntime } = require('./helpers/task-board-runtime');
-const core = require('../src/task-board/core');
+const core = require('../src/native/binding').taskBoardCore;
 function directory(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-task-domain-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -2,7 +2,7 @@
 
 // Path adjusted for the helper location; the logic below is byte-for-byte
 // the frozen pre-migration implementation (`git show HEAD:src/chat/runtime-store.js`).
-const { transportOf } = require('../../src/cli/cli-capability');
+const { transportOf } = require('../../src/native/binding').cliCapability;
 
 function clone(record) {
   if (!record) return null;

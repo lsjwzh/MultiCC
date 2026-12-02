@@ -5,7 +5,7 @@
 // 负责；本文件仅对接现有 adapter 合约、宿主 prompt 渲染与交互终端命令。
 const { createProtocolCompletionTracker } = require('../../../src/native/binding').cliCompletion;
 const { getNative, messageComposer } = require('../../../src/native/runtime');
-const { displayNameOf, supportsEffort } = require('../../../src/cli/cli-capability');
+const { displayNameOf, supportsEffort } = require('../../../src/native/binding').cliCapability;
 
 const quote = value => `'${String(value).replace(/'/g, `'"'"'`)}'`;
 

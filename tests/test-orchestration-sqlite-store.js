@@ -16,7 +16,7 @@ const {
   createOrchestrationSqliteStore,
 } = require('../src/native/binding').orchestrationSqlite;
 const { createWaitService } = require('../src/native/binding').orchestrationServices;
-const { createSessionWorkScheduler } = require('../src/session-work');
+const { createSessionWorkScheduler } = require('../src/native/binding').sessionWork;
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 

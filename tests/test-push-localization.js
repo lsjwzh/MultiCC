@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { after, test } = require('node:test');
 
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 const testRoot = assertTestDir(fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-push-localization-')));
 process.env.MULTICC_DATA_DIR = assertTestDir(path.join(testRoot, 'data'));
 const { resolvePushPayload } = require('../src/native/binding').pushService;

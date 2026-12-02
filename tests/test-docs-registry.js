@@ -20,7 +20,7 @@ const test = require('node:test');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'docsreg-test-'));
 process.env.MULTICC_DATA_DIR = tmp;
 const reg = require('../src/native/binding').docsRegistry;
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 assertTestDir(tmp);
 
 function reset() { reg._resetForTests([]); }

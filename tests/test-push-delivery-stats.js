@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { after, beforeEach, test } = require('node:test');
 
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 const testRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-push-delivery-'));
 const dataDir = assertTestDir(path.join(testRoot, 'data'));
 fs.mkdirSync(dataDir, { recursive: true });

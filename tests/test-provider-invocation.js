@@ -12,7 +12,7 @@ const {
   createProviderInvocationFactory,
   providerRetryRouteOptions,
 } = require('../src/native/binding').providerInvocation;
-const { normalizeTurnRequest, createTurnLifecycle } = require('../src/chat');
+const { normalizeTurnRequest, createTurnLifecycle } = require('../src/native/binding').chatApi;
 
 function makeHarness(makeFactory = createProviderInvocationFactory) {
   const calls = [];
@@ -649,6 +649,7 @@ function frozenInvocationFactory() {
     if (name === '../providers/native-vendor') return require('./helpers/frozen-catalog-inputs/native-vendor');
     if (name === '../providers/native-opencode') return require('./helpers/frozen-native-opencode');
     if (name === './model-request-policy') return require('./helpers/legacy-model-request-policy');
+    if (name === '../cli/cli-capability') return require('../src/native/binding').cliCapability;
     return Module.prototype.require.call(legacy, name);
   };
   legacy.require = require('./helpers/frozen-batch10').from(filename, legacy.require.bind(legacy));

@@ -47,7 +47,7 @@ test('migrated orchestration commands reach Rust for normal and unusual inputs',
 
   const { createWaitService } = require('../src/native/binding').orchestrationServices;
   const { createOperationService } = require('../src/native/binding').orchestrationServices;
-  const { createSessionWorkScheduler } = require('../src/session-work');
+  const { createSessionWorkScheduler } = require('../src/native/binding').sessionWork;
   const { createOrchestrationSqliteStore } = require('../src/native/binding').orchestrationSqlite;
   const now = () => 1000;
   const item = () => ({ id: 'entry', sessionId: 'session', state: 'pending', sequence: 1,

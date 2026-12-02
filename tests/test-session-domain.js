@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const test = require('node:test');
 
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 const { createChatHistoryService } = require('../src/native/binding').chatHistoryService;
 const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
 const { createSessionQueryService } = require('../src/native/binding').sessionQueries.query;

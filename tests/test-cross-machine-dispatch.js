@@ -15,7 +15,7 @@ const path = require('node:path');
 const express = require('express');
 
 const { getNative, orchestrationHost } = require('../src/native/binding');
-const { createProductionQuestionHost } = require('../src/session-work');
+const { createProductionQuestionHost } = require('../src/native/binding').sessionWork;
 const { createRouterToolRuntime } = require('../src/native/binding').routerToolRuntime;
 const { createOrchestrationRoutes } = require('../src/native/binding').orchestrationRoutesHost;
 const { createOrchestrationHost } = require('../src/native/binding').orchestrationRoutesHost;

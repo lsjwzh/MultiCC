@@ -7,7 +7,7 @@ const express = require('express');
 const WebSocket = require('ws');
 const auth = require('../../src/native/binding').authSecurity;
 const { createAuthRuntime } = require('../../src/native/binding').authRuntime;
-const { isLocalRequest } = require('../../src/request-locality');
+const { isLocalRequest } = require('../../src/native/binding').requestLocality;
 const { createErrorDto } = require('../../src/native/binding').getApiContract();
 const { requestIdMiddleware, safeErrorHandler } = require('../../src/native/binding').httpErrors;
 const security = auth.createAuthSecurity({ secret: 'fixture-token' });
@@ -98,7 +98,7 @@ if (process.env.MULTICC_TEST_SOURCE_ROUTES === '1') {
     listSessions: id => [...sourceSessions.values()].filter(session => session.dirId === id && session.type !== 'aux'),
     authSecurity: security,
   }) : require('./legacy-workspace-routes').mountFleetSharingRoutes(app, {
-    paths: require('../../src/paths').createPaths({ dataDir: process.env.MULTICC_DATA_DIR }),
+    paths: require('../../src/native/binding').appPaths.createPaths({ dataDir: process.env.MULTICC_DATA_DIR }),
     directories, sessions: sourceSessions, pageFile: path.join(process.env.MULTICC_TEST_PACKAGE_ROOT, 'public/fleet-share.html'),
     logger: { error() {} }, authSecurity: security, issueWsTicket: (p, m) => security.issueWsTicket(p, m),
   }).sharing;
@@ -144,7 +144,7 @@ if (process.env.MULTICC_TEST_SOURCE_ROUTES === '1') {
 }
 if (process.env.MULTICC_TEST_EXTERNAL_ROUTES === '1' && process.env.MULTICC_TEST_SOURCE_ROUTES !== '1' && !gateway.isGatewayChild()) {
   require('./legacy-workspace-routes').mountFleetSharingRoutes(app, {
-    paths: require('../../src/paths').createPaths({ dataDir: process.env.MULTICC_DATA_DIR }),
+    paths: require('../../src/native/binding').appPaths.createPaths({ dataDir: process.env.MULTICC_DATA_DIR }),
     directories: new Map(), sessions: new Map(), pageFile: __filename, logger: { error() {} },
   });
 }

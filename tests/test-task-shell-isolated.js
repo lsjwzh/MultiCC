@@ -9,7 +9,7 @@ const path = require('node:path');
 const net = require('node:net');
 const { spawn, execFileSync } = require('node:child_process');
 const WebSocket = require('ws');
-const { createPaths, assertTestDir } = require('../src/paths');
+const { createPaths, assertTestDir } = require('../src/native/binding').appPaths;
 const { readJson } = require('../src/native/binding').stateStore;
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 

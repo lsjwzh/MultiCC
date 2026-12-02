@@ -19,9 +19,8 @@ test('session bounded-context core has no host or cross-context dependencies', (
       else if (entry.isFile() && entry.name.endsWith('.js')) files.push(target);
     }
   };
-  visit('src/session');
-  const historyPort = path.join('src/session', 'chat-history-service', 'index.js');
-  assert.deepEqual(files.sort(), [historyPort]);
+  if (fs.existsSync('src/session')) visit('src/session');
+  assert.deepEqual(files.sort(), []);
   for (const retired of ['query-service', 'workspace-service', 'hibernation']) {
     assert.equal(fs.existsSync(path.join('src/session', retired + '.js')), false);
   }
@@ -203,7 +202,7 @@ test('only the shutdown drain reads raw liveness for a work decision', () => {
   assert.match(gateway, /row\.set\(\s*c"active",\s*flag\(s,\s*dep\(s,\s*c"isTargetBusy",\s*&\[r\.get\(c"id"\)/);
   assert.doesNotMatch(gateway, /activeChat\.isStreaming|clients\.size > 0/);
   for (const file of [
-    'native/addon/src/task_board_runtime/core.rs', 'src/task-board/core/index.js', 'native/addon/src/board_domain_facade/normalize.rs',
+    'native/addon/src/task_board_runtime/core.rs', 'native/addon/src/board_domain_facade/normalize.rs',
     'native/addon/src/board_domain_facade/bridge.rs', 'native/addon/src/task_board_runtime/routing.rs',
     'native/addon/src/task_board_view.rs', 'native/addon/src/board_domain_facade/planning.rs',
     'native/addon/src/task_board_runtime/setup.rs', 'native/addon/src/task_board_runtime/projection/events.rs',

@@ -19,7 +19,7 @@ const {
   createChatHostRuntime,
   modelAttributionFor,
   modelAttributionField,
-} = require('../src/chat');
+} = require('../src/native/binding').chatApi;
 
 function makeRequest(overrides = {}) {
   return normalizeTurnRequest({

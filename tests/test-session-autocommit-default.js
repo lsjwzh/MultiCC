@@ -10,7 +10,7 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const createSessionRecordFactory = deps => require('../src/native/binding').getNative().sessionCreateRecordFactory(deps, require('node:path'));
 // src/session 不能 require 车道表（bounded context），所以由组合根注入；这里给真表，
 // 免得桩掉之后 streaming 这类字段在测试里和生产不一致。
-const { isResidentSession } = require('../src/cli/cli-capability');
+const { isResidentSession } = require('../src/native/binding').cliCapability;
 
 // 只看创建默认值：每个端口都换成桩，但记录本身由生产代码拼出来。
 function createHarness() {

@@ -14,7 +14,7 @@ const path = require('node:path');
 const test = require('node:test');
 
 const { createErrorDto, requestContext, withApiMeta } = require('../src/native/binding').getApiContract();
-const { GOAL_STATES } = require('../src/classify/vocab');
+const { GOAL_STATES } = require('../src/native/binding').classifyVocab;
 const {
   assistantText,
   latestAssistant,

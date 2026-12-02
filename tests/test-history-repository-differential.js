@@ -10,7 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const legacy = require('./helpers/legacy-chat-history-file-repository');
 const { getNative } = require('../src/native/binding');
-const { createPaths } = require('../src/paths');
+const { createPaths } = require('../src/native/binding').appPaths;
 const stateStore = require('../src/native/binding').stateStore;
 const native = {
   createChatHistoryFileRepository: ({ dataDir, appendEnabled } = {}) => getNative().chatHistoryFileRepositoryCreate({

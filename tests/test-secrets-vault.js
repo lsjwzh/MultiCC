@@ -16,7 +16,7 @@ const test = require('node:test');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'secrets-test-'));
 process.env.MULTICC_DATA_DIR = tmp;
 const vault = require('../src/native/binding').secretsVault;
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 assertTestDir(tmp);
 
 function reset() { vault._resetForTests(); }

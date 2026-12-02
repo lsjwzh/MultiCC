@@ -17,7 +17,7 @@
 const { EVENT_TYPES, ALIASES } = require('../../src/native/runtime').getEventPolicy().catalog;
 const { ACTION_KINDS } = require('../../src/native/runtime').getEventPolicy().rules;
 const { SUPPORTED_CHAT_CLIS } = require('../../src/cli-switch');
-const { isAlias } = require('../../src/cli/cli-capability');
+const { isAlias } = require('../../src/native/binding').cliCapability;
 const CLIENT_CHAT_CLIS = Object.freeze(SUPPORTED_CHAT_CLIS.filter(cli => !isAlias(cli)));
 
 // HTTP surface: catalog, recent events, global rules CRUD, manual test emit.
@@ -618,7 +618,7 @@ function createSessionTriggers(rawDeps) {
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { createPaths } = require('../../src/paths');
+const { createPaths } = require('../../src/native/binding').appPaths;
 
 const paths = createPaths({ dataDir: process.env.MULTICC_DATA_DIR });
 const CONFIG = paths.root === paths.pkgRoot

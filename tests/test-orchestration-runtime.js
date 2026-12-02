@@ -151,7 +151,7 @@ function fixture(t, overrides = {}) {
     storeOptions: overrides.storeOptions || {},
   });
   if (databaseFile) {
-    input = require('../src/session-work').createProductionQuestionHost({
+    input = require('../src/native/binding').sessionWork.createProductionQuestionHost({
       getStore: () => runtime.store, getSession: id => ({ _currentTaskId: recovery(id)?.taskId || null }),
       getState: id => { const state = recovery(id) || {}; return { ...state, pendingUserInput: state.pendingUserInput || null }; },
       getRecord: id => ({ unattended: recovery(id)?.unattended || null }), setState: () => {}, now: () => clock.value,

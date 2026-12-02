@@ -5,7 +5,7 @@ function legacyProducerOperations(port) {
     snapshot, poisonProxyAttempt, auditOnly, now, producerStaleGraceMs, ProviderAttemptError, proxyContext } = port;
   const clean = value => value == null ? '' : String(value).trim();
   const backgroundLingers = record => !!(record && record.lifecycle.succeeded() && record.spawnKey
-    && require('../../src/cli/cli-capability').isResident(record.cli));
+    && require('../../src/native/binding').cliCapability.isResident(record.cli));
   const sameAttempt = (record, reference) => !!(record && reference && record.lifecycle.matches(reference));
   function markAmbiguousProducer(sessionId) {
     const producer = proxyProducers.getActive(sessionId);

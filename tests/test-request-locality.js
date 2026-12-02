@@ -11,7 +11,7 @@ const {
   isLocalRequest,
   isPrivateNetworkAddress,
   isPrivateRequestPeer,
-} = require('../src/request-locality');
+} = require('../src/native/binding').requestLocality;
 
 function request(ip, host) {
   return {
@@ -221,7 +221,7 @@ test('locality checks stay limited to authentication and sensitive host controls
 });
 
 const legacyLocality = require('./helpers/legacy-request-locality');
-const nativeLocality = require('../src/request-locality');
+const nativeLocality = require('../src/native/binding').requestLocality;
 
 test('native locality matches the former policy across peer, Host and forwarding header combinations', () => {
   const peers = [undefined, null, '', 0, false, '127.0.0.1', '127.0.0.2', '::1', '::ffff:127.0.0.1',

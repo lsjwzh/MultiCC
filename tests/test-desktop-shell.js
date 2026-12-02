@@ -810,7 +810,7 @@ test('desktop-bundle-server stages a runnable server tree without the APK', { ti
     '--out', path.join(out, 'app-server'), '--no-install'], { encoding: 'utf8' });
   assert.equal(res.status, 0, `staging failed: ${res.stderr}`);
   const staged = path.join(out, 'app-server');
-  for (const must of ['server.js', 'src/paths/index.js', 'public/air.html', 'public/chat.html',
+  for (const must of ['server.js', 'src/native/binding.js', 'public/air.html', 'public/chat.html',
     'scripts/multicc-router-mcp.js',
     // The offline fallback the voice panel names when the in-app download keeps
     // failing. Without it in the bundle, on-device ASR is unreachable on every
@@ -866,7 +866,7 @@ test('desktop-bundle-server stages a runnable server tree without the APK', { ti
 function stubRepoRoot(dir) {
   fs.writeFileSync(path.join(dir, 'package.json'),
     `${JSON.stringify({ name: 'stub', version: '1.0.0', dependencies: {} }, null, 2)}\n`);
-  for (const rel of ['server.js', 'src/paths/index.js', 'public/chat.html', 'public/air.html',
+  for (const rel of ['server.js', 'public/chat.html', 'public/air.html',
     'plugins/.keep',
     'scripts/multicc-router-mcp.js', 'scripts/setup-local-asr.sh', 'install-git.sh',
     'src/native/binding.js',

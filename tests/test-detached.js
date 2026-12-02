@@ -16,7 +16,7 @@ const cp = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { assertTestDir } = require('../src/paths');
+const { assertTestDir } = require('../src/native/binding').appPaths;
 
 const testRoot = assertTestDir(fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-detached-')));
 process.env.MULTICC_DATA_DIR = testRoot;

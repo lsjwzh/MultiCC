@@ -10,7 +10,7 @@ process.env.MULTICC_DATA_DIR = auditDir;
 test.after(() => fs.rmSync(auditDir, { recursive: true, force: true }));
 const { createOperationService } = require('../src/native/binding').orchestrationServices;
 const { createOrchestrationStore } = require('../src/native/binding').orchestrationJson;
-const { createSessionWorkScheduler } = require('../src/session-work');
+const { createSessionWorkScheduler } = require('../src/native/binding').sessionWork;
 const { createOutbox } = require('../src/native/binding').outboxRuntime;
 const { createRouterToolRuntime } = require('../src/native/binding').routerToolRuntime;
 

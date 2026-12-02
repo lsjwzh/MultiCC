@@ -20,6 +20,7 @@ function loadDomainMigrationOracle(mutate = source => source) {
   oracle.require = id => {
     if (id === './user-input') return require('./legacy-session-work-user-input');
     if (id === '../outbox') return require('./frozen-e960f6eb/outbox');
+    if (id === '../classify/vocab') return require('../../src/native/binding').classifyVocab;
     return originalRequire(id);
   };
   oracle._compile(mutate(snapshot), filename);

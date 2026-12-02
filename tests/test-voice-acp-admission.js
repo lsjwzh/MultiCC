@@ -22,7 +22,7 @@ const test = require('node:test');
 const { createGatewayHost } = require('../src/native/binding').gatewayHost;
 const { VOICE_ROUTER_ID } = require('../src/native/binding').voiceRouter;
 const { createVoiceLaunchRegistry } = require('../src/native/binding').voiceLaunchRegistry;
-const { resolveDirectoryCommander } = require('../src/task-board/core');
+const { resolveDirectoryCommander } = require('../src/native/binding').taskBoardCore;
 const {
   ADMISSION_TIMEOUT_MAX_MS,
   ADMISSION_TIMEOUT_MIN_MS,

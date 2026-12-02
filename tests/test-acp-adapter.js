@@ -227,7 +227,7 @@ test('auth failures carry the agent login hint', async () => {
 });
 
 test('OpenCode ACP context errors survive the bridge and fail without replaying the prompt', async () => {
-  const { createApiErrorPolicyRuntime, retryNotice } = require('../src/chat/api-error-policy');
+  const { createApiErrorPolicyRuntime, retryNotice } = require('../src/native/binding').apiErrorPolicy;
   const { planTurnFinalization, resolveTurnFinalization } = require('../src/native/binding').finalizationPlan;
   for (const mode of ['context', 'context-name']) {
     const { code, events, requests } = await runBridge([mode, '--session-id', 'ses_old', '--', 'continue']);
@@ -265,7 +265,7 @@ test('OpenCode legacy JSON context failures use the same structured diagnosis', 
   const [decoded] = adapter.decodeEvent({ type: 'error', error: {
     name: 'ContextOverflowError', data: { message: 'Internal error' },
   } });
-  const { normalizeApiError } = require('../src/chat/api-error-policy');
+  const { normalizeApiError } = require('../src/native/binding').apiErrorPolicy;
   const normalized = normalizeApiError(decoded.error);
   assert.equal(normalized.category, 'context_token_limit');
   assert.equal(decoded.error.error.name, 'ContextOverflowError');

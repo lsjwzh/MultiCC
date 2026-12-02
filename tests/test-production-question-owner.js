@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createProductionQuestionHost, createProductionWorkHost } = require('../src/session-work');
+const { createProductionQuestionHost, createProductionWorkHost } = require('../src/native/binding').sessionWork;
 const { createOrchestrationRuntime } = require('../src/native/binding').orchestrationHost;
 const { addonPath, getNative } = require('../src/native/binding');
 

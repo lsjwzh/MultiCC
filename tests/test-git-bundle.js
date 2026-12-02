@@ -13,7 +13,7 @@ const {
   gitWorktreeSnapshot,
   gitExportSessionBundle,
   gitImportSessionBundle,
-} = require('../src/git/service');
+} = require('../src/native/binding').gitService;
 
 const execFileAsync = promisify(execFile);
 

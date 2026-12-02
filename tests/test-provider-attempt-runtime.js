@@ -2037,7 +2037,7 @@ test('Rust attempt transition keeps lazy previous-record reads and lifecycle ree
   function legacyAuthorizeProxyRequest(input, context, port) {
     const clean = value => value == null ? '' : String(value).trim();
     const { runtimeEpoch, quotaGuard, resolveTerminalRoute, resolveProviderRevision, snapshot, auditOnly, poisonProxyAttempt } = port;
-    const backgroundLingers = record => !!(record && record.lifecycle.succeeded() && record.spawnKey && require('../src/cli/cli-capability').isResident(record.cli));
+    const backgroundLingers = record => !!(record && record.lifecycle.succeeded() && record.spawnKey && require('../src/native/binding').cliCapability.isResident(record.cli));
     const { sessionId, record } = context;
     const reject = (code, poison = false) => {
       if (poison) poisonProxyAttempt(record, code);

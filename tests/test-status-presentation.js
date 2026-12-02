@@ -20,8 +20,8 @@ const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
 const SP = require('../public/status-presentation.js');
-const { CLASSIFY_DISPLAY, TURN_RUN_STATES } = require('../src/classify/vocab.js');
-const { FREEZE_REASON_RUN_STATE } = require('../src/session-work');
+const { CLASSIFY_DISPLAY, TURN_RUN_STATES } = require('../src/native/binding').classifyVocab;
+const { FREEZE_REASON_RUN_STATE } = require('../src/native/binding').sessionWork;
 
 function read(rel) { return fs.readFileSync(path.join(ROOT, rel), 'utf8'); }
 
@@ -668,7 +668,7 @@ test('isBusyStatus is the registry mirror of the server workspace-busy predicate
 });
 
 test('canStopRunState is the one open-run list, server to both UIs', () => {
-  const { OPEN_RUN_STATES, isOpenRunState } = require('../src/classify/vocab.js');
+  const { OPEN_RUN_STATES, isOpenRunState } = require('../src/native/binding').classifyVocab;
   assert.deepEqual([...SP.OPEN_RUN_STATES], [...OPEN_RUN_STATES], 'the web open-run list drifted');
   const dart = parseDart();
   assert.deepEqual(dart.openRunStates, [...OPEN_RUN_STATES],

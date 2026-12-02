@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { createPaths } = require('../src/paths');
+const { createPaths } = require('../src/native/binding').appPaths;
 
 test('a share link root is reduced to a bare http(s) origin', () => {
   const share = require('../src/native/binding').createSessionShareStore();

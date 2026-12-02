@@ -14,7 +14,7 @@ const { fakeApp, mountHost } = require('./helpers/task-shell-host');
 const { createTaskOperations } = require('../src/native/binding').taskOrchestration.operations;
 const { createClient } = require('../public/task-shell-client');
 const { createOrchestrationRuntime } = require('../src/native/binding').orchestrationHost;
-const { createProductionQuestionHost } = require('../src/session-work');
+const { createProductionQuestionHost } = require('../src/native/binding').sessionWork;
 const { createQueuedTurnPreparation } = require('../src/native/binding').admissionProgress;
 
 test('真实发送接口在模型路由和工作区准备期间已经返回，重复请求只执行一次', async t => {
