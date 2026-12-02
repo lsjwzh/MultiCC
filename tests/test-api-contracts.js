@@ -9,6 +9,7 @@ const {
   API_VERSION,
   createErrorDto,
   createWsEnvelope,
+  requestContext,
   toDispatchResultDto,
   toProviderDto,
   toWaitDto,
@@ -205,6 +206,47 @@ test('errors carry both ids and redact credentials and absolute paths', () => {
   assert.equal(body.upstreamRequestId, 'upstream-error');
   assert.equal(body.error.includes('abcdefghijklmnop'), false);
   assert.equal(body.error.includes('/Users/'), false);
+});
+
+test('host WebSocket send and terminal fan-out preserve the wire format and failure boundaries', () => {
+  const { hostServerWs } = require('../src/native/binding').getNative();
+  const sent = [];
+  const closed = { readyState: 3, send: () => assert.fail('closed socket received a frame') };
+  const failure = new Error('socket closed');
+  const broken = { readyState: 1, send() { throw failure; } };
+  const open = { readyState: 1, send(frame) { assert.equal(this, open); sent.push(frame); } };
+  const clients = new Set([closed, broken, open]);
+  const sessions = new Map([['terminal', { clients }]]);
+  const { sendWs, broadcastTo, terminalBroadcast } = hostServerWs({
+    sessions, WebSocket: { OPEN: 1 }, createWsEnvelope,
+  });
+  const payload = { type: 'output', data: '你好' };
+  const context = { requestId: 'req-ws', correlationId: 'corr-ws' };
+  sendWs(open, payload, context);
+  broadcastTo(clients, payload);
+  terminalBroadcast('missing', payload);
+  terminalBroadcast('terminal', payload);
+  assert.deepEqual(sent, [
+    JSON.stringify(createWsEnvelope(payload, context)),
+    JSON.stringify(createWsEnvelope(payload)),
+    JSON.stringify(createWsEnvelope(payload)),
+  ]);
+  assert.throws(() => sendWs(broken, payload, context), error => error === failure);
+});
+
+test('host V1 errors preserve the Express response and correlation context', () => {
+  const { hostV1ErrorResponder } = require('../src/native/binding').getNative();
+  const sendError = hostV1ErrorResponder({ createErrorDto, requestContext });
+  const res = {
+    locals: { requestId: 'req-error', correlationId: 'corr-error' },
+    status(code) { assert.equal(this, res); assert.equal(code, 404); return this; },
+    json(body) { assert.equal(this, res); return body; },
+  };
+  const body = sendError({}, res, 404, 'session not found', 'session_not_found');
+  assertValid('error.schema.json', body);
+  assert.equal(body.requestId, 'req-error');
+  assert.equal(body.correlationId, 'corr-error');
+  assert.equal(body.code, 'session_not_found');
 });
 
 test('WebSocket envelope is additive and dispatch result uses the same metadata contract', () => {
@@ -423,7 +465,7 @@ test('server composition uses canonical adapters and retires legacy dispatch end
   assert.match(voicePorts, /c"runtime",\s*c"voiceRuntimeHost",\s*c"createVoiceRuntimeHost"/);
   assert.doesNotMatch(nativeBinding, /routes\/voice-gateway-global|routes\/qwen-audio-runtime/);
   assert.doesNotMatch(voicePorts, /routes\/voice-gateway-global|routes\/qwen-audio-runtime/);
-  assert.ok(source.includes('JSON.stringify(createWsEnvelope(payload))'));
+  assert.ok(source.includes('hostServerWs({ sessions, WebSocket, createWsEnvelope })'));
   // The outward task short-code registry must be the persisted one — without
   // this wiring the singleton silently degrades to in-memory and every code
   // remints on restart, breaking the uniqueness-across-time guarantee.

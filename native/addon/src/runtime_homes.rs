@@ -2,6 +2,20 @@
 use crate::route_response::*;
 use napi_derive::napi;
 
+#[napi]
+pub fn host_start_runtime_home_sweep(
+    env: Env,
+    sweep: Unknown<'_>,
+    set_interval: Unknown<'_>,
+    track_timer: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    let sweep = L::new(&env, sweep);
+    sweep.call_plain(&[])?;
+    let timer = L::new(&env, set_interval).call_plain(&[sweep, num(sweep, 6. * 3600. * 1000.)?])?;
+    L::new(&env, track_timer).call_plain(&[timer])?;
+    Ok(sweep.raw())
+}
+
 fn directory(p: L<'_>, path: L<'_>) -> Result<bool> {
     let stat = call(p, c"stat", &[path])?;
     Ok(!call(stat, c"isSymbolicLink", &[])?.truthy()?
