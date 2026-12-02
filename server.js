@@ -963,7 +963,7 @@ const memoModule = createMemoModule({
   memoRoot: MEMORY_STORE_ROOT,
   log: message => console.log(message),
 });
-memoModule.migrateLegacy().done.catch(error => console.log(`[memo] migration failed: ${error.message}`));
+getNative().hostMigrateLegacyMemos({ memo: memoModule, console });
 
 // Create + persist an isolated session record (its own git worktree + branch).
 // Shared creation boundary; an explicit id creates or reuses a named session.
@@ -1523,7 +1523,7 @@ const providerRoutes = createProviderRoutes({
   relayModelCatalogRuntime: providerRelayModelCatalogRuntime, codexAccountModelCatalogRuntime: codexCatalog,
   providerLimitCache,
   limitRecorder,
-  limitCacheStaleMs: Number(process.env.MULTICC_LIMIT_CACHE_STALE_MS) || undefined,
+  limitCacheStaleMs: getNative().hostProviderLimitStaleMs(process.env.MULTICC_LIMIT_CACHE_STALE_MS),
 });
 const { providerDefaults, validProviderId } = providerRoutes;
 // The provider CRUD/probe/reassign/relay routes (providers.rs) and model
@@ -2077,17 +2077,14 @@ const providerLogWatchdog = createProviderLogWatchdog({ replay: chatReplay, list
   recordLimit: limitRecorder.recordSession });
 const logHousekeeping = createLogHousekeeping({ logsDir: path.join(__dirname, 'logs'), logger, ...watchdogEnv.housekeeping });
 routerToolHost.configure({ records: persistedSessions, dispatchToSession, createTask: input => taskShellHost.createTask(input), orchestrationRuntime, taskBoard: taskBoardRuntime, dataRoot: MULTICC_PATHS.root,
-  recordUserInput: signal => sessionWorkHost.recordInputAsync(signal), listSecrets: () => secretsVault.list(), secretTools: createSecretTools({ vault: secretsVault, resolveSessionCwd: id => { const rec = persistedSessions.get(id); return rec ? cwdForSession(rec) : null; } }),
+  recordUserInput: signal => sessionWorkHost.recordInputAsync(signal), listSecrets: () => secretsVault.list(), secretTools: createSecretTools({ vault: secretsVault, resolveSessionCwd: getNative().hostRouterSessionCwd({ records: persistedSessions, cwdForSession }) }),
   cancelActiveTurn: (id, opts) => sessionWorkHost.cancelActiveTurn(id, opts), onDispatchCancelled: id => cancelDispatchRun(id), subscribeDispatchProgress, recordRouterAdmission, imageBridge: createOfficialImageBridgeRuntime({ paths: MULTICC_PATHS, resolveSessionCwd: cwdForSession, providers, officialAccounts, registerArtifact: docsRegistry.register, codexCommand: cliCommands.codex }), getTaskContext: (context, query) => taskShellHost.refillContext(context.sessionId, { ...query, receiptId: context.requestId }) });
 
 waitInjector.init({
   inject: (session, text, opts) => sessionDelivery.deliverContinuation(session, text, opts),
   isBusy: chatTurnEngine.orchestrationChatBusy,
   hasExplicitWait: session => orchestrationRuntime.hasPending(session),
-  exec: (cmd, cwd) => new Promise((resolve) => {
-    require('child_process').exec(cmd, { cwd, timeout: 20000, maxBuffer: 1024 * 1024, env: process.env },
-      (err, stdout, stderr) => resolve({ stdout: stdout || '', stderr: stderr || '', code: err ? (err.code || 1) : 0 }));
-  }),
+  exec: getNative().hostWaitPollCommand({ process, childProcess: () => require('node:child_process') }),
   log: (m) => console.log('[multicc/wait]', m),
 });
 
@@ -2218,7 +2215,7 @@ const startupRepoReady = getNative().hostStartupRepositories({
 
 // Scheduled tasks (定时任务): every rule owns one fixed Air task and enters it through the
 // task-shell receipt protocol, complementing the lower-level per-session triggers.
-cronTasks.mount(app); createDocsMemoryHost({ docs: docsRegistry, memory: memoryBrowser, memo: memoModule.controller, notes: notesStore, directories, resolveTaskTitle: id => taskShellHost.artifactTaskTitle(id), resolveTaskId: id => taskShellHost.artifactTaskId(id), resolveDir: id => directories.get(persistedSessions.get(id)?.dirId)?.path || null }).mount(app); mountSecretsVaultHostRoute(app, { vault: secretsVault }); pluginsRoutes.createPluginsRoutes({ pluginsDir: path.join(__dirname, 'plugins'), paths: MULTICC_PATHS, autoRefresh: true, platform: process.platform, arch: process.arch, logger, resident: { port: () => PORT, alert: pushRuntime.notifyHost } }).mount(app); // docs-registry/secrets-vault=管理表/保险箱；plugins=内置+已装插件、插件列表、常驻插件。同行守 3000 行
+cronTasks.mount(app); createDocsMemoryHost({ docs: docsRegistry, memory: memoryBrowser, memo: memoModule.controller, notes: notesStore, directories, resolveTaskTitle: id => taskShellHost.artifactTaskTitle(id), resolveTaskId: id => taskShellHost.artifactTaskId(id), resolveDir: getNative().hostDocsSessionDirectory({ records: persistedSessions, directories }) }).mount(app); mountSecretsVaultHostRoute(app, { vault: secretsVault }); pluginsRoutes.createPluginsRoutes({ pluginsDir: path.join(__dirname, 'plugins'), paths: MULTICC_PATHS, autoRefresh: true, platform: process.platform, arch: process.arch, logger, resident: { port: () => PORT, alert: pushRuntime.notifyHost } }).mount(app); // docs-registry/secrets-vault=管理表/保险箱；plugins=内置+已装插件、插件列表、常驻插件。同行守 3000 行
 cronTasks.init({
   directories,
   clis: CLIENT_CHAT_CLIS,

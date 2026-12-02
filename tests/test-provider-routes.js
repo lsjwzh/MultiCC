@@ -13,6 +13,15 @@ const test = require('node:test');
 const { createProviderRoutes } = require('../src/native/binding').providerManagement;
 const { HOST_PATH } = require('../src/native/binding').providersHostRoutes;
 
+test('provider limit cache override keeps environment number and fallback semantics', () => {
+  const { hostProviderLimitStaleMs } = require('../src/native/binding').getNative();
+  for (const input of [undefined, '', '0', 'invalid']) {
+    assert.equal(hostProviderLimitStaleMs(input), undefined);
+  }
+  assert.equal(hostProviderLimitStaleMs('600000'), 600000);
+  assert.equal(hostProviderLimitStaleMs('-1'), -1);
+});
+
 function createApp() {
   const routes = [];
   const handlers = new Map();

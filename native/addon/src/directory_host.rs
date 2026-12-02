@@ -68,22 +68,24 @@ pub fn host_directory_fs_port(env: Env, ports: Unknown<'_>) -> Result<sys::napi_
             }),
             ("readDirents", 1, |fs, a| {
                 let entries = call(
-                    fs,
-                    c"readdirSync",
+                    fs.get(c"promises")?,
+                    c"readdir",
                     &[a[0], fields(fs, &[("withFileTypes", flag(fs, true)?)])?],
                 )?;
-                let project = function(fs, "projectDirent", 1, 1, |fs, a| {
-                    let entry = a[0];
-                    fields(
-                        fs,
-                        &[
-                            ("name", entry.get(c"name")?),
-                            ("isDirectory", call(entry, c"isDirectory", &[])?),
-                            ("isSymbolicLink", call(entry, c"isSymbolicLink", &[])?),
-                        ],
-                    )
-                })?;
-                call(entries, c"map", &[project])
+                then(entries, fs, |fs, a| {
+                    let project = function(fs, "projectDirent", 1, 1, |fs, a| {
+                        let entry = a[0];
+                        fields(
+                            fs,
+                            &[
+                                ("name", entry.get(c"name")?),
+                                ("isDirectory", call(entry, c"isDirectory", &[])?),
+                                ("isSymbolicLink", call(entry, c"isSymbolicLink", &[])?),
+                            ],
+                        )
+                    })?;
+                    call(a[0], c"map", &[project])
+                })
             }),
             ("writeFileExclusive", 2, |fs, a| {
                 let options = fields(fs, &[("flag", text(fs, "wx")?)])?;
@@ -205,21 +207,34 @@ fn browse_facts<'a>(s: L<'a>, input: L<'a>) -> Result<L<'a>> {
         ],
     )
 }
+fn browse_error<'a>(s: L<'a>, message: L<'a>) -> Result<L<'a>> {
+    fields(
+        s,
+        &[
+            ("error", message),
+            ("entries", array(s)?),
+            ("order", array(s)?),
+        ],
+    )
+}
+
 fn browse_read<'a>(s: L<'a>, base: L<'a>) -> Result<L<'a>> {
     let entries = match host(s, c"fsPort", c"readDirents", &[string(base)?]) {
         Ok(v) => v,
-        Err(e) => {
-            return fields(
-                s,
-                &[
-                    ("error", message(s, e)?),
-                    ("entries", array(s)?),
-                    ("order", array(s)?),
-                ],
-            )
-        }
+        Err(e) => return browse_error(s, message(s, e)?),
     };
     let ctx = fields(s, &[("s", s), ("base", base)])?;
+    let project = function(ctx, "projectDirectoryEntries", 1, 1, |ctx, a| {
+        browse_entries(ctx, a[0])
+    })?;
+    let failed = function(s, "directoryReadFailed", 1, 1, |s, a| {
+        browse_error(s, a[0].get(c"message")?)
+    })?;
+    call(resolved(entries)?, c"then", &[project, failed])
+}
+
+fn browse_entries<'a>(ctx: L<'a>, entries: L<'a>) -> Result<L<'a>> {
+    let s = ctx.get(c"s")?;
     let map = function(ctx, "dirent", 1, 1, |ctx, a| {
         let s = ctx.get(c"s")?;
         let e = a[0];

@@ -1,7 +1,8 @@
 //! Each configuration has an independent FIFO and generation of the SQLite snapshot.
 //! The first synchronous projection after an external write starts an asynchronous read.
 use crate::{
-    host_methods::{async_result, function},
+    host_api::json_call,
+    host_methods::{arg, async_result, function},
     route_response::*,
 };
 use napi_derive::napi;
@@ -100,6 +101,49 @@ fn ready(s: L<'_>) -> Result<L<'_>> {
     s.set(c"loaded", loaded)?;
     Ok(loaded)
 }
+#[napi]
+pub fn account_cache_native_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let access = function(p, "access", 2, 2, |p, a| {
+        let request = fields(
+            p,
+            &[
+                ("native", p.get(c"native")?),
+                ("file", a[0]),
+                ("input", a[1]),
+            ],
+        )?;
+        let work = function(request, "readAccountSubscriptions", 0, 0, |req, _| {
+            let native = req.get(c"native")?;
+            let read = native.get(c"accountSubscriptionCache")?;
+            read.call(
+                native,
+                &[
+                    req.get(c"file")?,
+                    json_call(req, c"stringify", req.get(c"input")?)?,
+                ],
+            )
+        })?;
+        let decode = function(p, "decodeAccountSubscriptions", 1, 1, |p, a| {
+            json_call(p, c"parse", a[0])
+        })?;
+        p.get(c"awaitResult")?
+            .call_plain(&[p.get(c"run")?, work, decode])
+    })?;
+    let project = function(p, "project", 2, 2, |p, a| {
+        let native = p.get(c"native")?;
+        let project = native.get(c"projectAccountSubscriptions")?;
+        let input = fields(p, &[("providers", a[0]), ("subscriptions", a[1])])?;
+        json_call(
+            p,
+            c"parse",
+            project.call(native, &[json_call(p, c"stringify", input)?])?,
+        )
+    })?;
+    let callbacks = fields(p, &[("access", access), ("project", project)])?;
+    account_cache_host(Env::from_raw(p.env()), arg(callbacks)?)
+}
+
 #[napi]
 pub fn account_cache_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let ports = L::new(&env, ports);

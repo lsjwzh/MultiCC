@@ -4,6 +4,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
 const { subscriptionFromBody, codexAuthSubscription } = require('../src/native/binding');
 const { mountAccountSubscriptionRoute } = require('./helpers/legacy-account-subscription-route');
 const { registerAccountSubscriptionReader } = require('../src/native/binding').accountReader;
@@ -178,32 +180,45 @@ test('网关写进共享库的订阅最多隔一次 project 就被 Node 看到',
 
 test('Node 记录与网关并发写同一个 SQLite 不丢写也不报 BUSY', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-subscription-busy-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'provider-limit-cache.db');
   subscriptions.configure({ file });
   await subscriptions.ready();
   const { DatabaseSync } = require('node:sqlite');
-  const gateway = new DatabaseSync(file);
-  t.after(() => { try { gateway.close(); } catch (_) {} });
   const gatewayRow = { nextBillingAt: 1900000000001, currentPeriodEnd: null,
     autoRenew: null, observedAt: 1893456000001, source: 'profile' };
-  // The gateway (another process) holds the write lock while Node records.
-  // The addon's 5s busy_timeout must absorb it: no SQLITE_BUSY escapes, and
-  // neither side loses its row.
-  gateway.exec('BEGIN IMMEDIATE');
+  const gateway = spawn(process.execPath, ['-e', `
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec('BEGIN IMMEDIATE');
+    db.prepare('INSERT INTO provider_subscriptions(vendor,account_id,subscription_json,observed_at,last_attempt_at) VALUES (?,?,?,?,?)')
+      .run('codex', 'cccccccccccccccc', process.argv[2], 1893456000001, 1893456000001);
+    process.once('message', () => {
+      db.exec('COMMIT');
+      db.close();
+      process.disconnect();
+    });
+    process.send('locked');
+  `, file, JSON.stringify(gatewayRow)], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  const exited = once(gateway, 'exit');
+  t.after(async () => {
+    if (gateway.exitCode === null && gateway.signalCode === null) gateway.kill();
+    await exited;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const [stage] = await Promise.race([
+    once(gateway, 'message'),
+    exited.then(([code]) => { throw new Error(`gateway fixture exited before locking: ${code}`); }),
+  ]);
+  assert.equal(stage, 'locked');
   const nodeRow = { nextBillingAt: 1900000000002, currentPeriodEnd: null,
     autoRenew: null, observedAt: 1893456000002, source: 'usage' };
   const record = subscriptions.record('codex', 'bbbbbbbbbbbbbbbb',
     { status: 'ok', subscription: nodeRow }, 1893456000003);
   // Give the addon time to reach the locked INSERT, then release.
   await new Promise(resolve => setTimeout(resolve, 30));
-  gateway.exec('COMMIT');
-  gateway.prepare(`INSERT INTO provider_subscriptions(vendor,account_id,subscription_json,observed_at,last_attempt_at)
-    VALUES (?,?,?,?,?) ON CONFLICT(vendor,account_id) DO UPDATE SET
-    subscription_json=excluded.subscription_json,observed_at=excluded.observed_at,
-    last_attempt_at=excluded.last_attempt_at`)
-    .run('codex', 'cccccccccccccccc', JSON.stringify(gatewayRow), 1893456000001, 1893456000001);
-  await record;
+  gateway.send('commit');
+  const [, [exitCode]] = await Promise.all([record, exited]);
+  assert.equal(exitCode, 0);
 
   const reader = new DatabaseSync(file);
   const rows = reader.prepare('SELECT vendor,account_id,subscription_json FROM provider_subscriptions ORDER BY account_id').all();

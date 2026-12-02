@@ -979,9 +979,8 @@ exposeHostApi('claudeQuotaBridge', () => ({
 }));
 
 function createAccountSubscriptionCache(native = getNative(), run = runNative) {
-  return getNative().accountCacheHost({
-    async access(file, input) { return JSON.parse(await run(() => native.accountSubscriptionCache(file, JSON.stringify(input)))); },
-    project: (providers, subscriptions) => JSON.parse(native.projectAccountSubscriptions(JSON.stringify({ providers, subscriptions }))),
+  return getNative().accountCacheNativeHost({
+    native, run, awaitResult: async (enqueue, work, decode) => decode(await enqueue(work)),
   });
 }
 exposeHostApi('accountSubscriptionCache', () => createAccountSubscriptionCache());
@@ -1043,13 +1042,12 @@ exposeHostApi('gatewayChild', () => {
     return getNative().startGatewayChatBridge({ wss, logger, bootstrap, connect });
   }
   function raiseSigint(platform = process.platform) {
-    if (platform === 'win32') process.emit('SIGINT', 'SIGINT');
-    else process.kill(process.pid, 'SIGINT');
+    getNative().gatewayChildRaiseSigint(process, platform);
   }
   function watchGatewayLifeline({ env = process.env, stdin = process.stdin, logger = console,
-    signal = () => raiseSigint(), hasHandler = () => process.listenerCount('SIGINT') > 0, retryMs = 1000 } = {}) {
+    signal, hasHandler, retryMs } = {}) {
     if (!isGatewayChild(env) || !stdin || stdin.isTTY) return false;
-    return controls().watchLifeline(stdin, { logger, signal, hasHandler, retryMs });
+    return getNative().gatewayChildWatchLifeline({ process, controls: controls(), stdin, logger, signal, hasHandler, retryMs });
   }
   function listenBehindGateway(httpServer, { port, logger = console, headerTimeoutMs = HEADER_TIMEOUT_MS, onListening } = {}) {
     const addon = getNative();
@@ -1088,9 +1086,14 @@ function getProviderBindingPorts() {
   class ProviderBindingError extends Error {
     constructor(message, code = 'INVALID_PROVIDER_BINDING') { super(message); this.name = 'ProviderBindingError'; this.code = code; }
   }
-  const SUPPORTED_CLIS = new Set(['claude', 'claude-exp', 'codex', 'codex-exp', 'opencode', 'zcode', 'qoder', 'kimi', 'codebuddy', 'dsh', 'gemini', 'grok', 'agy', 'commandcode', 'pi']);
-  const ROLE_KINDS = new Set(['main', 'sub', 'aux']), AGENT_ROLES = new Set(['default', 'worker', 'explorer', 'custom']);
-  return providerBindingPorts = { SUPPORTED_CLIS, ROLE_KINDS, AGENT_ROLES, ProviderBindingError, brand: Symbol('MultiCC.ProviderBinding') };
+  let addon;
+  try { addon = getNative(); }
+  catch (error) { if (error.message !== 'rust_backend_unavailable') throw error; }
+  if (addon) return providerBindingPorts = addon.providerBindingPorts(ProviderBindingError);
+  // Bootstrap tools can inspect the data before the platform addon is installed.
+  const catalog = require('../../native/addon/src/provider_binding_catalog.json');
+  const sets = Object.fromEntries(Object.entries(catalog).map(([key, values]) => [key, new Set(values)]));
+  return providerBindingPorts = { ...sets, ProviderBindingError, brand: Symbol('MultiCC.ProviderBinding') };
 }
 exposeHostApi('httpErrors', () => {
   const native = getNative();
@@ -1487,18 +1490,6 @@ exposeHostApi('taskDistill', () => {
   };
 });
 
-// The control task holds a weak JS callback. Keep the runtime and its owner
-// visible to V8 so metadata may refer to the facade without rooting a cycle.
-function authTicketReader(anchor) {
-  const weak = new WeakRef(anchor);
-  return (_error, slot) => {
-    const slots = weak.deref()?.slots;
-    if (!slots || !Object.hasOwn(slots, slot)) return null;
-    const value = slots[slot];
-    delete slots[slot];
-    return getNative().authTicketProjection(value);
-  };
-}
 exposeHostApi('authSecurity', () => ({
   COOKIE_VERSION: 1, DEFAULT_COOKIE_TTL_MS: 30 * 86400000, DEFAULT_TICKET_TTL_MS: 30000,
   createAuthSecurity(options) {
@@ -1508,7 +1499,7 @@ exposeHostApi('authSecurity', () => ({
     return {
       accessToken: runtime.accessToken.bind(runtime), setAccessToken: runtime.setAccessToken.bind(runtime),
       shuttingDown: runtime.shuttingDown.bind(runtime), setShuttingDown: runtime.setShuttingDown.bind(runtime),
-      connectGateway: (port, capability) => runtime.connectGateway(port, capability, authTicketReader(anchor)),
+      connectGateway: (port, capability) => runtime.connectGateway(port, capability, getNative().authTicketReader(anchor)),
       connectWorkspaceGateway: (owner, ...args) => owner.connectGateway(...args, runtime),
       createCookie: runtime.createCookie.bind(runtime), verifyCookie: runtime.verifyCookie.bind(runtime),
       verifyAccessToken: runtime.verifyAccessToken.bind(runtime), issueWsTicket: (p, metadata) => runtime.issueWsTicket(p, metadata),
