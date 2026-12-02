@@ -616,38 +616,34 @@ exposeHostApi('turnRequestHost', () => {
   return getNative().turnRequestHost({ TurnRequestError, assertProviderBinding: module.exports.providerBinding.assertProviderBinding });
 });
 
-exposeHostApi('upstreamError', () => getNative().upstreamDiagnosticsApi(async (body, signal, timeout, limit) => {
-  const reader = body.getReader();
-  const chunks = [];
-  let length = 0, interrupted = false, stop;
-  const stopped = new Promise(resolve => {
-    stop = () => { interrupted = true; resolve({ done: true }); };
-  });
-  const timer = setTimeout(stop, timeout);
-  if (signal?.aborted) stop();
-  else signal?.addEventListener('abort', stop, { once: true });
-  try {
-    while (length < limit && !interrupted) {
-      const { value, done } = await Promise.race([reader.read(), stopped]);
-      if (done) break;
-      const chunk = Buffer.from(value).subarray(0, limit - length);
-      chunks.push(chunk);
-      length += chunk.length;
-    }
-  } catch {
-    // The received prefix can still contain the upstream diagnostic.
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', stop);
-    Promise.resolve(reader.cancel()).catch(() => {});
-  }
-  return Buffer.concat(chunks).toString('utf8').trim();
+// Node provides SDK constructors, child processes and the V8 method receiver.
+exposeHostApi('bindingIo', () => getNative().hostBindingIo({
+  addon: getNative(), process, spawn: require('node:child_process').spawn,
+  createInterface: require('node:readline').createInterface,
+  AsyncLocalStorage: require('node:async_hooks').AsyncLocalStorage,
+  wrapWriteHead: write => function (status, ...args) { return write(this, status, ...args); },
 }));
+exposeHostApi('upstreamError', () => getNative().upstreamDiagnosticsApi(module.exports.bindingIo.readUpstreamDiagnostic));
 
 exposeHostApi('outbound', () => {
   const { Agent, ProxyAgent: FetchProxyAgent, Dispatcher, Request, fetch } = require('undici');
   const { ProxyAgent } = require('proxy-agent');
   const { createProxyPolicy } = module.exports.proxyPolicy;
+  function availableIo() {
+    try { return module.exports.bindingIo; }
+    catch (error) {
+      if (error.message !== 'rust_backend_unavailable') throw error;
+      return null;
+    }
+  }
+  async function shutdown(dispatcher, destroy, error) {
+    const io = availableIo();
+    if (io) return io.shutdownOutboundDispatcher(dispatcher, destroy, error);
+    // Bootstrap tools can dispose of SDK-owned agents before the addon is installed.
+    dispatcher.closed = true;
+    const agents = [dispatcher.direct, ...dispatcher.proxies.values()];
+    await Promise.all(agents.map(agent => destroy ? agent.destroy(error) : agent.close()));
+  }
   class RoutingDispatcher extends Dispatcher {
     constructor(policy) {
       super();
@@ -659,57 +655,32 @@ exposeHostApi('outbound', () => {
     dispatch(options, handler) {
       return getNative().outboundDispatch(this, options, handler, FetchProxyAgent);
     }
-    async close() {
-      this.closed = true;
-      await Promise.all([this.direct, ...this.proxies.values()].map(agent => agent.close()));
-    }
-    async destroy(error) {
-      this.closed = true;
-      await Promise.all([this.direct, ...this.proxies.values()].map(agent => agent.destroy(error)));
-    }
-  }
-  async function abortable(promise, signal) {
-    if (!signal) return promise;
-    signal.throwIfAborted();
-    let onAbort;
-    try {
-      return await Promise.race([promise, new Promise((_, reject) => {
-        onAbort = () => reject(signal.reason);
-        signal.addEventListener('abort', onAbort, { once: true });
-      })]);
-    } finally { signal.removeEventListener('abort', onAbort); }
+    close() { return shutdown(this, false); }
+    destroy(error) { return shutdown(this, true, error); }
   }
   function createOutbound(options = {}) {
     const policy = options.policy || createProxyPolicy(options);
     const dispatcher = new RoutingDispatcher(policy);
     const agent = new ProxyAgent({ getProxyForUrl: url => policy.proxyForUrl(url) });
-    const ports = { fetch: options.fetch || fetch, policy, dispatcher, abortable };
-    async function outboundFetch(url, init = {}) {
-      try {
-        // Node's built-in Request and npm undici's Request have distinct
-        // constructors. Preserve the live body and AbortSignal on conversion.
-        if (url && typeof url.url === 'string' && !(url instanceof Request)) {
-          if (url.bodyUsed) throw new TypeError('请求正文已经被读取');
-          url = new Request(url.url, url);
-        }
-        const signal = init.signal ?? url?.signal;
-        signal?.throwIfAborted();
-        const target = new URL(typeof url === 'string' || url instanceof URL ? url : url.url);
-        return getNative().outboundRequest(ports, url, init, signal, target.hostname.toLowerCase());
-      } catch (error) {
-        if (error && typeof error === 'object') error.multiccProxyMode = 'proxy-discovery';
-        throw error;
-      }
+    const ports = { Request, policy, dispatcher, agent, fetch: options.fetch || fetch };
+    const io = availableIo();
+    let functions = io?.createOutboundFunctions(ports);
+    const ready = () => functions ??= module.exports.bindingIo.createOutboundFunctions(ports);
+    if (!functions) {
+      const outboundFetch = async (url, init = {}) => ready().outboundFetch(url, init);
+      const getChildProxyEnv = async (base = process.env) => ready().getChildProxyEnv(base);
+      const close = async () => {
+        const native = availableIo();
+        if (native) return ready().close();
+        agent.destroy();
+        agent.httpAgent.destroy();
+        agent.httpsAgent.destroy();
+        await dispatcher.close();
+      };
+      outboundFetch.close = close;
+      return { outboundFetch, outboundAgent: agent, outboundDispatcher: dispatcher, getChildProxyEnv, policy, close };
     }
-    async function getChildProxyEnv(base = process.env) {
-      const config = await policy.configuration();
-      return getNative().outboundChildEnv(base, config);
-    }
-    async function close() {
-      agent.destroy(); agent.httpAgent.destroy(); agent.httpsAgent.destroy();
-      await dispatcher.close();
-    }
-    outboundFetch.close = close;
+    const { outboundFetch, getChildProxyEnv, close } = functions;
     return { outboundFetch, outboundAgent: agent, outboundDispatcher: dispatcher, getChildProxyEnv, policy, close };
   }
   const api = { ...createOutbound(), createOutbound, RoutingDispatcher };
@@ -969,13 +940,7 @@ exposeHostApi('codexOfficialRelay', () => getNative().codexOfficialRelayApi({
   uuid: require('node:crypto').randomUUID,
   history: module.exports.modelHistoryConverter,
   errors: module.exports.upstreamError,
-  async pump(reader, isOpen, write) {
-    while (isOpen()) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      write(value);
-    }
-  },
+  pump: module.exports.bindingIo.pumpOfficialStream,
 }));
 
 exposeHostApi('providersHost', () => getNative().providersHostApi({
@@ -989,16 +954,7 @@ exposeHostApi('providersHost', () => getNative().providersHostApi({
   codexHome: module.exports.codexProviderHome, exists: require('node:fs').existsSync,
   nativeCode, uuid: require('node:crypto').randomUUID,
   defaultModels: () => module.exports.codexModelCatalog.defaultRuntime,
-  runProbeChild: (command, args, env) => new Promise(resolve => {
-    const child = require('node:child_process').spawn(command, args, { env, windowsHide: true });
-    let output = '';
-    const capture = chunk => { if (output.length < 2048) output += chunk.toString(); };
-    child.stdout.on('data', capture);
-    child.stderr.on('data', capture);
-    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 25000);
-    child.on('error', () => { clearTimeout(timer); resolve(null); });
-    child.on('close', () => { clearTimeout(timer); resolve(output); });
-  }),
+  runProbeChild: module.exports.bindingIo.probeProviderChild,
 }));
 
 exposeHostApi('codexProxyTrace', () => getNative().codexProxyTraceApi());
@@ -1018,26 +974,7 @@ exposeHostApi('proxyOutcome', () => {
 
 exposeHostApi('claudeQuotaBridge', () => ({
   createClaudeQuotaBridge(app, options) {
-    const extract = headers => claudeQuota('extract', { headers });
-    if (typeof options.onRateLimit !== 'function' || extract({}) === undefined) return { app, options };
-    const hooks = getNative().claudeQuotaHeaderHooks({ extract, options });
-    const contexts = new (require('node:async_hooks').AsyncLocalStorage)();
-    return {
-      app: { use(path, handler) {
-        return app.use(path, (req, res, next) => {
-          const state = { context: null, fallback: null };
-          const original = res.writeHead;
-          res.writeHead = function (status, ...args) {
-            res.writeHead = original;
-            try { hooks.writeHead(state, res, status, args); } catch { /* An observer cannot interrupt forwarding. */ }
-            return original.call(this, status, ...args);
-          };
-          return contexts.run(state, () => handler(req, res, next));
-        });
-      } },
-      options: { ...options, onActivity: event => hooks.activity(contexts.getStore(), event),
-        onRateLimit: event => hooks.rateLimit(contexts.getStore(), event) },
-    };
+    return module.exports.bindingIo.createClaudeQuotaBridge(app, options, headers => claudeQuota('extract', { headers }));
   },
 }));
 
@@ -1050,25 +987,7 @@ function createAccountSubscriptionCache(native = getNative(), run = runNative) {
 exposeHostApi('accountSubscriptionCache', () => createAccountSubscriptionCache());
 module.exports.createAccountSubscriptionCache = createAccountSubscriptionCache;
 
-exposeHostApi('claudeUsageQueue', () => {
-  const native = getNative();
-  const defaultNow = () => Date.now();
-  const ports = { entries: new Map(), inflight: new Map(), defaultNow, now: defaultNow };
-  ports.store = native.claudeUsageCache({
-    entries: ports.entries, inflight: ports.inflight, now: () => ports.now(),
-    before: (at, other) => at < other, fresh: entry => ports.now() - entry.at < 60000,
-    get configured() { return typeof ports.fetchUsage === 'function'; },
-    resolved: value => Promise.resolve(value), account: name => name.slice('claude:'.length),
-    async fetch(name, accountId) {
-      const fetchUsage = ports.fetchUsage;
-      let result;
-      try { result = await (accountId ? fetchUsage({ accountId }) : fetchUsage()); }
-      catch (err) { result = { status: 'unavailable', error: String(err?.message || err) }; }
-      return ports.store.finish(name, result);
-    },
-  });
-  return native.claudeUsageQueueApi(ports);
-});
+exposeHostApi('claudeUsageQueue', () => module.exports.bindingIo.createClaudeUsageQueue());
 
 // These values must be captured before the source child selects its addon.
 // Consume the six control variables as soon as the gateway adapter is loaded.
@@ -1763,23 +1682,7 @@ exposeHostApi('quotaSelfHeal', () => getNative().quotaSelfHealApi({
 exposeHostApi('accountReader', () => {
   const native = getNative();
   const { policy } = module.exports.outbound;
-  // HTTP policy and parsing belong to the native query. AbortSignal and the
-  // injected fetch/Response pair must be created in the caller's JS realm.
-  async function query(input, { fetch } = {}) {
-    const { mode, result, plan, request, timeout } = JSON.parse(await native.accountSubscriptionStart(JSON.stringify(input), !!fetch));
-    if (mode === 'done') return result;
-    if (mode === 'proxy') {
-      plan.proxyUrl = await policy.proxyForUrl(plan.url) || null;
-      return JSON.parse(await native.queryAccountSubscription(JSON.stringify(plan)));
-    }
-    let status = 0, body = null;
-    try {
-      const response = await fetch(plan.url, { ...request, signal: AbortSignal.timeout(timeout) });
-      status = response.status;
-      if (response.ok) body = await response.json();
-    } catch { status = 0; }
-    return JSON.parse(native.accountSubscriptionResult(JSON.stringify({ plan, status, body, now: Date.now() })));
-  }
+  const query = module.exports.bindingIo.createAccountSubscriptionQuery(policy);
   return native.accountReaderApi({ defaultCodexAuth, query, cache: module.exports.accountSubscriptionCache,
     readCliCredentials: () => module.exports.claudeCliUsage.readCliCredentials() });
 });
@@ -1966,20 +1869,11 @@ exposeHostApi('relayShares', () => getNative().relayShareApi(globalThis));
 
 exposeHostApi('requestLocality', () => getNative().requestLocalityApi(getNative()));
 
-// V8 owns the injected comparison operators and the public async Promise.
+// Comparisons on injected threshold values use the caller's V8 coercion.
 exposeHostApi('processProbe', () => {
   const native = getNative();
   const { DEFAULT_ROLLOUT_WINDOW_MS, DEFAULT_OUTBOUND_TTL_MS } = native;
-  function api({ outboundHttps, rolloutGrew }) {
-    async function probe(pid, rolloutPath) {
-      const [hasOutboundConnection, rolloutGrowing] = await Promise.all([
-        outboundHttps(pid).catch(() => false),
-        Promise.resolve().then(() => rolloutGrew(rolloutPath)).catch(() => false),
-      ]);
-      return { hasOutboundConnection, rolloutGrowing, pid: pid || null };
-    }
-    return { probe, outboundHttps, rolloutGrew };
-  }
+  const api = module.exports.bindingIo.processProbeApi;
   function createProcessProbe({ execFile, statMtimeMs, now = Date.now,
     rolloutWindowMs = DEFAULT_ROLLOUT_WINDOW_MS, outboundTtlMs = DEFAULT_OUTBOUND_TTL_MS } = {}) {
     return api(native.processProbeRuntime({ execFile, statMtimeMs, now: () => now(),

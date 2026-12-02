@@ -1501,14 +1501,6 @@ pub(super) fn install<'a>(p: L<'a>, expose: L<'a>) -> Result<L<'a>> {
         call(native(p)?, c"turnLedgerOwnerApi", &[arg])
     })?;
     expose_lazy(p, expose, "turnHookInstaller", |p, _| {
-        let script = join_path(
-            p,
-            &[
-                ports(p)?.get(c"rootDir")?,
-                text(p, "scripts")?,
-                text(p, "multicc-turn-hook.js")?,
-            ],
-        )?;
         let arg = fields(
             p,
             &[
@@ -1516,7 +1508,7 @@ pub(super) fn install<'a>(p: L<'a>, expose: L<'a>) -> Result<L<'a>> {
                 ("process", process(p)?),
                 ("homedir", require(p, "node:os")?.get(c"homedir")?),
                 ("spawn", require(p, "node:child_process")?.get(c"spawn")?),
-                ("scriptSource", script),
+                ("gatewayPath", call(binding(p)?, c"gatewayPath", &[])?),
             ],
         )?;
         call(native(p)?, c"turnHookInstallerApi", &[arg])
