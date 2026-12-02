@@ -488,18 +488,13 @@ fn prepare<'a>(env: &'a Env, deps: L<'a>, input: L<'a>, path: L<'a>) -> Result<L
         && provider_arg.undefined()?
         && !login.truthy()?
     {
-        let global_auto = deps
-            .get(c"providerDefaults")?
-            .get(c"globalAuto")?;
+        let global_auto = deps.get(c"providerDefaults")?.get(c"globalAuto")?;
         if global_auto.truthy()? && global_auto.get(c"enabled")?.truthy()? {
             let mut serde_providers: Vec<serde_json::Value> = Vec::new();
             for app_type in ["claude", "codex"] {
                 if let Ok(list) = call(providers, c"listProviders", &[text(input, app_type)?]) {
-                    if let Ok(raw_json) = call(
-                        input.global()?.get(c"JSON")?,
-                        c"stringify",
-                        &[list],
-                    ) {
+                    if let Ok(raw_json) = call(input.global()?.get(c"JSON")?, c"stringify", &[list])
+                    {
                         if let Ok(s) = raw_json.coerce_string() {
                             if let Ok(serde_json::Value::Array(items)) =
                                 serde_json::from_str::<serde_json::Value>(&s.to_string_lossy())

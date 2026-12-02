@@ -247,25 +247,32 @@ fn runtime<'a>(h: L<'a>, options: L<'a>) -> Result<L<'a>> {
                 let is_smart = routing.get(c"provider")?.is_string("smart")?
                     || routing.get(c"tiering")?.is_string("intelligence")?;
                 if is_smart {
-                    let has_gateway = routing.get(c"gateway")?.truthy()?
-                        || routing.get(c"endpoint")?.truthy()?;
+                    let has_gateway =
+                        routing.get(c"gateway")?.truthy()? || routing.get(c"endpoint")?.truthy()?;
                     let eval_val = routing.get(c"evaluator")?;
                     if eval_val.is_string("local")? {
                         return null(f);
                     }
-                    let use_jev = eval_val.is_string("jev")? || (eval_val.nullish()? && has_gateway);
+                    let use_jev =
+                        eval_val.is_string("jev")? || (eval_val.nullish()? && has_gateway);
                     if !use_jev {
                         // 默认 Aux 模式：先查 24h Prompt Cache 锁定状态与寒暄短路，锁内免调 Aux
                         let check_req = fields(
                             f,
                             &[
-                                ("sessionId", coalesce(session.optional(c"id")?, text(f, "")?)?),
+                                (
+                                    "sessionId",
+                                    coalesce(session.optional(c"id")?, text(f, "")?)?,
+                                ),
                                 ("selection", raw_sel),
                                 ("promptText", prompt),
                                 ("now", clock(f)?),
                                 (
                                     "lastRoute",
-                                    coalesce(session.optional(c"autoProviderLastRoute")?, null(f)?)?,
+                                    coalesce(
+                                        session.optional(c"autoProviderLastRoute")?,
+                                        null(f)?,
+                                    )?,
                                 ),
                             ],
                         )?;

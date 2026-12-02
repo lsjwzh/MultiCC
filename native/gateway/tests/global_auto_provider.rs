@@ -5,10 +5,8 @@ use std::fs;
 
 #[test]
 fn persists_global_auto_preserving_legacy_defaults_and_previews_smart_choice() {
-    let root = std::env::temp_dir().join(format!(
-        "multicc-global-auto-test-{}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("multicc-global-auto-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
 
@@ -240,7 +238,10 @@ async fn aux_semantic_evaluator_leads_by_default_and_falls_back_to_local_rules()
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     // 3. Aux 上游 500 失败时，无缝回退到本地规则兜底
-    *reply_state.lock().unwrap() = (StatusCode::INTERNAL_SERVER_ERROR, "upstream boom".to_string());
+    *reply_state.lock().unwrap() = (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "upstream boom".to_string(),
+    );
     let (st_err, err_res) = global_auto_provider::preview_async(
         &root,
         &root,

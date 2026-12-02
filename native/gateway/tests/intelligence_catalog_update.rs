@@ -91,9 +91,13 @@ async fn downloads_newer_catalog_falls_back_to_secondary_and_preserves_overrides
 
     let client = Outbound::from_process();
     // 主源 503 时应自动回退到备源并成功安装新 revision
-    let (updated, used) = refresh_any(&client, file.clone(), &[primary_url.clone(), secondary_url.clone()])
-        .await
-        .unwrap();
+    let (updated, used) = refresh_any(
+        &client,
+        file.clone(),
+        &[primary_url.clone(), secondary_url.clone()],
+    )
+    .await
+    .unwrap();
     assert!(updated);
     assert_eq!(used, secondary_url.to_string());
     assert_eq!(intelligence_catalog::snapshot().revision, revision + 1);
@@ -123,7 +127,9 @@ async fn downloads_newer_catalog_falls_back_to_secondary_and_preserves_overrides
         " ".repeat(intelligence_catalog::MAX_BYTES + 1),
     ] {
         *primary_body.lock().unwrap() = (StatusCode::OK, bad);
-        assert!(refresh_from(&client, file.clone(), primary_url.clone()).await.is_err());
+        assert!(refresh_from(&client, file.clone(), primary_url.clone())
+            .await
+            .is_err());
         assert_eq!(fs::read(&file).unwrap(), persisted);
     }
 

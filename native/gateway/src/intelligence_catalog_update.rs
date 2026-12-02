@@ -80,17 +80,12 @@ fn candidate_sources() -> Vec<Url> {
 }
 
 /// 从单个 URL 拉取并安装更高 revision 的智能水平表。返回 `Ok(true)` 表示有更新。
-pub async fn refresh_from(
-    outbound: &Outbound,
-    file: PathBuf,
-    source: Url,
-) -> Result<bool, String> {
+pub async fn refresh_from(outbound: &Outbound, file: PathBuf, source: Url) -> Result<bool, String> {
     let mut request = Request::get(source, Duration::from_secs(10));
     request.max_body = Some(intelligence_catalog::MAX_BYTES);
-    request.headers.push((
-        "Accept".to_string(),
-        "application/json".to_string(),
-    ));
+    request
+        .headers
+        .push(("Accept".to_string(), "application/json".to_string()));
     let reply = outbound.send(request).await.map_err(|e| e.message())?;
     if reply.status != 200 {
         return Err(format!("HTTP {}", reply.status));

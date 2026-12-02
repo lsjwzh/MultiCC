@@ -179,8 +179,7 @@ static BUNDLED: LazyLock<Arc<ActiveRules>> = LazyLock::new(|| {
     })
 });
 
-static ACTIVE: LazyLock<RwLock<Arc<ActiveRules>>> =
-    LazyLock::new(|| RwLock::new(BUNDLED.clone()));
+static ACTIVE: LazyLock<RwLock<Arc<ActiveRules>>> = LazyLock::new(|| RwLock::new(BUNDLED.clone()));
 
 pub fn snapshot() -> Arc<TaskEvalRulesCatalog> {
     ACTIVE.read().unwrap().catalog.clone()
@@ -296,17 +295,38 @@ pub fn detect_languages(text: &str) -> Vec<&'static str> {
     if latin > 0 {
         let lower = text.to_lowercase();
         let es_hint = es_marks > 0
-            || [" para ", " por favor", " cómo ", " sistema", "diseño", "arquitectura"]
-                .iter()
-                .any(|w| lower.contains(w));
+            || [
+                " para ",
+                " por favor",
+                " cómo ",
+                " sistema",
+                "diseño",
+                "arquitectura",
+            ]
+            .iter()
+            .any(|w| lower.contains(w));
         let fr_hint = fr_marks > 0
-            || [" pour ", " avec ", " comment ", " système", "concevoir", "erreur"]
-                .iter()
-                .any(|w| lower.contains(w));
+            || [
+                " pour ",
+                " avec ",
+                " comment ",
+                " système",
+                "concevoir",
+                "erreur",
+            ]
+            .iter()
+            .any(|w| lower.contains(w));
         let de_hint = de_marks > 0
-            || [" bitte ", " fehler", " architektur", " funktion", " ursache", " übersetzen"]
-                .iter()
-                .any(|w| lower.contains(w));
+            || [
+                " bitte ",
+                " fehler",
+                " architektur",
+                " funktion",
+                " ursache",
+                " übersetzen",
+            ]
+            .iter()
+            .any(|w| lower.contains(w));
         if es_hint {
             langs.push("es");
         }
@@ -342,7 +362,10 @@ mod tests {
         assert!(snap.languages.contains_key("de"));
 
         assert_eq!(detect_languages("请帮我重构这个架构"), vec!["zh"]);
-        assert_eq!(detect_languages("请用 Rust 重构 state machine"), vec!["zh", "en"]);
+        assert_eq!(
+            detect_languages("请用 Rust 重构 state machine"),
+            vec!["zh", "en"]
+        );
         assert!(detect_languages("システム設計とデッドロックの原因調査").contains(&"ja"));
         assert!(detect_languages("아키텍처 리팩토링 및 데드락 원인 분석").contains(&"ko"));
         assert!(detect_languages("Por favor refactorizar la arquitectura").contains(&"es"));

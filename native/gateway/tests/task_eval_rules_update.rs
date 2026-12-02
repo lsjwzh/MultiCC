@@ -76,10 +76,13 @@ async fn downloads_newer_rules_falls_back_to_secondary_and_hot_reloads_evaluator
 
     let client = Outbound::from_process();
     // 主源 503 时自动回退备源并安装新版本
-    let (updated, used) =
-        refresh_any(&client, file.clone(), &[primary_url.clone(), secondary_url.clone()])
-            .await
-            .unwrap();
+    let (updated, used) = refresh_any(
+        &client,
+        file.clone(),
+        &[primary_url.clone(), secondary_url.clone()],
+    )
+    .await
+    .unwrap();
     assert!(updated);
     assert_eq!(used, secondary_url.to_string());
     assert_eq!(task_eval_rules::snapshot().revision, revision + 1);

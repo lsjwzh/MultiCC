@@ -339,8 +339,7 @@ fn prepare<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         if eval_val.is_string("local")? {
             return null(s);
         }
-        let has_gateway =
-            config.get(c"gateway")?.truthy()? || config.get(c"endpoint")?.truthy()?;
+        let has_gateway = config.get(c"gateway")?.truthy()? || config.get(c"endpoint")?.truthy()?;
         let use_jev = eval_val.is_string("jev")? || (eval_val.nullish()? && has_gateway);
         if !use_jev {
             return prepare_aux(s, sid, hash, message, config, inflight);

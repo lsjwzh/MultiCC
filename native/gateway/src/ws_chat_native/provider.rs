@@ -54,9 +54,10 @@ impl Provider {
                 let root_owned = root.to_owned();
                 let record_json = js::to_serde(record);
                 tokio::task::spawn_blocking(move || {
-                    let defaults = multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
-                        root_owned.join("provider-defaults.json"),
-                    );
+                    let defaults =
+                        multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
+                            root_owned.join("provider-defaults.json"),
+                        );
                     let snap = js::to_serde(&defaults.snapshot());
                     let cfg = snap
                         .get("globalAuto")
@@ -664,9 +665,9 @@ fn choose(
                             if let Some(pos) = candidates.iter().position(|c| {
                                 c["providerId"].as_str() == Some(last_id)
                                     && c["limitState"] != "exhausted"
-                                    && c["usedPercent"]
-                                        .as_f64()
-                                        .is_none_or(|u| u < auto_provider_policy::NEAR_LIMIT_PERCENT)
+                                    && c["usedPercent"].as_f64().is_none_or(|u| {
+                                        u < auto_provider_policy::NEAR_LIMIT_PERCENT
+                                    })
                             }) {
                                 let mut reused = providers
                                     .into_iter()
@@ -709,10 +710,7 @@ fn choose(
                     index: idx,
                     cli: "claude".to_string(),
                     provider_id: id.clone(),
-                    provider_name: providers
-                        .get(idx)
-                        .map(|p| p.name.clone())
-                        .unwrap_or(id),
+                    provider_name: providers.get(idx).map(|p| p.name.clone()).unwrap_or(id),
                     enabled: true,
                     model: c["model"].as_str().map(ToOwned::to_owned),
                     model_options: models,
@@ -724,12 +722,8 @@ fn choose(
                         .is_some_and(|p| p.provider["isOfficial"] == true),
                     cli_available: true,
                     limit_entry: entry,
-                    guard_blocked_reason: (c["limitState"] == "exhausted").then(|| {
-                        c["limitReason"]
-                            .as_str()
-                            .unwrap_or("exhausted")
-                            .to_string()
-                    }),
+                    guard_blocked_reason: (c["limitState"] == "exhausted")
+                        .then(|| c["limitReason"].as_str().unwrap_or("exhausted").to_string()),
                     in_flight_turns: 0,
                     claude_workflow: c["claudeWorkflow"].as_bool(),
                 }

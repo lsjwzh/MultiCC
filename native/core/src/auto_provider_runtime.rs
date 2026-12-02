@@ -177,8 +177,7 @@ fn smart_preference_of(selection: &Value) -> SmartPreference {
 }
 
 fn smart_allow_auto_effort(selection: &Value) -> bool {
-    field(Some(selection), "routing")
-        .and_then(|r| field(Some(r), "allowAutoEffort"))
+    field(Some(selection), "routing").and_then(|r| field(Some(r), "allowAutoEffort"))
         != Some(&Value::Bool(false))
 }
 
@@ -313,9 +312,7 @@ fn choose_smart(
                 .map(js_string)
                 .unwrap_or_else(|| provider_id.clone());
             let enabled = field(Some(c), "enabled") != Some(&Value::Bool(false));
-            let model = field(Some(c), "model")
-                .filter(|v| truthy(v))
-                .map(js_string);
+            let model = field(Some(c), "model").filter(|v| truthy(v)).map(js_string);
             let effort = field(Some(c), "effort")
                 .filter(|v| truthy(v))
                 .map(js_string);
@@ -341,13 +338,15 @@ fn choose_smart(
                 .filter(|v| truthy(v))
                 .cloned()
                 .or_else(|| {
-                    field(Some(c), "usedPercent").and_then(Value::as_f64).map(|u| {
-                        json!({
-                            "fetchedAt": now_ms,
-                            "status": "ok",
-                            "summary": { "usedPercentage": u }
+                    field(Some(c), "usedPercent")
+                        .and_then(Value::as_f64)
+                        .map(|u| {
+                            json!({
+                                "fetchedAt": now_ms,
+                                "status": "ok",
+                                "summary": { "usedPercentage": u }
+                            })
                         })
-                    })
                 });
             SmartCandidateInput {
                 index: idx,
@@ -701,9 +700,7 @@ impl Runtime {
         }
         let candidate = candidates.iter().find(|c| {
             lane_of(c, home_cli) == lock.cli
-                && field(Some(c), "providerId")
-                    .map(js_string)
-                    .as_deref()
+                && field(Some(c), "providerId").map(js_string).as_deref()
                     == Some(lock.provider_id.as_str())
                 && field(Some(c), "enabled") != Some(&Value::Bool(false))
                 && !is_exhausted(c)
@@ -1254,7 +1251,7 @@ impl Runtime {
         let now_ms = field(Some(request), "now")
             .map(js_to_number)
             .filter(|n| n.is_finite() && *n > 0.0)
-            .unwrap_or_else(|| crate::auth_runtime::now_ms() as f64);
+            .unwrap_or_else(crate::auth_runtime::now_ms);
         let mut decision_for_plan = decision.clone();
         let picked = if smart_mode {
             // 缓存保护期内当前 CLI 线路健康，直接留在原 CLI 保护 Prompt Cache，不触发跨 CLI 切换
@@ -1556,7 +1553,7 @@ impl Runtime {
         let now_ms = field(Some(request), "now")
             .map(js_to_number)
             .filter(|n| n.is_finite() && *n > 0.0)
-            .unwrap_or_else(|| crate::auth_runtime::now_ms() as f64);
+            .unwrap_or_else(crate::auth_runtime::now_ms);
         let (candidates, other_lanes): (Vec<Value>, Vec<Value>) = pool
             .into_iter()
             .partition(|candidate| lane_of(candidate, &cli) == cli);
@@ -3247,7 +3244,10 @@ mod tests {
             .unwrap();
         let init1 = runtime.turn_initial(h1);
         assert_eq!(init1["value"]["providerId"], json!("p-haiku"));
-        assert_eq!(runtime.snapshot("s-cache")["routing"]["source"], json!("smart"));
+        assert_eq!(
+            runtime.snapshot("s-cache")["routing"]["source"],
+            json!("smart")
+        );
 
         // 2) 1 小时后（24h 缓存保护期内）普通续聊 → 锁定复用 p-haiku，不破坏 Prompt Cache
         let t1 = t0 + 3_600_000.0;
@@ -3280,7 +3280,10 @@ mod tests {
             .unwrap();
         let init3 = runtime.turn_initial(h3);
         assert_eq!(init3["value"]["providerId"], json!("p-opus"));
-        assert_eq!(runtime.snapshot("s-cache")["routing"]["source"], json!("smart"));
+        assert_eq!(
+            runtime.snapshot("s-cache")["routing"]["source"],
+            json!("smart")
+        );
 
         // 4) 缓存期内如果用户发纠错词且要求升级（例如先切回 p-haiku 再在 1 小时后纠错）→ 提前破锁重评
         let t3 = t2 + 25.0 * 3_600_000.0;
@@ -3291,7 +3294,10 @@ mod tests {
         }))["value"]["handle"]
             .as_u64()
             .unwrap();
-        assert_eq!(runtime.turn_initial(h4)["value"]["providerId"], json!("p-haiku"));
+        assert_eq!(
+            runtime.turn_initial(h4)["value"]["providerId"],
+            json!("p-haiku")
+        );
 
         let h5 = runtime.begin_turn(&json!({
             "sessionId": "s-cache", "turnId": "t5", "cli": "claude",
@@ -3300,7 +3306,13 @@ mod tests {
         }))["value"]["handle"]
             .as_u64()
             .unwrap();
-        assert_eq!(runtime.turn_initial(h5)["value"]["providerId"], json!("p-opus"));
-        assert_eq!(runtime.snapshot("s-cache")["routing"]["source"], json!("smart"));
+        assert_eq!(
+            runtime.turn_initial(h5)["value"]["providerId"],
+            json!("p-opus")
+        );
+        assert_eq!(
+            runtime.snapshot("s-cache")["routing"]["source"],
+            json!("smart")
+        );
     }
 }

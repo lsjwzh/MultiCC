@@ -1038,8 +1038,8 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
                 "invalid_provider_routing",
             ));
         }
-        let has_explicit_gateway = get(input, "gateway").is_some_and(truthy)
-            || get(input, "endpoint").is_some_and(truthy);
+        let has_explicit_gateway =
+            get(input, "gateway").is_some_and(truthy) || get(input, "endpoint").is_some_and(truthy);
         let evaluator = match get(input, "evaluator") {
             None => if has_explicit_gateway { "jev" } else { "aux" }.to_string(),
             Some(value) if value.is_null() || value_is_empty_string(Some(value)) => {

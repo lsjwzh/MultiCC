@@ -154,7 +154,11 @@ fn clean_list(raw: Option<&Value>, lowercase: bool) -> Vec<String> {
     let mut seen = HashSet::new();
     if let Some(items) = raw.and_then(Value::as_array) {
         for item in items.iter().take(MAX_LIST_ITEMS) {
-            if let Some(text) = item.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 180) {
+            if let Some(text) = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 180)
+            {
                 let normalized = if lowercase {
                     text.to_ascii_lowercase()
                 } else {
@@ -177,10 +181,7 @@ pub fn normalize(raw: &Value) -> Result<GlobalAutoConfig, String> {
     let Some(obj) = raw.as_object() else {
         return Err("globalAuto 配置必须是 JSON 对象".to_string());
     };
-    let enabled = obj
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(false);
     let strategy = obj
         .get("strategy")
         .and_then(Value::as_str)
@@ -189,7 +190,9 @@ pub fn normalize(raw: &Value) -> Result<GlobalAutoConfig, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(default_strategy);
     if !ALLOWED_STRATEGIES.contains(&strategy.as_str()) {
-        return Err(format!("不支持的全局自动策略：{strategy}（仅支持 smart / sequential）"));
+        return Err(format!(
+            "不支持的全局自动策略：{strategy}（仅支持 smart / sequential）"
+        ));
     }
     let scope = obj
         .get("scope")
@@ -253,7 +256,9 @@ pub fn normalize(raw: &Value) -> Result<GlobalAutoConfig, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(default_evaluator);
     if !ALLOWED_EVALUATORS.contains(&evaluator.as_str()) {
-        return Err(format!("不支持的智能判定来源：{evaluator}（仅支持 aux / local）"));
+        return Err(format!(
+            "不支持的智能判定来源：{evaluator}（仅支持 aux / local）"
+        ));
     }
     let aux_timeout_ms = match smart_obj.and_then(|s| s.get("auxTimeoutMs")) {
         None | Some(Value::Null) => DEFAULT_AUX_TIMEOUT_MS,
@@ -337,9 +342,17 @@ pub fn build_selection(
         return None;
     }
 
-    let excluded: HashSet<&str> = config.excluded_providers.iter().map(String::as_str).collect();
+    let excluded: HashSet<&str> = config
+        .excluded_providers
+        .iter()
+        .map(String::as_str)
+        .collect();
     let allowed_clis: HashSet<&str> = config.allowed_clis.iter().map(String::as_str).collect();
-    let selected: HashSet<&str> = config.selected_providers.iter().map(String::as_str).collect();
+    let selected: HashSet<&str> = config
+        .selected_providers
+        .iter()
+        .map(String::as_str)
+        .collect();
 
     let mut candidates: Vec<Value> = Vec::new();
 
@@ -418,9 +431,7 @@ pub fn build_selection(
             if !seen.insert(composite) {
                 continue;
             }
-            let has_multiple_models = p["modelOptions"]
-                .as_array()
-                .is_some_and(|m| m.len() >= 2);
+            let has_multiple_models = p["modelOptions"].as_array().is_some_and(|m| m.len() >= 2);
             let mut item = json!({
                 "providerId": pid,
                 "cli": cli,
@@ -451,10 +462,7 @@ pub fn build_selection(
                 .find(|p| p["id"].as_str() == Some(pid))
                 .map(|p| p["isOfficial"] == true)
         };
-        if let Some(first_official) = candidates[0]["providerId"]
-            .as_str()
-            .and_then(official_of)
-        {
+        if let Some(first_official) = candidates[0]["providerId"].as_str().and_then(official_of) {
             candidates.retain(|c| {
                 c["providerId"]
                     .as_str()

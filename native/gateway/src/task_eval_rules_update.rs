@@ -64,11 +64,7 @@ fn candidate_sources() -> Vec<Url> {
         .collect()
 }
 
-pub async fn refresh_from(
-    outbound: &Outbound,
-    file: PathBuf,
-    source: Url,
-) -> Result<bool, String> {
+pub async fn refresh_from(outbound: &Outbound, file: PathBuf, source: Url) -> Result<bool, String> {
     let mut request = Request::get(source, Duration::from_secs(10));
     request.max_body = Some(task_eval_rules::MAX_BYTES);
     request
