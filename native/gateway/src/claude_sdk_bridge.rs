@@ -23,6 +23,7 @@ struct ParsedArgs {
     disallowed_tools: Vec<String>,
     router_node: Option<String>,
     router_script: Option<String>,
+    package_root: Option<String>,
     prompt: String,
 }
 
@@ -71,6 +72,7 @@ fn parse_args(argv: &[String]) -> Result<ParsedArgs, String> {
             }
             "--router-node" => parsed.router_node = Some(next(&mut i, arg)?),
             "--router-script" => parsed.router_script = Some(next(&mut i, arg)?),
+            "--package-root" => parsed.package_root = Some(next(&mut i, arg)?),
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -99,7 +101,12 @@ fn current_platform_arch() -> (&'static str, &'static str) {
     (platform, arch)
 }
 
-fn find_bundled_claude_binary() -> Option<String> {
+/// Resolve the Claude Code binary bundled with the agent SDK.
+///
+/// `package_root` is the MultiCC package directory reported by the Node host
+/// (the addon may live in a shared prebuilt cache and cwd is the workspace, so
+/// neither the gateway executable directory nor cwd can locate `node_modules`).
+fn find_bundled_claude_binary(package_root: Option<&str>) -> Option<String> {
     if let Some(configured) = std::env::var_os("MULTICC_CLAUDE_BIN").filter(|s| !s.is_empty()) {
         let path = PathBuf::from(&configured);
         if path.exists() {
@@ -109,6 +116,22 @@ fn find_bundled_claude_binary() -> Option<String> {
     let (platform, arch) = current_platform_arch();
     let exe = sdk_executable(platform);
     let pkgs: Vec<String> = sdk_packages(platform, arch).collect();
+
+    if let Some(root) = package_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut dir: Option<&Path> = Some(Path::new(root));
+        for _ in 0..6 {
+            let d = dir?;
+            for pkg in &pkgs {
+                let base = d.join("node_modules").join(pkg);
+                let candidate = base.join(exe);
+                // Require the package manifest too, mirroring core bundled_sdk_binary.
+                if base.join("package.json").is_file() && candidate.exists() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+            dir = d.parent();
+        }
+    }
 
     // Search upward from the gateway executable (e.g. native/prebuilt/<target>/multicc-gateway)
     // and from current_dir for node_modules/<pkg>/<exe>.
@@ -238,7 +261,7 @@ async fn run_inner(argv: &[String]) -> Result<(), String> {
         env_map.insert(k, Value::String(v));
     }
 
-    let binary = find_bundled_claude_binary()
+    let binary = find_bundled_claude_binary(parsed.package_root.as_deref())
         .ok_or_else(|| "Bundled Claude Code binary is not available".to_string())?;
 
     let mut config = Map::new();

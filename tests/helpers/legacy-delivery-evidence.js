@@ -1,7 +1,8 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { createTaskFactsRepository } = require('../../src/task-routing/facts');
+// task-routing/facts.js retired in batch 39; the facade only re-exported the binding.
+const { createTaskFactsRepository } = require('../../src/native/binding');
 const { observeCodeRevision, captureCodeRevision } = require('./frozen-runtime-batch19/load').load('codeRevision');
 const { defaultRepoActor } = require('../../src/repo-actor');
 const fail = code => Object.assign(new Error(code), { code });

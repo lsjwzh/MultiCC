@@ -126,8 +126,8 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         unsafe {
-            libc::signal(libc::SIGINT, forward_sig as usize);
-            libc::signal(libc::SIGTERM, forward_sig as usize);
+            libc::signal(libc::SIGINT, forward_sig as *const () as usize);
+            libc::signal(libc::SIGTERM, forward_sig as *const () as usize);
         }
         struct Reset;
         impl Drop for Reset {
