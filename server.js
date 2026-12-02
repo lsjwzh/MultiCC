@@ -527,51 +527,16 @@ const { slotOwnsWorktree } = require('./src/native/binding').taskWorktree;
 // endpoint responses include operationId; callers can inspect progress and the
 // observed queue depth here without polling child processes themselves.
 
-const gitReadyDirs = new Set();          // dir.id once its repo is verified/initialised
 const invalidSessions = new Map();       // sessionId → reason; recovery is skipped for these
 
-// Directory suitability + path helpers extracted to src/directories.js, destructured
-// so existing call sites are unchanged; ensureDirGitReady() stays below in server.js.
 const {
   isHomeOrAbove, realPathOf, dirSuitability, friendlyDirReason, dirReasonFix, directoryWriteDenied, describeDirFailure,
 } = require('./src/native/binding').directories;
 
-// Make sure a directory is a usable git repo; refuses $HOME and missing paths.
-// The write probe comes first: on a TCC-protected path macOS denies the
-// directory itself, and finding that out here names the problem without ever
-// spawning git — whose own failure ("unable to get current working directory")
-// tells the user nothing and repeats on every registration.
-async function ensureDirGitReady(dir) {
-  if (gitReadyDirs.has(dir.id)) return { ok: true };
-  if (isHomeOrAbove(dir.path)) return { ok: false, reason: 'home-or-above' };
-  if (!fs.existsSync(dir.path)) return { ok: false, reason: 'path-missing' };
-  if (directoryWriteDenied(dir.path)) return { ok: false, reason: 'permission-denied: ' + dir.path };
-  try {
-    // Reject pathological dirs BEFORE any mutating git command. This check also
-    // uses the asynchronous repository actor for existing repositories.
-    const fit = await dirSuitability(dir.path);
-    if (!fit.ok) return { ok: false, reason: 'unsuitable: ' + fit.reason };
-    if (!await gitIsRepo(dir.path)) {
-      console.log(`[multicc] git init: ${dir.path}`);
-      await gitRun(dir.path, ['init']);
-    }
-    await gitEnsureExcluded(dir.path);
-    if (!await gitHasCommit(dir.path)) {
-      try { await gitRun(dir.path, ['add', '-A']); } catch (_) {}
-      await gitRun(dir.path, ['commit', '--allow-empty', '-m', 'chore: initialize repository']);
-    }
-    dir.baseBranch = await gitBaseBranch(dir.path);
-    dir.gitInitialized = true;
-    gitReadyDirs.add(dir.id);
-    return { ok: true };
-  } catch (e) {
-    // Reachable when the probe passed but git was denied anyway (the denial can
-    // sit on a parent path git has to resolve). Same user-facing conclusion, so
-    // it travels as the same reason code.
-    if (e && e.code === 'GIT_PERMISSION_DENIED') return { ok: false, reason: 'permission-denied: ' + (e.path || dir.path) };
-    return { ok: false, reason: 'git-error: ' + e.message };
-  }
-}
+const { ensureDirGitReady, unmarkReady } = getNative().directoryGitReadiness({
+  logger: console, isHomeOrAbove, existsSync: fs.existsSync, directoryWriteDenied, dirSuitability,
+  gitIsRepo, gitRun, gitEnsureExcluded, gitHasCommit, gitBaseBranch,
+});
 
 // ── Directory + session persistence ──
 // Schema: directories.json / sessions.json; old flat schemas auto-migrate on first load.
@@ -664,73 +629,19 @@ for (const session of persistedSessions.values()) {
 // The Rust directory module shares the boot-loaded table with the session owner.
 const { createDirectoryModule } = require('./src/native/binding').directoryHost;
 
-// Session and directory disposal share this history-protected teardown.
-async function destroySessionCascade(s, d, opts = {}) {
-  if ([...persistedSessions.values()].some(r => r.workspaceOwnerSessionId === s.id) || s.retiredWorktrees?.length) return { ok: false, blocked: true, code: 'shell_workspace_referenced', reasons: ['shell_workspace_referenced'] };
-  try { chatHistoryService?.assertCanDeleteSession(s.id); }
-  catch (error) { return taskHistoryRefusal(error); }
-  const active = sessions.get(s.id), chat = chatSessions.get(s.id);
-  let removal = null;
-  // Remove the worktree before tearing down runtime/persistence. A default
-  // dirty/unmerged refusal therefore leaves the session completely intact.
-  // M3: a slot stamped onto a task worktree never owns it — deletion must keep
-  // the task's worktree alive for the task's own one-click cleanup.
-  if (s.worktreePath && s.branch && slotOwnsWorktree(s)) {
-    try {
-      removal = await gitWorktreeRemove(d.path, s.worktreePath, s.branch, {
-        sessionId: s.id, baseBranch: d.baseBranch, force: !!opts.force,
-        activeCheck: null,
-      });
-    } catch (error) {
-      const reason = error.code === 'SESSION_ACTIVE' ? 'active'
-        : (error.code === 'SESSION_LEASED' ? 'leased' : null);
-      if (!reason) throw error;
-      return { ok: false, blocked: true, reasons: [reason], operationId: error.operationId,
-        queueDepth: error.queueDepth, error: error.message };
-    }
-    if (!removal.ok) return removal;
-  }
-  if (active) {
-    if (active.exitCheckTimer) clearInterval(active.exitCheckTimer);
-    if (active.captureTimer) { clearInterval(active.captureTimer); active.captureTimer = null; }
-    cleanupPushMonitor(s.id);
-    await stopOutputCapture(active);
-    await tmuxKillSession(s.id);
-    for (const client of active.clients || []) try { client.terminate(); } catch (_) {}
-    sessions.delete(s.id);
-  }
-  if (chat) {
-    assignKillReason(chat._activeRunner, 'session_delete'); if (chat._activeRunner?.providerAttempt) providerAttemptRuntime.finishAttempt(chat._activeRunner.providerAttempt, { outcome: 'failed', errorCategory: 'cancelled', reasonCode: 'session_delete' }); backgroundTaskRuntime.reapSessionShadows(s.id, { reason: 'session_delete' });
-    if (chat.claudeProc) try { chat.claudeProc.kill('SIGTERM'); } catch (_) {}
-    chatStream.close(s.id);
-    chatReplay.drop(s.id);
-    chatSessions.delete(s.id);
-  }
-  backgroundTaskRuntime.stopSession(s.id);
-  waitInjector.cancelForSession(s.id);
-  if (orchestrationRuntime) await orchestrationRuntime.cancelForSession(s.id);
-  share.removeForSession(s.id);
-  // 删除走历史 FIFO：入队只标记“正在删除”，不取消任何已接受的写入；删除
-  // 排在在飞步骤之后、未开始写入之前。队首执行成功才落墓碑并取消后面的
-  // job；被拒则撤销标记，排队的写入照常执行。上面的预判已在入队前把多数
-  // 拒绝挡掉，这里的重复判定只处理入队后状态变化。
-  try { await chatHistoryRuntime.removeSession(s.id); }
-  catch (error) {
-    chatHistoryService.invalidate(s.id);
-    logger.warn('chat_history_delete_failed', { sessionId: s.id, error: error.message });
-  }
-  teardownTriggers(s.id);
-  purgeNotesForSession(s.id);
-  if (opts.removeRecord !== false) persistedSessions.delete(s.id);
-  invalidSessions.delete(s.id);
-  workspaceStatus.delete(s.id);
-  return {
-    ok: true,
-    operationId: removal?.operationId || null,
-    queueDepth: removal?.queueDepth || 0,
-    backup: removal?.backup || null,
-  };
-}
+// The cascade resolves late-bound runtime owners only when dispatched.
+const destroySessionCascade = getNative().sessionCascadeDisposer({
+  persistedSessions, invalidSessions, chatSessions, getSessions: () => sessions,
+  getHistoryService: () => chatHistoryService, historyRefusal: taskHistoryRefusal,
+  slotOwnsWorktree, gitWorktreeRemove, clearInterval,
+  cleanupPushMonitor: id => cleanupPushMonitor(id), stopOutputCapture, tmuxKillSession,
+  assignKillReason, getProviderAttempts: () => providerAttemptRuntime,
+  getBackgroundTasks: () => backgroundTaskRuntime, getChatStream: () => chatStream,
+  chatReplay, getWaitInjector: () => waitInjector, getOrchestration: () => orchestrationRuntime,
+  getShare: () => share, getHistoryRuntime: () => chatHistoryRuntime, logger,
+  teardownTriggers: id => teardownTriggers(id), purgeNotesForSession: id => purgeNotesForSession(id),
+  getWorkspaceStatus: () => workspaceStatus,
+});
 
 // Hydrate notes before session and directory consumers capture appendEvent and
 // purgeNotesForSession. The workspace event ring gets its broadcast port later.
@@ -771,7 +682,7 @@ const directoryModule = createDirectoryModule({
     stageAll: (p) => gitRunQueued(p, ['add', '-A']),
     commit: (p, m) => gitRunQueued(p, ['commit', '-m', m]),
     ensureReady: ensureDirGitReady,
-    unmarkReady: (id) => { gitReadyDirs.delete(id); },
+    unmarkReady,
   },
   sessions: {
     listByDir: (dirId) => persistedSessions.listByDir(dirId),
@@ -856,206 +767,21 @@ const { sendWs, broadcastTo, terminalBroadcast } = getNative().hostServerWs({ se
 // Extracted modules read these via require('./src/native/binding').stateContainer — no bespoke injection.
 Object.assign(state, { sessions, directories, persistedSessions });
 
-async function createSession(id) {
-  // REST creates sessions.
-  const persisted = persistedSessions.get(id);
-  if (!persisted) {
-    throw new Error(`Session ${id} has no persisted record. Create it via /api/directories/:id/sessions first.`);
-  }
-  if (persisted.type === 'aux' || persisted.type === 'gateway') {
-    throw new Error(`Session ${id} is a system session, not a terminal`);
-  }
-  if (persisted.kind && persisted.kind !== 'terminal') {
-    throw new Error(`Session ${id} is kind=${persisted.kind}, not a terminal`);
-  }
-  if (invalidSessions.has(id)) {
-    throw new Error(`Session ${id} is invalid: ${invalidSessions.get(id)}`);
-  }
-
-  let cwd = cwdForSession(persisted);
-  if (!cwd || !fs.existsSync(cwd)) {
-    if (cwd) console.warn(`[multicc] cwd "${cwd}" not found, falling back to home dir`);
-    cwd = os.homedir();
-  }
-
-  const provider = providerFor(persisted);
-  // tmux uses the session capability, not a raw id.
-  const routeSession = terminalProxyRoutes.sessionSegment(persisted);
-  const provEnv = providerRouterRuntime.resolveSpawnEnv(persisted);
-  const termEnv = { ...provEnv.env, ...(persisted.loginEnv || {}) }; secretsVault.applyEnvOverlay(termEnv, { source: 'terminal', sessionId: persisted.id }); // loginEnv: allowlisted login-terminal pins (sanitizeLoginEnv), e.g. CODEX_HOME=<account dir>; 保险箱条目按名注入 env（set-if-absent，见 src/secrets-vault.js）
-  // 登录走官方浏览器授权，忽略继承的 API Key。
-  if (persisted.loginFlow === 'commandcode-login') termEnv.COMMAND_CODE_API_KEY = '';
-  if (persisted.cli === 'claude') {
-    for (const k of providers.CLAUDE_ROUTING_KEYS) {
-      if (!(k in termEnv)) termEnv[k] = '';
-    }
-    providers.applyClaudeProxyEnv(termEnv, { // 交互式 tmux claude 也走 per-session/per-role 代理
-      providerId: persisted.provider, sessionId: routeSession,
-      subagent: persisted.subagent, port: PORT,
-      officialOAuth: CLAUDE_OFFICIAL_VIA_PROXY,
-    });
-  } else if (persisted.cli === 'codex') {
-    providers.applyCodexProxyConfig(termEnv, {
-      providerId: persisted.provider, sessionId: routeSession,
-      subagent: persisted.subagent, port: PORT,
-    });
-  }
-
-  // Claude: pre-allocate a stable UUID so chat-mode `--resume` works. Codex: capture
-  // cliSessionId by scanning ~/.codex/sessions after the process boots.
-  if (provider.name === 'claude' && !persisted.cliSessionId) {
-    persisted.cliSessionId = crypto.randomUUID();
-    savePersistedSessionsBestEffort('runtime.terminal-session-id');
-  }
-
-  // Create tmux session if it doesn't already exist (it may survive server restarts)
-  let isRecovery = false;
-  const launchTime = Date.now();
-  if (!await tmuxHasSession(id)) {
-    console.log(`[multicc] Creating tmux session: ${tmuxSessionName(id)} in ${cwd} (${provider.name} session: ${persisted.cliSessionId || '<pending>'})`);
-    const launchSession = provEnv.qualifiedModel ? { ...persisted, model: provEnv.qualifiedModel } : persisted;
-    // Login flows run the CLI's own interactive login command, not the TUI.
-    const loginCmd = terminalLoginCommand(persisted.loginFlow, cliCommands);
-    const terminalCmd = loginCmd || provider.buildTerminalCmd(turnLedgerRuntime.prepareTerminal(launchSession || {}, termEnv));
-    await tmuxCreateSession(id, cwd, 80, 24, terminalCmd, termEnv);
-  } else {
-    console.log(`[multicc] Attaching to existing tmux session: ${tmuxSessionName(id)}`);
-    isRecovery = true;
-  }
-
-  // Get the tty device path for direct input writes
-  const ttyPath = await tmuxPaneTty(id);
-
-  // Start output capture via pipe-pane → FIFO
-  const { stream, fifoPath } = await startOutputCapture(id);
-
-  const session = {
-    id,
-    cli: provider.name,
-    cliSessionId: persisted.cliSessionId || null,
-    dirId: persisted.dirId,
-    tmuxName: tmuxSessionName(id),
-    ttyPath,
-    outputStream: stream,
-    fifoPath,
-    clients: new Set(),
-    primaryClient: null,
-    // Tmux pane size = max(cols) × max(rows) across all attached clients.
-    // Each ws stores its desired cols/rows on itself (ws._desiredCols/Rows).
-    // appliedCols/Rows = the size we last actually pushed to tmux, used to skip no-op resizes.
-    appliedCols: 0,
-    appliedRows: 0,
-    createdAt: persisted ? new Date(persisted.createdAt) : new Date(),
-    lastActivity: (isRecovery && await tmuxPaneActivity(id)) || new Date(),
-    // Provider this process was actually spawned with; undefined when we only re-attached
-    // (then the persisted record is the best we know). /api/air route_dead reads it.
-    spawnedProvider: isRecovery ? undefined : (persisted?.provider || null),
-    cwd,
-    exitCheckTimer: null,
-  };
-
-  if (provider.needsAsyncSessionIdCapture && !persisted.cliSessionId && !isRecovery) {
-    const root = provEnv.codexHome && path.join(provEnv.codexHome, 'sessions');
-    const timer = pollCodexSessionId(
-      () => sessionPolicy.findCodexSessionId(cwd, launchTime - 2000, root),
-      () => session.captureTimer === timer && sessions.get(id) === session
-        && persistedSessions.get(id) === persisted && !persisted.cliSessionId,
-      (captured, error) => {
-        session.captureTimer = null;
-        if (!captured) {
-          console.warn(`[multicc] Failed to capture codex session id for ${id}: ${error?.message || 'no match after 30s'}`);
-          return;
-        }
-        persisted.cliSessionId = session.cliSessionId = captured;
-        savePersistedSessionsBestEffort('timer.codex-session-id-capture');
-        console.log(`[multicc] Captured codex session id for ${id}: ${captured}`);
-      });
-    session.captureTimer = timer;
-  }
-
-  // Output stream → broadcast to all WebSocket clients
-  const utf8Decoder = new StringDecoder('utf8');
-  stream.on('data', (data) => {
-    const str = utf8Decoder.write(data);
-    if (!str) return; // partial UTF-8 character buffered, wait for more bytes
-    session.lastActivity = new Date();
-    broadcastTo(session.clients, { type: 'output', data: str });
-    // Server-side push notification detection
-    pushOnOutput(id, str);
-    // Coarse status for the workspace board: output → running, 2s of silence → idle.
-    if (workspaceStatus.get(id)?.status !== 'running') {
-      setSessionStatus(id, { status: 'running' });
-    }
-    if (session._statusIdleTimer) clearTimeout(session._statusIdleTimer);
-    session._statusIdleTimer = setTimeout(() => {
-      setSessionStatus(id, { status: 'idle' });
-    }, 2000);
-  });
-
-  // Detect session exit or stream failure
-  const onStreamEnd = (err) => {
-    if (sessions.get(id) !== session) return;
-    setTimeout(async () => {
-      if (sessions.get(id) !== session) return;
-      if (!await tmuxHasSession(id)) {
-        console.log(`[multicc] Session ${id} exited (tmux session gone)`);
-        cleanupPushMonitor(id);
-        if (session.captureTimer) { clearInterval(session.captureTimer); session.captureTimer = null; }
-        const cliLabel = displayNameOf(session.cli || 'claude'); // 旧 terminal 会话没有 cli 字段
-        const exitMsg = `\r\n\x1b[33m[${cliLabel} process exited]\x1b[0m\r\n`;
-        broadcastTo(session.clients, { type: 'exit', data: exitMsg });
-        await stopOutputCapture(session);
-        sessions.delete(id);
-        // Login terminals are one-shot: the flow ends with its process, so the
-        // record must not survive — otherwise the next login click re-attaches
-        // the saved terminal and only replays the previous run.
-        if (persisted && persisted.loginFlow) {
-          persistedSessions.delete(id);
-          savePersistedSessionsBestEffort('runtime.login-terminal-exit');
-          workspaceBroadcast(persisted.dirId, { type: 'session_deleted', sessionId: id });
-        }
-      } else {
-        // Tmux session still alive but stream died — restart output capture
-        console.log(`[multicc] Stream died for ${id}, restarting output capture...`);
-        await stopOutputCapture(session);
-        try {
-          const { stream: newStream, fifoPath: newFifo } = await startOutputCapture(id);
-          session.outputStream = newStream;
-          session.fifoPath = newFifo;
-          const newDecoder = new StringDecoder('utf8');
-          newStream.on('data', (data) => {
-            const str = newDecoder.write(data);
-            if (!str) return;
-            session.lastActivity = new Date();
-            broadcastTo(session.clients, { type: 'output', data: str });
-            pushOnOutput(id, str);
-          });
-          newStream.on('end', onStreamEnd);
-          newStream.on('error', onStreamEnd);
-        } catch (e) {
-          console.error(`[multicc] Failed to restart output capture for ${id}:`, e.message);
-        }
-      }
-    }, 500);
-  };
-  stream.on('end', onStreamEnd);
-  stream.on('error', onStreamEnd);
-
-  // Periodic check: tmux session may exit without FIFO closing cleanly
-  session.exitCheckTimer = setInterval(async () => {
-    if (sessions.get(id) !== session) {
-      clearInterval(session.exitCheckTimer);
-      return;
-    }
-    if (!await tmuxHasSession(id)) {
-      clearInterval(session.exitCheckTimer);
-      onStreamEnd();
-    }
-  }, 3000);
-
-  sessions.set(id, session);
-  return session;
-}
+const createSession = getNative().terminalSessionFactory({
+  sessions, persistedSessions, invalidSessions, cwdForSession, providerFor,
+  existsSync: fs.existsSync, homeDir: os.homedir, path, randomUUID: crypto.randomUUID,
+  getTerminalProxyRoutes: () => terminalProxyRoutes, providerRouterRuntime,
+  getSecretsVault: () => secretsVault, providers, getPort: () => PORT,
+  officialOAuth: CLAUDE_OFFICIAL_VIA_PROXY, saveSessions: savePersistedSessionsBestEffort,
+  tmuxHasSession, tmuxSessionName, tmuxCreateSession, terminalLoginCommand, cliCommands,
+  turnLedgerRuntime, tmuxPaneTty, tmuxPaneActivity, startOutputCapture, stopOutputCapture,
+  pollCodexSessionId, sessionPolicy, StringDecoder, broadcastTo, displayNameOf,
+  setTimeout, setInterval, clearTimeout, clearInterval, logger: console,
+  getWorkspaceStatus: () => workspaceStatus, setSessionStatus: (id, status) => setSessionStatus(id, status),
+  pushOnOutput: (id, output) => pushOnOutput(id, output),
+  cleanupPushMonitor: id => cleanupPushMonitor(id),
+  workspaceBroadcast: (dirId, event) => workspaceBroadcast(dirId, event),
+});
 
 // ── REST API ──
 // The raw-body provider proxy is the source of per-role/upstream usage truth.

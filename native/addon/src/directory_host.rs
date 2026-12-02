@@ -1,4 +1,5 @@
 //! Live directory repository and session effects for the gateway's private host port.
+mod git_readiness;
 mod operations;
 use crate::host_api::*;
 use napi_derive::napi;
