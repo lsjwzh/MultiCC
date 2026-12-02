@@ -807,10 +807,23 @@ test('buildAutoSelection：智能切换走 intelligence 智能水平表，无需
   assert.equal(result.value.cliSwitch, 'routing');
   assert.equal(result.value.routing.provider, 'smart');
   assert.equal(result.value.routing.tiering, 'intelligence');
+  assert.equal(result.value.routing.evaluator, 'aux');
   assert.equal(result.value.routing.preference, 'quota_saver');
   assert.equal(result.value.routing.allowAutoEffort, true);
   assert.equal(result.value.routing.reevalIntervalMs, run.DEFAULT_REEVAL_INTERVAL_MS);
   assert.equal(result.value.routing.gateway, undefined);
+
+  const localOnly = run.buildAutoSelection({
+    pick: run.PICK_SMART,
+    tiering: run.INTELLIGENCE_TIERING,
+    evaluator: 'local',
+    rows: [
+      { providerId: 'a', cli: 'claude', autoModel: true, effort: 'auto' },
+      { providerId: 'b', cli: 'codex', model: 'gpt-5.4', effort: 'auto' },
+    ],
+  });
+  assert.equal(localOnly.ok, true);
+  assert.equal(localOnly.value.routing.evaluator, 'local');
   assert.equal(result.value.candidates[0].autoModel, true);
   assert.equal(result.value.candidates[0].effort, 'auto');
   assert.equal(result.value.candidates[0].tier, undefined);

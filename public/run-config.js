@@ -19,6 +19,8 @@
   const PICK_SMART = 'smart';
   const PICK_DIFFICULTY = 'difficulty';
   const SMART_PREFERENCES = Object.freeze(['quality', 'balanced', 'quota_saver']);
+  const SMART_EVALUATORS = Object.freeze(['aux', 'local']);
+  const DEFAULT_EVALUATOR = 'aux';
   const DEFAULT_REEVAL_INTERVAL_MS = 24 * 60 * 60 * 1000;
   // 档位只有三档：简单 / 中等 / 复杂。服务端只认 tiers 键（t1/t2/…），这三档在
   // 保存时按「弱→强」压成 t1..tn，最多三条。
@@ -454,6 +456,7 @@
     };
     if (smart) {
       const pref = SMART_PREFERENCES.includes(draft.smartPreference) ? draft.smartPreference : 'balanced';
+      const evaluator = SMART_EVALUATORS.includes(draft.evaluator) ? draft.evaluator : DEFAULT_EVALUATOR;
       const reevalMs = Number.isFinite(Number(draft.reevalIntervalMs)) && Number(draft.reevalIntervalMs) >= 0
         ? Math.trunc(Number(draft.reevalIntervalMs))
         : DEFAULT_REEVAL_INTERVAL_MS;
@@ -461,6 +464,7 @@
         version: 1,
         provider: 'smart',
         tiering: INTELLIGENCE_TIERING,
+        evaluator,
         preference: pref,
         allowAutoEffort: draft.allowAutoEffort !== false,
         reevalIntervalMs: reevalMs,
@@ -999,6 +1003,7 @@
     let pick = PICK_ORDER;
     let tiering = INTELLIGENCE_TIERING;
     let smartPreference = 'balanced';
+    let evaluator = DEFAULT_EVALUATOR;
     let allowAutoEffort = true;
     let preferMaxQuota = true;
     let reevalIntervalMs = DEFAULT_REEVAL_INTERVAL_MS;
@@ -1455,6 +1460,16 @@
     autoEffortBox.type = 'checkbox';
     autoEffortBox.checked = true;
     autoEffortLabel.append(autoEffortBox, el(doc, 'span', null, tt('runConfigSmartAutoEffort', '按任务难度与额度自动调整推理强度')));
+    const evalRow = el(doc, 'div', 'rc-tier-row');
+    evalRow.append(el(doc, 'span', null, tt('runConfigSmartEvalLabel', '判定引擎')));
+    const evalSelect = el(doc, 'select', 'rc-select');
+    for (const [val, label] of [
+      ['aux', 'Aux 辅助模型（默认，失败由本地多语言规则兜底）'],
+      ['local', '仅本地多语言规则（零延迟，不调用 Aux）'],
+    ]) {
+      evalSelect.append(option(doc, val, label));
+    }
+    evalRow.append(evalSelect);
     const reevalRow = el(doc, 'div', 'rc-tier-row');
     reevalRow.append(el(doc, 'span', null, tt('runConfigSmartReevalLabel', '任务中重评')));
     const reevalSelect = el(doc, 'select', 'rc-select');
@@ -1473,7 +1488,7 @@
     const catalogSyncBtn = el(doc, 'button', 'rc-smart-catalog-sync', tt('runConfigCatalogSync', '同步 GitHub 智能表与规则'));
     catalogSyncBtn.type = 'button';
     catalogBar.append(catalogStatus, catalogSyncBtn);
-    smartBox.append(prefRow, reevalRow, autoEffortLabel, catalogBar);
+    smartBox.append(prefRow, evalRow, reevalRow, autoEffortLabel, catalogBar);
     const jevHost = el(doc, 'div', 'rc-jev-host');
     const tierRow = el(doc, 'div', 'rc-tier-row');
     tierRow.append(el(doc, 'span', null, tt('runConfigTierLabel', '档位')));
@@ -2162,11 +2177,18 @@
       const rulesPart = rulesInfo && rulesInfo.revision
         ? ` · 多语言规则 rev.${rulesInfo.revision}（${(rulesInfo.languages || []).length} 语种）`
         : '';
-      catalogStatus.textContent = tt('runConfigCatalogReady', '智能水平表 rev.{rev} · {count} 个模型 · {source}{rules}', {
+      const auxInfo = info.auxStatus;
+      const auxPart = auxInfo
+        ? (auxInfo.configured
+          ? ` · Aux 已就绪${auxInfo.model ? `（${auxInfo.model}）` : ''}`
+          : ' · Aux 未配置（自动由本地规则兜底）')
+        : '';
+      catalogStatus.textContent = tt('runConfigCatalogReady', '智能水平表 rev.{rev} · {count} 个模型 · {source}{rules}{aux}', {
         rev: info.revision || 1,
         count: info.modelCount || 0,
         source: sourceName,
         rules: rulesPart,
+        aux: auxPart,
       });
     }
     function loadCatalogMeta() {
@@ -2209,6 +2231,7 @@
       prefQuality.setAttribute('aria-checked', String(smartPreference === 'quality'));
       prefBalanced.setAttribute('aria-checked', String(smartPreference === 'balanced'));
       prefSaver.setAttribute('aria-checked', String(smartPreference === 'quota_saver'));
+      evalSelect.value = evaluator;
       reevalSelect.value = String(reevalIntervalMs);
       autoEffortBox.checked = allowAutoEffort;
       tierPrice.setAttribute('aria-checked', String(tiering !== DEFAULT_TIERING));
@@ -2460,7 +2483,7 @@
     async function savePreset() {
       if (savingPreset) return;
       const built = buildAutoSelection({
-        rows, pick, tiering, smartPreference, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        rows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
         routing: jev ? jev.read() : null,
         providers: allProviders(), maxAttempts, sticky,
       });
@@ -2489,7 +2512,7 @@
       const subagent = collectSubagent();
       const entry = {
         id: existing?.id || `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-        name, protocol, pick, tiering, smartPreference, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        name, protocol, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
         maxAttempts: built.value.maxAttempts,
         sticky: sticky !== false, savedAt: Date.now(),
         candidates: built.value.candidates.map(candidate => ({
@@ -2726,6 +2749,7 @@
         tiering = preset.tiering === PRICE_TIERING ? INTELLIGENCE_TIERING : preset.tiering;
       }
       if (SMART_PREFERENCES.includes(preset.smartPreference)) smartPreference = preset.smartPreference;
+      if (SMART_EVALUATORS.includes(preset.evaluator)) evaluator = preset.evaluator;
       if (preset.allowAutoEffort != null) allowAutoEffort = preset.allowAutoEffort !== false;
       if (preset.preferMaxQuota != null) preferMaxQuota = preset.preferMaxQuota !== false;
       if (preset.reevalIntervalMs != null && Number.isFinite(Number(preset.reevalIntervalMs))) {
@@ -2835,7 +2859,7 @@
         return;
       }
       const built = buildAutoSelection({
-        rows, pick, tiering, smartPreference, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        rows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
         routing: jev ? jev.read() : null,
         providers: allProviders(), maxAttempts, sticky,
       });
@@ -2943,6 +2967,7 @@
     prefBalanced.onclick = () => { smartPreference = 'balanced'; renderAuto(); renderFooter(); };
     prefSaver.onclick = () => { smartPreference = 'quota_saver'; renderAuto(); renderFooter(); };
     autoEffortBox.onchange = () => { allowAutoEffort = autoEffortBox.checked; renderFooter(); };
+    evalSelect.onchange = () => { evaluator = SMART_EVALUATORS.includes(evalSelect.value) ? evalSelect.value : DEFAULT_EVALUATOR; renderFooter(); };
     reevalSelect.onchange = () => { reevalIntervalMs = Math.max(0, Number(reevalSelect.value) || 0); renderFooter(); };
     tierPrice.onclick = () => {
       pick = PICK_SMART;
@@ -3150,6 +3175,7 @@
       tiering = initialTiering();
       const rt = config.providerSelection.routing;
       if (rt && SMART_PREFERENCES.includes(rt.preference)) smartPreference = rt.preference;
+      if (rt && SMART_EVALUATORS.includes(rt.evaluator)) evaluator = rt.evaluator;
       if (rt && rt.allowAutoEffort != null) allowAutoEffort = rt.allowAutoEffort !== false;
       if (rt && rt.reevalIntervalMs != null && Number.isFinite(Number(rt.reevalIntervalMs))) {
         reevalIntervalMs = Math.max(0, Math.trunc(Number(rt.reevalIntervalMs)));
@@ -3168,6 +3194,7 @@
     AUTO_MODEL_VALUE,
     CLI_PROTOCOLS,
     CREDENTIAL_CLIS,
+    DEFAULT_EVALUATOR,
     DEFAULT_REEVAL_INTERVAL_MS,
     DEFAULT_TIERING,
     INTELLIGENCE_TIERING,
@@ -3181,6 +3208,7 @@
     PICK_SMART,
     PRESET_KEY,
     PRICE_TIERING,
+    SMART_EVALUATORS,
     SMART_PREFERENCES,
     SUBAGENT_GUIDE_KEY,
     TIERS,

@@ -12,7 +12,10 @@ use multicc_core::{
     js,
     provider_defaults_store::ProviderDefaultsStore,
     provider_limit_store, provider_store,
-    smart_routing::{self, SmartCandidateInput, SmartPreference, SmartSelectRequest, TaskEvalInput},
+    smart_routing::{
+        self, ExternalVerdict, SmartCandidateInput, SmartPreference, SmartSelectRequest,
+        TaskEvalInput,
+    },
 };
 use serde_json::{json, Value};
 
@@ -83,6 +86,7 @@ pub fn get(data_root: &Path) -> (u16, Value) {
             "effectiveCandidates": effective_candidates,
             "intelligenceCatalog": intelligence_catalog_update::status_payload(false),
             "taskEvalRules": crate::task_eval_rules_update::status_payload(),
+            "auxStatus": super::aux_transport::status_summary(data_root),
         }),
     )
 }
@@ -125,8 +129,79 @@ pub fn put(data_root: &Path, body: &Value) -> (u16, Value) {
     get(data_root)
 }
 
-/// `POST /api/global-auto-provider/preview`
+/// `POST /api/global-auto-provider/preview`（同步入口，纯本地评估，保留给单元测试与离线调用）
 pub fn preview(data_root: &Path, body: &Value) -> (u16, Value) {
+    preview_with_verdict(data_root, body, None)
+}
+
+/// `POST /api/global-auto-provider/preview`（异步入口：默认优先 Aux 辅助模型语义判定，超时或未配置自动回退本地规则）
+pub async fn preview_async(data_root: &Path, home_dir: &Path, body: &Value) -> (u16, Value) {
+    let text = body
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("帮我重构核心路由状态机并分析全部并发边界 case")
+        .to_string();
+    let config = match body.get("config") {
+        Some(raw) if raw.is_object() => match global_auto_provider::normalize(raw) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                return (
+                    400,
+                    json!({
+                        "ok": false,
+                        "error": error,
+                        "code": "invalid_global_auto_provider"
+                    }),
+                )
+            }
+        },
+        _ => {
+            let root = data_root.to_path_buf();
+            tokio::task::spawn_blocking(move || read_config(&root))
+                .await
+                .unwrap_or_default()
+        }
+    };
+    let evaluator = body
+        .get("evaluator")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(config.smart.evaluator.as_str())
+        .to_string();
+    let timeout_ms = config.smart.aux_timeout_ms;
+    let eval_input = TaskEvalInput {
+        text,
+        ..Default::default()
+    };
+    let external = super::smart_eval::evaluate_for_smart(
+        data_root,
+        home_dir,
+        None,
+        &eval_input,
+        &evaluator,
+        timeout_ms,
+    )
+    .await;
+    let root = data_root.to_path_buf();
+    let body_owned = body.clone();
+    tokio::task::spawn_blocking(move || preview_with_verdict(&root, &body_owned, external))
+        .await
+        .unwrap_or_else(|_| {
+            (
+                500,
+                json!({"ok": false, "error": "试算任务执行失败", "code": "preview_failed"}),
+            )
+        })
+}
+
+fn preview_with_verdict(
+    data_root: &Path,
+    body: &Value,
+    external_verdict: Option<ExternalVerdict>,
+) -> (u16, Value) {
     let text = body
         .get("text")
         .and_then(Value::as_str)
@@ -168,8 +243,10 @@ pub fn preview(data_root: &Path, body: &Value) -> (u16, Value) {
                 "ok": true,
                 "demand": smart_routing::evaluate_task(&TaskEvalInput {
                     text: text.to_string(),
+                    external_verdict,
                     ..Default::default()
                 }),
+                "auxStatus": super::aux_transport::status_summary(data_root),
                 "chosen": null,
                 "alternatives": [],
                 "reasonSummary": "当前范围内可用线路不足 2 条，无法组成自动切换池（请先配置至少 2 条线路或放宽信任域/CLI 限制）",
@@ -239,6 +316,7 @@ pub fn preview(data_root: &Path, body: &Value) -> (u16, Value) {
         stale_after_ms: 5.0 * 60_000.0,
         task: TaskEvalInput {
             text: text.to_string(),
+            external_verdict,
             ..Default::default()
         },
         candidates,
@@ -265,6 +343,7 @@ pub fn preview(data_root: &Path, body: &Value) -> (u16, Value) {
             "alternatives": result.alternatives,
             "skipped": result.skipped,
             "reasonSummary": result.reason_summary,
+            "auxStatus": super::aux_transport::status_summary(data_root),
         }),
     )
 }

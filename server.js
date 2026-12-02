@@ -2052,6 +2052,7 @@ const tuiChatMirrorRuntime = createTuiChatMirrorRuntime({ enabled: tuiChatMirror
 // Late/reassigned host bindings are injected as getters; stable containers,
 // hoisted functions and early consts by reference.
 const chatTurnEngine = createChatTurnEngine({ replay: chatReplay,
+  getAuxQueue: () => auxQueue,
   getBackgroundTaskRuntime: () => backgroundTaskRuntime,
   getSessionWorkHost: () => sessionWorkHost,
   getChatHistoryRuntime: () => chatHistoryRuntime,

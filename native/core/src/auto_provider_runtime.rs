@@ -240,10 +240,37 @@ fn choose_smart(
         .filter(|v| truthy(v))
         .map(js_string)
         .collect();
-    let external = if field(Some(routing_decision), "source").and_then(Value::as_str) == Some("jev")
-    {
+    let dec_source = field(Some(routing_decision), "source").and_then(Value::as_str);
+    let external = if dec_source == Some("aux") {
+        let ok = field(Some(routing_decision), "ok") == Some(&Value::Bool(true));
+        let tier = field(Some(routing_decision), "tier")
+            .and_then(Value::as_str)
+            .and_then(|s| match s {
+                "simple" => Some(smart_routing::TaskTier::Simple),
+                "standard" => Some(smart_routing::TaskTier::Standard),
+                "complex" => Some(smart_routing::TaskTier::Complex),
+                "frontier" => Some(smart_routing::TaskTier::Frontier),
+                _ => None,
+            });
         Some(ExternalVerdict {
-            ok: true,
+            ok,
+            source: Some("aux".to_string()),
+            tier,
+            domain: field(Some(routing_decision), "domain")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            effort_hint: field(Some(routing_decision), "effortHint")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            escalated_by_retry: field(Some(routing_decision), "escalatedByRetry")
+                .and_then(Value::as_bool),
+            reason: field(Some(routing_decision), "reason")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            code: field(Some(routing_decision), "code")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            latency_ms: field(Some(routing_decision), "latencyMs").and_then(Value::as_f64),
             tier_index: field(Some(routing_decision), "tierIndex")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize),
@@ -253,6 +280,21 @@ fn choose_smart(
             complexity_score: field(Some(routing_decision), "complexityScore")
                 .and_then(Value::as_f64),
             confidence: field(Some(routing_decision), "confidence").and_then(Value::as_f64),
+        })
+    } else if dec_source == Some("jev") {
+        Some(ExternalVerdict {
+            ok: true,
+            source: Some("jev".to_string()),
+            tier_index: field(Some(routing_decision), "tierIndex")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            tier_count: field(Some(routing_decision), "tierCount")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            complexity_score: field(Some(routing_decision), "complexityScore")
+                .and_then(Value::as_f64),
+            confidence: field(Some(routing_decision), "confidence").and_then(Value::as_f64),
+            ..Default::default()
         })
     } else {
         None
@@ -369,6 +411,7 @@ fn choose_smart(
 
     let routing_summary = json!({
         "source": "smart",
+        "evaluatorSource": result.demand.source,
         "tier": result.demand.tier.as_str(),
         "tierLabel": result.demand.tier.zh_label(),
         "complexity": result.demand.complexity,
@@ -376,6 +419,9 @@ fn choose_smart(
         "domain": result.demand.domain,
         "escalated": result.demand.escalated_by_retry,
         "confidence": result.demand.confidence,
+        "evalReason": result.demand.reason,
+        "fallbackReason": result.demand.fallback_reason,
+        "evalLatencyMs": result.demand.latency_ms,
         "reasonSummary": result.reason_summary,
         "effectiveIntelligence": result.chosen.as_ref().map(|p| p.effective_intelligence),
         "chosenEffort": result.chosen.as_ref().and_then(|p| p.effort.clone()),
@@ -706,6 +752,55 @@ impl Runtime {
             "chosenEffort": lock.effort,
         });
         Some((reused, decision))
+    }
+
+    /// 判断当前会话这一轮是否需要触发智能判定（如 Aux 语义评估）。
+    /// 当会话处于 24h Prompt Cache 锁定窗口内且未触发显式高强度或纠错升级时返回 `false`，
+    /// 避免任务进行中产生无谓的 Aux 延迟或破坏缓存。
+    pub fn needs_smart_eval(&self, request: &Value) -> bool {
+        let session_id = field_text(Some(request), "sessionId").unwrap_or_default();
+        let selection = field(Some(request), "selection").unwrap_or(&Value::Null);
+        if !is_smart_routing(selection) {
+            return false;
+        }
+        let prompt_text = field(Some(request), "promptText")
+            .or_else(|| field(Some(request), "text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let eval_input = TaskEvalInput {
+            text: prompt_text.to_string(),
+            turn_count: 1,
+            ..Default::default()
+        };
+        if smart_routing::should_short_circuit_aux(&eval_input) {
+            return false;
+        }
+        let interval = smart_reeval_interval_ms(selection);
+        if interval <= 0.0 || session_id.is_empty() {
+            return true;
+        }
+        let now_ms = field(Some(request), "now").map(js_to_number).unwrap_or(0.0);
+        let lock_ts = self
+            .smart_locks
+            .get(&session_id)
+            .map(|l| l.last_active_at_ms.max(l.decided_at_ms))
+            .or_else(|| {
+                let last = field(Some(request), "lastRoute")?;
+                field(Some(last), "lastActiveAt")
+                    .or_else(|| field(Some(last), "decidedAt"))
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite() && *n > 0.0)
+            });
+        let Some(last_ts) = lock_ts else {
+            return true;
+        };
+        let idle = now_ms - last_ts;
+        if !(idle >= -600_000.0 && idle < interval) {
+            return true;
+        }
+        // 在 24h 锁内，仅当用户显式要求深度思考或明确纠错/重试时提前破锁重评
+        let demand = smart_routing::evaluate_task(&eval_input);
+        demand.escalated_by_retry || demand.effort_hint.as_deref() == Some("high")
     }
 
     fn record_smart_lock(&mut self, session_id: &str, cli: &str, picked: &Value, now_ms: f64) {
