@@ -278,7 +278,7 @@ const { dispatchTargetBusyReasons, dispatchTargetBusy } = getNative().createDisp
 });
 const observability = createObservability({ service: 'multicc' });
 const { logger, metrics } = observability; const messageSearchRuntime = () => getSharedSearchRuntime({ dataDir: MULTICC_PATHS.root, logger }); // 消息全文索引（src/search/runtime.js）：进程内单例、按数据目录记忆化，首个 message-search 请求或启动时那次 .start() 才真正建库开扫
-const reportHostControlFailure = getNative().hostControlFailureReporter({ logger, metrics });
+const controlFailures = getNative().hostControlFailurePorts({ logger, metrics });
 const apiErrorPolicy = createApiErrorPolicyRuntime({ logger, metrics });
 const routerToolHost = createRouterToolHost({
   express, isLocalRequest, logger,
@@ -378,7 +378,10 @@ const { seedDirectory: seedCommanderSession } = commanderStartup;
 let PORT = networkPolicy.port;
 const BIND_HOST = networkPolicy.host;
 const server = http.createServer(app);
-const lanDiscovery = createLanDiscoveryRuntime({ readState: () => ({ host: BIND_HOST, port: PORT, allowRemote: networkPolicy.allowRemote, accessToken: authSecurity.accessToken(), listening: server.listening, shuttingDown: authSecurity.shuttingDown() }), logger });
+const lanDiscovery = createLanDiscoveryRuntime({
+  readState: getNative().hostLanDiscoveryState({ host: BIND_HOST, getPort: () => PORT, networkPolicy, authSecurity, server }),
+  logger,
+});
 const wss = new WebSocket.Server({ noServer: true }); // upgrades dispatched by voice-host wireUpgrade (voice WS -> proxy, chat WS -> wss)
 const isWindows = process.platform === 'win32';
 
@@ -538,7 +541,7 @@ const persistedSessions = createSessionRecords(_state.persistedSessions, stateOw
 // `cliSessionId` on a live record (M4); the boot save below persists it.
 getNative().hostMarkMigratedSessions(_state, persistedSessions);
 const directories = createDirectoryTable(stateOwner);
-mountPublicSessionAccessGuard(app, { records: persistedSessions, logger, v1NotFound: (req, res) => v1Error(req, res, 404, 'session not found', 'session_not_found') });
+mountPublicSessionAccessGuard(app, { records: persistedSessions, logger, v1NotFound: getNative().hostSessionNotFound(v1Error) });
 
 // 供应商余量共享缓存：写入成功后向使用该线路的会话同步展示快照。
 const { providerQuotaHistory, providerLimitCache, limitRecorder, quotaBarCache, quotaGuard } = nativeBinding.providerQuota.createProviderQuotaRuntime({ paths: MULTICC_PATHS, persistedSessions, providers, broadcast: (id, data) => chatBroadcast(id, data), logger });
@@ -1251,7 +1254,7 @@ const voiceHost = createVoiceHost({
   getBaseUrl: () => `http://127.0.0.1:${PORT}`,
   uploadVoice: upload.voice, voiceAsr, ttsService, readEnvFile, writeEnvFile,
   getAuxQueue: () => auxQueue,
-  reportFailure: (stage, category) => reportHostControlFailure('voice_settings', stage, category),
+  reportFailure: controlFailures.voiceSettings,
   log: logger, autoDownloadAsrModels: true,
 });
 const qwenAudioSupervisor = voiceHost.supervisor;
@@ -1263,9 +1266,7 @@ webpush.setVapidDetails('mailto:multicc@localhost', vapidKeys.pubKey, vapidKeys.
 // push.js sends through the instance configured by setVapidDetails() above.
 const push = require('./src/native/binding').pushService;
 const tunnel = require('./src/native/binding').tunnelMonitor;
-tunnel.setFailureReporter((stage, category) => {
-  reportHostControlFailure('tunnel', stage, category);
-});
+tunnel.setFailureReporter(controlFailures.tunnel);
 const chatStream = require('./src/native/binding').chatStream;
 const waitInjector = require('./src/native/binding').waitInjector;
 const sessionDelivery = require('./src/native/binding').getSessionDeliveryApi().createSessionDelivery({
@@ -1353,7 +1354,7 @@ const hostWriteDeps = {
   macosPower, batteryGuard: batteryGuardRuntime,
   taskAttributionMode: { get: () => taskShellHost.attributionSettings().getMode(), set: mode => taskShellHost.attributionSettings().setMode(mode) },
   log: message => console.log(message),
-  reportFailure: (stage, category) => reportHostControlFailure('host_write', stage, category),
+  reportFailure: controlFailures.hostWrite,
 };
 
 // Queue, provider/model configuration and goal-quality routes share one
@@ -1993,8 +1994,8 @@ orchestrationRuntime = createOrchestrationRuntime({
     records: persistedSessions, taskShell: taskShellHost, chatTurn: chatTurnEngine,
     getHibernation: () => sessionHibernationRuntime, getAdmission: () => workspaceAdmission,
   }),
-  getSessionRecoveryState: id => sessionWorkHost.recoveryState(id), getSessionRecoveryFacts: id => sessionWorkHost.recoveryFacts(id),
-  getSessionRecoveryStateAsync: id => sessionWorkHost.recoveryStateAsync(id), ensureSessionWorkState: id => userInputSignalHost.pendingAsync(id), rustQuestionOwner: true,
+  ...getNative().hostSessionRecoveryPorts({ getWork: () => sessionWorkHost, input: userInputSignalHost }),
+  rustQuestionOwner: true,
   onSchedulerEvent: getNative().hostSchedulerEvents({
     updateReceiptText: (id, receipt, message) => taskShellHost.updateReceiptText(id, receipt, message),
     onSchedulerEvent: event => sessionWorkHost.onSchedulerEvent(event),

@@ -624,6 +624,27 @@ pub fn host_default_task_runtime(env: Env, ports: Unknown<'_>) -> Result<sys::na
 }
 
 #[napi]
+pub fn host_session_recovery_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let api = fields(p, &[])?;
+    for (name, method) in [
+        ("getSessionRecoveryState", c"recoveryState"),
+        ("getSessionRecoveryFacts", c"recoveryFacts"),
+        ("getSessionRecoveryStateAsync", c"recoveryStateAsync"),
+    ] {
+        let callback = function(p, name, 1, 1, move |p, a| {
+            call(p.get(c"getWork")?.call_plain(&[])?, method, a)
+        })?;
+        api.define_key(text(p, name)?, callback)?;
+    }
+    let ensure = function(p, "ensureSessionWorkState", 1, 1, |p, a| {
+        call(p.get(c"input")?, c"pendingAsync", a)
+    })?;
+    api.define_key(text(p, "ensureSessionWorkState")?, ensure)?;
+    Ok(api.raw())
+}
+
+#[napi]
 pub fn host_session_work_callbacks(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     let terminal = function(p, "onTerminalWork", 2, 2, |p, a| {

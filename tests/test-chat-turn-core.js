@@ -42,7 +42,26 @@ const {
   recoverDispatchFromHistory,
   deriveCloseTurnFacts,
 } = require('../src/native/binding').chatTurnEngine;
-const { createProviderAttemptRuntime } = require('../src/native/binding').providerAttemptRuntime;
+const { createProviderAttemptRuntime, ProviderAttemptError } = require('../src/native/binding').providerAttemptRuntime;
+
+test('the provider attempt error retains its defaults and can be subclassed', () => {
+  class DerivedError extends ProviderAttemptError {}
+  const error = new DerivedError('invalid attempt', '');
+  assert.ok(error instanceof ProviderAttemptError && error instanceof Error && error instanceof DerivedError);
+  assert.equal(error.name, 'ProviderAttemptError');
+  assert.equal(error.message, 'invalid attempt');
+  assert.equal(error.code, 'PROVIDER_ATTEMPT_INVALID');
+  assert.throws(() => ProviderAttemptError('invalid'), TypeError);
+});
+
+test('the turn request error extends TypeError and retains its code', () => {
+  class DerivedError extends TurnRequestError {}
+  const error = new DerivedError('proof_missing', 'missing proof');
+  assert.ok(error instanceof TypeError && error instanceof TurnRequestError && error instanceof DerivedError);
+  assert.equal(error.name, 'TurnRequestError');
+  assert.equal(error.message, 'missing proof');
+  assert.equal(error.code, 'proof_missing');
+});
 
 function runtimeRouteProof(sessionId, turnId) {
   return Object.freeze({
