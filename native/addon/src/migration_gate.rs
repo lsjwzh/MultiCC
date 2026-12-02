@@ -8,6 +8,106 @@ use crate::{
 use napi_derive::napi;
 
 #[napi]
+pub fn task_migration_page(
+    env: Env,
+    ports: Unknown<'_>,
+    options: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let options = L::new(&env, options);
+    let file = options.get(c"file")?;
+    let port = options.get(c"port")?;
+    let host = options.get(c"host")?;
+    let behind_gateway = options.get(c"behindGateway")?;
+    let global = p.global()?;
+    let signal = global
+        .get(c"SharedArrayBuffer")?
+        .construct(&[num(p, 4.)?])?;
+    let view = global.get(c"Int32Array")?.construct(&[signal])?;
+    let worker = p.catch(|| {
+        let ctor = p.get(c"loadWorker")?.call_plain(&[])?;
+        let host = if host.is_string("127.0.0.1")?
+            || host.is_string("::1")?
+            || host.is_string("localhost")?
+        {
+            host
+        } else {
+            text(p, "127.0.0.1")?
+        };
+        let progress = call(
+            text(p, "")?,
+            c"concat",
+            &[file, text(p, ".migration.json")?],
+        )?;
+        let data = fields(
+            p,
+            &[
+                ("multiccMigrationPage", flag(p, true)?),
+                ("signal", signal),
+                ("port", port),
+                ("host", host),
+                (
+                    "behindGateway",
+                    if behind_gateway.undefined()? {
+                        flag(p, false)?
+                    } else {
+                        behind_gateway
+                    },
+                ),
+                ("progressFile", progress),
+            ],
+        )?;
+        ctor.construct(&[p.get(c"filename")?, fields(p, &[("workerData", data)])?])
+    })?;
+    let Some(worker) = worker else {
+        return Ok(null(p)?.raw());
+    };
+    let ignore = function(p, "", 0, 0, |p, _| p.from_value(&V::Undefined))?;
+    call(worker, c"on", &[text(p, "error")?, ignore])?;
+    let atomics = global.get(c"Atomics")?;
+    wait_for_page(atomics, view, 0.)?;
+    if call(atomics, c"load", &[view, num(p, 0.)?])?.number()? != 1. {
+        call(worker, c"terminate", &[])?;
+        return Ok(null(p)?.raw());
+    }
+    let state = fields(
+        p,
+        &[("worker", worker), ("view", view), ("atomics", atomics)],
+    )?;
+    let fail = function(state, "fail", 1, 1, |s, a| {
+        let event = fields(s, &[("type", text(s, "failure")?), ("failure", a[0])])?;
+        call(s.get(c"worker")?, c"postMessage", &[event])?;
+        s.from_value(&V::Undefined)
+    })?;
+    let stop = function(state, "stop", 0, 0, |s, _| {
+        let worker = s.get(c"worker")?;
+        call(
+            worker,
+            c"postMessage",
+            &[fields(s, &[("type", text(s, "stop")?)])?],
+        )?;
+        wait_for_page(s.get(c"atomics")?, s.get(c"view")?, 1.)?;
+        call(worker, c"unref", &[])?;
+        s.from_value(&V::Undefined)
+    })?;
+    Ok(fields(p, &[("fail", fail), ("stop", stop)])?.raw())
+}
+
+fn wait_for_page<'a>(atomics: L<'a>, view: L<'a>, expected: f64) -> Result<()> {
+    call(
+        atomics,
+        c"wait",
+        &[
+            view,
+            num(view, 0.)?,
+            num(view, expected)?,
+            num(view, 3000.)?,
+        ],
+    )?;
+    Ok(())
+}
+
+#[napi]
 pub fn task_migration_gate_at_boot(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     let environment = p.get(c"environment")?;

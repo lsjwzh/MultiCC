@@ -1,7 +1,7 @@
 //! Terminal capabilities retain the host's live session objects and callbacks.
 //! The validated port captures them once; no native borrow or retained N-API
 //! reference crosses a host callback.
-use crate::js_live::LiveValue;
+use crate::{host_api::methods, host_methods::arg, js_live::LiveValue};
 use multicc_core::{auth_security, js::JsValue};
 use napi::{bindgen_prelude::Unknown, sys, Env, Error, Result};
 use napi_derive::napi;
@@ -99,6 +99,28 @@ fn assign_token<'a>(session: LiveValue<'a>, token: LiveValue<'a>) -> Result<()> 
 
 /// Capture the same constructor arguments that the former JS factory closed
 /// over. Getters run in destructuring order before any validity check.
+#[napi]
+pub fn create_provider_terminal_routes(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let port = LiveValue::from_raw(env.raw(), provider_terminal_validate(env, ports)?);
+    Ok(methods(
+        port,
+        &[
+            ("sessionSegment", 1, |port, a| {
+                let env = Env::from_raw(port.env());
+                let value = provider_terminal_session_segment(env, arg(a[0])?, arg(port)?)?;
+                Ok(LiveValue::from_raw(port.env(), value))
+            }),
+            ("lookup", 1, |port, a| {
+                let env = Env::from_raw(port.env());
+                let value = provider_terminal_lookup(env, arg(a[0])?, arg(port)?)?;
+                Ok(LiveValue::from_raw(port.env(), value))
+            }),
+        ],
+    )?
+    .freeze()?
+    .raw())
+}
+
 #[napi]
 pub fn provider_terminal_validate(env: Env, port: Unknown<'_>) -> Result<sys::napi_value> {
     let mut reader = None;

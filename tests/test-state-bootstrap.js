@@ -324,6 +324,30 @@ test('workspace startup progress is opt-in and keeps the log payload format', ()
   assert.deepEqual(lines, ['[multicc-workspace-startup] {"phase":"reconcile","total":3}']);
 });
 
+test('workspace boot passes one progress callback to both startup stages', async () => {
+  const { hostWorkspaceBoot, hostStartupRepositories } = require('../src/native/binding').getNative();
+  const calls = [];
+  const progress = () => {};
+  const records = new Map();
+  let hibernation;
+  const workspace = hostWorkspaceBoot({
+    progress, worktreeOptions: { records },
+    initializeSessionWorktrees(options) {
+      assert.equal(options.records, records);
+      assert.equal(options.onProgress, progress);
+      calls.push('worktrees');
+    },
+    getHibernation: () => hibernation,
+  });
+  hibernation = { reconcileStartup(report) { assert.equal(report, progress); calls.push('reconcile'); } };
+  const skip = () => {};
+  await hostStartupRepositories({
+    console, ...workspace, migrateProviderProtocols: skip, ensureFirstDirectory: skip,
+    migrateCommander: skip, commanderFailure: skip, recoverTmuxSessions: skip,
+  });
+  assert.deepEqual(calls, ['reconcile', 'worktrees']);
+});
+
 test('host opens the listener after readiness and hydrates queues even if unattended recovery fails', async () => {
   const { hostStartService } = require('../src/native/binding').getNative();
   const calls = [];

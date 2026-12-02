@@ -25,6 +25,20 @@ const test = require('node:test');
 
 const { createOrchestrationRuntime } = require('../src/native/binding').orchestrationHost;
 const { createProductionQuestionHost } = require('../src/native/binding').sessionWork;
+
+test('orchestration host defaults the worker interval and tolerates a failed held probe', () => {
+  const { hostOrchestrationDeliverySettings } = require('../src/native/binding').getNative();
+  const chatStream = { heldTurn(id) {
+    if (id === 'missing') throw new Error('no stream');
+    return id === 'running' ? { held: true } : { held: 1 };
+  } };
+  const settings = hostOrchestrationDeliverySettings({ chatStream, workerInterval: '50' });
+  assert.equal(settings.workerIntervalMs, 100);
+  assert.equal(settings.heldForBackground('running'), true);
+  assert.equal(settings.heldForBackground('other'), false);
+  assert.equal(settings.heldForBackground('missing'), false);
+  assert.equal(hostOrchestrationDeliverySettings({ chatStream, workerInterval: '0' }).workerIntervalMs, 1000);
+});
 const {
   createHeldTurnInjection, spawnContractFacts, spawnContractOf, isDirectUserTyped,
 } = require('../src/native/binding').heldTurnInjection;
