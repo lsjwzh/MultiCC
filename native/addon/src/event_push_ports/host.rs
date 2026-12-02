@@ -43,6 +43,10 @@ fn create<'a>(p: L<'a>, deps: L<'a>) -> Result<L<'a>> {
                 ("bus", state.get(c"bus")?),
                 ("logger", state.get(c"logger")?),
                 (
+                    "onAchievement",
+                    function(state, "onAchievement", 2, 2, super::employee_distill::enqueue)?,
+                ),
+                (
                     "dirIdOf",
                     function(state, "", 1, 1, |p, a| {
                         or(get(p.get(c"sessions")?, a[0])?, obj(p)?)?.get(c"dirId")

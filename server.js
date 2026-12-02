@@ -1500,6 +1500,7 @@ mountSessionMemoryRoutes(sessionRoutesHost.app, {
   scanMemoryContent,
   atomicWriteMemoryFile,
   applyCuratedMemoryAction,
+  secretsVault,
   appendEvent,
   workspaceBroadcast,
   directoriesKeys: () => directories.keys(),
@@ -1808,6 +1809,7 @@ const {
   recordApiError,
   recordApiSuccess,
   appendChatMessage,
+  secretsVault,
   loadChatHistory,
   viewChatHistory,
   providers,
@@ -2716,7 +2718,8 @@ const triggerRuntime = createSessionTriggers({
   now: Date.now,
   logger,
 });
-const eventsHost = require('./src/native/binding').eventPushPorts.host.createEventsHost({ bus, persistedSessions, chatSessions, saveBestEffort: savePersistedSessionsBestEffort, rulesFile: MULTICC_PATHS.eventRulesFile, secretsVault, latestAssistantConclusion: (...a) => chatHistoryRuntime.latestAssistantConclusion(...a), createChatTask: i => taskShellHost.createTask(i), admit: (id, text, opts) => chatTurnEngine.admitChatWork(id, text, opts), notify: (...a) => pushRuntime.notify(...a), logger });
+const eventsHost = require('./src/native/binding').eventPushPorts.host.createEventsHost({ bus, persistedSessions, chatSessions, saveBestEffort: savePersistedSessionsBestEffort, rulesFile: MULTICC_PATHS.eventRulesFile, secretsVault, latestAssistantConclusion: (...a) => chatHistoryRuntime.latestAssistantConclusion(...a), createChatTask: i => taskShellHost.createTask(i), admit: (id, text, opts) => chatTurnEngine.admitChatWork(id, text, opts), notify: (...a) => pushRuntime.notify(...a), logger,
+  employeesDbFile: MULTICC_PATHS.employeesDbFile, employeeOfTask: id => taskShellHost.taskEmployeeId(id), getAuxQueue: () => auxQueue });
 // 事件/触发器/标注的公开路由由 Rust 前门独占；宿主端口只暴露进程内事实。
 require('./src/native/binding').signalPorts.eventsHost.createEventsRuntime({
   hub: eventsHost.hub,

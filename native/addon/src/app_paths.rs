@@ -302,6 +302,7 @@ const STATE_FILES: &[(&str, &[&str])] = &[
     ("taskBoardFile", &["task_board.json"]),
     ("backgroundNudgeFile", &["background-nudges.json"]),
     ("taskShellDbFile", &["task-shells.sqlite"]),
+    ("employeesDbFile", &["employees.sqlite"]),
     ("searchIndexDbFile", &["search-index.sqlite"]),
     ("taskShortCodesFile", &["task-short-codes.json"]),
     ("uiLayoutFile", &["ui-layout.json"]),

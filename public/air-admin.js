@@ -30,6 +30,7 @@
     // 与地址栏写入（routeUrl）都以那张集合为准，缺了它「插件」页会被当成任务
     // 视图藏掉（2026-10-22 上线后用户实测踩中：侧栏点进去看到的是目录任务页）。
     plugins: [t('airPlugins'), t('airPluginsDesc'), 'PLUGINS'],
+    employees: [t('airEmployees'), t('airEmployeesDesc'), 'EMPLOYEES'],
     workspaces: [t('airAdminPanelWorkspaces'), t('airAdminPanelWorkspacesDesc'), 'WORKSPACES'],
     // aux 不是 legacy iframe 页(manage 那边配置在弹窗里,没有 view 可嵌)——
     // 这条只为设置中心的卡片和 modes 集合提供元数据,渲染走下面的 renderAux。
@@ -67,6 +68,7 @@
     resources: { module: 'MultiCCAirResources' },
     // plugins：侧栏「资料与插件」区的一员（不在设置中心摆卡），面板在 air-plugins.js。
     plugins: { module: 'MultiCCAirPlugins' },
+    employees: { module: 'MultiCCAirEmployees' },
     skillsync: { module: 'MultiCCAirSkillsync' },
     storage: { module: 'MultiCCAirStorage' },
     workspaces: { module: 'MultiCCAirWorkspaces' },
@@ -80,7 +82,7 @@
   // 的词走不到任务板语料。注意它换的不是上面那条状态口径 —— 列表默认仍是「进行中与
   // 待处理」，搜索另有一份 searchFilter()（见下）。
   // view 是顶上展开了哪一格过滤项（running/waiting/error/today/all），null = 都收着。
-  const consoleFilter = { query: '', status: 'recent', dir: 'all', fullText: true, sort: 'message' };
+  const consoleFilter = { query: '', status: 'recent', dir: 'all', assignee: 'all', fullText: true, sort: 'message' };
   // 目录首页（控制台）自己的全局搜索词与「更多」展开态。和 consoleFilter 一样
   // 存在模块上：外壳每次快照都会整块重画这一页，输入框不能跟着丢字、丢焦点，
   // 底部「更多」也不该每次快照刷新都自己合上。
@@ -328,7 +330,13 @@
                           // 待办：只列用户手动标记的（不含系统判出来的三类）。
                           : status === 'todo' ? !!root.MultiCCAirTaskTodo?.isManualTodo(task)
                           : !['done', 'archived'].includes(task.status))
-      .filter(task => dir === 'all' || task.dirId === dir);
+      .filter(task => dir === 'all' || task.dirId === dir)
+      .filter(task => {
+        const a = filter.assignee || 'all';
+        if (a === 'all') return true;
+        if (a === 'free') return !task.assigneeEmployeeId;
+        return task.assigneeEmployeeId === a;
+      });
     if (keepOrder) return rows;
     // 本地过滤按标题（和目录名）匹配：它仍是即时反馈，也是全文检索不可用时的退路。
     const matched = !needle ? rows
@@ -393,6 +401,11 @@
     if (todoMark) meta.append(todoMark);
     const worktreeBadge = worktreeChangeBadge(task);
     if (worktreeBadge) meta.append(worktreeBadge);
+    if (task.assigneeEmployeeId) {
+      const a = task.assignee || task.assigneeSnapshot;
+      const empTag = make('span', `${a?.avatar || '👤'} ${a?.name || task.assigneeEmployeeId}`, 'air-emp-badge');
+      meta.append(empTag);
+    }
     const where = options.dir === false ? '' : context.directoryName(task.dirId);
     const note = [where, task.providerName, taskDetail(task, context)].filter(Boolean).join(' · ');
     if (note) meta.append(make('em', note, 'task-note'));
@@ -576,7 +589,20 @@
     }
     dirPick.value = directories.some(d => d.id === consoleFilter.dir) ? consoleFilter.dir : 'all';
     consoleFilter.dir = dirPick.value;
-    controls.append(dirPick, scopePick, sortSwitch, listNote);
+    const empPick = make('select');
+    empPick.id = 'console-task-assignee';
+    empPick.setAttribute('aria-label', t('airEmpFilterAll'));
+    empPick.append(new Option(t('airEmpFilterAll'), 'all'), new Option(t('airEmpFilterFree'), 'free'));
+    const knownEmps = new Map();
+    for (const e of (root.MultiCCAirEmployeePicker?.list?.() || [])) knownEmps.set(e.id, `${e.avatar || '👤'} ${e.name}`);
+    for (const tk of tasks) if (tk.assigneeEmployeeId && !knownEmps.has(tk.assigneeEmployeeId)) {
+      knownEmps.set(tk.assigneeEmployeeId, `${tk.assignee?.avatar || '👤'} ${tk.assignee?.name || tk.assigneeEmployeeId}`);
+    }
+    for (const [eid, label] of knownEmps) empPick.append(new Option(label, eid));
+    empPick.value = (consoleFilter.assignee === 'free' || knownEmps.has(consoleFilter.assignee)) ? consoleFilter.assignee : 'all';
+    consoleFilter.assignee = empPick.value;
+    empPick.onchange = () => { consoleFilter.assignee = empPick.value; paintTaskList(); };
+    controls.append(dirPick, empPick, scopePick, sortSwitch, listNote);
     const allList = make('div', null, 'admin-recent-list console-filter-list');
     allList.id = 'console-task-list';
     // 「加载更多」既是滚到底自动接页的哨兵（IntersectionObserver 盯它），也是看不见
@@ -614,6 +640,7 @@
       const results = querying ? consoleSearch?.results() : null;
       return { querying, filter, results, options: {
         dirId: consoleFilter.dir === 'all' ? '' : consoleFilter.dir, status: filter.status,
+        assignee: consoleFilter.assignee === 'all' ? '' : consoleFilter.assignee,
         query: results ? '' : filter.query, ids: root.MultiCCAirSync?.searchIds(results),
         sort: filter.status === 'error' ? 'oldest' : consoleFilter.sort, limit: CONSOLE_PAGE_SIZE, visits: readVisits(),
       } };
@@ -1615,7 +1642,7 @@
     setActions([
       action(t('airAdminRefresh'), () => panel.refresh?.(), '', keepsGlyph('↻')),
     ]);
-    panel.render(el('admin-content'), context);
+    panel.render(el('admin-content'), { ...context, isActive: () => activeMode === mode });
   }
 
   function renderProvider(context) {

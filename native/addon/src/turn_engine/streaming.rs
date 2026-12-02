@@ -106,6 +106,10 @@ pub fn chat_run_streaming(env: Env, ports: Unknown<'_>, params: Unknown<'_>) -> 
                     .optional(c"effectiveModel")?,
             ),
             ("nativeSessionId", stream.record.get(c"cliSessionId")?),
+            ("employeeSkillPolicy", if stream.record.get(c"cli")?.is_string("codex")?
+                || stream.record.get(c"cli")?.is_string("codex-exp")? {
+                stream.codex_employee_skill_policy()?
+            } else { null(state)? }),
             (
                 "allowMissingNativeSession",
                 flag(state, !stream.record.get(c"cliSessionId")?.truthy()?)?,

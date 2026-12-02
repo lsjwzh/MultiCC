@@ -88,6 +88,73 @@ test('memory query finds later documents, linked neighbors and skill facts witho
   assert.equal(memory.resolveRolePrompt({ ...record, rolePrompt: 'role' }, { managed: true }), 'role');
 });
 
+test('employee memory follows the assigned employee and is isolated between employees', async t => {
+  const f = fixture(t), memory = memoryFor(f), d = await delivery(f, 'employee-memory');
+  const first = memory.employeeDir('emp_first'), second = memory.employeeDir('emp_second');
+  fs.mkdirSync(first, { recursive: true }); fs.mkdirSync(second, { recursive: true });
+  fs.writeFileSync(path.join(first, 'MEMORY.md'), '[规则] 发货前检查商品数量');
+  fs.writeFileSync(path.join(second, 'MEMORY.md'), '[规则] 发货前检查包装尺寸');
+  const record = { ...f.records.get(d.sessionId), cli: 'codex', taskBoundTaskId: d.taskId };
+  const forEmployee = id => memory.retrieve({ ...record, assigneeEmployeeId: id }, '').candidates
+    .filter(item => item.scope === 'employee').map(item => item.excerpt).join('\n');
+  assert.match(forEmployee('emp_first'), /商品数量/);
+  assert.doesNotMatch(forEmployee('emp_first'), /包装尺寸/);
+  assert.match(forEmployee('emp_second'), /包装尺寸/);
+  assert.equal(forEmployee(null), '');
+  assert.equal(memory.employeeDir('../outside'), null);
+});
+
+test('an unassigned task does not inherit the execution session employee memory', async t => {
+  const f = fixture(t), memory = memoryFor(f), d = await delivery(f, 'employee-session-stale');
+  const employee = memory.employeeDir('emp_first');
+  fs.mkdirSync(employee, { recursive: true });
+  fs.writeFileSync(path.join(employee, 'MEMORY.md'), '[规则] 数据库 SECRET_EMPLOYEE_ONLY');
+  f.records.get(d.sessionId).assigneeEmployeeId = 'emp_first';
+  const plan = prepare(f, d, memory, { isFirstTurn: true });
+  assert.doesNotMatch(plan.text, /SECRET_EMPLOYEE_ONLY/);
+});
+
+test('task assignment takes precedence over a stale employee on the session', async t => {
+  const f = fixture(t), memory = memoryFor(f), d = await delivery(f, 'employee-session-changed');
+  for (const [id, marker] of [['emp_first', 'TASK_EMPLOYEE'], ['emp_second', 'STALE_EMPLOYEE']]) {
+    const folder = memory.employeeDir(id); fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, 'MEMORY.md'), `[规则] 数据库 ${marker}`);
+  }
+  const task = f.store.get('task', d.taskId);
+  f.store.set('task', task.id, { ...task, assigneeEmployeeId: 'emp_first' });
+  f.records.get(d.sessionId).assigneeEmployeeId = 'emp_second';
+  const plan = prepare(f, d, memory, { isFirstTurn: true,
+    employeeSkillPolicy: { employeeId: 'emp_first', skillHint: '岗位技能提示' } });
+  assert.match(plan.text, /TASK_EMPLOYEE/);
+  assert.doesNotMatch(plan.text, /STALE_EMPLOYEE/);
+});
+
+test('employee skill hints use the per-turn snapshot, update once, and reject another employee', async t => {
+  const f = fixture(t), first = await delivery(f, 'employee-policy-start');
+  const task = f.store.get('task', first.taskId);
+  f.store.set('task', task.id, { ...task, assigneeEmployeeId: 'emp_first' });
+  f.records.get(first.sessionId).assigneeEmployeeId = 'emp_first';
+  const policy = (id, hint) => ({ employeeId: id, skillHint: hint, key: `${id}:${hint}` });
+  const firstPlan = prepare(f, first, null, { isFirstTurn: true, employeeSkillPolicy: policy('emp_first', '只使用技能 alpha') });
+  assert.match(firstPlan.text, /只使用技能 alpha/);
+  commit(f, first);
+  const second = await delivery(f, 'employee-policy-continue');
+  const unchanged = prepare(f, second, null, { employeeSkillPolicy: policy('emp_first', '只使用技能 alpha') });
+  assert.doesNotMatch(unchanged.text, /只使用技能 alpha/);
+  commit(f, second);
+  const changed = await delivery(f, 'employee-policy-change');
+  assert.throws(() => prepare(f, changed, null, { employeeSkillPolicy: policy('emp_other', '错误员工') }), /employee_skill_policy_mismatch/);
+  assert.throws(() => prepare(f, changed, null), /employee_skill_policy_mismatch/);
+  const updated = prepare(f, changed, null, { employeeSkillPolicy: policy('emp_first', '只使用技能 beta') });
+  assert.match(updated.text, /只使用技能 beta/);
+  assert.match(updated.text, /替换旧版本/);
+  commit(f, changed);
+  const unrestricted = await delivery(f, 'employee-policy-all');
+  const removed = prepare(f, unrestricted, null, { employeeSkillPolicy: policy('emp_first', null) });
+  assert.match(removed.text, /员工技能范围 .*已不再适用/);
+  commit(f, unrestricted);
+});
+
 test('strict budget includes metadata, clips text honestly, never slices atomic snapshot JSON, and deduplicates facts', () => {
   for (const limit of [0, 1, 10, 80, 300]) {
     const plan = selectContext([
@@ -225,6 +292,23 @@ test('managed execution helper prepares at actual turn, commits only successful 
   assert.equal(warm.seed, '');
   const retry = warm.attempt({ contextLayers: [], userText: 'next', suffix: '' }, { firstTurn: true, bareText: 'next' });
   assert.match(retry.bareText, /本轮托管上下文/);
+});
+
+test('managed context receives the employee policy snapshot for every CLI', async t => {
+  for (const cli of ['codex', 'claude', 'agy']) {
+    const f = fixture(t), d = await delivery(f, `employee-${cli}`);
+    const record = f.records.get(d.sessionId);
+    record.cli = cli;
+    record.assigneeEmployeeId = 'emp_first';
+    f.store.set('task', d.taskId, { ...f.store.get('task', d.taskId), assigneeEmployeeId: 'emp_first' });
+    const host = { prepareTaskContext: f.runtime.prepareContext };
+    const options = { host, memory: memoryFor(f), sessionName: d.sessionId, persisted: record,
+      turn: { turnId: `turn-${cli}`, employeeSkillPolicy: { employeeId: 'emp_first', skillHint: '优先使用 alpha' } },
+      opts: { taskShellReceiptId: d.receiptId }, text: 'work', isFirstTurn: true };
+    assert.match(prepareManagedContext(options).seed, /优先使用 alpha/);
+    options.turn.employeeSkillPolicy = { employeeId: 'emp_other', skillHint: '错误员工' };
+    assert.throws(() => prepareManagedContext(options), /employee_skill_policy_mismatch/);
+  }
 });
 
 test('separation injects only the imported exchange but explicit reads reach the source archive', async t => {

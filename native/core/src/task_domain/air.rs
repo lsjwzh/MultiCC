@@ -216,6 +216,12 @@ pub fn prepare(
     // 只剩任务板级的模块/分组；cacheable=false（缓存关闭）时放弃缓存。
     let global = if v["cacheable"] == false {
         Value::Null
+    } else if let Some(emp_epoch) = v.get("employeesEpoch").filter(|x| !x.is_null()) {
+        json!(digest(&wire(&json!([
+            b.get("modules").cloned().unwrap_or(Value::Null),
+            b.get("taskGroups").cloned().unwrap_or(Value::Null),
+            emp_epoch.clone()
+        ]))))
     } else {
         json!(digest(&wire(&json!([
             b.get("modules").cloned().unwrap_or(Value::Null),

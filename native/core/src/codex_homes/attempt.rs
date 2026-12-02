@@ -307,6 +307,22 @@ pub fn create(
     config_required: bool,
     copy_auth: bool,
 ) -> Result<Lease> {
+    create_with_skill_filter(root, source, session, provider, sessions, config_required, copy_auth, None)
+}
+
+/// `allowed_skills` 只影响本次尝试 HOME 内的技能发现目录，不是文件系统权限沙箱。
+/// None 保持原有完整技能链接；Some（包括空列表）创建仅含指定技能的独立视图。
+#[allow(clippy::too_many_arguments)] // 保持既有 create 参数顺序，只额外增加可选过滤策略。
+pub fn create_with_skill_filter(
+    root: &Path,
+    source: &Path,
+    session: &str,
+    provider: &str,
+    sessions: PathBuf,
+    config_required: bool,
+    copy_auth: bool,
+    allowed_skills: Option<&[String]>,
+) -> Result<Lease> {
     if source.starts_with(root) {
         return Err(Error::new(
             "CODEX_ATTEMPT_HOME_PATH_INVALID",
@@ -396,7 +412,29 @@ pub fn create(
             &lease.sessions.canonicalize()?,
             &lease.home.join("sessions"),
         )?;
-        for name in ["skills", "rules", "memories"] {
+        if let Some(allowed) = allowed_skills {
+            let source_skills = source.join("skills");
+            let destination = lease.home.join("skills");
+            private_dir(&destination)?;
+            for name in allowed {
+                if name.is_empty() || name.len() > 120 || name == "."
+                    || name.contains('/') || name.contains('\\') || name.contains("..")
+                {
+                    return Err(Error::new("CODEX_ATTEMPT_SKILL_INVALID", "invalid skill name"));
+                }
+                let src = source_skills.join(name);
+                let dst = destination.join(name);
+                if src.is_dir() && !dst.exists() {
+                    directory_link(&src.canonicalize()?, &dst)?;
+                }
+            }
+        } else {
+            let src = source.join("skills");
+            if src.exists() {
+                directory_link(&src.canonicalize()?, &lease.home.join("skills"))?;
+            }
+        }
+        for name in ["rules", "memories"] {
             let src = source.join(name);
             if src.exists() {
                 directory_link(&src.canonicalize()?, &lease.home.join(name))?
@@ -409,4 +447,39 @@ pub fn create(
         return Err(e);
     }
     Ok(lease)
+}
+
+#[cfg(test)]
+mod skill_view_tests {
+    use super::*;
+
+    #[test]
+    fn filtered_attempt_keeps_only_allowed_skills_and_never_mutates_source() {
+        let base = std::env::temp_dir().join(format!("multicc-attempt-skills-{}-{}", std::process::id(), random_hex::<8>().unwrap()));
+        let source = base.join("source");
+        let root = base.join("attempts");
+        let sessions = base.join("sessions");
+        fs::create_dir_all(source.join("skills/allowed")).unwrap();
+        fs::create_dir_all(source.join("skills/other")).unwrap();
+        fs::write(source.join("skills/allowed/SKILL.md"), "allowed").unwrap();
+        fs::write(source.join("skills/other/SKILL.md"), "other").unwrap();
+        let allowed = vec!["allowed".to_string(), "missing".to_string(), "allowed".to_string()];
+        let mut lease = create_with_skill_filter(&root, &source, "session", "provider", sessions.clone(), false, false, Some(&allowed)).unwrap();
+        assert_eq!(fs::read_to_string(lease.home.join("skills/allowed/SKILL.md")).unwrap(), "allowed");
+        assert!(!lease.home.join("skills/other").exists());
+        assert!(!lease.home.join("skills/missing").exists());
+        lease.release().unwrap();
+        assert!(source.join("skills/other/SKILL.md").exists());
+        let mut empty = create_with_skill_filter(&root, &source, "session", "provider", sessions.clone(), false, false, Some(&[])).unwrap();
+        assert_eq!(fs::read_dir(empty.home.join("skills")).unwrap().count(), 0);
+        empty.release().unwrap();
+        let mut original = create(&root, &source, "session", "provider", sessions.clone(), false, false).unwrap();
+        assert!(original.home.join("skills/other/SKILL.md").exists());
+        original.release().unwrap();
+        let invalid = vec!["../other".to_string()];
+        let err = create_with_skill_filter(&root, &source, "session", "provider", sessions, false, false, Some(&invalid)).err().unwrap();
+        assert_eq!(err.code, "CODEX_ATTEMPT_SKILL_INVALID");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_dir_all(base).unwrap();
+    }
 }

@@ -568,6 +568,12 @@ test('current task advances only through explicit new work or settled attributio
   const second = await f.runtime.send(f.a.id, input('second', null, { newTask: true }));
   assert.notEqual(second.taskId, first.taskId);
   assert.equal(f.runtime.view(f.a.id).currentTaskId, second.taskId);
+  const assignee = { assigneeEmployeeId: 'emp_0000000000000001',
+    assigneeSnapshot: { name: '质检' },
+    employeeRoleBinding: { name: '质检', prompt: '核对证据', employeeId: 'emp_0000000000000001', locked: true } };
+  f.store.set('task', second.taskId, { ...f.store.get('task', second.taskId), ...assignee });
+  f.runtime.roles.update(second.taskId, { expectedVersion: 0, clientMsgId: 'attribution-role',
+    bindings: [{ name: '临时', prompt: '记录批次' }] });
   f.histories.set(second.sessionId, [
     { id: 'u-next', role: 'user', content: 'different topic', taskId: 'tsk_classified', turnId: 'turn-next' },
     { id: 'a-next', role: 'assistant', content: 'result', taskId: 'tsk_classified', turnId: 'turn-next' },
@@ -579,6 +585,10 @@ test('current task advances only through explicit new work or settled attributio
   assert.equal(settled.changed, true);
   assert.equal(f.runtime.view(f.a.id).currentTaskId, 'tsk_classified');
   assert.equal(f.store.get('task', 'tsk_classified').snapshotIds.length, 1);
+  for (const [field, value] of Object.entries(assignee)) {
+    assert.deepEqual(f.store.get('task', 'tsk_classified')[field], value);
+  }
+  assert.deepEqual(f.runtime.roles.current('tsk_classified').bindings.map(role => role.name), ['质检', '临时']);
 });
 
 test('lazy shell context refill returns provenance and clears the displayed token saving', async t => {

@@ -218,6 +218,8 @@ const INPUTS: &[(&str, Option<&str>)] = &[
     ("persistence", Some("bestEffort")),
     ("persistenceSource", Some("runtime.create-session")),
     ("taskBoundTaskId", Some("null")),
+    ("assigneeEmployeeId", Some("null")),
+    ("assigneeSnapshot", Some("null")),
     ("autoCommit", Some("true")),
     ("workspaceOwnerSessionId", Some("null")),
     ("workspaceBaseCommit", Some("null")),
@@ -1097,6 +1099,14 @@ fn finish<'a>(env: &'a Env, state_ref: &Rc<Anchor>, state: L<'a>) -> Result<L<'a
                 ],
             )?,
         )?;
+    }
+    let emp_id = i.get(c"assigneeEmployeeId")?;
+    if emp_id.truthy()? {
+        session.set(c"assigneeEmployeeId", string(state, emp_id)?)?;
+    }
+    let emp_snap = i.get(c"assigneeSnapshot")?;
+    if emp_snap.truthy()? {
+        session.set(c"assigneeSnapshot", emp_snap)?;
     }
     if kind.is_string("chat")? {
         port(d, "ensureCliStates", &[session])?;

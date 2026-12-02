@@ -242,6 +242,7 @@ void main() {
                   required String cli,
                   required AirTaskRuntime runtime,
                   required List<AirRoleBinding> roles,
+                  String? assigneeEmployeeId,
                   Map<String, dynamic>? unattended,
                 }) async {
                   submittedText = text;
@@ -323,6 +324,7 @@ void main() {
                   required String cli,
                   required AirTaskRuntime runtime,
                   required List<AirRoleBinding> roles,
+                  String? assigneeEmployeeId,
                   Map<String, dynamic>? unattended,
                 }) async {
                   submittedCli = cli;
@@ -391,6 +393,7 @@ void main() {
                   required String cli,
                   required AirTaskRuntime runtime,
                   required List<AirRoleBinding> roles,
+                  String? assigneeEmployeeId,
                   Map<String, dynamic>? unattended,
                 }) async {
                   submits++;
@@ -484,6 +487,7 @@ void main() {
                   required String cli,
                   required AirTaskRuntime runtime,
                   required List<AirRoleBinding> roles,
+                  String? assigneeEmployeeId,
                   Map<String, dynamic>? unattended,
                 }) async {
                   seen = unattended;
@@ -583,6 +587,7 @@ void main() {
                   required String cli,
                   required AirTaskRuntime runtime,
                   required List<AirRoleBinding> roles,
+                  String? assigneeEmployeeId,
                   Map<String, dynamic>? unattended,
                 }) async => true,
           ),
@@ -1127,6 +1132,7 @@ void main() {
                         required String cli,
                         required AirTaskRuntime runtime,
                         required List<AirRoleBinding> roles,
+                        String? assigneeEmployeeId,
                         Map<String, dynamic>? unattended,
                       }) async => true,
                 ),

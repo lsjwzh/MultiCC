@@ -36,7 +36,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Response};
 use multicc_core::docs_memory_routes::{
-    artifact_id_from_url, graph_envelope, iso_time, memory_file_dto, memory_path_valid,
+    artifact_id_from_url, graph_envelope, iso_time, memory_employee_scope, memory_file_dto, memory_path_valid,
     memory_write_dto, normalize_dir, sanitize_incoming, task_id_for, tree_with_duration,
     validate_entry, view, MemoryPathFacts, ResolvedUrl, ViewFacts, MEM_GRAPH_MAX_NODES,
 };
@@ -909,6 +909,7 @@ fn memory_facts(answer: &Value) -> MemoryPathFacts {
             .get("ancestorReal")
             .and_then(Value::as_str)
             .map(str::to_string),
+        employee_scope: answer.get("employeeScope") == Some(&Value::Bool(true)),
         exists: answer.get("exists") == Some(&Value::Bool(true)),
         parent_exists: answer.get("parentExists") == Some(&Value::Bool(true)),
         name: answer
@@ -942,6 +943,13 @@ fn invalid_rel(ctx: &RequestCtx) -> Response<Body> {
         &json!({ "error": "invalid rel (must be a *.md under the memory store)" }),
         &[],
     )
+}
+
+fn employee_memory_protected(ctx: &RequestCtx) -> Response<Body> {
+    express::json(ctx, 403, &json!({
+        "code": "employee_memory_protected",
+        "error": "请使用员工专用记忆接口修改员工记忆"
+    }), &[])
 }
 
 async fn memory_file_get(ctx: &RequestCtx, host: u16) -> Response<Body> {
@@ -1019,6 +1027,9 @@ async fn memory_file_put(ctx: &RequestCtx, host: u16, body: &Value) -> Response<
     if !memory_path_valid(&rel, &facts) {
         return invalid_rel(ctx);
     }
+    if memory_employee_scope(&rel, &facts) {
+        return employee_memory_protected(ctx);
+    }
     if !facts.parent_exists {
         return express::json(
             ctx,
@@ -1040,6 +1051,9 @@ async fn memory_file_put(ctx: &RequestCtx, host: u16, body: &Value) -> Response<
         Ok(value) => value,
         Err(response) => return response,
     };
+    if written.get("employeeScope") == Some(&Value::Bool(true)) {
+        return employee_memory_protected(ctx);
+    }
     if let Some(Value::String(error)) = written.get("error") {
         return express::json(ctx, 500, &json!({ "error": error }), &[]);
     }
@@ -1081,6 +1095,9 @@ async fn memory_file_delete(ctx: &RequestCtx, host: u16, body: &Value) -> Respon
     if !memory_path_valid(&rel, &facts) {
         return invalid_rel(ctx);
     }
+    if memory_employee_scope(&rel, &facts) {
+        return employee_memory_protected(ctx);
+    }
     let deleted = match call(
         ctx,
         host,
@@ -1091,6 +1108,9 @@ async fn memory_file_delete(ctx: &RequestCtx, host: u16, body: &Value) -> Respon
         Ok(value) => value,
         Err(response) => return response,
     };
+    if deleted.get("employeeScope") == Some(&Value::Bool(true)) {
+        return employee_memory_protected(ctx);
+    }
     if let Some(Value::String(error)) = deleted.get("error") {
         return express::json(ctx, 500, &json!({ "error": error }), &[]);
     }

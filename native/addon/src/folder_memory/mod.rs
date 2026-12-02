@@ -164,7 +164,12 @@ fn store(ports: L<'_>) -> Result<L<'_>> {
                 },
             ],
         )?)?;
-        p.from_value(&core::action(
+        let apply = if input.optional(c"scope")?.is_string("employee")? {
+            core::employee_action
+        } else {
+            core::action
+        };
+        p.from_value(&apply(
             &file,
             &op,
             optional_string(content)?,

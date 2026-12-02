@@ -38,6 +38,8 @@ use std::{
     path::PathBuf,
 };
 
+mod employee_assignment;
+
 fn object(anchor: L<'_>) -> Result<L<'_>> {
     anchor.from_value(&V::Object(vec![]))
 }

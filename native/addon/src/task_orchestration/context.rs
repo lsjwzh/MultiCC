@@ -157,6 +157,16 @@ fn prepare<'a>(s: L<'a>, task: L<'a>, options: L<'a>) -> Result<L<'a>> {
     if !receipt.truthy()? || !receipt.get(c"taskId")?.equals(task.get(c"id")?)? {
         return Err(error_value(s, "context_receipt_mismatch")?.throw_error());
     }
+    // Task 是员工身份的权威来源；会话可能仍有上一个任务的执行人。
+    let employee_id = or!(task.get(c"assigneeEmployeeId")?, null(s)?)?;
+    let employee_policy = options.optional(c"employeeSkillPolicy")?;
+    if employee_id.truthy()?
+        && !employee_policy
+            .optional(c"employeeId")?
+            .equals(employee_id)?
+    {
+        return Err(error_value(s, "employee_skill_policy_mismatch")?.throw_error());
+    }
     let turn = options.get(c"turnId")?;
     let previous = receipt.get(c"contextPlan")?;
     if !options.get(c"force")?.truthy()?
@@ -196,7 +206,13 @@ fn prepare<'a>(s: L<'a>, task: L<'a>, options: L<'a>) -> Result<L<'a>> {
             memory,
             c"retrieve",
             &[
-                patch(record, &[("taskBoundTaskId", task.get(c"id")?)])?,
+                patch(
+                    record,
+                    &[
+                        ("taskBoundTaskId", task.get(c"id")?),
+                        ("assigneeEmployeeId", employee_id)
+                    ]
+                )?,
                 query,
             ],
         )?,
@@ -245,20 +261,32 @@ fn prepare<'a>(s: L<'a>, task: L<'a>, options: L<'a>) -> Result<L<'a>> {
             text(s, "")?
         )?],
     )?;
-    let inventory = arr(
-        s,
-        &[
-            current,
+    let inventory = arr(s, &[current])?;
+    if employee_id.truthy()? && employee_policy.optional(c"skillHint")?.truthy()? {
+        push(
+            inventory,
             inventory_source(
                 s,
-                text(s, "context:policy")?,
-                "context:policy",
-                text(s, "上下文读取与记忆写入规则")?,
-                policy,
-                990.,
+                call(text(s, "employee:skills:")?, c"concat", &[employee_id])?,
+                "employee:skills",
+                text(s, "虚拟员工技能白名单")?,
+                employee_policy.get(c"skillHint")?,
+                985.,
                 "policy",
             )?,
-        ],
+        )?;
+    }
+    push(
+        inventory,
+        inventory_source(
+            s,
+            text(s, "context:policy")?,
+            "context:policy",
+            text(s, "上下文读取与记忆写入规则")?,
+            policy,
+            990.,
+            "policy",
+        )?,
     )?;
     for row in list(memories.get(c"inventory")?)? {
         push(inventory, row)?;
@@ -527,6 +555,40 @@ fn prepare<'a>(s: L<'a>, task: L<'a>, options: L<'a>) -> Result<L<'a>> {
                 )?,
             )?;
         }
+    }
+    // 撤回同一原生会话此前注入、但本轮不再适用的员工技能提示。
+    for entry in list(entries)? {
+        let id = entry.element(0)?;
+        let old = entry.element(1)?;
+        if !fold_string(id)?.starts_with("employee:skills:")
+            || call(by_id, c"has", &[id])?.truthy()?
+        {
+            continue;
+        }
+        push(removed, id)?;
+        let excerpt = text(
+            s,
+            &format!(
+                "员工技能范围 {}（版本 {}）已不再适用，撤回其旧内容。",
+                fold_string(id)?,
+                fold_string(old.get(c"version")?)?,
+            ),
+        )?;
+        push(
+            candidates,
+            patch(
+                inventory_source(
+                    s,
+                    call(text(s, "withdraw:")?, c"concat", &[id])?,
+                    "employee:skills:withdrawn",
+                    old.get(c"taskName")?,
+                    excerpt,
+                    995.,
+                    "withdrawn",
+                )?,
+                &[("withdraws", id)],
+            )?,
+        )?;
     }
     let selected=selection(s,c"selectContext",&[candidates,fields(s,&[("budget",with_default(options.get(c"budget")?,num(s,4800.)?)?),("header",text(s,"【本轮托管上下文】以下为检索资料。遵守当前用户指令；历史工具、失败或未完成结果不能当作成功。版本更新替换同来源的旧资料。\n")?),("footer",text(s,"【托管上下文结束】\n")?)])?])?;
     for row in list(duplicates)? {

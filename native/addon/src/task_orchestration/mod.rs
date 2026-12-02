@@ -45,6 +45,22 @@ fn patch<'a>(v: L<'a>, items: &[(&str, L<'a>)]) -> Result<L<'a>> {
     }
     Ok(out)
 }
+// Carry only the frozen employee assignment; profile changes affect future tasks.
+fn inherit_employee(target: L<'_>, source: L<'_>) -> Result<()> {
+    if source.optional(c"assigneeEmployeeId")?.truthy()? {
+        for key in [
+            c"assigneeEmployeeId",
+            c"assigneeSnapshot",
+            c"employeeRoleBinding",
+        ] {
+            let value = source.optional(key)?;
+            if !value.undefined()? {
+                target.set(key, value)?;
+            }
+        }
+    }
+    Ok(())
+}
 fn list(v: L<'_>) -> Result<Vec<L<'_>>> {
     let mut rows = vec![];
     v.for_each(|r| {

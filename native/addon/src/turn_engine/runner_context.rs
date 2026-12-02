@@ -31,6 +31,17 @@ impl<'a> RunnerContext<'a> {
     pub(super) fn service(&self, key: &CStr, op: &CStr, args: &[L<'a>]) -> Result<L<'a>> {
         call(self.ports.get(key)?, op, args)
     }
+    pub(super) fn codex_employee_skill_policy(&self) -> Result<L<'a>> {
+        let id = self.record.optional(c"assigneeEmployeeId")?;
+        if !id.truthy()? {
+            return null(self.state);
+        }
+        let policy = self.turn.optional(c"employeeSkillPolicy")?;
+        if !policy.truthy()? || !policy.optional(c"employeeId")?.equals(id)? {
+            return Err(napi::Error::from_reason("employee skill policy is stale or unavailable"));
+        }
+        Ok(policy)
+    }
     pub(super) fn workspace(&self) -> Result<L<'a>> {
         let getter = self.ports.get(c"getWorkspaceAdmission")?;
         if getter.nullish()? {

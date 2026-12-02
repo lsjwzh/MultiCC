@@ -77,6 +77,51 @@ function fixture(overrides = {}) {
   };
 }
 
+test('employee memory writes redact the live vault value and fail closed without a vault', () => {
+  const secret = 'private-value-123';
+  const f = fixture({ secretsVault: { redactMemoryText: text => text.replaceAll(secret, '[REDACTED]') } });
+  try {
+    f.records.get('s1').assigneeEmployeeId = 'emp_first';
+    const handler = f.app.routes.get('POST /api/sessions/:id/memory/action');
+    assert.equal(invoke(handler, { body: { scope: 'employee', employeeId: 'emp_other', action: 'add', content: '不应写入其他员工' } }).statusCode, 400);
+    for (const action of ['add', 'replace']) {
+      for (const content of [[secret], { toString: () => secret }]) {
+        const invalid = invoke(handler, { body: { scope: 'employee', action, content, oldText: 'old' } });
+        assert.equal(invalid.statusCode, 400);
+        assert.equal(fs.existsSync(path.join(f.root, '_employees', 'emp_first', 'MEMORY.md')), false);
+      }
+    }
+    const response = invoke(handler, { body: { scope: 'employee', action: 'add', content: `检查 ${secret} 后执行` } });
+    assert.equal(response.statusCode, 200);
+    const written = fs.readFileSync(path.join(f.root, '_employees', 'emp_first', 'MEMORY.md'), 'utf8');
+    assert.ok(!written.includes(secret));
+    assert.match(written, /\[REDACTED\]/);
+  } finally { f.cleanup(); }
+  const unavailable = fixture();
+  try {
+    unavailable.records.get('s1').assigneeEmployeeId = 'emp_first';
+    const response = invoke(unavailable.app.routes.get('POST /api/sessions/:id/memory/action'),
+      { body: { scope: 'employee', action: 'add', content: `检查 ${secret} 后执行` } });
+    assert.equal(response.statusCode, 503);
+    assert.equal(fs.existsSync(path.join(unavailable.root, '_employees', 'emp_first', 'MEMORY.md')), false);
+  } finally { unavailable.cleanup(); }
+});
+
+test('employee session memory refuses writes when its cross-process lock is unsafe', { skip: process.platform === 'win32' }, () => {
+  const f = fixture({ secretsVault: { redactMemoryText: text => text } });
+  try {
+    f.records.get('s1').assigneeEmployeeId = 'emp_first';
+    const dir = path.join(f.root, '_employees', 'emp_first');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.symlinkSync(path.join(dir, 'missing-target'), path.join(dir, '.employee-memory.lock'));
+    const response = invoke(f.app.routes.get('POST /api/sessions/:id/memory/action'),
+      { body: { scope: 'employee', action: 'add', content: '交付前检查验收清单' } });
+    assert.equal(response.statusCode, 500);
+    assert.equal(response.body.code, 'employee_memory_lock_error');
+    assert.equal(fs.existsSync(path.join(dir, 'MEMORY.md')), false);
+  } finally { f.cleanup(); }
+});
+
 test('session memory routes mount once and GET preserves seeded legacy DTOs', () => {
   const f = fixture();
   try {

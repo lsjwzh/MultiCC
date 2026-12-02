@@ -26,6 +26,7 @@ pub(super) fn finalized<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         }
     }
     let pending = optional(p, c"pendingInput", &[id])?;
+    v.set(c"employeeWaitingUser", flag(p, pending.truthy()?)?)?;
     let facts = resolved.get(c"facts")?;
     call(
         v.get(c"releaseEvidence")?,
@@ -120,6 +121,7 @@ pub(super) fn settled<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 then(work, c, |c, a| {
                     let p = c.get(c"p")?;
                     let v = c.get(c"permit")?;
+                    v.set(c"employeeWaitingUser", flag(p, a[0].truthy()?)?)?;
                     call(
                         v.get(c"releaseEvidence")?,
                         c"terminal",
@@ -158,19 +160,27 @@ pub(super) fn drain<'a>(p: L<'a>, id: L<'a>, v: L<'a>) -> Result<L<'a>> {
             return null(p);
         }
         v.set(c"draining", flag(p, true)?)?;
-        let c = fields(
-            p,
-            &[
-                ("p", p),
-                ("id", id),
-                ("permit", v),
-                ("startedAt", date_now(p)?),
-                ("observation", null(p)?),
-                ("code", null(p)?),
-                ("error", null(p)?),
-            ],
-        )?;
+        let pending_release = v.optional(c"employeeReleaseContext")?;
+        let c = if pending_release.truthy()? {
+            pending_release
+        } else {
+            fields(
+                p,
+                &[
+                    ("p", p),
+                    ("id", id),
+                    ("permit", v),
+                    ("startedAt", date_now(p)?),
+                    ("observation", null(p)?),
+                    ("code", null(p)?),
+                    ("error", null(p)?),
+                ],
+            )?
+        };
         let work = async_result(c, || {
+            if pending_release.truthy()? {
+                return finish_release(c);
+            }
             let w = rc(p, c"workspace", &[v.get(c"lease")?.get(c"workspaceId")?])?;
             c.set(c"workspace", w)?;
             let residency = optional(p, c"parkPersistent", &[id, w])?;
@@ -355,7 +365,29 @@ fn commit(c: L<'_>) -> Result<L<'_>> {
     } else {
         delete(p.get(c"lastReleasedCode")?, w.get(c"id")?)?;
     }
-    delete(p.get(c"active")?, id)?;
+    // Keep the committed context for retry if the independent employee DB is
+    // unavailable. A later permit cannot be released by this owner's token.
+    v.set(c"employeeReleaseContext", c)?;
+    finish_release(c)
+}
+fn finish_release(c: L<'_>) -> Result<L<'_>> {
+    let p = c.get(c"p")?;
+    let v = c.get(c"permit")?;
+    let work = employee_locks::release(p, v, v.optional(c"employeeWaitingUser")?.truthy()?)?;
+    if work.nullish()? {
+        finish_released(c, &mut [])
+    } else {
+        then(work, c, finish_released)
+    }
+}
+fn finish_released<'a>(c: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
+    let p = c.get(c"p")?;
+    let v = c.get(c"permit")?;
+    let id = c.get(c"id")?;
+    v.set(c"employeeReleaseContext", null(c)?)?;
+    if active(p, id)?.equals(v)? {
+        delete(p.get(c"active")?, id)?;
+    }
     let start = c.get(c"startedAt")?.number()?;
     let stopped = c.get(c"stoppedAt")?.number()?;
     let terminal = v.get(c"terminalAt")?.number()?;

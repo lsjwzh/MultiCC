@@ -90,6 +90,9 @@
     <button id="overview" class="nav-row" type="button">
       <svg class="sidebar-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span data-i18n="airConsole">控制台</span><span id="console-badge" class="console-badge" hidden></span>
     </button>
+    <button id="employees" class="nav-row" type="button" data-air-view="employees">
+      <svg class="sidebar-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 19c0-3.2 2.9-5.5 6.5-5.5s6.5 2.3 6.5 5.5"/><circle cx="17" cy="9" r="2.5"/><path d="M16.5 13.8c2.3.3 4.5 1.8 4.5 4.7"/></svg><span data-i18n="airEmployees">虚拟员工</span>
+    </button>
     <button id="schedules" class="nav-row" type="button"><svg class="sidebar-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg><span data-i18n="airScheduledTasks">定时任务</span></button>
 
     <!-- 这里原本是一组「收藏目录」（.favorite-caption 标题 + #favorites 列表），连同
@@ -167,6 +170,7 @@
       <div class="breadcrumb">
         <span id="task-breadcrumb" class="caption">MultiCC Air</span>
         <h1 id="task-title" data-i18n="airWorkspace">工作目录</h1>
+        <button id="task-employee" class="air-emp-chip" type="button" hidden></button>
         <button id="task-state" type="button" aria-controls="task-details" aria-expanded="false" disabled></button>
       </div>
       <!-- Pin 住的任务：页头最上面居中横排的那一条「收藏栏」（像浏览器的收藏快捷
@@ -799,6 +803,8 @@
   <script src="air-bridges.js"></script>
   <script src="air-resources.js"></script>
   <script src="air-plugins.js"></script>
+  <script src="air-employees.js"></script>
+  <script src="air-employee-picker.js"></script>
   <script src="air-skillsync.js"></script>
   <script src="air-storage.js"></script>
 <script src="air-workspaces.js"></script>

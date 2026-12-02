@@ -25,6 +25,7 @@ typedef AirNewTaskSubmit =
       required String cli,
       required AirTaskRuntime runtime,
       required List<AirRoleBinding> roles,
+      String? assigneeEmployeeId,
       Map<String, dynamic>? unattended,
     });
 
@@ -206,6 +207,7 @@ class _AirNewTaskSheetState extends State<_AirNewTaskSheet> {
     required String cli,
     required AirTaskRuntime runtime,
     required List<AirRoleBinding> roles,
+    String? assigneeEmployeeId,
     Map<String, dynamic>? unattended,
   }) async {
     setState(() => _submitting = true);
@@ -215,6 +217,7 @@ class _AirNewTaskSheetState extends State<_AirNewTaskSheet> {
       cli: cli,
       runtime: runtime,
       roles: roles,
+      assigneeEmployeeId: assigneeEmployeeId,
       unattended: unattended,
     );
     if (!mounted) return landed;

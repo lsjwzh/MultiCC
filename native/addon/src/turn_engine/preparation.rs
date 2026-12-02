@@ -161,7 +161,9 @@ pub(super) fn failed<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         c"error",
         &[p.from_value(&V::String(label))?],
     )?;
-    let public_error = if s.get(c"messageDurable")?.truthy()? {
+    let public_error = if s.get(c"failure")?.is_string("employee-skill-policy-unavailable")? {
+        "员工技能设置读取失败或员工已变更，本轮未启动；请检查员工档案后重试。"
+    } else if s.get(c"messageDurable")?.truthy()? {
         "消息已保存，但本轮准备失败，尚未启动新的 CLI 请求。"
     } else {
         "本轮准备失败，尚未启动新的 CLI 请求。"

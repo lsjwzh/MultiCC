@@ -11,6 +11,7 @@ import 'package:multicc_app/widgets/workspace_navigation_drawer.dart';
 const _destinations = <WorkspaceDestination>[
   WorkspaceDestination.overview,
   WorkspaceDestination.cron,
+  WorkspaceDestination.employees,
   WorkspaceDestination.memory,
   WorkspaceDestination.docs,
   WorkspaceDestination.voice,
@@ -99,11 +100,11 @@ void main() {
 
     expect(
       WorkspaceNavigationDrawer.workspaceDestinations,
-      _destinations.take(4),
+      _destinations.take(5),
     );
     expect(
       WorkspaceNavigationDrawer.settingsDestinations,
-      _destinations.skip(4),
+      _destinations.skip(5),
     );
     final expectedKeys = _destinations
         .map((destination) => 'workspace-nav-${destination.name}')

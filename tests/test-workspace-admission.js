@@ -1,7 +1,8 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
+const { once } = require('node:events');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 const { createWorkspaceRegistry } = require('../src/native/binding').workspaceRegistry;
 const { createWorkspaceAdmission } = require('../src/native/binding').workspaceAdmission;
@@ -122,10 +123,148 @@ async function hostFixture(t, options = {}) {
     captureCodeRevision: options.captureCodeRevision,
     hasBackground: () => flags.background, streamBusy: () => flags.stream, pendingInput: () => flags.pendingInput,
     closePersistent: async () => { flags.closes++; return { closed: true }; }, updateCwd: () => {}, log: () => {} };
-  const host = (options.factory || createWorkspaceAdmission)(deps); t.after(() => host.close()); host.initialize();
+  const host = (options.factory || createWorkspaceAdmission)(deps);
+  let hostClosed = false;
+  const closeHost = () => { if (!hostClosed) { hostClosed = true; host.close(); } };
+  t.after(closeHost); host.initialize();
   const descriptor = id => ({ sessionId: record.id, item: { id }, opts: { deliveryId: id } });
-  return { ...f, host, record, descriptor, flags, state, deps, hibernationRuntime };
+  return { ...f, host, closeHost, record, descriptor, flags, state, deps, hibernationRuntime };
 }
+
+function employeeHostFactory(file) {
+  const binding = require('../src/native/binding'), native = binding.getNative();
+  return native.workspaceAdmissionApi({
+    employeesDbFile: file, native, fs, path, crypto: require('node:crypto'),
+    exec: require('node:util').promisify(require('node:child_process').execFile),
+    createTaskShellStore: binding.taskShellPorts.store.createTaskShellStore,
+    createWorkspaceRegistry: binding.workspaceRegistry.createWorkspaceRegistry,
+    createDeliveryEvidence: binding.createDeliveryEvidence,
+    createWriterEscalation: binding.createWriterEscalation,
+    worktreeSubdir: binding.gitService.WORKTREE_SUBDIR,
+    captureCodeRevision: binding.taskShellPorts.codeRevision.captureCodeRevision,
+    prepareRoleContext: binding.taskShellPorts.roles.prepareRoleContext,
+    repoActor: binding.repoActor.defaultRepoActor, getWriterGroup: binding.getWriterGroup,
+  }).createWorkspaceAdmission;
+}
+function createEmployeeFixture(t) {
+  const { DatabaseSync } = require('node:sqlite');
+  const native = require('../src/native/binding').getNative();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'employee-admission-'));
+  const file = path.join(dir, 'employees.sqlite');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  native.employeeTaskDefaults(file, 'emp_missing', '{}');
+  const db = new DatabaseSync(file);
+  const employee = 'emp_1234567890123456';
+  db.prepare('INSERT INTO employees(id,name,resource_locks,created_at,updated_at) VALUES(?,?,?,?,?)')
+    .run(employee, '质检', JSON.stringify([{ key: 'vmos:one', holdOnWaiting: true, ttlMinutes: 30 }]), 1, 1);
+  db.close();
+  return { file, employee, native };
+}
+
+test('employee device conflicts roll back workspace admission and retry after release', { timeout: 15000 }, async t => {
+  const emp = createEmployeeFixture(t), factory = employeeHostFactory(emp.file);
+  const first = await hostFixture(t, { factory }), second = await hostFixture(t, { factory });
+  Object.assign(first.record, { assigneeEmployeeId: emp.employee, taskBoundTaskId: 'tsk_first' });
+  Object.assign(second.record, { assigneeEmployeeId: emp.employee, taskBoundTaskId: 'tsk_second' });
+  const one = await first.host.beforeDeliver(first.descriptor('one'));
+  await assert.rejects(second.host.beforeDeliver(second.descriptor('two')), error =>
+    error.code === 'employee_resource_busy' && error.backpressure === true);
+  assert.equal(second.host.hasActiveLease(second.record.id), false);
+  await one.complete({ accepted: false });
+  const retry = await second.host.beforeDeliver(second.descriptor('retry'));
+  await retry.complete({ accepted: false });
+});
+
+test('employee SQLite lock waits off the event loop before admitting the writer', { timeout: 15000 }, async t => {
+  const emp = createEmployeeFixture(t), f = await hostFixture(t, { factory: employeeHostFactory(emp.file) });
+  Object.assign(f.record, { assigneeEmployeeId: emp.employee, taskBoundTaskId: 'tsk_wait' });
+  // Start with an already-materialized workspace so only the employee DB is held.
+  const bootstrap = await f.host.beforeDeliver(f.descriptor('bootstrap'));
+  await bootstrap.complete({ accepted: false });
+  const script = `const {DatabaseSync}=require('node:sqlite'); const db=new DatabaseSync(process.argv[1]);
+    db.exec('BEGIN IMMEDIATE'); process.send('locked'); process.on('message',()=>{db.exec('ROLLBACK');db.close();process.exit(0)});
+    setTimeout(()=>{db.exec('ROLLBACK');db.close();process.exit(2)},4000).unref();`;
+  const blocker = spawn(process.execPath, ['-e', script, emp.file], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+  t.after(() => { if (blocker.exitCode == null && blocker.connected) blocker.send('release'); });
+  assert.equal((await once(blocker, 'message'))[0], 'locked');
+  let settled = false, timerFired = false;
+  const pending = f.host.beforeDeliver(f.descriptor('blocked-db')).finally(() => { settled = true; });
+  await new Promise(resolve => setTimeout(() => { timerFired = true; resolve(); }, 100));
+  assert.equal(timerFired, true);
+  assert.equal(settled, false, 'lease worker must still be waiting for the SQLite writer');
+  blocker.send('release');
+  const guard = await pending;
+  await guard.complete({ accepted: false });
+});
+
+async function holdEmployeeWriter(t, file) {
+  const script = `const {DatabaseSync}=require('node:sqlite'); const db=new DatabaseSync(process.argv[1]);
+    db.exec('BEGIN IMMEDIATE'); process.send('locked'); process.on('message',()=>{db.exec('ROLLBACK');db.close();process.exit(0)});
+    setTimeout(()=>{db.exec('ROLLBACK');db.close();process.exit(2)},4000).unref();`;
+  const child = spawn(process.execPath, ['-e', script, file], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+  const exited = once(child, 'exit');
+  let released = false;
+  const release = async () => {
+    if (!released && child.connected) { released = true; child.send('release'); }
+    await exited;
+  };
+  t.after(release);
+  assert.equal((await once(child, 'message'))[0], 'locked');
+  return release;
+}
+
+test('closing admission while the employee worker waits never returns a usable guard', { timeout: 15000 }, async t => {
+  const emp = createEmployeeFixture(t), f = await hostFixture(t, { factory: employeeHostFactory(emp.file) });
+  Object.assign(f.record, { assigneeEmployeeId: emp.employee, taskBoundTaskId: 'tsk_close' });
+  const bootstrap = await f.host.beforeDeliver(f.descriptor('bootstrap'));
+  await bootstrap.complete({ accepted: false });
+  const release = await holdEmployeeWriter(t, emp.file);
+  const pending = f.host.beforeDeliver(f.descriptor('closing'));
+  const rejected = assert.rejects(pending, { code: 'workspace_admission_stale' });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  f.closeHost();
+  await release();
+  await rejected;
+  const { DatabaseSync } = require('node:sqlite'), db = new DatabaseSync(emp.file);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM employee_resource_leases').get().n, 0);
+  db.close();
+});
+
+test('a stale employee worker cannot return a guard or release a replacement workspace lease', { timeout: 15000 }, async t => {
+  const emp = createEmployeeFixture(t), f = await hostFixture(t, { factory: employeeHostFactory(emp.file) });
+  Object.assign(f.record, { assigneeEmployeeId: emp.employee, taskBoundTaskId: 'tsk_stale' });
+  const bootstrap = await f.host.beforeDeliver(f.descriptor('bootstrap'));
+  await bootstrap.complete({ accepted: false });
+  const release = await holdEmployeeWriter(t, emp.file);
+  const pending = f.host.beforeDeliver(f.descriptor('stale'));
+  const outcome = pending.then(guard => ({ guard }), error => ({ error }));
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const id = f.host.identify(f.record.id).id, old = f.registry.lease(id);
+  assert.ok(old && old.state === 'reserved');
+  f.store.workspaceTransition({ workspaceId: id, leaseId: old.id, epoch: old.epoch,
+    state: 'released', fields: { reason: 'test-crash-recovery' }, now: Date.now() });
+  const replacement = f.registry.acquire(id, f.record.id, 'replacement');
+  await release();
+  assert.equal((await outcome).error?.code, 'workspace_admission_stale');
+  assert.equal(f.registry.lease(id).id, replacement.id);
+  const { DatabaseSync } = require('node:sqlite'), db = new DatabaseSync(emp.file);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM employee_resource_leases').get().n, 0);
+  db.close();
+  f.registry.release(replacement, { stopped: true });
+});
+
+test('legacy employee lease bridge fails closed on missing data and empty-resource barrier', t => {
+  const emp = createEmployeeFixture(t), { DatabaseSync } = require('node:sqlite');
+  const read = (file, id) => JSON.parse(emp.native.employeeAcquireLocks(file, 'tsk_guarded', 'session', id, 1000));
+  assert.equal(read(path.join(path.dirname(emp.file), 'missing.sqlite'), emp.employee).code, 'employee_store_unavailable');
+  assert.equal(read(emp.file, 'emp_missing').code, 'employee_not_found');
+  const db = new DatabaseSync(emp.file);
+  db.prepare('UPDATE employees SET resource_locks=? WHERE id=?').run('[]', emp.employee);
+  db.prepare('INSERT INTO employee_assignment_barriers(task_id,session_id,token,created_at) VALUES(?,?,?,?)')
+    .run('tsk_guarded', 'session', 'fence-1', 1);
+  db.close();
+  assert.equal(read(emp.file, emp.employee).code, 'employee_assignment_busy');
+});
 test('admission releases the turn lease while fencing and reusing its resident child', { timeout: 10000 }, async t => {
   const f = await hostFixture(t);
   f.record.cli = 'codex-exp';

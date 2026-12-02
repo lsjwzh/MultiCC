@@ -1,10 +1,85 @@
 //! Existing StateStore envelope, legacy arrays and rolling-backup recovery.
 //! Callers run this on an I/O worker and publish memory only after save succeeds.
 use crate::js::{self, JsValue};
+use fs2::FileExt;
 use std::{
-    fs, io,
+    fs::{self, File, OpenOptions},
+    io,
     path::{Path, PathBuf},
 };
+
+// Sessions writes (including directory cascades and journal replay) share the
+// same advisory lock with the employee projection CAS.
+pub(crate) struct SessionsLock(File);
+
+impl Drop for SessionsLock {
+    fn drop(&mut self) {
+        // Closing alone may leave flock held by a child that inherited the open
+        // description during a concurrent fork. Explicit unlock releases it for
+        // all duplicated descriptors before the owner's guard goes away.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+pub(crate) fn sessions_lock(file: &Path) -> Result<SessionsLock, String> {
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|_| "STATE_WRITE_FAILED: state lock directory".to_string())?;
+    }
+    let mut lock_name = file.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(PathBuf::from(lock_name))
+        .map_err(|_| "STATE_WRITE_FAILED: state lock".to_string())?;
+    FileExt::try_lock_exclusive(&lock)
+        .map_err(|_| "STATE_WRITE_CONFLICT: state lock busy".to_string())?;
+    Ok(SessionsLock(lock))
+}
+
+/// Atomically compare the complete persisted sessions snapshot and save its
+/// replacement. Comparing the complete snapshot prevents overwriting other
+/// session updates when this owner has a stale in-memory table.
+pub fn compare_and_save_sessions(
+    file: &Path,
+    before: &JsValue,
+    after_compact: &str,
+) -> Result<(), String> {
+    compare_and_save_sessions_with(file, before, after_compact, |file, compact| {
+        save_compact_with_unlocked(file, "sessions", 1, 3, Some(compact))
+    })
+}
+
+fn compare_and_save_sessions_with(
+    file: &Path,
+    before: &JsValue,
+    after_compact: &str,
+    write: impl FnOnce(&Path, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let _lock = sessions_lock(file)?;
+    let original = read(file).map_err(|e| format!("STATE_READ_FAILED: {}", e.code()))?;
+    let current = original.clone().unwrap_or(JsValue::Array(vec![]));
+    if &current != before {
+        return Err("SESSION_REVISION_CONFLICT".into());
+    }
+    let after = js::json_parse(after_compact)
+        .map_err(|_| "STATE_WRITE_FAILED: invalid session snapshot".to_string())?;
+    if let Err(error) = write(file, after_compact) {
+        // A failure after rename leaves commit/durability uncertain. Do not
+        // turn this into an ordinary pre-write failure or discard a journal.
+        return match read(file) {
+            Ok(value) if value == original => Err(error),
+            Ok(value) if value.as_ref() == Some(&after) => {
+                Err("SESSION_COMMIT_UNCERTAIN_AFTER".into())
+            }
+            _ => Err("SESSION_COMMIT_UNCERTAIN_CONFLICT".into()),
+        };
+    }
+    Ok(())
+}
 
 fn backup(file: &Path, index: usize) -> PathBuf {
     let mut name = file.as_os_str().to_os_string();
@@ -260,6 +335,21 @@ pub fn save_compact_with(
     rotate: usize,
     data: Option<&str>,
 ) -> Result<(), String> {
+    let _lock = if kind == "sessions" {
+        Some(sessions_lock(file)?)
+    } else {
+        None
+    };
+    save_compact_with_unlocked(file, kind, version, rotate, data)
+}
+
+pub(crate) fn save_compact_with_unlocked(
+    file: &Path,
+    kind: &str,
+    version: u32,
+    rotate: usize,
+    data: Option<&str>,
+) -> Result<(), String> {
     let compact = envelope(kind, version, data);
     crate::state_file::write_text_atomic_before_rename(
         file,
@@ -278,6 +368,145 @@ pub fn save_compact_with(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    #[test]
+    fn session_lock_releases_even_if_forked_child_still_has_descriptor() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-session-lock-fork-{}-{unique}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sessions.json");
+        let guard = sessions_lock(&file).unwrap();
+        assert!(
+            sessions_lock(&file).is_err(),
+            "active owner must exclude a second lock"
+        );
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            // Only async-signal-safe syscalls after fork in the child.
+            unsafe {
+                libc::close(pipe[1]);
+                let mut byte = 0u8;
+                libc::read(pipe[0], (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        unsafe {
+            libc::close(pipe[0]);
+        }
+        drop(guard);
+        // The child remains alive and retains its inherited file descriptor.
+        let next = sessions_lock(&file);
+        unsafe {
+            libc::write(pipe[1], b"x".as_ptr().cast(), 1);
+            libc::close(pipe[1]);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        assert!(
+            next.is_ok(),
+            "owner drop must explicitly release an inherited flock"
+        );
+        drop(next);
+        assert!(sessions_lock(&file).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sessions_compare_and_save_rejects_stale_snapshots() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-session-cas-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sessions.json");
+        let old = js::json_parse(r#"[{"id":"one","version":0}]"#).unwrap();
+        let other = js::json_parse(r#"[{"id":"one","version":1},{"id":"two"}]"#).unwrap();
+        save(&file, "sessions", &old).unwrap();
+        save(&file, "sessions", &other).unwrap();
+        assert!(
+            compare_and_save_sessions(&file, &old, r#"[{"id":"one","version":2}]"#)
+                .unwrap_err()
+                .contains("SESSION_REVISION_CONFLICT")
+        );
+        assert_eq!(load_or_recover(&file).unwrap(), Some(other.clone()));
+        compare_and_save_sessions(&file, &other, r#"[{"id":"one","version":2},{"id":"two"}]"#)
+            .unwrap();
+        assert_eq!(
+            load_or_recover(&file).unwrap(),
+            Some(js::json_parse(r#"[{"id":"one","version":2},{"id":"two"}]"#).unwrap())
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sessions_cas_write_failure_distinguishes_before_after_and_other_values() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-session-cas-failure-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sessions.json");
+        let before = js::json_parse(r#"[{"id":"one","version":0}]"#).unwrap();
+        let after = r#"[{"id":"one","version":1}]"#;
+        save(&file, "sessions", &before).unwrap();
+        assert_eq!(
+            compare_and_save_sessions_with(&file, &before, after, |_, _| Err(
+                "injected_before_rename".into()
+            ))
+            .unwrap_err(),
+            "injected_before_rename"
+        );
+        assert_eq!(read(&file).unwrap(), Some(before.clone()));
+        assert_eq!(
+            compare_and_save_sessions_with(&file, &before, after, |file, payload| {
+                save_compact_with_unlocked(file, "sessions", 1, 3, Some(payload))?;
+                Err("injected_post_rename".into())
+            })
+            .unwrap_err(),
+            "SESSION_COMMIT_UNCERTAIN_AFTER"
+        );
+        assert_eq!(read(&file).unwrap(), Some(js::json_parse(after).unwrap()));
+        save(&file, "sessions", &before).unwrap();
+        assert_eq!(
+            compare_and_save_sessions_with(&file, &before, after, |file, _| {
+                save_compact_with_unlocked(
+                    file,
+                    "sessions",
+                    1,
+                    3,
+                    Some(r#"[{"id":"different"}]"#),
+                )?;
+                Err("injected_other_value".into())
+            })
+            .unwrap_err(),
+            "SESSION_COMMIT_UNCERTAIN_CONFLICT"
+        );
+        assert_eq!(
+            read(&file).unwrap(),
+            Some(js::json_parse(r#"[{"id":"different"}]"#).unwrap())
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn rotation_keeps_primary_readable_and_preserves_backup_order() {

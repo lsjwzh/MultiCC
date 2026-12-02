@@ -365,6 +365,8 @@ pub fn task_board_runtime_create(
         p,
         &[
             c"registerShellTask",
+            c"compareAndSetEmployeeAssignment",
+            c"getEmployeeAssignmentTask",
             c"onMessagePersisted",
             c"onQueueEvent",
             c"reconcileRunState",

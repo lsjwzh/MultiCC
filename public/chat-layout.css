@@ -17,3 +17,27 @@
 .air main #history { width:100%; margin-inline:0; padding-inline:max(12px,calc((100% - var(--chat-content-max-width)) / 2)); }
 .air main #history article, .air main #history .conversation-message { max-width:100%; }
 .air main #composer, .air main #question { box-sizing:border-box; width:100%; max-width:var(--chat-content-max-width); margin-inline:auto; }
+.msg-employee-memory {
+  display: block;
+  margin-top: .5rem;
+  font-size: .75rem;
+}
+.employee-memory-dialog {
+  width: min(32rem, calc(100vw - 2rem));
+  border: 1px solid var(--chat-border, #a3b8b2);
+  border-radius: .75rem;
+  background: var(--chat-surface, Canvas);
+  color: var(--chat-text, CanvasText);
+}
+.employee-memory-dialog textarea {
+  box-sizing: border-box;
+  width: 100%;
+  font: inherit;
+  resize: vertical;
+}
+.employee-memory-dialog form > div {
+  display: flex;
+  justify-content: flex-end;
+  gap: .5rem;
+  margin-top: .5rem;
+}

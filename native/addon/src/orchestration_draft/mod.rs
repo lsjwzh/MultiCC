@@ -186,6 +186,11 @@ fn claim_select<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     }
     Ok(result)
 }
+fn protected_lease_ids<'a>(p: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
+    active(p)?;
+    let reader = p.get(c"native")?.optional(c"protectedLeaseIds")?;
+    if callable(reader)? { reader.call_plain(&[]) } else { array(p) }
+}
 fn revoke<'a>(p: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
     p.set(c"active", flag(p, false)?)?;
     for col in COLLECTIONS {
@@ -215,6 +220,7 @@ fn create<'a>(ports: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         p,
         &[
             ("claimSelect", 1, 1, claim_select),
+            ("protectedLeaseIds", 0, 0, protected_lease_ids),
             ("select", 1, 2, select),
             ("count", 1, 2, count),
         ],

@@ -119,6 +119,48 @@ test('the memory half is served through the host port the front door calls', asy
   }
 });
 
+test('host denies general writes and deletes in employee scope including symlink aliases', { skip: process.platform === 'win32' }, async () => {
+  const root = tempStore();
+  try {
+    const employee = write(root, '_employees/emp_a/MEMORY.md', 'safe employee memory');
+    write(root, '_employeesish/regular.md', 'ordinary');
+    fs.symlinkSync(path.join(root, '_employees'), path.join(root, 'employees-alias'));
+    fs.symlinkSync(path.join(root, '_employees', 'emp_a'), path.join(root, 'employee-alias'));
+    const { runtime } = createHarness(root);
+    const host = createDocsMemoryHost({ memory: runtime, logger: { error() {} } });
+    for (const rel of ['_employees/emp_a/MEMORY.md', 'employees-alias/emp_a/MEMORY.md', 'employee-alias/MEMORY.md', 'employee-alias/new.md']) {
+      assert.equal((await host.handle({ op: 'memory-resolve', rel })).employeeScope, true, rel);
+      for (const op of ['memory-write', 'memory-delete']) {
+        const result = await host.handle({ op, rel, content: 'unsafe' });
+        assert.equal(result.code, 'employee_memory_protected', `${op} ${rel}`);
+      }
+    }
+    assert.equal(fs.readFileSync(employee, 'utf8'), 'safe employee memory');
+    assert.equal((await host.handle({ op: 'memory-read', rel: '_employees/emp_a/MEMORY.md' })).content, 'safe employee memory');
+    const rel = '_employeesish/regular.md';
+    assert.equal((await host.handle({ op: 'memory-write', rel, content: 'changed' })).valid, true);
+    assert.equal(fs.readFileSync(path.join(root, rel), 'utf8'), 'changed');
+    assert.equal((await host.handle({ op: 'memory-delete', rel })).valid, true);
+    assert.equal(fs.existsSync(path.join(root, rel)), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('host protects the canonical target of a symlinked employee root', { skip: process.platform === 'win32' }, async () => {
+  const root = tempStore();
+  try {
+    const target = write(root, 'real-employees/emp_a/MEMORY.md', 'safe employee memory');
+    fs.symlinkSync(path.join(root, 'real-employees'), path.join(root, '_employees'));
+    const { runtime } = createHarness(root);
+    const host = createDocsMemoryHost({ memory: runtime, logger: { error() {} } });
+    for (const rel of ['_employees/emp_a/MEMORY.md', 'real-employees/emp_a/MEMORY.md']) {
+      for (const op of ['memory-write', 'memory-delete']) {
+        assert.equal((await host.handle({ op, rel, content: 'unsafe' })).code, 'employee_memory_protected');
+      }
+    }
+    assert.equal(fs.readFileSync(target, 'utf8'), 'safe employee memory');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('memory graph preserves wikilinks, resolution priority, missing nodes, and metadata', async () => {
   const root = tempStore();
   try {

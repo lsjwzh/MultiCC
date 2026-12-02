@@ -204,31 +204,28 @@ fn propose_write<'a>(f: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
             return Err(fail(s, "task_shell_task_limit")?);
         }
         if !get(s, "task", id)?.truthy()? {
-            set(
+            let task = fields(
                 s,
-                "task",
-                id,
-                fields(
-                    s,
-                    &[
-                        ("id", id),
-                        ("dirId", src.get(c"dirId")?),
-                        (
-                            "sessionId",
-                            call(text(s, "task-")?, c"concat", &[slice(id, 4., None)?])?,
-                        ),
-                        ("ownerShellId", or!(shell.optional(c"id")?, null(s)?)?),
-                        ("title", suggestion.get(c"title")?),
-                        ("taskFirst", flag(s, true)?),
-                        ("separatedFromTaskId", src.get(c"id")?),
-                        ("embedded", flag(s, true)?),
-                        ("ready", flag(s, false)?),
-                        ("snapshotIds", array(s)?),
-                        ("createdAt", clock(s)?),
-                        ("runtime", runtime(s, src, f.get(c"record")?)?),
-                    ],
-                )?,
+                &[
+                    ("id", id),
+                    ("dirId", src.get(c"dirId")?),
+                    (
+                        "sessionId",
+                        call(text(s, "task-")?, c"concat", &[slice(id, 4., None)?])?,
+                    ),
+                    ("ownerShellId", or!(shell.optional(c"id")?, null(s)?)?),
+                    ("title", suggestion.get(c"title")?),
+                    ("taskFirst", flag(s, true)?),
+                    ("separatedFromTaskId", src.get(c"id")?),
+                    ("embedded", flag(s, true)?),
+                    ("ready", flag(s, false)?),
+                    ("snapshotIds", array(s)?),
+                    ("createdAt", clock(s)?),
+                    ("runtime", runtime(s, src, f.get(c"record")?)?),
+                ],
             )?;
+            inherit_employee(task, src)?;
+            set(s, "task", id, task)?;
         }
         if shell.truthy()? {
             set(
@@ -705,6 +702,7 @@ fn barrier_write<'a>(f: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                     ("runtime", runtime(s, src, record)?),
                 ],
             )?;
+            inherit_employee(task, src)?;
             set(s, "task", task.get(c"id")?, task)?;
             optional(
                 d(s)?.get(c"roles")?,

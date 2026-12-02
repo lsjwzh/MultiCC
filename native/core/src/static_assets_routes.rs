@@ -32,8 +32,9 @@ use crate::http_send::Header;
 use crate::static_web::{self, decode_uri_component};
 
 /// The allowlist `allowed.has(requested)` is checked against.
-pub const ALLOWED_VIEWS: [&str; 17] = [
+pub const ALLOWED_VIEWS: [&str; 18] = [
     "overview",
+    "employees",
     "schedules",
     "docs",
     "memory",

@@ -459,7 +459,8 @@ async fn answer(
             // page projection validates or reads. Unknown keys never reached
             // the reader, so they are not forwarded.
             for key in [
-                "status", "sort", "dirId", "query", "dayStart", "limit", "page", "visits", "ids",
+                "status", "sort", "dirId", "query", "assignee", "dayStart", "limit", "page",
+                "visits", "ids",
             ] {
                 push_optional(&mut fields, key, q_value(ctx, key));
             }

@@ -524,6 +524,7 @@ const chatHistoryView = window.MultiCCChatHistoryView.createHistoryView({
   // Quoting reads history, it does not write it — so it stays available in the
   // archive view too, where a message may be the only copy left.
   attachQuoteButton,
+  attachEmployeeMemory: node => window.MultiCCChatEmployeeMemory?.attach(node),
   warn: (...args) => console.warn(...args), translate: tt,
 });
 const detachIndexedTask = window.MultiCCTaskIndex?.createDetachAction({
@@ -1684,9 +1685,11 @@ function modelDisplayName(model, providerId) {
 
 async function loadSessionModel() {
   if (!_sessionName) return;
+  const modelSessionId = _sessionName;
   let info;
-  try { info = await window.MultiCCChatAiConfig.loadSession(_sessionName); }
+  try { info = await window.MultiCCChatAiConfig.loadSession(modelSessionId); }
   catch (e) { dbg('model', `loadSessionModel fetch failed: ${e && e.message ? e.message : e}`); return; }
+  if (_sessionName !== modelSessionId) return;
   // The old single catch (_) {} wrapped everything below: one throwing UI
   // update silently skipped the rest, leaving the pills stale with no hint
   // why. UI updates are isolated individually; assignments cannot throw.
@@ -1698,6 +1701,12 @@ async function loadSessionModel() {
   _sessionRole = info.rolePrompt || '';
   safe('role-btn', updateRoleBtn);
   _sessionMemory = memoryToText(info.memory);
+  const memorySessionId = modelSessionId;
+  window.MultiCCChatEmployeeMemory?.sync(!SHARE_MODE && !HISTORY_ARCHIVE && !isReadOnly() && info.assigneeEmployeeId, {
+    sessionId: memorySessionId, messagesEl, translate: tt, save: content => chatApi.json(withToken(`/api/sessions/${encodeURIComponent(memorySessionId)}/memory/action`),
+      { method: 'POST', json: { action: 'add', scope: 'employee', content } }),
+    notify: addSystemMsg,
+  });
   safe('memory-btn', updateMemoryBtn);
   safe('hook-btn', () => window.MultiCCChatHooks?.refresh(_sessionName));
   safe('agy-account', () => window.MultiCCChatRateLimit?.setAgyAccountId?.(info.cliAccounts?.agy || ''));

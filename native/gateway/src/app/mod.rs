@@ -32,6 +32,7 @@ pub mod directory_list;
 mod directory_routes;
 pub mod docs_memory_routes;
 pub mod download;
+pub mod employees;
 pub mod event_routes;
 pub mod express;
 pub mod external_workspaces;
@@ -228,6 +229,7 @@ pub enum Route {
     Artifacts,
     ServerCore(server_core::Route),
     Plugins(plugins::Route),
+    Employees(employees::Route),
     FilesGet,
     FilesOptions,
     Upload,
@@ -618,6 +620,9 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
     // (path-to-regexp), so `/plugins/x` stays unclaimed.
     if let Some(route) = plugins::claim(method, path) {
         return Some(Route::Plugins(route));
+    }
+    if let Some(route) = employees::claim(method, path) {
+        return Some(Route::Employees(route));
     }
     let rest = path.strip_prefix("/api/")?;
     let rest = rest.strip_suffix('/').unwrap_or(rest).to_ascii_lowercase();
@@ -1331,6 +1336,7 @@ pub async fn handle(
             return resident_channels::list(&app, &ctx).await
         }
         Route::Plugins(route) => return plugins::handle(route, &ctx, &body, &peer, host).await,
+        Route::Employees(route) => return employees::handle(&app, route, &ctx, &body, host).await,
         Route::AutoOptions => return auto_options(&ctx, host).await,
         Route::ModelCatalogOptions(_)
         | Route::ProviderModelsOptions

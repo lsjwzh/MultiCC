@@ -72,6 +72,7 @@ fn proxy(st: RunnerContext<'_>) -> Result<()> {
                 ),
                 ("logicalSessionId", st.session),
                 ("nativeSessionId", rec.get(c"cliSessionId")?),
+                ("employeeSkillPolicy", st.codex_employee_skill_policy()?),
                 (
                     "allowMissingNativeSession",
                     flag(
