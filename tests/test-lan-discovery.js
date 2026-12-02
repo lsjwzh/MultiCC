@@ -203,7 +203,17 @@ test('server composition publishes after listen and shuts discovery down with th
   assert.match(serverSource, /const onListening = getNative\(\)\.hostServerListening/);
   assert.match(startupSource, /c"listen",[\s\S]{0,100}on_listening/);
   assert.match(startupSource, /owner_call\(p, c"lanDiscovery", c"reconcile", &\[\]\)/);
-  assert.match(serverSource, /authSecurity\.setAccessToken\(token\);\s+void lanDiscovery\.reconcile\(\);/);
+  assert.match(serverSource, /hostAccessTokenUpdater\(\{ env: process\.env, authSecurity, lanDiscovery \}\)/);
+  const { hostAccessTokenUpdater } = require('../src/native/binding').getNative();
+  const env = {};
+  const changes = [];
+  const update = hostAccessTokenUpdater({
+    env,
+    authSecurity: { setAccessToken(token) { changes.push(['auth', env.ACCESS_TOKEN, token]); } },
+    lanDiscovery: { reconcile() { changes.push(['discovery', env.ACCESS_TOKEN]); } },
+  });
+  update('new-token');
+  assert.deepEqual(changes, [['auth', 'new-token', 'new-token'], ['discovery', 'new-token']]);
   assert.match(serverSource, /\n\s+lanDiscovery,\s*\n/);
   assert.match(lifecycleSource, /stop_best_effort\(s, c"lanDiscovery"\)/);
 });
