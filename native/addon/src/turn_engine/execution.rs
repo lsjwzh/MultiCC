@@ -174,7 +174,8 @@ fn begin_with_employee_policy<'a>(p: L<'a>, c: L<'a>) -> Result<L<'a>> {
     if !id.truthy()? {
         return begin_invocation(p, c);
     }
-    c.get(c"preparation")?.set(c"failure", text(c, "employee-skill-policy-unavailable")?)?;
+    c.get(c"preparation")?
+        .set(c"failure", text(c, "employee-skill-policy-unavailable")?)?;
     let pending = p.get(c"employeeSkillPolicy")?.call_plain(&[id])?;
     c.set(c"awaitingEmployeePolicy", flag(c, true)?)?;
     c.set(c"policyEmployeeId", id)?;
@@ -209,11 +210,14 @@ fn next<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
             || !record.get(c"cli")?.equals(c.get(c"policyCli")?)?
             || !policy.optional(c"employeeId")?.equals(id)?
         {
-            return Err(napi::Error::from_reason("employee assignment changed while preparing skill policy"));
+            return Err(napi::Error::from_reason(
+                "employee assignment changed while preparing skill policy",
+            ));
         }
         c.set(c"awaitingEmployeePolicy", flag(c, false)?)?;
         c.get(c"turn")?.set(c"employeeSkillPolicy", policy)?;
-        c.get(c"preparation")?.set(c"failure", text(c, "preparation-failed")?)?;
+        c.get(c"preparation")?
+            .set(c"failure", text(c, "preparation-failed")?)?;
         return begin_invocation(p, c);
     }
     if c.get(c"awaitingQuota")?.is_true()? {

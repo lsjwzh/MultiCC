@@ -12,14 +12,20 @@ const MAX_SEGMENT_KEY_BYTES: usize = 256;
 // Validate before persistence without putting untrusted input into error messages.
 pub(super) fn valid_task_id(value: &str) -> bool {
     value.len() <= MAX_TASK_ID_BYTES
-        && value.strip_prefix("tsk_").is_some_and(|suffix| !suffix.is_empty())
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+        && value
+            .strip_prefix("tsk_")
+            .is_some_and(|suffix| !suffix.is_empty())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
 }
 
 fn valid_segment_key(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_SEGMENT_KEY_BYTES
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-.:@".contains(&byte))
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:@".contains(&byte))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,7 +76,9 @@ impl EmployeeStore {
         content: &str,
     ) -> Result<EmployeeMemorySuggestion, EmployeeError> {
         if !is_valid_employee_id(employee_id) || self.get(employee_id)?.is_none() {
-            return Err(EmployeeError::NotFound(format!("找不到虚拟员工：{employee_id}")));
+            return Err(EmployeeError::NotFound(format!(
+                "找不到虚拟员工：{employee_id}"
+            )));
         }
         let task_trimmed = task_id.trim();
         let seg_trimmed = segment_key.trim();
@@ -110,7 +118,8 @@ impl EmployeeStore {
 
         let id = format!("ems_{}", random_hex_16());
         let now = now_ms();
-        let inserted = self.conn
+        let inserted = self
+            .conn
             .execute(
                 "INSERT INTO employee_memory_suggestions(
                     id, employee_id, task_id, segment_key, content, status, created_at, resolved_at
@@ -209,16 +218,18 @@ impl EmployeeStore {
         accept: bool,
         edited_content: Option<&str>,
     ) -> Result<EmployeeMemorySuggestion, EmployeeError> {
-        let Some(mut cur) = self.get_suggestion(employee_id, suggestion_id)?
-        else {
+        let Some(mut cur) = self.get_suggestion(employee_id, suggestion_id)? else {
             return Err(EmployeeError::NotFound(format!(
                 "找不到经验建议：{suggestion_id}"
             )));
         };
 
         let next_content = Self::validate_suggestion_content(
-            edited_content.filter(|s| !s.trim().is_empty()).unwrap_or(&cur.content),
-        )?.to_string();
+            edited_content
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&cur.content),
+        )?
+        .to_string();
         let next_status = if accept { "accepted" } else { "dismissed" };
         if cur.status != "pending" {
             return if cur.status == next_status && cur.content == next_content {
@@ -228,7 +239,8 @@ impl EmployeeStore {
             };
         }
         let now = now_ms();
-        let changed = self.conn
+        let changed = self
+            .conn
             .execute(
                 "UPDATE employee_memory_suggestions
                  SET content = ?3, status = ?4, resolved_at = ?5
@@ -272,9 +284,17 @@ mod identifier_tests {
         let content = "交付前检查验收清单";
         let task = "tsk_event_1";
         let key = "tsk_event_1@123:0";
-        let created = store.create_suggestion(&employee.id, task, key, content).unwrap();
+        let created = store
+            .create_suggestion(&employee.id, task, key, content)
+            .unwrap();
         assert_eq!((&*created.task_id, &*created.segment_key), (task, key));
-        assert_eq!(store.create_suggestion(&employee.id, task, key, content).unwrap().id, created.id);
+        assert_eq!(
+            store
+                .create_suggestion(&employee.id, task, key, content)
+                .unwrap()
+                .id,
+            created.id
+        );
 
         let too_long_task = format!("tsk_{}", "a".repeat(MAX_TASK_ID_BYTES - 3));
         let too_long_segment = "s".repeat(MAX_SEGMENT_KEY_BYTES + 1);
@@ -298,7 +318,9 @@ mod identifier_tests {
         assert_eq!(store.list_suggestions(&employee.id, None).unwrap().len(), 1);
         let max_task = format!("tsk_{}", "a".repeat(MAX_TASK_ID_BYTES - 4));
         let max_segment = "s".repeat(MAX_SEGMENT_KEY_BYTES);
-        let at_limit = store.create_suggestion(&employee.id, &max_task, &max_segment, content).unwrap();
+        let at_limit = store
+            .create_suggestion(&employee.id, &max_task, &max_segment, content)
+            .unwrap();
         assert_eq!(at_limit.task_id, max_task);
         assert_eq!(at_limit.segment_key, max_segment);
     }

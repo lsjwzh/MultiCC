@@ -17,6 +17,8 @@ const SWEEP_INTERVAL_MS: f64 = 60. * 60. * 1000.;
 // independent sessions can still run concurrently on their worker threads.
 static JOURNAL_FILES: RwLock<()> = RwLock::new(());
 
+// `provider_attempt_proxy_failure_observed` is an error audit record, not telemetry:
+// tests/test-cli-completion.js requires it to reach disk for recovered turns.
 fn noisy_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -28,7 +30,6 @@ fn noisy_kind(kind: &str) -> bool {
             | "proxy_part_delta_dropped"
             | "provider_attempt_late_ignored"
             | "progress_heartbeat"
-            | "provider_attempt_proxy_failure_observed"
             | "role_token_stats"
             | "provider_token_stats"
             | "provider_route_event"

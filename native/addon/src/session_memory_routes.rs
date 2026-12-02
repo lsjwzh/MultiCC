@@ -360,7 +360,9 @@ fn curate<'a>(deps: L<'a>, folder: L<'a>, record: L<'a>, req: L<'a>, res: L<'a>)
         } else {
             null(res)?
         };
-        if !id.truthy()? || (explicit.truthy()? && explicit.coerce_string()? != id.coerce_string()?) {
+        if !id.truthy()?
+            || (explicit.truthy()? && explicit.coerce_string()? != id.coerce_string()?)
+        {
             return error(
                 res,
                 400,

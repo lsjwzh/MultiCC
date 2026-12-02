@@ -263,7 +263,11 @@ impl TaskStore {
     }
 
     /// 仅改派恢复路径可提供已验证的 session 栅栏令牌。
-    pub(super) fn workspace_acquire_inner(&mut self, input: &Value, recovery_token: Option<&str>) -> Result<Value> {
+    pub(super) fn workspace_acquire_inner(
+        &mut self,
+        input: &Value,
+        recovery_token: Option<&str>,
+    ) -> Result<Value> {
         let workspace = text(&input["workspaceId"]);
         let session = text(&input["sessionId"]);
         let request = text(&input["requestId"]);

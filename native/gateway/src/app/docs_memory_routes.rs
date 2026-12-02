@@ -36,9 +36,10 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Response};
 use multicc_core::docs_memory_routes::{
-    artifact_id_from_url, graph_envelope, iso_time, memory_employee_scope, memory_file_dto, memory_path_valid,
-    memory_write_dto, normalize_dir, sanitize_incoming, task_id_for, tree_with_duration,
-    validate_entry, view, MemoryPathFacts, ResolvedUrl, ViewFacts, MEM_GRAPH_MAX_NODES,
+    artifact_id_from_url, graph_envelope, iso_time, memory_employee_scope, memory_file_dto,
+    memory_path_valid, memory_write_dto, normalize_dir, sanitize_incoming, task_id_for,
+    tree_with_duration, validate_entry, view, MemoryPathFacts, ResolvedUrl, ViewFacts,
+    MEM_GRAPH_MAX_NODES,
 };
 use multicc_core::http_gate::{error_dto, query_value};
 use multicc_core::js::serde::{js_string, truthy};
@@ -946,10 +947,15 @@ fn invalid_rel(ctx: &RequestCtx) -> Response<Body> {
 }
 
 fn employee_memory_protected(ctx: &RequestCtx) -> Response<Body> {
-    express::json(ctx, 403, &json!({
-        "code": "employee_memory_protected",
-        "error": "请使用员工专用记忆接口修改员工记忆"
-    }), &[])
+    express::json(
+        ctx,
+        403,
+        &json!({
+            "code": "employee_memory_protected",
+            "error": "请使用员工专用记忆接口修改员工记忆"
+        }),
+        &[],
+    )
 }
 
 async fn memory_file_get(ctx: &RequestCtx, host: u16) -> Response<Body> {

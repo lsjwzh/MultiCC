@@ -229,7 +229,13 @@ fn resource_leases_are_atomic_and_respect_waiting_ttl() {
     // 超过 20 分钟 TTL 后，任务 2 可自动接管 B
     let after_ttl = 3_000 + 20 * 60_000 + 1;
     let r3 = store
-        .acquire_locks("tsk_2", "sess_2", &emp.id, &[lock_b.clone()], after_ttl)
+        .acquire_locks(
+            "tsk_2",
+            "sess_2",
+            &emp.id,
+            std::slice::from_ref(&lock_b),
+            after_ttl,
+        )
         .unwrap();
     assert!(matches!(r3, AcquireOutcome::Acquired(ref list) if list[0].task_id == "tsk_2"));
 
@@ -263,7 +269,13 @@ fn assignment_barrier_blocks_waiting_device_leases_and_persists_until_recovered(
         ttl_minutes: 1,
     };
     first
-        .acquire_locks("tsk_1", "task-1", &employee.id, &[spec.clone()], 1000)
+        .acquire_locks(
+            "tsk_1",
+            "task-1",
+            &employee.id,
+            std::slice::from_ref(&spec),
+            1000,
+        )
         .unwrap();
     first.release_locks_for_task("tsk_1", true, 1100).unwrap();
     assert!(matches!(
@@ -282,7 +294,13 @@ fn assignment_barrier_blocks_waiting_device_leases_and_persists_until_recovered(
     let mut reopened = EmployeeStore::open(&path).unwrap();
     assert_eq!(reopened.assignment_barriers().unwrap(), vec![barrier]);
     assert!(matches!(
-        reopened.acquire_locks("tsk_1", "task-1", &employee.id, &[spec.clone()], 61_102),
+        reopened.acquire_locks(
+            "tsk_1",
+            "task-1",
+            &employee.id,
+            std::slice::from_ref(&spec),
+            61_102
+        ),
         Err(EmployeeError::AssignmentBusy)
     ));
     assert!(matches!(
@@ -398,7 +416,14 @@ fn stale_turn_cannot_release_or_renew_a_newer_employee_lease() {
         ttl_minutes: 30,
     };
     store
-        .acquire_locks_owned("tsk_1", "task-1", &emp.id, "lease-1", &[lock.clone()], 1000)
+        .acquire_locks_owned(
+            "tsk_1",
+            "task-1",
+            &emp.id,
+            "lease-1",
+            std::slice::from_ref(&lock),
+            1000,
+        )
         .unwrap();
     store
         .acquire_locks_owned("tsk_1", "task-1", &emp.id, "lease-2", &[lock], 2000)
@@ -443,7 +468,7 @@ fn same_task_in_another_session_cannot_take_an_active_device_lease() {
             "session-a",
             &employee.id,
             "owner-a",
-            &[lock.clone()],
+            std::slice::from_ref(&lock),
             1000,
         )
         .unwrap();
@@ -491,7 +516,7 @@ fn legacy_leases_survive_upgrade_and_old_open_connections_cannot_write() {
                 "tsk_old",
                 "session-old",
                 &employee.id,
-                &[lock.clone()],
+                std::slice::from_ref(&lock),
                 1000,
             )
             .unwrap();

@@ -1672,9 +1672,12 @@ fn create_chat_turn_engine<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 ("evaluateSpawnGuard", chat_api.get(c"evaluateSpawnGuard")?),
                 ("runChatTurnStreaming", run_streaming_fn),
                 ("spawnProcessTurn", spawn_process_fn),
-                ("employeeSkillPolicy", function(p, "employeeSkillPolicy", 1, 1, |p, a| {
-                    call(binding(p)?.get(c"employeeStore")?, c"skillPolicy", &[a[0]])
-                })?),
+                (
+                    "employeeSkillPolicy",
+                    function(p, "employeeSkillPolicy", 1, 1, |p, a| {
+                        call(binding(p)?.get(c"employeeStore")?, c"skillPolicy", &[a[0]])
+                    })?,
+                ),
             ],
         )?],
     )?;

@@ -189,7 +189,11 @@ fn claim_select<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
 fn protected_lease_ids<'a>(p: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
     active(p)?;
     let reader = p.get(c"native")?.optional(c"protectedLeaseIds")?;
-    if callable(reader)? { reader.call_plain(&[]) } else { array(p) }
+    if callable(reader)? {
+        reader.call_plain(&[])
+    } else {
+        array(p)
+    }
 }
 fn revoke<'a>(p: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
     p.set(c"active", flag(p, false)?)?;

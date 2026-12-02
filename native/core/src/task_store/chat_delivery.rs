@@ -275,7 +275,12 @@ impl TaskStore {
         let session = text(&execution["sessionId"]);
         let binding = self.get("workspace:binding", session)?;
         if !self.get("task-employee:session-fence", session)?.is_null()
-            || !self.get("task-employee:workspace-fence", text(&binding["workspaceId"]))?.is_null()
+            || !self
+                .get(
+                    "task-employee:workspace-fence",
+                    text(&binding["workspaceId"]),
+                )?
+                .is_null()
         {
             return Err(conflict("employee_assignment_pending"));
         }

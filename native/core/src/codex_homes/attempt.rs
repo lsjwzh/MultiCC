@@ -307,7 +307,16 @@ pub fn create(
     config_required: bool,
     copy_auth: bool,
 ) -> Result<Lease> {
-    create_with_skill_filter(root, source, session, provider, sessions, config_required, copy_auth, None)
+    create_with_skill_filter(
+        root,
+        source,
+        session,
+        provider,
+        sessions,
+        config_required,
+        copy_auth,
+        None,
+    )
 }
 
 /// `allowed_skills` 只影响本次尝试 HOME 内的技能发现目录，不是文件系统权限沙箱。
@@ -417,10 +426,17 @@ pub fn create_with_skill_filter(
             let destination = lease.home.join("skills");
             private_dir(&destination)?;
             for name in allowed {
-                if name.is_empty() || name.len() > 120 || name == "."
-                    || name.contains('/') || name.contains('\\') || name.contains("..")
+                if name.is_empty()
+                    || name.len() > 120
+                    || name == "."
+                    || name.contains('/')
+                    || name.contains('\\')
+                    || name.contains("..")
                 {
-                    return Err(Error::new("CODEX_ATTEMPT_SKILL_INVALID", "invalid skill name"));
+                    return Err(Error::new(
+                        "CODEX_ATTEMPT_SKILL_INVALID",
+                        "invalid skill name",
+                    ));
                 }
                 let src = source_skills.join(name);
                 let dst = destination.join(name);
@@ -455,7 +471,11 @@ mod skill_view_tests {
 
     #[test]
     fn filtered_attempt_keeps_only_allowed_skills_and_never_mutates_source() {
-        let base = std::env::temp_dir().join(format!("multicc-attempt-skills-{}-{}", std::process::id(), random_hex::<8>().unwrap()));
+        let base = std::env::temp_dir().join(format!(
+            "multicc-attempt-skills-{}-{}",
+            std::process::id(),
+            random_hex::<8>().unwrap()
+        ));
         let source = base.join("source");
         let root = base.join("attempts");
         let sessions = base.join("sessions");
@@ -463,21 +483,68 @@ mod skill_view_tests {
         fs::create_dir_all(source.join("skills/other")).unwrap();
         fs::write(source.join("skills/allowed/SKILL.md"), "allowed").unwrap();
         fs::write(source.join("skills/other/SKILL.md"), "other").unwrap();
-        let allowed = vec!["allowed".to_string(), "missing".to_string(), "allowed".to_string()];
-        let mut lease = create_with_skill_filter(&root, &source, "session", "provider", sessions.clone(), false, false, Some(&allowed)).unwrap();
-        assert_eq!(fs::read_to_string(lease.home.join("skills/allowed/SKILL.md")).unwrap(), "allowed");
+        let allowed = vec![
+            "allowed".to_string(),
+            "missing".to_string(),
+            "allowed".to_string(),
+        ];
+        let mut lease = create_with_skill_filter(
+            &root,
+            &source,
+            "session",
+            "provider",
+            sessions.clone(),
+            false,
+            false,
+            Some(&allowed),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(lease.home.join("skills/allowed/SKILL.md")).unwrap(),
+            "allowed"
+        );
         assert!(!lease.home.join("skills/other").exists());
         assert!(!lease.home.join("skills/missing").exists());
         lease.release().unwrap();
         assert!(source.join("skills/other/SKILL.md").exists());
-        let mut empty = create_with_skill_filter(&root, &source, "session", "provider", sessions.clone(), false, false, Some(&[])).unwrap();
+        let mut empty = create_with_skill_filter(
+            &root,
+            &source,
+            "session",
+            "provider",
+            sessions.clone(),
+            false,
+            false,
+            Some(&[]),
+        )
+        .unwrap();
         assert_eq!(fs::read_dir(empty.home.join("skills")).unwrap().count(), 0);
         empty.release().unwrap();
-        let mut original = create(&root, &source, "session", "provider", sessions.clone(), false, false).unwrap();
+        let mut original = create(
+            &root,
+            &source,
+            "session",
+            "provider",
+            sessions.clone(),
+            false,
+            false,
+        )
+        .unwrap();
         assert!(original.home.join("skills/other/SKILL.md").exists());
         original.release().unwrap();
         let invalid = vec!["../other".to_string()];
-        let err = create_with_skill_filter(&root, &source, "session", "provider", sessions, false, false, Some(&invalid)).err().unwrap();
+        let err = create_with_skill_filter(
+            &root,
+            &source,
+            "session",
+            "provider",
+            sessions,
+            false,
+            false,
+            Some(&invalid),
+        )
+        .err()
+        .unwrap();
         assert_eq!(err.code, "CODEX_ATTEMPT_SKILL_INVALID");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         fs::remove_dir_all(base).unwrap();

@@ -104,6 +104,7 @@ fn sanitize(
 
 impl EmployeeStore {
     /// Enqueue one immutable employee/task/segment identity. Retries with different content fail.
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_distill_segment(
         &mut self,
         employee: &str,

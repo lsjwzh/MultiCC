@@ -38,7 +38,9 @@ impl<'a> RunnerContext<'a> {
         }
         let policy = self.turn.optional(c"employeeSkillPolicy")?;
         if !policy.truthy()? || !policy.optional(c"employeeId")?.equals(id)? {
-            return Err(napi::Error::from_reason("employee skill policy is stale or unavailable"));
+            return Err(napi::Error::from_reason(
+                "employee skill policy is stale or unavailable",
+            ));
         }
         Ok(policy)
     }

@@ -154,8 +154,11 @@ pub(super) fn protected_ids(db: &Connection) -> Result<serde_json::Value> {
         return Ok(json!([]));
     }
     let mut stmt = db.prepare("SELECT entry_id FROM orchestration_handoff_fences WHERE state!='cancelled' ORDER BY entry_id").map_err(err)?;
-    let ids = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(err)?
-        .collect::<std::result::Result<Vec<_>, _>>().map_err(err)?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(err)?;
     Ok(json!(ids))
 }
 

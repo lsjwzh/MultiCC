@@ -495,7 +495,13 @@ fn complete<'a>(c: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
 }
 fn complete_released<'a>(c: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
     let p = c.get(c"p")?;
-    release_prelaunch(p, c.get(c"id")?, c.get(c"workspace")?, c.get(c"lease")?, text(c, "prelaunch_rejected")?)?;
+    release_prelaunch(
+        p,
+        c.get(c"id")?,
+        c.get(c"workspace")?,
+        c.get(c"lease")?,
+        text(c, "prelaunch_rejected")?,
+    )?;
     if active(p, c.get(c"id")?)?.equals(c.get(c"permit")?)? {
         delete(p.get(c"active")?, c.get(c"id")?)?;
     }

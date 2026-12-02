@@ -1203,7 +1203,10 @@ fn memory_file_mutations_reject_employee_scope_and_recheck_at_host() {
             "exists": true, "parentExists": true, "name": "MEMORY.md", "employeeScope": employee_scope,
         }}));
         gateway.truncate_calls();
-        let put = gateway.put("/api/memory/file", Some(&json!({"rel":rel, "content":"x"}).to_string()));
+        let put = gateway.put(
+            "/api/memory/file",
+            Some(&json!({"rel":rel, "content":"x"}).to_string()),
+        );
         assert_eq!(put.status, 403, "{}", put.text());
         assert_eq!(put.json()["code"], "employee_memory_protected");
         assert_eq!(gateway.ops_called(), vec!["memory-resolve"]);
@@ -1221,9 +1224,15 @@ fn memory_file_mutations_reject_employee_scope_and_recheck_at_host() {
         "memory-write": {"valid":true, "employeeScope":true, "code":"employee_memory_protected"},
         "memory-delete": {"valid":true, "employeeScope":true, "code":"employee_memory_protected"}
     }));
-    let put = gateway.put("/api/memory/file", Some(&json!({"rel":"alias/a.md", "content":"x"}).to_string()));
+    let put = gateway.put(
+        "/api/memory/file",
+        Some(&json!({"rel":"alias/a.md", "content":"x"}).to_string()),
+    );
     assert_eq!(put.status, 403);
-    let delete = gateway.delete("/api/memory/file", Some(&json!({"rel":"alias/a.md"}).to_string()));
+    let delete = gateway.delete(
+        "/api/memory/file",
+        Some(&json!({"rel":"alias/a.md"}).to_string()),
+    );
     assert_eq!(delete.status, 403);
 }
 
