@@ -141,7 +141,7 @@ function supervisorHarness(records, factory = createQwenAudioSupervisor) {
     },
     getConfig: () => ({ apiKey: 'dashscope-secret', model: 'qwen-test', voice: 'longanqian' }),
     getBaseUrl: () => 'http://127.0.0.1:3000',
-    acpAgentPath: '/opt/multicc/multicc-acp-agent.mjs',
+    acpAgentPath: '/opt/multicc/src/native/binding.js',
     spawnImpl(command, args, options) {
       const isLegacy = String(options.env.ACP_ARGS || '').includes('--directory-id');
       const child = new FakeChild({ holdExit: isLegacy });

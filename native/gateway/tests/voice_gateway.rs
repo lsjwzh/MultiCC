@@ -313,7 +313,7 @@ impl Drop for Gateway {
 fn launch() -> Value {
     json!({
         "command": "/usr/local/bin/node",
-        "script": "/pkg/src/voice/multicc-acp-agent.mjs",
+        "script": "/pkg/src/native/binding.js",
         "baseUrl": "http://127.0.0.1:3000"
     })
 }
@@ -322,7 +322,7 @@ fn acp(directory: &str) -> Value {
     json!({
         "protocol": "acp-v1-stdio",
         "command": "/usr/local/bin/node",
-        "args": ["/pkg/src/voice/multicc-acp-agent.mjs", "--directory-id", directory],
+        "args": ["/pkg/src/native/binding.js", "--directory-id", directory],
         "env": { "MULTICC_BASE_URL": "http://127.0.0.1:3000" },
         "note": NOTE
     })

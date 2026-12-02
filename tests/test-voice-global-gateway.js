@@ -125,7 +125,7 @@ function supervisorHarness(records) {
     },
     getConfig: () => ({ apiKey: 'dashscope-secret', model: 'qwen-test', voice: 'longanqian' }),
     getBaseUrl: () => 'http://127.0.0.1:3000',
-    acpAgentPath: '/opt/multicc/multicc-acp-agent.mjs',
+    acpAgentPath: '/opt/multicc/src/native/binding.js',
     spawnImpl(command, args, options) {
       spawns.push({ command, args, options });
       return new FakeChild();
@@ -178,7 +178,7 @@ test('two legacy Fleets left enabled still resolve to exactly one unbound child'
   const env = harness.spawns[0].options.env;
   assert.deepEqual(
     JSON.parse(env.ACP_ARGS),
-    ['/opt/multicc/multicc-acp-agent.mjs'],
+    ['/opt/multicc/src/native/binding.js'],
     'the global child must not be pinned to one Fleet at spawn time',
   );
   assert.equal(env.ACP_LABEL, 'MultiCC 实时语音');

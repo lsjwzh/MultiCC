@@ -103,7 +103,7 @@ fn create_delivery_evidence<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     };
     let observe_code_rev = code_rev.get(c"observeCodeRevision")?;
     let default_repo_actor = b.get(c"repoActor")?.get(c"defaultRepoActor")?;
-    let facts = call(b, c"createTaskFactsRepository", &[store])?;
+    let facts = call(b.get(c"taskFacts")?, c"createTaskFactsRepository", &[store])?;
     let journal = call(
         native(p)?,
         c"deliveryEvidenceJournal",

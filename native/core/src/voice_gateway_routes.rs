@@ -365,7 +365,7 @@ mod tests {
         });
         let launch = json!({
             "command": "/usr/local/bin/node",
-            "script": "/pkg/src/voice/multicc-acp-agent.mjs",
+            "script": "/pkg/src/native/binding.js",
             "baseUrl": "http://127.0.0.1:3000"
         });
         let body = with_launch(&gateway, &launch).expect("launch");
@@ -378,7 +378,7 @@ mod tests {
                 r#""canonicalCommanderSessionId":"sess-1"},"#,
                 r#""createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z","#,
                 r#""acp":{"protocol":"acp-v1-stdio","command":"/usr/local/bin/node","#,
-                r#""args":["/pkg/src/voice/multicc-acp-agent.mjs","--directory-id","dir-1"],"#,
+                r#""args":["/pkg/src/native/binding.js","--directory-id","dir-1"],"#,
                 r#""env":{"MULTICC_BASE_URL":"http://127.0.0.1:3000"},"#,
                 r#""note":"Qwen generic ACP 的第三层会话工具会被忽略；任务只由 MultiCC Commander 路由。"}}"#
             )
@@ -387,7 +387,7 @@ mod tests {
         let body = with_launch(&json!({ "id": "x" }), &launch).expect("launch");
         assert_eq!(
             text(&body["acp"]["args"]),
-            r#"["/pkg/src/voice/multicc-acp-agent.mjs","--directory-id",null]"#
+            r#"["/pkg/src/native/binding.js","--directory-id",null]"#
         );
         assert!(with_launch(&json!([]), &launch).is_none());
         assert!(with_launch(&gateway, &json!({ "command": "node" })).is_none());

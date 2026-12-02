@@ -5,6 +5,7 @@ use crate::host_api::*;
 use crate::host_methods::{arg, env};
 use multicc_core::{js::JsString, voice_acp as kernel};
 use napi_derive::napi;
+mod agent;
 mod session;
 mod transport;
 
