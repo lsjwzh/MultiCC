@@ -16,6 +16,20 @@ const { planTurnFinalization, resolveTurnFinalization } = require('../src/native
 const { resolveTurnState } = require('../src/native/binding').getTurnState();
 const { normalizeProxyOutcome } = require('../src/native/binding').proxyOutcome;
 
+test('host provider revision skips lookup for default routes and resolves named providers live', () => {
+  const { hostProviderRevisionResolver } = require('../src/native/binding').getNative();
+  const calls = [];
+  const summary = {};
+  const router = { getProviderSummary(...args) { calls.push(args); return summary; } };
+  const resolve = hostProviderRevisionResolver({ router, createRevision: input => input });
+  const attempt = { cli: 'codex', providerId: '_default_', protocol: 'responses', model: 'test' };
+  assert.deepEqual(resolve(attempt), { ...attempt, summary: null });
+  assert.deepEqual(calls, []);
+  attempt.providerId = 'relay';
+  assert.equal(resolve(attempt).summary, summary);
+  assert.deepEqual(calls, [[undefined, 'relay']]);
+});
+
 test('host proxy callbacks preserve attribution, recovery and bound activity', () => {
   const { hostProxyEventPorts } = require('../src/native/binding').getNative();
   const calls = [];

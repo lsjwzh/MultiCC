@@ -6,6 +6,38 @@ const { once } = require('node:events');
 const { createTaskShellStore } = require('../src/native/binding').taskShellPorts.store;
 const { createWorkspaceRegistry } = require('../src/native/binding').workspaceRegistry;
 const { createWorkspaceAdmission } = require('../src/native/binding').workspaceAdmission;
+
+test('workspace host passes live stream and cwd state into admission', () => {
+  const { hostWorkspaceStatePorts, hostWorkspaceBudgets } = require('../src/native/binding').getNative();
+  const state = { cwd: '/old' };
+  const chatSessions = new Map([['s', state]]);
+  let status;
+  const calls = [];
+  const ports = hostWorkspaceStatePorts({
+    chatSessions,
+    chatStream: { status: () => status, parkWorkspace: (...args) => calls.push(args) },
+    backgroundTasks: { hasProcessBackgroundTasks: id => id === 's' },
+  });
+  assert.equal(ports.streamBusy('s'), false);
+  status = { busy: 'running' };
+  assert.equal(ports.streamBusy('s'), true);
+  assert.equal(ports.getState('s'), state);
+  ports.updateCwd('missing', '/ignored');
+  ports.updateCwd('s', '/new');
+  assert.equal(state.cwd, '/new');
+  assert.equal(ports.hasBackground('s'), true);
+  const workspace = { id: 'w' };
+  ports.parkPersistent('s', workspace);
+  assert.deepEqual(calls, [['s', workspace]]);
+  const budgets = hostWorkspaceBudgets({
+    MULTICC_WORKSPACE_RUN_LIMIT: '0', MULTICC_WORKSPACE_RESIDENT_LIMIT: '', MULTICC_WORKSPACE_RESTORE_LIMIT: 'bad',
+  });
+  assert.equal(budgets.executionLimit, 0);
+  assert.equal(budgets.residentLimit, 128);
+  assert.equal(Number.isNaN(budgets.restoreLimit), true);
+  assert.equal(budgets.stuckBlockedMs, 1800000);
+});
+
 function fixture(t, limits = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'air-admission-'));
   const file = path.join(dir, 'db.sqlite'), store = createTaskShellStore(file);

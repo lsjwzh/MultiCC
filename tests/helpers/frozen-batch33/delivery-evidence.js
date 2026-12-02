@@ -1,7 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { createTaskFactsRepository } = require('../../../src/native/binding');
+const { createTaskFactsRepository } = require('../../../src/native/binding').taskFacts;
 const { observeCodeRevision, captureCodeRevision } = require('../../../src/native/binding').taskShellPorts.codeRevision;
 const { defaultRepoActor } = require('../../../src/native/binding').repoActor;
 const fail = code => Object.assign(new Error(code), { code });

@@ -23,6 +23,31 @@ const { createFsDirectoryRepository } = require('../src/native/binding');
 const { createDirectoryTable } = require('../src/native/binding').directoryRecords;
 const { createStateOwner } = require('../src/native/binding').stateOwner;
 
+test('the production directory Git port keeps raw status and keeps commit message as one argument', () => {
+  const { hostDirectoryGitPort } = require('../src/native/binding').getNative();
+  const calls = [];
+  const gitPush = {
+    directoryPushState(...args) { calls.push(['pushState', ...args]); },
+    pushDirectory(...args) { calls.push(['push', ...args]); },
+    invalidate(...args) { calls.push(['invalidate', ...args]); },
+  };
+  const port = hostDirectoryGitPort({ gitPush, run: (...args) => calls.push(args) });
+  port.statusPorcelain('/repo');
+  port.stageAll('/repo');
+  port.commit('/repo', 'with spaces');
+  port.pushState('/repo', 'main', { force: true });
+  port.push('/repo', 'main');
+  port.invalidatePushCache('/repo', 'main');
+  assert.deepEqual(calls, [
+    ['/repo', ['status', '--porcelain'], { raw: true }],
+    ['/repo', ['add', '-A']],
+    ['/repo', ['commit', '-m', 'with spaces']],
+    ['pushState', '/repo', 'main', { force: true }],
+    ['push', '/repo', 'main'],
+    ['invalidate', '/repo', 'main'],
+  ]);
+});
+
 test('the production directory fs port preserves dirent types and exclusive writes', t => {
   const fs = require('node:fs');
   const os = require('node:os');
