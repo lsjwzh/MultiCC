@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const test = require('node:test');
-const { createOrchestrationRuntime } = require('../src/orchestration/host');
+const { createOrchestrationRuntime } = require('../src/native/binding').orchestrationHost;
 
 function dataFixture(t) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-durable-runtime-data-'));

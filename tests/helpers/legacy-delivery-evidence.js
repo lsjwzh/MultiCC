@@ -4,7 +4,7 @@ const { createHash } = require('node:crypto');
 // task-routing/facts.js retired in batch 39; the facade only re-exported the binding.
 const { createTaskFactsRepository } = require('../../src/native/binding');
 const { observeCodeRevision, captureCodeRevision } = require('./frozen-runtime-batch19/load').load('codeRevision');
-const { defaultRepoActor } = require('../../src/repo-actor');
+const { defaultRepoActor } = require('../../src/native/binding').repoActor;
 const fail = code => Object.assign(new Error(code), { code });
 const key = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 

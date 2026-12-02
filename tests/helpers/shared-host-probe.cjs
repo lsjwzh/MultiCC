@@ -32,7 +32,7 @@ const probes = {
   gitService(m) {
     return [m.WORKTREE_SUBDIR, m.isPermissionDeniedGitError(new Error('permission denied')),
       m.isDeveloperToolsMissingGitError(new Error('xcrun: error: invalid active developer path')),
-      m.defaultRepoActor instanceof require('../../src/repo-actor').RepoActor];
+      m.defaultRepoActor instanceof require('../../src/native/binding').repoActor.RepoActor];
   },
   taskBoardCore(m) {
     const board = m.createEmptyBoard();

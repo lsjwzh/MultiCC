@@ -10,7 +10,7 @@ const { createTaskBoardRuntime } = require('../src/native/binding').taskBoardRun
 const { createTaskLifecycleHost } = require('../src/native/binding').taskLifecycleHost;
 const { createTaskRetention, retentionCandidates, lastInteraction } = require('../src/native/binding').taskRetention;
 const createTaskHistoryRetention = deps => require('../src/native/binding').getNative().createTaskHistoryRetention(deps);
-const { createChatHistoryService } = require('../src/session/chat-history-service/index');
+const { createChatHistoryService } = require('../src/native/binding').chatHistoryService;
 const { recordsOf, resetTaskState } = require('./helpers/session-records');
 const { retiredRoutes } = require('./helpers/task-board-ports');
 

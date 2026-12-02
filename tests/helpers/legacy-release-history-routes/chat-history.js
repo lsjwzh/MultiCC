@@ -9,7 +9,7 @@
 // 这里不复制历史状态：服务（RustChatHistory）和运行时共用同一个原生实例。
 
 const crypto = require('node:crypto');
-const { createChatHistoryServiceWithOwner } = require('../session/chat-history-service');
+const { createChatHistoryServiceWithOwner } = require('../../../src/native/binding').chatHistoryService;
 const { sanitizePublicText } = require('../http/public-safety');
 const { getNative } = require('../native/runtime');
 

@@ -88,7 +88,7 @@ function testTunnel() {
   withTempDataDir(() => {
     const clock = fakeTimers();
     try {
-      const tunnel = freshRequire('../src/tunnel');
+      const tunnel = require('../src/native/binding').loadLegacyHostApi('tunnelMonitor', null);
       tunnel.init();
       ok(tunnel.getStatus().monitorRunning === false,
         'disabled tunnel config starts without an interval');
@@ -119,7 +119,7 @@ function testTunnelCliProviders() {
   withTempDataDir(() => {
     const clock = fakeTimers();
     try {
-      const tunnel = freshRequire('../src/tunnel');
+      const tunnel = require('../src/native/binding').loadLegacyHostApi('tunnelMonitor', null);
       tunnel.init();
       const status = tunnel.getStatus();
       ok(status.config.natapp && status.config.natapp.enabled === false,

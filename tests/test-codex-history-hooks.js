@@ -7,7 +7,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { createCodexHistoryHooks } = require('../src/providers/codex-history-hooks');
+const { createCodexHistoryHooks } = require('../src/native/binding').codexHistoryHooks;
 
 function hooks(logs) {
   return createCodexHistoryHooks({

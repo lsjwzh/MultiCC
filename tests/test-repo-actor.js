@@ -6,7 +6,7 @@ const fsp = fs.promises;
 const os = require('os');
 const path = require('path');
 const test = require('node:test');
-const { RepoActor } = require('../src/repo-actor');
+const { RepoActor } = require('../src/native/binding').repoActor;
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 

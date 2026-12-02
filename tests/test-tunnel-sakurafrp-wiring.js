@@ -32,17 +32,16 @@ test.after(() => {
 // the frpc install never touch the real ~/.multicc.
 function loadTunnel(dataDir) {
   const previous = process.env.MULTICC_DATA_DIR;
-  const modulePath = require.resolve('../src/tunnel');
+  const binding = require('../src/native/binding');
   process.env.MULTICC_DATA_DIR = dataDir;
-  delete require.cache[modulePath];
-  const tunnel = require('../src/tunnel');
+  const tunnel = binding.loadLegacyHostApi('tunnelMonitor', null);
   return {
     tunnel,
     restore() {
       try { tunnel.stop(); } catch (_) { /* not started */ }
-      delete require.cache[modulePath];
       if (previous === undefined) delete process.env.MULTICC_DATA_DIR;
       else process.env.MULTICC_DATA_DIR = previous;
+      binding.loadLegacyHostApi('tunnelMonitor', null);
     },
   };
 }

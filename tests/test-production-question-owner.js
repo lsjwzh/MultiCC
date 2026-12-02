@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createProductionQuestionHost, createProductionWorkHost } = require('../src/session-work');
-const { createOrchestrationRuntime } = require('../src/orchestration/host');
+const { createOrchestrationRuntime } = require('../src/native/binding').orchestrationHost;
 const { addonPath, getNative } = require('../src/native/binding');
 
 test('server uses the production question composition with the Rust scheduler', () => {

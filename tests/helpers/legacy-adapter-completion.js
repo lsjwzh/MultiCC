@@ -1,6 +1,6 @@
 'use strict';
 
-const { completion } = require('../../src/cli-adapters/completion');
+const { completion } = require('../../src/native/binding').cliCompletion;
 const { getNative } = require('../../src/native/runtime');
 
 function settleAdapterCompletion(runner, boundary, logger) {

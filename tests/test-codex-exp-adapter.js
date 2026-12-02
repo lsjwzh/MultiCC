@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
-const { createAdapterCompletion } = require('../src/cli-adapters/completion');
+const { createAdapterCompletion } = require('../src/native/binding').cliCompletion;
 const { addUsage, appServerUsage, createCodexExpAdapter, isReconnectProgress, requestUserInputEvent } = require('../src/native/binding').codexAppAdapter;
 const { appendAdapterAssistantText } = require('../src/native/binding').chatTurnEngine;
 const createSessionRecordFactory = deps => require('../src/native/binding').getNative().sessionCreateRecordFactory(deps, require('node:path'));

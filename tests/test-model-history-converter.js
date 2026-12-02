@@ -207,7 +207,7 @@ test('a search web_search_call without queries gets it filled from the single qu
 });
 
 test('the request hook that serves every third-party route repairs the search items', () => {
-  const { createCodexHistoryHooks } = require('../src/providers/codex-history-hooks');
+  const { createCodexHistoryHooks } = require('../src/native/binding').codexHistoryHooks;
   const hooks = createCodexHistoryHooks();
   const body = { model: 'deepseek-v4-flash', input: [
     { type: 'web_search_call', status: 'completed', action: { type: 'search', query: 'wb 961296912' } },

@@ -8,7 +8,7 @@ const test = require('node:test');
 const { spawnSync } = require('node:child_process');
 const Database = require('better-sqlite3');
 const { createOperationService } = require('../src/native/binding').orchestrationServices;
-const { createOrchestrationRuntime } = require('../src/orchestration/host');
+const { createOrchestrationRuntime } = require('../src/native/binding').orchestrationHost;
 const { createOrchestrationStore } = require('../src/native/binding').orchestrationJson;
 const {
   OrchestrationSqliteConflictError,

@@ -819,7 +819,7 @@ function exposeHostApi(key, create) {
   legacyHostApis.set(key, current => {
     // Explicit require.cache eviction creates a fresh realm-local owner (for
     // example an isolated tunnel with a different data directory).
-    if (legacyModule && legacyModule !== current) api = undefined;
+    if (current === null || (legacyModule && legacyModule !== current)) api = undefined;
     legacyModule = current;
     return load();
   });

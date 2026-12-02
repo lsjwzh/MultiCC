@@ -6,14 +6,14 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
-const { createChatHistoryService } = require('../src/session/chat-history-service/index');
+const { createChatHistoryService } = require('../src/native/binding').chatHistoryService;
 const { projectHistoryUsage, createCodexUsageHost } = require('../src/native/binding').codexUsage;
 const { createLivenessRuntime } = require('../src/native/binding').signalPorts.liveness;
-const { createOrchestrationRuntime } = require('../src/orchestration/host');
+const { createOrchestrationRuntime } = require('../src/native/binding').orchestrationHost;
 const { createOrchestrationStore } = require('../src/native/binding').orchestrationJson;
 const { createOutbox } = require('../src/native/binding').outboxRuntime;
 const { createProcessProbe } = require('../src/native/binding').processProbe;
-const { createRolloutPathResolver } = require('../src/liveness/rollout-path');
+const { createRolloutPathResolver } = require('../src/native/binding').rolloutPath;
 const { createSessionGitRuntime, LOADING_MERGE_STATE } = require('../src/native/binding').sessionGitRuntime;
 
 function temporaryState(t, prefix) {

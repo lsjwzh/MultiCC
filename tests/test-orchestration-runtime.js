@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const test = require('node:test');
-const { createOrchestrationRuntime } = require('../src/orchestration/host');
+const { createOrchestrationRuntime } = require('../src/native/binding').orchestrationHost;
 const { DELIVERY_CLASS } = require('./helpers/legacy-delivery-classes');
 const { deliveryClassForItem } = require('../src/native/binding');
 const { deliveryClassForItem: legacyDeliveryClass } = require('./helpers/legacy-delivery-classes');
@@ -1635,17 +1635,15 @@ test('permanent dispatch identity failures settle once and return a durable fail
 // fixture or the shared module instance. Module replacement is synchronous and
 // restored before any asynchronous work begins.
 function runtimeWithStoreFactory(factory) {
-  const runtimePath = require.resolve('../src/orchestration/host');
-  const storeApi = require('../src/native/binding').orchestrationJson;
-  const savedRuntime = require.cache[runtimePath];
+  const binding = require('../src/native/binding');
+  const storeApi = binding.orchestrationJson;
   const savedFactory = storeApi.createOrchestrationStore;
   try {
     storeApi.createOrchestrationStore = factory;
-    delete require.cache[runtimePath];
-    return require(runtimePath).createOrchestrationRuntime;
+    return binding.loadLegacyHostApi('orchestrationHost', null).createOrchestrationRuntime;
   } finally {
-    require.cache[runtimePath] = savedRuntime;
     storeApi.createOrchestrationStore = savedFactory;
+    binding.loadLegacyHostApi('orchestrationHost', null);
   }
 }
 

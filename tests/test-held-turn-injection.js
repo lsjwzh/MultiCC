@@ -23,7 +23,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
-const { createOrchestrationRuntime } = require('../src/orchestration/host');
+const { createOrchestrationRuntime } = require('../src/native/binding').orchestrationHost;
 const { createProductionQuestionHost } = require('../src/session-work');
 const {
   createHeldTurnInjection, spawnContractFacts, spawnContractOf, isDirectUserTyped,

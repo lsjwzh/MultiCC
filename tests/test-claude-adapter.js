@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const test = require('node:test');
 const { spawnSync } = require('node:child_process');
-const { createAdapterCompletion } = require('../src/cli-adapters/completion');
+const { createAdapterCompletion } = require('../src/native/binding').cliCompletion;
 const { createClaudeAdapter, gatewayPath, processSpawnArgs } = require('../src/native/binding');
 const { createChatTurnEngine } = require('../src/native/binding').chatTurnEngine;
 const hasNativeHistory = (record, options) => require('../src/native/binding').getNative().claudeExpHasNativeHistory(record, options);

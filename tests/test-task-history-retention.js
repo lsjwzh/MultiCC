@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createTaskHistoryRetention, taskHistoryRefusal } = require('../src/native/binding').getNative();
-const { createChatHistoryService } = require('../src/session/chat-history-service/index');
+const { createChatHistoryService } = require('../src/native/binding').chatHistoryService;
 
 test('all task references, including archived and merged tasks, must be removed before history disposal', () => {
   const board = { tasks: {

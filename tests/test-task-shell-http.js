@@ -13,7 +13,7 @@ const { fixture } = require('./helpers/task-shell');
 const { fakeApp, mountHost } = require('./helpers/task-shell-host');
 const { createTaskOperations } = require('../src/native/binding').taskOrchestration.operations;
 const { createClient } = require('../public/task-shell-client');
-const { createOrchestrationRuntime } = require('../src/orchestration/host');
+const { createOrchestrationRuntime } = require('../src/native/binding').orchestrationHost;
 const { createProductionQuestionHost } = require('../src/session-work');
 const { createQueuedTurnPreparation } = require('../src/native/binding').admissionProgress;
 

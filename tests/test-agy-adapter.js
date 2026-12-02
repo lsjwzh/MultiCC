@@ -14,7 +14,7 @@ test.after(() => {
   fs.rmSync(accountsHome, { recursive: true, force: true });
 });
 const { createAgyAdapter } = require('../src/native/binding').cliAdapters;
-const { createAdapterCompletion } = require('../src/cli-adapters/completion');
+const { createAdapterCompletion } = require('../src/native/binding').cliCompletion;
 const { getNative } = require('../src/native/binding');
 
 function envelope({ first = true, sessionId = null, model = null, effort = null, userText = 'hello' } = {}) {
