@@ -159,7 +159,7 @@ pub fn resolve_host_exec_mcp_bin() -> Result<String, String> {
         .ok_or_else(|| "无法定位 Host multicc-gateway 路径".to_string())
 }
 
-/// Host 侧用于启动 `scripts/multicc-router-mcp.js` 的命令配置。
+/// Host 侧用于启动 Router MCP 进程的命令配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterMcpSpec {
     pub node_bin: String,
@@ -167,12 +167,12 @@ pub struct RouterMcpSpec {
 }
 
 impl RouterMcpSpec {
-    /// 从 `App` 的 `package_root` / `node_bin`（及测试环境变量）解析 `multicc-router-mcp.js`。
+    /// 从 `App` 的 `package_root` / `node_bin` 解析默认入口，允许显式覆盖。
     pub fn resolve(package_root: &Path, app_node_bin: Option<&str>) -> Option<Self> {
         let script_path = std::env::var_os("MULTICC_ROUTER_MCP_SCRIPT")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| package_root.join("scripts").join("multicc-router-mcp.js"));
+            .unwrap_or_else(|| package_root.join("src/native/detached-client-entry.js"));
         if !script_path.is_file() {
             return None;
         }

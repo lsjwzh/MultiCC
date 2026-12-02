@@ -7,7 +7,6 @@
 // touches at runtime and nothing that belongs to development:
 //
 //   in:  server.js  src/  public/ (minus the 62MB APK + its metadata)  plugins/
-//        scripts/multicc-router-mcp.js
 //        package.json transformed — sherpa-onnx-node moves from dependencies
 //        to optionalDependencies so a platform without its prebuilt binary
 //        still installs (the server degrades to cloud ASR; see native/addon/src/asr_local.rs)
@@ -190,18 +189,16 @@ function stageServer({ repoRoot, out, install = true, npmEnv = {}, logger = cons
       copyTree(src, path.join(out, entry), { skip: own.map(id => path.join(src, id)) });
     } else copyTree(src, path.join(out, entry));
   }
-  // 2) the scripts the installed tree still reaches for: the router MCP child
-  //   that src/ spawns, and the manual local-ASR model fetcher. The server
+  // 2) the manual local-ASR model fetcher. The server
   //   downloads those weights through the native ASR installer, but
   //   the shell script is the offline fallback the voice panel names when the
   //   download keeps failing — and it used to be absent from the bundle
   //   entirely, which left on-device ASR unreachable for every standalone
   //   install.
   fs.mkdirSync(path.join(out, 'scripts'), { recursive: true });
-  for (const file of ['multicc-router-mcp.js', 'setup-local-asr.sh']) {
-    fs.copyFileSync(path.join(repoRoot, 'scripts', file), path.join(out, 'scripts', file));
-    if (file.endsWith('.sh')) fs.chmodSync(path.join(out, 'scripts', file), 0o755);
-  }
+  const asrScript = path.join(out, 'scripts', 'setup-local-asr.sh');
+  fs.copyFileSync(path.join(repoRoot, 'scripts', 'setup-local-asr.sh'), asrScript);
+  fs.chmodSync(asrScript, 0o755);
   // …and the macOS desktop agent, which src/macos-agent-provision.js installs
   // at startup (a few KB; ignored on other platforms). The release adds a
   // prebuilt binary next to it (standalone-bundle.js prebuildMacosAgent).
@@ -248,7 +245,7 @@ function stageServer({ repoRoot, out, install = true, npmEnv = {}, logger = cons
   // 4) sanity gate — a silent missing file here becomes "app won't start" there
   for (const must of ['server.js', 'src/native/binding.js', 'src/native/detached-client-entry.js',
     'public/air.html', 'public/chat.html',
-    'scripts/multicc-router-mcp.js', 'scripts/setup-local-asr.sh', 'install-git.sh',
+    'scripts/setup-local-asr.sh', 'install-git.sh',
     ...MACOS_AGENT_FILES,
     ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES,
     'skills/multicc-artifact/references/registration-rule.md',

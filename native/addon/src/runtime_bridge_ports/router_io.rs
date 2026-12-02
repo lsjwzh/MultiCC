@@ -96,7 +96,7 @@ pub(super) fn host(p: L<'_>) -> Result<L<'_>> {
                         c"resolve",
                         &[
                             ports(p)?.get(c"moduleDir")?,
-                            text(p, "../../scripts/multicc-router-mcp.js")?,
+                            text(p, "detached-client-entry.js")?,
                         ],
                     )?,
                 ),
