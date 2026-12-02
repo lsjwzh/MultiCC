@@ -122,11 +122,12 @@ async function test(name, fn) {
     const source = fs.readFileSync(path.join(root, 'native/addon/src/host_bridge_ports/runtime.rs'), 'utf8');
     const turnEngine = fs.readFileSync(path.join(root, 'native/addon/src/host_bridge_ports/turn_engine.rs'), 'utf8');
     const lifecycle = fs.readFileSync(path.join(root, 'native/addon/src/lifecycle/close.rs'), 'utf8');
+    const cascade = fs.readFileSync(path.join(root, 'native/addon/src/session_lifecycle/cascade.rs'), 'utf8');
     assert.match(server, /createBackgroundTaskRuntime\s*\(\s*\{/);
     const stream = fs.readFileSync(path.join(root, 'native/addon/src/turn_engine/streaming/backend.rs'), 'utf8');
     assert.match(stream, /c"getBackgroundTaskRuntime"[\s\S]{0,200}c"handleEvent"/);
     assert.match(turnEngine, /c"getBackgroundTaskRuntime"[\s\S]{0,120}c"markTaskOutputAwaiting"/);
-    assert.match(server, /backgroundTaskRuntime\.stopSession\(/);
+    assert.match(cascade, /call\(background, c"stopSession", &\[id\(p\)\?\]\)/);
     assert.match(lifecycle, /let background = runtime\(s, c"backgroundTaskRuntime"\)[\s\S]*call\(background, c"stopAll"/);
     // SDK 0.3.289 control channel: the host must keep wiring both so a lane that
     // has it gets the authoritative output / precise stop, and every other lane

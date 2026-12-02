@@ -48,7 +48,48 @@ pub(super) struct Provider {
 impl Provider {
     pub async fn load(root: &Path, record: &V) -> Result<Option<Self>, String> {
         match selection(record)? {
-            None => Self::load_fixed(root, record).await,
+            None => {
+                // 未显式锁定 provider 时，自动检查全局自动 Provider 策略
+                if super::optional_text(record, "provider").is_none() {
+                    let root_owned = root.to_owned();
+                    let record_json = js::to_serde(record);
+                    let global_sel = tokio::task::spawn_blocking(move || {
+                        let defaults =
+                            multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
+                                root_owned.join("provider-defaults.json"),
+                            );
+                        let snap = js::to_serde(&defaults.snapshot());
+                        let cfg = snap
+                            .get("globalAuto")
+                            .and_then(|v| multicc_core::global_auto_provider::normalize(v).ok())?;
+                        if !cfg.enabled {
+                            return None;
+                        }
+                        let list = catalog(&root_owned).ok()?;
+                        let presets = std::fs::read(root_owned.join("run-config-presets.json"))
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                            .and_then(|v| v.get("presets").and_then(Value::as_array).cloned())
+                            .unwrap_or_default();
+                        let cli = record_json["cli"].as_str().unwrap_or("claude");
+                        multicc_core::global_auto_provider::build_selection(
+                            &cfg, &list, &presets, cli,
+                        )
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                    if let Some(sel) = global_sel {
+                        let root_owned = root.to_owned();
+                        let record_json = js::to_serde(record);
+                        return tokio::task::spawn_blocking(move || {
+                            choose(&root_owned, &record_json, &sel).map(Some)
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    }
+                }
+                Self::load_fixed(root, record).await
+            }
             Some(selection) => {
                 let root = root.to_owned();
                 let record = js::to_serde(record);
@@ -383,15 +424,18 @@ pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
     let raw = js::to_serde(raw);
     let list = raw["candidates"]
         .as_array()
-        .filter(|rows| (1..=12).contains(&rows.len()))
+        .filter(|rows| (1..=24).contains(&rows.len()))
         .ok_or("INVALID_AUTO_PROVIDER_CONFIG")?;
+    let routing = &raw["routing"];
+    let smart = js::serde::truthy(routing)
+        && (routing["provider"] == "smart" || routing["tiering"] == "intelligence");
     if raw["mode"] != "auto"
         || !matches!(raw["protocol"].as_str(), None | Some("anthropic"))
-        || js::serde::truthy(&raw["routing"])
+        || (js::serde::truthy(routing) && !smart)
         || js::serde::truthy(&raw["cliSwitch"])
         || list.iter().any(|row| {
             row["providerId"].as_str().is_none_or(str::is_empty)
-                || js::serde::truthy(&row["autoModel"])
+                || (!smart && js::serde::truthy(&row["autoModel"]))
                 || row["cli"].as_str().is_some_and(|cli| cli != "claude")
         })
     {
@@ -404,6 +448,7 @@ pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
             let mut candidate = json!({
                 "providerId": row["providerId"], "cli": "claude",
                 "model": row["model"].as_str(), "effort": row["effort"].as_str(),
+                "autoModel": row["autoModel"] == true,
                 "priority": row["priority"].as_f64().unwrap_or(index as f64),
                 "enabled": row["enabled"] != false,
             });
@@ -413,11 +458,17 @@ pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
             candidate
         })
         .collect();
-    Ok(Some(json!({
+    let mut normalized = json!({
         "version":1,"mode":"auto","protocol":"anthropic",
         "maxAttempts":raw["maxAttempts"],"sticky":raw["sticky"] != false,
-        "preferMaxQuota":raw["preferMaxQuota"] == true,"candidates":candidates
-    })))
+        "preferMaxQuota":raw["preferMaxQuota"] != false,
+        "allowCrossTrust":raw["allowCrossTrust"] == true,
+        "candidates":candidates
+    });
+    if smart {
+        normalized["routing"] = routing.clone();
+    }
+    Ok(Some(normalized))
 }
 
 fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, String> {
@@ -485,6 +536,8 @@ fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, St
         providers.push(provider);
         candidates.push(candidate);
     }
+    let smart = selection["routing"]["provider"] == "smart"
+        || selection["routing"]["tiering"] == "intelligence";
     let sticky = record["autoProviderLastRoute"]["providerId"]
         .as_str()
         .filter(|_| {
@@ -494,6 +547,95 @@ fn choose(root: &Path, record: &Value, selection: &Value) -> Result<Provider, St
                         &record["providerSelection"],
                     )
         });
+    if smart {
+        let now = auth_runtime::now_ms() as f64;
+        let prompt_text = record["lastPromptText"]
+            .as_str()
+            .or_else(|| record["promptText"].as_str())
+            .unwrap_or("");
+        let smart_candidates: Vec<multicc_core::smart_routing::SmartCandidateInput> = candidates
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let id = c["providerId"].as_str().unwrap_or("").to_string();
+                let key = format!("claude:{id}");
+                let entry = entries
+                    .get("entries")
+                    .and_then(|map| map.get(&key))
+                    .map(js::to_serde);
+                let models: Vec<String> = providers
+                    .get(idx)
+                    .map(|p| {
+                        MODEL_KEYS
+                            .iter()
+                            .filter_map(|k| p.env[*k].as_str())
+                            .filter(|v| !v.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                multicc_core::smart_routing::SmartCandidateInput {
+                    index: idx,
+                    cli: "claude".to_string(),
+                    provider_id: id.clone(),
+                    provider_name: providers.get(idx).map(|p| p.name.clone()).unwrap_or(id),
+                    enabled: true,
+                    model: c["model"].as_str().map(ToOwned::to_owned),
+                    model_options: models,
+                    auto_model: c["autoModel"] == true,
+                    effort: c["effort"].as_str().map(ToOwned::to_owned),
+                    priority: c["priority"].as_i64().unwrap_or(idx as i64 + 1),
+                    is_official: providers
+                        .get(idx)
+                        .is_some_and(|p| p.provider["isOfficial"] == true),
+                    cli_available: true,
+                    limit_entry: entry,
+                    guard_blocked_reason: (c["limitState"] == "exhausted")
+                        .then(|| c["limitReason"].as_str().unwrap_or("exhausted").to_string()),
+                    in_flight_turns: 0,
+                    claude_workflow: c["claudeWorkflow"].as_bool(),
+                }
+            })
+            .collect();
+        let req = multicc_core::smart_routing::SmartSelectRequest {
+            home_cli: "claude".to_string(),
+            now_ms: now,
+            stale_after_ms: 5.0 * 60_000.0,
+            task: multicc_core::smart_routing::TaskEvalInput {
+                text: prompt_text.to_string(),
+                ..Default::default()
+            },
+            candidates: smart_candidates,
+            attempted_provider_ids: vec![],
+            sticky_cli: Some("claude".to_string()),
+            sticky_provider_id: sticky.map(ToOwned::to_owned),
+            sticky: selection["sticky"] == true,
+            prefer_max_quota: selection["preferMaxQuota"] != false,
+            allow_auto_effort: selection["routing"]["allowAutoEffort"] != false,
+            allow_cross_cli: false,
+            allow_cross_trust: selection["allowCrossTrust"] == true,
+            background_active: false,
+            preference: multicc_core::smart_routing::SmartPreference::parse(
+                selection["routing"]["preference"].as_str(),
+            ),
+            sticky_hysteresis: multicc_core::smart_routing::DEFAULT_STICKY_HYSTERESIS,
+            cross_cli_penalty: multicc_core::smart_routing::DEFAULT_CROSS_CLI_PENALTY,
+        };
+        let picked = multicc_core::smart_routing::select_best(&req)
+            .chosen
+            .ok_or("AUTO_PROVIDER_POOL_EXHAUSTED")?;
+        let mut provider = providers
+            .into_iter()
+            .nth(picked.candidate_index)
+            .ok_or_else(|| "provider_selection_failed".to_string())?;
+        if let Some(model) = picked.model {
+            provider.model = Some(model);
+        }
+        if let Some(effort) = picked.effort {
+            provider.effort = Some(effort);
+        }
+        return Ok(provider);
+    }
     let args = json!({"candidates":candidates,"stickyProviderId":sticky,
         "preferCli":"claude","byQuota":selection["preferMaxQuota"]});
     let chosen: Value =

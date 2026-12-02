@@ -2950,7 +2950,9 @@ exposeHostApi('tokenUsage', () => getNative().tokenUsageApi({
   native: getNative(), codexUsage: module.exports.codexUsage,
 }));
 
-require('./employee-port')(module.exports, exposeHostApi, getNative);
+exposeHostApi('employeeStore', () => getNative().employeeStorePorts({
+  addon: getNative(), dbPath: () => module.exports.appPaths.createPaths({ dataDir: process.env.MULTICC_DATA_DIR }).employeesDbFile,
+}));
 exposeBundle(['serverProcesses', 'handoffEnv', 'autoProviderRouting', 'turnLedgerOwner', 'turnHookInstaller', 'taskGoal', 'sessionAdminRoute', 'streamRouter', 'claudeSdkStream', 'codexAppStream', 'hostWrite', 'createDeliveryEvidence', 'createWriterEscalation', 'workspaceRegistry', 'workspaceAdmission', 'admissionProgress', 'autoRouteNotes', 'autoProviderRuntime', 'createWaitInjector', 'waitInjector', 'chatStream', 'proxyBroadcast', 'directoryHost', 'directories', 'tmux', 'machines', 'turnLedgerRuntime', 'serverCoreHost', 'wsConnectionRouter', 'fleetSharing', 'sessionAdmin', 'dispatchTargeting', 'gatewayHost', 'createLogHousekeeping', 'LOG_HOUSEKEEPING_ACTIVE_FILES', 'LOG_HOUSEKEEPING_INTERVAL_MS', 'DEFAULT_LOG_RETAIN_DAYS', 'DEFAULT_LOG_KEEP_TAIL_BYTES', 'workspaceRuntime', 'backgroundTaskRuntime', 'turnEventJournal', 'taskContextHost', 'unattendedRuntime'], (p, ex) => getNative().hostInstallRuntimePorts(p, ex));
 
 exposeHostApi('hostOpsHost', () => getNative().hostOpsHostApi({

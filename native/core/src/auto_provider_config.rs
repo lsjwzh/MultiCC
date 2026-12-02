@@ -98,8 +98,9 @@ const AUTO_CLIS: [&str; 15] = [
 ];
 const MULTI_PROTOCOL_CLIS: [&str; 3] = ["opencode", "zcode", "grok"];
 const CLI_SWITCH_POLICIES: [&str; 2] = ["failover", "routing"];
-const ROUTING_TIERINGS: [&str; 2] = ["manual", "price"];
-const ROUTING_PROVIDERS: [&str; 1] = ["jev"];
+const ROUTING_TIERINGS: [&str; 3] = ["manual", "price", "intelligence"];
+const ROUTING_PROVIDERS: [&str; 2] = ["jev", "smart"];
+const ROUTING_PREFERENCES: [&str; 3] = ["quality", "balanced", "quota_saver"];
 
 // ── small JavaScript semantics ──────────────────────────────────────────────
 //
@@ -960,17 +961,99 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
             ));
         }
     }
-    let provider = js_trim(&js_string_or_empty(get(input, "provider"))).to_lowercase();
-    let provider = if provider.is_empty() {
-        "jev".to_string()
+    let raw_tiering = match get(input, "tiering") {
+        None => None,
+        Some(value) if value.is_null() || value_is_empty_string(Some(value)) => None,
+        Some(value) => Some(js_trim(&js_string(value)).to_lowercase()),
+    };
+    let raw_provider = js_trim(&js_string_or_empty(get(input, "provider"))).to_lowercase();
+    let provider = if !raw_provider.is_empty() {
+        raw_provider
+    } else if raw_tiering.as_deref() == Some("intelligence") {
+        "smart".to_string()
     } else {
-        provider
+        "jev".to_string()
     };
     if !ROUTING_PROVIDERS.contains(&provider.as_str()) {
         return RoutingOutcome::Failed(fail_with_code(
             format!("unsupported routing provider {provider}"),
             "invalid_provider_routing",
         ));
+    }
+    let tiering = match raw_tiering {
+        Some(value) => value,
+        None if provider == "smart" => "intelligence".to_string(),
+        None => "manual".to_string(),
+    };
+    if !ROUTING_TIERINGS.contains(&tiering.as_str()) {
+        return RoutingOutcome::Failed(fail_with_code(
+            "routing.tiering must be manual, price or intelligence".to_string(),
+            "invalid_provider_routing",
+        ));
+    }
+    if provider == "smart" || tiering == "intelligence" {
+        let preference = match get(input, "preference") {
+            None => "balanced".to_string(),
+            Some(value) if value.is_null() || value_is_empty_string(Some(value)) => {
+                "balanced".to_string()
+            }
+            Some(value) => js_trim(&js_string(value)).to_lowercase(),
+        };
+        if !ROUTING_PREFERENCES.contains(&preference.as_str()) {
+            return RoutingOutcome::Failed(fail_with_code(
+                "routing.preference must be quality, balanced or quota_saver".to_string(),
+                "invalid_provider_routing",
+            ));
+        }
+        let allow_auto_effort = !value_is(get(input, "allowAutoEffort"), &Value::Bool(false));
+        let on_unknown = match get(input, "onUnknown") {
+            None => "strong".to_string(),
+            Some(value) if value.is_null() => "strong".to_string(),
+            Some(value) => js_trim(&js_string(value)).to_lowercase(),
+        };
+        if !ROUTING_ON_UNKNOWN.contains(&on_unknown.as_str()) {
+            return RoutingOutcome::Failed(fail_with_code(
+                "routing.onUnknown must be strong, weak or priority".to_string(),
+                "invalid_provider_routing",
+            ));
+        }
+        let mut value = Map::new();
+        value.insert("version".to_string(), json!(1));
+        value.insert("provider".to_string(), Value::String("smart".to_string()));
+        value.insert(
+            "tiering".to_string(),
+            Value::String("intelligence".to_string()),
+        );
+        value.insert("preference".to_string(), Value::String(preference));
+        value.insert(
+            "allowAutoEffort".to_string(),
+            Value::Bool(allow_auto_effort),
+        );
+        value.insert("onUnknown".to_string(), Value::String(on_unknown));
+        // 若用户额外配置了外部 Jev 网关作为 L2 语义增强，做合法校验并透传；未配置时完全本地零依赖运行。
+        let has_explicit_gateway =
+            get(input, "gateway").is_some_and(truthy) || get(input, "endpoint").is_some_and(truthy);
+        if has_explicit_gateway {
+            let target = match validate_routing_target_value(facts, Some(input)) {
+                Ok(v) => v,
+                Err(error) => return RoutingOutcome::Failed(error),
+            };
+            if let Some(gw) = get(&target, "gateway") {
+                value.insert("gateway".to_string(), gw.clone());
+            }
+            if let Some(ep) = get(&target, "endpoint") {
+                value.insert("endpoint".to_string(), ep.clone());
+            }
+            if let Some(model) = get(&target, "model") {
+                value.insert("model".to_string(), model.clone());
+            }
+            if let Some(key_name) = get(&target, "apiKeyName") {
+                value.insert("apiKeyName".to_string(), key_name.clone());
+            }
+        }
+        value.insert("tiers".to_string(), Value::Array(Vec::new()));
+        value.insert("escalation".to_string(), Value::Object(Map::new()));
+        return RoutingOutcome::Value(Value::Object(value));
     }
     let target = match validate_routing_target_value(facts, Some(input)) {
         Ok(value) => value,
@@ -1008,19 +1091,6 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
     if !ROUTING_ON_UNKNOWN.contains(&on_unknown.as_str()) {
         return RoutingOutcome::Failed(fail_with_code(
             "routing.onUnknown must be strong, weak or priority".to_string(),
-            "invalid_provider_routing",
-        ));
-    }
-    let tiering = match get(input, "tiering") {
-        None => "manual".to_string(),
-        Some(value) if value.is_null() || value_is_empty_string(Some(value)) => {
-            "manual".to_string()
-        }
-        Some(value) => js_trim(&js_string(value)).to_lowercase(),
-    };
-    if !ROUTING_TIERINGS.contains(&tiering.as_str()) {
-        return RoutingOutcome::Failed(fail_with_code(
-            "routing.tiering must be manual or price".to_string(),
             "invalid_provider_routing",
         ));
     }
@@ -1704,14 +1774,15 @@ fn run_selection(
             let lane = outcome.value["cli"].as_str().or(context.home_cli);
             let valid = level.is_none_or(|level| {
                 !level.is_empty()
-                    && match lane {
-                        Some(cli) => crate::cli_capability::supports_effort(cli, model, level),
-                        // 旧式单 CLI 池在无会话信息的存储读模型中没有车道。
-                        None => crate::cli_capability::effort_catalog()
-                            .efforts
-                            .values()
-                            .any(|s| s.levels_for_model(model).iter().any(|v| v == level)),
-                    }
+                    && (level == "auto"
+                        || match lane {
+                            Some(cli) => crate::cli_capability::supports_effort(cli, model, level),
+                            // 旧式单 CLI 池在无会话信息的存储读模型中没有车道。
+                            None => crate::cli_capability::effort_catalog()
+                                .efforts
+                                .values()
+                                .any(|s| s.levels_for_model(model).iter().any(|v| v == level)),
+                        })
             });
             if !valid {
                 return Ok(fail_with_code(

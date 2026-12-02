@@ -244,6 +244,10 @@ const providerRelayShares = createProviderRelayShareStore({ file: MULTICC_PATHS.
 const MEMORY_STORE_ROOT = process.env.MULTICC_MEMORY_ROOT || path.join(__dirname, 'memories');
 const chatHistoryRepository = getNative().chatHistoryFileRepositoryCreate({ root: MULTICC_PATHS.chatHistoryDir, reportFailure: stateStore.reportFailure });
 const turnEventJournal = sharedTurnEventJournal(MULTICC_PATHS); const turnLedgerRuntime = require('./src/native/binding').turnLedgerRuntime.createTurnLedgerRuntime({ dataDir: MULTICC_PATHS.root, codexCmd: () => cliCommands.codex }).start(); // 终端轮次账本：hook→spool→TurnLedger，影子模式只观测不接管状态
+const chatBroadcast = getNative().hostChatBroadcast({
+  getChatErrors: () => chatErrors, scopeHostProviderEvent, turnEventJournal, bus,
+  getTaskContextHost: () => taskContextHost,
+});
 const auxRunLog = createAuxRunLog({ dir: MULTICC_PATHS.auxRunsDir, log: (event, detail) => console.warn(`[multicc/aux-run-log] ${event}`, detail) });
 // One native owner holds the live chat-session, persisted-session and directory
 // tables and the turn runtime store; created before anything reads them.
@@ -289,20 +293,9 @@ const turnProgressHeartbeat = new TurnProgressHeartbeat({
   logWarn: (message, error) => logger.warn(message, {
     error: error && error.message ? error.message : String(error),
   }),
-  onHeartbeat(event) {
-    const active = chatSessions.get(event.sessionId);
-    if (!active || !active.isStreaming || active._activeTurn?.turnId !== event.turnId) {
-      turnProgressHeartbeat.stop(event.sessionId, event.turnId);
-      return;
-    }
-    metrics.inc('multicc_chat_progress_heartbeats_total');
-    metrics.set('multicc_chat_silent_turn_seconds', Math.round(event.silentMs / 1000));
-    logger.info('chat_progress_heartbeat', event);
-    // Wire key is `heartbeatPhase`: `phase` was shared by three unrelated enums
-    // (heartbeat / auto_route / route_event). Internally it is still `phase`.
-    const { phase: heartbeatPhase, ...heartbeatRest } = event;
-    chatBroadcast(event.sessionId, { ...heartbeatRest, type: 'progress_heartbeat', heartbeatPhase });
-  },
+  onHeartbeat: getNative().hostTurnHeartbeat({
+    chatSessions, stop: (id, turn) => turnProgressHeartbeat.stop(id, turn), metrics, logger, chatBroadcast,
+  }),
 });
 const providerRouterRuntime = createProviderRouterRuntime({
   env: process.env,
@@ -574,7 +567,7 @@ const _state = stateBootstrap.state;
 const persistedSessions = createSessionRecords(_state.persistedSessions, stateOwner);
 // The native load-time normalizer may have renamed `_streamSessionId` to
 // `cliSessionId` on a live record (M4); the boot save below persists it.
-if (persistedSessions.loadMigrated) _state.needsSave = true;
+getNative().hostMarkMigratedSessions(_state, persistedSessions);
 const directories = createDirectoryTable(stateOwner);
 mountPublicSessionAccessGuard(app, { records: persistedSessions, logger, v1NotFound: (req, res) => v1Error(req, res, 404, 'session not found', 'session_not_found') });
 
@@ -621,10 +614,11 @@ const backfillReportedModels = reportedModelRuntime.backfillAsync;
 // Schema vNext: preserve one native session/settings snapshot per CLI. Legacy
 // records keep their active top-level fields for backward compatibility; the
 // map is hydrated from those fields once and then maintained on every switch.
-for (const session of persistedSessions.values()) {
-  if (require('./src/native/binding').officialCatalog.normalizeOfficialSessionReferences(session, providers.normalizeOfficialProviderId)) _state.needsSave = true;
-  if (ensureCliStates(session)) _state.needsSave = true;
-}
+getNative().hostNormalizeBootSessions({
+  records: persistedSessions, state: _state, ensureCliStates,
+  normalizeOfficialSessionReferences: nativeBinding.officialCatalog.normalizeOfficialSessionReferences,
+  normalizeOfficialProviderId: providers.normalizeOfficialProviderId,
+});
 
 // The Rust directory module shares the boot-loaded table with the session owner.
 const { createDirectoryModule } = require('./src/native/binding').directoryHost;
@@ -843,26 +837,11 @@ const livenessRuntime = createLivenessRuntime({
 });
 const providerAttemptRuntime = createProviderAttemptRuntime({ emit: chatBroadcast, audit: (id, event) => turnEventJournal.note(id, event), resolveProviderRevision: attempt => createProviderRevision({ cli: attempt.cli, providerId: attempt.providerId, protocol: attempt.protocol, model: attempt.model, summary: attempt.providerId === '_default_' ? null : providerRouterRuntime.getProviderSummary(undefined, attempt.providerId) }), resolveTerminalRoute: sessionId => terminalProxyRoutes.lookup(sessionId), quotaGuard });
 const terminalNative = getNative(), terminalRoutePort = terminalNative.providerTerminalValidate({ persistedSessions, persist: savePersistedSessionsBestEffort, encode: providerAttemptRuntime.encodeProxyRoute }), terminalProxyRoutes = Object.freeze({ sessionSegment: s => terminalNative.providerTerminalSessionSegment(s, terminalRoutePort), lookup: id => terminalNative.providerTerminalLookup(id, terminalRoutePort) });
-function handleProxyUsage(event) {
-  const tagged = providerAttemptRuntime.attributeProxyUsage(event);
-  if (tagged.routeAttribution === 'exact' || tagged.producerBound === true
-      || String(event.roleKind || event.role || 'main').toLowerCase() !== 'main') {
-    recordUsageObserved(tagged);
-  }
-}
-const { recoverModelTimeout } = require('./src/native/binding').providerStallWatch;
-function handleProxyOutcome(event) {
-  const outcome = providerAttemptRuntime.observeProxyOutcome(event);
-  recoverModelTimeout({ event, outcome, chatSessions, chatStream });
-  if (outcome.accepted && outcome.failure?.httpStatus === 429) {
-    Promise.resolve(limitRecorder.recordProviderFailure({
-      sessionId: event.sessionId,
-      providerId: outcome.failure.providerId,
-      category: 'rate_limit',
-      httpStatus: 429, rejection: outcome.failure.rejection,
-    })).catch(() => {});
-  }
-}
+const { recoverModelTimeout } = nativeBinding.providerStallWatch;
+const proxyEvents = getNative().hostProxyEventPorts({
+  attemptRuntime: providerAttemptRuntime, recordUsageObserved, recoverModelTimeout,
+  chatSessions, getChatStream: () => chatStream, limitRecorder, livenessRuntime,
+});
 const { createProxyBroadcasters } = require('./src/native/binding').proxyBroadcast;
 // 每条线路的「专用出口」：CPR 拨上游前按线路问出口（「Chrome 隔离出口启动器」插件里的身份），
 // Claude 与 Codex 两条协议代理共用同一个解析器；装着的 CPR 不认这个钩子时，绑了出口的线路
@@ -873,10 +852,8 @@ if (!claudeEgressSupported) logger.error('claude_egress_router_outdated', { need
 const claudeEgressResolver = claudeEgress.createClaudeEgressAgentResolver({ logger });
 providerRouterRuntime.mountProtocolProxies(app, {
   protocols: ['claude'], authorizeProxyRequest: providerAttemptRuntime.authorizeProxyRequest, authorizeProxyRequestAsync: providerAttemptRuntime.authorizeProxyRequestAsync, claudeProxy: { readOfficialCredential: claudeEgress.guardCredentialReader(arg => claudeAccountCredentials.readOfficialCredential(arg), { supported: claudeEgressSupported }), recoverOfficialCredential: (arg, token) => claudeAccountCredentials.recoverOfficialCredential(arg, token), resolveUpstreamAgent: claudeEgressResolver.resolveUpstreamAgent },
-  onUsageObserved: handleProxyUsage,
-  onProxyOutcome: handleProxyOutcome,
+  ...proxyEvents,
   onRejected: event => logger.warn('provider_proxy_route_rejected', event),
-  onActivity: event => { const bound = providerAttemptRuntime.onProxyActivity(event); if (bound) livenessRuntime.recordProxyActivity({ ...event, sessionId: bound.sessionId }); },
   ...createProxyBroadcasters(chatBroadcast, { resolveCli: name => (persistedSessions.get(name) || {}).cli, recordLimit: limitRecorder.recordSession, attemptRuntime: providerAttemptRuntime, audit: (id, event) => turnEventJournal.note(id, event) }),
 });
 machines.mountProxy(app, express); app.use(express.json({ limit: '50mb' }));
@@ -889,10 +866,8 @@ const codexProxyMounts = providerRouterRuntime.mountProtocolProxies(app, {
   codexProxy: { resolveUpstreamAgent: claudeEgressResolver.resolveUpstreamAgent },
   getPort: () => PORT, authorizeProxyRequest: providerAttemptRuntime.authorizeProxyRequest, authorizeProxyRequestAsync: providerAttemptRuntime.authorizeProxyRequestAsync, codexOfficialRelay: { resolveAccountAuthFile: id => officialAccounts.codexAuthFile(id) }, // per-account credentials
   onTransportRotate: event => { metrics.inc('multicc_provider_dispatcher_rotations_total'); logger.warn('provider_dispatcher_rotated', event); },
-  onUsageObserved: handleProxyUsage,
-  onProxyOutcome: handleProxyOutcome,
+  ...proxyEvents,
   onRejected: event => logger.warn('provider_proxy_route_rejected', event),
-  onActivity: event => { const bound = providerAttemptRuntime.onProxyActivity(event); if (bound) livenessRuntime.recordProxyActivity({ ...event, sessionId: bound.sessionId }); },
   ...createProxyBroadcasters(chatBroadcast, { resolveCli: name => (persistedSessions.get(name) || {}).cli, recordLimit: limitRecorder.recordSession, attemptRuntime: providerAttemptRuntime, audit: (id, event) => turnEventJournal.note(id, event) }),
 });
 // Session query, dashboard, workspace and classify-admin routes share one
@@ -1077,18 +1052,13 @@ memoModule.migrateLegacy().done.catch(error => console.log(`[memo] migration fai
 
 // Create + persist an isolated session record (its own git worktree + branch).
 // Shared creation boundary; an explicit id creates or reuses a named session.
-function createSessionRecord(input) {
-  const created = getNative().sessionCreateRecordFactory({
+const createSessionRecord = getNative().hostSessionRecordCreator({
+  canonicalCli, getHistoryRuntime: () => chatHistoryRuntime,
+  getCreate: () => getNative().sessionCreateRecordFactory({
     existsSync: fs.existsSync,
     SUPPORTED_CHAT_CLIS, isResidentSession, validateExperimentalSession, tuiChatMirrorEnabled, normalizeEffort, validEffortForCli, codexDefaultReasoningLevel, normalizeCliAgent, validateProviderSelection, providers, primaryProviderCandidate, providerDefaults, validProviderId, persistedSessions, ensureDirGitReady, friendlyDirReason, WORKTREE_SUBDIR, gitWorktreeAdd, gitWorktreeRollbackCreate, sanitizeLoginEnv, ensureCliStates, sessionPersistence, savePersistedSessionsBestEffort, appendEvent, loginWorkspacePath: MULTICC_PATHS.loginWorkspacePath
-  }, path)(input && typeof input === 'object' && input.cli != null ? { ...input, cli: canonicalCli(input.cli) } : input);
-  // 会话创建/复用是清墓碑的唯一时机；固定 id 的辅助会话重建时让历史队列重新接受写入。
-  const registered = value => {
-    if (value && value.ok && value.id && chatHistoryRuntime) chatHistoryRuntime.registerSession(value.id);
-    return value;
-  };
-  return created && typeof created.then === 'function' ? created.then(registered) : registered(created);
-}
+  }, path),
+});
 
 // Login terminals are one-shot (native/addon/src/session_login_terminal.rs): each click
 // disposes the previous tmux pane, and the exit path drops the record.
@@ -1811,15 +1781,6 @@ const codexUsageHost = createCodexUsageHost({
 });
 
 const chatErrors = require('./src/native/binding').createErrorPersister({ appendChatMessage: appendChatMessage }); // errors reach history, not only the live line
-function chatBroadcast(sessionName, payload) {
-  payload = chatErrors.annotate(sessionName, scopeHostProviderEvent(payload));
-  // #110: journal every client-visible event (never blocks or throws), then fan out.
-  turnEventJournal.note(sessionName, payload);
-  // The sync dispatch bridge sees the same stream via an operation-lineage filter + redacting reducer.
-  bus.emit('chat:stream-progress', sessionName, payload);
-  taskContextHost.broadcast(sessionName, payload);
-}
-
 const subscribeDispatchProgress = createDispatchProgressSubscription({
   bus,
   cliOf: id => persistedSessions.get(id)?.cli || '',
@@ -2223,28 +2184,7 @@ orchestrationRuntime = createOrchestrationRuntime({
   detachedAdapter: detached,
   recoverDispatchResult: chatTurnEngine.recoverDispatchOperation,
   replayRecoveredDispatchEffects: () => {},
-  onRemoteDispatchSettled: (op, opts) => {
-    const masterMachineId = op?.spec?.remoteMasterMachineId;
-    if (!masterMachineId) return;
-    notifyRemoteEvent({
-      masterMachineId,
-      event: 'receipt',
-      payload: {
-        operationId: op.id,
-        status: op.status,
-        terminal: true,
-        result: op.result && typeof op.result === 'object' ? op.result : {},
-        lastError: op.lastError || null,
-        settle: Number(op.resultSettles || 1),
-        resettle: opts?.resettle === true,
-        targetSessionId: op.spec?.targetId || null,
-        targetLabel: op.spec?.targetLabel || '',
-        executionSessionId: op.spec?.chatId || op.spec?.targetId || null,
-        taskId: op.spec?.taskId || null,
-        completedAt: op.completedAt || op.updatedAt || Date.now(),
-      },
-    });
-  },
+  onRemoteDispatchSettled: getNative().hostRemoteDispatchReceipt(notifyRemoteEvent),
   onRecoverRemoteDispatch: op => routerToolHost.recoverRemoteDispatch(op),
   // Check task-bound workspace locks before claiming delivery.
   isDeliveryLocked: sid => !!persistedSessions.get(sid)?.taskBoundTaskId
@@ -2252,7 +2192,10 @@ orchestrationRuntime = createOrchestrationRuntime({
   beforeDeliver: async descriptor => { await chatTurnEngine.prepareQueuedTurn(descriptor); return workspaceAdmission.beforeDeliver(descriptor); },
   getSessionRecoveryState: id => sessionWorkHost.recoveryState(id), getSessionRecoveryFacts: id => sessionWorkHost.recoveryFacts(id),
   getSessionRecoveryStateAsync: id => sessionWorkHost.recoveryStateAsync(id), ensureSessionWorkState: id => userInputSignalHost.pendingAsync(id), rustQuestionOwner: true,
-  onSchedulerEvent: event => { if (event?.type === 'queued_edited' && event.receiptId && typeof event.message === 'string') { try { taskShellHost.updateReceiptText(event.sessionId, event.receiptId, event.message); } catch (_) {} } sessionWorkHost.onSchedulerEvent(event); },
+  onSchedulerEvent: getNative().hostSchedulerEvents({
+    updateReceiptText: (id, receipt, message) => taskShellHost.updateReceiptText(id, receipt, message),
+    onSchedulerEvent: event => sessionWorkHost.onSchedulerEvent(event),
+  }),
   workerIntervalMs: Math.max(100, Number(process.env.MULTICC_ORCHESTRATION_WORKER_INTERVAL_MS) || 1000),
   log: message => console.log('[multicc/wait]', message),
 });

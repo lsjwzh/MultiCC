@@ -20,6 +20,23 @@ const { createRouterToolRuntime } = require('../src/native/binding').routerToolR
 const { createOrchestrationRoutes } = require('../src/native/binding').orchestrationRoutesHost;
 const { createOrchestrationHost } = require('../src/native/binding').orchestrationRoutesHost;
 
+test('host dispatch receipt preserves terminal defaults and skips local settlements', () => {
+  const observed = [];
+  const onSettled = getNative().hostRemoteDispatchReceipt(event => observed.push(event));
+  onSettled({ id: 'local', spec: {} }, {});
+  const result = { summary: 'finished' };
+  onSettled({
+    id: 'remote', status: 'fulfilled', result, resultSettles: '2', updatedAt: 123,
+    spec: { remoteMasterMachineId: 'pc', targetId: 's', chatId: 'exec', taskId: 'task' },
+  }, { resettle: true });
+  assert.deepEqual(observed, [{
+    masterMachineId: 'pc', event: 'receipt',
+    payload: { operationId: 'remote', status: 'fulfilled', terminal: true, result, lastError: null,
+      settle: 2, resettle: true, targetSessionId: 's', targetLabel: '', executionSessionId: 'exec', taskId: 'task', completedAt: 123 },
+  }]);
+  assert.equal(observed[0].payload.result, result);
+});
+
 function tempRoot(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }

@@ -36,6 +36,15 @@ impl ProviderDefaultsStore {
                 .unwrap_or_else(|| subagent.clone());
             entries.push(("subagent".into(), normalized));
         }
+        if let Some(global_auto) = stored.as_ref().and_then(|value| value.get("globalAuto")) {
+            let serde_val = js::to_serde(global_auto);
+            let normalized = crate::global_auto_provider::normalize(&serde_val)
+                .ok()
+                .and_then(|cfg| serde_json::to_value(&cfg).ok())
+                .map(|v| js::from_serde(&v))
+                .unwrap_or_else(|| global_auto.clone());
+            entries.push(("globalAuto".into(), normalized));
+        }
         Self {
             file,
             current: JsValue::Object(entries),

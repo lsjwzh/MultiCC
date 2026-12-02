@@ -34,6 +34,7 @@ pub mod egress_runtime;
 pub mod forward;
 pub mod host_exec;
 pub mod host_port;
+pub mod intelligence_catalog_update;
 pub mod outbound;
 pub mod proxy_header;
 pub mod remote_child;

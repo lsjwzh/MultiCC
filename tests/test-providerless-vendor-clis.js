@@ -79,26 +79,52 @@ test('stale vendor provider ids cannot silently fall through to another account'
   );
 });
 
-test('host spawn paths apply CLI-specific proxies only after resolving the provider route', () => {
+test('host spawn paths apply CLI-specific proxies only after resolving the provider route', async () => {
   const root = path.join(__dirname, '..');
-  const terminalSource = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
+  const terminalSource = fs.readFileSync(path.join(root, 'native/addon/src/terminal_host.rs'), 'utf8');
   const native = require('../src/native/binding').getNative();
-  assert.match(terminalSource, /providerRouterRuntime\.resolveSpawnEnv\(persisted\)/);
+  // The terminal host lives in Rust: the spawn env is resolved from the provider
+  // router first, and only then does terminal_env apply the CLI-specific proxy.
+  assert.match(terminalSource, /c"providerRouterRuntime"\)\?,\s*c"resolveSpawnEnv",\s*&\[record\],\s*\)\?;\s*let term = terminal_env\(p, record, spawn\)/);
+  assert.match(terminalSource, /fn terminal_env[\s\S]{0,2500}c"applyClaudeProxyEnv"\s*\} else \{\s*c"applyCodexProxyConfig"/);
+  assert.doesNotMatch(terminalSource, /c"applyClaudeProxyEnv"\s*\}?\s*,\s*&\[term, options\][\s\S]{0,200}c"resolveSpawnEnv"/);
 
   // Execute the actual host adaptation boundaries with inert provider ports.
   // Sharing a provider pool does not make DSH/OpenCode a Claude executable:
   // their generic route materializers must not receive Claude-specific env.
-  function boundary(source, begin, end) {
-    const first = source.indexOf(begin);
-    const last = source.indexOf(end, first);
-    assert.ok(first >= 0 && last > first, 'host proxy boundary must remain covered');
-    return source.slice(first, last);
+  function terminalHost(session, providers, route) {
+    const calls = [];
+    let resolved = false;
+    const record = { ...session, id: 'terminal', kind: 'terminal', dirId: 'd', createdAt: 1 };
+    const capture = { stream: new (require('node:events').EventEmitter)(), fifoPath: '/fifo' };
+    const ports = {
+      sessions: new Map(), persistedSessions: new Map([[record.id, record]]), invalidSessions: new Map(),
+      path, StringDecoder: require('node:string_decoder').StringDecoder,
+      cwdForSession: () => '/missing', existsSync: () => false, homeDir: () => '/home/test',
+      providerFor: () => ({ name: record.cli, buildTerminalCmd: () => 'run' }),
+      providerRouterRuntime: { resolveSpawnEnv(persisted) {
+        assert.equal(persisted, record); resolved = true; return { env: {} };
+      } },
+      getSecretsVault: () => ({ applyEnvOverlay() {} }),
+      getTerminalProxyRoutes: () => ({ sessionSegment: () => route }),
+      providers: { ...providers, settingsOverrideFor: () => null,
+        applyClaudeProxyEnv(...args) { assert.equal(resolved, true); calls.push({ phase: 'claude', args }); return providers.applyClaudeProxyEnv(...args); },
+        applyCodexProxyConfig(...args) { assert.equal(resolved, true); calls.push({ phase: 'codex', args }); return providers.applyCodexProxyConfig(...args); } },
+      cliCommands: {}, getPort: () => 3100, terminalLoginCommand: () => null,
+      saveSessions() {}, tmuxHasSession: async () => false, tmuxSessionName: id => `multi-${id}`,
+      tmuxCreateSession: async () => {}, turnLedgerRuntime: { prepareTerminal: s => s },
+      tmuxPaneTty: async () => '/dev/fake', tmuxPaneActivity: async () => new Date(0),
+      startOutputCapture: async () => capture, stopOutputCapture: async () => {},
+      pollCodexSessionId: () => ({ kind: 'poll' }), sessionPolicy: {},
+      broadcastTo() {}, pushOnOutput() {}, getWorkspaceStatus: () => new Map(), setSessionStatus() {},
+      cleanupPushMonitor() {}, workspaceBroadcast() {}, displayNameOf: cli => cli,
+      logger: { log() {}, warn() {}, error() {} },
+      setTimeout: () => ({}), setInterval: () => ({}), clearTimeout() {}, clearInterval() {},
+    };
+    return { record, calls, create: native.terminalSessionFactory(ports) };
   }
-  const terminalProxy = new Function('persisted', 'providers', 'termEnv', 'routeSession',
-    'PORT', 'CLAUDE_OFFICIAL_VIA_PROXY', boundary(terminalSource,
-      "if (persisted.cli === 'claude') {", '// Claude: pre-allocate'));
   function chatProxy(session, providers, route) {
-    const afterRoute = new Error('代理配置完成');
+    const afterRoute = new Error('\u4ee3\u7406\u914d\u7f6e\u5b8c\u6210');
     const prepared = { invocation: { cmd: 'test' }, binding: { providerId: 'attempt-provider' },
       proxySessionId: route, invocationEnvelope: { spawnOpts: {}, historyHandle: { isFirstTurn: false } } };
     let resolved = false;
@@ -119,7 +145,7 @@ test('host spawn paths apply CLI-specific proxies only after resolving the provi
   for (const cli of ['claude', 'codex', 'claude-exp', 'codex-exp', 'qoder', 'kimi',
     'codebuddy', 'commandcode', 'gemini', 'pi', 'dsh', 'opencode', 'grok', 'zcode']) {
     for (const kind of ['terminal', 'chat']) {
-      const calls = [];
+      let calls = [];
       const port = {
         CLAUDE_ROUTING_KEYS: [],
         applyClaudeProxyEnv(_env, options) { calls.push({ protocol: 'claude', ...options }); return true; },
@@ -129,8 +155,13 @@ test('host spawn paths apply CLI-specific proxies only after resolving the provi
       };
       const session = { cli, provider: 'managed-provider', cliSessionId: 'native-session' };
       const route = 'session-capability';
-      if (kind === 'terminal') terminalProxy(session, port, {}, route, 3100, true);
-      else chatProxy(session, port, route);
+      if (kind === 'terminal') {
+        const host = terminalHost(session, port, route);
+        await host.create('terminal');
+        // The terminal host forwards (env, options) to the provider port; project
+        // the forwarded options onto the same shape the chat boundary records.
+        calls = host.calls.map(call => ({ protocol: call.phase, ...call.args[1] }));
+      } else chatProxy(session, port, route);
       const protocol = cli === 'claude' || (kind === 'chat' && cli === 'claude-exp') ? 'claude'
         : cli === 'codex' || (kind === 'chat' && cli === 'codex-exp') ? 'codex' : null;
       assert.deepEqual(calls.map(call => call.protocol), protocol ? [protocol] : [], `${kind}:${cli}`);
@@ -139,11 +170,6 @@ test('host spawn paths apply CLI-specific proxies only after resolving the provi
         assert.equal(calls[0].providerId, kind === 'terminal' ? session.provider : 'attempt-provider');
       }
     }
-  }
-  {
-    const source = terminalSource;
-    assert.doesNotMatch(source, /persisted\.cli !== 'qoder'\)\s*providers\.applyClaudeProxyEnv/);
-    assert.doesNotMatch(source, /persisted\.cli !== 'codex' && persisted\.cli !== 'qoder'/);
   }
 });
 

@@ -13,6 +13,28 @@ frozen.paths = Module._nodeModulePaths(path.dirname(filename));
 frozen._compile(fs.readFileSync(path.join(__dirname, 'helpers/legacy-session-create-record.js'), 'utf8'), filename);
 const candidate = { createSessionRecordFactory: deps => require('../src/native/binding').getNative().sessionCreateRecordFactory(deps, path) };
 
+test('host session creation preserves synchronous and thenable results and registers successful history', async () => {
+  const { hostSessionRecordCreator } = require('../src/native/binding').getNative();
+  const calls = [];
+  const live = { ok: true, id: 'session' };
+  const refused = { ok: false, id: 'refused' };
+  const create = hostSessionRecordCreator({
+    getCreate() {
+      calls.push('factory');
+      return input => {
+        calls.push(input.cli);
+        if (input.refuse) return Promise.resolve(refused);
+        return live;
+      };
+    },
+    canonicalCli: cli => cli.toLowerCase(),
+    getHistoryRuntime: () => ({ registerSession: id => calls.push(id) }),
+  });
+  assert.equal(create({ cli: 'CODEX' }), live);
+  assert.equal(await create({ cli: 'CLAUDE', refuse: true }), refused);
+  assert.deepEqual(calls, ['factory', 'codex', 'session', 'factory', 'claude']);
+});
+
 function world(implementation, scenario) {
   const events = [];
   const records = scenario.records || new Map(scenario.preexisting ? [['s1', { id: 's1', marker: 'existing' }]] : []);

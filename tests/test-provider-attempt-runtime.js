@@ -16,6 +16,42 @@ const { planTurnFinalization, resolveTurnFinalization } = require('../src/native
 const { resolveTurnState } = require('../src/native/binding').getTurnState();
 const { normalizeProxyOutcome } = require('../src/native/binding').proxyOutcome;
 
+test('host proxy callbacks preserve attribution, recovery and bound activity', () => {
+  const { hostProxyEventPorts } = require('../src/native/binding').getNative();
+  const calls = [];
+  const unbound = { sessionId: 'wire', role: 'main' };
+  const fork = { sessionId: 'wire', role: 'subagent' };
+  const exact = { sessionId: 'wire', routeAttribution: 'exact' };
+  const live = { sessionId: 'bound' };
+  const failure = { providerId: 'p', httpStatus: 429, rejection: 'quota' };
+  const stream = {};
+  const io = hostProxyEventPorts({
+    attemptRuntime: {
+      attributeProxyUsage: event => ({ ...event, tagged: true }),
+      observeProxyOutcome: event => { calls.push(['observe', event]); return { accepted: true, failure }; },
+      onProxyActivity: event => event === exact ? live : null,
+    },
+    recordUsageObserved: event => calls.push(['usage', event]),
+    recoverModelTimeout: ({ chatStream }) => { assert.equal(chatStream, stream); calls.push(['recover']); },
+    getChatStream: () => stream,
+    limitRecorder: { recordProviderFailure(event) { calls.push(['limit', event]); return Promise.reject(new Error('quota DB offline')); } },
+    livenessRuntime: { recordProxyActivity: event => calls.push(['activity', event]) },
+  });
+  io.onUsageObserved(unbound);
+  io.onUsageObserved(fork);
+  io.onUsageObserved(exact);
+  io.onProxyOutcome(unbound);
+  io.onActivity(unbound);
+  io.onActivity(exact);
+  assert.deepEqual(calls, [
+    ['usage', { ...fork, tagged: true }],
+    ['usage', { ...exact, tagged: true }],
+    ['observe', unbound], ['recover'],
+    ['limit', { sessionId: 'wire', providerId: 'p', category: 'rate_limit', httpStatus: 429, rejection: 'quota' }],
+    ['activity', { ...exact, sessionId: 'bound' }],
+  ]);
+});
+
 function harness() {
   let sequence = 0;
   const events = [];

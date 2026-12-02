@@ -10,6 +10,33 @@ const { spawnSync } = require('node:child_process');
 const ROOT = path.resolve(__dirname, '..');
 const read = rel => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
+test('员工宿主桥保留惰性数据目录、原生接收者和缺失导出的返回值', async () => {
+  const { employeeStorePorts } = require('../src/native/binding').getNative();
+  let root = '/first';
+  const addon = {
+    employeeGet(file, id) {
+      assert.equal(this, addon);
+      return id === 'bad-json' ? '-' : JSON.stringify({ file, id });
+    },
+    async employeeTaskDefaultsAsync(file, id, runtime) {
+      return JSON.stringify({ file, id, runtime: JSON.parse(runtime) });
+    },
+  };
+  const store = employeeStorePorts({ addon, dbPath: () => root });
+  assert.deepEqual(store.get('emp'), { file: '/first', id: 'emp' });
+  root = '/second';
+  assert.deepEqual(await store.taskDefaultsAsync('emp', { model: 'x' }), {
+    file: '/second', id: 'emp', runtime: { model: 'x' },
+  });
+  assert.equal(store.get('bad-json'), null);
+  delete addon.employeeGet;
+  assert.equal(store.get('emp'), null);
+  assert.equal(store.epoch(), 0);
+  assert.deepEqual(store.taskDefaults('emp'), { ok: false, code: 'employee_native_unavailable', status: 503 });
+  assert.deepEqual(store.acquireLocks('t', 's', null), { ok: true, leases: [] });
+  await assert.rejects(store.skillPolicy('emp'), TypeError);
+});
+
 test('员工宿主桥使用配置的数据目录定位数据库', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'employee-path-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
