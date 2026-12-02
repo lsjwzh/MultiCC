@@ -38,6 +38,29 @@ test('ACP router environment matches the bridge and does not include unrelated v
   { MULTICC_SESSION_ID:0, MULTICC_BASE_URL:false, MULTICC_TURN_ID:42, MULTICC_ORIGIN_DISPATCH_ID:['x',2] }];
   for (const router of routers) for (const env of environments)
     compare({ operation:'routerMcpServers', router, env }, () => legacy.routerMcpServers(router, env));
+  const withAddon = JSON.parse(native({
+    operation: 'routerMcpServers',
+    router: { command: 'node', script: 'detached-client-entry.js' },
+    env: {
+      MULTICC_SESSION_ID: 's1',
+      MULTICC_RUST_ADDON: '/tmp/addon/multicc_core.node',
+      MULTICC_RUST_PREBUILT_DIR: '/tmp/prebuilt',
+      EXTRA: 'ignored',
+    },
+  }));
+  assert.deepEqual(withAddon, {
+    ok: true,
+    value: [{
+      name: 'multicc_router',
+      command: 'node',
+      args: ['detached-client-entry.js'],
+      env: [
+        { name: 'MULTICC_SESSION_ID', value: 's1' },
+        { name: 'MULTICC_RUST_ADDON', value: '/tmp/addon/multicc_core.node' },
+        { name: 'MULTICC_RUST_PREBUILT_DIR', value: '/tmp/prebuilt' },
+      ],
+    }],
+  });
 });
 
 test('ACP permission selection preserves precedence and the original option', () => {

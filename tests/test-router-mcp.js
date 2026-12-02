@@ -470,3 +470,45 @@ test('detached start failure and transport contracts match the frozen caller', a
   }
   assert.deepEqual(await transcript(current), await transcript(frozen));
 });
+
+test('stdio MCP completes initialize handshake under Codex sanitized env_vars allowlist', { timeout: 10000 }, async t => {
+  const { codexAdapter } = require('../src/native/binding');
+  const routerArgs = codexAdapter.routerMcpConfigArgs(process.execPath, require.resolve('../src/native/detached-client-entry'));
+  const envVarsArg = routerArgs.find(arg => arg.startsWith('mcp_servers.multicc_router.env_vars='));
+  assert.ok(envVarsArg, 'expected mcp_servers.multicc_router.env_vars');
+  const allowlist = JSON.parse(envVarsArg.slice('mcp_servers.multicc_router.env_vars='.length));
+  const fullEnv = {
+    ...process.env,
+    MULTICC_BASE_URL: 'http://127.0.0.1:1',
+    MULTICC_SESSION_ID: 'sess-codex-env',
+    MULTICC_TURN_ID: 'turn-codex-env',
+    MULTICC_ROUTER_CAPABILITY: 'cap-codex-env',
+  };
+  const sanitizedEnv = { PATH: process.env.PATH, HOME: process.env.HOME };
+  for (const key of allowlist) {
+    if (fullEnv[key] !== undefined) sanitizedEnv[key] = fullEnv[key];
+  }
+  const child = spawn(process.execPath, [require.resolve('../src/native/detached-client-entry')], {
+    env: sanitizedEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+  });
+  const reply = await new Promise((resolve, reject) => {
+    const lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    child.once('exit', (code, signal) => reject(new Error(`MCP exited before initialize (${signal || code}): ${stderr}`)));
+    lines.once('line', line => resolve(JSON.parse(line)));
+    child.stdin.write(`${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'codex-test', version: '1.0' } },
+    })}\n`);
+  });
+  assert.equal(reply.id, 1);
+  assert.ok(reply.result?.serverInfo?.name, 'expected MCP initialize serverInfo');
+  child.stdin.end();
+});

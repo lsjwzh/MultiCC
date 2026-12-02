@@ -265,6 +265,8 @@ pub(super) fn router<'a>(anchor: L<'a>, node: L<'a>, script: L<'a>) -> Result<L<
             "MULTICC_ORIGIN_DISPATCH_ID",
             "MULTICC_ROUTER_CAPABILITY",
             "MULTICC_IMAGE_BRIDGE",
+            "MULTICC_RUST_ADDON",
+            "MULTICC_RUST_PREBUILT_DIR",
         ]
         .into_iter()
         .map(V::from)
