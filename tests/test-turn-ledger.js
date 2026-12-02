@@ -16,14 +16,17 @@ const { normalizeEnvelope, transitionId } = contract;
 const legacyContract = require('./helpers/legacy-turn-ledger-contract');
 const { createTurnLedger } = require("../src/native/binding").turnLedgerOwner;
 const legacyEvidence = require('./helpers/legacy-turn-end-evidence');
-const { getNative } = require('../src/native/binding');
+const { getNative, gatewayPath } = require('../src/native/binding');
 const confirmTurnEnd = input => getNative().confirmTurnEnd(input);
 const { createHookInstaller, WRAPPER_SOURCE } = require("../src/native/binding").turnHookInstaller;
 const { createTurnLedgerRuntime } = require('../src/native/binding').turnLedgerRuntime;
 const { createTurnLedgerHost, mountTurnLedgerHostRoute, TURN_LEDGER_PATH: HOST_PATH } = require('../src/native/binding').hostReadRoutes;
-const hookScript = require('../scripts/multicc-turn-hook');
 
-const HOOK_SCRIPT = path.join(__dirname, '..', 'scripts', 'multicc-turn-hook.js');
+function writeSpoolFixture(dir, row) {
+  fs.mkdirSync(dir, { recursive: true });
+  const name = `${String(row.ts).padStart(15, '0')}-${row.eventId}.json`;
+  fs.writeFileSync(path.join(dir, name), JSON.stringify(row));
+}
 
 function tmpDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'turn-ledger-'));
@@ -276,8 +279,8 @@ test('停止事件经默认运行入口读取转录后才标记完成', { timeou
     },
   });
   fs.mkdirSync(spool, { recursive: true });
-  hookScript.writeSpool(spool, { ...base, event: 'UserPromptSubmit', eventId: 'start', ts: 1 });
-  hookScript.writeSpool(spool, { ...base, event: 'Stop', eventId: 'stop', ts: 2, transcriptPath });
+  writeSpoolFixture(spool, { ...base, event: 'UserPromptSubmit', eventId: 'start', ts: 1 });
+  writeSpoolFixture(spool, { ...base, event: 'Stop', eventId: 'stop', ts: 2, transcriptPath });
   t.after(() => rt.stop());
   await rt.start().ready;
   assert.equal(rt.snapshot('s1').state, 'P');
@@ -416,21 +419,15 @@ test('stopping a partially acknowledged page preserves every remaining record in
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 
-test('hook shim: projects, redacts and spools atomically', t => {
-  const rec = hookScript.project({
-    hook_event_name: 'UserPromptSubmit', session_id: 'c1', prompt_id: 'p1',
-    prompt: '<system-reminder>x</system-reminder>\n请用 sk-abcdef1234567890 部署\n第二行',
-  }, { MULTICC_TURN_HOOK_SESSION: 's1', MULTICC_TURN_HOOK_EPOCH: '4', MULTICC_TURN_HOOK_CLI: 'claude' });
-  assert.equal(rec.turnId, 'p1');
-  assert.equal(rec.epoch, 4);
-  assert.equal(rec.promptHead, '请用 [redacted] 部署');
-  assert.equal(rec.prompt, undefined);
-  assert.equal(hookScript.redact('api_key=abc123'), 'api_key=[redacted]');
-
+test('turn hook binary projects, redacts and spools atomically', t => {
   const spool = tmpDir(t);
-  const env = { ...process.env, MULTICC_TURN_HOOK_SPOOL: spool, MULTICC_TURN_HOOK_SESSION: 's1', MULTICC_TURN_HOOK_EPOCH: '1', MULTICC_TURN_HOOK_CLI: 'codex' };
-  const r = spawnSync(process.execPath, [HOOK_SCRIPT], {
-    env, input: JSON.stringify({ hook_event_name: 'Stop', turn_id: 't1', session_id: 'x' }),
+  const env = { ...process.env, MULTICC_TURN_HOOK_SPOOL: spool, MULTICC_TURN_HOOK_SESSION: 's1', MULTICC_TURN_HOOK_EPOCH: '4', MULTICC_TURN_HOOK_CLI: 'claude' };
+  const r = spawnSync(gatewayPath(), ['turn-hook'], {
+    env, input: JSON.stringify({
+      hook_event_name: 'UserPromptSubmit', session_id: 'c1', prompt_id: 'p1',
+      prompt: '<system-reminder>x</system-reminder>\n请用 sk-abcdef1234567890 部署\n第二行',
+      error: 'api_key=abc123',
+    }),
   });
   assert.equal(r.status, 0);
   assert.equal(r.stdout.length, 0);
@@ -440,10 +437,15 @@ test('hook shim: projects, redacts and spools atomically', t => {
   assert.equal(fs.statSync(path.join(spool, 's1', files[0])).mode & 0o777, 0o600);
   const written = JSON.parse(fs.readFileSync(path.join(spool, 's1', files[0]), 'utf8'));
   assert.ok(normalizeEnvelope(written));
+  assert.equal(written.turnId, 'p1');
+  assert.equal(written.epoch, 4);
+  assert.equal(written.promptHead, '请用 [redacted] 部署');
+  assert.equal(written.prompt, undefined);
+  assert.equal(written.error, 'api_key=[redacted]');
 
   // Garbage input or a missing spool env is a silent no-op, never a CLI error.
-  assert.equal(spawnSync(process.execPath, [HOOK_SCRIPT], { env, input: 'not json' }).status, 0);
-  assert.equal(spawnSync(process.execPath, [HOOK_SCRIPT], { env: { PATH: process.env.PATH }, input: '{}' }).status, 0);
+  assert.equal(spawnSync(gatewayPath(), ['turn-hook'], { env, input: 'not json' }).status, 0);
+  assert.equal(spawnSync(gatewayPath(), ['turn-hook'], { env: { PATH: process.env.PATH }, input: '{}' }).status, 0);
 });
 
 test('hook installer: fixed wrapper path and per-CLI injection shapes', t => {
@@ -452,7 +454,10 @@ test('hook installer: fixed wrapper path and per-CLI injection shapes', t => {
   assert.equal(inst.install(), path.join(binDir, 'multicc-turn-hook'));
   assert.equal(fs.readFileSync(inst.wrapperPath, 'utf8'), WRAPPER_SOURCE);
   assert.ok(fs.statSync(inst.wrapperPath).mode & 0o100);
-  assert.ok(fs.existsSync(path.join(binDir, 'multicc-turn-hook.js')));
+  const workerFile = path.join(binDir, 'multicc-turn-hook.gateway');
+  assert.equal(fs.readFileSync(workerFile, 'utf8'), gatewayPath());
+  assert.equal(fs.statSync(workerFile).mode & 0o777, 0o600);
+  assert.equal(fs.existsSync(path.join(binDir, 'multicc-turn-hook.js')), false);
   inst.install();  // idempotent
 
   const settings = inst.claudeSettings({ ultracode: true });
@@ -467,6 +472,15 @@ test('hook installer: fixed wrapper path and per-CLI injection shapes', t => {
   // Wrapper is inert without the spool env (hooks outside multicc do nothing).
   const r = spawnSync('/bin/sh', [inst.wrapperPath], { env: { PATH: process.env.PATH }, input: '{}' });
   assert.equal(r.status, 0);
+
+  const spool = tmpDir(t);
+  const oldSession = spawnSync('/bin/sh', [inst.wrapperPath], {
+    env: { PATH: process.env.PATH, MULTICC_TURN_HOOK_SPOOL: spool, MULTICC_TURN_HOOK_SESSION: 'old-session' },
+    input: '{"hook_event_name":"Stop"}',
+  });
+  assert.equal(oldSession.status, 0);
+  assert.equal(oldSession.stdout.length, 0);
+  assert.equal(fs.readdirSync(path.join(spool, 'old-session')).length, 1);
 });
 
 test('runtime: prepareTerminal injects env/settings and sweep ingests the spool', async t => {
@@ -501,8 +515,8 @@ test('runtime: prepareTerminal injects env/settings and sweep ingests the spool'
   assert.equal(rt.prepareTerminal({ id: '../x', cli: 'claude' }, {}).turnHookSettingsArg, undefined);
 
   const spool = path.join(dataDir, 'turn-hooks', 'spool', 's1');
-  hookScript.writeSpool(spool, { v: 1, eventId: 'e1', ts: 1, sessionId: 's1', epoch: 2, cli: 'claude', event: 'UserPromptSubmit', turnId: 'p1' });
-  hookScript.writeSpool(spool, { v: 1, eventId: 'e2', ts: 2, sessionId: 's1', epoch: 2, cli: 'claude', event: 'Notification', notificationType: 'permission_prompt' });
+  writeSpoolFixture(spool, { v: 1, eventId: 'e1', ts: 1, sessionId: 's1', epoch: 2, cli: 'claude', event: 'UserPromptSubmit', turnId: 'p1' });
+  writeSpoolFixture(spool, { v: 1, eventId: 'e2', ts: 2, sessionId: 's1', epoch: 2, cli: 'claude', event: 'Notification', notificationType: 'permission_prompt' });
   fs.writeFileSync(path.join(spool, '000000000000003-bad.json'), '{oops');
   rt.sweep();
   assert.deepEqual(fs.readdirSync(spool), []);
@@ -554,7 +568,7 @@ test('host port: raw launch/record and the codex trust RPC', async t => {
   assert.equal(rt.record('s1'), null);
 
   const spool = path.join(dataDir, 'turn-hooks', 'spool', 's1');
-  hookScript.writeSpool(spool, { v: 1, eventId: 'h1', ts: 5, sessionId: 's1', epoch: 1, cli: 'codex', event: 'UserPromptSubmit', turnId: 'p1' });
+  writeSpoolFixture(spool, { v: 1, eventId: 'h1', ts: 5, sessionId: 's1', epoch: 1, cli: 'codex', event: 'UserPromptSubmit', turnId: 'p1' });
   rt.sweep();
   const record = rt.record('s1');
   assert.equal(record.sessionId, 's1');

@@ -71,16 +71,17 @@ test('admin assistant extraction and cutoff preserve string/structured distincti
   }
 });
 
-test('hook configurations and stable wrapper bytes preserve the frozen contract', () => {
+test('hook configurations and the stable authorized path preserve the frozen contract', () => {
   const previous = old('turn-ledger/hook-install');
-  assert.equal(binding.turnHookInstaller.WRAPPER_SOURCE, previous.WRAPPER_SOURCE);
+  assert.match(binding.turnHookInstaller.WRAPPER_SOURCE, /multicc-turn-hook\.gateway/);
   let actual;
   for (const api of [binding.turnHookInstaller, previous]) {
     const installer = api.createHookInstaller({ binDir: '/isolated/test hooks' });
     if (api === previous) {
+      assert.equal(installer.wrapperPath, actual.wrapperPath);
       assert.deepEqual(installer.claudeSettings({ retained: true }), actual.claude);
       assert.deepEqual(installer.codexConfigArgs(), actual.codex);
-    } else actual = { claude: installer.claudeSettings({ retained: true }), codex: installer.codexConfigArgs() };
+    } else actual = { wrapperPath: installer.wrapperPath, claude: installer.claudeSettings({ retained: true }), codex: installer.codexConfigArgs() };
   }
 });
 

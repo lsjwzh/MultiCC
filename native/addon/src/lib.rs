@@ -1,5 +1,6 @@
 pub mod acp_bridge;
 pub mod acp_launch;
+mod binding_io;
 mod claude_official_oauth;
 mod claude_sdk_route;
 mod cli_accounts;
