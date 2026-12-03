@@ -40,7 +40,8 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::provider_relay;
 use crate::cli_relay_bridge::{
     build_cli_remote_guidance, resolve_host_exec_mcp_bin, stable_session_scratch_dir, upgrade_ws,
-    ws_config, HostRelayBridge, RouterContext, RouterMcpSpec, ROUTER_ENV_KEYS, START_FRAME_TIMEOUT,
+    ws_config, HostRelayBridge, RouterContext, RouterMcpSpec, ROUTER_MCP_ENV_VARS,
+    START_FRAME_TIMEOUT,
 };
 use crate::host_port;
 
@@ -172,7 +173,7 @@ fn build_codex_mcp_config_args(
             ),
             format!(
                 "mcp_servers.multicc_router.env_vars={}",
-                json!(ROUTER_ENV_KEYS)
+                json!(ROUTER_MCP_ENV_VARS)
             ),
             "mcp_servers.multicc_router.enabled=true".to_string(),
             "mcp_servers.multicc_router.required=true".to_string(),
@@ -967,13 +968,20 @@ mod tests {
 
     #[test]
     fn codex_mcp_config_uses_env_vars_and_never_embeds_secrets() {
+        let router = RouterMcpSpec {
+            node_bin: "/usr/local/bin/node".to_string(),
+            script_path: PathBuf::from("/opt/multicc/src/native/detached-client-entry.js"),
+        };
         let args = build_codex_mcp_config_args(
             "/usr/local/bin/multicc-gateway",
-            None,
+            Some(&router),
             &["playwright".to_string()],
         );
         let joined = args.join("\n");
         assert!(joined.contains("mcp_servers.multicc_host_exec.env_vars="));
+        assert!(joined.contains("mcp_servers.multicc_router.env_vars="));
+        assert!(joined.contains("\"MULTICC_RUST_ADDON\""));
+        assert!(joined.contains("\"MULTICC_RUST_PREBUILT_DIR\""));
         assert!(joined.contains(
             "mcp_servers.playwright.args=[\"mcp-relay-proxy\",\"--server\",\"playwright\"]"
         ));
