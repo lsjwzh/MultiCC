@@ -19,6 +19,18 @@ fn defaults(p: L<'_>) -> Result<L<'_>> {
 }
 
 #[napi]
+pub fn session_record_list_by_dir(
+    env: Env,
+    owner_of: Unknown<'_>,
+    records: Unknown<'_>,
+    directory: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    let live = |value| L::new(&env, value);
+    let owner = live(owner_of).call_plain(&[live(records)])?;
+    Ok(call(owner, c"listByDir", &[live(directory)])?.raw())
+}
+
+#[napi]
 pub fn session_table_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     let api = fields(p, &[])?;

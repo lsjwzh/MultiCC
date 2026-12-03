@@ -9,6 +9,17 @@ const { randomUUID } = require('node:crypto');
 const { createSdkStream } = require("../src/native/binding").claudeSdkStream;
 const { createStreamRouter } = require("../src/native/binding").streamRouter;
 
+test('missing resume recovery errors retain their public Error subclass and live code', () => {
+  const { MissingResumeRecoveryError } = require('../src/native/binding').missingResumeRecovery;
+  class ChildError extends MissingResumeRecoveryError {}
+  const code = { retry: true };
+  const error = new ChildError(code, 'resume missing');
+  assert.ok(error instanceof ChildError && error instanceof MissingResumeRecoveryError && error instanceof Error);
+  assert.equal(error.name, 'MissingResumeRecoveryError');
+  assert.equal(error.message, 'resume missing');
+  assert.equal(error.code, code);
+});
+
 // The lane is exercised against tests/helpers/fake-claude-lane.js: a real
 // child process speaking the same JSONL control protocol. It is deterministic,
 // needs no network, and — unlike a mocked query object — goes through the

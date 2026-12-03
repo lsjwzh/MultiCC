@@ -256,9 +256,18 @@ fn builtin<'a>(p: L<'a>, rules: Arc<Rules>) -> Result<L<'a>> {
     Ok(api)
 }
 #[napi]
-pub fn folder_memory_apis(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
-    let p = L::new(&env, ports);
-    let rules = Arc::new(Rules::load(&path(p.get(c"skills")?)?)?);
+pub fn folder_memory_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let host = L::new(&env, ports);
+    let fs = host.get(c"fs")?;
+    let path_port = host.get(c"path")?;
+    let rename = fs.get(c"renameSync")?;
+    let skills = call(
+        path_port,
+        c"resolve",
+        &[host.get(c"moduleDir")?, text(host, "../../skills")?],
+    )?;
+    let p = fields(host, &[("fs", fs), ("path", path_port), ("rename", rename)])?;
+    let rules = Arc::new(Rules::load(&path(skills)?)?);
     let curated = store(p)?;
     let builtin = builtin(p, rules.clone())?;
     let retrieval = retrieval::api(p, rules.clone())?;
