@@ -2,6 +2,12 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.26.9 - Batches 50-54 Rust host migration and Air provider wording (2026-12-03)
+
+- Complete Batches 50 through 54 of the Rust runtime migration, retiring further Node.js host modules behind the native host bridge ports: Aux, memory and task board ports (`514a7a9f1`), task, history and host wiring ports (`1e9eee256`), post-turn, question and session work ports (`e17721219`), host metrics, background task and Air ports (`5dc77ac6d`), and chat, scheduling and monitor ports (`9b75ded08`).
+- Air provider screen: the Aux route is now labelled as the AI Assistant model in English and Chinese, with the unbound hint pointing at the AI Assistant settings instead of the retired Aux settings (`a04fb77e1`).
+- Upgrade the Flutter mobile app to **2.50.5 (build 209)**; the official APK and the iOS OTA build follow this release.
+
 ## v2.26.8 - Chat history storage hardening and Batches 44-49 Rust host migration (2026-12-03)
 
 - Harden chat history storage (`feat(chat-history)`): large fields move into content-addressed blobs with a per-record byte cap, message reads reuse the SQLite offset index, the index database is created `0600`, and a startup maintenance pass plus an hourly job garbage-collect zero-reference blobs, age idle sessions after 24 hours, and trim `aux_runs` by TTL without rewriting unchanged rows.
