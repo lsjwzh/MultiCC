@@ -51,8 +51,8 @@
     },
     {
       "path": "src/task-shell/task-actions.js",
-      "sha256": "39970731ed2957d432fba6a7eca99525ab9eb3e50118e7081bba11f485582469",
-      "lines": 253,
+      "sha256": "17bfea9242f16df615d2c7f756bdb103818789d733c9a3d13d215e958dcbfc4b",
+      "lines": 256,
       "callers": [
         "src/task-shell/runtime.js"
       ]

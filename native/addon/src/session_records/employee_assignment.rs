@@ -25,17 +25,23 @@ fn version(value: &V) -> Option<u64> {
     }
 }
 
-fn same_projection(a: &V, b: &V) -> bool {
-    [
-        "id",
-        "taskBoundTaskId",
-        "assigneeEmployeeId",
-        "assigneeSnapshot",
-    ]
-    .into_iter()
-    .all(|k| field(a, k) == field(b, k))
-        && version(a).is_some()
-        && version(a) == version(b)
+fn same_non_assignment_fields(before: &V, after: &V) -> bool {
+    let (V::Object(before), V::Object(after)) = (before, after) else {
+        return false;
+    };
+    let retained = |key: &JsString| {
+        ![
+            "assigneeEmployeeId",
+            "assigneeSnapshot",
+            "employeeAssignmentVersion",
+        ]
+        .iter()
+        .any(|name| key == *name)
+    };
+    before
+        .iter()
+        .filter(|(key, _)| retained(key))
+        .eq(after.iter().filter(|(key, _)| retained(key)))
 }
 
 #[napi]
@@ -96,6 +102,7 @@ impl RustSessionRecords {
             || field(&desired, "id") != &V::string(&id)
             || field(&expected, "taskBoundTaskId") == &V::Null
             || field(&expected, "taskBoundTaskId") != field(&desired, "taskBoundTaskId")
+            || !same_non_assignment_fields(&expected, &desired)
             || version(&expected).and_then(|n| n.checked_add(1)) != version(&desired)
             || [
                 "assigneeEmployeeId",
@@ -121,14 +128,10 @@ impl RustSessionRecords {
             Some(V::Array(items)) => items.iter().find(|r| field(r, "id") == &V::string(&id)),
             _ => None,
         };
-        if same_projection(&live, &desired)
-            && disk_record.is_some_and(|r| same_projection(r, &desired))
-        {
+        if live == desired && disk_record.is_some_and(|r| r == &desired) {
             return out("replayed");
         }
-        if !same_projection(&live, &expected)
-            || !disk_record.is_some_and(|r| same_projection(r, &expected))
-        {
+        if live != expected || !disk_record.is_some_and(|r| r == &expected) {
             return out("session_cas_conflict");
         }
         let snapshot = self

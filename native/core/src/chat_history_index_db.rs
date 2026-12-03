@@ -237,6 +237,7 @@ pub fn replace_session(
 /// Appends a tail after `keep_from`, dropping the rows it replaced. When the
 /// stored base no longer matches `expected_base` the session is rebuilt from
 /// the file instead of trusting a stale ledger.
+#[allow(clippy::too_many_arguments)]
 pub fn append_session(
     root: &Path,
     session: &str,
@@ -422,15 +423,19 @@ pub(crate) fn page_if_fresh(
     (result.len() == count as usize && offset == bytes).then_some(result)
 }
 
+/// `(end, [(offset, length)], tail_offsets)` for a fresh range read.
+pub type PhysicalRange = (u32, Vec<(u64, u64)>, Vec<u64>);
+
 /// For current JSONL files, return only the requested positions and the tail
 /// ledger. The JOIN restricts the shortcut to ranges from validated encoding.
+#[allow(clippy::too_many_arguments)]
 pub fn physical_range_if_fresh(
     root: &Path,
     session: &str,
     revision: &Metadata,
     start: u32,
     end: u32,
-) -> Option<(u32, Vec<(u64, u64)>, Vec<u64>)> {
+) -> Option<PhysicalRange> {
     let db = open_existing(root)?;
     let tx = db.unchecked_transaction().ok()?;
     let count = fresh_count(&tx, session, revision)?;

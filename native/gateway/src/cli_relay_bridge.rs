@@ -58,6 +58,20 @@ pub const ROUTER_ENV_KEYS: &[&str] = &[
     "MULTICC_IMAGE_BRIDGE",
 ];
 
+/// Codex `mcp_servers.multicc_router.env_vars` 白名单：在每回合编排上下文之外，
+/// 必须放行 Rust 原生模块定位变量，否则源码运行模式下 `detached-client-entry.js`
+/// 找不到同目录 `multicc_core.node` 而在 MCP `initialize` 握手前直接退出。
+pub const ROUTER_MCP_ENV_VARS: &[&str] = &[
+    "MULTICC_SESSION_ID",
+    "MULTICC_BASE_URL",
+    "MULTICC_TURN_ID",
+    "MULTICC_ORIGIN_DISPATCH_ID",
+    "MULTICC_ROUTER_CAPABILITY",
+    "MULTICC_IMAGE_BRIDGE",
+    "MULTICC_RUST_ADDON",
+    "MULTICC_RUST_PREBUILT_DIR",
+];
+
 pub fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_frame_size(Some(MAX_WS_PAYLOAD))
@@ -461,6 +475,18 @@ impl HostRelayBridge {
                 .env("MULTICC_TURN_ID", &rc.turn_id)
                 .env("MULTICC_ORIGIN_DISPATCH_ID", &rc.origin_dispatch_id)
                 .env("MULTICC_IMAGE_BRIDGE", &rc.image_bridge);
+            let addon_unset = std::env::var_os("MULTICC_RUST_ADDON")
+                .map(|v| v.is_empty())
+                .unwrap_or(true);
+            if addon_unset {
+                if let Some(sibling) = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|dir| dir.join("multicc_core.node")))
+                    .filter(|p| p.is_file())
+                {
+                    cmd.env("MULTICC_RUST_ADDON", sibling);
+                }
+            }
         } else {
             for key in ROUTER_ENV_KEYS {
                 cmd.env_remove(key);

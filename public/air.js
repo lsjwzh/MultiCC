@@ -1478,7 +1478,7 @@
       },
     } : selectedEntry;
     const selectedTask = headerEntry?.task || listedTask;
-    window.MultiCCAirEmployees?.renderTaskBadge($('task-employee'), listedTask || selectedTask, () => setMode('employees'));
+    window.MultiCCAirEmployees?.renderTaskBadge($('task-employee'), listedTask || selectedTask, () => setMode('employees'), { api, onAssigned: () => refresh({ entry: true }), canAssign: Boolean(taskId && selectedTask && !selectedTask.readOnly && selectedTask.status !== 'archived') });
     const adminHeadings = {
       // 控制台这一页自己：跨全部工作目录的任务总览。
       recent: [t('airCrumbConsole'), t('airRecentTasks'), t('airAdminSearchTasksLabel')],

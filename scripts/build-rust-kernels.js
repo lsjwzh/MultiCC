@@ -369,9 +369,10 @@ function parseArgs(argv, env = process.env) {
     if (flag === '--cdpd-only') { options.cdpdOnly = true; continue; }
     if (flag === '--gateway-only') { options.gatewayOnly = true; continue; }
     if (flag === '--require-remote') { options.requireRemote = true; continue; }
+    if (flag === '--dev') { options.profile = 'dev'; continue; }
     const key = { '--out': 'out', '--platform': 'platform', '--arch': 'arch', '--target-dir': 'targetDir', '--profile': 'profile' }[flag];
     if (!key || !argv[i + 1]) {
-      throw new Error('参数：--out 目录 --platform 平台 --arch 架构 --target-dir 编译缓存目录 [--profile dev|release] [--remote-only] [--cdpd-only] [--gateway-only] [--require-remote]');
+      throw new Error('参数：--out 目录 --platform 平台 --arch 架构 --target-dir 编译缓存目录 [--profile dev|release] [--dev] [--remote-only] [--cdpd-only] [--gateway-only] [--require-remote]');
     }
     const value = argv[++i];
     options[key] = key === 'profile' ? normalizeProfile(value) : value;

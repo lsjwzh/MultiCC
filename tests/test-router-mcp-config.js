@@ -100,6 +100,8 @@ test('ZCode workspace config embeds router env for the engine env whitelist', ()
     MULTICC_BASE_URL: 'http://127.0.0.1:3000',
     MULTICC_TURN_ID: 'turn-1',
     MULTICC_ROUTER_CAPABILITY: 'tok-1',
+    MULTICC_RUST_ADDON: '/tmp/source/multicc_core.node',
+    MULTICC_RUST_PREBUILT_DIR: '/tmp/prebuilt',
   };
   applyRouterMcpEnv(env, 'zcode', '/opt/node', '/opt/router.js', { cwd: dir });
   assert.deepEqual(readWorkspaceConfig(dir).mcp.servers.multicc_router, {
@@ -111,6 +113,8 @@ test('ZCode workspace config embeds router env for the engine env whitelist', ()
       MULTICC_BASE_URL: 'http://127.0.0.1:3000',
       MULTICC_TURN_ID: 'turn-1',
       MULTICC_ROUTER_CAPABILITY: 'tok-1',
+      MULTICC_RUST_ADDON: '/tmp/source/multicc_core.node',
+      MULTICC_RUST_PREBUILT_DIR: '/tmp/prebuilt',
     },
   });
 });

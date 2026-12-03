@@ -130,3 +130,58 @@ test('员工任务读取服务端总数并分页，过期响应不能覆盖另�
   assert.equal('secretsPolicy' in updates[0], false);
   assert.equal('allowedSecrets' in updates[0], false);
 });
+
+test('任务页头虚拟员工徽章支持为已有任务指派和切换员工', async () => {
+  class Element {
+    constructor(tag) {
+      this.tagName = tag; this.children = []; this.style = {}; this.hidden = false;
+      this.disabled = false; this._text = ''; this.isConnected = false; this._listeners = {};
+    }
+    set textContent(v) { this._text = String(v); this.children = []; }
+    get textContent() { return this._text + this.children.map(c => c.textContent || '').join(''); }
+    append(...nodes) { for (const n of nodes) { n.isConnected = true; this.children.push(n); } }
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    setAttribute() {}
+    addEventListener(ev, fn) { this._listeners[ev] = fn; }
+    showModal() { this.open = true; }
+    close() { this.open = false; this._listeners.close?.(); }
+    remove() { this.isConnected = false; }
+  }
+  const body = new Element('body');
+  const document = { body, createElement: tag => new Element(tag), getElementById: () => null };
+  const window = { document };
+  const Option = class extends Element { constructor(text, value) { super('option'); this.textContent = text; this.value = value; } };
+  const t = key => key;
+  const source = fs.readFileSync(path.join(__dirname, '../public/air-employees.js'), 'utf8');
+  vm.runInNewContext(source, { window, document, t, URLSearchParams, Option });
+
+  const calls = [];
+  let assignedCount = 0;
+  const api = async (url, payload) => {
+    calls.push({ url, payload });
+    if (url === '/api/employees') return { employees: [{ id: 'emp_main', name: 'Multicc主程序员', avatar: '👨‍💻' }] };
+    return { ok: true };
+  };
+  const badge = new Element('button');
+  window.MultiCCAirEmployees.renderTaskBadge(
+    badge,
+    { id: 'tsk_1', assigneeEmployeeId: null },
+    () => {},
+    { api, canAssign: true, onAssigned: () => { assignedCount++; } }
+  );
+  assert.equal(badge.hidden, false);
+  assert.match(badge.textContent, /airEmpAssignBtn/);
+  badge.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  const dialog = body.children[0];
+  assert.ok(dialog && dialog.open);
+  const form = dialog.children[0];
+  const select = form.children.find(n => n.tagName === 'select');
+  assert.equal(select.disabled, false);
+  select.value = 'emp_main';
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(dialog.open, false);
+  assert.equal(assignedCount, 1);
+  assert.equal(calls.at(-1).url, '/api/air/tasks/tsk_1/employee');
+  assert.equal(calls.at(-1).payload.assigneeEmployeeId, 'emp_main');
+});

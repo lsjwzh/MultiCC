@@ -238,6 +238,41 @@ fn runtime(s: L<'_>) -> Result<L<'_>> {
                     a,
                 )
             }),
+            ("hasBackground", 1, |s, a| {
+                opt(s.get(c"deps")?, c"hasBackground", a)
+            }),
+            ("isWorkspaceBusy", 1, |s, a| {
+                opt(s.get(c"workspace")?, c"busy", a)
+            }),
+            ("syncSessionEmployee", 4, |s, a| {
+                let ctx = fields(
+                    s,
+                    &[
+                        ("sid", a[0]),
+                        ("empId", a[1]),
+                        ("snapshot", a[2]),
+                        ("version", a[3]),
+                    ],
+                )?;
+                dep(
+                    s,
+                    c"persistRecords",
+                    &[
+                        text(s, "task-employee.assign")?,
+                        function(ctx, "assignSessionEmployee", 1, 1, |c, args| {
+                            let rec = call(args[0], c"get", &[c.get(c"sid")?])?;
+                            if rec.truthy()? {
+                                rec.assign(c"assigneeEmployeeId", c.get(c"empId")?)?;
+                                rec.assign(c"assigneeSnapshot", c.get(c"snapshot")?)?;
+                                rec.assign(c"employeeAssignmentVersion", c.get(c"version")?)?;
+                            }
+                            undef(c)
+                        })?,
+                    ],
+                )?;
+                opt(s.get(c"deps")?, c"onStateTargetChanged", &[a[0]])?;
+                undef(s)
+            }),
             ("discardExecution", 2, discard),
             ("deliveryEvidence", 2, |s, a| {
                 opt(
@@ -1923,6 +1958,7 @@ fn create<'a>(ports: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         ("contextTrace", c"contextTrace", 3),
         ("settleAttribution", c"settleAttribution", 3),
         ("createTask", c"createStandalone", 1),
+        ("assignEmployee", c"assignEmployee", 2),
         ("taskAccess", c"taskAccess", 1),
         ("taskAccessBatch", c"taskAccessBatch", 1),
         ("taskAccessBatchAsync", c"taskAccessBatchAsync", 1),

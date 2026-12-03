@@ -5629,5 +5629,9 @@
   "airEmpRefresh": "刷新",
   "airEmpMemoryRemove": "移除记忆",
   "airEmpRemember": "记入员工记忆",
-  "airEmpMemorySaved": "已记入员工记忆"
+  "airEmpMemorySaved": "已记入员工记忆",
+  "airEmpAssignBtn": "指派员工",
+  "airEmpAssignNote": "切换或解除虚拟员工会在下一轮自动生效，并保留当前任务历史上下文。任务运行中不可切换。",
+  "airEmpAssignSave": "保存指派",
+  "airEmpViewProfile": "查看员工档案"
 }
