@@ -635,3 +635,37 @@ test('addon 探针经临时文件执行，且失败留下可区分的诊断', ()
   assert.match(captured.join(''), /\[addon probe\] multicc_core\.node (could not run|assertion failed)/);
 });
 
+test('构建脚本支持 --profile dev 与 MULTICC_RUST_PROFILE=dev，且与 release 指纹隔离', t => {
+  const { parseArgs } = require('../scripts/build-rust-kernels');
+  assert.equal(parseArgs([]).profile, 'release');
+  assert.equal(parseArgs(['--profile', 'dev']).profile, 'dev');
+  assert.equal(parseArgs([], { MULTICC_RUST_PROFILE: 'dev' }).profile, 'dev');
+  assert.throws(() => parseArgs(['--profile', 'fast']), /不支持的 Rust 构建配置/);
+
+  const fixture = rustBuildFixture(t, { members: ['core', 'addon'] });
+  const calls = [];
+  const run = (command, args, options = {}) => {
+    if (command !== 'cargo') return { status: 0, stdout: '', stderr: '' };
+    calls.push(args);
+    const target = args[args.indexOf('--target') + 1];
+    assert.equal(args.includes('--release'), false, 'dev 构建不应传 --release');
+    const debugDir = path.join(options.env.CARGO_TARGET_DIR, target, 'debug');
+    fs.mkdirSync(debugDir, { recursive: true });
+    const library = process.platform === 'win32' ? 'multicc_addon.dll'
+      : process.platform === 'darwin' ? 'libmulticc_addon.dylib' : 'libmulticc_addon.so';
+    fs.writeFileSync(path.join(debugDir, library), Buffer.concat([binaryHeader(), Buffer.alloc(300)]));
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const result = build({
+    repoRoot: fixture.root, out: fixture.out, targetDir: fixture.targetDir,
+    profile: 'dev', probe: () => true, run, logger: quiet,
+  });
+  assert.ok(result.addon && fs.existsSync(result.addon));
+  assert.equal(calls.length, 1);
+  const devFingerprint = fingerprintOf(fixture.root, { ...process.env, MULTICC_RUST_PROFILE: 'dev' });
+  const releaseFingerprint = fingerprintOf(fixture.root, { ...process.env, MULTICC_RUST_PROFILE: 'release' });
+  assert.notEqual(devFingerprint, releaseFingerprint, 'dev 与 release 缓存指纹必须隔离');
+  assert.equal(fromSource(result.addon, devFingerprint), true);
+});
+
+
