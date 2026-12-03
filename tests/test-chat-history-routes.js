@@ -14,11 +14,19 @@ test('host history callbacks follow current owners and preserve snapshot default
   let service = null;
   let context = null;
   const api = hostChatHistoryPorts({ runtime: () => runtime, service: () => service, context: () => context });
-  runtime = { load(id) { return [id, this === runtime]; } };
+  assert.equal(api.clearIncrementalSave('s'), undefined);
+  runtime = {
+    load(id) { return [id, this === runtime]; },
+    paginate(id, options) { return { id, options, bound: this === runtime }; },
+    clearIncrementalSave(id) { return [id, this === runtime]; },
+  };
   service = { taskContextSnapshot(...args) { return args; } };
   context = { appendMessage(...args) { return args; } };
   const message = { role: 'assistant' };
   assert.deepEqual(api.loadChatHistory('s'), ['s', true]);
+  const page = { before: 'm', limit: '3', includeHidden: false };
+  assert.deepEqual(api.paginateChatHistory('s', page), { id: 's', options: page, bound: true });
+  assert.deepEqual(api.clearIncrementalSave('s'), ['s', true]);
   assert.deepEqual(api.snapshotTaskHistory('s', 't'), ['s', 't', null]);
   assert.deepEqual(api.snapshotTaskHistory('s', 't', 'turn'), ['s', 't', 'turn']);
   assert.deepEqual(api.appendChatMessage('s', message), ['s', message]);

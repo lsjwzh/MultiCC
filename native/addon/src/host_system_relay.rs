@@ -20,7 +20,12 @@ pub fn system_host_facts(
     let bind = if bind.kind()? == sys::ValueType::napi_function {
         bind.call_plain(&[])?
     } else {
-        text(p, "0.0.0.0")?
+        let host = p.get(c"bindHost")?;
+        if host.undefined()? {
+            text(p, "0.0.0.0")?
+        } else {
+            host
+        }
     };
     let port = p.get(c"getPort")?.call_plain(&[])?;
     let auth = p.get(c"authRequired")?.call_plain(&[])?.truthy()?;
