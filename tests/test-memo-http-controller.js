@@ -343,13 +343,13 @@ test('send delegates only valid turns and fails closed when start fails', async 
 test('production server mounts only the injected memo module', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   const entry = fs.readFileSync(path.join(__dirname, '../native/addon/src/memo_runtime/mod.rs'), 'utf8');
-  assert.match(source, /const \{ createMemoModule \} = nativeBinding\.memoRuntime;/);
-  assert.equal((source.match(/createMemoModule\(\{/g) || []).length, 1);
+  assert.match(source, /const \{ createHostMemoModule \} = nativeBinding\.memoRuntime;/);
+  assert.equal((source.match(/createHostMemoModule\(\{/g) || []).length, 1);
   assert.doesNotMatch(source, /app\.(?:get|put|post)\('\/api\/directories\/:id\/memo/);
   assert.doesNotMatch(source, /const MEMO_(?:FILENAME|MAX_BYTES)/);
-  assert.match(source, /runTurn: \(id, text, options\) => chatTurnEngine\.admitChatWork\(id, text, options\)/);
+  assert.match(source, /getChatTurnEngine: \(\) => chatTurnEngine/);
   assert.match(source, /memoRoot: MEMORY_STORE_ROOT/);
-  assert.match(source, /memoModule\.migrateLegacy\(\)/);
+  assert.match(source, /hostMigrateLegacyMemos\(\{ memo: memoModule, console \}\)/);
   assert.doesNotMatch(entry, /require\(['"]express['"]\)|server\.js/);
   const f = fixture();
   const saved = f.controller.write({ directoryId: 'dir-1', text: 'memo' });
