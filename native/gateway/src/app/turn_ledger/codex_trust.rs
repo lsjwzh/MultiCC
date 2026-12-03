@@ -2,7 +2,6 @@
 use multicc_core::turn_hook::{runtime::CodexLaunch, settings};
 use serde_json::{json, Map, Value};
 use std::{
-    ffi::OsStr,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -32,6 +31,7 @@ impl Drop for ProcessGroup {
 pub(crate) struct ApprovedPaths<'a> {
     // Both paths come from the live terminal owner after its workspace and
     // provider authorization. The HTTP request supplies neither path.
+    pub(crate) epoch: u64,
     pub(crate) cwd: &'a Path,
     pub(crate) managed_root: &'a Path,
     pub(crate) managed_home: &'a Path,
@@ -43,33 +43,21 @@ pub(super) enum TrustError {
 }
 
 struct Target {
+    executable: PathBuf,
     cwd: PathBuf,
     home: PathBuf,
     config: PathBuf,
 }
 
 fn authorize(launch: &CodexLaunch, paths: ApprovedPaths<'_>) -> Result<Target, &'static str> {
-    let cwd = paths
-        .cwd
-        .canonicalize()
-        .map_err(|_| "codex workspace unavailable")?;
-    let root = paths
-        .managed_root
-        .canonicalize()
-        .map_err(|_| "codex managed root unavailable")?;
-    let home = paths
-        .managed_home
-        .canonicalize()
-        .map_err(|_| "codex managed home unavailable")?;
-    if cwd != launch.cwd
-        || home != launch.home
-        || home == root
-        || !home.starts_with(&root)
-        || !cwd.is_dir()
-        || !home.is_dir()
-    {
-        return Err("codex launch paths no longer match the approved terminal");
+    if launch.epoch != paths.epoch {
+        return Err("codex terminal launch has changed");
     }
+    let executable = launch
+        .approved_executable(paths.cwd, paths.managed_root, paths.managed_home)?
+        .to_path_buf();
+    let cwd = launch.cwd.clone();
+    let home = launch.home.clone();
     let config = home.join("config.toml");
     match std::fs::symlink_metadata(&config) {
         Ok(info) if !info.is_file() => return Err("invalid managed Codex config"),
@@ -78,7 +66,12 @@ fn authorize(launch: &CodexLaunch, paths: ApprovedPaths<'_>) -> Result<Target, &
         }
         _ => {}
     }
-    Ok(Target { cwd, home, config })
+    Ok(Target {
+        executable,
+        cwd,
+        home,
+        config,
+    })
 }
 
 struct Rpc {
@@ -247,29 +240,20 @@ async fn run(mut rpc: Rpc, target: Target, command: &str, write: bool) -> Result
 }
 
 pub(super) async fn execute(
-    executable: &OsStr,
     launch: &CodexLaunch,
     paths: ApprovedPaths<'_>,
     write: bool,
 ) -> Result<Value, TrustError> {
-    let absolute_executable = Path::new(executable);
-    if !absolute_executable.is_absolute() {
-        return Err(TrustError::Rpc("codex executable is not resolved".into()));
-    }
-    let mut command = Command::new(executable);
     let cwd = paths.cwd.to_path_buf();
+    let epoch = paths.epoch;
     let managed_root = paths.managed_root.to_path_buf();
     let managed_home = paths.managed_home.to_path_buf();
-    let identity = CodexLaunch {
-        epoch: launch.epoch,
-        cwd: launch.cwd.clone(),
-        home: launch.home.clone(),
-        hook_command: launch.hook_command.clone(),
-    };
+    let identity = launch.clone();
     let target = tokio::task::spawn_blocking(move || {
         authorize(
             &identity,
             ApprovedPaths {
+                epoch,
                 cwd: &cwd,
                 managed_root: &managed_root,
                 managed_home: &managed_home,
@@ -279,6 +263,7 @@ pub(super) async fn execute(
     .await
     .map_err(|error| TrustError::Rpc(error.to_string()))?
     .map_err(TrustError::Refused)?;
+    let mut command = Command::new(&target.executable);
     command.arg("app-server").arg("--listen").arg("stdio://");
     for config in settings::codex_configs(&launch.hook_command) {
         command.arg("-c").arg(config);

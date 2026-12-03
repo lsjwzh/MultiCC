@@ -13,13 +13,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod identity;
+use identity::{Executable, TrustBinding};
+
 const PAGES_PER_SWEEP: usize = 8;
+const PENDING_LAUNCH: &str = "_pendingLaunch";
+const RESERVED_EPOCH: &str = "_reservedEpoch";
 
 pub struct TerminalLaunch<'a> {
     pub session: &'a str,
     pub cli: &'a str,
     pub cwd: &'a Path,
+    /// The actual absolute CLI selected by the terminal launch owner.
+    pub executable: &'a Path,
     pub cli_home: Option<&'a Path>,
+    /// The provider-owned attempt root. A default home still records hooks,
+    /// but it is ineligible for the explicit Codex trust route.
+    pub managed_codex_root: Option<&'a Path>,
+    pub claude_base_settings: Option<&'a Value>,
     pub hook_bin: &'a Path,
     pub gateway: &'a Path,
     pub ultracode: bool,
@@ -27,6 +38,7 @@ pub struct TerminalLaunch<'a> {
 
 pub struct PreparedLaunch {
     pub epoch: u64,
+    pub executable: OsString,
     pub env: Vec<(OsString, Option<OsString>)>,
     pub claude_settings: Option<PathBuf>,
     pub codex_configs: Vec<String>,
@@ -48,15 +60,51 @@ struct Native {
     command: String,
     cli_home: Option<PathBuf>,
     #[serde(default)]
+    executable: Option<Executable>,
+    #[serde(default)]
+    trust: Option<TrustBinding>,
+    #[serde(default)]
     exited_at: Option<u64>,
     record: Option<Record>,
 }
 
+#[derive(Clone)]
 pub struct CodexLaunch {
     pub epoch: u64,
     pub cwd: PathBuf,
     pub home: PathBuf,
     pub hook_command: String,
+    executable: Executable,
+    trust: TrustBinding,
+}
+
+impl CodexLaunch {
+    /// The caller supplies paths verified by the terminal owner under its
+    /// launch guard. The persisted binding also detects path substitution.
+    pub fn approved_executable(
+        &self,
+        cwd: &Path,
+        managed_root: &Path,
+        managed_home: &Path,
+    ) -> Result<&Path, &'static str> {
+        let cwd = cwd
+            .canonicalize()
+            .map_err(|_| "codex workspace unavailable")?;
+        let home = managed_home
+            .canonicalize()
+            .map_err(|_| "codex managed home unavailable")?;
+        let root = managed_root
+            .canonicalize()
+            .map_err(|_| "codex managed root unavailable")?;
+        if cwd != self.cwd || home != self.home {
+            return Err("codex launch paths no longer match the approved terminal");
+        }
+        self.trust.validate(&cwd, &root, &home)?;
+        if !self.executable.matches() {
+            return Err("codex launch executable was replaced");
+        }
+        Ok(&self.executable.path)
+    }
 }
 
 pub struct View {
@@ -125,14 +173,28 @@ pub fn prepare(
     };
     let cwd = canonical_dir(input.cwd)?;
     let cli_home = input.cli_home.map(canonical_dir).transpose()?;
+    let executable = Executable::resolve(input.executable)?;
+    let trust = match (input.cli, input.managed_codex_root, cli_home.as_deref()) {
+        ("codex", Some(root), Some(home)) => {
+            Some(TrustBinding::new(canonical_dir(root)?, &cwd, home)?)
+        }
+        (_, None, _) => None,
+        _ => return Err("managed Codex launch is missing its attempt home".into()),
+    };
     let root = root.canonicalize().map_err(|error| error.to_string())?;
     update(&root, |table| {
         let old = &table[input.session];
-        let epoch = old["epoch"]
-            .as_u64()
-            .unwrap_or_default()
-            .checked_add(1)
-            .ok_or("terminal launch epoch exhausted")?;
+        let epoch = [
+            old["epoch"].as_u64(),
+            old[RESERVED_EPOCH].as_u64(),
+            old[PENDING_LAUNCH]["epoch"].as_u64(),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or_default()
+        .checked_add(1)
+        .ok_or("terminal launch epoch exhausted")?;
         let hook_command =
             settings::install(input.hook_bin, input.gateway).map_err(|error| error.to_string())?;
         let hook_dir = root.join("turn-hooks");
@@ -140,6 +202,7 @@ pub fn prepare(
         spool::mkdir(&spool_dir.join(input.session)).map_err(|error| error.to_string())?;
         let mut result = PreparedLaunch {
             epoch,
+            executable: executable.path.as_os_str().to_owned(),
             env: vec![
                 (
                     "MULTICC_TURN_HOOK_SPOOL".into(),
@@ -159,11 +222,16 @@ pub fn prepare(
             codex_configs: Vec::new(),
         };
         if input.cli == "claude" {
-            // Each attempt owns its settings until the terminal has exited.
+            // The launch owner holds the guard and retires any previous pane
+            // before replacing the compatible per-session settings file.
             let path = hook_dir
                 .join("settings")
-                .join(format!("{}-{epoch}.json", input.session));
-            let settings = settings::claude_settings(&hook_command, input.ultracode);
+                .join(format!("{}.json", input.session));
+            let settings = settings::claude_settings(
+                &hook_command,
+                input.claude_base_settings,
+                input.ultracode,
+            )?;
             state_file::write_json_atomic(&path, &settings).map_err(|error| error.to_string())?;
             result.claude_settings = Some(path);
         } else {
@@ -179,11 +247,22 @@ pub fn prepare(
                 phase: Phase::Prepared,
                 command: hook_command,
                 cli_home,
+                executable: Some(executable),
+                trust,
                 exited_at: None,
                 record: None,
             },
         )?;
-        table[input.session] = row;
+        let entry = table
+            .as_object_mut()
+            .ok_or("invalid terminal launch store")?
+            .entry(input.session)
+            .or_insert_with(|| json!({}));
+        let entry = entry.as_object_mut().ok_or("invalid terminal launch")?;
+        // The worker can write hooks as soon as the child starts. Stage its
+        // epoch and settings without replacing the last confirmed launch.
+        entry.insert(RESERVED_EPOCH.into(), json!(epoch));
+        entry.insert(PENDING_LAUNCH.into(), row);
         Ok((result, true))
     })
 }
@@ -200,10 +279,16 @@ fn set_phase(
     }
     update(root, |table| {
         let row = &mut table[session];
-        if row["epoch"].as_u64() != Some(epoch) {
+        let pending = row[PENDING_LAUNCH]["epoch"].as_u64() == Some(epoch);
+        if !pending && row["epoch"].as_u64() != Some(epoch) {
             return Ok((false, false));
         }
-        let Some(mut native) = open_native(row)? else {
+        let mut launch = if pending {
+            row[PENDING_LAUNCH].clone()
+        } else {
+            row.clone()
+        };
+        let Some(mut native) = open_native(&launch)? else {
             return Ok((false, false));
         };
         if !matches!(
@@ -219,9 +304,22 @@ fn set_phase(
                 record.end();
             }
         }
+        let promote = phase == Phase::Started;
         native.phase = phase;
         native.exited_at = exited_at;
-        save_native(row, native)?;
+        if pending {
+            row.as_object_mut()
+                .ok_or("invalid terminal launch")?
+                .remove(PENDING_LAUNCH);
+            if promote {
+                launch[RESERVED_EPOCH] = row[RESERVED_EPOCH].clone();
+                save_native(&mut launch, native)?;
+                *row = launch;
+            }
+        } else {
+            save_native(&mut launch, native)?;
+            *row = launch;
+        }
         Ok((true, true))
     })
 }
@@ -231,11 +329,7 @@ pub fn started(root: &Path, session: &str, epoch: u64) -> Result<bool, String> {
 }
 
 pub fn aborted(root: &Path, session: &str, epoch: u64) -> Result<bool, String> {
-    let changed = set_phase(root, session, epoch, Phase::Aborted, None)?;
-    if changed {
-        clean_settings(root, session, epoch);
-    }
-    Ok(changed)
+    set_phase(root, session, epoch, Phase::Aborted, None)
 }
 
 pub fn exited(root: &Path, session: &str, epoch: u64, now_ms: u64) -> Result<bool, String> {
@@ -243,18 +337,8 @@ pub fn exited(root: &Path, session: &str, epoch: u64, now_ms: u64) -> Result<boo
     // spool lease. Later scans can fold already emitted events in order.
     let drained = sweep(root, now_ms);
     let changed = set_phase(root, session, epoch, Phase::Exited, Some(now_ms))?;
-    clean_settings(root, session, epoch);
     drained?;
     Ok(changed)
-}
-
-fn clean_settings(root: &Path, session: &str, epoch: u64) {
-    if spool::session_id(session) {
-        let path = root
-            .join("turn-hooks/settings")
-            .join(format!("{session}-{epoch}.json"));
-        let _ = std::fs::remove_file(path);
-    }
 }
 
 fn apply(table: &mut Value, event: Hook) -> Result<bool, String> {
@@ -263,6 +347,11 @@ fn apply(table: &mut Value, event: Hook) -> Result<bool, String> {
         .and_then(|sessions| sessions.get_mut(&event.session_id))
     else {
         return Ok(false);
+    };
+    let row = if row[PENDING_LAUNCH]["epoch"].as_u64() == Some(event.epoch) {
+        &mut row[PENDING_LAUNCH]
+    } else {
+        row
     };
     if row["epoch"].as_u64() != Some(event.epoch) || row["cli"].as_str() != Some(event.cli.as_str())
     {
@@ -352,7 +441,7 @@ pub fn view(root: &Path, session: &str) -> Result<View, String> {
     let table = read(&store(root))?;
     let row = &table[session];
     let native = open_native(row)?;
-    if !row.is_object()
+    if row["epoch"].as_u64().is_none()
         || native
             .as_ref()
             .is_some_and(|native| matches!(native.phase, Phase::Prepared | Phase::Aborted))
@@ -385,13 +474,18 @@ pub fn codex_launch(root: &Path, session: &str) -> Result<Option<CodexLaunch>, S
     let Some(native) = open_native(row)? else {
         return Ok(None);
     };
-    if row["cli"] != "codex" || !matches!(native.phase, Phase::Started | Phase::Exited) {
+    if row["cli"] != "codex" || native.phase != Phase::Started {
         return Ok(None);
     }
     let Some(epoch) = row["epoch"].as_u64() else {
         return Ok(None);
     };
-    let (Some(cwd), Some(home)) = (row["cwd"].as_str(), native.cli_home) else {
+    let (Some(cwd), Some(home), Some(executable), Some(trust)) = (
+        row["cwd"].as_str(),
+        native.cli_home,
+        native.executable,
+        native.trust,
+    ) else {
         return Ok(None);
     };
     Ok(Some(CodexLaunch {
@@ -399,5 +493,7 @@ pub fn codex_launch(root: &Path, session: &str) -> Result<Option<CodexLaunch>, S
         cwd: cwd.into(),
         home,
         hook_command: native.command,
+        executable,
+        trust,
     }))
 }

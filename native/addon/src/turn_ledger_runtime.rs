@@ -55,9 +55,16 @@ fn prepare<'a>(s: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
         call(installer, c"install", &[])?;
         let launches = s.get(c"launches")?;
         let prev = launches.get_key(id)?;
-        let epoch = p
-            .get(c"increment")?
-            .call_plain(&[fallback(prev.optional(c"epoch")?, V::Number(0.))?])?;
+        let mut epoch_base = fallback(prev.optional(c"epoch")?, V::Number(0.))?;
+        let reserved = prev.optional(c"_reservedEpoch")?;
+        if reserved
+            .number_value()?
+            .is_some_and(|epoch| epoch.is_finite() && epoch.fract() == 0.)
+            && reserved.number()? > epoch_base.number()?
+        {
+            epoch_base = reserved;
+        }
+        let epoch = p.get(c"increment")?.call_plain(&[epoch_base])?;
         let mut home = env.get(c"CODEX_HOME")?;
         if !home.truthy()? {
             home = p.get(c"codexHome")?.call_plain(&[])?;
@@ -447,7 +454,25 @@ fn create<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 undef(s)
             }),
             ("launch", 1, |s, a| {
-                fallback(s.get(c"launches")?.get_key(a[0])?, V::Null)
+                let launch = fallback(s.get(c"launches")?.get_key(a[0])?, V::Null)?;
+                let native = launch.optional(c"_native")?;
+                let pending = launch.optional(c"_pendingLaunch")?;
+                let reserved = launch.optional(c"_reservedEpoch")?;
+                if native.undefined()? && pending.undefined()? && reserved.undefined()? {
+                    return Ok(launch);
+                }
+                let phase = native.optional(c"phase")?;
+                if launch.optional(c"epoch")?.nullish()?
+                    || phase.is_string("prepared")?
+                    || phase.is_string("aborted")?
+                {
+                    return null(s);
+                }
+                let public = spread(launch)?;
+                public.delete(c"_native")?;
+                public.delete(c"_pendingLaunch")?;
+                public.delete(c"_reservedEpoch")?;
+                Ok(public)
             }),
             ("record", 1, |s, a| call(s.get(c"ledger")?, c"record", a)),
             ("snapshot", 1, |s, a| {

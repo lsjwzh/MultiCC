@@ -1,7 +1,7 @@
 //! Terminal hook installation and per-process configuration.
 #[cfg(unix)]
 use crate::{cli_tools_runtime::shell_quote, state_file};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::{io, path::Path};
 
 pub const WORKER_PATH_FILE: &str = "multicc-turn-hook.gateway";
@@ -113,18 +113,39 @@ pub fn codex_configs(command: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn claude_settings(command: &str, ultracode: bool) -> Value {
-    let mut hooks = Map::new();
+pub fn claude_settings(
+    command: &str,
+    base: Option<&Value>,
+    ultracode: bool,
+) -> Result<Value, String> {
+    let mut settings = base
+        .filter(|base| !base.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let fields = settings
+        .as_object_mut()
+        .ok_or("invalid Claude terminal settings")?;
+    let hooks = fields
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("invalid Claude terminal hooks")?;
     for (event, matcher) in CLAUDE {
         let mut group = json!({"hooks":[{"type":"command","command":command,"timeout":10}]});
         if let Some(matcher) = matcher {
             group["matcher"] = json!(matcher);
         }
-        hooks.insert((*event).to_owned(), json!([group]));
+        let groups = hooks
+            .entry(*event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or("invalid Claude terminal hook group")?;
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
     }
-    let mut settings = json!({"hooks":hooks});
     if ultracode {
         settings["ultracode"] = json!(true);
     }
-    settings
+    Ok(settings)
 }

@@ -27,7 +27,6 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::host_port;
 use multicc_core::turn_hook::runtime;
-use std::ffi::OsStr;
 
 mod codex_trust;
 pub(crate) use codex_trust::ApprovedPaths;
@@ -167,7 +166,6 @@ pub(crate) async fn native_ledger(app: &App, ctx: &RequestCtx) -> Response<Body>
 pub(crate) async fn native_codex_trust(
     app: &App,
     ctx: &RequestCtx,
-    executable: &OsStr,
     approved_paths: Option<ApprovedPaths<'_>>,
 ) -> Response<Body> {
     let Some(session) = session_id_from_path(&ctx.path).filter(|id| is_session_id(id)) else {
@@ -189,7 +187,7 @@ pub(crate) async fn native_codex_trust(
         );
     };
     let write = ctx.method == Method::POST;
-    match codex_trust::execute(executable, &launch, paths, write).await {
+    match codex_trust::execute(&launch, paths, write).await {
         Ok(value) => express::json(ctx, 200, &value, &[]),
         Err(codex_trust::TrustError::Refused(error)) => {
             express::json(ctx, 403, &json!({"error":error}), &[])
