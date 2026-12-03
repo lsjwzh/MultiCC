@@ -2,6 +2,14 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.26.8 - Chat history storage hardening and Batches 44-49 Rust host migration (2026-12-03)
+
+- Harden chat history storage (`feat(chat-history)`): large fields move into content-addressed blobs with a per-record byte cap, message reads reuse the SQLite offset index, the index database is created `0600`, and a startup maintenance pass plus an hourly job garbage-collect zero-reference blobs, age idle sessions after 24 hours, and trim `aux_runs` by TTL without rewriting unchanged rows.
+- Fix chat history edge cases: task context snapshots expand blobs on read (`fix(chat-history)`), the aux ring compressor writes a single newline and trims to UI fields, and the history body budget and pagination read amplification are corrected (`5e476663`).
+- Complete Batches 44 through 49 of the Rust runtime migration, retiring further Node.js host modules behind the native host bridge ports: records, memory and probe hosts (`84a07090d`), host assembly and provider adapters (`8c72a618e`), session and provider host assembly (`75211993f`), and the classify and workspace host ports (`8df08e0f4`).
+- Build tooling: `scripts/build-rust-kernels.js` and the Rust source cache gain a shared kernel build path used by the `Makefile` and `package.json` scripts.
+- The Android and iOS apps stay at **2.50.4 (build 208)**; no `app/` changes ship in this release, so no mobile OTA is published.
+
 ## v2.26.7 - Batches 37-39 Rust host bridge migration (2026-12-02)
 
 - Complete Batches 37, 38, and 39 of the Rust runtime migration, retiring thirty more Node.js backend modules behind the native host bridge ports (about 4,100 JS lines removed, zero net JS growth in `binding.js`).
