@@ -32,6 +32,33 @@ const DEFAULT_MEMORY_DISTILL_BATCH: f64 = 10.0;
 const DEFAULT_INCREMENTAL_SAVE_DELAY_MS: f64 = 5000.0;
 const MAX_SAFE_INTEGER: f64 = 9007199254740991.0;
 
+/// One detached hourly GC per process. Blobs are content-addressed and the GC
+/// only deletes zero-reference files older than 7 days, so a racing writer can
+/// at worst make one pass report a failed unlink.
+fn start_blob_gc(ports: L<'_>) {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let root = ports
+        .get(c"history")
+        .ok()
+        .and_then(|history| history.optional(c"root").ok())
+        .and_then(|root| root.string().ok().flatten())
+        .map(|root| std::path::PathBuf::from(root.to_string_lossy()));
+    let Some(root) = root else {
+        return;
+    };
+    std::thread::spawn(move || loop {
+        let _ = multicc_core::chat_history_blob::gc(
+            &root,
+            std::time::SystemTime::now(),
+            multicc_core::chat_history_blob::DEFAULT_BLOB_TTL,
+        );
+        std::thread::sleep(std::time::Duration::from_secs(60 * 60));
+    });
+}
+
 fn object<'a>(a: L<'a>, fields: &[(&CStr, L<'a>)]) -> Result<L<'a>> {
     let out = a.from_value(&J::Object(vec![]))?;
     for (key, value) in fields {
@@ -2792,6 +2819,7 @@ impl RustChatHistoryRuntime {
             _ => DEFAULT_INCREMENTAL_SAVE_DELAY_MS,
         };
         let display_max_bytes = configured_display_max_bytes(ports)?;
+        start_blob_gc(ports);
         Ok(Self {
             values,
             visibility: RefCell::default(),
