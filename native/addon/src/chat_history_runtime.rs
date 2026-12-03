@@ -32,9 +32,11 @@ const DEFAULT_MEMORY_DISTILL_BATCH: f64 = 10.0;
 const DEFAULT_INCREMENTAL_SAVE_DELAY_MS: f64 = 5000.0;
 const MAX_SAFE_INTEGER: f64 = 9007199254740991.0;
 
-/// One detached hourly GC per process. Blobs are content-addressed and the GC
-/// only deletes zero-reference files older than 7 days, so a racing writer can
-/// at worst make one pass report a failed unlink.
+const STARTUP_MAINTENANCE_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// One detached hourly GC and daily maintenance worker per process. Blobs are
+/// content-addressed and GC only deletes zero-reference files older than 7
+/// days, so a racing writer can at worst make one pass report a failed unlink.
 fn start_blob_gc(ports: L<'_>) {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -50,6 +52,8 @@ fn start_blob_gc(ports: L<'_>) {
         return;
     };
     std::thread::spawn(move || {
+        // Delay the first pass briefly so startup CPU/IO is not contended.
+        std::thread::sleep(STARTUP_MAINTENANCE_DELAY);
         let mut last_maintenance = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(24 * 60 * 60))
             .unwrap_or_else(std::time::Instant::now);
@@ -68,12 +72,20 @@ fn start_blob_gc(ports: L<'_>) {
     });
 }
 
-/// Ages and trims transcripts that have been idle for at least an hour. Active
-/// sessions are left to their own writers so the live V8 cache never races a
-/// background rewrite. Runs at startup and then once per 24h from the caller's
-/// loop; it writes only when a file actually changed.
+/// Ages and trims transcripts that have been idle for at least an hour, and
+/// prunes expired `aux_runs/*.jsonl` journals (14-day TTL). Active sessions
+/// are left to their own writers so the live V8 cache never races a background
+/// rewrite. Runs shortly after startup and then once per 24h from the caller's
+/// loop; unchanged transcripts are skipped without rewriting disk files.
 fn run_daily_maintenance(root: &std::path::Path) {
     let now = std::time::SystemTime::now();
+    if let Some(aux_runs_dir) = root.parent().map(|parent| parent.join("aux_runs")) {
+        let _ = multicc_core::chat_history_maintenance::prune_aux_runs(
+            &aux_runs_dir,
+            now,
+            multicc_core::chat_history_maintenance::DEFAULT_AUX_RUN_TTL,
+        );
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };

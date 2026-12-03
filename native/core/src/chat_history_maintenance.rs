@@ -139,16 +139,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads every JSON object row. Torn last lines after at least one valid row
-/// are ignored, mirroring the read path.
-fn read_rows(path: &Path) -> io::Result<Vec<JsValue>> {
+/// Reads every JSON object row along with the raw file bytes so callers can
+/// skip rewriting transcripts whose serialized output is byte-identical.
+fn read_rows_with_raw(path: &Path) -> io::Result<(Vec<JsValue>, Vec<u8>)> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
         Err(error) => return Err(error),
     };
     let mut reader = BufReader::new(file);
     let mut rows = Vec::new();
+    let mut raw = Vec::new();
     let mut line = Vec::new();
     let mut first = true;
     loop {
@@ -157,6 +158,7 @@ fn read_rows(path: &Path) -> io::Result<Vec<JsValue>> {
         if count == 0 {
             break;
         }
+        raw.extend_from_slice(&line);
         let complete = line.last() == Some(&b'\n');
         if complete {
             line.pop();
@@ -183,7 +185,14 @@ fn read_rows(path: &Path) -> io::Result<Vec<JsValue>> {
             }
         }
     }
-    Ok(rows)
+    Ok((rows, raw))
+}
+
+/// Reads every JSON object row. Torn last lines after at least one valid row
+/// are ignored, mirroring the read path.
+#[cfg(test)]
+fn read_rows(path: &Path) -> io::Result<Vec<JsValue>> {
+    read_rows_with_raw(path).map(|(rows, _)| rows)
 }
 
 fn row_timestamp(value: &JsValue) -> Option<i64> {
@@ -464,8 +473,8 @@ pub fn maintain_session(root: &Path, session: &str, opts: &Options) -> io::Resul
         return Ok(report);
     }
     report.before_bytes = fs::metadata(&path)?.len();
-    let rows = match read_rows(&path) {
-        Ok(rows) => rows,
+    let (rows, raw_bytes) = match read_rows_with_raw(&path) {
+        Ok(result) => result,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             report.skipped = Some("not-jsonl".into());
             return Ok(report);
@@ -476,9 +485,6 @@ pub fn maintain_session(root: &Path, session: &str, opts: &Options) -> io::Resul
     if rows.is_empty() {
         report.skipped = Some("empty".into());
         return Ok(report);
-    }
-    if let Some(dir) = &opts.backup_dir {
-        backup_file(&path, dir)?;
     }
 
     let range = if aux {
@@ -523,38 +529,52 @@ pub fn maintain_session(root: &Path, session: &str, opts: &Options) -> io::Resul
     let bytes: Vec<u8> = lines[start..].iter().flatten().copied().collect();
     report.rows_after = lines.len() - start;
     report.after_bytes = bytes.len() as u64;
-    write_atomic(&path, &bytes)?;
+    let changed = bytes != raw_bytes;
+    if changed {
+        if let Some(dir) = &opts.backup_dir {
+            backup_file(&path, dir)?;
+        }
+        write_atomic(&path, &bytes)?;
+    }
 
     if aux {
-        index_db::remove_session(root, &file_stem(&path));
+        if changed {
+            index_db::remove_session(root, &file_stem(&path));
+        }
         return Ok(report);
     }
 
-    // Rebuild the byte ledger for the new file (logical sizes come from the
-    // same projection above, so display budgets match what readers materialize).
-    let ends = lines[start..].iter().fold(Vec::new(), |mut ends, line| {
-        let previous = ends.last().copied().unwrap_or(0u64);
-        ends.push(previous + line.len() as u64);
-        ends
-    });
-    let mut meta = index_db::rows_from_encoded(&bytes, &ends, 0);
-    for (index, row) in meta.iter_mut().enumerate() {
-        if let Some(size) = logical_sizes.get(start + index) {
-            row.bytes = *size;
-        }
-    }
+    // Rebuild the byte ledger only when the file changed or the index is missing/stale.
+    let session_key = file_stem(&path);
     let (file_bytes, mtime) = index_db::path_stamp(&path).unwrap_or((bytes.len() as u64, 0));
-    let _ = index_db::replace_session(root, &file_stem(&path), file_bytes, mtime, &meta);
-    write_manifest(
-        root,
-        session,
-        &path,
-        report.rows_after,
-        report.after_bytes,
-        first_ts,
-        last_ts,
-        opts,
-    )?;
+    let needs_index =
+        changed || index_db::sizes_if_fresh(root, &session_key, file_bytes, mtime).is_none();
+    if needs_index {
+        let ends = lines[start..].iter().fold(Vec::new(), |mut ends, line| {
+            let previous = ends.last().copied().unwrap_or(0u64);
+            ends.push(previous + line.len() as u64);
+            ends
+        });
+        let mut meta = index_db::rows_from_encoded(&bytes, &ends, 0);
+        for (index, row) in meta.iter_mut().enumerate() {
+            if let Some(size) = logical_sizes.get(start + index) {
+                row.bytes = *size;
+            }
+        }
+        let _ = index_db::replace_session(root, &session_key, file_bytes, mtime, &meta);
+    }
+    if changed || !manifest_path(root, session).is_file() {
+        write_manifest(
+            root,
+            session,
+            &path,
+            report.rows_after,
+            report.after_bytes,
+            first_ts,
+            last_ts,
+            opts,
+        )?;
+    }
     Ok(report)
 }
 
@@ -860,9 +880,46 @@ mod tests {
             ..Default::default()
         };
         let first = maintain_session(&root, "s1", &opts).unwrap();
-        let second = maintain_session(&root, "s1", &opts).unwrap();
+        let path = transcript_path(&root, "s1");
+        let manifest = manifest_path(&root, "s1");
+        let first_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let first_manifest_mtime = fs::metadata(&manifest).unwrap().modified().unwrap();
+        #[cfg(unix)]
+        let first_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&path).unwrap().ino()
+        };
+        let backup_dir = root.join("backups");
+        let second_opts = Options {
+            backup_dir: Some(backup_dir.clone()),
+            ..opts
+        };
+        let second = maintain_session(&root, "s1", &second_opts).unwrap();
         assert_eq!(first.after_bytes, second.after_bytes);
         assert_eq!(first.rows_after, second.rows_after);
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            first_mtime,
+            "unchanged transcript should not be rewritten"
+        );
+        assert_eq!(
+            fs::metadata(&manifest).unwrap().modified().unwrap(),
+            first_manifest_mtime,
+            "unchanged manifest should not be rewritten"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().ino(),
+                first_ino,
+                "unchanged transcript inode should stay intact"
+            );
+        }
+        assert!(
+            !backup_dir.exists(),
+            "unchanged transcript should not create backup files"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
