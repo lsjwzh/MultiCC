@@ -77,6 +77,7 @@ pub(super) fn mount<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
             c"networkInterfaces",
             c"getPort",
             c"getBindHost",
+            c"bindHost",
             c"authRequired",
         ],
     )?;

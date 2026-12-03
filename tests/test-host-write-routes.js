@@ -1210,7 +1210,13 @@ test('batch33 host-write frozen differential preserves sync/Promise contracts an
   for (const [path, body, local] of cases) {
     const observe = async api => {
       let mode = 'manual';
-      const h = createHarness({ taskAttributionMode: { get: () => mode, set: value => { mode = value; } } }, api.mountHostWriteRoutes);
+      const settings = { getMode: () => mode, setMode: value => { mode = value; } };
+      const taskAttributionMode = api === current
+        ? require('../src/native/binding').getNative().hostConfigurationPorts({
+          getTaskShellHost: () => ({ attributionSettings: () => settings }),
+        }).taskAttributionMode
+        : { get: settings.getMode, set: settings.setMode };
+      const h = createHarness({ taskAttributionMode }, api.mountHostWriteRoutes);
       h.deps.tunnel.sakuraApplyPublicUrl = async value => ({ ok: false, reason: 'underivable', message: value.boundDomain });
       const req = { body, local, params: { provider: 'tailscale' } }, res = createResponse();
       let promise, thrown, next;
