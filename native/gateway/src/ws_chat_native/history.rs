@@ -85,6 +85,7 @@ fn scope(
             "shell_not_found"
             | "task_not_found"
             | "task_not_linked"
+            | "source_session_missing"
             | "Execution is outside this shell"
             | "Tasks must belong to the same project"
             | "invalid shellId" => HistoryError::ScopeChanged,
@@ -248,6 +249,7 @@ impl Host {
         for source in &lock_order {
             lifecycle_guards.push(self.lock_lifecycle(source).await);
         }
+        let _history_order = self.history_order.lock().await;
         let mut loaded = HashMap::new();
         for source in &lock_order {
             if let Some(state) = self.loaded(source).await {
@@ -279,6 +281,7 @@ impl Host {
         let history = root.join("chat_history");
         let changed = !selected.is_empty();
         let mut persisted = 0;
+        let mut affected = HashSet::new();
         let mut failure = None;
         for source in &mut sources {
             let Some(ids) = selected.remove(&source.id) else {
@@ -306,6 +309,7 @@ impl Host {
             );
             if published {
                 persisted += ids.len();
+                affected.insert(source.id.clone());
                 source.hidden = next;
                 if let Some(state) = loaded.get_mut(&source.id) {
                     state.stored.hidden = source.hidden.clone();
@@ -356,6 +360,8 @@ impl Host {
             }
         }
 
+        self.refresh_related_history(&root, &all, &affected, &change, connection)
+            .await;
         if let (Change::Clear(keep), Some(connection)) = (change, connection) {
             if let Some(shell_id) = shell_id {
                 let shell = shell_id.to_owned();
@@ -386,6 +392,73 @@ impl Host {
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    async fn refresh_related_history(
+        &self,
+        root: &Path,
+        all: &[V],
+        affected: &HashSet<String>,
+        change: &Change,
+        initiator: Option<u64>,
+    ) {
+        if affected.is_empty() {
+            return;
+        }
+        let watchers: Vec<_> = self
+            .hub
+            .history_watchers()
+            .into_iter()
+            .filter(|watch| {
+                Some(watch.connection) != initiator && !affected.contains(&watch.execution)
+            })
+            .collect();
+        if watchers.is_empty() {
+            return;
+        }
+        let event = match change {
+            Change::Hide { source, message } => V::object(vec![
+                ("type", V::from("chat_msg_deleted")),
+                ("id", V::String(message.clone())),
+                ("sourceSessionId", V::from(source.as_str())),
+                ("displayOnly", V::Bool(true)),
+            ]),
+            // Ask linked views to replay their own merged page. A page of the
+            // source transcript would replace messages from other executions.
+            Change::Clear(_) => value(json!({
+                "type":"chat_history_reset","displayOnly":true
+            })),
+        };
+        let Some(event) = super::wire(&event) else {
+            return;
+        };
+        let event = hyper::body::Bytes::from(event);
+        let root = root.join("task-shells.sqlite");
+        let all = all.to_vec();
+        let affected = affected.clone();
+        let hub = Arc::clone(&self.hub);
+        let result = tokio::task::spawn_blocking(move || {
+            for watch in watchers {
+                // Links may have changed since this socket attached. Use the
+                // same read-only scope admission used for reconnect history.
+                let _ = TaskStore::with_chat_scope(
+                    &root,
+                    &watch.shell,
+                    &watch.execution,
+                    |id, directory| store::session_in_directory(&all, id, directory),
+                    |_, sources| {
+                        if sources.iter().any(|source| affected.contains(source)) {
+                            hub.refresh_history_watch(&watch, event.clone());
+                        }
+                        Ok(())
+                    },
+                );
+            }
+        })
+        .await;
+        if let Err(error) = result {
+            eprintln!("[multicc-gateway] linked history refresh failed: {error}");
+        }
     }
 }
 

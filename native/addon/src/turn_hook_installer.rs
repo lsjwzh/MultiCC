@@ -1,35 +1,7 @@
 //! Stable terminal hooks and bounded Codex trust RPC. No implicit trust grants.
 use crate::host_api::*;
+use multicc_core::turn_hook::settings::{CLAUDE, CODEX, WORKER_PATH_FILE, WRAPPER};
 use napi_derive::napi;
-const WORKER_PATH_FILE: &str = "multicc-turn-hook.gateway";
-const WRAPPER: &str = concat!(
-    "#!/bin/sh\n# multicc terminal turn hook\n",
-    "[ -n \"$MULTICC_TURN_HOOK_SPOOL\" ] || exit 0\n",
-    "dir=$(dirname \"$0\")\n",
-    "worker=$(cat \"$dir/multicc-turn-hook.gateway\" 2>/dev/null)\n",
-    "if [ -x \"$worker\" ]; then exec \"$worker\" turn-hook 2>/dev/null; fi\n",
-    "[ -r \"$dir/multicc-turn-hook.js\" ] || exit 0\n",
-    "exec \"${MULTICC_TURN_HOOK_NODE:-node}\" \"$dir/multicc-turn-hook.js\" 2>/dev/null || exit 0\n",
-);
-const CLAUDE: &[(&str, Option<&str>)] = &[
-    ("SessionStart", None),
-    ("UserPromptSubmit", None),
-    ("PreToolUse", Some("AskUserQuestion|ExitPlanMode")),
-    ("PostToolUse", None),
-    ("Notification", Some("permission_prompt|elicitation_dialog")),
-    ("Stop", None),
-    ("StopFailure", None),
-    ("SessionEnd", None),
-];
-const CODEX: &[&str] = &[
-    "SessionStart",
-    "UserPromptSubmit",
-    "PermissionRequest",
-    "PostToolUse",
-    "Stop",
-    "Interrupt",
-    "SessionEnd",
-];
 fn list<'a>(p: L<'a>, items: &[L<'a>]) -> Result<L<'a>> {
     let out = array(p)?;
     call(out, c"push", items)?;

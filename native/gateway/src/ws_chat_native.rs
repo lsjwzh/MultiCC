@@ -80,6 +80,7 @@ pub struct Host {
     // Orders cache publication with writes. Acquire after the live session
     // mutex when both are needed. Record tables themselves belong to App.
     pub(crate) records: Arc<Mutex<()>>,
+    history_order: Mutex<()>,
     usage_lock: Mutex<()>,
     role_snapshots: Mutex<HashMap<String, Value>>,
     epoch: OnceLock<String>,
@@ -446,6 +447,13 @@ where
         id: request.shell.as_deref(),
         required: request.shell.is_some() || js::truthy_opt(admitted.get("taskBoundTaskId")),
     };
+    // Scoped reads span transcripts owned by other executions. Order the
+    // snapshot and subscription together against cross-execution hiding.
+    let history_guard = if request.shell.is_some() {
+        Some(app.native_chat.history_order.lock().await)
+    } else {
+        None
+    };
     let session = match app.native_chat.session(&app, id).await {
         Ok(session) => session,
         Err(error) => {
@@ -549,6 +557,10 @@ where
         let Some(attached) = app.native_chat.hub.attach(id, QUEUE_CAPACITY, QUEUE_BYTES) else {
             return;
         };
+        if let Some(shell) = request.shell.as_deref().filter(|_| !request.archive) {
+            app.native_chat.hub.watch_shell_history(&attached, shell);
+        }
+        drop(history_guard);
         let frames = frames::initial_frames(
             &app,
             id,

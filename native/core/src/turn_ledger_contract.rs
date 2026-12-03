@@ -6,12 +6,22 @@ const RUNNING: &str = "running";
 const YIELDING: &str = "yielding";
 const ENDED: &str = "ended";
 
+pub const HOOK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PermissionRequest",
+    "Notification",
+    "Stop",
+    "StopFailure",
+    "Interrupt",
+    "SessionEnd",
+];
+
 pub fn vocabulary() -> Value {
     json!({
-        "hookEvents": [
-            "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
-            "PermissionRequest", "Notification", "Stop", "StopFailure", "Interrupt", "SessionEnd"
-        ],
+        "hookEvents": HOOK_EVENTS,
         "ownership": { "RUNNING": RUNNING, "YIELDING": YIELDING, "ENDED": ENDED },
         "errorReasons": [
             "api-error", "interrupted", "unknown-interruption", "result-not-durable", "handoff-resume-failed"

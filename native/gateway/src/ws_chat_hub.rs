@@ -1,7 +1,10 @@
 //! Ordered chat replay and connection membership for the Rust chat host.
 //! Callers admit a session before attaching and send the replay before
 //! consuming the bounded live queue.
-use std::sync::{Arc, Mutex, Weak};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+};
 
 use hyper::body::Bytes;
 use multicc_core::chat_replay_buffer::Sessions;
@@ -14,6 +17,14 @@ const MAX_REPLAY_BYTES: usize = 8 * 1024 * 1024;
 pub struct ChatHub {
     sessions: Mutex<Sessions<Bytes, u64>>,
     registry: Arc<Registry>,
+    history_watches: Mutex<HashMap<u64, HistoryWatch>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HistoryWatch {
+    pub(crate) connection: u64,
+    pub(crate) execution: String,
+    pub(crate) shell: String,
 }
 
 /// A connection's replay snapshot is taken at the same ordering boundary as
@@ -35,6 +46,10 @@ impl Drop for Attached {
                     sessions.remove(&self.session);
                 }
             }
+            hub.history_watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.connection.id);
         }
         // `connection` is dropped immediately afterwards and unregisters its
         // sender. Publishing uses the session's membership, so no new event is
@@ -43,6 +58,40 @@ impl Drop for Attached {
 }
 
 impl ChatHub {
+    pub(crate) fn watch_shell_history(&self, attached: &Attached, shell: &str) {
+        let id = attached.connection.id;
+        self.history_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                HistoryWatch {
+                    connection: id,
+                    execution: attached.session.clone(),
+                    shell: shell.to_owned(),
+                },
+            );
+    }
+
+    pub(crate) fn history_watchers(&self) -> Vec<HistoryWatch> {
+        self.history_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn refresh_history_watch(&self, watch: &HistoryWatch, event: Bytes) {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if sessions
+            .get(&watch.execution)
+            .is_some_and(|session| session.clients().contains(&watch.connection))
+        {
+            let _ = self.registry.dispatch(watch.connection, Frame::Text(event));
+        }
+    }
+
     /// Send to one already admitted connection. Broadcasts and replay writes
     /// must go through `publish` to preserve their shared ordering boundary.
     pub fn send(&self, id: u64, frame: Frame) -> Result<(), DispatchError> {

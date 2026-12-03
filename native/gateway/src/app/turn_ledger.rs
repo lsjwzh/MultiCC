@@ -24,7 +24,13 @@ use multicc_core::turn_ledger_contract::snapshot;
 use serde_json::{json, Value};
 
 use crate::app::express::{self, RequestCtx};
+use crate::app::App;
 use crate::host_port;
+use multicc_core::turn_hook::runtime;
+use std::ffi::OsStr;
+
+mod codex_trust;
+pub(crate) use codex_trust::ApprovedPaths;
 
 /// The host port the Node child serves (`src/routes/host-read-host.js`).
 const HOST_PATH: &str = "/api/__host/turn-ledger";
@@ -132,6 +138,66 @@ fn internal(ctx: &RequestCtx, detail: &str) -> Response<Body> {
 /// `launchFor`'s refusal: `res.status(409).json({ error: NOT_LAUNCHED })`.
 fn not_launched(ctx: &RequestCtx) -> Response<Body> {
     express::json(ctx, 409, &json!({ "error": NOT_LAUNCHED }), &[])
+}
+
+pub(crate) async fn native_ledger(app: &App, ctx: &RequestCtx) -> Response<Body> {
+    let Some(session) = session_id_from_path(&ctx.path) else {
+        return internal(ctx, "turn ledger: no session id");
+    };
+    let root = app.data_root.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let now = multicc_core::auth_runtime::now_ms().max(0) as u64;
+        runtime::sweep(&root, now)?;
+        runtime::view(&root, &session)
+    })
+    .await;
+    match result {
+        Ok(Ok(view)) => express::json(
+            ctx,
+            200,
+            &json!({"shadow":true,"launch":view.launch,"snapshot":view.snapshot}),
+            &[],
+        ),
+        _ => internal(ctx, "turn ledger: native read failed"),
+    }
+}
+
+/// The caller holds the terminal owner's launch guard through this operation
+/// and verifies workspace and managed-home ownership under the route's auth.
+pub(crate) async fn native_codex_trust(
+    app: &App,
+    ctx: &RequestCtx,
+    executable: &OsStr,
+    approved_paths: Option<ApprovedPaths<'_>>,
+) -> Response<Body> {
+    let Some(session) = session_id_from_path(&ctx.path).filter(|id| is_session_id(id)) else {
+        return not_launched(ctx);
+    };
+    let root = app.data_root.clone();
+    let record = tokio::task::spawn_blocking(move || runtime::codex_launch(&root, &session)).await;
+    let launch = match record {
+        Ok(Ok(Some(launch))) => launch,
+        Ok(Ok(None)) => return not_launched(ctx),
+        _ => return internal(ctx, "turn hooks: terminal launch read failed"),
+    };
+    let Some(paths) = approved_paths else {
+        return express::json(
+            ctx,
+            403,
+            &json!({"error":"codex terminal paths are not authorized"}),
+            &[],
+        );
+    };
+    let write = ctx.method == Method::POST;
+    match codex_trust::execute(executable, &launch, paths, write).await {
+        Ok(value) => express::json(ctx, 200, &value, &[]),
+        Err(codex_trust::TrustError::Refused(error)) => {
+            express::json(ctx, 403, &json!({"error":error}), &[])
+        }
+        Err(codex_trust::TrustError::Rpc(error)) => {
+            express::json(ctx, 502, &json!({"error":error}), &[])
+        }
+    }
 }
 
 async fn host(host_port_num: u16, payload: Value) -> Option<Value> {

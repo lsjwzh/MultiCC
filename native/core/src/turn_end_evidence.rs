@@ -2,7 +2,7 @@
 use crate::js::raw_record::{flag, record, string, Record};
 use crate::js::{js_to_string, js_trim, json_parse, truthy, JsString};
 use serde_json::value::RawValue;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -79,11 +79,19 @@ fn codex(entry: &Record<'_>, turn: &JsString) -> Option<&'static str> {
 
 fn read_tail(path: &Path) -> io::Result<Vec<u8>> {
     // 只读普通转录，误传管道时不能占住后台线程等写端。
-    if !path.is_file() {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    let info = file.metadata()?;
+    if !info.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut file = File::open(path)?;
-    let size = file.metadata()?.len();
+    let size = info.len();
     let start = size.saturating_sub(TAIL_BYTES);
     file.seek(SeekFrom::Start(start))?;
     // 与旧读取一致：只读取初次取样的区间，不把稍后追加的下一回合带入结果。
