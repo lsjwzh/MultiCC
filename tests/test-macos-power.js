@@ -137,14 +137,15 @@ assert.strictEqual(parseLidSleepPrevention('disablesleep 1\ndisablesleep 0\n'), 
     /系统尚未生效/
   );
 
+  const pmsetError = new Error('pmset unavailable');
   await assert.rejects(
     getLidSleepPrevention({
       platform: 'darwin',
       execFile(file, args, options, callback) {
-        callback(new Error('pmset unavailable'), '', 'permission denied');
+        callback(pmsetError, '', 'permission denied');
       },
     }),
-    /pmset unavailable/
+    error => error === pmsetError && error.stderr === 'permission denied'
   );
 
   // readBattery：pmset -g batt 解析 + 非 macOS 不可用。

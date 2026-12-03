@@ -3,7 +3,22 @@ use crate::host_api::*;
 use napi_derive::napi;
 
 fn invoke<'a>(p: L<'a>, op: L<'a>, input: L<'a>) -> Result<L<'a>> {
-    call(p, c"submit", &[p.get(c"handle")?, op, input])
+    let invocation = fields(
+        p,
+        &[
+            ("handle", p.get(c"handle")?),
+            ("operation", op),
+            ("input", input),
+        ],
+    )?;
+    p.get(c"runNative")?
+        .call_plain(&[function(invocation, "", 0, 0, |p, _| {
+            call(
+                p.get(c"handle")?,
+                c"requestAsync",
+                &[p.get(c"operation")?, p.get(c"input")?],
+            )
+        })?])
 }
 fn drain<'a>(p: L<'a>, promise: L<'a>) -> Result<()> {
     let ignore = function(p, "settled", 0, 0, |p, _| undef(p))?;
@@ -97,9 +112,39 @@ fn transaction<'a>(p: L<'a>, a: &[L<'a>], op: &str, has_operation: bool) -> Resu
     queue(p, op, input)
 }
 #[napi]
-pub fn provider_cache_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+pub fn provider_cache_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
-    let file = p.get(c"file")?;
+    let create = function(p, "createNativeProviderLimitCache", 0, 1, create_cache)?;
+    Ok(fields(
+        p,
+        &[
+            ("createNativeProviderLimitCache", create),
+            ("createProviderLimitCache", create),
+            ("STALE_MS_DEFAULT", num(p, 600_000.)?),
+            ("DATABASE_SCHEMA_VERSION", num(p, 1.)?),
+        ],
+    )?
+    .raw())
+}
+
+fn create_cache<'a>(host: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
+    let options = default_object(args[0])?;
+    let file = crate::js_iteration::read(options, c"file")?;
+    let legacy = option_default(options, c"legacyJsonFile", || null(host))?;
+    let now_fn = option_default(options, c"now", || host.global()?.get(c"Date")?.get(c"now"))?;
+    let on_record = option_default(options, c"onRecord", || null(host))?;
+    let logger = option_default(options, c"logger", || host.global()?.get(c"console"))?;
+    let p = fields(
+        host,
+        &[
+            ("file", file),
+            ("legacyJsonFile", legacy),
+            ("now", now_fn),
+            ("onRecord", on_record),
+            ("logger", logger),
+            ("runNative", host.get(c"runNative")?),
+        ],
+    )?;
     if file.kind()? != sys::ValueType::napi_string || !file.truthy()? {
         return Err(
             p.type_error("[provider-limit-cache] createProviderLimitCache requires { file }")
@@ -108,7 +153,7 @@ pub fn provider_cache_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_val
     if !callable(p.get(c"now")?)? {
         return Err(p.type_error("[provider-limit-cache] now must be a function"));
     }
-    let owner = p.get(c"Owner")?;
+    let owner = host.get(c"addon")?.get(c"RustProviderLimitStore")?;
     if !callable(owner)? {
         return Err(error_value(
             p,
@@ -250,5 +295,5 @@ pub fn provider_cache_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_val
             fields(p, &[("get", getter), ("enumerable", flag(p, true)?)])?,
         ],
     )?;
-    Ok(api.freeze()?.raw())
+    api.freeze()
 }

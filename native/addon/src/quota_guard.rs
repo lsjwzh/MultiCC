@@ -1,4 +1,5 @@
 //! Only napi marshalling; the policy and per-host cache live in core.
+use crate::js_live::LiveValue as L;
 use multicc_core::quota_guard::{self, Guard};
 use napi::bindgen_prelude::{JsValue as _, Unknown};
 use napi::{sys, Env, Result};
@@ -10,10 +11,14 @@ pub fn quota_guard_request_value(
     op: String,
     input: Unknown<'_>,
 ) -> Result<sys::napi_value> {
-    let raw = env.raw();
-    let input = unsafe { crate::js_bridge::read_value(raw, input.raw(), 0, &mut Vec::new()) }?;
-    let result = quota_guard::request(&op, &input).map_err(napi::Error::from_reason)?;
-    unsafe { crate::js_bridge::write_value(raw, &result) }
+    Ok(request_value(&op, L::new(&env, input))?.raw())
+}
+
+pub(crate) fn request_value<'a>(op: &str, input: L<'a>) -> Result<L<'a>> {
+    let value =
+        unsafe { crate::js_bridge::read_value(input.env(), input.raw(), 0, &mut Vec::new()) }?;
+    let result = quota_guard::request(op, &value).map_err(napi::Error::from_reason)?;
+    input.from_value(&result)
 }
 
 #[napi]

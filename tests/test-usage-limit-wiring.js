@@ -206,10 +206,12 @@ test('a codex 401 routes to the shared or per-account OAuth refresher, never to 
   wireCodexAuthRefresher({ codexOAuthRefresh, codexAccountRefresh, officialAccounts });
 
   assert.strictEqual(await poller.runCodexAuthRefresh({ authFile: null }), true, 'the shared login refreshes');
+  const defaultAuth = require('node:path').join(require('node:os').homedir(), '.codex', 'auth.json');
+  assert.strictEqual(await poller.runCodexAuthRefresh({ authFile: defaultAuth }), true);
   assert.strictEqual(await poller.runCodexAuthRefresh({ authFile: '/accounts/acc1/auth.json' }), true);
   assert.strictEqual(await poller.runCodexAuthRefresh({ authFile: '/accounts/acc2/auth.json' }), false,
     'a cliCopy shares the CLI\'s single-use refresh token — never rotated here');
   assert.strictEqual(await poller.runCodexAuthRefresh({ authFile: '/accounts/ghost/auth.json' }), false);
-  assert.deepStrictEqual(attempts.map(([who]) => who), ['shared', 'acc1']);
+  assert.deepStrictEqual(attempts.map(([who]) => who), ['shared', 'shared', 'acc1']);
   assert.deepStrictEqual(attempts[0][1], { reason: 'codex-quota-401', force: true });
 });

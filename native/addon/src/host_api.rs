@@ -93,6 +93,18 @@ pub(crate) fn constant<'a>(value: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
 pub(crate) fn with_default<'a>(v: L<'a>, other: L<'a>) -> Result<L<'a>> {
     Ok(if v.undefined()? { other } else { v })
 }
+pub(crate) fn option_default<'a>(
+    options: L<'a>,
+    key: &CStr,
+    default: impl FnOnce() -> Result<L<'a>>,
+) -> Result<L<'a>> {
+    let value = crate::js_iteration::read(options, key)?;
+    if value.undefined()? {
+        default()
+    } else {
+        Ok(value)
+    }
+}
 pub(crate) fn json_call<'a>(p: L<'a>, name: &std::ffi::CStr, v: L<'a>) -> Result<L<'a>> {
     call(p.global()?.get(c"JSON")?, name, &[v])
 }
