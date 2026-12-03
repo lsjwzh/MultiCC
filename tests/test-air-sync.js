@@ -221,15 +221,16 @@ test('已加载的首页收到持久化告警、保留任务，并在服务解�
   t.after(async () => { client.close(); await runtime.close(); });
   await client.sync();
   await runtime.attach(socket, new URL('http://localhost/?cursor=' + runtime.index.cursor()));
+  const publishStatus = runtime.publishStatus;
   assert.equal(notice.record(Object.assign(new Error('private SQL'), { code: 'SQLITE_FULL' })), true);
-  runtime.publishStatus();
+  publishStatus();
   assert.equal(issue.code, 'SQLITE_FULL');
   assert.equal(client.current().tasks[0].id, '1');
   await client.sync();
   assert.match(issue.message, /容量限制/);
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   t.mock.timers.tick(300_001);
-  runtime.publishStatus();
+  publishStatus();
   assert.equal(issue, null);
 });
 

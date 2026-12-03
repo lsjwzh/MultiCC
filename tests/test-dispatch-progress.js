@@ -144,10 +144,16 @@ test('dispatch progress subscription filters by session and operation lineage, t
   const replays = new Map([
     ['worker-1', [{ type: 'assistant', message: { content: [{ type: 'text', text: 'early' }] } }]],
   ]);
+  const { hostDispatchProgressPorts } = require('../src/native/binding').getNative();
+  const scoped = hostDispatchProgressPorts({
+    getRecord: id => id === 'worker-1' ? { cli: 'claude' } : undefined,
+    getChatState: id => turns.has(id) ? { _activeTurn: turns.get(id) } : null,
+  });
+  assert.equal(scoped.cliOf('missing'), '');
+  assert.equal(scoped.activeTurnOf('missing'), undefined);
   const subscribe = createDispatchProgressSubscription({
     bus,
-    cliOf: () => 'claude',
-    activeTurnOf: id => turns.get(id),
+    ...scoped,
     streamReplayOf: id => replays.get(id),
   });
 
