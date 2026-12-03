@@ -951,6 +951,16 @@ pub fn host_default_task_runtime(env: Env, ports: Unknown<'_>) -> Result<sys::na
 }
 
 #[napi]
+pub fn host_cli_available(env: Env, availability: Unknown<'_>) -> Result<sys::napi_value> {
+    let availability = L::new(&env, availability);
+    Ok(function(availability, "isCliAvailable", 1, 1, |lookup, a| {
+        let summary = lookup.call_plain(&[])?;
+        flag(lookup, summary.get_key(a[0])?.optional(c"available")?.truthy()?)
+    })?
+    .raw())
+}
+
+#[napi]
 pub fn host_session_recovery_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     let api = fields(p, &[])?;
@@ -1196,11 +1206,27 @@ pub fn host_delivery_preparation(env: Env, ports: Unknown<'_>) -> Result<sys::na
             })
         })
     })?;
-    Ok(fields(
+    let api = fields(
         p,
         &[("isDeliveryLocked", locked), ("beforeDeliver", before)],
-    )?
-    .raw())
+    )?;
+    api.spread_from(methods(
+        p,
+        &[
+            ("noteBlockedDelivery", 1, |p, a| {
+                let admission = p.get(c"getAdmission")?.call_plain(&[])?;
+                if admission.nullish()? {
+                    undef(p)
+                } else {
+                    call(admission, c"noteBlockedDelivery", a)
+                }
+            }),
+            ("deliveryGroup", 1, |p, a| {
+                call(p.get(c"taskShell")?, c"workspaceGroup", a)
+            }),
+        ],
+    )?)?;
+    Ok(api.raw())
 }
 
 #[napi]
