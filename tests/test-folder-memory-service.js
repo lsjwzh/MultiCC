@@ -201,14 +201,22 @@ test('upgrade appends once, preserves user bytes, and skips hand-written legacy 
 test('new project registration and first-session fallback seed shared memory', t => {
   const f = fixture();
   t.after(f.cleanup);
-  f.directories.set('new-project', { id: 'new-project' });
-  assert.equal(f.service.ensureShared('new-project'), true);
-  assert.equal(fs.readFileSync(path.join(f.service.sharedDir('new-project'), 'MEMORY.md'), 'utf8'),
-    DOCS_REGISTRY_RULE + '\n' + ENTRY_DELIMITER + SECRET_VAULT_RULE + '\n' + ENTRY_DELIMITER + SHARED_FILES_RULE + '\n');
+  const project = { id: 'new-project' };
+  f.directories.set(project.id, project);
+  const seeded = DOCS_REGISTRY_RULE + '\n' + ENTRY_DELIMITER + SECRET_VAULT_RULE + '\n' + ENTRY_DELIMITER + SHARED_FILES_RULE + '\n';
+  const seedCommander = require('../src/native/binding').getNative().hostSeedCommander({
+    getFolderMemory: () => f.service,
+    seed(directory) {
+      assert.equal(directory, project);
+      assert.equal(fs.readFileSync(path.join(f.service.sharedDir(directory.id), 'MEMORY.md'), 'utf8'), seeded);
+      return directory;
+    },
+  });
+  assert.equal(seedCommander(project), project);
   const { shared } = f.service.ensureDirs({ id: 'session', dirId: 'late-project', cli: 'claude' });
   assert.equal(fs.readFileSync(path.join(shared, 'MEMORY.md'), 'utf8'), DOCS_REGISTRY_RULE + '\n' + ENTRY_DELIMITER + SECRET_VAULT_RULE + '\n' + ENTRY_DELIMITER + SHARED_FILES_RULE + '\n');
   const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
-  assert.match(source, /seedCommander: dir => \{ folderMemory\.ensureShared\(dir.id\); return seedCommanderSession\(dir\); \}/);
+  assert.match(source, /seedCommander: getNative\(\)\.hostSeedCommander\(\{/);
 });
 
 test('a large shared store still injects the rule once within the existing budget', t => {

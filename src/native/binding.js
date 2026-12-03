@@ -1402,13 +1402,10 @@ exposeHostApi('roleTokenTracker', () => getNative().roleTokenHost({
   onError: err => console.error(`[multicc] role token tracker: ${err.message}`),
 }));
 
-exposeHostApi('officialImageBridgeRuntime', () => {
-  const { createOfficialImageBridge } = module.exports.codexImageBridge;
-  const host = { home: require('node:os').homedir, path,
-    officialId: module.exports.officialAccounts.officialAccountIdFromProvider };
-  return { createOfficialImageBridgeRuntime: options =>
-    createOfficialImageBridge(getNative().officialImageBridgePorts(options, host)) };
-});
+exposeHostApi('officialImageBridgeRuntime', () => getNative().officialImageBridgeRuntimeApi({
+  createBridge: module.exports.codexImageBridge.createOfficialImageBridge, home: require('node:os').homedir,
+  path, officialId: module.exports.officialAccounts.officialAccountIdFromProvider,
+}));
 
 exposeHostApi('macosPower', () => getNative().macosPowerApi({
   platform: process.platform, fs: require('node:fs'), DomainError: module.exports.httpErrors.DomainError,
@@ -1448,11 +1445,7 @@ function recordMapPrototype(prefix, ownerOf) {
 exposeHostApi('memoryRuntime', () => getNative().sessionMemoryRuntimeApi({}));
 exposeHostApi('memoryBrowser', () => getNative().memoryBrowserApi({}));
 
-exposeHostApi('docsRegistry', () => getNative().docsRegistryApi({
-  STORE: module.exports.appPaths.createPaths({ dataDir: process.env.MULTICC_DATA_DIR }).docsRegistryFile,
-  servedRoots: () => module.exports.artifacts.servedRoots(),
-  reportFailure: module.exports.stateStore.reportFailure,
-}));
+exposeHostApi('docsRegistry', () => getNative().docsRegistryHost({ binding: module.exports, process }));
 
 exposeHostApi('workspaceNotes', () => getNative().workspaceNotesApi());
 
@@ -1464,37 +1457,31 @@ exposeHostApi('docsMemoryHost', () => getNative().docsMemoryHostApi({
 
 let folderMemoryApis;
 function getFolderMemoryApis() {
-  const fs = require('node:fs');
-  return folderMemoryApis ??= getNative().folderMemoryApis({
-    fs, path, rename: fs.renameSync, skills: path.resolve(__dirname, '../../skills'),
-  });
+  return folderMemoryApis ??= getNative().folderMemoryHost({ fs: require('node:fs'), path, moduleDir: __dirname });
 }
 for (const key of ['curatedMemoryStore', 'builtinMemoryRules', 'memoryRetrievalHost', 'folderMemoryService']) {
   exposeHostApi(key, () => getFolderMemoryApis()[key]);
 }
 
-exposeHostApi('sessionMemoryRoutes', () => {
-  const native = getNative();
-  return {
-    assertDependencies(deps) { return native.assertSessionMemoryDependencies(deps); },
-    mountSessionMemoryRoutes(app, deps) { return native.mountSessionMemoryRoutes(app, deps); },
-  };
-});
+exposeHostApi('sessionMemoryRoutes', () => getNative().sessionMemoryRoutesApi());
 
 exposeHostApi('sessionRecordsHost', () => {
   const slots = new WeakMap();
   const sessionRecordsOwner = records => slots.get(records)?.native || null;
+  const native = getNative();
   class SessionRecordMap extends recordMapPrototype('', sessionRecordsOwner) {
     constructor(shared) { super(); slots.set(this, shared); }
-    listByDir(dirId) { return sessionRecordsOwner(this).listByDir(dirId); }
+    listByDir(dirId) { return native.sessionRecordListByDir(sessionRecordsOwner, this, dirId); }
   }
-  return getNative().sessionTableHost({ SessionRecordMap, ownerOf: sessionRecordsOwner,
+  return native.sessionTableHost({ SessionRecordMap, ownerOf: sessionRecordsOwner,
     payload: module.exports.taskStatePayload, emit: bus => (event, ...args) => bus.emit(event, ...args) });
 });
 
 exposeHostApi('chatSessions', () => {
   const slots = new WeakMap();
   const chatSessionsOwner = map => slots.get(map)?.native ?? null;
+  let operations;
+  const ops = () => operations ??= getNative().chatTableOperations(slots);
   class ChatSessionMap extends recordMapPrototype('chat', map => {
     const owner = chatSessionsOwner(map);
     if (!owner) throw new TypeError('chat session owner is required');
@@ -1502,18 +1489,12 @@ exposeHostApi('chatSessions', () => {
   }) {
     constructor(shared) {
       super();
-      slots.set(this, getNative().newChatTableSlot(shared));
+      ops().attach(this, shared);
     }
-    delete(key) {
-      return getNative().chatTableAfterDelete(slots.get(this), key, super.delete(key));
-    }
-    clear() {
-      const keys = [...super.keys()];
-      super.clear();
-      getNative().chatTableAfterClear(slots.get(this), keys);
-    }
-    setForgetHook(fn) { getNative().chatTableHook(slots.get(this), fn, false); return this; }
-    onForget(fn) { getNative().chatTableHook(slots.get(this), fn, true); return this; }
+    delete(key) { return ops().delete(this, key, super.delete); }
+    clear() { ops().clear(this, super.keys, () => super.clear()); }
+    setForgetHook(fn) { return ops().setForgetHook(this, fn); }
+    onForget(fn) { return ops().onForget(this, fn); }
   }
   return { ChatSessionMap, createChatSessions: shared => new ChatSessionMap(shared), chatSessionsOwner,
     get createChatReplayRuntime() { return module.exports.wsHost.createChatReplayRuntime; } };
@@ -1529,43 +1510,16 @@ exposeHostApi('directoryRecords', () => {
   }) {
     constructor(shared) { super(); slots.set(this, shared); }
   }
-  function createDirectoryTable(shared) {
-    if (typeof shared?.native?.directoryEntries !== 'function') {
-      throw new TypeError('directory table requires the native state owner');
-    }
-    return new DirectoryMap(shared);
-  }
-  function corruptedStateError(file, result) {
-    return getNative().stateRecordError(module.exports.stateStore.CorruptedStateError, file, result);
-  }
-  function loadDirectories(shared, file) {
-    if (!shared?.native) throw new TypeError('state owner is required');
-    const result = shared.native.loadDirectories();
-    if (result.errorKind) throw corruptedStateError(file, result);
-    return result;
-  }
-  return { DirectoryMap, createDirectoryTable, directoryOwner, corruptedStateError, loadDirectories };
+  return getNative().directoryRecordsApi({ binding: module.exports, DirectoryMap, ownerOf: directoryOwner });
 });
 
 exposeHostApi('relayShares', () => getNative().relayShareApi(globalThis));
 
 exposeHostApi('requestLocality', () => getNative().requestLocalityApi(getNative()));
 
-// Comparisons on injected threshold values use the caller's V8 coercion.
-exposeHostApi('processProbe', () => {
-  const native = getNative();
-  const { DEFAULT_ROLLOUT_WINDOW_MS, DEFAULT_OUTBOUND_TTL_MS } = native;
-  const api = module.exports.bindingIo.processProbeApi;
-  function createProcessProbe({ execFile, statMtimeMs, now = Date.now,
-    rolloutWindowMs = DEFAULT_ROLLOUT_WINDOW_MS, outboundTtlMs = DEFAULT_OUTBOUND_TTL_MS } = {}) {
-    return api(native.processProbeRuntime({ execFile, statMtimeMs, now: () => now(),
-      fresh: (at, prev) => at - prev <= outboundTtlMs, expired: (at, prev) => at - prev > outboundTtlMs,
-      recent: mtime => now() - mtime <= rolloutWindowMs, advanced: (mtime, prev) => mtime > prev,
-    }, false));
-  }
-  return { createProcessProbe, createSystemProcessProbe: () => api(native.processProbeRuntime({}, true)),
-    DEFAULT_ROLLOUT_WINDOW_MS, DEFAULT_OUTBOUND_TTL_MS };
-});
+exposeHostApi('processProbe', () => getNative().processProbeApi({
+  project: module.exports.bindingIo.processProbeApi, subtract: elapsedTime,
+}));
 
 exposeHostApi('cliResultCompletion', () => getNative().cliResultApi(getNative()));
 
@@ -1577,10 +1531,7 @@ exposeHostApi('backgroundHold', () => getNative().backgroundHoldApi({
 
 exposeHostApi('cliCompletion', () => getNative().cliCompletionApi(getNative()));
 
-// V8's relational operators preserve coercion of legacy threshold values.
-exposeHostApi('batteryGuard', () => getNative().batteryGuardApi({
-  platform: process.platform, ge: (a, b) => a >= b, le: (a, b) => a <= b, gt: (a, b) => a > b,
-}));
+exposeHostApi('batteryGuard', () => getNative().batteryGuardApi({ platform: process.platform }));
 
 exposeHostApi('codexAccountsRefresh', () => {
   const { createCodexOAuthRefresher, stripOpenAiEnv } = module.exports.codexOAuthRefresh;
@@ -1622,16 +1573,7 @@ exposeHostApi('repoActor', () => {
   });
 });
 
-exposeHostApi('missingResumeRecovery', () => {
-  class MissingResumeRecoveryError extends Error {
-    constructor(code, message) {
-      super(message);
-      this.name = 'MissingResumeRecoveryError';
-      this.code = code;
-    }
-  }
-  return getNative().missingResumeRecoveryApi(MissingResumeRecoveryError);
-});
+exposeHostApi('missingResumeRecovery', () => getNative().missingResumeRecoveryApi());
 
 // Recurring automation: Rust owns rules, binding, history, cron projection and
 // git cache/refresh state. Node supplies existing host ports and module paths.

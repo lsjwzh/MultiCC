@@ -32,7 +32,7 @@ fn input(entries: L<'_>, roots: L<'_>) -> Result<(Vec<Value>, Vec<PathBuf>)> {
     Ok((rows, paths))
 }
 pub(super) fn roots(p: L<'_>) -> Result<L<'_>> {
-    p.get(c"servedRoots")?.call_plain(&[])
+    call(p.get(c"binding")?.get(c"artifacts")?, c"servedRoots", &[])
 }
 pub(super) fn scan<'a>(rows: L<'a>, dirs: L<'a>) -> Result<L<'a>> {
     let (entries, roots) = input(rows, dirs)?;

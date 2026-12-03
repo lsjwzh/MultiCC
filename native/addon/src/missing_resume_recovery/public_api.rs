@@ -1,4 +1,4 @@
-//! V8 supplies the live input and Error class. The recovery operations are
+//! V8 supplies the live inputs. The recovery operations are
 //! chosen at construction and call the same typed kernel as the wire API.
 use crate::{
     host_methods::default_object,
@@ -75,8 +75,15 @@ fn payload(input: L<'_>, op: Operation) -> Result<L<'_>> {
 }
 
 #[napi]
-pub fn missing_resume_recovery_api(env: Env, error_class: Unknown<'_>) -> Result<sys::napi_value> {
-    let error = L::new(&env, error_class);
+pub fn missing_resume_recovery_api(env: Env) -> Result<sys::napi_value> {
+    let p = L::new(&env, env.get_global()?.into_unknown(&env)?);
+    let error = crate::host_bridge_ports::errors::class(
+        p,
+        c"MissingResumeRecoveryError",
+        2.,
+        c"Error",
+        Some(error_constructor),
+    )?;
     let catalog = call(
         error.global()?.get(c"JSON")?,
         c"parse",
@@ -132,4 +139,17 @@ pub fn missing_resume_recovery_api(env: Env, error_class: Unknown<'_>) -> Result
         api.define_key(text(error, name)?, function)?;
     }
     Ok(api.raw())
+}
+
+unsafe extern "C" fn error_constructor(
+    env: sys::napi_env,
+    info: sys::napi_callback_info,
+) -> sys::napi_value {
+    use crate::host_bridge_ports::{errors, run_error_ctor_with_target};
+    run_error_ctor_with_target::<2>(env, info, |p, a, target| {
+        let error = errors::reflect_construct(p.global()?.get(c"Error")?, target, &[a[1]])?;
+        error.assign(c"name", text(p, "MissingResumeRecoveryError")?)?;
+        error.assign(c"code", a[0])?;
+        Ok(error)
+    })
 }

@@ -1,6 +1,9 @@
 //! The four captured memory handlers share the live record and folder owners.
-use crate::host_methods::function;
 use crate::route_response::*;
+use crate::{
+    host_api::{methods, undef},
+    host_methods::function,
+};
 use napi_derive::napi;
 use std::ffi::CStr;
 
@@ -57,10 +60,23 @@ fn validate(deps: L<'_>) -> Result<()> {
 }
 
 #[napi]
-pub fn assert_session_memory_dependencies(env: Env, deps: Unknown<'_>) -> Result<sys::napi_value> {
-    let deps = L::new(&env, deps);
-    validate(deps)?;
-    Ok(deps.raw())
+pub fn session_memory_routes_api(env: Env) -> Result<sys::napi_value> {
+    use napi::bindgen_prelude::ToNapiValue;
+    let p = L::new(&env, env.get_global()?.into_unknown(&env)?);
+    Ok(methods(
+        p,
+        &[
+            ("assertDependencies", 1, |_, a| {
+                validate(a[0])?;
+                Ok(a[0])
+            }),
+            ("mountSessionMemoryRoutes", 2, |_, a| {
+                mount(a[0], a[1])?;
+                undef(a[0])
+            }),
+        ],
+    )?
+    .raw())
 }
 
 #[derive(Clone, Copy)]
@@ -71,10 +87,7 @@ enum Route {
     Curate,
 }
 
-#[napi]
-pub fn mount_session_memory_routes(env: Env, app: Unknown<'_>, deps: Unknown<'_>) -> Result<()> {
-    let app = L::new(&env, app);
-    let deps = L::new(&env, deps);
+fn mount<'a>(app: L<'a>, deps: L<'a>) -> Result<()> {
     let routes = [
         (c"get", Route::Read),
         (c"put", Route::Write),
