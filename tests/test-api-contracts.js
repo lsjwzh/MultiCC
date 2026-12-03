@@ -456,7 +456,11 @@ test('server composition uses canonical adapters and retires legacy dispatch end
   assert.doesNotMatch(source, /app\.post\(['"]\/api\/(?:v1\/)?sessions\/:id\/dispatch/);
   assert.equal(fs.existsSync(path.join(ROOT, 'src', 'routes', 'dispatch-contract.js')), false);
   assert.ok(source.includes("createVoiceHost } = nativeBinding.voiceHost"));
-  assert.ok(source.includes('getBaseUrl: () => `http://127.0.0.1:${PORT}`'));
+  // The loopback base URL is a Rust server-host port; server.js only supplies
+  // the port reader, and getPort() must never leak back into the voice host.
+  assert.ok(source.includes('getBaseUrl: getNative().hostVoiceBaseUrl(() => PORT)'));
+  const serverWorkflow = fs.readFileSync(path.join(ROOT, 'native', 'addon', 'src', 'server_host', 'workflow.rs'), 'utf8');
+  assert.match(serverWorkflow, /"getBaseUrl", 0, 0, \|get_port, _\| \{[\s\S]{0,120}text\(get_port, "http:\/\/127\.0\.0\.1:"\)\?,\s*get_port\.call_plain\(&\[\]\)\?/);
   assert.doesNotMatch(source, /getBaseUrl:\s*\(\)\s*=>[^\n]*\bgetPort\(\)/);
   assert.ok(nativeBinding.includes("module.exports.runtimeBridgePorts.make(key)"));
   assert.match(voicePorts, /c"gateway",\s*c"voiceGatewayHost",\s*c"createVoiceGatewayHost"/);
