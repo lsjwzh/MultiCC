@@ -15,10 +15,14 @@ test('host history callbacks follow current owners and preserve snapshot default
   let context = null;
   const api = hostChatHistoryPorts({ runtime: () => runtime, service: () => service, context: () => context });
   assert.equal(api.clearIncrementalSave('s'), undefined);
+  const result = Promise.resolve(true);
   runtime = {
     load(id) { return [id, this === runtime]; },
     paginate(id, options) { return { id, options, bound: this === runtime }; },
     clearIncrementalSave(id) { return [id, this === runtime]; },
+    dropMessages(id, ids, options) { return [id, ids, options, this === runtime]; },
+    deletionVerdict(id) { return { id, ok: this === runtime }; },
+    removeSession(id) { assert.equal(id, 's'); assert.equal(this, runtime); return result; },
   };
   service = { taskContextSnapshot(...args) { return args; } };
   context = { appendMessage(...args) { return args; } };
@@ -27,6 +31,11 @@ test('host history callbacks follow current owners and preserve snapshot default
   const page = { before: 'm', limit: '3', includeHidden: false };
   assert.deepEqual(api.paginateChatHistory('s', page), { id: 's', options: page, bound: true });
   assert.deepEqual(api.clearIncrementalSave('s'), ['s', true]);
+  const ids = ['m'];
+  const options = { reason: 'task-delete' };
+  assert.deepEqual(api.dropHistoryMessages('s', ids, options), ['s', ids, options, true]);
+  assert.deepEqual(api.canDeleteHistory('s'), { id: 's', ok: true });
+  assert.equal(api.deleteHistory('s'), result);
   assert.deepEqual(api.snapshotTaskHistory('s', 't'), ['s', 't', null]);
   assert.deepEqual(api.snapshotTaskHistory('s', 't', 'turn'), ['s', 't', 'turn']);
   assert.deepEqual(api.appendChatMessage('s', message), ['s', message]);
