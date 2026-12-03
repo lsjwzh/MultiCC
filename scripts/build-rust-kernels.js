@@ -150,6 +150,7 @@ function build({ platform = process.platform, arch = process.arch,
   out = process.env.MULTICC_RUST_PREBUILT_DIR,
   targetDir = process.env.CARGO_TARGET_DIR,
   requireRemote = process.env.MULTICC_REQUIRE_RUST_BUNDLE === '1',
+  profile = process.env.MULTICC_RUST_PROFILE || 'release',
   remoteOnly = false, cdpdOnly = false, gatewayOnly = false, repoRoot, run = spawnSync, probe = probeStagedAddon, logger = console } = {}) {
   const repo = path.resolve(repoRoot || path.resolve(__dirname, '..'));
   const target = targetFor(platform, arch);
@@ -158,10 +159,15 @@ function build({ platform = process.platform, arch = process.arch,
   out ||= defaults.prebuiltDir;
   targetDir ||= defaults.targetDir;
   const manifest = path.join(repo, 'native/Cargo.toml');
+  // 本地源码联调默认可以走 dev profile：跳过 release 的 LLVM 深度优化与 thin LTO，
+  // 编译快很多。发布/打包路径仍由调用方保持 release（默认值）。
+  const outputDir = profile === 'dev' ? 'debug' : 'release';
   const cargoEnv = { ...process.env, CARGO_TARGET_DIR: path.resolve(targetDir) };
   const cargo = crate => {
-    const result = run('cargo', ['build', '--locked', '--release', '--manifest-path',
-      manifest, '--target', target, '-p', crate], { cwd: repo, stdio: 'inherit', env: cargoEnv });
+    const args = ['build', '--locked'];
+    if (profile !== 'dev') args.push('--release');
+    args.push('--manifest-path', manifest, '--target', target, '-p', crate);
+    const result = run('cargo', args, { cwd: repo, stdio: 'inherit', env: cargoEnv });
     if (result.error || result.status !== 0) {
       throw new Error(`Rust 构建失败（${crate}）；请检查 Rust 工具链、目标标准库和链接器`);
     }
@@ -172,7 +178,7 @@ function build({ platform = process.platform, arch = process.arch,
     cargo('multicc-addon');
     const library = platform === 'win32' ? 'multicc_addon.dll'
       : platform === 'darwin' ? 'libmulticc_addon.dylib' : 'libmulticc_addon.so';
-    const source = path.resolve(targetDir, target, 'release', library);
+    const source = path.resolve(targetDir, target, outputDir, library);
     verify(source, platform, arch);
     const file = path.resolve(out, `${platform}-${arch}`, 'multicc_core.node');
     const temporary = copyStaged(source, file, { executable: false, suffix: '.tmp.node' });
@@ -192,7 +198,7 @@ function build({ platform = process.platform, arch = process.arch,
     // 迁移进行中的正常状态：源码里还没有远控进程，什么都不缺。
     if (!cdpdOnly && !gatewayOnly) logger.log('native/remote 尚未加入 cargo workspace，跳过远控二进制 multicc-remote。');
   } else {
-    const source = path.resolve(targetDir, target, 'release', remoteBinaryName(platform));
+    const source = path.resolve(targetDir, target, outputDir, remoteBinaryName(platform));
     const file = path.resolve(out, `${platform}-${arch}`, remoteBinaryName(platform));
     try {
       cargo(REMOTE_CRATE);
@@ -228,7 +234,7 @@ function build({ platform = process.platform, arch = process.arch,
     logger.log('native/cdpd 尚未加入 cargo workspace，跳过 CDP 网关 multicc-cdpd。');
   } else {
     const name = platform === 'win32' ? 'multicc-cdpd.exe' : 'multicc-cdpd';
-    const source = path.resolve(targetDir, target, 'release', name);
+    const source = path.resolve(targetDir, target, outputDir, name);
     const file = path.resolve(out, `${platform}-${arch}`, name);
     try {
       cargo(CDPD_CRATE);
@@ -269,13 +275,13 @@ function build({ platform = process.platform, arch = process.arch,
     logger.log('native/gateway 尚未加入 cargo workspace，跳过 Rust 前门 multicc-gateway。');
   } else {
     const name = gatewayBinaryName(platform);
-    const source = path.resolve(targetDir, target, 'release', name);
+    const source = path.resolve(targetDir, target, outputDir, name);
     const file = path.resolve(out, `${platform}-${arch}`, name);
     try {
       cargo(GATEWAY_CRATE);
       cargo('multicc-core');
       const restartName = restartBinaryName(platform);
-      const restartSource = path.resolve(targetDir, target, 'release', restartName);
+      const restartSource = path.resolve(targetDir, target, outputDir, restartName);
       const restartFile = path.resolve(out, `${platform}-${arch}`, restartName);
       verify(restartSource, platform, arch);
       const restartTemporary = copyStaged(restartSource, restartFile, { executable: true });
@@ -309,7 +315,7 @@ function build({ platform = process.platform, arch = process.arch,
   // prebuilt binary so installation does not require a Rust toolchain.
   if (platform === 'win32' && !remoteOnly && !cdpdOnly && !gatewayOnly && workspaceMembers(repo).includes('desktop-agent')) {
     const name = 'multicc-desktop-agent.exe';
-    const source = path.resolve(targetDir, target, 'release', name);
+    const source = path.resolve(targetDir, target, outputDir, name);
     const file = path.resolve(out, `${platform}-${arch}`, name);
     try {
       cargo('multicc-desktop-agent');
@@ -354,9 +360,10 @@ function parseArgs(argv, env = process.env) {
     if (flag === '--cdpd-only') { options.cdpdOnly = true; continue; }
     if (flag === '--gateway-only') { options.gatewayOnly = true; continue; }
     if (flag === '--require-remote') { options.requireRemote = true; continue; }
-    const key = { '--out': 'out', '--platform': 'platform', '--arch': 'arch', '--target-dir': 'targetDir' }[flag];
+    if (flag === '--dev') { options.profile = 'dev'; continue; }
+    const key = { '--out': 'out', '--platform': 'platform', '--arch': 'arch', '--target-dir': 'targetDir', '--profile': 'profile' }[flag];
     if (!key || !argv[i + 1]) {
-      throw new Error('参数：--out 目录 --platform 平台 --arch 架构 --target-dir 编译缓存目录 [--remote-only] [--cdpd-only] [--gateway-only] [--require-remote]');
+      throw new Error('参数：--out 目录 --platform 平台 --arch 架构 --target-dir 编译缓存目录 [--profile dev|release] [--dev] [--remote-only] [--cdpd-only] [--gateway-only] [--require-remote]');
     }
     options[key] = argv[++i];
   }
