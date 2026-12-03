@@ -685,6 +685,33 @@ test('production composition mounts one runtime route and keeps only bounded exp
   assert.doesNotMatch(source, /app\.post\(['"]\/api\/sessions\/:id\/switch-cli/);
 });
 
+test('production switch ports resolve the current provider configuration and engine', async () => {
+  const { hostSessionProviderConfigPorts, hostAutoCliSwitchPorts } = require('../src/native/binding').getNative();
+  let routes, engine;
+  const providers = {};
+  const port = hostSessionProviderConfigPorts({ providers, getProviderRoutes: () => routes });
+  const auto = hostAutoCliSwitchPorts(() => engine);
+  const effects = [];
+  const runtime = {
+    async planTurnAsync(input) { assert.equal(this, runtime); return input; },
+    pendingCliSwitch(id, cli) { assert.equal(this, runtime); return { id, cli }; },
+    clearSession(id) { assert.equal(this, runtime); effects.push(id); },
+  };
+  engine = { autoProviderRuntime: runtime };
+  routes = {
+    providerDefaults: { codex: 'first' },
+    validProviderId(cli, id) { assert.equal(this, undefined); return { cli, id }; },
+  };
+  assert.equal(port.getProviders(), providers);
+  assert.equal(port.getProviderDefaults(), routes.providerDefaults);
+  assert.deepEqual(port.validProviderId('codex', 'p'), { cli: 'codex', id: 'p' });
+  const input = { id: 's1' };
+  assert.equal(await auto.planAutoCliSwitch(input), input);
+  assert.deepEqual(auto.pendingAutoCliSwitch('s1', 'codex'), { id: 's1', cli: 'codex' });
+  auto.clearAutoProviderSession('s1');
+  assert.deepEqual(effects, ['s1']);
+});
+
 test('web and app explain next-turn CLI changes without force intent', () => {
   const webHost = fs.readFileSync(path.join(__dirname, '..', 'public', 'chat.js'), 'utf8');
   const webPicker = fs.readFileSync(path.join(__dirname, '..', 'public', 'chat-live-ui.js'), 'utf8');

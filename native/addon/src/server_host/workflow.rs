@@ -1182,7 +1182,21 @@ fn register_history<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
 pub fn host_session_record_creator(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     Ok(function(p, "createSessionRecord", 1, 1, |p, a| {
-        let create = p.get(c"getCreate")?.call_plain(&[])?;
+        let record_options = p.get(c"recordOptions")?;
+        let create = if record_options.undefined()? {
+            p.get(c"getCreate")?.call_plain(&[])?
+        } else {
+            let routes = p.get(c"getProviderRoutes")?.call_plain(&[])?;
+            let options = spread(record_options)?;
+            options.set(c"providerDefaults", routes.get(c"providerDefaults")?)?;
+            options.set(c"validProviderId", routes.get(c"validProviderId")?)?;
+            let value = crate::session_create_record::session_create_record_factory(
+                crate::host_methods::env(p),
+                crate::host_methods::arg(options)?,
+                crate::host_methods::arg(p.get(c"path")?)?,
+            )?;
+            L::from_raw(p.env(), value)
+        };
         let mut input = a[0];
         if object(input)? && !input.get(c"cli")?.nullish()? {
             let normalized = fields(p, &[])?;
@@ -1202,6 +1216,73 @@ pub fn host_session_record_creator(env: Env, ports: Unknown<'_>) -> Result<sys::
             register_history(p, &mut [created])
         }
     })?
+    .raw())
+}
+
+#[napi]
+pub fn host_session_provider_config_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(methods(
+        p,
+        &[
+            ("getProviderDefaults", 0, |p, _| {
+                p.get(c"getProviderRoutes")?
+                    .call_plain(&[])?
+                    .get(c"providerDefaults")
+            }),
+            ("validProviderId", 2, |p, a| {
+                p.get(c"getProviderRoutes")?
+                    .call_plain(&[])?
+                    .get(c"validProviderId")?
+                    .call_plain(a)
+            }),
+            ("getProviders", 0, |p, _| p.get(c"providers")),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_auto_cli_switch_ports(env: Env, lookup: Unknown<'_>) -> Result<sys::napi_value> {
+    let lookup = L::new(&env, lookup);
+    let out = fields(lookup, &[])?;
+    for (name, key, arity) in [
+        ("planAutoCliSwitch", c"planTurnAsync", 1),
+        ("pendingAutoCliSwitch", c"pendingCliSwitch", 2),
+        ("clearAutoProviderSession", c"clearSession", 1),
+    ] {
+        out.define_key(
+            text(lookup, name)?,
+            function(lookup, name, arity, arity, move |lookup, a| {
+                let owner = lookup.call_plain(&[])?.get(c"autoProviderRuntime")?;
+                call(owner, key, a)
+            })?,
+        )?;
+    }
+    Ok(out.raw())
+}
+
+#[napi]
+pub fn host_session_profile_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(methods(
+        p,
+        &[
+            ("getChatState", 1, |p, a| {
+                call(p.get(c"chatSessions")?, c"get", a)
+            }),
+            ("mergeHistory", 3, |p, a| {
+                call(
+                    p.get(c"getHistoryRuntime")?.call_plain(&[])?,
+                    c"mergeHistory",
+                    a,
+                )
+            }),
+            ("getCliSwitchGitSnapshot", 0, |p, _| {
+                p.get(c"cliSwitchGitSnapshot")
+            }),
+        ],
+    )?
     .raw())
 }
 

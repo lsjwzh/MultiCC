@@ -68,7 +68,7 @@ function fixture(overrides = {}) {
     applyCuratedMemoryAction,
     appendEvent: (...args) => events.push(args),
     workspaceBroadcast: (...args) => broadcasts.push(args),
-    directoriesKeys: () => ['d1'],
+    directories: new Map([['d1', { id: 'd1' }]]),
     ...overrides,
   });
   return {

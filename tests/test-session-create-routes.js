@@ -121,13 +121,22 @@ test('session create forwards the isolated experimental mode marker', async () =
 
 test('legacy chat creation adapts to a task and never creates a role workspace', async () => {
   const app = fakeApp(), tasks = [], executions = [];
+  const sessions = new Map();
+  let shell;
   mountSessionCreateRoutes(app, {
     directories: new Map([['d', { id: 'd' }]]), asyncHandler: fn => fn,
-    sessions: new Map(),
+    sessions,
     createSessionRecord: input => { executions.push(input); throw new Error('unexpected materialization'); },
-    createTask: async input => { tasks.push(input); return { taskId: 'task-a', sessionId: 'execution-a', url: '/air?task=task-a' }; },
-    getRecord: id => ({ id, taskBoundTaskId: 'task-a', workspaceState: 'planned' }),
+    getTaskShellHost: () => shell,
   });
+  shell = {
+    async createTask(input) {
+      assert.equal(this, shell);
+      tasks.push(input);
+      sessions.set('execution-a', { id: 'execution-a', taskBoundTaskId: 'task-a', workspaceState: 'planned' });
+      return { taskId: 'task-a', sessionId: 'execution-a', url: '/air?task=task-a' };
+    },
+  };
   const result = await invoke(app.routes.get('POST /api/directories/:id/sessions'), {
     params: { id: 'd' }, body: { kind: 'chat', cli: 'codex', label: 'Deliver report', rolePrompt: 'Research role', clientMsgId: 'm1' },
   });
