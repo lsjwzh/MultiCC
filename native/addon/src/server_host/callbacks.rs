@@ -2,6 +2,24 @@ use crate::event_push_ports::util::*;
 use napi_derive::napi;
 
 #[napi]
+pub fn host_shutdown_status(env: Env, auth: Unknown<'_>) -> Result<sys::napi_value> {
+    let auth = L::new(&env, auth);
+    Ok(function(auth, "getShuttingDown", 0, 0, |auth, _| {
+        call(auth, c"shuttingDown", &[])
+    })?
+    .raw())
+}
+
+#[napi]
+pub fn host_push_monitor_cleanup(env: Env, lookup: Unknown<'_>) -> Result<sys::napi_value> {
+    let lookup = L::new(&env, lookup);
+    Ok(function(lookup, "cleanupPushMonitor", 1, 1, |lookup, a| {
+        call(lookup.call_plain(&[])?, c"cleanup", a)
+    })?
+    .raw())
+}
+
+#[napi]
 pub fn host_seed_commander(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     Ok(function(p, "seedCommander", 1, 1, |p, a| {

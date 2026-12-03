@@ -64,6 +64,8 @@ function fixture({
   let liveBackground = backgroundActive;
 
   const app = fakeApp();
+  let pushRuntime;
+  const { hostPushMonitorCleanup } = require('../src/native/binding').getNative();
   const runtime = createSessionLifecycleRuntime({
     sessions: new Map(), chatSessions, persistedSessions,
     directories: new Map([
@@ -87,6 +89,7 @@ function fixture({
     appendEvent: (...args) => events.push(args),
     ensureDirGitReady: async () => ({ ok: true }),
     gitRelocateWorktree: async (_oldDir, _targetDir, _record, options) => {
+      if (options?.activeCheck) assert.equal(await options.activeCheck(), false);
       if (options?.beforeRemove) await options.beforeRemove();
       return { ok: true, worktreePath: '/tmp/wt-2', branch: 'b-2' };
     },
@@ -101,11 +104,12 @@ function fixture({
     },
     createSession: async () => {},
     cwdForSession: () => '/tmp/d1',
-    cleanupPushMonitor: () => {},
-    getSessionGitRuntime: () => ({}),
+    cleanupPushMonitor: hostPushMonitorCleanup(() => pushRuntime),
+    sessionGitRuntime: { isWorktreeActive(id) { assert.equal(id, 's1'); return false; } },
     codexRolloutGuard,
     replay: hub,
   });
+  pushRuntime = { cleanup() { assert.equal(this, pushRuntime); } };
   runtime.mountRoutes(app);
 
   const handler = app.routes.get('POST /api/sessions/:id/restart-spawn');

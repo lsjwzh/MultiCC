@@ -179,7 +179,7 @@ test('native restart owner matches the frozen batch27 lifecycle with isolated fa
       spawn() { throw new Error('must never launch a process'); },
       rootDir: '/fixture/root', dataDir: '/fixture/data',
       getPort: () => { trace.push(['port']); return 3000; },
-      getHost: () => '127.0.0.1', getShuttingDown: () => shuttingDown,
+      getHost: () => '::1', getShuttingDown: () => shuttingDown,
       isDesktopMode: () => kind !== 'non-desktop',
       desktopExit(reason) { trace.push(['exit', reason]); if (kind === 'exit-error') throw new Error('exit failed'); },
       log: { log: (...args) => trace.push(['log', ...args]), error: (...args) => trace.push(['error', ...args]) },
@@ -193,6 +193,10 @@ test('native restart owner matches the frozen batch27 lifecycle with isolated fa
       },
     };
     if (kind === 'unwired') delete deps.desktopExit;
+    if (api === native) {
+      deps.bindHost = deps.getHost();
+      delete deps.getHost;
+    }
     const runtime = api.createServerRestartRoute(deps);
     assert.equal(runtime.mountRoutes({ post(path, fn) { trace.push(['mount', path]); handlers[path] = fn; } }), undefined);
     function request(body, path = '/api/restart') {

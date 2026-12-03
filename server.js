@@ -259,7 +259,7 @@ const turnProgress = createTurnProgress();
 chatSessions.setForgetHook(turnProgress.forgetSession);
 let chatHistoryRuntime = null;
 let chatHistoryService = null;
-const { loadChatHistory, viewChatHistory, chatLastActivity, scheduleIncrementalSave, appendChatMessage, snapshotTaskHistory } = getNative().hostChatHistoryPorts({
+const { loadChatHistory, viewChatHistory, chatLastActivity, scheduleIncrementalSave, appendChatMessage, snapshotTaskHistory, replaceHistory, mergeHistory } = getNative().hostChatHistoryPorts({
   runtime: () => chatHistoryRuntime, service: () => chatHistoryService, context: () => taskContextHost,
 });
 // This runtime deliberately owns preparation only. The established streaming
@@ -328,6 +328,7 @@ app.locals.observability = observability;
 // updates only after the .env write succeeds.
 let fleetSharingRuntime = null;
 const authSecurity = createAuthSecurity({ secret: networkPolicy.accessToken });
+const getShuttingDown = getNative().hostShutdownStatus(authSecurity);
 connectAuthControl(authSecurity);
 const machines = require('./src/native/binding').machines.createMachineRuntime({ root: MULTICC_PATHS.root, authSecurity, getWss: () => wss });
 const { allowLegacyTokenQuery, allowLegacyWsToken, allowLegacyWsCookie } = getNative().hostLegacyAuthFlags(process.env);
@@ -352,7 +353,7 @@ const authRuntime = createAuthRuntime({
   logger,
   createErrorDto,
   getAccessToken: () => authSecurity.accessToken(),
-  getShuttingDown: () => authSecurity.shuttingDown(),
+  getShuttingDown,
   authorizeScopedRequest: getNative().hostScopedRequestAuthorizer({ machines, getFleet: () => fleetSharingRuntime }),
   authorizeProviderRelayRequestAsync: input => providerRelayShares.authorize(input),
   allowLegacyTokenQuery,
@@ -371,9 +372,10 @@ const commanderStartup = getNative().commanderStartup(commanderMigrationState);
 const { seedDirectory: seedCommanderSession } = commanderStartup;
 let PORT = networkPolicy.port;
 const BIND_HOST = networkPolicy.host;
+const getListenPort = () => PORT;
 const server = http.createServer(app);
 const lanDiscovery = createLanDiscoveryRuntime({
-  readState: getNative().hostLanDiscoveryState({ host: BIND_HOST, getPort: () => PORT, networkPolicy, authSecurity, server }),
+  readState: getNative().hostLanDiscoveryState({ host: BIND_HOST, getPort: getListenPort, networkPolicy, authSecurity, server }),
   logger,
 });
 const wss = new WebSocket.Server({ noServer: true }); // upgrades dispatched by voice-host wireUpgrade (voice WS -> proxy, chat WS -> wss)
@@ -580,11 +582,12 @@ getNative().hostNormalizeBootSessions({
 const { createDirectoryModule } = require('./src/native/binding').directoryHost;
 
 // The cascade resolves late-bound runtime owners only when dispatched.
+const cleanupPushMonitor = getNative().hostPushMonitorCleanup(() => pushRuntime);
 const destroySessionCascade = getNative().sessionCascadeDisposer({
   persistedSessions, invalidSessions, chatSessions, getSessions: () => sessions,
   getHistoryService: () => chatHistoryService, historyRefusal: taskHistoryRefusal,
   slotOwnsWorktree, gitWorktreeRemove, clearInterval,
-  cleanupPushMonitor: id => cleanupPushMonitor(id), stopOutputCapture, tmuxKillSession,
+  cleanupPushMonitor, stopOutputCapture, tmuxKillSession,
   assignKillReason, getProviderAttempts: () => providerAttemptRuntime,
   getBackgroundTasks: () => backgroundTaskRuntime, getChatStream: () => chatStream,
   chatReplay, getWaitInjector: () => waitInjector, getOrchestration: () => orchestrationRuntime,
@@ -702,7 +705,7 @@ const createSession = getNative().terminalSessionFactory({
   setTimeout, setInterval, clearTimeout, clearInterval, logger: console,
   getWorkspaceStatus: () => workspaceStatus, setSessionStatus: (id, status) => setSessionStatus(id, status),
   pushOnOutput: (id, output) => pushOnOutput(id, output),
-  cleanupPushMonitor: id => cleanupPushMonitor(id),
+  cleanupPushMonitor,
   workspaceBroadcast: (dirId, event) => workspaceBroadcast(dirId, event),
 });
 
@@ -1093,9 +1096,7 @@ const sessionBundleRuntime = createSessionBundleRoutes({
   appendEvent,
   createSessionRecord,
   loadChatHistory,
-  replaceHistory: (id, messages, options) => chatHistoryRuntime.replaceHistory(id, messages, options),
-  mergeHistory: (id, messages, options) => chatHistoryRuntime.mergeHistory(id, messages, options),
-  getFolderMemory: () => folderMemory,
+  replaceHistory, mergeHistory, folderMemory,
   listInstalledSkills,
   getSkillSyncRuntime: () => skillSyncRuntime,
 });
@@ -1112,9 +1113,7 @@ sessionBundleRuntime.mountBinaryRoutes(app);
 sessionGitRuntime.mountRoutes(app);
 
 // ── Single-session lifecycle: delete / relocate / restart ──
-// Handler logic lives in native/addon/src/session_lifecycle.rs; only host wiring
-// stays here. The whole-server POST /api/restart below deliberately remains
-// inline — its detached-scheduler debounce is host process state.
+// Handler logic lives in native/addon/src/session_lifecycle.rs.
 const sessionLifecycleRuntime = createSessionLifecycleRuntime({ replay: chatReplay,
   sessions, chatSessions, persistedSessions, directories, invalidSessions,
   sessionPersistence,
@@ -1131,12 +1130,11 @@ const sessionLifecycleRuntime = createSessionLifecycleRuntime({ replay: chatRepl
   fs,
   broadcastTo,
   stopOutputCapture,
-  assignKillReason, finishProviderAttempt: (attempt, facts) => providerAttemptRuntime.finishAttempt(attempt, facts),
+  assignKillReason, finishProviderAttempt: providerAttemptRuntime.finishAttempt,
   createSession,
   cwdForSession,
-  // pushRuntime is composed further down this file; forward lazily past the TDZ.
-  cleanupPushMonitor: (id) => cleanupPushMonitor(id),
-  getSessionGitRuntime: () => sessionGitRuntime,
+  cleanupPushMonitor,
+  sessionGitRuntime,
 }).mountRoutes(sessionRoutesHost.app); // chainable since the fix: mountRoutes returns the runtime
 
 // ── Restart the whole multicc server (graceful) ──
@@ -1148,8 +1146,8 @@ const serverRestartRoute = createServerRestartRoute({
   chatSessions,
   spawn,
   rootDir: __dirname,
-  dataDir: MULTICC_PATHS.root, getPort: () => PORT, getHost: () => BIND_HOST,
-  getShuttingDown: () => authSecurity.shuttingDown(), desktopExit: reason => gracefulShutdown(reason),
+  dataDir: MULTICC_PATHS.root, getPort: getListenPort, bindHost: BIND_HOST,
+  getShuttingDown, desktopExit: reason => gracefulShutdown(reason),
 });
 
 // ── One-click update (runs `./multicc update`, which restarts us at the end) ──
@@ -1159,8 +1157,8 @@ const updateRoute = createUpdateRoute({
   chatSessions,
   spawn,
   rootDir: __dirname,
-  getShuttingDown: () => authSecurity.shuttingDown(),
-  getPort: () => PORT,
+  getShuttingDown,
+  getPort: getListenPort,
   fs,
   path,
   https,
@@ -1175,8 +1173,8 @@ createSessionMetaRuntime({
   workspaceBroadcast,
   saveNotes,
   pendingNotesFor,
-  getNotes: () => notesStore.getNotes(),
-  getLivenessRuntime: () => livenessRuntime,
+  getNotes: notesStore.getNotes,
+  livenessRuntime,
 }).mountRoutes(sessionRoutesHost.app);
 
 // The single loopback host port the six retired modules' facts are reached
@@ -1190,8 +1188,7 @@ mountFileTransferHostRoute(app, {
   fs,
   path,
   os,
-  getActiveSession: id => sessions.get(id),
-  getPersistedSession: id => persistedSessions.get(id),
+  sessions, persistedSessions,
 });
 
 // ── Host .env management + Web Push (PWA notifications) ──
@@ -1237,7 +1234,7 @@ const codexOAuthRefresh = createCodexOAuthRefresher({ logger }); const officialA
 }); const cliLogin = require('./src/native/binding').officialCliLogin.createCliLoginDetector({ accounts: officialAccounts }); const codexAccountRefresh = createCodexAccountRefreshSupervisor({ accounts: officialAccounts, logger }); const claudeAccountRefresh = require('./src/native/binding').claudeAccountsRefresh.createClaudeAccountRefreshSupervisor({ accounts: officialAccounts, logger, health: authHealth }); const claudeAccountCredentials = createClaudeAccountCredentialService({ accounts: officialAccounts, logger, exclusive: claudeAccountRefresh.exclusive, onNeedsRefresh: id => claudeAccountRefresh.checkAccount(id, 'read-miss') }); cliLogin.start(); claudeAccountRefresh.start(); // each own-token account is refreshed by the claude CLI under its own CLAUDE_CONFIG_DIR // the CLI's own login is only detected (panel reminder), never copied: a copy would share its single-use refresh token // multi-account: per-account credentials (the shared refreshers only watch ~/.codex + the Keychain)
 const apiErrorHost = createApiErrorHost({ replay: chatReplay,
   policy: apiErrorPolicy, logger, persistedSessions, setTaskState, chatBroadcast,
-  setSessionStatus, isShuttingDown: () => authSecurity.shuttingDown(),
+  setSessionStatus, isShuttingDown: getShuttingDown,
   clearIncrementalSave: sessionId => chatHistoryRuntime?.clearIncrementalSave(sessionId),
   isCurrentTurnRunner: (...args) => isCurrentTurnRunner(...args),
   recordProviderFailure: limitRecorder.recordProviderFailure, proxyFailureForAttempt: providerAttemptRuntime.proxyFailure, // revoked OAuth → park; 429 → proxy rejection
@@ -1333,7 +1330,7 @@ const {
   atomicWriteJson,
   persistedSessions,
   savePersistedSessionsBestEffort,
-  isShuttingDown: () => authSecurity.shuttingDown(),
+  isShuttingDown: getShuttingDown,
   recordApiError,
   recordApiSuccess,
   appendChatMessage,
@@ -1673,7 +1670,6 @@ mountPushHostRoute(app, { push, logger: console });
 const pushOnOutput = pushRuntime.onOutput;
 const pushOnInput = pushRuntime.onInput;
 const triggerPush = pushRuntime.notify;
-const cleanupPushMonitor = pushRuntime.cleanup;
 
 // ── Task state persistence (step ①): src/session/records.js ─────────
 // Hoisted wrappers share the task-state store.
@@ -1828,7 +1824,7 @@ const chatTurnEngine = createChatTurnEngine({ replay: chatReplay,
   getExperimentalTuiChatRuntime: () => tuiChatMirrorRuntime, applyPendingConfiguration: cliSwitchRuntime.applyPendingConfiguration,
   getSessionHibernation: () => sessionHibernationRuntime, getWorkspaceAdmission: () => workspaceAdmission,
   getSessionGitRuntime: () => sessionGitRuntime, isCliAvailable: cli => !!cliAvailabilitySummary()[cli]?.available,
-  isShuttingDown: () => authSecurity.shuttingDown(),
+  isShuttingDown: getShuttingDown,
   getPort: () => PORT,
   getClaudeOfficialViaProxy: () => CLAUDE_OFFICIAL_VIA_PROXY,
   persistedSessions,
@@ -2057,7 +2053,7 @@ mountWsConnectionRouter(wss, { machines, wsHost,
   applyMaxClientSize,
   pushOnInput,
   handleChatWs: (ws, req, urlObj) => chatTurnEngine.handleChatWs(ws, req, urlObj),
-  getShuttingDown: () => authSecurity.shuttingDown(),
+  getShuttingDown,
   getAccessToken: () => authSecurity.accessToken(),
   allowLegacyWsCookie,
   allowLegacyWsToken,
@@ -2143,7 +2139,7 @@ tunnel.init();
 // Graceful shutdown and service timers live in src/host-lifecycle.js; mutable host state stays lazy via accessors.
 const { shutdownCoordinator, trackServiceTimer, gracefulShutdown } = createHostLifecycle({ replay: chatReplay,
   isResidentSession,
-  getShuttingDown: () => authSecurity.shuttingDown(),
+  getShuttingDown,
   setShuttingDown: v => authSecurity.setShuttingDown(v),
   setServiceReady: (v) => { serviceReady = v; },
   getChatHistoryRuntime: () => chatHistoryRuntime,
@@ -2220,5 +2216,5 @@ void getNative().hostStartService({
   records: persistedSessions, userInput: userInputSignalHost, admission: workspaceAdmission,
   orchestration: orchestrationRuntime, unattended: unattendedHost, workspace: workspaceRuntime,
   gatewayChild, process, server, logger, networkPolicy, bindHost: BIND_HOST,
-  getPort: () => PORT, setPort: port => { PORT = port; }, selectListenPort, onListening,
+  getPort: getListenPort, setPort: port => { PORT = port; }, selectListenPort, onListening,
 });

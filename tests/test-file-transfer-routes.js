@@ -93,20 +93,24 @@ test('directory resolution preserves session, home and tilde precedence', async 
     fs.mkdirSync(activeDir);
     fs.mkdirSync(persistedDir);
     fs.mkdirSync(path.join(home, 'nested'));
+    const sessions = new Map([['active', { cwd: activeDir }]]);
+    const persistedSessions = new Map([['active', { cwd: persistedDir }], ['persisted', { cwd: persistedDir }]]);
     const handle = createFileTransferHost({
       fs,
       path,
       os: { homedir: () => home },
-      getActiveSession: id => (id === 'active' ? { cwd: activeDir } : null),
-      getPersistedSession: id => (id === 'persisted' ? { cwd: persistedDir } : null),
+      sessions,
+      persistedSessions,
     });
     const resolved = async (rawPath, session) => (await handle({ op: 'files', path: rawPath, session })).dir;
     assert.equal(await resolved('', 'active'), path.resolve(activeDir));
+    assert.equal(await resolved(home, 'active'), path.resolve(home));
+    sessions.delete('active');
+    assert.equal(await resolved('', 'active'), path.resolve(persistedDir));
     assert.equal(await resolved('', 'persisted'), path.resolve(persistedDir));
     assert.equal(await resolved('', 'missing'), path.resolve(home));
     assert.equal(await resolved('~', ''), path.resolve(home));
     assert.equal(await resolved('~/nested', ''), path.join(home, 'nested'));
-    assert.equal(await resolved(home, 'active'), path.resolve(home));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
