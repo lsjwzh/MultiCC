@@ -120,7 +120,10 @@ pub fn provider_cache_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_valu
         &[
             ("createNativeProviderLimitCache", create),
             ("createProviderLimitCache", create),
-            ("STALE_MS_DEFAULT", num(p, 600_000.)?),
+            (
+                "STALE_MS_DEFAULT",
+                num(p, crate::provider_limit_sync::DEFAULT_STALE_MS)?,
+            ),
             ("DATABASE_SCHEMA_VERSION", num(p, 1.)?),
         ],
     )?

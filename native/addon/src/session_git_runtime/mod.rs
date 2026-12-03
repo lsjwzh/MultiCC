@@ -6,6 +6,10 @@ use crate::event_push_ports::util::*;
 use multicc_core::session_git as git;
 use napi_derive::napi;
 
+fn task_worktree(get_board: L<'_>) -> Result<L<'_>> {
+    get_board.call_plain(&[])?.optional(c"taskWorktree")
+}
+
 fn error_text(e: L<'_>) -> Result<L<'_>> {
     let stderr = e.optional(c"stderr")?;
     if stderr.truthy()? {
@@ -148,11 +152,34 @@ fn mount<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
             ("isProbablyBinary", 1, 1, |_, a| binary(a[0])),
         ],
     )?)?;
-    for k in [c"resolveTaskWorktree", c"cleanupTaskWorktree"] {
-        ports.set(
-            k,
-            callable_default(d.get(k)?, function(s, "unavailable", 0, 0, |s, _| null(s))?)?,
-        )?;
+    let get_board = d.get(c"getTaskBoardRuntime")?;
+    if callable(get_board)? {
+        ports.spread_from(methods(
+            get_board,
+            &[
+                ("resolveTaskWorktree", 1, |get_board, a| {
+                    let worktree = task_worktree(get_board)?;
+                    if worktree.nullish()? {
+                        return null(get_board);
+                    }
+                    fallback(call(worktree, c"info", a)?, V::Null)
+                }),
+                ("cleanupTaskWorktree", 2, |get_board, a| {
+                    let worktree = task_worktree(get_board)?;
+                    if worktree.nullish()? {
+                        return undef(get_board);
+                    }
+                    call(worktree, c"cleanupWorktree", a)
+                }),
+            ],
+        )?)?;
+    } else {
+        for k in [c"resolveTaskWorktree", c"cleanupTaskWorktree"] {
+            ports.set(
+                k,
+                callable_default(d.get(k)?, function(s, "unavailable", 0, 0, |s, _| null(s))?)?,
+            )?;
+        }
     }
     let local = d.get(c"isLocalRequest")?;
     if callable(local)? {

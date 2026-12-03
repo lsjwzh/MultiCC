@@ -8,14 +8,28 @@ const test = require('node:test');
 
 const {
   createSessionPolicy,
+  createHostReportedModelRuntime,
   createReportedModelRuntime,
   CODEX_STREAM_DISCONNECT_CONTINUE_MAX,
 } = require('../src/native/binding').sessionPolicy;
 const { CLAUDE_MODELS_FALLBACK, _resetCacheForTest } = require('../src/native/binding').claudeModels;
 
 // Default-model tests must see the static picker list, not a live CLI scan.
-_resetCacheForTest();
 const CLAUDE_FIRST = CLAUDE_MODELS_FALLBACK[0].model;
+let modelRoot;
+let previousDataDir;
+test.before(() => {
+  modelRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-session-policy-models-'));
+  previousDataDir = process.env.MULTICC_DATA_DIR;
+  process.env.MULTICC_DATA_DIR = modelRoot;
+  _resetCacheForTest();
+});
+test.after(() => {
+  if (previousDataDir === undefined) delete process.env.MULTICC_DATA_DIR;
+  else process.env.MULTICC_DATA_DIR = previousDataDir;
+  _resetCacheForTest();
+  fs.rmSync(modelRoot, { recursive: true, force: true });
+});
 
 function tempHome(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-session-policy-'));
@@ -363,14 +377,18 @@ test('reported model backfill reads the newest valid Claude transcript model onc
     ['known', { id: 'known', cli: 'claude', cliSessionId: 'native-1', reportedModel: 'known-model' }],
   ]);
   const effects = [];
-  const runtime = createReportedModelRuntime({
+  const logger = { log(message) {
+    assert.equal(this, logger);
+    effects.push(`log:${message}`);
+  } };
+  const runtime = createHostReportedModelRuntime({
     fs,
     homeDir: () => home,
     records,
     effectiveSessionModel: record => record.id === 'static' ? 'configured-model' : null,
     rememberActiveCliState: () => effects.push('unexpected-remember'),
     saveBestEffort: source => effects.push(`save:${source}`),
-    log: message => effects.push(`log:${message}`),
+    logger,
   });
 
   assert.equal(runtime.backfill(), 1);
@@ -428,7 +446,7 @@ test('reported model backfill preserves legacy CLI records and stops at the firs
 test('production composition delegates session policy and reported-model ownership', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   assert.match(source, /createSessionPolicy\s*\(\s*\{/);
-  assert.match(source, /createReportedModelRuntime\s*\(\s*\{/);
+  assert.match(source, /createHostReportedModelRuntime\s*\(\s*\{/);
   assert.match(source, /const noteReportedModel = reportedModelRuntime\.note/);
   assert.match(source, /const backfillReportedModels = reportedModelRuntime\.backfill/);
   assert.doesNotMatch(source, /function\s+effectiveSessionModel\s*\(/);

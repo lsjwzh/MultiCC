@@ -91,6 +91,7 @@ function createFixture(overrides = {}) {
     directories,
     terminalSessions,
     chatSessions,
+    getTaskBoardRuntime: overrides.getTaskBoardRuntime,
     resolveTaskWorktree: overrides.resolveTaskWorktree,
     cleanupTaskWorktree: overrides.cleanupTaskWorktree,
     ...implementations,
@@ -444,13 +445,20 @@ test('task merge merges the task identity and reports a missing worktree', async
 test('task cleanup delegates to the board service and reports blocked/missing outcomes', async () => {
   const info = { dir: { id: 'd1', path: '/repo', baseBranch: 'main' }, worktreePath: '/repo/wt-t1', branch: 'task/t1', token: 't1' };
   const calls = [];
+  let board;
   const fixture = createFixture({
-    resolveTaskWorktree: id => (id === 't1' ? info : null),
-    cleanupTaskWorktree: async (id, opts) => {
+    getTaskBoardRuntime: () => board,
+  });
+  assert.deepEqual((await fixture.host({ op: 'task-cleanup', taskId: 't1' })).body, { missing: true });
+  const taskWorktree = {
+    info(id) { assert.equal(this, taskWorktree); return id === 't1' ? info : null; },
+    async cleanupWorktree(id, opts) {
+      assert.equal(this, taskWorktree);
       calls.push([id, opts]);
       return { ok: true, removed: true };
     },
-  });
+  };
+  board = { taskWorktree };
   const ok = await fixture.host({ op: 'task-cleanup', taskId: 't1', force: true });
   assert.deepEqual(ok.body.result, { ok: true, removed: true });
   assert.deepEqual(calls, [['t1', { force: true }]]);

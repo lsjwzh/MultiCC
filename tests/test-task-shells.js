@@ -10,10 +10,24 @@ const { createTaskShellRuntime } = require('../src/native/binding').taskOrchestr
 const { MAX_TASKS_PER_DIRECTORY, directoryTaskCount } = require('../src/native/binding').taskShellCapacity;
 const { renderLazyContextPrompt, snapshotHistory, verifySnapshot, hash } = require('../src/native/binding').taskShellContext;
 const { createTaskShellHost } = require('../src/native/binding').taskShellHost;
-const { taskDisplayMessages: displayMessages, taskDisplayTask: displayTask } = require('../src/native/binding').getNative();
+const { hostTaskShellNotifications, taskDisplayMessages: displayMessages, taskDisplayTask: displayTask } = require('../src/native/binding').getNative();
 
 const { fixture } = require('./helpers/task-shell');
 const input = (key, taskId = null, extra = {}) => ({ clientMsgId: key, taskId, intent: 'work', text: key, ...extra });
+
+test('task shell host notifications publish workspace state and separation frames', () => {
+  const effects = [];
+  const workspace = { publishSessionView(id) {
+    assert.equal(this, workspace);
+    effects.push(['workspace', id]);
+  } };
+  const { onStateTargetChanged, onSeparationChanged } = hostTaskShellNotifications({
+    workspace, broadcast: (...args) => effects.push(args),
+  });
+  onStateTargetChanged('s1');
+  onSeparationChanged('s2');
+  assert.deepEqual(effects, [['workspace', 's1'], ['s2', { type: 'task_separation_updated' }]]);
+});
 
 test('task-first creation allows 1024 tasks per directory, then rejects only that directory', async t => {
   const f = fixture(t, { getDirectory: id => id === 'd1' || id === 'd2' ? { id } : null });
