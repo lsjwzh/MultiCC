@@ -129,7 +129,12 @@ fn poll<'a>(ctx: L<'a>, count: L<'a>) -> Result<L<'a>> {
         &[("ports", p), ("id", id), ("key", key), ("count", count)],
     )?;
     let result = async_result(p, || {
-        let auth = call(p, c"authFile", &[call(accounts, c"codexDir", &[id])?])?;
+        let directory = call(accounts, c"codexDir", &[id])?;
+        let auth = call(
+            p.get(c"path")?,
+            c"join",
+            &[directory, text(p, "auth.json")?],
+        )?;
         let reading = call(
             p,
             c"pollCodex",
@@ -241,22 +246,52 @@ fn tick<'a>(p: L<'a>, _: &mut [L<'a>]) -> Result<L<'a>> {
     Ok(result)
 }
 #[napi]
-pub fn official_usage_windows(
-    env: Env,
-    dto: Unknown<'_>,
-    is_codex: bool,
-) -> Result<sys::napi_value> {
-    let v = L::new(&env, dto);
-    Ok(if is_codex { codex(v)? } else { claude(v)? }.raw())
-}
-#[napi]
-pub fn official_usage_sweeper(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+pub fn official_usage_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
+    Ok(defaulted_methods(
+        p,
+        &[
+            ("claudeUsageWindows", 1, 1, |_, a| claude(a[0])),
+            ("codexDtoWindows", 1, 1, |_, a| codex(a[0])),
+            ("createOfficialAccountUsageSweeper", 0, 1, create_sweeper),
+        ],
+    )?
+    .raw())
+}
+
+fn create_sweeper<'a>(host: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
+    use crate::js_iteration::read;
+    let options = default_object(args[0])?;
+    let accounts = read(options, c"accounts")?;
+    let recorder = read(options, c"recorder")?;
+    let logger = option_default(options, c"logger", || host.global()?.get(c"console"))?;
+    let now = option_default(options, c"now", || host.global()?.get(c"Date")?.get(c"now"))?;
+    let interval = option_default(options, c"intervalMs", || num(host, 600_000.))?;
+    let binding = host.get(c"binding")?;
+    let poll = option_default(options, c"pollCodex", || {
+        binding.get(c"usageLimitPoller")?.get(c"pollCodexUsage")
+    })?;
+    let p = fields(
+        host,
+        &[
+            ("accounts", accounts),
+            ("recorder", recorder),
+            ("logger", logger),
+            ("now", now),
+            ("intervalMs", interval),
+            ("pollCodex", poll),
+            ("path", host.get(c"path")?),
+            (
+                "accountProviderId",
+                binding.get(c"officialCatalog")?.get(c"accountProviderId")?,
+            ),
+        ],
+    )?;
     if !p.get(c"accounts")?.truthy()? || !p.get(c"recorder")?.truthy()? {
         return Err(p.type_error("[official-account-usage] requires { accounts, recorder }"));
     }
     p.set(c"blocked", p.global()?.get(c"Map")?.construct(&[])?)?;
-    Ok(methods(
+    methods(
         p,
         &[
             ("sweepOnce", 1, |p, a| sweep(p, a[0])),
@@ -288,6 +323,5 @@ pub fn official_usage_sweeper(env: Env, ports: Unknown<'_>) -> Result<sys::napi_
             }),
         ],
     )?
-    .freeze()?
-    .raw())
+    .freeze()
 }

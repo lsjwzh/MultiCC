@@ -16,7 +16,7 @@ fn once(s: L<'_>) -> Result<L<'_>> {
     let vendor = owner.get(c"vendor")?;
     if vendor.is_string("codex")? {
         let auth = if !id.truthy()? {
-            call(p, c"defaultCodexAuth", &[])?
+            crate::codex_homes::default_codex_auth(p)?
         } else {
             let resolve = deps.get(c"resolveAccountAuthFile")?;
             if resolve.nullish()? {

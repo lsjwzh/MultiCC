@@ -80,7 +80,7 @@ fn sum<'a>(a: L<'a>, b: L<'a>, host_add: L<'a>) -> Result<L<'a>> {
         host_add.call_plain(&[a, b])
     }
 }
-fn add_fields(bucket: L<'_>, usage: L<'_>, add: L<'_>) -> Result<()> {
+pub(crate) fn add_fields(bucket: L<'_>, usage: L<'_>, add: L<'_>) -> Result<()> {
     for f in FIELDS {
         bucket.assign(f, sum(bucket.get(f)?, usage.get(f)?, add)?)?;
     }

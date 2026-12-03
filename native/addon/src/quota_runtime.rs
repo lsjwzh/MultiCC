@@ -101,7 +101,7 @@ fn wire_auth<'a>(p: L<'a>, opts: L<'a>) -> Result<L<'a>> {
         let attempt = async_result(s, || {
             let auth = request.get(c"authFile")?;
             let refresher = if !auth.truthy()?
-                || auth.equals(call(s.get(c"ports")?, c"defaultCodexAuth", &[])?)?
+                || auth.equals(crate::codex_homes::default_codex_auth(s.get(c"ports")?)?)?
             {
                 opts.get(c"codexOAuthRefresh")?
             } else {
