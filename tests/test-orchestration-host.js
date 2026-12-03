@@ -231,7 +231,7 @@ test('server.js wires the capture app for all four retired modules and no public
   assert.match(server, /createOrchestrationHost\(\{ express \}\)/);
   assert.match(server, /sessionAdmin\.mountRoutes\(app, \{ unattendedApp: orchestrationHost\.app \}\)/);
   assert.match(server, /mountAuxGoalRoutes\(orchestrationHost\.app, \{/);
-  assert.match(server, /createAuxRunRoutes\(\{ records: persistedSessions, getLog: \(\) => auxRunLog \}\)\.mountRoutes\(orchestrationHost\.app\)/);
+  assert.match(server, /createAuxRunRoutes\(\{ records: persistedSessions, log: auxRunLog \}\)\.mountRoutes\(orchestrationHost\.app\)/);
   assert.match(server, /orchestrationRoutes\.mountHostRoutes\(orchestrationHost\.app\)/);
   assert.match(server, /orchestrationHost\.mountRoute\(app\)/);
   // Never the public app for a retired module -- including the wait injector and

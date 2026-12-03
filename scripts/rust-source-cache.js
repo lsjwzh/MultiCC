@@ -156,6 +156,8 @@ function probeAddon(file, node = process.execPath, timeoutMs = 15_000) {
       'hostSessionDeliveryPorts','hostFleetDirectoryPorts','hostConfigurationPorts',
       'hostTaskDeletionPorts','hostTaskBoardPorts',
       'hostTaskSessionPorts','hostTaskGraphPorts','hostSkillSyncDetached','createHostTaskHistoryRetention',
+      'hostChatPostTurnPorts','hostDispatchProgressPorts','hostProductionQuestionPorts','hostUnattendedDelivery',
+      'hostBackgroundRuntimePorts','hostServerCorePorts','hostAirCurrentTask',
       'proxyOutcomeApi','readCodexAuthFile','requestCodexUsageWithOptions','openCodeLimitResolverHost'].some(key=>typeof a[key]!=='function')) process.exit(1);
     if(['turnProgressApi','monitorControlApi','processCloserApi','autoProviderPricingApi',
       'autoProviderPolicyApi','retryPolicyApi','sessionNoticesApi','networkPolicyApi',

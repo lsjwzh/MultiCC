@@ -325,6 +325,15 @@ fn aux<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         return Err(p.type_error("aux run records map required"));
     }
     let get_log = d.get(c"getLog")?;
+    let get_log = if get_log.undefined()? {
+        let log = d.get(c"log")?;
+        if log.nullish()? {
+            return Err(p.type_error("aux run log getter required"));
+        }
+        function(log, "getLog", 0, 0, |log, _| Ok(log))?
+    } else {
+        get_log
+    };
     if !callable(get_log)? {
         return Err(p.type_error("aux run log getter required"));
     }

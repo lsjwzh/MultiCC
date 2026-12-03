@@ -1,4 +1,5 @@
 use crate::event_push_ports::util::*;
+use crate::host_methods::variadic_method;
 use napi_derive::napi;
 
 #[napi]
@@ -199,6 +200,92 @@ pub fn host_usage_commit_broadcaster(env: Env, ports: Unknown<'_>) -> Result<sys
         p.get(c"providerStats")?.call_plain(a)?;
         p.get(c"roleStats")?.call_plain(&a[..1])?;
         undef(p)
+    })?
+    .raw())
+}
+
+#[napi]
+pub fn host_chat_post_turn_ports(env: Env, deps: Unknown<'_>) -> Result<sys::napi_value> {
+    let deps = L::new(&env, deps);
+    let ports = methods(
+        deps,
+        &[
+            ("roleUsageSnapshot", 1, |p, a| {
+                call(p.get(c"roles")?, c"snapshot", a)
+            }),
+            ("logSuppressed", 1, |p, a| {
+                call(
+                    p.get(c"logger")?,
+                    c"info",
+                    &[text(p, "chat_post_turn_suppressed")?, a[0]],
+                )
+            }),
+        ],
+    )?;
+    let bus = deps.get(c"bus")?;
+    for (name, event) in [
+        ("emitTurnComplete", "chat:turn-complete"),
+        ("emitDispatchComplete", "chat:dispatch-complete"),
+    ] {
+        let emit = function(bus, name, 3, 3, move |bus, a| {
+            call(bus, c"emit", &[text(bus, event)?, a[0], a[1], a[2]])
+        })?;
+        ports.define_key(text(deps, name)?, emit)?;
+    }
+    let gateway = variadic_method(&env, bus, "emitGatewayComplete", 0, |bus, a| {
+        let mut args = Vec::with_capacity(a.len() + 1);
+        args.push(text(bus, "chat:gateway-turn-complete")?);
+        args.extend_from_slice(a);
+        call(bus, c"emit", &args)
+    })?;
+    ports.set(c"emitGatewayComplete", gateway)?;
+    Ok(ports.raw())
+}
+
+#[napi]
+pub fn host_dispatch_progress_ports(env: Env, deps: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(methods(
+        L::new(&env, deps),
+        &[
+            ("cliOf", 1, |p, a| {
+                let record = p.get(c"getRecord")?.call_plain(a)?;
+                or(record.optional(c"cli")?, text(p, "")?)
+            }),
+            ("activeTurnOf", 1, |p, a| {
+                p.get(c"getChatState")?
+                    .call_plain(a)?
+                    .optional(c"_activeTurn")
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_production_question_ports(env: Env, deps: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(methods(
+        L::new(&env, deps),
+        &[
+            ("getStore", 0, |p, _| {
+                p.get(c"getRuntime")?.call_plain(&[])?.optional(c"store")
+            }),
+            ("getState", 1, |p, a| {
+                let record = p.get(c"getRecord")?.call_plain(a)?;
+                p.get(c"getTaskState")?.call_plain(&[record])
+            }),
+            ("log", 1, |p, a| call(p.get(c"console")?, c"log", a)),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_unattended_delivery(env: Env, delivery: Unknown<'_>) -> Result<sys::napi_value> {
+    let delivery = L::new(&env, delivery);
+    Ok(function(delivery, "deliverInjection", 3, 3, |delivery, a| {
+        let options = spread(a[2])?;
+        options.define_key(text(delivery, "unattendedSystem")?, flag(delivery, true)?)?;
+        call(delivery, c"deliverSystem", &[a[0], a[1], options])
     })?
     .raw())
 }

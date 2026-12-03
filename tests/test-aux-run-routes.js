@@ -4,20 +4,22 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createAuxRunRoutes } = require('../src/native/binding').orchestrationRoutesHost;
 
-function fixture(create = createAuxRunRoutes) {
+function fixture(create = createAuxRunRoutes, useDirectLog = true) {
   const routes = new Map();
   const runs = [
     { runId: 'r1', anchorMessageId: 'm1', taskId: 't1' },
     { runId: 'r2', anchorMessageId: 'm2', taskId: 't1' },
   ];
+  const log = {
+    runs,
+    list: () => runs,
+    byAnchor(_sid, id) { return this.runs.filter(run => run.anchorMessageId === id); },
+    byTask: (_sid, id) => runs.filter(run => run.taskId === id),
+    get: (_sid, id) => runs.find(run => run.runId === id) || null,
+  };
   create({
     records: new Map([['s1', { id: 's1' }]]),
-    getLog: () => ({
-      list: () => runs,
-      byAnchor: (_sid, id) => runs.filter(run => run.anchorMessageId === id),
-      byTask: (_sid, id) => runs.filter(run => run.taskId === id),
-      get: (_sid, id) => runs.find(run => run.runId === id) || null,
-    }),
+    ...(useDirectLog ? { log } : { getLog: () => log }),
   }).mountRoutes({ get(path, handler) { routes.set(path, handler); } });
   function response() {
     return {
@@ -61,8 +63,8 @@ test('unknown sessions and runs return 404', () => {
 
 test('辅助运行与冻结索引对照选择优先级、截取和缺失会话', () => {
   const frozen = require('./helpers/frozen-file-batch9/aux-runs');
-  function exercise(create) {
-    const { routes, response } = fixture(create);
+  function exercise(create, useDirectLog) {
+    const { routes, response } = fixture(create, useDirectLog);
     const list = routes.get('/api/sessions/:id/aux-runs'), answers = [];
     for (const id of ['s1', 'missing']) {
       for (const messageId of ['', 'm1']) {
@@ -75,5 +77,7 @@ test('辅助运行与冻结索引对照选择优先级、截取和缺失会话',
     }
     return answers;
   }
-  assert.deepEqual(exercise(createAuxRunRoutes), exercise(frozen.createAuxRunRoutes));
+  const expected = exercise(frozen.createAuxRunRoutes, false);
+  assert.deepEqual(exercise(createAuxRunRoutes, false), expected);
+  assert.deepEqual(exercise(createAuxRunRoutes, true), expected);
 });
