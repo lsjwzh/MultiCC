@@ -49,14 +49,61 @@ fn start_blob_gc(ports: L<'_>) {
     let Some(root) = root else {
         return;
     };
-    std::thread::spawn(move || loop {
-        let _ = multicc_core::chat_history_blob::gc(
-            &root,
-            std::time::SystemTime::now(),
-            multicc_core::chat_history_blob::DEFAULT_BLOB_TTL,
-        );
-        std::thread::sleep(std::time::Duration::from_secs(60 * 60));
+    std::thread::spawn(move || {
+        let mut last_maintenance = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(24 * 60 * 60))
+            .unwrap_or_else(std::time::Instant::now);
+        loop {
+            let _ = multicc_core::chat_history_blob::gc(
+                &root,
+                std::time::SystemTime::now(),
+                multicc_core::chat_history_blob::DEFAULT_BLOB_TTL,
+            );
+            if last_maintenance.elapsed() >= std::time::Duration::from_secs(24 * 60 * 60) {
+                run_daily_maintenance(&root);
+                last_maintenance = std::time::Instant::now();
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60 * 60));
+        }
     });
+}
+
+/// Ages and trims transcripts that have been idle for at least an hour. Active
+/// sessions are left to their own writers so the live V8 cache never races a
+/// background rewrite. Runs at startup and then once per 24h from the caller's
+/// loop; it writes only when a file actually changed.
+fn run_daily_maintenance(root: &std::path::Path) {
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let options = multicc_core::chat_history_maintenance::Options {
+        now_ms: multicc_core::chat_history_maintenance::now_millis(),
+        externalize: true,
+        ..Default::default()
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let idle = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= std::time::Duration::from_secs(60 * 60));
+        if !idle {
+            continue;
+        }
+        let Some(session) = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let _ = multicc_core::chat_history_maintenance::maintain_session(root, &session, &options);
+    }
 }
 
 fn object<'a>(a: L<'a>, fields: &[(&CStr, L<'a>)]) -> Result<L<'a>> {
