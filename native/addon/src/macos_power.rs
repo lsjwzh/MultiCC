@@ -99,11 +99,7 @@ fn execute<'a>(
         if encoding {
             options.set(c"encoding", text(ctx, "utf8")?)?;
         }
-        return call(
-            ctx.get(c"ports")?,
-            c"executeInjected",
-            &[injected, text(ctx, file)?, argv, options],
-        );
+        return execute_injected(injected, text(ctx, file)?, argv, options);
     }
     let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let environment = env(ctx);
@@ -128,6 +124,38 @@ fn execute<'a>(
         },
     )?;
     Ok(L::from_raw(ctx.env(), promise.raw()))
+}
+
+fn execute_injected<'a>(run: L<'a>, file: L<'a>, args: L<'a>, options: L<'a>) -> Result<L<'a>> {
+    use crate::host_api::undef;
+    let state = fields(
+        run,
+        &[
+            ("run", run),
+            ("file", file),
+            ("args", args),
+            ("options", options),
+        ],
+    )?;
+    let executor = function(state, "", 2, 2, |p, callbacks| {
+        let settle = fields(p, &[("resolve", callbacks[0]), ("reject", callbacks[1])])?;
+        let done = function(settle, "", 3, 3, |s, a| {
+            let error = a[0];
+            if error.truthy()? {
+                error.assign(c"stderr", a[2])?;
+                s.get(c"reject")?.call_plain(&[error])
+            } else {
+                s.get(c"resolve")?.call_plain(&[a[1]])
+            }
+        })?;
+        crate::js_live::invoke(
+            undef(p)?,
+            p.get(c"run")?,
+            &[p.get(c"file")?, p.get(c"args")?, p.get(c"options")?, done],
+            "run",
+        )
+    })?;
+    run.global()?.get(c"Promise")?.construct(&[executor])
 }
 
 fn lid_result(ctx: L<'_>, available: bool, enabled: bool) -> Result<L<'_>> {

@@ -484,8 +484,38 @@ fn vendor<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     }
 }
 #[napi]
-pub fn limit_recorder_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
-    let p = L::new(&env, ports);
+pub fn limit_recorder_api(env: Env, anchor: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, anchor);
+    let api = request(p, "constants", &[])?;
+    api.set(
+        c"isRevokedCategory",
+        function(p, "isRevokedCategory", 1, 1, |p, a| {
+            request(p, "isRevokedCategory", &[("category", a[0])])
+        })?,
+    )?;
+    api.set(
+        c"createLimitRecorder",
+        function(p, "createLimitRecorder", 0, 1, create_recorder)?,
+    )?;
+    Ok(api.raw())
+}
+
+fn create_recorder<'a>(host: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
+    use crate::js_iteration::read;
+    let options = default_object(args[0])?;
+    let cache = read(options, c"cache")?;
+    let sessions = read(options, c"persistedSessions")?;
+    let providers = read(options, c"providers")?;
+    let clock = option_default(options, c"now", || host.global()?.get(c"Date")?.get(c"now"))?;
+    let p = fields(
+        host,
+        &[
+            ("cache", cache),
+            ("persistedSessions", sessions),
+            ("providers", providers),
+            ("now", clock),
+        ],
+    )?;
     if !p.get(c"cache")?.truthy()?
         || !p.get(c"persistedSessions")?.truthy()?
         || !p.get(c"providers")?.truthy()?
@@ -494,7 +524,7 @@ pub fn limit_recorder_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_val
             "[limit-cache-recorder] requires { cache, persistedSessions, providers }",
         ));
     }
-    Ok(methods(
+    methods(
         p,
         &[
             ("appTypeForSession", 1, |p, a| identity(p, a[0], false)),
@@ -628,6 +658,5 @@ pub fn limit_recorder_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_val
             }),
         ],
     )?
-    .freeze()?
-    .raw())
+    .freeze()
 }

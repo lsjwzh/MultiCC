@@ -121,9 +121,28 @@ fn broadcast<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     p.get(c"chatBroadcast")?.call_plain(&[id, msg])?;
     undef(p)
 }
-#[napi]
-pub fn usage_limit_wiring(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
-    let p = L::new(&env, ports);
+fn create_wiring<'a>(host: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
+    use crate::js_iteration::read;
+    let o = args[0];
+    let p = fields(
+        host,
+        &[
+            ("persistedSessions", read(o, c"persistedSessions")?),
+            ("providers", read(o, c"providers")?),
+            ("chatBroadcast", read(o, c"chatBroadcast")?),
+            ("createPoller", read(o, c"createPoller")?),
+            ("recordLimit", read(o, c"recordLimit")?),
+            (
+                "now",
+                function(host, "now", 0, 0, |p, _| {
+                    crate::event_push_ports::util::date_now(p)
+                })?,
+            ),
+            ("queue", host.get(c"binding")?.get(c"claudeUsageQueue")?),
+            ("live", host.get(c"binding")?.get(c"claudeBarState")?),
+            ("view", host.get(c"getView")?.call_plain(&[])?),
+        ],
+    )?;
     if !p.get(c"persistedSessions")?.truthy()?
         || !p.get(c"providers")?.truthy()?
         || !callable(p.get(c"chatBroadcast")?)?
@@ -136,12 +155,16 @@ pub fn usage_limit_wiring(env: Env, ports: Unknown<'_>) -> Result<sys::napi_valu
         c"configureClaudeKeyResolver",
         &[function(p, "claudeSubscriptionKey", 1, 1, key)?],
     )?;
-    Ok(p.get(c"createPoller")?
-        .call_plain(&[methods(
-            p,
-            &[("resolveTarget", 1, target), ("broadcast", 2, broadcast)],
-        )?])?
-        .raw())
+    p.get(c"createPoller")?.call_plain(&[methods(
+        p,
+        &[("resolveTarget", 1, target), ("broadcast", 2, broadcast)],
+    )?])
+}
+
+#[napi]
+pub fn usage_limit_wiring_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(methods(p, &[("createUsageLimitWiring", 1, create_wiring)])?.raw())
 }
 
 fn live_for<'a>(p: L<'a>, key: L<'a>, at: L<'a>) -> Result<L<'a>> {

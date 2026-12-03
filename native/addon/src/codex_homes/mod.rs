@@ -15,6 +15,17 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
+
+pub(crate) fn default_codex_auth(ports: L<'_>) -> Result<L<'_>> {
+    let path = ports.get(c"path")?;
+    let join = path.get(c"join")?;
+    let home = call(ports.get(c"os")?, c"homedir", &[])?;
+    join.call(
+        path,
+        &[home, text(ports, ".codex")?, text(ports, "auth.json")?],
+    )
+}
+
 fn method<'a>(
     o: L<'a>,
     api: L<'a>,

@@ -1,8 +1,8 @@
-//! Persistence and host-facing methods for a role-token owner. The JS bridge
-//! normalizes usage events and supplies V8's legacy '+' coercion.
+//! Persistence and host-facing methods for a role-token owner. The host
+//! supplies V8's additive coercion for legacy mixed-type counters.
 use crate::{
     host_methods::{arg, default_object, env as scope, function, raw},
-    role_token_tracker::{role_ledger_update, RustRoleTokenTracker},
+    role_token_tracker::{add_fields, role_ledger_update, RustRoleTokenTracker},
     route_response::*,
 };
 use multicc_core::state_file;
@@ -26,11 +26,6 @@ fn day_key<'a>(date: L<'a>, add: L<'a>) -> Result<L<'a>> {
         &[num(date, 2.)?, text(date, "0")?],
     )?;
     add.call_plain(&[prefix, day])
-}
-
-#[napi]
-pub fn role_local_day(env: Env, date: Unknown<'_>, add: Unknown<'_>) -> Result<sys::napi_value> {
-    Ok(day_key(L::new(&env, date), L::new(&env, add))?.raw())
 }
 
 fn observed_info(event: L<'_>) -> Result<L<'_>> {
@@ -63,11 +58,6 @@ fn observed_info(event: L<'_>) -> Result<L<'_>> {
         ],
     )?
     .freeze()
-}
-
-#[napi]
-pub fn role_observed_info(env: Env, event: Unknown<'_>) -> Result<sys::napi_value> {
-    Ok(observed_info(L::new(&env, event))?.raw())
 }
 
 fn read_ledger(p: L<'_>) -> Result<L<'_>> {
@@ -191,13 +181,44 @@ pub(crate) fn persist<'a>(p: L<'a>, info: L<'a>, role: L<'a>, usage: L<'a>) -> R
 }
 
 #[napi]
-pub fn create_role_token_runtime(
-    env: Env,
-    opts: Unknown<'_>,
-    ports: Unknown<'_>,
-) -> Result<sys::napi_value> {
+pub fn role_token_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
-    let opts = default_object(L::new(&env, opts))?;
+    let addon = p.get(c"addon")?;
+    Ok(fields(
+        p,
+        &[
+            ("emptyBucket", addon.get(c"emptyRoleTokenBucket")?),
+            ("hasUsage", addon.get(c"roleBucketHasUsage")?),
+            (
+                "addUsage",
+                function(p, "addUsage", 2, 2, |p, a| {
+                    add_fields(a[0], a[1], p.get(c"add")?)?;
+                    p.from_value(&V::Undefined)
+                })?,
+            ),
+            (
+                "localDayKey",
+                function(p, "localDayKey", 1, 1, |p, a| day_key(a[0], p.get(c"add")?))?,
+            ),
+            (
+                "usageObservedToRoleTokenInfo",
+                function(p, "usageObservedToRoleTokenInfo", 1, 1, |p, a| {
+                    observed_info(p.get(c"validateUsageObserved")?.call_plain(&[a[0]])?)
+                })?,
+            ),
+            (
+                "createRoleTokenTracker",
+                function(p, "createRoleTokenTracker", 1, 1, |p, a| {
+                    create_tracker(p, a[0])
+                })?,
+            ),
+        ],
+    )?
+    .raw())
+}
+
+fn create_tracker<'a>(p: L<'a>, opts: L<'a>) -> Result<L<'a>> {
+    let opts = default_object(opts)?;
     let file = opts.get(c"filePath")?;
     if !file.truthy()? {
         return Err(p
@@ -230,6 +251,7 @@ pub fn create_role_token_runtime(
             ("path", p.get(c"path")?),
             ("reportFailure", p.get(c"reportFailure")?),
             ("add", p.get(c"add")?),
+            ("validateUsageObserved", p.get(c"validateUsageObserved")?),
         ],
     )?;
     let mut tracker = RustRoleTokenTracker::new(scope(p), arg(anchor)?)?;
@@ -241,7 +263,7 @@ pub fn create_role_token_runtime(
     })?;
     let observed = tracker.clone();
     let accumulate_observed = function(anchor, "accumulateObserved", 1, 1, move |p, a| {
-        let event = a[0];
+        let event = p.get(c"validateUsageObserved")?.call_plain(&[a[0]])?;
         let id = event.get(c"eventId")?;
         if observed.seen(scope(p), arg(id)?)? {
             return flag(p, false);
@@ -254,7 +276,7 @@ pub fn create_role_token_runtime(
         flag(p, true)
     })?;
     let snapshot = tracker.clone();
-    Ok(fields(
+    fields(
         anchor,
         &[
             ("accumulate", accumulate),
@@ -277,6 +299,5 @@ pub fn create_role_token_runtime(
                 function(anchor, "readLedger", 0, 0, |p, _| read_ledger(p))?,
             ),
         ],
-    )?
-    .raw())
+    )
 }
