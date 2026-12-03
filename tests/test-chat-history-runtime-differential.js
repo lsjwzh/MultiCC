@@ -75,6 +75,8 @@ function snapshotDir(dir) {
   const out = [];
   const walk = current => {
     for (const name of fs.readdirSync(current).sort()) {
+      // `index.sqlite*` is a derived byte ledger, not transcript state.
+      if (name.startsWith('index.sqlite')) continue;
       const full = path.join(current, name);
       if (fs.statSync(full).isDirectory()) { walk(full); continue; }
       out.push([path.relative(dir, full), fs.readFileSync(full).toString('base64')]);
