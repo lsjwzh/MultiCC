@@ -454,13 +454,19 @@ test('stop blocks new AI batches and drains a conversion already being submitted
   let submissionStarted;
   const started = new Promise(resolve => { submissionStarted = resolve; });
   const release = new Promise(resolve => { releaseSubmission = resolve; });
+  const { hostSkillSyncDetached } = require('../src/native/binding').getNative();
+  let orchestration;
   const harness = createHarness(t, {
+    startDetached: hostSkillSyncDetached(() => orchestration),
+  });
+  orchestration = {
     async startDetached(request) {
+      assert.equal(this, orchestration);
       harness.state.detached.push(request);
       submissionStarted();
       await release;
     },
-  });
+  };
   harness.runtime.start();
   harness.state.aiCallback([{ skillName: 'queued', provider: 'codex' }]);
   await started;

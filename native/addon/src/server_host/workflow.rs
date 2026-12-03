@@ -208,7 +208,7 @@ pub fn host_bound_task_title(env: Env, get_runtime: Unknown<'_>) -> Result<sys::
 #[napi]
 pub fn host_chat_history_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
-    Ok(defaulted_methods(
+    let history = defaulted_methods(
         p,
         &[
             ("loadChatHistory", 1, 1, |p, a| {
@@ -256,6 +256,15 @@ pub fn host_chat_history_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi
             ("appendChatMessage", 2, 2, |p, a| {
                 call(p.get(c"context")?.call_plain(&[])?, c"appendMessage", a)
             }),
+            ("appendHistory", 2, 2, |p, a| {
+                call(p.get(c"runtime")?.call_plain(&[])?, c"appendMessage", a)
+            }),
+            ("displayHistory", 2, 2, |p, a| {
+                call(p.get(c"runtime")?.call_plain(&[])?, c"projectedMessages", a)
+            }),
+            ("containsDelivery", 2, 2, |p, a| {
+                call(p.get(c"service")?.call_plain(&[])?, c"containsDelivery", a)
+            }),
             ("snapshotTaskHistory", 2, 3, |p, a| {
                 let turn = with_default(a[2], null(p)?)?;
                 call(
@@ -265,7 +274,56 @@ pub fn host_chat_history_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi
                 )
             }),
         ],
+    )?;
+    let hide = variadic_method(&env, p, "hideHistory", 0, |p, a| {
+        call(p.get(c"runtime")?.call_plain(&[])?, c"hideMessages", a)
+    })?;
+    history.set(c"hideHistory", hide)?;
+    Ok(history.raw())
+}
+
+#[napi]
+pub fn host_task_session_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(methods(
+        L::new(&env, ports),
+        &[
+            ("getChatState", 1, |p, a| {
+                call(p.get(c"chatSessions")?, c"get", a)
+            }),
+            ("getRecord", 1, |p, a| call(p.get(c"records")?, c"get", a)),
+            ("closeExecution", 1, |p, a| {
+                call(p.get(c"chatStream")?, c"closeAndWait", a)
+            }),
+            ("resetChatState", 1, |p, a| {
+                call(p.get(c"chatSessions")?, c"delete", a)
+            }),
+        ],
     )?
+    .raw())
+}
+
+#[napi]
+pub fn host_task_graph_ports(env: Env, get_shell: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(methods(
+        L::new(&env, get_shell),
+        &[
+            ("taskGraphData", 0, |get_shell, _| {
+                call(get_shell.call_plain(&[])?, c"taskGraphData", &[])
+            }),
+            ("getSnapshot", 1, |get_shell, a| {
+                call(get_shell.call_plain(&[])?, c"getSnapshot", a)
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_skill_sync_detached(env: Env, lookup: Unknown<'_>) -> Result<sys::napi_value> {
+    let lookup = L::new(&env, lookup);
+    Ok(function(lookup, "startDetached", 1, 1, |lookup, a| {
+        call(lookup.call_plain(&[])?, c"startDetached", a)
+    })?
     .raw())
 }
 
