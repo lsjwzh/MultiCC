@@ -85,6 +85,7 @@ pub(super) fn create<'a>(ports: L<'a>, options: L<'a>, deps: L<'a>) -> Result<L<
     s.set(c"handle", owner)?;
     let info = request(s, "info", fields(s, &[])?)?;
     s.set(c"metrics", request(s, "metrics", fields(s, &[])?)?)?;
+    s.set(c"metricsDirty", flag(s, false)?)?;
     s.set(c"revision", info.get(c"state")?.get(c"revision")?)?;
     s.set(c"tail", resolve(undefined(s)?)?)?;
     s.set(c"queued", num(s, 0.)?)?;
@@ -218,6 +219,14 @@ pub(super) fn request<'a>(s: L<'a>, op: &str, input: L<'a>) -> Result<L<'a>> {
 pub(super) fn refresh(s: L<'_>) {
     let r = (|| {
         s.set(c"metrics", request(s, "metrics", fields(s, &[])?)?)?;
+        s.set(c"metricsDirty", flag(s, false)?)?;
+        undefined(s)
+    })();
+    ignore(s, r)
+}
+pub(super) fn mark_metrics_dirty(s: L<'_>) {
+    let r = (|| {
+        s.set(c"metricsDirty", flag(s, true)?)?;
         undefined(s)
     })();
     ignore(s, r)
@@ -253,7 +262,7 @@ pub(super) fn async_transport<'a>(
             )?;
         }
         if metrics {
-            refresh(s)
+            mark_metrics_dirty(s)
         }
         Ok(a[0])
     })?;

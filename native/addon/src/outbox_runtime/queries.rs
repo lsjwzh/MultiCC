@@ -48,6 +48,56 @@ pub(super) fn list<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
             ctor.construct(&[values])?
         };
         let query = fields(p, &[("session", session), ("wanted", wanted)])?;
+        let store = p.get(c"store")?;
+        if callable(read(store, c"select")?)? {
+            let criteria = fields(p, &[])?;
+            if session.truthy()? {
+                criteria.set(c"sessionId", session)?;
+            }
+            if wanted.truthy()? {
+                let states = p.from_value(&V::Array(vec![]))?;
+                let mut index = 0;
+                wanted.for_each(|s| {
+                    states.set_element(index, s)?;
+                    index += 1;
+                    Ok(())
+                })?;
+                criteria.set(c"state", states)?;
+            }
+            let pending = call(
+                store,
+                c"select",
+                &[text(p, "outbox")?, fields(p, &[("where", criteria)])?],
+            )?;
+            return then(pending, query, |q, a| {
+                let all = a[0];
+                let by_session = function(q, "", 1, 1, |q, a| {
+                    let session = q.get(c"session")?;
+                    flag(
+                        q,
+                        !session.truthy()? || read(a[0], c"sessionId")?.equals(session)?,
+                    )
+                })?;
+                let for_session = call(all, c"filter", &[by_session])?;
+                let by_state = function(q, "", 1, 1, |q, a| {
+                    let wanted = q.get(c"wanted")?;
+                    if wanted.truthy()? {
+                        call(wanted, c"has", &[read(a[0], c"state")?])
+                    } else {
+                        flag(q, true)
+                    }
+                })?;
+                let selected = call(for_session, c"filter", &[by_state])?;
+                let sorted = crate::outbox_claim_live::sorted(q, selected)?;
+                call(
+                    sorted,
+                    c"map",
+                    &[function(q, "itemProjection", 1, 1, |_, a| {
+                        projection(a[0])
+                    })?],
+                )
+            });
+        }
         let f = function(query, "", 1, 1, |q, a| {
             let draft = a[0];
             let criteria = fields(q, &[])?;

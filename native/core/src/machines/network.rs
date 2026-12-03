@@ -111,11 +111,17 @@ pub async fn addresses(url: &Url) -> Result<Vec<SocketAddr>, Error> {
 
 async fn client_with(url: &Url) -> Result<Client, Error> {
     let addresses = addresses(url).await?;
-    Client::builder()
+    let mut builder = Client::builder()
         .redirect(Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(8))
-        .resolve_to_addrs(url.host_str().unwrap().trim_matches(['[', ']']), &addresses)
+        .resolve_to_addrs(url.host_str().unwrap().trim_matches(['[', ']']), &addresses);
+    if url.scheme() == "http" {
+        // Redirects are disabled, so plain HTTP never speaks TLS and does not
+        // need to reload the OS root certificate store on every call.
+        builder = builder.tls_built_in_native_certs(false);
+    }
+    builder
         .build()
         .map_err(|_| fail(503, "machine_transport_unavailable", "电脑连接暂时不可用"))
 }
