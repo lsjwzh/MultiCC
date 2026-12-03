@@ -42,7 +42,8 @@ test('host composition gates every real ingress and keeps view paths passive', (
   assert.match(admission, /c"getSessionHibernation"/);
   assert.match(admission, /c"admit"/);
   assert.match(read('native/addon/src/turn_engine/preflight.rs'), /c"assertAwake"/);
-  assert.match(server, /hostDeliveryPreparation\(\{[\s\S]*?getHibernation: \(\) => sessionHibernationRuntime/);
+  assert.match(server, /const getSessionHibernation = \(\) => sessionHibernationRuntime/);
+  assert.match(server, /hostDeliveryPreparation\(\{[\s\S]*?getHibernation: getSessionHibernation/);
   const { hostDeliveryPreparation } = require('../src/native/binding').getNative();
   const records = new Map([['task-session', { taskBoundTaskId: 'task' }], ['ordinary', {}]]);
   const lookups = [];

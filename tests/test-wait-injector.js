@@ -1,18 +1,19 @@
 'use strict';
 // Deterministic unit test for src/wait-injector.js — fake inject/exec, no claude.
 const wait = require('../src/native/binding').waitInjector;
+const { hostWaitRuntimePorts } = require('../src/native/binding').getNative();
 
 const injected = [];               // [{session, text}]
 let pollOutput = 'status: pending';  // exec returns this
 let busy = false;
 let durablePending = false;
+const orchestration = { hasPending: session => durablePending && session === 'durable-session' };
 
 wait.init({
+  ...hostWaitRuntimePorts({ getRuntime: () => orchestration, console: { log() {} } }),
   inject: async (session, text) => { injected.push({ session, text }); },
   exec: async () => ({ stdout: pollOutput, code: 0 }),
   isBusy: () => busy,
-  hasExplicitWait: session => durablePending && session === 'durable-session',
-  log: () => {},
 });
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));

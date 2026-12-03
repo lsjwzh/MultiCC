@@ -51,15 +51,22 @@ function fixture(options = {}) {
   };
   const broadcasts = [];
   const cancelCalls = [];
+  const { hostWatchdogPorts } = require('../src/native/binding').getNative();
+  const { listRecords, cancelTurn } = hostWatchdogPorts({
+    records: new Map([['s1', record]]),
+    getWork: () => ({
+      async cancelActiveTurn(id, cancelOptions) {
+        cancelCalls.push([id, cancelOptions]);
+        return options.cancelResult ?? { ok: true, providerErrorStop: true, pid: 4242 };
+      },
+    }),
+  });
   const watchdog = createProviderLogWatchdog({
     replay: hub,
-    listRecords: () => new Map([['s1', record]]).entries(),
+    listRecords,
     getChatSession: () => cs,
     broadcast: (id, evt) => broadcasts.push([id, evt]),
-    cancelTurn: async (id, cancelOptions) => {
-      cancelCalls.push([id, cancelOptions]);
-      return options.cancelResult ?? { ok: true, providerErrorStop: true, pid: 4242 };
-    },
+    cancelTurn,
     readLogTail: () => options.logTail ?? '',
     now: () => at,
     minSilenceMs: options.minSilenceMs ?? 20_000,

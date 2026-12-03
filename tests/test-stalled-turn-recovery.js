@@ -32,24 +32,33 @@ function fixture(options = {}) {
   const singleVerdict = options.verdict !== undefined
     ? options.verdict
     : { state: 'stalled', reason: 'silent_400s' };
+  const { hostWatchdogPorts } = require('../src/native/binding').getNative();
+  const port = hostWatchdogPorts({
+    records: new Map([['s1', record]]),
+    chatStream: { status: () => options.stream || null },
+    liveness: {
+      async assess() {
+        assessCalls += 1;
+        if (verdicts) return verdicts[Math.min(assessCalls - 1, verdicts.length - 1)];
+        return singleVerdict;
+      },
+    },
+    heartbeat: { status: () => options.turnStatus },
+    getWork: () => ({
+      async cancelActiveTurn(id, cancelOptions) {
+        cancelCalls.push([id, cancelOptions]);
+        return { ok: true, code: 'cancelled' };
+      },
+    }),
+  });
   const recovery = createStalledTurnRecovery({
-    listRecords: () => new Map([['s1', record]]).entries(),
+    ...port,
     getTaskState: value => value.taskState,
     getChatSession: () => options.chat === null ? null : {
       isStreaming: options.isStreaming ?? true,
       lastStreamAt: startedAt - silentFor, // fixed anchor: silence grows with advance()
     },
-    getStreamStatus: () => options.stream || null,
-    assessLiveness: async () => {
-      assessCalls += 1;
-      if (verdicts) return verdicts[Math.min(assessCalls - 1, verdicts.length - 1)];
-      return singleVerdict;
-    },
-    cancelTurn: async (id, cancelOptions) => {
-      cancelCalls.push([id, cancelOptions]);
-      return { ok: true, code: 'cancelled' };
-    },
-    getTurnStatus: options.turnStatus === undefined ? null : () => options.turnStatus,
+    getTurnStatus: options.turnStatus === undefined ? null : port.getTurnStatus,
     now: () => at,
     stallSilentMs: options.stallSilentMs ?? 180_000,
     startingGraceMs: options.startingGraceMs,
