@@ -301,6 +301,7 @@ pub fn snapshot_from_transcript(
     }
 
     let mut file = File::open(path)?;
+    let blob_root = path.parent();
     #[derive(Debug)]
     enum LoadOutcome {
         Io(io::Error),
@@ -311,8 +312,14 @@ pub fn snapshot_from_transcript(
         let missing_id =
             js::truthy_opt(rec.value.get("role")) && !js::truthy_opt(rec.value.get("id"));
         if !missing_id {
-            let row = read_jsonl_record_projected(&mut file, rec.start, rec.end, &SNAPSHOT_FIELDS)
-                .map_err(LoadOutcome::Io)?;
+            let mut row =
+                read_jsonl_record_projected(&mut file, rec.start, rec.end, &SNAPSHOT_FIELDS)
+                    .map_err(LoadOutcome::Io)?;
+            // `tools` may be a `$blob` sidecar reference; task context must see
+            // the original payload, exactly like a live read.
+            if let Some(root) = blob_root {
+                crate::chat_history_blob::expand_row(root, &mut row);
+            }
             return Ok(project_snapshot_fields(&row));
         }
         if !synthesize_legacy_id {
@@ -320,6 +327,9 @@ pub fn snapshot_from_transcript(
         }
         let mut full =
             read_jsonl_record_full(&mut file, rec.start, rec.end).map_err(LoadOutcome::Io)?;
+        if let Some(root) = blob_root {
+            crate::chat_history_blob::expand_row(root, &mut full);
+        }
         legacy_message_id(&mut full, session, rec.index);
         Ok(project_snapshot_fields(&full))
     }) {
