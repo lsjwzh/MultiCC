@@ -888,7 +888,9 @@ test('task-board dispatch and retention use the shared busy predicate', () => {
   assert.match(source, /const \{ dispatchTargetBusyReasons, dispatchTargetBusy \} = getNative\(\)\.createDispatchBusyChecks\(\{[\s\S]*?isRunActive\(sid\)[\s\S]*?isLeased\(sid\)/);
   // Retention also needs the same veto before deleting an old task. It may
   // consume this read-only verdict, but must not create a competing busy rule.
-  assert.match(source, /createTaskBoardRuntime\([\s\S]*?isSessionBusy: sid => dispatchTargetBusy\(sid\)/);
+  // The predicate may be handed over directly (no wrapper arrow) since the
+  // Rust host calls it with the session id itself; either spelling is one rule.
+  assert.match(source, /createTaskBoardRuntime\([\s\S]*?isSessionBusy: (?:sid => dispatchTargetBusy\(sid\)|dispatchTargetBusy\b)/);
   assert.match(source, /isBusy: dispatchTargetBusy/);
   assert.match(source, /replayRecoveredDispatchEffects: \(\) => \{\}/);
 });
