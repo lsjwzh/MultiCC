@@ -364,8 +364,29 @@ pub(super) fn resolve_cwd(
 }
 
 pub fn write_history(path: &Path, messages: &[V]) -> Result<(), state_file::WriteFailure> {
-    let (bytes, _) = encode_rows(messages);
-    state_file::write_bytes_atomic_traced(path, &bytes, state_file::FILE_MODE, state_file::DIR_MODE)
+    let (bytes, ends) = encode_rows(messages);
+    let result = state_file::write_bytes_atomic_traced(
+        path,
+        &bytes,
+        state_file::FILE_MODE,
+        state_file::DIR_MODE,
+    );
+    if result.is_ok() {
+        if let (Some(root), Some((file_bytes, mtime))) = (
+            path.parent(),
+            multicc_core::chat_history_index_db::path_stamp(path),
+        ) {
+            let session = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let rows = multicc_core::chat_history_index_db::rows_from_encoded(&bytes, &ends, 0);
+            let _ = multicc_core::chat_history_index_db::replace_session(
+                root, &session, file_bytes, mtime, &rows,
+            );
+        }
+    }
+    result
 }
 
 pub fn optional_text(value: &V, field: &str) -> Option<String> {
