@@ -72,6 +72,26 @@ function normalize(value) {
   return JSON.parse(JSON.stringify(value, (key, v) => key === 'createdAt' || key === 'lastWorkAt' ? '<time>' : v));
 }
 const dir = { id: 'd1', path: '/repo', baseBranch: 'main' };
+test('production record creation resolves current provider defaults and registers each result', async () => {
+  const { hostSessionRecordCreator } = require('../src/native/binding').getNative();
+  const registrations = [];
+  let routes;
+  const host = world({ createSessionRecordFactory(options) {
+    routes = { providerDefaults: { claude: 'first' }, validProviderId: options.validProviderId };
+    return hostSessionRecordCreator({
+      recordOptions: options, path, canonicalCli: cli => cli.toLowerCase(),
+      getProviderRoutes: () => routes,
+      getHistoryRuntime: () => ({ registerSession: id => registrations.push(id) }),
+    });
+  } }, {});
+  const first = await host.run({ dir, id: 'first', cli: 'CLAUDE', kind: 'chat' });
+  assert.equal(first.session.provider, 'first');
+  routes = { ...routes, providerDefaults: { claude: 'second' } };
+  const second = await host.run({ dir, id: 'second', cli: 'CLAUDE', kind: 'chat' });
+  assert.equal(second.session.provider, 'second');
+  assert.deepEqual(registrations, ['first', 'second']);
+});
+
 test('正式创建入口从原生记录表分配 ID，保留旧序号并处理跨目录重名', async () => {
   const { createSessionRecords } = require('../src/native/binding').sessionRecordsHost;
   const { createStateOwner } = require('../src/native/binding').stateOwner;

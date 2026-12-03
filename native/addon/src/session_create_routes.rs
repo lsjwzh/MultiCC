@@ -244,6 +244,28 @@ fn mount<'a>(ports: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     if !callable(sessions.optional(c"get")?)? || !callable(sessions.optional(c"values")?)? {
         return Err(deps.type_error("[session-create] sessions map is required"));
     }
+    let get_shell = deps.get(c"getTaskShellHost")?;
+    let deps = if callable(get_shell)? {
+        copy(
+            deps,
+            &[
+                (
+                    "createTask",
+                    function(get_shell, "createTask", 1, 1, |get_shell, a| {
+                        call(get_shell.call_plain(&[])?, c"createTask", a)
+                    })?,
+                ),
+                (
+                    "getRecord",
+                    function(sessions, "getRecord", 1, 1, |sessions, a| {
+                        call(sessions, c"get", a)
+                    })?,
+                ),
+            ],
+        )?
+    } else {
+        deps
+    };
     let state = fields(ports, &[("ports", ports), ("deps", deps)])?;
     for (verb, path, f) in [
         (

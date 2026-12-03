@@ -435,8 +435,21 @@ test('server composition gives profile routes the live chat-state reader', () =>
   const end = source.indexOf('}).mountRoutes(sessionRoutesHost.app);', start);
   assert.ok(start >= 0 && end > start);
   const composition = source.slice(start, end);
-  assert.match(composition, /getChatStream: \(\) => chatStream, getChatState: id => chatSessions\.get\(id\),/);
-  assert.match(composition, /hasLiveBackgroundTasks: id => backgroundTaskRuntime\?\.hasProcessBackgroundTasks\(id\) === true/);
+  assert.match(composition, /getChatStream: \(\) => chatStream,/);
+  assert.match(composition, /hostSessionProfilePorts\(\{ chatSessions,/);
+  const { hostSessionProfilePorts } = require('../src/native/binding').getNative();
+  const chatSessions = new Map();
+  const { getChatState } = hostSessionProfilePorts({ chatSessions });
+  assert.equal(getChatState('s1'), undefined);
+  const running = { isStreaming: true };
+  chatSessions.set('s1', running);
+  assert.equal(getChatState('s1'), running);
+  // The live-task reader is a Rust host port: server.js destructures it from
+  // hostBackgroundSessionPorts and passes the same reader to every route host.
+  assert.match(composition, /hasLiveBackgroundTasks,/);
+  assert.match(source, /const \{ hasLiveBackgroundTasks, reapBackgroundTasks, getActiveBackgroundTasks \} = getNative\(\)\.hostBackgroundSessionPorts\(\(\) => backgroundTaskRuntime\)/);
+  const workflow = fs.readFileSync(path.join(__dirname, '../native/addon/src/server_host/workflow.rs'), 'utf8');
+  assert.match(workflow, /\("hasLiveBackgroundTasks", 1, \|p, a\| \{[\s\S]{0,200}call\(owner, c"hasProcessBackgroundTasks", a\)\?\.is_true\(\)/);
 });
 
 test('in-process applySessionPatch (provider force-delete) runs the same PATCH path', () => {

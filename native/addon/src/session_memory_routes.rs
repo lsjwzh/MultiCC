@@ -47,7 +47,6 @@ fn validate(deps: L<'_>) -> Result<()> {
         c"applyCuratedMemoryAction",
         c"appendEvent",
         c"workspaceBroadcast",
-        c"directoriesKeys",
     ] {
         if !callable(deps, name)? {
             return Err(deps.type_error(&format!(
@@ -55,6 +54,9 @@ fn validate(deps: L<'_>) -> Result<()> {
                 name.to_string_lossy()
             )));
         }
+    }
+    if !callable(deps, c"directoriesKeys")? && !callable(deps.get(c"directories")?, c"keys")? {
+        return Err(deps.type_error("[session-memory] directoriesKeys is required"));
     }
     Ok(())
 }
@@ -483,7 +485,13 @@ fn curate<'a>(deps: L<'a>, folder: L<'a>, record: L<'a>, req: L<'a>, res: L<'a>)
         ],
     )?;
     if name == "machine" || name == "cli" || name == "employee" {
-        call(deps, c"directoriesKeys", &[])?.for_each(|id| broadcast(deps, record, id, scope))?;
+        let legacy = deps.get(c"directoriesKeys")?;
+        let keys = if legacy.kind()? == sys::ValueType::napi_function {
+            legacy.call(deps, &[])?
+        } else {
+            call(deps.get(c"directories")?, c"keys", &[])?
+        };
+        keys.for_each(|id| broadcast(deps, record, id, scope))?;
     } else {
         broadcast(deps, record, record.get(c"dirId")?, scope)?;
     }

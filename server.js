@@ -938,12 +938,16 @@ getNative().hostMigrateLegacyMemos({ memo: memoModule, console });
 
 // Create + persist an isolated session record (its own git worktree + branch).
 // Shared creation boundary; an explicit id creates or reuses a named session.
+const getProviderRoutes = () => providerRoutes;
 const createSessionRecord = getNative().hostSessionRecordCreator({
-  canonicalCli, getHistoryRuntime: () => chatHistoryRuntime,
-  getCreate: () => getNative().sessionCreateRecordFactory({
-    existsSync: fs.existsSync,
-    SUPPORTED_CHAT_CLIS, isResidentSession, validateExperimentalSession, tuiChatMirrorEnabled, normalizeEffort, validEffortForCli, codexDefaultReasoningLevel, normalizeCliAgent, validateProviderSelection, providers, primaryProviderCandidate, providerDefaults, validProviderId, persistedSessions, ensureDirGitReady, friendlyDirReason, WORKTREE_SUBDIR, gitWorktreeAdd, gitWorktreeRollbackCreate, sanitizeLoginEnv, ensureCliStates, sessionPersistence, savePersistedSessionsBestEffort, appendEvent, loginWorkspacePath: MULTICC_PATHS.loginWorkspacePath
-  }, path),
+  canonicalCli, path, getHistoryRuntime: () => chatHistoryRuntime, getProviderRoutes,
+  recordOptions: {
+    existsSync: fs.existsSync, SUPPORTED_CHAT_CLIS, isResidentSession, validateExperimentalSession, tuiChatMirrorEnabled,
+    normalizeEffort, validEffortForCli, codexDefaultReasoningLevel, normalizeCliAgent, validateProviderSelection,
+    providers, primaryProviderCandidate, persistedSessions, ensureDirGitReady, friendlyDirReason, WORKTREE_SUBDIR,
+    gitWorktreeAdd, gitWorktreeRollbackCreate, sanitizeLoginEnv, ensureCliStates, sessionPersistence,
+    savePersistedSessionsBestEffort, appendEvent, loginWorkspacePath: MULTICC_PATHS.loginWorkspacePath,
+  },
 });
 
 // Login terminals are one-shot (native/addon/src/session_login_terminal.rs): each click
@@ -960,17 +964,18 @@ const accountRoutesHost = createAccountRoutesHost();
 
 mountSessionCreateRoutes(sessionRoutesHost.app, {
   directories, createSessionRecord, asyncHandler, sessions: persistedSessions, disposeLoginTerminal,
-  createTask: input => taskShellHost.createTask(input), getRecord: id => persistedSessions.get(id),
+  getTaskShellHost: () => taskShellHost,
 });
 
 // Cross-CLI switching: one native state per CLI + a visible, bounded handoff
 // checkpoint. Provider lookups/chat stream resolve lazily (built below).
+const sessionProviderConfig = getNative().hostSessionProviderConfigPorts({ getProviderRoutes, providers });
 const cliSwitchRuntime = createCliSwitchRuntime({ clearReplay: chatReplay.clear,
   records: persistedSessions,
   sessionPersistence,
   supportedClis: SUPPORTED_CHAT_CLIS,
   chatSessions,
-  getProviderDefaults: () => providerDefaults, validProviderId: (...a) => validProviderId(...a), getProviders: () => providers,
+  ...sessionProviderConfig,
   codexDefaultReasoningLevel,
   getHistory: viewChatHistory,
   buildHandoffCheckpoint,
@@ -980,11 +985,9 @@ const cliSwitchRuntime = createCliSwitchRuntime({ clearReplay: chatReplay.clear,
   cliStateSummary,
   gitWorktreeSnapshot,
   cwdForSession,
-  getChatStream: () => chatStream, hasLiveBackgroundTasks, getPreparation: id => chatTurnPreparationRuntime.snapshot(id),
-  cancelClassify, planAutoCliSwitch: args => chatTurnEngine.autoProviderRuntime.planTurnAsync(args),
-  pendingAutoCliSwitch: (id, cli) => chatTurnEngine.autoProviderRuntime.pendingCliSwitch(id, cli),
-  clearAutoProviderSession: id => chatTurnEngine.autoProviderRuntime.clearSession(id),
-  assignKillReason, finishProviderAttempt: (attempt, facts) => providerAttemptRuntime.finishAttempt(attempt, facts),
+  getChatStream: () => chatStream, hasLiveBackgroundTasks, getPreparation: chatTurnPreparationRuntime.snapshot,
+  cancelClassify, ...getNative().hostAutoCliSwitchPorts(() => chatTurnEngine),
+  assignKillReason, finishProviderAttempt: providerAttemptRuntime.finishAttempt,
   appendMessage: appendChatMessage,
   appendEvent,
   chatBroadcast,
@@ -1018,8 +1021,8 @@ const { applySessionPatch, previewSessionPatch } = createSessionProfileRoutes({
   providerRouterRuntime,
   // chatStream / providerRoutes are composed further down this file; resolve
   // them lazily or mounting would hit the const TDZ before boot finishes.
-  getChatStream: () => chatStream, getChatState: id => chatSessions.get(id), hasLiveBackgroundTasks, getPreparation: id => chatTurnPreparationRuntime.snapshot(id),
-  validProviderId: (...args) => validProviderId(...args),
+  getChatStream: () => chatStream, hasLiveBackgroundTasks, getPreparation: chatTurnPreparationRuntime.snapshot,
+  validProviderId: sessionProviderConfig.validProviderId,
   asyncHandler,
   appendEvent,
   workspaceBroadcast,
@@ -1033,9 +1036,8 @@ const { applySessionPatch, previewSessionPatch } = createSessionProfileRoutes({
   createSessionRecord,
   loadChatHistory,
   newChatMsgId,
-  mergeHistory: (id, messages, options) => chatHistoryRuntime.mergeHistory(id, messages, options),
+  ...getNative().hostSessionProfilePorts({ chatSessions, getHistoryRuntime: () => chatHistoryRuntime, cliSwitchGitSnapshot }),
   getFolderMemory: () => folderMemory,
-  getCliSwitchGitSnapshot: () => cliSwitchGitSnapshot,
 }).mountRoutes(sessionRoutesHost.app);
 
 // Folder memory owns filesystem layout, seed files and the frozen prompt snapshot.
@@ -1050,13 +1052,7 @@ const folderMemory = createFolderMemoryService({
 });
 // P4 任务级记忆蒸馏：归因 aux 的 memory_candidate 与交付回执都经它写入
 // tasks/<taskId>/MEMORY.md 的「自动蒸馏」小节（去重→替换、容量上限，只碰小节）。
-const taskMemoryDistiller = nativeBinding.taskDistill.createTaskMemoryDistiller({
-  fs,
-  path,
-  taskDir: (dirId, taskId) => folderMemory.taskDir(dirId, taskId),
-  listFiles: dir => folderMemory.listFiles(dir),
-  logger,
-});
+const taskMemoryDistiller = nativeBinding.taskDistill.createHostTaskMemoryDistiller({ folderMemory, logger });
 mountSessionMemoryRoutes(sessionRoutesHost.app, {
   fs,
   path,
@@ -1069,7 +1065,7 @@ mountSessionMemoryRoutes(sessionRoutesHost.app, {
   secretsVault,
   appendEvent,
   workspaceBroadcast,
-  directoriesKeys: () => directories.keys(),
+  directories,
 });
 
 // Memory graph/tree and generic file editing share one filesystem boundary.
@@ -1497,7 +1493,6 @@ const providerRoutes = createProviderRoutes({
   limitRecorder,
   limitCacheStaleMs: getNative().hostProviderLimitStaleMs(process.env.MULTICC_LIMIT_CACHE_STALE_MS),
 });
-const { providerDefaults, validProviderId } = providerRoutes;
 // The provider CRUD/probe/reassign/relay routes (providers.rs) and model
 // catalogs (/api/{opencode,qoder,grok,commandcode,codebuddy}/models,
 // /api/providers/:id/models, /api/codex/models[/sync], model_catalogs.rs) are
