@@ -32,6 +32,7 @@ pub mod chat_context_rotation;
 pub mod chat_events;
 pub mod chat_finalize;
 pub mod chat_finalize_execution;
+pub mod chat_history_blob;
 pub mod chat_history_cache;
 pub mod chat_history_file;
 pub mod chat_history_file_repository;

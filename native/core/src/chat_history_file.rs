@@ -48,6 +48,13 @@ pub fn encode_rows(messages: &[JsValue]) -> (Vec<u8>, Vec<u64>) {
 pub fn read_transcript(path: &Path) -> io::Result<Vec<JsValue>> {
     let mut messages = Vec::new();
     visit_transcript(path, |value| messages.push(value))?;
+    if let Some(root) = path.parent() {
+        // Inline `$blob` references so every caller keeps seeing the original
+        // `tools` / `contextTrace` shape. A missing blob leaves the reference.
+        for message in &mut messages {
+            crate::chat_history_blob::expand_row(root, message);
+        }
+    }
     Ok(messages)
 }
 
