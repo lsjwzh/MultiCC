@@ -1074,7 +1074,7 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
             "tiering".to_string(),
             Value::String("intelligence".to_string()),
         );
-        value.insert("evaluator".to_string(), Value::String(evaluator));
+        value.insert("evaluator".to_string(), Value::String(evaluator.clone()));
         value.insert("auxTimeoutMs".to_string(), json!(aux_timeout_ms as i64));
         value.insert("preference".to_string(), Value::String(preference));
         value.insert(
@@ -1087,7 +1087,7 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
         );
         value.insert("onUnknown".to_string(), Value::String(on_unknown));
         // 若用户额外配置了外部 Jev 网关作为语义增强，做合法校验并透传；默认走 Aux（失败本地规则兜底）。
-        if has_explicit_gateway {
+        if has_explicit_gateway || evaluator == "jev" {
             let target = match validate_routing_target_value(facts, Some(input)) {
                 Ok(v) => v,
                 Err(error) => return RoutingOutcome::Failed(error),

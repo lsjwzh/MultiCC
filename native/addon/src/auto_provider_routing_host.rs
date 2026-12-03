@@ -361,7 +361,12 @@ fn prepare<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         }
     }
     let mut tiers = config.get(c"tiers")?;
-    if config.get(c"tiering")?.is_string("price")? {
+    if is_smart {
+        tiers = array(s)?;
+        for tier in multicc_core::provider_misc::JEV_ASSESSMENT_TIERS {
+            call(tiers, c"push", &[text(s, tier)?])?;
+        }
+    } else if config.get(c"tiering")?.is_string("price")? {
         let resolver = s.get(c"resolveLadder")?;
         tiers = if callable(resolver)? {
             s.catch(|| {

@@ -831,3 +831,30 @@ test('buildAutoSelection：智能切换走 intelligence 智能水平表，无需
   const pill = run.pillModel({ next: { providerSelection: result.value } });
   assert.equal(pill.text, '⚡ 自动 · 智能切换 · 2 条');
 });
+
+test('智能切换保存 JEV 网关和密钥条目名，改用其他方式时移除 JEV 连接字段', () => {
+  const draft = {
+    pick: run.PICK_SMART,
+    rows: rows(),
+    routing: {
+      gateway: 'custom',
+      endpoint: 'https://example.com/evaluate',
+      model: 'jev-latest',
+      apiKeyName: 'JEV_CUSTOM_TEAM',
+    },
+  };
+  const jev = run.buildAutoSelection({ ...draft, evaluator: 'jev' });
+  assert.equal(jev.ok, true);
+  assert.equal(jev.value.routing.evaluator, 'jev');
+  for (const [key, value] of Object.entries(draft.routing)) {
+    assert.equal(jev.value.routing[key], value);
+  }
+  for (const evaluator of ['aux', 'local']) {
+    const result = run.buildAutoSelection({ ...draft, evaluator });
+    assert.equal(result.value.routing.evaluator, evaluator);
+    for (const key of Object.keys(draft.routing)) assert.equal(result.value.routing[key], undefined);
+  }
+  assert.equal(run.buildAutoSelection({
+    ...draft, evaluator: 'jev', routing: { gateway: 'custom' },
+  }).code, 'invalid_provider_routing');
+});

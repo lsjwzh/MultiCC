@@ -648,7 +648,7 @@ class _ProviderScreenState extends State<ProviderScreen> {
     'auto_candidate': ('Auto 候选线路', '从 Auto 候选中移除；剩不到两个候选时退回手动'),
     'subagent': ('子代理线路', '子代理改回随主线路'),
     'default': ('CLI 默认线路', '改回 CLI 原生登录'),
-    'aux': ('辅助模型（Aux）', 'Aux 解绑，需要到 Aux 设置里重新选线路'),
+    'aux': ('AI 助手模型', '请到「AI 助手」设置里重新选线路'),
     'session': ('会话', null),
   };
 

@@ -47,7 +47,12 @@ pub(super) struct Provider {
 }
 
 impl Provider {
-    pub async fn load(root: &Path, home: &Path, record: &V) -> Result<Option<Self>, String> {
+    pub async fn load(
+        app: &crate::app::App,
+        record: &V,
+        prompt: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let root = &app.data_root;
         let effective_selection = match selection(record)? {
             Some(sel) => Some(sel),
             None if super::optional_text(record, "provider").is_none() => {
@@ -83,9 +88,13 @@ impl Provider {
         let Some(sel) = effective_selection else {
             return Self::load_fixed(root, record).await;
         };
-        let record_json = js::to_serde(record);
-        // 仅在智能模式、使用 Aux 判定源且未处于 24h 缓存保护锁内时异步调 Aux（锁内零开销）
-        let external_verdict = prepare_aux_verdict(root, home, &record_json, &sel).await;
+        let mut record_json = js::to_serde(record);
+        let external_verdict = if let Some(prompt) = prompt {
+            record_json["lastPromptText"] = json!(prompt);
+            prepare_smart_verdict(app, &record_json, &sel).await
+        } else {
+            None
+        };
         let root_owned = root.to_owned();
         tokio::task::spawn_blocking(move || {
             choose(&root_owned, &record_json, &sel, external_verdict).map(Some)
@@ -490,9 +499,8 @@ pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
     Ok(Some(normalized))
 }
 
-async fn prepare_aux_verdict(
-    root: &Path,
-    home: &Path,
+async fn prepare_smart_verdict(
+    app: &crate::app::App,
     record: &Value,
     selection: &Value,
 ) -> Option<multicc_core::smart_routing::ExternalVerdict> {
@@ -502,8 +510,15 @@ async fn prepare_aux_verdict(
     if !smart {
         return None;
     }
-    let evaluator = routing["evaluator"].as_str().unwrap_or("aux");
-    if !evaluator.eq_ignore_ascii_case("aux") {
+    let root = &app.data_root;
+    let evaluator = routing["evaluator"].as_str().unwrap_or_else(|| {
+        if routing["gateway"].is_string() || routing["endpoint"].is_string() {
+            "jev"
+        } else {
+            "aux"
+        }
+    });
+    if !matches!(evaluator, "aux" | "jev") {
         return None;
     }
     let prompt_text = record["lastPromptText"]
@@ -557,10 +572,16 @@ async fn prepare_aux_verdict(
             }
         }
     }
+    let session_id = record["id"].as_str();
+    if evaluator == "jev" {
+        return Some(
+            crate::app::auto_provider_routing::evaluate(app, routing, prompt_text, session_id)
+                .await,
+        );
+    }
     let timeout_ms = routing["auxTimeoutMs"]
         .as_u64()
         .unwrap_or(multicc_core::smart_routing::DEFAULT_AUX_EVAL_TIMEOUT_MS);
-    let session_id = record["id"].as_str();
     let root_for_health = root.to_path_buf();
     let health_notes = tokio::task::spawn_blocking(move || {
         let now = auth_runtime::now_ms();
@@ -594,7 +615,7 @@ async fn prepare_aux_verdict(
     };
     crate::app::smart_eval::evaluate_for_smart(
         root,
-        home,
+        &app.home_dir,
         session_id,
         &eval_input,
         evaluator,
