@@ -217,3 +217,77 @@ test('chat_history_repository written ledger enforces LRU cap without breaking s
   assert.deepEqual(repo.read('s2').map(m => m.id), ['2']);
   assert.deepEqual(repo.read('s3').map(m => m.id), ['3']);
 });
+
+test('cold read-only queries use pure-Rust core cache/tail scan without populating V8 L1 cache', async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-core-offv8-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = getNative().chatHistoryFileRepositoryCreate({ root, reportFailure });
+
+  const rows = [
+    { id: 'm1', role: 'user', content: 'first prompt', deliveryId: 'del-u1', ts: 1700000001000 },
+    { id: 'm2', role: 'assistant', content: 'first reply', ts: 1700000002000 },
+    { id: 'm3', role: 'user', content: 'second prompt', clientMsgId: 'cli-u2', ts: 1700000003000 },
+    { id: 'm4', role: 'assistant', content: 'final conclusion text', deliveryId: 'del-a2', ts: 1700000004000 },
+  ];
+  await repo.writeAsync('cold-1', JSON.stringify(rows));
+
+  let v8Loads = 0;
+  const wrapped = {
+    ...repo,
+    readOwned(id) {
+      v8Loads += 1;
+      return repo.readOwned(id);
+    },
+    read(id) {
+      v8Loads += 1;
+      return repo.read(id);
+    },
+  };
+  const service = createChatHistoryService({
+    history: wrapped,
+    idFactory: () => 'unused',
+    cacheMaxEntries: 2,
+    cacheMaxBytes: 1024 * 1024,
+  });
+
+  // 所有冷只读查询必须直走 pure-Rust 离堆路径，不得调用 readOwned/read 把整份历史装入 V8 L1 缓存。
+  const at = service.latestAssistantAt('cold-1');
+  const conclusion = service.latestAssistantConclusion('cold-1', '');
+  const hasUserDel = service.containsDelivery('cold-1', 'del-u1');
+  const hasAsstDel = service.containsDelivery('cold-1', 'del-a2');
+  const hasMissing = service.containsDelivery('cold-1', 'del-none');
+  const page1 = service.paginate('cold-1', { limit: 2 });
+  const page2 = service.paginate('cold-1', { before: page1.before, limit: 2 });
+  const copy = service.read('cold-1');
+
+  assert.equal(v8Loads, 0, '冷只读查询不应触发 V8 L1 全量加载');
+  assert.equal(at.getTime(), 1700000004000);
+  assert.equal(conclusion, 'final conclusion text');
+  assert.equal(hasUserDel, true);
+  assert.equal(hasAsstDel, true);
+  assert.equal(hasMissing, false);
+  assert.deepEqual(page1.messages.map(m => m.id), ['m3', 'm4']);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.before, 'm3');
+  assert.deepEqual(page2.messages.map(m => m.id), ['m1', 'm2']);
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.before, null);
+  assert.deepEqual(copy.map(m => m.id), ['m1', 'm2', 'm3', 'm4']);
+
+  // 通过 view() 预热 V8 L1 缓存后，结果与离堆纯 Rust 路径完全一致。
+  const live = service.view('cold-1');
+  assert.equal(v8Loads, 1);
+  assert.deepEqual(live.map(m => m.id), copy.map(m => m.id));
+  assert.equal(service.latestAssistantAt('cold-1').getTime(), at.getTime());
+  assert.equal(service.latestAssistantConclusion('cold-1', ''), conclusion);
+  assert.deepEqual(service.paginate('cold-1', { limit: 2 }), page1);
+
+  // 写入新消息后，驱逐/失效 V8 L1，再次冷读应命中更新后的磁盘内容而非旧 L2 缓存。
+  service.append('cold-1', { id: 'm5', role: 'assistant', content: 'updated reply', ts: 1700000005000 });
+  service.invalidate('cold-1');
+  const v8Before = v8Loads;
+  assert.equal(service.latestAssistantAt('cold-1').getTime(), 1700000005000);
+  assert.equal(service.latestAssistantConclusion('cold-1', ''), 'updated reply');
+  assert.deepEqual(service.read('cold-1').map(m => m.id), ['m1', 'm2', 'm3', 'm4', 'm5']);
+  assert.equal(v8Loads, v8Before, '失效后再次冷读仍直走纯 Rust 离堆路径并刷新最新内容');
+});

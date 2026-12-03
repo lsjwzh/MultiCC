@@ -167,6 +167,19 @@ pub fn resolve_tier(request: &Value) -> Option<Value> {
         .filter(|routing| truthy(routing))?
         .clone();
     let asked = request.get("tiers");
+    let smart_jev = (stored["provider"] == "smart" || stored["tiering"] == "intelligence")
+        && (stored["evaluator"] == "jev"
+            || (stored["evaluator"].is_null()
+                && (truthy(&stored["gateway"]) || truthy(&stored["endpoint"]))));
+    if smart_jev {
+        let mut verdict = request
+            .get("verdict")
+            .filter(|value| value.is_object())?
+            .clone();
+        verdict["source"] = Value::String("jev".to_string());
+        verdict["tierCount"] = Value::from(crate::provider_misc::JEV_ASSESSMENT_TIERS.len());
+        return Some(verdict);
+    }
     let mut verdict = or_default(request.get("verdict"), Value::Null);
     // `Array.isArray(tiers) ? { ...stored, tiers } : stored` — only the ladder
     // is read afterwards.

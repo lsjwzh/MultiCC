@@ -1,11 +1,13 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 use super::HISTORY_PAGE;
 use multicc_core::{
     chat_history_budget::Budget,
+    chat_history_cache::TranscriptCache,
     chat_history_file, chat_history_index_db as index_db,
     chat_history_maintenance::AUX_SESSION,
     durable_state,
@@ -73,9 +75,23 @@ fn transcript_stem(session: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn gateway_transcript_cache() -> &'static Mutex<TranscriptCache> {
+    static CACHE: OnceLock<Mutex<TranscriptCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TranscriptCache::default()))
+}
+
 fn read_messages(path: &Path, session: &str) -> Result<Vec<V>, String> {
-    let mut messages = chat_history_file::read_transcript(path)
-        .map_err(|error| format!("cannot read chat history: {error}"))?;
+    let mut messages = match gateway_transcript_cache().lock().ok().map(|mut cache| {
+        match cache.get_or_load(path) {
+            Ok(entry) => Ok(entry.messages.to_vec()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }) {
+        Some(result) => result,
+        None => chat_history_file::read_transcript(path),
+    }
+    .map_err(|error| format!("cannot read chat history: {error}"))?;
     messages.retain(|message| matches!(message, V::Object(_)));
     for (index, message) in messages.iter_mut().enumerate() {
         legacy_message_id(message, session, index);
@@ -404,6 +420,9 @@ pub fn write_history(path: &Path, messages: &mut Vec<V>) -> Result<(), state_fil
             }
             let _ = index_db::replace_session(root, &session, file_bytes, mtime, &rows);
         }
+    }
+    if let Ok(mut cache) = gateway_transcript_cache().lock() {
+        cache.invalidate(path);
     }
     result
 }

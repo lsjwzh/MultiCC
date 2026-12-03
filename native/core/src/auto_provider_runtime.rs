@@ -342,20 +342,10 @@ fn choose_smart(
             confidence: field(Some(routing_decision), "confidence").and_then(Value::as_f64),
         })
     } else if dec_source == Some("jev") {
-        Some(ExternalVerdict {
-            ok: true,
-            source: Some("jev".to_string()),
-            tier_index: field(Some(routing_decision), "tierIndex")
-                .and_then(Value::as_u64)
-                .map(|n| n as usize),
-            tier_count: field(Some(routing_decision), "tierCount")
-                .and_then(Value::as_u64)
-                .map(|n| n as usize),
-            complexity_score: field(Some(routing_decision), "complexityScore")
-                .and_then(Value::as_f64),
-            confidence: field(Some(routing_decision), "confidence").and_then(Value::as_f64),
-            ..Default::default()
-        })
+        Some(smart_routing::jev_external_verdict(
+            routing_decision,
+            field(Some(routing_decision), "latencyMs").and_then(Value::as_f64),
+        ))
     } else {
         None
     };

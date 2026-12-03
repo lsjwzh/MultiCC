@@ -443,6 +443,7 @@ pub fn speedtest_error(message: Option<&str>, ms: i64) -> Value {
 pub const SAMPLE_TEXT: &str = "把 README 里的一个错别字改掉";
 pub const MAX_TEXT_LENGTH: usize = 2000;
 pub const TEST_TIMEOUT_MS: u64 = 8000;
+pub const JEV_ASSESSMENT_TIERS: [&str; 2] = ["t1", "t2"];
 pub const INVALID_TARGET_CODE: &str = "invalid_routing_target";
 
 pub const CHOICE_INSTRUCTIONS: &str = "Pick the cheapest model tier that can still carry out this request well. Judge it by the work the request actually requires, not by how important it sounds or how long the message is.";
@@ -559,7 +560,7 @@ fn band_for_tier(index: usize, count: usize) -> usize {
 
 /// `buildQuestions(normalizeTiers(['t1','t2']))`.
 pub fn routing_questions() -> Value {
-    let tiers = ["t1", "t2"];
+    let tiers = JEV_ASSESSMENT_TIERS;
     let mut criteria = Map::new();
     let mut levels = Vec::new();
     for (index, key) in tiers.iter().enumerate() {
@@ -755,7 +756,7 @@ pub fn choose_routing_tier(
 
 /// `escalationPolicy({tiers, escalation: defaults}, answers, payload)`.
 pub fn escalation_policy(answers: &Value, payload: &Value) -> Value {
-    let tiers = ["t1", "t2"];
+    let tiers = JEV_ASSESSMENT_TIERS;
     let top = tiers.len() - 1;
     let tier_answer = answers.get("tier");
     let chosen = read_choice(tier_answer);

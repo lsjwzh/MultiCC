@@ -117,6 +117,23 @@ pub struct ExternalVerdict {
     pub confidence: Option<f64>,
 }
 
+pub fn jev_external_verdict(raw: &serde_json::Value, latency_ms: Option<f64>) -> ExternalVerdict {
+    ExternalVerdict {
+        ok: raw["ok"].as_bool().unwrap_or(true),
+        source: Some("jev".to_string()),
+        code: raw["code"].as_str().map(str::to_owned),
+        latency_ms,
+        tier_index: raw["tierIndex"].as_u64().map(|value| value as usize),
+        tier_count: raw["tierCount"]
+            .as_u64()
+            .map(|value| value as usize)
+            .or(Some(crate::provider_misc::JEV_ASSESSMENT_TIERS.len())),
+        complexity_score: raw["complexityScore"].as_f64(),
+        confidence: raw["confidence"].as_f64(),
+        ..Default::default()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskEvalInput {
@@ -708,6 +725,12 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
                 confidence = confidence.max(ext_conf);
             }
             source = "hybrid".to_string();
+        } else if ext.source.as_deref() == Some("jev") {
+            source = "local_fallback".to_string();
+            fallback_reason = ext
+                .code
+                .clone()
+                .or_else(|| Some("jev_unavailable".to_string()));
         }
     }
 
@@ -1992,6 +2015,32 @@ mod tests {
         });
         assert!(de_simple.detected_languages.contains(&"de".to_string()));
         assert_eq!(de_simple.tier, TaskTier::Simple);
+    }
+
+    #[test]
+    fn jev_verdict_refines_task_difficulty_and_reuses_local_rules_on_failure() {
+        let mut input = TaskEvalInput {
+            text: "帮我整理一下这些内容".to_string(),
+            ..Default::default()
+        };
+        let local = evaluate_task(&input);
+        input.external_verdict = Some(jev_external_verdict(
+            &serde_json::json!({"ok": true, "tierIndex": 1, "confidence": 0.95}),
+            Some(120.0),
+        ));
+        let hybrid = evaluate_task(&input);
+        assert_eq!(hybrid.source, "hybrid");
+        assert_eq!(hybrid.latency_ms, Some(120.0));
+        assert!(hybrid.complexity > local.complexity);
+        input.external_verdict = Some(jev_external_verdict(
+            &serde_json::json!({"ok": false, "code": "jev_timeout"}),
+            Some(2500.0),
+        ));
+        let fallback = evaluate_task(&input);
+        assert_eq!(fallback.source, "local_fallback");
+        assert_eq!(fallback.fallback_reason.as_deref(), Some("jev_timeout"));
+        assert_eq!(fallback.tier, local.tier);
+        assert_eq!(fallback.complexity, local.complexity);
     }
 
     #[test]

@@ -180,6 +180,11 @@ dialog .air-config-field input { margin-top: 7px; }
 .rc-tier-row { display: flex; align-items: center; gap: 10px; margin-bottom: 13px; }
 .rc-tier-row > span { color: #5f7286; font-size: 10px; }
 .rc-tier-row[hidden] { display: none; }
+.rc-evaluator-row { margin-bottom: 0; }
+.rc-evaluator-row > span { flex-shrink: 0; }
+.rc-evaluator-row > select { flex: 1; min-width: 0; }
+.rc-evaluator-hint { margin: 5px 0 13px; }
+.rc-jev-host[hidden] { display: none; }
 .rc-jev { margin-bottom: 13px; padding: 11px 12px; border: 1px solid #e0e9f2; border-radius: 12px; background: #fbfdff; }
 .rc-jev[hidden] { display: none; }
 .rc-jev-line { display: flex; align-items: center; gap: 8px; }
@@ -191,8 +196,8 @@ dialog .air-config-field input { margin-top: 7px; }
 .rc-jev-actions { margin-left: auto; display: flex; gap: 10px; }
 .rc-link { padding: 0; color: #3d80c4; border: 0; background: none; font-size: 11px; cursor: pointer; }
 .rc-link:hover { text-decoration: underline; }
-.rc-jev-form { display: none; gap: 10px; margin-top: 11px; padding-top: 11px; border-top: 1px solid #edf3f9; }
-.rc-jev.missing .rc-jev-form, .rc-jev.editing .rc-jev-form { display: grid; }
+.rc-jev-form { display: grid; gap: 10px; margin-top: 11px; padding-top: 11px; border-top: 1px solid #edf3f9; }
+.rc-jev-form[hidden], .rc-jev-result[hidden] { display: none; }
 .rc-jev-gateways { display: flex; flex-wrap: wrap; }
 .rc-fine { margin-top: 6px; color: var(--muted); font-size: 10px; line-height: 1.55; }
 .rc-pool { display: grid; gap: 7px; }

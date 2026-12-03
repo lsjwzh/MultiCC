@@ -59,9 +59,10 @@ function sourceFingerprint(repoRoot, env = process.env) {
   for (const key of [...compilerEnv].sort()) {
     hash.update(key + '\0' + (env[key] || '') + '\0');
   }
-  // dev profile 产物与 release 不能共用一个 prebuilt 目录（产物路径/优化级别不同）。
-  // 只在显式 dev 时把 profile 折进指纹，默认 release 指纹保持不变，避免无谓失效。
-  if (env.MULTICC_RUST_PROFILE === 'dev') hash.update('rust-profile\0dev\0');
+  const profile = String(env.MULTICC_RUST_PROFILE || '').trim().toLowerCase();
+  if (profile && profile !== 'release') {
+    hash.update('MULTICC_RUST_PROFILE\0' + profile + '\0');
+  }
   return hash.digest('hex').slice(0, 24);
 }
 

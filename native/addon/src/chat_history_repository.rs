@@ -10,6 +10,7 @@ use crate::{
 use multicc_core::{
     chat_history_blob,
     chat_history_budget::{Budget, Encoded},
+    chat_history_cache::{LruBudget, DEFAULT_WRITTEN_MAX_BYTES, DEFAULT_WRITTEN_MAX_ENTRIES},
     chat_history_file::{
         safe_stem, scan_json_lines, scan_legacy_array, scan_legacy_records, starts_with_array,
         transcript_path as history_path, visibility_path, LegacyError, LineError, Row,
@@ -27,8 +28,7 @@ use napi::{
 };
 use napi_derive::napi;
 use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
+    cell::RefCell,
     ffi::{CStr, CString},
     fs::{self, File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom, Write},
@@ -1284,9 +1284,6 @@ impl Task for DeliveryProbeJob {
     }
 }
 
-const DEFAULT_WRITTEN_MAX_ENTRIES: usize = 32;
-const DEFAULT_WRITTEN_MAX_BYTES: u64 = 64 * 1024 * 1024;
-
 fn configured_written_limit(value: L<'_>, env_key: &str, default: u64) -> Result<u64> {
     if !value.nullish()? {
         if let Some(n) = value.number_value()? {
@@ -1310,17 +1307,11 @@ struct Written {
     messages: Value,
     line_ends: Vec<f64>,
     size: f64,
-    bytes: u64,
-    last_used: u64,
 }
 #[napi]
 pub struct RustChatHistoryRepository {
     values: Values,
-    written: RefCell<HashMap<PathBuf, Written>>,
-    written_bytes: Cell<u64>,
-    written_tick: Cell<u64>,
-    max_written_entries: usize,
-    max_written_bytes: u64,
+    written: RefCell<LruBudget<PathBuf, Written>>,
     can_append: bool,
     root: PathBuf,
 }
@@ -1436,36 +1427,9 @@ impl<'a> Repository<'a> {
             .map_err(|error| self.throw_io(error, "read", None, None))?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
-    fn next_written_tick(&self) -> u64 {
-        let next = self.owner.written_tick.get().wrapping_add(1);
-        self.owner.written_tick.set(next);
-        next
-    }
     fn forget(&self, file: &Path) -> Result<()> {
-        if let Some(old) = self.owner.written.borrow_mut().remove(file) {
-            let total = self.owner.written_bytes.get().saturating_sub(old.bytes);
-            self.owner.written_bytes.set(total);
-        }
+        self.owner.written.borrow_mut().remove(file);
         Ok(())
-    }
-    fn evict_written_if_needed(&self, keep: &Path) {
-        let mut written = self.owner.written.borrow_mut();
-        while written.len() > self.owner.max_written_entries
-            || self.owner.written_bytes.get() > self.owner.max_written_bytes
-        {
-            let victim = written
-                .iter()
-                .filter(|(path, _)| path.as_path() != keep)
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(path, _)| path.clone());
-            let Some(victim) = victim else {
-                break;
-            };
-            if let Some(removed) = written.remove(&victim) {
-                let total = self.owner.written_bytes.get().saturating_sub(removed.bytes);
-                self.owner.written_bytes.set(total);
-            }
-        }
     }
     fn record(
         &self,
@@ -1498,29 +1462,18 @@ impl<'a> Repository<'a> {
         } else {
             1
         };
-        let last_used = self.next_written_tick();
-        {
-            let mut written = self.owner.written.borrow_mut();
-            let prev_bytes = written.get(file).map(|entry| entry.bytes).unwrap_or(0);
-            written.insert(
-                file.to_path_buf(),
-                Written {
-                    messages,
-                    line_ends,
-                    size,
-                    bytes,
-                    last_used,
-                },
-            );
-            let total = self
-                .owner
-                .written_bytes
-                .get()
-                .saturating_sub(prev_bytes)
-                .saturating_add(bytes);
-            self.owner.written_bytes.set(total);
-        }
-        self.evict_written_if_needed(file);
+        let key = file.to_path_buf();
+        let mut written = self.owner.written.borrow_mut();
+        written.insert(
+            key.clone(),
+            Written {
+                messages,
+                line_ends,
+                size,
+            },
+            bytes,
+        );
+        written.evict_excluding(&key);
         Ok(())
     }
     fn serialize(
@@ -1598,15 +1551,7 @@ impl<'a> Repository<'a> {
         Ok(())
     }
     fn incremental(&self, file: &Path, messages: L<'a>, budget: Budget) -> Result<bool> {
-        let state = {
-            let mut written = self.owner.written.borrow_mut();
-            if let Some(entry) = written.get_mut(file) {
-                entry.last_used = self.next_written_tick();
-                Some(entry.clone())
-            } else {
-                None
-            }
-        };
+        let state = self.owner.written.borrow_mut().get_touch(file).cloned();
         let Some(state) = state else {
             return Ok(false);
         };
@@ -2070,11 +2015,7 @@ impl RustChatHistoryRepository {
         )?;
         Ok(Self {
             values: Values::new(anchor)?,
-            written: RefCell::default(),
-            written_bytes: Cell::new(0),
-            written_tick: Cell::new(0),
-            max_written_entries,
-            max_written_bytes,
+            written: RefCell::new(LruBudget::new(max_written_entries, max_written_bytes)),
             can_append,
             root: PathBuf::from(root),
         })

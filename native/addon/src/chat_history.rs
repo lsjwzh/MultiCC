@@ -5,7 +5,12 @@ use crate::{
     js_host_value::{Value, Values},
     js_live::LiveValue as L,
 };
-use multicc_core::js::{JsString, JsValue as J};
+use multicc_core::{
+    chat_history_cache::{
+        self, LruBudget, TranscriptCache, DEFAULT_V8_L1_MAX_BYTES, DEFAULT_V8_L1_MAX_ENTRIES,
+    },
+    js::{JsString, JsValue as J},
+};
 use napi::{
     bindgen_prelude::{ToNapiValue, Unknown},
     sys, Env, Error, Result,
@@ -258,18 +263,8 @@ struct CommittedState {
     bytes: u64,
     ends: Vec<u64>,
 }
-#[derive(Clone)]
-struct CacheEntry {
-    value: Value,
-    bytes: u64,
-    last_used: u64,
-}
 /// 尾部增量账本窗口：截断重写永远发生在末尾的 interim/dedup 区。
 const COMMITTED_TAIL_WINDOW: usize = 64;
-/// 会话历史内存缓存默认上限：同时按条目数与原始 JSON 字节预算双控，
-/// 避免冷会话无限常驻 V8 堆（96 MB JSON 展开到 V8 堆约 200–300 MB）。
-const DEFAULT_CACHE_MAX_ENTRIES: usize = 64;
-const DEFAULT_CACHE_MAX_BYTES: u64 = 96 * 1024 * 1024;
 /// 无文件端口（如内存 mock）时按条数做 O(1) 字节估算，严禁 JSON.stringify。
 const FALLBACK_BYTES_PER_MESSAGE: u64 = 512;
 
@@ -294,11 +289,10 @@ fn configured_positive_u64(value: L<'_>, env_key: &str, default: u64) -> Result<
 #[napi]
 pub struct RustChatHistory {
     values: Values,
-    cache: RefCell<HashMap<JsString, CacheEntry>>,
-    cache_bytes: Cell<u64>,
-    cache_tick: Cell<u64>,
-    max_cache_entries: usize,
-    max_cache_bytes: u64,
+    /// V8 L1 热视图缓存（仅保留活跃/流式会话的对象身份，默认 16 会话 / 16 MB）。
+    cache: RefCell<LruBudget<JsString, Value>>,
+    /// 纯 Rust L2 离堆缓存（`multicc_core::chat_history_cache`，不占 V8 堆与 Major GC）。
+    core_cache: RefCell<TranscriptCache>,
     missing_ids: RefCell<HashSet<JsString>>,
     pending_appends: RefCell<HashMap<u64, PendingAppend>>,
     committed: RefCell<HashMap<JsString, CommittedState>>,
@@ -317,16 +311,48 @@ impl<'a> History<'a> {
     fn repository(&self, name: &CStr, args: &[L<'a>]) -> Result<L<'a>> {
         method(self.ports.get(c"history")?, name, args)
     }
-    fn next_tick(&self) -> u64 {
-        let next = self.owner.cache_tick.get().wrapping_add(1);
-        self.owner.cache_tick.set(next);
-        next
+    fn disk_path_via_root(&self, session_key: &JsString) -> Result<Option<PathBuf>> {
+        // 只读仓库公开的静态 root 字段并在 Rust 内计算路径，避免额外调用
+        // `history.fileFor(...)` 改变宿主端口可观察调用轨迹。
+        let history = self.ports.get(c"history")?;
+        let Some(root_js) = history.optional(c"root")?.string()? else {
+            return Ok(None);
+        };
+        let root = root_js.to_string_lossy();
+        if root.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(multicc_core::chat_history_file::transcript_path(
+            Path::new(&root),
+            &session_key.to_string_lossy(),
+        )))
+    }
+    fn disk_path_via_root_if_uncached(
+        &self,
+        session: L<'a>,
+    ) -> Result<Option<(JsString, PathBuf)>> {
+        let session_str = string(session)?;
+        let cache_key = key(session_str)?;
+        if self.owner.cache.borrow().contains_key(&cache_key)
+            || self.owner.missing_ids.borrow().contains(&cache_key)
+        {
+            return Ok(None);
+        }
+        let Some(path) = self.disk_path_via_root(&cache_key)? else {
+            return Ok(None);
+        };
+        if !path.is_file() {
+            return Ok(None);
+        }
+        Ok(Some((cache_key, path)))
+    }
+    fn invalidate_core_cache(&self, session_key: &JsString) {
+        if let Ok(Some(path)) = self.disk_path_via_root(session_key) {
+            self.owner.core_cache.borrow_mut().invalidate(&path);
+        }
     }
     fn remove_cache_entry(&self, key: &JsString) {
-        if let Some(old) = self.owner.cache.borrow_mut().remove(key) {
-            let total = self.owner.cache_bytes.get().saturating_sub(old.bytes);
-            self.owner.cache_bytes.set(total);
-        }
+        self.owner.cache.borrow_mut().remove(key);
     }
     fn estimate_bytes(
         &self,
@@ -337,20 +363,10 @@ impl<'a> History<'a> {
         if let Some(bytes) = known_bytes {
             return Ok(bytes.max(1));
         }
-        // 只读仓库公开的静态 root 字段并在 Rust 内计算路径，避免额外调用
-        // `history.fileFor(...)` 改变宿主端口可观察调用轨迹。
-        let history = self.ports.get(c"history")?;
-        if let Some(root_js) = history.optional(c"root")?.string()? {
-            let root = root_js.to_string_lossy();
-            if !root.is_empty() {
-                let path = multicc_core::chat_history_file::transcript_path(
-                    Path::new(&root),
-                    &session_key.to_string_lossy(),
-                );
-                if let Ok(meta) = std::fs::metadata(&path) {
-                    if meta.len() > 0 {
-                        return Ok(meta.len());
-                    }
+        if let Some(path) = self.disk_path_via_root(session_key)? {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() > 0 {
+                    return Ok(meta.len());
                 }
             }
         }
@@ -385,33 +401,19 @@ impl<'a> History<'a> {
         }
     }
     fn evict_if_needed(&self, keep_key: &JsString) -> Result<()> {
-        let over_budget = || {
-            self.owner.cache.borrow().len() > self.owner.max_cache_entries
-                || self.owner.cache_bytes.get() > self.owner.max_cache_bytes
-        };
-        if !over_budget() {
+        if !self.owner.cache.borrow().is_over_budget() {
             return Ok(());
         }
-        let mut candidates: Vec<(JsString, u64)> = self
-            .owner
-            .cache
-            .borrow()
-            .iter()
-            .map(|(k, entry)| (k.clone(), entry.last_used))
-            .collect();
-        candidates.sort_by_key(|(_, last_used)| *last_used);
+        let candidates = self.owner.cache.borrow().candidates_lru_order(keep_key);
         let pin_value = self.ports.get(c"isSessionPinned")?;
         let pin_port = if pin_value.kind()? == sys::ValueType::napi_function {
             Some(pin_value)
         } else {
             None
         };
-        for (candidate, _) in candidates {
-            if !over_budget() {
+        for candidate in candidates {
+            if !self.owner.cache.borrow().is_over_budget() {
                 break;
-            }
-            if &candidate == keep_key {
-                continue;
             }
             if self.is_pinned_for_eviction(&candidate, pin_port)? {
                 continue;
@@ -424,26 +426,10 @@ impl<'a> History<'a> {
     fn set_cache(&self, key: JsString, messages: L<'a>, known_bytes: Option<u64>) -> Result<()> {
         let bytes = self.estimate_bytes(&key, messages, known_bytes)?;
         let stored = self.owner.values.capture(self.env, messages)?;
-        let last_used = self.next_tick();
-        {
-            let mut cache = self.owner.cache.borrow_mut();
-            let prev_bytes = cache.get(&key).map(|entry| entry.bytes).unwrap_or(0);
-            cache.insert(
-                key.clone(),
-                CacheEntry {
-                    value: stored,
-                    bytes,
-                    last_used,
-                },
-            );
-            let total = self
-                .owner
-                .cache_bytes
-                .get()
-                .saturating_sub(prev_bytes)
-                .saturating_add(bytes);
-            self.owner.cache_bytes.set(total);
-        }
+        self.owner
+            .cache
+            .borrow_mut()
+            .insert(key.clone(), stored, bytes);
         self.evict_if_needed(&key)
     }
     fn protect(&self, session: L<'a>, message: L<'a>) -> Result<bool> {
@@ -545,15 +531,7 @@ impl<'a> History<'a> {
     fn current(&self, session: L<'a>) -> Result<L<'a>> {
         let session = string(session)?;
         let id = key(session)?;
-        let cached = {
-            let mut cache = self.owner.cache.borrow_mut();
-            if let Some(entry) = cache.get_mut(&id) {
-                entry.last_used = self.next_tick();
-                Some(entry.value.clone())
-            } else {
-                None
-            }
-        };
+        let cached = self.owner.cache.borrow_mut().get_touch(&id).cloned();
         if let Some(value) = cached {
             return self.owner.values.read(self.env, self.anchor, &value);
         }
@@ -610,6 +588,7 @@ impl<'a> History<'a> {
         self.owner.missing_ids.borrow_mut().remove(&id);
         // 同步写不产字节回执：账本失效，下一笔异步写整份重写后重建。
         self.owner.committed.borrow_mut().remove(&id);
+        self.invalidate_core_cache(&id);
         if changed {
             self.remove_cache_entry(&id);
         } else {
@@ -750,12 +729,7 @@ impl<'a> History<'a> {
         let Some(state) = state else {
             return Ok(None);
         };
-        let cached = self
-            .owner
-            .cache
-            .borrow()
-            .get(session_key)
-            .map(|entry| entry.value.clone());
+        let cached = self.owner.cache.borrow().get_peek(session_key).cloned();
         let Some(cached) = cached else {
             return Ok(None);
         };
@@ -1072,6 +1046,7 @@ impl<'a> History<'a> {
         })()
         .unwrap_or(None);
         self.owner.missing_ids.borrow_mut().remove(&session_key);
+        self.invalidate_core_cache(&session_key);
         if let Err(error) = self.set_cache(session_key.clone(), messages, committed_bytes) {
             self.owner.pending_appends.borrow_mut().insert(id, pending);
             return Err(error);
@@ -1319,25 +1294,68 @@ impl<'a> History<'a> {
         }
         Ok(n)
     }
-    fn paginate(&self, session: L<'a>, before: L<'a>, limit: L<'a>) -> Result<L<'a>> {
-        let current = self.current(session)?;
-        let messages = method(
-            current,
-            c"slice",
-            &[number(current, -self.retention(session)?)?],
-        )?;
+    fn paginate_size(&self, limit: L<'a>) -> Result<usize> {
         let parsed = self
             .anchor
             .global()?
             .get(c"parseInt")?
             .call_plain(&[limit, number(limit, 10.0)?])?
             .number()?;
-        let size = if parsed.is_nan() || parsed == 0.0 {
+        Ok(if parsed.is_nan() || parsed == 0.0 {
             5.0
         } else {
             parsed
         }
-        .clamp(1.0, 100.0) as usize;
+        .clamp(1.0, 100.0) as usize)
+    }
+    fn paginate(&self, session: L<'a>, before: L<'a>, limit: L<'a>) -> Result<L<'a>> {
+        // 冷会话直走纯 Rust L2 缓存分页，仅把当前页的 5–100 条消息实例化进 V8，
+        // 不把整份历史拉入 V8 堆缓存。
+        let before_str = if !before.truthy()? {
+            Some(None)
+        } else if before.kind()? == sys::ValueType::napi_string {
+            before.string()?.map(Some)
+        } else {
+            None
+        };
+        if let Some(before_id) = before_str {
+            if let Some((_, path)) = self.disk_path_via_root_if_uncached(session)? {
+                let cached = self.owner.core_cache.borrow_mut().get_or_load_clean(&path);
+                if let Ok(Some(msgs)) = cached {
+                    let retention = self.retention(session)? as usize;
+                    let size = self.paginate_size(limit)?;
+                    let window = if msgs.len() > retention {
+                        &msgs[msgs.len() - retention..]
+                    } else {
+                        &msgs[..]
+                    };
+                    let page = chat_history_cache::paginate_slice(window, before_id.as_ref(), size);
+                    let before_val = match page.before {
+                        Some(val) => self.anchor.from_value(&val)?,
+                        None => self.anchor.from_value(&J::Null)?,
+                    };
+                    return object(
+                        self.anchor,
+                        &[
+                            (
+                                c"messages",
+                                self.anchor.from_value(&J::Array(page.messages))?,
+                            ),
+                            (c"hasMore", boolean(self.anchor, page.has_more)?),
+                            (c"before", before_val),
+                        ],
+                    )?
+                    .freeze();
+                }
+            }
+        }
+        let current = self.current(session)?;
+        let messages = method(
+            current,
+            c"slice",
+            &[number(current, -self.retention(session)?)?],
+        )?;
+        let size = self.paginate_size(limit)?;
         let mut end = length(messages)?;
         if before.truthy()? {
             let mut found = None;
@@ -1415,7 +1433,15 @@ impl<'a> History<'a> {
         let value = args.element(1)?;
         let undefined = self.anchor.from_value(&J::Undefined)?;
         match action {
-            "read" => clone_json(self.current(session)?),
+            "read" => {
+                if let Some((_, path)) = self.disk_path_via_root_if_uncached(session)? {
+                    let cached = self.owner.core_cache.borrow_mut().get_or_load_clean(&path);
+                    if let Ok(Some(msgs)) = cached {
+                        return self.anchor.from_value(&J::Array(msgs.to_vec()));
+                    }
+                }
+                clone_json(self.current(session)?)
+            }
             "view" => self.current(session),
             "taskContextSnapshot" => {
                 let active_turn = args.element(2)?;
@@ -1489,6 +1515,7 @@ impl<'a> History<'a> {
             "invalidate" => {
                 let cache_key = key(session)?;
                 self.remove_cache_entry(&cache_key);
+                self.invalidate_core_cache(&cache_key);
                 self.owner.committed.borrow_mut().remove(&cache_key);
                 self.owner.missing_ids.borrow_mut().remove(&cache_key);
                 Ok(undefined)
@@ -1504,6 +1531,7 @@ impl<'a> History<'a> {
                     self.owner.committed.borrow_mut().remove(&id);
                     if changed {
                         self.remove_cache_entry(&id);
+                        self.invalidate_core_cache(&id);
                     }
                 }
                 Ok(undefined)
@@ -1524,6 +1552,7 @@ impl<'a> History<'a> {
                 let deleted = self.repository(c"deleteSession", &[session])?;
                 let cache_key = key(session)?;
                 self.remove_cache_entry(&cache_key);
+                self.invalidate_core_cache(&cache_key);
                 self.owner.committed.borrow_mut().remove(&cache_key);
                 self.owner.missing_ids.borrow_mut().remove(&cache_key);
                 self.emit(
@@ -1547,6 +1576,15 @@ impl<'a> History<'a> {
                 if action == "hasPersistedDelivery" {
                     return self.repository(c"hasPersistedDelivery", &[string(session)?, id]);
                 }
+                if let Some(id_js) = id.string()? {
+                    if let Some((_, path)) = self.disk_path_via_root_if_uncached(session)? {
+                        if let Ok(Some(found)) =
+                            chat_history_cache::contains_delivery(&path, &id_js)
+                        {
+                            return boolean(self.anchor, found);
+                        }
+                    }
+                }
                 let messages = self.current(session)?;
                 for i in 0..length(messages)? {
                     let msg = messages.element(i as u32)?;
@@ -1560,6 +1598,18 @@ impl<'a> History<'a> {
                 boolean(self.anchor, false)
             }
             "latestAssistantAt" => {
+                if let Some((_, path)) = self.disk_path_via_root_if_uncached(session)? {
+                    if let Ok(Some(found)) = chat_history_cache::latest_assistant_at(&path) {
+                        return match found {
+                            Some(ts) => self
+                                .anchor
+                                .global()?
+                                .get(c"Date")?
+                                .construct(&[number(self.anchor, ts)?]),
+                            None => self.anchor.from_value(&J::Null),
+                        };
+                    }
+                }
                 let messages = self.current(session)?;
                 for i in (0..length(messages)?).rev() {
                     let message = messages.element(i as u32)?;
@@ -1590,6 +1640,16 @@ impl<'a> History<'a> {
                 } else {
                     key(value)?.to_string_lossy()
                 };
+                if let Some((_, path)) = self.disk_path_via_root_if_uncached(session)? {
+                    if let Ok(Some(found)) =
+                        chat_history_cache::latest_assistant_conclusion(&path, &home)
+                    {
+                        return match found {
+                            Some(text) => self.anchor.from_value(&J::String(text)),
+                            None => self.anchor.from_value(&J::Null),
+                        };
+                    }
+                }
                 let messages = self.current(session)?;
                 for i in (0..length(messages)?).rev() {
                     let message = messages.element(i as u32)?;
@@ -1694,21 +1754,18 @@ impl RustChatHistory {
         let max_cache_entries = configured_positive_u64(
             ports.optional(c"cacheMaxEntries")?,
             "MULTICC_CHAT_HISTORY_CACHE_MAX_SESSIONS",
-            DEFAULT_CACHE_MAX_ENTRIES as u64,
+            DEFAULT_V8_L1_MAX_ENTRIES as u64,
         )?
         .min(usize::MAX as u64) as usize;
         let max_cache_bytes = configured_positive_u64(
             ports.optional(c"cacheMaxBytes")?,
             "MULTICC_CHAT_HISTORY_CACHE_MAX_BYTES",
-            DEFAULT_CACHE_MAX_BYTES,
+            DEFAULT_V8_L1_MAX_BYTES,
         )?;
         Ok(Self {
             values: Values::new(anchor)?,
-            cache: RefCell::default(),
-            cache_bytes: Cell::new(0),
-            cache_tick: Cell::new(0),
-            max_cache_entries,
-            max_cache_bytes,
+            cache: RefCell::new(LruBudget::new(max_cache_entries, max_cache_bytes)),
+            core_cache: RefCell::new(TranscriptCache::default()),
             missing_ids: RefCell::default(),
             pending_appends: RefCell::default(),
             committed: RefCell::default(),

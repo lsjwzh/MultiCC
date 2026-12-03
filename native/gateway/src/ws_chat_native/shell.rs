@@ -241,7 +241,7 @@ pub(super) async fn submit(
     });
     let root = app.data_root.clone();
     if matches!(intent, Intent::Work | Intent::Answer) {
-        if let Err(error) = Provider::load(&root, &app.home_dir, &state.stored.record).await {
+        if let Err(error) = Provider::load(app, &state.stored.record, None).await {
             return error_frame("chat_provider_unavailable", &error);
         }
     }

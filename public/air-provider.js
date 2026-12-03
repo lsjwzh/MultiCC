@@ -907,12 +907,12 @@
     const grid = make('div', null, 'air-global-auto-grid');
 
     const evalLabel = make('label');
-    evalLabel.append(make('span', '任务判定引擎'));
+    evalLabel.append(make('span', '怎么判断任务难度'));
     const evalSelect = make('select');
     evalSelect.id = 'air-global-auto-evaluator';
     for (const [val, label] of [
-      ['aux', 'Aux 辅助模型（默认，失败自动回退本地多语言规则）'],
-      ['local', '仅本地多语言规则（零延迟，不调用 Aux）'],
+      ['aux', '用 AI 助手里的模型（默认，失败时改用本地规则）'],
+      ['local', '只用本地规则'],
     ]) {
       const opt = make('option', label); opt.value = val; evalSelect.append(opt);
     }
@@ -1032,8 +1032,8 @@
     const aux = auxStatus || info.auxStatus;
     const auxPart = aux
       ? (aux.configured
-        ? ` · Aux 已就绪${aux.model ? `（${aux.model}）` : ''}`
-        : ' · Aux 未配置（将自动由本地规则兜底）')
+        ? ` · AI 助手模型已配置${aux.model ? `（${aux.model}）` : ''}`
+        : ' · AI 助手模型未配置')
       : '';
     const poolPart = typeof effectiveCount === 'number' ? ` · 当前可用候选 ${effectiveCount} 条` : '';
     node.textContent = `智能水平表 rev.${info.revision || 1}（${info.modelCount || 0} 个模型 · ${sourceName}）${rulesPart}${auxPart}${poolPart}`;
@@ -1193,16 +1193,17 @@
         if (d.source === 'aux') {
           const ms = Number.isFinite(Number(d.latencyMs)) ? ` · ${Math.round(Number(d.latencyMs))}ms` : '';
           const why = d.reason ? `（${d.reason}）` : '';
-          prefix = `【Aux 语义判定${ms}${why}】`;
+          prefix = `【AI 助手判定${ms}${why}】`;
         } else if (d.source === 'local_fallback') {
           const reasonMap = {
-            aux_unconfigured: 'Aux 未配置',
-            aux_timeout: 'Aux 超时',
-            aux_provider_unavailable: 'Aux Provider 不可用',
-            aux_request_failed: 'Aux 调用失败',
+            aux_unconfigured: 'AI 助手模型未配置',
+            aux_timeout: 'AI 助手模型响应超时',
+            aux_provider_unavailable: 'AI 助手模型线路不可用',
+            aux_request_failed: 'AI 助手模型调用失败',
           };
-          const why = reasonMap[d.fallbackReason] || d.fallbackReason || 'Aux 不可用';
-          prefix = `【本地规则兜底 · ${why}】`;
+          const why = reasonMap[d.fallbackReason] || (d.fallbackReason?.startsWith('aux_parse_')
+            ? 'AI 助手返回的结果无法读取' : 'AI 助手模型不可用');
+          prefix = `【已改用本地规则 · ${why}】`;
         } else {
           prefix = '【本地多语言规则】';
         }

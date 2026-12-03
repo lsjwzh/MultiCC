@@ -189,9 +189,10 @@ const MIGRATION_DEBT = Object.freeze({
   // public/run-config.js; measured 3184 lines / 161986 bytes, ratchet up.
   // 2026-12-02 main 9178ded62: smart routing added the evaluator, recheck
   // interval and rule status. Register the existing blob at 3245 / 165351.
+  // The JEV connection panel now lives in run-config-controls.js.
   'public/run-config.js': Object.freeze({
-    ceiling: 3245,
-    byteCeiling: 165351,
+    ceiling: 3024,
+    byteCeiling: 155906,
     target: 3000,
     reason: 'extract the model field (select + search + custom + status + refresh button) into its own module to return under 3k',
   }),
