@@ -9,6 +9,9 @@
 // failure it cannot repair.
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 
 const {
@@ -73,6 +76,27 @@ function fixture({
     advance: ms => { clock += ms; },
   };
 }
+
+test('default runner preserves the CLI exit code, output, working directory and environment', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-claude-run-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const cli = path.join(cwd, 'cli');
+  fs.writeFileSync(cli, '#!/bin/sh\nprintf "%s" "$PWD:$MULTICC_FIXTURE:$*"\nexit 7\n', { mode: 0o700 });
+  const { refresher } = fixture({
+    stored: credential({ expiresIn: 10 * 60_000 }),
+    platform: 'linux',
+    claudeBin: cli,
+    cwd,
+    buildEnv: () => ({ PATH: '/usr/bin:/bin', MULTICC_FIXTURE: 'set' }),
+    run: undefined,
+  });
+  const { steps } = await refresher.check();
+  assert.equal(steps[0].code, 7);
+  assert.equal(steps[0].timedOut, false);
+  assert.equal(steps[0].stdout, `${fs.realpathSync(cwd)}:set:auth status --json`);
+});
 
 test('a token with hours left is left alone — no CLI is spawned', async () => {
   const h = fixture();

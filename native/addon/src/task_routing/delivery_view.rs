@@ -1,7 +1,8 @@
 //! Read live evidence in source order. Getter exceptions and object-valued
 //! identifiers cross the binding unchanged, including when evidence is sparse.
 use crate::{
-    host_methods::call,
+    host_api::{error_value, null, undef},
+    host_methods::{call, function},
     js_iteration::read,
     js_live::{fields, spread, LiveValue as L},
 };
@@ -298,54 +299,13 @@ impl<'a> Inputs<'a> {
     }
 }
 
-#[napi]
-pub fn project_delivery_view(
-    env: Env,
-    task: Unknown<'_>,
-    candidate: Unknown<'_>,
-    separation: Unknown<'_>,
-    run: Unknown<'_>,
-    integration: Unknown<'_>,
-    barrier: Unknown<'_>,
-    application: Unknown<'_>,
-    baseline: Unknown<'_>,
-) -> Result<sys::napi_value> {
-    let live = |v| L::new(&env, v);
-    Ok(Inputs {
-        task: live(task),
-        candidate: live(candidate),
-        separation: live(separation),
-        run: live(run),
-        integration: live(integration),
-        barrier: live(barrier),
-        application: live(application),
-        baseline: live(baseline),
-    }
-    .project()?
-    .raw())
-}
-
-/// Capture evidence before the optional await. Projection runs in this callback
-/// for synchronous paths, including a verifier that throws before returning.
-#[napi]
-pub fn begin_delivery_view(
-    env: Env,
-    session: Unknown<'_>,
-    task: Unknown<'_>,
-    candidate: Unknown<'_>,
-    separation: Unknown<'_>,
-    admission: Unknown<'_>,
-    cwd: Unknown<'_>,
-) -> Result<sys::napi_value> {
-    let live = |v| L::new(&env, v);
-    let (session, task, candidate, separation, admission, cwd) = (
-        live(session),
-        live(task),
-        live(candidate),
-        live(separation),
-        live(admission),
-        live(cwd),
-    );
+fn begin(options: L<'_>) -> Result<(Inputs<'_>, Option<L<'_>>)> {
+    let session = read(options, c"sessionId")?;
+    let task = read(options, c"taskId")?;
+    let candidate = read(options, c"candidate")?;
+    let separation = read(options, c"separation")?;
+    let admission = read(options, c"admission")?;
+    let cwd = read(options, c"cwd")?;
     let separated_session = separation.optional(c"sessionId")?;
     let session = if separated_session.truthy()? {
         separated_session
@@ -379,33 +339,91 @@ pub fn begin_delivery_view(
     let integration = read(evidence, c"integration")?;
     let barrier = read(evidence, c"barrier")?;
     let application = read(evidence, c"application")?;
-    if integration.truthy()? && cwd.truthy()? {
-        if let Some(pending) =
-            admission.catch(|| call(admission, c"verifyBaseline", &[integration, cwd]))?
-        {
-            let captured = fields(
-                task,
-                &[
-                    ("run", run),
-                    ("integration", integration),
-                    ("barrier", barrier),
-                    ("application", application),
-                ],
-            )?;
-            return Ok(fields(task, &[("evidence", captured), ("value", pending)])?.raw());
+    let pending = if integration.truthy()? && cwd.truthy()? {
+        admission.catch(|| call(admission, c"verifyBaseline", &[integration, cwd]))?
+    } else {
+        None
+    };
+    Ok((
+        Inputs {
+            task,
+            candidate,
+            separation,
+            run,
+            integration,
+            barrier,
+            application,
+            baseline: null(task)?,
+        },
+        pending,
+    ))
+}
+
+fn complete<'a>(state: L<'a>, baseline: L<'a>) -> Result<L<'a>> {
+    let result = Inputs {
+        task: state.get(c"task")?,
+        candidate: state.get(c"candidate")?,
+        separation: state.get(c"separation")?,
+        run: state.get(c"run")?,
+        integration: state.get(c"integration")?,
+        barrier: state.get(c"barrier")?,
+        application: state.get(c"application")?,
+        baseline,
+    }
+    .project();
+    match result {
+        Ok(value) => state.get(c"resolve")?.call_plain(&[value]),
+        Err(error) => {
+            let reason = match state.exception_value()? {
+                Some(reason) => reason,
+                None => error_value(state, &error.reason)?,
+            };
+            state.get(c"reject")?.call_plain(&[reason])
         }
     }
-    let null = task.from_value(&V::Null)?;
-    let value = Inputs {
-        task,
-        candidate,
-        separation,
-        run,
-        integration,
-        barrier,
-        application,
-        baseline: null,
-    }
-    .project()?;
-    Ok(fields(task, &[("evidence", null), ("value", value)])?.raw())
+}
+
+#[napi]
+pub fn delivery_view_api(env: Env, await_value: Unknown<'_>) -> Result<sys::napi_value> {
+    let await_value = L::new(&env, await_value);
+    Ok(
+        function(await_value, "deliveryView", 1, 1, |await_value, args| {
+            let state = fields(
+                await_value,
+                &[("awaitValue", await_value), ("options", args[0])],
+            )?;
+            let executor = function(state, "startDeliveryView", 2, 2, |state, callbacks| {
+                let (view, pending) = begin(state.get(c"options")?)?;
+                let Some(pending) = pending else {
+                    return callbacks[0].call_plain(&[view.project()?]);
+                };
+                let continuation = fields(
+                    state,
+                    &[
+                        ("task", view.task),
+                        ("candidate", view.candidate),
+                        ("separation", view.separation),
+                        ("run", view.run),
+                        ("integration", view.integration),
+                        ("barrier", view.barrier),
+                        ("application", view.application),
+                        ("resolve", callbacks[0]),
+                        ("reject", callbacks[1]),
+                    ],
+                )?;
+                let fulfilled = function(continuation, "baselineVerified", 1, 1, |state, a| {
+                    complete(state, a[0])
+                })?;
+                let rejected = function(continuation, "baselineUnavailable", 0, 0, |state, _| {
+                    complete(state, null(state)?)
+                })?;
+                state
+                    .get(c"awaitValue")?
+                    .call_plain(&[pending, fulfilled, rejected])?;
+                undef(state)
+            })?;
+            state.global()?.get(c"Promise")?.construct(&[executor])
+        })?
+        .raw(),
+    )
 }

@@ -59,6 +59,26 @@ test('installGlobalProxy applies once per distinct config and re-applies on chan
   g.stop();
 });
 
+test('stop restores owned agents and leaves a later fetch or HTTP agent in place', async t => {
+  const http = require('node:http'), https = require('node:https');
+  const previous = [globalThis.fetch, http.globalAgent, https.globalAgent];
+  const runtime = installGlobalProxy({ env: {}, platform: 'linux', refresh: false, log() {} });
+  t.after(() => {
+    [globalThis.fetch, http.globalAgent, https.globalAgent] = previous;
+  });
+  await runtime.ready;
+  assert.notEqual(globalThis.fetch, previous[0]);
+  assert.notEqual(http.globalAgent, previous[1]);
+  assert.equal(http.globalAgent, https.globalAgent);
+  const replacementFetch = () => {};
+  globalThis.fetch = replacementFetch;
+  http.globalAgent = previous[1];
+  runtime.stop();
+  assert.equal(globalThis.fetch, replacementFetch);
+  assert.equal(http.globalAgent, previous[1]);
+  assert.equal(https.globalAgent, previous[2]);
+});
+
 test('a changed proxy is picked up by the periodic refresh', async () => {
   const applied = [];
   const env = { HTTP_PROXY: 'http://127.0.0.1:1111' };

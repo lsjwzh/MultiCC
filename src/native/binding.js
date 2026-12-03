@@ -504,16 +504,17 @@ Object.defineProperty(module.exports, 'adapterCompletion', {
   get: () => adapterCompletion ??= getNative().adapterCompletionApi(assignHostProperty),
 });
 
-async function deliveryView({ sessionId, taskId, candidate, separation, admission, cwd }) {
-  const native = getNative();
-  const { evidence, value } = native.beginDeliveryView(sessionId, taskId, candidate, separation, admission, cwd);
-  if (!evidence) return value;
-  let baseline = null;
-  try { baseline = await value; } catch {}
-  return native.projectDeliveryView(taskId, candidate, separation, evidence.run, evidence.integration, evidence.barrier, evidence.application, baseline);
+// Use V8's Await operation even for native promises with an overridden then.
+async function awaitHostValue(value, fulfilled, rejected) {
+  try { value = await value; } catch (error) { rejected(error); return; }
+  fulfilled(value);
 }
 
-module.exports.deliveryView = deliveryView;
+let deliveryView;
+Object.defineProperty(module.exports, 'deliveryView', {
+  enumerable: true,
+  get: () => deliveryView ??= getNative().deliveryViewApi(awaitHostValue),
+});
 
 // CommonJS exposes stable, per-isolate Rust APIs. Deferring construction also
 // keeps the loader usable by standalone tooling before it needs an addon.
@@ -1113,7 +1114,6 @@ exposeHostApi('kimiAuth', () => getNative().kimiAuthHost({
   spawn: require('node:child_process').spawn, findExecutableOnPath: module.exports.cliCommands.findExecutableOnPath,
 }));
 
-// Adapt the Node process callback to the outcome consumed by the native refresh ladder.
 exposeHostApi('claudeOAuthRefresh', () => {
   const fs = require('node:fs');
   const os = require('node:os');
@@ -1121,17 +1121,7 @@ exposeHostApi('claudeOAuthRefresh', () => {
   return getNative().claudeOauthRefreshHost({
     process, tmpdir: os.tmpdir, defaultFile: () => path.join(os.homedir(), '.claude', '.credentials.json'),
     defaultRead: file => fs.promises.readFile(file, 'utf8'),
-    buildChildEnv: module.exports.providersHost.buildChildEnv,
-    defaultRun(file, args, { timeoutMs, cwd, env }) {
-      return new Promise(resolve => {
-        execFile(file, args, { cwd, env, timeout: timeoutMs, killSignal: 'SIGKILL',
-          maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
-          resolve({ code: error ? (Number.isInteger(error.code) ? error.code : 1) : 0,
-            stdout: String(stdout || ''), stderr: String(stderr || ''),
-            timedOut: !!error?.killed, error: error?.message ?? null });
-        });
-      });
-    },
+    buildChildEnv: module.exports.providersHost.buildChildEnv, execFile,
   });
 });
 
@@ -1140,19 +1130,10 @@ exposeHostApi('codexOAuthRefresh', () => getNative().codexOauthRefreshHost({
   providerPorts: () => module.exports.providersHost, execFile: require('node:child_process').execFile,
 }));
 
-exposeHostApi('codexImageBridge', () => {
-  class ImageBridgeError extends Error {
-    constructor(code, message = 'image generation is unavailable') {
-      super(message);
-      this.name = 'ImageBridgeError';
-      this.code = code;
-    }
-  }
-  return getNative().codexImageBridgeHost({
-    ImageBridgeError, process, path, fs: require('node:fs'), crypto: require('node:crypto'),
-    spawn: require('node:child_process').spawn, tmpdir: require('node:os').tmpdir,
-  });
-});
+exposeHostApi('codexImageBridge', () => getNative().codexImageBridgeHost({
+  process, path, fs: require('node:fs'), crypto: require('node:crypto'),
+  spawn: require('node:child_process').spawn, tmpdir: require('node:os').tmpdir,
+}));
 
 exposeHostApi('airRoutesHost', () => getNative().airRoutesHostApi({
   employeesDbFile: module.exports.appPaths.createPaths({ dataDir: process.env.MULTICC_DATA_DIR }).employeesDbFile, domain: module.exports.taskDomainHost, boardCore: module.exports.taskBoardCore,
@@ -1233,14 +1214,7 @@ exposeHostApi('wsHost', () => {
 });
 
 exposeHostApi('orchestrationJson', () => {
-  class OrchestrationStoreCorruptError extends Error {
-    constructor(message, meta = {}) {
-      super(message);
-      this.name = 'OrchestrationStoreCorruptError';
-      this.code = 'ORCHESTRATION_STORE_CORRUPT';
-      Object.assign(this, meta);
-    }
-  }
+  const OrchestrationStoreCorruptError = getNative().orchestrationCorruptErrorClass();
   // Preserve the AsyncFunction surface for mutating callers.
   const asyncMethods = store => ({
     async mutate(mutator) { return store.mutate(mutator); },
@@ -1259,26 +1233,7 @@ exposeHostApi('orchestrationJson', () => {
 });
 
 exposeHostApi('orchestrationSqlite', () => {
-  class OrchestrationSqliteError extends Error {
-    constructor(message, meta = {}) {
-      super(message);
-      this.name = 'OrchestrationSqliteError';
-      this.code = 'ORCHESTRATION_SQLITE_ERROR';
-      Object.assign(this, meta);
-    }
-  }
-
-  class OrchestrationSqliteConflictError extends OrchestrationSqliteError {
-    constructor(file, expectedRevision, actualRevision) {
-      super(
-        `orchestration SQLite revision changed concurrently in ${file} (expected ${expectedRevision}, found ${actualRevision})`,
-        { file, expectedRevision, actualRevision },
-      );
-      this.name = 'OrchestrationSqliteConflictError';
-      this.code = 'ORCHESTRATION_SQLITE_CONFLICT';
-      this.retryable = true;
-    }
-  }
+  const { OrchestrationSqliteError, OrchestrationSqliteConflictError } = getNative().orchestrationSqliteErrorClasses();
   function createOrchestrationSqliteStore(options = {}) {
     const { OrchestrationStoreCorruptError, _cloneJson: cloneJson, _deepFreeze: deepFreeze } = module.exports.orchestrationJson;
     const { createDraft, COLLECTIONS } = module.exports.orchestrationDraft;
@@ -1303,17 +1258,7 @@ exposeHostApi('taskDomainHost', () => getNative().liveTaskDomainHost({
   },
 }));
 
-exposeHostApi('stateStore', () => {
-  class CorruptedStateError extends Error {
-    constructor(message, meta) {
-      super(message);
-      this.name = 'CorruptedStateError';
-      Object.assign(this, meta || {});
-    }
-  }
-  const fs = require('node:fs');
-  return getNative().stateStoreHost({ fs, path, CorruptedStateError });
-});
+exposeHostApi('stateStore', () => getNative().stateStoreHost({ fs: require('node:fs'), path }));
 
 exposeHostApi('runtimeSecurity', () => {
   const fs = require('node:fs');
@@ -1359,17 +1304,7 @@ exposeHostApi('refreshHealth', () => ({
   createRefreshHealthStore: options => getNative().refreshHealthStore(options, { path, reportFailure: module.exports.stateStore.reportFailure }),
 }));
 
-exposeHostApi('taskDistill', () => {
-  const fs = require('node:fs');
-  return {
-    AUTO_SECTION: '## 自动蒸馏', DEFAULT_MAX_AUTO_LINES: 24,
-    cleanMemoryCandidate: value => getNative().cleanTaskMemory(String(value ?? '')),
-    similar: (a, b) => getNative().similarTaskMemory(String(a || '').trim(), String(b || '').trim()),
-    mergeAutoSection: (content, candidate, { maxAutoLines = 24 } = {}) =>
-      getNative().mergeTaskMemory(String(content || '').trim(), `- ${candidate}`, () => String(candidate || ''), () => +(-maxAutoLines)),
-    createTaskMemoryDistiller: deps => getNative().createTaskMemoryDistiller(deps, { fs, path, logger: console }),
-  };
-});
+exposeHostApi('taskDistill', () => getNative().taskDistillHost({ fs: require('node:fs'), path, logger: console }));
 
 exposeHostApi('authSecurity', () => ({
   COOKIE_VERSION: 1, DEFAULT_COOKIE_TTL_MS: 30 * 86400000, DEFAULT_TICKET_TTL_MS: 30000,
@@ -1396,36 +1331,15 @@ exposeHostApi('authSecurity', () => ({
 
 exposeHostApi('globalProxy', () => {
   const network = module.exports.outbound;
-  const http = require('node:http'), https = require('node:https');
   return getNative().globalProxyApi({ ...module.exports.proxyPolicy,
     outbound: options => Object.keys(options).length ? network.createOutbound(options) : network,
-    log: message => console.log(`[multicc] ${message}`),
-    agents: () => ({ fetch: globalThis.fetch, http: http.globalAgent, https: https.globalAgent }),
-    installAgents(shared) {
-      globalThis.fetch = shared.outboundFetch;
-      http.globalAgent = https.globalAgent = shared.outboundAgent;
-    },
-    restoreAgents(shared, previous) {
-      if (globalThis.fetch === shared.outboundFetch) globalThis.fetch = previous.fetch;
-      if (http.globalAgent === shared.outboundAgent) http.globalAgent = previous.http;
-      if (https.globalAgent === shared.outboundAgent) https.globalAgent = previous.https;
-    },
+    log: message => console.log(`[multicc] ${message}`), http: require('node:http'), https: require('node:https'),
   });
 });
 
-exposeHostApi('jsonCompression', () => {
-  const zlib = require('node:zlib');
-  function createJsonCompression({ minBytes = 1024, level = zlib.constants.Z_DEFAULT_COMPRESSION } = {}) {
-    return getNative().jsonCompressionMiddleware({
-      get: (res, key) => res.getHeader(key), set: (res, key, value) => res.setHeader(key, value),
-      below200: value => value < 200,
-      largeEnough: (chunk, enc) => (Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk), enc || 'utf8')) >= minBytes,
-      buffer: (chunk, enc) => Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), enc || 'utf8'),
-      gzip: (body, done) => zlib.gzip(body, { level }, done),
-    });
-  }
-  return { DEFAULT_MIN_BYTES: 1024, createJsonCompression, jsonCompression: createJsonCompression() };
-});
+exposeHostApi('jsonCompression', () => getNative().jsonCompressionHost({
+  zlib: require('node:zlib'), get: (res, key) => res.getHeader(key), set: (res, key, value) => res.setHeader(key, value),
+}));
 
 function defaultCodexAuth() { return path.join(require('node:os').homedir(), '.codex', 'auth.json'); }
 // The addon owns quota policy and per-instance state. These ports keep injected
