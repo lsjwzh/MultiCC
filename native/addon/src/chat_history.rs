@@ -610,7 +610,7 @@ impl<'a> History<'a> {
         self.owner.missing_ids.borrow_mut().remove(&id);
         // 同步写不产字节回执：账本失效，下一笔异步写整份重写后重建。
         self.owner.committed.borrow_mut().remove(&id);
-                if changed {
+        if changed {
             self.remove_cache_entry(&id);
         } else {
             self.set_cache(id, snapshot, None)?;
