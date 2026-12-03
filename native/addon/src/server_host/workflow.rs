@@ -972,11 +972,38 @@ pub fn host_session_work_callbacks(env: Env, ports: Unknown<'_>) -> Result<sys::
             undef(preparation)
         },
     )?;
-    Ok(fields(
+    let api = fields(
         p,
         &[("onTerminalWork", terminal), ("cancelPreparation", cancel)],
-    )?
-    .raw())
+    )?;
+    api.spread_from(methods(
+        p,
+        &[
+            ("getTurnLiveness", 1, |p, a| {
+                call(p.get(c"liveness")?, c"ownership", a)
+            }),
+            ("onTaskBoardQueueEvent", 1, |p, a| {
+                call(p.get(c"taskBoard")?, c"onQueueEvent", a)
+            }),
+            ("onWorkspaceQueueStatus", 2, |p, a| {
+                call(p.get(c"workspace")?, c"setQueueStatus", a)
+            }),
+            ("reconcileTaskProjection", 2, |p, a| {
+                call(p.get(c"taskBoard")?, c"reconcileRunState", a)
+            }),
+            ("cancelSessionClassifyJobs", 1, |p, a| {
+                call(p.get(c"auxQueue")?, c"cancelClassifyFor", a)
+            }),
+            ("stopBackgroundForInsert", 1, |p, a| {
+                call(
+                    p.get(c"getBackgroundTasks")?.call_plain(&[])?,
+                    c"stopForInsert",
+                    a,
+                )
+            }),
+        ],
+    )?)?;
+    Ok(api.raw())
 }
 
 #[napi]

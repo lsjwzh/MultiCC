@@ -181,7 +181,7 @@ function fixture(t) {
     // whether its continuation is still queued.
     inject: (id, text, options) => {
       calls.injections += 1;
-      const send = () => delivery.deliverSystem(id, text, { ...options, unattendedSystem: true });
+      const send = () => injectDelivery(id, text, options);
       return injectionBarrier ? injectionBarrier.then(send) : send();
     },
     log: message => {
@@ -253,6 +253,7 @@ function fixture(t) {
   const delivery = createSessionDelivery({
     admit: (session, text, options) => sessionWorkHost.admit(session, text, options),
   });
+  const injectDelivery = require('../src/native/binding').getNative().hostUnattendedDelivery(delivery);
   waitInjector.init({
     inject: (session, text, options) => delivery.deliverContinuation(session, text, options),
     log: () => {},

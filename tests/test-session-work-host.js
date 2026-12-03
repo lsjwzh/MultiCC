@@ -5,6 +5,7 @@ const test = require('node:test');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { getNative } = require('../src/native/binding');
 const { createSessionWorkHost, createSessionWorkScheduler, createProductionQuestionHost, createProductionWorkHost } = require('../src/native/binding').sessionWork;
 const { createShellWorkspaceHost } = require('../src/native/binding').taskShellPorts.workspace;
 const { createOrchestrationSqliteStore } = require('../src/native/binding').orchestrationSqlite;
@@ -88,6 +89,19 @@ function fixture(options = {}) {
   const owned = options.ownerStore ? createProductionQuestionHost({ getStore: () => options.ownerStore,
     getSession: () => chatState, getState: () => ({ ...record.taskState, pendingUserInput: pending }),
     setState: (_id, patch) => { record.taskState = { ...record.taskState, ...patch }; } }).host : null;
+  const {
+    getTurnLiveness, onTaskBoardQueueEvent, onWorkspaceQueueStatus, reconcileTaskProjection,
+    cancelSessionClassifyJobs, stopBackgroundForInsert,
+  } = getNative().hostSessionWorkCallbacks({
+    liveness: { ownership: () => options.liveness || { state: 'inactive' } },
+    taskBoard: {
+      onQueueEvent() {},
+      reconcileRunState: (...args) => calls.push(['reconcile', ...args]),
+    },
+    workspace: { setQueueStatus: (...args) => calls.push(['workspace-queue', ...args]) },
+    auxQueue: { cancelClassifyFor: id => calls.push(['cancel-classify-jobs', id]) },
+    getBackgroundTasks: () => ({ stopForInsert: id => calls.push(['stop-background', id]) }),
+  });
   const hostDeps = {
     runtime: () => runtime,
     getRecord: () => record,
@@ -96,7 +110,7 @@ function fixture(options = {}) {
     pendingUserInput: () => pending,
     userInputSignalHost: options.userInputSignalHost,
     moveUserInput: options.moveUserInput,
-    getTurnLiveness: () => options.liveness || { state: 'inactive' },
+    getTurnLiveness,
     recordUserInput: () => ({ ok: true }),
     resolveUserInput: (sessionId, requestId) => {
       calls.push(['resolve-user-input', sessionId, requestId]);
@@ -112,20 +126,18 @@ function fixture(options = {}) {
       record.taskState = { ...record.taskState, ...patch };
       calls.push(['task-state', sessionId, patch]);
     },
-    onTaskBoardQueueEvent() {},
-    onWorkspaceQueueStatus: (sessionId, status) =>
-      calls.push(['workspace-queue', sessionId, status]),
+    onTaskBoardQueueEvent, onWorkspaceQueueStatus,
     classifyDisplay: options.classifyDisplay || (() => ({ cardStatus: 'running' })),
     // classify is the only writer of business state; the host merely submits.
     dispatchStateAction: (result, ctx) => calls.push(['dispatch', result, ctx]),
-    reconcileTaskProjection: (...args) => calls.push(['reconcile', ...args]),
+    reconcileTaskProjection,
     cancelClassify() {},
-    cancelSessionClassifyJobs: sessionId => calls.push(['cancel-classify-jobs', sessionId]),
+    cancelSessionClassifyJobs,
     assignKillReason() {},
     finishProviderAttempt: (attempt, facts) => calls.push(['finish-provider-attempt', attempt, facts]),
     appendMessage: (...args) => calls.push(['append-message', ...args]),
     cancelPreparation: (...args) => calls.push(['cancel-preparation', ...args]),
-    stopBackgroundForInsert: sessionId => calls.push(['stop-background', sessionId]),
+    stopBackgroundForInsert,
     chatStream: options.chatStream || { isAlive: () => false, cancel() {} },
     zcodeAuth: options.zcodeAuth || { ensureZcodeAuth: () => ({ ok: true }) },
     runnerStopTimeoutMs: options.runnerStopTimeoutMs,
