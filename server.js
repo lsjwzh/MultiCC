@@ -259,7 +259,10 @@ const turnProgress = createTurnProgress();
 chatSessions.setForgetHook(turnProgress.forgetSession);
 let chatHistoryRuntime = null;
 let chatHistoryService = null;
-const { loadChatHistory, viewChatHistory, chatLastActivity, scheduleIncrementalSave, appendChatMessage, snapshotTaskHistory, replaceHistory, mergeHistory } = getNative().hostChatHistoryPorts({
+const {
+  loadChatHistory, viewChatHistory, chatLastActivity, scheduleIncrementalSave, clearIncrementalSave,
+  appendChatMessage, snapshotTaskHistory, replaceHistory, mergeHistory, paginateChatHistory,
+} = getNative().hostChatHistoryPorts({
   runtime: () => chatHistoryRuntime, service: () => chatHistoryService, context: () => taskContextHost,
 });
 // This runtime deliberately owns preparation only. The established streaming
@@ -329,6 +332,9 @@ app.locals.observability = observability;
 let fleetSharingRuntime = null;
 const authSecurity = createAuthSecurity({ secret: networkPolicy.accessToken });
 const getShuttingDown = getNative().hostShutdownStatus(authSecurity);
+const { getAccessToken, getAllowRemote, taskAttributionMode } = getNative().hostConfigurationPorts({
+  authSecurity, networkPolicy, getTaskShellHost: () => taskShellHost,
+});
 connectAuthControl(authSecurity);
 const machines = require('./src/native/binding').machines.createMachineRuntime({ root: MULTICC_PATHS.root, authSecurity, getWss: () => wss });
 const { allowLegacyTokenQuery, allowLegacyWsToken, allowLegacyWsCookie } = getNative().hostLegacyAuthFlags(process.env);
@@ -352,7 +358,7 @@ const authRuntime = createAuthRuntime({
   metrics,
   logger,
   createErrorDto,
-  getAccessToken: () => authSecurity.accessToken(),
+  getAccessToken,
   getShuttingDown,
   authorizeScopedRequest: getNative().hostScopedRequestAuthorizer({ machines, getFleet: () => fleetSharingRuntime }),
   authorizeProviderRelayRequestAsync: input => providerRelayShares.authorize(input),
@@ -1206,7 +1212,7 @@ getNative().hostRetireLegacyDefaultCli({ readEnvFile, writeEnvFile, env: process
 const voiceHost = createVoiceHost({
   app, server, wss, records: persistedSessions, directories, sessionPersistence,
   runtimeRoot: MULTICC_PATHS.voiceRuntimesDir,
-  getBaseUrl: getNative().hostVoiceBaseUrl(() => PORT),
+  getBaseUrl: getNative().hostVoiceBaseUrl(getListenPort),
   uploadVoice: upload.voice, voiceAsr, ttsService, readEnvFile, writeEnvFile,
   getAuxQueue: () => auxQueue,
   reportFailure: controlFailures.voiceSettings,
@@ -1224,10 +1230,9 @@ const tunnel = require('./src/native/binding').tunnelMonitor;
 tunnel.setFailureReporter(controlFailures.tunnel);
 const chatStream = require('./src/native/binding').chatStream;
 const waitInjector = require('./src/native/binding').waitInjector;
-const sessionDelivery = require('./src/native/binding').getSessionDeliveryApi().createSessionDelivery({
-  admit: (session, text, opts) => chatTurnEngine.admitChatWork(session, text, opts),
-  log: message => console.log('[multicc/delivery]', message),
-});
+const sessionDelivery = require('./src/native/binding').getSessionDeliveryApi().createSessionDelivery(
+  getNative().hostSessionDeliveryPorts({ getChatTurnEngine: () => chatTurnEngine, console }),
+);
 const authHealth = nativeBinding.refreshHealth.createRefreshHealthStore({ root: OFFICIAL_ACCOUNTS_ROOT, logger }); const claudeOAuthRefresh = createClaudeOAuthRefresher({ logger, health: authHealth, healthKey: 'claude-cli' });
 const codexOAuthRefresh = createCodexOAuthRefresher({ logger }); const officialAccounts = createOfficialAccountStore({
   onCredentialWritten: getNative().hostClaudeCredentialWritten({ catalog: nativeBinding.officialCatalog, limitRecorder }),
@@ -1235,7 +1240,7 @@ const codexOAuthRefresh = createCodexOAuthRefresher({ logger }); const officialA
 const apiErrorHost = createApiErrorHost({ replay: chatReplay,
   policy: apiErrorPolicy, logger, persistedSessions, setTaskState, chatBroadcast,
   setSessionStatus, isShuttingDown: getShuttingDown,
-  clearIncrementalSave: sessionId => chatHistoryRuntime?.clearIncrementalSave(sessionId),
+  clearIncrementalSave,
   isCurrentTurnRunner: (...args) => isCurrentTurnRunner(...args),
   recordProviderFailure: limitRecorder.recordProviderFailure, proxyFailureForAttempt: providerAttemptRuntime.proxyFailure, // revoked OAuth → park; 429 → proxy rejection
 });
@@ -1261,7 +1266,7 @@ const shareMachinesHost = createShareMachinesHost({
   share: { share, persistedSessions, loadChatHistory, viewChatHistory, parseCookies, logger,
     // Read-only paging for a recipient scrolling up; the chat history runtime is
     // assembled later in this file, so it is read at request time.
-    paginateChatHistory: (...args) => chatHistoryRuntime.paginate(...args),
+    paginateChatHistory,
   },
   workspaces: {
     records: persistedSessions, directories,
@@ -1270,8 +1275,7 @@ const shareMachinesHost = createShareMachinesHost({
 });
 shareMachinesHost.mountRoute(app);
 fleetSharingRuntime = createFleetSharing({ sharesFile: MULTICC_PATHS.fleetSharesFile,
-  getDirectory: id => directories.get(id),
-  listSessions: id => persistedSessions.listByDir(id).filter(session => session.type !== 'aux'),
+  ...getNative().hostFleetDirectoryPorts({ directories, records: persistedSessions }),
   authSecurity,
 });
 
@@ -1280,18 +1284,18 @@ mountSystemHostRoute(app, {
   path,
   rootDir: __dirname,
   networkInterfaces: () => os.networkInterfaces(),
-  getPort: () => PORT, getBindHost: () => BIND_HOST,
-  authRequired: () => authSecurity.accessToken(),
+  getPort: getListenPort, bindHost: BIND_HOST,
+  authRequired: getAccessToken,
   gitRun,
 });
 
 // Host port for the read-only host plane: the Rust front door owns those routes.
 // Node is asked only for runtime facts it cannot see.
 mountHostReadHostRoute(app, {
-  getVapidPublicKey: () => vapidKeys.pubKey,
+  vapidPublicKey: vapidKeys.pubKey,
   push,
   tunnel,
-  getAccessToken: () => authSecurity.accessToken(),
+  getAccessToken,
   isLocalRequest,
   macosPower, batteryGuard: batteryGuardRuntime,
 });
@@ -1304,12 +1308,12 @@ const hostWriteDeps = {
   writeEnvFile,
   push,
   tunnel,
-  getAccessToken: () => authSecurity.accessToken(),
+  getAccessToken,
   setAccessToken: getNative().hostAccessTokenUpdater({ env: process.env, authSecurity, lanDiscovery }),
-  getAllowRemote: () => networkPolicy.allowRemote,
+  getAllowRemote,
   isLocalRequest,
   macosPower, batteryGuard: batteryGuardRuntime,
-  taskAttributionMode: { get: () => taskShellHost.attributionSettings().getMode(), set: mode => taskShellHost.attributionSettings().setMode(mode) },
+  taskAttributionMode,
   log: message => console.log(message),
   reportFailure: controlFailures.hostWrite,
 };
@@ -2054,7 +2058,7 @@ mountWsConnectionRouter(wss, { machines, wsHost,
   pushOnInput,
   handleChatWs: (ws, req, urlObj) => chatTurnEngine.handleChatWs(ws, req, urlObj),
   getShuttingDown,
-  getAccessToken: () => authSecurity.accessToken(),
+  getAccessToken,
   allowLegacyWsCookie,
   allowLegacyWsToken,
   fs,

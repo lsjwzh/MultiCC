@@ -20,6 +20,85 @@ pub fn host_push_monitor_cleanup(env: Env, lookup: Unknown<'_>) -> Result<sys::n
 }
 
 #[napi]
+pub fn host_session_delivery_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(methods(
+        p,
+        &[
+            ("admit", 3, |p, a| {
+                call(
+                    p.get(c"getChatTurnEngine")?.call_plain(&[])?,
+                    c"admitChatWork",
+                    a,
+                )
+            }),
+            ("log", 1, |p, a| {
+                call(
+                    p.get(c"console")?,
+                    c"log",
+                    &[text(p, "[multicc/delivery]")?, a[0]],
+                )
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_fleet_directory_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let visible = function(p, "isFleetSession", 1, 1, |p, a| {
+        flag(p, !a[0].get(c"type")?.is_string("aux")?)
+    })?;
+    let state = fields(p, &[("ports", p), ("visible", visible)])?;
+    Ok(methods(
+        state,
+        &[
+            ("getDirectory", 1, |s, a| {
+                call(s.get(c"ports")?.get(c"directories")?, c"get", a)
+            }),
+            ("listSessions", 1, |s, a| {
+                let records = s.get(c"ports")?.get(c"records")?;
+                let sessions = call(records, c"listByDir", a)?;
+                call(sessions, c"filter", &[s.get(c"visible")?])
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_configuration_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let attribution = methods(
+        p.get(c"getTaskShellHost")?,
+        &[
+            ("get", 0, |get_shell, _| {
+                let settings = call(get_shell.call_plain(&[])?, c"attributionSettings", &[])?;
+                call(settings, c"getMode", &[])
+            }),
+            ("set", 1, |get_shell, a| {
+                let settings = call(get_shell.call_plain(&[])?, c"attributionSettings", &[])?;
+                call(settings, c"setMode", a)
+            }),
+        ],
+    )?;
+    let readers = methods(
+        p,
+        &[
+            ("getAccessToken", 0, |p, _| {
+                call(p.get(c"authSecurity")?, c"accessToken", &[])
+            }),
+            ("getAllowRemote", 0, |p, _| {
+                p.get(c"networkPolicy")?.get(c"allowRemote")
+            }),
+        ],
+    )?;
+    readers.set(c"taskAttributionMode", attribution)?;
+    Ok(readers.raw())
+}
+
+#[napi]
 pub fn host_seed_commander(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     Ok(function(p, "seedCommander", 1, 1, |p, a| {

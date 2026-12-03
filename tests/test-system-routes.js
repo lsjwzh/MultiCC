@@ -172,17 +172,22 @@ test('host server-info facts carry process truth and the mount-time version', as
   try {
     fs.writeFileSync(path.join(rootDir, 'package.json'), JSON.stringify({ version: '1.7.3' }));
     const interfaces = { en0: [{ family: 'IPv4', internal: false, address: '192.168.1.8' }] };
+    let port = 45122;
     const { handler } = mountHost({
       rootDir,
       networkInterfaces: () => interfaces,
+      getPort: () => port,
+      getBindHost: undefined,
+      bindHost: '::1',
       authRequired: () => 'token-secret',
       now: () => Date.parse('2026-07-27T05:32:00.000Z'),
       uptimeSeconds: () => 8100,
     });
+    port = 45123;
     const res = await hostCall(handler, { op: 'server-info' });
     assert.deepEqual(res.body, {
       interfaces,
-      bindHost: '0.0.0.0',
+      bindHost: '::1',
       port: 45123,
       authRequired: true,
       version: '1.7.3',

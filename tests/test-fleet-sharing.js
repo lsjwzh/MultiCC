@@ -25,12 +25,14 @@ function fixture(t, overrides = {}) {
     provider: 'private-provider', worktreePath: '/private/worktree', createdAt: '2026-01-02T00:00:00.000Z',
   }, {
     id: 'commander-id', dirId: 'fleet-1', label: 'Commander', cli: 'claude', kind: 'chat', type: 'commander',
+  }, {
+    id: 'aux-id', dirId: 'fleet-1', label: 'Aux', cli: 'claude', kind: 'chat', type: 'aux',
   }];
+  const { hostFleetDirectoryPorts } = require('../src/native/binding').getNative();
   const sharing = createFleetSharing({
     sharesFile: path.join(root, 'fleet-shares.json'),
     externalFleetsFile: path.join(root, 'external-fleets.json'),
-    getDirectory: id => directories.get(id),
-    listSessions: id => sessions.filter(session => session.dirId === id),
+    ...hostFleetDirectoryPorts({ directories, records: { listByDir: id => sessions.filter(s => s.dirId === id) } }),
     now: () => clock,
     ...overrides,
   });

@@ -9,11 +9,19 @@ const native = require('../src/native/binding').authSecurity;
 
 test('Rust owned credentials rotate atomically, reject oversized control state and retain shutdown', () => {
   const auth = native.createAuthSecurity({ secret: 'old-fixture' });
-  const { hostShutdownStatus } = require('../src/native/binding').getNative();
+  const { hostShutdownStatus, hostConfigurationPorts } = require('../src/native/binding').getNative();
   const getShuttingDown = hostShutdownStatus(auth);
+  const networkPolicy = { allowRemote: false };
+  const { getAccessToken, getAllowRemote } = hostConfigurationPorts({
+    authSecurity: auth, networkPolicy, getTaskShellHost: () => null,
+  });
   const cookie = auth.createCookie();
   auth.setAccessToken('new-fixture');
   assert.equal(auth.accessToken(), 'new-fixture');
+  assert.equal(getAccessToken(), 'new-fixture');
+  assert.equal(getAllowRemote(), false);
+  networkPolicy.allowRemote = true;
+  assert.equal(getAllowRemote(), true);
   assert.equal(auth.verifyCookie(cookie), false);
   assert.equal(auth.verifyAccessToken('new-fixture'), true);
   assert.throws(() => auth.setAccessToken('x'.repeat(65536)), /frame limit/);

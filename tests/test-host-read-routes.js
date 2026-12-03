@@ -67,6 +67,11 @@ test('mounts exactly one internal host port and validates its dependencies', () 
   );
 });
 
+test('production host accepts a public VAPID key without a callback', async () => {
+  const handle = createHostReadHost(createDeps({ getVapidPublicKey: undefined, vapidPublicKey: 'public-fixture' }));
+  assert.deepEqual(await handle({ op: 'vapid-key' }), { ok: true, payload: 'public-fixture' });
+});
+
 test('the host port refuses anything that is not a loopback call', async () => {
   let mounted = null;
   mountHostReadHostRoute({ post(_path, handler) { mounted = handler; } }, createDeps());

@@ -55,7 +55,12 @@ fn operation<'a>(s: L<'a>, body: L<'a>) -> Result<L<'a>> {
     let deps = s.get(c"deps")?;
     let push_service = deps.get(c"push")?;
     let value = if op.is_string("vapid-key")? {
-        call(deps, c"getVapidPublicKey", &[])?
+        let key = deps.get(c"vapidPublicKey")?;
+        if key.undefined()? {
+            call(deps, c"getVapidPublicKey", &[])?
+        } else {
+            key
+        }
     } else if op.is_string("push-health")? {
         let endpoints = array(s)?;
         let health = array(s)?;
@@ -154,13 +159,11 @@ pub(super) fn create<'a>(p: L<'a>, deps: L<'a>) -> Result<L<'a>> {
     if !object(deps)? || deps.nullish()? {
         return Err(p.type_error("[host-read-host] dependencies are required"));
     }
-    for (key, name) in [
-        (c"getVapidPublicKey", "getVapidPublicKey"),
-        (c"getAccessToken", "getAccessToken"),
-    ] {
-        if !callable(deps.get(key)?)? {
-            return Err(p.type_error(&format!("[host-read-host] dependency missing: {name}")));
-        }
+    if deps.get(c"vapidPublicKey")?.undefined()? && !callable(deps.get(c"getVapidPublicKey")?)? {
+        return Err(p.type_error("[host-read-host] dependency missing: getVapidPublicKey"));
+    }
+    if !callable(deps.get(c"getAccessToken")?)? {
+        return Err(p.type_error("[host-read-host] dependency missing: getAccessToken"));
     }
     for key in [c"push", c"tunnel", c"macosPower"] {
         if !deps.get(key)?.truthy()? {
