@@ -187,6 +187,14 @@ fn truncate_field(field: &mut JsValue, cap: usize) -> bool {
 /// logical serialized size measured *before* the transform and whether the row
 /// was truncated.
 pub fn prepare_row(root: &Path, value: &mut JsValue) -> (u64, bool) {
+    prepare_row_with(root, value, true)
+}
+
+/// Same limits, but `externalize = false` keeps medium payloads inline. That is
+/// what migrations against a still-running old addon need: only the new reader
+/// understands `$blob`, so an offline rewrite must not introduce references it
+/// cannot inflate.
+pub fn prepare_row_with(root: &Path, value: &mut JsValue, externalize: bool) -> (u64, bool) {
     let logical = json_stringify_or_undefined(value).len() as u64;
     let mut truncated = false;
     for (key, cap) in [
@@ -198,7 +206,7 @@ pub fn prepare_row(root: &Path, value: &mut JsValue) -> (u64, bool) {
         };
         if truncate_field(field, cap) {
             truncated = true;
-        } else if serialized_len(field) >= BLOB_MIN_BYTES {
+        } else if externalize && serialized_len(field) >= BLOB_MIN_BYTES {
             if let Some(serialized) = json_stringify(field) {
                 if let Ok(sha) = put_blob(root, serialized.as_bytes()) {
                     let size = serialized.len();

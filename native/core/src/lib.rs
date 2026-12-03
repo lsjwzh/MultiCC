@@ -39,6 +39,7 @@ pub mod chat_history_file_repository;
 pub mod chat_history_frame;
 pub mod chat_history_index;
 pub mod chat_history_index_db;
+pub mod chat_history_maintenance;
 pub mod chat_notices;
 pub mod chat_replay_buffer;
 pub mod chat_runtime;

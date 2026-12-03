@@ -80,6 +80,23 @@ test('大字段外置 gzip blob，读回透明展开且原文逐字段一致', a
   assert.equal(descriptor.value, logical, '逻辑字节数按展开前的序列化大小计');
 });
 
+test('__aux__ 历史保持环形，只留最近 200 条', async t => {
+  const { dataDir, repository } = fixture(t);
+  const messages = Array.from({ length: 250 }, (_unused, index) => ({
+    id: `m${index}`, role: 'user', content: `row-${index}`, ts: 1700000000000 + index,
+  }));
+  await repository.writeAsync('__aux__', JSON.stringify(messages));
+  const file = repository.fileFor('__aux__');
+  const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 200);
+  const rows = repository.read('__aux__');
+  assert.equal(rows.length, 200);
+  assert.equal(rows[0].id, 'm50');
+  assert.equal(rows.at(-1).id, 'm249');
+  assert.equal(fs.existsSync(path.join(dataDir, 'chat_history', 'index.sqlite')), false,
+    'aux 不进入字节索引');
+});
+
 test('超过单条上限的字段被截断并标记 truncated', async t => {
   const { dataDir, repository } = fixture(t);
   const huge = toolText('x', 200 * 1024);

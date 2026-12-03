@@ -17,6 +17,7 @@ use multicc_core::{
     chat_history_file_repository as facade_core,
     chat_history_index::{HistoryIndex, IndexError},
     chat_history_index_db as index_db,
+    chat_history_maintenance::{self, AUX_SESSION, DEFAULT_AUX_KEEP},
     js::{is_js_whitespace_char, json_parse, JsValue as J, JsValue as SemanticValue},
     state_file,
 };
@@ -229,6 +230,13 @@ fn session_key(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// `__aux__` is a bounded journal, not replayable history: keep its newest
+/// rows only and keep it out of the byte ledger.
+fn maintain_aux_ring(root: &Path, path: &Path) {
+    let _ = chat_history_maintenance::enforce_aux_ring(root, DEFAULT_AUX_KEEP);
+    index_db::remove_session(root, &session_key(path));
+}
+
 fn update_index_from_snapshot(
     root: &Path,
     path: &Path,
@@ -236,6 +244,10 @@ fn update_index_from_snapshot(
     ends: &[u64],
     logical: &[u64],
 ) {
+    if session_key(path) == AUX_SESSION {
+        maintain_aux_ring(root, path);
+        return;
+    }
     let Some((file_bytes, mtime)) = index_db::path_stamp(path) else {
         return;
     };
@@ -768,7 +780,9 @@ impl Task for HistoryAppendJob {
         };
         let appended = |bytes: u64, ends: Vec<u64>| -> Result<HistoryAppendResult> {
             let path = history_path(&self.root, &self.session_id);
-            if let Some((file_bytes, mtime)) = index_db::path_stamp(&path) {
+            if session_key(&path) == AUX_SESSION {
+                maintain_aux_ring(&self.root, &path);
+            } else if let Some((file_bytes, mtime)) = index_db::path_stamp(&path) {
                 let mut rows = index_db::rows_from_encoded(&tail, &ends, self.keep_bytes);
                 for (index, row) in rows.iter_mut().enumerate() {
                     if let Some(size) = logical.get(index) {
@@ -1258,7 +1272,9 @@ impl<'a> Repository<'a> {
         Ok(())
     }
     fn record(&self, file: &Path, messages: L<'a>, line_ends: Vec<f64>) -> Result<()> {
-        if let Some((file_bytes, mtime)) = index_db::path_stamp(file) {
+        if session_key(file) == AUX_SESSION {
+            maintain_aux_ring(&self.owner.root, file);
+        } else if let Some((file_bytes, mtime)) = index_db::path_stamp(file) {
             let rows = index_db::rows_from_f64_ends(&line_ends, 0, file_bytes);
             let _ = index_db::replace_session(
                 &self.owner.root,
