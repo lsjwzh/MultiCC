@@ -730,7 +730,19 @@ test('server is a thin runtime consumer and keeps CC-Switch import read-only', (
   // 出口是线路级选项：Claude 与 Codex 两条协议代理必须共用同一个解析器。
   assert.match(server, /codexProxy:\s*\{\s*resolveUpstreamAgent:\s*claudeEgressResolver\.resolveUpstreamAgent\s*\}/);
   assert.equal(server.includes('installProviderFetchPolicy'), false);
-  assert.match(server, /logger\.info\('provider_router_runtime'/);
+  assert.match(server, /getNative\(\)\.hostReportProviderRouter\(\{ runtime: providerRouterRuntime, logger \}\)/);
+  const { hostReportProviderRouter } = require('../src/native/binding').getNative();
+  const capabilities = { relay: true };
+  for (const raw of [undefined, capabilities]) {
+    const runtime = { mode: 'legacy', apiVersion: '1', routerApiVersion: '2', routerCapabilities: raw };
+    const trace = [];
+    const logger = { info(event, value) { trace.push([this, event, value]); } };
+    hostReportProviderRouter({ runtime, logger });
+    assert.deepEqual(trace, [[logger, 'provider_router_runtime', {
+      mode: 'legacy', portApiVersion: '1', routerApiVersion: '2', capabilities: raw || {},
+    }]]);
+    if (raw) assert.equal(trace[0][2].capabilities, raw);
+  }
   assert.match(server, /createProviderRoutes\(/);
   // The provider CRUD/probe/reassign/relay routes are owned by the Rust front
   // door; Node mounts only the host port plus the streamed speed test.

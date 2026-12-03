@@ -349,6 +349,21 @@ pub fn create_opencode_limit_resolver(
 }
 
 #[napi]
+pub fn open_code_limit_resolver_host(
+    env: Env,
+    deps: Unknown<'_>,
+    ports: Unknown<'_>,
+    intrinsics: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    use crate::host_methods::arg;
+    let p = L::new(&env, ports);
+    let default_path = opencode_limit_default_path(Env::from_raw(env.raw()), arg(p)?)?;
+    let fs = arg(p.get(c"fs")?)?;
+    let default_path = arg(L::from_raw(env.raw(), default_path))?;
+    create_opencode_limit_resolver(env, deps, fs, default_path, intrinsics)
+}
+
+#[napi]
 pub fn open_code_fallback_limit(env: Env) -> Result<sys::napi_value> {
     let anchor = L::new(&env, ().into_unknown(&env)?);
     Ok(fields(

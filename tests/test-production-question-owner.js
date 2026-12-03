@@ -12,6 +12,14 @@ const { addonPath, getNative } = require('../src/native/binding');
 test('server uses the production question composition with the Rust scheduler', () => {
   const server = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
   assert.match(server, /const productionQuestion = createProductionQuestionHost\(/);
+  assert.match(server, /onResolved: getNative\(\)\.hostUserInputResolved\(chatBroadcast\)/);
+  const sent = [];
+  const resolved = getNative().hostUserInputResolved((id, data) => sent.push([id, data]));
+  const opaque = Symbol('extra');
+  resolved('session', 'request', undefined, { resolution: 'moved', [opaque]: true });
+  assert.deepEqual(sent, [['session', {
+    type: 'user_input_resolved', requestId: 'request', taskId: null, resolution: 'moved', [opaque]: true,
+  }]]);
   assert.match(server, /sessionWorkHost = createProductionWorkHost\(/);
   assert.match(server, /rustQuestionOwner: true/);
   assert.doesNotMatch(server, /createUserInputSignalHost\(/);

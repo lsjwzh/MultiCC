@@ -83,6 +83,9 @@ function bootstrapApi(key, create, unavailable) {
         PKG_ROOT: require('node:path').resolve(__dirname, '../..'),
       };
     }
+    case 'proxyOutcome':
+      return { proxyRequestKind: forward('proxyRequestKind', 2), normalizeProxyOutcome: forward('normalizeProxyOutcome', 1),
+        observeProxyRequest: forward('observeProxyRequest', 3) };
     case 'cliResultCompletion':
       return { isMainResult: forward('isMainResult',1), resultCompletion: forward('resultCompletion',1),
         createResultCompletionTracker: forward('createResultCompletionTracker',0) };

@@ -20,7 +20,13 @@ fn outcome<'a>(p: L<'a>, event: L<'a>) -> Result<L<'a>> {
 fn settle<'a>(p: L<'a>, event: L<'a>) -> Result<L<'a>> {
     let result = outcome(p, event)?;
     if call(p.get(c"state")?, c"claimTerminal", &[])?.truthy()? {
-        p.catch(|| p.get(c"onTerminal")?.call_plain(&[result, event]))?;
+        p.catch(|| {
+            let callback = p.get(c"onTerminal")?;
+            if callback.undefined()? {
+                return p.from_value(&V::Undefined);
+            }
+            callback.call_plain(&[result, event])
+        })?;
     }
     Ok(result)
 }
@@ -38,14 +44,19 @@ pub fn observe_proxy_response(
     req: Unknown<'_>,
     res: Unknown<'_>,
 ) -> Result<sys::napi_value> {
-    let p = L::new(&env, ports);
-    let res = L::new(&env, res);
+    Ok(observe_response(L::new(&env, ports), L::new(&env, req), L::new(&env, res))?.raw())
+}
+
+fn observe_response<'a>(p: L<'a>, req: L<'a>, res: L<'a>) -> Result<L<'a>> {
     p.set(c"res", res)?;
     let close = function(p, "closed", 0, 0, |p, _| {
         let res = p.get(c"res")?;
         if !res.optional(c"writableEnded")?.truthy()? {
             let expired = p
-                .catch(|| p.get(c"beforeDisconnect")?.call_plain(&[])?.is_true())?
+                .catch(|| {
+                    let before = p.get(c"beforeDisconnect")?;
+                    Ok(!before.undefined()? && before.call_plain(&[])?.is_true()?)
+                })?
                 .unwrap_or(false);
             if !expired {
                 call(p.get(c"state")?, c"disconnect", &[])?;
@@ -64,7 +75,7 @@ pub fn observe_proxy_response(
         }
         p.from_value(&V::Undefined)
     })?;
-    once(L::new(&env, req), "aborted", close)?;
+    once(req, "aborted", close)?;
     once(res, "close", close)?;
     once(
         res,
@@ -80,7 +91,7 @@ pub fn observe_proxy_response(
             p.from_value(&V::Undefined)
         })?,
     )?;
-    Ok(fields(
+    fields(
         p,
         &[
             (
@@ -93,6 +104,64 @@ pub fn observe_proxy_response(
             ),
         ],
     )?
-    .freeze()?
+    .freeze()
+}
+
+fn request_kind<'a>(protocol: L<'a>, req: L<'a>) -> Result<L<'a>> {
+    let claude = protocol.is_string("claude")?;
+    let string = protocol.global()?.get(c"String")?;
+    let method = fallback(req.optional(c"method")?, "".into())?;
+    let method = call(string.call_plain(&[method])?, c"toUpperCase", &[])?;
+    let url = req.optional(c"url")?;
+    let url = if url.truthy()? {
+        url
+    } else {
+        fallback(req.optional(c"originalUrl")?, "".into())?
+    };
+    let url = string.call_plain(&[url])?;
+    text(
+        protocol,
+        crate::provider_outcome::proxy_classify_request(
+            claude,
+            method.coerce_string()?.to_string_lossy(),
+            url.coerce_string()?.to_string_lossy(),
+        ),
+    )
+}
+
+#[napi]
+pub fn proxy_outcome_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let classify = function(p, "proxyRequestKind", 2, 2, |_, a| request_kind(a[0], a[1]))?;
+    let normalize = function(p, "normalizeProxyOutcome", 1, 1, |_, a| {
+        crate::provider_outcome::normalize_proxy_outcome(a[0])
+    })?;
+    let observe = function(p, "observeProxyRequest", 3, 5, |p, a| {
+        let id = call(p.get(c"crypto")?, c"randomUUID", &[])?;
+        let kind = request_kind(a[0], a[1])?;
+        let state = p
+            .get(c"native")?
+            .get(c"ProxyObservationState")?
+            .construct(&[])?;
+        let ports = fields(
+            p,
+            &[
+                ("id", id),
+                ("kind", kind),
+                ("state", state),
+                ("onTerminal", a[3]),
+                ("beforeDisconnect", a[4]),
+            ],
+        )?;
+        observe_response(ports, a[1], a[2])
+    })?;
+    Ok(fields(
+        p,
+        &[
+            ("proxyRequestKind", classify),
+            ("normalizeProxyOutcome", normalize),
+            ("observeProxyRequest", observe),
+        ],
+    )?
     .raw())
 }

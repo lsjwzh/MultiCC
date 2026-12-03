@@ -256,3 +256,31 @@ test('Codex usage preserves the signal, header order, JS coercion and fetch resu
     assert.throws(() => api.requestCodexUsage({}, { fetch() { throw sentinel; } }), err => err === sentinel);
   }
 });
+
+
+test('Codex 配额适配保留显式授权文件、凭据方法接收者与选项读取顺序', t => {
+  const binding = require('../src/native/binding');
+  const calls = [];
+  const { providerCredentials } = binding;
+  t.mock.method(providerCredentials, 'credential', function (input) {
+    calls.push([this, input]);
+    return input.file;
+  });
+  const explicit = Object.freeze({ toJSON() { return '/isolated/auth.json'; } });
+  assert.equal(binding.readCodexAuth(explicit), explicit);
+  assert.equal(binding.readCodexAuth(''), path.join(os.homedir(), '.codex', 'auth.json'));
+  assert.deepEqual(calls, [
+    [providerCredentials, { operation: 'codexAuth', file: explicit }],
+    [providerCredentials, { operation: 'codexAuth', file: path.join(os.homedir(), '.codex', 'auth.json') }],
+  ]);
+  const trace = [];
+  const signal = new AbortController().signal;
+  binding.requestCodexUsage({ get accessToken() { trace.push('auth'); return 'fixture'; } }, {
+    get fetch() {
+      trace.push('fetch');
+      return (_url, init) => { trace.push('request'); assert.equal(init.signal, signal); };
+    },
+    get signal() { trace.push('signal'); return signal; },
+  });
+  assert.deepEqual(trace, ['fetch', 'signal', 'auth', 'request']);
+});
