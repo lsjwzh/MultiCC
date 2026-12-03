@@ -15,6 +15,7 @@ const {
   installAuxHealthProvider,
   auxVerdictStaleness,
   fanOutAuxVerdictStaleness,
+  createAuxVerdictNotifier,
   taskStateSeed,
 } = require('../src/native/binding');
 const { workspaceEntry } = require('../src/native/binding').sessionQueries.workspace;
@@ -192,6 +193,10 @@ test('the workspace task_state broadcast carries the pair to every client', () =
 
 const oldHealth = require('./helpers/legacy-aux-verdict-health');
 const liveHealth = { installAuxHealthProvider, auxVerdictStaleness, fanOutAuxVerdictStaleness };
+const liveNotifier = {
+  ...liveHealth,
+  fanOutAuxVerdictStaleness: ports => createAuxVerdictNotifier(ports)({ unhealthy: false }),
+};
 
 test('same health provider values produce the same two public fields and access order', () => {
   const stamp = { at: 17 };
@@ -272,5 +277,6 @@ test('same session iterator preserves broadcast selection, sequence, reference s
     const expected = run(oldHealth, chat, workspace, read);
     assert.equal(expected.count, read ? undefined : 3);
     assert.deepStrictEqual(run(liveHealth, chat, workspace, read), expected);
+    assert.deepStrictEqual(run(liveNotifier, chat, workspace, read), expected);
   }
 });

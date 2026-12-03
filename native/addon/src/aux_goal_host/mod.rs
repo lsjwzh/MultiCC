@@ -372,6 +372,9 @@ fn mount<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
         o,
         &[
             ("getAuxConfig", 0, |o, _| spread(o.get(c"config")?)),
+            ("getAuxHealth", 0, |o, _| {
+                call(q(o)?, c"getStatus", &[])?.get(c"health")
+            }),
             ("clearAuxProvider", 1, |o, a| {
                 let cfg = o.get(c"config")?;
                 if !a[0].truthy()? || !cfg.get(c"providerId")?.equals(a[0])? {

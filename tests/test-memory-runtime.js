@@ -335,7 +335,7 @@ test('pending gate wraps rejection and an older completion cannot erase a newer 
   assert.equal(current.calls.at(-1).type, 'warn');
 });
 
-test('host composition resolves history and rebound workspace broadcasting lazily', () => {
+test('host composition reuses the late history reader and the workspace broadcaster', () => {
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   const turnEngine = fs.readFileSync(
     path.join(__dirname, '..', 'native', 'addon', 'src', 'host_bridge_ports', 'turn_engine.rs'),
@@ -348,9 +348,12 @@ test('host composition resolves history and rebound workspace broadcasting lazil
     path.join(__dirname, '..', 'native', 'addon', 'src', 'admission_progress.rs'),
     'utf8',
   );
-  assert.match(server, /loadHistory:\s*sessionId\s*=>\s*chatHistoryRuntime\.load\(sessionId\)/);
-  assert.match(server,
-    /workspaceBroadcast:\s*\(dirId, payload\)\s*=>\s*workspaceBroadcast\(dirId, payload\)/);
+  const memoryRuntime = server.match(/const memoryRuntime = createMemoryRuntime\(\{([\s\S]*?)\n\}\);/)?.[1];
+  assert.ok(memoryRuntime);
+  assert.match(memoryRuntime, /^\s*loadHistory: loadChatHistory,$/m);
+  assert.match(server, /hostChatHistoryPorts\(\{\s*runtime: \(\) => chatHistoryRuntime,/);
+  assert.match(memoryRuntime, /^\s*workspaceBroadcast,$/m);
+  assert.match(server, /const workspaceBroadcast = workspaceRuntime\.broadcast;/);
   assert.match(server, /const memoryRuntime = createMemoryRuntime[\s\S]*chatHistoryRuntime = createChatHistoryRuntime/);
   assert.match(turnEngine,
     /c"createQueuedTurnPreparation"[\s\S]*?"prepareRouting"[\s\S]*?"getPendingMemory",\s*deps\.get\(c"getPendingMemoryDistill"\)\?[\s\S]*?"broadcast"/);
