@@ -10,7 +10,7 @@ mod source;
 mod usage;
 
 use crate::{chat_history_file as history, js, task_shell::reference};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use source::{Location, Sources};
@@ -42,7 +42,7 @@ pub struct Query {
     pub per_turn: bool,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Meta {
     id: Value,
@@ -57,6 +57,31 @@ struct Meta {
     interim: Value,
     usage_epoch: Value,
     usage_cumulative: Value,
+}
+
+/// Small projection stored alongside JSONL offsets. The persisted body remains
+/// authoritative and is opened only for retry comparison or the selected page.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct IndexedMeta {
+    meta: Meta,
+    nudge: bool,
+}
+
+impl IndexedMeta {
+    pub(crate) fn encode(text: &str) -> Option<(Option<f64>, Option<String>, String)> {
+        if !text.trim_start().starts_with('{') {
+            return None;
+        }
+        let meta = normalize::metadata(text).ok()?;
+        let nudge = meta.role == "user" && normalize::is_nudge(text);
+        let ts = meta
+            .ts
+            .as_f64()
+            .or_else(|| meta.ts.as_str()?.trim().parse().ok());
+        let role = meta.role.as_str().map(str::to_owned);
+        let cached = serde_json::to_string(&Self { meta, nudge }).ok()?;
+        (cached.len() <= 8192).then_some((ts, role, cached))
+    }
 }
 
 struct Entry {
