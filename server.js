@@ -270,11 +270,13 @@ const {
 // and per-process runners keep their existing lifecycle after spawn is accepted.
 const chatTurnPreparationRuntime = createTurnRuntimeStore({ owner: stateOwner });
 let orchestrationRuntime = null; let sessionWorkHost = null; let sessionHibernationRuntime = null; let workspaceAdmission = null; let worktreeOrphanScanner = null;
+const getOrchestrationRuntime = () => orchestrationRuntime;
+const getWorkspaceAdmission = () => workspaceAdmission;
 const getSessionRunState = getNative().hostSessionRunState(() => sessionWorkHost);
 const { hasLiveBackgroundTasks, reapBackgroundTasks, getActiveBackgroundTasks } = getNative().hostBackgroundSessionPorts(() => backgroundTaskRuntime);
 // Resolve the live owners on each probe, including during startup.
 const { dispatchTargetBusyReasons, dispatchTargetBusy } = getNative().createDispatchBusyChecks({
-  workspaceAdmission: () => workspaceAdmission,
+  workspaceAdmission: getWorkspaceAdmission,
   runActive: sid => sessionWorkHost?.isRunActive(sid),
   leased: sid => defaultRepoActor.isLeased(sid),
   shellBusy: sid => taskShellHost.isWorkspaceBusy(sid),
@@ -676,7 +678,7 @@ const gatewayHost = createGatewayHost({
   appendEvent, normalizeEffort, dispatchTargetHintFor, cwdForSession,
   getSetSessionStatus: () => setSessionStatus, isTargetBusy: dispatchTargetBusy,
   getSessionDelivery: () => sessionDelivery,
-  getOrchestrationRuntime: () => orchestrationRuntime,
+  getOrchestrationRuntime,
   getTaskContextHost: () => taskContextHost,
   getCreateSessionRecord: () => createSessionRecord,
   appendChatMessage: (...args) => appendChatMessage(...args),
@@ -1442,7 +1444,7 @@ const taskShellHost = require('./src/native/binding').taskShellHost.createTaskSh
   deliver: (...args) => taskContextHost.deliverSessionMessage(...args), dispatch: (...args) => dispatchToSession(...args),
   persistRecords: (source, fn) => sessionPersistence.mutate(source, fn), closeExecution, resetChatState,
   hasBackground: id => backgroundTaskRuntime.hasProcessBackgroundTasks(id), ensureWorkspaceAwake: id => sessionHibernationRuntime.ensureAwake(id),
-  getWorkspaceAdmission: () => workspaceAdmission,
+  getWorkspaceAdmission,
 });
 taskShellHost.mountRoutes(app);
 // 任务图谱：taskboard JSON + task-shell SQLite 聚合为 { nodes, edges }（只读）。
@@ -1467,7 +1469,7 @@ const skillSyncRuntime = createSkillSyncRuntime({
   skillConverter,
   persistedSessions,
   cwdForSession,
-  startDetached: getNative().hostSkillSyncDetached(() => orchestrationRuntime),
+  startDetached: getNative().hostSkillSyncDetached(getOrchestrationRuntime),
   rootDir: __dirname,
   claudeCommand: CLAUDE_CMD,
   auxSessionId: AUX_SESSION_ID,
@@ -1679,7 +1681,7 @@ const taskStates = createTaskStateStore({
 function getTaskState(persisted) { return taskStates.getTaskState(persisted); }
 function setTaskState(sessionId, patch, opts) { return taskStates.setTaskState(sessionId, patch, opts); } function pendingUserInput(id) { return userInputSignalHost.pending(id); }
 const questionPorts = getNative().hostProductionQuestionPorts({
-  getRuntime: () => orchestrationRuntime, getRecord, getTaskState, console,
+  getRuntime: getOrchestrationRuntime, getRecord, getTaskState, console,
 });
 const productionQuestion = createProductionQuestionHost({
   ...questionPorts, getSession: getChatState, getRecord, setState: setTaskState,
@@ -1692,13 +1694,13 @@ const unattendedHost = createUnattendedRuntime({ persistedSessions, saveSessions
   loadHistory: loadChatHistory, setTaskState, userInputSignalHost, getAuxQueue: () => auxQueue, taskContextHost,
   waitInjector, deliverInjection: getNative().hostUnattendedDelivery(sessionDelivery),
   ...getNative().hostUnattendedQueuePorts({
-    records: persistedSessions, getSchedulerRuntime: () => orchestrationRuntime,
+    records: persistedSessions, getSchedulerRuntime: getOrchestrationRuntime,
     getWorkHost: () => sessionWorkHost, getTurn: () => chatTurnEngine,
   }),
   triggerPush, chatBroadcast, logger, appendMessage: appendChatMessage,
   getTaskState: questionPorts.getState, listSessionIds: () => [...persistedSessions.keys()] });
 sessionWorkHost = createProductionWorkHost({ replay: chatReplay,
-  runtime: () => orchestrationRuntime,
+  runtime: getOrchestrationRuntime,
   getRecord, getChatSession: getChatState,
   getTaskState,
   broadcast: chatBroadcast,
@@ -1714,7 +1716,7 @@ sessionWorkHost = createProductionWorkHost({ replay: chatReplay,
   releaseProviderProducers: (sessionId, reason) => providerAttemptRuntime.forceReleaseProducers(sessionId, reason),
   appendMessage: appendChatMessage,
   ...getNative().hostSessionWorkCallbacks({
-    getAdmission: () => workspaceAdmission, getHibernation: () => sessionHibernationRuntime,
+    getAdmission: getWorkspaceAdmission, getHibernation: () => sessionHibernationRuntime,
     preparation: chatTurnPreparationRuntime, logger,
     liveness: livenessRuntime, taskBoard: taskBoardRuntime, workspace: workspaceRuntime,
     auxQueue, getBackgroundTasks: () => backgroundTaskRuntime,
@@ -1730,13 +1732,12 @@ mountScanHistoryHostRoute(app, { scanHistory, maxPasses: SCAN_HISTORY_MAX_PASSES
 // stays behind a getter.
 mountServerCoreHostRoute(app, {
   metrics,
-  eventLoopMetrics: () => observability.eventLoopMetrics(),
+  ...getNative().hostServerCorePorts({ observability, chatStream }),
   chatSessions,
-  isStreamBusy: name => chatStream.status(name)?.busy,
   wss,
   gitQueueDepth,
   waitInjector,
-  getOrchestrationRuntime: () => orchestrationRuntime,
+  getOrchestrationRuntime,
   ...getNative().hostServerReadiness({ serviceReady: () => serviceReady, authSecurity, commanderMigration: commanderMigrationState }),
   defaultRepoActor,
 });
@@ -1748,13 +1749,9 @@ mountServerCoreHostRoute(app, {
 
 const backgroundTaskRuntime = createBackgroundTaskRuntime({
   broadcast: chatBroadcast,
-  observeTask: observation => orchestrationRuntime.observeTask(observation),
-  noteBgResultInjected: sessionName => waitInjector.noteBgResultInjected(sessionName),
-  deliverSystem: (sessionName, text, origin) => sessionDelivery.deliverSystem(sessionName, text, origin),
+  ...getNative().hostBackgroundRuntimePorts({ getOrchestrationRuntime, waitInjector, delivery: sessionDelivery, process }),
   readFile: fs.readFileSync,
   realpath: fs.realpathSync,
-  tmpdir: () => '/tmp',
-  getuid: () => process.getuid(),
   setTimer: setTimeout,
   clearTimer: clearTimeout,
   now: Date.now,
@@ -1765,20 +1762,21 @@ const backgroundTaskRuntime = createBackgroundTaskRuntime({
 });
 
 sessionHibernationRuntime = require('./src/native/binding').sessionHibernation.createSessionHibernation({
-  records: persistedSessions, directories, persistence: sessionPersistence, loadHistory: id => viewChatHistory(id),
+  records: persistedSessions, directories, persistence: sessionPersistence, loadHistory: viewChatHistory,
   gitWorktreeValidate, gitWorktreeDetach, gitWorktreeAdd, gitWorktreeMergeState,
   invalidSessions, defaultRepoActor, chatSessions, chatStream,
   backgroundTaskRuntime, waitInjector, orchestrationRuntime, sessionWorkHost,
-  getWorkspaceAdmission: () => workspaceAdmission, workspaceBroadcast, metrics, logger,
+  getWorkspaceAdmission, workspaceBroadcast, metrics, logger,
 });
 workspaceAdmission = require('./src/native/binding').workspaceAdmission.createWorkspaceAdmission({
   file: MULTICC_PATHS.taskShellDbFile, records: persistedSessions, directories, persistence: sessionPersistence,
   ensureDir: ensureDirGitReady, addWorktree: gitWorktreeAdd, validate: gitWorktreeValidate, describeDirFailure,
   hibernation: () => sessionHibernationRuntime,
-  ...getNative().hostWorkspaceStatePorts({ chatSessions, chatStream, backgroundTasks: backgroundTaskRuntime }),
-  pendingInput: id => userInputSignalHost.pending(id), pendingInputAsync: id => userInputSignalHost.pendingAsync(id), snapshotTaskHistory,
+  ...getNative().hostWorkspaceStatePorts({
+    chatSessions, chatStream, backgroundTasks: backgroundTaskRuntime, input: userInputSignalHost, logger,
+  }),
+  snapshotTaskHistory,
   budgets: getNative().hostWorkspaceBudgets(process.env),
-  log: (event, data) => logger.warn(event, data),
   onIntegrationPublished: getNative().hostTaskPublication({
     records: persistedSessions, directories, distiller: taskMemoryDistiller, env: process.env, repoActor: defaultRepoActor,
     getTaskBoard: () => taskBoardRuntime, getTaskWorktree: () => nativeBinding.taskWorktree, logger,
@@ -1794,16 +1792,16 @@ const airSync = require('./src/native/binding').airRoutes.mountAirRoutes(app, {
   // 知道。按引用传，所以每轮快照读到的都是当下的事实。
   sessions,
   directories,
-  isSessionBusy: dispatchTargetBusy, currentTaskId: id => chatSessions.get(id)?._currentTaskId,
-  shell: taskShellHost, archiveInactive: ids => taskBoardRuntime.archiveInactive(ids),
-  getBoard: () => taskBoardRuntime.getBoard(), markTaskSeen: id => taskBoardRuntime.markTaskSeen(id),
+  isSessionBusy: dispatchTargetBusy, currentTaskId: getNative().hostAirCurrentTask(getChatState),
+  shell: taskShellHost, archiveInactive: taskBoardRuntime.archiveInactive,
+  getBoard: taskBoardRuntime.getBoard, markTaskSeen: taskBoardRuntime.markTaskSeen,
   clis: CLIENT_CHAT_CLIS,
   providerName: sessionProviderName,
   effectiveModel: effectiveSessionModel,
   effectiveEffort: effectiveSessionEffort, mergeStateCached,
-  serializeSubagent, getSessionRunState, cronSessionIds: () => cronTasks.sessionIds(),
+  serializeSubagent, getSessionRunState, cronSessionIds: cronTasks.sessionIds,
 });
-airNotices.bindPublisher(() => airSync.publishStatus());
+airNotices.bindPublisher(airSync.publishStatus);
 
 const tuiChatMirrorRuntime = createTuiChatMirrorRuntime({ enabled: tuiChatMirrorEnabled(), records: persistedSessions, cwdForSession, providerFor, send: sendWs, setSessionStatus, saveBestEffort: savePersistedSessionsBestEffort, logger });
 
@@ -1818,7 +1816,7 @@ const chatTurnEngine = createChatTurnEngine({ replay: chatReplay,
   getChatHistoryRuntime: () => chatHistoryRuntime,
   getChatHistoryService: () => chatHistoryService,
   getExperimentalTuiChatRuntime: () => tuiChatMirrorRuntime, applyPendingConfiguration: cliSwitchRuntime.applyPendingConfiguration,
-  getSessionHibernation: () => sessionHibernationRuntime, getWorkspaceAdmission: () => workspaceAdmission,
+  getSessionHibernation: () => sessionHibernationRuntime, getWorkspaceAdmission,
   getSessionGitRuntime: () => sessionGitRuntime, isCliAvailable: cli => !!cliAvailabilitySummary()[cli]?.available,
   isShuttingDown: getShuttingDown,
   getPort: () => PORT,
@@ -2139,7 +2137,7 @@ const { shutdownCoordinator, trackServiceTimer, gracefulShutdown } = createHostL
   setShuttingDown: v => authSecurity.setShuttingDown(v),
   setServiceReady: (v) => { serviceReady = v; },
   getChatHistoryRuntime: () => chatHistoryRuntime,
-  getOrchestrationRuntime: () => orchestrationRuntime,
+  getOrchestrationRuntime,
   chatSessions,
   sessions,
   auxQueue,
@@ -2194,7 +2192,7 @@ const onListening = getNative().hostServerListening({
   }),
   voiceHost, qwenAudio: qwenAudioSupervisor,
   createResidentPool: () => nativeBinding.residentPool.createResidentPoolComposition({
-    chatStream, backgroundTaskRuntime, sessionWorkHost, logger, getWorkspaceAdmission: () => workspaceAdmission,
+    chatStream, backgroundTaskRuntime, sessionWorkHost, logger, getWorkspaceAdmission,
   }),
   scanAndReclassify, scanInterval: SCAN_INTERVAL_MS, processingWatchdog, processingInterval: PROCESS_WATCHDOG_INTERVAL_MS,
   stalledTurnRecovery, stalledInterval: STALLED_RECOVERY_INTERVAL_MS, providerLogWatchdog,

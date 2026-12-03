@@ -4,7 +4,8 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createBackgroundTaskRuntime } = require('../src/native/binding').backgroundTaskRuntime;
+const binding = require('../src/native/binding');
+const { createBackgroundTaskRuntime } = binding.backgroundTaskRuntime;
 
 function makeClock() {
   let time = 0;
@@ -47,20 +48,24 @@ function makeHarness(overrides = {}) {
   const injections = [];
   const files = new Map();
   const logs = [];
+  const orchestration = {
+    observeTask(observation) { observations.push(observation); },
+  };
   const dependencies = {
     broadcast: (sessionName, event) => broadcasts.push({ sessionName, event }),
-    observeTask: observation => { observations.push(observation); },
-    noteBgResultInjected: sessionName => notes.push(sessionName),
-    deliverSystem: (sessionName, text, origin) => {
-      injections.push({ sessionName, text, origin });
-    },
+    ...binding.getNative().hostBackgroundRuntimePorts({
+      getOrchestrationRuntime: () => orchestration,
+      waitInjector: { noteBgResultInjected: sessionName => notes.push(sessionName) },
+      delivery: {
+        deliverSystem(sessionName, text, origin) { injections.push({ sessionName, text, origin }); },
+      },
+      process: { getuid: () => 501 },
+    }),
     readFile: file => {
       if (!files.has(file)) throw new Error('ENOENT');
       return files.get(file);
     },
     realpath: value => value === '/tmp' ? '/private/tmp' : `/real${value}`,
-    tmpdir: () => '/tmp',
-    getuid: () => 501,
     setTimer: clock.setTimer,
     clearTimer: clock.clearTimer,
     now: clock.now,

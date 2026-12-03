@@ -287,21 +287,40 @@ function activeTurnsHarness() {
 
 test('the server-core host reads the live chat table and keeps its loopback boundary', () => {
   const { mountServerCoreHostRoute, tableFromRender, HOST_PATH } = require('../src/native/binding').serverCoreHost;
+  const { hostServerCorePorts } = require('../src/native/binding').getNative();
   const { sessions } = activeTurnsHarness();
   sessions.set('active', { isStreaming: true });
-  let handle, rendered;
+  sessions.set('busy-stream', {});
+  sessions.set('string-stream', {});
+  sessions.set('idle', {});
+  const observability = {
+    eventLoopMetrics() { assert.equal(this, observability); return { lag: 2 }; },
+  };
+  const chatStream = {
+    status(id) {
+      assert.equal(this, chatStream);
+      if (id === 'busy-stream') return { busy: true };
+      if (id === 'string-stream') return { busy: 'running' };
+      return null;
+    },
+  };
+  let handle, rendered, orchestrationRuntime;
   mountServerCoreHostRoute({ post(route, callback) { assert.equal(route, HOST_PATH); handle = callback; } }, {
     metrics: { render(extra) { rendered = extra; return 'custom_total 3\n'; } },
-    eventLoopMetrics: () => ({ lag: 2 }), chatSessions: sessions, isStreamBusy: () => false,
+    ...hostServerCorePorts({ observability, chatStream }), chatSessions: sessions,
     wss: { clients: new Set([1, 2]) }, gitQueueDepth: () => 4, waitInjector: { stats: () => ({ waits: 3 }) },
-    getOrchestrationRuntime: () => ({ pendingCount: () => 2, store: { metrics: () => ({ running: 7 }) } }),
+    getOrchestrationRuntime: () => orchestrationRuntime,
     isReady: () => true, readinessDetails: () => { throw Error('unavailable'); }, uptime: () => 3.8,
     defaultRepoActor: { status: id => id === 'op' ? { id } : undefined }, isLocal: req => req.local,
   });
   const response = { code: 200, status(n) { this.code = n; return this; }, json(body) { return body; } };
   const invoke = (body, local = true) => handle({ body, local }, response);
   assert.deepEqual(invoke({ op: 'metrics' }), { ok: true, metrics: { custom_total: 3 } });
-  assert.deepEqual(rendered, { lag: 2, multicc_active_turns: 1, multicc_ws_clients: 2,
+  assert.equal(rendered.multicc_active_waits, 3);
+  assert.equal(rendered.running, undefined);
+  orchestrationRuntime = { pendingCount: () => 2, store: { metrics: () => ({ running: 7 }) } };
+  assert.deepEqual(invoke({ op: 'metrics' }), { ok: true, metrics: { custom_total: 3 } });
+  assert.deepEqual(rendered, { lag: 2, multicc_active_turns: 2, multicc_ws_clients: 2,
     multicc_git_queue_depth: 4, multicc_active_waits: 5, running: 7, multicc_ready: 1 });
   assert.deepEqual(invoke({ op: 'health' }), { ok: true, uptimeSeconds: 3, ready: true, checks: null });
   assert.deepEqual(invoke({ op: 'repoOperation', operationId: 'op' }), { ok: true, operation: { id: 'op' } });

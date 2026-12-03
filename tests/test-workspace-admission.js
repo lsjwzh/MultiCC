@@ -13,10 +13,18 @@ test('workspace host passes live stream and cwd state into admission', () => {
   const chatSessions = new Map([['s', state]]);
   let status;
   const calls = [];
+  const reply = { requestId: 'q' };
+  const pending = Promise.resolve(reply);
+  const input = {
+    pending(id) { assert.equal(this, input); return id === 's' ? reply : null; },
+    pendingAsync(id) { assert.equal(this, input); assert.equal(id, 's'); return pending; },
+  };
   const ports = hostWorkspaceStatePorts({
     chatSessions,
     chatStream: { status: () => status, parkWorkspace: (...args) => calls.push(args) },
     backgroundTasks: { hasProcessBackgroundTasks: id => id === 's' },
+    input,
+    logger: { warn: (...args) => calls.push(args) },
   });
   assert.equal(ports.streamBusy('s'), false);
   status = { busy: 'running' };
@@ -29,6 +37,11 @@ test('workspace host passes live stream and cwd state into admission', () => {
   const workspace = { id: 'w' };
   ports.parkPersistent('s', workspace);
   assert.deepEqual(calls, [['s', workspace]]);
+  assert.equal(ports.pendingInput('s'), reply);
+  assert.equal(ports.pendingInput('missing'), null);
+  assert.equal(ports.pendingInputAsync('s'), pending);
+  ports.log('workspace_busy', workspace);
+  assert.deepEqual(calls.at(-1), ['workspace_busy', workspace]);
   const budgets = hostWorkspaceBudgets({
     MULTICC_WORKSPACE_RUN_LIMIT: '0', MULTICC_WORKSPACE_RESIDENT_LIMIT: '', MULTICC_WORKSPACE_RESTORE_LIMIT: 'bad',
   });
