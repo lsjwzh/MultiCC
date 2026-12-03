@@ -54,13 +54,22 @@ test('invalid delivery kind is rejected before reaching session admission', () =
 
 test('transport rejection is contained and reported to the host logger', async () => {
   const logs = [];
-  const delivery = createSessionDelivery({
-    admit: async () => { throw new Error('scheduler offline'); },
-    log: message => logs.push(message),
-  });
+  const { hostSessionDeliveryPorts } = require('../src/native/binding').getNative();
+  let engine;
+  const delivery = createSessionDelivery(hostSessionDeliveryPorts({
+    getChatTurnEngine: () => engine,
+    console: { log: (...args) => logs.push(args) },
+  }));
+  engine = {
+    async admitChatWork() {
+      assert.equal(this, engine);
+      throw new Error('scheduler offline');
+    },
+  };
   const result = await delivery.deliverContinuation('session-1', 'payload');
   assert.deepEqual(result, { ok: false, code: 'delivery_failed' });
-  assert.match(logs[0], /scheduler offline/);
+  assert.equal(logs[0][0], '[multicc/delivery]');
+  assert.match(logs[0][1], /scheduler offline/);
 });
 
 test('scheduler rejection is returned and made observable', async () => {
