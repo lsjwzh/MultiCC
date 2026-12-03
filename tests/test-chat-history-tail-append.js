@@ -292,3 +292,24 @@ test('resendPendingWrite maps queue operationId to history op after non-writing 
     .split('\n').filter(Boolean).map(line => JSON.parse(line));
   assert.deepEqual(lines.map(m => m.id), ['u1', 'a1']);
 });
+
+test('超限尾部追加原子裁剪，缓存、账本和后续尾写使用同一批保留消息', async t => {
+  const budget = 32 * 1024;
+  const variable = 'MULTICC_CHAT_HISTORY_MAX_BYTES';
+  const old = process.env[variable];
+  process.env[variable] = String(budget);
+  t.after(() => old === undefined ? delete process.env[variable] : process.env[variable] = old);
+  const f = fixture(t);
+  for (let index = 0; index < 14; index++) {
+    assert.equal(await f.runtime.appendMessage('s1', {
+      id: `budget-${index}`, role: 'user', content: '中'.repeat(1000),
+    }), true);
+    assert.ok(fs.statSync(f.fileFor('s1')).size <= budget);
+  }
+  const disk = f.readLines('s1');
+  assert.ok(disk.length >= 4 && disk.length < 14);
+  assert.equal(disk.at(-1).id, 'budget-13');
+  assert.deepEqual(f.runtime.load('s1').map(row => row.id), disk.map(row => row.id));
+  assert.equal(f.counts.writeAsync, 1);
+  assert.equal(f.counts.appendAsync, 13);
+});

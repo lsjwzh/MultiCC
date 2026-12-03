@@ -10,7 +10,7 @@ pub(super) struct Record {
     nudge: bool,
 }
 
-fn metadata(text: &str) -> Result<Meta> {
+pub(super) fn metadata(text: &str) -> Result<Meta> {
     serde_json::from_str(text).or_else(|_| serde_json::from_value(parse(text)?).map_err(err))
 }
 
@@ -23,7 +23,7 @@ pub fn disk_legacy_id(session: &str, index: usize) -> String {
     format!("m_legacy_{:x}", digest.finalize())
 }
 
-fn is_nudge(text: &str) -> bool {
+pub(super) fn is_nudge(text: &str) -> bool {
     #[derive(Deserialize)]
     struct Content<'a> {
         #[serde(borrow)]
@@ -107,26 +107,24 @@ pub(super) fn records(
     session: &str,
     snapshots: bool,
 ) -> Result<Vec<Record>> {
+    let indexed = sources.indexed(path, snapshots)?;
     let mut raw = Vec::new();
-    sources.scan(path, |location, text| {
-        let meta = metadata(text)?;
+    let mut add = |location, meta: Meta, nudge, text: Option<&str>| -> Result<()> {
         let missing = !js::serde::truthy(&meta.id);
         let id = if missing {
             disk_legacy_id(session, raw.len())
         } else {
             js::js_to_string(&js::from_serde(&meta.id)).to_string_lossy()
         };
-        // Older task-context snapshots used a hash of the canonical message
-        // body. Recognize those stored references when suppressing a duplicate.
         let snapshot_alias = if snapshots && missing {
-            let mut full = js::json_parse(text).map_err(err)?;
+            let mut full =
+                js::json_parse(text.ok_or("missing legacy transcript text")?).map_err(err)?;
             reference::legacy_message_id(&mut full, session, raw.len());
             full.get("id")
                 .map(|id| js::js_to_string(id).to_string_lossy())
         } else {
             None
         };
-        let nudge = meta.role == "user" && is_nudge(text);
         raw.push(Record {
             location,
             snapshot_alias,
@@ -135,7 +133,18 @@ pub(super) fn records(
             nudge,
         });
         Ok(())
-    })?;
+    };
+    if let Some(indexed) = indexed {
+        for (location, row) in indexed {
+            add(location, row.meta, row.nudge, None)?;
+        }
+    } else {
+        sources.scan(path, |location, text| {
+            let meta = metadata(text)?;
+            let nudge = meta.role == "user" && is_nudge(text);
+            add(location, meta, nudge, Some(text))
+        })?;
+    }
     let mut rows = Vec::<Record>::with_capacity(raw.len());
     let mut last_final = None::<usize>;
     let mut board = None;
