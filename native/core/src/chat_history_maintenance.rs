@@ -27,6 +27,9 @@ pub const DEFAULT_AUX_KEEP: usize = 200;
 pub const DEFAULT_KEEP_RECENT_ROWS: usize = 200;
 pub const DEFAULT_MAX_SESSION_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_AUX_RUN_TTL: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// Per-row content cap for the aux ring. Aux is a UI journal; live rows can be
+/// ~18 KB each, so without a cap 200 rows alone exceed the 2 MB target.
+pub const AUX_CONTENT_MAX_BYTES: usize = 8 * 1024;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -237,6 +240,46 @@ fn tools_summary(tools: &JsValue) -> Option<JsValue> {
             })
             .collect(),
     ))
+}
+
+/// Aux rows are a UI journal, not replayable history. Keeping only the fields
+/// the aux panel renders keeps the 200-row ring near 1 MB even when individual
+/// prompts/answers are long.
+fn compact_aux_row(value: &JsValue) -> JsValue {
+    let mut entries = Vec::new();
+    for key in [
+        "id",
+        "role",
+        "content",
+        "ts",
+        "taskId",
+        "taskType",
+        "error",
+        "durationMs",
+        "cancelled",
+        "queueMs",
+        "startedAt",
+        "enqueuedAt",
+    ] {
+        if let Some(mut field) = take(value, key) {
+            if key == "content" {
+                if let JsValue::String(text) = &field {
+                    let raw = text.to_string_lossy();
+                    if raw.len() > AUX_CONTENT_MAX_BYTES {
+                        let mut end = AUX_CONTENT_MAX_BYTES;
+                        while end > 0 && !raw.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        let mut kept = raw[..end].to_string();
+                        kept.push('…');
+                        field = JsValue::String(JsString::from_rust_str(&kept));
+                    }
+                }
+            }
+            entries.push((JsString::from(key), field));
+        }
+    }
+    JsValue::Object(entries)
 }
 
 fn archived_tools(value: &JsValue) -> usize {
@@ -453,8 +496,9 @@ pub fn maintain_session(root: &Path, session: &str, opts: &Options) -> io::Resul
         first_ts = first_ts.or(ts);
         last_ts = ts.or(last_ts);
         let (line, logical) = if aux {
-            // The aux ring is a plain journal: keep the newest rows verbatim.
-            let mut line = json_stringify_or_undefined(&row).into_bytes();
+            // The aux ring is a UI journal: keep only the newest rows and the
+            // fields the aux panel renders.
+            let mut line = json_stringify_or_undefined(&compact_aux_row(&row)).into_bytes();
             line.push(b'\n');
             let size = line.len() as u64;
             (line, size)
@@ -526,6 +570,7 @@ pub fn enforce_aux_ring(root: &Path, keep: usize) -> io::Result<bool> {
     let mut lines: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
     let mut line = Vec::new();
     let mut trimmed = false;
+    let mut changed = false;
     loop {
         line.clear();
         let count = reader.read_until(b'\n', &mut line)?;
@@ -541,13 +586,19 @@ pub fn enforce_aux_ring(root: &Path, keep: usize) -> io::Result<bool> {
         if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
-        lines.push_back(line.clone());
+        let compacted = match json_parse(&String::from_utf8_lossy(&line)) {
+            Ok(value) => json_stringify_or_undefined(&compact_aux_row(&value)).into_bytes(),
+            Err(_) => line.clone(),
+        };
+        let same = compacted == line;
+        changed |= !same;
+        lines.push_back(compacted);
         if lines.len() > keep.max(1) {
             lines.pop_front();
             trimmed = true;
         }
     }
-    if !trimmed {
+    if !trimmed && !changed {
         return Ok(false);
     }
     let mut bytes = Vec::new();
