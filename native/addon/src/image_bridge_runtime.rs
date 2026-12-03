@@ -6,6 +6,28 @@ use crate::{
 };
 use napi_derive::napi;
 
+#[napi]
+pub fn official_image_bridge_runtime_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let host = L::new(&env, ports);
+    Ok(fields(
+        host,
+        &[(
+            "createOfficialImageBridgeRuntime",
+            function(
+                host,
+                "createOfficialImageBridgeRuntime",
+                1,
+                1,
+                |host, args| {
+                    let options = bridge_ports(args[0], host)?;
+                    host.get(c"createBridge")?.call_plain(&[options])
+                },
+            )?,
+        )],
+    )?
+    .raw())
+}
+
 fn default_file(p: L<'_>) -> Result<L<'_>> {
     call(
         p.get(c"path")?,
@@ -24,8 +46,11 @@ pub fn official_image_bridge_ports(
     opts: Unknown<'_>,
     host: Unknown<'_>,
 ) -> Result<sys::napi_value> {
-    let opts = default_object(L::new(&env, opts))?;
-    let host = L::new(&env, host);
+    Ok(bridge_ports(L::new(&env, opts), L::new(&env, host))?.raw())
+}
+
+fn bridge_ports<'a>(opts: L<'a>, host: L<'a>) -> Result<L<'a>> {
+    let opts = default_object(opts)?;
     let p = fields(
         host,
         &[
@@ -66,7 +91,7 @@ pub fn official_image_bridge_ports(
         })?;
         Ok(files)
     })?;
-    Ok(fields(
+    fields(
         opts,
         &[
             ("artifactsDir", opts.get(c"paths")?.get(c"artifactsDir")?),
@@ -82,6 +107,5 @@ pub fn official_image_bridge_ports(
             ("registerArtifact", opts.get(c"registerArtifact")?),
             ("codexCommand", opts.get(c"codexCommand")?),
         ],
-    )?
-    .raw())
+    )
 }

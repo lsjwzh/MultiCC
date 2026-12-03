@@ -316,8 +316,33 @@ pub(super) fn by_id<'a>(p: L<'a>, id: L<'a>) -> Result<L<'a>> {
     }
 }
 #[napi]
-pub fn docs_registry_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
-    let p = L::new(&env, ports);
+pub fn docs_registry_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let host = L::new(&env, ports);
+    let binding = host.get(c"binding")?;
+    let paths = call(
+        binding.get(c"appPaths")?,
+        c"createPaths",
+        &[fields(
+            host,
+            &[(
+                "dataDir",
+                host.get(c"process")?
+                    .get(c"env")?
+                    .get(c"MULTICC_DATA_DIR")?,
+            )],
+        )?],
+    )?;
+    let p = fields(
+        host,
+        &[
+            ("STORE", paths.get(c"docsRegistryFile")?),
+            ("binding", binding),
+            (
+                "reportFailure",
+                binding.get(c"stateStore")?.get(c"reportFailure")?,
+            ),
+        ],
+    )?;
     let kinds = p.global()?.get(c"Set")?.construct(&[
         p.from_value(&V::Array(["page", "file", "service"].map(V::from).to_vec()))?
     ])?;
