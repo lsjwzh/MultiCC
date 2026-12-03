@@ -67,15 +67,12 @@ function getPushNotificationCopy() { return notificationWords ??= getNative().pu
 
 let quotaBarView;
 function getQuotaBarView() { return quotaBarView ||= getNative().quotaBarViewApi(); }
-// Use the JS arithmetic operator for timestamps supplied by host extensions.
+// V8 preserves arithmetic coercion for timestamps supplied by host extensions.
 const elapsedTime = (now, since) => now - since;
-function providerLimitSnapshot(entry, now = Date.now()) {
-  const { STALE_MS_DEFAULT } = module.exports.providerLimitCache;
-  return getNative().providerLimitSnapshot(entry, now, STALE_MS_DEFAULT, elapsedTime);
-}
-function connectProviderLimitSync(options) {
-  return getNative().subscribeProviderLimits(options, module.exports.providerLimitCache.STALE_MS_DEFAULT, elapsedTime);
-}
+let providerLimitSync;
+const getProviderLimitSync = () => providerLimitSync ??= getNative().providerLimitSyncApi(elapsedTime);
+const providerLimitSnapshot = (entry, now = undefined) => getProviderLimitSync().providerLimitSnapshot(entry, now);
+const connectProviderLimitSync = options => getProviderLimitSync().connectProviderLimitSync(options);
 
 let eventPolicy;
 function getEventPolicy() { return eventPolicy ??= getNative().eventPolicyApi(require('node:os')); }
@@ -1360,7 +1357,7 @@ exposeHostApi('providerQuota', () => ({
     history: module.exports.quotaHistory.createProviderQuotaHistory,
     limitCache: module.exports.providerLimitCache.createNativeProviderLimitCache,
     recorder: module.exports.limitRecorder.createLimitRecorder,
-    connect: module.exports.connectProviderLimitSync, barCache: module.exports.quotaBarCache.createQuotaBarCache,
+    connect: getProviderLimitSync().connectProviderLimitSync, barCache: module.exports.quotaBarCache.createQuotaBarCache,
     guard: module.exports.quotaGuard.createQuotaGuard,
     subscriptions: opts => module.exports.accountSubscriptionCache.configure(opts),
     virtualProvider: opts => module.exports.virtualProvider.configure(opts),

@@ -65,6 +65,24 @@ pub fn host_attribution_broadcaster(env: Env, broadcast: Unknown<'_>) -> Result<
 }
 
 #[napi]
+pub fn host_task_shell_notifications(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(crate::host_api::methods(
+        p,
+        &[
+            ("onStateTargetChanged", 1, |p, a| {
+                call(p.get(c"workspace")?, c"publishSessionView", a)
+            }),
+            ("onSeparationChanged", 1, |p, a| {
+                let event = fields(p, &[("type", text(p, "task_separation_updated")?)])?;
+                p.get(c"broadcast")?.call_plain(&[a[0], event])
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
 pub fn host_commandcode_login_status(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     Ok(function(p, "getStatus", 0, 0, |p, _| {

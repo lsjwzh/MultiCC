@@ -117,6 +117,44 @@ fn module<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     .freeze()
 }
 
+fn host_module<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
+    let host = a[0];
+    let directories = methods(
+        host.get(c"directories")?,
+        &[
+            ("get", 1, |table, a| call(table, c"get", a)),
+            ("list", 0, |table, _| list(call(table, c"values", &[])?)),
+        ],
+    )?;
+    let runtime = methods(
+        host,
+        &[
+            ("getChatSession", 1, |host, a| {
+                call(host.get(c"chatSessions")?, c"get", a)
+            }),
+            ("runTurn", 3, |host, a| {
+                let engine = host.get(c"getChatTurnEngine")?.call_plain(&[])?;
+                call(engine, c"admitChatWork", a)
+            }),
+        ],
+    )?;
+    let log = function(host.get(c"logger")?, "log", 1, 1, |logger, a| {
+        call(logger, c"log", a)
+    })?;
+    let opts = fields(
+        p,
+        &[
+            ("directories", directories),
+            ("sessions", host.get(c"records")?),
+            ("runtime", runtime),
+            ("files", host.get(c"files")?),
+            ("memoRoot", host.get(c"memoRoot")?),
+            ("log", log),
+        ],
+    )?;
+    module(p, &mut [opts])
+}
+
 #[napi]
 pub fn memo_runtime_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
@@ -125,6 +163,7 @@ pub fn memo_runtime_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value>
         p,
         &[
             ("createMemoModule", 0, 1, module),
+            ("createHostMemoModule", 1, 1, host_module),
             ("createMemoController", 0, 1, |p, a| {
                 controller(p, default_object(a[0])?)
             }),
