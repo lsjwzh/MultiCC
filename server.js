@@ -1578,7 +1578,7 @@ chatHistoryRuntime = createChatHistoryRuntime({
 });
 chatHistoryService = chatHistoryRuntime.service;
 createReleaseHistoryHost({ chatHistory: chatHistoryRuntime, apkDistribution, iosOta }).mountRoute(app);
-createAuxRunRoutes({ records: persistedSessions, getLog: () => auxRunLog }).mountRoutes(orchestrationHost.app);
+createAuxRunRoutes({ records: persistedSessions, log: auxRunLog }).mountRoutes(orchestrationHost.app);
 mountTurnLedgerHostRoute(app, turnLedgerRuntime); const { doctor, envDoctor } = require('./src/native/binding').doctorService.createDoctorHost({ persistedSessions, loadChatHistory, cwdForSession, auxQueue, getAuxConfig, rootDir: __dirname, dataDir: MULTICC_PATHS.root });
 // 宿主与系统操作 40 条公开路由已由 Rust 前门独占（native/gateway/src/app/host_ops_routes.rs）；
 // 这里只把 Node 独有的进程/主机副作用暴露成回环宿主端口。
@@ -1605,12 +1605,9 @@ const {
   timelineField: turnProgress.timeline.field,
   persistUsage: accumulateTokenUsage,
   afterUsageCommit: getNative().hostUsageCommitBroadcaster({ providerStats: broadcastProviderTokenStats, roleStats: broadcastRoleTokenStats }),
-  getSessionState: (sessionId) => chatSessions.get(sessionId), roleUsageSnapshot: id => roleTokenTracker.snapshot(id),
+  getSessionState: getChatState,
+  ...getNative().hostChatPostTurnPorts({ bus, roles: roleTokenTracker, logger }),
   consumeHandoff: consumePendingCliHandoff,
-  emitTurnComplete: (sessionId, state, completion) => bus.emit('chat:turn-complete', sessionId, state, completion),
-  emitDispatchComplete: (operationId, sessionId, text) => bus.emit('chat:dispatch-complete', operationId, sessionId, text),
-  emitGatewayComplete: (...args) => bus.emit('chat:gateway-turn-complete', ...args),   // text, sessionId, turnId, requestId
-  logSuppressed: (detail) => logger.info('chat_post_turn_suppressed', detail),
 });
 // Codex usage is cumulative upstream; this host converts it before any consumer sees it.
 const codexUsageHost = createCodexUsageHost({
@@ -1631,8 +1628,7 @@ const codexUsageHost = createCodexUsageHost({
 const chatErrors = nativeBinding.chatErrorPersistence.createErrorPersister({ appendChatMessage }); // errors reach history, not only the live line
 const subscribeDispatchProgress = createDispatchProgressSubscription({
   bus,
-  cliOf: id => persistedSessions.get(id)?.cli || '',
-  activeTurnOf: id => chatSessions.get(id)?._activeTurn,
+  ...getNative().hostDispatchProgressPorts({ getRecord, getChatState }),
   streamReplayOf: chatReplay.events,
 });
 
@@ -1682,50 +1678,46 @@ const taskStates = createTaskStateStore({
 });
 function getTaskState(persisted) { return taskStates.getTaskState(persisted); }
 function setTaskState(sessionId, patch, opts) { return taskStates.setTaskState(sessionId, patch, opts); } function pendingUserInput(id) { return userInputSignalHost.pending(id); }
-const productionQuestion = createProductionQuestionHost(
-  { getStore: () => orchestrationRuntime?.store, getSession: id => chatSessions.get(id), getRecord: id => persistedSessions.get(id), getState: id => getTaskState(persistedSessions.get(id)),
-    setState: setTaskState, log: message => console.log(message),
-    onResolved: getNative().hostUserInputResolved(chatBroadcast) });
+const questionPorts = getNative().hostProductionQuestionPorts({
+  getRuntime: () => orchestrationRuntime, getRecord, getTaskState, console,
+});
+const productionQuestion = createProductionQuestionHost({
+  ...questionPorts, getSession: getChatState, getRecord, setState: setTaskState,
+  onResolved: getNative().hostUserInputResolved(chatBroadcast),
+});
 const userInputSignalHost = productionQuestion.host;
 
 // ── Unattended mode supervisor (docs/unattended-mode.md; decisions in Rust) ──
 const unattendedHost = createUnattendedRuntime({ persistedSessions, saveSessions: savePersistedSessionsBestEffort,
   loadHistory: loadChatHistory, setTaskState, userInputSignalHost, getAuxQueue: () => auxQueue, taskContextHost,
-  waitInjector, deliverInjection: (id, text, options) => sessionDelivery.deliverSystem(id, text, { ...options, unattendedSystem: true }),
+  waitInjector, deliverInjection: getNative().hostUnattendedDelivery(sessionDelivery),
   ...getNative().hostUnattendedQueuePorts({
     records: persistedSessions, getSchedulerRuntime: () => orchestrationRuntime,
     getWorkHost: () => sessionWorkHost, getTurn: () => chatTurnEngine,
   }),
   triggerPush, chatBroadcast, logger, appendMessage: appendChatMessage,
-  getTaskState: id => getTaskState(persistedSessions.get(id)), listSessionIds: () => [...persistedSessions.keys()] });
+  getTaskState: questionPorts.getState, listSessionIds: () => [...persistedSessions.keys()] });
 sessionWorkHost = createProductionWorkHost({ replay: chatReplay,
   runtime: () => orchestrationRuntime,
-  getRecord: id => persistedSessions.get(id),
-  getChatSession: id => chatSessions.get(id),
+  getRecord, getChatSession: getChatState,
   getTaskState,
-  getTurnLiveness: id => livenessRuntime.ownership(id),
   broadcast: chatBroadcast,
   setTaskState,
-  onTaskBoardQueueEvent: event => taskBoardRuntime.onQueueEvent(event),
-  onWorkspaceQueueStatus: (id, status) => workspaceRuntime.setQueueStatus(id, status),
   // Cancellation submits a structured result to classify instead of writing
   // state; classify is the only writer of session/task business state.
   dispatchStateAction,
-  reconcileTaskProjection: (taskId, options) => taskBoardRuntime.reconcileRunState(taskId, options),
   classifyDisplay,
   cancelClassify,
-  // Stopping the runner also stops the judgement queued for it: drop this
-  // session's queued + in-flight classify jobs so a cancelled turn is not still
-  // paying for an Aux verdict that will be discarded on arrival.
-  cancelSessionClassifyJobs: sessionId => auxQueue.cancelClassifyFor(sessionId),
   chatStream,
   assignKillReason,
   finishProviderAttempt: (attempt, facts) => providerAttemptRuntime.finishAttempt(attempt, facts),
   releaseProviderProducers: (sessionId, reason) => providerAttemptRuntime.forceReleaseProducers(sessionId, reason),
-  stopBackgroundForInsert: sessionId => backgroundTaskRuntime.stopForInsert(sessionId), appendMessage: appendChatMessage,
+  appendMessage: appendChatMessage,
   ...getNative().hostSessionWorkCallbacks({
     getAdmission: () => workspaceAdmission, getHibernation: () => sessionHibernationRuntime,
     preparation: chatTurnPreparationRuntime, logger,
+    liveness: livenessRuntime, taskBoard: taskBoardRuntime, workspace: workspaceRuntime,
+    auxQueue, getBackgroundTasks: () => backgroundTaskRuntime,
   }),
   log: logger,
 }, userInputSignalHost);

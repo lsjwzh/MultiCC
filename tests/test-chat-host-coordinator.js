@@ -5,6 +5,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const { EventEmitter } = require('node:events');
+const { getNative } = require('../src/native/binding');
 const {
   normalizeTurnRequest,
   createTurnLifecycle,
@@ -504,19 +506,20 @@ test('runner replacement preserves old dispatch and gateway notifications withou
         _resultSaved: 'replacement', _continuationLineage: { turnId: 'next' } };
       const effects = [];
       const switchRunner = () => { if (replaceState) live = replacement; else Object.assign(state, replacement); };
+      const bus = new EventEmitter();
+      bus.on('chat:turn-complete', (id, chat, completion) => {
+        effects.push(['turn-complete', id, chat, completion.turnId]);
+        if (switchAt === 'turn-complete') switchRunner();
+      });
+      bus.on('chat:dispatch-complete', (...args) => effects.push(['dispatch', ...args]));
+      bus.on('chat:gateway-turn-complete', (...args) => effects.push(['gateway', ...args]));
       const runtime = createChatHostRuntime({
         appendMessage: () => true,
         persistUsage: () => true,
         afterUsageCommit() {},
         getSessionState: () => live,
         consumeHandoff() { effects.push(['handoff']); if (switchAt === 'handoff') switchRunner(); },
-        emitTurnComplete(id, chat, completion) {
-          effects.push(['turn-complete', id, chat, completion.turnId]);
-          if (switchAt === 'turn-complete') switchRunner();
-        },
-        emitDispatchComplete: (...args) => effects.push(['dispatch', ...args]),
-        emitGatewayComplete: (...args) => effects.push(['gateway', ...args]),
-        logSuppressed() {},
+        ...getNative().hostChatPostTurnPorts({ bus, roles: { snapshot() {} }, logger: { info() {} } }),
       });
       assert.equal((await runtime.persistFinalAssistantResult('session-1', state, owned.turn, owned.runner,
         { role: 'assistant', content: 'done' }, { resultEvent: true })), true);
@@ -835,12 +838,10 @@ test('host runtime persists the turn role split only when sub-agent usage exists
       persistUsage: () => true,
       afterUsageCommit() {},
       getSessionState: () => state,
-      roleUsageSnapshot: id => snapshots.get(id),
+      ...getNative().hostChatPostTurnPorts({
+        roles: { snapshot: id => snapshots.get(id) }, bus: new EventEmitter(), logger: { info() {} },
+      }),
       consumeHandoff() {},
-      emitTurnComplete() {},
-      emitDispatchComplete() {},
-      emitGatewayComplete() {},
-      logSuppressed() {},
     });
     await runtime.persistFinalAssistantResult(sessionId, state, owned.turn, owned.runner,
       { role: 'assistant', content: 'done' }, { resultEvent: true });

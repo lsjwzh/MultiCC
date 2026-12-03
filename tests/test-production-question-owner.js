@@ -37,10 +37,18 @@ function fixture(t, pending) {
   const record = { id: 's', taskState: { classifyState: 'W', pendingUserInput: pending } };
   const session = { _activeTurn: { turnId: 'turn' }, isStreaming: true, _currentTaskId: 'task' };
   const events = [];
-  const getState = () => record.taskState;
+  let owner;
+  const questionPorts = getNative().hostProductionQuestionPorts({
+    getRuntime: () => owner,
+    getRecord: () => record,
+    getTaskState: persisted => persisted.taskState,
+    console: { log() {} },
+  });
+  assert.equal(questionPorts.getStore(), undefined);
+  owner = runtime;
   const setState = (_id, patch) => { record.taskState = { ...record.taskState, ...patch }; };
-  input = createProductionQuestionHost({ getStore: () => store,
-    getSession: () => session, getRecord: () => record, getState, setState, now: () => 123,
+  input = createProductionQuestionHost({ ...questionPorts,
+    getSession: () => session, getRecord: () => record, setState, now: () => 123,
     onResolved: (id, requestId) => events.push({ id, requestId }) }).host;
   const noop = () => {};
   work = createProductionWorkHost({ runtime: () => runtime, getRecord: () => record,

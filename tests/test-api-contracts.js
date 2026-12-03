@@ -378,7 +378,7 @@ test('orchestration and unattended routes: host port mounted once without public
   assert.equal(count(source, 'createOrchestrationHost({ express })'), 1);
   assert.equal(count(source, 'orchestrationHost.mountRoute(app)'), 1);
   assert.ok(source.includes('mountAuxGoalRoutes(orchestrationHost.app,'));
-  assert.ok(source.includes('createAuxRunRoutes({ records: persistedSessions, getLog: () => auxRunLog }).mountRoutes(orchestrationHost.app)'));
+  assert.ok(source.includes('createAuxRunRoutes({ records: persistedSessions, log: auxRunLog }).mountRoutes(orchestrationHost.app)'));
   assert.ok(source.includes('orchestrationRoutes.mountHostRoutes(orchestrationHost.app)'));
   assert.equal(/mountAuxGoalRoutes\(app\b/.test(source), false);
   assert.equal(/createAuxRunRoutes\([^)]*\)\.mountRoutes\(app\)/.test(source), false);
