@@ -13,6 +13,7 @@
 
 use crate::chat_history_file::scan_jsonl_projected_offsets;
 use crate::js::{json_project_object, JsValue};
+use crate::message_page::IndexedMeta;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ pub struct RowMeta {
     pub bytes: u64,
     pub ts: Option<f64>,
     pub role: Option<String>,
+    page: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +68,7 @@ fn configure(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
+         PRAGMA foreign_keys=ON;
          CREATE TABLE IF NOT EXISTS entries(
             session_id TEXT NOT NULL,
             seq INTEGER NOT NULL,
@@ -81,7 +84,20 @@ fn configure(db: &Connection) -> Result<(), String> {
             file_bytes INTEGER NOT NULL,
             file_mtime INTEGER NOT NULL,
             rows INTEGER NOT NULL
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS page_state(
+            session_id TEXT PRIMARY KEY REFERENCES sessions(session_id)
+                ON DELETE CASCADE ON UPDATE CASCADE,
+            revision TEXT NOT NULL
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS page_entries(
+            session_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            metadata TEXT NOT NULL,
+            PRIMARY KEY(session_id, seq),
+            FOREIGN KEY(session_id, seq) REFERENCES entries(session_id, seq)
+                ON DELETE CASCADE ON UPDATE CASCADE
+         ) WITHOUT ROWID;",
     )
     .map_err(|error| error.to_string())
 }
@@ -139,22 +155,46 @@ fn insert_rows(
     let mut stmt = db.prepare_cached(
         "INSERT OR REPLACE INTO entries(session_id,seq,off,len,bytes,ts,role) VALUES(?,?,?,?,?,?,?)",
     )?;
+    let mut page =
+        db.prepare_cached("INSERT INTO page_entries(session_id,seq,metadata) VALUES(?,?,?)")?;
     for (index, row) in rows.iter().enumerate() {
+        let seq = (start_seq + index as u64) as i64;
         stmt.execute(params![
             session,
-            (start_seq + index as u64) as i64,
+            seq,
             row.off as i64,
             row.len as i64,
             row.bytes as i64,
             row.ts,
             row.role.as_deref(),
         ])?;
+        if let Some(metadata) = &row.page {
+            page.execute(params![session, seq, metadata])?;
+        }
+    }
+    Ok(())
+}
+
+fn record_revision(
+    db: &Connection,
+    file: &Path,
+    session: &str,
+    expected: (u64, i64),
+) -> rusqlite::Result<()> {
+    if let Ok(metadata) = std::fs::metadata(file) {
+        if stamp(&metadata) == expected {
+            db.execute(
+                "INSERT OR REPLACE INTO page_state(session_id,revision) VALUES(?,?)",
+                params![session, identity(&metadata)],
+            )?;
+        }
     }
     Ok(())
 }
 
 fn write_session(
     db: &Connection,
+    file: &Path,
     session: &str,
     file_bytes: u64,
     mtime: i64,
@@ -171,6 +211,7 @@ fn write_session(
         params![session, file_bytes as i64, mtime, rows.len() as i64],
     )
     .map_err(|error| error.to_string())?;
+    record_revision(&tx, file, session, (file_bytes, mtime)).map_err(|error| error.to_string())?;
     tx.commit().map_err(|error| error.to_string())
 }
 
@@ -183,16 +224,24 @@ pub fn replace_session(
     rows: &[RowMeta],
 ) -> Result<(), String> {
     let db = open(root)?;
-    write_session(&db, session, file_bytes, mtime, rows)
+    write_session(
+        &db,
+        &crate::chat_history_file::transcript_path(root, session),
+        session,
+        file_bytes,
+        mtime,
+        rows,
+    )
 }
 
 /// Appends a tail after `keep_from`, dropping the rows it replaced. When the
 /// stored base no longer matches `expected_base` the session is rebuilt from
 /// the file instead of trusting a stale ledger.
+#[allow(clippy::too_many_arguments)]
 pub fn append_session(
     root: &Path,
     session: &str,
-    expected_base: u64,
+    base: &Metadata,
     keep_from: u64,
     file_bytes: u64,
     mtime: i64,
@@ -200,20 +249,13 @@ pub fn append_session(
     file: &Path,
 ) -> Result<(), String> {
     let db = open(root)?;
-    let stored: Option<i64> = db
-        .query_row(
-            "SELECT file_bytes FROM sessions WHERE session_id=?1",
-            [session],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    if stored != Some(expected_base as i64) {
-        return rebuild_with(&db, session, file);
-    }
     let tx = db
         .unchecked_transaction()
         .map_err(|error| error.to_string())?;
+    if fresh_count(&tx, session, base).is_none() {
+        drop(tx);
+        return rebuild_with(&db, session, file);
+    }
     tx.execute(
         "DELETE FROM entries WHERE session_id=?1 AND off>=?2",
         params![session, keep_from as i64],
@@ -237,6 +279,7 @@ pub fn append_session(
         ],
     )
     .map_err(|error| error.to_string())?;
+    record_revision(&tx, file, session, (file_bytes, mtime)).map_err(|error| error.to_string())?;
     tx.commit().map_err(|error| error.to_string())
 }
 
@@ -318,6 +361,125 @@ pub fn window_if_fresh(
     Some(picked)
 }
 
+fn identity(metadata: &Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{:?}", metadata.created().ok())
+    }
+}
+
+fn fresh_count(db: &Connection, session: &str, revision: &Metadata) -> Option<u32> {
+    let (bytes, mtime) = stamp(revision);
+    db.query_row(
+        "SELECT rows FROM sessions JOIN page_state USING(session_id)
+         WHERE session_id=?1 AND file_bytes=?2 AND file_mtime=?3 AND revision=?4",
+        params![session, bytes, mtime, identity(revision)],
+        |row| row.get(0),
+    )
+    .optional()
+    .ok()?
+}
+
+pub(crate) fn page_if_fresh(
+    root: &Path,
+    session: &str,
+    revision: &Metadata,
+) -> Option<Vec<(u64, usize, IndexedMeta)>> {
+    let db = open_existing(root)?;
+    let tx = db.unchecked_transaction().ok()?;
+    let count = fresh_count(&tx, session, revision)?;
+    let bytes = revision.len();
+    let mut statement = tx.prepare(
+        "SELECT e.seq,e.off,e.len,p.metadata FROM entries e JOIN page_entries p USING(session_id,seq)
+         WHERE e.session_id=?1 ORDER BY e.seq",
+    ).ok()?;
+    let mut query = statement.query([session]).ok()?;
+    let mut result = Vec::new();
+    let mut offset = 0_u64;
+    while let Some(row) = query.next().ok()? {
+        let (seq, off, len, text) = (
+            row.get::<_, u32>(0).ok()?,
+            row.get::<_, u64>(1).ok()?,
+            row.get::<_, usize>(2).ok()?,
+            row.get::<_, String>(3).ok()?,
+        );
+        if seq as usize != result.len() || off != offset || len == 0 {
+            return None;
+        }
+        offset = off.checked_add(len as u64)?;
+        result.push((off, len - 1, serde_json::from_str(&text).ok()?));
+    }
+    (result.len() == count as usize && offset == bytes).then_some(result)
+}
+
+/// `(end, [(offset, length)], tail_offsets)` for a fresh range read.
+pub type PhysicalRange = (u32, Vec<(u64, u64)>, Vec<u64>);
+
+/// For current JSONL files, return only the requested positions and the tail
+/// ledger. The JOIN restricts the shortcut to ranges from validated encoding.
+#[allow(clippy::too_many_arguments)]
+pub fn physical_range_if_fresh(
+    root: &Path,
+    session: &str,
+    revision: &Metadata,
+    start: u32,
+    end: u32,
+) -> Option<PhysicalRange> {
+    let db = open_existing(root)?;
+    let tx = db.unchecked_transaction().ok()?;
+    let count = fresh_count(&tx, session, revision)?;
+    let bytes = revision.len();
+    if end > count || start > end || count == 0 {
+        return None;
+    }
+    let mut statement = tx
+        .prepare(
+            "SELECT e.off, e.len FROM entries e JOIN page_entries p USING(session_id,seq)
+         WHERE e.session_id=?1 AND e.seq>=?2 AND e.seq<?3 ORDER BY e.seq",
+        )
+        .ok()?;
+    let mut positions = |start, end| -> Option<Vec<(u64, u64)>> {
+        let mut rows = statement.query(params![session, start, end]).ok()?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next().ok()? {
+            let off = row.get::<_, u64>(0).ok()?;
+            let end = off.checked_add(row.get(1).ok()?)?;
+            if off >= end
+                || end > bytes
+                || result.last().is_some_and(|(_, prev_end)| *prev_end != off)
+            {
+                return None;
+            }
+            result.push((off, end));
+        }
+        (result.len() as u32 == end - start).then_some(result)
+    };
+    let tail = positions(count.saturating_sub(64), count)?;
+    if tail.last()?.1 != bytes {
+        return None;
+    }
+    Some((
+        count,
+        positions(start, end)?,
+        tail.into_iter().map(|(_, end)| end).collect(),
+    ))
+}
+
+pub fn same_revision(before: &Metadata, after: &Metadata) -> bool {
+    stamp(before) == stamp(after) && identity(before) == identity(after)
+}
+
 /// Rebuilds one session by scanning the transcript once. Legacy JSON arrays are
 /// left unindexed (readers keep their existing array path).
 pub fn rebuild(root: &Path, session: &str, file: &Path) -> Result<(), String> {
@@ -351,10 +513,11 @@ fn rebuild_with(db: &Connection, session: &str, file: &Path) -> Result<(), Strin
                 bytes: record.end - record.start,
                 ts,
                 role,
+                page: None,
             }
         })
         .collect();
-    write_session(db, session, file_bytes, mtime, &rows)
+    write_session(db, file, session, file_bytes, mtime, &rows)
 }
 
 pub fn remove_session(root: &Path, session: &str) {
@@ -421,13 +584,25 @@ pub fn rows_from_encoded(bytes: &[u8], ends: &[u64], base_off: u64) -> Vec<RowMe
         } else {
             &text
         };
-        let (ts, role) = meta_from_line(text);
+        let page = if bytes.get(end.wrapping_sub(1)) == Some(&b'\n') && text.starts_with('{') {
+            IndexedMeta::encode(text)
+        } else {
+            None
+        };
+        let (ts, role, page) = match page {
+            Some((ts, role, page)) => (ts, role, Some(page)),
+            None => {
+                let (ts, role) = meta_from_line(text);
+                (ts, role, None)
+            }
+        };
         rows.push(RowMeta {
             off: base_off + start as u64,
             len: (end - start) as u64,
             bytes: (end - start) as u64,
             ts,
             role,
+            page,
         });
         start = end;
     }
@@ -450,6 +625,7 @@ pub fn rows_from_ends(ends: &[u64], base_off: u64) -> Vec<RowMeta> {
             bytes: *end - previous,
             ts: None,
             role: None,
+            page: None,
         });
         previous = *end;
     }
@@ -568,6 +744,7 @@ mod tests {
         .unwrap();
 
         // Replace the last row: keep the first two lines.
+        let base = fs::metadata(&file).unwrap();
         let keep = ends[1];
         let mut next = bytes[..keep as usize].to_vec();
         let tail = "{\"role\":\"assistant\",\"content\":\"新\",\"ts\":1700000003000}\n";
@@ -575,14 +752,14 @@ mod tests {
         fs::write(&file, &next).unwrap();
         let (file_bytes, mtime) = path_stamp(&file).unwrap();
         let rows = rows_from_encoded(tail.as_bytes(), &[tail.len() as u64], keep);
-        append_session(&root, "s", keep, keep, file_bytes, mtime, &rows, &file).unwrap();
+        append_session(&root, "s", &base, keep, file_bytes, mtime, &rows, &file).unwrap();
         let sizes = sizes_if_fresh(&root, "s", file_bytes, mtime).unwrap();
         assert_eq!(sizes.len(), 3);
         assert_eq!(sizes[2], tail.len() as u64);
 
         // A stale expected base forces a rebuild from disk rather than a guess.
         let (fresh_bytes, fresh_mtime) = path_stamp(&file).unwrap();
-        append_session(&root, "s", 7, 0, fresh_bytes, fresh_mtime, &[], &file).unwrap();
+        append_session(&root, "s", &base, 0, fresh_bytes, fresh_mtime, &[], &file).unwrap();
         assert_eq!(
             sizes_if_fresh(&root, "s", fresh_bytes, fresh_mtime)
                 .unwrap()

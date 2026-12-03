@@ -1,5 +1,6 @@
 use super::*;
 use crate::chat_history_file::{self as history, LegacyError, Row};
+use crate::chat_history_index_db as index_db;
 use rusqlite::{Connection, OpenFlags};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -18,13 +19,51 @@ pub(super) enum Location {
 
 #[derive(Default)]
 pub(super) struct Sources {
-    files: Vec<(File, std::fs::Metadata)>,
+    files: Vec<(File, std::fs::Metadata, PathBuf)>,
     snapshots: Option<Connection>,
     /// Transcript root, used to inflate `$blob` sidecars on full reads.
     blob_root: Option<PathBuf>,
 }
 
 impl Sources {
+    pub fn indexed(
+        &mut self,
+        path: &Path,
+        snapshots: bool,
+    ) -> Result<Option<Vec<(Location, IndexedMeta)>>> {
+        let Some(root) = path.parent() else {
+            return Ok(None);
+        };
+        let Some(session) = path.file_stem().and_then(|name| name.to_str()) else {
+            return Ok(None);
+        };
+        let Ok(file) = File::open(path) else {
+            return Ok(None);
+        };
+        let revision = file.metadata().map_err(err)?;
+        let Some(rows) = index_db::page_if_fresh(root, session, &revision) else {
+            return Ok(None);
+        };
+        let slot = self.files.len();
+        let mut indexed = Vec::new();
+        for (off, len, meta) in rows {
+            if snapshots && !js::serde::truthy(&meta.meta.id) {
+                return Ok(None);
+            }
+            indexed.push((
+                Location::Transcript {
+                    file: slot,
+                    offset: off,
+                    len,
+                },
+                meta,
+            ));
+        }
+        self.files.push((file, revision, path.to_path_buf()));
+        self.blob_root.get_or_insert_with(|| root.to_path_buf());
+        Ok(Some(indexed))
+    }
+
     /// Keep the same descriptor for indexing and body reads across atomic replacements.
     pub fn scan(
         &mut self,
@@ -84,15 +123,17 @@ impl Sources {
             )
             .map_err(|e| format!("transcript: {e:?}"))?;
         }
-        self.files.push((file, revision));
+        self.files.push((file, revision, path.to_path_buf()));
         Ok(())
     }
 
     pub fn unchanged(&self) -> Result<bool> {
-        for (file, before) in &self.files {
+        for (file, before, path) in &self.files {
             let after = file.metadata().map_err(err)?;
-            if before.len() != after.len()
-                || before.modified().map_err(err)? != after.modified().map_err(err)?
+            if !index_db::same_revision(before, &after)
+                || !std::fs::metadata(path)
+                    .ok()
+                    .is_some_and(|current| index_db::same_revision(before, &current))
             {
                 return Ok(false);
             }

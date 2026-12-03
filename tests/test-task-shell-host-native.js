@@ -130,7 +130,10 @@ async function capture(work) {
 test('native shell owner matches frozen host admission, identities, promises and mount order', async () => {
   async function run(native) {
     const w = world(native), h = w.host;
-    if (native) assert.equal(h.taskEmployeeId('tsk_a'), null);
+    if (native) {
+      assert.equal(h.taskEmployeeId('tsk_a'), null);
+      assert.equal(typeof h.updateReceiptText, 'function');
+    }
     // The employee lookup, assignment and receipt-text sync are new production
     // ports (employee-host migration); compare the shared surface to the frozen
     // host without changing that independent oracle.

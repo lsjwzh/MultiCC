@@ -262,3 +262,55 @@ fn interim_and_retry_are_resolved_before_cursor_and_usage() {
         "a"
     );
 }
+
+#[test]
+fn indexed_page_matches_streamed_legacy_path_and_ignores_stale_offsets() {
+    use crate::chat_history_index_db as db;
+    let f = Fixture::new();
+    let text = concat!(
+        r#"{"id":"u","role":"user","content":"old"}"#,
+        "\n",
+        r#"{"id":"a","role":"assistant","usage":{"input_tokens":3},"content":"one"}"#,
+        "\n",
+        r#"{"id":"n","role":"user","content":"🔇 delay"}"#,
+        "\n",
+        r#"{"id":"b","role":"assistant","usage":{"input_tokens":9},"content":"new"}"#,
+        "\n",
+    );
+    f.write("s", text);
+    let before = f.page(&["s"], json!({}), query(2));
+    let root = f.0.join("chat_history");
+    let path = root.join("s.json");
+    let revision = fs::metadata(&path).unwrap();
+    let stamp = db::stamp(&revision);
+    let ends: Vec<u64> = crate::chat_history_budget::line_ends(text.as_bytes())
+        .into_iter()
+        .map(|end| end as u64)
+        .collect();
+    let rows = db::rows_from_encoded(text.as_bytes(), &ends, 0);
+    db::replace_session(&root, "s", stamp.0, stamp.1, &rows).unwrap();
+    assert!(db::page_if_fresh(&root, "s", &revision).is_some());
+    assert_eq!(f.page(&["s"], json!({}), query(2)), before);
+    assert_eq!(
+        db::physical_range_if_fresh(&root, "s", &revision, 3, 4)
+            .unwrap()
+            .1,
+        vec![(ends[2], ends[3])]
+    );
+    let replacement = path.with_extension("new");
+    fs::write(&replacement, text.replace("new", "alt")).unwrap();
+    File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(revision.modified().unwrap())
+        .unwrap();
+    fs::rename(replacement, &path).unwrap();
+    let stale = fs::metadata(&path).unwrap();
+    assert_eq!(db::stamp(&stale), stamp);
+    assert!(db::page_if_fresh(&root, "s", &stale).is_none());
+    assert_eq!(
+        f.page(&["s"], json!({}), query(2))["messages"][1]["content"],
+        "alt"
+    );
+}

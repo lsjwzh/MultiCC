@@ -16,6 +16,25 @@ const { createTestChatHub } = require('./helpers/native-chat-hub');
 const CLOSED = 3;
 const frame = n => ({ type: 'stream_event', n });
 
+test('chat table forget callbacks observe committed membership and preserve error identity', () => {
+  const sessions = createChatSessions(createStateOwner());
+  const events = [];
+  sessions.set('a', {}).set('b', {}).set('c', {});
+  assert.equal(sessions.setForgetHook(key => events.push(['primary', key, [...sessions.keys()]])), sessions);
+  assert.equal(sessions.onForget(key => events.push(['observer', key])), sessions);
+  assert.equal(sessions.delete('missing'), false);
+  assert.equal(sessions.delete('a'), true);
+  sessions.clear();
+  assert.deepEqual(events, [
+    ['primary', 'a', ['b', 'c']], ['observer', 'a'],
+    ['primary', 'b', []], ['observer', 'b'], ['primary', 'c', []], ['observer', 'c'],
+  ]);
+  const marker = new Error('forget failed');
+  sessions.set('d', {}).setForgetHook(() => { throw marker; });
+  assert.throws(() => sessions.delete('d'), error => error === marker);
+  assert.equal(sessions.has('d'), false);
+});
+
 test('push stores the enveloped frame and the 500 cap evicts the oldest first', () => {
   const { hub, host } = createTestChatHub();
   for (let i = 0; i < 620; i += 1) assert.equal(hub.push('s', frame(i)), true);

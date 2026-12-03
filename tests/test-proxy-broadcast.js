@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createProxyBroadcasters } = require('../src/native/binding').proxyBroadcast;
+const { createHostProxyBroadcasters, createProxyBroadcasters } = require('../src/native/binding').proxyBroadcast;
 const { createProviderAttemptRuntime } = require('../src/native/binding').providerAttemptRuntime;
 
 function harness() {
@@ -227,9 +227,17 @@ test('onRateLimit uses the exact active attempt and drops an unbound producer', 
       };
     },
   };
-  const { onRateLimit } = createProxyBroadcasters(chatBroadcast, {
+  const journal = { note(sessionId, event) {
+    assert.equal(this, journal);
+    audited.push({ sessionId, event });
+  } };
+  const { onRateLimit, onRejected } = createHostProxyBroadcasters({
+    broadcast: chatBroadcast,
+    records: new Map(),
+    limitRecorder: {},
     attemptRuntime,
-    audit: (sessionId, event) => audited.push({ sessionId, event }),
+    journal,
+    logger: { warn: (...args) => audited.push(args) },
   });
   const info = {
     sessionId: 's1', role: 'main', providerId: 'provider-actual',
@@ -253,6 +261,8 @@ test('onRateLimit uses the exact active attempt and drops an unbound producer', 
   onRateLimit(info);
   assert.equal(sent.length, 1);
   assert.equal(audited.at(-1).event.code, 'rate_limit_attempt_unbound');
+  onRejected(info);
+  assert.deepEqual(audited.at(-1), ['provider_proxy_route_rejected', info]);
 });
 
 test('attempt capability is consumed server-side and never becomes a client/cache session id', () => {

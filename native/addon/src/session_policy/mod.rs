@@ -235,6 +235,14 @@ pub fn session_policy_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_valu
             ("createReportedModelRuntime", 1, |p, a| {
                 reported::create(p, a[0])
             }),
+            ("createHostReportedModelRuntime", 1, |p, a| {
+                let opts = a[0];
+                let log = function(opts.get(c"logger")?, "log", 1, 1, |logger, a| {
+                    call(logger, c"log", a)
+                })?;
+                let opts = copy(opts, &[("log", log)])?;
+                reported::create(p, opts)
+            }),
             ("apiNetworkContinuePrompt", 0, |p, _| text(p, API_PROMPT)),
         ],
     )?;

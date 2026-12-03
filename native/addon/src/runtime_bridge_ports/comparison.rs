@@ -97,8 +97,14 @@ pub(crate) fn ge<'a>(l: L<'a>, r: L<'a>) -> Result<bool> {
         Some(Ordering::Greater | Ordering::Equal)
     ))
 }
-pub(super) fn gt<'a>(l: L<'a>, r: L<'a>) -> Result<bool> {
+pub(crate) fn gt<'a>(l: L<'a>, r: L<'a>) -> Result<bool> {
     Ok(compare(l, r)? == Some(Ordering::Greater))
+}
+pub(crate) fn le<'a>(l: L<'a>, r: L<'a>) -> Result<bool> {
+    Ok(matches!(
+        compare(l, r)?,
+        Some(Ordering::Less | Ordering::Equal)
+    ))
 }
 pub(crate) fn lt<'a>(l: L<'a>, r: L<'a>) -> Result<bool> {
     Ok(compare(l, r)? == Some(Ordering::Less))

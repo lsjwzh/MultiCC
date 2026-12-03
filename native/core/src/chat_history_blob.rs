@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! Blob sidecar storage and per-row size limits for JSONL transcripts.
 //!
 //! Large `tools` / `contextTrace` payloads are the dominant reason a chat
@@ -122,37 +123,33 @@ fn cap_array_items(items: &mut Vec<JsValue>, cap: usize) -> bool {
     let mut kept = Vec::new();
     let mut used = 2usize;
     let mut dropped = 0usize;
+    let mut original_bytes = 2usize;
     for item in items.drain(..) {
         let size = serialized_len(&item) + 1;
-        if !kept.is_empty() && used.saturating_add(size) > cap {
+        original_bytes = original_bytes.saturating_add(size);
+        if used.saturating_add(size).saturating_add(64) > cap {
             dropped += 1;
             continue;
         }
-        used = used.saturating_add(size);
+        used += size;
         kept.push(item);
     }
-    let overflow = used > cap;
-    if dropped > 0 || overflow {
-        if overflow {
-            *items = vec![JsValue::object(vec![
-                ("truncated", JsValue::Bool(true)),
-                ("bytes", JsValue::Number(used as f64)),
-            ])];
+    if dropped > 0 {
+        let (name, number) = if kept.is_empty() {
+            ("bytes", original_bytes)
         } else {
-            let marker = JsValue::object(vec![
-                ("truncated", JsValue::Bool(true)),
-                ("dropped", JsValue::Number(dropped as f64)),
-            ]);
-            *items = kept;
-            items.push(marker);
-        }
-        return true;
+            ("dropped", dropped)
+        };
+        kept.push(JsValue::object(vec![
+            ("truncated", JsValue::Bool(true)),
+            (name, JsValue::Number(number as f64)),
+        ]));
     }
     *items = kept;
-    false
+    dropped > 0
 }
 
-fn truncate_field(field: &mut JsValue, cap: usize) -> bool {
+pub(crate) fn truncate_field(field: &mut JsValue, cap: usize) -> bool {
     let size = serialized_len(field);
     if size <= cap {
         return false;
@@ -168,15 +165,21 @@ fn truncate_field(field: &mut JsValue, cap: usize) -> bool {
             }
         }
         JsValue::String(text) => {
-            // Keep a prefix at the cap (UTF-8 safe) instead of dropping the text.
+            // Measure the encoded prefix too: JSON escapes can exceed its UTF-8 size.
             let value = text.to_string_lossy();
-            let mut end = cap.min(value.len());
-            while end > 0 && !value.is_char_boundary(end) {
-                end -= 1;
+            let mut lower = 0;
+            let mut upper = cap.min(value.len());
+            while lower < upper {
+                let midpoint = lower + (upper - lower).div_ceil(2);
+                let end = value.floor_char_boundary(midpoint);
+                let candidate = JsValue::string(&format!("{}…", &value[..end]));
+                if serialized_len(&candidate) <= cap {
+                    lower = midpoint;
+                } else {
+                    upper = midpoint - 1;
+                }
             }
-            let mut kept = value[..end].to_string();
-            kept.push('…');
-            *field = JsValue::String(JsString::from_rust_str(&kept));
+            *field = JsValue::string(&format!("{}…", &value[..value.floor_char_boundary(lower)]));
         }
         _ => *field = placeholder,
     }
@@ -302,7 +305,7 @@ pub fn gc(root: &Path, now: SystemTime, ttl: Duration) -> GcReport {
         return report;
     }
     let mut referenced = std::collections::HashSet::new();
-    collect_references(root, &blobs, &mut referenced, &mut report);
+    collect_references(root, &blobs, &mut referenced);
     report.referenced = referenced.len();
     let mut stack = vec![blobs];
     while let Some(dir) = stack.pop() {
@@ -348,7 +351,6 @@ fn collect_references(
     root: &Path,
     blobs: &Path,
     referenced: &mut std::collections::HashSet<String>,
-    report: &mut GcReport,
 ) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -362,7 +364,7 @@ fn collect_references(
             continue;
         };
         if file_type.is_dir() {
-            collect_references(&path, blobs, referenced, report);
+            collect_references(&path, blobs, referenced);
             continue;
         }
         if !path.extension().is_some_and(|ext| ext == "json") {

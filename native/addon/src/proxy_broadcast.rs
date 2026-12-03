@@ -294,36 +294,79 @@ fn metrics<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<()> {
     out.set(c"done", flag(s, m.get(c"done")?.is_true()?)?)?;
     emit(s, session, out)
 }
+fn create<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
+    let s = pick(
+        default_object(a[1])?,
+        &[c"resolveCli", c"recordLimit", c"attemptRuntime", c"audit"],
+    )?;
+    s.set(c"ports", p)?;
+    s.set(c"broadcast", a[0])?;
+    methods(
+        s,
+        &[
+            ("onDelta", 2, |s, a| {
+                s.catch(|| delta(s, a))?;
+                undef(s)
+            }),
+            ("onRateLimit", 1, |s, a| {
+                s.catch(|| quota(s, a))?;
+                undef(s)
+            }),
+            ("onTransportMetrics", 2, |s, a| {
+                s.catch(|| metrics(s, a))?;
+                undef(s)
+            }),
+        ],
+    )
+}
+
+fn create_host<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
+    let host = a[0];
+    let resolve = function(host.get(c"records")?, "resolveCli", 1, 1, |records, a| {
+        let record = call(records, c"get", a)?;
+        if record.truthy()? {
+            record.get(c"cli")
+        } else {
+            undef(records)
+        }
+    })?;
+    let audit = function(host.get(c"journal")?, "audit", 2, 2, |journal, a| {
+        call(journal, c"note", a)
+    })?;
+    let options = fields(
+        p,
+        &[
+            ("resolveCli", resolve),
+            (
+                "recordLimit",
+                host.get(c"limitRecorder")?.get(c"recordSession")?,
+            ),
+            ("attemptRuntime", host.get(c"attemptRuntime")?),
+            ("audit", audit),
+        ],
+    )?;
+    let callbacks = create(p, &mut [host.get(c"broadcast")?, options])?;
+    callbacks.set(
+        c"onRejected",
+        function(host.get(c"logger")?, "onRejected", 1, 1, |logger, a| {
+            call(
+                logger,
+                c"warn",
+                &[text(logger, "provider_proxy_route_rejected")?, a[0]],
+            )
+        })?,
+    )?;
+    Ok(callbacks)
+}
+
 #[napi]
 pub fn proxy_broadcast_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
-    let p = L::new(&env, ports);
     Ok(defaulted_methods(
-        p,
-        &[("createProxyBroadcasters", 1, 2, |p, a| {
-            let s = pick(
-                default_object(a[1])?,
-                &[c"resolveCli", c"recordLimit", c"attemptRuntime", c"audit"],
-            )?;
-            s.set(c"ports", p)?;
-            s.set(c"broadcast", a[0])?;
-            methods(
-                s,
-                &[
-                    ("onDelta", 2, |s, a| {
-                        s.catch(|| delta(s, a))?;
-                        undef(s)
-                    }),
-                    ("onRateLimit", 1, |s, a| {
-                        s.catch(|| quota(s, a))?;
-                        undef(s)
-                    }),
-                    ("onTransportMetrics", 2, |s, a| {
-                        s.catch(|| metrics(s, a))?;
-                        undef(s)
-                    }),
-                ],
-            )
-        })],
+        L::new(&env, ports),
+        &[
+            ("createProxyBroadcasters", 1, 2, create),
+            ("createHostProxyBroadcasters", 1, 1, create_host),
+        ],
     )?
     .raw())
 }

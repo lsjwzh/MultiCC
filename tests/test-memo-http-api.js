@@ -16,7 +16,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { createMemoFilePort, createMemoModule, MEMO_MAX_BYTES } = require('../src/native/binding').memoRuntime;
+const { createMemoFilePort, createHostMemoModule, MEMO_MAX_BYTES } = require('../src/native/binding').memoRuntime;
 const { createDocsMemoryHost } = require('../src/native/binding').docsMemoryHost;
 const { assertTestDir, createPaths } = require('../src/native/binding').appPaths;
 
@@ -70,19 +70,18 @@ test('memo controller keeps memos in the store and delivers over the fake turn p
       return nativeFiles.readText(file);
     },
   };
-  const module = createMemoModule({
-    directories: { get: id => directories.get(id), list: () => [...directories.values()] },
-    sessions: { get: id => sessions.get(id) },
-    runtime: {
-      getChatSession: id => id === 'busy-1' ? { claudeProc: { pid: 1 } } : null,
-      async runTurn(id, text, options) {
-        turns.push({ id, text, options });
-        return id !== 'start-fail';
-      },
-    },
-    files,
-    memoRoot,
+  const module = createHostMemoModule({
+    directories, records: sessions, chatSessions: new Map([['busy-1', { claudeProc: { pid: 1 } }]]),
+    getChatTurnEngine: () => engine,
+    files, memoRoot, logger: console,
   });
+  const engine = {
+    async admitChatWork(id, text, options) {
+      assert.equal(this, engine);
+      turns.push({ id, text, options });
+      return id !== 'start-fail';
+    },
+  };
   const controller = module.controller;
   const host = createDocsMemoryHost({
     memo: controller,

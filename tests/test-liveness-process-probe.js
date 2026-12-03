@@ -143,6 +143,23 @@ test('8a259312 differential: an invalid clock throws synchronously on outbound a
   assert.deepEqual(await errors(createProcessProbe), await errors(before));
 });
 
+test('injected probe compares BigInt elapsed time and rollout mtime with JS ordering', async () => {
+  let time = 10n, mtime = 6n;
+  const probe = createProcessProbe({
+    now: () => time, execFile: fakeExec(LSOF_ACTIVE), statMtimeMs: () => mtime,
+    outboundTtlMs: 4, rolloutWindowMs: 4n,
+  });
+  const request = probe.outboundHttps(42);
+  assert.equal(await request, true);
+  assert.equal(probe.rolloutGrew('x'), true);
+  time = 14n;
+  assert.equal(probe.outboundHttps(42), request);
+  time = 15n;
+  assert.notEqual(probe.outboundHttps(42), request);
+  mtime = 7n;
+  assert.equal(probe.rolloutGrew('x'), true);
+});
+
 test('system probe shares a real subprocess and uses rollout file mtimes', { skip: process.platform === 'win32' }, async t => {
   const fs = require('node:fs');
   const path = require('node:path');

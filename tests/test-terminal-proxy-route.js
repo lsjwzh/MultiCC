@@ -143,18 +143,17 @@ function createTerminalProxyRoutes(options) {
 function fixture() {
   const records = new Map();
   const persisted = [];
-  const routes = {};
-  const runtime = createProviderAttemptRuntime({
-    runtimeEpoch: 'epoch-terminal',
-    resolveTerminalRoute: sessionId => routes.value.lookup(sessionId),
-  });
-  routes.value = createTerminalProxyRoutes({
+  const routes = createTerminalProxyRoutes({
     persistedSessions: records,
     persist: reason => persisted.push(reason),
     mint: () => 'route-token-1',
-    encode: (id, token) => runtime.encodeProxyRoute(id, token),
+    encode: getNative().providerEncodeProxySession,
   });
-  return { records, persisted, runtime, routes: routes.value };
+  const runtime = createProviderAttemptRuntime({
+    runtimeEpoch: 'epoch-terminal',
+    resolveTerminalRoute: routes.lookup,
+  });
+  return { records, persisted, runtime, routes };
 }
 
 test('a terminal with a managed provider gets an encoded route capability, minted once', () => {
@@ -271,7 +270,7 @@ test('the production server validates and uses the addon-backed terminal route b
   assert.match(server, /const terminalProxyRoutes = getNative\(\)\.createProviderTerminalRoutes\(/);
   assert.match(server, /terminalSessionFactory\(\{[^}]*getTerminalProxyRoutes:\s*\(\)\s*=>\s*terminalProxyRoutes/,
     'terminal creation must receive the same addon-owned route bridge');
-  assert.match(server, /resolveTerminalRoute:\s*\w+\s*=>\s*terminalProxyRoutes\.lookup\(\w+\)/,
+  assert.match(server, /resolveTerminalRoute:\s*terminalProxyRoutes\.lookup\b/,
     'proxy authorization must resolve the same terminal store');
 });
 

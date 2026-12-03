@@ -4,6 +4,8 @@ use multicc_core::js::JsValue;
 use napi::{bindgen_prelude::Unknown, sys, Env, Result};
 use napi_derive::napi;
 
+pub(crate) const DEFAULT_STALE_MS: f64 = 600_000.;
+
 fn snapshot<'a>(
     entry: LiveValue<'a>,
     now: LiveValue<'a>,
@@ -196,20 +198,32 @@ pub fn subscribe_provider_limits(
     threshold: f64,
     subtract: Unknown<'_>,
 ) -> Result<sys::napi_value> {
-    use crate::{host_methods::method, route_response::*};
-    let o = L::new(&env, options);
-    let cache = o.get(c"cache")?;
+    Ok(subscribe(
+        LiveValue::new(&env, options),
+        threshold,
+        LiveValue::new(&env, subtract),
+    )?
+    .raw())
+}
+
+fn subscribe<'a>(
+    options: LiveValue<'a>,
+    threshold: f64,
+    subtract: LiveValue<'a>,
+) -> Result<LiveValue<'a>> {
+    use crate::route_response::*;
+    let cache = options.get(c"cache")?;
     let owner = fields(
-        o,
+        options,
         &[
-            ("sessions", o.get(c"persistedSessions")?),
-            ("providers", o.get(c"providers")?),
-            ("send", o.get(c"broadcast")?),
-            ("subtract", L::new(&env, subtract)),
+            ("sessions", options.get(c"persistedSessions")?),
+            ("providers", options.get(c"providers")?),
+            ("send", options.get(c"broadcast")?),
+            ("subtract", subtract),
         ],
     )?;
-    let listener = method(&env, owner, "", 1, 1, move |s, a| {
-        let now = call(s.global()?.get(c"Date")?, c"now", &[])?;
+    let listener = crate::host_methods::function(owner, "", 1, 1, move |s, a| {
+        let now = date_now(s)?;
         broadcast_live(
             a[0],
             now,
@@ -222,5 +236,30 @@ pub fn subscribe_provider_limits(
         )?;
         s.from_value(&V::Undefined)
     })?;
-    Ok(call(cache, c"subscribe", &[listener])?.raw())
+    call(cache, c"subscribe", &[listener])
+}
+
+fn date_now(p: LiveValue<'_>) -> Result<LiveValue<'_>> {
+    crate::host_methods::call(p.global()?.get(c"Date")?, c"now", &[])
+}
+
+#[napi]
+pub fn provider_limit_sync_api(env: Env, subtract: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(crate::host_api::defaulted_methods(
+        LiveValue::new(&env, subtract),
+        &[
+            ("providerLimitSnapshot", 1, 2, |subtract, a| {
+                let now = if a[1].undefined()? {
+                    date_now(a[0])?
+                } else {
+                    a[1]
+                };
+                snapshot(a[0], now, DEFAULT_STALE_MS, subtract)
+            }),
+            ("connectProviderLimitSync", 1, 1, |subtract, a| {
+                subscribe(a[0], DEFAULT_STALE_MS, subtract)
+            }),
+        ],
+    )?
+    .raw())
 }
