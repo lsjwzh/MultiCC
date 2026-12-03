@@ -48,7 +48,11 @@ jobs:
   isolated-integration:
     name: Isolated HTTP and restart integration
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The cold Rust kernel build alone takes 15-17 minutes on the shared ci-linux
+    # cache; 20 minutes left the isolated suite under 3 minutes and the job died
+    # as "cancelled" (timeout) on v2.26.9 gate rounds 2-3 even though the three
+    # dispatched gates were green.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
