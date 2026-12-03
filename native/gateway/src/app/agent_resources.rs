@@ -7,23 +7,18 @@
 //! * `DELETE /api/agent-resources/claude-sessions/:project/:id`
 //! * `DELETE /api/agent-resources/claude-sessions`
 //!
-//! Path matching (including the two decoded parameters), query parsing, status
-//! codes, response field order and error mapping live here. What stays in Node
-//! is exactly the state Rust cannot see: the installed-skill scan, the preset
-//! file (plus its provider enrichment) and the Claude history store on disk.
-//! Those are reached through one host port, [`crate::host_port`], served by
-//! `src/routes/host-read-host.js`.
-//!
-//! Node answered each request to completion on the event loop; the purge loop
-//! called a synchronous remove per session, so two concurrent purges could not
-//! interleave. That loop now awaits the host port once per session; the host
-//! side owns the serialization it needs.
+//! The compatibility host serves requests when Node owns session state. The
+//! standalone gateway reads resource files on a blocking worker, using the
+//! live session and directory tables for workspace roots and delete protection.
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use axum::body::Body;
 use axum::http::{Method, Response};
+use multicc_core::js::{self, JsString, JsValue};
+use multicc_core::session_records::SessionRecords;
+use multicc_core::skills;
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
@@ -463,8 +458,22 @@ enum Resource {
     Purge(f64),
 }
 
-/// The callback reads the authoritative session registry. Callers can hold the
-/// registry's read guard while invoking the operation, including deletions.
+/// Uses the single registry installed by the daemon for the standalone gateway.
+pub async fn handle_from_app(app: &App, ctx: &RequestCtx, route: Route) -> Response<Body> {
+    let records = app.session_records();
+    handle_resource(app, ctx, route, move |paths, resource| {
+        if let Resource::Presets(id) = resource {
+            paths.presets(id.as_deref())
+        } else {
+            let records = records?;
+            paths.answer_from_records(resource, records.as_ref())
+        }
+    })
+    .await
+}
+
+/// Compatibility entry point for callers that already supply a session
+/// projection. Directory roots still come from the App's shared registry.
 pub async fn handle_local(
     app: &App,
     ctx: &RequestCtx,
@@ -472,6 +481,60 @@ pub async fn handle_local(
     with_records: impl FnOnce(&mut dyn FnMut(&[Value]) -> Result<Value, String>) -> Result<Value, String>
         + Send
         + 'static,
+) -> Response<Body> {
+    let owner = app.session_records();
+    handle_resource(app, ctx, route, move |paths, resource| match resource {
+        Resource::Presets(id) => paths.presets(id.as_deref()),
+        Resource::Skills => {
+            let mut roots: Vec<_> = owner?.read(|tables| {
+                tables
+                    .directories
+                    .values()
+                    .filter_map(|row| record_path(row, "path"))
+                    .collect()
+            })?;
+            with_records(&mut |records| {
+                roots.extend(
+                    records
+                        .iter()
+                        .filter_map(|session| path_field(session, "worktreePath")),
+                );
+                Ok(Value::Null)
+            })?;
+            paths.installed(roots)
+        }
+        Resource::History => {
+            let mut linked = HashSet::new();
+            with_records(&mut |records| {
+                linked = linked_projection(records);
+                Ok(Value::Null)
+            })?;
+            Ok(paths.history(&linked))
+        }
+        Resource::Delete(project, id) => with_records(&mut |records| {
+            remove_local(
+                &paths.home.join(".claude"),
+                &project,
+                &id,
+                &linked_projection(records),
+            )
+        }),
+        Resource::Purge(cutoff) => with_records(&mut |records| {
+            let linked = linked_projection(records);
+            let home = paths.home.join(".claude");
+            Ok(purge_local(&home, cutoff, &linked, |project, id| {
+                remove_local(&home, project, id, &linked)
+            }))
+        }),
+    })
+    .await
+}
+
+async fn handle_resource(
+    app: &App,
+    ctx: &RequestCtx,
+    route: Route,
+    answer: impl FnOnce(ResourcePaths, Resource) -> Result<Value, String> + Send + 'static,
 ) -> Response<Body> {
     let resource = match route {
         Route::AgentResourcesSkills => Resource::Skills,
@@ -496,21 +559,7 @@ pub async fn handle_local(
         package: app.package_root.clone(),
         home: app.home_dir.clone(),
     };
-    let result = tokio::task::spawn_blocking(move || match &resource {
-        Resource::Presets(id) => paths.presets(id.as_deref()),
-        Resource::Skills | Resource::History => {
-            let mut snapshot = Vec::new();
-            with_records(&mut |records| {
-                snapshot.extend_from_slice(records);
-                Ok(Value::Null)
-            })?;
-            paths.answer(&resource, &snapshot)
-        }
-        Resource::Delete(..) | Resource::Purge(_) => {
-            with_records(&mut |records| paths.answer(&resource, records))
-        }
-    })
-    .await;
+    let result = tokio::task::spawn_blocking(move || answer(paths, resource)).await;
     let result = match result {
         Ok(Ok(answer)) => answer,
         Ok(Err(_)) | Err(_) => {
@@ -539,81 +588,83 @@ struct ResourcePaths {
 }
 
 impl ResourcePaths {
-    fn answer(&self, resource: &Resource, records: &[Value]) -> Result<Value, String> {
-        use multicc_core::skills;
-        if matches!(resource, Resource::Skills) {
-            let mut roots = vec![
-                std::env::current_dir().map_err(|error| error.to_string())?,
-                self.package.clone(),
-            ];
-            let directories = super::directory_list::records(&self.data.join("directories.json"))?;
-            roots.extend(directories.iter().filter_map(|dir| path_field(dir, "path")));
-            roots.extend(
-                records
-                    .iter()
-                    .filter_map(|session| path_field(session, "worktreePath")),
-            );
-            let bundle = skills::BundledSkills::new(self.package.join("skills"));
-            let mut installed = skills::installed(&self.home, &roots, &bundle);
-            if let Some(rows) = installed.as_array_mut() {
-                rows.sort_by_cached_key(|skill| {
-                    let provider = skill["provider"].as_str().unwrap_or_default();
-                    let name = skill["name"].as_str().unwrap_or_default();
-                    (provider.to_owned(), name.to_lowercase())
-                });
-            }
-            return Ok(json!({"skills":installed}));
-        }
-
-        let linked = records
-            .iter()
-            .filter_map(|session| {
-                let cli = session["cli"]
-                    .as_str()
-                    .filter(|cli| !cli.is_empty())
-                    .unwrap_or("claude");
-                (cli == "claude")
-                    .then(|| session["cliSessionId"].as_str().map(str::to_owned))
-                    .flatten()
-            })
-            .collect::<HashSet<_>>();
-        let home = self.home.join(".claude");
+    fn answer_from_records(
+        &self,
+        resource: Resource,
+        records: &SessionRecords,
+    ) -> Result<Value, String> {
         match resource {
+            Resource::Skills => {
+                let roots = records.read(|tables| {
+                    tables
+                        .directories
+                        .values()
+                        .filter_map(|row| record_path(row, "path"))
+                        .chain(
+                            tables
+                                .sessions
+                                .values()
+                                .filter_map(|row| record_path(row, "worktreePath")),
+                        )
+                        .collect()
+                })?;
+                self.installed(roots)
+            }
+            Resource::Presets(id) => self.presets(id.as_deref()),
             Resource::History => {
-                Ok(json!({"sessions":multicc_core::js::to_serde(&skills::history(&home, &linked))}))
+                let linked = owned_linked_sessions(records)?;
+                Ok(self.history(&linked))
             }
-            Resource::Delete(project, id) => remove_local(&home, project, id, &linked),
+            Resource::Delete(project, id) => self.remove_with_records(records, &project, &id),
             Resource::Purge(cutoff) => {
-                let sessions = multicc_core::js::to_serde(&skills::history(&home, &linked));
-                let mut deleted = 0usize;
-                let mut freed = 0u64;
-                for row in sessions.as_array().into_iter().flatten() {
-                    let (Some(project), Some(id)) = (row["project"].as_str(), row["id"].as_str())
-                    else {
-                        continue;
-                    };
-                    if linked.contains(id)
-                        || !row["updatedAt"]
-                            .as_str()
-                            .and_then(date_ms)
-                            .is_some_and(|when| when < *cutoff)
-                    {
-                        continue;
-                    }
-                    if let Ok(result) = remove_local(&home, project, id, &linked) {
-                        if host_ok(&result) {
-                            deleted += 1;
-                            freed =
-                                freed.saturating_add(result["freed"].as_u64().unwrap_or_default());
-                        }
-                    }
-                }
-                Ok(json!({"ok":true,"deleted":deleted,"freed":freed}))
-            }
-            Resource::Skills | Resource::Presets(_) => {
-                unreachable!("filesystem operation was dispatched earlier")
+                let linked = owned_linked_sessions(records)?;
+                let home = self.home.join(".claude");
+                Ok(purge_local(&home, cutoff, &linked, |project, id| {
+                    self.remove_with_records(records, project, id)
+                }))
             }
         }
+    }
+
+    fn installed(&self, projects: Vec<PathBuf>) -> Result<Value, String> {
+        let mut roots = vec![
+            std::env::current_dir().map_err(|error| error.to_string())?,
+            self.package.clone(),
+        ];
+        roots.extend(projects);
+        let bundle = skills::BundledSkills::new(self.package.join("skills"));
+        let mut installed = skills::installed(&self.home, &roots, &bundle);
+        if let Some(rows) = installed.as_array_mut() {
+            rows.sort_by_cached_key(|skill| {
+                let provider = skill["provider"].as_str().unwrap_or_default();
+                let name = skill["name"].as_str().unwrap_or_default();
+                (provider.to_owned(), name.to_lowercase())
+            });
+        }
+        Ok(json!({"skills":installed}))
+    }
+
+    fn history(&self, linked: &HashSet<String>) -> Value {
+        json!({"sessions":js::to_serde(&skills::history(&self.home.join(".claude"), linked))})
+    }
+
+    fn remove_with_records(
+        &self,
+        records: &SessionRecords,
+        project: &str,
+        id: &str,
+    ) -> Result<Value, String> {
+        records.read(|tables| {
+            // Hold the authoritative read guard until this deletion finishes,
+            // so another request cannot link the history after the check.
+            let linked = tables
+                .sessions
+                .values()
+                .filter_map(claude_native_id)
+                .any(|value| value == id);
+            let protected = linked.then(|| id.to_owned()).into_iter().collect();
+            remove_local(&self.home.join(".claude"), project, id, &protected)
+        })?
     }
 
     fn presets(&self, wanted: Option<&str>) -> Result<Value, String> {
@@ -653,6 +704,81 @@ impl ResourcePaths {
         }
         Ok(if wanted.is_some() { Value::Null } else { data })
     }
+}
+
+fn record_text<'a>(row: &'a JsValue, key: &str) -> Option<&'a JsString> {
+    match row.get(key)? {
+        JsValue::String(value) if !value.is_empty() => Some(value),
+        _ => None,
+    }
+}
+
+fn record_path(row: &JsValue, key: &str) -> Option<PathBuf> {
+    record_text(row, key).map(|value| PathBuf::from(value.to_string_lossy()))
+}
+
+fn claude_native_id(row: &JsValue) -> Option<&JsString> {
+    if record_text(row, "cli").is_some_and(|cli| cli != "claude") {
+        return None;
+    }
+    record_text(row, "cliSessionId")
+}
+
+fn owned_linked_sessions(records: &SessionRecords) -> Result<HashSet<String>, String> {
+    records.read(|tables| {
+        tables
+            .sessions
+            .values()
+            .filter_map(claude_native_id)
+            .map(JsString::to_string_lossy)
+            .collect()
+    })
+}
+
+fn linked_projection(records: &[Value]) -> HashSet<String> {
+    records
+        .iter()
+        .filter_map(|session| {
+            let cli = session["cli"]
+                .as_str()
+                .filter(|cli| !cli.is_empty())
+                .unwrap_or("claude");
+            (cli == "claude")
+                .then(|| session["cliSessionId"].as_str().map(str::to_owned))
+                .flatten()
+        })
+        .collect()
+}
+
+fn purge_local(
+    home: &Path,
+    cutoff: f64,
+    linked: &HashSet<String>,
+    mut remove: impl FnMut(&str, &str) -> Result<Value, String>,
+) -> Value {
+    let sessions = js::to_serde(&skills::history(home, linked));
+    let mut deleted = 0usize;
+    let mut freed = 0u64;
+    for row in sessions.as_array().into_iter().flatten() {
+        let (Some(project), Some(id)) = (row["project"].as_str(), row["id"].as_str()) else {
+            continue;
+        };
+        if linked.contains(id)
+            || !row["updatedAt"]
+                .as_str()
+                .and_then(date_ms)
+                .is_some_and(|when| when < cutoff)
+        {
+            continue;
+        }
+        if let Ok(result) = remove(project, id) {
+            if host_ok(&result) {
+                deleted += 1;
+                freed = freed.saturating_add(result["freed"].as_u64().unwrap_or_default());
+            }
+        }
+    }
+    json!({"ok":true,"deleted":deleted,"freed":freed})
 }
 
 fn path_field(value: &Value, key: &str) -> Option<PathBuf> {
@@ -736,7 +862,6 @@ fn remove_local(
     id: &str,
     linked: &HashSet<String>,
 ) -> Result<Value, String> {
-    use multicc_core::skills;
     let mut components = Path::new(project).components();
     let allowed = project == "."
         || (matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none());

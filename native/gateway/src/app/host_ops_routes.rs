@@ -37,6 +37,7 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::session_admin::guard_for_app;
 use crate::app::App;
 use crate::host_port;
+pub(crate) mod ops_terminal;
 use crate::terminal::ops;
 
 /// The host port the Node child serves (`native/addon/src/host_ops_host.rs`).

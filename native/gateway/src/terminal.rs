@@ -1,4 +1,5 @@
 //! Session-scoped PTY ownership for interactive and OAuth terminals.
+//! Callers resolve and persist session metadata through the App's shared records.
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io;
