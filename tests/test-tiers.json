@@ -2392,6 +2392,15 @@
       "lane": "deterministic"
     },
     {
+      "path": "tests/test-chat-history-index-bytes.js",
+      "tier": "core",
+      "lane": "deterministic",
+      "owner": "npm:test:architecture",
+      "entrypoints": [
+        "npm:test:architecture"
+      ]
+    },
+    {
       "path": "tests/test-chat-history-ordering.js",
       "tier": "other",
       "lane": "deterministic",
