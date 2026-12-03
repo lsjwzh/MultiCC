@@ -1,8 +1,9 @@
 use super::*;
 
 pub(super) fn create<'a>(ports: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
+    let input = default_object(args[0])?;
     let deps = pick(
-        default_object(args[0])?,
+        input,
         &[
             c"persistedSessions",
             c"asyncHandler",
@@ -14,6 +15,15 @@ pub(super) fn create<'a>(ports: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
             c"getLivenessRuntime",
         ],
     )?;
+    let liveness = input.get(c"livenessRuntime")?;
+    if !liveness.undefined()? {
+        deps.set(
+            c"getLivenessRuntime",
+            function(liveness, "getLivenessRuntime", 0, 0, |runtime, _| {
+                Ok(runtime)
+            })?,
+        )?;
+    }
     deps.set(c"crypto", ports.get(c"crypto")?)?;
     let addon = ports.get(c"addon")?;
     call(addon, c"sessionMetaValidate", &[deps])?;

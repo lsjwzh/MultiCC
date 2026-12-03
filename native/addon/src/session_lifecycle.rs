@@ -273,6 +273,13 @@ fn create<'a>(ports: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
             c"getSessionWorkHost",
         ],
     )?;
+    let git = raw.get(c"sessionGitRuntime")?;
+    if !git.undefined()? {
+        d.set(
+            c"getSessionGitRuntime",
+            function(git, "getSessionGitRuntime", 0, 0, |git, _| Ok(git))?,
+        )?;
+    }
     let replay = d.get(c"replay")?;
     if !replay.truthy()? || !callable(replay.get(c"clear")?)? || !callable(replay.get(c"drop")?)? {
         return Err(d.type_error("[session-lifecycle] replay hub is required"));

@@ -9,6 +9,8 @@ const native = require('../src/native/binding').authSecurity;
 
 test('Rust owned credentials rotate atomically, reject oversized control state and retain shutdown', () => {
   const auth = native.createAuthSecurity({ secret: 'old-fixture' });
+  const { hostShutdownStatus } = require('../src/native/binding').getNative();
+  const getShuttingDown = hostShutdownStatus(auth);
   const cookie = auth.createCookie();
   auth.setAccessToken('new-fixture');
   assert.equal(auth.accessToken(), 'new-fixture');
@@ -18,8 +20,10 @@ test('Rust owned credentials rotate atomically, reject oversized control state a
   assert.equal(auth.accessToken(), 'new-fixture');
   assert.throws(() => native.createAuthSecurity({ secret: '\n'.repeat(65536) }), /frame limit/);
   assert.equal(auth.shuttingDown(), false);
+  assert.equal(getShuttingDown(), false);
   auth.setShuttingDown(true);
   assert.equal(auth.shuttingDown(), true);
+  assert.equal(getShuttingDown(), true);
   auth.setAccessToken('');
   assert.equal(auth.verifyAccessToken(''), false);
   assert.equal(auth.shuttingDown(), true);

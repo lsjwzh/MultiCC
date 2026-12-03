@@ -2,8 +2,11 @@
 //! the gateway. Node supplies its path/ICU semantics and asynchronous filesystem.
 use crate::event_push_ports::util::*;
 use napi_derive::napi;
+use std::ffi::CStr;
 
 const HOST_PATH: &str = "/api/__host/file-transfer";
+const ACTIVE_SESSION: (&CStr, &CStr) = (c"getActiveSession", c"sessions");
+const PERSISTED_SESSION: (&CStr, &CStr) = (c"getPersistedSession", c"persistedSessions");
 
 fn create_handler<'a>(ports: L<'a>, deps: L<'a>) -> Result<L<'a>> {
     if !object(deps)? || deps.nullish()? {
@@ -16,8 +19,14 @@ fn create_handler<'a>(ports: L<'a>, deps: L<'a>) -> Result<L<'a>> {
             );
         }
     }
-    for key in [c"getActiveSession", c"getPersistedSession"] {
-        if !callable(deps.get(key)?)? {
+    for (key, table) in [ACTIVE_SESSION, PERSISTED_SESSION] {
+        let table = deps.get(table)?;
+        let reader = if table.undefined()? {
+            deps.get(key)?
+        } else {
+            table.optional(c"get")?
+        };
+        if !callable(reader)? {
             return Err(ports.type_error(&format!(
                 "[file-transfer-host] dependency missing: {}",
                 key.to_string_lossy()
@@ -30,6 +39,15 @@ fn create_handler<'a>(ports: L<'a>, deps: L<'a>) -> Result<L<'a>> {
     })
 }
 
+fn lookup<'a>(deps: L<'a>, (key, table): (&CStr, &CStr), session: L<'a>) -> Result<L<'a>> {
+    let table = deps.get(table)?;
+    if table.undefined()? {
+        call(deps, key, &[session])
+    } else {
+        call(table, c"get", &[session])
+    }
+}
+
 fn directory<'a>(deps: L<'a>, body: L<'a>) -> Result<L<'a>> {
     let trim = |v| call(or(v, text(body, "")?)?, c"trim", &[]);
     let mut dir = trim(body.get(c"path")?)?;
@@ -37,8 +55,8 @@ fn directory<'a>(deps: L<'a>, body: L<'a>) -> Result<L<'a>> {
     let home = || call(deps.get(c"os")?, c"homedir", &[]);
     if !dir.truthy()? {
         if session.truthy()? {
-            let active = call(deps, c"getActiveSession", &[session])?;
-            let persisted = call(deps, c"getPersistedSession", &[session])?;
+            let active = lookup(deps, ACTIVE_SESSION, session)?;
+            let persisted = lookup(deps, PERSISTED_SESSION, session)?;
             dir = active.optional(c"cwd")?;
             if !dir.truthy()? {
                 dir = persisted.optional(c"cwd")?;
