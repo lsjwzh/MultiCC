@@ -118,6 +118,8 @@ fn workspace_config<'a>(
             c"MULTICC_ORIGIN_DISPATCH_ID",
             c"MULTICC_ROUTER_CAPABILITY",
             c"MULTICC_IMAGE_BRIDGE",
+            c"MULTICC_RUST_ADDON",
+            c"MULTICC_RUST_PREBUILT_DIR",
         ] {
             if read(env, key)?.truthy()? {
                 router_env.set(key, string(read(env, key)?)?)?;

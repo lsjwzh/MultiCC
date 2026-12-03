@@ -7,13 +7,15 @@ use crate::js::{self, JsValue as V};
 pub const BRIDGE_COMMAND: &str = "acp-bridge";
 pub const MODEL_ERROR_COMMAND: &str = "acp-model-error";
 
-const ROUTER_ENV_KEYS: [&str; 6] = [
+const ROUTER_ENV_KEYS: [&str; 8] = [
     "MULTICC_SESSION_ID",
     "MULTICC_BASE_URL",
     "MULTICC_TURN_ID",
     "MULTICC_ORIGIN_DISPATCH_ID",
     "MULTICC_ROUTER_CAPABILITY",
     "MULTICC_IMAGE_BRIDGE",
+    "MULTICC_RUST_ADDON",
+    "MULTICC_RUST_PREBUILT_DIR",
 ];
 
 fn get(value: &V, key: &str) -> V {

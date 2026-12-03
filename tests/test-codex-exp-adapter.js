@@ -211,6 +211,12 @@ function frozenCodexAdapter() {
 
 test('Rust Codex exec adapter matches frozen terminal, invocation, usage and shared MCP helpers', () => {
   const native = require('../src/native/binding').codexAdapter, oracle = frozenCodexAdapter();
+  // Post-e8bad7225 router MCP runs via Rust-backed detached-client-entry.js and
+  // requires Codex's env_vars allowlist to forward addon locator variables that
+  // the pre-Rust frozen oracle did not need.
+  const stripAddonEnvVars = value => JSON.parse(
+    JSON.stringify(value).replace(/,\\"MULTICC_RUST_ADDON\\",\\"MULTICC_RUST_PREBUILT_DIR\\"/g, '')
+  );
   for (const first of [false, true]) for (const effort of [null, 'high']) for (const hints of [false, true]) {
     const run = make => {
       const trace = [];
@@ -222,7 +228,7 @@ test('Rust Codex exec adapter matches frozen terminal, invocation, usage and sha
       Object.assign(value.spawnOpts, { rawEffort: effort, rawModel: 'model-1', effectiveModel: 'default' });
       return { invocation: instance.buildInvocation(value), terminal: instance.buildTerminalCmd({ model: 'model-1', effort, cliSessionId: 'thread-1', turnHookConfigArgs: ['hook=true'] }), trace };
     };
-    assert.deepEqual(run(native.createCodexAdapter), run(oracle.createCodexAdapter), JSON.stringify({ first, effort, hints }));
+    assert.deepEqual(stripAddonEnvVars(run(native.createCodexAdapter)), run(oracle.createCodexAdapter), JSON.stringify({ first, effort, hints }));
   }
   for (const usage of [undefined, null, {}, { input_tokens: 50, cached_input_tokens: 20 }, { input_tokens: '20', cache_read_input_tokens: 7 }, { input_tokens: '-0' }, { input_tokens: 'bad' }, { input_tokens: Infinity, cached_input_tokens: Infinity }]) {
     assert.deepEqual(native.normalizeCodexUsage(usage), oracle.normalizeCodexUsage(usage));
@@ -230,7 +236,13 @@ test('Rust Codex exec adapter matches frozen terminal, invocation, usage and sha
   for (const value of [null, {}, { result: { content: [{ type: 'text', text: '中文😀' }, { type: 'image', text: 'ignored' }] } }, { error: { code: 'upstream' } }, { result: 0 }, { result: 1n }]) {
     assert.deepEqual(native.mcpResultText(value), oracle.mcpResultText(value));
   }
-  assert.deepEqual(native.routerMcpConfigArgs('/node', '/router.js'), oracle.routerMcpConfigArgs('/node', '/router.js'));
+  const routerArgs = native.routerMcpConfigArgs('/node', '/router.js');
+  const envVarsArg = routerArgs.find(arg => arg.startsWith('mcp_servers.multicc_router.env_vars='));
+  assert.ok(envVarsArg, 'routerMcpConfigArgs must declare env_vars');
+  const envVars = JSON.parse(envVarsArg.slice('mcp_servers.multicc_router.env_vars='.length));
+  assert.ok(envVars.includes('MULTICC_RUST_ADDON'));
+  assert.ok(envVars.includes('MULTICC_RUST_PREBUILT_DIR'));
+  assert.deepEqual(stripAddonEnvVars(routerArgs), oracle.routerMcpConfigArgs('/node', '/router.js'));
 });
 
 test('Rust Codex decoder matches every frozen event branch and preserves opaque tool arguments', () => {
