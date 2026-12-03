@@ -1611,7 +1611,8 @@ fn migration_signature(s: L<'_>) -> Result<Option<String>> {
 
     let b = board(s)?;
     if b.truthy()? && object(b)? {
-        fnv_val(builder.board_hasher(), b.optional(c"revision")?)?;
+        // migrateTaskSessions 仅依赖 board.deletedTaskIds，不消费任务板其它变更；
+        // 不再把高频递增的 board.revision 纳入签名，避免普通任务状态更新误伤稳态短路。
         let deleted = b.optional(c"deletedTaskIds")?;
         if deleted.is_array()? {
             deleted.for_each(|id| fnv_val(builder.note_deleted_id(), id))?;

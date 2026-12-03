@@ -193,6 +193,15 @@ impl TaskStore {
             }
             result?;
         }
+        store
+            .db()?
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS shell_records_writer_barrier_turn ON shell_records(json_extract(body, '$.turnId')) WHERE kind='task-first:writer-barrier';
+                 CREATE INDEX IF NOT EXISTS shell_records_integration_run ON shell_records(json_extract(body, '$.runId')) WHERE kind='task-first:integration';
+                 CREATE INDEX IF NOT EXISTS shell_records_separation_app_turn ON shell_records(json_extract(body, '$.turnId')) WHERE kind='task-first:separation-application';
+                 CREATE INDEX IF NOT EXISTS shell_records_delivery_merge_session ON shell_records(json_extract(body, '$.sessionId')) WHERE kind='delivery:merge';",
+            )
+            .map_err(err)?;
         #[cfg(unix)]
         if file != ":memory:" {
             use std::os::unix::fs::PermissionsExt;
@@ -914,6 +923,8 @@ if !next.is_empty(){s.add_receipt(next,id)?;}},_=>()
             "workspaceTransition" => self.workspace_transition(&v)?,
             "finalizeStoppedDelivery" => self.finalize_stopped_delivery(&v)?,
             "finalizeDelivery" => self.finalize_delivery(&v)?,
+            "deliveryEvidenceSummary" => self.delivery_evidence_summary(&v)?,
+            "deliveryLatestPublishedMerge" => self.delivery_latest_published_merge(&v)?,
             "rule" => self.rule(&v)?,
             "get" => self.get(kind, id)?,
             "list" => json!(self

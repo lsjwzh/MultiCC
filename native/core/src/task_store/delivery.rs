@@ -414,9 +414,12 @@ impl TaskStore {
             let revision = text(&fact["endCodeRevision"]);
             let repo = text(&fact["repoId"]);
             if !revision.is_empty() && !repo.is_empty() {
-                let journal = store.rows("delivery:merge", true)?.into_iter().map(|(_,_,v)| v).rfind(|j|
-                    j["state"] == "published" && j["sessionId"] == fact["sessionId"] && j["repoId"] == fact["repoId"]
-                    && j["baseRef"] == fact["baseRef"] && (j["sourceRevision"] == revision || j["publishedRevision"] == revision));
+                let journal = store.latest_published_merge(
+                    text(&fact["sessionId"]),
+                    repo,
+                    text(&fact["baseRef"]),
+                    revision,
+                )?;
                 if let Some(journal) = journal {
                     // A missing JS property is undefined, and the facts
                     // repository rejects it rather than storing JSON null.
@@ -516,5 +519,122 @@ impl TaskStore {
             };
             Ok(json!({"run":run,"barrier":barrier,"barrierError":null}))
         })
+    }
+
+    pub(crate) fn latest_published_merge(
+        &self,
+        session_id: &str,
+        repo_id: &str,
+        base_ref: &str,
+        revision: &str,
+    ) -> Result<Option<Value>> {
+        if session_id.is_empty() || repo_id.is_empty() || base_ref.is_empty() || revision.is_empty()
+        {
+            return Ok(None);
+        }
+        let mut stmt = self
+            .db()?
+            .prepare_cached(
+                "SELECT body FROM shell_records WHERE kind='delivery:merge' AND json_extract(body, '$.sessionId') = ?1 ORDER BY rowid DESC",
+            )
+            .map_err(err)?;
+        let mut rows = stmt.query([session_id]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let raw: String = row.get(0).map_err(err)?;
+            let j = super::parse(&raw)?;
+            if j["state"] == "published"
+                && j["sessionId"] == session_id
+                && j["repoId"] == repo_id
+                && j["baseRef"] == base_ref
+                && (j["sourceRevision"] == revision || j["publishedRevision"] == revision)
+            {
+                return Ok(Some(j));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn delivery_latest_published_merge(&self, input: &Value) -> Result<Value> {
+        Ok(self
+            .latest_published_merge(
+                text(&input["sessionId"]),
+                text(&input["repoId"]),
+                text(&input["baseRef"]),
+                text(&input["endCodeRevision"]),
+            )?
+            .unwrap_or(Value::Null))
+    }
+
+    pub fn delivery_evidence_summary(&self, input: &Value) -> Result<Value> {
+        let run_id = text(&input["runId"]);
+        if run_id.is_empty() {
+            return Ok(json!({"integration": null, "barrier": null, "application": null}));
+        }
+        let expected_attempt = input.get("attemptId");
+
+        let mut integration = Value::Null;
+        {
+            let mut stmt = self
+                .db()?
+                .prepare_cached(
+                    "SELECT body FROM shell_records WHERE kind='task-first:integration' AND json_extract(body, '$.runId') = ?1 ORDER BY rowid DESC",
+                )
+                .map_err(err)?;
+            let mut rows = stmt.query([run_id]).map_err(err)?;
+            while let Some(row) = rows.next().map_err(err)? {
+                let raw: String = row.get(0).map_err(err)?;
+                let item = super::parse(&raw)?;
+                if item.get("runId").and_then(Value::as_str) == Some(run_id)
+                    && item.get("attemptId") == expected_attempt
+                {
+                    integration = item;
+                    break;
+                }
+            }
+        }
+
+        let mut barrier = Value::Null;
+        {
+            let mut stmt = self
+                .db()?
+                .prepare_cached(
+                    "SELECT body FROM shell_records WHERE kind='task-first:writer-barrier' AND json_extract(body, '$.turnId') = ?1 ORDER BY rowid DESC",
+                )
+                .map_err(err)?;
+            let mut rows = stmt.query([run_id]).map_err(err)?;
+            while let Some(row) = rows.next().map_err(err)? {
+                let raw: String = row.get(0).map_err(err)?;
+                let item = super::parse(&raw)?;
+                if item.get("turnId").and_then(Value::as_str) == Some(run_id) {
+                    barrier = item;
+                    break;
+                }
+            }
+        }
+
+        let mut application = Value::Null;
+        {
+            let mut stmt = self
+                .db()?
+                .prepare_cached(
+                    "SELECT body FROM shell_records WHERE kind='task-first:separation-application' AND json_extract(body, '$.turnId') = ?1 ORDER BY rowid DESC",
+                )
+                .map_err(err)?;
+            let mut rows = stmt.query([run_id]).map_err(err)?;
+            while let Some(row) = rows.next().map_err(err)? {
+                let raw: String = row.get(0).map_err(err)?;
+                let item = super::parse(&raw)?;
+                if item.get("turnId").and_then(Value::as_str) == Some(run_id) {
+                    application = item;
+                    break;
+                }
+            }
+        }
+
+        Ok(json!({
+            "integration": integration,
+            "barrier": barrier,
+            "application": application,
+        }))
     }
 }

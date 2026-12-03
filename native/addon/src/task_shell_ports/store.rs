@@ -243,6 +243,8 @@ fn create<'a>(p: L<'a>, file: L<'a>) -> Result<L<'a>> {
         ("shellContextTrace", true, false),
         ("finalizeStoppedDelivery", false, false),
         ("finalizeDelivery", false, false),
+        ("deliveryEvidenceSummary", false, false),
+        ("deliveryLatestPublishedMerge", false, false),
         ("writerFenceActivity", false, false),
         ("writerFenceSnapshot", false, false),
         ("writerFenceRelease", false, false),

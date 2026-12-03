@@ -452,3 +452,76 @@ test('delivery view keeps falsey evidence IDs, live error values and UTF-16 trun
     assert.equal(result.separation.lastError.code, 'x'.repeat(99) + '\ud83d');
   }
 });
+
+test('delivery evidence summary and correlate use indexed SQL pushdown without scanning full collections', async t => {
+  const f = fixture(t);
+  f.begin('turn-fast');
+  fs.writeFileSync(path.join(f.wt, 'indexed.txt'), 'fast');
+  const run = await f.finish('turn-fast');
+  // Seed unrelated barrier/integration/merge rows to ensure SQL pushdown filters accurately.
+  for (let i = 0; i < 20; i++) {
+    f.store.set('task-first:writer-barrier', `barrier_noise_${i}`, {
+      id: `barrier_noise_${i}`,
+      turnId: `other-turn-${i}`,
+      sessionId: 'other',
+      verifiedAt: i,
+    });
+    f.store.set('task-first:integration', `integration_noise_${i}`, {
+      id: `integration_noise_${i}`,
+      runId: `other-turn-${i}`,
+      attemptId: 'attempt1',
+    });
+  }
+  f.store.set('task-first:writer-barrier', 'barrier_match_old', {
+    id: 'barrier_match_old',
+    turnId: 'turn-fast',
+    sessionId: 's',
+    verifiedAt: 1,
+  });
+  f.store.set('task-first:writer-barrier', 'barrier_match_new', {
+    id: 'barrier_match_new',
+    turnId: 'turn-fast',
+    sessionId: 's',
+    verifiedAt: 2,
+  });
+
+  // Wrap store so any fallback to store.list() on these collections fails loudly.
+  const guardedStore = Object.assign(Object.create(f.store), {
+    list(kind) {
+      throw new Error(`unexpected full-table store.list(${kind})`);
+    },
+  });
+  const guarded = createDeliveryEvidence(guardedStore);
+  const merged = await f.merge();
+  assert.equal(merged.ok, true);
+
+  // Correlate via guarded hooks also avoids full-table delivery:merge scan.
+  const summary = guarded.summary('s', 'turn-fast');
+  assert.equal(summary.run.id, run.id);
+  assert.equal(summary.barrier.id, 'barrier_match_new');
+  assert.equal(summary.integration.runId, 'turn-fast');
+  assert.equal(summary.integration.attemptId, 'attempt1');
+  assert.equal(summary.application, null);
+
+  // Verify partial expression indexes exist in SQLite schema.
+  const Database = require('better-sqlite3');
+  const db = new Database(path.join(f.root, 'facts.sqlite'), { readonly: true });
+  try {
+    const indexes = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='shell_records'")
+      .all()
+      .map(r => r.name);
+    assert.ok(indexes.includes('shell_records_writer_barrier_turn'));
+    assert.ok(indexes.includes('shell_records_integration_run'));
+    assert.ok(indexes.includes('shell_records_separation_app_turn'));
+    assert.ok(indexes.includes('shell_records_delivery_merge_session'));
+    const plan = db
+      .prepare("EXPLAIN QUERY PLAN SELECT body FROM shell_records WHERE kind='task-first:writer-barrier' AND json_extract(body, '$.turnId') = ? ORDER BY rowid DESC")
+      .all('turn-fast')
+      .map(r => r.detail)
+      .join(' ');
+    assert.match(plan, /shell_records_writer_barrier_turn/);
+  } finally {
+    db.close();
+  }
+});

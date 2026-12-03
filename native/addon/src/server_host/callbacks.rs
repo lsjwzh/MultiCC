@@ -322,7 +322,9 @@ pub fn host_watchdog_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_val
     Ok(methods(
         L::new(&env, ports),
         &[
-            ("listRecords", 0, |p, _| call(p.get(c"records")?, c"entries", &[])),
+            ("listRecords", 0, |p, _| {
+                call(p.get(c"records")?, c"entries", &[])
+            }),
             ("getStreamStatus", 1, |p, a| {
                 call(p.get(c"chatStream")?, c"status", a)
             }),
@@ -337,10 +339,18 @@ pub fn host_watchdog_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_val
                 call(p.get(c"getWork")?.call_plain(&[])?, c"cancelActiveTurn", a)
             }),
             ("settleRecoveredQuestion", 1, |p, a| {
-                call(p.get(c"getWork")?.call_plain(&[])?, c"settleRecoveredQuestion", a)
+                call(
+                    p.get(c"getWork")?.call_plain(&[])?,
+                    c"settleRecoveredQuestion",
+                    a,
+                )
             }),
-            ("assessLiveness", 1, |p, a| call(p.get(c"liveness")?, c"assess", a)),
-            ("getTurnStatus", 1, |p, a| call(p.get(c"heartbeat")?, c"status", a)),
+            ("assessLiveness", 1, |p, a| {
+                call(p.get(c"liveness")?, c"assess", a)
+            }),
+            ("getTurnStatus", 1, |p, a| {
+                call(p.get(c"heartbeat")?, c"status", a)
+            }),
         ],
     )?
     .raw())

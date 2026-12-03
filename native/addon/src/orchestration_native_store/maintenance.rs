@@ -34,6 +34,9 @@ fn close(f: L<'_>) -> Result<L<'_>> {
 }
 fn close_handle(f: L<'_>) -> Result<L<'_>> {
     let s = f.get(c"s")?;
+    if s.get(c"metricsDirty")?.truthy()? && !s.get(c"closed")?.truthy()? {
+        transport::refresh(s);
+    }
     let p = request_async(s, "close", fields(s, &[])?)?;
     let ok = cb(f, 0, |f, _| {
         let s = f.get(c"s")?;
@@ -52,7 +55,12 @@ fn close_handle(f: L<'_>) -> Result<L<'_>> {
     call(p, c"then", &[ok, bad])
 }
 pub(super) fn install(s: L<'_>, api: L<'_>) -> Result<()> {
-    attach(s, api, "metrics", 0, 0, |s, _| spread(s.get(c"metrics")?))?;
+    attach(s, api, "metrics", 0, 0, |s, _| {
+        if s.get(c"metricsDirty")?.truthy()? && !s.get(c"closed")?.truthy()? {
+            transport::refresh(s);
+        }
+        spread(s.get(c"metrics")?)
+    })?;
     attach(s, api, "flush", 0, 0, |s, _| {
         enqueue(frame(s, &[])?, |f| {
             let s = f.get(c"s")?;

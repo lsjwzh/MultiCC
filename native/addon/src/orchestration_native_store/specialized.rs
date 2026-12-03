@@ -31,7 +31,8 @@ fn refresh_revision(s: L<'_>) -> Result<()> {
 }
 fn end(s: L<'_>) -> Result<()> {
     request(s, "end", fields(s, &[])?)?;
-    s.set(c"metrics", request(s, "metrics", fields(s, &[])?)?)
+    transport::mark_metrics_dirty(s);
+    Ok(())
 }
 fn guarded<'a>(f: L<'a>, asynchronous: bool, run: impl FnOnce() -> Result<L<'a>>) -> Result<L<'a>> {
     let s = f.get(c"s")?;
