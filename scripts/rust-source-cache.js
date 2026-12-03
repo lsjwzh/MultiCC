@@ -150,6 +150,7 @@ function probeAddon(file, node = process.execPath, timeoutMs = 15_000) {
       'openCodeFallbackLimit','createClassifyStateMachine'].some(key=>typeof a[key]!=='function')) process.exit(1);
     if(['hostMessageSearchRuntime','hostRouterActiveTurn','hostHeartbeatWarning','hostReportProviderRouter','hostDirectoryMutationPorts','hostUserInputResolved',
       'hostTaskShellNotifications','providerLimitSyncApi',
+      'hostClassifyWorkspacePorts','hostClassifyTurnPorts','hostClassifyTaskPorts','hostWorkspaceTaskViewPorts',
       'proxyOutcomeApi','readCodexAuthFile','requestCodexUsageWithOptions','openCodeLimitResolverHost'].some(key=>typeof a[key]!=='function')) process.exit(1);
     if(['turnProgressApi','monitorControlApi','processCloserApi','autoProviderPricingApi',
       'autoProviderPolicyApi','retryPolicyApi','sessionNoticesApi','networkPolicyApi',
