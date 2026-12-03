@@ -13,8 +13,6 @@ use tokio::sync::watch;
 use super::express::{self, RequestCtx};
 use super::{provider_balance_adapters as adapters, App};
 
-pub const HOST_PATH: &str = "/api/__host/provider-balance";
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Route {
     All,
@@ -182,7 +180,6 @@ fn flights() -> &'static Flights {
 // 每个实际查询独立任务持有生命周期；HTTP 客户端断开不会留下永不完成的去重项。
 fn query_one(
     app: Arc<App>,
-    port: u16,
     app_type: String,
     id: String,
     allow_cached: bool,
@@ -198,7 +195,7 @@ fn query_one(
                 pending.insert(key.clone(), receiver.clone());
                 tokio::spawn(async move {
                     let _guard = FlightGuard(key);
-                    let result = fetch_one(app, port, app_type, id, allow_cached)
+                    let result = fetch_one(app, app_type, id, allow_cached)
                         .await
                         .unwrap_or(Value::Null);
                     sender.send_replace(Some(result));
@@ -219,7 +216,6 @@ fn query_one(
 
 async fn fetch_one(
     app: Arc<App>,
-    port: u16,
     app_type: String,
     id: String,
     allow_cached: bool,
@@ -242,7 +238,6 @@ async fn fetch_one(
         }
         let result = query_one(
             app,
-            port,
             text(&selected["member"]["appType"]).to_string(),
             text(&selected["member"]["id"]).to_string(),
             allow_cached,
@@ -261,7 +256,7 @@ async fn fetch_one(
             json!({ "ok":false, "reason":"unsupported", "providerId":id, "appType":actual_type }),
         );
     }
-    let (dto, detail) = match adapters::poll(&app, target, super::now_ms(), port).await {
+    let (dto, detail) = match adapters::poll(&app, target, super::now_ms()).await {
         Ok(dto) => (dto, None),
         Err(detail) => (None, Some(detail.chars().take(300).collect::<String>())),
     };
@@ -320,7 +315,7 @@ async fn fetch_one(
     Ok(success)
 }
 
-async fn query_all(app: &Arc<App>, port: u16) -> Result<Value, String> {
+async fn query_all(app: &Arc<App>) -> Result<Value, String> {
     let answer = facts(app, json!({ "op":"list" })).await?;
     let providers = answer["providers"]
         .as_array()
@@ -332,7 +327,6 @@ async fn query_all(app: &Arc<App>, port: u16) -> Result<Value, String> {
         tasks.spawn(async move {
             let result = query_one(
                 app,
-                port,
                 text(&provider["appType"]).into(),
                 text(&provider["id"]).into(),
                 true,
@@ -354,7 +348,7 @@ async fn query_all(app: &Arc<App>, port: u16) -> Result<Value, String> {
     Ok(json!({ "ok":true, "results":rows }))
 }
 
-pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx, port: u16) -> Response<Body> {
+pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx, _port: u16) -> Response<Body> {
     match route {
         Route::ResetCardsOptions => return super::options(ctx, "POST"),
         Route::AllOptions | Route::OneOptions => return super::options(ctx, "GET,HEAD"),
@@ -373,7 +367,7 @@ pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx, port: u16) -
         &[]
     };
     let result = if route == Route::All {
-        query_all(app, port).await
+        query_all(app).await
     } else {
         let p = parts(&ctx.path);
         let (app_type, id) = match route {
@@ -407,7 +401,7 @@ pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx, port: u16) -
                 }
             })
         } else {
-            Ok(query_one(app.clone(), port, app_type, id, !relay).await)
+            Ok(query_one(app.clone(), app_type, id, !relay).await)
         }
     };
     match result {

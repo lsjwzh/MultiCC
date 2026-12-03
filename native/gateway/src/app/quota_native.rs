@@ -1,12 +1,14 @@
 //! Disk-backed quota bar projection and direct Codex usage observation.
-use std::{path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
+use futures_util::{stream, StreamExt};
 use multicc_core::{
-    account_subscription as accounts, durable_state, js, provider_store,
+    account_subscription as accounts, durable_state, js, provider_routing, provider_store,
     quota_routes::{self, BarInput, BAR_KINDS},
     usage_limit_poll,
 };
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use super::super::{provider_balance_adapters as adapters, App};
 
@@ -184,35 +186,42 @@ async fn query_codex(app: &Arc<App>, account: &str) -> Value {
         Ok(auth) => auth,
         Err(_) => return unavailable("codex quota credential read failed"),
     };
-    let Some(token) = auth["accessToken"].as_str() else {
+    let Some(token) = auth["accessToken"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+    else {
         return json!({"status":"no_auth","error":if account.is_empty() {
             "未找到 ~/.codex/auth.json，请先登录 codex"
         } else {
             "该账号尚未完成登录"
         }});
     };
-    let mut request = crate::outbound::Request::get(
-        url::Url::parse(accounts::CODEX_USAGE_URL).expect("static Codex usage endpoint"),
-        std::time::Duration::from_secs(10),
-    );
-    request.max_body = Some(4 * 1024 * 1024);
-    request.headers = vec![
-        ("Accept".into(), "application/json".into()),
-        ("Authorization".into(), format!("Bearer {token}")),
-        (
-            "ChatGPT-Account-Id".into(),
-            auth["accountId"].as_str().unwrap_or_default().into(),
-        ),
-        ("originator".into(), accounts::CODEX_USAGE_ORIGINATOR.into()),
-    ];
-    let reply = match app.outbound.send(request).await {
+    let mut reply = match request_codex(app, &auth).await {
         Ok(reply) => reply,
-        Err(error) if error.is_timeout() => return unavailable("timeout after 10000ms"),
-        Err(_) => return unavailable("fetch failed"),
+        Err(dto) => return dto,
     };
     if matches!(reply.status, 401 | 403) {
+        match adapters::refresh_codex_after_rejection(app, &target, token).await {
+            Ok(Some(updated)) => {
+                reply = match request_codex(app, &updated).await {
+                    Ok(reply) => reply,
+                    Err(dto) => return dto,
+                };
+            }
+            Ok(None) => {}
+            Err(_) => return unavailable("codex quota credential read failed"),
+        }
+    }
+    if matches!(reply.status, 401 | 403) {
+        let code = serde_json::from_slice::<Value>(&reply.body)
+            .ok()
+            .and_then(|body| body["error"]["code"].as_str().map(str::to_owned))
+            .filter(|code| {
+                code.len() <= 80 && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
         return json!({"status":"no_auth","error":format!(
-            "Codex 登录凭证已失效（HTTP {}），请重新登录 codex", reply.status
+            "Codex 登录凭证已失效（HTTP {}{}），请重新登录 codex", reply.status,
+            code.map_or_else(String::new, |code| format!(" {code}"))
         )});
     }
     if !(200..300).contains(&reply.status) {
@@ -262,4 +271,168 @@ async fn query_codex(app: &Arc<App>, account: &str) -> Value {
     json!({"status":"ok","fetchedAt":now,"planType":body["plan_type"].as_str(),"email":body["email"].as_str(),
         "limitReached":limit["limit_reached"] == true,"windows":windows,"weekly":weekly,
         "additional":additional,"credits":credits})
+}
+
+async fn request_codex(app: &App, auth: &Value) -> Result<crate::outbound::Reply, Value> {
+    let token = auth["accessToken"].as_str().unwrap_or_default();
+    let mut request = crate::outbound::Request::get(
+        url::Url::parse(accounts::CODEX_USAGE_URL).expect("static Codex usage endpoint"),
+        std::time::Duration::from_secs(10),
+    );
+    request.max_body = Some(4 * 1024 * 1024);
+    request.headers = vec![
+        ("Accept".into(), "application/json".into()),
+        ("Authorization".into(), format!("Bearer {token}")),
+        (
+            "ChatGPT-Account-Id".into(),
+            auth["accountId"].as_str().unwrap_or_default().into(),
+        ),
+        ("originator".into(), accounts::CODEX_USAGE_ORIGINATOR.into()),
+    ];
+    app.outbound.send(request).await.map_err(|error| {
+        if error.is_timeout() {
+            unavailable("timeout after 10000ms")
+        } else {
+            unavailable("fetch failed")
+        }
+    })
+}
+
+pub(super) async fn qoder_cookies(app: &App) -> Result<Option<Value>, String> {
+    let path = app.data_root.join("qoder-cookies.json");
+    tokio::task::spawn_blocking(move || {
+        let now = super::super::now_ms() as f64;
+        let saved = provider_store::read(&path)?;
+        Ok(saved.filter(|value| {
+            value["cookies"].is_array()
+                && js::serde::truthy(&value["savedAt"])
+                && now - js::serde::js_to_number(&value["savedAt"]) < 604_800_000.
+        }))
+    })
+    .await
+    .map_err(|_| "qoder cookie store read failed")?
+}
+
+pub(super) async fn kimi(app: &Arc<App>, preferred: &str) -> Value {
+    let preferred = quota_routes::text(Some(&json!(preferred)), 120).to_lowercase();
+    let task = Arc::clone(app);
+    app.account_subscription
+        .run_with(format!("kimi-quota\0{preferred}"), move || async move {
+            let root = task.data_root.clone();
+            let targets = tokio::task::spawn_blocking(move || {
+                let mut keys = HashSet::new();
+                let mut targets: Vec<_> =
+                    provider_store::records(&provider_store::read(&root.join("providers.json"))?)?
+                        .iter()
+                        .filter_map(|row| {
+                            let mut target =
+                                provider_routing::targets::balance(row, row["id"].as_str()?);
+                            if target["strategy"] != "kimi-balance" {
+                                return None;
+                            }
+                            let host = target["host"].as_str()?;
+                            let key = target["apiKey"].as_str()?;
+                            if !keys.insert((host.to_string(), Sha256::digest(key.as_bytes()))) {
+                                return None;
+                            }
+                            target["egressIpAllowlist"] = row["egressIpAllowlist"].clone();
+                            Some(target)
+                        })
+                        .collect();
+                targets.sort_by_key(|target| target["host"] != preferred);
+                Ok::<_, String>(targets)
+            })
+            .await;
+            let Ok(Ok(targets)) = targets else {
+                return unavailable("Kimi provider store read failed");
+            };
+            if targets.is_empty() {
+                return quota_routes::fixed("not_configured", "no kimi provider configured");
+            }
+            let sites: Vec<_> = stream::iter(targets.iter())
+                .map(|target| adapters::kimi_site(&task, target))
+                .buffered(8)
+                .collect()
+                .await;
+            let fetched_at = super::super::now_ms();
+            if sites.iter().any(|site| site["ok"] == true) {
+                return json!({"status":"ok","fetchedAt":fetched_at,"sites":sites});
+            }
+            let error = if sites.iter().all(|site| site["reason"] == "auth_rejected") {
+                "余额 API 拒绝了所有凭据，订阅额度需要登录 Kimi 控制台查询"
+            } else {
+                "all kimi fetches failed"
+            };
+            json!({"status":"unavailable","error":error,"fetchedAt":fetched_at,"sites":sites})
+        })
+        .await
+}
+
+/// This path uses the existing saved-cookie file. The managed browser owns
+/// login and capturing a new cookie jar.
+pub(super) async fn qoder(app: &Arc<App>) -> Value {
+    let task = app.clone();
+    app.account_subscription.run_with("qoder-quota".into(), || async move {
+        let saved = match qoder_cookies(&task).await {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return quota_routes::fixed("needs_login", "未找到有效的已保存 Qoder 会话"),
+            Err(_) => return unavailable("qoder cookie store read failed"),
+        };
+        let mut values = Vec::new();
+        let pairs: Vec<_> = saved["cookies"].as_array().into_iter().flatten().filter_map(|cookie| {
+            let name = cookie["name"].as_str().filter(|name| !name.is_empty())?;
+            let value = cookie["value"].as_str()?;
+            if cookie["domain"].as_str().is_some_and(|domain| {
+                let domain = domain.trim_start_matches('.');
+                domain != "qoder.com.cn" && !domain.ends_with(".qoder.com.cn")
+            }) || name.bytes().any(|n| n.is_ascii_control() || n == b';' || n == b'=')
+                || value.bytes().any(|n| n.is_ascii_control() || n == b';')
+            {
+                return None;
+            }
+            values.push(multicc_core::js::JsString::from_rust_str(value));
+            Some(format!("{name}={value}"))
+        }).collect();
+        if pairs.is_empty() {
+            return quota_routes::fixed("needs_login", "没有 qoder.com.cn 的会话 cookie");
+        }
+        let cookie = pairs.join("; ");
+        let secrets = multicc_core::exact_secret::normalize_secrets(values);
+        let timeout = std::env::var("QODER_QUOTA_HTTP_TIMEOUT_MS").ok()
+            .and_then(|raw| raw.parse::<u64>().ok()).filter(|time| *time > 0).unwrap_or(8000);
+        let request = |path: &str| {
+            let url = url::Url::parse(&format!("https://qoder.com.cn{path}")).expect("static Qoder endpoint");
+            let mut request = crate::outbound::Request::get(url, std::time::Duration::from_millis(timeout));
+            request.headers = vec![
+                ("Cookie".into(), cookie.clone()),
+                ("Accept".into(), "application/json".into()),
+                ("x-requested-with".into(), "XMLHttpRequest".into()),
+            ];
+            request.max_body = Some(2 * 1024 * 1024);
+            request
+        };
+        let parse = |response: crate::outbound::Reply| {
+            let text = multicc_core::js::JsString::from_rust_str(&response.text());
+            let raw = multicc_core::exact_secret::redact_fragments(vec![text], &secrets)
+                .into_iter().next().unwrap_or_default().to_string_lossy();
+            serde_json::from_str::<Value>(&raw).unwrap_or_default()
+        };
+        let reply = match task.outbound.send(request("/api/v2/me/usages/big_model_credits")).await {
+            Ok(reply) => reply,
+            Err(error) if error.is_timeout() => return unavailable("qoder API timeout"),
+            Err(_) => return unavailable("qoder API request failed"),
+        };
+        let status = reply.status;
+        if matches!(status, 401 | 403) || (300..400).contains(&status) {
+            return quota_routes::fixed("needs_login", "qoder.com.cn 会话已失效");
+        }
+        let quota = parse(reply);
+        if status != 200 || !["total_quota","plan_quota","resource_package_quota"].into_iter()
+            .any(|key| js::serde::truthy(&quota[key])) {
+            return unavailable(&format!("用量 API 返回 HTTP {status}"));
+        }
+        let plan = task.outbound.send(request("/api/v1/me/userplan")).await
+            .ok().filter(|reply| reply.status == 200).map(parse);
+        json!({"status":"ok","fetchedAt":super::super::now_ms(),"quota":quota,"plan":plan,"source":"saved-cookies"})
+    }).await
 }

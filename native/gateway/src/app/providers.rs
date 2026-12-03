@@ -49,8 +49,12 @@ use crate::host_port;
 
 #[path = "provider_catalog_view.rs"]
 pub(super) mod catalog_view;
+#[path = "provider_diagnostics.rs"]
+mod diagnostics;
 #[path = "provider_records.rs"]
 pub(super) mod records;
+#[path = "provider_sessions.rs"]
+mod sessions;
 use records::share_call;
 
 /// The host port the Node child serves (`native/addon/src/providers_host_routes.rs`).
@@ -510,51 +514,44 @@ async fn update(app: &Arc<App>, ctx: &RequestCtx, body: &Value) -> Response<Body
 
 /// `DELETE /api/providers/:appType/:id`.
 async fn delete(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let _serialized = app.providers_write.lock().await;
     let Some((app_type, id)) = provider_params(&ctx.path) else {
         return bad_param(ctx);
     };
-    if host_port_num == 0
-        && !multicc_core::provider_catalog::is_official_provider_id(&app_type, Some(&json!(id)))
-    {
-        let facts = records::call(app, json!({"op":"references","appType":app_type,"id":id})).await;
-        if !succeeded(&facts) {
-            return express::error(ctx, 500, "provider references unavailable");
+    if !app.node_enabled {
+        if !provider_registry::is_valid_app_type(&app_type) {
+            return express::json(ctx, 400, &json!({"error":"invalid app type"}), &[]);
         }
-        let references = &facts["references"];
-        if references.as_array().is_some_and(|items| !items.is_empty()) {
-            return express::json(ctx, 409, &provider_in_use_response(references, false), &[]);
-        } else {
-            if let Err(error) = super::agy_accounts::relay_share_operation(
-                app,
-                "revokeProvider",
-                json!({"appType":app_type,"providerId":id}),
-            )
-            .await
-            {
-                return express::error(
-                    ctx,
-                    500,
-                    &public_error(Some(&error), "relay share revoke failed"),
-                );
-            }
-            let answer =
-                records::call(app, json!({"op":"delete","appType":app_type,"id":id})).await;
-            if !succeeded(&answer) {
-                return express::error(
-                    ctx,
-                    400,
-                    &public_error(Some(&host_message(&answer)), "provider delete failed"),
-                );
-            }
-            return express::json(
+        if multicc_core::provider_catalog::is_official_provider_id(&app_type, Some(&json!(id))) {
+            let message = if id == format!("{app_type}-official") {
+                if app_type == "claude" {
+                    "“同 Claude 终端”为内置线路，不能删除"
+                } else {
+                    "“同 Codex 终端”为内置线路，不能删除"
+                }
+            } else {
+                "请通过官方账号入口删除该线路"
+            };
+            return express::json(ctx, 400, &json!({"error":message}), &[]);
+        }
+        let force = matches!(
+            query_text(ctx, "force").to_ascii_lowercase().as_str(),
+            "1" | "true"
+        );
+        let app = Arc::clone(app);
+        let result =
+            tokio::spawn(async move { sessions::delete(&app, &app_type, &id, force).await })
+                .await
+                .unwrap_or_else(|_| Err("provider delete interrupted".into()));
+        return match result {
+            Ok((status, response)) => express::json(ctx, status, &response, &[]),
+            Err(error) => express::error(
                 ctx,
-                200,
-                &delete_response(answer["result"] == true, false, &json!([])),
-                &[],
-            );
-        }
+                500,
+                &public_error(Some(&error), "provider delete failed"),
+            ),
+        };
     }
+    let _serialized = app.providers_write.lock().await;
     let Some(facts) = host(
         host_port_num,
         json!({ "op": "deleteFacts", "appType": app_type, "id": id }),
@@ -627,10 +624,20 @@ async fn delete(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> Respons
 }
 
 /// `POST /api/providers/:appType/:id/probe`.
-async fn probe(ctx: &RequestCtx, body: &Value, host_port_num: u16) -> Response<Body> {
+async fn probe(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    body: &Value,
+    host_port_num: u16,
+) -> Response<Body> {
     let Some((app_type, id)) = provider_params(&ctx.path) else {
         return bad_param(ctx);
     };
+    if !app.node_enabled {
+        let (status, response) =
+            diagnostics::probe(app, &app_type, &id, body.get("candidates")).await;
+        return express::json(ctx, status, &response, &[]);
+    }
     let Some(facts) = host(
         host_port_num,
         json!({ "op": "probeFacts", "appType": app_type, "id": id }),
@@ -697,7 +704,6 @@ async fn reassign(
     body: &Value,
     host_port_num: u16,
 ) -> Response<Body> {
-    let _serialized = app.providers_write.lock().await;
     let Some((raw_app_type, id)) = provider_params(&ctx.path) else {
         return bad_param(ctx);
     };
@@ -706,6 +712,26 @@ async fn reassign(
         return express::json(ctx, 400, &json!({ "error": "invalid app type" }), &[]);
     }
     let object = body_map(body);
+    let target = reassign_target_id(object.and_then(|object| object.get("targetProviderId")));
+    let dry_run = reassign_dry_run(object);
+    if !app.node_enabled {
+        let app = Arc::clone(app);
+        let result = tokio::spawn(async move {
+            let target = target.as_deref().filter(|target| !target.is_empty());
+            sessions::reassign(&app, &app_type, &id, target, dry_run).await
+        })
+        .await
+        .unwrap_or_else(|_| Err("provider reassignment interrupted".into()));
+        return match result {
+            Ok((status, response)) => express::json(ctx, status, &response, &[]),
+            Err(error) => express::error(
+                ctx,
+                500,
+                &public_error(Some(&error), "provider reassignment failed"),
+            ),
+        };
+    }
+    let _serialized = app.providers_write.lock().await;
     let Some(facts) = host(
         host_port_num,
         json!({ "op": "reassignFacts", "appType": app_type, "id": id }),
@@ -717,8 +743,6 @@ async fn reassign(
     if facts.get("sourceExists") != Some(&Value::Bool(true)) {
         return express::json(ctx, 404, &json!({ "error": "provider not found" }), &[]);
     }
-    let target = reassign_target_id(object.and_then(|object| object.get("targetProviderId")));
-    let dry_run = reassign_dry_run(object);
     if let Err((status, message)) = reassign_precheck(&id, target.as_deref(), dry_run) {
         return express::json(ctx, status, &json!({ "error": message }), &[]);
     }
@@ -1247,13 +1271,17 @@ fn elapsed_ms(started: std::time::Instant) -> i64 {
 /// (store record, summary, official/codex capability, the fallback lists)
 /// arrives through one `speedtestFacts` host operation; the model choice and
 /// the answer mapping are [`multicc_core::provider_misc`] rules.
-async fn speedtest(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn speedtest(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
     const DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
     const MAX_RESPONSE_BYTES: usize = 64 * 1024;
     let (app_type, id) = match provider_params(&ctx.path) {
         Some(params) => params,
         None => return bad_param(ctx),
     };
+    if !app.node_enabled {
+        let (status, response) = diagnostics::speedtest(app, &app_type, &id).await;
+        return express::json(ctx, status, &response, &[]);
+    }
     let started = std::time::Instant::now();
     let ms = || elapsed_ms(started);
     let Some(answer) = host(
@@ -1659,7 +1687,7 @@ pub async fn handle(
         Route::CreatePost => create(app, ctx, body).await,
         Route::ProviderPatch => update(app, ctx, body).await,
         Route::ProviderDelete => delete(app, ctx, host_port_num).await,
-        Route::ProbePost => probe(ctx, body, host_port_num).await,
+        Route::ProbePost => probe(app, ctx, body, host_port_num).await,
         Route::ReassignPost => reassign(app, ctx, body, host_port_num).await,
         Route::RelaySharePost => relay_share(app, ctx, body).await,
         Route::RelayModelsSyncPost => relay_models_sync(app, ctx).await,
@@ -1671,7 +1699,7 @@ pub async fn handle(
         Route::SyncLocalPost => sync_local(app, ctx).await,
         Route::DefaultsGet => defaults_get(app, ctx).await,
         Route::DefaultsPut => defaults_put(app, ctx, body).await,
-        Route::SpeedtestPost => speedtest(ctx, host_port_num).await,
+        Route::SpeedtestPost => speedtest(app, ctx, host_port_num).await,
         Route::V1ProvidersGet => v1_providers(app, ctx).await,
     }
 }

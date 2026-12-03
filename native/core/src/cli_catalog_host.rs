@@ -47,20 +47,23 @@ pub fn parse_open_code(stdout: &str) -> Vec<Value> {
 }
 
 fn providers(home: &Path) -> impl Iterator<Item = Value> + '_ {
+    ["opencode.json", "opencode.jsonc"]
+        .into_iter()
+        .filter_map(move |file| read_open_code_providers(&home.join(".config/opencode").join(file)))
+}
+
+pub fn read_open_code_providers(file: &Path) -> Option<Value> {
     static BLOCK: OnceLock<Regex> = OnceLock::new();
     static LINE: OnceLock<Regex> = OnceLock::new();
     let block = BLOCK.get_or_init(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
     let line = LINE.get_or_init(|| Regex::new(r"(?m)^\s*//[^\r\n]*").unwrap());
-    ["opencode.json", "opencode.jsonc"]
-        .into_iter()
-        .filter_map(move |file| {
-            let raw = std::fs::read_to_string(home.join(".config/opencode").join(file)).ok()?;
-            let stripped = block.replace_all(&raw, "");
-            let v: Value = serde_json::from_str(&line.replace_all(&stripped, "")).ok()?;
-            v.get("provider")
-                .filter(|p| p.is_object() || p.is_array())
-                .cloned()
-        })
+    let raw = std::fs::read_to_string(file).ok()?;
+    let stripped = block.replace_all(&raw, "");
+    let value: Value = serde_json::from_str(&line.replace_all(&stripped, "")).ok()?;
+    value
+        .get("provider")
+        .filter(|provider| provider.is_object() || provider.is_array())
+        .cloned()
 }
 pub fn open_code_providers(home: &Path) -> Value {
     providers(home).next().unwrap_or(Value::Null)

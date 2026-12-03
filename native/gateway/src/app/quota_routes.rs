@@ -19,17 +19,9 @@
 //! and the bars are rendered by `multicc_core::quota_bar_view` — the same
 //! kernel the Node addon exposes as `renderQuotaBar`/`claudeBar`.
 //!
-//! Node keeps what Rust cannot see behind one host port,
-//! `POST /api/__host/quota` (src/routes/quota-host.js): the models.dev price
-//! table, the managed Chrome profile and its CDP drives, `~/.codex/auth.json`
-//! and the OAuth refresh hook, the arkcli subprocess and its installer, the
-//! in-process quota-bar cache, the Claude usage queue and its live 5h map, and
-//! the `recordVendor`/`recordClaude` limit-cache writers.
-//!
-//! Every POST is a state-changing action (a price refresh, a login window, an
-//! installer, a bar refresh that records into the shared cache), so
-//! [`App::quota_write`] serializes them the way the single Node event-loop
-//! thread did.
+//! Standalone mode uses Rust for supported vendor and pricing sources. The
+//! compatibility process owns managed browser operations and Claude's live
+//! session usage until their native owners are wired.
 
 #![allow(clippy::result_large_err)]
 
@@ -54,8 +46,14 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::host_port;
 
+#[path = "quota_ark.rs"]
+mod ark;
 #[path = "quota_native.rs"]
 mod native;
+#[path = "quota_opencode.rs"]
+mod opencode;
+#[path = "quota_pricing.rs"]
+mod pricing;
 
 /// The host port the Node child serves (`src/routes/quota-host.js`).
 const HOST_PATH: &str = "/api/__host/quota";
@@ -405,6 +403,11 @@ fn with_bar(ctx: &RequestCtx, status: u16, result: &Value, bar: Value) -> Respon
     express::json(ctx, status, &spread_with_bar(Some(result), bar), &[])
 }
 
+/// Start after app construction. The daemon owns the returned handle.
+pub fn start_pricing(app: &Arc<App>) -> tokio::task::JoinHandle<()> {
+    pricing::start(app)
+}
+
 pub async fn handle(
     app: &Arc<App>,
     route: Route,
@@ -412,11 +415,12 @@ pub async fn handle(
     body: &Value,
     host: u16,
 ) -> Response<Body> {
-    let _serialized = if ctx.method == Method::POST {
-        Some(app.quota_write.lock().await)
-    } else {
-        None
-    };
+    let _serialized =
+        if ctx.method == Method::POST && (app.node_enabled || route != Route::PricingRefreshPost) {
+            Some(app.quota_write.lock().await)
+        } else {
+            None
+        };
     answer(app, ctx, route, body, host).await
 }
 
@@ -443,7 +447,7 @@ async fn answer(
             )
         }
 
-        Route::PricingStatusGet => {
+        Route::PricingStatusGet if app.node_enabled => {
             let value = match call_value(ctx, host, payload("pricing.status", vec![])).await {
                 Ok(value) => value,
                 Err(response) => return response,
@@ -451,7 +455,7 @@ async fn answer(
             let status = value.get("status").cloned().unwrap_or(Value::Null);
             express::json(ctx, 200, &pricing_status(status), &[])
         }
-        Route::PricingLookupGet => {
+        Route::PricingLookupGet if app.node_enabled => {
             let models = parse_model_list(q_json(ctx, "models").as_ref());
             if let Some((code, max)) = lookup_error(&models) {
                 return express::json(ctx, 400, &pricing_error(code, max), &[]);
@@ -470,7 +474,7 @@ async fn answer(
             let status = value.get("status").cloned().unwrap_or(Value::Null);
             express::json(ctx, 200, &pricing_lookup(prices, status), &[])
         }
-        Route::PricingRefreshPost => {
+        Route::PricingRefreshPost if app.node_enabled => {
             let force = refresh_force(q_json(ctx, "force").as_ref(), body);
             let value = match call_value(
                 ctx,
@@ -485,7 +489,7 @@ async fn answer(
             let status = value.get("status").cloned().unwrap_or(Value::Null);
             express::json(ctx, 200, &pricing_status(status), &[])
         }
-        Route::PricingSearchGet => {
+        Route::PricingSearchGet if app.node_enabled => {
             let query = query_trimmed(ctx, "q");
             let limit = search_limit(q_json(ctx, "limit").as_ref());
             let value = match call_value(
@@ -506,15 +510,62 @@ async fn answer(
             express::json(ctx, 200, &pricing_search(&query, results, status), &[])
         }
 
+        Route::PricingStatusGet => {
+            express::json(ctx, 200, &pricing_status(pricing::status(app).await), &[])
+        }
+        Route::PricingLookupGet => {
+            let models = parse_model_list(q_json(ctx, "models").as_ref());
+            if let Some((code, max)) = lookup_error(&models) {
+                return express::json(ctx, 400, &pricing_error(code, max), &[]);
+            }
+            match pricing::lookup(app, models).await {
+                Ok((prices, status)) => {
+                    express::json(ctx, 200, &pricing_lookup(prices, status), &[])
+                }
+                Err(error) => express::error(ctx, 500, error),
+            }
+        }
+        Route::PricingRefreshPost => {
+            let force = refresh_force(q_json(ctx, "force").as_ref(), body);
+            express::json(
+                ctx,
+                200,
+                &pricing_status(pricing::refresh(app, force).await),
+                &[],
+            )
+        }
+        Route::PricingSearchGet => {
+            let query = query_trimmed(ctx, "q");
+            let limit = search_limit(q_json(ctx, "limit").as_ref()) as usize;
+            match pricing::search(app, query.clone(), limit).await {
+                Ok((results, status)) => {
+                    express::json(ctx, 200, &pricing_search(&query, results, status), &[])
+                }
+                Err(error) => express::error(ctx, 500, error),
+            }
+        }
+
         Route::AgyQuotaGet => super::agy_quota::handle(ctx).await,
+        Route::OpenCodeQuotaGet if !app.node_enabled => {
+            let result = opencode::query(app).await;
+            let bar = render_bar("opencode", Some(&result), &json!({}));
+            with_bar(ctx, opencode_http(&status_of(&result)), &result, bar)
+        }
         Route::OpenCodeQuotaGet => vendor_quota(ctx, host, "opencode", opencode_http).await,
+        Route::QoderQuotaGet if !app.node_enabled => {
+            let result = native::qoder(app).await;
+            let bar = render_bar("qoder", Some(&result), &json!({}));
+            with_bar(ctx, qoder_http(&status_of(&result)), &result, bar)
+        }
         Route::QoderQuotaGet => vendor_quota(ctx, host, "qoder", qoder_http).await,
         Route::CodexQuotaGet => codex_quota(app, ctx).await,
-        Route::ArkQuotaGet => ark_quota(ctx, host).await,
+        Route::ArkQuotaGet if app.node_enabled => ark_host_quota(ctx, host).await,
+        Route::ArkQuotaGet => ark_quota(app, ctx).await,
+        Route::KimiQuotaGet if !app.node_enabled => kimi_native_quota(app, ctx).await,
         Route::KimiQuotaGet => kimi_quota(ctx, host).await,
         Route::AliyunQuotaGet => aliyun_quota(ctx, host).await,
 
-        Route::QoderCookiesGet => {
+        Route::QoderCookiesGet if app.node_enabled => {
             let value = match call_value(ctx, host, payload("qoder.cookies", vec![])).await {
                 Ok(value) => value,
                 Err(response) => return response,
@@ -526,12 +577,17 @@ async fn answer(
             express::json(ctx, 200, &saved, &[])
         }
 
+        Route::QoderCookiesGet => match native::qoder_cookies(app).await {
+            Ok(Some(saved)) => express::json(ctx, 200, &saved, &[]),
+            Ok(None) => express::json(ctx, 404, &ok_error("no saved cookies"), &[]),
+            Err(_) => express::error(ctx, 500, "qoder cookie store read failed"),
+        },
         Route::OpenCodeLoginPost => login(ctx, host, "opencode", "opencode.login").await,
         Route::QoderLoginPost => login(ctx, host, "qoder", "qoder.login").await,
         Route::KimiLoginPost => login(ctx, host, "kimi", "kimi.login").await,
         Route::ClaudeLoginPost => login(ctx, host, "claude", "claude.login").await,
         Route::AliyunLoginPost => login(ctx, host, "aliyun", "aliyun.login").await,
-        Route::ArkLoginPost => {
+        Route::ArkLoginPost if app.node_enabled => {
             let value = match call_value(ctx, host, payload("ark.login", vec![])).await {
                 Ok(value) => value,
                 Err(response) => return response,
@@ -552,7 +608,7 @@ async fn answer(
             let pid = value.get("pid").cloned().unwrap_or(Value::Null);
             express::json(ctx, 200, &ark_login_started(Some(pid)), &[])
         }
-        Route::ArkInstallPost => {
+        Route::ArkInstallPost if app.node_enabled => {
             let value = match call_value(ctx, host, payload("ark.install", vec![])).await {
                 Ok(value) => value,
                 Err(response) => return response,
@@ -566,6 +622,15 @@ async fn answer(
             }
             let body = status_error_opt("error", value.get("error").cloned());
             express::json(ctx, 500, &body, &[])
+        }
+
+        Route::ArkLoginPost => {
+            let (status, body) = ark::login();
+            express::json(ctx, status, &body, &[])
+        }
+        Route::ArkInstallPost => {
+            let (status, body) = ark::install().await;
+            express::json(ctx, status, &body, &[])
         }
 
         Route::ClaudeQuotaGet => claude_quota(ctx, host).await,
@@ -657,7 +722,7 @@ async fn codex_quota(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     }
 }
 
-async fn ark_quota(ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn ark_host_quota(ctx: &RequestCtx, host: u16) -> Response<Body> {
     // Only a plain string is the caller's plan; the catch arm records the raw
     // query value, so both spellings travel.
     let base_url = string_only(q_json(ctx, "baseUrl").as_ref());
@@ -678,6 +743,38 @@ async fn ark_quota(ctx: &RequestCtx, host: u16) -> Response<Body> {
     let status = status_of(&result);
     let bar = render_bar("ark", Some(&result), &json!({ "baseUrl": base_url }));
     with_bar(ctx, ark_http(&status), &result, bar)
+}
+
+async fn ark_quota(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
+    let base_url = string_only(q_json(ctx, "baseUrl").as_ref());
+    let result = ark::query(app).await;
+    let status = status_of(&result);
+    let bar = render_bar("ark", Some(&result), &json!({ "baseUrl": base_url }));
+    let input = BarInput {
+        kind: "ark".into(),
+        session: String::new(),
+        base_url,
+        host: String::new(),
+        force: false,
+    };
+    let _ = native::commit_bar(app, &input, &result, &bar, true).await;
+    with_bar(ctx, ark_http(&status), &result, bar)
+}
+
+async fn kimi_native_quota(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
+    let host = string_only(q_json(ctx, "host").as_ref());
+    let result = native::kimi(app, &host).await;
+    let status = status_of(&result);
+    let bar = render_bar("kimi", Some(&result), &json!({}));
+    let input = BarInput {
+        kind: "kimi".into(),
+        session: String::new(),
+        base_url: String::new(),
+        host,
+        force: false,
+    };
+    let _ = native::commit_bar(app, &input, &result, &bar, true).await;
+    with_bar(ctx, kimi_http(&status), &result, bar)
 }
 
 async fn kimi_quota(ctx: &RequestCtx, host: u16) -> Response<Body> {
@@ -882,6 +979,42 @@ async fn refresh_bar(
     host: u16,
     input: &BarInput,
 ) -> Result<Refresh, Response<Body>> {
+    if input.kind == "opencode" && !app.node_enabled {
+        let result = opencode::query(app).await;
+        let bar = render_bar("opencode", Some(&result), &json!({}));
+        return Ok(Refresh::Ok {
+            result,
+            bar,
+            missing: false,
+        });
+    }
+    if input.kind == "qoder" && !app.node_enabled {
+        let result = native::qoder(app).await;
+        let bar = render_bar("qoder", Some(&result), &json!({}));
+        return Ok(Refresh::Ok {
+            result,
+            bar,
+            missing: false,
+        });
+    }
+    if input.kind == "ark" && !app.node_enabled {
+        let result = ark::query(app).await;
+        let bar = render_bar("ark", Some(&result), &json!({"baseUrl":input.base_url}));
+        return Ok(Refresh::Ok {
+            result,
+            bar,
+            missing: false,
+        });
+    }
+    if input.kind == "kimi" && !app.node_enabled {
+        let result = native::kimi(app, &input.host).await;
+        let bar = render_bar("kimi", Some(&result), &json!({}));
+        return Ok(Refresh::Ok {
+            result,
+            bar,
+            missing: false,
+        });
+    }
     if input.kind == "codex" {
         let value = native::codex(app, "").await;
         let result = value

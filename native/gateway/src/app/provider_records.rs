@@ -3,8 +3,7 @@ use std::{path::Path, sync::Arc};
 
 use multicc_core::{
     cc_switch, js, provider_catalog, provider_catalog_snapshot, provider_defaults_store,
-    provider_registry, provider_routing, provider_store, provider_writes as writes, random_id,
-    virtual_provider,
+    provider_routing, provider_store, provider_writes as writes, random_id, virtual_provider,
 };
 use serde_json::{json, Value};
 
@@ -113,62 +112,6 @@ fn write_provider(app: &App, op: &str, request: &Value) -> Result<Value, String>
     }
 }
 
-fn references(app: &App, kind: &str, id: &str) -> Result<Value, String> {
-    use provider_registry as rules;
-    let kind = kind.trim();
-    let id = id.trim();
-    if !rules::reference_target_is_poolable(kind, id) {
-        return Ok(json!([]));
-    }
-    let root = &app.data_root;
-    let sessions = super::super::directory_list::records(&root.join("sessions.json"))?;
-    let defaults = js::to_serde(&defaults(&root.join("provider-defaults.json"))?.snapshot());
-    let aux = provider_store::read(&root.join("aux-config.json"))?.unwrap_or_default();
-    let mut refs = Vec::new();
-    for session in sessions {
-        let cli = session["cli"].as_str();
-        if !rules::reference_cli_spans_pools(cli)
-            && rules::reference_app_type_for_cli(cli) != Some(kind)
-        {
-            continue;
-        }
-        let name = ["name", "label", "id"]
-            .into_iter()
-            .filter_map(|key| session.get(key))
-            .find(|value| js::serde::truthy(value))
-            .map(js::serde::js_string)
-            .unwrap_or_default();
-        let mut push = |kind| {
-            refs.push(json!({
-                "kind":kind, "sessionId":js::serde::js_string(&session["id"]), "sessionName":name,
-            }))
-        };
-        if session["provider"] == id {
-            push("main");
-        }
-        let selection = &session["providerSelection"];
-        if selection["mode"] == "auto"
-            && selection["candidates"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|candidate| candidate["providerId"] == id)
-        {
-            push("auto_candidate");
-        }
-        if session["subagent"]["providerId"] == id {
-            push("subagent");
-        }
-    }
-    if defaults[kind] == id {
-        refs.push(json!({"kind":"default","cli":kind}));
-    }
-    if aux["providerId"] == id && rules::reference_aux_app_type(aux["protocol"].as_str()) == kind {
-        refs.push(json!({"kind":"aux","protocol":aux["protocol"].as_str().unwrap_or("anthropic")}));
-    }
-    Ok(refs.into())
-}
-
 fn import(app: &App) -> Result<Value, String> {
     let path = app.home_dir.join(".cc-switch/cc-switch.db");
     let rows = match cc_switch::read(&path) {
@@ -232,7 +175,6 @@ fn operation(app: &App, request: Value) -> Result<Value, String> {
         "create" | "update" | "delete" => {
             Ok(json!({"ok":true,"result":write_provider(app, op, &request)?}))
         }
-        "references" => Ok(json!({"ok":true,"references":references(app, kind, id)?})),
         "import" => import(app),
         "usageStats" | "v1Providers" => {
             let catalog = provider_catalog_snapshot::read(&app.data_root, &app.home_dir)?;

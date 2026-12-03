@@ -5,13 +5,13 @@ use std::{sync::Arc, time::Duration};
 use multicc_core::account_subscription::{CODEX_USAGE_ORIGINATOR, CODEX_USAGE_URL};
 use multicc_core::js::serde::{js_string, js_to_number, truthy};
 use multicc_core::public_safety::sanitize_public_text;
+use multicc_core::{exact_secret, js::JsString};
 use reqwest::{Method, Url};
 use serde_json::{json, Value};
 
 use super::App;
-use crate::{host_port, outbound};
+use crate::outbound;
 
-const HOST: &str = "/api/__host/provider-balance";
 const TIMEOUT_MS: u64 = 6000;
 
 pub fn supported(strategy: &str) -> bool {
@@ -56,7 +56,7 @@ fn nullable(value: &Value) -> Value {
 }
 
 pub(super) struct FetchError {
-    status: Option<u16>,
+    pub(super) status: Option<u16>,
     pub(super) detail: String,
 }
 
@@ -71,6 +71,25 @@ pub(super) async fn read_json(
         status: None,
         detail: "invalid quota URL".into(),
     })?;
+    let sensitive = exact_secret::normalize_secrets(
+        headers
+            .iter()
+            .filter(|(name, _)| {
+                ["authorization", "x-api-key", "chatgpt-account-id", "cookie"]
+                    .iter()
+                    .any(|secret| name.eq_ignore_ascii_case(secret))
+            })
+            .map(|(_, value)| {
+                JsString::from_rust_str(value.strip_prefix("Bearer ").unwrap_or(value))
+            }),
+    );
+    let redact = |text: &str| {
+        exact_secret::redact_fragments(vec![JsString::from_rust_str(text)], &sensitive)
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+            .to_string_lossy()
+    };
     let mut request = outbound::Request::get(url, Duration::from_millis(timeout_ms));
     request.method = method;
     request.headers = headers;
@@ -82,11 +101,10 @@ pub(super) async fn read_json(
         .await
         .map_err(|error| FetchError {
             status: None,
-            detail: sanitize_public_text(Some(&error.message()), "quota transport failed"),
+            detail: sanitize_public_text(Some(&redact(&error.message())), "quota transport failed"),
         })?;
     if !(200..300).contains(&response.status) {
-        let snippet = response
-            .text()
+        let snippet = redact(&response.text())
             .chars()
             .take(200)
             .collect::<String>()
@@ -179,12 +197,33 @@ async fn verify_exit(app: &App, target: &Value) -> Result<(), String> {
     Err("出口 IP 探测失败，暂不能使用该 Provider".into())
 }
 
-pub async fn poll(
+/// Reuse an already rotated snapshot before asking the refresh owner to run.
+/// The empty id is the account owner's global credential slot.
+pub(super) async fn refresh_codex_after_rejection(
     app: &Arc<App>,
     target: &Value,
-    now_ms: i64,
-    host_port_num: u16,
+    rejected: &str,
 ) -> Result<Option<Value>, String> {
+    use multicc_core::official_accounts::Vendor;
+    let rotated = |auth: &Value| {
+        auth["accessToken"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty() && token != rejected)
+    };
+    let current = credentials(app, target).await?;
+    if rotated(&current) {
+        return Ok(Some(current));
+    }
+    let id = text(target, "officialAccountId");
+    let outcome = super::account_routes::refresh_account(app, Vendor::Codex, id, true).await;
+    if outcome["outcome"] != "refreshed" {
+        return Ok(None);
+    }
+    let updated = credentials(app, target).await?;
+    Ok(rotated(&updated).then_some(updated))
+}
+
+pub async fn poll(app: &Arc<App>, target: &Value, now_ms: i64) -> Result<Option<Value>, String> {
     verify_exit(app, target).await?;
     let strategy = text(target, "strategy");
     let host = text(target, "host");
@@ -218,21 +257,9 @@ pub async fn poll(
             Ok(deepseek_dto(&body))
         }
         "kimi-balance" => {
-            let host = host.to_ascii_lowercase();
-            let host = if host.ends_with("moonshot.cn") {
-                host.as_str()
-            } else {
-                "api.moonshot.cn"
-            };
-            let body = read_json(
-                app,
-                &format!("https://{host}/v1/users/me/balance"),
-                Method::GET,
-                bearer(key),
-                TIMEOUT_MS,
-            )
-            .await
-            .map_err(|error| error.detail)?;
+            let body = fetch_kimi_balance(app, target)
+                .await
+                .map_err(|error| error.detail)?;
             kimi_dto(&body)
         }
         "relay-quota" => {
@@ -271,34 +298,13 @@ pub async fn poll(
                         if attempt != 0 || !matches!(error.status, Some(401 | 403)) {
                             return Err(error.detail);
                         }
-                        let id = text(target, "officialAccountId");
-                        let refreshed = if !id.is_empty() {
-                            use multicc_core::official_accounts::Vendor;
-                            super::account_routes::refresh_account(app, Vendor::Codex, id, true)
-                                .await["outcome"]
-                                == "refreshed"
-                        } else if host_port_num != 0 {
-                            host_port::call(
-                                host_port_num,
-                                HOST,
-                                &json!({"op":"refreshCodexAuth","target":{"authFile":
-                                    multicc_core::account_subscription::codex_auth_file(
-                                        &app.home_dir, id,
-                                    )
-                                }}),
-                            )
-                            .await
-                            .is_ok_and(|value| value["ok"] == true && value["refreshed"] == true)
-                        } else {
-                            false
-                        };
-                        if !refreshed {
+                        let Some(updated) =
+                            refresh_codex_after_rejection(app, target, text(&auth, "accessToken"))
+                                .await?
+                        else {
                             return Err(error.detail);
-                        }
-                        auth = credentials(app, target).await?;
-                        if auth.is_null() {
-                            return Ok(None);
-                        }
+                        };
+                        auth = updated;
                     }
                 }
             }
@@ -364,20 +370,74 @@ fn deepseek_dto(body: &Value) -> Option<Value> {
 }
 
 fn kimi_dto(body: &Value) -> Result<Option<Value>, String> {
+    let dto = kimi_balance_fields(body)
+        .map_err(|reason| format!("kimi balance fetch failed: {reason} (HTTP 200)"))?;
+    Ok((!dto["available"].is_null()).then_some(json!({
+        "kind":"balance","available":dto["available"],"voucher":dto["voucher"],
+        "cash":dto["cash"],"currency":"CNY"
+    })))
+}
+
+fn kimi_balance_fields(body: &Value) -> Result<Value, &'static str> {
     let data = &body["data"];
     if !data.is_object() {
-        return Err("kimi balance fetch failed: bad_shape (HTTP 200)".into());
+        return Err("bad_shape");
     }
     let available = finite(data.get("available_balance"));
     let voucher = finite(data.get("voucher_balance"));
     let cash = finite(data.get("cash_balance"));
     if available.is_none() && voucher.is_none() && cash.is_none() {
-        return Err("kimi balance fetch failed: no_balance_fields (HTTP 200)".into());
+        return Err("no_balance_fields");
     }
-    Ok(available.map(|available| {
-        json!({"kind":"balance","available":available,
-        "voucher":voucher,"cash":cash,"currency":"CNY"})
-    }))
+    Ok(json!({"available":available,"voucher":voucher,"cash":cash,"currency":"CNY"}))
+}
+
+async fn fetch_kimi_balance(app: &App, target: &Value) -> Result<Value, FetchError> {
+    let host = text(target, "host").to_ascii_lowercase();
+    let host = if host == "moonshot.cn" || host.ends_with(".moonshot.cn") {
+        host.as_str()
+    } else {
+        "api.moonshot.cn"
+    };
+    read_json(
+        app,
+        &format!("https://{host}/v1/users/me/balance"),
+        Method::GET,
+        bearer(text(target, "apiKey")),
+        TIMEOUT_MS,
+    )
+    .await
+}
+
+pub(super) async fn kimi_site(app: &App, target: &Value) -> Value {
+    let host = text(target, "host");
+    let site = if host.contains("kimi") {
+        "Kimi"
+    } else {
+        "Moonshot"
+    };
+    let failure = |http_status: Option<u16>, reason: &str| json!({"host":host,"site":site,"ok":false,"httpStatus":http_status,"reason":reason});
+    if verify_exit(app, target).await.is_err() {
+        return failure(None, "egress_rejected");
+    }
+    match fetch_kimi_balance(app, target).await {
+        Ok(body) => match kimi_balance_fields(&body) {
+            Ok(result) => json!({"host":host,"site":site,"ok":true,
+                "available":result["available"],"voucher":result["voucher"],
+                "cash":result["cash"],"currency":"CNY"}),
+            Err(reason) => failure(Some(200), reason),
+        },
+        Err(error) => failure(
+            error.status,
+            match error.status {
+                Some(401 | 403) => "auth_rejected",
+                Some(404) => "endpoint_not_found",
+                Some(200..=299) => "invalid_json",
+                Some(_) => "http_error",
+                None => "network_error",
+            },
+        ),
+    }
 }
 
 fn relay_dto(body: &Value) -> Result<Option<Value>, String> {
