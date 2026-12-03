@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const test = require('node:test');
+
 const {
   TurnRequestError,
   normalizeTurnRequest,
@@ -43,6 +44,18 @@ const {
   deriveCloseTurnFacts,
 } = require('../src/native/binding').chatTurnEngine;
 const { createProviderAttemptRuntime, ProviderAttemptError } = require('../src/native/binding').providerAttemptRuntime;
+
+test('host CLI availability reads the current summary and preserves truthiness', () => {
+  const { hostCliAvailable } = require('../src/native/binding').getNative();
+  let summary = { codex: { available: 1 }, claude: null };
+  const isCliAvailable = hostCliAvailable(() => summary);
+  assert.equal(isCliAvailable('codex'), true);
+  assert.equal(isCliAvailable('claude'), false);
+  assert.equal(isCliAvailable('missing'), false);
+  summary = { codex: { available: false }, claude: { available: true } };
+  assert.equal(isCliAvailable('codex'), false);
+  assert.equal(isCliAvailable('claude'), true);
+});
 
 test('the provider attempt error retains its defaults and can be subclassed', () => {
   class DerivedError extends ProviderAttemptError {}

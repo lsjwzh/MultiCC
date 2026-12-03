@@ -258,13 +258,15 @@ const turnProgress = createTurnProgress();
 chatSessions.setForgetHook(turnProgress.forgetSession);
 let chatHistoryRuntime = null;
 let chatHistoryService = null;
+const getChatHistoryRuntime = () => chatHistoryRuntime;
+const getChatHistoryService = () => chatHistoryService;
 const {
   loadChatHistory, viewChatHistory, chatLastActivity, scheduleIncrementalSave, clearIncrementalSave,
   appendChatMessage, snapshotTaskHistory, replaceHistory, mergeHistory, paginateChatHistory,
   dropHistoryMessages, canDeleteHistory, deleteHistory,
   appendHistory, displayHistory, hideHistory, containsDelivery,
 } = getNative().hostChatHistoryPorts({
-  runtime: () => chatHistoryRuntime, service: () => chatHistoryService, context: () => taskContextHost,
+  runtime: getChatHistoryRuntime, service: getChatHistoryService, context: () => taskContextHost,
 });
 // This runtime deliberately owns preparation only. The established streaming
 // and per-process runners keep their existing lifecycle after spawn is accepted.
@@ -272,7 +274,9 @@ const chatTurnPreparationRuntime = createTurnRuntimeStore({ owner: stateOwner })
 let orchestrationRuntime = null; let sessionWorkHost = null; let sessionHibernationRuntime = null; let workspaceAdmission = null; let worktreeOrphanScanner = null;
 const getOrchestrationRuntime = () => orchestrationRuntime;
 const getWorkspaceAdmission = () => workspaceAdmission;
-const getSessionRunState = getNative().hostSessionRunState(() => sessionWorkHost);
+const getSessionWorkHost = () => sessionWorkHost;
+const getSessionHibernation = () => sessionHibernationRuntime;
+const getSessionRunState = getNative().hostSessionRunState(getSessionWorkHost);
 const { hasLiveBackgroundTasks, reapBackgroundTasks, getActiveBackgroundTasks } = getNative().hostBackgroundSessionPorts(() => backgroundTaskRuntime);
 // Resolve the live owners on each probe, including during startup.
 const { dispatchTargetBusyReasons, dispatchTargetBusy } = getNative().createDispatchBusyChecks({
@@ -674,7 +678,7 @@ const {
 // subscriptions stay exactly one instance.
 const gatewayHost = createGatewayHost({
   persistedSessions, chatSessions, directories, logger,
-  getChatHistoryService: () => chatHistoryService,
+  getChatHistoryService,
   appendEvent, normalizeEffort, dispatchTargetHintFor, cwdForSession,
   getSetSessionStatus: () => setSessionStatus, isTargetBusy: dispatchTargetBusy,
   getSessionDelivery: () => sessionDelivery,
@@ -821,7 +825,7 @@ const classifyStateMachine = createClassifyStateMachine({
   ...classifyWorkspace,
   logger,
   getAuxQueue: () => auxQueue,
-  getSessionWorkHost: () => sessionWorkHost,
+  getSessionWorkHost,
   getLivenessRuntime: () => livenessRuntime,
   getTaskContextHost: () => taskContextHost,
   getTaskBoardRuntime: () => taskBoardRuntime, getMessageSearch: messageSearchRuntime,
@@ -1128,7 +1132,7 @@ const sessionLifecycleRuntime = createSessionLifecycleRuntime({ replay: chatRepl
   sessionPersistence,
   getChatStream: () => chatStream, hasLiveBackgroundTasks, reapBackgroundTasks,
   // sessionWorkHost is composed further down this file; forward lazily past the TDZ.
-  getSessionWorkHost: () => sessionWorkHost,
+  getSessionWorkHost,
   asyncHandler,
   destroySessionCascade,
   tmuxKillSession,
@@ -1812,14 +1816,12 @@ const tuiChatMirrorRuntime = createTuiChatMirrorRuntime({ enabled: tuiChatMirror
 const chatTurnEngine = createChatTurnEngine({ replay: chatReplay,
   getAuxQueue: () => auxQueue,
   getBackgroundTaskRuntime: () => backgroundTaskRuntime,
-  getSessionWorkHost: () => sessionWorkHost,
-  getChatHistoryRuntime: () => chatHistoryRuntime,
-  getChatHistoryService: () => chatHistoryService,
+  getSessionWorkHost, getChatHistoryRuntime, getChatHistoryService,
   getExperimentalTuiChatRuntime: () => tuiChatMirrorRuntime, applyPendingConfiguration: cliSwitchRuntime.applyPendingConfiguration,
-  getSessionHibernation: () => sessionHibernationRuntime, getWorkspaceAdmission,
-  getSessionGitRuntime: () => sessionGitRuntime, isCliAvailable: cli => !!cliAvailabilitySummary()[cli]?.available,
+  getSessionHibernation, getWorkspaceAdmission,
+  getSessionGitRuntime: () => sessionGitRuntime, isCliAvailable: getNative().hostCliAvailable(cliAvailabilitySummary),
   isShuttingDown: getShuttingDown,
-  getPort: () => PORT,
+  getPort: getListenPort,
   getClaudeOfficialViaProxy: () => CLAUDE_OFFICIAL_VIA_PROXY,
   persistedSessions,
   chatSessions,
@@ -1908,28 +1910,25 @@ getNative().hostRegisterChatAdmission({ bus, chatTurnEngine, logger });
 // Rust decides eligibility; chat streams own writes.
 // Sequencing: native/addon/src/held_turn_injection.rs.
 const heldTurnInjection = require('./src/native/binding').heldTurnInjection.createHeldTurnInjection({
-  getRecord: id => persistedSessions.get(id),
-  chatStream,
-  isRunActive: id => sessionWorkHost.isRunActive(id),
-  appendMessage: (id, message) => appendChatMessage(id, message),
-  activeTurnId: id => chatSessions.get(id)?._activeTurn?.turnId || null,
-  hasPersistedDelivery: (id, identity) => chatTurnEngine.persistedOrchestrationDelivery(id, identity),
-  log: message => console.log('[multicc/held-turn]', message),
+  getRecord, chatStream, appendMessage: appendChatMessage,
+  hasPersistedDelivery: chatTurnEngine.persistedOrchestrationDelivery,
+  ...getNative().hostHeldTurnPorts({ getWork: getSessionWorkHost, getChatState, console }),
 });
 
-const notifyRemoteEvent = getNative().hostRemoteEventNotifier({ gateway: gatewayChild, getPort: () => PORT });
+const notifyRemoteEvent = getNative().hostRemoteEventNotifier({ gateway: gatewayChild, getPort: getListenPort });
+const waitRuntimePorts = getNative().hostWaitRuntimePorts({ getRuntime: getOrchestrationRuntime, console });
 
 orchestrationRuntime = createOrchestrationRuntime({
   file: MULTICC_PATHS.orchestrationFile, databaseFile: MULTICC_PATHS.orchestrationDbFile,
   runChatTurn: chatTurnEngine.runChatTurn,
-  isBusy: dispatchTargetBusy, busyReasons: dispatchTargetBusyReasons, noteBlockedDelivery: id => workspaceAdmission?.noteBlockedDelivery(id), deliveryGroup: id => taskShellHost.workspaceGroup(id),
+  isBusy: dispatchTargetBusy, busyReasons: dispatchTargetBusyReasons,
   hasPersistedDelivery: chatTurnEngine.persistedOrchestrationDelivery,
   // A typed message goes INTO the held turn when the lane can take it; the
   // predicate is Rust (background-hold) and refusals are a no-op.
   tryInjectHeldTurn: heldTurnInjection.tryInject,
   heldTurnInjectable: heldTurnInjection.canInject,
   ...getNative().hostOrchestrationDeliverySettings({ chatStream, workerInterval: process.env.MULTICC_ORCHESTRATION_WORKER_INTERVAL_MS }),
-  runnerDeliveryProbe: (sessionId, identity) => chatTurnEngine.runnerDeliveryHandoff(sessionId, identity),
+  runnerDeliveryProbe: chatTurnEngine.runnerDeliveryHandoff,
   // Surface lost or stalled deliveries.
   deliverOutbox: chatTurnEngine.deliverOrchestrationOutbox, ...getSessionNotices().createSessionNotices({ appendChatMessage, chatBroadcast }),
   probe: chatTurnEngine.probeExplicitWait,
@@ -1941,38 +1940,33 @@ orchestrationRuntime = createOrchestrationRuntime({
   // Check task-bound workspace locks before claiming delivery.
   ...getNative().hostDeliveryPreparation({
     records: persistedSessions, taskShell: taskShellHost, chatTurn: chatTurnEngine,
-    getHibernation: () => sessionHibernationRuntime, getAdmission: () => workspaceAdmission,
+    getHibernation: getSessionHibernation, getAdmission: getWorkspaceAdmission,
   }),
-  ...getNative().hostSessionRecoveryPorts({ getWork: () => sessionWorkHost, input: userInputSignalHost }),
+  ...getNative().hostSessionRecoveryPorts({ getWork: getSessionWorkHost, input: userInputSignalHost }),
   rustQuestionOwner: true,
   onSchedulerEvent: getNative().hostSchedulerEvents({
-    updateReceiptText: (id, receipt, message) => taskShellHost.updateReceiptText(id, receipt, message),
-    onSchedulerEvent: event => sessionWorkHost.onSchedulerEvent(event),
+    updateReceiptText: taskShellHost.updateReceiptText,
+    onSchedulerEvent: sessionWorkHost.onSchedulerEvent,
   }),
-  log: message => console.log('[multicc/wait]', message),
+  log: waitRuntimePorts.log,
+});
+const watchdogPorts = getNative().hostWatchdogPorts({
+  records: persistedSessions, chatStream, preparation: chatTurnPreparationRuntime,
+  getOrchestrationRuntime, getWork: getSessionWorkHost, liveness: livenessRuntime, heartbeat: turnProgressHeartbeat,
 });
 const processingWatchdog = createProcessingWatchdog({
-  listRecords: () => persistedSessions.entries(),
-  getTaskState,
-  getChatSession: id => chatSessions.get(id),
-  getStreamStatus: id => chatStream.status(id),
-  getPreparation: id => chatTurnPreparationRuntime.snapshot(id),
-  getSchedulerStatus: id => orchestrationRuntime.sessionScheduler.status(id),
+  ...watchdogPorts, getTaskState, getChatSession: getChatState,
   isPidAlive: getNative().hostPidProbe(process),
-  cancelTurn: (id, options) => sessionWorkHost.cancelActiveTurn(id, options), settleRecoveredQuestion: id => sessionWorkHost.settleRecoveredQuestion(id),
   logger,
 });
 // Companion to the dead-runner watchdog: observes the liveness `stalled` verdict.
 // Silence is negative evidence, so destructive recovery is explicit opt-in only.
 const watchdogEnv = getNative().hostWatchdogEnv(process.env, livenessRuntime.thresholds.stallSilentMs);
 const stalledTurnRecovery = createStalledTurnRecovery({
-  listRecords: () => persistedSessions.entries(), getTaskState, getChatSession: id => chatSessions.get(id),
-  getStreamStatus: id => chatStream.status(id), assessLiveness: id => livenessRuntime.assess(id), getTurnStatus: id => turnProgressHeartbeat.status(id),
-  ...watchdogEnv.stalled,
-  cancelTurn: (id, options) => sessionWorkHost.cancelActiveTurn(id, options), logger,
+  ...watchdogPorts, getTaskState, getChatSession: getChatState, ...watchdogEnv.stalled, logger,
 });
-const providerLogWatchdog = createProviderLogWatchdog({ replay: chatReplay, listRecords: () => persistedSessions.entries(), getChatSession: id => chatSessions.get(id),
-  broadcast: (id, evt) => chatBroadcast(id, evt), cancelTurn: (id, options) => sessionWorkHost.cancelActiveTurn(id, options),
+const providerLogWatchdog = createProviderLogWatchdog({ replay: chatReplay,
+  listRecords: watchdogPorts.listRecords, getChatSession: getChatState, broadcast: chatBroadcast, cancelTurn: watchdogPorts.cancelTurn,
   ...watchdogEnv.providerLog, logger,
   recordLimit: limitRecorder.recordSession });
 const logHousekeeping = createLogHousekeeping({ logsDir: path.join(__dirname, 'logs'), logger, ...watchdogEnv.housekeeping });
@@ -1981,11 +1975,10 @@ routerToolHost.configure({ records: persistedSessions, dispatchToSession, create
   cancelActiveTurn: (id, opts) => sessionWorkHost.cancelActiveTurn(id, opts), onDispatchCancelled: id => cancelDispatchRun(id), subscribeDispatchProgress, recordRouterAdmission, imageBridge: createOfficialImageBridgeRuntime({ paths: MULTICC_PATHS, resolveSessionCwd: cwdForSession, providers, officialAccounts, registerArtifact: docsRegistry.register, codexCommand: cliCommands.codex }), getTaskContext: (context, query) => taskShellHost.refillContext(context.sessionId, { ...query, receiptId: context.requestId }) });
 
 waitInjector.init({
-  inject: (session, text, opts) => sessionDelivery.deliverContinuation(session, text, opts),
+  ...waitRuntimePorts,
+  inject: sessionDelivery.deliverContinuation,
   isBusy: chatTurnEngine.orchestrationChatBusy,
-  hasExplicitWait: session => orchestrationRuntime.hasPending(session),
   exec: getNative().hostWaitPollCommand({ process, childProcess: () => require('node:child_process') }),
-  log: (m) => console.log('[multicc/wait]', m),
 });
 
 // Durable wait/callback, detached operation and observed-task HTTP surfaces share
@@ -2136,7 +2129,7 @@ const { shutdownCoordinator, trackServiceTimer, gracefulShutdown } = createHostL
   getShuttingDown,
   setShuttingDown: v => authSecurity.setShuttingDown(v),
   setServiceReady: (v) => { serviceReady = v; },
-  getChatHistoryRuntime: () => chatHistoryRuntime,
+  getChatHistoryRuntime,
   getOrchestrationRuntime,
   chatSessions,
   sessions,

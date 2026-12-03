@@ -337,17 +337,27 @@ test('production wires task board and WebSocket chat to the same session ingress
     'admission prep must live in the shared prepareQueuedTurn hook, not inline in the WS handler');
   assert.match(turnEngine,
     /c"createQueuedTurnPreparation"[\s\S]*?"prepareQueuedTurn"/);
-  assert.match(source, /hostDeliveryPreparation\(\{[\s\S]*?chatTurn: chatTurnEngine,[\s\S]*?getAdmission: \(\) => workspaceAdmission/);
+  assert.match(source, /const getWorkspaceAdmission = \(\) => workspaceAdmission/);
+  assert.match(source, /hostDeliveryPreparation\(\{[\s\S]*?chatTurn: chatTurnEngine,[\s\S]*?getAdmission: getWorkspaceAdmission/);
   const calls = [];
   let finishPreparation;
   const descriptor = {};
-  const { beforeDeliver } = native.hostDeliveryPreparation({
+  let admission;
+  const { beforeDeliver, noteBlockedDelivery, deliveryGroup } = native.hostDeliveryPreparation({
     chatTurn: { prepareQueuedTurn(value) {
       calls.push(['prepare', value]);
       return new Promise(resolve => { finishPreparation = resolve; });
     } },
-    getAdmission: () => ({ beforeDeliver(value) { calls.push(['admit', value]); return 'admitted'; } }),
+    taskShell: { workspaceGroup(id) { return `directory:${id}`; } },
+    getAdmission: () => admission,
   });
+  assert.equal(noteBlockedDelivery('s'), undefined);
+  assert.equal(deliveryGroup('s'), 'directory:s');
+  admission = {
+    beforeDeliver(value) { calls.push(['admit', value]); return 'admitted'; },
+    noteBlockedDelivery(id) { assert.equal(this, admission); return id; },
+  };
+  assert.equal(noteBlockedDelivery('s'), 's');
   const delivery = beforeDeliver(descriptor);
   assert.deepEqual(calls, [['prepare', descriptor]]);
   finishPreparation();

@@ -68,22 +68,29 @@ function fixture(options = {}) {
   };
   const calls = [];
   const child = options.child || null;
+  const { hostWatchdogPorts } = require('../src/native/binding').getNative();
+  const scheduler = {
+    status: async () => options.scheduler || { state: 'running', active: { entryId: 'entry-1' } },
+  };
+  const port = hostWatchdogPorts({
+    records: new Map([['s1', record]]),
+    chatStream: { status: () => options.stream || null },
+    preparation: { snapshot: () => options.preparation || { phase: 'idle' } },
+    getOrchestrationRuntime: () => ({ sessionScheduler: scheduler }),
+    getWork: () => ({
+      async cancelActiveTurn(id, cancelOptions) {
+        calls.push([id, cancelOptions]);
+        return { ok: true };
+      },
+      settleRecoveredQuestion: options.settleRecoveredQuestion,
+    }),
+  });
   const watchdog = createProcessingWatchdog({
-    listRecords: () => new Map([['s1', record]]).entries(),
+    ...port,
     getTaskState: value => value.taskState,
     getChatSession: () => options.chat === null ? null : { claudeProc: child, isStreaming: true },
-    getStreamStatus: () => options.stream || null,
-    getPreparation: () => options.preparation || { phase: 'idle' },
-    getSchedulerStatus: async () => options.scheduler || {
-      state: 'running',
-      active: { entryId: 'entry-1' },
-    },
     isPidAlive: pid => options.livePids?.includes(pid) || false,
-    cancelTurn: async (id, cancelOptions) => {
-      calls.push([id, cancelOptions]);
-      return { ok: true };
-    },
-    settleRecoveredQuestion: options.settleRecoveredQuestion,
+    settleRecoveredQuestion: options.settleRecoveredQuestion ? port.settleRecoveredQuestion : undefined,
     now: () => at,
     startGraceMs: options.startGraceMs ?? 10_000,
     deadConfirmMs: options.deadConfirmMs ?? 5_000,

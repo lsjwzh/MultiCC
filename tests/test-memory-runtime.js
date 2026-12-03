@@ -351,7 +351,8 @@ test('host composition reuses the late history reader and the workspace broadcas
   const memoryRuntime = server.match(/const memoryRuntime = createMemoryRuntime\(\{([\s\S]*?)\n\}\);/)?.[1];
   assert.ok(memoryRuntime);
   assert.match(memoryRuntime, /^\s*loadHistory: loadChatHistory,$/m);
-  assert.match(server, /hostChatHistoryPorts\(\{\s*runtime: \(\) => chatHistoryRuntime,/);
+  assert.match(server, /const getChatHistoryRuntime = \(\) => chatHistoryRuntime/);
+  assert.match(server, /hostChatHistoryPorts\(\{\s*runtime: getChatHistoryRuntime,/);
   assert.match(memoryRuntime, /^\s*workspaceBroadcast,$/m);
   assert.match(server, /const workspaceBroadcast = workspaceRuntime\.broadcast;/);
   assert.match(server, /const memoryRuntime = createMemoryRuntime[\s\S]*chatHistoryRuntime = createChatHistoryRuntime/);
