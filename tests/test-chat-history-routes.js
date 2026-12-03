@@ -23,8 +23,14 @@ test('host history callbacks follow current owners and preserve snapshot default
     dropMessages(id, ids, options) { return [id, ids, options, this === runtime]; },
     deletionVerdict(id) { return { id, ok: this === runtime }; },
     removeSession(id) { assert.equal(id, 's'); assert.equal(this, runtime); return result; },
+    appendMessage(id, message) { assert.equal(this, runtime); return [id, message]; },
+    hideMessages(...args) { assert.equal(this, runtime); return args; },
+    projectedMessages(id, hidden) { assert.equal(this, runtime); return [id, hidden]; },
   };
-  service = { taskContextSnapshot(...args) { return args; } };
+  service = {
+    taskContextSnapshot(...args) { return args; },
+    containsDelivery(id, receipt) { assert.equal(this, service); return [id, receipt]; },
+  };
   context = { appendMessage(...args) { return args; } };
   const message = { role: 'assistant' };
   assert.deepEqual(api.loadChatHistory('s'), ['s', true]);
@@ -39,6 +45,11 @@ test('host history callbacks follow current owners and preserve snapshot default
   assert.deepEqual(api.snapshotTaskHistory('s', 't'), ['s', 't', null]);
   assert.deepEqual(api.snapshotTaskHistory('s', 't', 'turn'), ['s', 't', 'turn']);
   assert.deepEqual(api.appendChatMessage('s', message), ['s', message]);
+  assert.deepEqual(api.appendHistory('s', message), ['s', message]);
+  assert.deepEqual(api.hideHistory('s', ids), ['s', ids]);
+  assert.deepEqual(api.hideHistory('s', ids, { quiet: true }), ['s', ids, { quiet: true }]);
+  assert.deepEqual(api.displayHistory('s', ids), ['s', ids]);
+  assert.deepEqual(api.containsDelivery('s', 'receipt'), ['s', 'receipt']);
 
   const records = new Map([['s', { cli: 'codex-exp' }]]);
   const policy = hostChatHistoryPolicy({
@@ -1238,10 +1249,9 @@ test('legacy empty history remains deletable without weakening durable delivery 
   history.write('empty', []);
   assert.deepEqual(history.readStrict('empty', { allowEmpty: true }), []);
   assert.throws(() => history.hasPersistedDelivery('empty', 'receipt'), { code: 'CHAT_HISTORY_CORRUPT' });
-  const { createTaskHistoryRetention } = require('../src/native/binding').getNative();
+  const { createHostTaskHistoryRetention } = require('../src/native/binding').getNative();
   const board = { tasks: {} };
-  const policy = createTaskHistoryRetention({ getBoard: () => board, getRecord: () => null,
-    loadHistory: id => history.readStrict(id, { allowEmpty: true }) });
+  const policy = createHostTaskHistoryRetention({ getBoard: () => board, getRecord: () => null, repository: history });
   assert.equal(policy.canDeleteSession('empty'), true);
   board.tasks.keep = { id: 'keep', refs: [{ sessionId: 'empty' }] };
   assert.equal(policy.canDeleteSession('empty'), false);

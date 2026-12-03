@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createTaskContextHost } = require('../src/native/binding').taskContextHost;
+const binding = require('../src/native/binding');
+const { createTaskContextHost } = binding.taskContextHost;
 
 function fixture(overrides = {}) {
   const states = new Map([['worker', { clients: new Set(['client']), _currentTaskId: null }]]);
@@ -26,19 +27,23 @@ function fixture(overrides = {}) {
       operationId: 'op-command',
     }),
   };
-  const host = createTaskContextHost({
-    getState: sessionId => states.get(sessionId),
-    append: (sessionId, message) => {
+  const runtime = {
+    appendMessage(sessionId, message) {
       messages.push({ sessionId, ...message });
       if (message.clientMsgId) deliveries.add(`${sessionId}:${message.clientMsgId}`);
       return true;
     },
+  };
+  const service = { containsDelivery: (sessionId, id) => deliveries.has(`${sessionId}:${id}`) };
+  const { hostTaskSessionPorts, hostChatHistoryPorts } = binding.getNative();
+  const { getChatState, getRecord } = hostTaskSessionPorts({ chatSessions: states, records });
+  const { appendHistory, containsDelivery } = hostChatHistoryPorts({ runtime: () => runtime, service: () => service });
+  const host = createTaskContextHost({
+    getState: getChatState, getRecord, append: appendHistory, containsDelivery,
     emitSession: (sessionId, event) => events.push({ sessionId, event }),
     getTaskBoard: () => board,
-    containsDelivery: (sessionId, id) => deliveries.has(`${sessionId}:${id}`),
     classifyDisplay: state => ({ cardStatus: state === 'D' ? 'succeeded' : 'running' }),
     randomUUID: () => 'uuid',
-    getRecord: sessionId => records.get(sessionId),
     runTurn: (sessionId, text, options) => {
       runTurns.push({ sessionId, text, options });
       return true;
@@ -47,6 +52,23 @@ function fixture(overrides = {}) {
   });
   return { host, states, messages, events, projected, runTurns, records };
 }
+
+test('execution close and state reset keep their native receivers and completion values', () => {
+  const { hostTaskSessionPorts } = binding.getNative();
+  const completion = Promise.resolve(true);
+  const chatSessions = new Map([['s', {}]]);
+  const chatStream = {
+    closeAndWait(id) {
+      assert.equal(this, chatStream);
+      assert.equal(id, 's');
+      return completion;
+    },
+  };
+  const { closeExecution, resetChatState } = hostTaskSessionPorts({ chatSessions, chatStream });
+  assert.equal(closeExecution('s'), completion);
+  assert.equal(resetChatState('s'), true);
+  assert.equal(chatSessions.has('s'), false);
+});
 
 test('task boundary and inherited events stay on the current task until a new id arrives', async () => {
   const { host, states, messages, events } = fixture();

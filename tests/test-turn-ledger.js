@@ -577,11 +577,7 @@ test('host port: raw launch/record and the codex trust RPC', async t => {
   assert.equal(record.stopPending, false);
   assert.equal(record.lastEventAt, 5);
 
-  const handle = createTurnLedgerHost({
-    launch: id => rt.launch(id),
-    record: id => rt.record(id),
-    trust: input => rt.trust(input),
-  });
+  const handle = createTurnLedgerHost(rt);
   const ledger = await handle({ op: 'ledger', sessionId: 's1' });
   assert.equal(ledger.ok, true);
   assert.equal(ledger.launch.cli, 'codex');
