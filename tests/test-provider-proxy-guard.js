@@ -472,6 +472,19 @@ test('an upstream 429 carries its structured rejection to the attempt outcome', 
 const currentOutcome = require('../src/native/binding').proxyOutcome;
 const legacyOutcome = require('./helpers/legacy-proxy-outcome');
 
+test('代理观测端口能在 addon 尚未可用时加载', () => {
+  const { execFileSync } = require('node:child_process');
+  const path = require('node:path');
+  execFileSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict');
+    const { proxyOutcome } = require(${JSON.stringify(require.resolve('../src/native/binding'))});
+    assert.deepEqual(Object.entries(proxyOutcome).map(([name, fn]) => [name, fn.length]), [
+      ['proxyRequestKind', 2], ['normalizeProxyOutcome', 1], ['observeProxyRequest', 3],
+    ]);
+    assert.throws(() => proxyOutcome.proxyRequestKind('codex', {}), /rust_backend_unavailable/);
+  `], { env: { ...process.env, MULTICC_RUST_ADDON: path.join(__dirname, 'unavailable-proxy-outcome.node') } });
+});
+
 test('proxy request classification and normalization match 49fc8188, including repeated getters', () => {
   for (const protocol of ['claude', 'codex', null]) {
     for (const method of ['HEAD', 'post', 'POST', 'GET', null]) {

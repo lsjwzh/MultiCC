@@ -277,18 +277,17 @@ const { dispatchTargetBusyReasons, dispatchTargetBusy } = getNative().createDisp
   stuckHint: sid => workspaceAdmission?.stuckHint(sid),
 });
 const observability = createObservability({ service: 'multicc' });
-const { logger, metrics } = observability; const messageSearchRuntime = () => getSharedSearchRuntime({ dataDir: MULTICC_PATHS.root, logger }); // 消息全文索引（src/search/runtime.js）：进程内单例、按数据目录记忆化，首个 message-search 请求或启动时那次 .start() 才真正建库开扫
+const { logger, metrics } = observability;
+const messageSearchRuntime = getNative().hostMessageSearchRuntime({ create: getSharedSearchRuntime, paths: MULTICC_PATHS, logger });
 const controlFailures = getNative().hostControlFailurePorts({ logger, metrics });
 const apiErrorPolicy = createApiErrorPolicyRuntime({ logger, metrics });
 const routerToolHost = createRouterToolHost({
   express, isLocalRequest, logger,
-  activeTurnForSession: id => chatSessions.get(id)?._activeTurn,
+  activeTurnForSession: getNative().hostRouterActiveTurn(chatSessions),
 });
 const turnProgressHeartbeat = new TurnProgressHeartbeat({
   owner: turnProgress.owner,
-  logWarn: (message, error) => logger.warn(message, {
-    error: error && error.message ? error.message : String(error),
-  }),
+  logWarn: getNative().hostHeartbeatWarning(logger),
   onHeartbeat: getNative().hostTurnHeartbeat({
     chatSessions, stop: (id, turn) => turnProgressHeartbeat.stop(id, turn), metrics, logger, chatBroadcast,
   }),
@@ -314,12 +313,7 @@ const agentResources = createAgentResourcesRuntime({
 });
 const agentCommanderPrompt = agentResources.agentCommanderPrompt;
 const agentCommanderPreset = agentResources.agentCommanderPreset;
-logger.info('provider_router_runtime', {
-  mode: providerRouterRuntime.mode,
-  portApiVersion: providerRouterRuntime.apiVersion,
-  routerApiVersion: providerRouterRuntime.routerApiVersion,
-  capabilities: providerRouterRuntime.routerCapabilities || {},
-});
+getNative().hostReportProviderRouter({ runtime: providerRouterRuntime, logger });
 installConsoleRedaction(console);
 secureRuntimeData(MULTICC_PATHS);
 const { airNotices } = require('./src/native/binding').airIndexPort;
@@ -631,11 +625,14 @@ const { cwdForSession, resolveCwd } = getNative().hostServerPaths({
   fs, path, homeDir: os.homedir, resolveSessionCwd,
   sessionOptions: { directories, dataRoot: MULTICC_PATHS.root, existsSync: fs.existsSync, homeDir: os.homedir, moduleDir: __dirname },
 });
+const { listByDir: listSessionsByDirectory, commitCrossFileWrite, saveDirectories } = getNative().hostDirectoryMutationPorts({
+  records: persistedSessions, owner: stateOwner, getDirectoryModule: () => directoryModule,
+});
 const directoryModule = createDirectoryModule({
   repository: { file: DIRECTORIES_FILE, map: directories, owner: stateOwner, uiLayoutFile: MULTICC_PATHS.uiLayoutFile },
   git: getNative().hostDirectoryGitPort({ baseBranch: gitBaseBranch, gitPush, run: gitRunQueued, ensureReady: ensureDirGitReady, unmarkReady }),
   sessions: {
-    listByDir: (dirId) => persistedSessions.listByDir(dirId),
+    listByDir: listSessionsByDirectory,
     seedCommander: getNative().hostSeedCommander({ getFolderMemory: () => folderMemory, seed: seedCommanderSession }),
     destroyCascade: destroySessionCascade,
   },
@@ -646,11 +643,8 @@ const directoryModule = createDirectoryModule({
   // files itself; boot replay finishes a torn delete rather than leaving the
   // two files inconsistent (dir deleted + its sessions still pointing at
   // nothing, or vice versa).
-  tx: {
-    commitCrossFileWrite: spec => stateOwner.commitCrossFileWrite(spec),
-  },
+  tx: { commitCrossFileWrite },
 });
-function saveDirectories() { directoryModule.repo.save(); }
 getNative().hostSaveSchemaMigration({ state: _state, saveDirectories, persistence: sessionPersistence, directories, records: persistedSessions, console });
 
 const workspaceStartupProgress = getNative().hostWorkspaceStartupProgress({ enabled: process.env.MULTICC_WORKSPACE_STARTUP_PROGRESS, console });
@@ -1728,7 +1722,7 @@ function setTaskState(sessionId, patch, opts) { return taskStates.setTaskState(s
 const productionQuestion = createProductionQuestionHost(
   { getStore: () => orchestrationRuntime?.store, getSession: id => chatSessions.get(id), getRecord: id => persistedSessions.get(id), getState: id => getTaskState(persistedSessions.get(id)),
     setState: setTaskState, log: message => console.log(message),
-    onResolved: (id, requestId, taskId, extra) => chatBroadcast(id, { type: 'user_input_resolved', requestId, taskId: taskId ?? null, ...(extra || {}) }) });
+    onResolved: getNative().hostUserInputResolved(chatBroadcast) });
 const userInputSignalHost = productionQuestion.host;
 
 // ── Unattended mode supervisor (docs/unattended-mode.md; decisions in Rust) ──

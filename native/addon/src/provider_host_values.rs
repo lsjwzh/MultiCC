@@ -24,6 +24,35 @@ pub fn provider_credential_value(env: Env, input: Unknown<'_>) -> Result<sys::na
     .raw())
 }
 #[napi]
+pub fn read_codex_auth_file(
+    env: Env,
+    file: Unknown<'_>,
+    ports: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let credentials = p.get(c"credentials")?;
+    let credential = credentials.get(c"credential")?;
+    let file = L::new(&env, file);
+    let file = if file.truthy()? {
+        file
+    } else {
+        let path = p.get(c"path")?;
+        let join = path.get(c"join")?;
+        let home = call(p.get(c"os")?, c"homedir", &[])?;
+        join.call(path, &[home, text(p, ".codex")?, text(p, "auth.json")?])?
+    };
+    Ok(credential
+        .call(
+            credentials,
+            &[fields(
+                p,
+                &[("operation", text(p, "codexAuth")?), ("file", file)],
+            )?],
+        )?
+        .raw())
+}
+
+#[napi]
 pub fn read_provider_cli_value(env: Env, input: Unknown<'_>) -> Result<sys::napi_value> {
     let input = encode(L::new(&env, input))?;
     let promise = env.spawn_future_with_callback(
