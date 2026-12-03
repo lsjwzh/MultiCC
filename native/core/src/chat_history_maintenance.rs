@@ -144,7 +144,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn read_rows_with_raw(path: &Path) -> io::Result<(Vec<JsValue>, Vec<u8>)> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), Vec::new()))
+        }
         Err(error) => return Err(error),
     };
     let mut reader = BufReader::new(file);
@@ -254,8 +256,11 @@ fn tools_summary(tools: &JsValue) -> Option<JsValue> {
 /// Aux rows are a UI journal, not replayable history. Keeping only the fields
 /// the aux panel renders keeps the 200-row ring near 1 MB even when individual
 /// prompts/answers are long.
-fn compact_aux_row(value: &JsValue) -> JsValue {
+pub(crate) fn compact_aux_row(value: &JsValue) -> JsValue {
     let mut entries = Vec::new();
+    let mut truncated = matches!(value.get("truncated"), Some(JsValue::Bool(true)))
+        || value.get("tools").is_some()
+        || value.get("contextTrace").is_some();
     for key in [
         "id",
         "role",
@@ -281,12 +286,16 @@ fn compact_aux_row(value: &JsValue) -> JsValue {
                         }
                         let mut kept = raw[..end].to_string();
                         kept.push('…');
+                        truncated = true;
                         field = JsValue::String(JsString::from_rust_str(&kept));
                     }
                 }
             }
             entries.push((JsString::from(key), field));
         }
+    }
+    if truncated {
+        entries.push((JsString::from("truncated"), JsValue::Bool(true)));
     }
     JsValue::Object(entries)
 }

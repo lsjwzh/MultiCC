@@ -1281,7 +1281,7 @@ async fn save_row(stored: &mut Stored, row: V) -> Result<(), String> {
     let path: PathBuf = stored.history_path.clone();
     messages.push(row);
     let (mut messages, saved) = tokio::task::spawn_blocking(move || {
-        let saved = store::write_history(&path, &messages);
+        let saved = store::write_history(&path, &mut messages);
         (messages, saved)
     })
     .await
@@ -1521,7 +1521,12 @@ async fn finish(
                     (raw_usage, V::Undefined, V::Undefined)
                 };
             let usage = js::from_serde(&event_usage);
-            let previous_count = state.stored.messages.len();
+            let previous_message = state
+                .stored
+                .messages
+                .last()
+                .and_then(|row| row.get("id"))
+                .cloned();
             match save_assistant(
                 host,
                 id,
@@ -1534,7 +1539,10 @@ async fn finish(
             .await
             {
                 Ok(()) => {
-                    if codex && state.stored.messages.len() > previous_count {
+                    if codex
+                        && state.stored.messages.last().and_then(|row| row.get("id"))
+                            != previous_message.as_ref()
+                    {
                         publish_codex_usage(app, id, &mut state, &turn, &event_usage).await;
                     }
                     let count = state
