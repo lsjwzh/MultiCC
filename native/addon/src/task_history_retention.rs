@@ -503,6 +503,27 @@ pub fn create_task_history_retention(env: Env, deps: Unknown<'_>) -> Result<sys:
 }
 
 #[napi]
+pub fn create_host_task_history_retention(env: Env, deps: Unknown<'_>) -> Result<sys::napi_value> {
+    use crate::host_api::{call, fields, flag, function};
+
+    let deps = L::new(&env, deps);
+    let repository = deps.get(c"repository")?;
+    let load = function(repository, "loadHistory", 1, 1, |repository, a| {
+        let options = fields(repository, &[("allowEmpty", flag(repository, true)?)])?;
+        call(repository, c"readStrict", &[a[0], options])
+    })?;
+    let ports = fields(
+        deps,
+        &[
+            ("getBoard", deps.get(c"getBoard")?),
+            ("getRecord", deps.get(c"getRecord")?),
+            ("loadHistory", load),
+        ],
+    )?;
+    Ok(create_retention_live(&env, ports)?.raw())
+}
+
+#[napi]
 pub fn task_history_refusal(env: Env, error: Option<Unknown<'_>>) -> Result<sys::napi_value> {
     let absent = L::new(&env, ().into_unknown(&env)?);
     let err_val = error.map_or(absent, |v| L::new(&env, v));

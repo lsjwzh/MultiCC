@@ -346,6 +346,21 @@ test('native graph service matches frozen sorting, options overrides and failure
   }
 });
 
+test('shared graph ports resolve the current task shell for snapshots and graph data', () => {
+  const { hostTaskGraphPorts } = require('../src/native/binding').getNative();
+  let shell;
+  const { taskGraphData, getSnapshot } = hostTaskGraphPorts(() => shell);
+  const graph = { tasks: [] };
+  shell = {
+    taskGraphData() { assert.equal(this, shell); return graph; },
+    getSnapshot(id) { assert.equal(this, shell); return { id }; },
+  };
+  assert.equal(taskGraphData(), graph);
+  assert.deepEqual(getSnapshot('snapshot-1'), { id: 'snapshot-1' });
+  shell = { ...shell, taskGraphData: () => ({ tasks: ['new'] }) };
+  assert.deepEqual(taskGraphData(), { tasks: ['new'] });
+});
+
 test('native graph context preserves direct exceptions and service getter boundaries', () => {
   const sentinel = new Error('exact host exception');
   for (const api of [nativeGraphContext, frozenGraphContext]) {

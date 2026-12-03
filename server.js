@@ -156,7 +156,6 @@ const {
   getMemoryEntries,
   normalizeManualMemory,
 } = nativeBinding.memoryRuntime;
-const createTaskHistoryRetention = deps => require('./src/native/binding').getNative().createTaskHistoryRetention(deps);
 const taskHistoryRefusal = error => require('./src/native/binding').getNative().taskHistoryRefusal(error);
 const { createChatHistoryRuntime, buildReplayMessages } = require('./src/native/binding').chatHistoryRuntime;
 const { createTokenUsageRoutes } = require('./src/native/binding').tokenUsage;
@@ -263,6 +262,7 @@ const {
   loadChatHistory, viewChatHistory, chatLastActivity, scheduleIncrementalSave, clearIncrementalSave,
   appendChatMessage, snapshotTaskHistory, replaceHistory, mergeHistory, paginateChatHistory,
   dropHistoryMessages, canDeleteHistory, deleteHistory,
+  appendHistory, displayHistory, hideHistory, containsDelivery,
 } = getNative().hostChatHistoryPorts({
   runtime: () => chatHistoryRuntime, service: () => chatHistoryService, context: () => taskContextHost,
 });
@@ -704,7 +704,7 @@ const createSession = getNative().terminalSessionFactory({
   sessions, persistedSessions, invalidSessions, cwdForSession, providerFor,
   existsSync: fs.existsSync, homeDir: os.homedir, path, randomUUID: crypto.randomUUID,
   getTerminalProxyRoutes: () => terminalProxyRoutes, providerRouterRuntime,
-  getSecretsVault: () => secretsVault, providers, getPort: () => PORT,
+  getSecretsVault: () => secretsVault, providers, getPort: getListenPort,
   officialOAuth: CLAUDE_OFFICIAL_VIA_PROXY, saveSessions: savePersistedSessionsBestEffort,
   tmuxHasSession, tmuxSessionName, tmuxCreateSession, terminalLoginCommand, cliCommands,
   turnLedgerRuntime, tmuxPaneTty, tmuxPaneActivity, startOutputCapture, stopOutputCapture,
@@ -791,7 +791,7 @@ const codexProxyMounts = providerRouterRuntime.mountProtocolProxies(app, {
   protocols: ['codex'],
   // 同一条线路级出口：Codex 上游拨号也要能从插件身份出去（键线路同样有 IP 被污染的风险）。
   codexProxy: { resolveUpstreamAgent: claudeEgressResolver.resolveUpstreamAgent },
-  getPort: () => PORT, authorizeProxyRequest: providerAttemptRuntime.authorizeProxyRequest, authorizeProxyRequestAsync: providerAttemptRuntime.authorizeProxyRequestAsync, codexOfficialRelay: { resolveAccountAuthFile: id => officialAccounts.codexAuthFile(id) }, // per-account credentials
+  getPort: getListenPort, authorizeProxyRequest: providerAttemptRuntime.authorizeProxyRequest, authorizeProxyRequestAsync: providerAttemptRuntime.authorizeProxyRequestAsync, codexOfficialRelay: { resolveAccountAuthFile: id => officialAccounts.codexAuthFile(id) }, // per-account credentials
   onTransportRotate: getNative().hostProviderDispatcherRotation({ metrics, logger }),
   ...proxyEvents,
   ...proxyBroadcasters,
@@ -1409,22 +1409,22 @@ const taskBoardRuntime = createTaskBoardRuntime({
   logger: console,
 });
 const taskSearchRuntime = createTaskSearchRoutes({ getBoard: () => taskBoardRuntime.getBoard(), messages: messageSearchRuntime, logger }); messageSearchRuntime().start();
+const { getChatState, getRecord, closeExecution, resetChatState } = getNative().hostTaskSessionPorts({
+  chatSessions, records: persistedSessions, chatStream,
+});
 const taskContextHost = createTaskContextHost({
-  getState: sessionId => chatSessions.get(sessionId), emitSession: chatReplay.broadcast,
-  append: (id, m) => chatHistoryRuntime.appendMessage(id, m),
+  getState: getChatState, emitSession: chatReplay.broadcast, append: appendHistory,
   getTaskBoard: () => taskBoardRuntime, getTaskShells: () => taskShellHost, classifyDisplay,
-  containsDelivery: (sessionId, id) => chatHistoryService.containsDelivery(sessionId, id),
-  randomUUID: () => crypto.randomUUID(), getRecord: sessionId => persistedSessions.get(sessionId),
+  containsDelivery, randomUUID: () => crypto.randomUUID(), getRecord,
   runTurn: (sessionId, text, options) => chatTurnEngine.admitChatWork(sessionId, text, options),
   // Late-bound: the unattended supervisor is composed after this host.
   armUnattended: (id, spec, text) => unattendedHost?.armFromRequest(id, spec, { defaultGoal: text }), noteUnattendedUserMessage: id => unattendedHost?.noteUserMessage(id),
 });
 // P3 图谱上下文构建：宿主把 board / shell store / 任务级记忆接成 ports，
 // runtime 在任务首轮投递与 refill 时按图谱邻接注入（失败降级为空串）。
+const { taskGraphData, getSnapshot } = getNative().hostTaskGraphPorts(() => taskShellHost);
 const taskGraphContextOf = require('./src/native/binding').taskGraphContext.createTaskGraphContextService({
-  getBoard: () => taskBoardRuntime.getBoard(),
-  taskGraphData: () => taskShellHost.taskGraphData(),
-  getSnapshot: id => taskShellHost.getSnapshot(id),
+  getBoard: taskBoardRuntime.getBoard, taskGraphData, getSnapshot,
   readTaskMemory: getNative().hostTaskGraphMemory(folderMemory),
 });
 const taskShellHost = require('./src/native/binding').taskShellHost.createTaskShellHost({
@@ -1434,22 +1434,20 @@ const taskShellHost = require('./src/native/binding').taskShellHost.createTaskSh
   ...getNative().hostTaskShellNotifications({ workspace: workspaceRuntime, broadcast: chatBroadcast }),
   onAttributionChanged: getNative().hostAttributionBroadcaster(chatBroadcast),
   file: MULTICC_PATHS.taskShellDbFile, records: persistedSessions, directories, createSessionRecord,
-  snapshotTaskHistory, loadHistory: viewChatHistory, getTaskBoard: () => taskBoardRuntime, appendHistory: (id, m) => chatHistoryRuntime.appendMessage(id, m), hideHistory: (...args) => chatHistoryRuntime.hideMessages(...args),
-  displayHistory: (id, hidden) => chatHistoryRuntime.projectedMessages(id, hidden), getChatState: id => chatSessions.get(id),
+  snapshotTaskHistory, loadHistory: viewChatHistory, getTaskBoard: () => taskBoardRuntime,
+  appendHistory, hideHistory, displayHistory, getChatState,
   subscribeChat: getNative().hostChatProgressSubscription(bus),
   getWorkHost: () => sessionWorkHost, getScheduler: () => orchestrationRuntime?.sessionScheduler,
   recentEvents, pendingUserInput, pendingUserInputAsync: id => userInputSignalHost.pendingAsync(id),
   deliver: (...args) => taskContextHost.deliverSessionMessage(...args), dispatch: (...args) => dispatchToSession(...args),
-  persistRecords: (source, fn) => sessionPersistence.mutate(source, fn), closeExecution: id => chatStream.closeAndWait(id), resetChatState: id => chatSessions.delete(id),
+  persistRecords: (source, fn) => sessionPersistence.mutate(source, fn), closeExecution, resetChatState,
   hasBackground: id => backgroundTaskRuntime.hasProcessBackgroundTasks(id), ensureWorkspaceAwake: id => sessionHibernationRuntime.ensureAwake(id),
   getWorkspaceAdmission: () => workspaceAdmission,
 });
 taskShellHost.mountRoutes(app);
 // 任务图谱：taskboard JSON + task-shell SQLite 聚合为 { nodes, edges }（只读）。
 const taskGraphRoutes = require('./src/native/binding').taskGraphRoutes.createTaskGraphRoutes({
-  getBoard: () => taskBoardRuntime.getBoard(),
-  taskGraphData: () => taskShellHost.taskGraphData(),
-  getRecord: id => persistedSessions.get(id),
+  getBoard: taskBoardRuntime.getBoard, taskGraphData, getRecord,
   directories,
   now: () => Date.now(),
 });
@@ -1458,7 +1456,7 @@ const taskGraphRoutes = require('./src/native/binding').taskGraphRoutes.createTa
 require('./src/native/binding').taskRoutesHost.mountTaskRoutesHostRoute(app, {
   ports: taskBoardRuntime.routePorts, search: taskSearchRuntime,
   taskGoal: sessionAdmin.taskGoalPorts, taskGraph: taskGraphRoutes,
-  attributionMode: () => taskShellHost.attributionSettings().getMode(),
+  attributionMode: taskAttributionMode.get,
 });
 const skillSyncRuntime = createSkillSyncRuntime({
   fs,
@@ -1469,7 +1467,7 @@ const skillSyncRuntime = createSkillSyncRuntime({
   skillConverter,
   persistedSessions,
   cwdForSession,
-  startDetached: request => orchestrationRuntime.startDetached(request),
+  startDetached: getNative().hostSkillSyncDetached(() => orchestrationRuntime),
   rootDir: __dirname,
   claudeCommand: CLAUDE_CMD,
   auxSessionId: AUX_SESSION_ID,
@@ -1487,7 +1485,7 @@ const providerRoutes = createProviderRoutes({
   persistedSessions, providerRelayShares,
   getAuxConfig, clearAuxProvider, applySessionPatch, previewSessionPatch,
   claudeCmd: CLAUDE_CMD,
-  getPort: () => PORT,
+  getPort: getListenPort,
   getClaudeOfficialViaProxy: () => CLAUDE_OFFICIAL_VIA_PROXY,
   logger: console,
   relayModelCatalogRuntime: providerRelayModelCatalogRuntime, codexAccountModelCatalogRuntime: codexCatalog,
@@ -1537,7 +1535,7 @@ providerRoutes.mountManagementRoutes(app);
 // the usage-limit poller's adapters. Outcomes mirror into the provider-limit cache
 // (onResult); lookupCached reads it back so a transient failure answers last-known-
 // good cached+stale — never for a 借道 lender (relay routes pass no lookupCached).
-nativeBinding.quotaSelfHeal.wireQuotaSelfHeal({ app, providers, limitRecorder, providerLimitCache, quotaGuard, codexOAuthRefresh, codexAccountRefresh, officialAccounts, mountProviderBalanceRoutes, getPort: () => PORT }); // shared quota refresh port + stale-gate re-read + codex 401 self-heal
+nativeBinding.quotaSelfHeal.wireQuotaSelfHeal({ app, providers, limitRecorder, providerLimitCache, quotaGuard, codexOAuthRefresh, codexAccountRefresh, officialAccounts, mountProviderBalanceRoutes, getPort: getListenPort }); // shared quota refresh port + stale-gate re-read + codex 401 self-heal
 
 // ZCode / Kimi auth management (desktop key sync, manual key, pre-turn auth
 // check) rides the account host port; only their blocking login POSTs stay
@@ -1556,7 +1554,7 @@ const CHAT_HISTORY_PAGE = 5;
 // Chat history owns persistence, display visibility, pagination and checkpoints.
 chatHistoryRuntime = createChatHistoryRuntime({
   history: chatHistoryRepository,
-  ...createTaskHistoryRetention({ getBoard: () => taskBoardRuntime.getBoard(), getRecord: id => persistedSessions.get(id), loadHistory: id => chatHistoryRepository.readStrict(id, { allowEmpty: true }) }),
+  ...getNative().createHostTaskHistoryRetention({ getBoard: taskBoardRuntime.getBoard, getRecord, repository: chatHistoryRepository }),
   persistedSessions,
   chatSessions,
   idFactory: newChatMsgId,
@@ -1580,7 +1578,8 @@ chatHistoryRuntime = createChatHistoryRuntime({
 });
 chatHistoryService = chatHistoryRuntime.service;
 createReleaseHistoryHost({ chatHistory: chatHistoryRuntime, apkDistribution, iosOta }).mountRoute(app);
-createAuxRunRoutes({ records: persistedSessions, getLog: () => auxRunLog }).mountRoutes(orchestrationHost.app); mountTurnLedgerHostRoute(app, { launch: id => turnLedgerRuntime.launch(id), record: id => turnLedgerRuntime.record(id), trust: input => turnLedgerRuntime.trust(input) }); const { doctor, envDoctor } = require('./src/native/binding').doctorService.createDoctorHost({ persistedSessions, loadChatHistory, cwdForSession, auxQueue, getAuxConfig, rootDir: __dirname, dataDir: MULTICC_PATHS.root });
+createAuxRunRoutes({ records: persistedSessions, getLog: () => auxRunLog }).mountRoutes(orchestrationHost.app);
+mountTurnLedgerHostRoute(app, turnLedgerRuntime); const { doctor, envDoctor } = require('./src/native/binding').doctorService.createDoctorHost({ persistedSessions, loadChatHistory, cwdForSession, auxQueue, getAuxConfig, rootDir: __dirname, dataDir: MULTICC_PATHS.root });
 // 宿主与系统操作 40 条公开路由已由 Rust 前门独占（native/gateway/src/app/host_ops_routes.rs）；
 // 这里只把 Node 独有的进程/主机副作用暴露成回环宿主端口。
 require('./src/native/binding').hostOpsHost.createHostOpsHost({
