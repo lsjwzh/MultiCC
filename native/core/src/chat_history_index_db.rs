@@ -89,7 +89,19 @@ fn configure(db: &Connection) -> Result<(), String> {
 /// Opens (and creates) the writable index next to the transcript root.
 pub fn open(root: &Path) -> Result<Connection, String> {
     std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
-    let db = Connection::open(index_path(root)).map_err(|error| error.to_string())?;
+    let path = index_path(root);
+    if !path.exists() {
+        // Match transcript privacy (0600) instead of SQLite's umask default.
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&path).map_err(|error| error.to_string())?;
+    }
+    let db = Connection::open(&path).map_err(|error| error.to_string())?;
     configure(&db)?;
     Ok(db)
 }
