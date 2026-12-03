@@ -816,5 +816,246 @@
     };
   }
 
-  return Object.freeze({ createAccountSection, createCatalogLoader, createModelPicker, createPoolList, createSubagentSummaries, effortChoiceLabel, poolRows, reasoningValues, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
+  function createJevPanel(doc, { dom, tt, editor, initial, routingKey }) {
+    const { el, show, segment, segButton } = dom;
+    const gateways = (editor && editor.ROUTING_GATEWAYS) || ['vercel', 'openrouter', 'typesafe', 'custom'];
+    const infoTable = (editor && editor.ROUTING_GATEWAY_INFO) || {};
+    const customGateway = (editor && editor.CUSTOM_ROUTING_GATEWAY) || 'custom';
+    const customModel = (editor && editor.CUSTOM_ROUTING_MODEL) || 'jev-latest';
+
+    const box = el(doc, 'div', 'rc-jev');
+    const line = el(doc, 'div', 'rc-jev-line');
+    const dot = el(doc, 'span', 'rc-dot');
+    const status = el(doc, 'b', 'rc-jev-status');
+    const detail = el(doc, 'span', 'rc-jev-detail');
+    const actions = el(doc, 'span', 'rc-jev-actions');
+    const testButton = el(doc, 'button', 'rc-link rc-jev-test', tt('runConfigJevTest', '测试连接'));
+    const changeButton = el(doc, 'button', 'rc-link rc-jev-change', tt('runConfigJevChange', '编辑连接'));
+    testButton.type = 'button'; changeButton.type = 'button';
+    actions.append(testButton, changeButton);
+    line.append(dot, status, detail, actions);
+
+    const form = el(doc, 'div', 'rc-jev-form');
+    const gatewayRow = el(doc, 'div', 'rc-field');
+    gatewayRow.append(el(doc, 'span', null, tt('runConfigJevGateway', '网关')));
+    const gatewaySeg = segment(doc, 'rc-jev-gateways', tt('runConfigJevGateway', '网关'));
+    const gatewayButtons = new Map();
+    for (const name of gateways) {
+      gatewayButtons.set(name, segButton(doc, gatewaySeg, `rc-gw-${name}`, editor?.routingGatewayLabel(name) || name));
+    }
+    gatewayRow.append(gatewaySeg);
+
+    const endpointField = el(doc, 'label', 'rc-field');
+    endpointField.append(el(doc, 'span', null, tt('runConfigJevEndpoint', '接口地址')));
+    const endpointInput = el(doc, 'input');
+    endpointInput.inputMode = 'url'; endpointInput.placeholder = 'https://…';
+    endpointField.append(endpointInput);
+
+    const modelField = el(doc, 'label', 'rc-field');
+    modelField.append(el(doc, 'span', null, tt('runConfigJevModel', '模型名')));
+    const modelInput = el(doc, 'input');
+    modelInput.placeholder = customModel;
+    modelField.append(modelInput);
+
+    const keyField = el(doc, 'label', 'rc-field');
+    keyField.append(el(doc, 'span', null, tt('runConfigJevKey', 'API 密钥')));
+    const keyInput = el(doc, 'input');
+    keyInput.type = 'password'; keyInput.autocomplete = 'off';
+    keyField.append(keyInput);
+
+    const keyHelp = el(doc, 'p', 'rc-fine');
+    const result = el(doc, 'p', 'rc-jev-result');
+    const keyActions = el(doc, 'div', 'rc-jev-key-actions');
+    const keySave = el(doc, 'button', 'primary rc-jev-key-save', tt('runConfigJevSaveTest', '保存并测试'));
+    keySave.type = 'button';
+    keyActions.append(keySave);
+    form.append(gatewayRow, endpointField, modelField, keyField, keyActions, keyHelp);
+    result.setAttribute('role', 'status');
+
+    let gateway = editor?.routingGatewayOf(initial?.gateway) || 'vercel';
+    const savedGateway = gateway;
+    endpointInput.value = initial?.endpoint || '';
+    modelInput.value = initial?.model || '';
+    let customModelValue = savedGateway === customGateway ? modelInput.value : '';
+    let keyState = 'unknown';
+    let formOpen = false;
+    let generation = 0;
+    let targetRevision = 0;
+
+    function keyName() {
+      const info = infoTable[gateway];
+      return (gateway === savedGateway && initial?.apiKeyName) || info?.keyName || `${gateway}-jev-key`;
+    }
+
+    function setChecked() {
+      for (const [name, node] of gatewayButtons) node.setAttribute('aria-checked', String(name === gateway));
+      const custom = gateway === customGateway;
+      show(endpointField, custom);
+      show(modelField, custom);
+    }
+
+    function setResult(text, tone) {
+      result.textContent = text || '';
+      result.classList.remove('good', 'bad');
+      if (tone) result.classList.add(tone);
+      show(result, !!text);
+    }
+
+    function render() {
+      box.classList.remove('ok', 'missing');
+      const canSave = !!routingKey && typeof routingKey.save === 'function';
+      const canTest = !!routingKey && typeof routingKey.test === 'function';
+      const present = keyState === 'present';
+      if (!routingKey) {
+        status.textContent = tt('runConfigJevUnavailable', 'Jev 判断难度');
+        detail.textContent = tt('runConfigJevVaultOnly', 'key 从本机保险箱条目「{name}」读取。', { name: keyName() });
+      } else if (keyState === 'checking' || keyState === 'unknown') {
+        status.textContent = tt('runConfigJevChecking', '正在检查 JEV 密钥…');
+        detail.textContent = '';
+      } else if (present) {
+        box.classList.add('ok');
+        status.textContent = tt('runConfigJevReady', '已保存 JEV 密钥');
+        detail.textContent = ` · ${editor?.routingGatewayLabel(gateway) || gateway}`;
+      } else {
+        box.classList.add('missing');
+        status.textContent = tt('runConfigJevMissing', '连接 JEV 判定服务');
+        detail.textContent = keyState === 'error'
+          ? tt('runConfigJevCheckFailed', ' · 暂时无法读取密钥状态')
+          : tt('runConfigJevKeyMissingDetail', ' · 选择网关，填入该服务的 API 密钥');
+      }
+      const formVisible = canSave && (formOpen || keyState === 'missing' || keyState === 'error');
+      show(form, formVisible);
+      show(changeButton, canSave && present);
+      show(testButton, canTest && present);
+      keyHelp.textContent = tt('runConfigJevKeyHelp', 'API 密钥保存在本机的密钥保险箱（{name}）。', { name: keyName() });
+      keyInput.placeholder = (infoTable[gateway] && infoTable[gateway].placeholder) || 'sk-…';
+    }
+
+    function check() {
+      if (!routingKey || typeof routingKey.check !== 'function') return Promise.resolve();
+      const current = ++generation;
+      keyState = 'checking'; render();
+      return Promise.resolve().then(() => routingKey.check(keyName())).then(present => {
+        if (current !== generation) return;
+        keyState = present ? 'present' : 'missing';
+        render();
+      }, () => {
+        if (current !== generation) return;
+        keyState = 'error'; render();
+      });
+    }
+
+    function testRequest() {
+      return {
+        apiKeyName: keyName(),
+        gateway,
+        ...(gateway === customGateway ? {
+          endpoint: endpointInput.value.trim(),
+        } : {}),
+        model: modelInput.value.trim(),
+      };
+    }
+
+    function describeFailure(body) {
+      const code = String((body && body.code) || '');
+      const httpStatus = Number(body && body.status) || 0;
+      if (code === 'invalid_routing_target') return tt('runConfigJevErrTarget', '请检查网关地址和模型名。');
+      if (code === 'jev_key_missing') return tt('runConfigJevErrKeyMissing', '请先保存该网关的 API 密钥。');
+      if (httpStatus === 401 || httpStatus === 403) return tt('runConfigJevErrKeyInvalid', 'API 密钥无效或无权调用 JEV，请到网关检查权限。');
+      if (code === 'jev_timeout') return tt('runConfigJevErrTimeout', 'Jev 超时没有回应，稍后再试。');
+      if (code === 'jev_network') return tt('runConfigJevErrNetwork', '连不上网关，检查网络或代理。');
+      if (code === 'test_unavailable') return tt('runConfigJevErrUnavailable', '服务端还没有测试接口：重启 multicc 后再试。');
+      const detail = body && body.detail ? ` · ${String(body.detail).slice(0, 160)}` : '';
+      return tt('runConfigJevErrOther', '测试失败：{code}', { code: code || 'unknown' }) + detail;
+    }
+
+    function runTest() {
+      if (!routingKey || typeof routingKey.test !== 'function') return Promise.resolve();
+      const current = generation;
+      const revision = targetRevision;
+      const body = testRequest();
+      const endpointError = body.gateway === customGateway && editor?.customEndpointError(body.endpoint);
+      if (endpointError) { setResult(endpointError, 'bad'); return Promise.resolve(); }
+      const sample = tt('runConfigJevSample', '把 README 里的一个错别字改掉');
+      testButton.disabled = true;
+      setResult(tt('runConfigJevTesting', '正在请 Jev 判断…'), '');
+      return Promise.resolve().then(() => routingKey.test({ ...body, text: sample })).then(outcome => {
+        if (current !== generation || revision !== targetRevision) return;
+        if (outcome && outcome.ok) {
+          setResult(tt('runConfigJevTestOk', '✓ 连通了（{ms} ms）', { ms: Math.round(Number(outcome.latencyMs) || 0) }), 'good');
+          return;
+        }
+        if (outcome && outcome.code === 'jev_key_missing') keyState = 'missing';
+        if (outcome && (outcome.status === 401 || outcome.status === 403)) formOpen = true;
+        render();
+        setResult(describeFailure(outcome), 'bad');
+      }, error => {
+        if (current !== generation || revision !== targetRevision) return;
+        setResult(describeFailure({ code: 'request_failed', detail: error && error.message }), 'bad');
+      }).finally(() => { testButton.disabled = false; });
+    }
+
+    function saveKey() {
+      if (!routingKey || typeof routingKey.save !== 'function') return Promise.resolve();
+      const value = keyInput.value.trim();
+      keyInput.value = '';
+      if (!value) { setResult(tt('runConfigJevKeyEmpty', '请填入 API 密钥，或用「测试连接」检查已保存的密钥。'), 'bad'); return Promise.resolve(); }
+      const current = ++generation;
+      const name = keyName();
+      const target = gateway;
+      keySave.disabled = true;
+      setResult(tt('runConfigJevKeySaving', '正在保存…'), '');
+      return Promise.resolve().then(() => routingKey.save(name, value, { gateway: target })).then(() => {
+        if (current !== generation) return null;
+        keyState = 'present';
+        formOpen = false;
+        setResult('', '');
+        render();
+        return runTest();
+      }, error => {
+        if (current !== generation) return;
+        setResult(tt('runConfigJevKeySaveFailed', '保存失败：{reason}', { reason: (error && error.message) || '' }), 'bad');
+      }).finally(() => { keySave.disabled = false; });
+    }
+
+    for (const [name, button] of gatewayButtons) {
+      button.onclick = () => {
+        if (name === gateway) return;
+        const previous = gateway;
+        gateway = name;
+        if (previous === customGateway) customModelValue = modelInput.value;
+        modelInput.value = gateway === customGateway ? customModelValue
+          : gateway === savedGateway ? initial?.model || '' : '';
+        formOpen = true;
+        keyInput.value = '';
+        keyState = 'unknown';
+        setResult('', '');
+        setChecked();
+        check();
+      };
+    }
+    changeButton.onclick = () => { formOpen = !formOpen; render(); if (formOpen) keyInput.focus(); };
+    testButton.onclick = () => runTest();
+    keySave.onclick = () => saveKey();
+    for (const field of [endpointInput, modelInput]) field.addEventListener('input', () => {
+      ++targetRevision;
+      setResult('', '');
+    });
+    keyInput.addEventListener('keydown', event => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      saveKey();
+    });
+
+    setChecked();
+    setResult('', '');
+    check();
+    box.append(line, form, result);
+    return {
+      element: box,
+      read: testRequest,
+    };
+  }
+
+  return Object.freeze({ createJevPanel, createAccountSection, createCatalogLoader, createModelPicker, createPoolList, createSubagentSummaries, effortChoiceLabel, poolRows, reasoningValues, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
 });

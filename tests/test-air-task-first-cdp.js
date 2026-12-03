@@ -1401,3 +1401,58 @@ test('Air task-first console, management views, roles, configuration, artifacts 
   });
   fs.mkdirSync(screenshotDir, { recursive: true }); fs.writeFileSync(path.join(screenshotDir, 'screenshots.json'), JSON.stringify(screenshots, null, 2));
 });
+
+test('智能切换可以编辑、测试并保存 JEV 判定连接', async t => {
+  if (!findChromeBinary()) return t.skip('Chrome required');
+  const scripts = ['provider-catalog.js', 'auto-provider-editor.js', 'chat-ai-config.js',
+    'run-config-controls.js', 'run-config.js'];
+  const routes = Object.fromEntries(scripts.map(name => [`/${name}`, {
+    headers: { 'content-type': 'text/javascript' },
+    body: fs.readFileSync(path.join(__dirname, '../public', name)),
+  }]));
+  routes['/'] = {
+    headers: { 'content-type': 'text/html' },
+    body: `<!doctype html><meta charset="utf-8">${scripts.map(name => `<script src="/${name}"></script>`).join('')}`,
+  };
+  await withCdpHarness({ routes }, async page => {
+    await page.navigate('/');
+    await page.evaluate(`(() => {
+      const candidates = ['a', 'b'].map(providerId => ({ providerId, cli: 'claude', model: 'test-model' }));
+      const providers = candidates.map(({providerId}) => ({ id: providerId, name: providerId, appType: 'claude',
+        apiFormat: 'anthropic', compatibleClis: ['claude'], model: 'test-model', hasToken: true }));
+      const routing = { provider: 'smart', tiering: 'intelligence', evaluator: 'jev', gateway: 'custom',
+        endpoint: 'https://example.com/evaluate', model: 'custom-jev', apiKeyName: 'JEV_CUSTOM_TEAM' };
+      const request = async (path, body, method) => {
+        if (path.startsWith('/api/providers?')) return { providers };
+        if (path === '/api/secrets' && method === 'GET') return [{name: routing.apiKeyName}];
+        if (path === '/api/auto-provider/routing/test') {
+          window.jevRequest = body;
+          return { ok: true, tier: 't1', latencyMs: 12 };
+        }
+        return {};
+      };
+      window.MultiCCRunConfig.open({configuration: {cli: 'claude', providerSelection: {
+        mode: 'auto', cliSwitch: 'routing', candidates, routing,
+      }}}, ['claude'], value => { window.jevSaved = value; }, {request});
+    })()`);
+    const element = selector => `document.querySelector('.air-config-dialog[open] ${selector}')`;
+    assert.ok(await page.waitFor(`${element('.rc-jev-test')}?.hidden === false`));
+    assert.equal(await page.evaluate(`${element('.rc-evaluator-row select')}.value`), 'jev');
+    await page.evaluate(`${element('.rc-jev-change')}.click()`);
+    assert.equal(await page.evaluate(`${element('.rc-jev-form')}.hidden`), false);
+    assert.equal(await page.evaluate(`${element('.rc-jev input[inputmode=url]')}.value`), 'https://example.com/evaluate');
+    await page.evaluate(`${element('.rc-jev-test')}.click()`);
+    assert.ok(await page.waitFor(`${element('.rc-jev-result')}?.textContent.includes('12')`));
+    assert.equal(await page.evaluate('window.jevRequest.apiKeyName'), 'JEV_CUSTOM_TEAM');
+    for (const evaluator of ['aux', 'jev']) {
+      await page.evaluate(`(() => { const select = ${element('.rc-evaluator-row select')};
+        select.value = ${JSON.stringify(evaluator)}; select.dispatchEvent(new Event('change'));
+      })()`);
+      assert.equal(await page.evaluate(`${element('.rc-jev-host')}.hidden`), evaluator !== 'jev');
+    }
+    await page.evaluate(`${element('form')}.requestSubmit()`);
+    assert.ok(await page.waitFor('window.jevSaved'));
+    assert.equal(await page.evaluate('window.jevSaved.providerSelection.routing.evaluator'), 'jev');
+    assert.equal(await page.evaluate('window.jevSaved.providerSelection.routing.endpoint'), 'https://example.com/evaluate');
+  });
+});

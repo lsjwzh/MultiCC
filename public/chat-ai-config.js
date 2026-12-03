@@ -111,7 +111,18 @@
   // Every call carries the selected gateway: the same three fields reach the
   // vault description and the test route, so the verdict the user sees was made
   // by the host they actually picked.
-  function routingKeyApi() {
+  function routingKeyApi(request) {
+    if (request) return {
+      check: name => request('/api/secrets', undefined, 'GET')
+        .then(list => Array.isArray(list) && list.some(entry => entry?.name === name)),
+      save: (name, value, { gateway } = {}) => request('/api/secrets', {
+        name, value, description: autoProviderEditorApi().routingGatewayDescription(gateway), source: 'user',
+      }, 'POST'),
+      test: body => request('/api/auto-provider/routing/test', body, 'POST').catch(error => ({
+        ok: false, code: error.status === 404 ? 'test_unavailable' : error.code,
+        status: error.status, detail: error.detail || error.message,
+      })),
+    };
     const json = response => response.json().catch(() => ({}));
     return {
       check(name) {

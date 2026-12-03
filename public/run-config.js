@@ -19,7 +19,7 @@
   const PICK_SMART = 'smart';
   const PICK_DIFFICULTY = 'difficulty';
   const SMART_PREFERENCES = Object.freeze(['quality', 'balanced', 'quota_saver']);
-  const SMART_EVALUATORS = Object.freeze(['aux', 'local']);
+  const SMART_EVALUATORS = Object.freeze(['aux', 'jev', 'local']);
   const DEFAULT_EVALUATOR = 'aux';
   const DEFAULT_REEVAL_INTERVAL_MS = 24 * 60 * 60 * 1000;
   // 档位只有三档：简单 / 中等 / 复杂。服务端只认 tiers 键（t1/t2/…），这三档在
@@ -369,8 +369,8 @@
   }
 
   function gatewayTable() {
-    const editor = scope() && scope().MultiCCAutoProviderEditor;
-    return (editor && editor.ROUTING_GATEWAY_INFO) || {};
+    const editor = scope()?.MultiCCAutoProviderEditor || (typeof module === 'object' && require('./auto-provider-editor'));
+    return editor?.ROUTING_GATEWAY_INFO || {};
   }
 
   function defaultKeyName(gateway) {
@@ -460,6 +460,12 @@
       const reevalMs = Number.isFinite(Number(draft.reevalIntervalMs)) && Number(draft.reevalIntervalMs) >= 0
         ? Math.trunc(Number(draft.reevalIntervalMs))
         : DEFAULT_REEVAL_INTERVAL_MS;
+      const target = evaluator === 'jev' ? routingOf(draft) : null;
+      if (target?.gateway === 'custom') {
+        const error = (scope()?.MultiCCAutoProviderEditor
+          || (typeof module === 'object' && require('./auto-provider-editor'))).customEndpointError(target.endpoint);
+        if (error) return fail(error, 'invalid_provider_routing');
+      }
       selection.routing = {
         version: 1,
         provider: 'smart',
@@ -468,6 +474,11 @@
         preference: pref,
         allowAutoEffort: draft.allowAutoEffort !== false,
         reevalIntervalMs: reevalMs,
+        ...(target ? {
+          gateway: target.gateway, apiKeyName: target.apiKeyName,
+          ...(target.gateway === 'custom' ? { endpoint: target.endpoint } : {}),
+          ...(target.model ? { model: target.model } : {}),
+        } : {}),
       };
     } else if (difficulty) {
       const routing = routingOf(draft);
@@ -723,253 +734,6 @@
     }));
   }
 
-  // ── Jev 面板（按难度才有）─────────────────────────────────────────────────
-  // 网关 / key / 测试这套逻辑和 auto-provider-editor.js 是同一份契约：key 只经
-  // 宿主传进来的 routingKey（chat-ai-config 的 routingKeyApi）写进本机保险箱，
-  // 明文永远不进配置、不发给模型。网关表与错误码都取自那个模块。
-  function jevPanel(doc, options) {
-    const editor = scope() && scope().MultiCCAutoProviderEditor;
-    const gateways = (editor && editor.ROUTING_GATEWAYS) || ['vercel', 'openrouter', 'typesafe', 'custom'];
-    const infoTable = (editor && editor.ROUTING_GATEWAY_INFO) || {};
-    const customGateway = (editor && editor.CUSTOM_ROUTING_GATEWAY) || 'custom';
-    const customModel = (editor && editor.CUSTOM_ROUTING_MODEL) || 'jev-latest';
-    const routingKey = options.routingKey || null;
-
-    const box = el(doc, 'div', 'rc-jev');
-    const line = el(doc, 'div', 'rc-jev-line');
-    const dot = el(doc, 'span', 'rc-dot');
-    const status = el(doc, 'b', 'rc-jev-status');
-    const detail = el(doc, 'span', 'rc-jev-detail');
-    const actions = el(doc, 'span', 'rc-jev-actions');
-    const testButton = el(doc, 'button', 'rc-link rc-jev-test', tt('runConfigJevTest', '测试'));
-    const changeButton = el(doc, 'button', 'rc-link rc-jev-change', tt('runConfigJevChange', '更换'));
-    testButton.type = 'button'; changeButton.type = 'button';
-    actions.append(testButton, changeButton);
-    line.append(dot, status, detail, actions);
-
-    const form = el(doc, 'div', 'rc-jev-form');
-    const gatewayRow = el(doc, 'div', 'rc-field');
-    gatewayRow.append(el(doc, 'span', null, tt('runConfigJevGateway', '网关')));
-    const gatewaySeg = segment(doc, 'rc-jev-gateways', tt('runConfigJevGateway', '网关'));
-    const gatewayButtons = new Map();
-    for (const name of gateways) {
-      gatewayButtons.set(name, segButton(doc, gatewaySeg, `rc-gw-${name}`, routingGatewayLabel(name)));
-    }
-    gatewayRow.append(gatewaySeg);
-
-    const endpointField = el(doc, 'label', 'rc-field');
-    endpointField.append(el(doc, 'span', null, tt('runConfigJevEndpoint', '接口地址')));
-    const endpointInput = el(doc, 'input');
-    endpointInput.type = 'url'; endpointInput.placeholder = 'https://…';
-    endpointField.append(endpointInput);
-
-    const modelField = el(doc, 'label', 'rc-field');
-    modelField.append(el(doc, 'span', null, tt('runConfigJevModel', '模型名')));
-    const modelInput = el(doc, 'input');
-    modelInput.placeholder = customModel;
-    modelField.append(modelInput);
-
-    const keyField = el(doc, 'label', 'rc-field');
-    keyField.append(el(doc, 'span', null, tt('runConfigJevKey', 'Jev key')));
-    const keyInput = el(doc, 'input');
-    keyInput.type = 'password'; keyInput.autocomplete = 'off';
-    keyField.append(keyInput);
-
-    const keyHelp = el(doc, 'p', 'rc-fine');
-    const result = el(doc, 'p', 'rc-jev-result');
-    const keyActions = el(doc, 'div', 'rc-jev-key-actions');
-    const keySave = el(doc, 'button', 'primary rc-jev-key-save', tt('runConfigJevSaveTest', '保存并测试'));
-    keySave.type = 'button';
-    keyActions.append(keySave);
-    form.append(gatewayRow, endpointField, modelField, keyField, keyActions, keyHelp, result);
-
-    let gateway = 'vercel';
-    let keyState = 'unknown';
-    let formOpen = false;
-    let generation = 0;
-
-    function gatewayName() {
-      return gateway;
-    }
-
-    function keyName() {
-      const info = infoTable[gateway];
-      return (info && info.keyName) || `${gateway}-jev-key`;
-    }
-
-    function setChecked() {
-      for (const [name, node] of gatewayButtons) node.setAttribute('aria-checked', String(name === gateway));
-      const custom = gateway === customGateway;
-      show(endpointField, custom);
-      show(modelField, custom);
-      for (const gw of gateways) {
-        const info = infoTable[gw] || {};
-        const button = gatewayButtons.get(gw);
-        if (button && info.label) button.textContent = info.label;
-      }
-    }
-
-    function setResult(text, tone) {
-      result.textContent = text || '';
-      result.classList.remove('good', 'bad');
-      if (tone) result.classList.add(tone);
-      show(result, !!text);
-    }
-
-    function render() {
-      box.classList.remove('ok', 'missing');
-      const canSave = !!routingKey && typeof routingKey.save === 'function';
-      const canTest = !!routingKey && typeof routingKey.test === 'function';
-      const present = keyState === 'present';
-      if (!routingKey) {
-        status.textContent = tt('runConfigJevUnavailable', 'Jev 判断难度');
-        detail.textContent = tt('runConfigJevVaultOnly', 'key 从本机保险箱条目「{name}」读取。', { name: keyName() });
-      } else if (keyState === 'checking' || keyState === 'unknown') {
-        status.textContent = tt('runConfigJevChecking', '正在检查 Jev key…');
-        detail.textContent = '';
-      } else if (present) {
-        box.classList.add('ok');
-        status.textContent = tt('runConfigJevReady', 'Jev 已就绪');
-        detail.textContent = ` · ${routingGatewayLabel(gateway)}`;
-      } else {
-        box.classList.add('missing');
-        status.textContent = tt('runConfigJevMissing', '先配置 Jev');
-        detail.textContent = keyState === 'error'
-          ? tt('runConfigJevCheckFailed', ' · 查不到 key 状态，可直接重新粘贴保存')
-          : tt('runConfigJevKeyMissingDetail', ' · 它负责判断每条消息是简单还是复杂');
-      }
-      const formVisible = canSave && (formOpen || keyState === 'missing' || keyState === 'error');
-      show(form, formVisible);
-      show(changeButton, canSave && present);
-      show(testButton, canTest && present);
-      keyHelp.textContent = tt('runConfigJevKeyHelp', 'key 只存进本机保险箱（条目 {name}），不写进配置、不发给模型。', { name: keyName() });
-      keyInput.placeholder = (infoTable[gateway] && infoTable[gateway].placeholder) || 'sk-…';
-    }
-
-    function check() {
-      if (!routingKey || typeof routingKey.check !== 'function') return Promise.resolve();
-      const current = ++generation;
-      keyState = 'checking'; render();
-      return Promise.resolve().then(() => routingKey.check(keyName())).then(present => {
-        if (current !== generation) return;
-        keyState = present ? 'present' : 'missing';
-        render();
-      }, () => {
-        if (current !== generation) return;
-        keyState = 'error'; render();
-      });
-    }
-
-    function testRequest() {
-      return {
-        apiKeyName: keyName(),
-        gateway,
-        ...(gateway === customGateway ? {
-          endpoint: endpointInput.value.trim(),
-          model: modelInput.value.trim(),
-        } : {}),
-      };
-    }
-
-    function describeFailure(body) {
-      const code = String((body && body.code) || '');
-      const httpStatus = Number(body && body.status) || 0;
-      if (code === 'jev_key_missing') return tt('runConfigJevErrKeyMissing', '保险箱里没有这个 key，请先粘贴保存。');
-      if (httpStatus === 401 || httpStatus === 403) return tt('runConfigJevErrKeyInvalid', 'key 无效或没有权限，请检查后更换。');
-      if (code === 'jev_timeout') return tt('runConfigJevErrTimeout', 'Jev 超时没有回应，稍后再试。');
-      if (code === 'jev_network') return tt('runConfigJevErrNetwork', '连不上网关，检查网络或代理。');
-      if (code === 'test_unavailable') return tt('runConfigJevErrUnavailable', '服务端还没有测试接口：重启 multicc 后再试。');
-      const detail = body && body.detail ? ` · ${String(body.detail).slice(0, 160)}` : '';
-      return tt('runConfigJevErrOther', '测试失败：{code}', { code: code || 'unknown' }) + detail;
-    }
-
-    function runTest() {
-      if (!routingKey || typeof routingKey.test !== 'function') return Promise.resolve();
-      const current = generation;
-      const body = testRequest();
-      const sample = tt('runConfigJevSample', '把 README 里的一个错别字改掉');
-      testButton.disabled = true;
-      setResult(tt('runConfigJevTesting', '正在请 Jev 判断…'), '');
-      return Promise.resolve().then(() => routingKey.test({ ...body, text: sample })).then(outcome => {
-        if (current !== generation) return;
-        if (outcome && outcome.ok) {
-          setResult(tt('runConfigJevTestOk', '✓ 连通了（{ms} ms）', { ms: Math.round(Number(outcome.latencyMs) || 0) }), 'good');
-          return;
-        }
-        if (outcome && outcome.code === 'jev_key_missing') keyState = 'missing';
-        if (outcome && (outcome.status === 401 || outcome.status === 403)) formOpen = true;
-        render();
-        setResult(describeFailure(outcome), 'bad');
-      }, error => {
-        if (current !== generation) return;
-        setResult(describeFailure({ code: 'request_failed', detail: error && error.message }), 'bad');
-      }).finally(() => { testButton.disabled = false; });
-    }
-
-    function saveKey() {
-      if (!routingKey || typeof routingKey.save !== 'function') return Promise.resolve();
-      const value = keyInput.value.trim();
-      keyInput.value = '';
-      if (!value) { setResult(tt('runConfigJevKeyEmpty', '先把 key 粘贴到输入框里。'), 'bad'); return Promise.resolve(); }
-      const current = ++generation;
-      const name = keyName();
-      const target = gateway;
-      keySave.disabled = true;
-      setResult(tt('runConfigJevKeySaving', '正在保存…'), '');
-      return Promise.resolve().then(() => routingKey.save(name, value, { gateway: target })).then(() => {
-        if (current !== generation) return null;
-        keyState = 'present';
-        formOpen = false;
-        setResult('', '');
-        render();
-        return runTest();
-      }, error => {
-        if (current !== generation) return;
-        setResult(tt('runConfigJevKeySaveFailed', '保存失败：{reason}', { reason: (error && error.message) || '' }), 'bad');
-      }).finally(() => { keySave.disabled = false; });
-    }
-
-    for (const [name, button] of gatewayButtons) {
-      button.onclick = () => {
-        if (name === gateway) return;
-        gateway = name;
-        formOpen = false;
-        keyInput.value = '';
-        keyState = 'unknown';
-        setResult('', '');
-        setChecked();
-        check();
-        options.onChange?.();
-      };
-    }
-    changeButton.onclick = () => { formOpen = !formOpen; render(); if (formOpen) keyInput.focus(); };
-    testButton.onclick = () => runTest();
-    keySave.onclick = () => saveKey();
-    keyInput.addEventListener('keydown', event => { if (event.key === 'Enter') saveKey(); });
-
-    setChecked();
-    check();
-    box.append(line, form);
-    return {
-      element: box,
-      read() {
-        return {
-          gateway,
-          endpoint: endpointInput.value.trim(),
-          model: modelInput.value.trim(),
-          apiKeyName: keyName(),
-        };
-      },
-      ready: () => keyState === 'present',
-    };
-  }
-
-  function routingGatewayLabel(name) {
-    const editor = scope() && scope().MultiCCAutoProviderEditor;
-    if (editor && typeof editor.routingGatewayLabel === 'function') return editor.routingGatewayLabel(name);
-    return clean(name);
-  }
-
   // ── 对话框 ───────────────────────────────────────────────────────────────
   function open(entry, clis, onSaved, options) {
     const doc = typeof document !== 'undefined' ? document : null;
@@ -1012,6 +776,7 @@
     let sticky = true;
     let activePresetId = '';
     let jev = null;
+    const configuredRouting = config.providerSelection?.routing;
     let loading = false;
     let epoch = 0;
     const catalogLoader = controls.createCatalogLoader({
@@ -1445,7 +1210,7 @@
     pickHead.append(el(doc, 'h3', null, tt('runConfigPickHead', '怎么挑')), el(doc, 'p', null, tt('runConfigPickNote', '线路之间可以跨 CLI')));
     const pickList = el(doc, 'div', 'rc-radios');
     const orderRow = radio(doc, 'rc-pick-order', tt('runConfigPickOrder', '按顺序'), tt('runConfigPickOrderDetail', '一直用第 1 条；额度用完或报错才往下换'));
-    const difficultyRow = radio(doc, 'rc-pick-smart', tt('runConfigPickSmart', '智能切换'), tt('runConfigPickSmartDetail', '根据模型智能水平表、任务难度和当前额度，自动选模型与推理强度（免 Key 开箱即用）'));
+    const difficultyRow = radio(doc, 'rc-pick-smart', tt('runConfigPickSmart', '智能切换'), tt('runConfigPickSmartDetail', '根据任务难度、模型能力和当前额度，自动选择模型与推理强度'));
     pickList.append(orderRow.node, difficultyRow.node);
     const smartBox = el(doc, 'div', 'rc-smart-box');
     const prefRow = el(doc, 'div', 'rc-tier-row');
@@ -1460,16 +1225,19 @@
     autoEffortBox.type = 'checkbox';
     autoEffortBox.checked = true;
     autoEffortLabel.append(autoEffortBox, el(doc, 'span', null, tt('runConfigSmartAutoEffort', '按任务难度与额度自动调整推理强度')));
-    const evalRow = el(doc, 'div', 'rc-tier-row');
-    evalRow.append(el(doc, 'span', null, tt('runConfigSmartEvalLabel', '判定引擎')));
+    const evalRow = el(doc, 'label', 'rc-tier-row rc-evaluator-row');
+    evalRow.append(el(doc, 'span', null, tt('runConfigSmartEvalLabel', '怎么判断任务难度')));
     const evalSelect = el(doc, 'select', 'rc-select');
-    for (const [val, label] of [
-      ['aux', 'Aux 辅助模型（默认，失败由本地多语言规则兜底）'],
-      ['local', '仅本地多语言规则（零延迟，不调用 Aux）'],
-    ]) {
-      evalSelect.append(option(doc, val, label));
-    }
+    for (const [value, label] of [
+      ['aux', tt('runConfigSmartEvalAssistant', '用 AI 助手里的模型（默认）')],
+      ['jev', tt('runConfigSmartEvalJev', '用 JEV 专用判定服务')],
+      ['local', tt('runConfigSmartEvalLocal', '只用本地规则')],
+    ]) evalSelect.append(option(doc, value, label));
+    const evalHint = el(doc, 'p', 'rc-fine rc-evaluator-hint');
+    evalHint.id = 'rc-evaluator-hint';
+    evalSelect.setAttribute('aria-describedby', evalHint.id);
     evalRow.append(evalSelect);
+    const jevHost = el(doc, 'div', 'rc-jev-host');
     const reevalRow = el(doc, 'div', 'rc-tier-row');
     reevalRow.append(el(doc, 'span', null, tt('runConfigSmartReevalLabel', '任务中重评')));
     const reevalSelect = el(doc, 'select', 'rc-select');
@@ -1488,8 +1256,7 @@
     const catalogSyncBtn = el(doc, 'button', 'rc-smart-catalog-sync', tt('runConfigCatalogSync', '同步 GitHub 智能表与规则'));
     catalogSyncBtn.type = 'button';
     catalogBar.append(catalogStatus, catalogSyncBtn);
-    smartBox.append(prefRow, evalRow, reevalRow, autoEffortLabel, catalogBar);
-    const jevHost = el(doc, 'div', 'rc-jev-host');
+    smartBox.append(prefRow, evalRow, evalHint, reevalRow, autoEffortLabel, catalogBar);
     const tierRow = el(doc, 'div', 'rc-tier-row');
     tierRow.append(el(doc, 'span', null, tt('runConfigTierLabel', '档位')));
     const tierSeg = segment(doc, 'rc-tiers', tt('runConfigTierLabel', '档位'));
@@ -2180,8 +1947,9 @@
       const auxInfo = info.auxStatus;
       const auxPart = auxInfo
         ? (auxInfo.configured
-          ? ` · Aux 已就绪${auxInfo.model ? `（${auxInfo.model}）` : ''}`
-          : ' · Aux 未配置（自动由本地规则兜底）')
+          ? (auxInfo.model ? tt('runConfigAssistantModel', ' · AI 助手模型：{model}', { model: auxInfo.model })
+            : tt('runConfigAssistantReady', ' · AI 助手模型已配置'))
+          : tt('runConfigAssistantMissing', ' · AI 助手模型未配置'))
         : '';
       catalogStatus.textContent = tt('runConfigCatalogReady', '智能水平表 rev.{rev} · {count} 个模型 · {source}{rules}{aux}', {
         rev: info.revision || 1,
@@ -2225,7 +1993,10 @@
       orderRow.node.setAttribute('aria-checked', String(pick === PICK_ORDER));
       difficultyRow.node.setAttribute('aria-checked', String(isSmart || isLegacyManual));
       show(smartBox, isSmart);
-      show(jevHost, isLegacyManual);
+      const useJev = isLegacyManual || (isSmart && evaluator === 'jev');
+      const jevContainer = isSmart ? smartBox : autoSection;
+      if (jevHost.parentNode !== jevContainer) jevContainer.insertBefore(jevHost, isSmart ? reevalRow : tierRow);
+      show(jevHost, useJev);
       show(tierRow, isLegacyManual);
       if (isSmart) loadCatalogMeta();
       prefQuality.setAttribute('aria-checked', String(smartPreference === 'quality'));
@@ -2236,10 +2007,17 @@
       autoEffortBox.checked = allowAutoEffort;
       tierPrice.setAttribute('aria-checked', String(tiering !== DEFAULT_TIERING));
       tierManual.setAttribute('aria-checked', String(tiering === DEFAULT_TIERING));
-      if (isLegacyManual && !jev) {
-        jev = jevPanel(doc, {
-          routingKey: typeof fetch === 'function' && aiApi.routingKeyApi ? aiApi.routingKeyApi() : null,
-          onChange: () => renderFooter(),
+      const evalHints = {
+        aux: tt('runConfigSmartEvalAssistantHint', '使用「设置 → AI 助手」里选的模型判断难度。模型未配置或调用失败时，自动改用本地规则。'),
+        jev: tt('runConfigSmartEvalJevHint', '通过你配置的网关调用 JEV。连接失败时，自动改用本地规则。'),
+        local: tt('runConfigSmartEvalLocalHint', '在本机按规则判断难度，无需调用模型。'),
+      };
+      evalHint.textContent = evalHints[evaluator];
+      if (useJev && !jev) {
+        jev = controls.createJevPanel(doc, {
+          dom: catalogApi.dom, tt, editor: editorApi,
+          initial: configuredRouting,
+          routingKey: aiApi.routingKeyApi?.(requestOverride),
         });
         jevHost.append(jev.element);
       }
@@ -2749,7 +2527,7 @@
         tiering = preset.tiering === PRICE_TIERING ? INTELLIGENCE_TIERING : preset.tiering;
       }
       if (SMART_PREFERENCES.includes(preset.smartPreference)) smartPreference = preset.smartPreference;
-      if (SMART_EVALUATORS.includes(preset.evaluator)) evaluator = preset.evaluator;
+      evaluator = SMART_EVALUATORS.includes(preset.evaluator) ? preset.evaluator : DEFAULT_EVALUATOR;
       if (preset.allowAutoEffort != null) allowAutoEffort = preset.allowAutoEffort !== false;
       if (preset.preferMaxQuota != null) preferMaxQuota = preset.preferMaxQuota !== false;
       if (preset.reevalIntervalMs != null && Number.isFinite(Number(preset.reevalIntervalMs))) {
@@ -2967,7 +2745,7 @@
     prefBalanced.onclick = () => { smartPreference = 'balanced'; renderAuto(); renderFooter(); };
     prefSaver.onclick = () => { smartPreference = 'quota_saver'; renderAuto(); renderFooter(); };
     autoEffortBox.onchange = () => { allowAutoEffort = autoEffortBox.checked; renderFooter(); };
-    evalSelect.onchange = () => { evaluator = SMART_EVALUATORS.includes(evalSelect.value) ? evalSelect.value : DEFAULT_EVALUATOR; renderFooter(); };
+    evalSelect.onchange = () => { evaluator = evalSelect.value; renderAuto(); renderFooter(); };
     reevalSelect.onchange = () => { reevalIntervalMs = Math.max(0, Number(reevalSelect.value) || 0); renderFooter(); };
     tierPrice.onclick = () => {
       pick = PICK_SMART;
@@ -3173,9 +2951,10 @@
       mode = MODE_AUTO;
       pick = initialPick();
       tiering = initialTiering();
-      const rt = config.providerSelection.routing;
+      const rt = configuredRouting;
       if (rt && SMART_PREFERENCES.includes(rt.preference)) smartPreference = rt.preference;
       if (rt && SMART_EVALUATORS.includes(rt.evaluator)) evaluator = rt.evaluator;
+      else if (rt?.gateway || rt?.endpoint || rt?.provider === 'jev') evaluator = 'jev';
       if (rt && rt.allowAutoEffort != null) allowAutoEffort = rt.allowAutoEffort !== false;
       if (rt && rt.reevalIntervalMs != null && Number.isFinite(Number(rt.reevalIntervalMs))) {
         reevalIntervalMs = Math.max(0, Math.trunc(Number(rt.reevalIntervalMs)));
