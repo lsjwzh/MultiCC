@@ -1341,84 +1341,23 @@ exposeHostApi('jsonCompression', () => getNative().jsonCompressionHost({
   zlib: require('node:zlib'), get: (res, key) => res.getHeader(key), set: (res, key, value) => res.setHeader(key, value),
 }));
 
-function defaultCodexAuth() { return path.join(require('node:os').homedir(), '.codex', 'auth.json'); }
-// The addon owns quota policy and per-instance state. These ports keep injected
-// JavaScript stores, transports, and timers in the isolate that supplied them.
-exposeHostApi('usageLimitWiring', () => ({
-  createUsageLimitWiring: ({ persistedSessions, providers, chatBroadcast, createPoller, recordLimit }) => getNative().usageLimitWiring({
-    persistedSessions, providers, chatBroadcast, createPoller, recordLimit,
-    now: () => Date.now(), queue: module.exports.claudeUsageQueue,
-    live: module.exports.claudeBarState, view: getQuotaBarView() }),
-}));
+exposeHostApi('usageLimitWiring', () => getNative().usageLimitWiringApi({ binding: module.exports, getView: getQuotaBarView }));
 exposeHostApi('claudeBarState', () => getNative().claudeBarState({
   now: () => Date.now(), queue: module.exports.claudeUsageQueue,
   merge: input => claudeQuota('merge', input), claudeBar: getQuotaBarView().claudeBar,
 }));
-exposeHostApi('quotaBarCache', () => ({
-  ...getNative().quotaBarCacheApi({}),
-  createQuotaBarCache({ file, now = Date.now, storeFactory = module.exports.stateStore.createStore, logger = console } = {}) {
-    if (!file || typeof file !== 'string') throw new TypeError('[quota-bar-cache] requires { file }');
-    const store = storeFactory({ file, kind: 'quota-bar-cache', schemaVersion: 1, legacyIsArray: false });
-    return getNative().quotaBarCacheStore({ file, now,
-      load: () => store.loadOrRecover(),
-      loadFailed: error => logger?.warn?.('[multicc/quota-bar-cache] load failed:', error.message),
-      save(state) { try { store.save(state); } catch (error) { logger?.warn?.('[multicc/quota-bar-cache] save failed:', error.message); } },
-    });
-  },
-}));
-exposeHostApi('limitRecorder', () => {
-  const native = getNative();
-  return { ...native.limitCacheRecorderRequestValue('constants', {}),
-    isRevokedCategory: category => native.limitCacheRecorderRequestValue('isRevokedCategory', { category }),
-    createLimitRecorder: ({ cache, persistedSessions, providers, now = Date.now } = {}) =>
-      native.limitRecorderHost({ cache, persistedSessions, providers, now }),
-  };
-});
-exposeHostApi('providerLimitCache', () => {
-  function createNativeProviderLimitCache({ file, legacyJsonFile = null, now = Date.now, onRecord = null, logger = console } = {}) {
-    return getNative().providerCacheHost({ file, legacyJsonFile, now, onRecord, logger, Owner: getNative().RustProviderLimitStore,
-      submit: (handle, op, input) => runNative(() => handle.requestAsync(op, input)),
-    });
-  }
-  return { createNativeProviderLimitCache, createProviderLimitCache: createNativeProviderLimitCache,
-    STALE_MS_DEFAULT: 600000, DATABASE_SCHEMA_VERSION: 1 };
-});
-exposeHostApi('quotaHistory', () => {
-  const DEFAULT_RETENTION_MS = getNative().quotaHistoryRetentionMs();
-  function createProviderQuotaHistory({ file, native, retentionMs = DEFAULT_RETENTION_MS, logger = console } = {}) {
-    return getNative().quotaHistoryHost({ file, retentionMs, logger, now: () => Date.now(), native: native || getNative(),
-      submit: (handle, data) => runNative(() => handle.record(JSON.stringify(data))),
-    });
-  }
-  return { DEFAULT_RETENTION_MS, createProviderQuotaHistory };
-});
-exposeHostApi('quotaGuard', () => {
-  const native = getNative(), request = native.quotaGuardRequestValue;
-  const DEFAULTS = Object.freeze(request('defaults', null));
-  return { DEFAULTS, envConfig: (env = process.env) => request('envConfig', env),
-    normalizeConfig: raw => Object.freeze(request('normalizeConfig', raw)),
-    liveWindows: entry => request('liveWindows', entry), readingAgeOf: value => request('readingAgeOf', value),
-    windowKind: value => request('windowKind', value), thresholdFor: (kind, config) => request('thresholdFor', { kind, config }),
-    guardVerdict: (entry, { config = DEFAULTS, now = Date.now() } = {}) => Object.freeze(request('guardVerdict', { entry, config, now })),
-    createQuotaGuard: ({ cache, configFile, env = process.env, now = Date.now, logger, onStale } = {}) =>
-      native.quotaGuardHost({ Owner: native.RustQuotaGuard, request, cache, configFile, env, now, logger, onStale }),
-  };
-});
+exposeHostApi('quotaBarCache', () => getNative().quotaBarCacheApi({ binding: module.exports }));
+exposeHostApi('limitRecorder', () => getNative().limitRecorderApi({}));
+exposeHostApi('providerLimitCache', () => getNative().providerCacheApi({ addon: getNative(), runNative }));
+exposeHostApi('quotaHistory', () => getNative().quotaHistoryApi({ addon: getNative(), runNative }));
+exposeHostApi('quotaGuard', () => getNative().quotaGuardApi({ addon: getNative(), process }));
 exposeHostApi('claudeCliUsage', () => getNative().cliUsageHost({
   credentials: providerCredentials, platform: process.platform,
   file: path.join(require('node:os').homedir(), '.claude', '.credentials.json'),
   readFile: file => require('node:fs/promises').readFile(file, 'utf8'), now: () => Date.now(),
   outboundFetch: module.exports.outbound.outboundFetch, fetchUsage: module.exports.claudeOfficialOAuth.fetchUsage,
 }));
-exposeHostApi('officialUsage', () => ({
-  claudeUsageWindows: usage => getNative().officialUsageWindows(usage, false),
-  codexDtoWindows: dto => getNative().officialUsageWindows(dto, true),
-  createOfficialAccountUsageSweeper: ({ accounts, recorder, logger = console, now = Date.now, intervalMs = 600000,
-    pollCodex = module.exports.usageLimitPoller.pollCodexUsage } = {}) => getNative().officialUsageSweeper({
-    accounts, recorder, logger, now, intervalMs, pollCodex, authFile: dir => path.join(dir, 'auth.json'),
-    accountProviderId: module.exports.officialCatalog.accountProviderId,
-  }),
-}));
+exposeHostApi('officialUsage', () => getNative().officialUsageApi({ binding: module.exports, path }));
 exposeHostApi('virtualProvider', () => getNative().virtualProviderHost({
   now: () => Date.now(), subscriptions: module.exports.accountSubscriptionCache,
   egress: provider => module.exports.egressIpPolicy.checkEgressIpAllowed(provider),
@@ -1438,7 +1377,7 @@ exposeHostApi('providerQuota', () => ({
   }),
 }));
 exposeHostApi('quotaSelfHeal', () => getNative().quotaSelfHealApi({
-  defaultCodexAuth,
+  path, os: require('node:os'),
   setCodexAuthRefresher: fn => module.exports.usageLimitPoller.setCodexAuthRefresher(fn),
   setVirtualRefresher: fn => module.exports.virtualProvider.setRefresher(fn),
 }));
@@ -1447,7 +1386,7 @@ exposeHostApi('accountReader', () => {
   const native = getNative();
   const { policy } = module.exports.outbound;
   const query = module.exports.bindingIo.createAccountSubscriptionQuery(policy);
-  return native.accountReaderApi({ defaultCodexAuth, query, cache: module.exports.accountSubscriptionCache,
+  return native.accountReaderApi({ path, os: require('node:os'), query, cache: module.exports.accountSubscriptionCache,
     readCliCredentials: () => module.exports.claudeCliUsage.readCliCredentials() });
 });
 
@@ -1456,27 +1395,12 @@ exposeHostApi('artifacts', () => getNative().artifactCleanupApi({
   environment: process.env, path, fs: require('node:fs'), home: require('node:os').homedir(),
 }));
 
-exposeHostApi('roleTokenTracker', () => {
-  const native = getNative();
-  const { validateUsageObserved } = module.exports.usageObserved;
-  // Legacy token buckets and Date-like inputs use V8's additive coercion.
-  const add = (a, b) => a + b;
-  const ports = { add, path, fs: require('node:fs'), now: () => new Date(),
-    reportFailure: module.exports.stateStore.reportFailure,
-    onError: err => console.error(`[multicc] role token tracker: ${err.message}`) };
-  return {
-    emptyBucket: native.emptyRoleTokenBucket, hasUsage: native.roleBucketHasUsage,
-    addUsage: (bucket, usage) => native.accumulateRoleBucket(bucket, usage, add),
-    localDayKey: date => native.roleLocalDay(date, add),
-    usageObservedToRoleTokenInfo: value => native.roleObservedInfo(validateUsageObserved(value)),
-    createRoleTokenTracker(options) {
-      const api = native.createRoleTokenRuntime(options, ports);
-      const ingest = api.accumulateObserved;
-      api.accumulateObserved = value => ingest(validateUsageObserved(value));
-      return api;
-    },
-  };
-});
+exposeHostApi('roleTokenTracker', () => getNative().roleTokenHost({
+  addon: getNative(), validateUsageObserved: module.exports.usageObserved.validateUsageObserved,
+  add: (a, b) => a + b, path, fs: require('node:fs'), now: () => new Date(),
+  reportFailure: module.exports.stateStore.reportFailure,
+  onError: err => console.error(`[multicc] role token tracker: ${err.message}`),
+}));
 
 exposeHostApi('officialImageBridgeRuntime', () => {
   const { createOfficialImageBridge } = module.exports.codexImageBridge;
@@ -1490,12 +1414,6 @@ exposeHostApi('macosPower', () => getNative().macosPowerApi({
   platform: process.platform, fs: require('node:fs'), DomainError: module.exports.httpErrors.DomainError,
   installer: path.resolve(__dirname, '../../scripts/install-powerd.sh'),
   username: () => require('node:os').userInfo().username,
-  executeInjected: (run, file, args, options) => new Promise((resolve, reject) => {
-    run(file, args, options, (error, stdout, stderr) => {
-      if (error) { error.stderr = stderr; reject(error); }
-      else resolve(stdout);
-    });
-  }),
 }));
 
 exposeHostApi('appPaths', () => getNative().appPathsPublicApi({

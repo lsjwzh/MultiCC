@@ -221,3 +221,18 @@ test('配额条缓存恢复失败时记录警告并使用空快照', () => {
   assert.equal(warnings.length, 1);
   assert.match(warnings[0][0], /load failed/);
 });
+
+test('配额条缓存写入失败时保留本次投影并通知注入的 logger', () => {
+  const warnings = [];
+  const logger = { warn(...args) { warnings.push([this, ...args]); } };
+  const cache = createQuotaBarCache({
+    file: 'unused', logger, now: () => 123,
+    storeFactory(options) {
+      assert.deepEqual(options, { file: 'unused', kind: 'quota-bar-cache', schemaVersion: 1, legacyIsArray: false });
+      return { loadOrRecover: () => ({ present: false }), save() { throw new Error('disk full'); } };
+    },
+  });
+  assert.equal(cache.record('opencode', { status: 'ok' }, bar('opencode')).fetchedAt, 123);
+  assert.equal(cache.get('opencode').bar.text, 'opencode 50%');
+  assert.deepEqual(warnings, [[logger, '[multicc/quota-bar-cache] save failed:', 'disk full']]);
+});

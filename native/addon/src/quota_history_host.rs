@@ -56,15 +56,57 @@ fn ensure(p: L<'_>) -> Result<L<'_>> {
     }
 }
 #[napi]
-pub fn quota_history_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+pub fn quota_history_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
-    let file = p.get(c"file")?;
+    Ok(fields(
+        p,
+        &[
+            (
+                "DEFAULT_RETENTION_MS",
+                num(p, crate::quota_history::quota_history_retention_ms().into())?,
+            ),
+            (
+                "createProviderQuotaHistory",
+                function(p, "createProviderQuotaHistory", 0, 1, create_history)?,
+            ),
+        ],
+    )?
+    .raw())
+}
+
+fn create_history<'a>(host: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
+    use crate::js_iteration::read;
+    let options = default_object(args[0])?;
+    let file = read(options, c"file")?;
+    let native = read(options, c"native")?;
+    let retention = option_default(options, c"retentionMs", || {
+        num(
+            host,
+            crate::quota_history::quota_history_retention_ms().into(),
+        )
+    })?;
+    let logger = option_default(options, c"logger", || host.global()?.get(c"console"))?;
+    let native = if native.truthy()? {
+        native
+    } else {
+        host.get(c"addon")?
+    };
+    let p = fields(
+        host,
+        &[
+            ("file", file),
+            ("retentionMs", retention),
+            ("logger", logger),
+            ("native", native),
+            ("runNative", host.get(c"runNative")?),
+        ],
+    )?;
     if file.kind()? != sys::ValueType::napi_string || !file.truthy()? {
         return Err(
             p.type_error("[provider-quota-history] createProviderQuotaHistory requires { file }")
         );
     }
-    Ok(methods(
+    methods(
         p,
         &[
             ("recordEntry", 1, |p, a| {
@@ -87,7 +129,14 @@ pub fn quota_history_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_valu
                     &[
                         ("appType", app),
                         ("providerId", id),
-                        ("sampledAt", if at.truthy()? { at } else { now(p)? }),
+                        (
+                            "sampledAt",
+                            if at.truthy()? {
+                                at
+                            } else {
+                                crate::event_push_ports::util::date_now(p)?
+                            },
+                        ),
                         ("summary", summary),
                     ],
                 )?;
@@ -95,7 +144,15 @@ pub fn quota_history_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_valu
                 if !handle.truthy()? {
                     return resolved(null(p)?);
                 }
-                let result = async_result(p, || call(p, c"submit", &[handle, data]))?;
+                let result = async_result(p, || {
+                    let submission = fields(p, &[("handle", handle), ("data", data)])?;
+                    p.get(c"runNative")?
+                        .call_plain(&[function(submission, "", 0, 0, |s, _| {
+                            let handle = s.get(c"handle")?;
+                            let record = handle.get(c"record")?;
+                            record.call(handle, &[json_call(s, c"stringify", s.get(c"data")?)?])
+                        })?])
+                })?;
                 let result = then(result, p, |p, a| {
                     json_call(p, c"parse", a[0].get(c"result")?)
                 })?;
@@ -110,6 +167,5 @@ pub fn quota_history_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_valu
             }),
         ],
     )?
-    .freeze()?
-    .raw())
+    .freeze()
 }

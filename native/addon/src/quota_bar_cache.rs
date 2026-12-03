@@ -186,23 +186,26 @@ fn record<'a>(p: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     rows.define_key(key, row)?;
     state.set(c"updatedAt", at)?;
     prune(rows)?;
-    call(p, c"save", &[state])?;
+    if let Err(error) = call(p.get(c"store")?, c"save", &[state]) {
+        warn_store(p, "save", error)?;
+    }
     spread(rows.get_key(key)?)
 }
 #[napi]
 pub fn quota_bar_cache_api(env: Env, anchor: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, anchor);
-    Ok(methods(
+    Ok(defaulted_methods(
         p,
         &[
-            ("selectorKey", 2, |_, a| selector(a[0], a[1])),
-            ("normalizeBar", 1, |_, a| normalize(a[0])),
+            ("selectorKey", 2, 2, |_, a| selector(a[0], a[1])),
+            ("normalizeBar", 1, 1, |_, a| normalize(a[0])),
+            ("createQuotaBarCache", 0, 1, create_cache),
         ],
     )?
     .raw())
 }
 fn load_state(p: L<'_>) -> Result<L<'_>> {
-    let loaded = call(p, c"load", &[])?;
+    let loaded = call(p.get(c"store")?, c"loadOrRecover", &[])?;
     let data = if loaded.optional(c"present")?.truthy()? {
         loaded.get(c"data")?
     } else {
@@ -227,16 +230,67 @@ fn load_state(p: L<'_>) -> Result<L<'_>> {
         ],
     )
 }
-#[napi]
-pub fn quota_bar_cache_store(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
-    let p = L::new(&env, ports);
+fn warn_store(p: L<'_>, action: &str, error: napi::Error) -> Result<()> {
+    let cause = match p.exception_value()? {
+        Some(cause) => cause,
+        None => error_value(p, &error.reason)?,
+    };
+    let logger = p.get(c"logger")?;
+    let warn = logger.optional(c"warn")?;
+    if !warn.nullish()? {
+        crate::js_live::invoke(
+            logger,
+            warn,
+            &[
+                text(p, &format!("[multicc/quota-bar-cache] {action} failed:"))?,
+                crate::js_iteration::read(cause, c"message")?,
+            ],
+            "logger?.warn",
+        )?;
+    }
+    Ok(())
+}
+
+fn create_cache<'a>(host: L<'a>, args: &mut [L<'a>]) -> Result<L<'a>> {
+    let options = default_object(args[0])?;
+    let file = crate::js_iteration::read(options, c"file")?;
+    let now = option_default(options, c"now", || host.global()?.get(c"Date")?.get(c"now"))?;
+    let factory = option_default(options, c"storeFactory", || {
+        host.get(c"binding")?
+            .get(c"stateStore")?
+            .get(c"createStore")
+    })?;
+    let logger = option_default(options, c"logger", || host.global()?.get(c"console"))?;
+    if file.kind()? != sys::ValueType::napi_string || !file.truthy()? {
+        return Err(host.type_error("[quota-bar-cache] requires { file }"));
+    }
+    let store = crate::js_live::invoke(
+        undef(host)?,
+        factory,
+        &[fields(
+            host,
+            &[
+                ("file", file),
+                ("kind", text(host, "quota-bar-cache")?),
+                ("schemaVersion", num(host, 1.)?),
+                ("legacyIsArray", flag(host, false)?),
+            ],
+        )?],
+        "storeFactory",
+    )?;
+    let p = fields(
+        host,
+        &[
+            ("file", file),
+            ("now", now),
+            ("logger", logger),
+            ("store", store),
+        ],
+    )?;
     let state = match load_state(p) {
         Ok(state) => state,
         Err(error) => {
-            let cause = p
-                .exception_value()?
-                .unwrap_or(error_value(p, &error.reason)?);
-            call(p, c"loadFailed", &[cause])?;
+            warn_store(p, "load", error)?;
             fields(
                 p,
                 &[("entries", fields(p, &[])?), ("updatedAt", num(p, 0.)?)],
@@ -282,5 +336,5 @@ pub fn quota_bar_cache_store(env: Env, ports: Unknown<'_>) -> Result<sys::napi_v
         ],
     )?;
     api.set(c"file", p.get(c"file")?)?;
-    Ok(api.freeze()?.raw())
+    api.freeze()
 }
