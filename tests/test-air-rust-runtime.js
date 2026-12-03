@@ -116,14 +116,16 @@ run('归档发布后，排队的快照读和默认首屏隐藏归档行，归档
 
 run('手动归档仅向任务板提交已完成、可见且无近期活动的任务', async () => {
   const old = 1;
-  const rows = Object.fromEntries(['eligible', 'recent', 'busy', 'hidden', 'active', 'seen'].map(id =>
+  const rows = Object.fromEntries(['eligible', 'recent', 'busy', 'live-only', 'hidden', 'active', 'seen'].map(id =>
     [id, { id, title: id, status: id === 'active' ? 'active' : 'done', updatedAt: old, chatSessionId: id }]));
   rows.seen.seenAt = Date.now();
   const writes = [];
+  const state = { _currentTaskId: 'live-only' };
   const air = require('./helpers/air-host').mountAir({
     getBoard: () => ({ tasks: rows }),
     records: new Map(['busy', 'recent'].map(id => [id, { id, kind: 'chat', lastWorkAt: id === 'recent' ? new Date().toISOString() : old }])),
     getSessionRunState: id => id === 'busy' ? 'running' : 'idle',
+    currentTaskId: addon.hostAirCurrentTask(id => id === 'busy' ? state : undefined),
     shell: { listTasks: () => [{ id: 'hidden', embedded: true }] },
     archiveInactive(ids) {
       writes.push([...ids]);
@@ -134,6 +136,8 @@ run('手动归档仅向任务板提交已完成、可见且无近期活动的任
   assert.equal(writes.length, 0);
   assert.deepEqual((await air.ok({ op: 'archive-inactive' })).archived, ['eligible']);
   assert.deepEqual((await air.ok({ op: 'archive-inactive' })).archived, []);
+  delete state._currentTaskId;
+  assert.deepEqual((await air.ok({ op: 'archive-inactive' })).archived, ['live-only']);
 });
 
 test('网页批量归档取消时不提交，确认后提交一次并刷新结果', async () => {

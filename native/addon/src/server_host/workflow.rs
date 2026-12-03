@@ -129,6 +129,31 @@ pub fn host_background_session_ports(env: Env, owner: Unknown<'_>) -> Result<sys
 }
 
 #[napi]
+pub fn host_background_runtime_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(methods(
+        L::new(&env, ports),
+        &[
+            ("observeTask", 1, |p, a| {
+                call(
+                    p.get(c"getOrchestrationRuntime")?.call_plain(&[])?,
+                    c"observeTask",
+                    a,
+                )
+            }),
+            ("noteBgResultInjected", 1, |p, a| {
+                call(p.get(c"waitInjector")?, c"noteBgResultInjected", a)
+            }),
+            ("deliverSystem", 3, |p, a| {
+                call(p.get(c"delivery")?, c"deliverSystem", a)
+            }),
+            ("tmpdir", 0, |p, _| text(p, "/tmp")),
+            ("getuid", 0, |p, _| call(p.get(c"process")?, c"getuid", &[])),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
 pub fn host_task_git_merge(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     Ok(function(L::new(&env, ports), "gitMergeBack", 3, 3, |p, a| {
         let merge = p.get(c"gitMergeBack")?;
@@ -582,6 +607,22 @@ pub fn host_server_readiness(env: Env, ports: Unknown<'_>) -> Result<sys::napi_v
 }
 
 #[napi]
+pub fn host_server_core_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(methods(
+        L::new(&env, ports),
+        &[
+            ("eventLoopMetrics", 0, |p, _| {
+                call(p.get(c"observability")?, c"eventLoopMetrics", &[])
+            }),
+            ("isStreamBusy", 1, |p, a| {
+                call(p.get(c"chatStream")?, c"status", a)?.optional(c"busy")
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
 pub fn host_migrate_legacy_memos(env: Env, ports: Unknown<'_>) -> Result<()> {
     let p = L::new(&env, ports);
     let done = call(p.get(c"memo")?, c"migrateLegacy", &[])?.get(c"done")?;
@@ -782,8 +823,24 @@ pub fn host_workspace_state_ports(env: Env, ports: Unknown<'_>) -> Result<sys::n
             ("backgroundSilence", 1, |p, a| {
                 call(p.get(c"backgroundTasks")?, c"backgroundSilenceMs", a)
             }),
+            ("pendingInput", 1, |p, a| {
+                call(p.get(c"input")?, c"pending", a)
+            }),
+            ("pendingInputAsync", 1, |p, a| {
+                call(p.get(c"input")?, c"pendingAsync", a)
+            }),
+            ("log", 2, |p, a| call(p.get(c"logger")?, c"warn", a)),
         ],
     )?
+    .raw())
+}
+
+#[napi]
+pub fn host_air_current_task(env: Env, get_chat_state: Unknown<'_>) -> Result<sys::napi_value> {
+    let lookup = L::new(&env, get_chat_state);
+    Ok(function(lookup, "currentTaskId", 1, 1, |lookup, a| {
+        lookup.call_plain(a)?.optional(c"_currentTaskId")
+    })?
     .raw())
 }
 
