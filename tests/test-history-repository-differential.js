@@ -75,6 +75,8 @@ function snapshot(harness) {
     const entries = fs.readdirSync(directory, { withFileTypes: true })
       .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
     for (const entry of entries) {
+      // `index.sqlite*` is a derived byte ledger, not transcript state.
+      if (entry.name.startsWith('index.sqlite')) continue;
       const target = path.join(directory, entry.name);
       const child = relative ? `${relative}/${entry.name}` : entry.name;
       if (entry.isDirectory()) visit(target, child);

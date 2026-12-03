@@ -32,6 +32,80 @@ const DEFAULT_MEMORY_DISTILL_BATCH: f64 = 10.0;
 const DEFAULT_INCREMENTAL_SAVE_DELAY_MS: f64 = 5000.0;
 const MAX_SAFE_INTEGER: f64 = 9007199254740991.0;
 
+/// One detached hourly GC per process. Blobs are content-addressed and the GC
+/// only deletes zero-reference files older than 7 days, so a racing writer can
+/// at worst make one pass report a failed unlink.
+fn start_blob_gc(ports: L<'_>) {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let root = ports
+        .get(c"history")
+        .ok()
+        .and_then(|history| history.optional(c"root").ok())
+        .and_then(|root| root.string().ok().flatten())
+        .map(|root| std::path::PathBuf::from(root.to_string_lossy()));
+    let Some(root) = root else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let mut last_maintenance = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(24 * 60 * 60))
+            .unwrap_or_else(std::time::Instant::now);
+        loop {
+            let _ = multicc_core::chat_history_blob::gc(
+                &root,
+                std::time::SystemTime::now(),
+                multicc_core::chat_history_blob::DEFAULT_BLOB_TTL,
+            );
+            if last_maintenance.elapsed() >= std::time::Duration::from_secs(24 * 60 * 60) {
+                run_daily_maintenance(&root);
+                last_maintenance = std::time::Instant::now();
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60 * 60));
+        }
+    });
+}
+
+/// Ages and trims transcripts that have been idle for at least an hour. Active
+/// sessions are left to their own writers so the live V8 cache never races a
+/// background rewrite. Runs at startup and then once per 24h from the caller's
+/// loop; it writes only when a file actually changed.
+fn run_daily_maintenance(root: &std::path::Path) {
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let options = multicc_core::chat_history_maintenance::Options {
+        now_ms: multicc_core::chat_history_maintenance::now_millis(),
+        externalize: true,
+        ..Default::default()
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let idle = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= std::time::Duration::from_secs(60 * 60));
+        if !idle {
+            continue;
+        }
+        let Some(session) = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let _ = multicc_core::chat_history_maintenance::maintain_session(root, &session, &options);
+    }
+}
+
 fn object<'a>(a: L<'a>, fields: &[(&CStr, L<'a>)]) -> Result<L<'a>> {
     let out = a.from_value(&J::Object(vec![]))?;
     for (key, value) in fields {
@@ -625,6 +699,19 @@ impl<'a> Runtime<'a> {
     /// counted at its larger UTF-8 width (CJK 3 bytes vs 2 UTF-16 units), so the
     /// budget can only over-count, never under-count.
     fn message_display_bytes(&self, message: L<'a>) -> Result<u64> {
+        // Persisted rows carry their serialized size from the byte ledger
+        // (`chat_history_index_db`). Reading it avoids a full `JSON.stringify`
+        // of every message on every display read, which was the measured CPU
+        // hotspot on tool-heavy sessions. In-memory/interim rows still fall
+        // back to stringify so the budget stays exact.
+        let hidden = message.get(c"__multiccHistoryBytes")?;
+        if hidden.kind()? == sys::ValueType::napi_number {
+            if let Some(bytes) = hidden.number_value()? {
+                if bytes.is_finite() && bytes >= 0.0 {
+                    return Ok(bytes as u64);
+                }
+            }
+        }
         let serialized = self.stringify(message)?;
         let text = serialized.coerce_string()?;
         Ok(text.as_str_lossy().len() as u64)
@@ -2779,6 +2866,7 @@ impl RustChatHistoryRuntime {
             _ => DEFAULT_INCREMENTAL_SAVE_DELAY_MS,
         };
         let display_max_bytes = configured_display_max_bytes(ports)?;
+        start_blob_gc(ports);
         Ok(Self {
             values,
             visibility: RefCell::default(),

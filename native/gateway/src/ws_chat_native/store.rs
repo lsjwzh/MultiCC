@@ -380,13 +380,51 @@ pub(super) fn resolve_cwd(
 }
 
 pub fn write_history(path: &Path, messages: &[V]) -> Result<(), state_file::WriteFailure> {
-    let (bytes, _) = encode_rows(messages);
+    let root = path.parent();
+    let (bytes, ends, logical) = match root {
+        Some(root) => {
+            let mut owned = messages.to_vec();
+            multicc_core::chat_history_blob::encode_rows(root, &mut owned)
+        }
+        None => {
+            let (bytes, ends) = encode_rows(messages);
+            let mut previous = 0u64;
+            let logical = ends
+                .iter()
+                .map(|end| {
+                    let size = end.saturating_sub(previous);
+                    previous = *end;
+                    size
+                })
+                .collect();
+            (bytes, ends, logical)
+        }
+    };
     let result = state_file::write_bytes_atomic_traced(
         path,
         &bytes,
         state_file::FILE_MODE,
         state_file::DIR_MODE,
     );
+    if result.is_ok() {
+        if let (Some(root), Some((file_bytes, mtime))) =
+            (root, multicc_core::chat_history_index_db::path_stamp(path))
+        {
+            let session = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut rows = multicc_core::chat_history_index_db::rows_from_encoded(&bytes, &ends, 0);
+            for (index, row) in rows.iter_mut().enumerate() {
+                if let Some(size) = logical.get(index) {
+                    row.bytes = *size;
+                }
+            }
+            let _ = multicc_core::chat_history_index_db::replace_session(
+                root, &session, file_bytes, mtime, &rows,
+            );
+        }
+    }
     if let Ok(mut cache) = gateway_transcript_cache().lock() {
         cache.invalidate(path);
     }

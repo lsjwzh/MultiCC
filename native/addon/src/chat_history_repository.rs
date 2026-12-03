@@ -8,14 +8,16 @@ use crate::{
     node_fs_error,
 };
 use multicc_core::{
+    chat_history_blob,
     chat_history_cache::{LruBudget, DEFAULT_WRITTEN_MAX_BYTES, DEFAULT_WRITTEN_MAX_ENTRIES},
     chat_history_file::{
-        encode_rows, safe_stem, scan_json_lines, scan_legacy_array, scan_legacy_records,
-        starts_with_array, transcript_path as history_path, visibility_path, LegacyError,
-        LineError, Row,
+        safe_stem, scan_json_lines, scan_legacy_array, scan_legacy_records, starts_with_array,
+        transcript_path as history_path, visibility_path, LegacyError, LineError, Row,
     },
     chat_history_file_repository as facade_core,
     chat_history_index::{HistoryIndex, IndexError},
+    chat_history_index_db as index_db,
+    chat_history_maintenance::{self, AUX_SESSION, DEFAULT_AUX_KEEP},
     js::{is_js_whitespace_char, json_parse, JsValue as J, JsValue as SemanticValue},
     state_file,
 };
@@ -217,6 +219,45 @@ pub struct HistoryPhysicalPage {
     pub total: u32,
     pub records: Vec<String>,
     pub ledger: Option<HistoryPhysicalLedger>,
+}
+
+/// Index key for a transcript file. `path_for` always names the file from its
+/// safe session stem, so the stem is the stable identity both writers and
+/// readers can agree on without re-deriving the JS sanitizer.
+fn session_key(path: &Path) -> String {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// `__aux__` is a bounded journal, not replayable history: keep its newest
+/// rows only and keep it out of the byte ledger.
+fn maintain_aux_ring(root: &Path, path: &Path) {
+    let _ = chat_history_maintenance::enforce_aux_ring(root, DEFAULT_AUX_KEEP);
+    index_db::remove_session(root, &session_key(path));
+}
+
+fn update_index_from_snapshot(
+    root: &Path,
+    path: &Path,
+    bytes: &[u8],
+    ends: &[u64],
+    logical: &[u64],
+) {
+    if session_key(path) == AUX_SESSION {
+        maintain_aux_ring(root, path);
+        return;
+    }
+    let Some((file_bytes, mtime)) = index_db::path_stamp(path) else {
+        return;
+    };
+    let mut rows = index_db::rows_from_encoded(bytes, ends, 0);
+    for (index, row) in rows.iter_mut().enumerate() {
+        if let Some(size) = logical.get(index) {
+            row.bytes = *size;
+        }
+    }
+    let _ = index_db::replace_session(root, &session_key(path), file_bytes, mtime, &rows);
 }
 
 fn physical_index_error(error: IndexError) -> Error {
@@ -530,8 +571,9 @@ fn io_write_error(
 
 #[allow(clippy::result_large_err)]
 fn transcript_bytes(
+    root: &Path,
     messages_json: &str,
-) -> std::result::Result<(Vec<u8>, Vec<u64>), HistoryWriteError> {
+) -> std::result::Result<(Vec<u8>, Vec<u64>, Vec<u64>), HistoryWriteError> {
     let parsed = json_parse(messages_json).map_err(|error| {
         write_error(
             "SyntaxError",
@@ -542,7 +584,7 @@ fn transcript_bytes(
             None,
         )
     })?;
-    let SemanticValue::Array(messages) = parsed else {
+    let SemanticValue::Array(mut messages) = parsed else {
         return Err(write_error(
             "TypeError",
             "[session] chat history write requires an array".to_string(),
@@ -552,7 +594,8 @@ fn transcript_bytes(
             None,
         ));
     };
-    Ok(encode_rows(&messages))
+    let (bytes, ends, logical) = chat_history_blob::encode_rows(root, &mut messages);
+    Ok((bytes, ends, logical))
 }
 
 pub struct HistoryWriteJob {
@@ -601,7 +644,7 @@ impl Task for HistoryWriteJob {
             })
         };
         let target = history_path(&self.root, &self.session_id);
-        let (bytes, ends) = match transcript_bytes(&self.messages_json) {
+        let (bytes, ends, logical) = match transcript_bytes(&self.root, &self.messages_json) {
             Ok(parsed) => parsed,
             Err(error) => return failure(error),
         };
@@ -665,6 +708,7 @@ impl Task for HistoryWriteJob {
                     io_write_error(error, "fsync", None, None).reported("atomic_write", &target),
                 );
             }
+            update_index_from_snapshot(&self.root, &target, &bytes, &ends, &logical);
             return Ok(written());
         }
         match state_file::write_bytes_atomic_traced(
@@ -673,7 +717,10 @@ impl Task for HistoryWriteJob {
             state_file::FILE_MODE,
             state_file::DIR_MODE,
         ) {
-            Ok(()) => Ok(written()),
+            Ok(()) => {
+                update_index_from_snapshot(&self.root, &target, &bytes, &ends, &logical);
+                Ok(written())
+            }
             Err(failure_error) => failure(atomic_failure_error(failure_error, &target)),
         }
     }
@@ -727,11 +774,32 @@ impl Task for HistoryAppendJob {
             })
         };
         let target = history_path(&self.root, &self.session_id);
-        let (tail, ends) = match transcript_bytes(&self.tail_json) {
+        let (tail, ends, logical) = match transcript_bytes(&self.root, &self.tail_json) {
             Ok(parsed) => parsed,
             Err(error) => return failure(error),
         };
         let appended = |bytes: u64, ends: Vec<u64>| -> Result<HistoryAppendResult> {
+            let path = history_path(&self.root, &self.session_id);
+            if session_key(&path) == AUX_SESSION {
+                maintain_aux_ring(&self.root, &path);
+            } else if let Some((file_bytes, mtime)) = index_db::path_stamp(&path) {
+                let mut rows = index_db::rows_from_encoded(&tail, &ends, self.keep_bytes);
+                for (index, row) in rows.iter_mut().enumerate() {
+                    if let Some(size) = logical.get(index) {
+                        row.bytes = *size;
+                    }
+                }
+                let _ = index_db::append_session(
+                    &self.root,
+                    &session_key(&path),
+                    self.expected_bytes,
+                    self.keep_bytes,
+                    file_bytes,
+                    mtime,
+                    &rows,
+                    &path,
+                );
+            }
             Ok(HistoryAppendResult {
                 error: None,
                 appended: true,
@@ -1204,6 +1272,18 @@ impl<'a> Repository<'a> {
         Ok(())
     }
     fn record(&self, file: &Path, messages: L<'a>, line_ends: Vec<f64>) -> Result<()> {
+        if session_key(file) == AUX_SESSION {
+            maintain_aux_ring(&self.owner.root, file);
+        } else if let Some((file_bytes, mtime)) = index_db::path_stamp(file) {
+            let rows = index_db::rows_from_f64_ends(&line_ends, 0, file_bytes);
+            let _ = index_db::replace_session(
+                &self.owner.root,
+                &session_key(file),
+                file_bytes,
+                mtime,
+                &rows,
+            );
+        }
         // slice 在 IO 成功之后调用，与旧实现相同；允许迭代器重入。
         let snapshot = method(messages, c"slice", &[])?;
         let messages = self.owner.values.capture(self.env, snapshot)?;
@@ -1374,22 +1454,54 @@ impl<'a> Repository<'a> {
     }
     // Results are rooted in `messages`; all transient N-API handles disappear
     // after each row instead of retaining a second full transcript in V8.
+    fn hide_bytes(&self, message: L<'a>, bytes: u64) -> Result<()> {
+        let object = self.anchor.global()?.get(c"Object")?;
+        let descriptor = self.anchor.from_value(&J::object(vec![
+            ("value", J::Number(bytes as f64)),
+            ("enumerable", J::Bool(false)),
+            ("configurable", J::Bool(true)),
+        ]))?;
+        object.get(c"defineProperty")?.call(
+            object,
+            &[
+                message,
+                text(self.anchor, "__multiccHistoryBytes")?,
+                descriptor,
+            ],
+        )?;
+        Ok(())
+    }
     fn parse_row(
         &self,
         messages: L<'a>,
         line: &str,
         object_only: bool,
         canonicalize: bool,
+        size: Option<u64>,
     ) -> Result<Row> {
         let mut scope = std::ptr::null_mut();
         napi::check_status!(unsafe { sys::napi_open_handle_scope(self.anchor.env(), &mut scope) })?;
         let parsed = (|| -> Result<Row> {
-            let mut value = match self
-                .anchor
-                .catch(|| json(text(self.anchor, line)?, c"parse"))?
-            {
-                Some(value) => value,
-                None => return Ok(Row::InvalidJson),
+            // Rows whose large fields were externalized carry `$blob`
+            // references. Expand them through the core parser so callers keep
+            // receiving the original `tools` / `contextTrace` shape.
+            let from_blob = chat_history_blob::row_has_blob_text(line);
+            let mut value = if from_blob {
+                match json_parse(line) {
+                    Ok(mut semantic) => {
+                        chat_history_blob::expand_row(&self.owner.root, &mut semantic);
+                        self.anchor.from_value(&semantic)?
+                    }
+                    Err(_) => return Ok(Row::InvalidJson),
+                }
+            } else {
+                match self
+                    .anchor
+                    .catch(|| json(text(self.anchor, line)?, c"parse"))?
+                {
+                    Some(value) => value,
+                    None => return Ok(Row::InvalidJson),
+                }
             };
             if object_only
                 && (!value.truthy()?
@@ -1398,8 +1510,13 @@ impl<'a> Repository<'a> {
             {
                 return Ok(Row::InvalidObject);
             }
-            if canonicalize {
+            if canonicalize && !from_blob {
                 value = json(json(value, c"stringify")?, c"parse")?;
+            }
+            if let Some(size) = size {
+                // Hide the ledger size from `JSON.stringify` and `Object.keys`:
+                // it is a display-budget hint, not part of the message wire shape.
+                self.hide_bytes(value, size)?;
             }
             method(messages, c"push", &[value])?;
             Ok(Row::Accepted)
@@ -1411,6 +1528,14 @@ impl<'a> Repository<'a> {
         let path = self.path_for(session, false)?;
         let file =
             File::open(&path).map_err(|error| self.throw_io(error, "open", Some(&path), None))?;
+        // The ledger only applies when it was stamped for this exact file.
+        let sizes = file
+            .metadata()
+            .ok()
+            .map(|metadata| index_db::stamp(&metadata))
+            .and_then(|(file_bytes, mtime)| {
+                index_db::sizes_if_fresh(&self.owner.root, &session_key(&path), file_bytes, mtime)
+            });
         let mut reader = BufReader::new(file);
         if starts_with_array(&mut reader)
             .map_err(|error| self.throw_io(error, "read", None, None))?
@@ -1418,7 +1543,7 @@ impl<'a> Repository<'a> {
             let messages = array(self.anchor)?;
             match scan_legacy_array(&mut reader, |source, _| {
                 match self
-                    .parse_row(messages, source, false, canonicalize)
+                    .parse_row(messages, source, false, canonicalize, None)
                     .map_err(LegacyError::Callback)?
                 {
                     Row::Accepted => Ok(()),
@@ -1449,8 +1574,16 @@ impl<'a> Repository<'a> {
             }
         }
         let messages = array(self.anchor)?;
+        let mut row_index = 0usize;
         match scan_json_lines(&mut reader, allow_empty, None, |line| {
-            self.parse_row(messages, line, true, canonicalize)
+            let size = sizes
+                .as_ref()
+                .and_then(|sizes| sizes.get(row_index).copied());
+            let row = self.parse_row(messages, line, true, canonicalize, size)?;
+            if matches!(row, Row::Accepted) {
+                row_index += 1;
+            }
+            Ok(row)
         }) {
             Ok(()) => Ok(messages),
             Err(LineError::Io(error)) => Err(self.throw_io(error, "read", None, None)),
@@ -1521,6 +1654,7 @@ impl<'a> Repository<'a> {
     fn delete(&self, session: L<'a>) -> Result<bool> {
         let file = self.path_for(session, false)?;
         self.forget(&file)?;
+        index_db::remove_session(&self.owner.root, &session_key(&file));
         if let Err(error) = self.unlink(&file) {
             let error = caught(self.anchor, error)?;
             if missing(error, false)? {
@@ -1563,6 +1697,11 @@ impl<'a> Repository<'a> {
         }
         set_mode(&target, state_file::FILE_MODE)
             .map_err(|error| self.throw_io(error, "chmod", Some(&target), None))?;
+        index_db::rename_session(
+            &self.owner.root,
+            &session_key(&source),
+            &session_key(&target),
+        );
         Ok(true)
     }
     fn delivery(&self, session: L<'a>, delivery: L<'a>) -> Result<bool> {
