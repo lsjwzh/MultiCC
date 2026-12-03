@@ -442,6 +442,15 @@ where
             return;
         }
     };
+    // A directory move may have completed before we acquired the lifecycle
+    // guard. Check the ticket against the current record before loading it.
+    facts.addressed_directory_id = optional_text(&admitted, "dirId");
+    let steps = ws_admission::plan(&facts);
+    if !steps.contains(&ws_admission::Step::Accept) {
+        drop(lifecycle);
+        send_refusal(&mut socket, steps).await;
+        return;
+    }
     let bound_task = optional_text(&admitted, "taskBoundTaskId");
     let shell_route = ShellRoute {
         id: request.shell.as_deref(),
