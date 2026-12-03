@@ -250,7 +250,9 @@ test('liveness never becomes a display state and never completes work', () => {
 
 test('session creation factory stays in the native addon', () => {
   assert.equal(fs.existsSync('src/session/create-record.js'), false);
-  assert.ok(fs.readFileSync('server.js', 'utf8').includes('getNative().sessionCreateRecordFactory('));
+  assert.ok(fs.readFileSync('server.js', 'utf8').includes('getNative().hostSessionRecordCreator('));
+  const workflow = fs.readFileSync('native/addon/src/server_host/workflow.rs', 'utf8');
+  assert.match(workflow, /pub fn host_session_record_creator[\s\S]*?session_create_record::session_create_record_factory\(/);
 });
 
 

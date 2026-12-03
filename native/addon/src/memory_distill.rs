@@ -57,7 +57,10 @@ pub fn task_distill_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value
             }),
             ("mergeAutoSection", 2, 3, merge),
             ("createTaskMemoryDistiller", 1, 1, |p, a| {
-                create_distiller(a[0], p)
+                create_distiller(a[0], p, a[0])
+            }),
+            ("createHostTaskMemoryDistiller", 1, 1, |p, a| {
+                create_distiller(a[0], p, a[0].get(c"folderMemory")?)
             }),
         ],
     )?;
@@ -69,7 +72,7 @@ pub fn task_distill_host(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value
     Ok(api.raw())
 }
 
-fn create_distiller<'a>(deps: L<'a>, ports: L<'a>) -> Result<L<'a>> {
+fn create_distiller<'a>(deps: L<'a>, ports: L<'a>, files: L<'a>) -> Result<L<'a>> {
     let max = deps.get(c"maxAutoLines")?;
     let max = if call(deps.global()?.get(c"Number")?, c"isInteger", &[max])?.is_true()?
         && deps.get(c"maxAutoLines")?.positive()?
@@ -99,7 +102,7 @@ fn create_distiller<'a>(deps: L<'a>, ports: L<'a>) -> Result<L<'a>> {
     let p = fields(
         deps,
         &[
-            ("deps", deps),
+            ("deps", files),
             ("max", max),
             ("path", path),
             ("fs", fs),

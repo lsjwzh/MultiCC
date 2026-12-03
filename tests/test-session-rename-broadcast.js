@@ -435,7 +435,15 @@ test('server composition gives profile routes the live chat-state reader', () =>
   const end = source.indexOf('}).mountRoutes(sessionRoutesHost.app);', start);
   assert.ok(start >= 0 && end > start);
   const composition = source.slice(start, end);
-  assert.match(composition, /getChatStream: \(\) => chatStream, getChatState: id => chatSessions\.get\(id\),/);
+  assert.match(composition, /getChatStream: \(\) => chatStream,/);
+  assert.match(composition, /hostSessionProfilePorts\(\{ chatSessions,/);
+  const { hostSessionProfilePorts } = require('../src/native/binding').getNative();
+  const chatSessions = new Map();
+  const { getChatState } = hostSessionProfilePorts({ chatSessions });
+  assert.equal(getChatState('s1'), undefined);
+  const running = { isStreaming: true };
+  chatSessions.set('s1', running);
+  assert.equal(getChatState('s1'), running);
   // The live-task reader is a Rust host port: server.js destructures it from
   // hostBackgroundSessionPorts and passes the same reader to every route host.
   assert.match(composition, /hasLiveBackgroundTasks,/);

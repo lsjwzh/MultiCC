@@ -13,7 +13,7 @@ const {
   cleanMemoryCandidate,
   mergeAutoSection,
   similar,
-  createTaskMemoryDistiller,
+  createHostTaskMemoryDistiller,
   AUTO_SECTION,
 } = require('../src/native/binding').taskDistill;
 const {
@@ -94,17 +94,19 @@ test('similar uses containment and bigram jaccard', () => {
 function distillerFixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-distill-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const dirs = new Map();
-  const distiller = createTaskMemoryDistiller({
-    fs, path,
-    taskDir: (dirId, taskId) => path.join(root, String(dirId), 'tasks', String(taskId)),
-    listFiles: dir => {
+  const folderMemory = {
+    taskDir(dirId, taskId) {
+      assert.equal(this, folderMemory);
+      return path.join(root, String(dirId), 'tasks', String(taskId));
+    },
+    listFiles(dir) {
+      assert.equal(this, folderMemory);
       const file = path.join(dir, 'MEMORY.md');
       if (!fs.existsSync(file)) return [];
       return [{ name: 'MEMORY.md', content: fs.readFileSync(file, 'utf8') }];
     },
-    logger: { warn() {} },
-  });
+  };
+  const distiller = createHostTaskMemoryDistiller({ folderMemory, logger: { warn() {} } });
   return { root, distiller, wrote: (dirId, taskId) => fs.readFileSync(path.join(root, dirId, 'tasks', taskId, 'MEMORY.md'), 'utf8') };
 }
 

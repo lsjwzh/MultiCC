@@ -64,6 +64,16 @@ function fixture(api, initial = {}, options = {}) {
     getFolderMemory: () => ({ sessionDir: s => path.join(options.memoryRoot || '/unused', s.id) }),
     getCliSwitchGitSnapshot: () => async s => { note('snapshot', s.id); return {}; },
   };
+  if (api === native) {
+    const { hostSessionProfilePorts } = require('../src/native/binding').getNative();
+    const chatSessions = { get: deps.getChatState };
+    const historyRuntime = { mergeHistory: deps.mergeHistory };
+    Object.assign(deps, hostSessionProfilePorts({
+      chatSessions,
+      getHistoryRuntime: () => historyRuntime,
+      cliSwitchGitSnapshot: deps.getCliSwitchGitSnapshot(),
+    }));
+  }
   const apiRoutes = api.createSessionProfileRoutes(deps).mountRoutes({
     post: (p, fn) => routes.set('POST ' + p, fn), patch: (p, fn) => routes.set('PATCH ' + p, fn),
   });
