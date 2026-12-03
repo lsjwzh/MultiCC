@@ -57,7 +57,11 @@ def desktop_package(ctx):
 
 
 def desktop_source(ctx, work):
-    executable = Path(ctx.config["sourceElectron"])
+    supplied = ctx.config.get("sourceElectron")
+    if not supplied:
+        ctx.event("desktop-prerequisite", evidence=True, desktop=None, source_electron=None)
+        ctx.block("需要 --desktop 指定集成候选桌面包中的可执行文件")
+    executable = Path(supplied)
     if not executable.is_file() or not os.access(executable, os.X_OK):
         ctx.block(f"源码验收需要桌面依赖中的 Electron 或 MULTICC_ACCEPTANCE_ELECTRON: {executable}")
     ctx.require(native_header(executable), f"源码模式使用原生 Electron 可执行文件: {executable}")
