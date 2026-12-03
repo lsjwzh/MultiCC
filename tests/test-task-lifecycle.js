@@ -14,6 +14,54 @@ const { createChatHistoryService } = require('../src/native/binding').chatHistor
 const { recordsOf, resetTaskState } = require('./helpers/session-records');
 const { retiredRoutes } = require('./helpers/task-board-ports');
 
+test('host task ports read late owners and keep deletion, pin and relocation inputs', () => {
+  const { hostTaskDeletionPorts, hostTaskBoardPorts } = require('../src/native/binding').getNative();
+  let taskStates;
+  let shell;
+  let work;
+  let pins = ['pinned'];
+  const calls = [];
+  const sessionLifecycle = {
+    relocateSessionWorkspace(...args) { assert.equal(this, sessionLifecycle); return args; },
+  };
+  const deletion = hostTaskDeletionPorts({
+    save: reason => calls.push(reason),
+    getTaskStates: () => taskStates,
+  });
+  const board = hostTaskBoardPorts({
+    getShell: () => shell, getWork: () => work, sessionLifecycle,
+    pinsFile: '/pins.json',
+    readStoredPinIds: file => { assert.equal(file, '/pins.json'); return pins; },
+  });
+  const firstPins = board.getPinnedTaskIds();
+  pins = ['different'];
+  assert.deepEqual(firstPins, ['pinned']);
+  assert.equal(board.getPinnedTaskIds(), pins);
+  taskStates = {
+    resetTaskState(id) { assert.equal(this, taskStates); calls.push(id); },
+  };
+  shell = {
+    listTasks() { assert.equal(this, shell); return ['task']; },
+    retentionStart() { assert.equal(this, shell); return 42; },
+    retentionActivity(id) { assert.equal(this, shell); return { id }; },
+    relocateTask(...args) { assert.equal(this, shell); return args; },
+  };
+  const queue = Promise.resolve({ ok: true });
+  work = {
+    resolveTask(...args) { assert.equal(this, work); assert.deepEqual(args, ['s', 'task']); return queue; },
+  };
+  assert.deepEqual(board.listShellTasks(), ['task']);
+  assert.equal(board.getTaskRetentionStart(), 42);
+  assert.deepEqual(board.getTaskRetentionActivity('task'), { id: 'task' });
+  assert.equal(board.resolveSessionQueue('s', 'task'), queue);
+  const options = { carry: true };
+  assert.deepEqual(board.relocateSessionWorkspace('s', 'dir', options), ['s', 'dir', options]);
+  assert.deepEqual(board.relocateShellTask('task', 'dir', options), ['task', 'dir', options]);
+  deletion.resetTaskState('s');
+  deletion.persist();
+  assert.deepEqual(calls, ['s', 'task-delete']);
+});
+
 function harness(t, overrides = {}) {
   const purged = [];
   const f = mkRuntime({ taskShellTaskAccess: () => ({ readOnly: true }),

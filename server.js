@@ -66,7 +66,7 @@ const {
 } = require('./src/native/binding').codexUsage;
 const { createProviderRouterRuntime } = require('./src/native/binding').providerRouterRuntime;
 const { appPaths: { createPaths }, findProviderReferences, messageComposer, bootstrapState,
-  synchronizeCodexProfileRoute, installAuxHealthProvider, fanOutAuxVerdictStaleness, getNetworkPolicy, createSessionPersistence, getSessionNotices } = require('./src/native/binding');
+  synchronizeCodexProfileRoute, installAuxHealthProvider, createAuxVerdictNotifier, getNetworkPolicy, createSessionPersistence, getSessionNotices } = require('./src/native/binding');
 const { createCliAdapters } = require('./src/native/binding').cliAdapters;
 
 const { createSessionPolicy, createHostReportedModelRuntime, pollCodexSessionId } = require('./src/native/binding').sessionPolicy;
@@ -262,6 +262,7 @@ let chatHistoryService = null;
 const {
   loadChatHistory, viewChatHistory, chatLastActivity, scheduleIncrementalSave, clearIncrementalSave,
   appendChatMessage, snapshotTaskHistory, replaceHistory, mergeHistory, paginateChatHistory,
+  dropHistoryMessages, canDeleteHistory, deleteHistory,
 } = getNative().hostChatHistoryPorts({
   runtime: () => chatHistoryRuntime, service: () => chatHistoryService, context: () => taskContextHost,
 });
@@ -1324,7 +1325,7 @@ const {
   AUX_SESSION_ID,
   AUX_HISTORY_MAX,
   auxQueue,
-  getAuxConfig, clearAuxProvider,
+  getAuxConfig, getAuxHealth, clearAuxProvider,
 } = mountAuxGoalRoutes(orchestrationHost.app, {
   fs,
   crypto,
@@ -1342,28 +1343,28 @@ const {
   loadChatHistory,
   viewChatHistory,
   providers,
-  getPort: () => PORT,
+  getPort: getListenPort,
   getClaudeOfficialViaProxy: () => CLAUDE_OFFICIAL_VIA_PROXY,
-  executeAuxHttp, providerLimitCache, getCliAvailability: () => cliAvailabilitySummary(), codexModelsRuntime: codexCatalog,
+  executeAuxHttp, providerLimitCache, getCliAvailability: cliAvailabilitySummary, codexModelsRuntime: codexCatalog,
   broadcast: broadcastTo,
   // Refresh displayed verdicts immediately, even when no new task_state arrives.
-  onHealthChange: () => fanOutAuxVerdictStaleness({
+  onHealthChange: createAuxVerdictNotifier({
     sessions: persistedSessions, getTaskState, chatBroadcast, workspaceBroadcast,
   }),
 });
-installAuxHealthProvider(() => auxQueue.getStatus().health);
+installAuxHealthProvider(getAuxHealth);
 // Memory runtime owns normalization, Aux distillation, periodic review and the
 // pending-distill gate. History is resolved lazily because its runtime is
 // composed later in this file.
 const memoryRuntime = createMemoryRuntime({
   records: persistedSessions,
   auxQueue,
-  loadHistory: sessionId => chatHistoryRuntime.load(sessionId),
+  loadHistory: loadChatHistory,
   writeAutoFile: folderMemory.writeAutoFile,
   saveBestEffort: savePersistedSessionsBestEffort,
   scanContent: scanMemoryContent,
   appendEvent,
-  workspaceBroadcast: (dirId, payload) => workspaceBroadcast(dirId, payload), // late-bound Meta wrapper
+  workspaceBroadcast,
   reviewInterval: process.env.MULTICC_MEMORY_REVIEW_INTERVAL,
   // Aux transport failures (distill/review) join the centralized API error
   // taxonomy instead of only a console warn. Late-bound is unnecessary: the
@@ -1378,33 +1379,33 @@ const {
   trackPendingDistill: _trackPendingMemoryDistill,
 } = memoryRuntime;
 const taskBoardRuntime = createTaskBoardRuntime({
-  ...require('./src/native/binding').taskLifecycleHost.createTaskLifecycleHost({ records: persistedSessions, getBoard: () => taskBoardRuntime.getBoard(), getShell: () => taskShellHost, getHistory: id => loadChatHistory(id), getState: id => chatSessions.get(id), getRunState: id => sessionWorkHost.getRunState(id), isSessionBusy: sid => dispatchTargetBusy(sid), dropHistoryMessages: (id, ids, options) => chatHistoryRuntime.dropMessages(id, ids, options), canDeleteHistory: id => chatHistoryRuntime.deletionVerdict(id), deleteHistory: id => chatHistoryRuntime.removeSession(id), destroySession: destroySessionCascade, directories, persist: () => savePersistedSessionsBestEffort('task-delete'), mutate: (source, fn) => sessionPersistence.mutate(source, fn),
-    // Late-bound: taskStates is composed below; deletion only runs at runtime.
-    resetTaskState: id => taskStates.resetTaskState(id), workspaceBroadcast, chatBroadcast, getHibernation: () => sessionHibernationRuntime }),
+  ...require('./src/native/binding').taskLifecycleHost.createTaskLifecycleHost({
+    records: persistedSessions, getBoard: () => taskBoardRuntime.getBoard(), getShell: () => taskShellHost,
+    getHistory: loadChatHistory, getState: id => chatSessions.get(id), getRunState: id => sessionWorkHost.getRunState(id),
+    isSessionBusy: dispatchTargetBusy, dropHistoryMessages, canDeleteHistory, deleteHistory,
+    destroySession: destroySessionCascade, directories, mutate: (source, fn) => sessionPersistence.mutate(source, fn),
+    ...getNative().hostTaskDeletionPorts({ save: savePersistedSessionsBestEffort, getTaskStates: () => taskStates }),
+    workspaceBroadcast, chatBroadcast, getHibernation: () => sessionHibernationRuntime,
+  }),
   file: MULTICC_PATHS.taskBoardFile,
-  getPinnedTaskIds: () => readStoredPinIds(MULTICC_PATHS.airPinsFile),
-  listShellTasks: () => taskShellHost.listTasks(),
-  getTaskRetentionStart: () => taskShellHost.retentionStart(),
-  getTaskRetentionActivity: id => taskShellHost.retentionActivity(id),
-  isSessionBusy: sid => dispatchTargetBusy(sid),
+  ...getNative().hostTaskBoardPorts({
+    readStoredPinIds, pinsFile: MULTICC_PATHS.airPinsFile, getShell: () => taskShellHost,
+    getWork: () => sessionWorkHost, sessionLifecycle: sessionLifecycleRuntime,
+  }),
+  isSessionBusy: dispatchTargetBusy,
   auxQueue, records: persistedSessions, createSessionRecord, releaseTaskBoundSession: sessionLifecycleRuntime.releaseTaskBoundSession,
-  loadHistory: sessionId => viewChatHistory(sessionId),
+  loadHistory: viewChatHistory,
   dispatchToSession,
   sendSessionMessage: (...args) => taskContextHost.deliverSessionMessage(...args),
-  workspaceBroadcast: (dirId, payload) => workspaceBroadcast(dirId, payload),
+  workspaceBroadcast,
   atomicWriteJson,
   isSystemInjected: msg => isSystemInjectedMsg(msg),
-  resolveSessionQueue: (...args) => sessionWorkHost.resolveTask(...args),
   getCommanderMigrationStatus: dirId => commanderMigrationState.statusFor(dirId),
   getSessionRunState, isTaskShellSession: id => taskShellHost.owns(id), taskShellTaskAccess: task => taskShellHost.taskAccess(task), taskShellTaskEntry: id => taskShellHost.taskEntry(id),
   taskShortCode,
   // M3 per-task worktree service ports (taskWorktree on the runtime).
   directories, gitWorktreeAdd, gitWorktreeRemove, gitRelocateWorktree,
   gitMergeBack: workspaceGitMerge, existsSync: fs.existsSync,
-  // Air 任务「移动」：会话工作区搬迁走 session-lifecycle 的同一实现（含 carry）；
-  // taskShellHost 在本 runtime 之后组合，惰性解析绕过 TDZ。
-  relocateSessionWorkspace: (id, dirId, opts) => sessionLifecycleRuntime.relocateSessionWorkspace(id, dirId, opts),
-  relocateShellTask: (taskId, dirId, opts) => taskShellHost.relocateTask(taskId, dirId, opts),
   logger: console,
 });
 const taskSearchRuntime = createTaskSearchRoutes({ getBoard: () => taskBoardRuntime.getBoard(), messages: messageSearchRuntime, logger }); messageSearchRuntime().start();

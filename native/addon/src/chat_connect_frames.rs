@@ -288,19 +288,13 @@ pub fn task_frames_api(env: Env, code_registry: Unknown<'_>) -> Result<sys::napi
         crate::aux_verdict_health::freshness(s.get(c"provider")?, false)
     })?;
     let fanout = method(&env, owner, "fanOutAuxVerdictStaleness", 1, 1, |s, a| {
-        let ports = a[0];
-        let sessions = ports.get(c"sessions")?;
-        let state = ports.get(c"getTaskState")?;
-        let chat = ports.get(c"chatBroadcast")?;
-        let workspace = ports.get(c"workspaceBroadcast")?;
-        let count = crate::aux_verdict_health::fan_out(
-            s.get(c"provider")?,
-            sessions,
-            state,
-            chat,
-            workspace,
-        )?;
-        s.from_value(&JsValue::Number(count))
+        fan_out_aux_health(s, a[0])
+    })?;
+    let notifier = method(&env, owner, "createAuxVerdictNotifier", 1, 1, |s, a| {
+        let state = fields(s, &[("owner", s), ("ports", a[0])])?;
+        crate::host_api::function(state, "onHealthChange", 0, 0, |s, _| {
+            fan_out_aux_health(s.get(c"owner")?, s.get(c"ports")?)
+        })
     })?;
     let seed = method(&env, owner, "taskStateSeed", 1, 1, |s, a| {
         task_frame(a[0], true, s.get(c"shortCodes")?, s)
@@ -314,9 +308,25 @@ pub fn task_frames_api(env: Env, code_registry: Unknown<'_>) -> Result<sys::napi
             ("installAuxHealthProvider", install),
             ("auxVerdictStaleness", freshness),
             ("fanOutAuxVerdictStaleness", fanout),
+            ("createAuxVerdictNotifier", notifier),
             ("taskStateSeed", seed),
             ("taskStatePayload", payload),
         ],
     )?
     .raw())
+}
+
+fn fan_out_aux_health<'a>(owner: LiveValue<'a>, ports: LiveValue<'a>) -> Result<LiveValue<'a>> {
+    let sessions = ports.get(c"sessions")?;
+    let state = ports.get(c"getTaskState")?;
+    let chat = ports.get(c"chatBroadcast")?;
+    let workspace = ports.get(c"workspaceBroadcast")?;
+    let count = crate::aux_verdict_health::fan_out(
+        owner.get(c"provider")?,
+        sessions,
+        state,
+        chat,
+        workspace,
+    )?;
+    owner.from_value(&JsValue::Number(count))
 }

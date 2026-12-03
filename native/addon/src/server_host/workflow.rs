@@ -234,6 +234,15 @@ pub fn host_chat_history_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi
                     call(runtime, c"clearIncrementalSave", a)
                 }
             }),
+            ("dropHistoryMessages", 3, 3, |p, a| {
+                call(p.get(c"runtime")?.call_plain(&[])?, c"dropMessages", a)
+            }),
+            ("canDeleteHistory", 1, 1, |p, a| {
+                call(p.get(c"runtime")?.call_plain(&[])?, c"deletionVerdict", a)
+            }),
+            ("deleteHistory", 1, 1, |p, a| {
+                call(p.get(c"runtime")?.call_plain(&[])?, c"removeSession", a)
+            }),
             ("chatLastActivity", 2, 2, |p, a| {
                 call(p.get(c"runtime")?.call_plain(&[])?, c"lastActivity", a)
             }),
@@ -258,6 +267,55 @@ pub fn host_chat_history_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi
         ],
     )?
     .raw())
+}
+
+#[napi]
+pub fn host_task_deletion_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(methods(
+        L::new(&env, ports),
+        &[
+            ("persist", 0, |p, _| {
+                p.get(c"save")?.call_plain(&[text(p, "task-delete")?])
+            }),
+            ("resetTaskState", 1, |p, a| {
+                call(p.get(c"getTaskStates")?.call_plain(&[])?, c"resetTaskState", a)
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_task_board_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let readers = methods(
+        p,
+        &[
+            ("getPinnedTaskIds", 0, |p, _| {
+                p.get(c"readStoredPinIds")?.call_plain(&[p.get(c"pinsFile")?])
+            }),
+            ("listShellTasks", 0, |p, _| {
+                call(p.get(c"getShell")?.call_plain(&[])?, c"listTasks", &[])
+            }),
+            ("getTaskRetentionStart", 0, |p, _| {
+                call(p.get(c"getShell")?.call_plain(&[])?, c"retentionStart", &[])
+            }),
+            ("getTaskRetentionActivity", 1, |p, a| {
+                call(p.get(c"getShell")?.call_plain(&[])?, c"retentionActivity", a)
+            }),
+            ("relocateSessionWorkspace", 3, |p, a| {
+                call(p.get(c"sessionLifecycle")?, c"relocateSessionWorkspace", a)
+            }),
+            ("relocateShellTask", 3, |p, a| {
+                call(p.get(c"getShell")?.call_plain(&[])?, c"relocateTask", a)
+            }),
+        ],
+    )?;
+    let resolve = variadic_method(&env, p, "resolveSessionQueue", 0, |p, a| {
+        call(p.get(c"getWork")?.call_plain(&[])?, c"resolveTask", a)
+    })?;
+    readers.set(c"resolveSessionQueue", resolve)?;
+    Ok(readers.raw())
 }
 
 #[napi]

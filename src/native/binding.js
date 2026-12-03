@@ -53,6 +53,7 @@ function getTaskFrames() { return taskFrames ??= getNative().taskFramesApi(modul
 const installAuxHealthProvider = fn => getTaskFrames().installAuxHealthProvider(fn);
 const auxVerdictStaleness = () => getTaskFrames().auxVerdictStaleness();
 const fanOutAuxVerdictStaleness = ports => getTaskFrames().fanOutAuxVerdictStaleness(ports);
+const createAuxVerdictNotifier = ports => getTaskFrames().createAuxVerdictNotifier(ports);
 const taskStateSeed = task => getTaskFrames().taskStateSeed(task);
 const taskStatePayload = task => getTaskFrames().taskStatePayload(task);
 
@@ -461,7 +462,7 @@ function orchestrationJsonPorts(factory, ports) {
 
 module.exports = { getTurnProgress, getWriterGroup, getVendorLogin, getMonitorControl, getProcessCloser, getAutoProviderPricing, getAutoProviderPolicy, getRetryPolicy, getSessionNotices, getNetworkPolicy, getSessionDto, getApiContract, getPublicSafety, getTranscriptPruning, planClaudeExpiredRefresh, invokeNativeCommand, commandEnvelope, orchestrationJsonPorts, getTurnEventReplay, createCandidateStore, syncWorktreeOnWake, prepareCliSwitchRoute, synchronizeCodexProfileRoute,
   getTurnState, quickCommitMessage, createFsDirectoryRepository, createNativeProviderStore, getHostPrompts, getTaskRelations, openCodeModelLimits, getMonitorAdmission, getNativeOpenCodeCatalog, voiceSpeech, getTaskStoreMigrationProgress, getEventPolicy, getQuotaBarView, providerLimitSnapshot, connectProviderLimitSync, getPushNotificationCopy, getTurnLedgerContract, rerankSearchHits, searchTokenizer, addonPath, gatewayPath, getNative, getSessionDeliveryApi, SESSION_DELIVERY_SYSTEM_PREFIX, assignHostProperty, pendingDesiredSession, findProviderReferences, record, status, runNative, nativeCode, deliveryClassForItem,
-  installAuxHealthProvider, auxVerdictStaleness, fanOutAuxVerdictStaleness, taskStateSeed, taskStatePayload,
+  installAuxHealthProvider, auxVerdictStaleness, fanOutAuxVerdictStaleness, createAuxVerdictNotifier, taskStateSeed, taskStatePayload,
   artifactReference, getContextSelection, decodeRecoveryEvents, providerInvocation, createAutoProviderHandoff,
   createClaudeAdapter, codexAdapter, codexAppAdapter, codexBackground, codexProviderHome,
   claudeSettingsOverride, opencodeProcessError, processSpawnArgs, resolveCliRelayTarget, applyCliRelaySpawn, isZcodeSessionId, repairZcodeSessionState,

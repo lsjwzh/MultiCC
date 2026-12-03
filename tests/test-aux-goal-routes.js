@@ -103,8 +103,8 @@ function createHarness(overrides = {}) {
   return { app, runtime, deps, files, writes, chat, broadcasts, persistedSessions };
 }
 
-test('mounts the complete Aux and Goal REST surface', () => {
-  const { app } = createHarness();
+test('mounts the complete Aux and Goal REST surface with a live health reader', () => {
+  const { app, runtime } = createHarness();
   assert.deepEqual([...app.routes.keys()].sort(), [
     'GET /api/aux/config',
     'GET /api/aux/health',
@@ -117,6 +117,12 @@ test('mounts the complete Aux and Goal REST surface', () => {
     'POST /api/goal/precheck',
     'POST /api/settings/goal',
   ]);
+  const { getAuxHealth, auxQueue } = runtime;
+  const initial = getAuxHealth();
+  assert.deepEqual(initial, auxQueue.getStatus().health);
+  auxQueue.health.consecutiveFails = 3;
+  assert.equal(getAuxHealth().consecutiveFails, 3);
+  assert.notEqual(initial.consecutiveFails, 3);
 });
 
 test('employee distillation redacts before transport, Aux history, broadcasts and its caller', async () => {
