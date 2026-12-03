@@ -625,6 +625,19 @@ impl<'a> Runtime<'a> {
     /// counted at its larger UTF-8 width (CJK 3 bytes vs 2 UTF-16 units), so the
     /// budget can only over-count, never under-count.
     fn message_display_bytes(&self, message: L<'a>) -> Result<u64> {
+        // Persisted rows carry their serialized size from the byte ledger
+        // (`chat_history_index_db`). Reading it avoids a full `JSON.stringify`
+        // of every message on every display read, which was the measured CPU
+        // hotspot on tool-heavy sessions. In-memory/interim rows still fall
+        // back to stringify so the budget stays exact.
+        let hidden = message.get(c"__multiccHistoryBytes")?;
+        if hidden.kind()? == sys::ValueType::napi_number {
+            if let Some(bytes) = hidden.number_value()? {
+                if bytes.is_finite() && bytes >= 0.0 {
+                    return Ok(bytes as u64);
+                }
+            }
+        }
         let serialized = self.stringify(message)?;
         let text = serialized.coerce_string()?;
         Ok(text.as_str_lossy().len() as u64)
