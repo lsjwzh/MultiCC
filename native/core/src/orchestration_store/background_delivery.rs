@@ -350,18 +350,20 @@ fn register(db: &Connection, wait: &Value, at: i64) -> Result<Value> {
     Ok(json!({"ok":true,"duplicate":false,"wait":wait}))
 }
 
-fn claim(db: &Connection, at: i64) -> Result<Value> {
+fn claim(db: &Connection, at: i64, recover: bool) -> Result<Value> {
     let mut polls = Vec::new();
+    let mut processed = 0;
     let candidates = ids(
         db,
         "SELECT id FROM orchestration_waits WHERE status='pending' AND next_at<=?1
         AND COALESCE(json_extract(data_json,'$.metadata.kind'),'')!='scheduled_message'
+        AND (NOT ?2 OR json_extract(data_json,'$.mode') IN ('callback','delay'))
         AND (json_extract(data_json,'$.metadata.pollLeasedUntil') IS NULL OR
              json_extract(data_json,'$.metadata.pollLeasedUntil')<=?1)
         AND (json_extract(data_json,'$.metadata.delayLeasedUntil') IS NULL OR
              json_extract(data_json,'$.metadata.delayLeasedUntil')<=?1)
         ORDER BY next_at,id LIMIT 16",
-        [at],
+        params![at, recover],
     )?;
     for id in candidates {
         let mut wait = row(db, "waits", &id)?;
@@ -386,10 +388,11 @@ fn claim(db: &Connection, at: i64) -> Result<Value> {
                 write(db, "waits", &wait)?;
                 polls.push(wait);
             }
-            _ => {}
+            _ => continue,
         }
+        processed += 1;
     }
-    Ok(json!(polls))
+    Ok(json!({"polls":polls,"processed":processed}))
 }
 
 fn finish_poll(db: &Connection, input: &Value, at: i64) -> Result<Value> {
@@ -643,7 +646,7 @@ pub(super) fn command(store: &mut Store, action: &str, input: &Value) -> Result<
                 checked
             }
         }
-        "backgroundWaitClaim" => claim(&transaction, at)?,
+        "backgroundWaitClaim" => claim(&transaction, at, input["recover"] == true)?,
         "backgroundWaitFinish" => finish_poll(&transaction, input, at)?,
         "backgroundDetachedSettle" => detached_settle(&transaction, input, at)?,
         "backgroundDetachedResult" => detached_result(&transaction, input, at)?,

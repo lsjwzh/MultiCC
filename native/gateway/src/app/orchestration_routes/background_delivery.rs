@@ -8,7 +8,11 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use multicc_core::{auth_runtime, js, orchestration_store::wakeup, random_id};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::{io::AsyncReadExt, process::Command, task::JoinSet};
+use tokio::{
+    io::AsyncReadExt,
+    process::Command,
+    task::{JoinHandle, JoinSet},
+};
 
 use super::{valid_http_origin, Route, Scheduler};
 use crate::{
@@ -277,9 +281,10 @@ pub(super) async fn http(app: &App, route: Route, request: &Value) -> Result<Val
             registered["ok"] = json!(true);
             registered["dueAt"] = saved["wait"]["metadata"]["dueAt"].clone();
             let token = token.filter(|_| saved["duplicate"] != true);
-            registered["callbackUrl"] = json!(token
-                .as_ref()
-                .map(|token| callback_url(&origin, &registered["id"], token)));
+            registered["callbackUrl"] =
+                json!(token
+                    .as_ref()
+                    .map(|token| callback_url(&origin, &registered["id"], token)));
             registered["token"] = json!(token);
             Ok(answer(200, registered))
         }
@@ -448,7 +453,7 @@ async fn start_detached(app: &App, session: &str, request: &Value) -> Result<Val
     .map_err(|e| e.to_string())?;
     // The operation is already durable. Reconcile retries a recoverable spawn
     // failure, so the caller can safely use the operation ID or idempotency key.
-    let (mut current, state) = match observe(app, &op).await {
+    let (mut current, state) = match observe(app, &op, true).await {
         Ok(observed) => observed,
         Err(_) => {
             return Ok(answer(
@@ -473,7 +478,7 @@ async fn start_detached(app: &App, session: &str, request: &Value) -> Result<Val
     ))
 }
 
-async fn observe(app: &App, op: &Value) -> Result<(Value, Value), String> {
+async fn observe(app: &App, op: &Value, launch_pending: bool) -> Result<(Value, Value), String> {
     let job = process::Job::new(&app.data_root, text(&op["externalId"]))?;
     let mut state = job.read().await?;
     if op["status"]
@@ -483,6 +488,9 @@ async fn observe(app: &App, op: &Value) -> Result<(Value, Value), String> {
         return Ok((op.clone(), state));
     }
     if state["started"] != true && state["done"] != true {
+        if !launch_pending {
+            return Ok((op.clone(), state));
+        }
         state = job
             .launch(
                 &op["spec"],
@@ -584,7 +592,14 @@ pub(crate) fn handles_call(call: &Call) -> bool {
     )
 }
 
-pub(crate) async fn router(app: &App, turn: &Turn, call: Call) -> Result<Value, Error> {
+/// The owner supplies the callback origin from gateway listener or deployment
+/// configuration. It is independent of the Router capability endpoint.
+pub(crate) async fn router(
+    app: &App,
+    turn: &Turn,
+    call: Call,
+    callback_origin: &str,
+) -> Result<Value, Error> {
     let scheduler = &app.orchestration;
     match call {
         Call::Question(signal) | Call::SecretInput(signal) => question_delivery::record(
@@ -596,6 +611,14 @@ pub(crate) async fn router(app: &App, turn: &Turn, call: Call) -> Result<Value, 
         .await
         .map_err(|result| router_failure(&result, "turn_not_active")),
         Call::RegisterWait(registration) => {
+            let callback_origin = callback_origin.strip_suffix('/').unwrap_or(callback_origin);
+            if registration.callback && !valid_http_origin(callback_origin) {
+                return Err(Error::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "callback_url_unavailable",
+                    "gateway callback origin is invalid",
+                ));
+            }
             let spec = registration.registration(turn);
             let (wait, token) = make_wait(&turn.session_id, None, &spec).map_err(internal)?;
             let saved = command(scheduler, "backgroundWaitRegister", json!({"wait":wait}))
@@ -616,7 +639,7 @@ pub(crate) async fn router(app: &App, turn: &Turn, call: Call) -> Result<Value, 
                 }
                 (true, false) => {
                     let token = token.ok_or_else(|| internal(String::new()))?;
-                    output["callback_url"] = json!(callback_url(&loopback(app), &saved["wait"]["id"], &token));
+                    output["callback_url"] = json!(callback_url(callback_origin, &saved["wait"]["id"], &token));
                     output["callback_url_unavailable"] = json!(false);
                     "Give this capability URL only to the external producer. End the turn after any remaining work; MultiCC will resume this session when the callback arrives."
                 }
@@ -737,7 +760,8 @@ async fn polls(app: &Arc<App>, client: &reqwest::Client) -> Result<(), String> {
     let due = command(&app.orchestration, "backgroundWaitClaim", json!({})).await?;
     app.orchestration.wake();
     let mut cases = JoinSet::new();
-    for wait in due.as_array().into_iter().flatten().cloned() {
+    let claims = due["polls"].as_array().ok_or("invalid poll claim batch")?;
+    for wait in claims.iter().cloned() {
         let app = Arc::clone(app);
         let client = client.clone();
         cases.spawn(async move {
@@ -772,7 +796,7 @@ async fn polls(app: &Arc<App>, client: &reqwest::Client) -> Result<(), String> {
     error.map_or(Ok(()), Err)
 }
 
-async fn detached(app: &App) -> Result<(), String> {
+async fn detached(app: &App, launch_pending: bool) -> Result<(), String> {
     let mut after = String::new();
     loop {
         let active = command(
@@ -786,25 +810,41 @@ async fn detached(app: &App) -> Result<(), String> {
         };
         for op in rows {
             after = text(&op["id"]).to_owned();
-            if observe(app, op).await.is_err() {
+            if observe(app, op, launch_pending).await.is_err() {
                 eprintln!("[multicc-gateway] detached reconciliation failed for operation {after}");
             }
         }
     }
 }
 
-/// Start after the sole scheduler has opened/migrated the database and restored
-/// leases. The worker uses the same owner handle and wakes its existing FIFO.
-pub(crate) fn start(app: &Arc<App>) -> Result<tokio::task::JoinHandle<()>, String> {
+/// Recover through the shared owner after startup has restored the task FIFO.
+/// Return the runtime worker to the daemon for shutdown and reaping.
+pub(crate) async fn start(app: &Arc<App>) -> Result<JoinHandle<()>, String> {
     let client = reqwest::Client::builder()
         .timeout(POLL_TIMEOUT)
         .build()
         .map_err(|e| e.to_string())?;
+    let at = clock();
+    loop {
+        let batch = app
+            .orchestration
+            .request("backgroundWaitClaim", json!({"recover":true,"at":at}))
+            .await?;
+        let processed = batch["processed"]
+            .as_u64()
+            .ok_or("invalid wait recovery batch")?;
+        if processed == 0 {
+            break;
+        }
+        app.orchestration.wake();
+    }
+    detached(app, false).await?;
+
     let app = Arc::downgrade(app);
     Ok(tokio::spawn(async move {
         loop {
             let Some(app) = app.upgrade() else { break };
-            let (waits, jobs) = tokio::join!(polls(&app, &client), detached(&app));
+            let (waits, jobs) = tokio::join!(polls(&app, &client), detached(&app, true));
             if waits.is_err() || jobs.is_err() {
                 eprintln!("[multicc-gateway] failed to reconcile durable background delivery");
             }
