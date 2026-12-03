@@ -855,9 +855,10 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // 反重力（agy）登录与分享入口精简及同步源词典既有 attachEditor 键（净增 39 组双语键），
     // 重跑 scripts/generate-i18n.js 实测 11082/724029。
     // 虚拟员工体系（路线 B）与技能、密钥和设备锁说明，叠加第 43 批合入后的双语词条，
+    // 以及已有任务关联/切换虚拟员工的 4 组双语键（airEmpAssignBtn/Note/Save/ViewProfile），
     // 以 scripts/generate-i18n.js 重跑实测值为准。
-    maxLines: 11270,
-    maxBytes: 733887,
+    maxLines: 11278,
+    maxBytes: 734451,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });

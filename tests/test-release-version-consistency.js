@@ -837,8 +837,11 @@ test('core runner covers every selected path and expands declared variants', () 
   // fake SDK handles and temp dirs only, join existing architecture/task-shells
   // commands. The three employee suites bring the combined total to 521 entries,
   // 439 deterministic entries, and 492 commands.
-  assert.equal(core.length, 521, 'the reviewed core set changed; re-audit the release tier');
-  assert.equal(plan.entries.length, 521);
+  // 2026-12-03 chat history SQLite offset-index byte accounting
+  // (tests/test-chat-history-index-bytes.js): temp SQLite files only, joins the
+  // existing architecture command. 522 entries, 440 deterministic, 493 commands.
+  assert.equal(core.length, 522, 'the reviewed core set changed; re-audit the release tier');
+  assert.equal(plan.entries.length, 522);
   // The employee picker, chat memory and route contract are hermetic core regressions.
   for (const path of ['tests/test-employees-route-b.js', 'tests/test-air-employee-picker.js', 'tests/test-chat-employee-memory.js']) {
     assert.ok(core.some(entry => entry.path === path && entry.lane === 'deterministic'), `${path} must stay core`);
@@ -847,7 +850,7 @@ test('core runner covers every selected path and expands declared variants', () 
     [...new Set(plan.entries.map(entry => entry.lane))].sort(),
     [...RELEASE_CORE_LANES].sort(),
   );
-  assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 439);
+  assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 440);
   assert.equal(core.filter(entry => entry.lane === 'isolated').length, 50);
   assert.equal(core.filter(entry => entry.lane === 'flutter').length, 32,
     'the reviewed non-UI Flutter core set changed; re-audit it before release');
@@ -857,7 +860,7 @@ test('core runner covers every selected path and expands declared variants', () 
   )).sort();
   const plannedPaths = plan.commands.flatMap(command => command.paths).sort();
   assert.deepEqual(plannedPaths, expectedPaths, 'the runner must neither skip nor add manifest paths');
-  assert.equal(plan.commands.length, 492,
+  assert.equal(plan.commands.length, 493,
     '489 Node entries, two extra variant executions, and one batched Flutter command are expected');
 
   const presentationSuites = new Map([

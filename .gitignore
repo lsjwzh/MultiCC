@@ -10,6 +10,7 @@ node_modules
 
 # Local runtime state
 sessions.json
+sessions.json.lock
 # Folder-based session/shared memory store (per-session + shared .md, kept local)
 memories/
 # 主仓根目录的跨任务共享数据目录（按「共享文件放主仓根目录」的约定写进来的测量/
@@ -34,6 +35,9 @@ task-shells.sqlite-shm
 search-index.sqlite
 search-index.sqlite-wal
 search-index.sqlite-shm
+employees.sqlite
+employees.sqlite-wal
+employees.sqlite-shm
 task-run-transcripts/
 task_board.json
 task_board.planning-v2.json

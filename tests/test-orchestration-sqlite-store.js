@@ -1292,9 +1292,12 @@ test('storage uses the Rust driver; the npm addon remains a development oracle',
   assert.equal(quotaExports.createProviderLimitCache, quotaExports.createNativeProviderLimitCache);
   assert.equal(quotaExports.STALE_MS_DEFAULT, 10 * 60 * 1000);
   assert.equal(quotaExports.DATABASE_SCHEMA_VERSION, 1);
-  assert.match(quotaHost, /Owner: getNative\(\)\.RustProviderLimitStore/);
-  assert.match(quotaHost, /handle\.requestAsync\s*\(\s*op\s*,\s*input\s*\)/);
-  for (const source of [quotaHost]) {
+  // The Rust owner handle and its async request path live in the native
+  // provider-limit host; binding.js only hands the addon over.
+  const quotaNative = fs.readFileSync(path.join(root, 'native/addon/src/provider_cache_host.rs'), 'utf8');
+  assert.match(quotaNative, /host\.get\(c"addon"\)\?\.get\(c"RustProviderLimitStore"\)/);
+  assert.match(quotaNative, /call\(\s*p\.get\(c"handle"\)\?,\s*c"requestAsync",\s*&\[p\.get\(c"operation"\)\?, p\.get\(c"input"\)\?\]/);
+  for (const source of [quotaHost, quotaNative]) {
     assert.doesNotMatch(source, /(?:node:sqlite|better-sqlite3|sqlite\/driver)/,
       'quota host must not use a Node SQLite driver');
   }

@@ -216,7 +216,10 @@ test('new project registration and first-session fallback seed shared memory', t
   const { shared } = f.service.ensureDirs({ id: 'session', dirId: 'late-project', cli: 'claude' });
   assert.equal(fs.readFileSync(path.join(shared, 'MEMORY.md'), 'utf8'), DOCS_REGISTRY_RULE + '\n' + ENTRY_DELIMITER + SECRET_VAULT_RULE + '\n' + ENTRY_DELIMITER + SHARED_FILES_RULE + '\n');
   const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
-  assert.match(source, /seedCommander: getNative\(\)\.hostSeedCommander\(\{/);
+  // The seed callback is Rust-owned; the host wires the same memory and seed ports.
+  assert.match(source, /seedCommander: getNative\(\)\.hostSeedCommander\(\{ getFolderMemory: \(\) => folderMemory, seed: seedCommanderSession \}\)/);
+  const callbacks = fs.readFileSync(path.join(__dirname, '../native/addon/src/server_host/callbacks.rs'), 'utf8');
+  assert.match(callbacks, /"seedCommander", 1, 1[\s\S]{0,200}c"getFolderMemory"\)\?\.call_plain\(&\[\]\)\?;\s*call\(memory, c"ensureShared", &\[a\[0\]\.get\(c"id"\)\?\]\)\?;\s*p\.get\(c"seed"\)\?\.call_plain\(a\)/);
 });
 
 test('a large shared store still injects the rule once within the existing budget', t => {

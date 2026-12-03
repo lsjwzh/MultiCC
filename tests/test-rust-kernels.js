@@ -640,6 +640,7 @@ test('构建脚本支持 --profile dev 与 MULTICC_RUST_PROFILE=dev，且与 rel
   assert.equal(parseArgs([]).profile, 'release');
   assert.equal(parseArgs(['--profile', 'dev']).profile, 'dev');
   assert.equal(parseArgs([], { MULTICC_RUST_PROFILE: 'dev' }).profile, 'dev');
+  assert.equal(parseArgs(['--dev'], {}).profile, 'dev');
   assert.throws(() => parseArgs(['--profile', 'fast']), /不支持的 Rust 构建配置/);
 
   const fixture = rustBuildFixture(t, { members: ['core', 'addon'] });

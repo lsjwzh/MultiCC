@@ -76,6 +76,7 @@ impl TaskStore {
                 || task["id"] != task_id
                 || task["sessionId"] != session_id
                 || !matches_target(&task, &entry)
+                || task["employeeRoleBinding"] != entry["employeeRoleBinding"]
                 || role["version"] != entry["roleVersion"]
                 || snapshot.is_null()
                 || snapshot["version"] != role["version"]
@@ -344,5 +345,96 @@ mod tests {
             store.get("task-employee:change", &token).unwrap()["state"],
             "pending"
         );
+    }
+
+    #[test]
+    fn changed_task_employee_snapshot_or_role_never_releases_the_fence() {
+        for key in ["assigneeSnapshot", "employeeRoleBinding"] {
+            for after_log_completion in [false, true] {
+                let (mut store, mut employees, mut host, token, input) = fixture(0);
+                if after_log_completion {
+                    let projection = store
+                        .employee_assignment_projection(
+                            "tsk_1",
+                            "task-1",
+                            &token,
+                            &host.session,
+                            &host.board,
+                        )
+                        .unwrap();
+                    host.session = projection["session"].clone();
+                    host.board = projection["board"].clone();
+                    store
+                        .complete_employee_assignment_under_fence("tsk_1", "task-1", &token)
+                        .unwrap();
+                    employees
+                        .finish_assignment_barrier("tsk_1", "task-1", &token)
+                        .unwrap();
+                }
+                let mut task = store.get("task", "tsk_1").unwrap();
+                task[key] = json!({"unexpected":true});
+                store.put("task", "tsk_1", &task).unwrap();
+                let direct = if after_log_completion {
+                    store.finish_workspace_assignment("tsk_1", "task-1", &token, 1002)
+                } else {
+                    store
+                        .complete_employee_assignment_under_fence("tsk_1", "task-1", &token)
+                        .map(|_| ())
+                };
+                assert!(direct
+                    .unwrap_err()
+                    .contains("employee_assignment_recovery_conflict"));
+                assert!(store
+                    .sync_employee_assignment(
+                        &mut employees,
+                        &mut host,
+                        "tsk_1",
+                        "task-1",
+                        &token,
+                        1002,
+                    )
+                    .unwrap_err()
+                    .contains("employee_assignment_recovery_conflict"));
+                assert_eq!(
+                    store.workspace_acquire(&input).unwrap_err(),
+                    "workspace_busy"
+                );
+                assert!(!store
+                    .get("task-employee:session-fence", "task-1")
+                    .unwrap()
+                    .is_null());
+            }
+        }
+    }
+
+    #[test]
+    fn completed_retry_detects_changed_task_role_or_snapshot() {
+        for key in ["assigneeSnapshot", "employeeRoleBinding"] {
+            let (mut store, mut employees, mut host, token, _) = fixture(0);
+            store
+                .sync_employee_assignment(
+                    &mut employees,
+                    &mut host,
+                    "tsk_1",
+                    "task-1",
+                    &token,
+                    1002,
+                )
+                .unwrap();
+            let mut task = store.get("task", "tsk_1").unwrap();
+            task[key] = json!({"unexpected":true});
+            store.put("task", "tsk_1", &task).unwrap();
+            assert!(store
+                .sync_employee_assignment(
+                    &mut employees,
+                    &mut host,
+                    "tsk_1",
+                    "task-1",
+                    &token,
+                    1003,
+                )
+                .unwrap_err()
+                .contains("employee_assignment_recovery_conflict"));
+        }
     }
 }

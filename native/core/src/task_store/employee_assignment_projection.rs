@@ -83,6 +83,7 @@ impl TaskStore {
             || task["employeeAssignmentVersion"] != entry["identityVersion"]
             || task["assigneeEmployeeId"] != entry["assigneeEmployeeId"]
             || task["assigneeSnapshot"] != entry["assigneeSnapshot"]
+            || task["employeeRoleBinding"] != entry["employeeRoleBinding"]
             || role["version"] != entry["roleVersion"]
             || snapshot.is_null()
             || snapshot["version"] != role["version"]

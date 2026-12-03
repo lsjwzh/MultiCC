@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! Blob sidecar storage and per-row size limits for JSONL transcripts.
 //!
 //! Large `tools` / `contextTrace` payloads are the dominant reason a chat
@@ -304,7 +305,7 @@ pub fn gc(root: &Path, now: SystemTime, ttl: Duration) -> GcReport {
         return report;
     }
     let mut referenced = std::collections::HashSet::new();
-    collect_references(root, &blobs, &mut referenced, &mut report);
+    collect_references(root, &blobs, &mut referenced);
     report.referenced = referenced.len();
     let mut stack = vec![blobs];
     while let Some(dir) = stack.pop() {
@@ -350,7 +351,6 @@ fn collect_references(
     root: &Path,
     blobs: &Path,
     referenced: &mut std::collections::HashSet<String>,
-    report: &mut GcReport,
 ) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -364,7 +364,7 @@ fn collect_references(
             continue;
         };
         if file_type.is_dir() {
-            collect_references(&path, blobs, referenced, report);
+            collect_references(&path, blobs, referenced);
             continue;
         }
         if !path.extension().is_some_and(|ext| ext == "json") {

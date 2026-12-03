@@ -172,3 +172,80 @@ test('Rust 后端路线 B 契约（独立 employees.sqlite、无 Node 路由新�
   assert.match(paths, /employeesDbFile/);
   assert.match(staticAssets, /"employees"/);
 });
+
+test('已有独立任务可关联、幂等重试、忙碌拒绝与解除虚拟员工', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'employee-assign-existing-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = `
+    const assert = require('node:assert/strict');
+    const path = require('node:path');
+    const { DatabaseSync } = require('node:sqlite');
+    const b = require('./src/native/binding');
+    b.employeeStore.taskDefaults('emp_missing', {});
+    const db = new DatabaseSync(path.join(process.env.MULTICC_DATA_DIR, 'employees.sqlite'));
+    db.prepare('INSERT INTO employees(id,name,avatar,role_prompt,created_at,updated_at) VALUES(?,?,?,?,?,?)')
+      .run('emp_1234567890123456', 'Multicc主程序员', '👨‍💻', '负责主线开发', 1, 1);
+    db.prepare('INSERT INTO employees(id,name,avatar,role_prompt,created_at,updated_at,archived_at) VALUES(?,?,?,?,?,?,?)')
+      .run('emp_archived12345678', '归档员工', '📦', '旧SOP', 1, 1, 2);
+    db.close();
+    const cleanup = [];
+    const indexed = [];
+    const synced = [];
+    const f = require('./tests/helpers/task-shell').fixture({ after: fn => cleanup.push(fn) }, {
+      getDirectory: id => ({ id }),
+      unifiedAdmission: true,
+      indexTask: task => { indexed.push({ ...task }); return { ok: true }; },
+      syncSessionEmployee: (sid, empId, snap, ver) => {
+        synced.push({ sid, empId, snap, ver });
+        const rec = f.records.get(sid);
+        if (rec) Object.assign(rec, { assigneeEmployeeId: empId, assigneeSnapshot: snap, employeeAssignmentVersion: ver });
+      },
+    });
+    (async () => {
+      const created = await f.runtime.createStandalone({ dirId: 'd1', title: '已有程序员会话', clientMsgId: 'existing-1' });
+      const rec = f.records.get(created.sessionId);
+      rec.rolePrompt = '负责主线开发';
+
+      // 1. 关联已有任务到虚拟员工（并去重相同的原有角色）
+      const assigned = await f.runtime.assignEmployee(created.taskId, { assigneeEmployeeId: 'emp_1234567890123456' });
+      assert.equal(assigned.ok, true);
+      assert.equal(assigned.unchanged, false);
+      assert.equal(assigned.assigneeEmployeeId, 'emp_1234567890123456');
+      assert.equal(assigned.assigneeSnapshot.name, 'Multicc主程序员');
+      assert.equal(assigned.employeeAssignmentVersion, 1);
+      assert.equal(assigned.roleBindings.bindings.length, 1);
+      assert.equal(assigned.roleBindings.bindings[0].locked, true);
+      assert.equal(f.records.get(created.sessionId).assigneeEmployeeId, 'emp_1234567890123456');
+      assert.equal(indexed.at(-1).assigneeEmployeeId, 'emp_1234567890123456');
+      assert.equal(synced.at(-1).ver, 1);
+
+      const detail = await f.runtime.taskEntry(created.taskId, { includeMessages: false });
+      assert.equal(detail.task.assigneeEmployeeId, 'emp_1234567890123456');
+
+      // 2. 相同员工重复关联为幂等 no-op
+      const again = await f.runtime.assignEmployee(created.taskId, { assigneeEmployeeId: 'emp_1234567890123456' });
+      assert.equal(again.unchanged, true);
+      assert.equal(again.employeeAssignmentVersion, 1);
+
+      // 3. 运行中拒绝切换
+      f.statuses.set(created.sessionId, { busy: true, turnId: 'turn-live' });
+      await assert.rejects(f.runtime.assignEmployee(created.taskId, { assigneeEmployeeId: null }), { code: 'task_busy' });
+      f.statuses.set(created.sessionId, { busy: false, turnId: null });
+
+      // 4. 已归档员工拒绝关联
+      await assert.rejects(f.runtime.assignEmployee(created.taskId, { assigneeEmployeeId: 'emp_archived12345678' }), { code: 'invalid_employee_input' });
+
+      // 5. 解除关联同步清理 TaskStore、SessionRecord 与 TaskBoard
+      const cleared = await f.runtime.assignEmployee(created.taskId, { assigneeEmployeeId: null });
+      assert.equal(cleared.ok, true);
+      assert.equal(cleared.assigneeEmployeeId, null);
+      assert.equal(cleared.employeeAssignmentVersion, 2);
+      assert.equal(cleared.roleBindings.bindings.length, 0);
+      assert.equal(f.records.get(created.sessionId).assigneeEmployeeId, null);
+      assert.equal(indexed.at(-1).assigneeEmployeeId, null);
+    })().catch(e => { console.error(e); process.exitCode = 1; }).finally(() => cleanup.forEach(fn => fn()));`;
+  const child = spawnSync(process.execPath, ['-e', script], {
+    cwd: ROOT, env: { ...process.env, MULTICC_DATA_DIR: dir }, encoding: 'utf8', timeout: 30000,
+  });
+  assert.equal(child.status, 0, child.stderr);
+});

@@ -427,6 +427,7 @@ fn manifest_path(root: &Path, session: &str) -> PathBuf {
         .join("manifest.json")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_manifest(
     root: &Path,
     session: &str,

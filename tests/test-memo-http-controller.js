@@ -349,7 +349,10 @@ test('production server mounts only the injected memo module', () => {
   assert.doesNotMatch(source, /const MEMO_(?:FILENAME|MAX_BYTES)/);
   assert.match(source, /getChatTurnEngine: \(\) => chatTurnEngine/);
   assert.match(source, /memoRoot: MEMORY_STORE_ROOT/);
-  assert.match(source, /hostMigrateLegacyMemos\(\{ memo: memoModule, console \}\)/);
+  // The native host starts legacy migration and observes its completion promise.
+  assert.match(source, /getNative\(\)\.hostMigrateLegacyMemos\(\{ memo: memoModule, console \}\)/);
+  const workflow = fs.readFileSync(path.join(__dirname, '../native/addon/src/server_host/workflow.rs'), 'utf8');
+  assert.match(workflow, /call\(p\.get\(c"memo"\)\?, c"migrateLegacy", &\[\]\)\?\.get\(c"done"\)/);
   assert.doesNotMatch(entry, /require\(['"]express['"]\)|server\.js/);
   const f = fixture();
   const saved = f.controller.write({ directoryId: 'dir-1', text: 'memo' });

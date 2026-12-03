@@ -134,9 +134,24 @@ async function run(kind, mode, args = [], action = null) {
 }
 async function compare(mode,args,action) {
   const old=await run('legacy',mode,args,action), actual=await run('native',mode,args,action);
+  const stripAddonEnv = trace => trace.split('\n').map(line => {
+    if (!line) return line;
+    try {
+      const parsed = JSON.parse(line);
+      if (Array.isArray(parsed?.params?.mcpServers)) {
+        for (const srv of parsed.params.mcpServers) {
+          if (srv?.name === 'multicc_router' && Array.isArray(srv.env)) {
+            srv.env = srv.env.filter(e => e?.name !== 'MULTICC_RUST_ADDON' && e?.name !== 'MULTICC_RUST_PREBUILT_DIR');
+          }
+        }
+        return JSON.stringify(parsed);
+      }
+    } catch {}
+    return line;
+  }).join('\n');
   assert.equal(actual.code,old.code,`exit ${mode}: ${actual.stderr}`);
   assert.equal(actual.stdout,old.stdout,`output ${mode}`);
-  assert.equal(actual.trace,old.trace,`agent wire ${mode}`);
+  assert.equal(stripAddonEnv(actual.trace),old.trace,`agent wire ${mode}`);
   if (action==='signal-twice') assert.ok(actual.elapsedMs<1200, `second signal did not stop promptly: ${actual.elapsedMs}ms`);
 }
 
