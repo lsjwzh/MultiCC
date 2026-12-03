@@ -361,7 +361,11 @@ pub fn host_task_deletion_ports(env: Env, ports: Unknown<'_>) -> Result<sys::nap
                 p.get(c"save")?.call_plain(&[text(p, "task-delete")?])
             }),
             ("resetTaskState", 1, |p, a| {
-                call(p.get(c"getTaskStates")?.call_plain(&[])?, c"resetTaskState", a)
+                call(
+                    p.get(c"getTaskStates")?.call_plain(&[])?,
+                    c"resetTaskState",
+                    a,
+                )
             }),
         ],
     )?
@@ -375,7 +379,8 @@ pub fn host_task_board_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_v
         p,
         &[
             ("getPinnedTaskIds", 0, |p, _| {
-                p.get(c"readStoredPinIds")?.call_plain(&[p.get(c"pinsFile")?])
+                p.get(c"readStoredPinIds")?
+                    .call_plain(&[p.get(c"pinsFile")?])
             }),
             ("listShellTasks", 0, |p, _| {
                 call(p.get(c"getShell")?.call_plain(&[])?, c"listTasks", &[])
@@ -384,7 +389,11 @@ pub fn host_task_board_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_v
                 call(p.get(c"getShell")?.call_plain(&[])?, c"retentionStart", &[])
             }),
             ("getTaskRetentionActivity", 1, |p, a| {
-                call(p.get(c"getShell")?.call_plain(&[])?, c"retentionActivity", a)
+                call(
+                    p.get(c"getShell")?.call_plain(&[])?,
+                    c"retentionActivity",
+                    a,
+                )
             }),
             ("relocateSessionWorkspace", 3, |p, a| {
                 call(p.get(c"sessionLifecycle")?, c"relocateSessionWorkspace", a)
@@ -951,6 +960,19 @@ pub fn host_default_task_runtime(env: Env, ports: Unknown<'_>) -> Result<sys::na
 }
 
 #[napi]
+pub fn host_cli_available(env: Env, availability: Unknown<'_>) -> Result<sys::napi_value> {
+    let availability = L::new(&env, availability);
+    Ok(function(availability, "isCliAvailable", 1, 1, |lookup, a| {
+        let summary = lookup.call_plain(&[])?;
+        flag(
+            lookup,
+            summary.get_key(a[0])?.optional(c"available")?.truthy()?,
+        )
+    })?
+    .raw())
+}
+
+#[napi]
 pub fn host_session_recovery_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     let api = fields(p, &[])?;
@@ -1196,11 +1218,27 @@ pub fn host_delivery_preparation(env: Env, ports: Unknown<'_>) -> Result<sys::na
             })
         })
     })?;
-    Ok(fields(
+    let api = fields(
         p,
         &[("isDeliveryLocked", locked), ("beforeDeliver", before)],
-    )?
-    .raw())
+    )?;
+    api.spread_from(methods(
+        p,
+        &[
+            ("noteBlockedDelivery", 1, |p, a| {
+                let admission = p.get(c"getAdmission")?.call_plain(&[])?;
+                if admission.nullish()? {
+                    undef(p)
+                } else {
+                    call(admission, c"noteBlockedDelivery", a)
+                }
+            }),
+            ("deliveryGroup", 1, |p, a| {
+                call(p.get(c"taskShell")?, c"workspaceGroup", a)
+            }),
+        ],
+    )?)?;
+    Ok(api.raw())
 }
 
 #[napi]

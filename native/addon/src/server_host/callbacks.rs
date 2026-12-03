@@ -291,6 +291,92 @@ pub fn host_unattended_delivery(env: Env, delivery: Unknown<'_>) -> Result<sys::
 }
 
 #[napi]
+pub fn host_held_turn_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(methods(
+        L::new(&env, ports),
+        &[
+            ("isRunActive", 1, |p, a| {
+                call(p.get(c"getWork")?.call_plain(&[])?, c"isRunActive", a)
+            }),
+            ("activeTurnId", 1, |p, a| {
+                let state = p.get(c"getChatState")?.call_plain(a)?;
+                or(
+                    state.optional(c"_activeTurn")?.optional(c"turnId")?,
+                    null(p)?,
+                )
+            }),
+            ("log", 1, |p, a| {
+                call(
+                    p.get(c"console")?,
+                    c"log",
+                    &[text(p, "[multicc/held-turn]")?, a[0]],
+                )
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_watchdog_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(methods(
+        L::new(&env, ports),
+        &[
+            ("listRecords", 0, |p, _| {
+                call(p.get(c"records")?, c"entries", &[])
+            }),
+            ("getStreamStatus", 1, |p, a| {
+                call(p.get(c"chatStream")?, c"status", a)
+            }),
+            ("getPreparation", 1, |p, a| {
+                call(p.get(c"preparation")?, c"snapshot", a)
+            }),
+            ("getSchedulerStatus", 1, |p, a| {
+                let runtime = p.get(c"getOrchestrationRuntime")?.call_plain(&[])?;
+                call(runtime.get(c"sessionScheduler")?, c"status", a)
+            }),
+            ("cancelTurn", 2, |p, a| {
+                call(p.get(c"getWork")?.call_plain(&[])?, c"cancelActiveTurn", a)
+            }),
+            ("settleRecoveredQuestion", 1, |p, a| {
+                call(
+                    p.get(c"getWork")?.call_plain(&[])?,
+                    c"settleRecoveredQuestion",
+                    a,
+                )
+            }),
+            ("assessLiveness", 1, |p, a| {
+                call(p.get(c"liveness")?, c"assess", a)
+            }),
+            ("getTurnStatus", 1, |p, a| {
+                call(p.get(c"heartbeat")?, c"status", a)
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_wait_runtime_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    Ok(methods(
+        L::new(&env, ports),
+        &[
+            ("hasExplicitWait", 1, |p, a| {
+                call(p.get(c"getRuntime")?.call_plain(&[])?, c"hasPending", a)
+            }),
+            ("log", 1, |p, a| {
+                call(
+                    p.get(c"console")?,
+                    c"log",
+                    &[text(p, "[multicc/wait]")?, a[0]],
+                )
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
 pub fn host_unattended_queue_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     let withdraw = function(p, "withdrawQueued", 2, 2, |p, a| {

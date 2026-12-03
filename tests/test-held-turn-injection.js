@@ -79,7 +79,13 @@ function harness({ liveFacts = live(), record = RECORD, active = true, persisted
   const registered = new Set();
   const held = { ...liveFacts };
   const state = { persisted, saved };
+  const work = { isRunActive: id => (id === ITEM.sessionId ? active : false) };
+  const { hostHeldTurnPorts } = require('../src/native/binding').getNative();
   const injection = createHeldTurnInjection({
+    ...hostHeldTurnPorts({
+      getWork: () => work, getChatState: () => ({ _activeTurn: { turnId: 'turn-9' } }),
+      console: { log() {} },
+    }),
     getRecord: id => (id === ITEM.sessionId ? record : null),
     chatStream: {
       heldTurn: id => (id === ITEM.sessionId ? held : null),
@@ -93,11 +99,8 @@ function harness({ liveFacts = live(), record = RECORD, active = true, persisted
         return { delivered: true, identity };
       },
     },
-    isRunActive: id => (id === ITEM.sessionId ? active : false),
     appendMessage: (id, message) => { if (state.saved) appended.push({ id, message }); return state.saved; },
-    activeTurnId: () => 'turn-9',
     hasPersistedDelivery: async () => state.persisted,
-    log: () => {},
   });
   return { injection, writes, appended, held, registered,
     setHeld: next => Object.assign(held, next),
