@@ -69,7 +69,7 @@ const { appPaths: { createPaths }, findProviderReferences, messageComposer, boot
   synchronizeCodexProfileRoute, installAuxHealthProvider, fanOutAuxVerdictStaleness, getNetworkPolicy, createSessionPersistence, getSessionNotices } = require('./src/native/binding');
 const { createCliAdapters } = require('./src/native/binding').cliAdapters;
 
-const { createSessionPolicy, createReportedModelRuntime, pollCodexSessionId } = require('./src/native/binding').sessionPolicy;
+const { createSessionPolicy, createHostReportedModelRuntime, pollCodexSessionId } = require('./src/native/binding').sessionPolicy;
 const { isResidentSession, displayNameOf, isAlias, bundledClaudeCodeBinary, nameOf: canonicalCli, watchEffortCatalog } = require('./src/native/binding').cliCapability;
 const { cliHandoffSummary, createCliSwitchRuntime } = require('./src/native/binding').cliSwitch;
 const { renderPrompt } = messageComposer;
@@ -105,7 +105,7 @@ const { createHostLifecycle } = nativeBinding.lifecycle;
 const { createLanDiscoveryRuntime } = nativeBinding.lifecycle;
 const gatewayChild = nativeBinding.gatewayChild; gatewayChild.watchGatewayLifeline(); // behind the Rust front door: exit when it is gone
 const { requestIdMiddleware, safeErrorHandler, asyncHandler } = require('./src/native/binding').httpErrors;
-const { createMemoModule } = nativeBinding.memoRuntime;
+const { createHostMemoModule } = nativeBinding.memoRuntime;
 const { createReleaseHistoryHost } = nativeBinding.releaseHistoryHost;
 const { createApkDistribution } = nativeBinding.apkDistribution;
 const { mountSystemHostRoute, mountProviderRelayHostRoute, mountHostReadHostRoute, mountScanHistoryHostRoute, mountTurnLedgerHostRoute, mountAgentResourcesHostRoute, mountTokenUsageHostRoute } = nativeBinding.hostReadRoutes;
@@ -277,18 +277,17 @@ const { dispatchTargetBusyReasons, dispatchTargetBusy } = getNative().createDisp
   stuckHint: sid => workspaceAdmission?.stuckHint(sid),
 });
 const observability = createObservability({ service: 'multicc' });
-const { logger, metrics } = observability; const messageSearchRuntime = () => getSharedSearchRuntime({ dataDir: MULTICC_PATHS.root, logger }); // 消息全文索引（src/search/runtime.js）：进程内单例、按数据目录记忆化，首个 message-search 请求或启动时那次 .start() 才真正建库开扫
+const { logger, metrics } = observability;
+const messageSearchRuntime = getNative().hostMessageSearchRuntime({ create: getSharedSearchRuntime, paths: MULTICC_PATHS, logger });
 const controlFailures = getNative().hostControlFailurePorts({ logger, metrics });
 const apiErrorPolicy = createApiErrorPolicyRuntime({ logger, metrics });
 const routerToolHost = createRouterToolHost({
   express, isLocalRequest, logger,
-  activeTurnForSession: id => chatSessions.get(id)?._activeTurn,
+  activeTurnForSession: getNative().hostRouterActiveTurn(chatSessions),
 });
 const turnProgressHeartbeat = new TurnProgressHeartbeat({
   owner: turnProgress.owner,
-  logWarn: (message, error) => logger.warn(message, {
-    error: error && error.message ? error.message : String(error),
-  }),
+  logWarn: getNative().hostHeartbeatWarning(logger),
   onHeartbeat: getNative().hostTurnHeartbeat({
     chatSessions, stop: (id, turn) => turnProgressHeartbeat.stop(id, turn), metrics, logger, chatBroadcast,
   }),
@@ -314,12 +313,7 @@ const agentResources = createAgentResourcesRuntime({
 });
 const agentCommanderPrompt = agentResources.agentCommanderPrompt;
 const agentCommanderPreset = agentResources.agentCommanderPreset;
-logger.info('provider_router_runtime', {
-  mode: providerRouterRuntime.mode,
-  portApiVersion: providerRouterRuntime.apiVersion,
-  routerApiVersion: providerRouterRuntime.routerApiVersion,
-  capabilities: providerRouterRuntime.routerCapabilities || {},
-});
+getNative().hostReportProviderRouter({ runtime: providerRouterRuntime, logger });
 installConsoleRedaction(console);
 secureRuntimeData(MULTICC_PATHS);
 const { airNotices } = require('./src/native/binding').airIndexPort;
@@ -557,22 +551,18 @@ const sessionPersistence = createSessionPersistence({
   onFailure: airNotices.sessionPersistenceOnFailure({ metrics, logger }),
 });
 
-function savePersistedSessionsBestEffort(source) {
-  return sessionPersistence.bestEffort(source);
-}
+const savePersistedSessionsBestEffort = sessionPersistence.bestEffort;
 
 // Runtime-reported model discovery is intentionally composed after the
 // persisted session map and its best-effort writer exist. The policy module is
 // pure with respect to host state; this adapter owns the two side effects that
 // update the active CLI snapshot and persist the discovered model.
-const reportedModelRuntime = createReportedModelRuntime({
-  fs,
-  homeDir: os.homedir,
+const reportedModelRuntime = createHostReportedModelRuntime({
   records: persistedSessions,
   effectiveSessionModel,
   rememberActiveCliState,
   saveBestEffort: savePersistedSessionsBestEffort,
-  log: message => console.log(message),
+  logger: console,
 });
 const noteReportedModel = reportedModelRuntime.note;
 const backfillReportedModels = reportedModelRuntime.backfillAsync;
@@ -631,11 +621,14 @@ const { cwdForSession, resolveCwd } = getNative().hostServerPaths({
   fs, path, homeDir: os.homedir, resolveSessionCwd,
   sessionOptions: { directories, dataRoot: MULTICC_PATHS.root, existsSync: fs.existsSync, homeDir: os.homedir, moduleDir: __dirname },
 });
+const { listByDir: listSessionsByDirectory, commitCrossFileWrite, saveDirectories } = getNative().hostDirectoryMutationPorts({
+  records: persistedSessions, owner: stateOwner, getDirectoryModule: () => directoryModule,
+});
 const directoryModule = createDirectoryModule({
   repository: { file: DIRECTORIES_FILE, map: directories, owner: stateOwner, uiLayoutFile: MULTICC_PATHS.uiLayoutFile },
   git: getNative().hostDirectoryGitPort({ baseBranch: gitBaseBranch, gitPush, run: gitRunQueued, ensureReady: ensureDirGitReady, unmarkReady }),
   sessions: {
-    listByDir: (dirId) => persistedSessions.listByDir(dirId),
+    listByDir: listSessionsByDirectory,
     seedCommander: getNative().hostSeedCommander({ getFolderMemory: () => folderMemory, seed: seedCommanderSession }),
     destroyCascade: destroySessionCascade,
   },
@@ -646,11 +639,8 @@ const directoryModule = createDirectoryModule({
   // files itself; boot replay finishes a torn delete rather than leaving the
   // two files inconsistent (dir deleted + its sessions still pointing at
   // nothing, or vice versa).
-  tx: {
-    commitCrossFileWrite: spec => stateOwner.commitCrossFileWrite(spec),
-  },
+  tx: { commitCrossFileWrite },
 });
-function saveDirectories() { directoryModule.repo.save(); }
 getNative().hostSaveSchemaMigration({ state: _state, saveDirectories, persistence: sessionPersistence, directories, records: persistedSessions, console });
 
 const workspaceStartupProgress = getNative().hostWorkspaceStartupProgress({ enabled: process.env.MULTICC_WORKSPACE_STARTUP_PROGRESS, console });
@@ -727,8 +717,8 @@ const tokenUsageRuntime = createTokenUsageRoutes({
   roleTokenTracker,
   persistedSessions,
   chatHistoryRepository,
-  readProviderWindows: () => providers.readDailyWindows(),
-  getProviderSummary: (cli, providerId) => providerRouterRuntime.getProviderSummary(cli, providerId),
+  readProviderWindows: providers.readDailyWindows,
+  getProviderSummary: providerRouterRuntime.getProviderSummary,
   getEffectiveSessionModel: effectiveSessionModel,
   broadcast: chatBroadcast,
   logger,
@@ -757,16 +747,20 @@ const livenessRuntime = getNative().hostLivenessRuntime({
   timelineCurrentStage: turnProgress.timeline.currentStage,
   stallSilentMs: process.env.MULTICC_STALL_SILENT_MS,
 });
+const terminalProxyRoutes = getNative().createProviderTerminalRoutes({
+  persistedSessions, persist: savePersistedSessionsBestEffort, encode: getNative().providerEncodeProxySession,
+});
 const providerAttemptRuntime = createProviderAttemptRuntime({ emit: chatBroadcast, audit: (id, event) => turnEventJournal.note(id, event),
   resolveProviderRevision: getNative().hostProviderRevisionResolver({ createRevision: createProviderRevision, router: providerRouterRuntime }),
-  resolveTerminalRoute: sessionId => terminalProxyRoutes.lookup(sessionId), quotaGuard });
-const terminalProxyRoutes = getNative().createProviderTerminalRoutes({ persistedSessions, persist: savePersistedSessionsBestEffort, encode: providerAttemptRuntime.encodeProxyRoute });
+  resolveTerminalRoute: terminalProxyRoutes.lookup, quotaGuard });
 const { recoverModelTimeout } = nativeBinding.providerStallWatch;
 const proxyEvents = getNative().hostProxyEventPorts({
   attemptRuntime: providerAttemptRuntime, recordUsageObserved, recoverModelTimeout,
   chatSessions, getChatStream: () => chatStream, limitRecorder, livenessRuntime,
 });
-const { createProxyBroadcasters } = require('./src/native/binding').proxyBroadcast;
+const proxyBroadcasters = nativeBinding.proxyBroadcast.createHostProxyBroadcasters({
+  broadcast: chatBroadcast, records: persistedSessions, limitRecorder, attemptRuntime: providerAttemptRuntime, journal: turnEventJournal, logger,
+});
 // 每条线路的「专用出口」：CPR 拨上游前按线路问出口（「Chrome 隔离出口启动器」插件里的身份），
 // Claude 与 Codex 两条协议代理共用同一个解析器；装着的 CPR 不认这个钩子时，绑了出口的线路
 // 在读令牌处失败，绝不悄悄从本机 IP 直连。
@@ -777,8 +771,7 @@ const claudeEgressResolver = claudeEgress.createClaudeEgressAgentResolver({ logg
 providerRouterRuntime.mountProtocolProxies(app, {
   protocols: ['claude'], authorizeProxyRequest: providerAttemptRuntime.authorizeProxyRequest, authorizeProxyRequestAsync: providerAttemptRuntime.authorizeProxyRequestAsync, claudeProxy: { readOfficialCredential: claudeEgress.guardCredentialReader(arg => claudeAccountCredentials.readOfficialCredential(arg), { supported: claudeEgressSupported }), recoverOfficialCredential: (arg, token) => claudeAccountCredentials.recoverOfficialCredential(arg, token), resolveUpstreamAgent: claudeEgressResolver.resolveUpstreamAgent },
   ...proxyEvents,
-  onRejected: event => logger.warn('provider_proxy_route_rejected', event),
-  ...createProxyBroadcasters(chatBroadcast, { resolveCli: name => (persistedSessions.get(name) || {}).cli, recordLimit: limitRecorder.recordSession, attemptRuntime: providerAttemptRuntime, audit: (id, event) => turnEventJournal.note(id, event) }),
+  ...proxyBroadcasters,
 });
 machines.mountProxy(app, express); app.use(express.json({ limit: '50mb' }));
 // Codex 协议代理端点：官方 relay 与 responses-compat（XFYun 流稳定化）。
@@ -791,26 +784,21 @@ const codexProxyMounts = providerRouterRuntime.mountProtocolProxies(app, {
   getPort: () => PORT, authorizeProxyRequest: providerAttemptRuntime.authorizeProxyRequest, authorizeProxyRequestAsync: providerAttemptRuntime.authorizeProxyRequestAsync, codexOfficialRelay: { resolveAccountAuthFile: id => officialAccounts.codexAuthFile(id) }, // per-account credentials
   onTransportRotate: getNative().hostProviderDispatcherRotation({ metrics, logger }),
   ...proxyEvents,
-  onRejected: event => logger.warn('provider_proxy_route_rejected', event),
-  ...createProxyBroadcasters(chatBroadcast, { resolveCli: name => (persistedSessions.get(name) || {}).cli, recordLimit: limitRecorder.recordSession, attemptRuntime: providerAttemptRuntime, audit: (id, event) => turnEventJournal.note(id, event) }),
+  ...proxyBroadcasters,
 });
 // Session query, dashboard, workspace and classify-admin routes share one
 // bounded composition. Dependencies that initialize later (Aux, workspace facts,
 // classifier helpers) are resolved lazily by closures and never snapshotted here.
+const workspaceGitMerge = getNative().hostTaskGitMerge({ gitMergeBack, getAdmission: () => workspaceAdmission });
+const classifyWorkspace = getNative().hostClassifyWorkspacePorts(() => workspaceRuntime);
 const sessionGitRuntime = createSessionGitRuntime({
   records: persistedSessions, directories,
   terminalSessions: sessions, chatSessions,
   gitWorktreeMergeState, gitBaseBranch,
-  gitRunQueued, gitMergeBack: (dir, session, opts) => gitMergeBack(dir, session, { ...opts, evidence: workspaceAdmission?.mergeHooks(session.id) }),
+  gitRunQueued, gitMergeBack: workspaceGitMerge,
   gitSyncFromBase, gitRebaseResolve,
-  appendEvent, workspaceBroadcast: (...args) => workspaceBroadcast(...args),
-  // Ephemeral result notice for the turn-end auto-commit; chatBroadcast is a
-  // hoisted function declaration, safe to reference before its definition line.
-  chatBroadcast: (...args) => chatBroadcast(...args),
-  // M3 task-surface resolvers — lazy arrows: taskBoardRuntime is declared
-  // later; the ports only fire at request time, after composition completes.
-  resolveTaskWorktree: id => taskBoardRuntime?.taskWorktree?.info(id) || null,
-  cleanupTaskWorktree: (id, o) => taskBoardRuntime?.taskWorktree?.cleanupWorktree(id, o),
+  appendEvent, workspaceBroadcast: classifyWorkspace.workspaceBroadcast, chatBroadcast,
+  getTaskBoardRuntime: () => taskBoardRuntime,
   existsSync: fs.existsSync, now: Date.now, random: Math.random, asyncHandler, logger: console,
   readFile: fs.promises.readFile,
 });
@@ -818,42 +806,25 @@ const mergeStateCached = sessionGitRuntime.mergeStateCached;
 const classifyStateMachine = createClassifyStateMachine({
   persistedSessions,
   chatSessions,
-  getSessionSummaries: () => sessionSummaries,
+  ...classifyWorkspace,
   logger,
   getAuxQueue: () => auxQueue,
   getSessionWorkHost: () => sessionWorkHost,
   getLivenessRuntime: () => livenessRuntime,
   getTaskContextHost: () => taskContextHost,
-  getTaskBoardRuntime: () => taskBoardRuntime, getMessageSearch: () => messageSearchRuntime(),
+  getTaskBoardRuntime: () => taskBoardRuntime, getMessageSearch: messageSearchRuntime,
   getUserInputSignalHost: () => userInputSignalHost,
   getApiErrorHost: () => apiErrorHost,
   getWaitInjector: () => waitInjector, getUnattendedHost: () => unattendedHost,
   setTaskState,
   getTaskState,
-  // Direct classify-history writer routes through the record owner (late-bound:
-  // the task-state store is composed below, calls only happen at runtime).
-  appendClassifyHistory: (...args) => taskStates.appendClassifyHistory(...args),
-  setSessionSummary: (...args) => setSessionSummary(...args),
-  setSessionStatus: (...args) => setSessionStatus(...args),
-  chatBroadcast: (...args) => chatBroadcast(...args),
-  workspaceBroadcast: (...args) => workspaceBroadcast(...args),
-  terminalBroadcast: (...args) => terminalBroadcast(...args),
-  triggerPush: (...args) => triggerPush(...args),
-  evaluateTurnApiError: (...args) => evaluateTurnApiError(...args),
-  turnHasSideEffects: (...args) => turnHasSideEffects(...args),
-  retryNotice: (...args) => retryNotice(...args),
-  loadChatHistory: (...args) => loadChatHistory(...args),
-  viewChatHistory: (...args) => viewChatHistory(...args),
-  appendChatMessage: (...args) => appendChatMessage(...args),
+  chatBroadcast, terminalBroadcast, retryNotice, loadChatHistory, viewChatHistory, appendChatMessage,
+  ...getNative().hostClassifyTurnPorts({ getApiErrorHost: () => apiErrorHost, getPushRuntime: () => pushRuntime }),
   annotateChatTurn: getNative().hostChatTurnAnnotation(() => chatHistoryRuntime),
   getAuxRunLog: () => auxRunLog,
-  // 目录建议（「更适合另一个目录」）的清单来源；只读快照，token 截断在 task-attribution。
-  getDirectories: () => [...directories.values()],
-  hasBackgroundPending: sessionName => backgroundTaskRuntime.hasProcessBackgroundTasks(sessionName),
-  // P4 蒸馏：folderMemory 在下方才创建，这里闭包惰性取——写入只发生在 turn
-  // 结束后，届时早已初始化完成。
-  writeTaskMemoryCandidate: (sessionName, taskId, candidate) => taskMemoryDistiller.record({
-    dirId: persistedSessions.get(sessionName)?.dirId, taskId, text: candidate, tag: 'aux',
+  hasBackgroundPending: hasLiveBackgroundTasks,
+  ...getNative().hostClassifyTaskPorts({
+    directories, records: persistedSessions, getTaskStates: () => taskStates, getDistiller: () => taskMemoryDistiller,
   }),
 });
 const {
@@ -929,10 +900,8 @@ const workspaceRuntime = createWorkspaceRuntime({
   directories,
   chatSessions,
   workspaceSnapshot,
-  resolveStateTarget: id => taskShellHost.stateTarget(id), stateSources: id => taskShellHost.stateSources(id),
-  sessionView: id => sessionAdmin.sessionView(id),
-  recentEvents: dirId => recentEvents(dirId),
-  mergeState: (directory, session) => mergeStateCached(directory, session),
+  ...getNative().hostWorkspaceTaskViewPorts(() => taskShellHost),
+  sessionView: sessionAdmin.sessionView, recentEvents, mergeState: mergeStateCached,
   setTaskState,
   saveBestEffort: savePersistedSessionsBestEffort,
   metrics,
@@ -943,7 +912,6 @@ const workspaceStatus = workspaceRuntime.status;
 const workspaceClients = workspaceRuntime.clients;
 const sessionSummaries = workspaceRuntime.summaries;
 const workspaceBroadcast = workspaceRuntime.broadcast;
-const setSessionSummary = workspaceRuntime.setSummary;
 const setSessionStatus = workspaceRuntime.setStatus;
 
 // Agent presets, installed skills and Claude history share one read/cleanup boundary.
@@ -962,15 +930,9 @@ directoryModule.host.mount(app);
 // Memos live under the memory store, never inside the user's project — a
 // multicc-owned file in the project tree left every worktree dirty and blocked
 // merges. migrateLegacy() moves memos written by older builds.
-const memoModule = createMemoModule({
-  directories: { get: id => directories.get(id), list: () => [...directories.values()] },
-  sessions: { get: id => persistedSessions.get(id) },
-  runtime: {
-    getChatSession: id => chatSessions.get(id),
-    runTurn: (id, text, options) => chatTurnEngine.admitChatWork(id, text, options),
-  },
-  memoRoot: MEMORY_STORE_ROOT,
-  log: message => console.log(message),
+const memoModule = createHostMemoModule({
+  directories, records: persistedSessions, chatSessions, getChatTurnEngine: () => chatTurnEngine,
+  memoRoot: MEMORY_STORE_ROOT, logger: console,
 });
 getNative().hostMigrateLegacyMemos({ memo: memoModule, console });
 
@@ -1441,7 +1403,7 @@ const taskBoardRuntime = createTaskBoardRuntime({
   taskShortCode,
   // M3 per-task worktree service ports (taskWorktree on the runtime).
   directories, gitWorktreeAdd, gitWorktreeRemove, gitRelocateWorktree,
-  gitMergeBack: getNative().hostTaskGitMerge({ gitMergeBack, getAdmission: () => workspaceAdmission }), existsSync: fs.existsSync,
+  gitMergeBack: workspaceGitMerge, existsSync: fs.existsSync,
   // Air 任务「移动」：会话工作区搬迁走 session-lifecycle 的同一实现（含 carry）；
   // taskShellHost 在本 runtime 之后组合，惰性解析绕过 TDZ。
   relocateSessionWorkspace: (id, dirId, opts) => sessionLifecycleRuntime.relocateSessionWorkspace(id, dirId, opts),
@@ -1471,7 +1433,7 @@ const taskShellHost = require('./src/native/binding').taskShellHost.createTaskSh
   defaultTaskRuntime: getNative().hostDefaultTaskRuntime({ supported: SUPPORTED_CHAT_CLIS, availability: cliAvailabilitySummary }),
   taskShortCode,
   taskGraphContext: taskGraphContextOf,
-  onStateTargetChanged: id => workspaceRuntime.publishSessionView(id), onSeparationChanged: id => chatBroadcast(id, { type: 'task_separation_updated' }),
+  ...getNative().hostTaskShellNotifications({ workspace: workspaceRuntime, broadcast: chatBroadcast }),
   onAttributionChanged: getNative().hostAttributionBroadcaster(chatBroadcast),
   file: MULTICC_PATHS.taskShellDbFile, records: persistedSessions, directories, createSessionRecord,
   snapshotTaskHistory, loadHistory: viewChatHistory, getTaskBoard: () => taskBoardRuntime, appendHistory: (id, m) => chatHistoryRuntime.appendMessage(id, m), hideHistory: (...args) => chatHistoryRuntime.hideMessages(...args),
@@ -1728,7 +1690,7 @@ function setTaskState(sessionId, patch, opts) { return taskStates.setTaskState(s
 const productionQuestion = createProductionQuestionHost(
   { getStore: () => orchestrationRuntime?.store, getSession: id => chatSessions.get(id), getRecord: id => persistedSessions.get(id), getState: id => getTaskState(persistedSessions.get(id)),
     setState: setTaskState, log: message => console.log(message),
-    onResolved: (id, requestId, taskId, extra) => chatBroadcast(id, { type: 'user_input_resolved', requestId, taskId: taskId ?? null, ...(extra || {}) }) });
+    onResolved: getNative().hostUserInputResolved(chatBroadcast) });
 const userInputSignalHost = productionQuestion.host;
 
 // ── Unattended mode supervisor (docs/unattended-mode.md; decisions in Rust) ──
@@ -1856,7 +1818,7 @@ const airSync = require('./src/native/binding').airRoutes.mountAirRoutes(app, {
 });
 airNotices.bindPublisher(() => airSync.publishStatus());
 
-const tuiChatMirrorRuntime = createTuiChatMirrorRuntime({ enabled: tuiChatMirrorEnabled(), records: persistedSessions, cwdForSession, providerFor, send: sendWs, setSessionStatus, saveBestEffort: source => savePersistedSessionsBestEffort(source), logger });
+const tuiChatMirrorRuntime = createTuiChatMirrorRuntime({ enabled: tuiChatMirrorEnabled(), records: persistedSessions, cwdForSession, providerFor, send: sendWs, setSessionStatus, saveBestEffort: savePersistedSessionsBestEffort, logger });
 
 // Chat turn engine: per-turn + persistent-streaming turn execution, the chat
 // stream-json WebSocket handler and the orchestration wait-injector helpers.

@@ -9,6 +9,7 @@ use crate::{
 };
 use multicc_core::{
     chat_history_blob,
+    chat_history_budget::{Budget, Encoded},
     chat_history_file::{
         safe_stem, scan_json_lines, scan_legacy_array, scan_legacy_records, starts_with_array,
         transcript_path as history_path, visibility_path, LegacyError, LineError, Row,
@@ -16,7 +17,7 @@ use multicc_core::{
     chat_history_file_repository as facade_core,
     chat_history_index::{HistoryIndex, IndexError},
     chat_history_index_db as index_db,
-    chat_history_maintenance::{self, AUX_SESSION, DEFAULT_AUX_KEEP},
+    chat_history_maintenance::AUX_SESSION,
     js::{is_js_whitespace_char, json_parse, JsValue as J, JsValue as SemanticValue},
     state_file,
 };
@@ -230,13 +231,6 @@ fn session_key(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// `__aux__` is a bounded journal, not replayable history: keep its newest
-/// rows only and keep it out of the byte ledger.
-fn maintain_aux_ring(root: &Path, path: &Path) {
-    let _ = chat_history_maintenance::enforce_aux_ring(root, DEFAULT_AUX_KEEP);
-    index_db::remove_session(root, &session_key(path));
-}
-
 fn update_index_from_snapshot(
     root: &Path,
     path: &Path,
@@ -245,7 +239,7 @@ fn update_index_from_snapshot(
     logical: &[u64],
 ) {
     if session_key(path) == AUX_SESSION {
-        maintain_aux_ring(root, path);
+        index_db::remove_session(root, AUX_SESSION);
         return;
     }
     let Some((file_bytes, mtime)) = index_db::path_stamp(path) else {
@@ -287,6 +281,49 @@ impl Task for HistoryPhysicalPageJob {
         let path = history_path(&self.root, &self.session_id);
         let mut file =
             File::open(&path).map_err(|error| physical_index_error(IndexError::Io(error)))?;
+        let revision = file
+            .metadata()
+            .map_err(|error| physical_index_error(IndexError::Io(error)))?;
+        let stamp = index_db::stamp(&revision);
+        if let Some((total, positions, ends)) = index_db::physical_range_if_fresh(
+            &self.root,
+            &session_key(&path),
+            &revision,
+            self.start,
+            self.end,
+        ) {
+            let size: u64 = positions.iter().map(|(start, end)| end - start).sum();
+            if size > u64::from(self.byte_budget) {
+                return Err(physical_index_error(IndexError::ByteBudget));
+            }
+            let mut records = Vec::with_capacity(positions.len());
+            for (start, end) in positions {
+                let mut bytes = vec![0; (end - start) as usize];
+                file.seek(SeekFrom::Start(start))
+                    .and_then(|_| file.read_exact(&mut bytes))
+                    .map_err(|error| physical_index_error(IndexError::Io(error)))?;
+                records.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            if !file
+                .metadata()
+                .ok()
+                .is_some_and(|meta| index_db::same_revision(&revision, &meta))
+                || !fs::metadata(&path)
+                    .ok()
+                    .is_some_and(|meta| index_db::same_revision(&revision, &meta))
+            {
+                return Err(physical_index_error(IndexError::Changed));
+            }
+            return Ok(HistoryPhysicalPage {
+                total,
+                records,
+                ledger: (stamp.0 <= 9_007_199_254_740_991).then(|| HistoryPhysicalLedger {
+                    len: total,
+                    bytes: stamp.0 as f64,
+                    ends: ends.into_iter().map(|end| end as f64).collect(),
+                }),
+            });
+        }
         let index = {
             let mut reader = BufReader::new(&mut file);
             HistoryIndex::build(&mut reader).map_err(physical_index_error)?
@@ -384,12 +421,33 @@ pub struct HistoryWriteError {
 }
 
 #[napi(object)]
+pub struct HistoryRowReplacement {
+    pub distance_from_end: u32,
+    pub json: String,
+}
+
+fn replacement_receipt(encoded: &Encoded) -> Option<Vec<HistoryRowReplacement>> {
+    (!encoded.replacements.is_empty()).then(|| {
+        encoded
+            .replacements
+            .iter()
+            .map(|(index, json)| HistoryRowReplacement {
+                distance_from_end: (encoded.ends.len() - index - 1) as u32,
+                json: json.clone(),
+            })
+            .collect()
+    })
+}
+
+#[napi(object)]
 pub struct HistoryWriteResult {
     pub error: Option<HistoryWriteError>,
     /// 写完后文件总字节数与最后 64 行的绝对行尾偏移：宿主据此登记增量账本，
     /// 下一笔只写尾巴。错误时为 None。
     pub bytes: Option<f64>,
     pub ends: Option<Vec<f64>>,
+    pub retained: Option<u32>,
+    pub replacements: Option<Vec<HistoryRowReplacement>>,
 }
 
 #[napi(object)]
@@ -397,11 +455,14 @@ pub struct HistoryAppendResult {
     pub error: Option<HistoryWriteError>,
     /// false = 未写入；conflict 标记现有文件与账本不一致。
     pub appended: bool,
+    pub full: bool,
     /// The file exists but no longer has the size of the committed snapshot.
     /// A stale snapshot must never be resent over that file.
     pub conflict: bool,
     pub bytes: Option<f64>,
     pub ends: Option<Vec<f64>>,
+    pub retained: Option<u32>,
+    pub replacements: Option<Vec<HistoryRowReplacement>>,
 }
 
 /// `mkdirSync(dir, { recursive: true, mode: 0o700 })` semantics from the sync
@@ -488,6 +549,8 @@ impl Task for VisibilityWriteJob {
                 error: Some(error),
                 bytes: None,
                 ends: None,
+                retained: None,
+                replacements: None,
             })
         };
         let target = visibility_path(&self.root, &self.session_id);
@@ -517,6 +580,8 @@ impl Task for VisibilityWriteJob {
                 error: None,
                 bytes: None,
                 ends: None,
+                retained: None,
+                replacements: None,
             }),
             Err(failure_error) => failure(atomic_failure_error(failure_error, &target)),
         }
@@ -572,8 +637,9 @@ fn io_write_error(
 #[allow(clippy::result_large_err)]
 fn transcript_bytes(
     root: &Path,
+    budget: Budget,
     messages_json: &str,
-) -> std::result::Result<(Vec<u8>, Vec<u64>, Vec<u64>), HistoryWriteError> {
+) -> std::result::Result<Encoded, HistoryWriteError> {
     let parsed = json_parse(messages_json).map_err(|error| {
         write_error(
             "SyntaxError",
@@ -584,7 +650,7 @@ fn transcript_bytes(
             None,
         )
     })?;
-    let SemanticValue::Array(mut messages) = parsed else {
+    let SemanticValue::Array(messages) = parsed else {
         return Err(write_error(
             "TypeError",
             "[session] chat history write requires an array".to_string(),
@@ -594,8 +660,7 @@ fn transcript_bytes(
             None,
         ));
     };
-    let (bytes, ends, logical) = chat_history_blob::encode_rows(root, &mut messages);
-    Ok((bytes, ends, logical))
+    Ok(budget.encode(root, messages))
 }
 
 pub struct HistoryWriteJob {
@@ -609,6 +674,10 @@ pub struct HistoryWriteJob {
 // whole-file copy can double native peak memory on long transcripts. Continue
 // reading after a mismatch so later I/O errors retain their existing behavior.
 fn matches_existing_prefix(file: &mut File, snapshot: &[u8]) -> std::io::Result<(u64, bool)> {
+    let metadata = file.metadata()?;
+    if metadata.is_file() && metadata.len() > snapshot.len() as u64 {
+        return Ok((metadata.len(), false));
+    }
     let mut buffer = [0_u8; 64 * 1024];
     let mut bytes = 0_u64;
     let mut matches = true;
@@ -641,15 +710,24 @@ impl Task for HistoryWriteJob {
                 error: Some(error),
                 bytes: None,
                 ends: None,
+                retained: None,
+                replacements: None,
             })
         };
         let target = history_path(&self.root, &self.session_id);
-        let (bytes, ends, logical) = match transcript_bytes(&self.root, &self.messages_json) {
-            Ok(parsed) => parsed,
-            Err(error) => return failure(error),
-        };
+        let encoded =
+            match transcript_bytes(&self.root, Budget::for_path(&target), &self.messages_json) {
+                Ok(parsed) => parsed,
+                Err(error) => return failure(error),
+            };
+        let Encoded {
+            bytes,
+            ends,
+            logical,
+            ..
+        } = &encoded;
         let (existing_bytes, prefix_matches, target_exists) = match File::open(&target) {
-            Ok(mut file) => match matches_existing_prefix(&mut file, &bytes) {
+            Ok(mut file) => match matches_existing_prefix(&mut file, bytes) {
                 Ok((length, matches)) => (length, matches, true),
                 Err(error) => {
                     return failure(
@@ -674,6 +752,8 @@ impl Task for HistoryWriteJob {
                     .map(|end| *end as f64)
                     .collect(),
             ),
+            retained: (encoded.dropped > 0).then_some(ends.len() as u32),
+            replacements: replacement_receipt(&encoded),
         };
         // A new or empty target has no shared durable prefix. Appending there
         // could expose a partially-created transcript, so use the atomic rewrite.
@@ -708,17 +788,17 @@ impl Task for HistoryWriteJob {
                     io_write_error(error, "fsync", None, None).reported("atomic_write", &target),
                 );
             }
-            update_index_from_snapshot(&self.root, &target, &bytes, &ends, &logical);
+            update_index_from_snapshot(&self.root, &target, bytes, ends, logical);
             return Ok(written());
         }
         match state_file::write_bytes_atomic_traced(
             &target,
-            &bytes,
+            bytes,
             state_file::FILE_MODE,
             state_file::DIR_MODE,
         ) {
             Ok(()) => {
-                update_index_from_snapshot(&self.root, &target, &bytes, &ends, &logical);
+                update_index_from_snapshot(&self.root, &target, bytes, ends, logical);
                 Ok(written())
             }
             Err(failure_error) => failure(atomic_failure_error(failure_error, &target)),
@@ -738,6 +818,7 @@ pub struct HistoryAppendJob {
     session_id: String,
     tail_json: String,
     keep_bytes: u64,
+    keep_lines: Option<usize>,
     expected_bytes: u64,
 }
 
@@ -750,6 +831,9 @@ impl Task for HistoryAppendJob {
             Ok(HistoryAppendResult {
                 error: Some(error),
                 appended: false,
+                full: false,
+                retained: None,
+                replacements: None,
                 conflict: false,
                 bytes: None,
                 ends: None,
@@ -759,6 +843,9 @@ impl Task for HistoryAppendJob {
             Ok(HistoryAppendResult {
                 error: None,
                 appended: false,
+                full: false,
+                retained: None,
+                replacements: None,
                 conflict: false,
                 bytes: None,
                 ends: None,
@@ -768,47 +855,67 @@ impl Task for HistoryAppendJob {
             Ok(HistoryAppendResult {
                 error: None,
                 appended: false,
+                full: false,
+                retained: None,
+                replacements: None,
                 conflict: true,
                 bytes: None,
                 ends: None,
             })
         };
         let target = history_path(&self.root, &self.session_id);
-        let (tail, ends, logical) = match transcript_bytes(&self.root, &self.tail_json) {
+        let budget = Budget::for_path(&target);
+        let mut tail = match transcript_bytes(&self.root, budget, &self.tail_json) {
             Ok(parsed) => parsed,
             Err(error) => return failure(error),
         };
-        let appended = |bytes: u64, ends: Vec<u64>| -> Result<HistoryAppendResult> {
-            let path = history_path(&self.root, &self.session_id);
-            if session_key(&path) == AUX_SESSION {
-                maintain_aux_ring(&self.root, &path);
-            } else if let Some((file_bytes, mtime)) = index_db::path_stamp(&path) {
-                let mut rows = index_db::rows_from_encoded(&tail, &ends, self.keep_bytes);
-                for (index, row) in rows.iter_mut().enumerate() {
-                    if let Some(size) = logical.get(index) {
-                        row.bytes = *size;
-                    }
+        let appended = |encoded: &Encoded,
+                        full: bool,
+                        previous: Option<&fs::Metadata>|
+         -> Result<HistoryAppendResult> {
+            let base = if full { 0 } else { self.keep_bytes };
+            if full || previous.is_none() {
+                update_index_from_snapshot(
+                    &self.root,
+                    &target,
+                    &encoded.bytes,
+                    &encoded.ends,
+                    &encoded.logical,
+                );
+            } else if budget.aux {
+                index_db::remove_session(&self.root, AUX_SESSION);
+            } else if let Some((file_bytes, mtime)) = index_db::path_stamp(&target) {
+                let mut rows = index_db::rows_from_encoded(&encoded.bytes, &encoded.ends, base);
+                for (row, size) in rows.iter_mut().zip(&encoded.logical) {
+                    row.bytes = *size;
                 }
                 let _ = index_db::append_session(
                     &self.root,
-                    &session_key(&path),
-                    self.expected_bytes,
-                    self.keep_bytes,
+                    &session_key(&target),
+                    previous.expect("existing transcript"),
+                    base,
                     file_bytes,
                     mtime,
                     &rows,
-                    &path,
+                    &target,
                 );
             }
+            let ends = if full {
+                &encoded.ends[encoded.ends.len().saturating_sub(64)..]
+            } else {
+                &encoded.ends
+            };
             Ok(HistoryAppendResult {
                 error: None,
                 appended: true,
                 conflict: false,
-                bytes: Some(bytes as f64),
-                ends: Some(ends.iter().map(|end| *end as f64).collect()),
+                full,
+                retained: full.then_some(encoded.ends.len() as u32),
+                replacements: replacement_receipt(encoded),
+                bytes: Some((base + encoded.bytes.len() as u64) as f64),
+                ends: Some(ends.iter().map(|end| (base + end) as f64).collect()),
             })
         };
-        let absolute_ends: Vec<u64> = ends.iter().map(|end| self.keep_bytes + end).collect();
         let mut options = OpenOptions::new();
         options.read(true).write(true);
         #[cfg(unix)]
@@ -826,11 +933,11 @@ impl Task for HistoryAppendJob {
                 }
                 return match state_file::write_bytes_atomic_traced(
                     &target,
-                    &tail,
+                    &tail.bytes,
                     state_file::FILE_MODE,
                     state_file::DIR_MODE,
                 ) {
-                    Ok(()) => appended(tail.len() as u64, absolute_ends),
+                    Ok(()) => appended(&tail, tail.dropped > 0, None),
                     Err(failure_error) => failure(atomic_failure_error(failure_error, &target)),
                 };
             }
@@ -841,8 +948,8 @@ impl Task for HistoryAppendJob {
                 )
             }
         };
-        let len = match file.metadata() {
-            Ok(metadata) => metadata.len(),
+        let metadata = match file.metadata() {
+            Ok(metadata) => metadata,
             Err(error) => {
                 return failure(
                     io_write_error(error, "stat", Some(&target), None)
@@ -850,8 +957,61 @@ impl Task for HistoryAppendJob {
                 )
             }
         };
+        let len = metadata.len();
         if len != self.expected_bytes || self.keep_bytes > len {
             return conflict();
+        }
+        let retained =
+            match budget.compact_existing(&mut file, self.keep_bytes, self.keep_lines, &mut tail) {
+                Ok(retained) => retained,
+                Err(error) => {
+                    return failure(
+                        io_write_error(error, "read", Some(&target), None)
+                            .reported("atomic_write", &target),
+                    )
+                }
+            };
+        if let Some(retained) = retained {
+            let stamp = index_db::stamp(&metadata);
+            let mut retained = retained;
+            if let Some(kept) = self.keep_lines {
+                if let Some(sizes) =
+                    index_db::sizes_if_fresh(&self.root, &session_key(&target), stamp.0, stamp.1)
+                {
+                    let count = retained.ends.len().saturating_sub(tail.ends.len());
+                    if let Some(sizes) = kept
+                        .checked_sub(count)
+                        .and_then(|start| sizes.get(start..kept))
+                    {
+                        retained.logical.extend_from_slice(sizes);
+                        retained.logical.extend_from_slice(&tail.logical);
+                    }
+                }
+            }
+            let result = state_file::write_bytes_atomic_traced_before_rename(
+                &target,
+                &retained.bytes,
+                state_file::FILE_MODE,
+                state_file::DIR_MODE,
+                || {
+                    if fs::metadata(&target)
+                        .ok()
+                        .is_some_and(|current| index_db::same_revision(&metadata, &current))
+                    {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "history changed",
+                        ))
+                    }
+                },
+            );
+            return match result {
+                Ok(()) => appended(&retained, true, Some(&metadata)),
+                Err(error) if error.error.kind() == std::io::ErrorKind::WouldBlock => conflict(),
+                Err(error) => failure(atomic_failure_error(error, &target)),
+            };
         }
         if self.keep_bytes < len {
             // Clone extents and replace the tail in the private sibling, then
@@ -862,9 +1022,9 @@ impl Task for HistoryAppendJob {
                 &target,
                 self.expected_bytes,
                 self.keep_bytes,
-                &tail,
+                &tail.bytes,
             ) {
-                Ok(true) => appended(self.keep_bytes + tail.len() as u64, absolute_ends),
+                Ok(true) => appended(&tail, false, Some(&metadata)),
                 Ok(false) => refused(),
                 Err(error) => failure(atomic_failure_error(error, &target)),
             };
@@ -875,8 +1035,8 @@ impl Task for HistoryAppendJob {
                     .reported("atomic_write", &target),
             );
         }
-        if !tail.is_empty() {
-            if let Err(error) = file.write_all(&tail) {
+        if !tail.bytes.is_empty() {
+            if let Err(error) = file.write_all(&tail.bytes) {
                 return failure(
                     io_write_error(error, "write", None, None).reported("atomic_write", &target),
                 );
@@ -887,7 +1047,7 @@ impl Task for HistoryAppendJob {
                 io_write_error(error, "fsync", None, None).reported("atomic_write", &target),
             );
         }
-        appended(self.keep_bytes + tail.len() as u64, absolute_ends)
+        appended(&tail, false, Some(&metadata))
     }
 
     fn resolve(&mut self, _: Env, output: HistoryAppendResult) -> Result<HistoryAppendResult> {
@@ -1307,9 +1467,15 @@ impl<'a> Repository<'a> {
             }
         }
     }
-    fn record(&self, file: &Path, messages: L<'a>, line_ends: Vec<f64>) -> Result<()> {
+    fn record(
+        &self,
+        file: &Path,
+        messages: L<'a>,
+        line_ends: Vec<f64>,
+        transformed: bool,
+    ) -> Result<()> {
         if session_key(file) == AUX_SESSION {
-            maintain_aux_ring(&self.owner.root, file);
+            index_db::remove_session(&self.owner.root, AUX_SESSION);
         } else if let Some((file_bytes, mtime)) = index_db::path_stamp(file) {
             let rows = index_db::rows_from_f64_ends(&line_ends, 0, file_bytes);
             let _ = index_db::replace_session(
@@ -1319,6 +1485,9 @@ impl<'a> Repository<'a> {
                 mtime,
                 &rows,
             );
+        }
+        if transformed {
+            return self.forget(file);
         }
         // slice 在 IO 成功之后调用，与旧实现相同；允许迭代器重入。
         let snapshot = method(messages, c"slice", &[])?;
@@ -1378,14 +1547,22 @@ impl<'a> Repository<'a> {
         ends.push(*offset);
         Ok(())
     }
-    fn full_rewrite(&self, file: &Path, messages: L<'a>) -> Result<()> {
+    fn full_rewrite(&self, file: &Path, messages: L<'a>, budget: Budget) -> Result<bool> {
         let mut bytes = Vec::new();
         let mut ends = vec![];
         let mut offset = 0.0;
         messages.for_each(|message| self.serialize(message, &mut bytes, &mut offset, &mut ends))?;
+        let encoded = budget.bound_sync(&self.owner.root, &bytes, ends.len());
+        let transformed = encoded.dropped > 0 || !encoded.replacements.is_empty();
         self.ensure_root()?;
-        self.write_atomic(file, &bytes)?;
-        self.record(file, messages, ends)
+        self.write_atomic(file, &encoded.bytes)?;
+        self.record(
+            file,
+            messages,
+            encoded.ends.into_iter().map(|end| end as f64).collect(),
+            transformed,
+        )?;
+        Ok(transformed)
     }
     fn truncate_to(&self, path: &Path, offset: f64) -> Result<()> {
         if !offset.is_finite() || offset.fract() != 0.0 || offset < 0.0 {
@@ -1420,7 +1597,7 @@ impl<'a> Repository<'a> {
         let _ = file.sync_all();
         Ok(())
     }
-    fn incremental(&self, file: &Path, messages: L<'a>) -> Result<bool> {
+    fn incremental(&self, file: &Path, messages: L<'a>, budget: Budget) -> Result<bool> {
         let state = {
             let mut written = self.owner.written.borrow_mut();
             if let Some(entry) = written.get_mut(file) {
@@ -1483,29 +1660,38 @@ impl<'a> Repository<'a> {
             )?;
             index += 1;
         }
+        if offset > budget.bytes as f64 || ends.len() > budget.rows {
+            return Ok(false);
+        }
         if !bytes.is_empty() || truncate.is_some() {
+            let bounded =
+                budget.bound_sync(&self.owner.root, &bytes, ends.len().saturating_sub(keep));
+            if !bounded.replacements.is_empty() || bounded.dropped > 0 {
+                return Ok(false);
+            }
             self.append_at(file, truncate, &bytes)?;
         }
-        self.record(file, messages, ends)?;
+        self.record(file, messages, ends, false)?;
         Ok(true)
     }
-    fn write(&self, session: L<'a>, messages: L<'a>) -> Result<()> {
+    fn write(&self, session: L<'a>, messages: L<'a>) -> Result<bool> {
         if !messages.is_array()? {
             return Err(messages.type_error("[session] chat history write requires an array"));
         }
         let file = self.path_for(session, false)?;
+        let budget = Budget::for_path(&file);
         let result = (|| {
-            if self.owner.can_append && self.incremental(&file, messages)? {
-                return Ok(());
+            if self.owner.can_append && self.incremental(&file, messages, budget)? {
+                return Ok(false);
             }
-            self.full_rewrite(&file, messages)
+            self.full_rewrite(&file, messages, budget)
         })();
         if let Err(error) = result {
             let error = caught(self.anchor, error)?;
             self.forget(&file)?;
             return Err(error.throw_error());
         }
-        Ok(())
+        result
     }
     // Results are rooted in `messages`; all transient N-API handles disappear
     // after each row instead of retaining a second full transcript in V8.
@@ -1840,6 +2026,7 @@ impl<'a> Repository<'a> {
                 self.write(session, value)?;
                 session.from_value(&J::Undefined)?
             }
+            "writeManaged" => session.from_value(&J::Bool(self.write(session, value)?))?,
             "invalidateWrite" => {
                 let file = self.path_for(session, false)?;
                 self.forget(&file)?;
@@ -1959,6 +2146,7 @@ impl RustChatHistoryRepository {
             session_id,
             tail_json,
             keep_bytes: keep_bytes as u64,
+            keep_lines: None,
             expected_bytes: expected_bytes as u64,
         })
     }
@@ -2273,12 +2461,22 @@ fn shape_result<'a>(
         }
         return Err(failure.throw_error());
     }
+    let carry_budget = |out: L<'a>| -> Result<()> {
+        for name in [c"retained", c"replacements"] {
+            let value = result.optional(name)?;
+            if !value.nullish()? {
+                out.set(name, value)?;
+            }
+        }
+        Ok(())
+    };
     match kind {
         HistoryShapeKind::Write => {
             let out = object(a)?;
             out.set(c"bytes", nullish_default(a, result.get(c"bytes")?)?)?;
             out.set(c"ends", nullish_default(a, result.get(c"ends")?)?)?;
             out.set(c"full", a.from_value(&J::Bool(true))?)?;
+            carry_budget(out)?;
             Ok(out)
         }
         HistoryShapeKind::Append => {
@@ -2293,7 +2491,8 @@ fn shape_result<'a>(
             )?;
             out.set(c"bytes", nullish_default(a, result.get(c"bytes")?)?)?;
             out.set(c"ends", nullish_default(a, result.get(c"ends")?)?)?;
-            out.set(c"full", a.from_value(&J::Bool(false))?)?;
+            out.set(c"full", result.get(c"full")?)?;
+            carry_budget(out)?;
             Ok(out)
         }
         HistoryShapeKind::Probe => a.from_value(&J::Bool(result.get(c"found")?.is_true()?)),
@@ -2410,6 +2609,13 @@ fn bind_mutation_async<'a>(
                                         session_id: id.clone(),
                                         tail_json: tail,
                                         keep_bytes: keep_bytes as u64,
+                                        keep_lines: payload
+                                            .optional(c"keepLines")?
+                                            .number_value()?
+                                            .and_then(|n| {
+                                                (n.is_finite() && n >= 0.0 && n.fract() == 0.0)
+                                                    .then_some(n as usize)
+                                            }),
                                         expected_bytes: expected_bytes as u64,
                                     }),
                                 )?
@@ -2744,6 +2950,19 @@ pub fn chat_history_file_repository_create(
         let key = CString::new(name).expect("static method name");
         facade_object.set(&key, bind_forward(&env, &facade, name)?)?;
     }
+    // Keep the synchronous persistence receipt on the existing function so
+    // callers that copy the repository port keep its original keys and arity.
+    let descriptor = object(options)?;
+    descriptor.set(c"value", bind_forward(&env, &facade, "writeManaged")?)?;
+    let object_type = options.global()?.get(c"Object")?;
+    object_type.get(c"defineProperty")?.call(
+        object_type,
+        &[
+            facade_object.get(c"write")?,
+            text(options, "withBudget")?,
+            descriptor,
+        ],
+    )?;
     facade_object.set(c"readOwned", bind_read_owned(&env, &facade)?)?;
     facade_object.set(c"readStrict", bind_read_strict(&env, &facade)?)?;
     facade_object.set(

@@ -267,6 +267,112 @@ pub fn host_chat_history_policy(env: Env, ports: Unknown<'_>) -> Result<sys::nap
 }
 
 #[napi]
+pub fn host_classify_workspace_ports(env: Env, lookup: Unknown<'_>) -> Result<sys::napi_value> {
+    let lookup = L::new(&env, lookup);
+    Ok(methods(
+        lookup,
+        &[
+            ("getSessionSummaries", 0, |get_workspace, _| {
+                get_workspace.call_plain(&[])?.get(c"summaries")
+            }),
+            ("setSessionSummary", 2, |get_workspace, a| {
+                call(get_workspace.call_plain(&[])?, c"setSummary", a)
+            }),
+            ("setSessionStatus", 2, |get_workspace, a| {
+                call(get_workspace.call_plain(&[])?, c"setStatus", a)
+            }),
+            ("workspaceBroadcast", 2, |get_workspace, a| {
+                call(get_workspace.call_plain(&[])?, c"broadcast", a)
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_classify_turn_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(methods(
+        p,
+        &[
+            ("triggerPush", 4, |p, a| {
+                p.get(c"getPushRuntime")?
+                    .call_plain(&[])?
+                    .get(c"notify")?
+                    .call_plain(a)
+            }),
+            ("evaluateTurnApiError", 1, |p, a| {
+                p.get(c"getApiErrorHost")?
+                    .call_plain(&[])?
+                    .get(c"evaluateTurnApiError")?
+                    .call_plain(a)
+            }),
+            ("turnHasSideEffects", 1, |p, a| {
+                p.get(c"getApiErrorHost")?
+                    .call_plain(&[])?
+                    .get(c"turnHasSideEffects")?
+                    .call_plain(a)
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_classify_task_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(methods(
+        p,
+        &[
+            ("appendClassifyHistory", 3, |p, a| {
+                call(
+                    p.get(c"getTaskStates")?.call_plain(&[])?,
+                    c"appendClassifyHistory",
+                    a,
+                )
+            }),
+            ("getDirectories", 0, |p, _| {
+                let values = call(p.get(c"directories")?, c"values", &[])?;
+                crate::event_push_ports::util::list(values)
+            }),
+            ("writeTaskMemoryCandidate", 3, |p, a| {
+                let distiller = p.get(c"getDistiller")?.call_plain(&[])?;
+                let record = distiller.get(c"record")?;
+                let dir_id = call(p.get(c"records")?, c"get", &[a[0]])?.optional(c"dirId")?;
+                let input = fields(
+                    p,
+                    &[
+                        ("dirId", dir_id),
+                        ("taskId", a[1]),
+                        ("text", a[2]),
+                        ("tag", text(p, "aux")?),
+                    ],
+                )?;
+                record.call(distiller, &[input])
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_workspace_task_view_ports(env: Env, lookup: Unknown<'_>) -> Result<sys::napi_value> {
+    let lookup = L::new(&env, lookup);
+    Ok(methods(
+        lookup,
+        &[
+            ("resolveStateTarget", 1, |get_shell, a| {
+                call(get_shell.call_plain(&[])?, c"stateTarget", a)
+            }),
+            ("stateSources", 1, |get_shell, a| {
+                call(get_shell.call_plain(&[])?, c"stateSources", a)
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
 pub fn host_bridge_clear_history(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     Ok(
         function(L::new(&env, ports), "clearBridgeHistory", 1, 1, |p, a| {

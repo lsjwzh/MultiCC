@@ -1,6 +1,8 @@
 use crate::{
+    host_api::{default_object, option_default},
     host_methods::{env, function},
     route_response::*,
+    runtime_bridge_ports::comparison,
 };
 use napi::bindgen_prelude::JsValue as _;
 use std::{
@@ -134,15 +136,27 @@ impl Source {
         }
     }
     fn within(self, p: L<'_>, now: L<'_>, then: L<'_>, expire: bool) -> Result<bool> {
-        if matches!(self, Self::System) {
-            let elapsed = now.number()? - then.number()?;
-            Ok(if expire {
-                elapsed > DEFAULT_OUTBOUND_TTL_MS as f64
-            } else {
-                elapsed <= DEFAULT_OUTBOUND_TTL_MS as f64
-            })
-        } else {
-            call(p, if expire { c"expired" } else { c"fresh" }, &[now, then])?.truthy()
+        match self {
+            Self::System => {
+                let elapsed = now.number()? - then.number()?;
+                Ok(if expire {
+                    elapsed > DEFAULT_OUTBOUND_TTL_MS as f64
+                } else {
+                    elapsed <= DEFAULT_OUTBOUND_TTL_MS as f64
+                })
+            }
+            Self::Injected => {
+                let elapsed = p.get(c"subtract")?.call_plain(&[now, then])?;
+                let ttl = p.get(c"outboundTtlMs")?;
+                if expire {
+                    comparison::gt(elapsed, ttl)
+                } else {
+                    comparison::le(elapsed, ttl)
+                }
+            }
+            Self::SignalPorts => {
+                call(p, if expire { c"expired" } else { c"fresh" }, &[now, then])?.truthy()
+            }
         }
     }
 }
@@ -158,7 +172,7 @@ fn outbound<'a>(p: L<'a>, pid: L<'a>, source: Source) -> Result<L<'a>> {
             call(p.global()?.get(c"Promise")?, c"resolve", &[flag(p, false)?])
         };
     }
-    let now = p.get(c"now")?.call_plain(&[])?;
+    let now = read_clock(p)?;
     let cache = p.get(c"outbound")?;
     let entry = call(cache, c"get", &[pid])?;
     if entry.truthy()? && source.within(p, now, entry.get(c"at")?, false)? {
@@ -180,6 +194,10 @@ fn outbound<'a>(p: L<'a>, pid: L<'a>, source: Source) -> Result<L<'a>> {
     Ok(promise)
 }
 
+fn read_clock(p: L<'_>) -> Result<L<'_>> {
+    crate::js_live::invoke(crate::host_api::undef(p)?, p.get(c"now")?, &[], "now")
+}
+
 fn grew<'a>(p: L<'a>, path: L<'a>, source: Source) -> Result<L<'a>> {
     if !path.truthy()? {
         return flag(p, false);
@@ -198,23 +216,39 @@ fn grew<'a>(p: L<'a>, path: L<'a>, source: Source) -> Result<L<'a>> {
     let cache = p.get(c"mtimes")?;
     let prev = call(cache, c"get", &[path])?;
     call(cache, c"set", &[path, mtime])?;
-    if system {
-        let current = mtime.number()?;
-        let growing = if prev.nullish()? {
-            p.get(c"now")?.call_plain(&[])?.number()? - current <= DEFAULT_ROLLOUT_WINDOW_MS as f64
-        } else {
-            current > prev.number()?
-        };
-        flag(p, growing)
-    } else if prev.nullish()? {
-        call(p, c"recent", &[mtime])
-    } else {
-        call(p, c"advanced", &[mtime, prev])
+    let first = prev.nullish()?;
+    match source {
+        Source::System => {
+            let current = mtime.number()?;
+            let growing = if first {
+                p.get(c"now")?.call_plain(&[])?.number()? - current
+                    <= DEFAULT_ROLLOUT_WINDOW_MS as f64
+            } else {
+                current > prev.number()?
+            };
+            flag(p, growing)
+        }
+        Source::Injected => {
+            let growing = if first {
+                let elapsed = p.get(c"subtract")?.call_plain(&[read_clock(p)?, mtime])?;
+                comparison::le(elapsed, p.get(c"rolloutWindowMs")?)?
+            } else {
+                comparison::gt(mtime, prev)?
+            };
+            flag(p, growing)
+        }
+        Source::SignalPorts => {
+            if first {
+                call(p, c"recent", &[mtime])
+            } else {
+                call(p, c"advanced", &[mtime, prev])
+            }
+        }
     }
 }
 
-fn signals(p: L<'_>, source: Source) -> Result<sys::napi_value> {
-    Ok(fields(
+fn signals(p: L<'_>, source: Source) -> Result<L<'_>> {
+    fields(
         p,
         &[
             (
@@ -228,26 +262,68 @@ fn signals(p: L<'_>, source: Source) -> Result<sys::napi_value> {
                 function(p, "rolloutGrew", 1, 1, move |p, a| grew(p, a[0], source))?,
             ),
         ],
-    )?
-    .raw())
+    )
 }
 
 #[napi]
 pub fn process_probe_signals(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
-    signals(L::new(&env, ports), Source::SignalPorts)
+    Ok(signals(L::new(&env, ports), Source::SignalPorts)?.raw())
 }
 
 #[napi]
-pub fn process_probe_runtime(
-    env: Env,
-    ports: Unknown<'_>,
-    system: bool,
-) -> Result<sys::napi_value> {
-    let p = L::new(&env, ports);
-    let source = if system {
-        p.set(c"now", p.global()?.get(c"Date")?.get(c"now")?)?;
-        Source::System
-    } else {
+pub fn process_probe_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let host = L::new(&env, ports);
+    Ok(fields(
+        host,
+        &[
+            (
+                "createProcessProbe",
+                function(host, "createProcessProbe", 0, 1, |p, a| {
+                    create_probe(p, a[0], Source::Injected)
+                })?,
+            ),
+            (
+                "createSystemProcessProbe",
+                function(host, "createSystemProcessProbe", 0, 0, |p, _| {
+                    create_probe(p, crate::host_api::undef(p)?, Source::System)
+                })?,
+            ),
+            (
+                "DEFAULT_ROLLOUT_WINDOW_MS",
+                num(host, DEFAULT_ROLLOUT_WINDOW_MS.into())?,
+            ),
+            (
+                "DEFAULT_OUTBOUND_TTL_MS",
+                num(host, DEFAULT_OUTBOUND_TTL_MS.into())?,
+            ),
+        ],
+    )?
+    .raw())
+}
+
+fn create_probe<'a>(host: L<'a>, options: L<'a>, source: Source) -> Result<L<'a>> {
+    let p = if matches!(source, Source::Injected) {
+        let o = default_object(options)?;
+        let exec = crate::js_iteration::read(o, c"execFile")?;
+        let mtime = crate::js_iteration::read(o, c"statMtimeMs")?;
+        let clock = option_default(o, c"now", || host.global()?.get(c"Date")?.get(c"now"))?;
+        let rollout = option_default(o, c"rolloutWindowMs", || {
+            num(host, DEFAULT_ROLLOUT_WINDOW_MS.into())
+        })?;
+        let ttl = option_default(o, c"outboundTtlMs", || {
+            num(host, DEFAULT_OUTBOUND_TTL_MS.into())
+        })?;
+        let p = fields(
+            host,
+            &[
+                ("execFile", exec),
+                ("statMtimeMs", mtime),
+                ("now", clock),
+                ("rolloutWindowMs", rollout),
+                ("outboundTtlMs", ttl),
+                ("subtract", host.get(c"subtract")?),
+            ],
+        )?;
         for (key, message) in [
             (c"execFile", "[process-probe] execFile is required"),
             (c"statMtimeMs", "[process-probe] statMtimeMs is required"),
@@ -256,10 +332,12 @@ pub fn process_probe_runtime(
                 return Err(p.type_error(message));
             }
         }
-        Source::Injected
+        p
+    } else {
+        fields(host, &[("now", host.global()?.get(c"Date")?.get(c"now")?)])?
     };
     let map = p.global()?.get(c"Map")?;
     p.set(c"mtimes", map.construct(&[])?)?;
     p.set(c"outbound", map.construct(&[])?)?;
-    signals(p, source)
+    host.get(c"project")?.call_plain(&[signals(p, source)?])
 }

@@ -1,6 +1,9 @@
 //! One latch per running guard. Keep live battery/sleep objects on the owner
 //! for reentrant snapshots; timers and pending OS operations stay on the host.
-use crate::{host_methods::function, js_iteration::read, js_live::spread, route_response::*};
+use crate::{
+    host_methods::function, js_iteration::read, js_live::spread, route_response::*,
+    runtime_bridge_ports::comparison,
+};
 use napi_derive::napi;
 
 fn copy(value: L<'_>) -> Result<L<'_>> {
@@ -49,7 +52,7 @@ fn observe<'a>(p: L<'a>, battery: L<'a>, lid: L<'a>, at: L<'a>) -> Result<L<'a>>
     let thresholds = p.get(c"thresholds")?;
     if p.get(c"latched")?.truthy()?
         && (read(battery, c"source")?.is_string("ac")?
-            || call(p, c"ge", &[percent, read(thresholds, c"rearm")?])?.truthy()?
+            || comparison::ge(percent, read(thresholds, c"rearm")?)?
             || !enabled)
     {
         p.set(c"latched", flag(p, false)?)?;
@@ -57,7 +60,7 @@ fn observe<'a>(p: L<'a>, battery: L<'a>, lid: L<'a>, at: L<'a>) -> Result<L<'a>>
     if !p.get(c"latched")?.truthy()?
         && enabled
         && read(battery, c"source")?.is_string("battery")?
-        && call(p, c"le", &[percent, read(thresholds, c"trigger")?])?.truthy()?
+        && comparison::le(percent, read(thresholds, c"trigger")?)?
     {
         return fields(p, &[("percent", percent)]);
     }
@@ -366,18 +369,8 @@ fn runtime<'a>(host: L<'a>, deps: L<'a>, system: bool) -> Result<L<'a>> {
     } else {
         thresholds
     };
-    if !call(
-        host,
-        c"ge",
-        &[read(thresholds, c"trigger")?, num(host, 1.)?],
-    )?
-    .truthy()?
-        || !call(
-            host,
-            c"gt",
-            &[thresholds.get(c"rearm")?, thresholds.get(c"trigger")?],
-        )?
-        .truthy()?
+    if !comparison::ge(read(thresholds, c"trigger")?, num(host, 1.)?)?
+        || !comparison::gt(thresholds.get(c"rearm")?, thresholds.get(c"trigger")?)?
     {
         return Err(host.type_error("battery guard thresholds require rearm > trigger >= 1"));
     }
@@ -392,8 +385,6 @@ fn runtime<'a>(host: L<'a>, deps: L<'a>, system: bool) -> Result<L<'a>> {
             ("intervalMs", interval),
             ("thresholds", thresholds),
             ("timer", null(host)?),
-            ("ge", host.get(c"ge")?),
-            ("le", host.get(c"le")?),
         ],
     )?;
     initialize_state(p)?;

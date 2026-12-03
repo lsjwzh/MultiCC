@@ -30,7 +30,33 @@ pub fn request_codex_usage(
     fetch: Unknown<'_>,
     signal: Unknown<'_>,
 ) -> Result<sys::napi_value> {
-    let auth = L::new(&env, auth);
+    Ok(request_codex_usage_live(
+        L::new(&env, auth),
+        L::new(&env, fetch),
+        L::new(&env, signal),
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn request_codex_usage_with_options(
+    env: Env,
+    auth: Unknown<'_>,
+    options: Unknown<'_>,
+    default_fetch: Unknown<'_>,
+) -> Result<sys::napi_value> {
+    let options = crate::host_methods::default_object(L::new(&env, options))?;
+    let fetch = read(options, c"fetch")?;
+    let fetch = if fetch.undefined()? {
+        L::new(&env, default_fetch).call_plain(&[])?
+    } else {
+        fetch
+    };
+    let signal = read(options, c"signal")?;
+    Ok(request_codex_usage_live(L::new(&env, auth), fetch, signal)?.raw())
+}
+
+fn request_codex_usage_live<'a>(auth: L<'a>, fetch: L<'a>, signal: L<'a>) -> Result<L<'a>> {
     let token = read(auth, c"accessToken")?.coerce_string()?;
     let bearer = JsString::concat(&[&JsString::from("Bearer "), &token]);
     let headers = fields(
@@ -50,16 +76,13 @@ pub fn request_codex_usage(
         &[
             ("method", text(auth, "GET")?),
             ("headers", headers),
-            ("signal", L::new(&env, signal)),
+            ("signal", signal),
         ],
     )?;
-    let fetch = L::new(&env, fetch);
     if fetch.kind()? != sys::ValueType::napi_function {
         return Err(fetch.type_error("fetch is not a function"));
     }
-    Ok(fetch
-        .call_plain(&[text(auth, CODEX_USAGE_URL)?, init])?
-        .raw())
+    fetch.call_plain(&[text(auth, CODEX_USAGE_URL)?, init])
 }
 
 #[napi]

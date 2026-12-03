@@ -592,15 +592,29 @@ impl<'a> History<'a> {
         }
         Ok(())
     }
+    fn write_snapshot(&self, session: L<'a>, snapshot: L<'a>) -> Result<bool> {
+        let write = self.ports.get(c"history")?.get(c"write")?;
+        let managed = write.optional(c"withBudget")?;
+        if managed.kind()? == sys::ValueType::napi_function {
+            managed.call_plain(&[session, snapshot])?.is_true()
+        } else {
+            self.repository(c"write", &[session, snapshot])?;
+            Ok(false)
+        }
+    }
     fn persist(&self, session: L<'a>, messages: L<'a>, event: L<'a>, after: L<'a>) -> Result<()> {
         let session = string(session)?;
         let id = key(session)?;
         let snapshot = slice(messages)?;
-        self.repository(c"write", &[session, snapshot])?;
+        let changed = self.write_snapshot(session, snapshot)?;
         self.owner.missing_ids.borrow_mut().remove(&id);
         // 同步写不产字节回执：账本失效，下一笔异步写整份重写后重建。
         self.owner.committed.borrow_mut().remove(&id);
-        self.set_cache(id, snapshot, None)?;
+                if changed {
+            self.remove_cache_entry(&id);
+        } else {
+            self.set_cache(id, snapshot, None)?;
+        }
         let payload = object(self.anchor, &[(c"sessionId", session)])?;
         payload.spread_from(event)?;
         self.emit(payload, after)
@@ -975,6 +989,38 @@ impl<'a> History<'a> {
             }
         }
     }
+    fn apply_write_budget(&self, messages: L<'a>, meta: L<'a>) -> Result<L<'a>> {
+        if meta.kind()? != sys::ValueType::napi_object {
+            return Ok(messages);
+        }
+        let total = length(messages)?;
+        let retained = meta
+            .optional(c"retained")?
+            .number_value()?
+            .map(|n| n as usize)
+            .unwrap_or(total);
+        let replacements = meta.optional(c"replacements")?;
+        if retained >= total && !replacements.is_array()? {
+            return Ok(messages);
+        }
+        let kept = method(
+            messages,
+            c"slice",
+            &[number(messages, total.saturating_sub(retained) as f64)?],
+        )?;
+        let len = length(kept)?;
+        if replacements.is_array()? {
+            let parser = self.anchor.global()?.get(c"JSON")?.get(c"parse")?;
+            replacements.for_each(|entry| {
+                let distance = entry.get(c"distanceFromEnd")?.number()? as usize;
+                if let Some(index) = len.checked_sub(distance.saturating_add(1)) {
+                    kept.set_element(index as u32, parser.call_plain(&[entry.get(c"json")?])?)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(kept)
+    }
     fn commit_append(&self, operation_id: L<'a>, meta: L<'a>) -> Result<L<'a>> {
         let id = operation_id.number()? as u64;
         let pending = self.owner.pending_appends.borrow_mut().remove(&id);
@@ -999,7 +1045,12 @@ impl<'a> History<'a> {
                 .values
                 .read(self.env, self.anchor, &pending.after)?;
             let session_key = key(session)?;
-            Ok((messages, event, after, session_key))
+            Ok((
+                self.apply_write_budget(messages, meta)?,
+                event,
+                after,
+                session_key,
+            ))
         })();
         let (messages, event, after, session_key) = match prepared {
             Ok(prepared) => prepared,
@@ -1448,9 +1499,12 @@ impl<'a> History<'a> {
                 let messages = self.current(session)?;
                 let missing = self.owner.missing_ids.borrow().contains(&id);
                 if missing {
-                    self.repository(c"write", &[session, messages])?;
+                    let changed = self.write_snapshot(session, messages)?;
                     self.owner.missing_ids.borrow_mut().remove(&id);
                     self.owner.committed.borrow_mut().remove(&id);
+                    if changed {
+                        self.remove_cache_entry(&id);
+                    }
                 }
                 Ok(undefined)
             }

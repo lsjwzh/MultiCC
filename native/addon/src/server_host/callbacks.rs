@@ -65,6 +65,24 @@ pub fn host_attribution_broadcaster(env: Env, broadcast: Unknown<'_>) -> Result<
 }
 
 #[napi]
+pub fn host_task_shell_notifications(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(crate::host_api::methods(
+        p,
+        &[
+            ("onStateTargetChanged", 1, |p, a| {
+                call(p.get(c"workspace")?, c"publishSessionView", a)
+            }),
+            ("onSeparationChanged", 1, |p, a| {
+                let event = fields(p, &[("type", text(p, "task_separation_updated")?)])?;
+                p.get(c"broadcast")?.call_plain(&[a[0], event])
+            }),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
 pub fn host_commandcode_login_status(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
     Ok(function(p, "getStatus", 0, 0, |p, _| {
@@ -206,6 +224,113 @@ pub fn host_start_orphan_scanner(env: Env, ports: Unknown<'_>) -> Result<sys::na
         p.get(c"setScanner")?.call_plain(&[scanner])?;
         call(scanner, c"start", &[])?;
         undef(p)
+    })?
+    .raw())
+}
+
+#[napi]
+pub fn host_message_search_runtime(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    Ok(function(p, "messageSearchRuntime", 0, 0, |p, _| {
+        p.get(c"create")?.call_plain(&[fields(
+            p,
+            &[
+                ("dataDir", p.get(c"paths")?.get(c"root")?),
+                ("logger", p.get(c"logger")?),
+            ],
+        )?])
+    })?
+    .raw())
+}
+
+#[napi]
+pub fn host_router_active_turn(env: Env, sessions: Unknown<'_>) -> Result<sys::napi_value> {
+    let sessions = L::new(&env, sessions);
+    Ok(
+        function(sessions, "activeTurnForSession", 1, 1, |sessions, a| {
+            call(sessions, c"get", a)?.optional(c"_activeTurn")
+        })?
+        .raw(),
+    )
+}
+
+#[napi]
+pub fn host_heartbeat_warning(env: Env, logger: Unknown<'_>) -> Result<sys::napi_value> {
+    let logger = L::new(&env, logger);
+    Ok(function(logger, "logWarn", 2, 2, |logger, a| {
+        let warn = logger.get(c"warn")?;
+        let error = a[1];
+        let message = if error.truthy()? && error.get(c"message")?.truthy()? {
+            error.get(c"message")?
+        } else {
+            logger.global()?.get(c"String")?.call_plain(&[error])?
+        };
+        warn.call(logger, &[a[0], fields(logger, &[("error", message)])?])
+    })?
+    .raw())
+}
+
+#[napi]
+pub fn host_report_provider_router(env: Env, ports: Unknown<'_>) -> Result<()> {
+    let p = L::new(&env, ports);
+    let runtime = p.get(c"runtime")?;
+    let logger = p.get(c"logger")?;
+    let info = logger.get(c"info")?;
+    let detail = fields(
+        p,
+        &[
+            ("mode", runtime.get(c"mode")?),
+            ("portApiVersion", runtime.get(c"apiVersion")?),
+            ("routerApiVersion", runtime.get(c"routerApiVersion")?),
+            (
+                "capabilities",
+                or(runtime.get(c"routerCapabilities")?, obj(p)?)?,
+            ),
+        ],
+    )?;
+    info.call(logger, &[text(p, "provider_router_runtime")?, detail])?;
+    Ok(())
+}
+
+#[napi]
+pub fn host_directory_mutation_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
+    let p = L::new(&env, ports);
+    let list = function(p, "listByDir", 1, 1, |p, a| {
+        call(p.get(c"records")?, c"listByDir", a)
+    })?;
+    let commit = function(p, "commitCrossFileWrite", 1, 1, |p, a| {
+        call(p.get(c"owner")?, c"commitCrossFileWrite", a)
+    })?;
+    let save = function(p, "saveDirectories", 0, 0, |p, _| {
+        let directory = p.get(c"getDirectoryModule")?.call_plain(&[])?;
+        call(directory.get(c"repo")?, c"save", &[])?;
+        undef(p)
+    })?;
+    Ok(fields(
+        p,
+        &[
+            ("listByDir", list),
+            ("commitCrossFileWrite", commit),
+            ("saveDirectories", save),
+        ],
+    )?
+    .raw())
+}
+
+#[napi]
+pub fn host_user_input_resolved(env: Env, broadcast: Unknown<'_>) -> Result<sys::napi_value> {
+    let broadcast = L::new(&env, broadcast);
+    Ok(function(broadcast, "onResolved", 4, 4, |broadcast, a| {
+        let event = fields(
+            broadcast,
+            &[
+                ("type", text(broadcast, "user_input_resolved")?),
+                ("requestId", a[1]),
+                ("taskId", coalesce(a[2], null(broadcast)?)?),
+            ],
+        )?;
+        event.spread_from(a[3])?;
+        broadcast.call_plain(&[a[0], event])
     })?
     .raw())
 }

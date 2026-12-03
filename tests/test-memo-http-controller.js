@@ -343,14 +343,13 @@ test('send delegates only valid turns and fails closed when start fails', async 
 test('production server mounts only the injected memo module', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   const entry = fs.readFileSync(path.join(__dirname, '../native/addon/src/memo_runtime/mod.rs'), 'utf8');
-  assert.match(source, /const \{ createMemoModule \} = nativeBinding\.memoRuntime;/);
-  assert.equal((source.match(/createMemoModule\(\{/g) || []).length, 1);
+  assert.match(source, /const \{ createHostMemoModule \} = nativeBinding\.memoRuntime;/);
+  assert.equal((source.match(/createHostMemoModule\(\{/g) || []).length, 1);
   assert.doesNotMatch(source, /app\.(?:get|put|post)\('\/api\/directories\/:id\/memo/);
   assert.doesNotMatch(source, /const MEMO_(?:FILENAME|MAX_BYTES)/);
-  assert.match(source, /runTurn: \(id, text, options\) => chatTurnEngine\.admitChatWork\(id, text, options\)/);
+  assert.match(source, /getChatTurnEngine: \(\) => chatTurnEngine/);
   assert.match(source, /memoRoot: MEMORY_STORE_ROOT/);
-  // The legacy-memo migration is sequenced by the Rust server host: server.js only
-  // hands the memo module over, and the host waits for migrateLegacy()'s done flag.
+  // The native host starts legacy migration and observes its completion promise.
   assert.match(source, /getNative\(\)\.hostMigrateLegacyMemos\(\{ memo: memoModule, console \}\)/);
   const workflow = fs.readFileSync(path.join(__dirname, '../native/addon/src/server_host/workflow.rs'), 'utf8');
   assert.match(workflow, /call\(p\.get\(c"memo"\)\?, c"migrateLegacy", &\[\]\)\?\.get\(c"done"\)/);

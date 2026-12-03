@@ -117,3 +117,34 @@ test('超过单条上限的字段被截断并标记 truncated', async t => {
   assert.ok(fs.statSync(file).size < 64 * 1024, '截断后的行必须远小于原始 200KB');
   assert.ok(fs.existsSync(path.join(dataDir, 'chat_history', 'index.sqlite')));
 });
+
+test('普通与辅助会话独立使用字节上限，读取窗口不改写文件', async t => {
+  const keys = ['MULTICC_CHAT_HISTORY_MAX_BYTES', 'MULTICC_CHAT_HISTORY_AUX_MAX_BYTES'];
+  const previous = keys.map(key => process.env[key]);
+  const budgets = [64 * 1024, 32 * 1024];
+  t.after(() => keys.forEach((key, i) => {
+    if (previous[i] === undefined) delete process.env[key];
+    else process.env[key] = previous[i];
+  }));
+  keys.forEach((key, i) => { process.env[key] = String(budgets[i]); });
+  const { repository } = fixture(t);
+  const rows = Array.from({ length: 48 }, (_unused, index) => ({
+    id: `budget-${index}`, role: 'user', content: '\n中\\'.repeat(1200),
+  }));
+  for (const [i, id] of ['ordinary', '__aux__'].entries()) {
+    await repository.writeAsync(id, JSON.stringify(rows));
+    const file = repository.fileFor(id);
+    const original = fs.readFileSync(file);
+    assert.ok(original.length <= budgets[i]);
+    const parsed = repository.readOwned(id);
+    assert.ok(parsed.length >= 4 && parsed.length < rows.length);
+    assert.equal(parsed.at(-1).id, 'budget-47');
+    assert.equal(parsed.at(-1).truncated, true);
+    const page = await repository.readPhysicalRangeAsync(id, parsed.length - 2, parsed.length, budgets[i]);
+    assert.equal(page.total, parsed.length);
+    assert.deepEqual(page.records.map(record => JSON.parse(record).id), ['budget-46', 'budget-47']);
+    assert.deepEqual(fs.readFileSync(file), original);
+    repository.write(id, rows);
+    assert.ok(fs.statSync(file).size <= budgets[i]);
+  }
+});
