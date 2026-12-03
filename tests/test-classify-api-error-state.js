@@ -15,6 +15,53 @@ const { createBackgroundTaskRuntime } = require('../src/native/binding').backgro
 const { createUnattendedHost } = require('../src/native/binding').unattendedHost;
 const { recordsOf, appendClassifyHistory } = require('./helpers/session-records');
 
+test('production classification resolves current owners for state, effects and memory', () => {
+  const { hostClassifyWorkspacePorts, hostClassifyTurnPorts, hostClassifyTaskPorts } = require('../src/native/binding').getNative();
+  let workspace, errors, push, states, distiller;
+  const directories = new Map();
+  const records = new Map([['s1', { dirId: 'd1' }]]);
+  const ports = {
+    ...hostClassifyWorkspacePorts(() => workspace),
+    ...hostClassifyTurnPorts({ getApiErrorHost: () => errors, getPushRuntime: () => push }),
+    ...hostClassifyTaskPorts({
+      directories, records, getTaskStates: () => states, getDistiller: () => distiller,
+    }),
+  };
+  const effects = [];
+  const remember = name => (...args) => effects.push([name, ...args]);
+  const status = { status: 'idle' };
+  const event = { type: 'notify' };
+  workspace = {
+    summaries: new Map([['s1', 'goal']]),
+    setSummary: remember('summary'),
+    setStatus: remember('status'),
+    broadcast: remember('broadcast'),
+  };
+  errors = { evaluateTurnApiError: remember('error'), turnHasSideEffects: turn => turn === event };
+  push = { notify: remember('push') };
+  states = { appendClassifyHistory(...args) { assert.equal(this, states); remember('history')(...args); } };
+  distiller = { record(input) { assert.equal(this, distiller); remember('memory')(input); } };
+  const directory = { id: 'd1' };
+  directories.set('d1', directory);
+  assert.equal(ports.getSessionSummaries(), workspace.summaries);
+  assert.deepEqual(ports.getDirectories(), [directory]);
+  assert.equal(ports.turnHasSideEffects(event), true);
+  ports.setSessionSummary('s1', 'goal');
+  ports.setSessionStatus('s1', status);
+  ports.workspaceBroadcast('d1', event);
+  ports.evaluateTurnApiError(event);
+  ports.triggerPush('s1', 'task', 'goal', status);
+  ports.appendClassifyHistory('s1', event, 123);
+  ports.writeTaskMemoryCandidate('s1', 't1', 'candidate');
+  ports.writeTaskMemoryCandidate('missing', 't2', 'unscoped');
+  assert.deepEqual(effects, [
+    ['summary', 's1', 'goal'], ['status', 's1', status], ['broadcast', 'd1', event],
+    ['error', event], ['push', 's1', 'task', 'goal', status], ['history', 's1', event, 123],
+    ['memory', { dirId: 'd1', taskId: 't1', text: 'candidate', tag: 'aux' }],
+    ['memory', { dirId: undefined, taskId: 't2', text: 'unscoped', tag: 'aux' }],
+  ]);
+});
+
 const FAIL_FAST = Object.freeze({
   category: 'unknown', provider: 'qoder', code: 'error_during_execution',
   retryable: true, safeToRetry: true, phase: 'before_first_token',

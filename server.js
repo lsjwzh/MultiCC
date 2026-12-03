@@ -790,16 +790,14 @@ const codexProxyMounts = providerRouterRuntime.mountProtocolProxies(app, {
 // bounded composition. Dependencies that initialize later (Aux, workspace facts,
 // classifier helpers) are resolved lazily by closures and never snapshotted here.
 const workspaceGitMerge = getNative().hostTaskGitMerge({ gitMergeBack, getAdmission: () => workspaceAdmission });
+const classifyWorkspace = getNative().hostClassifyWorkspacePorts(() => workspaceRuntime);
 const sessionGitRuntime = createSessionGitRuntime({
   records: persistedSessions, directories,
   terminalSessions: sessions, chatSessions,
   gitWorktreeMergeState, gitBaseBranch,
   gitRunQueued, gitMergeBack: workspaceGitMerge,
   gitSyncFromBase, gitRebaseResolve,
-  appendEvent, workspaceBroadcast: (...args) => workspaceBroadcast(...args),
-  // Ephemeral result notice for the turn-end auto-commit; chatBroadcast is a
-  // hoisted function declaration, safe to reference before its definition line.
-  chatBroadcast: (...args) => chatBroadcast(...args),
+  appendEvent, workspaceBroadcast: classifyWorkspace.workspaceBroadcast, chatBroadcast,
   getTaskBoardRuntime: () => taskBoardRuntime,
   existsSync: fs.existsSync, now: Date.now, random: Math.random, asyncHandler, logger: console,
   readFile: fs.promises.readFile,
@@ -808,42 +806,25 @@ const mergeStateCached = sessionGitRuntime.mergeStateCached;
 const classifyStateMachine = createClassifyStateMachine({
   persistedSessions,
   chatSessions,
-  getSessionSummaries: () => sessionSummaries,
+  ...classifyWorkspace,
   logger,
   getAuxQueue: () => auxQueue,
   getSessionWorkHost: () => sessionWorkHost,
   getLivenessRuntime: () => livenessRuntime,
   getTaskContextHost: () => taskContextHost,
-  getTaskBoardRuntime: () => taskBoardRuntime, getMessageSearch: () => messageSearchRuntime(),
+  getTaskBoardRuntime: () => taskBoardRuntime, getMessageSearch: messageSearchRuntime,
   getUserInputSignalHost: () => userInputSignalHost,
   getApiErrorHost: () => apiErrorHost,
   getWaitInjector: () => waitInjector, getUnattendedHost: () => unattendedHost,
   setTaskState,
   getTaskState,
-  // Direct classify-history writer routes through the record owner (late-bound:
-  // the task-state store is composed below, calls only happen at runtime).
-  appendClassifyHistory: (...args) => taskStates.appendClassifyHistory(...args),
-  setSessionSummary: (...args) => setSessionSummary(...args),
-  setSessionStatus: (...args) => setSessionStatus(...args),
-  chatBroadcast: (...args) => chatBroadcast(...args),
-  workspaceBroadcast: (...args) => workspaceBroadcast(...args),
-  terminalBroadcast: (...args) => terminalBroadcast(...args),
-  triggerPush: (...args) => triggerPush(...args),
-  evaluateTurnApiError: (...args) => evaluateTurnApiError(...args),
-  turnHasSideEffects: (...args) => turnHasSideEffects(...args),
-  retryNotice: (...args) => retryNotice(...args),
-  loadChatHistory: (...args) => loadChatHistory(...args),
-  viewChatHistory: (...args) => viewChatHistory(...args),
-  appendChatMessage: (...args) => appendChatMessage(...args),
+  chatBroadcast, terminalBroadcast, retryNotice, loadChatHistory, viewChatHistory, appendChatMessage,
+  ...getNative().hostClassifyTurnPorts({ getApiErrorHost: () => apiErrorHost, getPushRuntime: () => pushRuntime }),
   annotateChatTurn: getNative().hostChatTurnAnnotation(() => chatHistoryRuntime),
   getAuxRunLog: () => auxRunLog,
-  // 目录建议（「更适合另一个目录」）的清单来源；只读快照，token 截断在 task-attribution。
-  getDirectories: () => [...directories.values()],
-  hasBackgroundPending: sessionName => backgroundTaskRuntime.hasProcessBackgroundTasks(sessionName),
-  // P4 蒸馏：folderMemory 在下方才创建，这里闭包惰性取——写入只发生在 turn
-  // 结束后，届时早已初始化完成。
-  writeTaskMemoryCandidate: (sessionName, taskId, candidate) => taskMemoryDistiller.record({
-    dirId: persistedSessions.get(sessionName)?.dirId, taskId, text: candidate, tag: 'aux',
+  hasBackgroundPending: hasLiveBackgroundTasks,
+  ...getNative().hostClassifyTaskPorts({
+    directories, records: persistedSessions, getTaskStates: () => taskStates, getDistiller: () => taskMemoryDistiller,
   }),
 });
 const {
@@ -919,10 +900,8 @@ const workspaceRuntime = createWorkspaceRuntime({
   directories,
   chatSessions,
   workspaceSnapshot,
-  resolveStateTarget: id => taskShellHost.stateTarget(id), stateSources: id => taskShellHost.stateSources(id),
-  sessionView: id => sessionAdmin.sessionView(id),
-  recentEvents: dirId => recentEvents(dirId),
-  mergeState: (directory, session) => mergeStateCached(directory, session),
+  ...getNative().hostWorkspaceTaskViewPorts(() => taskShellHost),
+  sessionView: sessionAdmin.sessionView, recentEvents, mergeState: mergeStateCached,
   setTaskState,
   saveBestEffort: savePersistedSessionsBestEffort,
   metrics,
@@ -933,7 +912,6 @@ const workspaceStatus = workspaceRuntime.status;
 const workspaceClients = workspaceRuntime.clients;
 const sessionSummaries = workspaceRuntime.summaries;
 const workspaceBroadcast = workspaceRuntime.broadcast;
-const setSessionSummary = workspaceRuntime.setSummary;
 const setSessionStatus = workspaceRuntime.setStatus;
 
 // Agent presets, installed skills and Claude history share one read/cleanup boundary.
