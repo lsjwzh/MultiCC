@@ -217,6 +217,12 @@ pub fn host_chat_history_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi
             ("viewChatHistory", 1, 1, |p, a| {
                 call(p.get(c"runtime")?.call_plain(&[])?, c"viewHistory", a)
             }),
+            ("replaceHistory", 3, 3, |p, a| {
+                call(p.get(c"runtime")?.call_plain(&[])?, c"replaceHistory", a)
+            }),
+            ("mergeHistory", 3, 3, |p, a| {
+                call(p.get(c"runtime")?.call_plain(&[])?, c"mergeHistory", a)
+            }),
             ("chatLastActivity", 2, 2, |p, a| {
                 call(p.get(c"runtime")?.call_plain(&[])?, c"lastActivity", a)
             }),

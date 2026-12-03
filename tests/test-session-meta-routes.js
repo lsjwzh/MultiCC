@@ -40,6 +40,19 @@ function response() {
   };
 }
 
+test('the captured liveness route accepts the initialized runtime and retains its receiver', async () => {
+  const livenessRuntime = {
+    async assess(id, options) {
+      assert.equal(this, livenessRuntime);
+      return { id, ...options };
+    },
+  };
+  const world = mount(current, { getLivenessRuntime: undefined, livenessRuntime });
+  const res = response();
+  await world.assess({ params: { id: 'a' }, query: { probe: '0' } }, res);
+  assert.deepEqual(res.body, { id: 'a', probe: false });
+});
+
 for (const [name, api] of Object.entries({ frozen, current })) {
   test(name + ' note writes retain UTF-16 slicing, object identity and effect order', () => {
     const world = mount(api);

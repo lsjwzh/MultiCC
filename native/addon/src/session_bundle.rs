@@ -311,6 +311,18 @@ fn mount_kind<'a>(p: L<'a>, app: L<'a>, zip: bool) -> Result<L<'a>> {
 }
 fn create<'a>(ports: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
     let d = or(a[0], obj(ports)?)?;
+    let folder = d.get(c"folderMemory")?;
+    let d = if folder.undefined()? {
+        d
+    } else {
+        copy(
+            d,
+            &[(
+                "getFolderMemory",
+                function(folder, "getFolderMemory", 0, 0, |folder, _| Ok(folder))?,
+            )],
+        )?
+    };
     for (key, msg) in [
         (c"persistedSessions", "persistedSessions map is required"),
         (c"directories", "directories map is required"),

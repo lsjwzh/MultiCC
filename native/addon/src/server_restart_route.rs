@@ -346,7 +346,10 @@ fn create<'a>(ports: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                             .explicit_number()?,
                     )
                 })?,
-                b"getHost" => function(ports, "getHost", 0, 0, |p, _| text(p, "127.0.0.1"))?,
+                b"getHost" => {
+                    let host = with_default(a[0].get(c"bindHost")?, text(ports, "127.0.0.1")?)?;
+                    function(host, "getHost", 0, 0, |host, _| Ok(host))?
+                }
                 b"isDesktopMode" => function(ports, "isDesktopMode", 0, 0, |p, _| {
                     let value = or(
                         p.get(c"process")?.get(c"env")?.get(c"MULTICC_DESKTOP")?,

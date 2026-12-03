@@ -64,6 +64,12 @@ function fixture(api, root, options = {}) {
     replaceHistory: (...args) => { note('replace', ...args); return options.rejectHistory ? Promise.reject(new Error('disk refused')) : Promise.resolve(); },
     agentsSkillsDir: path.join(root, 'skills'), listInstalledSkills: () => [],
   };
+  if (api === current) {
+    const runtimeHistory = { replaceHistory: deps.replaceHistory, mergeHistory: deps.mergeHistory };
+    const { replaceHistory, mergeHistory } = binding.getNative().hostChatHistoryPorts({ runtime: () => runtimeHistory });
+    Object.assign(deps, { folderMemory: memory, replaceHistory, mergeHistory });
+    delete deps.getFolderMemory;
+  }
   const runtime = api.createSessionBundleRoutes(deps);
   const app = Object.fromEntries(['get', 'post'].map(method => [method, (url, ...handlers) => {
     mounted.push(method.toUpperCase() + ' ' + url); routes.set(method.toUpperCase() + ' ' + url, handlers.at(-1));
