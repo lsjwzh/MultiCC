@@ -6,8 +6,9 @@
 //!
 //! Path matching, body parsing and session guards are shared with the other
 //! gateway routes. The Rust runtime owns host lifecycle, power, system
-//! settings, diagnosis, the operations terminal and standalone updates.
-//! Explicit Node mode uses the existing host port for these operations.
+//! settings, diagnosis, developer tools, Agent installers, the operations
+//! terminal and standalone updates. Explicit Node mode uses the existing host
+//! port for these operations.
 //!
 //! Locality is decided here, on the real client address, and passed to the
 //! host as one boolean. The Node child sees every host-port call as loopback
@@ -37,8 +38,22 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::session_admin::guard_for_app;
 use crate::app::App;
 use crate::host_port;
+mod agent_install;
+mod developer_tools;
 pub(crate) mod ops_terminal;
 use crate::terminal::ops;
+
+/// Run the Agent install/update policy at standalone startup. The App stores
+/// its installer state and drains any admitted job during shutdown.
+pub async fn ensure_agent_on_start(app: &App) -> Value {
+    agent_install::ensure_on_start(app).await
+}
+
+/// Shared resolver for native Git consumers, including the portable macOS copy
+/// installed while the gateway is already running.
+pub async fn resolve_git_executable(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    developer_tools::toolchain(home).await.git
+}
 
 /// The host port the Node child serves (`native/addon/src/host_ops_host.rs`).
 const HOST_PATH: &str = "/api/__host/host-ops";
@@ -391,6 +406,20 @@ pub async fn handle(
         }
         if let Some(response) =
             super::host_system::handle(app, route, ctx, &request_body, local).await
+        {
+            return response;
+        }
+        if let Some(response) =
+            developer_tools::handle(app, ctx, route, &app.ops_terminal).await
+        {
+            return response;
+        }
+        if let Some(response) =
+            agent_install::handle(app, ctx, route, local, &app.ops_terminal).await
+        {
+            return response;
+        }
+        if let Some(response) = super::system::privacy(app, ctx, route, &request_body, local).await
         {
             return response;
         }

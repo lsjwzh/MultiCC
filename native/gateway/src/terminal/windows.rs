@@ -92,6 +92,10 @@ pub(super) async fn spawn(spec: TerminalSpec) -> io::Result<Process> {
             let _ = child.kill();
             return Err(io::Error::other("terminal process has no handle"));
         };
+        // portable-pty returns an already-started ConPTY process. Descendants
+        // created before this assignment can escape the job. Atomic assignment
+        // would require the Windows PTY launcher to set the job-list attribute
+        // on its CreateProcessW call, or expose the suspended primary thread.
         if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
             let error = io::Error::last_os_error();
             let _ = child.kill();

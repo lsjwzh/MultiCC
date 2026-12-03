@@ -99,8 +99,13 @@ struct State {
     job: Option<Arc<Mutex<Job>>>,
 }
 
+/// The App owns one command runner and independent installer job slots.
 #[derive(Default)]
-pub struct OpsTerminal(Mutex<State>);
+pub struct OpsTerminal {
+    repair: JobRunner,
+    pub(super) git_install: JobRunner,
+    pub(super) agent_install: Arc<super::agent_install::AgentInstall>,
+}
 
 impl OpsTerminal {
     pub fn start(&self, body: &Value, home: &Path) -> (u16, Value) {
@@ -115,28 +120,127 @@ impl OpsTerminal {
                 "message":"command must be a non-empty string of at most 2000 characters"}),
             );
         };
+        match self
+            .repair
+            .launch(command, shell(command), home, home, JOB_TIMEOUT)
+        {
+            Ok(job) => (200, json!({"ok":true,"job":job.snapshot(0)})),
+            Err(LaunchError::Busy(job)) => (
+                409,
+                json!({
+                    "ok":false,"code":"OPS_BUSY","message":"a command is still running","job":job.snapshot(0)
+                }),
+            ),
+            Err(LaunchError::Closed) => (
+                409,
+                json!({
+                    "ok":false,"code":"OPS_SHUTTING_DOWN","message":"server is shutting down"
+                }),
+            ),
+            Err(LaunchError::Spawn(job)) => (
+                500,
+                json!({
+                    "ok":false,"code":"OPS_SPAWN_FAILED","job":job.snapshot(0)
+                }),
+            ),
+        }
+    }
+
+    pub fn status(&self, from: u64) -> Value {
+        json!({"ok":true,"job":self.repair.latest().map(|job| job.snapshot(from))})
+    }
+
+    pub fn stop(&self, from: u64) -> Value {
+        let snapshot = self.repair.latest().map(|job| {
+            let mut job = job.0.lock().unwrap();
+            job.stop();
+            job.snapshot(from)
+        });
+        json!({"ok":true,"job":snapshot})
+    }
+
+    pub async fn shutdown(&self) {
+        tokio::join!(
+            self.repair.shutdown(),
+            self.git_install.shutdown(),
+            self.agent_install.shutdown()
+        );
+    }
+}
+
+#[derive(Default)]
+pub(super) struct JobRunner(Mutex<State>);
+
+#[derive(Clone)]
+pub(super) struct JobHandle(Arc<Mutex<Job>>);
+
+pub(super) struct JobResult {
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub error: Option<String>,
+    pub timed_out: bool,
+}
+
+pub(super) enum LaunchError {
+    Busy(JobHandle),
+    Closed,
+    Spawn(JobHandle),
+}
+
+impl JobHandle {
+    fn snapshot(&self, from: u64) -> Value {
+        self.0.lock().unwrap().snapshot(from)
+    }
+
+    pub(super) fn tail(&self, limit: usize) -> JobResult {
+        let job = self.0.lock().unwrap();
+        let start = job.output.len().saturating_sub(limit);
+        let units: Vec<_> = job.output.iter().skip(start).copied().collect();
+        let running = *job.state.borrow() != JobPhase::Finished;
+        JobResult {
+            running,
+            exit_code: job.exit_code,
+            output: String::from_utf16_lossy(&units),
+            error: job.error.clone(),
+            timed_out: job.timed_out,
+        }
+    }
+
+    pub(super) async fn wait(&self, limit: usize) -> JobResult {
+        let mut phase = self.0.lock().unwrap().state.subscribe();
+        let _ = phase.wait_for(|phase| *phase == JobPhase::Finished).await;
+        self.tail(limit)
+    }
+}
+
+impl JobRunner {
+    pub(super) fn latest(&self) -> Option<JobHandle> {
+        self.0.lock().unwrap().job.clone().map(JobHandle)
+    }
+
+    pub(super) fn launch(
+        &self,
+        title: &str,
+        command: Command,
+        cwd: &Path,
+        home: &Path,
+        timeout: Duration,
+    ) -> Result<JobHandle, LaunchError> {
         let mut state = self.0.lock().unwrap();
         if state.closed {
-            return (
-                409,
-                json!({"ok":false,"code":"OPS_SHUTTING_DOWN","message":"server is shutting down"}),
-            );
+            return Err(LaunchError::Closed);
         }
         if let Some(job) = &state.job {
-            let job = job.lock().unwrap();
-            if *job.state.borrow() != JobPhase::Finished {
-                return (
-                    409,
-                    json!({"ok":false,"code":"OPS_BUSY",
-                    "message":"a command is still running","job":job.snapshot(0)}),
-                );
+            if *job.lock().unwrap().state.borrow() != JobPhase::Finished {
+                return Err(LaunchError::Busy(JobHandle(Arc::clone(job))));
             }
         }
         state.seq = state.seq.saturating_add(1);
-        let (status, watch) = watch::channel(JobPhase::Running);
+        let (status, phase) = watch::channel(JobPhase::Running);
         let mut job = Job {
             id: state.seq,
-            command: command.to_owned(),
+            command: title.to_owned(),
             started: Instant::now(),
             elapsed: None,
             dropped: 0,
@@ -147,53 +251,30 @@ impl OpsTerminal {
             error: None,
             state: status,
         };
-        let (child, group) = match shell(command, home) {
-            Ok(process) => process,
-            Err(error) => {
-                job.finish(Err(error));
-                let info = job.snapshot(0);
-                state.job = Some(Arc::new(Mutex::new(job)));
-                return (
-                    500,
-                    json!({"ok":false,"code":"OPS_SPAWN_FAILED","job":info}),
-                );
-            }
-        };
-        let info = job.snapshot(0);
+        let process = spawn_command(command, cwd, home);
+        if let Err(error) = &process {
+            job.finish(Err(io::Error::new(error.kind(), error.to_string())));
+        }
         let job = Arc::new(Mutex::new(job));
         state.job = Some(Arc::clone(&job));
-        tokio::spawn(run(child, group, watch, job));
-        (200, json!({"ok":true,"job":info}))
+        match process {
+            Ok((child, group)) => {
+                tokio::spawn(run(child, group, phase, Arc::clone(&job), timeout));
+                Ok(JobHandle(job))
+            }
+            Err(_) => Err(LaunchError::Spawn(JobHandle(job))),
+        }
     }
 
-    pub fn status(&self, from: u64) -> Value {
-        let state = self.0.lock().unwrap();
-        json!({"ok":true,"job":state.job.as_ref().map(|job| job.lock().unwrap().snapshot(from))})
-    }
-
-    pub fn stop(&self, from: u64) -> Value {
-        let state = self.0.lock().unwrap();
-        let snapshot = state.job.as_ref().map(|job| {
-            let mut job = job.lock().unwrap();
-            job.stop();
-            job.snapshot(from)
-        });
-        json!({"ok":true,"job":snapshot})
-    }
-
-    pub async fn shutdown(&self) {
+    pub(super) async fn shutdown(&self) {
         let job = {
             let mut state = self.0.lock().unwrap();
             state.closed = true;
             state.job.clone()
         };
         if let Some(job) = job {
-            let mut watch = {
-                let mut job = job.lock().unwrap();
-                job.stop();
-                job.state.subscribe()
-            };
-            let _ = watch.wait_for(|phase| *phase == JobPhase::Finished).await;
+            job.lock().unwrap().stop();
+            JobHandle(job).wait(0).await;
         }
     }
 }
@@ -204,25 +285,32 @@ type Group = libc::pid_t;
 #[cfg(windows)]
 type Group = std::os::windows::io::OwnedHandle;
 
-fn shell(source: &str, home: &Path) -> io::Result<(Child, Group)> {
+fn shell(source: &str) -> Command {
     #[cfg(windows)]
-    let mut command = {
+    let command = {
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
         let mut command = Command::new("cmd.exe");
-        // cmd.exe interprets its command tail itself, so standard argv quoting
-        // would corrupt embedded double quotes and command operators.
         command.args(["/d", "/s", "/c"]);
         command.as_std_mut().raw_arg(format!("\"{source}\""));
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         command
     };
     #[cfg(unix)]
-    let mut command = {
+    let command = {
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", source]).process_group(0);
+        command.args(["-c", source]);
         command
     };
+    command
+}
+
+fn spawn_command(mut command: Command, cwd: &Path, home: &Path) -> io::Result<(Child, Group)> {
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    }
     if !home.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -231,8 +319,27 @@ fn shell(source: &str, home: &Path) -> io::Result<(Child, Group)> {
     }
     #[cfg(windows)]
     command.env("USERPROFILE", home);
+    #[cfg(target_os = "macos")]
+    {
+        let git = super::developer_tools::portable_git(home);
+        if let Some(bin) = git.parent().filter(|_| is_executable(&git)) {
+            let inherited = std::env::var_os("PATH").unwrap_or_default();
+            let mut dirs: Vec<_> = std::env::split_paths(&inherited)
+                .filter(|path| !path.as_os_str().is_empty() && path != bin)
+                .collect();
+            let index = dirs
+                .iter()
+                .position(|path| path == Path::new("/usr/bin"))
+                .unwrap_or(0);
+            dirs.insert(index, bin.to_path_buf());
+            command.env(
+                "PATH",
+                std::env::join_paths(dirs).map_err(io::Error::other)?,
+            );
+        }
+    }
     command
-        .current_dir(home)
+        .current_dir(cwd)
         .env("HOME", home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -263,7 +370,7 @@ fn shell(source: &str, home: &Path) -> io::Result<(Child, Group)> {
     Ok((child, group))
 }
 
-impl Drop for OpsTerminal {
+impl Drop for JobRunner {
     fn drop(&mut self) {
         let state = self
             .0
@@ -282,6 +389,7 @@ async fn run(
     group: Group,
     mut stop: watch::Receiver<JobPhase>,
     job: Arc<Mutex<Job>>,
+    timeout: Duration,
 ) {
     let stdout = child.stdout.take().expect("repair output is piped");
     let stderr = child.stderr.take().expect("repair errors are piped");
@@ -292,10 +400,12 @@ async fn run(
             let cleanup = hard_stop(&group);
             (status, cleanup.err())
         }
-        _ = stop.wait_for(|phase| *phase != JobPhase::Running) => {
+        _ = async {
+            let _ = stop.wait_for(|phase| *phase != JobPhase::Running).await;
+        } => {
             stop_child(&mut child, &group).await
         }
-        _ = tokio::time::sleep(JOB_TIMEOUT) => {
+        _ = tokio::time::sleep(timeout) => {
             job.lock().unwrap().timed_out = true;
             stop_child(&mut child, &group).await
         }
@@ -523,56 +633,30 @@ const PACKAGES: &[(&str, &str)] = &[
 
 pub async fn environment(home: &Path) -> Value {
     let names = if cfg!(windows) {
-        &["git", "winget", "choco", "scoop"][..]
+        &["winget", "choco", "scoop"][..]
     } else if cfg!(target_os = "macos") {
-        &["git", "brew"][..]
+        &["brew"][..]
     } else {
         &[
             "git", "dnf", "yum", "apt-get", "apk", "pacman", "zypper", "brew",
         ][..]
     };
-    let located = tokio::task::spawn_blocking(move || {
-        names
-            .iter()
-            .map(|name| (*name, find_in_path(name)))
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
-    let git = located
-        .iter()
-        .find(|(name, _)| *name == "git")
-        .and_then(|(_, path)| path.as_ref());
-    let git = match git {
-        Some(path)
-            if cfg!(target_os = "macos")
-                && path == Path::new("/usr/bin/git")
-                && probe(Path::new("/usr/bin/xcode-select"), &["-p"], home)
-                    .await
-                    .is_none() =>
-        {
-            None
-        }
-        path => path,
-    };
-    let (version, name, email) = if let Some(git) = git {
-        let version = probe(git, &["--version"], home).await;
-        let version = version
-            .as_deref()
-            .and_then(|line| line.strip_prefix("git version "))
-            .and_then(|line| line.split_whitespace().next())
-            .map(str::to_owned);
-        if version.is_some() {
-            let (name, email) = tokio::join!(
-                probe(git, &["config", "--get", "user.name"], home),
-                probe(git, &["config", "--get", "user.email"], home),
-            );
-            (version, name, email)
-        } else {
-            (None, None, None)
-        }
+    let (located, toolchain) = tokio::join!(
+        tokio::task::spawn_blocking(move || {
+            names
+                .iter()
+                .map(|name| (*name, find_in_path(name)))
+                .collect::<Vec<_>>()
+        }),
+        super::developer_tools::toolchain(home),
+    );
+    let (name, email) = if let Some(git) = &toolchain.git {
+        tokio::join!(
+            probe(git, &["config", "--get", "user.name"], home),
+            probe(git, &["config", "--get", "user.email"], home),
+        )
     } else {
-        (None, None, None)
+        (None, None)
     };
 
     #[cfg(unix)]
@@ -590,9 +674,10 @@ pub async fn environment(home: &Path) -> Value {
     #[cfg(windows)]
     let (account, root, sudo) = (Value::Null, false, false);
 
+    let located = located.unwrap_or_default();
     let manager = located
         .iter()
-        .find(|(name, path)| *name != "git" && path.is_some())
+        .find(|(_, path)| path.is_some())
         .map(|(name, _)| if *name == "apt-get" { "apt" } else { *name });
     let mut install_runnable = false;
     let install = manager
@@ -617,16 +702,9 @@ pub async fn environment(home: &Path) -> Value {
     if email.is_none() {
         fixes.push("git config --global user.email \"multicc@local\"");
     }
-    let platform = if cfg!(windows) {
-        "win32"
-    } else if cfg!(target_os = "macos") {
-        "darwin"
-    } else {
-        std::env::consts::OS
-    };
     json!({
-        "ok":true,"platform":platform,
-        "git":{"available":version.is_some(),"version":version},
+        "ok":true,"platform":platform(),
+        "git":{"available":toolchain.version.is_some(),"version":toolchain.version},
         "identity":{"name":name,"email":email,"valid":name.is_some() && email.is_some()},
         "account":account,"packageManager":manager,
         "suggestions":{"gitInstall":install,"gitInstallRunnable":install_runnable,
@@ -634,36 +712,49 @@ pub async fn environment(home: &Path) -> Value {
     })
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
+pub(super) fn platform() -> &'static str {
+    if cfg!(windows) {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+pub(super) fn find_in_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     #[cfg(windows)]
     let name = format!("{name}.exe");
     std::env::split_paths(&path)
-        .map(|dir| dir.join(&name))
-        .find(|path| {
-            let Ok(stat) = path.metadata() else {
-                return false;
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                stat.is_file() && stat.permissions().mode() & 0o111 != 0
+        .map(|dir| {
+            let candidate = dir.join(&name);
+            if candidate.is_absolute() {
+                Ok(candidate)
+            } else {
+                std::env::current_dir().map(|cwd| cwd.join(candidate))
             }
-            #[cfg(windows)]
-            stat.is_file()
         })
+        .filter_map(Result::ok)
+        .find(|path| is_executable(path))
 }
 
-async fn probe(program: &Path, args: &[&str], cwd: &Path) -> Option<String> {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let reply = tokio::time::timeout(Duration::from_secs(3), command.output())
+pub(super) fn is_executable(path: &Path) -> bool {
+    let Ok(stat) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        stat.is_file() && stat.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(windows)]
+    stat.is_file()
+}
+
+pub(super) async fn probe(program: &Path, args: &[&str], cwd: &Path) -> Option<String> {
+    let reply = probe_command(program, args, cwd, Duration::from_secs(3))
         .await
-        .ok()?
         .ok()?;
     if !reply.status.success() {
         return None;
@@ -677,4 +768,45 @@ async fn probe(program: &Path, args: &[&str], cwd: &Path) -> Option<String> {
             .trim()
             .to_owned(),
     )
+}
+
+pub(super) async fn probe_command(
+    program: &Path,
+    args: &[&str],
+    home: &Path,
+    timeout: Duration,
+) -> io::Result<std::process::Output> {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    command
+        .args(args)
+        .current_dir(home)
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let stdout = child.stdout.take().expect("probe stdout is piped");
+    let stderr = child.stderr.take().expect("probe stderr is piped");
+    let (status, stdout, stderr) = tokio::time::timeout(timeout, async {
+        tokio::try_join!(child.wait(), read_probe(stdout), read_probe(stderr))
+    })
+    .await??;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+async fn read_probe(pipe: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    const LIMIT: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    pipe.take(LIMIT + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::other("host probe output limit exceeded"));
+    }
+    Ok(bytes)
 }

@@ -324,8 +324,10 @@ pub async fn version_check(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Respo
 }
 
 async fn local_latest_tag(app: &App) -> Option<String> {
-    let mut git = tokio::process::Command::new("git");
+    let program = super::host_ops_routes::resolve_git_executable(&app.home_dir).await?;
+    let mut git = tokio::process::Command::new(program);
     git.current_dir(&app.package_root)
+        .env("HOME", &app.home_dir)
         .args([
             "ls-remote",
             "--tags",
