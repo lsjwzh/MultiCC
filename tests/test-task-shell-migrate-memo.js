@@ -140,6 +140,12 @@ test('task_shell_owner migrateTaskSessions short-circuits in steady state and re
   assert.deepEqual(r3.tasks.map(x => x.id), r2.tasks.map(x => x.id));
   assert.deepEqual(r4.migrated, r2.migrated);
 
+  // 普通任务板 revision 变更（deletedTaskIds 未变）不得使迁移短路失效。
+  f.board.revision += 5;
+  const rRev = await f.host.migrateTaskSessions();
+  assert.equal(f.migrateCalls, 2, '仅 board.revision 变化时必须继续命中短路');
+  assert.equal(rRev.tasks.length, 2);
+
   // 外部篡改返回对象与数组不得污染缓存。
   r3.tasks.pop();
   delete r3.tasks;

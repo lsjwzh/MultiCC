@@ -205,36 +205,47 @@ pub(super) fn list<'a>(p: L<'a>, options: L<'a>, subject: Subject) -> Result<L<'
             filter.set(c"status", fields(p, &[("$nin", list)])?)?;
         }
         let store = p.get(c"store")?;
-        if subject == Subject::Reference && callable(store.get(c"select")?)? {
-            let keys = array(p)?;
-            for name in [
-                "id",
-                "kind",
-                "ownerSessionId",
-                "status",
-                "createdAt",
-                "updatedAt",
-                "startedAt",
-                "completedAt",
-                "externalId",
-                "requestOutboxId",
-                "spec.chatId",
-                "spec.targetId",
-                "spec.taskId",
-                "spec.resultMode",
-                "spec.oneWay",
-            ] {
-                call(keys, c"push", &[text(p, name)?])?;
+        if callable(store.get(c"select")?)? {
+            if subject == Subject::Reference {
+                let keys = array(p)?;
+                for name in [
+                    "id",
+                    "kind",
+                    "ownerSessionId",
+                    "status",
+                    "createdAt",
+                    "updatedAt",
+                    "startedAt",
+                    "completedAt",
+                    "externalId",
+                    "requestOutboxId",
+                    "spec.chatId",
+                    "spec.targetId",
+                    "spec.taskId",
+                    "spec.resultMode",
+                    "spec.oneWay",
+                ] {
+                    call(keys, c"push", &[text(p, name)?])?;
+                }
+                let result = call(
+                    store,
+                    c"select",
+                    &[
+                        text(p, "operations")?,
+                        fields(p, &[("where", filter), ("fields", keys)])?,
+                    ],
+                )?;
+                return then(result, f, |f, a| finish(f, a[0], true));
             }
             let result = call(
                 store,
                 c"select",
                 &[
-                    text(p, "operations")?,
-                    fields(p, &[("where", filter), ("fields", keys)])?,
+                    text(p, subject.collection().to_str().unwrap())?,
+                    fields(p, &[("where", filter)])?,
                 ],
             )?;
-            return then(result, f, |f, a| finish(f, a[0], true));
+            return then(result, f, |f, a| finish(f, a[0], false));
         }
         f.set(c"filter", filter)?;
         let selector = function(f, "", 1, 1, move |f, a| {

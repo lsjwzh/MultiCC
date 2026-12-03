@@ -623,6 +623,21 @@ where
     }
 }
 
+fn gateway_notify_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .tls_built_in_native_certs(false)
+                .timeout(Duration::from_secs(2))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 /// Best-effort loopback notification from slave's `native/addon` into its
 /// local `multicc-gateway` SSE hub. Even if missed (e.g. gateway restarting),
 /// durable SQLite catch-up guarantees eventual delivery on SSE reconnect.
@@ -631,13 +646,8 @@ pub async fn notify_gateway_event(port: u16, capability: &str, event: &Value) ->
         return false;
     }
     let url = format!("http://127.0.0.1:{port}/api/__gateway/cross-machine/event");
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
+    let Some(client) = gateway_notify_client() else {
+        return false;
     };
     let body = serde_json::to_vec(event).unwrap_or_else(|_| b"{}".to_vec());
     match client

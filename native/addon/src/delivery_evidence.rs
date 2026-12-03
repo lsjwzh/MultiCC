@@ -161,14 +161,31 @@ fn correlate<'a>(p: L<'a>, run: L<'a>) -> Result<()> {
     if !end.truthy()? || !run.get(c"repoId")?.truthy()? {
         return Ok(());
     }
-    let j = last(p, "delivery:merge", |j| {
-        Ok(j.get(c"state")?.is_string("published")?
-            && same(j, c"sessionId", run, c"sessionId")?
-            && same(j, c"repoId", run, c"repoId")?
-            && same(j, c"baseRef", run, c"baseRef")?
-            && (end.equals(j.get(c"sourceRevision")?)?
-                || end.equals(j.get(c"publishedRevision")?)?))
-    })?;
+    let store = p.get(c"store")?;
+    let j = if callable(store.optional(c"deliveryLatestPublishedMerge")?)? {
+        call(
+            store,
+            c"deliveryLatestPublishedMerge",
+            &[fields(
+                p,
+                &[
+                    ("sessionId", run.get(c"sessionId")?),
+                    ("repoId", run.get(c"repoId")?),
+                    ("baseRef", run.get(c"baseRef")?),
+                    ("endCodeRevision", end),
+                ],
+            )?],
+        )?
+    } else {
+        last(p, "delivery:merge", |j| {
+            Ok(j.get(c"state")?.is_string("published")?
+                && same(j, c"sessionId", run, c"sessionId")?
+                && same(j, c"repoId", run, c"repoId")?
+                && same(j, c"baseRef", run, c"baseRef")?
+                && (end.equals(j.get(c"sourceRevision")?)?
+                    || end.equals(j.get(c"publishedRevision")?)?))
+        })?
+    };
     if j.truthy()? {
         let id = run.get(c"id")?;
         let attempt = run.get(c"attemptId")?;
@@ -432,31 +449,52 @@ fn summary<'a>(p: L<'a>, session: L<'a>, id: L<'a>) -> Result<L<'a>> {
     if id.truthy()? {
         let run = fact(p, "run-result", id)?;
         if run.truthy()? && run.get(c"sessionId")?.equals(session)? {
-            out = fields(
-                p,
-                &[
-                    ("run", run),
-                    (
-                        "integration",
-                        last(p, "task-first:integration", |i| {
-                            Ok(i.get(c"runId")?.equals(id)?
-                                && same(i, c"attemptId", run, c"attemptId")?)
-                        })?,
-                    ),
-                    (
-                        "barrier",
-                        last(p, "task-first:writer-barrier", |i| {
-                            i.get(c"turnId")?.equals(id)
-                        })?,
-                    ),
-                    (
-                        "application",
-                        last(p, "task-first:separation-application", |i| {
-                            i.get(c"turnId")?.equals(id)
-                        })?,
-                    ),
-                ],
-            )?;
+            let store = p.get(c"store")?;
+            if callable(store.optional(c"deliveryEvidenceSummary")?)? {
+                let fast = call(
+                    store,
+                    c"deliveryEvidenceSummary",
+                    &[fields(
+                        p,
+                        &[("runId", id), ("attemptId", run.get(c"attemptId")?)],
+                    )?],
+                )?;
+                out = fields(
+                    p,
+                    &[
+                        ("run", run),
+                        ("integration", fast.get(c"integration")?),
+                        ("barrier", fast.get(c"barrier")?),
+                        ("application", fast.get(c"application")?),
+                    ],
+                )?;
+            } else {
+                out = fields(
+                    p,
+                    &[
+                        ("run", run),
+                        (
+                            "integration",
+                            last(p, "task-first:integration", |i| {
+                                Ok(i.get(c"runId")?.equals(id)?
+                                    && same(i, c"attemptId", run, c"attemptId")?)
+                            })?,
+                        ),
+                        (
+                            "barrier",
+                            last(p, "task-first:writer-barrier", |i| {
+                                i.get(c"turnId")?.equals(id)
+                            })?,
+                        ),
+                        (
+                            "application",
+                            last(p, "task-first:separation-application", |i| {
+                                i.get(c"turnId")?.equals(id)
+                            })?,
+                        ),
+                    ],
+                )?;
+            }
         }
     }
     Ok(out)

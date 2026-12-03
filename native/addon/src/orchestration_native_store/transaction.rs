@@ -141,7 +141,7 @@ fn cleanup(f: L<'_>, tracked: bool) -> Result<L<'_>> {
     } else {
         request(s, "end", fields(s, &[])?)?;
     }
-    s.set(c"metrics", request(s, "metrics", fields(s, &[])?)?)?;
+    transport::mark_metrics_dirty(s);
     undefined(s)
 }
 fn on_settle<'a>(f: L<'a>, result: Result<L<'a>>, read_only: bool) -> Result<L<'a>> {
@@ -480,18 +480,52 @@ pub(super) fn install(s: L<'_>, api: L<'_>) -> Result<()> {
         )
     })?;
     api.set(c"runNativeCommandSync", raw(s, cmd.raw()))?;
-    for (name, m) in [("select", c"select"), ("count", c"count")] {
+    for (name, op) in [("select", "select"), ("count", "count")] {
+        let is_count = op == "count";
         set(
             api,
             name,
             function(s, name, 1, 2, move |s, a| {
-                let f = fields(s, &[("c", a[0]), ("o", default_object(a[1])?)])?;
-                read(
+                let f = frame(
                     s,
-                    cb(f, 1, move |f, a| {
-                        call(a[0], m, &[f.get(c"c")?, f.get(c"o")?])
-                    })?,
-                )
+                    &[("collection", a[0]), ("options", default_object(a[1])?)],
+                )?;
+                enqueue(f, move |f| {
+                    let s = f.get(c"s")?;
+                    ensure_open(s)?;
+                    let collection = f.get(c"collection")?;
+                    if !call(
+                        s.get(c"deps")?.get(c"COLLECTIONS")?,
+                        c"includes",
+                        &[collection],
+                    )?
+                    .truthy()?
+                    {
+                        return Err(s.type_error(&format!(
+                            "unknown orchestration collection {}",
+                            string_value(collection)?
+                        )));
+                    }
+                    let opts = if is_count {
+                        fields(s, &[("where", f.get(c"options")?)])?
+                    } else {
+                        f.get(c"options")?
+                    };
+                    let input = fields(
+                        s,
+                        &[
+                            ("collection", collection),
+                            ("options", opts),
+                            ("overrides", array(s, &[])?),
+                        ],
+                    )?;
+                    let p = request_async(s, op, input)?;
+                    if is_count {
+                        Ok(p)
+                    } else {
+                        yes(s, p, |_, r| transport::parse_rows(r.get(c"rowsJson")?))
+                    }
+                })
             })?,
         )?;
     }
