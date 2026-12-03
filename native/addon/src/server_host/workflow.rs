@@ -361,7 +361,11 @@ pub fn host_task_deletion_ports(env: Env, ports: Unknown<'_>) -> Result<sys::nap
                 p.get(c"save")?.call_plain(&[text(p, "task-delete")?])
             }),
             ("resetTaskState", 1, |p, a| {
-                call(p.get(c"getTaskStates")?.call_plain(&[])?, c"resetTaskState", a)
+                call(
+                    p.get(c"getTaskStates")?.call_plain(&[])?,
+                    c"resetTaskState",
+                    a,
+                )
             }),
         ],
     )?
@@ -375,7 +379,8 @@ pub fn host_task_board_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_v
         p,
         &[
             ("getPinnedTaskIds", 0, |p, _| {
-                p.get(c"readStoredPinIds")?.call_plain(&[p.get(c"pinsFile")?])
+                p.get(c"readStoredPinIds")?
+                    .call_plain(&[p.get(c"pinsFile")?])
             }),
             ("listShellTasks", 0, |p, _| {
                 call(p.get(c"getShell")?.call_plain(&[])?, c"listTasks", &[])
@@ -384,7 +389,11 @@ pub fn host_task_board_ports(env: Env, ports: Unknown<'_>) -> Result<sys::napi_v
                 call(p.get(c"getShell")?.call_plain(&[])?, c"retentionStart", &[])
             }),
             ("getTaskRetentionActivity", 1, |p, a| {
-                call(p.get(c"getShell")?.call_plain(&[])?, c"retentionActivity", a)
+                call(
+                    p.get(c"getShell")?.call_plain(&[])?,
+                    c"retentionActivity",
+                    a,
+                )
             }),
             ("relocateSessionWorkspace", 3, |p, a| {
                 call(p.get(c"sessionLifecycle")?, c"relocateSessionWorkspace", a)
@@ -955,7 +964,10 @@ pub fn host_cli_available(env: Env, availability: Unknown<'_>) -> Result<sys::na
     let availability = L::new(&env, availability);
     Ok(function(availability, "isCliAvailable", 1, 1, |lookup, a| {
         let summary = lookup.call_plain(&[])?;
-        flag(lookup, summary.get_key(a[0])?.optional(c"available")?.truthy()?)
+        flag(
+            lookup,
+            summary.get_key(a[0])?.optional(c"available")?.truthy()?,
+        )
     })?
     .raw())
 }
