@@ -61,7 +61,7 @@ pub struct TerminalSpec {
     pub program: OsString,
     pub args: Vec<OsString>,
     pub cwd: Option<PathBuf>,
-    /// Overrides and removals applied to the inherited environment.
+    /// Overrides and removals applied in order to the inherited environment.
     pub env: Vec<(OsString, Option<OsString>)>,
     pub size: TerminalSize,
     pub backend: TerminalBackend,

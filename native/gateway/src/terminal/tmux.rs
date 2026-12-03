@@ -242,15 +242,21 @@ pub(super) async fn attach_spec(
             args.extend(["-c".into(), cwd.into_os_string()]);
         }
         let mut words: Vec<OsString> = vec!["/usr/bin/env".into()];
-        for (key, value) in spec.env {
+        // Removals are applied by env after tmux's -e assignments. Resolve
+        // each key's final value first, just like the direct PTY launch.
+        let mut seen = std::collections::HashSet::new();
+        for (key, value) in spec.env.iter().rev() {
+            if !seen.insert(key) {
+                continue;
+            }
             match value {
                 Some(value) => {
-                    let mut assignment = key;
+                    let mut assignment = key.clone();
                     assignment.push("=");
                     assignment.push(value);
                     args.extend(["-e".into(), assignment]);
                 }
-                None => words.extend(["-u".into(), key]),
+                None => words.extend(["-u".into(), key.clone()]),
             }
         }
         words.push("--".into());
