@@ -352,12 +352,17 @@ test('workspace snapshots and events project only the current shell execution, i
 });
 
 test('switching execution clears a previous queue and reconnect supplies the same empty view', () => {
+  const { hostWorkspaceTaskViewPorts } = require('../src/native/binding').getNative();
   let selected = 'child';
   const target = id => ({ executionSessionId: id === 'working' ? selected : id });
-  const h = createHarness({ resolveStateTarget: target,
-    stateSources: id => id === selected ? ['working'] : [],
+  let shell;
+  const h = createHarness({ ...hostWorkspaceTaskViewPorts(() => shell),
     sessionView: id => ({ id, stateSource: target(id), status: 'idle' }),
   });
+  shell = {
+    stateTarget(id) { assert.equal(this, shell); return target(id); },
+    stateSources(id) { assert.equal(this, shell); return id === selected ? ['working'] : []; },
+  };
   h.records.set('child', { id: 'child', dirId: 'd1' });
   h.runtime.setQueueStatus('child', { depth: 3, state: 'queued', updatedAt: 5000 });
   const ws = new FakeSocket();
