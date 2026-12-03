@@ -94,12 +94,27 @@ pub fn open(root: &Path) -> Result<Connection, String> {
     Ok(db)
 }
 
-fn open_existing(root: &Path) -> Option<Connection> {
+/// Read-write handle that never creates the database. Mutation paths (remove /
+/// rename) must not conjure an index for sessions that never had one.
+fn open_if_present(root: &Path) -> Option<Connection> {
     if !index_path(root).is_file() {
         return None;
     }
     let db = Connection::open(index_path(root)).ok()?;
     configure(&db).ok()?;
+    Some(db)
+}
+
+fn open_existing(root: &Path) -> Option<Connection> {
+    if !index_path(root).is_file() {
+        return None;
+    }
+    // Read-only: a display read must never create journal files or take a
+    // write lock. WAL readers still see committed rows.
+    let db =
+        Connection::open_with_flags(index_path(root), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    db.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
     Some(db)
 }
 
@@ -331,14 +346,14 @@ fn rebuild_with(db: &Connection, session: &str, file: &Path) -> Result<(), Strin
 }
 
 pub fn remove_session(root: &Path, session: &str) {
-    if let Ok(db) = open(root) {
+    if let Some(db) = open_if_present(root) {
         let _ = db.execute("DELETE FROM entries WHERE session_id=?1", [session]);
         let _ = db.execute("DELETE FROM sessions WHERE session_id=?1", [session]);
     }
 }
 
 pub fn rename_session(root: &Path, from: &str, to: &str) {
-    if let Ok(db) = open(root) {
+    if let Some(db) = open_if_present(root) {
         let _ = db.execute("DELETE FROM entries WHERE session_id=?1", [to]);
         let _ = db.execute("DELETE FROM sessions WHERE session_id=?1", [to]);
         let _ = db.execute(
