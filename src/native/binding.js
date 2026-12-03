@@ -162,9 +162,9 @@ const resolveOpenCodeModelLimit = (catalog, id) => getNative().openCodeModelLimi
 const catalogIntrinsics = { parse: JSON.parse, values: Object.values,
   iterator: Array.prototype[Symbol.iterator], min: Math.min };
 function createOpencodeModelLimitResolver(deps = {}) {
-  const native = getNative();
-  const defaultPath = native.opencodeLimitDefaultPath({ process, path, homedir: () => require('node:os').homedir() });
-  return native.createOpencodeLimitResolver(deps, require('node:fs'), defaultPath, catalogIntrinsics);
+  return getNative().openCodeLimitResolverHost(deps, {
+    process, path, fs: require('node:fs'), homedir: () => require('node:os').homedir(),
+  }, catalogIntrinsics);
 }
 let fallbackModelLimit;
 const openCodeModelLimits = {
@@ -286,11 +286,10 @@ function credential(input) { return getNative().providerCredentialValue(input); 
 async function readCli(input) { return getNative().readProviderCliValue(input); }
 const providerCredentials = { credential, readCli };
 function readCodexAuth(file) {
-  return providerCredentials.credential({ operation: 'codexAuth',
-    file: file || path.join(require('node:os').homedir(), '.codex', 'auth.json') });
+  return getNative().readCodexAuthFile(file, { credentials: providerCredentials, path, os: require('node:os') });
 }
-function requestCodexUsage(auth, { fetch = module.exports.outbound.outboundFetch, signal } = {}) {
-  return getNative().requestCodexUsage(auth, fetch, signal);
+function requestCodexUsage(auth, options = undefined) {
+  return getNative().requestCodexUsageWithOptions(auth, options, () => module.exports.outbound.outboundFetch);
 }
 const taskShellCapacity = {
   get MAX_TASKS_PER_DIRECTORY() { return getNative().taskDirectoryCapacityLimit(); },
@@ -887,18 +886,9 @@ exposeHostApi('providersHost', () => getNative().providersHostApi({
 
 exposeHostApi('codexProxyTrace', () => getNative().codexProxyTraceApi());
 
-exposeHostApi('proxyOutcome', () => {
-  function proxyRequestKind(protocol, req) {
-    return getNative().proxyClassifyRequest(protocol === 'claude', String(req?.method || '').toUpperCase(), String(req?.url || req?.originalUrl || ''));
-  }
-  return { proxyRequestKind, normalizeProxyOutcome: value => getNative().proxyNormalizeOutcome(value),
-    observeProxyRequest(protocol, req, res, onTerminal = () => {}, beforeDisconnect = () => false) {
-      const native = getNative();
-      return native.observeProxyResponse({ id: require('node:crypto').randomUUID(), kind: proxyRequestKind(protocol, req),
-        state: new native.ProxyObservationState(), onTerminal, beforeDisconnect }, req, res);
-    },
-  };
-});
+exposeHostApi('proxyOutcome', () => getNative().proxyOutcomeApi({
+  native: getNative(), crypto: require('node:crypto'),
+}));
 
 exposeHostApi('claudeQuotaBridge', () => ({
   createClaudeQuotaBridge(app, options) {
