@@ -59,6 +59,10 @@ function sourceFingerprint(repoRoot, env = process.env) {
   for (const key of [...compilerEnv].sort()) {
     hash.update(key + '\0' + (env[key] || '') + '\0');
   }
+  const profile = String(env.MULTICC_RUST_PROFILE || '').trim().toLowerCase();
+  if (profile && profile !== 'release') {
+    hash.update('MULTICC_RUST_PROFILE\0' + profile + '\0');
+  }
   return hash.digest('hex').slice(0, 24);
 }
 

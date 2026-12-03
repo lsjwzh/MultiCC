@@ -146,22 +146,34 @@ function probeStagedAddon(file) {
   return probeAddon(file, process.execPath, 45_000);
 }
 
+function normalizeProfile(value) {
+  const normalized = String(value || 'release').trim().toLowerCase();
+  if (normalized === 'dev' || normalized === 'release') return normalized;
+  throw new Error(`不支持的 Rust 构建配置：${value}（仅支持 dev 或 release）`);
+}
+
 function build({ platform = process.platform, arch = process.arch,
   out = process.env.MULTICC_RUST_PREBUILT_DIR,
   targetDir = process.env.CARGO_TARGET_DIR,
+  profile = process.env.MULTICC_RUST_PROFILE || 'release',
   requireRemote = process.env.MULTICC_REQUIRE_RUST_BUNDLE === '1',
   remoteOnly = false, cdpdOnly = false, gatewayOnly = false, repoRoot, run = spawnSync, probe = probeStagedAddon, logger = console } = {}) {
   const repo = path.resolve(repoRoot || path.resolve(__dirname, '..'));
   const target = targetFor(platform, arch);
-  const fingerprint = sourceFingerprint(repo, process.env);
-  const defaults = !out || !targetDir ? sourcePaths(repo) : null;
+  const buildProfile = normalizeProfile(profile);
+  const profileDir = buildProfile === 'dev' ? 'debug' : 'release';
+  const fingerprintEnv = { ...process.env, MULTICC_RUST_PROFILE: buildProfile };
+  const fingerprint = sourceFingerprint(repo, fingerprintEnv);
+  const defaults = !out || !targetDir ? sourcePaths(repo, fingerprintEnv) : null;
   out ||= defaults.prebuiltDir;
   targetDir ||= defaults.targetDir;
   const manifest = path.join(repo, 'native/Cargo.toml');
   const cargoEnv = { ...process.env, CARGO_TARGET_DIR: path.resolve(targetDir) };
   const cargo = crate => {
-    const result = run('cargo', ['build', '--locked', '--release', '--manifest-path',
-      manifest, '--target', target, '-p', crate], { cwd: repo, stdio: 'inherit', env: cargoEnv });
+    const args = ['build', '--locked'];
+    if (buildProfile === 'release') args.push('--release');
+    args.push('--manifest-path', manifest, '--target', target, '-p', crate);
+    const result = run('cargo', args, { cwd: repo, stdio: 'inherit', env: cargoEnv });
     if (result.error || result.status !== 0) {
       throw new Error(`Rust 构建失败（${crate}）；请检查 Rust 工具链、目标标准库和链接器`);
     }
@@ -172,7 +184,7 @@ function build({ platform = process.platform, arch = process.arch,
     cargo('multicc-addon');
     const library = platform === 'win32' ? 'multicc_addon.dll'
       : platform === 'darwin' ? 'libmulticc_addon.dylib' : 'libmulticc_addon.so';
-    const source = path.resolve(targetDir, target, 'release', library);
+    const source = path.resolve(targetDir, target, profileDir, library);
     verify(source, platform, arch);
     const file = path.resolve(out, `${platform}-${arch}`, 'multicc_core.node');
     const temporary = copyStaged(source, file, { executable: false, suffix: '.tmp.node' });
@@ -192,7 +204,7 @@ function build({ platform = process.platform, arch = process.arch,
     // 迁移进行中的正常状态：源码里还没有远控进程，什么都不缺。
     if (!cdpdOnly && !gatewayOnly) logger.log('native/remote 尚未加入 cargo workspace，跳过远控二进制 multicc-remote。');
   } else {
-    const source = path.resolve(targetDir, target, 'release', remoteBinaryName(platform));
+    const source = path.resolve(targetDir, target, profileDir, remoteBinaryName(platform));
     const file = path.resolve(out, `${platform}-${arch}`, remoteBinaryName(platform));
     try {
       cargo(REMOTE_CRATE);
@@ -228,7 +240,7 @@ function build({ platform = process.platform, arch = process.arch,
     logger.log('native/cdpd 尚未加入 cargo workspace，跳过 CDP 网关 multicc-cdpd。');
   } else {
     const name = platform === 'win32' ? 'multicc-cdpd.exe' : 'multicc-cdpd';
-    const source = path.resolve(targetDir, target, 'release', name);
+    const source = path.resolve(targetDir, target, profileDir, name);
     const file = path.resolve(out, `${platform}-${arch}`, name);
     try {
       cargo(CDPD_CRATE);
@@ -269,13 +281,13 @@ function build({ platform = process.platform, arch = process.arch,
     logger.log('native/gateway 尚未加入 cargo workspace，跳过 Rust 前门 multicc-gateway。');
   } else {
     const name = gatewayBinaryName(platform);
-    const source = path.resolve(targetDir, target, 'release', name);
+    const source = path.resolve(targetDir, target, profileDir, name);
     const file = path.resolve(out, `${platform}-${arch}`, name);
     try {
       cargo(GATEWAY_CRATE);
       cargo('multicc-core');
       const restartName = restartBinaryName(platform);
-      const restartSource = path.resolve(targetDir, target, 'release', restartName);
+      const restartSource = path.resolve(targetDir, target, profileDir, restartName);
       const restartFile = path.resolve(out, `${platform}-${arch}`, restartName);
       verify(restartSource, platform, arch);
       const restartTemporary = copyStaged(restartSource, restartFile, { executable: true });
@@ -309,7 +321,7 @@ function build({ platform = process.platform, arch = process.arch,
   // prebuilt binary so installation does not require a Rust toolchain.
   if (platform === 'win32' && !remoteOnly && !cdpdOnly && !gatewayOnly && workspaceMembers(repo).includes('desktop-agent')) {
     const name = 'multicc-desktop-agent.exe';
-    const source = path.resolve(targetDir, target, 'release', name);
+    const source = path.resolve(targetDir, target, profileDir, name);
     const file = path.resolve(out, `${platform}-${arch}`, name);
     try {
       cargo('multicc-desktop-agent');
@@ -337,7 +349,7 @@ function build({ platform = process.platform, arch = process.arch,
   // Record the source these files were built from (see rust-source-cache.js). An
   // edit during the build leaves no record, so nothing can vouch for mixed output.
   // 两个产物一起记账：任何一个没有来源记录，都当成不是当前源码编的。
-  const stable = sourceFingerprint(repo, process.env) === fingerprint;
+  const stable = sourceFingerprint(repo, fingerprintEnv) === fingerprint;
   for (const { file } of produced) {
     if (stable) writeProvenance(file, fingerprint);
     else fs.rmSync(provenancePath(file), { force: true });
@@ -347,18 +359,22 @@ function build({ platform = process.platform, arch = process.arch,
 }
 
 function parseArgs(argv, env = process.env) {
-  const options = { requireRemote: env.MULTICC_REQUIRE_RUST_BUNDLE === '1' };
+  const options = {
+    requireRemote: env.MULTICC_REQUIRE_RUST_BUNDLE === '1',
+    profile: normalizeProfile(env.MULTICC_RUST_PROFILE || 'release'),
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--remote-only') { options.remoteOnly = true; continue; }
     if (flag === '--cdpd-only') { options.cdpdOnly = true; continue; }
     if (flag === '--gateway-only') { options.gatewayOnly = true; continue; }
     if (flag === '--require-remote') { options.requireRemote = true; continue; }
-    const key = { '--out': 'out', '--platform': 'platform', '--arch': 'arch', '--target-dir': 'targetDir' }[flag];
+    const key = { '--out': 'out', '--platform': 'platform', '--arch': 'arch', '--target-dir': 'targetDir', '--profile': 'profile' }[flag];
     if (!key || !argv[i + 1]) {
-      throw new Error('参数：--out 目录 --platform 平台 --arch 架构 --target-dir 编译缓存目录 [--remote-only] [--cdpd-only] [--gateway-only] [--require-remote]');
+      throw new Error('参数：--out 目录 --platform 平台 --arch 架构 --target-dir 编译缓存目录 [--profile dev|release] [--remote-only] [--cdpd-only] [--gateway-only] [--require-remote]');
     }
-    options[key] = argv[++i];
+    const value = argv[++i];
+    options[key] = key === 'profile' ? normalizeProfile(value) : value;
   }
   return options;
 }
@@ -370,7 +386,7 @@ if (require.main === module) {
 }
 module.exports = {
   REMOTE_CRATE, CDPD_CRATE, CDPD_PROTOCOL, GATEWAY_CRATE, GATEWAY_PROTOCOL,
-  build, executable, hasRemoteCrate, hasCdpdCrate, hasGatewayCrate, parseArgs, probeRemoteVersion,
+  build, executable, hasRemoteCrate, hasCdpdCrate, hasGatewayCrate, normalizeProfile, parseArgs, probeRemoteVersion,
   probeCdpdVersion, probeGatewayVersion, cdpdBinaryName, gatewayBinaryName, restartBinaryName, remoteBinaryName,
   remoteBinaryPath, targetFor, verify, workspaceMembers,
 };
