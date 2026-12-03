@@ -8,10 +8,10 @@ use crate::{
     node_fs_error,
 };
 use multicc_core::{
+    chat_history_blob,
     chat_history_file::{
-        encode_rows, safe_stem, scan_json_lines, scan_legacy_array, scan_legacy_records,
-        starts_with_array, transcript_path as history_path, visibility_path, LegacyError,
-        LineError, Row,
+        safe_stem, scan_json_lines, scan_legacy_array, scan_legacy_records, starts_with_array,
+        transcript_path as history_path, visibility_path, LegacyError, LineError, Row,
     },
     chat_history_file_repository as facade_core,
     chat_history_index::{HistoryIndex, IndexError},
@@ -229,11 +229,22 @@ fn session_key(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn update_index_from_snapshot(root: &Path, path: &Path, bytes: &[u8], ends: &[u64]) {
+fn update_index_from_snapshot(
+    root: &Path,
+    path: &Path,
+    bytes: &[u8],
+    ends: &[u64],
+    logical: &[u64],
+) {
     let Some((file_bytes, mtime)) = index_db::path_stamp(path) else {
         return;
     };
-    let rows = index_db::rows_from_encoded(bytes, ends, 0);
+    let mut rows = index_db::rows_from_encoded(bytes, ends, 0);
+    for (index, row) in rows.iter_mut().enumerate() {
+        if let Some(size) = logical.get(index) {
+            row.bytes = *size;
+        }
+    }
     let _ = index_db::replace_session(root, &session_key(path), file_bytes, mtime, &rows);
 }
 
@@ -548,8 +559,9 @@ fn io_write_error(
 
 #[allow(clippy::result_large_err)]
 fn transcript_bytes(
+    root: &Path,
     messages_json: &str,
-) -> std::result::Result<(Vec<u8>, Vec<u64>), HistoryWriteError> {
+) -> std::result::Result<(Vec<u8>, Vec<u64>, Vec<u64>), HistoryWriteError> {
     let parsed = json_parse(messages_json).map_err(|error| {
         write_error(
             "SyntaxError",
@@ -560,7 +572,7 @@ fn transcript_bytes(
             None,
         )
     })?;
-    let SemanticValue::Array(messages) = parsed else {
+    let SemanticValue::Array(mut messages) = parsed else {
         return Err(write_error(
             "TypeError",
             "[session] chat history write requires an array".to_string(),
@@ -570,7 +582,8 @@ fn transcript_bytes(
             None,
         ));
     };
-    Ok(encode_rows(&messages))
+    let (bytes, ends, logical) = chat_history_blob::encode_rows(root, &mut messages);
+    Ok((bytes, ends, logical))
 }
 
 pub struct HistoryWriteJob {
@@ -619,7 +632,7 @@ impl Task for HistoryWriteJob {
             })
         };
         let target = history_path(&self.root, &self.session_id);
-        let (bytes, ends) = match transcript_bytes(&self.messages_json) {
+        let (bytes, ends, logical) = match transcript_bytes(&self.root, &self.messages_json) {
             Ok(parsed) => parsed,
             Err(error) => return failure(error),
         };
@@ -683,7 +696,7 @@ impl Task for HistoryWriteJob {
                     io_write_error(error, "fsync", None, None).reported("atomic_write", &target),
                 );
             }
-            update_index_from_snapshot(&self.root, &target, &bytes, &ends);
+            update_index_from_snapshot(&self.root, &target, &bytes, &ends, &logical);
             return Ok(written());
         }
         match state_file::write_bytes_atomic_traced(
@@ -693,7 +706,7 @@ impl Task for HistoryWriteJob {
             state_file::DIR_MODE,
         ) {
             Ok(()) => {
-                update_index_from_snapshot(&self.root, &target, &bytes, &ends);
+                update_index_from_snapshot(&self.root, &target, &bytes, &ends, &logical);
                 Ok(written())
             }
             Err(failure_error) => failure(atomic_failure_error(failure_error, &target)),
@@ -749,14 +762,19 @@ impl Task for HistoryAppendJob {
             })
         };
         let target = history_path(&self.root, &self.session_id);
-        let (tail, ends) = match transcript_bytes(&self.tail_json) {
+        let (tail, ends, logical) = match transcript_bytes(&self.root, &self.tail_json) {
             Ok(parsed) => parsed,
             Err(error) => return failure(error),
         };
         let appended = |bytes: u64, ends: Vec<u64>| -> Result<HistoryAppendResult> {
             let path = history_path(&self.root, &self.session_id);
             if let Some((file_bytes, mtime)) = index_db::path_stamp(&path) {
-                let rows = index_db::rows_from_encoded(&tail, &ends, self.keep_bytes);
+                let mut rows = index_db::rows_from_encoded(&tail, &ends, self.keep_bytes);
+                for (index, row) in rows.iter_mut().enumerate() {
+                    if let Some(size) = logical.get(index) {
+                        row.bytes = *size;
+                    }
+                }
                 let _ = index_db::append_session(
                     &self.root,
                     &session_key(&path),
@@ -1503,12 +1521,26 @@ impl<'a> Repository<'a> {
         let mut scope = std::ptr::null_mut();
         napi::check_status!(unsafe { sys::napi_open_handle_scope(self.anchor.env(), &mut scope) })?;
         let parsed = (|| -> Result<Row> {
-            let mut value = match self
-                .anchor
-                .catch(|| json(text(self.anchor, line)?, c"parse"))?
-            {
-                Some(value) => value,
-                None => return Ok(Row::InvalidJson),
+            // Rows whose large fields were externalized carry `$blob`
+            // references. Expand them through the core parser so callers keep
+            // receiving the original `tools` / `contextTrace` shape.
+            let from_blob = chat_history_blob::row_has_blob_text(line);
+            let mut value = if from_blob {
+                match json_parse(line) {
+                    Ok(mut semantic) => {
+                        chat_history_blob::expand_row(&self.owner.root, &mut semantic);
+                        self.anchor.from_value(&semantic)?
+                    }
+                    Err(_) => return Ok(Row::InvalidJson),
+                }
+            } else {
+                match self
+                    .anchor
+                    .catch(|| json(text(self.anchor, line)?, c"parse"))?
+                {
+                    Some(value) => value,
+                    None => return Ok(Row::InvalidJson),
+                }
             };
             if object_only
                 && (!value.truthy()?
@@ -1517,7 +1549,7 @@ impl<'a> Repository<'a> {
             {
                 return Ok(Row::InvalidObject);
             }
-            if canonicalize {
+            if canonicalize && !from_blob {
                 value = json(json(value, c"stringify")?, c"parse")?;
             }
             if let Some(size) = size {

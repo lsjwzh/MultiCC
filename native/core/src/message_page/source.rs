@@ -2,6 +2,7 @@ use super::*;
 use crate::chat_history_file::{self as history, LegacyError, Row};
 use rusqlite::{Connection, OpenFlags};
 use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::PathBuf;
 
 pub(super) enum Location {
     Transcript {
@@ -19,6 +20,8 @@ pub(super) enum Location {
 pub(super) struct Sources {
     files: Vec<(File, std::fs::Metadata)>,
     snapshots: Option<Connection>,
+    /// Transcript root, used to inflate `$blob` sidecars on full reads.
+    blob_root: Option<PathBuf>,
 }
 
 impl Sources {
@@ -33,6 +36,9 @@ impl Sources {
             other => other.map_err(err)?,
         };
         let revision = file.metadata().map_err(err)?;
+        if self.blob_root.is_none() {
+            self.blob_root = path.parent().map(|parent| parent.to_path_buf());
+        }
         let slot = self.files.len();
         let mut reader = BufReader::new(&file);
         let mut row = |offset, len, text: &str| {
@@ -155,7 +161,13 @@ impl Sources {
                 file.seek(SeekFrom::Start(*offset)).map_err(err)?;
                 let mut bytes = vec![0; *len];
                 file.read_exact(&mut bytes).map_err(err)?;
-                parse(&String::from_utf8_lossy(&bytes))
+                let mut row = parse(&String::from_utf8_lossy(&bytes))?;
+                if full {
+                    if let Some(root) = &self.blob_root {
+                        crate::chat_history_blob::expand_serde(root, &mut row);
+                    }
+                }
+                Ok(row)
             }
             Location::Snapshot { id, index } => {
                 let db = self.snapshots.as_ref().ok_or("missing snapshot reader")?;

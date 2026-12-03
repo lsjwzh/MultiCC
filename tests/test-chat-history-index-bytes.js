@@ -1,0 +1,102 @@
+'use strict';
+
+// 历史读路径的字节账本：写入时一次算好序列化大小并落 SQLite，读取时以
+// 不可枚举属性带回，显示预算不再逐条 JSON.stringify；超过 4 KiB 的
+// tools/contextTrace 外置到 gzip blob，读回时透明展开。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const { createChatHistoryFileRepository } = require('./helpers/native-chat-history-repository');
+
+function fixture(t) {
+  const dataDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'multicc-index-bytes-')));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  return { dataDir, repository: createChatHistoryFileRepository({ dataDir }) };
+}
+
+function toolText(chunk, bytes) {
+  return chunk.repeat(Math.ceil(bytes / Buffer.byteLength(chunk)));
+}
+
+test('写入落索引，读取带回不可枚举的逻辑字节数', async t => {
+  const { dataDir, repository } = fixture(t);
+  const messages = [
+    { id: 'u1', role: 'user', ts: 1700000000000, content: '巡检' },
+    {
+      id: 'a1',
+      role: 'assistant',
+      ts: 1700000001000,
+      content: '完成',
+      tools: [{ name: 'Bash', output: 'small' }],
+    },
+  ];
+  await repository.writeAsync('s1', JSON.stringify(messages));
+
+  const root = path.join(dataDir, 'chat_history');
+  assert.ok(fs.existsSync(path.join(root, 'index.sqlite')), '索引库必须落盘');
+  const rows = repository.readOwned('s1');
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map(row => row.id), ['u1', 'a1']);
+
+  for (const [index, row] of rows.entries()) {
+    const descriptor = Object.getOwnPropertyDescriptor(row, '__multiccHistoryBytes');
+    assert.ok(descriptor, '每条记录都要带字节账本提示');
+    assert.equal(descriptor.enumerable, false, '账本提示不得出现在 JSON.stringify 里');
+    assert.equal(descriptor.value, Buffer.byteLength(JSON.stringify(messages[index])));
+    assert.equal(JSON.stringify(row), JSON.stringify(messages[index]));
+  }
+});
+
+test('大字段外置 gzip blob，读回透明展开且原文逐字段一致', async t => {
+  const { dataDir, repository } = fixture(t);
+  const trace = toolText('trace-步进 ', 20 * 1024);
+  const output = toolText('命令输出-门禁 ', 20 * 1024);
+  const message = {
+    id: 'a1',
+    role: 'assistant',
+    ts: 1700000001000,
+    content: '正文',
+    tools: [{ name: 'Bash', input: { command: 'ls' }, output }],
+    contextTrace: { steps: [{ label: '门禁', detail: trace }] },
+    timeline: [{ phase: 'tool', ms: 12 }],
+  };
+  const logical = Buffer.byteLength(JSON.stringify(message));
+  await repository.writeAsync('s1', JSON.stringify([message]));
+
+  const file = repository.fileFor('s1');
+  const stored = fs.statSync(file).size;
+  assert.ok(stored < logical / 2, `外置后应显著变小：${stored} vs ${logical}`);
+  assert.match(fs.readFileSync(file, 'utf8'), /\$blob/, '大字段必须替换为 blob 引用');
+
+  const blobs = path.join(dataDir, 'chat_history', 'blobs');
+  assert.ok(fs.existsSync(blobs), 'blob 目录必须存在');
+
+  const [row] = repository.readOwned('s1');
+  assert.deepEqual(row, message, '读回必须展开成原始消息');
+  const descriptor = Object.getOwnPropertyDescriptor(row, '__multiccHistoryBytes');
+  assert.equal(descriptor.value, logical, '逻辑字节数按展开前的序列化大小计');
+});
+
+test('超过单条上限的字段被截断并标记 truncated', async t => {
+  const { dataDir, repository } = fixture(t);
+  const huge = toolText('x', 200 * 1024);
+  const message = {
+    id: 'a1',
+    role: 'assistant',
+    ts: 1,
+    content: '正文',
+    tools: [{ name: 'Bash', output: huge }],
+  };
+  await repository.writeAsync('s1', JSON.stringify([message]));
+
+  const [row] = repository.readOwned('s1');
+  assert.equal(row.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(row.tools)) < 1024, '超限 tools 必须截断');
+
+  const file = repository.fileFor('s1');
+  assert.ok(fs.statSync(file).size < 64 * 1024, '截断后的行必须远小于原始 200KB');
+  assert.ok(fs.existsSync(path.join(dataDir, 'chat_history', 'index.sqlite')));
+});

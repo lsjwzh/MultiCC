@@ -79,6 +79,8 @@ test('退休适配器与原生工厂保持接口、磁盘状态及同步和异�
     const rows = [];
     function walk(dir, prefix = '') {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        // Derived byte ledger, not transcript state.
+        if (entry.name.startsWith('index.sqlite')) continue;
         const relative = path.join(prefix, entry.name);
         if (entry.isDirectory()) { rows.push([relative, 'dir']); walk(path.join(dir, entry.name), relative); }
         else rows.push([relative, fs.readFileSync(path.join(dir, entry.name)).toString('hex')]);
