@@ -588,12 +588,20 @@ class Context:
         for name in HOST_TOOLS:
             found = None
             if sys.platform == "darwin" and name == "git":
-                for candidate in (
-                    "/Library/Developer/CommandLineTools/usr/bin/git",
-                    "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+                for candidate, exec_path in (
+                    (
+                        "/Library/Developer/CommandLineTools/usr/bin/git",
+                        "/Library/Developer/CommandLineTools/usr/libexec/git-core",
+                    ),
+                    (
+                        "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+                        "/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core",
+                    ),
                 ):
                     if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                         found = candidate
+                        if os.path.isdir(exec_path):
+                            self.base_env["GIT_EXEC_PATH"] = exec_path
                         break
             if not found:
                 found = shutil.which(name, path="/usr/bin:/bin:/usr/sbin:/sbin")

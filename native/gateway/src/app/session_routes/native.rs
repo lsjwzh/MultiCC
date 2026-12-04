@@ -409,6 +409,19 @@ async fn patch(app: &App, id: &str, body: &Value) -> Result<Value, String> {
                     "fresh":pending["fresh"] == true, "updatedAt":iso_timestamp_now()});
             } else {
                 *record = draft;
+                if record["kind"] == "chat" {
+                    let cli = text(&record["cli"]).to_owned();
+                    if !cli.is_empty() {
+                        if let Ok(active) = cli_switch::active_state(
+                            record,
+                            &json!(super::super::now_ms()),
+                            cli_capability::is_providerless(&cli),
+                            &[],
+                        ) {
+                            record["cliStates"][&cli] = active;
+                        }
+                    }
+                }
             }
         }
         Ok(())

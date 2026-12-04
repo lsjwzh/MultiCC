@@ -339,7 +339,7 @@ def run_unattended(ctx):
         with chat(ctx, sid) as peer:
             peer.until("session_queue")
             start, _ = turn(ctx, peer, "Produce the unattended fixture evidence",
-                            ident="12-unattended-turn", expected=assistant)
+                            ident="12-unattended-turn", expected=assistant, task_shell=True)
 
         def completed():
             current = json_response(ctx, "GET", state_path)["unattended"]

@@ -119,6 +119,25 @@ pub async fn admission_native(
             if verdict["ok"] == true {
                 return Ok(Vec::new());
             }
+            // 显式携带了 mcr1. 借道分享凭据却未通过校验（已撤销、错误密钥或跨作用域）时，
+            // 必须立即 fail-closed 拒绝，绝不能降级走 127.0.0.1 本地免密。
+            let html = ctx
+                .headers
+                .get("accept")
+                .is_some_and(|accept| accept.contains("text/html"));
+            if html || (!ctx.path.starts_with("/api/") && ctx.method == Method::GET) {
+                let target = format!(
+                    "/login?redirect={}",
+                    http_gate::encode_uri_component(&ctx.original_url)
+                );
+                return Err(Box::new(express::redirect(ctx, &target)));
+            }
+            return Err(Box::new(express::json(
+                ctx,
+                403,
+                &http_gate::auth_required_dto(&ctx.ids),
+                &[],
+            )));
         }
     }
     let Some(snapshot) = snapshot else {

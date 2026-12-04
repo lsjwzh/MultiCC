@@ -169,7 +169,7 @@ def run(ctx):
                                              for row in starts)
                     and any(row["exitCode"] == 0 and (ctx.root / row["log"]).stat().st_size
                             for row in exits), "real commands, cwd, exit status and nonempty output were retained")
-        refusals = [row for row in rows if row["event"] == "http-response" and row["status"] == 401]
+        refusals = [row for row in rows if row["event"] == "http-response" and row["status"] == 403]
         ctx.require(any((ctx.root / row["body"]).stat().st_size > 0 for row in refusals),
                     "the failure response is also retained without overwriting successful evidence")
 

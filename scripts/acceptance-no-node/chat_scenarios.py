@@ -18,9 +18,12 @@ def prepare(ctx, *, sessions=("native",), fixture="claude", extra_sessions=()):
     return binary
 
 
-def turn(ctx, connection, prompt, *, ident=None, expected=None):
+def turn(ctx, connection, prompt, *, ident=None, expected=None, task_shell=False):
     ident = ident or prompt
-    connection.send({"type": "user_message", "text": prompt, "clientMsgId": ident})
+    payload = {"type": "user_message", "text": prompt, "clientMsgId": ident}
+    if task_shell:
+        payload["taskShell"] = True
+    connection.send(payload)
     meta = connection.until("chat_msg_meta")
     start = connection.until("stream_start")
     route = connection.until("provider_route_event")
@@ -40,8 +43,11 @@ def turn(ctx, connection, prompt, *, ident=None, expected=None):
     return start, route
 
 
-def finish_cancel(ctx, connection, marker):
-    connection.send({"type": "cancel", "operationId": marker})
+def finish_cancel(ctx, connection, marker, *, task_shell=False):
+    payload = {"type": "cancel", "operationId": marker}
+    if task_shell:
+        payload["taskShell"] = True
+    connection.send(payload)
     event = connection.until("provider_route_event")
     ctx.require(event["routePhase"] == "released", "cancel released the active attempt")
     connection.until("stream_end")

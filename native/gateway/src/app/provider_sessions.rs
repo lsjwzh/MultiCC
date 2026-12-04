@@ -92,7 +92,11 @@ fn session_references(sessions: &[Value], kind: &str, id: &str) -> Vec<Value> {
                 refs.push(session_ref(role, row));
             }
         }
+        let active_cli = row["cli"].as_str().unwrap_or("claude");
         for (cli, profile) in row["cliStates"].as_object().into_iter().flatten() {
+            if cli == active_cli {
+                continue;
+            }
             let cli = Some(cli.as_str());
             if (rules::reference_cli_spans_pools(cli)
                 || rules::reference_app_type_for_cli(cli) == Some(kind))

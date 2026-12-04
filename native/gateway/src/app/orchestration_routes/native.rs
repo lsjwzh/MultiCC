@@ -345,7 +345,9 @@ fn settle_response(app: &App, id: &str, settled: Value) -> Result<Value, Error> 
     Ok(json!({
         "ok":settled["operation"]["status"] == "completed" || settled["operation"]["status"] == "cancelled",
         "accepted":true,"status":settled["operation"]["status"],"operation_id":id,
-        "duplicate":settled["duplicate"],"corrected":settled["corrected"],
+        "duplicate":settled["duplicate"],
+        "already_terminal":settled["duplicate"] == true,
+        "corrected":settled["corrected"],
     }))
 }
 
