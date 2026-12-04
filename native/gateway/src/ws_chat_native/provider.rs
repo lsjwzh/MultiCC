@@ -251,31 +251,88 @@ impl Provider {
     }
 
     pub async fn load_codex(root: &Path, home: &Path, record: &V) -> Result<Option<Self>, String> {
-        let Some(id) = super::optional_text(record, "provider").filter(|id| id != "_default_")
-        else {
+        let fixed_id = super::optional_text(record, "provider").filter(|id| id != "_default_");
+        let auto_candidates: Vec<(String, Option<String>)> = record
+            .get("providerSelection")
+            .filter(|raw| js::truthy(raw))
+            .map(js::to_serde)
+            .filter(|sel| sel["mode"] == "auto")
+            .and_then(|sel| sel["candidates"].as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| {
+                row["enabled"] != false
+                    && row["cli"]
+                        .as_str()
+                        .is_some_and(|cli| matches!(cli, "codex" | "codex-exp"))
+            })
+            .filter_map(|row| {
+                let id = row["providerId"].as_str()?.trim();
+                (!id.is_empty()).then(|| {
+                    (
+                        id.to_owned(),
+                        row["model"].as_str().map(ToOwned::to_owned),
+                    )
+                })
+            })
+            .collect();
+        if fixed_id.is_none() && auto_candidates.is_empty() {
             return Ok(None);
-        };
+        }
         let root = root.to_owned();
         let home = home.to_owned();
         let model = super::optional_text(record, "model");
         tokio::task::spawn_blocking(move || {
             let list = match catalog(&root) {
                 Ok(list) => list,
-                Err(err) if err == "provider_not_found" && id == "codex-official" => {
+                Err(err)
+                    if err == "provider_not_found"
+                        && (fixed_id.as_deref() == Some("codex-official")
+                            || auto_candidates
+                                .iter()
+                                .any(|(id, _)| id == "codex-official")) =>
+                {
                     return Ok(None);
                 }
                 Err(err) => return Err(err),
             };
-            let Some(provider) = list
-                .into_iter()
-                .find(|provider| provider["id"] == id && provider["appType"] == "codex")
-            else {
+            if let Some(id) = fixed_id.as_deref() {
+                if let Some(provider) = list
+                    .iter()
+                    .find(|provider| provider["id"] == id && provider["appType"] == "codex")
+                {
+                    return Self::configured_codex(
+                        provider.clone(),
+                        id.to_owned(),
+                        model,
+                        &home,
+                        &root,
+                    )
+                    .map(Some);
+                }
                 if id == "codex-official" {
                     return Ok(None);
                 }
-                return Err("provider_not_found".into());
-            };
-            Self::configured_codex(provider, id, model, &home, &root).map(Some)
+            }
+            for (cand_id, cand_model) in &auto_candidates {
+                if cand_id == "codex-official" {
+                    return Ok(None);
+                }
+                if let Some(provider) = list
+                    .iter()
+                    .find(|provider| provider["id"] == *cand_id && provider["appType"] == "codex")
+                {
+                    return Self::configured_codex(
+                        provider.clone(),
+                        cand_id.clone(),
+                        cand_model.clone().or(model),
+                        &home,
+                        &root,
+                    )
+                    .map(Some);
+                }
+            }
+            Err("provider_not_found".into())
         })
         .await
         .map_err(|error| error.to_string())?
@@ -569,26 +626,25 @@ pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
     let raw = js::to_serde(raw);
     let list = raw["candidates"]
         .as_array()
-        .filter(|rows| (1..=24).contains(&rows.len()))
+        .filter(|rows| (1..=64).contains(&rows.len()))
         .ok_or("INVALID_AUTO_PROVIDER_CONFIG")?;
-    let routing = &raw["routing"];
-    let smart = js::serde::truthy(routing)
-        && (routing["provider"] == "smart" || routing["tiering"] == "intelligence");
-    if raw["mode"] != "auto"
-        || !matches!(raw["protocol"].as_str(), None | Some("anthropic"))
-        || (js::serde::truthy(routing) && !smart)
-        || js::serde::truthy(&raw["cliSwitch"])
-        || list.iter().any(|row| {
-            row["providerId"].as_str().is_none_or(str::is_empty)
-                || (!smart && js::serde::truthy(&row["autoModel"]))
-                || row["cli"].as_str().is_some_and(|cli| cli != "claude")
-        })
-    {
+    if raw["mode"] != "auto" {
         return Err("unsupported_auto_provider_selection".into());
     }
+    let routing = &raw["routing"];
+    let smart = (js::serde::truthy(routing)
+        && (routing["provider"] == "smart" || routing["tiering"] == "intelligence"))
+        || raw["pick"] == "smart"
+        || raw["tiering"] == "intelligence";
     let candidates: Vec<_> = list
         .iter()
         .enumerate()
+        .filter(|(_, row)| {
+            row["providerId"].as_str().is_some_and(|id| !id.is_empty())
+                && row["cli"]
+                    .as_str()
+                    .is_none_or(|cli| matches!(cli, "" | "claude" | "claude-exp"))
+        })
         .map(|(index, row)| {
             let mut candidate = json!({
                 "providerId": row["providerId"], "cli": "claude",
@@ -603,6 +659,9 @@ pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
             candidate
         })
         .collect();
+    if candidates.is_empty() {
+        return Err("unsupported_auto_provider_selection".into());
+    }
     let mut normalized = json!({
         "version":1,"mode":"auto","protocol":"anthropic",
         "maxAttempts":raw["maxAttempts"],"sticky":raw["sticky"] != false,
@@ -611,7 +670,11 @@ pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
         "candidates":candidates
     });
     if smart {
-        normalized["routing"] = routing.clone();
+        normalized["routing"] = if routing.is_object() {
+            routing.clone()
+        } else {
+            json!({"provider":"smart","tiering":"intelligence"})
+        };
     }
     Ok(Some(normalized))
 }
@@ -1402,5 +1465,39 @@ mod tests {
             Some("同 Codex 终端")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selection_accepts_mixed_cli_auto_preset_and_filters_to_claude_candidates() {
+        let record = js::from_serde(&json!({
+            "id": "task-auto",
+            "cli": "claude",
+            "providerSelection": {
+                "version": 1,
+                "mode": "auto",
+                "protocol": "anthropic",
+                "cliSwitch": true,
+                "maxAttempts": 16,
+                "sticky": true,
+                "routing": { "provider": "smart", "tiering": "intelligence" },
+                "candidates": [
+                    { "providerId": "claude-a", "cli": "claude", "priority": 1, "autoModel": true },
+                    { "providerId": "codex-official", "cli": "codex-exp", "priority": 2, "autoModel": true },
+                    { "providerId": "opencode-native:opencode", "cli": "opencode", "priority": 3, "autoModel": true },
+                    { "providerId": "claude-b", "cli": "claude-exp", "priority": 4, "autoModel": true }
+                ]
+            }
+        }));
+        let normalized = selection(&record)
+            .expect("mixed-cli auto selection should succeed")
+            .expect("some selection");
+        let ids: Vec<&str> = normalized["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["providerId"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["claude-a", "claude-b"]);
+        assert_eq!(normalized["routing"]["provider"], "smart");
     }
 }
