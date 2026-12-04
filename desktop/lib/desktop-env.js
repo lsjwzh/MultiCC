@@ -6,8 +6,8 @@
 // module stays testable under plain Node.
 //
 // Layout (packaged):
-//   <resourcesPath>/app-server/   staged copy of the MultiCC server (read-only)
-//   <resourcesPath>/runtime/      the pinned Node runtime the server runs on
+//   <resourcesPath>/app-server/   Rust backend executable and web assets (read-only)
+//   <resourcesPath>/runtime/      optional runtime for Node-based session CLIs
 //   <resourcesPath>/launcher/     standalone launcher + CLI (same as a package)
 //   <userData>/data/              MULTICC_DATA_DIR — all server state
 //   <userData>/data/memories      MULTICC_MEMORY_ROOT
@@ -51,12 +51,9 @@ function resolveDesktopEnv({
     return {
       mode: 'packaged',
       serverDir,
+      // Retain the layout field consumed by the standalone launcher.
       serverEntry: path.join(serverDir, 'server.js'),
-      // The shell is a shell around the standalone tree: the server runs on the
-      // runtime staged next to it (pinned Node, the one the release smoke-tested
-      // through install.sh), never on Electron's own Node.
       runtimeNode: runtimeNodeIn(resourcesPath),
-      electronRuntime: false,
       launcherDir: path.join(resourcesPath, 'launcher'),
       dataRoot,
       memoryRoot: path.join(dataRoot, 'memories'),
@@ -72,11 +69,6 @@ function resolveDesktopEnv({
   return {
     mode: 'development',
     serverDir: repoRoot,
-    serverEntry: path.join(repoRoot, 'server.js'),
-    // No staged runtime in a checkout, so dev runs the Electron binary as plain
-    // Node (buildChildEnv sets ELECTRON_RUN_AS_NODE for exactly this case).
-    runtimeNode: process.execPath,
-    electronRuntime: true,
     launcherDir: null,
     dataRoot,
     memoryRoot: path.join(dataRoot, 'memories'),
@@ -86,11 +78,10 @@ function resolveDesktopEnv({
   };
 }
 
-// Every launch path starts the server behind the Rust front door
-// (docs/gateway.md §8): it owns the public port and supervises Node. There is no
-// direct `node server.js` path. It ships next to the native module, so it is
-// looked up exactly where src/native/binding.js looks for that module.
+// Use the target-specific executable staged with the backend. Existing dev
+// builds can also locate it by the directory of their native build override.
 function gatewayBinary({ serverDir, env = process.env, platform = process.platform, arch = process.arch }) {
+  if (env.MULTICC_GATEWAY_BIN) return path.resolve(env.MULTICC_GATEWAY_BIN);
   const name = platform === 'win32' ? 'multicc-gateway.exe' : 'multicc-gateway';
   const dir = env.MULTICC_RUST_ADDON
     ? path.dirname(path.resolve(env.MULTICC_RUST_ADDON))
@@ -98,24 +89,24 @@ function gatewayBinary({ serverDir, env = process.env, platform = process.platfo
   return path.join(dir, name);
 }
 
-// Packaged desktop and standalone bundles start the bundled compatibility Node
-// host behind the Rust front door until directory/session write routes migrate
-// to Rust; set MULTICC_NO_NODE=1 to opt into the Rust-only front door. Pure
-// Rust deployments ship as multicc-service-* and the root Docker image.
-// `--stdin-lifeline`: the supervisor holds the front door's stdin, so whatever
-// way the supervisor goes away, the front door and then Node shut down too.
-function gatewayLaunch({ serverEntry, node, packaged = false, env = process.env, platform, arch, exists = fs.existsSync }) {
-  const serverDir = path.dirname(serverEntry);
+// Rust owns the listener. Closing the supervisor's stdin pipe tells it to
+// shut down, including when the desktop process exits unexpectedly.
+function gatewayLaunch({
+  serverEntry, // Older standalone callers supply the entry path as a layout hint.
+  serverDir = path.dirname(serverEntry),
+  packaged = false,
+  env = process.env,
+  platform,
+  arch,
+  exists = fs.existsSync,
+}) {
   const command = gatewayBinary({ serverDir, env: packaged ? {} : env, platform, arch });
   if (!exists(command)) {
-    const error = new Error(`Rust front door not found: ${command}`);
+    const error = new Error(`Rust backend executable not found: ${command}`);
     error.code = 'GATEWAY_MISSING';
     throw error;
   }
-  const args = ['serve', '--cwd', serverDir, '--stdin-lifeline'];
-  if (env.MULTICC_NO_NODE === '1' && env.MULTICC_COMPAT_HOST !== '1') args.push('--no-node');
-  else args.push('--node', node, serverEntry);
-  return { command, args };
+  return { command, args: ['serve', '--cwd', serverDir, '--stdin-lifeline'] };
 }
 
 // Same tolerant KEY=VALUE parsing as src/host-env.js readEnvFile: one assignment
@@ -136,25 +127,6 @@ function readEnvValues(envFile) {
   catch (_) { return {}; }
 }
 
-// Build the backend child's environment.
-//   baseEnv  — supervisor environment (usually process.env, minus Electron noise)
-//   dotenv   — values from the user's desktop .env; they only fill gaps:
-//              an already-set environment variable always wins, matching how
-//              the CLI server treats explicit env vs .env.
-// The desktop knobs are applied last and unconditionally: a stale .env must
-// never redirect state out of the per-user data dir or un-pin the loopback
-// bind. ELECTRON_RUN_AS_NODE=1 turns the Electron binary into a plain Node
-// runtime, and is set only when the child really is that binary (dev mode):
-// packaged builds run the staged Node runtime, where the variable is at best
-// meaningless and at worst confusing in a stack trace.
-//
-// `desktopShell` marks the child as served by this Electron shell. The shell's
-// packaged Resources tree is byte-for-byte the one a standalone install carries
-// (app-server/ + runtime/ + launcher/), so the server cannot tell them apart by
-// looking at the filesystem — and must not: it would run install.sh with the
-// folder holding MultiCC.app as its target. The standalone launcher uses this
-// same module and never sets the flag, so a tarball install keeps updating
-// itself through install.sh.
 function readRestartPort(dataRoot) {
   try {
     const generation = fs.readFileSync(path.join(dataRoot, '.restart-generation'), 'utf8').trim();
@@ -165,6 +137,9 @@ function readRestartPort(dataRoot) {
   } catch (_) { return null; }
 }
 
+// Build the backend environment from the shell environment and optional dotenv
+// defaults. Apply the selected listener and per-user paths last. `desktopShell`
+// lets the backend hand bundle updates back to Electron.
 function buildChildEnv({ port, desktopEnv, baseEnv = {}, dotenv = {}, runtimeNode, desktopShell = false }) {
   if (!Number.isInteger(port) || port <= 0) throw new TypeError('[desktop-env] port is required');
   if (!desktopEnv || !desktopEnv.dataRoot) throw new TypeError('[desktop-env] desktopEnv is required');
@@ -176,11 +151,12 @@ function buildChildEnv({ port, desktopEnv, baseEnv = {}, dotenv = {}, runtimeNod
   env.HOST = DESKTOP_LOOPBACK_HOST;
   env.MULTICC_DATA_DIR = desktopEnv.dataRoot;
   if (desktopEnv.mode === 'packaged') {
-    // A terminal opened by an older checkout inherits its native module.
-    // Load the module built alongside this installation's gateway.
+    // Child tools should resolve executables from this installation.
     env.MULTICC_RUST_PREBUILT_DIR = path.join(desktopEnv.serverDir, 'native', 'prebuilt');
-    env.MULTICC_RUST_ADDON = path.join(env.MULTICC_RUST_PREBUILT_DIR,
-      `${process.platform}-${process.arch}`, 'multicc_core.node');
+    if (!desktopShell) {
+      env.MULTICC_RUST_ADDON = path.join(env.MULTICC_RUST_PREBUILT_DIR,
+        `${process.platform}-${process.arch}`, 'multicc_core.node');
+    }
   }
   // The detached restart supervisor publishes one generation before the old
   // gateway exits. Re-read it on each spawn, including crash-loop retries.
@@ -192,22 +168,20 @@ function buildChildEnv({ port, desktopEnv, baseEnv = {}, dotenv = {}, runtimeNod
   // Always written explicitly: the marker describes the process tree, never
   // whatever the launching environment happened to carry. The standalone
   // launcher leaves it unset, which is exactly what makes it updatable.
-  if (desktopShell) env.MULTICC_DESKTOP_SHELL = '1';
-  else delete env.MULTICC_DESKTOP_SHELL;
-  if (desktopEnv.electronRuntime) env.ELECTRON_RUN_AS_NODE = '1';
-  else delete env.ELECTRON_RUN_AS_NODE;
+  if (desktopShell) {
+    env.MULTICC_DESKTOP_SHELL = '1';
+    // The renderer and the health probe both use the port picked by Electron.
+    env.MULTICC_RESTART_EXACT_PORT = '1';
+    delete env.MULTICC_RUST_ADDON;
+  } else delete env.MULTICC_DESKTOP_SHELL;
+  delete env.ELECTRON_RUN_AS_NODE;
   // The standalone launcher's background marker (up to 2.10.0) describes the
   // launcher process, not the server. Inherited by the server, it reached the
   // web UI's update run and made its `multicc start` hang in the foreground.
   delete env.MULTICC_STANDALONE_DETACHED;
-  // Put the runtime the child will actually run on first on PATH:
-  // `claude`/`codex`/every other Node-based CLI the server spawns for a session
-  // would otherwise fall back to whatever (too old) Node the host happens to
-  // have. The standalone launcher passes its own resolved path here, and the
-  // desktop shell's layout supplies it through desktopEnv — one rule, both
-  // callers.
-  const serverRuntime = runtimeNode || (desktopEnv.electronRuntime ? null : desktopEnv.runtimeNode);
-  if (serverRuntime) prependPathEntry(env, path.dirname(serverRuntime));
+  // Keep the bundled runtime available on PATH for Node-based session CLIs.
+  const cliRuntime = runtimeNode || desktopEnv.runtimeNode;
+  if (cliRuntime) prependPathEntry(env, path.dirname(cliRuntime));
   return env;
 }
 

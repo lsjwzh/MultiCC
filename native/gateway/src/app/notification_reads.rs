@@ -118,7 +118,7 @@ fn public_devices(state: &Value, legacy_url: &str) -> Option<Vec<Value>> {
     Some(rows)
 }
 
-pub(super) async fn devices(root: &Path, legacy_url: &str) -> Option<Vec<Value>> {
+async fn bark_state(root: &Path) -> Option<Value> {
     let state = match tokio::fs::read(root.join("bark-devices.json")).await {
         Ok(bytes) => serde_json::from_slice(&bytes).ok()?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -126,7 +126,36 @@ pub(super) async fn devices(root: &Path, legacy_url: &str) -> Option<Vec<Value>>
         }
         Err(_) => return None,
     };
-    public_devices(&state, legacy_url)
+    Some(state)
+}
+
+pub(super) async fn devices(root: &Path, legacy_url: &str) -> Option<Vec<Value>> {
+    public_devices(&bark_state(root).await?, legacy_url)
+}
+
+pub(super) async fn bark_addresses(root: &Path, legacy_url: &str) -> Option<Vec<Url>> {
+    let state = bark_state(root).await?;
+    let devices = public_devices(&state, legacy_url)?;
+    let mut urls = Vec::new();
+    for row in devices.iter().filter(|row| row["enabled"] == true) {
+        let raw = if row["id"] == "legacy" {
+            Some(legacy_url)
+        } else {
+            state["devices"]
+                .as_array()?
+                .iter()
+                .find(|device| device["id"] == row["id"])
+                .and_then(|device| device["url"].as_str())
+        };
+        if let Some(url) = raw.and_then(|raw| Url::parse(raw).ok()).filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+        }) {
+            urls.push(url);
+        }
+    }
+    Some(urls)
 }
 
 pub async fn bark_list(app: &App, ctx: &RequestCtx) -> Response<Body> {

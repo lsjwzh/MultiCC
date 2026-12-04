@@ -1,0 +1,476 @@
+//! Visibility changes use the transcript owner's ordering boundary. The
+//! transcript and its byte index remain the archive used by native resume.
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
+
+use multicc_core::{
+    chat_history_file as file, chat_history_frame,
+    js::{self, JsString, JsValue as V},
+    quota_guard,
+    state_file::WriteStage,
+    task_store::TaskStore,
+};
+use serde_json::json;
+
+mod context_level;
+mod rotation;
+
+pub(crate) use context_level::context_level;
+pub(super) use rotation::{consume_rotation, pending_checkpoint, pending_rotation};
+
+use super::{error_frame, frames, store, value, App, Host, HISTORY_PAGE};
+
+#[derive(Debug)]
+pub(crate) enum HistoryError {
+    SessionMissing,
+    MessageMissing,
+    ScopeChanged,
+    Storage(String),
+}
+
+impl From<String> for HistoryError {
+    fn from(error: String) -> Self {
+        Self::Storage(error)
+    }
+}
+
+enum Change {
+    Clear(usize),
+    Hide { source: String, message: JsString },
+}
+
+struct Source {
+    id: String,
+    hidden: HashSet<JsString>,
+    rows: Vec<V>,
+}
+
+impl Source {
+    fn read(root: &Path, id: String) -> Result<Self, String> {
+        if file::safe_stem(id.encode_utf16()) != id {
+            return Err("invalid history session identifier".into());
+        }
+        let rows = store::read_messages(&file::transcript_path(root, &id), &id)?;
+        let hidden = file::read_hidden_ids(&file::visibility_path(root, &id))
+            .map_err(|error| format!("cannot read chat visibility: {error}"))?;
+        Ok(Self { id, hidden, rows })
+    }
+
+    fn visible(&self) -> impl DoubleEndedIterator<Item = (&JsString, &V)> {
+        self.rows.iter().filter_map(|row| match row.get("id") {
+            Some(V::String(id)) if !self.hidden.contains(id) => Some((id, row)),
+            _ => None,
+        })
+    }
+}
+
+fn scope(
+    root: &Path,
+    all: &[V],
+    id: &str,
+    shell: Option<&str>,
+) -> Result<Vec<String>, HistoryError> {
+    if let Some(shell) = shell {
+        return TaskStore::with_chat_scope(
+            &root.join("task-shells.sqlite"),
+            shell,
+            id,
+            |id, directory| store::session_in_directory(all, id, directory),
+            |_, ids| Ok(ids),
+        )
+        .map_err(|error| match error.as_str() {
+            "shell_not_found"
+            | "task_not_found"
+            | "task_not_linked"
+            | "Execution is outside this shell"
+            | "Tasks must belong to the same project"
+            | "invalid shellId" => HistoryError::ScopeChanged,
+            _ => HistoryError::Storage(error),
+        });
+    }
+    if store::lookup(all, id).is_some_and(store::public_chat) {
+        Ok(vec![id.to_owned()])
+    } else {
+        Err(HistoryError::SessionMissing)
+    }
+}
+
+fn selection(
+    sources: &[Source],
+    change: &Change,
+    shell: bool,
+) -> Result<(usize, HashMap<String, HashSet<JsString>>), HistoryError> {
+    let keep = match change {
+        Change::Hide { source, message } => {
+            let source = sources
+                .iter()
+                .find(|entry| &entry.id == source)
+                .ok_or(HistoryError::ScopeChanged)?;
+            if !source.visible().any(|(key, _)| key == message) {
+                return Err(HistoryError::MessageMissing);
+            }
+            return Ok((
+                1,
+                HashMap::from([(source.id.clone(), HashSet::from([message.clone()]))]),
+            ));
+        }
+        Change::Clear(keep) => *keep,
+    };
+    let mut completed = Vec::new();
+    let mut total = 0;
+    for source in sources {
+        for (id, row) in source.visible() {
+            let eligible = !js::truthy_opt(row.get("_interim"))
+                && (!shell || !id.as_str_lossy().starts_with("live-"));
+            if eligible || !shell {
+                total += 1;
+            }
+            if eligible {
+                completed.push((&source.id, id, row));
+            }
+        }
+    }
+    if shell {
+        completed.sort_by(|left, right| store::shell_message_order(left.2, right.2));
+    }
+    let mut selected: HashMap<String, HashSet<JsString>> = HashMap::new();
+    let removed = completed.len().saturating_sub(keep);
+    for (source, id, _) in completed.into_iter().take(removed) {
+        selected
+            .entry(source.clone())
+            .or_default()
+            .insert(id.clone());
+    }
+    Ok((total, selected))
+}
+
+fn reset(
+    rows: Vec<V>,
+    has_more: bool,
+    keep: usize,
+    removed: usize,
+    retained: usize,
+    shell: Option<&str>,
+) -> V {
+    let fitted = chat_history_frame::fit(&rows, has_more, &Default::default());
+    let mut event = value(json!({
+        "type":"chat_history_reset",
+        "keep":keep,
+        "removedCount":removed,
+        "retainedCount":retained,
+        "hasMore":fitted.has_more,
+        "displayOnly":true,
+    }));
+    quota_guard::set(&mut event, "messages", V::Array(fitted.messages));
+    if fitted.dropped > 0 || fitted.clipped {
+        quota_guard::set(&mut event, "byteBudgetTruncated", V::Bool(true));
+    }
+    if let Some(shell) = shell {
+        quota_guard::set(&mut event, "shellId", V::from(shell));
+    }
+    event
+}
+
+impl Host {
+    /// Hide one original message id. Shared-shell routes must resolve the
+    /// source and authorize it before calling this owner.
+    pub(crate) async fn hide_history_message(
+        &self,
+        app: &Arc<App>,
+        session: &str,
+        message: &str,
+    ) -> Result<(), HistoryError> {
+        run_change(
+            app,
+            session,
+            None,
+            Change::Hide {
+                source: session.to_owned(),
+                message: JsString::from(message),
+            },
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn hide_shell_history_message(
+        &self,
+        app: &Arc<App>,
+        execution: &str,
+        shell_id: &str,
+        source: &str,
+        message: &str,
+    ) -> Result<(), HistoryError> {
+        run_change(
+            app,
+            execution,
+            Some(shell_id),
+            Change::Hide {
+                source: source.to_owned(),
+                message: JsString::from(message),
+            },
+            None,
+        )
+        .await
+    }
+
+    async fn change_history(
+        &self,
+        app: &App,
+        id: &str,
+        shell_id: Option<&str>,
+        change: Change,
+        connection: Option<u64>,
+    ) -> Result<(), HistoryError> {
+        let owner = app.session_records()?;
+        let root = app.data_root.clone();
+        let id_owned = id.to_owned();
+        let shell_owned = shell_id.map(str::to_owned);
+        let initial = tokio::task::spawn_blocking({
+            let owner = owner.clone();
+            let root = root.clone();
+            let id = id_owned.clone();
+            let shell = shell_owned.clone();
+            move || scope(&root, &store::records(&owner)?, &id, shell.as_deref())
+        })
+        .await
+        .map_err(|error| HistoryError::Storage(error.to_string()))??;
+
+        // The admission lock prevents a session from being replaced or
+        // removed. Sort only the locking order; equal timestamps in a shell
+        // still use the linked-source order from the TaskStore.
+        let mut lock_order = initial.clone();
+        lock_order.sort_unstable();
+        let mut lifecycle_guards = Vec::with_capacity(lock_order.len());
+        for source in &lock_order {
+            lifecycle_guards.push(self.lock_lifecycle(source).await);
+        }
+        let mut loaded = HashMap::new();
+        for source in &lock_order {
+            if let Some(state) = self.loaded(source).await {
+                loaded.insert(source.clone(), state.lock_owned().await);
+            }
+        }
+        let _records = self.records.lock().await;
+
+        let (all, mut sources, total, mut selected, change) = tokio::task::spawn_blocking({
+            let root = root.clone();
+            let initial = initial.clone();
+            move || {
+                let all = store::records(&owner)?;
+                if scope(&root, &all, &id_owned, shell_owned.as_deref())? != initial {
+                    return Err(HistoryError::ScopeChanged);
+                }
+                let history = root.join("chat_history");
+                let sources = initial
+                    .into_iter()
+                    .map(|id| Source::read(&history, id))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (total, selected) = selection(&sources, &change, shell_owned.is_some())?;
+                Ok((all, sources, total, selected, change))
+            }
+        })
+        .await
+        .map_err(|error| HistoryError::Storage(error.to_string()))??;
+
+        let history = root.join("chat_history");
+        let changed = !selected.is_empty();
+        let mut persisted = 0;
+        let mut failure = None;
+        for source in &mut sources {
+            let Some(ids) = selected.remove(&source.id) else {
+                continue;
+            };
+            let path = file::visibility_path(&history, &source.id);
+            let mut next = source.hidden.clone();
+            next.extend(ids.iter().cloned());
+            let (next, result) = tokio::task::spawn_blocking(move || {
+                let result = file::write_hidden_ids(&path, &next);
+                (next, result)
+            })
+            .await
+            .map_err(|error| HistoryError::Storage(error.to_string()))?;
+            let published = result.as_ref().map_or_else(
+                |failure| {
+                    matches!(
+                        failure.stage,
+                        WriteStage::ChmodTarget
+                            | WriteStage::OpenDirectory
+                            | WriteStage::FsyncDirectory
+                    )
+                },
+                |_| true,
+            );
+            if published {
+                persisted += ids.len();
+                source.hidden = next;
+                if let Some(state) = loaded.get_mut(&source.id) {
+                    state.stored.hidden = source.hidden.clone();
+                }
+                match &change {
+                    Change::Hide { message: key, .. } => self.publish(
+                        &source.id,
+                        V::object(vec![
+                            ("type", V::from("chat_msg_deleted")),
+                            ("id", V::String(key.clone())),
+                            ("displayOnly", V::Bool(true)),
+                        ]),
+                        false,
+                    ),
+                    Change::Clear(keep) => {
+                        let (rows, has_more) = if let Some(state) = loaded.get(&source.id) {
+                            let (page, more, _, _) = frames::history_page(state, false, None);
+                            (page, more)
+                        } else {
+                            let mut rows = source.visible().rev();
+                            let mut page: Vec<_> = rows
+                                .by_ref()
+                                .take(HISTORY_PAGE)
+                                .map(|(_, row)| row.clone())
+                                .collect();
+                            page.reverse();
+                            (page, rows.next().is_some())
+                        };
+                        let local_removed = ids.len();
+                        let retained = source.visible().count();
+                        let event = reset(rows, has_more, *keep, local_removed, retained, None);
+                        if shell_id.is_some() && source.id == id {
+                            if let Some(wire) = super::wire(&event) {
+                                self.hub.publish_except(&source.id, wire.into(), connection);
+                            }
+                        } else {
+                            self.publish(&source.id, event, false);
+                        }
+                    }
+                }
+            }
+            if let Err(error) = result {
+                failure = Some(HistoryError::Storage(format!(
+                    "chat visibility write failed at {:?}: {}",
+                    error.stage, error.error
+                )));
+                break;
+            }
+        }
+
+        if let (Change::Clear(keep), Some(connection)) = (change, connection) {
+            if let Some(shell_id) = shell_id {
+                let shell = shell_id.to_owned();
+                let id = id.to_owned();
+                let page = tokio::task::spawn_blocking(move || {
+                    store::shell_history(&root, &all, &shell, &id, false)
+                })
+                .await
+                .map_err(|error| HistoryError::Storage(error.to_string()))??;
+                let start = page.len().saturating_sub(HISTORY_PAGE);
+                let page = page.into_iter().skip(start).collect();
+                self.send(
+                    connection,
+                    reset(
+                        page,
+                        start > 0,
+                        keep,
+                        persisted,
+                        total - persisted,
+                        Some(shell_id),
+                    ),
+                );
+            } else if !changed {
+                if let Some(state) = loaded.get(id) {
+                    let (page, has_more, _, _) = frames::history_page(state, false, None);
+                    self.send(connection, reset(page, has_more, keep, 0, total, None));
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+async fn run_change(
+    app: &Arc<App>,
+    id: &str,
+    shell_id: Option<&str>,
+    change: Change,
+    connection: Option<u64>,
+) -> Result<(), HistoryError> {
+    let app = Arc::clone(app);
+    let id = id.to_owned();
+    let shell = shell_id.map(str::to_owned);
+    // HTTP disconnect and socket shutdown can drop the caller while an atomic
+    // replacement is in progress. The owner task keeps its guards through
+    // both the durable commit and the corresponding live update.
+    tokio::spawn(async move {
+        app.native_chat
+            .change_history(&app, &id, shell.as_deref(), change, connection)
+            .await
+    })
+    .await
+    .map_err(|error| HistoryError::Storage(error.to_string()))?
+}
+
+pub(super) async fn clear(
+    app: &Arc<App>,
+    id: &str,
+    shell_id: Option<&str>,
+    connection: u64,
+    message: &V,
+) {
+    let host = &app.native_chat;
+    if message.get("preserveHistory") == Some(&V::Bool(true)) {
+        let app = Arc::clone(app);
+        let session = id.to_owned();
+        let result = tokio::spawn(async move { rotation::rotate(&app, &session).await })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+        if let Err(error) = result {
+            eprintln!("[multicc-gateway] context rotation failed ({id}): {error}");
+            host.send(
+                connection,
+                error_frame(
+                    "NATIVE_CONTEXT_ROTATION_FAILED",
+                    "native context rotation failed",
+                ),
+            );
+        }
+        return;
+    }
+    let shell = shell_id.is_some();
+    let keep = message.get("keep").map_or(0, |value| {
+        if shell {
+            let keep = js::js_to_number(value);
+            if keep.is_nan() {
+                usize::MAX
+            } else {
+                keep.ceil() as usize
+            }
+        } else {
+            multicc_core::task_routes::parse_int(&js::js_to_string(value).as_str_lossy())
+                .unwrap_or(0)
+                .max(0) as usize
+        }
+    });
+    if let Err(error) = run_change(app, id, shell_id, Change::Clear(keep), Some(connection)).await {
+        let (code, detail) = match error {
+            HistoryError::SessionMissing => {
+                ("session_not_found", "chat session not found".to_owned())
+            }
+            HistoryError::ScopeChanged => (
+                "task_shell_route_required",
+                "Execution is outside this shell".to_owned(),
+            ),
+            HistoryError::Storage(error) => {
+                eprintln!("[multicc-gateway] history clear failed ({id}): {error}");
+                (
+                    "CHAT_HISTORY_CLEAR_FAILED",
+                    "chat history clear failed".to_owned(),
+                )
+            }
+            HistoryError::MessageMissing => unreachable!(),
+        };
+        host.send(connection, error_frame(code, &detail));
+    }
+}

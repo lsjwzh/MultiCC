@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 mod download;
-mod files;
+use multicc_core::plugin_routes::package as files;
 const MAX_SIZE: f64 = 256. * 1024. * 1024.;
 fn fail<'a>(c: L<'a>, code: &str, msg: &str) -> Result<L<'a>> {
     let class = c.get(c"owner")?.get(c"ports")?.get(c"PluginInstallError")?;

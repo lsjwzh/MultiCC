@@ -66,7 +66,17 @@ impl TaskStore {
     }
 
     pub fn reserve_http_chat_input(&mut self, facts: &Value, raw: &V) -> Result<Value> {
-        let payload = chat::normalize_http(raw, false)
+        self.reserve_bound_chat_input(facts, raw, false)
+    }
+
+    /// The scheduler passes the matched execution/task and server-generated
+    /// client identity after leasing its durable outbox entry.
+    pub fn reserve_scheduler_chat_input(&mut self, facts: &Value, raw: &V) -> Result<Value> {
+        self.reserve_bound_chat_input(facts, raw, true)
+    }
+
+    fn reserve_bound_chat_input(&mut self, facts: &Value, raw: &V, internal_dispatch: bool) -> Result<Value> {
+        let payload = chat::normalize_http(raw, internal_dispatch)
             .map_err(|error| fail(error.code, &error.message, 400))?;
         let payload_facts = js::to_serde(&payload);
         let shell_id = text(&facts["shellId"]);
@@ -298,6 +308,9 @@ impl TaskStore {
         }
         if delivery["supervisorAnswer"] == true {
             receipt["supervisorAnswer"] = Value::Bool(true);
+        }
+        if matches!(delivery["systemSource"].as_str(), Some("cron" | "unattended")) {
+            receipt["systemSource"] = delivery["systemSource"].clone();
         }
         receipt["taskMetadata"] = delivery["taskMetadata"].clone();
         receipt["dispatch"] = delivery["dispatch"].clone();

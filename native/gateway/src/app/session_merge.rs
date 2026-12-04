@@ -28,6 +28,9 @@ impl Default for Cache {
     }
 }
 impl Cache {
+    pub(crate) fn invalidate(&self, id: &str) {
+        self.entries.lock().unwrap().remove(id);
+    }
     pub(crate) fn get(self: &Arc<Self>, session: &Value, dir: &Value) -> Value {
         let id = text(&session["id"]).to_owned();
         let mut entries = self.entries.lock().unwrap();
@@ -41,10 +44,11 @@ impl Cache {
             .get(&id)
             .map(|e| e.state.clone())
             .unwrap_or_else(loading_merge_state);
+        let requested = Instant::now();
         entries.insert(
             id.clone(),
             Entry {
-                requested: Instant::now(),
+                requested,
                 state: state.clone(),
                 pending: true,
             },
@@ -55,19 +59,19 @@ impl Cache {
         tokio::spawn(async move {
             let _permit = cache.permits.acquire().await;
             let next = probe(&dir, &session).await;
-            cache.entries.lock().unwrap().insert(
-                id,
-                Entry {
+            let mut entries = cache.entries.lock().unwrap();
+            if let Some(entry) = entries.get_mut(&id).filter(|e| e.requested == requested) {
+                *entry = Entry {
                     requested: Instant::now(),
                     state: next,
                     pending: false,
-                },
-            );
+                };
+            }
         });
         state
     }
 }
-async fn probe(d: &Value, s: &Value) -> Value {
+pub(super) async fn probe(d: &Value, s: &Value) -> Value {
     let mut state =
         json!({"mergeReady":false,"dirty":false,"ahead":0,"behind":0,"reason":"no-worktree"});
     if d.is_null() {

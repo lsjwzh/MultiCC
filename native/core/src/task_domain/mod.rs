@@ -5,14 +5,17 @@ pub mod card_cache;
 pub mod cards;
 pub mod classification;
 pub mod deleted;
+pub mod graph;
 pub mod handle;
 pub mod host;
+pub mod message_search;
 pub mod normalize;
 pub mod planning;
 pub mod repository;
 pub mod retention;
 pub mod routing;
 pub mod view;
+pub mod worktree_paths;
 use serde_json::{json, Value};
 pub const MAX_TASKS_PER_DIRECTORY: usize = 1024;
 pub fn text(v: &Value) -> &str {

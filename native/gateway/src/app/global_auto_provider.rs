@@ -118,7 +118,17 @@ pub fn put(data_root: &Path, body: &Value) -> (u16, Value) {
             );
         }
     };
-    let mut store = ProviderDefaultsStore::open(data_root.join(DEFAULTS_FILE));
+    let defaults_file = data_root.join(DEFAULTS_FILE);
+    let _guard = match multicc_core::provider_store::lock(&defaults_file) {
+        Ok(guard) => guard,
+        Err(code) => {
+            return (
+                500,
+                json!({"ok":false,"error":"全局自动 Provider 配置保存失败","code":code}),
+            )
+        }
+    };
+    let mut store = ProviderDefaultsStore::open(defaults_file);
     let mut next = js::to_serde(&store.snapshot());
     if !next.is_object() {
         next = json!({ "claude": null, "codex": null });

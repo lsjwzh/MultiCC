@@ -178,9 +178,21 @@ test('artifact publisher records explicit binary-source associations without tur
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
   const input = path.join(root, 'final.mp4'); fs.writeFileSync(input, 'fixture');
-  const command = path.join(__dirname, '../skills/multicc-artifact/bin/artifact');
-  await execFile(process.execPath, [command, 'file', '--from', input, '--related', 'source,audio', '--quiet'], {
-    cwd: root, env: { ...process.env, MULTICC_ARTIFACTS_DIR: path.join(root, 'artifacts'), MULTICC_BASE_URL: `http://127.0.0.1:${server.address().port}` },
+  const repo = path.resolve(__dirname, '..');
+  const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(repo, 'native/target'));
+  const windows = process.platform === 'win32';
+  const filename = windows ? 'multicc-gateway.exe' : 'multicc-gateway';
+  const { gatewayBinary } = require('../desktop/lib/desktop-env');
+  const binary = process.env.MULTICC_GATEWAY_BIN || [
+    path.join(target, 'debug', filename),
+    path.join(target, 'release', filename),
+    gatewayBinary({ serverDir: repo }),
+  ].find(candidate => candidate && fs.existsSync(candidate));
+  assert.ok(binary, 'build multicc-gateway with the artifact subcommand before this test');
+  const command = windows ? binary : path.join(repo, 'skills/multicc-artifact/bin/artifact');
+  const args = ['file', '--from', input, '--related', 'source,audio', '--quiet'];
+  await execFile(command, windows ? ['artifact', ...args] : args, {
+    cwd: root, env: { ...process.env, MULTICC_GATEWAY_BIN: binary, MULTICC_ARTIFACTS_DIR: path.join(root, 'artifacts'), MULTICC_BASE_URL: `http://127.0.0.1:${server.address().port}` },
   });
   assert.equal(requests.length, 1);
   assert.deepEqual(requests[0].relatedArtifactIds, ['source', 'audio']);

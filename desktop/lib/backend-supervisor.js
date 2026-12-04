@@ -1,15 +1,11 @@
 'use strict';
 
 // Backend supervisor: owns the MultiCC backend process for the desktop shell
-// and the standalone launcher. In production that process is the Rust front
-// door (`command`/`args` from desktop-env gatewayLaunch), which owns the port
-// and relaunches a crashed Node itself; this supervisor gates window-open on
-// /readyz, restarts after abnormal exits with a crash-loop guard, and always
-// tears the whole tree down on stop() — graceful HTTP drain first (so in-flight
-// chat turns flush), then signals, then a hard tree kill. It holds the child's
-// stdin open and never writes it: the front door stops when it closes, so the
-// tree cannot outlive this process. No electron import: every OS-touching dep
-// is injected, which is what tests/fixtures drive.
+// and the standalone launcher. The Rust gateway owns the listener. This
+// supervisor gates window-open on /readyz and restarts after abnormal exits
+// with a crash-loop guard. On stop, it requests a graceful drain and can
+// terminate the process tree if the deadline passes. The gateway watches its
+// stdin pipe so it also shuts down if the supervisor process disappears.
 
 const fs = require('fs');
 const path = require('path');
@@ -97,7 +93,7 @@ function workspaceProgressReader(onProgress) {
 function createBackendSupervisor(rawDeps) {
   const {
     spawn,
-    command,             // the front door binary (desktop-env gatewayLaunch)
+    command,             // the backend executable (desktop-env gatewayLaunch)
     args = [],
     buildEnv,            // ({ port, attempt }) => env object for the child
     readRestartPort = () => null,
@@ -251,7 +247,7 @@ function createBackendSupervisor(rawDeps) {
     try {
       child = spawn(command, args, {
         env: { ...buildEnv({ port, attempt: attempts }), MULTICC_WORKSPACE_STARTUP_PROGRESS: '1' },
-        // stdin is the front door's lifeline (--stdin-lifeline): held, never
+        // stdin is the backend's lifeline (--stdin-lifeline): held, never
         // written, closed by the OS whenever this process goes away.
         stdio: ['pipe', 'pipe', 'pipe'],
         // Own process group on POSIX so stop() can reap server-spawned CLIs.
@@ -388,15 +384,22 @@ function createBackendSupervisor(rawDeps) {
     // 1) Ask the server to drain gracefully over HTTP. In desktop mode it
     //    flushes in-flight chat turns and exits — including on Windows, where
     //    a SIGINT cannot reach a child process at all.
+    const controller = new AbortController();
+    const timer = unrefTimer(setTimeout(() => controller.abort(), opts.shutdownPostTimeoutMs));
+    let drainRequested = false;
     try {
-      const controller = new AbortController();
-      const timer = unrefTimer(setTimeout(() => controller.abort(), opts.shutdownPostTimeoutMs));
-      await fetchImpl(`${origin}/api/desktop-shutdown`, {
+      const res = await fetchImpl(`${origin}/api/desktop-shutdown`, {
         method: 'POST',
         signal: controller.signal,
-      }).then(async res => { try { await res.arrayBuffer(); } catch (_) {} });
+      });
+      drainRequested = res.ok;
+      await res.arrayBuffer();
+    } catch (_) {
+      // A gateway that is still starting may only respond to its stdin lifeline.
+    } finally {
       clearTimeout(timer);
-    } catch (_) { /* fall through to signals */ }
+    }
+    if (!drainRequested && isChildLive(liveChild)) liveChild.stdin?.end();
     await waitForExit(opts.drainGraceMs);
     // 2) SIGINT → SIGTERM → SIGKILL the tree.
     const pid = liveChild.pid;

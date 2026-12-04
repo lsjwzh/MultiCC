@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-// Standalone launcher — the entry point of a self-contained MultiCC bundle,
+// Source and legacy standalone launcher — the entry point of a self-contained MultiCC bundle,
 // started by the Node runtime that ships inside the bundle
 // (Resources/runtime/bin/node). It gives a bundle that nobody installs the
 // same startup contract the Electron desktop shell has:
@@ -132,6 +132,7 @@ function resolveStandalonePaths({
 // the standalone-specific bits on top.
 function buildStandaloneChildEnv({ port, desktopEnv, baseEnv = {}, dotenv = {}, runtimeNode }) {
   const env = buildChildEnv({ port, desktopEnv, baseEnv, dotenv, runtimeNode });
+  delete env.MULTICC_RUST_ADDON;
   // Storage is node:sqlite, which Node still labels experimental and announces
   // on stderr at load. That line is noise in a shipped app's log, not a warning
   // the user can act on.
@@ -580,7 +581,11 @@ function createLauncher({
     // The server only ever runs behind the Rust front door (docs/gateway.md §8).
     let launch;
     try {
-      launch = gatewayLaunch({ serverEntry: desktopEnv.serverEntry, node: process.execPath, packaged: true, env });
+      launch = gatewayLaunch({ serverDir: desktopEnv.serverDir, packaged: true });
+      if (fs.existsSync(desktopEnv.serverEntry) && !fs.existsSync(path.join(desktopEnv.serverDir, 'multicc-release.json'))) {
+        launch.args = ['serve', '--cwd', desktopEnv.serverDir, '--stdin-lifeline', '--node',
+          process.execPath, '--', desktopEnv.serverEntry];
+      }
     } catch (error) {
       clearPidFile();
       throw error;
@@ -684,12 +689,9 @@ async function main(argv = process.argv.slice(2)) {
   // discover it as an inexplicable git failure later.
   const gatekeeperWarning = translocationGuidance(__dirname);
   if (gatekeeperWarning) logger.error(gatekeeperWarning);
-  if (!fs.existsSync(paths.desktopEnv.serverEntry)) {
-    logger.error(`bundle is incomplete: missing ${paths.desktopEnv.serverEntry}`);
+  if (!fs.existsSync(paths.desktopEnv.serverDir)) {
+    logger.error(`bundle is incomplete: missing ${paths.desktopEnv.serverDir}`);
     return 1;
-  }
-  if (!fs.existsSync(paths.runtimeNode)) {
-    logger.error(`bundled Node runtime is missing (${paths.runtimeNode})`);
   }
   // PORT is the port to start from; PORT_PINNED says the user chose it and the
   // launcher must not move off it. Only an unspecified port may walk forward —

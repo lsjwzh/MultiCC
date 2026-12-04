@@ -836,7 +836,9 @@ function attachDeleteButton(msgEl) {
     if (!go) return;
     try {
       const owner = shellMessageOwner(msgEl);
-      await chatApi.json(withToken(`/api/sessions/${encodeURIComponent(owner.sessionId)}/messages/${encodeURIComponent(owner.messageId)}`), { method: 'DELETE' });
+      let path = `/api/sessions/${encodeURIComponent(owner.sessionId)}/messages/${encodeURIComponent(owner.messageId)}`;
+      if (shellChatView.shellId) path += `?shellId=${encodeURIComponent(shellChatView.shellId)}`;
+      await chatApi.json(withToken(path), { method: 'DELETE' });
       removeHistoryMessageById(msgEl.dataset.msgId); // broadcast removal is idempotent
     } catch (err) {
       _chatAlert(tt('msgDeleteFailed', { error: chatApi.errorText(err) }), { danger: true });

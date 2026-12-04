@@ -54,6 +54,9 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::host_port;
 
+#[path = "quota_native.rs"]
+mod native;
+
 /// The host port the Node child serves (`src/routes/quota-host.js`).
 const HOST_PATH: &str = "/api/__host/quota";
 
@@ -506,7 +509,7 @@ async fn answer(
         Route::AgyQuotaGet => super::agy_quota::handle(ctx).await,
         Route::OpenCodeQuotaGet => vendor_quota(ctx, host, "opencode", opencode_http).await,
         Route::QoderQuotaGet => vendor_quota(ctx, host, "qoder", qoder_http).await,
-        Route::CodexQuotaGet => codex_quota(ctx, host).await,
+        Route::CodexQuotaGet => codex_quota(app, ctx).await,
         Route::ArkQuotaGet => ark_quota(ctx, host).await,
         Route::KimiQuotaGet => kimi_quota(ctx, host).await,
         Route::AliyunQuotaGet => aliyun_quota(ctx, host).await,
@@ -569,18 +572,10 @@ async fn answer(
         Route::BarsIdleGet => express::json(ctx, 200, &idle_bars(), &[]),
         Route::BarsStateGet => {
             let input = bar_input(ctx, body);
-            let value = match call_value(
-                ctx,
-                host,
-                payload("bars.state", vec![("selector", input.state_input())]),
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
-            let snapshot = value.get("snapshot").cloned().unwrap_or(Value::Null);
-            express::json(ctx, 200, &snapshot, &[])
+            match native::read_bars(app, &input).await {
+                Ok(snapshot) => express::json(ctx, 200, &snapshot, &[]),
+                Err(_) => express::error(ctx, 500, "quota bar read failed"),
+            }
         }
         Route::BarsRefreshPost => {
             let input = bar_input(ctx, body);
@@ -592,7 +587,7 @@ async fn answer(
                     &[],
                 );
             }
-            let refreshed = match refresh_bar(ctx, host, &input).await {
+            let refreshed = match refresh_bar(app, ctx, host, &input).await {
                 Ok(value) => value,
                 Err(response) => return response,
             };
@@ -611,7 +606,7 @@ async fn answer(
                     missing,
                 } => (result, bar, missing),
             };
-            commit_bar(app, ctx, host, &input, result, bar, !missing).await
+            commit_bar(app, ctx, &input, result, bar, !missing).await
         }
     }
 }
@@ -638,18 +633,9 @@ async fn vendor_quota(
     with_bar(ctx, http(&status), &result, bar)
 }
 
-async fn codex_quota(ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn codex_quota(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     let account = query_trimmed(ctx, "account");
-    let value = match call_value(
-        ctx,
-        host,
-        payload("codex.quota", vec![("account", json!(account))]),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
+    let value = native::codex(app, &account).await;
     match value.get("mode").and_then(Value::as_str) {
         Some("disabled") => express::json(
             ctx,
@@ -891,10 +877,24 @@ enum Refresh {
 }
 
 async fn refresh_bar(
+    app: &Arc<App>,
     ctx: &RequestCtx,
     host: u16,
     input: &BarInput,
 ) -> Result<Refresh, Response<Body>> {
+    if input.kind == "codex" {
+        let value = native::codex(app, "").await;
+        let result = value
+            .get("result")
+            .cloned()
+            .unwrap_or_else(|| fixed("unavailable", "codex quota refresh failed"));
+        let bar = render_bar("codex", Some(&result), &json!({}));
+        return Ok(Refresh::Ok {
+            result,
+            bar,
+            missing: false,
+        });
+    }
     if input.kind == "claude" {
         let state = claude_state(ctx, host, &input.session, input.force).await?;
         if state.threw {
@@ -952,32 +952,15 @@ async fn refresh_bar(
 async fn commit_bar(
     app: &Arc<App>,
     ctx: &RequestCtx,
-    host: u16,
     input: &BarInput,
     result: Value,
     bar: Value,
     record: bool,
 ) -> Response<Body> {
-    let value = match call_value(
-        ctx,
-        host,
-        payload(
-            "bars.commit",
-            vec![
-                ("record", Value::Bool(record)),
-                ("kind", json!(input.kind)),
-                ("result", result.clone()),
-                ("bar", bar.clone()),
-                ("selector", input.selector()),
-            ],
-        ),
-    )
-    .await
-    {
+    let cached = match native::commit_bar(app, input, &result, &bar, record).await {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(_) => return express::error(ctx, 500, "quota bar write failed"),
     };
-    let cached = value.get("cached").cloned().unwrap_or(Value::Null);
     // 额度条刷新完成后同步更新线路健康上下文（充值或窗口重置后立即解冻）
     if cached.is_object() {
         let cli_owned = cached["appType"]

@@ -70,7 +70,13 @@ function buildFixtureBundle({ bootable = false, version = '9.9.9' } = {}) {
   for (const file of bundleScript.LAUNCHER_LIB_FILES) {
     fs.copyFileSync(path.join(ROOT, 'desktop', 'lib', file), path.join(resources, 'launcher', 'lib', file));
   }
-  write(path.join(root, 'multicc'), bundleScript.multiccWrapper({ platform: PLATFORM }), 0o755);
+  // Fixture of a previously shipped package. The installer must still call
+  // the old bundled CLI when it stops or carries state from this layout.
+  const rel = resourcesRel().split(path.sep).join('/');
+  write(path.join(root, 'multicc'), `#!/bin/sh
+root="$(cd "$(dirname "$0")" && pwd)"
+exec "$root/${rel}/runtime/bin/node" "$root/${rel}/launcher/standalone-cli.js" "$@"
+`, 0o755);
   write(path.join(root, '使用说明.txt'), 'fixture\n');
   return { scratch, name, root };
 }

@@ -9,7 +9,7 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -185,6 +185,8 @@ struct Config {
     #[serde(default)]
     source_launcher: Option<PathBuf>,
     node: PathBuf,
+    #[serde(default)]
+    no_node: bool,
     log_path: PathBuf,
     #[serde(default = "old_timeout")]
     old_timeout_ms: u64,
@@ -311,18 +313,32 @@ fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             .ip(),
         config.port,
     );
-    fs::write(&config.generation_file, &config.generation)?;
-    let _marker = Marker(&config.generation_file, &config.generation);
     let port_marker = format!("{}:{}", config.generation, config.port);
+    let write_marker = |path: &Path, text: &str| {
+        if config.no_node {
+            multicc_core::state_file::write_text_atomic(path, text, 0o600, 0o700)
+        } else {
+            fs::write(path, text)
+        }
+    };
     if let Some(path) = &config.port_file {
-        fs::write(path, &port_marker)?;
+        write_marker(path, &port_marker)?;
     }
     let _port_marker = config
         .port_file
         .as_ref()
         .map(|path| Marker(path, &port_marker));
+    write_marker(&config.generation_file, &config.generation)?;
+    let _marker = Marker(&config.generation_file, &config.generation);
     // The caller starts graceful shutdown only after the lock and observer exist.
-    println!("READY");
+    println!(
+        "{}",
+        if config.no_node {
+            "READY NO_NODE"
+        } else {
+            "READY"
+        }
+    );
     io::stdout().flush()?;
     let mut state = Supervisor::new(mode, 3).ok_or("invalid attempt limit")?;
     if !wait_for_exit(
@@ -371,7 +387,16 @@ fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                 .append(true)
                 .open(&config.log_path)?;
             let errors = output.try_clone()?;
-            let mut command = if let Some(launcher) = &config.source_launcher {
+            let mut command = if config.no_node {
+                let mut command = Command::new(&config.gateway);
+                command
+                    .args(["serve", "--cwd"])
+                    .arg(&config.cwd)
+                    .arg("--no-node")
+                    .env("HOST", &config.probe_host)
+                    .env("PORT", config.port.to_string());
+                command
+            } else if let Some(launcher) = &config.source_launcher {
                 let mut command = Command::new(&config.node);
                 command.arg(launcher).env("MULTICC_SOURCE_DAEMON", "1");
                 command

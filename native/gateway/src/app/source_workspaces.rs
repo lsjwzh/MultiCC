@@ -1,6 +1,6 @@
-//! Share administration and state HTTP are owned here. The Rust channel addresses
-//! the same source Store used by remaining live-context/WS consumers.
+//! Source workspace administration, scoped access and WebSocket ticket issuance.
 use super::{
+    directory_list,
     express::{self, RequestCtx},
     external_workspaces::{failure, send_json},
     App,
@@ -12,8 +12,171 @@ use axum::{
 use multicc_core::{
     http_gate,
     js::{self, JsValue as V},
-    workspace_sharing::{self as sharing, control},
+    workspace_sharing::{self as sharing, access::Gate, control::Request, source, Store},
 };
+use std::sync::Arc;
+
+pub struct Runtime {
+    store: Arc<Store>,
+    access: Arc<Gate>,
+}
+
+fn internal() -> sharing::Error {
+    sharing::Error::new("WORKSPACE_SHARING_INTERNAL", "工作区分享操作失败", 500)
+}
+
+pub(crate) async fn initialize(app: &App) -> sharing::Result<Arc<Runtime>> {
+    app.source_workspaces
+        .get_or_try_init(|| async {
+            let file = app.data_root.join("fleet-shares.json");
+            let store = tokio::task::spawn_blocking(move || Store::open_source(file))
+                .await
+                .map_err(|_| internal())??;
+            Ok(Arc::new(Runtime {
+                store: Arc::new(store),
+                access: Arc::new(Gate::default()),
+            }))
+        })
+        .await
+        .cloned()
+}
+
+async fn live_context(app: &App, request: String) -> Option<String> {
+    let input = js::json_parse(&request).ok()?;
+    let V::String(id) = sharing::get(&input, "id").clone() else {
+        return None;
+    };
+    let members_only = sharing::truth(sharing::get(&input, "membersOnly"));
+    let context = directory_list::read_records(app, move |tables| {
+        let directory = tables.directories.get(&id).cloned().unwrap_or(V::Null);
+        let members = if members_only || !directory.is_nullish() {
+            tables
+                .list_by_dir(&V::String(id))
+                .filter(|row| row.get("type") != Some(&V::from("aux")))
+                .map(|row| {
+                    if members_only {
+                        V::object(vec![("id", sharing::get(row, "id").clone())])
+                    } else {
+                        row.clone()
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if members_only {
+            V::object(vec![("members", V::Array(members))])
+        } else {
+            V::object(vec![
+                ("directory", directory),
+                ("members", V::Array(members)),
+            ])
+        }
+    })
+    .await
+    .ok()?;
+    js::json::json_encode_wire(&context)
+}
+
+async fn directory_exists(app: &App, id: String) -> Option<bool> {
+    let id = js::JsString::from(id);
+    directory_list::read_records(app, move |tables| tables.directories.get(&id).is_some())
+        .await
+        .ok()
+}
+
+fn parse(raw: &str) -> sharing::Result<V> {
+    js::json_parse(raw).map_err(|_| internal())
+}
+
+async fn mutate(runtime: &Runtime, op: &'static str, input: V) -> sharing::Result<V> {
+    let store = Arc::clone(&runtime.store);
+    tokio::task::spawn_blocking(move || store.mutate(op, &input, source::clock(None)))
+        .await
+        .map_err(|_| internal())?
+}
+
+/// Both public share routes and scoped global authentication read this owner.
+pub(crate) async fn execute(app: &App, request: Request) -> sharing::Result<V> {
+    let runtime = initialize(app).await?;
+    let context = |raw| live_context(app, raw);
+    let exists = |id| directory_exists(app, id);
+    match request {
+        Request::List { id } => {
+            runtime
+                .store
+                .query("listShares", &V::string(&id), source::clock(None))
+        }
+        Request::Revoke { id, token } => {
+            mutate(
+                &runtime,
+                "revokeShare",
+                V::object(vec![("id", V::string(&id)), ("token", V::string(&token))]),
+            )
+            .await
+        }
+        Request::Create { id, options } => {
+            // Use the directory owner for membership and serialize creation
+            // with registry removal.
+            let _directory = app.directory_write.lock().await;
+            let directory = directory_exists(app, id.clone())
+                .await
+                .ok_or_else(internal)?;
+            mutate(
+                &runtime,
+                "createShare",
+                V::object(vec![
+                    ("id", V::string(&id)),
+                    ("options", parse(&options)?),
+                    ("directory", directory.into()),
+                ]),
+            )
+            .await
+        }
+        Request::Authorize { input } => {
+            source::authorize(&runtime.store, parse(&input)?, &context).await
+        }
+        Request::State { token, grant } => {
+            source::read_state(
+                &runtime.store,
+                V::object(vec![
+                    ("token", V::string(&token)),
+                    (
+                        "grant",
+                        grant.as_deref().map(V::string).unwrap_or(V::Undefined),
+                    ),
+                ]),
+                &context,
+                None,
+            )
+            .await
+        }
+        Request::Import { input } => {
+            source::admitted_import(
+                &runtime.access,
+                Arc::clone(&runtime.store),
+                parse(&input)?,
+                &exists,
+                &context,
+            )
+            .await
+        }
+        Request::Ticket { revision, input } => {
+            source::issue_ticket_with(
+                &runtime.store,
+                revision,
+                parse(&input)?,
+                &context,
+                |revision, path, metadata| {
+                    Ok(app
+                        .auth
+                        .with_local_runtime(|auth| auth.issue_ticket(revision, path, metadata)))
+                },
+            )
+            .await
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -153,25 +316,13 @@ async fn admit(
                 ("method", V::string(ctx.method.as_str())),
                 ("pathname", V::string(&ctx.original_url)),
             ]);
-            let request = control::Request::Authorize {
+            let request = Request::Authorize {
                 input: js::json::json_encode_wire(&input).unwrap(),
             };
-            match app
-                .source_workspaces
-                .workspace(&request)
-                .await
-                .and_then(|v| control::decode(&v))
-            {
-                Ok(Ok(V::Bool(true))) => return None,
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => return Some(failure(ctx, e)),
-                Err(_) => {
-                    return Some(express::error(
-                        ctx,
-                        503,
-                        "workspace source runtime unavailable",
-                    ))
-                }
+            match execute(app, request).await {
+                Ok(V::Bool(true)) => return None,
+                Ok(_) => {}
+                Err(err) => return Some(failure(ctx, err)),
             }
         }
     }
@@ -287,17 +438,17 @@ async fn handle_request(
         return refusal;
     }
     let request = match route {
-        Route::Create => control::Request::Create {
+        Route::Create => Request::Create {
             id,
             options: js::json::json_encode_wire(&parsed).unwrap_or_else(|| "{}".into()),
         },
-        Route::List => control::Request::List { id },
-        Route::Revoke => control::Request::Revoke { id, token },
-        Route::State => control::Request::State {
+        Route::List => Request::List { id },
+        Route::Revoke => Request::Revoke { id, token },
+        Route::State => Request::State {
             token: id,
             grant: ctx.headers.get("x-multicc-fleet-grant").map(str::to_owned),
         },
-        Route::Import => control::Request::Import {
+        Route::Import => Request::Import {
             input: js::json::json_encode_wire(&V::object(vec![
                 ("token", V::string(&id)),
                 ("ip", V::string(peer)),
@@ -305,7 +456,7 @@ async fn handle_request(
             ]))
             .unwrap(),
         },
-        Route::Ticket => control::Request::Ticket {
+        Route::Ticket => Request::Ticket {
             revision: snapshot.revision,
             input: js::json::json_encode_wire(&V::object(vec![
                 ("token", V::string(&id)),
@@ -324,15 +475,9 @@ async fn handle_request(
         },
         _ => unreachable!(),
     };
-    let result = match app
-        .source_workspaces
-        .workspace(&request)
-        .await
-        .and_then(|v| control::decode(&v))
-    {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return failure(ctx, e),
-        Err(_) => return express::error(ctx, 503, "workspace source runtime unavailable"),
+    let result = match execute(app, request).await {
+        Ok(value) => value,
+        Err(err) => return failure(ctx, err),
     };
     if matches!(route, Route::State | Route::Import) {
         return send_json(ctx, &result, &[("Cache-Control", "no-store")]);

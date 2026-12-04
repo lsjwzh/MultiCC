@@ -1,0 +1,205 @@
+//! Production gateway assertion with a temporary home and synthetic credentials.
+use std::{
+    fs,
+    net::TcpListener,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use reqwest::{Client, Method, RequestBuilder, Response};
+use serde_json::{json, Value};
+
+const ACCESS: &str = "fixture-admin-no-node";
+const SHARED: &str = "fixture-relay-secret";
+const PROVIDER_KEY: &str = "fixture-provider-key";
+
+struct Gateway {
+    root: PathBuf,
+    child: Child,
+    client: Client,
+    base: String,
+}
+
+impl Gateway {
+    async fn start() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "multicc-provider-no-node-{}",
+            multicc_core::random_id::random_uuid_v4().expect("test ID"),
+        ));
+        let home = root.join("home");
+        let data = root.join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(
+            data.join("providers.json"),
+            r#"{"providers":[],"version":77}"#,
+        )
+        .unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let child = Command::new(env!("CARGO_BIN_EXE_multicc-gateway"))
+            .args(["serve", "--cwd"])
+            .arg(&root)
+            .arg("--no-node")
+            .env_clear()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("MULTICC_DATA_DIR", &data)
+            .env("HOST", "127.0.0.1")
+            .env("PORT", port.to_string())
+            .env("ACCESS_TOKEN", ACCESS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start production gateway");
+        let gateway = Self {
+            root,
+            child,
+            base: format!("http://127.0.0.1:{port}"),
+            client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+        };
+        for _ in 0..200 {
+            if gateway
+                .request(Method::GET, "/healthz")
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+            {
+                return gateway;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("production gateway did not start");
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.client
+            .request(method, format!("{}{path}", self.base))
+            .header("Host", "relay.example")
+    }
+
+    fn admin(&self, method: Method, path: &str) -> RequestBuilder {
+        self.request(method, path).header("x-access-token", ACCESS)
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn json_body(response: Response, status: u16) -> Value {
+    assert_eq!(response.status().as_u16(), status);
+    serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn no_node_persists_provider_and_checks_scoped_relay_lifecycle() {
+    let gateway = Gateway::start().await;
+    let config = json!({"appType":"claude","name":"Fixture","model":"fixture-model",
+        "baseUrl":"http://127.0.0.1:9","authToken":PROVIDER_KEY});
+    let send_create = |request: RequestBuilder| {
+        request
+            .header("content-type", "application/json")
+            .body(config.to_string())
+    };
+    let denied = send_create(gateway.request(Method::POST, "/api/providers"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let row = json_body(
+        send_create(gateway.admin(Method::POST, "/api/providers"))
+            .send()
+            .await
+            .unwrap(),
+        200,
+    )
+    .await;
+    let provider_id = row["id"].as_str().expect("created provider ID");
+    let store = fs::read_to_string(gateway.root.join("data/providers.json")).unwrap();
+    let store: Value = serde_json::from_str(&store).unwrap();
+    assert_eq!(store["version"], 77);
+    assert_eq!(store["providers"][0]["id"], provider_id);
+    let catalog = gateway
+        .admin(Method::GET, "/api/providers?appType=claude")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(catalog.contains(provider_id));
+    assert!(!catalog.contains(PROVIDER_KEY));
+
+    let response = gateway
+        .admin(
+            Method::POST,
+            &format!("/api/providers/claude/{provider_id}/relay-share"),
+        )
+        .header("content-type", "application/json")
+        .body(json!({"publicBaseUrl":"http://relay.example","token":SHARED}).to_string())
+        .send()
+        .await
+        .unwrap();
+    let share = json_body(response, 200).await;
+    let share_id = share["share"]["id"].as_str().unwrap();
+    let code = share["code"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("mcrelay1.")
+        .unwrap();
+    let code: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(code).unwrap()).unwrap();
+    let credential = code["authToken"].as_str().unwrap();
+    let wrong_scope = gateway
+        .request(Method::GET, "/claude-proxy/other/remote/models")
+        .bearer_auth(credential)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_scope.status(), reqwest::StatusCode::FOUND);
+    let models = format!("/claude-proxy/{provider_id}/remote/models");
+    let response = gateway
+        .request(Method::GET, &models)
+        .bearer_auth(credential)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_body(response, 200).await["models"],
+        json!(["fixture-model"])
+    );
+
+    let path = format!("/api/provider-relay-shares/{share_id}");
+    let response = gateway.admin(Method::DELETE, &path).send().await.unwrap();
+    let revoked = json_body(response, 200).await;
+    assert_eq!(revoked["share"]["accessCount"], 1);
+    assert!(!revoked.to_string().contains(SHARED));
+    let response = gateway
+        .request(Method::GET, &models)
+        .bearer_auth(credential)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+    let response = gateway
+        .admin(Method::GET, &format!("{path}/code"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::GONE);
+}

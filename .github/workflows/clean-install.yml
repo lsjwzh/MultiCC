@@ -7,8 +7,8 @@ permissions:
 jobs:
   clean-install:
     runs-on: ubuntu-latest
-    # Build the standalone package (pinned runtime + production dependencies),
-    # then install and boot it in a container that began without node_modules.
+    # Build the native standalone archive, then install and boot it in a
+    # container that began without node_modules.
     # Application regression coverage belongs to the separate core-tier gate.
     timeout-minutes: 50
     steps:

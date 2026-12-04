@@ -7,15 +7,14 @@ const { spawn } = require('node:child_process');
 // This program only operates inside a disposable, source-only container.
 //
 // Release gate, in the order that matters:
-//   1. build the standalone package from this exact source (network only:
-//      nodejs.org for the pinned runtime, npm for production dependencies);
+//   1. assemble the standalone archive using the candidate's Cargo outputs;
 //   2. install it through install.sh, the way a user does — from the package,
 //      not from a git checkout;
 //   3. boot it through the `multicc` command it ships, and prove a real
 //      session survives a stop/start.
 //
-// Steps 2-3 run in a container with no node_modules, no git repo and no
-// globally installed Node — that is what makes the standalone claim meaningful.
+// Build tooling lives in the container. The installed backend has its own
+// executable and must start without reaching the build-time Node binary.
 const candidate = '/candidate', installed = '/home/node/installed';
 const dataDir = '/home/node/clean-install-data';
 const standaloneHome = '/home/node/.multicc-standalone';
@@ -60,15 +59,16 @@ async function run(command, args, cwd, env = process.env) {
   // 2) Install it exactly as a user would: the published script, the published
   // package, no source checkout involved.
   await run('bash', [`${candidate}/install.sh`, '--from', archive, '--dir', installed,
-    '--no-service', '--token', 'clean-install-test', '--port', '3000'], '/home/node',
+    '--no-service', '--no-start', '--token', 'clean-install-test', '--port', '3000'], '/home/node',
   { ...process.env, MULTICC_STANDALONE_HOME: standaloneHome });
 
   // 3) The installed tree must stand on its own: its own runtime, its own
   // command, and all writable state outside the package so the next upgrade is
   // a plain replacement.
   assert.equal(fs.statSync(path.join(installed, 'multicc')).mode & 0o111, 0o111, 'multicc must be executable');
-  const runtime = path.join(installed, 'Resources', 'runtime', 'bin', 'node');
-  fs.accessSync(runtime, fs.constants.X_OK);
+  const resources = path.join(installed, 'Resources');
+  fs.accessSync(path.join(resources, 'multicc-standalone'), fs.constants.X_OK);
+  require('../../scripts/standalone-native-resources').auditNativeResources(resources);
   assert.equal(require(`${installed}/Resources/bundle-manifest.json`).version, version);
   assert.equal(fs.existsSync(path.join(installed, 'multicc.env')), false,
     'configuration must not be written inside the package');
@@ -79,10 +79,6 @@ async function run(command, args, cwd, env = process.env) {
   const config = fs.readFileSync(configFile, 'utf8');
   assert.match(config, /^ACCESS_TOKEN=clean-install-test$/m);
   assert.match(config, /^PORT=3000$/m);
-  // The shipped runtime must load its own Rust SQLite module.
-  await run(runtime, ['--disable-warning=ExperimentalWarning', '-e',
-    "const D=require('./Resources/app-server/src/native/binding').sqliteDriver.databaseConstructor(); const db=new D(':memory:'); if(db.backend!=='rust')throw Error('Rust required'); db.close();"], installed);
-
   const smokeEnv = { ...process.env, MULTICC_STANDALONE_HOME: standaloneHome, MULTICC_DATA_DIR: dataDir,
     MULTICC_MEMORY_ROOT: `${dataDir}/memories`, MULTICC_SHELL_BROWSER_TEST: '1',
     CODEX_CMD: `${candidate}/docker/task-shell/fake-codex.js`,

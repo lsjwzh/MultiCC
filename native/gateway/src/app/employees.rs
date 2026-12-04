@@ -488,31 +488,54 @@ pub fn dispatch_sync(
     }
 }
 
-async fn redact_memory_text(host_port_num: u16, content: &str) -> Result<String, (u16, Value)> {
-    let had_content = !content.trim().is_empty();
+async fn legacy_redact(host_port_num: u16, content: String) -> Result<String, ()> {
     let answer = crate::host_port::call_with(
         host_port_num,
         "/api/__host/secrets-vault",
-        &json!({"op":"redact-memory", "text":content}),
+        &json!({"op":"redact-memory","text":content}),
         std::time::Duration::from_secs(5),
     )
-    .await;
-    let clean = answer.ok().and_then(|v| {
-        (v.get("ok") == Some(&Value::Bool(true)))
-            .then(|| v.get("text").and_then(Value::as_str).map(str::to_owned))
-            .flatten()
-    });
-    clean.filter(|s| !had_content || !s.trim().is_empty()).ok_or_else(||
-        (503, json!({"ok":false, "code":"memory_redaction_unavailable", "error":"保险箱暂不可用，无法安全写入员工记忆"})))
+    .await
+    .map_err(|_| ())?;
+    if answer["ok"] != true {
+        return Err(());
+    }
+    answer["text"].as_str().map(str::to_owned).ok_or(())
 }
 
-async fn prepare_memory_payload(
+async fn redact_memory_text<Fut>(
+    redact: &impl Fn(String) -> Fut,
+    content: String,
+) -> Result<String, (u16, Value)>
+where
+    Fut: std::future::Future<Output = Result<String, ()>>,
+{
+    let had_content = !content.trim().is_empty();
+    redact(content)
+        .await
+        .ok()
+        .filter(|clean| !had_content || !clean.trim().is_empty())
+        .ok_or_else(|| {
+            (
+                503,
+                json!({
+                    "ok":false, "code":"memory_redaction_unavailable",
+                    "error":"保险箱暂不可用，无法安全写入员工记忆"
+                }),
+            )
+        })
+}
+
+async fn prepare_memory_payload_with<Fut>(
     data_root: &Path,
     route: Route,
     request_path: &str,
     body: &Value,
-    host_port_num: u16,
-) -> Result<Value, (u16, Value)> {
+    redact: &impl Fn(String) -> Fut,
+) -> Result<Value, (u16, Value)>
+where
+    Fut: std::future::Future<Output = Result<String, ()>>,
+{
     let mut payload = body.clone();
     let needs_redaction = match route {
         Route::MemoryAction => matches!(
@@ -526,7 +549,7 @@ async fn prepare_memory_payload(
         if route == Route::SuggestionsCreate {
             for key in ["taskId", "segmentKey"] {
                 if let Some(value) = body.get(key).and_then(Value::as_str) {
-                    let clean = redact_memory_text(host_port_num, value).await?;
+                    let clean = redact_memory_text(redact, value.to_owned()).await?;
                     if clean != value {
                         return Err((
                             400,
@@ -568,7 +591,7 @@ async fn prepare_memory_payload(
                 }
             };
         }
-        let clean = redact_memory_text(host_port_num, &content).await?;
+        let clean = redact_memory_text(redact, content).await?;
         if let Some(object) = payload.as_object_mut() {
             object.insert("content".into(), Value::String(clean));
         } else {
@@ -581,14 +604,22 @@ async fn prepare_memory_payload(
     Ok(payload)
 }
 
-async fn notify_employee_change(route: Route, status: u16, host_port_num: u16) {
-    if (200..300).contains(&status)
-        && matches!(
-            route,
-            Route::Create | Route::Update | Route::Archive | Route::Restore
-        )
-        && host_port_num != 0
-    {
+#[cfg(test)]
+async fn prepare_memory_payload(
+    data_root: &Path,
+    route: Route,
+    request_path: &str,
+    body: &Value,
+    host_port_num: u16,
+) -> Result<Value, (u16, Value)> {
+    prepare_memory_payload_with(data_root, route, request_path, body, &|text| {
+        legacy_redact(host_port_num, text)
+    })
+    .await
+}
+
+async fn notify_employee_change(host_port_num: u16) {
+    if host_port_num != 0 {
         // The read model also reconciles periodically if the host is unavailable.
         let _ = crate::host_port::call_with(
             host_port_num,
@@ -601,12 +632,65 @@ async fn notify_employee_change(route: Route, status: u16, host_port_num: u16) {
 }
 
 pub async fn handle(
-    app: &App,
+    app: &std::sync::Arc<App>,
     route: Route,
     ctx: &RequestCtx,
     body: &Value,
     host_port_num: u16,
 ) -> Response<Body> {
+    if !app.node_enabled {
+        return handle_local(
+            app,
+            route,
+            ctx,
+            body,
+            |text| {
+                let vault = app.auth.local_vault();
+                async move {
+                    let vault = vault.ok_or(())?;
+                    tokio::task::spawn_blocking(move || {
+                        vault
+                            .redact_memory_text(multicc_core::js::JsString::from_rust_str(&text))
+                            .map(|redacted| redacted.to_string_lossy())
+                            .map_err(|_| ())
+                    })
+                    .await
+                    .map_err(|_| ())?
+                }
+            },
+            || async {
+                if let Err(error) = super::air_routes::native::refresh_after_write(app).await {
+                    eprintln!("[multicc-gateway] could not refresh Air after employee write: {error}");
+                }
+            },
+        )
+        .await;
+    }
+    handle_local(
+        app,
+        route,
+        ctx,
+        body,
+        |text| legacy_redact(host_port_num, text),
+        || notify_employee_change(host_port_num),
+    )
+    .await
+}
+
+/// Use the live vault owner for exact-secret redaction and the AIR owner for
+/// change notification. A vault failure rejects memory writes before any I/O.
+pub async fn handle_local<Redacted, Notification>(
+    app: &App,
+    route: Route,
+    ctx: &RequestCtx,
+    body: &Value,
+    redact: impl Fn(String) -> Redacted,
+    employees_changed: impl FnOnce() -> Notification,
+) -> Response<Body>
+where
+    Redacted: std::future::Future<Output = Result<String, ()>>,
+    Notification: std::future::Future<Output = ()>,
+{
     if let Route::Options { allow } = route {
         return express::send(
             ctx,
@@ -617,7 +701,7 @@ pub async fn handle(
         );
     }
     let payload =
-        match prepare_memory_payload(&app.data_root, route, &ctx.path, body, host_port_num).await {
+        match prepare_memory_payload_with(&app.data_root, route, &ctx.path, body, &redact).await {
             Ok(payload) => payload,
             Err((status, value)) => {
                 return express::json(ctx, status, &value, &[("Cache-Control", "no-store")])
@@ -640,7 +724,14 @@ pub async fn handle(
     .await;
     match answered {
         Ok((status, value)) => {
-            notify_employee_change(route, status, host_port_num).await;
+            if (200..300).contains(&status)
+                && matches!(
+                    route,
+                    Route::Create | Route::Update | Route::Archive | Route::Restore
+                )
+            {
+                employees_changed().await;
+            }
             express::json(ctx, status, &value, &[("Cache-Control", "no-store")])
         }
         Err(_) => express::error(ctx, 500, "employee route panicked"),

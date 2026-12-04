@@ -17,17 +17,9 @@
 //! * `GET|HEAD /api/v1/providers` (the same provider summaries, projected
 //!   through `toProviderDto` and wrapped in the API metadata envelope)
 //!
-//! Path matching (`:appType`/`:id` decoded with `decodeURIComponent`), query
-//! parsing, validation, status codes, field order and error mapping live here
-//! and in `multicc_core::provider_registry`. Node keeps exactly the state Rust
-//! cannot see — the provider store, CC-Switch import, the probe child process,
-//! session tables, relay-share records and the process-local
-//! `provider-defaults.json` object — behind one host port,
-//! `POST /api/__host/providers` (native/addon/src/providers_host_routes.rs).
-//!
-//! Node answered every route to completion on the event loop; the write routes
-//! still await one host round trip, so [`App::providers_write`] serializes them
-//! exactly like the single-threaded handlers did.
+//! The route layer preserves the public DTOs. Provider records, defaults and
+//! relay shares use the production stores. The compatibility host still
+//! supplies live session detachment, reassignment and CLI probe operations.
 
 use std::sync::Arc;
 
@@ -57,6 +49,9 @@ use crate::host_port;
 
 #[path = "provider_catalog_view.rs"]
 pub(super) mod catalog_view;
+#[path = "provider_records.rs"]
+pub(super) mod records;
+use records::share_call;
 
 /// The host port the Node child serves (`native/addon/src/providers_host_routes.rs`).
 const HOST_PATH: &str = "/api/__host/providers";
@@ -388,7 +383,7 @@ fn bad_param(ctx: &RequestCtx) -> Response<Body> {
 }
 
 /// `GET|HEAD /api/providers`.
-async fn catalog(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn catalog(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     let app_type = match query_trimmed(ctx, "appType") {
         Ok(value) => value,
         Err(detail) => return express::error(ctx, 500, &detail),
@@ -397,46 +392,15 @@ async fn catalog(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> Respon
         Ok(value) => value,
         Err(detail) => return express::error(ctx, 500, &detail),
     };
-    if !app.node_enabled {
-        return super::standalone_catalog::handle(app, ctx, Some((app_type, cli))).await;
-    }
-    let mut payload = Map::new();
-    payload.insert("op".into(), json!("catalog"));
-    payload.insert("appType".into(), json!(app_type));
-    payload.insert("cli".into(), json!(cli));
-    let Some(answer) = host(host_port_num, Value::Object(payload)).await else {
-        return unavailable(ctx);
-    };
-    if !succeeded(&answer) {
-        return unavailable(ctx);
-    }
-    let mut catalog = catalog_view::project(&answer, &cli);
-    let pin = query_trimmed(ctx, "accountId").unwrap_or_default();
-    super::agy_catalog::project_efforts(
-        &mut catalog,
-        &cli,
-        (!pin.is_empty()).then_some(pin.as_str()),
-    )
-    .await;
-    if !matches!(query_param(&ctx.original_url, "poll"), QueryParam::Text(value) if value == "1") {
-        let ids = catalog_view::refresh_ids(&catalog);
-        if !ids.is_empty() {
-            // 只调度内存运行时的刷新；它立即返回，查询失败不影响目录。
-            let _ = host(
-                host_port_num,
-                json!({"op": "catalogRefresh", "providerIds": ids}),
-            )
-            .await;
-        }
-    }
-    express::json(ctx, 200, &catalog, &[])
+    let poll_only =
+        matches!(query_param(&ctx.original_url, "poll"), QueryParam::Text(value) if value == "1");
+    super::model_catalogs::provider_runtime::refresh_picker(app, &app_type, &cli, poll_only).await;
+    super::standalone_catalog::handle(app, ctx, Some((app_type, cli))).await
 }
 
 /// `GET|HEAD /api/providers/stats`.
-async fn stats(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let Some(answer) = host(host_port_num, json!({ "op": "usageStats" })).await else {
-        return unavailable(ctx);
-    };
+async fn stats(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
+    let answer = records::call(app, json!({ "op": "usageStats" })).await;
     if !succeeded(&answer) {
         return express::json(
             ctx,
@@ -455,11 +419,9 @@ async fn stats(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
 }
 
 /// `POST /api/providers/import`.
-async fn import(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn import(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     let _serialized = app.providers_write.lock().await;
-    let Some(answer) = host(host_port_num, json!({ "op": "import" })).await else {
-        return unavailable(ctx);
-    };
+    let answer = records::call(app, json!({ "op": "import" })).await;
     if succeeded(&answer) {
         return express::json(ctx, 200, &spread_result(&answer), &[]);
     }
@@ -475,12 +437,7 @@ async fn import(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> Respons
 }
 
 /// `POST /api/providers`.
-async fn create(
-    app: &Arc<App>,
-    ctx: &RequestCtx,
-    body: &Value,
-    host_port_num: u16,
-) -> Response<Body> {
+async fn create(app: &Arc<App>, ctx: &RequestCtx, body: &Value) -> Response<Body> {
     let _serialized = app.providers_write.lock().await;
     let payload = match create_payload(body_map(body)) {
         Ok(payload) => payload,
@@ -493,14 +450,11 @@ async fn create(
             )
         }
     };
-    let Some(answer) = host(
-        host_port_num,
+    let answer = records::call(
+        app,
         json!({ "op": "create", "body": Value::Object(payload) }),
     )
-    .await
-    else {
-        return unavailable(ctx);
-    };
+    .await;
     if succeeded(&answer) {
         return express::json(ctx, 200, &spread_result(&answer), &[]);
     }
@@ -515,12 +469,7 @@ async fn create(
 }
 
 /// `PATCH /api/providers/:appType/:id`.
-async fn update(
-    app: &Arc<App>,
-    ctx: &RequestCtx,
-    body: &Value,
-    host_port_num: u16,
-) -> Response<Body> {
+async fn update(app: &Arc<App>, ctx: &RequestCtx, body: &Value) -> Response<Body> {
     let _serialized = app.providers_write.lock().await;
     let Some((app_type, id)) = provider_params(&ctx.path) else {
         return bad_param(ctx);
@@ -536,8 +485,8 @@ async fn update(
             )
         }
     };
-    let Some(answer) = host(
-        host_port_num,
+    let answer = records::call(
+        app,
         json!({
             "op": "update",
             "appType": app_type,
@@ -545,10 +494,7 @@ async fn update(
             "body": Value::Object(patch),
         }),
     )
-    .await
-    else {
-        return unavailable(ctx);
-    };
+    .await;
     if succeeded(&answer) {
         return express::json(ctx, 200, &json!({ "ok": true }), &[]);
     }
@@ -568,6 +514,47 @@ async fn delete(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> Respons
     let Some((app_type, id)) = provider_params(&ctx.path) else {
         return bad_param(ctx);
     };
+    if host_port_num == 0
+        && !multicc_core::provider_catalog::is_official_provider_id(&app_type, Some(&json!(id)))
+    {
+        let facts = records::call(app, json!({"op":"references","appType":app_type,"id":id})).await;
+        if !succeeded(&facts) {
+            return express::error(ctx, 500, "provider references unavailable");
+        }
+        let references = &facts["references"];
+        if references.as_array().is_some_and(|items| !items.is_empty()) {
+            return express::json(ctx, 409, &provider_in_use_response(references, false), &[]);
+        } else {
+            if let Err(error) = super::agy_accounts::relay_share_operation(
+                app,
+                "revokeProvider",
+                json!({"appType":app_type,"providerId":id}),
+            )
+            .await
+            {
+                return express::error(
+                    ctx,
+                    500,
+                    &public_error(Some(&error), "relay share revoke failed"),
+                );
+            }
+            let answer =
+                records::call(app, json!({"op":"delete","appType":app_type,"id":id})).await;
+            if !succeeded(&answer) {
+                return express::error(
+                    ctx,
+                    400,
+                    &public_error(Some(&host_message(&answer)), "provider delete failed"),
+                );
+            }
+            return express::json(
+                ctx,
+                200,
+                &delete_response(answer["result"] == true, false, &json!([])),
+                &[],
+            );
+        }
+    }
     let Some(facts) = host(
         host_port_num,
         json!({ "op": "deleteFacts", "appType": app_type, "id": id }),
@@ -797,24 +784,19 @@ async fn reassign(
 }
 
 /// `POST /api/providers/:appType/:id/relay-share`.
-async fn relay_share(
-    app: &Arc<App>,
-    ctx: &RequestCtx,
-    body: &Value,
-    host_port_num: u16,
-) -> Response<Body> {
+async fn relay_share(app: &Arc<App>, ctx: &RequestCtx, body: &Value) -> Response<Body> {
     let _serialized = app.providers_write.lock().await;
     let Some((app_type, id)) = provider_params(&ctx.path) else {
         return bad_param(ctx);
     };
-    let Some(facts) = host(
-        host_port_num,
+    let facts = share_call(
+        app,
         json!({ "op": "relayShareFacts", "appType": app_type, "id": id }),
     )
-    .await
-    else {
-        return unavailable(ctx);
-    };
+    .await;
+    if !succeeded(&facts) {
+        return express::error(ctx, 500, "provider lookup failed");
+    }
     let provider = facts.get("provider").filter(|value| truthy(value)).cloned();
     let Some(provider) = provider else {
         return express::json(ctx, 404, &json!({ "error": "provider not found" }), &[]);
@@ -867,9 +849,7 @@ async fn relay_share(
     if let Some(label) = body_map(body).and_then(|object| object.get("label")) {
         payload.insert("label".into(), label.clone());
     }
-    let Some(answer) = host(host_port_num, Value::Object(payload)).await else {
-        return unavailable(ctx);
-    };
+    let answer = share_call(app, Value::Object(payload)).await;
     if succeeded(&answer) {
         let share = answer.get("share").cloned().unwrap_or(Value::Null);
         let credential = value_or_empty(answer.get("credential"));
@@ -917,53 +897,19 @@ async fn relay_share(
 }
 
 /// `POST /api/providers/:appType/:id/relay-models/sync`.
-async fn relay_models_sync(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let _serialized = app.providers_write.lock().await;
+async fn relay_models_sync(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     let Some((app_type, id)) = provider_params(&ctx.path) else {
         return bad_param(ctx);
     };
-    let Some(answer) = host(
-        host_port_num,
-        json!({ "op": "relayModelsSync", "appType": app_type, "id": id }),
-    )
-    .await
-    else {
-        return unavailable(ctx);
-    };
-    if !succeeded(&answer) {
-        return unavailable(ctx);
-    }
-    if answer.get("found") != Some(&Value::Bool(true)) {
-        return express::json(
-            ctx,
-            404,
-            &json!({ "ok": false, "reason": "not_found" }),
-            &[],
-        );
-    }
-    if answer.get("available") != Some(&Value::Bool(true)) {
-        return express::json(
-            ctx,
-            503,
-            &json!({ "ok": false, "reason": "relay_model_sync_unavailable" }),
-            &[],
-        );
-    }
-    let result = answer.get("result").cloned().unwrap_or(Value::Null);
-    let reason = result.get("reason").and_then(Value::as_str);
-    if result.get("ok") != Some(&Value::Bool(true)) {
-        let status = if reason == Some("not_relay") {
-            400
-        } else {
-            502
-        };
-        return express::json(ctx, status, &result, &[]);
-    }
-    express::json(ctx, 200, &result, &[])
+    let result =
+        super::model_catalogs::provider_runtime::sync_relay(app, &app_type, &id, true).await;
+    let (status, body) =
+        result.unwrap_or_else(|_| (500, json!({"ok":false,"reason":"relay_model_sync_failed"})));
+    express::json(ctx, status, &body, &[])
 }
 
 /// `GET|HEAD /api/provider-relay-shares`.
-async fn relay_shares(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn relay_shares(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     let mut payload = Map::new();
     payload.insert("op".into(), json!("relaySharesList"));
     for name in ["appType", "providerId"] {
@@ -971,9 +917,7 @@ async fn relay_shares(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
             payload.insert(name.into(), value);
         }
     }
-    let Some(answer) = host(host_port_num, Value::Object(payload)).await else {
-        return unavailable(ctx);
-    };
+    let answer = share_call(app, Value::Object(payload)).await;
     if !succeeded(&answer) {
         // The retired route passed the error to `next(error)`, whose terminal
         // safeErrorHandler answered the internal_error DTO.
@@ -1002,19 +946,12 @@ fn query_json(value: &QueryValue) -> Option<Value> {
 }
 
 /// `DELETE /api/provider-relay-shares/:id`.
-async fn relay_share_delete(
-    app: &Arc<App>,
-    ctx: &RequestCtx,
-    host_port_num: u16,
-) -> Response<Body> {
+async fn relay_share_delete(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     let _serialized = app.providers_write.lock().await;
     let Some(id) = relay_share_id(&ctx.path) else {
         return bad_param(ctx);
     };
-    let Some(answer) = host(host_port_num, json!({ "op": "relayShareRevoke", "id": id })).await
-    else {
-        return unavailable(ctx);
-    };
+    let answer = share_call(app, json!({ "op": "relayShareRevoke", "id": id })).await;
     if !succeeded(&answer) {
         return express::json(
             ctx,
@@ -1033,18 +970,11 @@ async fn relay_share_delete(
 }
 
 /// `GET|HEAD /api/provider-relay-shares/:id/code`.
-async fn relay_share_code(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn relay_share_code(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     let Some(id) = relay_share_id(&ctx.path) else {
         return bad_param(ctx);
     };
-    let Some(answer) = host(
-        host_port_num,
-        json!({ "op": "relayShareCodeFacts", "id": id }),
-    )
-    .await
-    else {
-        return unavailable(ctx);
-    };
+    let answer = share_call(app, json!({ "op": "relayShareCodeFacts", "id": id })).await;
     if !succeeded(&answer) {
         return express::json(
             ctx,
@@ -1151,20 +1081,17 @@ async fn relay_share_code(ctx: &RequestCtx, host_port_num: u16) -> Response<Body
 }
 
 /// `GET|HEAD /api/providers/:appType/:id/relay-import-code`.
-async fn relay_import_code(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn relay_import_code(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     let Some((app_type, id)) = provider_params(&ctx.path) else {
         return bad_param(ctx);
     };
-    let Some(answer) = host(
-        host_port_num,
+    let answer = records::call(
+        app,
         json!({ "op": "relayImportFacts", "appType": app_type, "id": id }),
     )
-    .await
-    else {
-        return unavailable(ctx);
-    };
+    .await;
     if !succeeded(&answer) {
-        return unavailable(ctx);
+        return express::error(ctx, 500, "provider lookup failed");
     }
     let provider = answer
         .get("provider")
@@ -1233,55 +1160,28 @@ fn not_relay_import(ctx: &RequestCtx) -> Response<Body> {
 }
 
 /// `GET|HEAD /api/provider-defaults`.
-async fn defaults_get(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let Some(answer) = host(host_port_num, json!({ "op": "defaultsGet" })).await else {
-        return unavailable(ctx);
-    };
+async fn defaults_get(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
+    let answer = records::call(app, json!({ "op": "defaultsGet" })).await;
     if !succeeded(&answer) {
-        return unavailable(ctx);
+        return express::error(ctx, 500, "provider defaults unavailable");
     }
     let defaults = answer.get("defaults").cloned().unwrap_or(Value::Null);
     express::json(ctx, 200, &defaults, &[])
 }
 
 /// `PUT /api/provider-defaults`.
-async fn defaults_put(
-    app: &Arc<App>,
-    ctx: &RequestCtx,
-    body: &Value,
-    host_port_num: u16,
-) -> Response<Body> {
+async fn defaults_put(app: &Arc<App>, ctx: &RequestCtx, body: &Value) -> Response<Body> {
     let _serialized = app.providers_write.lock().await;
-    let Some(current) = host(host_port_num, json!({ "op": "defaultsGet" })).await else {
-        return unavailable(ctx);
-    };
-    if !succeeded(&current) {
-        return unavailable(ctx);
-    }
-    let mut next = match current.get("defaults") {
-        Some(Value::Object(defaults)) => defaults.clone(),
-        _ => Map::new(),
-    };
-    // Rules ①-④ plus the `appTypesForCli` gate live in
-    // `multicc_core::provider_registry`; Node answers only the two facts those
-    // rules cannot know. `normalizeOfficialProviderId` runs before every other
-    // rule, so its host op is unconditional, while the summary lookup stays
-    // lazy and only fires when rule ⑤ is reached.
+    let mut next = Map::new();
     let vendors: Vec<String> = provider_registry::VENDOR_NATIVE_CLIS
         .iter()
         .map(|cli| (*cli).to_string())
         .collect();
     for (cli, raw) in defaults_updates(body_map(body)) {
-        let Some(normalized) = host(
-            host_port_num,
-            json!({ "op": "normalizeId", "cli": cli, "id": raw }),
-        )
-        .await
-        else {
-            return unavailable(ctx);
-        };
+        let normalized =
+            records::call(app, json!({ "op": "normalizeId", "cli": cli, "id": raw })).await;
         if !succeeded(&normalized) {
-            return unavailable(ctx);
+            return express::error(ctx, 500, "provider defaults unavailable");
         }
         let id = match normalized.get("id") {
             None | Some(Value::Null) => None,
@@ -1303,16 +1203,13 @@ async fn defaults_put(
             }
             ProviderIdStep::Native(id) => Value::String(id),
             ProviderIdStep::Lookup { pool, id } => {
-                let Some(answer) = host(
-                    host_port_num,
+                let answer = records::call(
+                    app,
                     json!({ "op": "providerSummary", "appType": pool, "id": id.clone() }),
                 )
-                .await
-                else {
-                    return unavailable(ctx);
-                };
+                .await;
                 if !succeeded(&answer) {
-                    return unavailable(ctx);
+                    return express::error(ctx, 500, "provider defaults unavailable");
                 }
                 let facts = provider_cli_facts_from_json(answer.get("summary"));
                 let validated = finish_provider_lookup(Some(&cli), &id, facts.as_ref());
@@ -1324,16 +1221,13 @@ async fn defaults_put(
         };
         next.insert(cli, value);
     }
-    let Some(answer) = host(
-        host_port_num,
+    let answer = records::call(
+        app,
         json!({ "op": "defaultsPersist", "next": Value::Object(next) }),
     )
-    .await
-    else {
-        return unavailable(ctx);
-    };
+    .await;
     if !succeeded(&answer) {
-        return unavailable(ctx);
+        return express::error(ctx, 500, "provider defaults unavailable");
     }
     let defaults = answer.get("defaults").cloned().unwrap_or(Value::Null);
     express::json(ctx, 200, &json!({ "ok": true, "defaults": defaults }), &[])
@@ -1606,7 +1500,7 @@ fn cli_relay_speedtest_result(probe: &Value, ms: i64, kind: &str) -> Value {
 
 /// `GET|HEAD /api/v1/providers`: Node's `listProviders` filter through one host
 /// operation, [`to_provider_dto`] and the API metadata envelope here.
-async fn v1_providers(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn v1_providers(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     // The retired route was `String(req.query.appType || '').trim()`: a repeated
     // pair stringifies as `claude,codex`, and `appType[]=claude` as `claude`.
     let app_type = js_trim(&query_text(ctx, "appType")).to_string();
@@ -1614,9 +1508,7 @@ async fn v1_providers(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
     if app_type == "claude" || app_type == "codex" {
         payload["appType"] = Value::String(app_type);
     }
-    let Some(answer) = host(host_port_num, payload).await else {
-        return unavailable(ctx);
-    };
+    let answer = records::call(app, payload).await;
     if !succeeded(&answer) {
         // `listProviders` throwing used to reach safeErrorHandler as a 500.
         let message = host_message(&answer);
@@ -1761,26 +1653,26 @@ pub async fn handle(
         | Route::V1ProvidersOptions
         | Route::LocalCliOptions
         | Route::SyncLocalOptions => super::options(ctx, route.allow().unwrap_or_default()),
-        Route::CatalogGet => catalog(app, ctx, host_port_num).await,
-        Route::StatsGet => stats(ctx, host_port_num).await,
-        Route::ImportPost => import(app, ctx, host_port_num).await,
-        Route::CreatePost => create(app, ctx, body, host_port_num).await,
-        Route::ProviderPatch => update(app, ctx, body, host_port_num).await,
+        Route::CatalogGet => catalog(app, ctx).await,
+        Route::StatsGet => stats(app, ctx).await,
+        Route::ImportPost => import(app, ctx).await,
+        Route::CreatePost => create(app, ctx, body).await,
+        Route::ProviderPatch => update(app, ctx, body).await,
         Route::ProviderDelete => delete(app, ctx, host_port_num).await,
         Route::ProbePost => probe(ctx, body, host_port_num).await,
         Route::ReassignPost => reassign(app, ctx, body, host_port_num).await,
-        Route::RelaySharePost => relay_share(app, ctx, body, host_port_num).await,
-        Route::RelayModelsSyncPost => relay_models_sync(app, ctx, host_port_num).await,
-        Route::RelayImportCodeGet => relay_import_code(ctx, host_port_num).await,
-        Route::RelaySharesGet => relay_shares(ctx, host_port_num).await,
-        Route::RelayShareDelete => relay_share_delete(app, ctx, host_port_num).await,
-        Route::RelayShareCodeGet => relay_share_code(ctx, host_port_num).await,
+        Route::RelaySharePost => relay_share(app, ctx, body).await,
+        Route::RelayModelsSyncPost => relay_models_sync(app, ctx).await,
+        Route::RelayImportCodeGet => relay_import_code(app, ctx).await,
+        Route::RelaySharesGet => relay_shares(app, ctx).await,
+        Route::RelayShareDelete => relay_share_delete(app, ctx).await,
+        Route::RelayShareCodeGet => relay_share_code(app, ctx).await,
         Route::LocalCliGet => local_cli(app, ctx).await,
         Route::SyncLocalPost => sync_local(app, ctx).await,
-        Route::DefaultsGet => defaults_get(ctx, host_port_num).await,
-        Route::DefaultsPut => defaults_put(app, ctx, body, host_port_num).await,
+        Route::DefaultsGet => defaults_get(app, ctx).await,
+        Route::DefaultsPut => defaults_put(app, ctx, body).await,
         Route::SpeedtestPost => speedtest(ctx, host_port_num).await,
-        Route::V1ProvidersGet => v1_providers(ctx, host_port_num).await,
+        Route::V1ProvidersGet => v1_providers(app, ctx).await,
     }
 }
 

@@ -1,7 +1,6 @@
-//! Provider balance HTTP adapters. Credential reads and CLI token rotation
-//! still use the host; HTTP, deadlines, retries and DTO mapping live here.
+//! Provider balance HTTP adapters and quota DTOs.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use multicc_core::account_subscription::{CODEX_USAGE_ORIGINATOR, CODEX_USAGE_URL};
 use multicc_core::js::serde::{js_string, js_to_number, truthy};
@@ -110,25 +109,83 @@ pub(super) fn bearer(token: &str) -> Vec<(String, String)> {
     vec![("Authorization".into(), format!("Bearer {token}"))]
 }
 
-pub(super) async fn credentials(host: u16, target: &Value) -> Result<Value, String> {
-    let result = host_port::call(host, HOST, &json!({"op":"credentials","target":target}))
-        .await
-        .map_err(|_| "quota credential runtime unavailable".to_string())?;
-    if result["ok"] != true {
-        return Err(sanitize_public_text(
-            result["detail"].as_str(),
-            "quota credential unavailable",
-        ));
+pub(super) async fn credentials(app: &App, target: &Value) -> Result<Value, String> {
+    use multicc_core::{account_subscription as accounts, provider_credentials};
+
+    let id = text(target, "officialAccountId");
+    if !id.is_empty() && !accounts::valid_account(id) {
+        return Err("invalid official account".into());
     }
-    Ok(result["auth"].clone())
+    if target["strategy"] == "codex-oauth-usage" {
+        let file = accounts::codex_auth_file(&app.home_dir, id);
+        return tokio::task::spawn_blocking(move || {
+            provider_credentials::run(&json!({"operation":"codexAuth","file":file}))
+        })
+        .await
+        .map_err(|_| "Codex credential read failed")?;
+    }
+    if target["strategy"] != "claude-oauth-usage" {
+        return Ok(Value::Null);
+    }
+    let now = super::now_ms();
+    let token = if id.is_empty() {
+        let input = json!({
+            "platform":if cfg!(target_os = "macos") {"darwin"} else {std::env::consts::OS},
+            "file":accounts::cli_credentials_file(&app.home_dir),
+            "service":"Claude Code-credentials",
+        });
+        let read = multicc_cpr::provider_host::read_cli(&input.to_string())
+            .await
+            .map_err(|_| "Claude quota CLI credential unavailable")?;
+        accounts::global_claude_token(&read, now)
+    } else {
+        let (home, id) = (app.home_dir.clone(), id.to_string());
+        tokio::task::spawn_blocking(move || accounts::peek_claude_token(&home, &id, now))
+            .await
+            .map_err(|_| "Claude credential read failed")?
+    };
+    token
+        .map(|token| json!({"accessToken":token}))
+        .ok_or_else(|| "Claude quota credential unavailable or expired".into())
+}
+
+async fn verify_exit(app: &App, target: &Value) -> Result<(), String> {
+    let allowed = multicc_core::provider_writes::normalize_egress_ip_allowlist(
+        target.get("egressIpAllowlist"),
+    );
+    if allowed.is_empty() {
+        return Ok(());
+    }
+    for source in ["https://checkip.amazonaws.com", "https://icanhazip.com"] {
+        let mut request = outbound::Request::get(
+            Url::parse(source).expect("static egress endpoint"),
+            Duration::from_secs(4),
+        );
+        request.max_body = Some(256);
+        if let Ok(reply) = app.outbound.send(request).await {
+            let address = reply.text();
+            let ip = address.trim();
+            if reply.status == 200 && ip.parse::<std::net::IpAddr>().is_ok() {
+                return if allowed.iter().any(|allowed| allowed == ip) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "当前出口 IP（{ip}）不在该 Provider 允许的 IP 列表内"
+                    ))
+                };
+            }
+        }
+    }
+    Err("出口 IP 探测失败，暂不能使用该 Provider".into())
 }
 
 pub async fn poll(
-    app: &App,
+    app: &Arc<App>,
     target: &Value,
     now_ms: i64,
     host_port_num: u16,
 ) -> Result<Option<Value>, String> {
+    verify_exit(app, target).await?;
     let strategy = text(target, "strategy");
     let host = text(target, "host");
     let key = text(target, "apiKey");
@@ -197,7 +254,7 @@ pub async fn poll(
             relay_dto(&body)
         }
         "codex-oauth-usage" => {
-            let mut auth = credentials(host_port_num, target).await?;
+            let mut auth = credentials(app, target).await?;
             if auth.is_null() {
                 return Ok(None);
             }
@@ -214,18 +271,31 @@ pub async fn poll(
                         if attempt != 0 || !matches!(error.status, Some(401 | 403)) {
                             return Err(error.detail);
                         }
-                        let refreshed = host_port::call(
-                            host_port_num,
-                            HOST,
-                            &json!({"op":"refreshCodexAuth","target":target}),
-                        )
-                        .await;
-                        if !refreshed
+                        let id = text(target, "officialAccountId");
+                        let refreshed = if !id.is_empty() {
+                            use multicc_core::official_accounts::Vendor;
+                            super::account_routes::refresh_account(app, Vendor::Codex, id, true)
+                                .await["outcome"]
+                                == "refreshed"
+                        } else if host_port_num != 0 {
+                            host_port::call(
+                                host_port_num,
+                                HOST,
+                                &json!({"op":"refreshCodexAuth","target":{"authFile":
+                                    multicc_core::account_subscription::codex_auth_file(
+                                        &app.home_dir, id,
+                                    )
+                                }}),
+                            )
+                            .await
                             .is_ok_and(|value| value["ok"] == true && value["refreshed"] == true)
-                        {
+                        } else {
+                            false
+                        };
+                        if !refreshed {
                             return Err(error.detail);
                         }
-                        auth = credentials(host_port_num, target).await?;
+                        auth = credentials(app, target).await?;
                         if auth.is_null() {
                             return Ok(None);
                         }
@@ -235,7 +305,7 @@ pub async fn poll(
             Ok(None)
         }
         "claude-oauth-usage" => {
-            let auth = credentials(host_port_num, target).await?;
+            let auth = credentials(app, target).await?;
             if text(&auth, "accessToken").is_empty() {
                 return Err("Claude quota credential unavailable".into());
             }

@@ -1,11 +1,8 @@
 'use strict';
 
 // Readiness gate for the desktop shell. The window must not show the web UI
-// (or a misleading "Connecting…" error) before the server reports /readyz 200
-// — the same signal CI/process managers use (the route is owned by the Rust
-// front door, native/gateway/src/app/server_core.rs: under --node readyz flips
-// to 200 only once the child reports serviceReady && !shuttingDown && the
-// commander migration settled; under --no-node a serving front door is ready).
+// before the Rust backend reports /readyz 200, the same readiness signal used
+// by process managers.
 
 const DEFAULT_READY_PATH = '/readyz';
 
@@ -14,9 +11,8 @@ function isReadyStatus(status) {
 }
 
 // A first boot after upgrading may convert the task database before serving
-// (src/task-shell/migration-gate.js). Its stand-in answers 503 with
-// phase:'data-migration' and progress; while that keeps moving the deadline is
-// pushed out, up to this cap, so a slow machine is not killed mid-migration.
+// and report a 503 with phase:'data-migration' and progress. Progress extends
+// the deadline up to this cap so a slow machine can finish the migration.
 const MIGRATION_TIMEOUT_MS = 30 * 60_000;
 
 async function readMigration(res) {

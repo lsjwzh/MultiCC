@@ -1,8 +1,10 @@
-//! Pure rules for the live session-record table and its task-state store.
-//! Table membership, host values and file I/O live in the addon owner; this
-//! module holds the decisions that must not drift from the previous Node
-//! implementation, so they can be unit-tested without an engine.
+//! Session-record rules and the standalone owner of durable state tables.
 use crate::js::JsValue;
+
+mod owner;
+pub use owner::{
+    BootReport, MutationError, RecordTable, RecordTables, SessionRecords, TaskStateChange,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionDirectory {

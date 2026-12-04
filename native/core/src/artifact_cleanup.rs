@@ -4,6 +4,8 @@ use cap_fs_ext::DirExt;
 use cap_std::{ambient_authority, fs::Dir};
 use std::{collections::HashSet, path::Path, time::UNIX_EPOCH};
 
+pub mod files;
+
 pub fn sweep(path: &Path, now_ms: f64, max_age_ms: f64, pinned: &HashSet<String>) -> u32 {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return 0;

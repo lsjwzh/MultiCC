@@ -28,6 +28,11 @@ function verifyServerDependencies(appServerDir) {
 
 function verifyDesktopResources({ resourcesDir, execute = true, timeoutMs = 60_000 } = {}) {
   const resources = path.resolve(resourcesDir);
+  const manifest = JSON.parse(fs.readFileSync(path.join(resources, 'bundle-manifest.json'), 'utf8'));
+  if (manifest.backend === 'rust') {
+    const { verifyNativeResources } = require('./standalone-native-resources');
+    return verifyNativeResources({ resourcesDir: resources, platform: manifest.platform, arch: manifest.arch, execute, timeoutMs });
+  }
   for (const rel of ['app-server/server.js', 'app-server/package.json',
     'launcher/standalone-cli.js', 'launcher/standalone-launcher.js', 'bundle-manifest.json']) {
     if (!fs.existsSync(path.join(resources, rel))) throw new Error(`packaged Resources is missing ${rel}`);
@@ -39,7 +44,7 @@ function verifyDesktopResources({ resourcesDir, execute = true, timeoutMs = 60_0
   const dependencies = verifyServerDependencies(appServerDir);
   // Cross-arch builds cannot load the addon, but must still prove the final
   // copied tree contains the binary for the manifest's target.
-  const { platform, arch } = JSON.parse(fs.readFileSync(path.join(resources, 'bundle-manifest.json'), 'utf8'));
+  const { platform, arch } = manifest;
   targetFor(platform, arch);
   const rustFile = path.join(appServerDir, 'native/prebuilt', `${platform}-${arch}`, 'multicc_core.node');
   if (!fs.existsSync(rustFile)) throw new Error(`packaged Resources is missing Rust SQLite: ${platform}-${arch}`);

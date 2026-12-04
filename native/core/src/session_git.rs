@@ -828,3 +828,6 @@ mod tests {
         assert_eq!(classify_display_label("nope"), "等待用户");
     }
 }
+
+#[path = "session_git/transactions.rs"]
+pub mod transactions;

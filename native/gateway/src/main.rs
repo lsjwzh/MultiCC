@@ -2,13 +2,18 @@
 //! Node server on a loopback internal port and forwards each connection with a
 //! PROXY v1 header. See docs/gateway.md.
 
+mod artifact_cli;
 mod turn_hook;
+
+use multicc_gateway::router_mcp;
 
 fn usage() {
     println!(
         "usage:
   multicc-gateway serve --cwd <dir> [--no-node] [--stdin-lifeline] [--ephemeral-loopback]
   multicc-gateway serve --cwd <dir> --node <node executable> [--stdin-lifeline] [--ephemeral-loopback] [--] <script> [args...]
+  multicc-gateway router-mcp
+  multicc-gateway artifact <page|file|list|rm> [args...]
   multicc-gateway --version
 
 Rust is the default. With an explicit --node the front door spawns the
@@ -135,6 +140,13 @@ fn main() {
             .expect("tokio runtime");
         std::process::exit(runtime.block_on(multicc_gateway::host_exec::serve_mcp_stdio()));
     }
+    if args.first().map(String::as_str) == Some(router_mcp::COMMAND) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        std::process::exit(runtime.block_on(router_mcp::serve()));
+    }
     if args.first().map(String::as_str) == Some("mcp-relay-proxy") {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -144,6 +156,9 @@ fn main() {
             runtime
                 .block_on(multicc_gateway::cli_relay_mcp_tunnel::serve_mcp_relay_proxy(&args[1..])),
         );
+    }
+    if args.first().map(String::as_str) == Some("artifact") {
+        std::process::exit(artifact_cli::run(&args[1..]));
     }
     if args.iter().any(|arg| arg == "--version") {
         println!("{}", multicc_gateway::version_line());
@@ -167,6 +182,14 @@ fn main() {
             }
         }
         Some("serve") => {
+            if std::env::var_os("MULTICC_GATEWAY_BIN")
+                .filter(|value| !value.is_empty())
+                .is_none()
+            {
+                if let Ok(binary) = std::env::current_exe() {
+                    std::env::set_var("MULTICC_GATEWAY_BIN", binary);
+                }
+            }
             let options = match multicc_gateway::args::parse(&args[1..]) {
                 Ok(options) => options,
                 Err(message) => {

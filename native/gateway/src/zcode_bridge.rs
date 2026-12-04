@@ -3,16 +3,16 @@
 
 use multicc_core::background_hold::hold_max_ms;
 use multicc_core::zcode_app_server::{
-    build_runtime_model, is_zcode_session_id, runtime_preferences, zcode_builtin_provider_config,
-    BackgroundTaskTracker, TurnDone, ZcodeTurnMapper, DEFAULT_MODE, DELIVERY_KIND,
-    PROTOCOL_CLIENT_ID, TERMINAL_ERROR_CODE,
+    build_runtime_model, is_zcode_script_path, is_zcode_session_id, runtime_preferences,
+    zcode_builtin_provider_config, BackgroundTaskTracker, TurnDone, ZcodeTurnMapper, DEFAULT_MODE,
+    DELIVERY_KIND, PROTOCOL_CLIENT_ID, TERMINAL_ERROR_CODE,
 };
 use multicc_core::zcode_engine::DEFAULT_ENGINE;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command as TokioCommand};
@@ -84,22 +84,6 @@ fn model_mismatch_message(wanted: Option<&str>) -> Option<String> {
         "ZCode 0.15.2 不支持 model 覆盖（--settings 未实现）：会话模型是 {wanted}，但 {} 里是 {actual}。请把该文件的 model 改成 {wanted}，或在 multicc 把会话模型切回 {actual}。",
         source.display()
     ))
-}
-
-fn resolve_node_executable() -> String {
-    std::env::var("MULTICC_NODE_BIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "node".to_string())
-}
-
-fn apply_zcode_env_std(cmd: &mut Command, engine: &str) {
-    let has = std::env::var_os("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE").is_some_and(|v| !v.is_empty());
-    if !has {
-        if let Some(cfg) = zcode_builtin_provider_config(engine) {
-            cmd.env("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", cfg);
-        }
-    }
 }
 
 fn apply_zcode_env_tokio(cmd: &mut TokioCommand, engine: &str) {
@@ -189,18 +173,21 @@ fn stop_commands(sid: &str, id1: u64, id2: u64) -> [Value; 2] {
     ]
 }
 
-fn legacy_turn(engine: &str, text: &str, session_id: Option<&str>) -> (i32, Option<String>) {
-    let mut cmd = Command::new(resolve_node_executable());
-    cmd.arg(engine).arg("--json").arg("--prompt").arg(text);
+async fn legacy_turn(engine: &str, text: &str, session_id: Option<&str>) -> (i32, Option<String>) {
+    let (binary, args) = crate::zcode_terminal::engine_command(engine);
+    let mut cmd = TokioCommand::new(binary);
+    cmd.args(args)
+        .args(["--json", "--prompt", text])
+        .kill_on_drop(true);
     if let Some(sid) = session_id.filter(|s| is_zcode_session_id(s)) {
         cmd.arg("--resume").arg(sid);
     }
-    apply_zcode_env_std(&mut cmd, engine);
-    let output = match cmd.output() {
+    apply_zcode_env_tokio(&mut cmd, engine);
+    let output = match cmd.output().await {
         Ok(o) => o,
         Err(err) => {
             emit(&json!({ "type": "error", "error": { "message": err.to_string() } }));
-            return (0, None);
+            return (1, None);
         }
     };
     let status_code = output.status.code().unwrap_or(-1);
@@ -222,13 +209,13 @@ fn legacy_turn(engine: &str, text: &str, session_id: Option<&str>) -> (i32, Opti
             msg
         };
         emit(&json!({ "type": "error", "error": { "message": msg } }));
-        return (0, None);
+        return (status_code.max(1), None);
     }
     let parsed: Value = match serde_json::from_str(&stdout) {
         Ok(v) => v,
         Err(_) => {
             emit(&json!({ "type": "error", "error": { "message": "无法解析 zcode.cjs 输出" } }));
-            return (0, None);
+            return (1, None);
         }
     };
     let Some(sid) = parsed
@@ -244,7 +231,7 @@ fn legacy_turn(engine: &str, text: &str, session_id: Option<&str>) -> (i32, Opti
                 "message": "ZCode 未返回有效的原生会话 ID；未接受无法归属的输出。",
             }
         }));
-        return (0, None);
+        return (1, None);
     };
 
     let native_status = parsed
@@ -380,8 +367,9 @@ struct RpcConn {
 
 impl RpcConn {
     fn spawn(engine: &str) -> Result<Self, String> {
-        let mut cmd = TokioCommand::new(resolve_node_executable());
-        cmd.arg(engine)
+        let (binary, args) = crate::zcode_terminal::engine_command(engine);
+        let mut cmd = TokioCommand::new(binary);
+        cmd.args(args)
             .arg("app-server")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1025,7 +1013,7 @@ async fn run_resident(
     let mut tasks = BackgroundTaskTracker::default();
     let mut sid = initial_sid.filter(|s| is_zcode_session_id(s));
     let mut legacy = std::env::var("MULTICC_ZCODE_LEGACY").as_deref() == Ok("1")
-        || !Path::new(engine_path).exists();
+        || (is_zcode_script_path(engine_path) && !Path::new(engine_path).is_file());
     let mut engine: Option<RpcConn> = None;
     let mut current: Option<CurrentTurn> = None;
     let mut engine_busy = false;
@@ -1254,7 +1242,14 @@ async fn run_resident(
                 break;
             }
             if legacy {
-                let (code, new_sid) = legacy_turn(engine_path, &turn.text, sid.as_deref());
+                let (code, new_sid) = tokio::select! {
+                    result = legacy_turn(engine_path, &turn.text, sid.as_deref()) => result,
+                    _ = sig_rx.recv() => {
+                        finish_turn(&mut current, "cancelled");
+                        stopping = true;
+                        break;
+                    }
+                };
                 if let Some(s) = new_sid {
                     sid = Some(s);
                 }
@@ -1555,20 +1550,22 @@ pub async fn serve(args: &[String]) -> i32 {
         i += 1;
     }
     let prompt = positional.last().cloned().unwrap_or_default();
+    let missing_script = is_zcode_script_path(&engine) && !Path::new(&engine).is_file();
 
     if !resident && prompt.is_empty() {
-        if !Path::new(&engine).exists() {
+        if missing_script {
             eprintln!("zcode-bridge: 引擎不存在 ({engine})；请用 ZCODE_ENGINE 指向 zcode.cjs");
             return 1;
         }
-        let mut cmd = Command::new(resolve_node_executable());
-        cmd.arg(&engine).arg("--version");
-        return match cmd.output() {
+        let (binary, args) = crate::zcode_terminal::engine_command(&engine);
+        let mut cmd = TokioCommand::new(binary);
+        cmd.args(args).arg("--version").kill_on_drop(true);
+        return match cmd.output().await {
             Ok(out) => {
                 let _ = std::io::stdout().write_all(&out.stdout);
                 let _ = std::io::stdout().write_all(&out.stderr);
                 let _ = std::io::stdout().flush();
-                out.status.code().unwrap_or(0)
+                out.status.code().unwrap_or(1)
             }
             Err(err) => {
                 eprintln!("zcode-bridge: {err}");
@@ -1577,7 +1574,7 @@ pub async fn serve(args: &[String]) -> i32 {
         };
     }
 
-    if !resident && !Path::new(&engine).exists() {
+    if !resident && missing_script {
         emit(&json!({
             "type": "error",
             "error": { "message": format!("zcode-bridge: 引擎不存在 ({engine})；请用 ZCODE_ENGINE 指向 zcode.cjs") }
@@ -1602,6 +1599,6 @@ pub async fn serve(args: &[String]) -> i32 {
             OneShotOutcome::FallbackLegacy => {}
         }
     }
-    let (code, _) = legacy_turn(&engine, &prompt, cli_session_id.as_deref());
+    let (code, _) = legacy_turn(&engine, &prompt, cli_session_id.as_deref()).await;
     code
 }

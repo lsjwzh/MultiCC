@@ -14,41 +14,25 @@
 //! * `PUT /api/ui-layout/dir-order`
 //! * `PUT /api/ui-layout/session-order/:dirId`
 //!
-//! The decision tree — input trimming and validation, the `isHomeOrAbove`
-//! path-safety verdict, the browse filter/sort/cap, the DTO key order and the
-//! `{code, error, ...extra, requestId?}` envelope, the reorder merge and the
-//! layout `normalizeOrder`/`normalizeLayout` rules — lives in
-//! `multicc_core::directory_routes`. Node keeps the process-local world behind
-//! one host port, `POST /api/__host/directory`
-//! (`src/routes/directory-host.js`): the native-owned `directories.json` table,
-//! git subprocesses and their caches, the filesystem scan/mkdir/sample files,
-//! the session table and cascade kill, the directory event log's append, the
-//! native cross-file transaction, and the `ui-layout.json` state store.
-//!
-//! `/api/directories/:id` (2 segments) and the three 3-segment literals
-//! `push` / `uncommitted` / `commit` never shadow the migrated
-//! `/sessions`, `/workspace`, `/memo`, `/memo/send` and `/events` claims: those
-//! are all 3- or 4-segment shapes with different literals, so this cluster is
-//! claimed after them. `PUT /api/directories/order` is a literal layer that
-//! wins over `:id` for PUT; `PATCH /api/directories/order` is the retired
-//! `:id = "order"` 404, exactly like Express.
-//!
-//! Every write handler awaits several host round trips that mutate the
-//! directory table, the filesystem, a git repo or the layout file;
-//! [`App::directory_write`] serializes them the way the single Node event-loop
-//! thread ran them.
+//! Route validation and UI DTOs use core policy. The gateway owns the
+//! directory table and layout and operates directly on repositories.
 
 #![allow(clippy::result_large_err)]
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
+    path::{Component, Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+};
 
 use axum::body::Body;
 use axum::http::{Method, Response};
 use multicc_core::directory_routes::{
-    annotate_dir, apply_dir_order, apply_session_order, browse_entries, browse_selectable,
-    is_home_or_above, merge_ok, normalize_layout, parse_porcelain, push_state_failure,
-    reorder_plan, reorder_tail, service_error, service_status, stamp_updated_at, with_fields,
-    UiKnown, MAX_ROLE_PROMPT,
+    apply_dir_order, apply_session_order, browse_entries, browse_selectable, is_home_or_above,
+    merge_ok, normalize_layout, parse_porcelain, reorder_plan, service_error, service_status,
+    stamp_updated_at, with_fields, UiKnown, MAX_ROLE_PROMPT,
 };
 use multicc_core::docs_memory_routes::iso_time;
 use multicc_core::http_gate::query_value;
@@ -56,14 +40,30 @@ use multicc_core::js::format_f64;
 use multicc_core::js::serde::{js_string, js_trim, truthy, truthy_opt};
 use multicc_core::js::string::utf16_len;
 use multicc_core::quota_routes::query_json;
-use serde_json::{json, Map, Value};
+use multicc_core::{
+    durable_state,
+    js::{self, JsString, JsValue as V},
+    publication, quota_guard, random_id,
+    session_records::{MutationError, RecordTables},
+};
+use serde_json::{json, Value};
+use tokio::{fs, io::AsyncWriteExt};
 
+use super::directory_list::{self, base_branch, directory_json, git_run, push_state};
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
-use crate::host_port;
 
-/// The host port the Node child serves (`src/routes/directory-host.js`).
-const HOST_PATH: &str = "/api/__host/directory";
+#[path = "directory_readiness.rs"]
+mod readiness;
+#[path = "directory_sample.rs"]
+mod sample;
+
+pub(crate) type DestroySession =
+    for<'a> fn(
+        &'a App,
+        &'a Value,
+        bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Value>> + Send + 'a>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Route {
@@ -256,40 +256,6 @@ fn param(ctx: &RequestCtx, raw: &str) -> Result<String, Response<Body>> {
         .ok_or_else(|| express::error(ctx, 400, "Failed to decode param"))
 }
 
-fn unavailable(ctx: &RequestCtx) -> Response<Body> {
-    express::json(
-        ctx,
-        503,
-        &json!({
-            "error": "目录与布局接口尚未就绪，请更新原生模块",
-            "code": "rust_backend_unavailable",
-        }),
-        &[],
-    )
-}
-
-/// One host round trip. Business refusals are values (`{error}`, `{found}`,
-/// `{ok:false,reason}`) and never fail the exchange; a transport or non-200
-/// failure is the documented 503.
-async fn call(ctx: &RequestCtx, host: u16, payload: Value) -> Result<Value, Response<Body>> {
-    let op = payload
-        .get("op")
-        .and_then(Value::as_str)
-        .unwrap_or("host")
-        .to_string();
-    let answer = host_port::call(host, HOST_PATH, &payload)
-        .await
-        .map_err(|_| unavailable(ctx))?;
-    if answer.get("ok") == Some(&Value::Bool(true)) {
-        return Ok(answer.get("value").cloned().unwrap_or(Value::Null));
-    }
-    Err(express::error(
-        ctx,
-        500,
-        &format!("directory host operation failed: {op}"),
-    ))
-}
-
 fn ok(ctx: &RequestCtx, value: Value) -> Response<Body> {
     express::json(ctx, 200, &value, &[])
 }
@@ -324,90 +290,243 @@ fn q(ctx: &RequestCtx, name: &str) -> Option<Value> {
     query_json(&query_value(&ctx.original_url, name))
 }
 
-fn member(value: &Value, key: &str) -> Value {
-    value.get(key).cloned().unwrap_or(Value::Null)
-}
-
-/// `(raw || '').toString().trim()`.
 fn trimmed_input(value: Option<&Value>) -> String {
-    match value {
-        Some(item) if truthy(item) => js_trim(&js_string(item)).to_string(),
-        _ => String::new(),
-    }
-}
-
-fn string_field(value: &Value, key: &str) -> String {
-    value.get(key).map(js_string).unwrap_or_default()
-}
-
-fn array_of(value: &Value, key: &str) -> Vec<Value> {
     value
-        .get(key)
-        .and_then(Value::as_array)
-        .cloned()
+        .filter(|value| truthy(value))
+        .map(|value| js_trim(&js_string(value)).to_owned())
         .unwrap_or_default()
 }
 
-/// `hostPort.resolveCwd(home, raw)` — `path.resolve`/`path.join` semantics stay
-/// in Node, the answer is a path fact.
-async fn resolve_path(ctx: &RequestCtx, host: u16, raw: &str) -> Result<String, Response<Body>> {
-    let answer = call(ctx, host, json!({"op": "resolve-path", "path": raw})).await?;
-    Ok(answer
-        .get("resolved")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string())
+fn expand_home(home: &Path, raw: &str) -> PathBuf {
+    if raw == "~" {
+        home.to_owned()
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home.join(rest.trim_start_matches(std::path::is_separator))
+    } else {
+        PathBuf::from(raw)
+    }
 }
 
-/// `realPathOf` facts plus the realpath of `$HOME`.
-async fn real_paths(
-    ctx: &RequestCtx,
-    host: u16,
-    paths: &[String],
-) -> Result<(Vec<String>, String), Response<Body>> {
-    let answer = call(ctx, host, json!({"op": "real-paths", "paths": paths})).await?;
-    let reals = answer
-        .get("real")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| item.as_str().unwrap_or("").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    let home = answer
-        .get("home")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    Ok((reals, home))
+fn normalize_absolute(path: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(path).map_err(|err| err.to_string())?;
+    let mut result = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            _ => result.push(part),
+        }
+    }
+    Ok(result)
 }
 
-/// `fsPort.exists` / `fsPort.isDirectory` for each path.
-async fn path_facts(
-    ctx: &RequestCtx,
-    host: u16,
-    paths: &[String],
-) -> Result<(Vec<bool>, Vec<bool>), Response<Body>> {
-    let answer = call(ctx, host, json!({"op": "path-facts", "paths": paths})).await?;
-    let flags = |key: &str| -> Vec<bool> {
-        answer
-            .get(key)
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|item| item == &Value::Bool(true))
-                    .collect()
-            })
-            .unwrap_or_default()
+/// Resolve existing ancestor symlinks even when the leaf has not been created.
+async fn real_path(path: &Path) -> Result<PathBuf, String> {
+    let mut current = path;
+    let mut tail = Vec::new();
+    loop {
+        match fs::canonicalize(current).await {
+            Ok(mut resolved) => {
+                for part in tail.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = current.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                    return Ok(path.to_owned());
+                };
+                let name = current.file_name().ok_or("invalid path")?;
+                // A dangling symlink is an existing entry. Do not reinterpret
+                // it as a plain path underneath a trusted parent.
+                if fs::symlink_metadata(current)
+                    .await
+                    .is_ok_and(|meta| meta.is_symlink())
+                {
+                    return Err(err.to_string());
+                }
+                tail.push(name);
+                current = parent;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+}
+
+async fn load_value(path: PathBuf) -> Result<Option<Value>, String> {
+    tokio::task::spawn_blocking(move || {
+        durable_state::load_or_recover(&path).map(|value| value.as_ref().map(js::to_serde))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+async fn save(root: &Path, name: &str, kind: &'static str, value: Value) -> Result<(), String> {
+    let file = root.join(name);
+    tokio::task::spawn_blocking(move || durable_state::save(&file, kind, &js::from_serde(&value)))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+/// The owner decides if a write is durable. On uncertainty, reload its
+/// journal and verify the intended result without replaying domain effects.
+async fn mutate_records<T: Send + 'static>(
+    app: &App,
+    kind: &'static str,
+    apply: impl FnOnce(&mut RecordTables) -> Result<T, String> + Send + 'static,
+    verify: impl FnOnce(&RecordTables) -> Option<T> + Send + 'static,
+) -> Result<T, String> {
+    let owner = app.session_records()?;
+    tokio::task::spawn_blocking(move || match owner.transact(kind, apply) {
+        Ok(result) => Ok(result),
+        Err(
+            err @ (MutationError::RefreshRequired(_)
+            | MutationError::CommitUncertain(_)
+            | MutationError::RecoveryRequired),
+        ) => {
+            owner.recover()?;
+            owner.read(verify)?.ok_or_else(|| err.to_string())
+        }
+        Err(err) => Err(err.to_string()),
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+pub(crate) async fn directories(app: &App) -> Result<Vec<Value>, String> {
+    directory_list::read_records(app, |tables| {
+        tables.directories.values().map(directory_json).collect()
+    })
+    .await
+}
+
+pub(crate) async fn sessions(app: &App) -> Result<Vec<Value>, String> {
+    directory_list::read_records(app, |tables| {
+        tables.sessions.values().map(js::to_serde).collect()
+    })
+    .await
+}
+
+type RegistryPaths = Vec<(Value, Value)>;
+
+fn registry_paths(rows: &[Value]) -> RegistryPaths {
+    rows.iter()
+        .map(|row| (row["id"].clone(), row["path"].clone()))
+        .collect()
+}
+
+/// Recheck the part of the directory snapshot used by filesystem validation.
+fn check_registry_paths(tables: &RecordTables, expected: &RegistryPaths) -> Result<(), String> {
+    let current = tables.directories.values().map(|row| {
+        (
+            row.get("id").map_or(Value::Null, js::to_serde),
+            row.get("path").map_or(Value::Null, js::to_serde),
+        )
+    });
+    if current.eq(expected.iter().cloned()) {
+        Ok(())
+    } else {
+        Err("DIRECTORY_REGISTRY_CHANGED".into())
+    }
+}
+
+pub(crate) struct WorkspaceDirectory {
+    pub(crate) id: String,
+    pub(crate) path: PathBuf,
+    pub(crate) base_branch: String,
+}
+
+/// The caller acquires the admission fence before starting workspace operations.
+pub(crate) async fn ensure_workspace_directory(
+    app: &App,
+    dir_id: &str,
+) -> Result<WorkspaceDirectory, String> {
+    // Directory updates and removal also acquire this lock. Session callers
+    // may revalidate their persisted identity before publishing a binding.
+    let _directory = app.directory_write.lock().await;
+    let key = JsString::from(dir_id);
+    let read_key = key.clone();
+    let directory = directory_list::read_records(app, move |tables| {
+        tables.directories.get(&read_key).cloned()
+    })
+    .await?
+    .ok_or("workspace_directory_not_found")?;
+    let path_field = directory
+        .get("path")
+        .cloned()
+        .ok_or("workspace_directory_path_missing")?;
+    let V::String(path) = &path_field else {
+        return Err("workspace_directory_path_missing".into());
     };
-    Ok((flags("exists"), flags("isDirectory")))
+    let path = path.to_string_lossy();
+    if path.is_empty() {
+        return Err("workspace_directory_path_missing".into());
+    }
+    let path = fs::canonicalize(path)
+        .await
+        .map_err(|err| format!("workspace_directory_path_missing: {err}"))?;
+    let home = real_path(&app.home_dir).await?;
+    if is_home_or_above(&path.to_string_lossy(), &home.to_string_lossy()) {
+        return Err("workspace_directory_home_or_above".into());
+    }
+    let current_branch = readiness::ensure_ready(&path)
+        .await
+        .map_err(|err| err.message)?;
+    let configured = directory.get("baseBranch").cloned();
+    let base_branch = match &configured {
+        Some(V::String(branch)) if !branch.is_empty() => branch.to_string_lossy(),
+        _ => current_branch,
+    };
+    let reference = format!("refs/heads/{base_branch}");
+    git_run(&path, &["show-ref", "--verify", "--hash", &reference])
+        .await
+        .map_err(|err| format!("workspace_base_branch_missing: {err}"))?;
+    if directory.get("gitInitialized") != Some(&V::Bool(true))
+        || directory.get("baseBranch") != Some(&V::from(base_branch.as_str()))
+    {
+        let fact = V::from(base_branch.as_str());
+        let expected = fact.clone();
+        let verify_path = path_field.clone();
+        let verify_key = key.clone();
+        mutate_records(
+            app,
+            "directory.ensure-ready",
+            move |tables| {
+                let row = tables
+                    .directories
+                    .get_mut(&key)
+                    .ok_or("workspace_directory_not_found")?;
+                if row.get("path") != Some(&path_field)
+                    || row.get("baseBranch") != configured.as_ref()
+                {
+                    return Err("DIRECTORY_REGISTRY_CHANGED".into());
+                }
+                quota_guard::set(row, "baseBranch", fact);
+                quota_guard::set(row, "gitInitialized", V::Bool(true));
+                Ok(())
+            },
+            move |tables| {
+                let row = tables.directories.get(&verify_key)?;
+                (row.get("path") == Some(&verify_path)
+                    && row.get("baseBranch") == Some(&expected)
+                    && row.get("gitInitialized") == Some(&V::Bool(true)))
+                .then_some(())
+            },
+        )
+        .await?;
+    }
+    Ok(WorkspaceDirectory {
+        id: dir_id.to_owned(),
+        path,
+        base_branch,
+    })
 }
 
-fn unsupported_path(ctx: &RequestCtx, resolved: &str) -> Response<Body> {
-    refusal(ctx, "invalid", &format!("路径不是目录: {resolved}"), None)
+fn server_error(ctx: &RequestCtx, err: String) -> Response<Body> {
+    eprintln!("[multicc] directory operation failed: {err}");
+    internal_error(ctx)
 }
 
 pub async fn handle(
@@ -415,560 +534,490 @@ pub async fn handle(
     route: Route,
     ctx: &RequestCtx,
     body: &Value,
-    host: u16,
+    destroy: DestroySession,
 ) -> Response<Body> {
-    if route == Route::DirsList && !app.node_enabled {
-        return match super::directory_list::list(app).await {
-            Ok(rows) => ok(ctx, rows),
-            Err(_) => internal_error(ctx),
-        };
-    }
-    let write = matches!(
+    let _lock = if matches!(
         route,
-        Route::DirsCreate
-            | Route::SampleWorkspace
-            | Route::DirsOrder
-            | Route::DirUpdate
-            | Route::DirDelete
-            | Route::DirPush
-            | Route::DirCommit
-            | Route::LayoutDirOrder
-            | Route::LayoutSessionOrder
-    );
-    let _serialized = if write {
-        Some(app.directory_write.lock().await)
-    } else {
+        Route::Options { .. }
+            | Route::FsList
+            | Route::DirsList
+            | Route::DirUncommitted
+            | Route::LayoutGet
+    ) {
         None
+    } else {
+        Some(app.directory_write.lock().await)
     };
-    answer(ctx, route, body, host).await
-}
-
-async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Response<Body> {
     let parts = segments(&ctx.path).unwrap_or_default();
     match route {
         Route::Options { allow } => super::options(ctx, allow),
-        Route::FsList => fs_list(ctx, host).await,
-        Route::DirsList => dirs_list(ctx, host).await,
-        Route::DirsCreate => dirs_create(ctx, host, body).await,
-        Route::SampleWorkspace => sample_workspace(ctx, host).await,
-        Route::DirsOrder => dirs_order(ctx, host, body).await,
-        Route::DirUpdate => match param(ctx, part(&parts, 1)) {
-            Ok(id) => dir_update(ctx, host, &id, body).await,
+        Route::FsList => fs_list(app, ctx).await,
+        Route::DirsList => match directory_list::list(app).await {
+            Ok(rows) => ok(ctx, rows),
+            Err(err) => server_error(ctx, err),
+        },
+        Route::DirsCreate => match register(app, ctx, body, false).await {
+            Ok(dir) => ok(ctx, dir),
             Err(response) => response,
         },
-        Route::DirDelete => match param(ctx, part(&parts, 1)) {
-            Ok(id) => {
-                let force = q(ctx, "force") == Some(Value::String("1".to_string()));
-                dir_delete(ctx, host, &id, force).await
-            }
-            Err(response) => response,
-        },
-        Route::DirPush => match param(ctx, part(&parts, 1)) {
-            Ok(id) => dir_push(ctx, host, &id).await,
-            Err(response) => response,
-        },
-        Route::DirUncommitted => match param(ctx, part(&parts, 1)) {
-            Ok(id) => dir_uncommitted(ctx, host, &id).await,
-            Err(response) => response,
-        },
-        Route::DirCommit => match param(ctx, part(&parts, 1)) {
-            Ok(id) => dir_commit(ctx, host, &id, body).await,
-            Err(response) => response,
-        },
-        Route::LayoutGet => layout_get(ctx, host).await,
-        Route::LayoutDirOrder => layout_dir_order(ctx, host, body).await,
-        Route::LayoutSessionOrder => match param(ctx, part(&parts, 2)) {
-            Ok(dir_id) => layout_session_order(ctx, host, &dir_id, body).await,
-            Err(response) => response,
-        },
-    }
-}
-
-// ── directory browser ─────────────────────────────────────────────────────
-
-async fn fs_list(ctx: &RequestCtx, host: u16) -> Response<Body> {
-    let raw = q(ctx, "path").unwrap_or(Value::Null);
-    let facts = match call(ctx, host, json!({"op": "browse-facts", "path": raw})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let base = member(&facts, "base");
-    let base_is_dir = facts.get("baseIsDir") == Some(&Value::Bool(true));
-    let parent_is_dir = facts.get("parentIsDir") == Some(&Value::Bool(true));
-    if !base_is_dir && !parent_is_dir {
-        // The typed path does not exist and neither does its parent.
-        return ok(
-            ctx,
-            json!({"base": base, "parent": Value::Null, "selectable": false, "entries": []}),
-        );
-    }
-    let prefix = facts
-        .get("prefix")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let read = match call(ctx, host, json!({"op": "browse-read", "base": base})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if let Some(Value::String(error)) = read.get("error") {
-        return refusal(ctx, "invalid", &format!("无法读取目录：{error}"), None);
-    }
-    let dirents = array_of(&read, "entries");
-    let order: Vec<usize> = read
-        .get("order")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_u64)
-                .map(|index| index as usize)
-                .collect()
-        })
-        .unwrap_or_else(|| (0..dirents.len()).collect());
-    let entries = browse_entries(&dirents, &order, &prefix);
-    let real_base = facts.get("realBase").and_then(Value::as_str).unwrap_or("");
-    let real_home = facts.get("realHome").and_then(Value::as_str).unwrap_or("");
-    ok(
-        ctx,
-        json!({
-            "base": base,
-            "parent": member(&facts, "parent"),
-            "selectable": browse_selectable(real_base, real_home),
-            "entries": entries,
-        }),
-    )
-}
-
-async fn dirs_list(ctx: &RequestCtx, host: u16) -> Response<Body> {
-    let answer = match call(ctx, host, json!({"op": "dirs-annotated"})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let Some(dirs) = answer.get("dirs").and_then(Value::as_array) else {
-        return internal_error(ctx);
-    };
-    let sessions = answer
-        .get("sessions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let states = answer
-        .get("pushStates")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let annotated: Vec<Value> = dirs
-        .iter()
-        .enumerate()
-        .map(|(index, dir)| {
-            let list = sessions
-                .get(index)
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let state = match states.get(index) {
-                Some(state) if state.get("ok") == Some(&Value::Bool(true)) => {
-                    member(state, "value")
-                }
-                Some(state) => push_state_failure(&string_field(state, "error")),
-                None => push_state_failure(""),
-            };
-            annotate_dir(dir, &list, state)
-        })
-        .collect();
-    ok(ctx, Value::Array(annotated))
-}
-
-/// The retired `service.register`, as a decision sequence over host effects.
-async fn register(
-    ctx: &RequestCtx,
-    host: u16,
-    name: Option<&Value>,
-    raw_path: Option<&Value>,
-    create: Option<&Value>,
-    sample: bool,
-) -> Result<Value, Response<Body>> {
-    let dir_name = trimmed_input(name);
-    let raw = trimmed_input(raw_path);
-    let want_create = create == Some(&Value::Bool(true))
-        || matches!(create, Some(Value::String(text)) if text == "true");
-    if dir_name.is_empty() || raw.is_empty() {
-        return Err(refusal(ctx, "invalid", "name and path required", None));
-    }
-    let resolved = resolve_path(ctx, host, &raw).await?;
-    let (reals, real_home) = real_paths(ctx, host, std::slice::from_ref(&resolved)).await?;
-    let real_resolved = reals.first().cloned().unwrap_or_default();
-    if is_home_or_above(&real_resolved, &real_home) {
-        return Err(refusal(
-            ctx,
-            "invalid",
-            "不允许选择 $HOME 或更高层目录",
-            None,
-        ));
-    }
-    let (exists, is_dir) = path_facts(ctx, host, std::slice::from_ref(&resolved)).await?;
-    let exists = exists.first().copied().unwrap_or(false);
-    let is_dir = is_dir.first().copied().unwrap_or(false);
-    if !exists {
-        if !want_create {
-            return Err(refusal(
-                ctx,
-                "invalid",
-                &format!("path does not exist: {resolved}"),
-                None,
-            ));
+        Route::SampleWorkspace => sample_workspace(app, ctx).await,
+        Route::DirsOrder => dirs_order(app, ctx, body).await,
+        Route::LayoutGet | Route::LayoutDirOrder | Route::LayoutSessionOrder => {
+            layout(app, ctx, route, part(&parts, 2), body).await
         }
-        let made = call(ctx, host, json!({"op": "mkdirp", "path": resolved})).await?;
-        if let Some(Value::String(error)) = made.get("error") {
-            return Err(refusal(
-                ctx,
-                "invalid",
-                &format!("无法创建目录: {error}"),
-                None,
-            ));
-        }
-    } else if !is_dir {
-        return Err(unsupported_path(ctx, &resolved));
-    }
-    let dup = call(
-        ctx,
-        host,
-        json!({"op": "find-by-path", "path": resolved, "excludeId": Value::Null}),
-    )
-    .await?;
-    if let Some(found) = dup.get("found").filter(|value| !value.is_null()) {
-        return Err(refusal(
-            ctx,
-            "invalid",
-            &format!(
-                "该路径已被目录 \"{}\" 登记，不允许重复",
-                string_field(found, "name")
-            ),
-            None,
-        ));
-    }
-    let id_answer = call(ctx, host, json!({"op": "new-id"})).await?;
-    let id = id_answer
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let mut dir = Map::new();
-    dir.insert("id".into(), Value::String(id.clone()));
-    dir.insert("name".into(), Value::String(dir_name));
-    dir.insert("path".into(), Value::String(resolved));
-    dir.insert("createdAt".into(), Value::String(iso_time(super::now_ms())));
-    if sample {
-        dir.insert("sample".into(), Value::Bool(true));
-    }
-    let dir = Value::Object(dir);
-    call(ctx, host, json!({"op": "register-add", "dir": dir.clone()})).await?;
-    let ready = call(ctx, host, json!({"op": "ensure-ready", "id": id})).await?;
-    if ready.get("ok") != Some(&Value::Bool(true)) {
-        let _ = call(ctx, host, json!({"op": "register-rollback", "id": id})).await?;
-        let reason = member(&ready, "reason");
-        let reason_text = if truthy(&reason) {
-            js_string(&reason)
-        } else {
-            String::new()
-        };
-        let described = call(
-            ctx,
-            host,
-            json!({"op": "dir-reason", "reason": reason_text}),
-        )
-        .await?;
-        let detail = member(&described, "detail");
-        let detail = if truthy(&detail) {
-            js_string(&detail)
-        } else {
-            "目录初始化失败".to_string()
-        };
-        let fix = member(&described, "fix");
-        let fix = if truthy(&fix) {
-            fix
-        } else if reason_text.starts_with("git-error: ") {
-            Value::String("open-ops-terminal".into())
-        } else {
-            Value::Null
-        };
-        let extra = if truthy(&fix) {
-            Some(json!({ "fix": fix }))
-        } else {
-            None
-        };
-        return Err(refusal(ctx, "invalid", &detail, extra.as_ref()));
-    }
-    let committed = call(ctx, host, json!({"op": "register-commit", "id": id})).await?;
-    if committed.get("error").is_some() {
-        return Err(internal_error(ctx));
-    }
-    // The host's readiness probe stamps `baseBranch`/`gitInitialized` onto the
-    // registered record (and seeding the commander chat may add its own field),
-    // so the answer is the record as it now lives, exactly like the retired
-    // handler returning the object it had just mutated.
-    Ok(match committed.get("dir") {
-        Some(value) if !value.is_null() => value.clone(),
-        _ => dir,
-    })
-}
-
-async fn dirs_create(ctx: &RequestCtx, host: u16, body: &Value) -> Response<Body> {
-    match register(
-        ctx,
-        host,
-        body.get("name"),
-        body.get("path"),
-        body.get("create"),
-        false,
-    )
-    .await
-    {
-        Ok(dir) => ok(ctx, dir),
-        Err(response) => response,
-    }
-}
-
-async fn sample_workspace(ctx: &RequestCtx, host: u16) -> Response<Body> {
-    let sample = match call(ctx, host, json!({"op": "sample-ensure"})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if sample.get("error").is_some() {
-        return internal_error(ctx);
-    }
-    let path = member(&sample, "path");
-    let created_files = member(&sample, "createdFiles");
-    let found = match call(
-        ctx,
-        host,
-        json!({"op": "find-by-path", "path": path, "excludeId": Value::Null}),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if let Some(existing) = found.get("found").filter(|value| !value.is_null()) {
-        let mut dir = existing.clone();
-        if existing.get("sample") != Some(&Value::Bool(true)) {
-            let marked = match call(
-                ctx,
-                host,
-                json!({"op": "sample-mark", "id": member(existing, "id")}),
-            )
-            .await
-            {
-                Ok(value) => value,
+        _ => {
+            let id = match param(ctx, part(&parts, 1)) {
+                Ok(id) => id,
                 Err(response) => return response,
             };
-            if marked.get("error").is_some() {
-                return internal_error(ctx);
+            if route == Route::DirDelete {
+                return dir_delete(app, ctx, &id, destroy).await;
             }
-            dir = member(&marked, "dir");
+            let rows = match directories(app).await {
+                Ok(rows) => rows,
+                Err(err) => return server_error(ctx, err),
+            };
+            let Some(index) = rows.iter().position(|row| row["id"] == id) else {
+                return not_found(ctx);
+            };
+            match route {
+                Route::DirUpdate => dir_update(app, ctx, body, rows, index).await,
+                Route::DirPush | Route::DirUncommitted | Route::DirCommit => {
+                    dir_git(app, ctx, route, &rows[index], body).await
+                }
+                _ => unreachable!(),
+            }
         }
-        return ok(
-            ctx,
-            with_fields(
-                &dir,
-                vec![
-                    ("reused", Value::Bool(true)),
-                    ("createdFiles", created_files),
-                ],
-            ),
-        );
     }
-    let name = member(&sample, "name");
-    let raw = json!(path.as_str().unwrap_or(""));
-    match register(
+}
+
+async fn is_dir(path: &Path) -> bool {
+    fs::metadata(path).await.is_ok_and(|meta| meta.is_dir())
+}
+
+async fn fs_list(app: &App, ctx: &RequestCtx) -> Response<Body> {
+    let raw = trimmed_input(q(ctx, "path").as_ref());
+    let requested = if raw.is_empty() {
+        app.home_dir.clone()
+    } else {
+        expand_home(&app.home_dir, &raw)
+    };
+    let mut base = requested.as_path();
+    let mut prefix = String::new();
+    if !raw.is_empty() && !is_dir(base).await {
+        prefix = base
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        base = base
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if !is_dir(base).await {
+            return ok(
+                ctx,
+                json!({"base":base, "parent":null, "selectable":false, "entries":[]}),
+            );
+        }
+    }
+    let read = async {
+        let mut files = fs::read_dir(base).await?;
+        let mut found = Vec::new();
+        while let Some(file) = files.next_entry().await? {
+            let kind = file.file_type().await?;
+            let path = file.path();
+            found.push(json!({"name":file.file_name().to_string_lossy(),
+                "path":base.join(file.file_name()), "isDirectory":kind.is_dir(),
+                "isSymbolicLink":kind.is_symlink(),
+                "targetIsDirectory":kind.is_symlink() && is_dir(&path).await}));
+        }
+        Ok::<_, std::io::Error>(found)
+    }
+    .await;
+    let entries = match read {
+        Ok(entries) => entries,
+        Err(err) => return refusal(ctx, "invalid", &format!("无法读取目录：{err}"), None),
+    };
+    let absolute = normalize_absolute(base);
+    let selectable = match (absolute, real_path(&app.home_dir).await) {
+        (Ok(absolute), Ok(home)) => real_path(&absolute).await.is_ok_and(|resolved| {
+            browse_selectable(&resolved.to_string_lossy(), &home.to_string_lossy())
+        }),
+        _ => false,
+    };
+    let mut order: Vec<_> = (0..entries.len()).collect();
+    order.sort_by_cached_key(|&index| {
+        let name = entries[index]["name"].as_str().unwrap_or_default();
+        (name.to_lowercase(), name.to_owned())
+    });
+    ok(
         ctx,
-        host,
-        Some(&name),
-        Some(&raw),
-        Some(&Value::Bool(true)),
-        true,
+        json!({"base":base, "parent":base.parent().map(|p| {
+        if p.as_os_str().is_empty() { Path::new(".") } else { p }
+    }), "selectable":selectable, "entries":browse_entries(&entries, &order, &prefix)}),
     )
-    .await
+}
+
+async fn validate_path(
+    app: &App,
+    ctx: &RequestCtx,
+    raw: &str,
+    rows: &[Value],
+    exclude: Option<&str>,
+    create: bool,
+) -> Result<PathBuf, Response<Body>> {
+    let invalid = |err: String| refusal(ctx, "invalid", &err, None);
+    let path = normalize_absolute(&expand_home(&app.home_dir, raw)).map_err(invalid)?;
+    let home = real_path(&app.home_dir).await.map_err(invalid)?;
+    let resolved = real_path(&path).await.map_err(invalid)?;
+    let ensure_safe = |resolved: &Path| {
+        if is_home_or_above(&resolved.to_string_lossy(), &home.to_string_lossy()) {
+            Err(refusal(
+                ctx,
+                "invalid",
+                "不允许选择 $HOME 或更高层目录",
+                None,
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    ensure_safe(&resolved)?;
+    match fs::metadata(&path).await {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(invalid(format!("路径不是目录: {}", path.display()))),
+        Err(err) if create && err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(&path)
+                .await
+                .map_err(|err| invalid(format!("无法创建目录: {err}")))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(invalid(format!("path does not exist: {}", path.display())));
+        }
+        Err(err) => return Err(invalid(err.to_string())),
+    }
+    let resolved = real_path(&path).await.map_err(invalid)?;
+    ensure_safe(&resolved)?;
+    for row in rows {
+        if exclude.is_some() && row["id"].as_str() == exclude {
+            continue;
+        }
+        if let Some(other) = row["path"].as_str() {
+            if real_path(Path::new(other)).await.ok().as_ref() == Some(&resolved) {
+                return Err(invalid(format!(
+                    "该路径已被目录 \"{}\" 登记，不允许重复", js_string(&row["name"])
+                )));
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn ready_failure(ctx: &RequestCtx, error: readiness::Failure) -> Response<Body> {
+    let extra = error.fix.map(|fix| json!({"fix":fix}));
+    refusal(ctx, "invalid", &error.message, extra.as_ref())
+}
+
+async fn register(
+    app: &App,
+    ctx: &RequestCtx,
+    body: &Value,
+    sample: bool,
+) -> Result<Value, Response<Body>> {
+    let name = trimmed_input(body.get("name"));
+    let raw = trimmed_input(body.get("path"));
+    if name.is_empty() || raw.is_empty() {
+        return Err(refusal(ctx, "invalid", "name and path required", None));
+    }
+    let rows = directories(app)
+        .await
+        .map_err(|err| server_error(ctx, err))?;
+    let path = validate_path(
+        app,
+        ctx,
+        &raw,
+        &rows,
+        None,
+        body["create"] == true || body["create"] == "true",
+    )
+    .await?;
+    let branch = readiness::ensure_ready(&path)
+        .await
+        .map_err(|err| ready_failure(ctx, err))?;
+    publish_directory(app, &rows, &name, &path, branch, sample)
+        .await
+        .map_err(|err| server_error(ctx, err))
+}
+
+async fn publish_directory(
+    app: &App,
+    rows: &[Value],
+    name: &str,
+    path: &Path,
+    branch: String,
+    sample: bool,
+) -> Result<Value, String> {
+    let id = random_id::random_uuid_v4().map_err(|err| err.to_string())?;
+    let mut dir = json!({"id":id, "name":name, "path":path, "createdAt":iso_time(super::now_ms())});
+    if sample {
+        dir["sample"] = json!(true);
+    }
+    dir["baseBranch"] = json!(branch);
+    dir["gitInitialized"] = json!(true);
+    let expected_paths = registry_paths(rows);
+    let record = js::from_serde(&dir);
+    let expected = record.clone();
+    let key = JsString::from(id.as_str());
+    mutate_records(
+        app,
+        "directory.register",
+        move |tables| {
+            check_registry_paths(tables, &expected_paths)?;
+            if tables.directories.insert(record)?.is_some() {
+                return Err("directory id already exists".into());
+            }
+            Ok(())
+        },
+        move |tables| (tables.directories.get(&key) == Some(&expected)).then_some(()),
+    )
+    .await?;
+    seed_shared_memory(app, &id).await;
+    Ok(dir)
+}
+
+fn user_data(app: &App) -> PathBuf {
+    if app.data_root == app.package_root {
+        app.home_dir.join(".multicc")
+    } else {
+        app.data_root.clone()
+    }
+}
+
+async fn seed_shared_memory(app: &App, id: &str) {
+    let memories = std::env::var_os("MULTICC_MEMORY_ROOT")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app.package_root.join("memories"));
+    let skills = app.package_root.join("skills");
+    let dir = memories.join(id).join("_shared");
+    let result = tokio::task::spawn_blocking(move || {
+        multicc_core::curated_memory::rules::Rules::load(&skills)?.seed(&dir)
+    })
+    .await;
+    match result {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => eprintln!("[multicc/memory] shared seed {id} failed: {err}"),
+        Err(err) => eprintln!("[multicc/memory] shared seed {id} interrupted: {err}"),
+    }
+}
+
+/// Call after replaying the existing state journal and legacy state migration.
+pub(crate) async fn initialize(app: &App) -> Result<(), String> {
+    let _lock = app.directory_write.lock().await;
+    let owner = app.session_records()?;
+    // The owner remembers whether the file existed before startup recovery.
+    if !owner.boot_report().needs_default_directory {
+        return Ok(());
+    }
+    if directory_list::read_records(app, |tables| {
+        !tables.directories.is_empty()
+            || tables.sessions.values().any(|row| {
+                row.get("id") != Some(&V::from("__aux__"))
+                    && row.get("type") != Some(&V::from("aux"))
+            })
+    })
+    .await?
     {
+        return Ok(());
+    }
+    let path = user_data(app).join("workspaces").join("default");
+    let home = real_path(&app.home_dir).await?;
+    let target = real_path(&path).await?;
+    if is_home_or_above(&target.to_string_lossy(), &home.to_string_lossy()) {
+        return Err("不允许选择 $HOME 或更高层目录".into());
+    }
+    fs::create_dir_all(&path)
+        .await
+        .map_err(|err| format!("无法创建目录: {err}"))?;
+    let target = real_path(&path).await?;
+    if is_home_or_above(&target.to_string_lossy(), &home.to_string_lossy()) {
+        return Err("不允许选择 $HOME 或更高层目录".into());
+    }
+    let branch = readiness::ensure_ready(&path)
+        .await
+        .map_err(|err| err.message)?;
+    publish_directory(app, &[], "我的工作区", &path, branch, false).await?;
+    Ok(())
+}
+
+async fn sample_workspace(app: &App, ctx: &RequestCtx) -> Response<Body> {
+    let path = user_data(app).join("samples").join("getting-started");
+    let created = match sample::ensure(&path).await {
+        Ok(created) => created,
+        Err(err) => return server_error(ctx, err.to_string()),
+    };
+    let rows = match directories(app).await {
+        Ok(rows) => rows,
+        Err(err) => return server_error(ctx, err),
+    };
+    let resolved = match real_path(&path).await {
+        Ok(resolved) => resolved,
+        Err(err) => return server_error(ctx, err),
+    };
+    for row in &rows {
+        if let Some(old) = row["path"].as_str() {
+            if real_path(Path::new(old)).await.ok().as_ref() == Some(&resolved) {
+                let dir = if row["sample"] == true {
+                    row.clone()
+                } else {
+                    let key = JsString::from(js_string(&row["id"]));
+                    match patch_directory(
+                        app,
+                        key,
+                        "directory.sample",
+                        vec![("sample", V::Bool(true))],
+                        Some(registry_paths(&rows)),
+                    )
+                    .await
+                    {
+                        Ok(dir) => dir,
+                        Err(err) => return server_error(ctx, err),
+                    }
+                };
+                return ok(
+                    ctx,
+                    with_fields(
+                        &dir,
+                        vec![("reused", json!(true)), ("createdFiles", json!(created))],
+                    ),
+                );
+            }
+        }
+    }
+    let body = json!({"name":sample::NAME, "path":path, "create":true});
+    match register(app, ctx, &body, true).await {
         Ok(dir) => ok(
             ctx,
             with_fields(
                 &dir,
-                vec![
-                    ("reused", Value::Bool(false)),
-                    ("createdFiles", created_files),
-                ],
+                vec![("reused", json!(false)), ("createdFiles", json!(created))],
             ),
         ),
         Err(response) => response,
     }
 }
 
-async fn dirs_order(ctx: &RequestCtx, host: u16, body: &Value) -> Response<Body> {
-    let ids = body.get("ids").cloned().unwrap_or(Value::Null);
-    let Value::Array(items) = ids else {
-        return refusal(ctx, "invalid", "ids array required", None);
-    };
-    let known_answer = match call(ctx, host, json!({"op": "dir-ids"})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let known: Vec<String> = array_of(&known_answer, "ids")
-        .iter()
-        .map(|item| item.as_str().unwrap_or("").to_string())
-        .collect();
-    let wanted = reorder_plan(&items, &known);
-    let mut order = wanted.clone();
-    order.extend(reorder_tail(&known, &wanted));
-    let answer = match call(ctx, host, json!({"op": "dirs-reorder", "order": order})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if answer.get("error").is_some() {
-        return internal_error(ctx);
-    }
-    ok(ctx, json!({"ok": true, "ids": member(&answer, "ids")}))
+fn directory_ids(tables: &RecordTables) -> Vec<JsString> {
+    tables
+        .directories
+        .values()
+        .map(|row| js::js_to_string(row.get("id").unwrap_or(&V::Undefined)))
+        .collect()
 }
 
-async fn dir_update(ctx: &RequestCtx, host: u16, id: &str, body: &Value) -> Response<Body> {
-    let found = match call(ctx, host, json!({"op": "dir-get", "id": id})).await {
-        Ok(value) => value,
-        Err(response) => return response,
+fn directory_order(input: &[Value], known: &[JsString]) -> Vec<JsString> {
+    let explicit_ids: Vec<_> = known
+        .iter()
+        .filter(|id| id.is_well_formed())
+        .map(JsString::to_string_lossy)
+        .collect();
+    let mut order: Vec<_> = reorder_plan(input, &explicit_ids)
+        .into_iter()
+        .map(JsString::from)
+        .collect();
+    let selected: HashSet<_> = order.iter().cloned().collect();
+    order.extend(known.iter().filter(|id| !selected.contains(*id)).cloned());
+    order
+}
+
+fn order_result(ids: &[JsString]) -> Value {
+    let ids: Vec<_> = ids
+        .iter()
+        .map(|id| js::to_serde(&V::String(id.clone())))
+        .collect();
+    json!({"ok":true, "ids":ids})
+}
+
+async fn dirs_order(app: &App, ctx: &RequestCtx, body: &Value) -> Response<Body> {
+    let Some(input) = body["ids"].as_array().cloned() else {
+        return refusal(ctx, "invalid", "ids array required", None);
     };
-    if found.get("dir").is_none_or(Value::is_null) {
-        return not_found(ctx);
+    let verify_order = input.clone();
+    let saved = mutate_records(
+        app,
+        "directory.reorder",
+        move |tables| {
+            let order = directory_order(&input, &directory_ids(tables));
+            for id in &order {
+                let row = tables
+                    .directories
+                    .remove(id)
+                    .ok_or("directory disappeared during reorder")?;
+                tables.directories.insert(row)?;
+            }
+            Ok(order_result(&order))
+        },
+        move |tables| {
+            let current = directory_ids(tables);
+            (directory_order(&verify_order, &current) == current).then(|| order_result(&current))
+        },
+    )
+    .await;
+    match saved {
+        Ok(result) => ok(ctx, result),
+        Err(err) => server_error(ctx, err),
     }
+}
+
+async fn patch_directory(
+    app: &App,
+    key: JsString,
+    kind: &'static str,
+    changes: Vec<(&'static str, V)>,
+    paths: Option<RegistryPaths>,
+) -> Result<Value, String> {
+    let verify_key = key.clone();
+    let expected = changes.clone();
+    mutate_records(
+        app,
+        kind,
+        move |tables| {
+            if let Some(paths) = &paths {
+                check_registry_paths(tables, paths)?;
+            }
+            let row = tables
+                .directories
+                .get_mut(&key)
+                .ok_or("directory not found")?;
+            for (name, value) in changes {
+                quota_guard::set(row, name, value);
+            }
+            Ok(directory_json(row))
+        },
+        move |tables| {
+            let row = tables.directories.get(&verify_key)?;
+            expected
+                .iter()
+                .all(|(name, value)| row.get(name) == Some(value))
+                .then(|| directory_json(row))
+        },
+    )
+    .await
+}
+
+async fn dir_update(
+    app: &App,
+    ctx: &RequestCtx,
+    body: &Value,
+    rows: Vec<Value>,
+    index: usize,
+) -> Response<Body> {
+    let dir = &rows[index];
+    let key = JsString::from(js_string(&dir["id"]));
+    let mut changes = Vec::new();
     if truthy_opt(body.get("name")) {
-        let name = js_trim(&js_string(body.get("name").unwrap_or(&Value::Null))).to_string();
-        let applied = match call(
-            ctx,
-            host,
-            json!({"op": "dir-set-name", "id": id, "name": name}),
-        )
-        .await
-        {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
-        if applied.get("error").is_some() {
-            return internal_error(ctx);
-        }
-    }
-    if truthy_opt(body.get("path")) {
-        let raw = js_trim(&js_string(body.get("path").unwrap_or(&Value::Null))).to_string();
-        let resolved = match resolve_path(ctx, host, &raw).await {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
-        let (exists, _is_dir) = match path_facts(ctx, host, std::slice::from_ref(&resolved)).await {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
-        if !exists.first().copied().unwrap_or(false) {
-            return refusal(
-                ctx,
-                "invalid",
-                &format!("path does not exist: {resolved}"),
-                None,
-            );
-        }
-        let (reals, real_home) = match real_paths(ctx, host, std::slice::from_ref(&resolved)).await
-        {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
-        if is_home_or_above(reals.first().map(String::as_str).unwrap_or(""), &real_home) {
-            return refusal(ctx, "invalid", "不允许选择 $HOME 或更高层目录", None);
-        }
-        let dup = match call(
-            ctx,
-            host,
-            json!({"op": "find-by-path", "path": resolved, "excludeId": id}),
-        )
-        .await
-        {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
-        if let Some(other) = dup.get("found").filter(|value| !value.is_null()) {
-            return refusal(
-                ctx,
-                "invalid",
-                &format!(
-                    "该路径已被目录 \"{}\" 登记，不允许重复",
-                    string_field(other, "name")
-                ),
-                None,
-            );
-        }
-        let equal = match call(
-            ctx,
-            host,
-            json!({"op": "realpath-equal", "id": id, "path": resolved}),
-        )
-        .await
-        {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
-        if equal.get("equal") != Some(&Value::Bool(true)) {
-            let applied = match call(
-                ctx,
-                host,
-                json!({"op": "dir-set-path", "id": id, "path": resolved}),
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
-            if applied.get("error").is_some() {
-                return internal_error(ctx);
-            }
-            let ready = match call(ctx, host, json!({"op": "ensure-ready", "id": id})).await {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
-            if ready.get("ok") != Some(&Value::Bool(true)) {
-                let reason = member(&ready, "reason");
-                let reason_text = if truthy(&reason) {
-                    js_string(&reason)
-                } else {
-                    String::new()
-                };
-                let described = match call(
-                    ctx,
-                    host,
-                    json!({"op": "dir-reason", "reason": reason_text}),
-                )
-                .await
-                {
-                    Ok(value) => value,
-                    Err(response) => return response,
-                };
-                let detail = member(&described, "detail");
-                let detail = if truthy(&detail) {
-                    js_string(&detail)
-                } else {
-                    "目录初始化失败".to_string()
-                };
-                let fix = member(&described, "fix");
-                let fix = if truthy(&fix) {
-                    fix
-                } else if reason_text.starts_with("git-error: ") {
-                    Value::String("open-ops-terminal".into())
-                } else {
-                    Value::Null
-                };
-                let extra = if truthy(&fix) {
-                    Some(json!({ "fix": fix }))
-                } else {
-                    None
-                };
-                return refusal(ctx, "invalid", &detail, extra.as_ref());
-            }
-        }
+        changes.push(("name", V::from(trimmed_input(body.get("name")))));
     }
     if let Some(role) = body.get("rolePrompt") {
         let prompt = if role.is_null() {
@@ -979,388 +1028,465 @@ async fn dir_update(ctx: &RequestCtx, host: u16, id: &str, body: &Value) -> Resp
         if utf16_len(&prompt) > MAX_ROLE_PROMPT {
             return refusal(ctx, "invalid", "rolePrompt too long (max 40000)", None);
         }
-        let trimmed = js_trim(&prompt);
-        let value = if trimmed.is_empty() {
-            Value::Null
-        } else {
-            Value::String(trimmed.to_string())
-        };
-        let applied = match call(
+        let prompt = js_trim(&prompt);
+        changes.push((
+            "rolePrompt",
+            if prompt.is_empty() {
+                V::Null
+            } else {
+                V::from(prompt)
+            },
+        ));
+    }
+    let mut paths = None;
+    let mut invalidate = None;
+    if truthy_opt(body.get("path")) {
+        let path = match validate_path(
+            app,
             ctx,
-            host,
-            json!({"op": "dir-set-role", "id": id, "value": value}),
+            &trimmed_input(body.get("path")),
+            &rows,
+            dir["id"].as_str(),
+            false,
         )
         .await
         {
-            Ok(value) => value,
+            Ok(path) => path,
             Err(response) => return response,
         };
-        if applied.get("error").is_some() {
-            return internal_error(ctx);
+        let old = Path::new(dir["path"].as_str().unwrap_or_default());
+        let previous = real_path(old).await.ok();
+        let next = real_path(&path).await.ok();
+        if previous != next {
+            let branch = match readiness::ensure_ready(&path).await {
+                Ok(branch) => branch,
+                Err(err) => return ready_failure(ctx, err),
+            };
+            changes.extend([
+                ("path", js::from_serde(&json!(path))),
+                ("baseBranch", V::from(branch)),
+                ("gitInitialized", V::Bool(true)),
+            ]);
+            paths = Some(registry_paths(&rows));
+            invalidate = Some(old.to_owned());
         }
     }
-    let saved = match call(ctx, host, json!({"op": "dir-save"})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if saved.get("error").is_some() {
-        return internal_error(ctx);
+    match patch_directory(app, key, "directory.update", changes, paths).await {
+        Ok(dir) => {
+            if let Some(old) = invalidate {
+                app.git_push_states.invalidate(&old).await;
+            }
+            ok(ctx, dir)
+        }
+        Err(err) => server_error(ctx, err),
     }
-    let final_dir = match call(ctx, host, json!({"op": "dir-get", "id": id})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    ok(ctx, member(&final_dir, "dir"))
 }
 
-async fn dir_delete(ctx: &RequestCtx, host: u16, id: &str, force: bool) -> Response<Body> {
-    let found = match call(ctx, host, json!({"op": "dir-get", "id": id})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if found.get("dir").is_none_or(Value::is_null) {
-        return not_found(ctx);
+async fn directory_for_delete(app: &App, id: &str) -> Result<Option<Value>, String> {
+    let owner = app.session_records()?;
+    let key = JsString::from(id);
+    tokio::task::spawn_blocking(move || {
+        let read = || owner.read(|tables| tables.directories.get(&key).map(js::to_serde));
+        match read() {
+            Err(err) if err == MutationError::RecoveryRequired.to_string() => {
+                owner.recover()?;
+                read()
+            }
+            result => result,
+        }
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+/// Order members so their shared checkout is still present when they are
+/// removed. The session owner checks references outside this directory.
+fn member_deletion_order(members: &[Value]) -> Option<Vec<&Value>> {
+    let by_id: HashMap<_, _> = members
+        .iter()
+        .enumerate()
+        .filter_map(|(index, member)| member["id"].as_str().map(|id| (id, index)))
+        .collect();
+    let owners: Vec<_> = members
+        .iter()
+        .map(|member| {
+            member["workspaceOwnerSessionId"]
+                .as_str()
+                .and_then(|id| by_id.get(id).copied())
+        })
+        .collect();
+    let mut remaining_references = vec![0; members.len()];
+    for owner in owners.iter().flatten() {
+        remaining_references[*owner] += 1;
     }
-    let answer = match call(ctx, host, json!({"op": "sessions-by-dir", "id": id})).await {
-        Ok(value) => value,
-        Err(response) => return response,
+    let mut ready: VecDeque<_> = remaining_references
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &count)| (count == 0).then_some(index))
+        .collect();
+    let mut ordered = Vec::with_capacity(members.len());
+    while let Some(index) = ready.pop_front() {
+        ordered.push(&members[index]);
+        if let Some(owner) = owners[index] {
+            remaining_references[owner] -= 1;
+            if remaining_references[owner] == 0 {
+                ready.push_back(owner);
+            }
+        }
+    }
+    (ordered.len() == members.len()).then_some(ordered)
+}
+
+async fn dir_delete(
+    app: &App,
+    ctx: &RequestCtx,
+    id: &str,
+    destroy: DestroySession,
+) -> Response<Body> {
+    let directory = match directory_for_delete(app, id).await {
+        Ok(Some(directory)) => directory,
+        Ok(None) => return not_found(ctx),
+        Err(err) => return server_error(ctx, err),
     };
-    let sessions = array_of(&answer, "sessions");
-    if !sessions.is_empty() && !force {
-        let ids: Vec<Value> = sessions
-            .iter()
-            .map(|session| session.get("id").cloned().unwrap_or(Value::Null))
-            .collect();
+    // 03 records the deletion of each member and its cleanup plan on the
+    // directory in the same 01 transaction. Replay any interrupted cleanup
+    // before deciding the parent can be removed.
+    if let Err(err) = super::session_routes::retry_directory_cleanup(app, id).await {
+        return refusal(ctx, "invalid", &js_string(&err["error"]), Some(&err));
+    }
+    let force = q(ctx, "force") == Some(json!("1"));
+    let key = JsString::from(id);
+    let member_dir = V::String(key.clone());
+    let members: Vec<Value> = match directory_list::read_records(app, move |tables| {
+        tables.list_by_dir(&member_dir).map(js::to_serde).collect()
+    })
+    .await
+    {
+        Ok(members) => members,
+        Err(err) => return server_error(ctx, err),
+    };
+    if !members.is_empty() && !force {
+        let ids: Vec<_> = members.iter().map(|session| &session["id"]).collect();
         return refusal(
             ctx,
             "invalid",
             &format!(
                 "directory has {} session(s); pass ?force=1 to delete them too",
-                sessions.len()
+                members.len()
             ),
-            Some(&json!({ "sessions": ids })),
+            Some(&json!({"sessions":ids})),
         );
     }
-    for session in &sessions {
-        let destroyed = match call(
+    let Some(ordered) = member_deletion_order(&members) else {
+        let error = "directory sessions have circular workspace references";
+        return refusal(
             ctx,
-            host,
-            json!({
-                "op": "destroy-cascade",
-                "sessionId": session.get("id").cloned().unwrap_or(Value::Null),
-                "session": session,
-                "dirId": id,
-                "force": force,
-            }),
-        )
-        .await
-        {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
-        let result = member(&destroyed, "result");
-        if result.get("ok") == Some(&Value::Bool(false)) {
-            return refusal(
-                ctx,
-                "invalid",
-                &string_field(&result, "error"),
-                Some(&result),
-            );
+            "invalid",
+            error,
+            Some(&json!({
+                "ok":false,"blocked":true,"code":"shell_workspace_referenced",
+                "reasons":["shell_workspace_referenced"],"error":error
+            })),
+        );
+    };
+    for member in ordered {
+        if let Err(err) = destroy(app, member, force).await {
+            return refusal(ctx, "invalid", &js_string(&err["error"]), Some(&err));
         }
     }
-    let removed = match call(ctx, host, json!({"op": "dir-remove", "id": id})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if removed.get("error").is_some() {
-        return internal_error(ctx);
-    }
-    let committed = match call(
-        ctx,
-        host,
-        json!({"op": "tx-commit", "id": id, "force": force}),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if let Some(Value::String(error)) = committed.get("error") {
-        return refusal(ctx, "internal", &format!("persist failed: {error}"), None);
-    }
-    ok(ctx, json!({"ok": true, "removedSessions": sessions.len()}))
-}
-
-async fn dir_push(ctx: &RequestCtx, host: u16, id: &str) -> Response<Body> {
-    let found = match call(ctx, host, json!({"op": "dir-get", "id": id})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if found.get("dir").is_none_or(Value::is_null) {
-        return not_found(ctx);
-    }
-    let answer = match call(ctx, host, json!({"op": "git-push", "id": id})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if let Some(Value::String(error)) = answer.get("error") {
-        return refusal(ctx, "invalid", error, None);
-    }
-    let result = member(&answer, "result");
-    let pushed = result.get("pushed").map(truthy).unwrap_or(false);
-    let text = if pushed {
-        let before = member(&result, "before");
-        format!(
-            "{} 个提交 → {}/{}",
-            string_field(&before, "ahead"),
-            string_field(&before, "remote"),
-            string_field(&before, "remoteBranch")
-        )
-    } else {
-        "无待推送提交".to_string()
-    };
-    let _ = call(
-        ctx,
-        host,
-        json!({"op": "events-append", "dirId": id, "kind": "pushed", "text": text}),
+    let dir_id = id.to_owned();
+    let verify_key = key.clone();
+    let saved = mutate_records(
+        app,
+        "directory.delete",
+        move |tables| {
+            super::session_routes::check_directory_removal(tables, &dir_id)?;
+            tables
+                .directories
+                .remove(&key)
+                .ok_or("directory not found")?;
+            Ok(())
+        },
+        move |tables| {
+            (tables.directories.get(&verify_key).is_none()
+                && tables.list_by_dir(&V::String(verify_key)).next().is_none())
+            .then_some(())
+        },
     )
     .await;
-    ok(ctx, merge_ok(&result))
-}
-
-async fn dir_uncommitted(ctx: &RequestCtx, host: u16, id: &str) -> Response<Body> {
-    let found = match call(ctx, host, json!({"op": "dir-get", "id": id})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if found.get("dir").is_none_or(Value::is_null) {
-        return not_found(ctx);
-    }
-    let answer = match call(ctx, host, json!({"op": "status-porcelain", "id": id})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if let Some(Value::String(error)) = answer.get("error") {
-        return refusal(ctx, "invalid", error, None);
-    }
-    let out = answer.get("out").and_then(Value::as_str).unwrap_or("");
-    ok(ctx, json!({ "files": parse_porcelain(out) }))
-}
-
-async fn dir_commit(ctx: &RequestCtx, host: u16, id: &str, body: &Value) -> Response<Body> {
-    let found = match call(ctx, host, json!({"op": "dir-get", "id": id})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if found.get("dir").is_none_or(Value::is_null) {
-        return not_found(ctx);
-    }
-    let facts = match call(ctx, host, json!({"op": "commit-facts", "id": id})).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if let Some(Value::String(error)) = facts.get("error") {
-        return refusal(ctx, "invalid", error, None);
-    }
-    let before = member(&facts, "pushState");
-    let dirty_zero = matches!(
-        before.get("dirty"),
-        Some(Value::Number(number)) if number.as_f64() == Some(0.0)
-    );
-    if dirty_zero {
-        return ok(
-            ctx,
-            json!({"ok": true, "committed": false, "pushState": before}),
-        );
-    }
-    let mut message = match body.get("message") {
-        Some(value) if truthy(value) => js_trim(&js_string(value)).to_string(),
-        _ => String::new(),
-    };
-    if message.is_empty() {
-        let answer = match call(ctx, host, json!({"op": "commit-default-message", "id": id})).await
-        {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
-        if let Some(Value::String(error)) = answer.get("error") {
-            return refusal(ctx, "invalid", error, None);
+    if let Err(err) = saved {
+        if matches!(
+            err.as_str(),
+            "directory still has sessions" | "directory still has pending session cleanup"
+        ) {
+            return refusal(ctx, "invalid", &err, None);
         }
-        message = answer
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        return refusal(ctx, "internal", &format!("persist failed: {err}"), None);
     }
-    let valid = match call(
-        ctx,
-        host,
-        json!({"op": "commit-validate", "message": message}),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if let Some(Value::String(error)) = valid.get("error") {
-        return refusal(ctx, "invalid", error, None);
+    if let Some(path) = directory["path"].as_str() {
+        app.git_push_states.invalidate(Path::new(path)).await;
     }
-    let run = match call(
-        ctx,
-        host,
-        json!({"op": "commit-run", "id": id, "message": message}),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(response) => return response,
+    ok(ctx, json!({"ok":true, "removedSessions":members.len()}))
+}
+
+async fn directory_event(app: &App, dir: &Value, kind: &str, detail: String) {
+    let Some(id) = dir["id"].as_str().filter(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+    }) else {
+        return;
     };
-    if let Some(Value::String(error)) = run.get("error") {
-        return refusal(ctx, "invalid", error, None);
+    let event = json!({"ts":super::now_ms(), "type":kind, "sessionId":null, "sessionLabel":null, "detail":detail});
+    let path = app.data_root.join("events");
+    let mut line = event.to_string().into_bytes();
+    line.push(b'\n');
+    let result = async {
+        fs::create_dir_all(&path).await?;
+        let mut options = fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        options
+            .open(path.join(format!("{id}.jsonl")))
+            .await?
+            .write_all(&line)
+            .await
     }
-    let after = member(&run, "pushState");
-    let after_ahead = after.get("ahead").and_then(Value::as_f64);
-    let before_ahead = before.get("ahead").and_then(Value::as_f64);
-    let count = match (after_ahead, before_ahead) {
-        (Some(after), Some(before)) if after > before => after - before,
-        _ => before.get("dirty").and_then(Value::as_f64).unwrap_or(0.0),
-    };
-    let text = format!("提交 {} 个未提交改动", format_f64(count));
-    let _ = call(
-        ctx,
-        host,
-        json!({"op": "events-append", "dirId": id, "kind": "committed", "text": text}),
-    )
     .await;
-    ok(
-        ctx,
-        json!({"ok": true, "committed": true, "pushState": after}),
-    )
-}
-
-// ── UI layout ─────────────────────────────────────────────────────────────
-
-/// The in-memory layout document: loaded lazily through the host store, then
-/// structurally normalized exactly like `ui-layout.js`'s `load()`.
-async fn layout_doc(ctx: &RequestCtx, host: u16) -> Result<Value, Response<Body>> {
-    let answer = call(ctx, host, json!({"op": "layout-load"})).await?;
-    let data = if answer.get("present") == Some(&Value::Bool(true)) {
-        member(&answer, "data")
-    } else {
-        Value::Null
-    };
-    Ok(normalize_layout(&data, None))
-}
-
-async fn layout_known(ctx: &RequestCtx, host: u16) -> Result<UiKnown, Response<Body>> {
-    let answer = call(ctx, host, json!({"op": "layout-known"})).await?;
-    let mut known = UiKnown::default();
-    for id in array_of(&answer, "dirIds") {
-        if let Some(text) = id.as_str() {
-            known.dir_ids.insert(text.to_string());
-        }
+    if let Err(err) = result {
+        eprintln!("[multicc] directory event write failed for {id}: {err}");
     }
-    if let Some(Value::Object(by_dir)) = answer.get("sessionIds") {
-        for (dir_id, ids) in by_dir {
-            let set: std::collections::HashSet<String> = ids
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            known.session_ids.insert(dir_id.clone(), set);
-        }
-    }
-    Ok(known)
 }
 
-async fn layout_get(ctx: &RequestCtx, host: u16) -> Response<Body> {
-    let doc = match layout_doc(ctx, host).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let known = match layout_known(ctx, host).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    ok(
-        ctx,
-        json!({"ok": true, "layout": normalize_layout(&doc, Some(&known))}),
-    )
-}
-
-async fn layout_dir_order(ctx: &RequestCtx, host: u16, body: &Value) -> Response<Body> {
-    let order = body.get("order").cloned().unwrap_or(Value::Null);
-    if !order.is_array() {
-        return express::json(
-            ctx,
-            400,
-            &json!({"error": "order must be an array of directory ids"}),
-            &[],
-        );
-    }
-    let mut doc = match layout_doc(ctx, host).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let known = match layout_known(ctx, host).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    apply_dir_order(&mut doc, &order, &known.dir_ids);
-    stamp_updated_at(&mut doc, &iso_time(super::now_ms()));
-    if let Err(response) = call(ctx, host, json!({"op": "layout-save", "doc": doc})).await {
-        return response;
-    }
-    ok(
-        ctx,
-        json!({"ok": true, "layout": normalize_layout(&doc, Some(&known))}),
-    )
-}
-
-async fn layout_session_order(
+async fn dir_git(
+    app: &App,
     ctx: &RequestCtx,
-    host: u16,
-    dir_id: &str,
+    route: Route,
+    dir: &Value,
     body: &Value,
 ) -> Response<Body> {
-    let order = body.get("order").cloned().unwrap_or(Value::Null);
-    if !order.is_array() {
+    let error = |message: String| refusal(ctx, "invalid", &message, None);
+    let path = Path::new(dir["path"].as_str().unwrap_or_default());
+    let real = match fs::canonicalize(path).await {
+        Ok(real) => real,
+        Err(err) => return error(err.to_string()),
+    };
+    let lock = directory_list::repo_lock(&real).await;
+    let _permit = lock.lock().await;
+    if route == Route::DirUncommitted {
+        return match git_run(path, &["status", "--porcelain"]).await {
+            Ok(out) => ok(ctx, json!({"files":parse_porcelain(&out)})),
+            Err(err) => error(err),
+        };
+    }
+    let branch = match dir["baseBranch"]
+        .as_str()
+        .filter(|branch| !branch.is_empty())
+    {
+        Some(branch) => branch.to_owned(),
+        None => base_branch(path).await,
+    };
+    let mut before = push_state(path, &branch).await;
+    let status = if route == Route::DirCommit {
+        match git_run(path, &["status", "--porcelain"]).await {
+            Ok(status) => {
+                before["dirty"] = json!(status.lines().count());
+                status
+            }
+            Err(err) => return error(err),
+        }
+    } else {
+        String::new()
+    };
+    if route == Route::DirPush {
+        if before["available"] != true {
+            return error("当前目录没有可推送的分支".into());
+        }
+        if before["hasRemote"] != true {
+            return error("未设置 remote".into());
+        }
+        let ahead = before["ahead"].as_u64().unwrap_or_default();
+        let after = if ahead > 0 {
+            let remote = before["remote"].as_str().unwrap_or_default();
+            let remote_branch = before["remoteBranch"].as_str().unwrap_or_default();
+            let result = if before["upstreamConfigured"] == true {
+                git_run(
+                    path,
+                    &[
+                        "push",
+                        "--",
+                        remote,
+                        &format!("refs/heads/{branch}:refs/heads/{remote_branch}"),
+                    ],
+                )
+                .await
+            } else {
+                git_run(path, &["push", "--set-upstream", "--", remote, &branch]).await
+            };
+            if let Err(err) = result {
+                return error(err);
+            }
+            app.git_push_states.invalidate(path).await;
+            push_state(path, &branch).await
+        } else {
+            before.clone()
+        };
+        let detail = if ahead > 0 {
+            format!(
+                "{ahead} 个提交 → {}/{}",
+                js_string(&before["remote"]),
+                js_string(&before["remoteBranch"])
+            )
+        } else {
+            "无待推送提交".into()
+        };
+        directory_event(app, dir, "pushed", detail).await;
+        return ok(
+            ctx,
+            merge_ok(&json!({"pushed":ahead > 0, "before":before, "after":after})),
+        );
+    }
+    let dirty = before["dirty"].as_f64().unwrap_or_default();
+    if dirty == 0.0 {
+        return ok(
+            ctx,
+            json!({"ok":true, "committed":false, "pushState":before}),
+        );
+    }
+    let message = match trimmed_input(body.get("message")) {
+        message if !message.is_empty() => message,
+        _ => publication::quick_commit_message(&status),
+    };
+    if let Err(err) = git_run(path, &["add", "-A"]).await {
+        return error(err);
+    }
+    if let Err(err) = git_run(path, &["commit", "-m", &message]).await {
+        return error(err);
+    }
+    app.git_push_states.invalidate(path).await;
+    let after = push_state(path, &branch).await;
+    let count = match (after["ahead"].as_f64(), before["ahead"].as_f64()) {
+        (Some(after), Some(before)) if after > before => after - before,
+        _ => dirty,
+    };
+    directory_event(
+        app,
+        dir,
+        "committed",
+        format!("提交 {} 个未提交改动", format_f64(count)),
+    )
+    .await;
+    ok(ctx, json!({"ok":true, "committed":true, "pushState":after}))
+}
+
+async fn layout(
+    app: &App,
+    ctx: &RequestCtx,
+    route: Route,
+    raw_id: &str,
+    body: &Value,
+) -> Response<Body> {
+    let order = &body["order"];
+    if route != Route::LayoutGet && !order.is_array() {
+        let kind = if route == Route::LayoutDirOrder {
+            "directory"
+        } else {
+            "session"
+        };
         return express::json(
             ctx,
             400,
-            &json!({"error": "order must be an array of session ids"}),
+            &json!({"error":format!("order must be an array of {kind} ids")}),
             &[],
         );
     }
-    let mut doc = match layout_doc(ctx, host).await {
-        Ok(value) => value,
-        Err(response) => return response,
+    let raw = match load_value(app.data_root.join("ui-layout.json")).await {
+        Ok(value) => value.unwrap_or(Value::Null),
+        Err(err) => {
+            eprintln!("[multicc/ui-layout] unreadable layout file: {err}");
+            Value::Null
+        }
     };
-    let known = match layout_known(ctx, host).await {
-        Ok(value) => value,
-        Err(response) => return response,
+    let mut doc = normalize_layout(&raw, None);
+    let known = match directory_list::read_records(app, |tables| {
+        let mut known = UiKnown::default();
+        for row in tables.directories.values() {
+            if let Some(V::String(id)) = row.get("id") {
+                known.dir_ids.insert(id.to_string_lossy());
+            }
+        }
+        for row in tables.sessions.values() {
+            if let (Some(V::String(dir)), Some(V::String(id))) = (row.get("dirId"), row.get("id")) {
+                known
+                    .session_ids
+                    .entry(dir.to_string_lossy())
+                    .or_default()
+                    .insert(id.to_string_lossy());
+            }
+        }
+        known
+    })
+    .await
+    {
+        Ok(known) => known,
+        Err(err) => return server_error(ctx, err),
     };
-    if !apply_session_order(&mut doc, dir_id, &order, &known) {
-        return express::json(ctx, 404, &json!({"error": "directory not found"}), &[]);
+    match route {
+        Route::LayoutDirOrder => apply_dir_order(&mut doc, order, &known.dir_ids),
+        Route::LayoutSessionOrder => {
+            let dir = match param(ctx, raw_id) {
+                Ok(dir) => dir,
+                Err(response) => return response,
+            };
+            if !apply_session_order(&mut doc, &dir, order, &known) {
+                return express::json(ctx, 404, &json!({"error":"directory not found"}), &[]);
+            }
+        }
+        _ => {}
     }
-    stamp_updated_at(&mut doc, &iso_time(super::now_ms()));
-    if let Err(response) = call(ctx, host, json!({"op": "layout-save", "doc": doc})).await {
-        return response;
+    if route != Route::LayoutGet {
+        stamp_updated_at(&mut doc, &iso_time(super::now_ms()));
+        if let Err(err) = save(&app.data_root, "ui-layout.json", "ui-layout", doc.clone()).await {
+            return server_error(ctx, err);
+        }
     }
     ok(
         ctx,
-        json!({"ok": true, "layout": normalize_layout(&doc, Some(&known))}),
+        json!({"ok":true, "layout":normalize_layout(&doc, Some(&known))}),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cascade_removes_all_checkout_borrowers_before_the_owner() {
+        let members = [
+            json!({"id":"owner"}),
+            json!({"id":"middle","workspaceOwnerSessionId":"owner"}),
+            json!({"id":"leaf","workspaceOwnerSessionId":"middle"}),
+            json!({"id":"sibling","workspaceOwnerSessionId":"owner"}),
+        ];
+        let ids: Vec<_> = member_deletion_order(&members)
+            .unwrap()
+            .into_iter()
+            .map(|member| member["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["leaf", "sibling", "middle", "owner"]);
+    }
+
+    #[test]
+    fn cascade_rejects_circular_checkout_references() {
+        let members = [
+            json!({"id":"independent"}),
+            json!({"id":"a","workspaceOwnerSessionId":"b"}),
+            json!({"id":"b","workspaceOwnerSessionId":"a"}),
+        ];
+        assert!(member_deletion_order(&members).is_none());
+    }
 
     fn allow(method: &str, path: &str) -> Option<&'static str> {
         match claim(&Method::from_bytes(method.as_bytes()).unwrap(), path) {

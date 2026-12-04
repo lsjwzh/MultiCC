@@ -467,12 +467,12 @@
       "id": "legacy-artifact-writer",
       "classification": "migration-required",
       "owner": "multicc-artifact installed copies",
-      "rationale": "New bundled copies receive MULTICC_ARTIFACTS_DIR, while older standalone copies may still fall back to the historical directory.",
+      "rationale": "The Rust artifact command honors MULTICC_ARTIFACTS_DIR and MULTICC_DATA_DIR and keeps the historical home-directory fallback for direct CLI invocations.",
       "migrationStrategy": "Serve the legacy directory read-only during the compatibility window, refresh installed skills, then remove the writer fallback in a later major release.",
       "sources": [
         {
-          "file": "skills/multicc-artifact/bin/artifact",
-          "anchor": ": path.join(os.homedir(), '.multicc', 'artifacts')"
+          "file": "native/gateway/src/artifact_cli.rs",
+          "anchor": "home.join(\".multicc\").join(\"artifacts\")"
         }
       ]
     },

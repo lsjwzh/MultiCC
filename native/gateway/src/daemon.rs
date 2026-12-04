@@ -54,7 +54,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     };
     let dotenv_keys = load_dotenv(&env_file);
     crate::egress_runtime::publish_host_runtime_manifest_default();
-    let restart_exact_port = crate::init_restart_generation(&options.cwd);
+    let restart_exact_port = crate::init_restart_generation(&App::package_root(&options));
     let mut policy = match resolve_network_policy(&current_env()) {
         Ok(policy) => policy,
         Err(message) => {
@@ -96,13 +96,14 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             return 1;
         }
     };
-    let port = match listener.local_addr() {
-        Ok(address) => address.port(),
+    let bound = match listener.local_addr() {
+        Ok(address) => address,
         Err(error) => {
             log(&format!("cannot read bound address: {error}"));
             return 1;
         }
     };
+    let port = bound.port();
     policy.port = port;
     log(&format!(
         "listening on {}:{port}{}",
@@ -135,16 +136,15 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             "a --node front door must not own a second auth runtime"
         );
     } else {
-        match std::env::var("ACCESS_TOKEN") {
-            Ok(secret) if !secret.is_empty() => match app.auth.install_local(secret) {
-                Ok(()) => log("authentication runtime owned locally (--no-node)"),
-                Err(error) => log(&format!(
-                    "cannot install the local authentication runtime: {error}; auth-gated routes answer 503 node_runtime_absent"
-                )),
-            },
-            _ => log(
+        app.host_lifecycle.remember_dotenv_keys(dotenv_keys.clone());
+        match app.auth.initialize_native(&app.data_root, std::env::var("ACCESS_TOKEN").ok()) {
+            Ok(true) => log("authentication runtime owned locally (--no-node)"),
+            Ok(false) => log(
                 "no ACCESS_TOKEN for the local authentication runtime: auth-gated routes answer 503 node_runtime_absent",
             ),
+            Err(error) => log(&format!(
+                "cannot install the local authentication runtime: {error}; auth-gated routes answer 503 node_runtime_absent"
+            )),
         }
     }
     let root = app.data_root.clone();
@@ -157,22 +157,54 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             return 1;
         }
     }
-    let root = app.data_root.clone();
-    match tokio::task::spawn_blocking(move || {
-        multicc_core::workspace_sharing::external::Runtime::open(root.join("external-fleets.json"))
-    })
-    .await
-    {
-        Ok(Ok(runtime)) => {
-            let _ = app.external_workspaces.set(Arc::new(runtime));
-        }
-        _ => {
-            log("cannot initialize external workspaces");
+    if let Err(error) = crate::app::external_workspaces::initialize(&app).await {
+        log(&format!("cannot initialize external workspaces: {}", error.code));
+        return 1;
+    }
+    let orchestration_worker = if !options.node_enabled() {
+        let root = app.data_root.clone();
+        if let Err(error) = crate::router_tools::install(&app, bound) {
+            log(&format!("cannot install native Router tools: {error}"));
             return 1;
         }
-    }
-    if !options.node_enabled() {
-        let root = app.data_root.clone();
+        let (package, home) = (app.package_root.clone(), app.home_dir.clone());
+        match tokio::task::spawn_blocking(move || multicc_core::skills::install_bundled(&package, &home)).await {
+            Ok(Ok(report)) => {
+                for (name, result) in report {
+                    match result {
+                        Ok(true) => log(&format!("installed bundled skill {name}")),
+                        Err(error) => log(&format!("cannot install bundled skill {name}: {error}")),
+                        Ok(false) => (),
+                    }
+                }
+            }
+            Ok(Err(error)) => log(&format!("cannot install bundled skills: {error}")),
+            Err(error) => log(&format!("bundled skill installer stopped: {error}")),
+        }
+        let records_root = root.clone();
+        let records = tokio::task::spawn_blocking(move || {
+            multicc_core::session_records::SessionRecords::open(&records_root)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+        let records = match records {
+            Ok(records) => Arc::new(records),
+            Err(error) => {
+                log(&format!("cannot initialize session records: {error}"));
+                return 1;
+            }
+        };
+        if app.session_records.set(records).is_err() {
+            log("session records are already initialized");
+            return 1;
+        }
+        if let Err(error) = crate::app::directory_list::initialize_directories(&app).await {
+            log(&format!("cannot initialize default directory: {error}"));
+        }
+        if let Err(error) = crate::app::source_workspaces::initialize(&app).await {
+            log(&format!("cannot initialize source workspaces: {}", error.code));
+            return 1;
+        }
         let jobs_root = root.clone();
         match tokio::task::spawn_blocking(move || {
             crate::app::aux_runtime::Runtime::open(&jobs_root)
@@ -187,45 +219,96 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
                 return 1;
             }
         }
-        let vault_file = root.join("secrets.json");
-        match tokio::task::spawn_blocking(move || {
-            multicc_core::vault_metadata::Catalog::load(&vault_file)
-        })
-        .await
-        {
-            Ok(catalog) => {
-                let _ = app.vault_metadata.set(Arc::new(catalog));
-            }
-            Err(_) => log("cannot initialize vault metadata"),
-        }
-        let package = app.package_root.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            crate::ws_chat_native::session_list::ensure_aux(&root, &package)
-        })
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()))
-        {
+        if let Err(error) = crate::ws_chat_native::session_list::ensure_aux(&app).await {
             log(&format!("cannot initialize Aux session: {error}"));
         }
         if let Err(error) = crate::ws_chat_native::adopt_first_tasks(&app).await {
             log(&format!("cannot complete task-first adoption: {error}"));
         }
-        if let Err(error) = crate::ws_chat_native::recover_shell_queue(&app).await {
-            log(&format!("cannot recover native task queue: {error}"));
-            return 1;
+        let recovered_turns = match crate::app::orchestration_routes::initialize(&app).await {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                log(&format!("cannot initialize native orchestration: {error}"));
+                return 1;
+            }
+        };
+        match crate::app::air_routes::native::recover_pending_operations(&app).await {
+            Ok(recovered) => {
+                let deferred = ["workspaceMaintenance", "employeeAssignments", "relocations"]
+                    .iter()
+                    .flat_map(|key| recovered[*key].as_array().into_iter().flatten())
+                    .filter(|operation| operation["ok"] == false)
+                    .count();
+                if deferred > 0 {
+                    log(&format!("Air recovery left {deferred} operations pending"));
+                }
+            }
+            Err(error) => {
+                log(&format!("cannot recover native Air operations: {error}"));
+                return 1;
+            }
         }
-    }
+        match crate::app::orchestration_routes::start(&app, recovered_turns).await {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                log(&format!("cannot start native orchestration: {error}"));
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let remote_dispatch_worker = orchestration_worker.is_some().then(|| {
+        tokio::spawn(crate::app::cross_machine_dispatch::recover_remote(
+            Arc::downgrade(&app),
+        ))
+    });
+    let background_worker = if orchestration_worker.is_some() {
+        match crate::app::orchestration_routes::background_delivery::start(&app) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                log(&format!("cannot start native background delivery: {error}"));
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     let aux_worker = app
         .aux_jobs
         .get()
         .map(|rt| tokio::spawn(rt.clone().run(app.clone())));
-    let cron_worker =
-        (!options.node_enabled()).then(|| tokio::spawn(crate::app::cron_runtime::run(app.clone())));
+    let cron_worker = if options.node_enabled() {
+        None
+    } else {
+        let records = match app.session_records() {
+            Ok(records) => records,
+            Err(error) => {
+                log(&format!("cannot access session records for scheduled work: {error}"));
+                return 1;
+            }
+        };
+        if let Err(error) = crate::app::unattended_runtime::recover(&app, &records).await {
+            log(&format!("cannot recover unattended work: {error}"));
+            return 1;
+        }
+        Some(tokio::spawn(crate::app::cron_runtime::run(app.clone(), records)))
+    };
+    let account_worker =
+        (!options.node_enabled()).then(|| crate::app::account_routes::start_refresh(&app));
+    let orphan_worker = (!options.node_enabled()).then(|| {
+        Arc::new(crate::app::directory_list::OrphanScanner::default())
+            .start(app.clone(), crate::app::task_routes::task_worktree_paths)
+    });
+    let docs_probe_worker = (!app.node_enabled)
+        .then(|| tokio::spawn(crate::app::docs_memory_routes::run_service_probes(app.clone())));
     let channel_worker = if options.node_enabled() {
         None
     } else {
         Some(crate::app::resident_channels::start(&app, port).await)
     };
+    let plugin_catalog_worker = (!options.node_enabled())
+        .then(|| tokio::spawn(crate::app::plugins::catalog::run(app.clone())));
     // One supervisor for the front door's own `multicc-remote` child. The HTTP
     // forwarder, the WS bridge and the annotation relay all share this `Arc`:
     // the process contract has exactly one owner of the child's stdin lifeline,
@@ -263,7 +346,6 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             RestartPolicy::new(backoff_scale()),
             dotenv_keys,
             Arc::clone(&app.auth),
-            Arc::clone(&app.source_workspaces),
             Arc::clone(&app.chat),
         )
     });
@@ -278,6 +360,11 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         }
     };
     let mut parent_lifeline = options.stdin_lifeline.then(watch_stdin);
+    let power_worker = if options.node_enabled() {
+        None
+    } else {
+        app.power.start().await
+    };
     let assist_dir =
         crate::remote_child::assist_dir(&app.data_root, &app.package_root, &app.home_dir);
     let (stop_assist, stopped) = tokio::sync::oneshot::channel();
@@ -317,12 +404,20 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
                     }
                 }
             }
+            _ = app.host_lifecycle.wait(), if !shutting_down && !options.node_enabled() => {
+                shutting_down = true;
+                app.host_lifecycle.begin_shutdown();
+                app.auth.begin_shutdown();
+                log("host lifecycle requested shutdown; no longer accepting connections");
+                exit_code = Some(0);
+            }
             signal = signals.next() => {
                 match signal {
                     GatewaySignal::Hangup => log("SIGHUP ignored"),
                     GatewaySignal::Interrupt | GatewaySignal::Terminate => {
                         if !shutting_down {
                             shutting_down = true;
+                            app.host_lifecycle.begin_shutdown();
                             // `--no-node`: publish the stop in the local
                             // snapshot before we exit, so in-flight requests
                             // still inside the router see SERVER_SHUTTING_DOWN.
@@ -348,6 +443,10 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
                 parent_lifeline = None;
                 if !shutting_down {
                     shutting_down = true;
+                    app.host_lifecycle.begin_shutdown();
+                    if !options.node_enabled() {
+                        app.host_lifecycle.response_grace().await;
+                    }
                     // Same as a stop signal: the local snapshot learns first.
                     app.auth.begin_shutdown();
                     if supervisor.is_some() {
@@ -400,7 +499,20 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     // (docs/remote-screen-process.md §1), so it exits with the front door
     // instead of lingering as an orphan. `--no-node` reaches here too, having no
     // Node to wait for.
+    if let Some((stop, worker)) = power_worker {
+        let _ = stop.send(());
+        let _ = worker.await;
+    }
+    app.host_doctors.shutdown().await;
     if let Some(worker) = aux_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    if let Some(worker) = background_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    if let Some(worker) = remote_dispatch_worker {
         worker.abort();
         let _ = worker.await;
     }
@@ -408,8 +520,36 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         worker.abort();
         let _ = worker.await;
     }
+    if !options.node_enabled() && !app.native_chat.drain().await {
+        log("native chat writers still require exit verification");
+    }
+    if let Some(worker) = orchestration_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    if let Some(worker) = account_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    if let Some(worker) = orphan_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    if let Some(worker) = docs_probe_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    if let Some(worker) = plugin_catalog_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
     if let Some(worker) = channel_worker {
         worker.stop().await;
+    }
+    app.ops_terminal.shutdown().await;
+    if let Err(error) = app.terminals.shutdown().await {
+        log(&format!("terminal shutdown failed: {error}"));
+        exit_code = Some(1);
     }
     let _ = stop_assist.send(());
     effort_worker.abort();
@@ -514,7 +654,6 @@ fn reserve_other_internal_port(previous: u16) -> io::Result<u16> {
 
 struct Node {
     _auth: crate::auth_control::Registration,
-    _source: crate::auth_control::Registration,
     _chat: crate::chat_bridge::Registration,
     child: Child,
     started: Instant,
@@ -537,7 +676,6 @@ struct Supervisor<'a> {
     policy: RestartPolicy,
     dotenv_keys: Vec<String>,
     auth: Arc<crate::auth_control::Bridge>,
-    source: Arc<crate::auth_control::Bridge>,
     chat: Arc<crate::chat_bridge::ChatBridge>,
 }
 
@@ -548,7 +686,6 @@ impl<'a> Supervisor<'a> {
         policy: RestartPolicy,
         dotenv_keys: Vec<String>,
         auth: Arc<crate::auth_control::Bridge>,
-        source: Arc<crate::auth_control::Bridge>,
         chat: Arc<crate::chat_bridge::ChatBridge>,
     ) -> Self {
         // No child exists yet: any value will do until `start` reserves one.
@@ -562,7 +699,6 @@ impl<'a> Supervisor<'a> {
             policy,
             dotenv_keys,
             auth,
-            source,
             chat,
         }
     }
@@ -609,14 +745,6 @@ impl<'a> Supervisor<'a> {
                 return;
             }
         };
-        let source = match self.source.open() {
-            Ok(source) => source,
-            Err(_) => {
-                log("cannot bind workspace source control channel");
-                self.restart_at = Some(Instant::now() + Duration::from_millis(500));
-                return;
-            }
-        };
         let chat = match self.chat.open() {
             Ok(chat) => chat,
             Err(_) => {
@@ -631,7 +759,6 @@ impl<'a> Supervisor<'a> {
             self.internal_port,
             &self.dotenv_keys,
             &auth,
-            &source,
             &chat,
         ) {
             Ok(mut child) => {
@@ -643,7 +770,6 @@ impl<'a> Supervisor<'a> {
                 let lifeline = child.stdin.take();
                 self.node = Some(Node {
                     _auth: auth,
-                    _source: source,
                     _chat: chat,
                     child,
                     started: Instant::now(),
@@ -717,7 +843,6 @@ fn spawn_node(
     internal_port: u16,
     dotenv_keys: &[String],
     auth: &crate::auth_control::Registration,
-    source: &crate::auth_control::Registration,
     chat: &crate::chat_bridge::Registration,
 ) -> io::Result<Child> {
     let Some(node) = options.node.as_deref() else {
@@ -734,8 +859,8 @@ fn spawn_node(
         .env("MULTICC_GATEWAY_CHILD", "1")
         .env("MULTICC_GATEWAY_AUTH_PORT", auth.port.to_string())
         .env("MULTICC_GATEWAY_AUTH_CAPABILITY", &auth.capability)
-        .env("MULTICC_GATEWAY_SOURCE_PORT", source.port.to_string())
-        .env("MULTICC_GATEWAY_SOURCE_CAPABILITY", &source.capability)
+        .env_remove("MULTICC_GATEWAY_SOURCE_PORT")
+        .env_remove("MULTICC_GATEWAY_SOURCE_CAPABILITY")
         .env("MULTICC_GATEWAY_CHAT_PORT", chat.port.to_string())
         .env("MULTICC_GATEWAY_CHAT_CAPABILITY", &chat.capability)
         .env("MULTICC_GATEWAY_INTERNAL_PORT", internal_port.to_string())

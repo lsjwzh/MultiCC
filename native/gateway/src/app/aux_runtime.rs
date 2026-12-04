@@ -25,6 +25,7 @@ pub(crate) struct Runtime {
     wake: Notify,
     events: tokio::sync::broadcast::Sender<Value>,
     changes: watch::Sender<()>,
+    cancellations: watch::Sender<()>,
     // Held throughout the lifetime of every worker, including blocking writes.
     _ownership: std::fs::File,
 }
@@ -36,6 +37,7 @@ impl Runtime {
             wake: Notify::new(),
             events: tokio::sync::broadcast::channel(64).0,
             changes: watch::channel(()).0,
+            cancellations: watch::channel(()).0,
             _ownership: ownership,
         })
     }
@@ -101,6 +103,16 @@ impl Runtime {
         body: &Value,
         interactive: bool,
     ) -> Result<Value, String> {
+        let id = self.enqueue(body, interactive, false).await?;
+        self.wait(&id).await
+    }
+
+    pub(super) async fn enqueue(
+        self: &Arc<Self>,
+        body: &Value,
+        interactive: bool,
+        resume: bool,
+    ) -> Result<String, String> {
         let id = body["id"]
             .as_str()
             .map(str::trim)
@@ -119,7 +131,6 @@ impl Runtime {
             job["systemPrompt"] = system.clone();
         }
         let key = id.clone();
-        let mut changes = self.changes.subscribe();
         let lane = if matches!(
             job["type"].as_str(),
             Some("memory_review" | "memory_distill")
@@ -129,20 +140,32 @@ impl Runtime {
             "pool"
         };
         let task = json!({"id":id,"type":job["type"],"lane":lane,"priority":if interactive{"interactive"}else{"background"},"meta":job["meta"]});
-        let (inserted, depth) = self
-            .with_db(move |db| {
-                let inserted = db.enqueue(&key, &job, interactive)?;
-                Ok((inserted, db.status()?["queueDepth"].clone()))
-            })
-            .await?;
-        if inserted {
-            let _ = self
-                .events
-                .send(json!({"type":"aux_event","status":"queued","task":task,"queueDepth":depth}));
-        }
-        self.wake.notify_one();
+        let runtime = self.clone();
+        self.with_db(move |db| {
+            if resume && db.contains(&key)? {
+                runtime.wake.notify_one();
+                return Ok(());
+            }
+            if db.enqueue(&key, &job, interactive)? {
+                runtime.wake.notify_one();
+                let depth = db
+                    .status()
+                    .map(|status| status["queueDepth"].clone())
+                    .unwrap_or_default();
+                let _ = runtime.events.send(
+                    json!({"type":"aux_event","status":"queued","task":task,"queueDepth":depth}),
+                );
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(id)
+    }
+
+    pub(super) async fn wait(self: &Arc<Self>, id: &str) -> Result<Value, String> {
+        let mut changes = self.changes.subscribe();
         loop {
-            let key = id.clone();
+            let key = id.to_owned();
             if let Some(answer) = self.with_db(move |db| db.result(&key)).await? {
                 return Ok(answer);
             }
@@ -152,9 +175,27 @@ impl Runtime {
                 .map_err(|_| "server is shutting down")?;
         }
     }
+    pub(super) async fn cancel(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let key = id.to_owned();
+        let runtime = self.clone();
+        self.with_db(move |db| {
+            if db.cancel(&key)? {
+                let _ = runtime
+                    .events
+                    .send(json!({"type":"aux_event","status":"cancelled","task":{"id":key}}));
+                runtime.cancellations.send_replace(());
+                runtime.changes.send_replace(());
+                runtime.wake.notify_one();
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub(crate) async fn run(self: Arc<Self>, app: Arc<App>) {
         let mut children = tokio::task::JoinSet::new();
         loop {
+            let mut cancellations = self.cancellations.subscribe();
             match self.with_db(|db| db.claim()).await {
                 Ok(Some((id, job))) => {
                     let root = app.data_root.clone();
@@ -164,9 +205,25 @@ impl Runtime {
                         .events
                         .send(json!({"type":"aux_event","status":"processing","task":task}));
                     let start = std::time::Instant::now();
+                    let runtime = self.clone();
                     children.spawn(async move {
-                        let (meta, result) = aux_transport::execute(root, home, job).await;
-                        (id, meta, result, task, start)
+                        let request = aux_transport::execute(root, home, job);
+                        tokio::pin!(request);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                change = cancellations.changed() => {
+                                    if change.is_err() {
+                                        return None;
+                                    }
+                                    let key = id.clone();
+                                    if matches!(runtime.with_db(move |db| db.result(&key)).await, Ok(Some(_))) {
+                                        return None;
+                                    }
+                                }
+                                (meta, result) = &mut request => return Some((id, meta, result, task, start)),
+                            }
+                        }
                     });
                     continue;
                 }
@@ -177,21 +234,28 @@ impl Runtime {
                 Ok(None) => (),
             }
             tokio::select! {
-                Some(Ok((id,meta,result,task,start)))=children.join_next(),if !children.is_empty()=>{
+                child = children.join_next(), if !children.is_empty() => {
+                    let Some(Ok(Some((id, meta, result, task, start)))) = child else { continue };
                     // If storage is temporarily full, retry the commit, never the upstream call.
-                    loop {
-                        let (id,meta,result)=(id.clone(),meta.clone(),result.clone());
-                        if self.with_db(move|db|db.finish(&id,&meta,&result)).await.is_ok(){break;}
-                        eprintln!("[multicc-gateway] Aux result write failed");
+                    let committed = loop {
+                        let (id, meta, result) = (id.clone(), meta.clone(), result.clone());
+                        match self.with_db(move |db| db.finish(&id, &meta, &result)).await {
+                            Ok(committed) => break committed,
+                            Err(_) => eprintln!("[multicc-gateway] Aux result write failed"),
+                        }
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    }
-                    if self.events.receiver_count()>0 {
+                    };
+                    if committed && self.events.receiver_count() > 0 {
                         let key=id.clone();
                         if let Ok((Some(answer),status))=self.with_db(move|db|Ok((db.result(&key)?,db.status()?))).await{
-                            let cancelled=answer["error"]=="cancelled";
-                            let mut frame=json!({"type":"aux_event","task":{"id":id,"type":task["type"]},"durationMs":start.elapsed().as_millis(),"status":if result.is_ok()||cancelled{"done"}else{"error"}});
-                            if result.is_ok()||cancelled{frame["cancelled"]=cancelled.into();}
-                            match result {Ok(text)=>frame["result"]=text.into(),Err(e) if !cancelled=>frame["error"]=e.into(),_=>()}
+                            let ok = answer["ok"] == true;
+                            let mut frame = json!({"type":"aux_event","task":{"id":id,"type":task["type"]},"durationMs":start.elapsed().as_millis(),"status":if ok {"done"} else {"error"}});
+                            if ok {
+                                frame["cancelled"] = false.into();
+                                frame["result"] = answer["result"].clone();
+                            } else {
+                                frame["error"] = answer["error"].clone();
+                            }
                             let _=self.events.send(frame);let _=self.events.send(json!({"type":"aux_health","health":status["health"]}));
                         }
                     }
@@ -200,6 +264,77 @@ impl Runtime {
                 _=self.wake.notified()=>()
             }
         }
+    }
+}
+
+/// Session authorization and parameter decoding belong to the orchestration router.
+pub(crate) async fn session_runs(
+    app: &App,
+    records: &Arc<multicc_core::session_records::SessionRecords>,
+    ctx: &RequestCtx,
+    session: &str,
+    run_id: Option<&str>,
+) -> Response<Body> {
+    use std::io::{BufRead, BufReader};
+    let Some(runtime) = app.aux_jobs.get() else {
+        return express::error(ctx, 503, "Aux queue unavailable");
+    };
+    let records = records.clone();
+    let root = app.data_root.clone();
+    let session = session.to_owned();
+    let run_id = run_id.map(str::to_owned);
+    let query = |name| query_string(&query_value(&ctx.original_url, name));
+    let message = query("messageId");
+    let task = query("taskId");
+    let limit = multicc_core::session_git::parse_int10(&query("limit"))
+        .unwrap_or(0)
+        .clamp(0, 200) as usize;
+    let result = runtime
+        .with_db(move |db| {
+            if records.session(&session.as_str().into())?.is_none() {
+                return Ok((404, json!({"error":"session not found"})));
+            }
+            let path = root.join("aux_runs").join(format!(
+                "{}.jsonl",
+                multicc_core::chat_history_file::safe_stem(session.encode_utf16())
+            ));
+            let mut rows: Vec<Value> = match std::fs::File::open(path) {
+                Ok(file) => BufReader::new(file)
+                    .lines()
+                    .map_while(Result::ok)
+                    .filter_map(|line| {
+                        serde_json::from_str::<Value>(&line)
+                            .ok()
+                            .filter(Value::is_object)
+                    })
+                    .collect(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => return Err(error.to_string()),
+            };
+            rows.extend(db.session_runs(&session)?);
+            rows.sort_by_key(|row| row["at"].as_i64().unwrap_or_default());
+            if let Some(id) = run_id {
+                return Ok(
+                    match rows.into_iter().rev().find(|row| row["runId"] == id) {
+                        Some(run) => (200, json!({"run":run})),
+                        None => (404, json!({"error":"aux run not found"})),
+                    },
+                );
+            }
+            if !message.is_empty() {
+                rows.retain(|row| row["anchorMessageId"] == message);
+            } else if !task.is_empty() {
+                rows.retain(|row| row["taskId"] == task);
+            }
+            if limit > 0 {
+                rows.drain(..rows.len().saturating_sub(limit));
+            }
+            Ok((200, json!({"runs":rows})))
+        })
+        .await;
+    match result {
+        Ok((code, body)) => express::json(ctx, code, &body, &[]),
+        Err(_) => express::error(ctx, 500, "Aux queue unavailable"),
     }
 }
 
@@ -242,16 +377,7 @@ pub(super) async fn handle(
         Route::AuxCancel => {
             let id = multicc_core::js::js_to_string(&multicc_core::js::from_serde(&body["id"]))
                 .to_string_lossy();
-            let key = id.clone();
-            let r = rt.with_db(move |db| db.cancel(&key)).await;
-            if matches!(r, Ok(true)) {
-                let _ = rt
-                    .events
-                    .send(json!({"type":"aux_event","status":"cancelled","task":{"id":id}}));
-            }
-            rt.changes.send_replace(());
-            rt.wake.notify_one();
-            r.map(|_| (200, json!({"ok":true})))
+            rt.cancel(&id).await.map(|_| (200, json!({"ok":true})))
         }
         Route::AuxStatus | Route::AuxHealth => rt.with_db(|db| db.status()).await.map(|s| {
             (

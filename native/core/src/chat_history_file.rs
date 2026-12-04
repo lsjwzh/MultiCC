@@ -359,6 +359,28 @@ pub fn read_hidden_ids(path: &Path) -> io::Result<std::collections::HashSet<crat
     }
 }
 
+pub fn write_hidden_ids(
+    path: &Path,
+    ids: &std::collections::HashSet<crate::js::JsString>,
+) -> Result<(), crate::state_file::WriteFailure> {
+    let mut ids: Vec<_> = ids.iter().cloned().collect();
+    ids.sort_unstable();
+    let state = visibility_state(ids.into_iter().map(JsValue::String).collect());
+    crate::state_file::write_bytes_atomic_traced(
+        path,
+        json_stringify_or_undefined(&state).as_bytes(),
+        crate::state_file::FILE_MODE,
+        crate::state_file::DIR_MODE,
+    )
+}
+
+pub fn visibility_state(hidden_ids: Vec<JsValue>) -> JsValue {
+    JsValue::object(vec![
+        ("version", JsValue::Number(1.0)),
+        ("hiddenIds", JsValue::Array(hidden_ids)),
+    ])
+}
+
 fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
 }

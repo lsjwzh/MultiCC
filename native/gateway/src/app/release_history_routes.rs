@@ -59,9 +59,11 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::orchestration_routes::{
     answered_but_failed, host_failed, query_json_value, relay_headers,
 };
-use crate::app::session_admin::{guard_facts, guarded_404};
+use crate::app::session_admin::{guard_for_app, guarded_404};
 use crate::app::App;
 use crate::host_port;
+
+mod apk;
 
 /// The host port the Node child serves (`src/routes/release-history-host.js`).
 const HOST_PATH: &str = "/api/__host/release-history";
@@ -193,15 +195,17 @@ fn relay(ctx: &RequestCtx, answer: Value) -> Response<Body> {
 /// handler and before `OPTIONS`. The `:id` is decoded first: Express decoded the
 /// layer's param before running the guard, and a malformed escape is its 400.
 async fn guarded(
+    app: &App,
     ctx: &RequestCtx,
     index: usize,
     parts: &[&str],
     host: u16,
 ) -> Result<(String, Value), Response<Body>> {
     let id = decoded(ctx, parts.get(index).copied().unwrap_or(""))?;
-    let found = match guard_facts(host, &id, ctx.method.as_str()).await {
+    let found = match guard_for_app(app, host, &id, ctx.method.as_str()).await {
         Ok(found) => found,
-        Err(_) => return Err(unavailable(ctx)),
+        Err(_) if app.node_enabled => return Err(unavailable(ctx)),
+        Err(_) => return Err(express::error(ctx, 500, "session record read failed")),
     };
     if found.internal {
         return Err(guarded_404(ctx, false));
@@ -299,7 +303,7 @@ pub async fn handle(
     let mut session_id = None;
     let mut record = Value::Null;
     if let Some(index) = guard_segment {
-        match guarded(ctx, index, &parts, host).await {
+        match guarded(app, ctx, index, &parts, host).await {
             Ok((id, r)) => {
                 session_id = Some(id);
                 record = r;
@@ -357,12 +361,61 @@ pub async fn handle(
         .await;
     }
 
+    if route == Route::MessageDelete && !app.node_enabled {
+        let Some(session) = session_id.as_deref().filter(|_| !record.is_null()) else {
+            return express::json(ctx, 404, &json!({"error":"session not found"}), &[]);
+        };
+        let message = match decoded(ctx, parts.get(4).copied().unwrap_or("")) {
+            Ok(message) => message,
+            Err(response) => return response,
+        };
+        return super::message_page::delete_message(app, ctx, session, &message).await;
+    }
+
+    if route == Route::ContextLevel && !app.node_enabled {
+        let Some(session) = session_id.as_deref().filter(|_| !record.is_null()) else {
+            return express::json(ctx, 404, &json!({"error":"session not found"}), &[]);
+        };
+        use multicc_core::http_gate::QueryValue;
+        let plan = matches!(query_value(&ctx.original_url, "plan"),
+            QueryValue::Text(value) if value == "1" || value == "true");
+        return match crate::ws_chat_native::history::context_level(app, session, record, plan).await
+        {
+            Ok(level) => express::json(ctx, 200, &level, &[]),
+            Err(error) => {
+                eprintln!("[message-page] context level failed: {error}");
+                express::json(ctx, 500, &json!({"error":"context level failed"}), &[])
+            }
+        };
+    }
+
     if route == Route::Root {
         // `GET /` only claims when it redirects.
         let Some(location) = release_history_routes::root_redirect(&ctx.original_url) else {
             return express::error(ctx, 500, "root route claimed without a redirect");
         };
         return express::redirect(ctx, location);
+    }
+
+    if !app.node_enabled && matches!(route, Route::ApkInfo | Route::ApkDownload) {
+        let info = apk::info(app).await;
+        if route == Route::ApkInfo {
+            return express::json(ctx, 200, &info, &[]);
+        }
+        let answer = if info["localExists"] == true {
+            serde_json::json!({"fellThrough":true})
+        } else if info["source"] == "release"
+            || (info["remoteState"] == "unknown" && info["releaseUrl"].is_string())
+        {
+            let location = info["downloadUrl"]
+                .as_str()
+                .or_else(|| info["releaseUrl"].as_str());
+            serde_json::json!({"redirect":{"status":302,"location":location},
+                "headers":[["Cache-Control","no-store, no-cache, must-revalidate"],["Referrer-Policy","no-referrer"]]})
+        } else {
+            serde_json::json!({"status":404,"bare":true,"headers":[["Cache-Control","no-store"]]})
+        };
+        return apk_download(app, ctx, answer, upstream).await;
     }
 
     let Some(op) = route.op() else {

@@ -174,9 +174,8 @@ test('macOS shell: app layout, plist floor and wrapper indirection', () => {
   assert.match(plist, /<string>2\.0\.2<\/string>/);
 
   const entry = bundleScript.macosLauncherScript();
-  assert.match(entry, /exec "\$RESOURCES\/runtime\/bin\/node" "\$RESOURCES\/launcher\/standalone-launcher\.js" --start/,
-    'the .app must always run the BUNDLED runtime');
-  assert.doesNotMatch(entry, /\bnode\b(?!.*RESOURCES)/s, 'never fall back to a host node');
+  assert.match(entry, /exec "\$RESOURCES\/multicc-standalone" __app/);
+  assert.doesNotMatch(entry, /runtime\/bin\/node|standalone-launcher\.js/);
 
   // Every double-click wrapper is a thin shell over the one documented command,
   // so a wrapper can never drift from what `multicc` itself does.
@@ -186,8 +185,7 @@ test('macOS shell: app layout, plist floor and wrapper indirection', () => {
     'wrappers must not call the launcher behind the CLI\'s back');
 
   const cliWrapper = bundleScript.multiccWrapper({ platform: 'darwin' });
-  assert.match(cliWrapper, /exec "\$RESOURCES\/runtime\/bin\/node" "\$RESOURCES\/launcher\/standalone-cli\.js" "\$@"/,
-    'the multicc command must run the BUNDLED runtime and the CLI, not a host node');
+  assert.match(cliWrapper, /Resources\/multicc-standalone" "\$@"/);
   assert.match(cliWrapper, /MultiCC\.app\/Contents\/Resources/,
     'on macOS the command has to reach through the .app');
 
@@ -800,14 +798,9 @@ test('the runtime binary sits where each platform\'s official archive puts it', 
   const launcherSource = fs.readFileSync(LAUNCHER, 'utf8');
   assert.match(launcherSource, /platform === 'win32'\s*\n\s*\? path\.join\(resources, 'runtime', 'node\.exe'\)/,
     'the launcher must resolve the same path the builder writes');
-  assert.match(bundleScript.multiccWrapperWindows(), /%RESOURCES%\\runtime\\node\.exe/,
-    'the Windows multicc.cmd must call the bundled node.exe');
-  assert.match(bundleScript.multiccWrapperWindows(), /launcher\\standalone-cli\.js/,
-    'the Windows multicc.cmd must run the CLI, not only the launcher');
-  assert.doesNotMatch(bundleScript.multiccWrapperWindows(), /Resources\\runtime\\bin\\node\.exe/,
-    'no bin/ level exists on Windows');
-  assert.doesNotMatch(bundleScript.multiccWrapper({ platform: 'linux' }), /node\.exe/,
-    'the POSIX wrapper must not look for a Windows binary');
+  assert.match(bundleScript.multiccWrapperWindows(), /%~dp0Resources\\multicc-standalone\.exe/);
+  assert.doesNotMatch(bundleScript.multiccWrapperWindows(), /node\.exe|standalone-cli\.js/);
+  assert.match(bundleScript.multiccWrapper({ platform: 'linux' }), /Resources\/multicc-standalone/);
 });
 
 test('every Windows script is written with CRLF line endings', () => {
@@ -835,12 +828,8 @@ test('every Windows script is written with CRLF line endings', () => {
     const written = fs.readFileSync(path.join(bundleDir, name), 'utf8');
     assert.ok(!/(^|[^\r])\n/.test(written), `${name} must be CRLF`);
   }
-  // The guard is deliberately a single physical line: multi-line `if (` blocks
-  // are what cmd.exe's offset drift corrupts first.
-  assert.equal(bundleScript.multiccWrapperWindows().split('\n').filter(l => l.trim().startsWith('if not exist')).length, 1,
-    'the runtime guard must be one line');
-  assert.doesNotMatch(bundleScript.multiccWrapperWindows(), /\n\s*(echo|exit \/b)/,
-    'no multi-line construct in the Windows wrapper');
+  assert.match(bundleScript.multiccWrapperWindows(), /exit \/b %errorlevel%/,
+    'the wrapper propagates the native launcher exit code');
 });
 
 test('the Windows bundle is zipped by us, not by a platform-specific tool', async () => {

@@ -8,9 +8,15 @@
 //!   绝不把 capability 发往 Host，绝不跟随重定向）。
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::ops::ControlFlow;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::{SinkExt, StreamExt};
+use multicc_core::agy_remote::FILE_MODE_REMOTE_MCP;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
@@ -20,16 +26,407 @@ use tokio_tungstenite::{
         client::IntoClientRequest,
         http::header::{HeaderValue, AUTHORIZATION},
         protocol::WebSocketConfig,
-        Error as WsError,
+        Error as WsError, Message,
     },
     WebSocketStream,
 };
 
 use crate::cli_relay_bridge::{is_valid_router_tool_name, MAX_WS_PAYLOAD};
 use crate::cli_relay_mcp_tunnel::ClientMcpManager;
+use crate::host_exec::{generate_token, start_host_exec_server, HostExecServerConfig};
+use crate::router_mcp::{loopback_endpoint, CAPABILITY_HEADER, TOOL_PATH};
 use crate::ws_machines::Io;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy)]
+pub(crate) enum RelayCli {
+    Agy,
+    Claude,
+    Codex,
+}
+
+impl RelayCli {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Agy => "反重力",
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+
+    fn endpoint(self) -> &'static str {
+        match self {
+            Self::Agy => "turn",
+            Self::Claude | Self::Codex => "cli-turn",
+        }
+    }
+
+    fn is_terminal(self, event: &Value) -> bool {
+        match self {
+            Self::Agy => event["event"] == "result",
+            Self::Claude => multicc_core::chat_turn_host::is_turn_result(event),
+            Self::Codex => event["method"] == "turn/completed",
+        }
+    }
+}
+
+pub(crate) struct RelayTurn<'a> {
+    pub cli: RelayCli,
+    pub base_url: &'a str,
+    pub token: &'a str,
+    pub cwd: &'a Path,
+    pub prompt: &'a str,
+    pub start: Value,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RelayWriterTurn {
+    turn_id: String,
+    route_attempt_id: String,
+}
+
+impl RelayWriterTurn {
+    pub(crate) fn new(turn_id: &str, route_attempt_id: &str) -> Self {
+        Self {
+            turn_id: turn_id.to_owned(),
+            route_attempt_id: route_attempt_id.to_owned(),
+        }
+    }
+
+    pub(crate) fn read(frame: &Value) -> Option<Self> {
+        let value: Self = serde_json::from_value(frame.get("writerTurn")?.clone()).ok()?;
+        let valid_id = multicc_core::turn_ledger_contract::valid_id;
+        (value.turn_id.starts_with("turn_")
+            && value.route_attempt_id.starts_with("attempt_")
+            && valid_id(&value.turn_id)
+            && valid_id(&value.route_attempt_id))
+        .then_some(value)
+    }
+
+    pub(crate) fn matches_frame(&self, frame: &Value) -> bool {
+        Self::read(frame).as_ref() == Some(self)
+    }
+}
+
+#[derive(Debug)]
+pub enum RelayTurnError {
+    Cancelled,
+    Failed(String),
+    DisconnectedAfterResult,
+}
+
+pub(crate) enum RelayCompletion {
+    Exited(i32),
+    WaitingForUser,
+}
+
+/// Run the same relay stream for the gateway and the standalone CLI wrappers.
+/// The caller supplies the capability bound to this turn. Only its metadata
+/// is serialized in the WebSocket start frame.
+pub(crate) async fn run_relay_turn<F, Fut>(
+    turn: RelayTurn<'_>,
+    router: Option<LocalRouterConfig>,
+    cancel: impl Future<Output = ()>,
+    mut emit: F,
+) -> Result<i32, RelayTurnError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let mut writer_stopped = true;
+    relay_turn(
+        turn,
+        router,
+        None,
+        cancel,
+        |line| {
+            let emitted = emit(line);
+            async move { emitted.await.map(|()| ControlFlow::Continue(())) }
+        },
+        || std::future::ready(Ok(())),
+        &mut writer_stopped,
+    )
+    .await
+    .and_then(|result| match result {
+        RelayCompletion::Exited(code) => Ok(code),
+        RelayCompletion::WaitingForUser => Err(RelayTurnError::Failed(
+            "Unexpected question stop in compatibility relay".into(),
+        )),
+    })
+}
+
+pub(crate) async fn run_bound_relay_turn<F, Fut>(
+    turn: RelayTurn<'_>,
+    router: Option<LocalRouterConfig>,
+    writer_turn: &RelayWriterTurn,
+    cancel: impl Future<Output = ()>,
+    emit: F,
+    starting: impl Future<Output = Result<(), String>>,
+) -> (Result<RelayCompletion, RelayTurnError>, bool)
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<ControlFlow<()>, String>>,
+{
+    let mut writer_stopped = true;
+    let result = relay_turn(
+        turn,
+        router,
+        Some(writer_turn),
+        cancel,
+        emit,
+        || starting,
+        &mut writer_stopped,
+    )
+    .await;
+    (result, writer_stopped)
+}
+
+async fn relay_turn<F, Fut, Starting, StartFuture>(
+    turn: RelayTurn<'_>,
+    router: Option<LocalRouterConfig>,
+    writer_turn: Option<&RelayWriterTurn>,
+    cancel: impl Future<Output = ()>,
+    mut emit: F,
+    starting: Starting,
+    writer_stopped: &mut bool,
+) -> Result<RelayCompletion, RelayTurnError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<ControlFlow<()>, String>>,
+    Starting: FnOnce() -> StartFuture,
+    StartFuture: Future<Output = Result<(), String>>,
+{
+    use RelayTurnError::{Cancelled, DisconnectedAfterResult, Failed};
+    let require_exit_proof = writer_turn.is_some();
+
+    if router.as_ref().is_some_and(|context| !context.is_valid()) {
+        return Err(Failed("借道回合 Router MCP 上下文无效".into()));
+    }
+    let label = turn.cli.label();
+    let url = build_ws_relay_url(turn.base_url, turn.cli.endpoint()).map_err(Failed)?;
+    let cwd = turn.cwd.to_path_buf();
+    let prompt = turn.prompt.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || {
+        (
+            crate::cli_relay_attachments::collect_prompt_image_attachments(&prompt, &cwd),
+            crate::cli_relay_skills::collect_client_skills(&cwd),
+            crate::cli_relay_mcp_tunnel::discover_client_mcp_servers(&cwd),
+        )
+    });
+    tokio::pin!(cancel);
+    let (attachments, skills, specs) = tokio::select! {
+        _ = &mut cancel => return Err(Cancelled),
+        result = prepared => result.map_err(|err| Failed(format!("读取借道工作区配置失败：{err}")))?,
+    };
+    let ws = tokio::select! {
+        _ = &mut cancel => return Err(Cancelled),
+        result = dial_relay_ws(&url, turn.token, label) => result.map_err(Failed)?,
+    };
+    let local_token = generate_token().map_err(Failed)?;
+    let local_root = turn.cwd.to_string_lossy().into_owned();
+    let mcp =
+        (!specs.is_empty()).then(|| Arc::new(ClientMcpManager::new(specs, turn.cwd.to_path_buf())));
+    let mut start = turn.start;
+    let fields = start
+        .as_object_mut()
+        .ok_or_else(|| Failed("借道启动帧格式无效".into()))?;
+    fields.insert("type".into(), json!("start"));
+    fields.insert("prompt".into(), json!(turn.prompt));
+    fields.insert("localRoot".into(), json!(local_root));
+    fields.insert("localOs".into(), json!(std::env::consts::OS));
+    if !attachments.is_empty() {
+        fields.insert("attachments".into(), json!(attachments));
+    }
+    if !skills.is_empty() {
+        fields.insert("skills".into(), json!(skills));
+    }
+    if let Some(manager) = &mcp {
+        fields.insert("mcpServers".into(), json!(manager.server_names()));
+    }
+    if let Some(context) = &router {
+        fields.insert("routerContext".into(), context.to_start_frame_json());
+    }
+    if let Some(writer_turn) = writer_turn {
+        fields.insert("writerTurn".into(), json!(writer_turn));
+    }
+
+    let (local_addr, server) = start_host_exec_server(HostExecServerConfig {
+        local_root: turn.cwd.to_path_buf(),
+        remote_root: local_root,
+        file_mode: FILE_MODE_REMOTE_MCP.to_string(),
+        token: local_token.clone(),
+        before_exec: None,
+        after_exec: None,
+    })
+    .await
+    .map_err(Failed)?;
+    if let Err(error) = starting().await {
+        server.abort();
+        return Err(Failed(error));
+    }
+    tokio::select! {
+        biased;
+        _ = &mut cancel => {
+            server.abort();
+            return Err(Cancelled);
+        }
+        _ = std::future::ready(()) => {}
+    }
+    *writer_stopped = false;
+    let dispatcher = ClientRpcDispatcher::with_mcp(local_addr.port(), local_token, router, mcp);
+    let (mut sink, mut stream) = ws.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    tx.send(start.to_string()).expect("new relay writer queue");
+    let mut writer = tokio::spawn(async move {
+        while let Some(text) = rx.recv().await {
+            if sink.send(Message::Text(text.into())).await.is_err() {
+                return;
+            }
+        }
+        let _ = sink.send(Message::Close(None)).await;
+    });
+
+    let mut terminal_seen = false;
+    let mut stop_reason = None;
+    let mut waiting_for_user = false;
+    let exit_timeout = tokio::time::sleep(Duration::from_secs(600));
+    tokio::pin!(exit_timeout);
+    let disconnected = |terminal_seen| {
+        if terminal_seen {
+            DisconnectedAfterResult
+        } else {
+            Failed(format!("与远端 {label} CLI 借道服务的连接意外中断"))
+        }
+    };
+    let result = loop {
+        let msg = tokio::select! {
+            biased;
+            _ = &mut cancel, if stop_reason.is_none() && !waiting_for_user => {
+                if !require_exit_proof {
+                    break Err(Cancelled);
+                }
+                let _ = tx.send(json!({"type":"cancel"}).to_string());
+                stop_reason = Some(Cancelled);
+                exit_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(20));
+                continue;
+            }
+            _ = &mut exit_timeout, if require_exit_proof => {
+                break Err(Failed(format!("远端 {label} CLI 未确认退出")));
+            }
+            msg = stream.next() => msg,
+            _ = &mut writer => break Err(disconnected(terminal_seen)),
+        };
+        let Some(Ok(msg)) = msg else {
+            break Err(stop_reason.unwrap_or_else(|| disconnected(terminal_seen)));
+        };
+        let text = match msg {
+            Message::Text(text) => text,
+            Message::Close(_) => {
+                break Err(stop_reason.unwrap_or_else(|| disconnected(terminal_seen)))
+            }
+            _ => continue,
+        };
+        let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if !waiting_for_user && dispatcher.handle_frame(&frame, &tx).await {
+            continue;
+        }
+        match frame["type"].as_str() {
+            Some("agy_event") if matches!(turn.cli, RelayCli::Agy) => (),
+            Some("cli_event") if !matches!(turn.cli, RelayCli::Agy) => (),
+            Some("exit") => {
+                if let Some(writer_turn) = writer_turn {
+                    if (waiting_for_user || frame.get("writerTurn").is_some())
+                        && !writer_turn.matches_frame(&frame)
+                    {
+                        continue;
+                    }
+                }
+                let code = frame["code"]
+                    .as_i64()
+                    .and_then(|code| i32::try_from(code).ok());
+                *writer_stopped =
+                    code.is_some() && (!require_exit_proof || frame["writerStopped"] == true);
+                if waiting_for_user {
+                    break if *writer_stopped {
+                        Ok(RelayCompletion::WaitingForUser)
+                    } else {
+                        Err(Failed(format!("远端 {label} CLI 未确认退出")))
+                    };
+                }
+                if let Some(reason) = stop_reason {
+                    break Err(reason);
+                }
+                break match code {
+                    Some(0) if !terminal_seen => {
+                        Err(Failed(format!("远端 {label} CLI 未返回回合结果")))
+                    }
+                    Some(code) => Ok(RelayCompletion::Exited(code)),
+                    None => Err(Failed(format!("远端 {label} CLI 退出帧无效"))),
+                };
+            }
+            _ => continue,
+        }
+        if let Some(line) = frame["line"]
+            .as_str()
+            .filter(|_| stop_reason.is_none() && !waiting_for_user)
+        {
+            let is_terminal =
+                serde_json::from_str::<Value>(line).is_ok_and(|event| turn.cli.is_terminal(&event));
+            if require_exit_proof {
+                let wait = if is_terminal || terminal_seen {
+                    20
+                } else {
+                    600
+                };
+                exit_timeout
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + Duration::from_secs(wait));
+            }
+            terminal_seen |= is_terminal;
+            match emit(line.to_owned()).await {
+                Ok(ControlFlow::Continue(())) => (),
+                Ok(ControlFlow::Break(())) => {
+                    let Some(writer_turn) = writer_turn else {
+                        break Err(Failed("借道等待缺少已绑定的回合身份".into()));
+                    };
+                    waiting_for_user = true;
+                    let _ = tx.send(
+                        json!({"type":"stop","reason":"user_input_required","writerTurn":writer_turn})
+                            .to_string(),
+                    );
+                    dispatcher.abort_all().await;
+                }
+                Err(error) => {
+                    if !require_exit_proof {
+                        break Err(Failed(error));
+                    }
+                    let _ = tx.send(json!({"type":"cancel"}).to_string());
+                    stop_reason = Some(Failed(error));
+                }
+            }
+            if waiting_for_user || stop_reason.is_some() {
+                exit_timeout
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + Duration::from_secs(20));
+            }
+        }
+    };
+
+    server.abort();
+    // Pending RPC tasks may hold sender clones. Closing an active relay must
+    // drop its WebSocket even if one of those tasks is still blocked.
+    drop(stream);
+    if !writer.is_finished() {
+        writer.abort();
+        let _ = writer.await;
+    }
+    dispatcher.abort_all().await;
+    result
+}
 
 pub fn is_auth_rejected_http(status: u16, location: Option<&str>) -> bool {
     if status == 401 || status == 403 {
@@ -41,16 +438,7 @@ pub fn is_auth_rejected_http(status: u16, location: Option<&str>) -> bool {
 
 /// 严格校验 URL 仅指向本机环回 `http://(127.0.0.1|localhost|[::1])`。
 pub fn is_loopback_http_url(raw: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw) else {
-        return false;
-    };
-    if parsed.scheme() != "http" {
-        return false;
-    }
-    matches!(
-        parsed.host_str().unwrap_or(""),
-        "127.0.0.1" | "localhost" | "::1" | "[::1]"
-    )
+    loopback_endpoint(raw).is_some()
 }
 
 /// Client 本地 MultiCC 编排层配置（从本机子进程环境读取，`capability` 永不离开 Client）。
@@ -65,6 +453,21 @@ pub struct LocalRouterConfig {
 }
 
 impl LocalRouterConfig {
+    pub fn process_env(&self) -> [(&'static str, &str); 6] {
+        [
+            ("MULTICC_SESSION_ID", &self.session_id),
+            ("MULTICC_BASE_URL", &self.base_url),
+            ("MULTICC_TURN_ID", &self.turn_id),
+            ("MULTICC_ORIGIN_DISPATCH_ID", &self.origin_dispatch_id),
+            ("MULTICC_ROUTER_CAPABILITY", &self.capability),
+            ("MULTICC_IMAGE_BRIDGE", &self.image_bridge),
+        ]
+    }
+
+    pub fn is_valid(&self) -> bool {
+        is_loopback_http_url(&self.base_url) && !self.capability.trim().is_empty()
+    }
+
     pub fn from_env() -> Option<Self> {
         let base_url = std::env::var("MULTICC_BASE_URL")
             .ok()
@@ -406,7 +809,9 @@ impl ClientRpcDispatcher {
             .to_string();
         let body = val.get("body").cloned().unwrap_or_else(|| json!({}));
 
-        let Some(cfg) = self.router_cfg.clone() else {
+        let Some((cfg, endpoint)) = self.router_cfg.as_ref().and_then(|config| {
+            loopback_endpoint(&config.base_url).map(|endpoint| (config, endpoint))
+        }) else {
             let _ = tx_reply.send(
                 json!({
                     "type": "router_tool_res",
@@ -436,14 +841,15 @@ impl ClientRpcDispatcher {
         let http_c = self.http_router.clone();
         let inflight = self.inflight_router.clone();
         let req_id_key = req_id.clone();
+        let capability = cfg.capability.clone();
 
         let task = tokio::spawn(async move {
-            let url = format!("{}/api/internal/router-tools/{tool}", cfg.base_url);
+            let url = format!("http://{endpoint}{TOOL_PATH}{tool}");
             let payload_bytes = serde_json::to_vec(&body).unwrap_or_default();
             let resp = http_c
                 .post(&url)
                 .header("content-type", "application/json")
-                .header("x-multicc-router-capability", &cfg.capability)
+                .header(CAPABILITY_HEADER, capability)
                 .body(payload_bytes)
                 .send()
                 .await;

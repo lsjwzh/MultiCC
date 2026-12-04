@@ -9,12 +9,14 @@
 //! showing the previous account after a switch.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use axum::body::Body;
 use axum::http::{Method, Response};
 use serde_json::{json, Value};
 
 use crate::app::express::{self, RequestCtx};
+use crate::app::App;
 use multicc_core::agy_accounts as store;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,6 +37,7 @@ pub enum Route {
     SshSharePost,
     SshShareDelete,
     UpdateRemotePatch,
+    ReleasePost,
     Delete,
     MutagenStatusGet,
     MutagenInstallPost,
@@ -129,6 +132,11 @@ static LAYERS: &[Layer] = &[
         segs: &["agy", "accounts", ":id"],
         method: "PATCH",
         kind: Route::UpdateRemotePatch,
+    },
+    Layer {
+        segs: &["agy", "accounts", ":id", "release"],
+        method: "POST",
+        kind: Route::ReleasePost,
     },
     Layer {
         segs: &["agy", "accounts", ":id"],
@@ -281,7 +289,162 @@ async fn invalidate_spawn_caches() {
     super::agy_quota::invalidate().await;
 }
 
-pub async fn handle(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Response<Body> {
+/// The standalone Provider and AGY routes and relay authorization share this
+/// transaction, including the existing seal key and cross-process file lock.
+/// Callers can hold `App::providers_write` while invoking it.
+pub(crate) async fn relay_share_operation(
+    app: &App,
+    op: &str,
+    input: Value,
+) -> Result<Value, String> {
+    static OPERATIONS: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
+    let turn = Arc::clone(OPERATIONS.get_or_init(Default::default))
+        .lock_owned()
+        .await;
+    let file = app.data_root.join("provider-relay-shares.json");
+    let operation = op.to_owned();
+    tokio::task::spawn_blocking(move || {
+        // The worker holds its turn until it finishes even if the caller drops
+        // the future while the store is committing.
+        let _turn = turn;
+        let mut shares = multicc_core::relay_shares::Store::open(file, None)?;
+        let result = shares.run(
+            &operation,
+            &multicc_core::js::from_serde(&input),
+            super::now_ms() as f64,
+        )?;
+        Ok(multicc_core::js::to_serde(&result))
+    })
+    .await
+    .map_err(|_| "relay operation interrupted".to_owned())?
+}
+
+type RelayShareError = (u16, String);
+
+const RELAY_CREATE_FAILED: &str = "生成反重力借道分享码失败";
+const RELAY_UNAVAILABLE: &str = "借道分享服务暂不可用";
+const RELAY_TOKEN_ERROR: &str = "共享凭据必须为 8–128 位无空格 ASCII 字符";
+
+fn relay_create_error(error: &str) -> RelayShareError {
+    let (code, detail) = error.split_once(':').unwrap_or((error, ""));
+    let message = match code {
+        "RELAY_TOKEN_INVALID" => RELAY_TOKEN_ERROR.to_owned(),
+        code if code.starts_with("RELAY_") => {
+            multicc_core::public_safety::public_error(Some(detail.trim()), RELAY_CREATE_FAILED)
+        }
+        _ => multicc_core::public_safety::public_error(Some(error), RELAY_CREATE_FAILED),
+    };
+    (400, message)
+}
+
+async fn create_relay_share(app: &App, host: u16, input: Value) -> Result<Value, RelayShareError> {
+    if !app.node_enabled {
+        return relay_share_operation(app, "create", input)
+            .await
+            .map_err(|error| relay_create_error(&error));
+    }
+    let mut payload = input;
+    let fields = payload
+        .as_object_mut()
+        .expect("relay create input is an object");
+    let id = fields
+        .shift_remove("providerId")
+        .expect("relay create input has a provider id");
+    fields.insert("id".into(), id);
+    fields.insert("op".into(), json!("relayShareCreate"));
+    let answer = crate::host_port::call(host, "/api/__host/providers", &payload)
+        .await
+        .map_err(|_| (503, RELAY_UNAVAILABLE.to_owned()))?;
+    if answer["ok"] == true {
+        Ok(answer)
+    } else {
+        let message = answer
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or(RELAY_CREATE_FAILED);
+        Err((400, message.to_owned()))
+    }
+}
+
+fn release_failure(ctx: &RequestCtx, error: &str) -> Response<Body> {
+    let (status, code, message) = if error.starts_with("SESSION_COMMIT_UNCERTAIN") {
+        (
+            500,
+            "session_commit_uncertain",
+            "Could not confirm the session commit",
+        )
+    } else if error.starts_with("SESSION_REVISION_CONFLICT")
+        || error.starts_with("STATE_WRITE_CONFLICT")
+        || error == "session is still active"
+    {
+        (
+            409,
+            "session_revision_conflict",
+            "Account references changed or are busy",
+        )
+    } else {
+        (
+            500,
+            "session_release_failed",
+            "Could not release account references",
+        )
+    };
+    express::json(ctx, status, &json!({"error":message,"code":code}), &[])
+}
+
+/// Revoke shares after deletion. The native branch releases session bindings
+/// before deletion, while the compatibility host retains its cleanup order.
+async fn clean_deleted_account(app: &App, ctx: &RequestCtx, host: u16, id: &str) {
+    if !app.node_enabled {
+        let _ = relay_share_operation(
+            app,
+            "revokeProvider",
+            json!({"appType":"agy","providerId":id}),
+        )
+        .await;
+        return;
+    }
+    if host == 0 {
+        return;
+    }
+    let _ = super::session_routes::call(
+        ctx,
+        host,
+        json!({"op":"agy-release-account","method":"POST","id":id,"body":{}}),
+    )
+    .await;
+    if let Ok(answer) = crate::host_port::call(
+        host,
+        "/api/__host/providers",
+        &json!({"op":"relaySharesList","appType":"agy","providerId":id}),
+    )
+    .await
+    {
+        for share in answer["shares"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|share| share["status"] == "active")
+        {
+            if let Some(share_id) = share["id"].as_str() {
+                let _ = crate::host_port::call(
+                    host,
+                    "/api/__host/providers",
+                    &json!({"op":"relayShareRevoke","id":share_id}),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+pub async fn handle(
+    app: &App,
+    ctx: &RequestCtx,
+    route: Route,
+    body: &Value,
+    host: u16,
+) -> Response<Body> {
     let Some(home) = home_dir() else {
         return express::json(
             ctx,
@@ -401,6 +564,7 @@ pub async fn handle(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> 
             express::json(ctx, 200, &result, &[("Cache-Control", "no-store")])
         }
         Route::RelaySharePost => {
+            let _account = app.account_write.lock().await;
             let Some(id) = account_id(ctx) else {
                 return failure(400, "invalid account id".to_owned());
             };
@@ -418,61 +582,39 @@ pub async fn handle(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> 
                 return failure(400, "publicBaseUrl 必须是合法的 http(s) 地址".to_owned());
             };
             let relay_name = format!("{acct_label} · 反重力共享");
-            let mut payload = serde_json::Map::new();
-            payload.insert("op".into(), json!("relayShareCreate"));
-            payload.insert("appType".into(), json!("agy"));
-            payload.insert("id".into(), json!(id));
-            payload.insert("providerName".into(), json!(acct_label));
-            payload.insert("publicBaseUrl".into(), json!(urls.base));
-            payload.insert("relayBaseUrl".into(), json!(urls.relay_base_url));
-            // 反重力没有 HTTP 反代，分享方式固定为远程 CLI，随分享码一起下发。
-            payload.insert("mode".into(), json!("cli"));
-            if let Some(token) = body.get("token") {
-                payload.insert("token".into(), token.clone());
+            let mut input = json!({"appType":"agy","providerId":id,"providerName":acct_label,
+                "publicBaseUrl":urls.base,"relayBaseUrl":urls.relay_base_url,"mode":"cli"});
+            for key in ["token", "label"] {
+                if let Some(value) = body.get(key) {
+                    input[key] = value.clone();
+                }
             }
-            if let Some(label_val) = body.get("label") {
-                payload.insert("label".into(), label_val.clone());
+            match create_relay_share(app, host, input).await {
+                Ok(data) => {
+                    let share = &data["share"];
+                    let (Some(share_id), Some(credential)) =
+                        (share["id"].as_str(), data["credential"].as_str())
+                    else {
+                        return failure(500, RELAY_CREATE_FAILED.to_owned());
+                    };
+                    let code = multicc_core::provider_registry::encode_relay_share_code(
+                        &relay_name,
+                        "agy",
+                        &urls.relay_base_url,
+                        &[],
+                        share_id,
+                        credential,
+                        "cli",
+                    );
+                    express::json(
+                        ctx,
+                        200,
+                        &json!({"ok":true,"code":code,"baseUrl":urls.relay_base_url,"share":share}),
+                        &[("Cache-Control", "no-store")],
+                    )
+                }
+                Err((status, message)) => failure(status, message),
             }
-            let Ok(answer) =
-                crate::host_port::call(host, "/api/__host/providers", &Value::Object(payload))
-                    .await
-            else {
-                return failure(503, "借道分享服务暂不可用".to_owned());
-            };
-            if answer.get("ok") == Some(&Value::Bool(true)) {
-                let share = answer.get("share").cloned().unwrap_or(Value::Null);
-                let credential = answer
-                    .get("credential")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let share_id = share.get("id").and_then(Value::as_str).unwrap_or_default();
-                let code = multicc_core::provider_registry::encode_relay_share_code(
-                    &relay_name,
-                    "agy",
-                    &urls.relay_base_url,
-                    &[],
-                    share_id,
-                    credential,
-                    "cli",
-                );
-                return express::json(
-                    ctx,
-                    200,
-                    &json!({
-                        "ok": true,
-                        "code": code,
-                        "baseUrl": urls.relay_base_url,
-                        "share": share,
-                    }),
-                    &[("Cache-Control", "no-store")],
-                );
-            }
-            let err_msg = answer
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("生成反重力借道分享码失败")
-                .to_owned();
-            failure(400, err_msg)
         }
         Route::RelayImportCodeGet => {
             let Some(id) = account_id(ctx) else {
@@ -679,49 +821,73 @@ pub async fn handle(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> 
             }
             Err(error) => failure(500, error),
         },
+        Route::ReleasePost => {
+            let Some(id) = account_id(ctx)
+                .and_then(|raw| super::download::decode_uri_component(&raw))
+                .map(|id| multicc_core::js::serde::js_trim(&id).to_owned())
+                .filter(|id| !id.is_empty())
+            else {
+                return failure(400, "invalid account id".to_owned());
+            };
+            let _account = app.account_write.lock().await;
+            if app.node_enabled {
+                return match super::session_routes::call(
+                    ctx,
+                    host,
+                    json!({"op":"agy-release-account","method":"POST","id":id,"body":body}),
+                )
+                .await
+                {
+                    Ok(reply) => super::session_routes::relay(ctx, reply),
+                    Err(response) => response,
+                };
+            }
+            match super::session_routes::release_agy_account_references(app, &id).await {
+                Ok(released) => express::json(
+                    ctx,
+                    200,
+                    &json!({"ok":true,"releasedSessions":released}),
+                    &[],
+                ),
+                Err(error) => release_failure(ctx, &error),
+            }
+        }
         Route::Delete => {
+            let _account = app.account_write.lock().await;
             let Some(id) = account_id(ctx) else {
                 return failure(400, "invalid account id".to_owned());
             };
-            // 删账号前先收回它借出去的 SSH 密钥，别把 authorized_keys 留成后门。
-            let _ = multicc_core::ssh_share::revoke_account_shares(&home, &id);
-            match store::delete_account(&home, &id) {
-                Ok(()) => {
+            if !multicc_core::account_subscription::valid_account(&id) {
+                return failure(400, "invalid account id".to_owned());
+            }
+            if !app.node_enabled {
+                let home = home.clone();
+                let account = id.clone();
+                let exists = tokio::task::spawn_blocking(move || {
+                    store::meta_file(&home, &account).is_some_and(|path| path.is_file())
+                        || store::account_home(&home, &account).is_some_and(|path| path.is_dir())
+                })
+                .await;
+                match exists {
+                    Ok(true) => {}
+                    Ok(false) => return failure(400, "unknown account".to_owned()),
+                    Err(_) => return failure(500, "无法读取反重力账号".to_owned()),
+                }
+                if let Err(error) = super::session_routes::release_agy_account(app, &id).await {
+                    return release_failure(ctx, &error);
+                }
+            }
+            let delete_home = home.clone();
+            let delete_id = id.clone();
+            let deleted = tokio::task::spawn_blocking(move || {
+                let _ = multicc_core::ssh_share::revoke_account_shares(&delete_home, &delete_id);
+                store::delete_account(&delete_home, &delete_id)
+            })
+            .await;
+            match deleted {
+                Ok(Ok(())) => {
                     invalidate_spawn_caches().await;
-                    if host != 0 {
-                        // Best-effort: release persisted session picks bound to this account so
-                        // their next turn falls back cleanly instead of failing closed.
-                        let payload = json!({
-                            "op": "agy-release-account",
-                            "method": "POST",
-                            "id": id,
-                            "body": {},
-                        });
-                        let _ = super::session_routes::call(ctx, host, payload).await;
-                        // Best-effort: revoke any active relay shares pointing to this account.
-                        if let Ok(listed) = crate::host_port::call(
-                            host,
-                            "/api/__host/providers",
-                            &json!({ "op": "relaySharesList", "appType": "agy", "providerId": id }),
-                        )
-                        .await
-                        {
-                            if let Some(shares) = listed.get("shares").and_then(Value::as_array) {
-                                for s in shares {
-                                    if s.get("status").and_then(Value::as_str) == Some("active") {
-                                        if let Some(sid) = s.get("id").and_then(Value::as_str) {
-                                            let _ = crate::host_port::call(
-                                                host,
-                                                "/api/__host/providers",
-                                                &json!({ "op": "relayShareRevoke", "id": sid }),
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    clean_deleted_account(app, ctx, host, &id).await;
                     express::json(
                         ctx,
                         200,
@@ -729,7 +895,8 @@ pub async fn handle(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> 
                         &[("Cache-Control", "no-store")],
                     )
                 }
-                Err(error) => failure(400, error),
+                Ok(Err(error)) => failure(400, error),
+                Err(_) => failure(500, "删除反重力账号失败".to_owned()),
             }
         }
         Route::Options => {
@@ -777,6 +944,14 @@ mod tests {
         assert_eq!(
             claim(&Method::POST, "/api/agy/accounts/0123456789abcdef/activate"),
             Some(Route::ActivatePost)
+        );
+        assert_eq!(
+            claim(&Method::POST, "/api/agy/accounts/0123456789abcdef/release"),
+            Some(Route::ReleasePost)
+        );
+        assert_eq!(
+            options_share("/api/agy/accounts/0123456789abcdef/release").as_deref(),
+            Some("POST")
         );
         // 终端登录入口已移除：路由不再被认领。
         assert_eq!(

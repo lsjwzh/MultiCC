@@ -137,9 +137,12 @@ function Confirm-Checksum([string]$Archive, [string]$Checksum) {
 }
 
 function Test-StandaloneInstall([string]$Root) {
-    return (Test-Path -LiteralPath (Join-Path $Root 'multicc.cmd') -PathType Leaf) -and
-        (Test-Path -LiteralPath (Join-Path $Root 'Resources\bundle-manifest.json') -PathType Leaf) -and
-        (Test-Path -LiteralPath (Join-Path $Root 'Resources\runtime\node.exe') -PathType Leaf)
+    $native = (Test-Path -LiteralPath (Join-Path $Root 'Resources\multicc-standalone.exe') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $Root 'Resources\app-server\native\prebuilt\win32-x64\multicc-gateway.exe') -PathType Leaf)
+    $legacy = Test-Path -LiteralPath (Join-Path $Root 'Resources\runtime\node.exe') -PathType Leaf
+    return ($native -or $legacy) -and
+        (Test-Path -LiteralPath (Join-Path $Root 'multicc.cmd') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $Root 'Resources\bundle-manifest.json') -PathType Leaf)
 }
 
 # An installation from before the standalone package. Windows never had a
@@ -229,15 +232,14 @@ function Format-ByteSize([int64]$Bytes) {
 }
 
 function Assert-Bundle([string]$Root) {
-    foreach ($relative in @(
-        'multicc.cmd',
-        'Resources\bundle-manifest.json',
-        'Resources\runtime\node.exe',
-        'Resources\launcher\standalone-cli.js',
-        'Resources\app-server\server.js'
-    )) {
-        if (-not (Test-Path -LiteralPath (Join-Path $Root $relative) -PathType Leaf)) {
-            throw "Standalone package is incomplete: missing $relative"
+    if (-not (Test-StandaloneInstall $Root)) {
+        throw 'Standalone package is incomplete: missing launcher, manifest or target executables.'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $Root 'Resources\multicc-standalone.exe') -PathType Leaf)) {
+        foreach ($relative in @('Resources\launcher\standalone-cli.js', 'Resources\app-server\server.js')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $Root $relative) -PathType Leaf)) {
+                throw "Legacy standalone package is incomplete: missing $relative"
+            }
         }
     }
     $manifest = Get-Content -LiteralPath (Join-Path $Root 'Resources\bundle-manifest.json') -Raw | ConvertFrom-Json
@@ -615,12 +617,12 @@ try {
     }
     # Plugins someone installed by hand live in the package's plugins/ next to
     # the built-in ones: the new package's own CLI copies them across before the
-    # old tree goes (standalone-cli.js carryUserPlugins). If that fails, the
+    # old tree goes. If that fails, the
     # previous installation stays on disk instead of taking the plugins with it.
     $carryFrom = if (-not [string]::IsNullOrWhiteSpace($oldDir)) { $oldDir } else { $legacyDir }
     $pluginsCopied = $true
     if (-not [string]::IsNullOrWhiteSpace($carryFrom) -and (Test-Path -LiteralPath $carryFrom)) {
-        & (Join-Path $InstallDir 'Resources\runtime\node.exe') (Join-Path $InstallDir 'Resources\launcher\standalone-cli.js') __carry-plugins --from $carryFrom
+        & (Join-Path $InstallDir 'multicc.cmd') __carry-plugins --from $carryFrom
         if ($LASTEXITCODE -ne 0) {
             $pluginsCopied = $false
             Write-Warn "Some plugins could not be copied from the previous installation; it is kept at $carryFrom."
@@ -750,6 +752,15 @@ try {
         } catch {
             Write-Warn "Could not create a desktop shortcut: $($_.Exception.Message)"
         }
+    }
+
+    $nativeCli = Join-Path $InstallDir 'Resources\multicc-standalone.exe'
+    $startupFile = Join-Path ([Environment]::GetFolderPath('Startup')) 'MultiCC.vbs'
+    $oldRuntime = Join-Path $InstallDir 'Resources\runtime\node.exe'
+    if ((Test-Path -LiteralPath $nativeCli -PathType Leaf) -and
+        (Test-Path -LiteralPath $startupFile -PathType Leaf) -and
+        (Get-Content -LiteralPath $startupFile -Raw).Contains($oldRuntime)) {
+        Invoke-MultiCC @('service', '__write') | Out-Null
     }
 
     if ($NoStart) { $NoService = $true }

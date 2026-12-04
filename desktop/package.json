@@ -10,7 +10,7 @@
   "license": "SEE LICENSE IN ../LICENSE",
   "scripts": {
     "start": "electron .",
-    "stage:resources": "node ../scripts/desktop-stage-standalone.js --out .staging/resources --install",
+    "stage:resources": "node ../scripts/desktop-stage-standalone.js --out .staging/resources",
     "dist": "npm run stage:resources && electron-builder --publish never",
     "dist:mac": "npm run stage:resources && electron-builder --publish never --mac",
     "dist:win": "npm run stage:resources && electron-builder --publish never --win",
@@ -42,8 +42,8 @@
         "to": ".",
         "filter": [
           "app-server/**/*",
-          "runtime/**/*",
-          "launcher/**/*",
+          "multicc-standalone",
+          "multicc-standalone.exe",
           "bundle-manifest.json"
         ]
       }

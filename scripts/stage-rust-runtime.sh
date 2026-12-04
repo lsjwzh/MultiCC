@@ -14,6 +14,8 @@ if [ -f "$bins/multicc-gateway.exe" ]; then suffix=.exe; fi
 for bin in multicc-gateway multicc-writer restart-supervisor multicc-cdpd multicc-remote; do
     install -m 755 "$bins/$bin$suffix" "$dest/bin/$bin$suffix"
 done
+mkdir "$dest/skills"
+cp -R skills/multicc-artifact "$dest/skills/"
 cp -R public "$dest/public"
 # noVNC uses browser ESM. Its upstream npm manifest is only for development.
 rm -f "$dest/public/vendor/novnc/package.json"

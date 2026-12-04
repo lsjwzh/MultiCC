@@ -8,18 +8,9 @@
 //! * `POST /api/task-board/tasks/:taskId/merge`, `.../cleanup-worktree`
 //! * `POST /api/sessions/:id/merge`, `.../sync`, `.../rebase`
 //!
-//! Parsing the git output, `:id`/`:taskId` matching, query validation, DTO
-//! assembly and key order, the error-text mapping and the merge/sync/rebase
-//! status trees live here and in `multicc_core::session_git`. Node keeps what
-//! Rust cannot see behind one host port, `POST /api/__host/session-git`
-//! (src/routes/session-git-host.js): spawning `git` through the repository
-//! actor (runtime-patched `PATH`, non-interactive environment), the
-//! session/directory `Map` lookups, `isChatStateBusy`, the merge-state cache and
-//! the executable merge/sync/rebase/cleanup flows.
-//!
-//! The five write routes await one or more host round trips and mutate real
-//! worktrees, so [`App::session_git_write`] serializes them like the single
-//! event-loop thread did.
+//! Both modes share path validation, Git output parsing and public DTOs.
+//! Standalone uses the shared records owner and native Git transactions.
+//! Node mode keeps the existing host port and repository actor contract.
 
 // Express refusals are values here (`Err(Response)`), so the error variant is a
 // full response body; the same shape is allowed in `native/addon` and
@@ -39,6 +30,14 @@ use serde_json::{json, Map, Value};
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::host_port;
+
+mod native;
+
+#[derive(Clone, Copy)]
+struct GitBackend<'a> {
+    app: &'a Arc<App>,
+    port: u16,
+}
 
 /// The host port the Node child serves (`src/routes/session-git-host.js`).
 const HOST_PATH: &str = "/api/__host/session-git";
@@ -222,8 +221,11 @@ fn error_json(ctx: &RequestCtx, status: u16, message: &str) -> Response<Body> {
     express::json(ctx, status, &json!({ "error": message }), &[])
 }
 
-async fn host(host_port_num: u16, payload: Value) -> Option<Value> {
-    host_port::call(host_port_num, HOST_PATH, &payload)
+async fn host(backend: GitBackend<'_>, payload: Value) -> Option<Value> {
+    if !backend.app.node_enabled {
+        return native::call(backend.app, payload).await;
+    }
+    host_port::call(backend.port, HOST_PATH, &payload)
         .await
         .ok()
 }
@@ -282,7 +284,7 @@ enum GitResult {
 
 /// `deps.gitRunQueued(repo, args, { maxBuffer, raw })`.
 async fn run_git(
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     repo: &str,
     args: Vec<String>,
     max_buffer: usize,
@@ -295,7 +297,7 @@ async fn run_git(
         "maxBuffer": max_buffer,
         "raw": raw,
     });
-    let Some(answer) = host(host_port_num, payload).await else {
+    let Some(answer) = host(backend, payload).await else {
         return GitResult::Down;
     };
     if answer.get("ok") == Some(&Value::Bool(true)) {
@@ -319,12 +321,11 @@ struct Found {
 }
 
 async fn find_session(
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     ctx: &RequestCtx,
     id: &str,
 ) -> Result<Found, Response<Body>> {
-    let Some(answer) = host(host_port_num, json!({ "op": "session", "sessionId": id })).await
-    else {
+    let Some(answer) = host(backend, json!({ "op": "session", "sessionId": id })).await else {
         return Err(unavailable(ctx));
     };
     if let Some(error) = field(&answer, "error") {
@@ -365,7 +366,7 @@ fn has_worktree(found: &Found, ctx: &RequestCtx, message: &str) -> Option<Respon
 
 /// `dir.baseBranch` or `deps.gitBaseBranch(dir.path)`.
 async fn base_branch(
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     ctx: &RequestCtx,
     dir: &Value,
 ) -> Result<String, Response<Body>> {
@@ -375,12 +376,7 @@ async fn base_branch(
     let Some(path) = field(dir, "path") else {
         return Err(unavailable(ctx));
     };
-    let Some(answer) = host(
-        host_port_num,
-        json!({ "op": "base-branch", "dirPath": path }),
-    )
-    .await
-    else {
+    let Some(answer) = host(backend, json!({ "op": "base-branch", "dirPath": path })).await else {
         return Err(unavailable(ctx));
     };
     if answer.get("ok") == Some(&Value::Bool(true)) {
@@ -395,14 +391,14 @@ async fn base_branch(
 
 /// `mergeStateCached` / `mergeStateFresh` for a session id.
 async fn merge_state(
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     ctx: &RequestCtx,
     session_id: &str,
     refresh: bool,
     priority: bool,
 ) -> Result<Value, Response<Body>> {
     let Some(answer) = host(
-        host_port_num,
+        backend,
         json!({
             "op": "merge-state",
             "sessionId": session_id,
@@ -418,12 +414,12 @@ async fn merge_state(
 }
 
 async fn merge_state_task(
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     ctx: &RequestCtx,
     task_id: &str,
 ) -> Result<Value, Response<Body>> {
     let Some(answer) = host(
-        host_port_num,
+        backend,
         json!({
             "op": "merge-state",
             "taskId": task_id,
@@ -450,9 +446,9 @@ fn merge_state_answer(ctx: &RequestCtx, answer: &Value) -> Result<Value, Respons
 }
 
 /// `listUntrackedFiles(execGit, worktree)`: paths or `[]` on failure.
-async fn list_untracked(host_port_num: u16, worktree: &str) -> Vec<String> {
+async fn list_untracked(backend: GitBackend<'_>, worktree: &str) -> Vec<String> {
     match run_git(
-        host_port_num,
+        backend,
         worktree,
         strings(&[
             "-c",
@@ -482,9 +478,13 @@ struct UntrackedFact {
     binary: bool,
 }
 
-async fn read_facts(host_port_num: u16, worktree: &str, paths: &[String]) -> Vec<UntrackedFact> {
+async fn read_facts(
+    backend: GitBackend<'_>,
+    worktree: &str,
+    paths: &[String],
+) -> Vec<UntrackedFact> {
     let Some(answer) = host(
-        host_port_num,
+        backend,
         json!({ "op": "read-facts", "worktree": worktree, "paths": paths }),
     )
     .await
@@ -513,9 +513,9 @@ struct TextFact {
     text: String,
 }
 
-async fn read_text(host_port_num: u16, worktree: &str, path: &str) -> Option<TextFact> {
+async fn read_text(backend: GitBackend<'_>, worktree: &str, path: &str) -> Option<TextFact> {
     let answer = host(
-        host_port_num,
+        backend,
         json!({ "op": "read-text", "worktree": worktree, "path": path }),
     )
     .await?;
@@ -529,18 +529,18 @@ async fn read_text(host_port_num: u16, worktree: &str, path: &str) -> Option<Tex
 /// Append the untracked-file list (already capped at `FILE_CAP`) to a tracked
 /// file array; returns `(all, untrackedCount)`.
 async fn untracked_files(
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     worktree: &str,
     tracked: Vec<Value>,
 ) -> (Vec<Value>, usize) {
     let mut untracked: Vec<Value> = Vec::new();
-    let paths: Vec<String> = list_untracked(host_port_num, worktree)
+    let paths: Vec<String> = list_untracked(backend, worktree)
         .await
         .into_iter()
         .take(session_git::FILE_CAP)
         .collect();
     if !paths.is_empty() {
-        for fact in read_facts(host_port_num, worktree, &paths).await {
+        for fact in read_facts(backend, worktree, &paths).await {
             let mut entry = Map::new();
             entry.insert("path".into(), Value::String(fact.path));
             entry.insert("oldPath".into(), Value::Null);
@@ -565,26 +565,26 @@ fn total(files: &[Value], key: &str) -> i64 {
 }
 
 /// `GET|HEAD /api/sessions/:id/merge-status`.
-async fn merge_status(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn merge_status(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
     let Some(id) = session_param(&ctx.path) else {
         return bad_param(ctx);
     };
-    if let Err(response) = find_session(host_port_num, ctx, &id).await {
+    if let Err(response) = find_session(backend, ctx, &id).await {
         return response;
     }
     let refresh = q_is_one(ctx, "refresh") || q_is_one(ctx, "fresh");
-    match merge_state(host_port_num, ctx, &id, refresh, true).await {
+    match merge_state(backend, ctx, &id, refresh, true).await {
         Ok(value) => express::json(ctx, 200, &value, &[]),
         Err(response) => response,
     }
 }
 
 /// `GET|HEAD /api/sessions/:id/diff`.
-async fn diff(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn diff(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
     let Some(id) = session_param(&ctx.path) else {
         return bad_param(ctx);
     };
-    let found = match find_session(host_port_num, ctx, &id).await {
+    let found = match find_session(backend, ctx, &id).await {
         Ok(found) => found,
         Err(response) => return response,
     };
@@ -594,14 +594,14 @@ async fn diff(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
     if !found.worktree_exists {
         return error_json(ctx, 400, "worktree missing");
     }
-    let base = match base_branch(host_port_num, ctx, &found.dir).await {
+    let base = match base_branch(backend, ctx, &found.dir).await {
         Ok(branch) => branch,
         Err(response) => return response,
     };
     let (mut diff, mut truncated) = ("".to_string(), false);
     let mut error: Option<String> = None;
     match run_git(
-        host_port_num,
+        backend,
         &worktree,
         strings(&["diff", "--no-color", &base]),
         DIFF_MAX_BUFFER,
@@ -623,7 +623,7 @@ async fn diff(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
     }
     let mut stat = String::new();
     if let GitResult::Output(stdout) = run_git(
-        host_port_num,
+        backend,
         &worktree,
         strings(&["diff", "--stat", "--no-color", &base]),
         STAT_MAX_BUFFER,
@@ -633,7 +633,7 @@ async fn diff(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
     {
         stat = stdout;
     }
-    let merge_state = match merge_state(host_port_num, ctx, &id, false, false).await {
+    let merge_state = match merge_state(backend, ctx, &id, false, false).await {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -654,11 +654,11 @@ async fn diff(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
 }
 
 /// `GET|HEAD /api/sessions/:id/diff/files`.
-async fn diff_files(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn diff_files(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
     let Some(id) = session_param(&ctx.path) else {
         return bad_param(ctx);
     };
-    let found = match find_session(host_port_num, ctx, &id).await {
+    let found = match find_session(backend, ctx, &id).await {
         Ok(found) => found,
         Err(response) => return response,
     };
@@ -668,14 +668,14 @@ async fn diff_files(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
     if !found.worktree_exists {
         return error_json(ctx, 400, "worktree missing");
     }
-    let base = match base_branch(host_port_num, ctx, &found.dir).await {
+    let base = match base_branch(backend, ctx, &found.dir).await {
         Ok(branch) => branch,
         Err(response) => return response,
     };
     let branch = found.persisted.get("branch").cloned();
     match file_list_body(
         ctx,
-        host_port_num,
+        backend,
         &worktree,
         &base,
         branch,
@@ -695,7 +695,7 @@ async fn diff_files(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
 #[allow(clippy::too_many_arguments)]
 async fn file_list_body(
     ctx: &RequestCtx,
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     worktree: &str,
     base: &str,
     branch: Option<Value>,
@@ -706,7 +706,7 @@ async fn file_list_body(
     let (mut numstat, mut name_status) = (String::new(), String::new());
     let mut error: Option<String> = None;
     match run_git(
-        host_port_num,
+        backend,
         worktree,
         strings(&[
             "-c",
@@ -727,7 +727,7 @@ async fn file_list_body(
         GitResult::Down => return Err(unavailable(ctx)),
     }
     match run_git(
-        host_port_num,
+        backend,
         worktree,
         strings(&[
             "-c",
@@ -759,7 +759,7 @@ async fn file_list_body(
             _ => Vec::new(),
         }
     };
-    let (all_files, untracked_count) = untracked_files(host_port_num, worktree, tracked).await;
+    let (all_files, untracked_count) = untracked_files(backend, worktree, tracked).await;
     let total_files = all_files.len();
     let total_additions = total(&all_files, "additions");
     let total_deletions = total(&all_files, "deletions");
@@ -770,9 +770,9 @@ async fn file_list_body(
         all_files
     };
     let merge_state = if let Some(id) = session_id {
-        merge_state(host_port_num, ctx, id, false, false).await?
+        merge_state(backend, ctx, id, false, false).await?
     } else if let Some(id) = task_id {
-        merge_state_task(host_port_num, ctx, id).await?
+        merge_state_task(backend, ctx, id).await?
     } else {
         session_git::loading_merge_state()
     };
@@ -807,11 +807,11 @@ fn diff_file_param(ctx: &RequestCtx) -> Result<String, Response<Body>> {
 }
 
 /// `GET|HEAD /api/sessions/:id/diff/file`.
-async fn diff_file(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn diff_file(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
     let Some(id) = session_param(&ctx.path) else {
         return bad_param(ctx);
     };
-    let found = match find_session(host_port_num, ctx, &id).await {
+    let found = match find_session(backend, ctx, &id).await {
         Ok(found) => found,
         Err(response) => return response,
     };
@@ -825,11 +825,11 @@ async fn diff_file(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
         Ok(file_path) => file_path,
         Err(response) => return response,
     };
-    let base = match base_branch(host_port_num, ctx, &found.dir).await {
+    let base = match base_branch(backend, ctx, &found.dir).await {
         Ok(branch) => branch,
         Err(response) => return response,
     };
-    match single_patch(ctx, host_port_num, &worktree, &base, &file_path).await {
+    match single_patch(ctx, backend, &worktree, &base, &file_path).await {
         Ok(body) => express::json(ctx, 200, &body, &[]),
         Err(response) => response,
     }
@@ -838,7 +838,7 @@ async fn diff_file(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
 /// The shared body for the session and task single-file diff routes.
 async fn single_patch(
     ctx: &RequestCtx,
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     worktree: &str,
     base: &str,
     file_path: &str,
@@ -848,7 +848,7 @@ async fn single_patch(
     let mut error: Option<String> = None;
     let mut untracked = false;
     match run_git(
-        host_port_num,
+        backend,
         worktree,
         strings(&["diff", "--no-color", base, "--", file_path]),
         PATCH_MAX_BUFFER,
@@ -868,10 +868,10 @@ async fn single_patch(
         GitResult::Down => return Err(unavailable(ctx)),
     }
     if patch.is_empty() && error.is_none() {
-        let untracked_paths = list_untracked(host_port_num, worktree).await;
+        let untracked_paths = list_untracked(backend, worktree).await;
         if untracked_paths.iter().any(|path| path == file_path) {
             untracked = true;
-            if let Some(fact) = read_text(host_port_num, worktree, file_path).await {
+            if let Some(fact) = read_text(backend, worktree, file_path).await {
                 if fact.exists {
                     if fact.binary {
                         patch = session_git::binary_patch(file_path);
@@ -907,13 +907,13 @@ struct Lookup {
 }
 
 async fn lookup(
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     ctx: &RequestCtx,
     session_id: Option<&str>,
     dir_id: Option<&str>,
 ) -> Result<Lookup, Response<Body>> {
     let Some(answer) = host(
-        host_port_num,
+        backend,
         json!({
             "op": "lookup",
             "sessionId": session_id,
@@ -933,7 +933,7 @@ async fn lookup(
 }
 
 /// `GET|HEAD /api/git/log`.
-async fn git_log(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn git_log(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
     let session_truthy = q_truthy(ctx, "sessionId");
     let dir_truthy = q_truthy(ctx, "dirId");
     let limit = session_git::log_limit(&query_string(&query_value(&ctx.original_url, "limit")));
@@ -941,7 +941,7 @@ async fn git_log(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
     let session_key = q_text(ctx, "sessionId");
     let dir_key = q_text(ctx, "dirId");
     let (repo, exists) = if session_truthy {
-        let looked = match lookup(host_port_num, ctx, session_key.as_deref(), None).await {
+        let looked = match lookup(backend, ctx, session_key.as_deref(), None).await {
             Ok(looked) => looked,
             Err(response) => return response,
         };
@@ -953,7 +953,7 @@ async fn git_log(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
         };
         (worktree, looked.session_worktree_exists)
     } else if dir_truthy {
-        let looked = match lookup(host_port_num, ctx, None, dir_key.as_deref()).await {
+        let looked = match lookup(backend, ctx, None, dir_key.as_deref()).await {
             Ok(looked) => looked,
             Err(response) => return response,
         };
@@ -979,7 +979,7 @@ async fn git_log(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
     if all_branches {
         args.push("--all".to_string());
     }
-    match run_git(host_port_num, &repo, args, 512 * 1024, false).await {
+    match run_git(backend, &repo, args, 512 * 1024, false).await {
         GitResult::Output(raw) => {
             let mut out = Map::new();
             out.insert("commits".into(), session_git::parse_log_commits(&raw));
@@ -992,18 +992,11 @@ async fn git_log(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
 }
 
 /// `GET|HEAD /api/git/commit-files`.
-async fn commit_files(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn commit_files(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
     let session_truthy = q_truthy(ctx, "sessionId");
     let session_key = q_text(ctx, "sessionId");
     let dir_key = q_text(ctx, "dirId");
-    let looked = match lookup(
-        host_port_num,
-        ctx,
-        session_key.as_deref(),
-        dir_key.as_deref(),
-    )
-    .await
-    {
+    let looked = match lookup(backend, ctx, session_key.as_deref(), dir_key.as_deref()).await {
         Ok(looked) => looked,
         Err(response) => return response,
     };
@@ -1028,7 +1021,7 @@ async fn commit_files(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
         return error_json(ctx, 400, "invalid hash");
     };
     match run_git(
-        host_port_num,
+        backend,
         &repo,
         strings(&[
             "show",
@@ -1057,19 +1050,12 @@ async fn commit_files(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
 }
 
 /// `GET|HEAD /api/git/commit-diff`.
-async fn commit_diff(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn commit_diff(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
     let dir_truthy = q_truthy(ctx, "dirId");
     let session_truthy = q_truthy(ctx, "sessionId");
     let session_key = q_text(ctx, "sessionId");
     let dir_key = q_text(ctx, "dirId");
-    let looked = match lookup(
-        host_port_num,
-        ctx,
-        session_key.as_deref(),
-        dir_key.as_deref(),
-    )
-    .await
-    {
+    let looked = match lookup(backend, ctx, session_key.as_deref(), dir_key.as_deref()).await {
         Ok(looked) => looked,
         Err(response) => return response,
     };
@@ -1104,10 +1090,10 @@ async fn commit_diff(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
         _ => return error_json(ctx, 400, "invalid file"),
     };
     let Some(file) = file else {
-        return commit_diff_without_file(ctx, host_port_num, &repo, &hash).await;
+        return commit_diff_without_file(ctx, backend, &repo, &hash).await;
     };
     let raw = match run_git(
-        host_port_num,
+        backend,
         &repo,
         strings(&[
             "show",
@@ -1162,7 +1148,7 @@ async fn commit_diff(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
     for path in &paths {
         args.push(format!(":(literal){path}"));
     }
-    match run_git(host_port_num, &repo, args, DIFF_MAX_BUFFER, false).await {
+    match run_git(backend, &repo, args, DIFF_MAX_BUFFER, false).await {
         GitResult::Output(stdout) => {
             let capped = session_git::cap_diff(stdout);
             commit_diff_body(ctx, &hash, Some(&file), "", capped.0, capped.1, None)
@@ -1207,14 +1193,14 @@ fn commit_diff_body(
 
 async fn commit_diff_without_file(
     ctx: &RequestCtx,
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     repo: &str,
     hash: &str,
 ) -> Response<Body> {
     let (mut diff, mut truncated) = (String::new(), false);
     let mut error: Option<String> = None;
     match run_git(
-        host_port_num,
+        backend,
         repo,
         strings(&["show", "--format=", "--patch", hash]),
         DIFF_MAX_BUFFER,
@@ -1232,7 +1218,7 @@ async fn commit_diff_without_file(
     }
     if diff.is_empty() {
         let has_parent = match run_git(
-            host_port_num,
+            backend,
             repo,
             strings(&["rev-parse", "--verify", "--quiet", &format!("{hash}~1")]),
             SMALL_BUFFER,
@@ -1246,7 +1232,7 @@ async fn commit_diff_without_file(
         };
         if has_parent {
             match run_git(
-                host_port_num,
+                backend,
                 repo,
                 strings(&["diff", "--patch", &format!("{hash}~1"), hash]),
                 DIFF_MAX_BUFFER,
@@ -1270,7 +1256,7 @@ async fn commit_diff_without_file(
     let capped = session_git::cap_diff(diff);
     let mut stat = String::new();
     if let GitResult::Output(stdout) = run_git(
-        host_port_num,
+        backend,
         repo,
         strings(&["show", "--format=", "--stat", hash]),
         STAT_MAX_BUFFER,
@@ -1292,11 +1278,11 @@ async fn commit_diff_without_file(
 }
 
 /// `GET|HEAD /api/git/directory-file-diff`.
-async fn directory_file_diff(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn directory_file_diff(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
     let Some(dir_id) = q_text(ctx, "dirId").filter(|value| session_git::valid_dir_id(value)) else {
         return error_json(ctx, 400, "dirId required");
     };
-    let looked = match lookup(host_port_num, ctx, None, Some(&dir_id)).await {
+    let looked = match lookup(backend, ctx, None, Some(&dir_id)).await {
         Ok(looked) => looked,
         Err(response) => return response,
     };
@@ -1317,7 +1303,7 @@ async fn directory_file_diff(ctx: &RequestCtx, host_port_num: u16) -> Response<B
     let mut patch = String::new();
     let mut error: Option<String> = None;
     match run_git(
-        host_port_num,
+        backend,
         &repo,
         strings(&["diff", "--no-color", "HEAD", "--", &file_path]),
         PATCH_MAX_BUFFER,
@@ -1328,7 +1314,7 @@ async fn directory_file_diff(ctx: &RequestCtx, host_port_num: u16) -> Response<B
         GitResult::Output(stdout) => patch = stdout,
         GitResult::Failed(failure) => {
             match run_git(
-                host_port_num,
+                backend,
                 &repo,
                 strings(&["diff", "--no-color", "--", &file_path]),
                 PATCH_MAX_BUFFER,
@@ -1343,14 +1329,14 @@ async fn directory_file_diff(ctx: &RequestCtx, host_port_num: u16) -> Response<B
         }
         GitResult::Down => return unavailable(ctx),
     }
-    directory_patch_body(ctx, host_port_num, &repo, &file_path, patch, error).await
+    directory_patch_body(ctx, backend, &repo, &file_path, patch, error).await
 }
 
 /// Untracked-file fallback then cap, shared by the directory and single-file
 /// patch routes (the directory route reads from the main checkout).
 async fn directory_patch_body(
     ctx: &RequestCtx,
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     repo: &str,
     file_path: &str,
     mut patch: String,
@@ -1358,10 +1344,10 @@ async fn directory_patch_body(
 ) -> Response<Body> {
     let mut untracked = false;
     if patch.is_empty() && error.is_none() {
-        let untracked_paths = list_untracked(host_port_num, repo).await;
+        let untracked_paths = list_untracked(backend, repo).await;
         if untracked_paths.iter().any(|path| path == file_path) {
             untracked = true;
-            if let Some(fact) = read_text(host_port_num, repo, file_path).await {
+            if let Some(fact) = read_text(backend, repo, file_path).await {
                 if fact.exists {
                     if fact.binary {
                         patch = session_git::binary_patch(file_path);
@@ -1388,11 +1374,11 @@ async fn directory_patch_body(
 }
 
 /// `GET|HEAD /api/git/directory-status`.
-async fn directory_status(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn directory_status(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
     let Some(dir_id) = q_text(ctx, "dirId").filter(|value| session_git::valid_dir_id(value)) else {
         return error_json(ctx, 400, "dirId required");
     };
-    let looked = match lookup(host_port_num, ctx, None, Some(&dir_id)).await {
+    let looked = match lookup(backend, ctx, None, Some(&dir_id)).await {
         Ok(looked) => looked,
         Err(response) => return response,
     };
@@ -1406,7 +1392,7 @@ async fn directory_status(ctx: &RequestCtx, host_port_num: u16) -> Response<Body
         return error_json(ctx, 404, "repo path missing");
     }
     let branch = match run_git(
-        host_port_num,
+        backend,
         &repo,
         strings(&["rev-parse", "--abbrev-ref", "HEAD"]),
         SMALL_BUFFER,
@@ -1419,7 +1405,7 @@ async fn directory_status(ctx: &RequestCtx, host_port_num: u16) -> Response<Body
         GitResult::Down => return unavailable(ctx),
     };
     let upstream = match run_git(
-        host_port_num,
+        backend,
         &repo,
         strings(&[
             "rev-parse",
@@ -1437,7 +1423,7 @@ async fn directory_status(ctx: &RequestCtx, host_port_num: u16) -> Response<Body
     };
     let mut base = non_empty_field(&dir, "baseBranch").unwrap_or_default();
     if base.is_empty() {
-        base = match base_branch(host_port_num, ctx, &dir).await {
+        base = match base_branch(backend, ctx, &dir).await {
             Ok(branch) => branch,
             Err(response) => return response,
         };
@@ -1450,7 +1436,7 @@ async fn directory_status(ctx: &RequestCtx, host_port_num: u16) -> Response<Body
     let (mut ahead, mut behind) = (0i64, 0i64);
     if !ahead_ref.is_empty() {
         let ahead_result = run_git(
-            host_port_num,
+            backend,
             &repo,
             strings(&["rev-list", "--count", &format!("{ahead_ref}..HEAD")]),
             SMALL_BUFFER,
@@ -1458,7 +1444,7 @@ async fn directory_status(ctx: &RequestCtx, host_port_num: u16) -> Response<Body
         )
         .await;
         let behind_result = run_git(
-            host_port_num,
+            backend,
             &repo,
             strings(&["rev-list", "--count", &format!("HEAD..{ahead_ref}")]),
             SMALL_BUFFER,
@@ -1474,7 +1460,7 @@ async fn directory_status(ctx: &RequestCtx, host_port_num: u16) -> Response<Body
     }
     let mut dirty_files: Vec<Value> = Vec::new();
     if let GitResult::Output(raw) = run_git(
-        host_port_num,
+        backend,
         &repo,
         strings(&["status", "--porcelain"]),
         STAT_MAX_BUFFER,
@@ -1520,15 +1506,11 @@ struct TaskInfo {
 }
 
 async fn task_info(
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     ctx: &RequestCtx,
     task_id: &str,
 ) -> Result<TaskInfo, Response<Body>> {
-    let Some(answer) = host(
-        host_port_num,
-        json!({ "op": "task-worktree", "taskId": task_id }),
-    )
-    .await
+    let Some(answer) = host(backend, json!({ "op": "task-worktree", "taskId": task_id })).await
     else {
         return Err(unavailable(ctx));
     };
@@ -1551,24 +1533,24 @@ async fn task_info(
 }
 
 /// `GET|HEAD /api/task-board/tasks/:taskId/diff/files`.
-async fn task_diff_files(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn task_diff_files(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
     let Some(task_id) = task_param(&ctx.path) else {
         return bad_param(ctx);
     };
-    let info = match task_info(host_port_num, ctx, &task_id).await {
+    let info = match task_info(backend, ctx, &task_id).await {
         Ok(info) => info,
         Err(response) => return response,
     };
     if !info.worktree_exists {
         return error_json(ctx, 400, "worktree missing");
     }
-    let base = match base_branch(host_port_num, ctx, &info.dir).await {
+    let base = match base_branch(backend, ctx, &info.dir).await {
         Ok(branch) => branch,
         Err(response) => return response,
     };
     match file_list_body(
         ctx,
-        host_port_num,
+        backend,
         &info.worktree_path,
         &base,
         Some(Value::String(info.branch.clone())),
@@ -1584,11 +1566,11 @@ async fn task_diff_files(ctx: &RequestCtx, host_port_num: u16) -> Response<Body>
 }
 
 /// `GET|HEAD /api/task-board/tasks/:taskId/diff/file`.
-async fn task_diff_file(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn task_diff_file(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
     let Some(task_id) = task_param(&ctx.path) else {
         return bad_param(ctx);
     };
-    let info = match task_info(host_port_num, ctx, &task_id).await {
+    let info = match task_info(backend, ctx, &task_id).await {
         Ok(info) => info,
         Err(response) => return response,
     };
@@ -1599,22 +1581,22 @@ async fn task_diff_file(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> 
         Ok(file_path) => file_path,
         Err(response) => return response,
     };
-    let base = match base_branch(host_port_num, ctx, &info.dir).await {
+    let base = match base_branch(backend, ctx, &info.dir).await {
         Ok(branch) => branch,
         Err(response) => return response,
     };
-    match single_patch(ctx, host_port_num, &info.worktree_path, &base, &file_path).await {
+    match single_patch(ctx, backend, &info.worktree_path, &base, &file_path).await {
         Ok(body) => express::json(ctx, 200, &body, &[]),
         Err(response) => response,
     }
 }
 
 /// `POST /api/task-board/tasks/:taskId/merge`.
-async fn task_merge(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn task_merge(app: &Arc<App>, ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
     let Some(task_id) = task_param(&ctx.path) else {
         return bad_param(ctx);
     };
-    let info = match task_info(host_port_num, ctx, &task_id).await {
+    let info = match task_info(backend, ctx, &task_id).await {
         Ok(info) => info,
         Err(response) => return response,
     };
@@ -1622,12 +1604,7 @@ async fn task_merge(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> Res
         return error_json(ctx, 400, "任务 worktree 不存在");
     }
     let _serialized = app.session_git_write.lock().await;
-    let Some(answer) = host(
-        host_port_num,
-        json!({ "op": "task-merge", "taskId": task_id }),
-    )
-    .await
-    else {
+    let Some(answer) = host(backend, json!({ "op": "task-merge", "taskId": task_id })).await else {
         return unavailable(ctx);
     };
     if bool_field(&answer, "missing") {
@@ -1656,26 +1633,31 @@ async fn task_cleanup(
     app: &Arc<App>,
     ctx: &RequestCtx,
     body: &Value,
-    host_port_num: u16,
+    backend: GitBackend<'_>,
 ) -> Response<Body> {
     let Some(task_id) = task_param(&ctx.path) else {
         return bad_param(ctx);
     };
-    let _info = match task_info(host_port_num, ctx, &task_id).await {
+    let _info = match task_info(backend, ctx, &task_id).await {
         Ok(info) => info,
         Err(response) => return response,
     };
     let force = body.get("force") == Some(&Value::Bool(true));
     let _serialized = app.session_git_write.lock().await;
     let Some(answer) = host(
-        host_port_num,
+        backend,
         json!({ "op": "task-cleanup", "taskId": task_id, "force": force }),
     )
     .await
     else {
         return unavailable(ctx);
     };
-    let result = answer.get("result").cloned().unwrap_or(Value::Null);
+    let result = answer.get("result").cloned().unwrap_or_else(|| {
+        answer
+            .get("error")
+            .map(session_git::failed_git_result)
+            .unwrap_or(Value::Null)
+    });
     if result.is_null() || result.get("ok") == Some(&Value::Bool(false)) {
         if field(&result, "code") == Some("task_not_found") {
             return error_json(ctx, 404, "task_not_found");
@@ -1698,11 +1680,15 @@ fn result_ok(result: &Value) -> bool {
 }
 
 /// `POST /api/sessions/:id/merge`.
-async fn session_merge(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+async fn session_merge(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    backend: GitBackend<'_>,
+) -> Response<Body> {
     let Some(id) = session_param(&ctx.path) else {
         return bad_param(ctx);
     };
-    let found = match find_session(host_port_num, ctx, &id).await {
+    let found = match find_session(backend, ctx, &id).await {
         Ok(found) => found,
         Err(response) => return response,
     };
@@ -1710,11 +1696,7 @@ async fn session_merge(app: &Arc<App>, ctx: &RequestCtx, host_port_num: u16) -> 
         return response;
     }
     let _serialized = app.session_git_write.lock().await;
-    let Some(answer) = host(
-        host_port_num,
-        json!({ "op": "session-merge", "sessionId": id }),
-    )
-    .await
+    let Some(answer) = host(backend, json!({ "op": "session-merge", "sessionId": id })).await
     else {
         return unavailable(ctx);
     };
@@ -1741,12 +1723,12 @@ async fn session_sync(
     app: &Arc<App>,
     ctx: &RequestCtx,
     body: &Value,
-    host_port_num: u16,
+    backend: GitBackend<'_>,
 ) -> Response<Body> {
     let Some(id) = session_param(&ctx.path) else {
         return bad_param(ctx);
     };
-    let found = match find_session(host_port_num, ctx, &id).await {
+    let found = match find_session(backend, ctx, &id).await {
         Ok(found) => found,
         Err(response) => return response,
     };
@@ -1756,7 +1738,7 @@ async fn session_sync(
     let persisted_id = field(&found.persisted, "id").unwrap_or(&id).to_string();
     let force = q_is_one(ctx, "force") || body.get("force") == Some(&Value::Bool(true));
     if !force {
-        match sync_gate(ctx, host_port_num, &persisted_id).await {
+        match sync_gate(ctx, backend, &persisted_id).await {
             Ok(Some(body)) => return express::json(ctx, 409, &body, &[]),
             Ok(None) => {}
             Err(response) => return response,
@@ -1764,7 +1746,7 @@ async fn session_sync(
     }
     let _serialized = app.session_git_write.lock().await;
     let Some(answer) = host(
-        host_port_num,
+        backend,
         json!({ "op": "session-sync", "sessionId": persisted_id, "force": force }),
     )
     .await
@@ -1787,11 +1769,11 @@ async fn session_sync(
 /// `sessionSyncGate` via the two Node-side facts plus the Rust decision tree.
 async fn sync_gate(
     ctx: &RequestCtx,
-    host_port_num: u16,
+    backend: GitBackend<'_>,
     session_id: &str,
 ) -> Result<Option<Value>, Response<Body>> {
     let Some(answer) = host(
-        host_port_num,
+        backend,
         json!({ "op": "sync-gate-facts", "sessionId": session_id }),
     )
     .await
@@ -1817,12 +1799,12 @@ async fn session_rebase(
     app: &Arc<App>,
     ctx: &RequestCtx,
     body: &Value,
-    host_port_num: u16,
+    backend: GitBackend<'_>,
 ) -> Response<Body> {
     let Some(id) = session_param(&ctx.path) else {
         return bad_param(ctx);
     };
-    let found = match find_session(host_port_num, ctx, &id).await {
+    let found = match find_session(backend, ctx, &id).await {
         Ok(found) => found,
         Err(response) => return response,
     };
@@ -1838,7 +1820,7 @@ async fn session_rebase(
     let force = q_is_one(ctx, "force") || body.get("force") == Some(&Value::Bool(true));
     let _serialized = app.session_git_write.lock().await;
     let Some(answer) = host(
-        host_port_num,
+        backend,
         json!({
             "op": "session-rebase",
             "sessionId": persisted_id,
@@ -1870,6 +1852,10 @@ pub async fn handle(
     body: &Value,
     host_port_num: u16,
 ) -> Response<Body> {
+    let backend = GitBackend {
+        app,
+        port: host_port_num,
+    };
     match route {
         Route::MergeStatusOptions
         | Route::DiffOptions
@@ -1887,22 +1873,22 @@ pub async fn handle(
         | Route::SessionMergeOptions
         | Route::SessionSyncOptions
         | Route::SessionRebaseOptions => super::options(ctx, "POST"),
-        Route::MergeStatusGet => merge_status(ctx, host_port_num).await,
-        Route::DiffGet => diff(ctx, host_port_num).await,
-        Route::DiffFilesGet => diff_files(ctx, host_port_num).await,
-        Route::DiffFileGet => diff_file(ctx, host_port_num).await,
-        Route::GitLogGet => git_log(ctx, host_port_num).await,
-        Route::CommitFilesGet => commit_files(ctx, host_port_num).await,
-        Route::CommitDiffGet => commit_diff(ctx, host_port_num).await,
-        Route::DirectoryFileDiffGet => directory_file_diff(ctx, host_port_num).await,
-        Route::DirectoryStatusGet => directory_status(ctx, host_port_num).await,
-        Route::TaskDiffFilesGet => task_diff_files(ctx, host_port_num).await,
-        Route::TaskDiffFileGet => task_diff_file(ctx, host_port_num).await,
-        Route::TaskMergePost => task_merge(app, ctx, host_port_num).await,
-        Route::TaskCleanupPost => task_cleanup(app, ctx, body, host_port_num).await,
-        Route::SessionMergePost => session_merge(app, ctx, host_port_num).await,
-        Route::SessionSyncPost => session_sync(app, ctx, body, host_port_num).await,
-        Route::SessionRebasePost => session_rebase(app, ctx, body, host_port_num).await,
+        Route::MergeStatusGet => merge_status(ctx, backend).await,
+        Route::DiffGet => diff(ctx, backend).await,
+        Route::DiffFilesGet => diff_files(ctx, backend).await,
+        Route::DiffFileGet => diff_file(ctx, backend).await,
+        Route::GitLogGet => git_log(ctx, backend).await,
+        Route::CommitFilesGet => commit_files(ctx, backend).await,
+        Route::CommitDiffGet => commit_diff(ctx, backend).await,
+        Route::DirectoryFileDiffGet => directory_file_diff(ctx, backend).await,
+        Route::DirectoryStatusGet => directory_status(ctx, backend).await,
+        Route::TaskDiffFilesGet => task_diff_files(ctx, backend).await,
+        Route::TaskDiffFileGet => task_diff_file(ctx, backend).await,
+        Route::TaskMergePost => task_merge(app, ctx, backend).await,
+        Route::TaskCleanupPost => task_cleanup(app, ctx, body, backend).await,
+        Route::SessionMergePost => session_merge(app, ctx, backend).await,
+        Route::SessionSyncPost => session_sync(app, ctx, body, backend).await,
+        Route::SessionRebasePost => session_rebase(app, ctx, body, backend).await,
     }
 }
 

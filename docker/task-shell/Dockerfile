@@ -4,6 +4,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY .cargo ./.cargo
 COPY native ./native
+COPY install.sh install.ps1 ./
 RUN cargo build --locked --release --workspace --manifest-path native/Cargo.toml
 
 # Node-free runtime: only the two Rust executables and the system CA store (rustls
@@ -58,25 +59,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates git curl unzip python3 make g++ chromium fonts-noto-cjk tini tmux openssl \
     && rm -rf /var/lib/apt/lists/*
 
-# No node_modules or npm cache: the release gate starts from a fresh container,
-# and the standalone package it installs carries its own runtime.
+# The clean-install driver uses build-time Node. The archive contains the
+# native launcher and backend executables assembled from this Cargo build.
 FROM tools AS clean-install
 WORKDIR /candidate
 COPY . .
-COPY --from=rust-build /build/native/target/release/libmulticc_addon.so /tmp/multicc-core.node
-# 远控进程、CDP 网关和原生模块同目录：服务端按这个位置找 multicc-remote 与
-# multicc-cdpd，「🖥 屏幕」和浏览器网关才有后端。
+COPY --from=rust-build /build/native/target/release/multicc-standalone /tmp/multicc-standalone
+COPY --from=rust-build /build/native/target/release/multicc-writer /tmp/multicc-writer
 COPY --from=rust-build /build/native/target/release/multicc-remote /tmp/multicc-remote
 COPY --from=rust-build /build/native/target/release/multicc-cdpd /tmp/multicc-cdpd
 COPY --from=rust-build /build/native/target/release/multicc-gateway /tmp/multicc-gateway
 COPY --from=rust-build /build/native/target/release/restart-supervisor /tmp/restart-supervisor
 RUN arch="$(uname -m)"; case "$arch" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; *) exit 1 ;; esac; \
-    mkdir -p "native/prebuilt/linux-$arch" && mv /tmp/multicc-core.node "native/prebuilt/linux-$arch/multicc_core.node" && \
-    cp /tmp/multicc-remote "native/prebuilt/linux-$arch/multicc-remote" && \
-    cp /tmp/multicc-cdpd "native/prebuilt/linux-$arch/multicc-cdpd" && \
-    cp /tmp/multicc-gateway "native/prebuilt/linux-$arch/multicc-gateway" && \
-    cp /tmp/restart-supervisor "native/prebuilt/linux-$arch/restart-supervisor" && \
-    chmod 0755 "native/prebuilt/linux-$arch/multicc-remote" "native/prebuilt/linux-$arch/multicc-cdpd" "native/prebuilt/linux-$arch/multicc-gateway" "native/prebuilt/linux-$arch/restart-supervisor"
+    mkdir -p "native/prebuilt/linux-$arch" && \
+    install -m 0755 /tmp/multicc-standalone /tmp/multicc-writer /tmp/multicc-remote /tmp/multicc-cdpd /tmp/multicc-gateway /tmp/restart-supervisor "native/prebuilt/linux-$arch/"
 RUN chown -R node:node /candidate
 USER node
 ENV NODE_ENV=test ASR_LOCAL=off MULTICC_CHROME_BIN=/usr/bin/chromium

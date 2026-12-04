@@ -11,8 +11,7 @@
 //! `account-routes-calls.jsonl`, so the tests can assert what the front door
 //! asked the runtime to do, and in which order.
 //!
-//! Two routes stay in Node (`POST /api/{zcode,kimi}/auth/login`) and are
-//! asserted to forward straight to the child, never touching the host.
+//! Vendor login POSTs run in Rust even with the compatibility host enabled.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -120,6 +119,8 @@ impl Gateway {
             .env("PORT", port.to_string())
             .env("ACCESS_TOKEN", TOKEN)
             .env("HOME", &home)
+            .env("ZCODE_ENGINE", dir.join("missing-zcode"))
+            .env("KIMI_CMD", dir.join("missing-kimi"))
             .env("MULTICC_DATA_DIR", &data)
             .env("MULTICC_GATEWAY_UPSTREAM_WAIT_MS", "3000")
             .env("MULTICC_GATEWAY_BACKOFF_SCALE", "0.01")
@@ -663,16 +664,14 @@ fn kimi_check_omits_a_missing_message_like_json_stringify() {
 }
 
 #[test]
-fn the_two_login_routes_are_forwarded_to_the_child() {
-    let gateway = Gateway::start("forwarded-login", world(json!({})));
-    // No host op exists for these; the request reaches the child fixture, whose
-    // catch-all answers `200 ok` (an unscripted path in this fixture).
+fn vendor_login_routes_report_missing_binaries_without_the_host() {
+    let gateway = Gateway::start("vendor-login", world(json!({})));
     let zcode = gateway.post("/api/zcode/auth/login", &json!({}));
     let kimi = gateway.post("/api/kimi/auth/login", &json!({}));
-    assert_eq!(zcode.status, 200, "{}", gateway.log());
-    assert_eq!(zcode.body, "ok");
-    assert_eq!(kimi.status, 200);
-    assert_eq!(kimi.body, "ok");
+    assert_eq!(zcode.status, 400, "{}", gateway.log());
+    assert_eq!(zcode.json()["code"], "engine_not_found");
+    assert_eq!(kimi.status, 400);
+    assert_eq!(kimi.json()["code"], "cli_not_found");
     assert!(gateway.calls().is_empty(), "the host port was never asked");
 }
 

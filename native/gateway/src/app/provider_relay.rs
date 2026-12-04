@@ -1,19 +1,19 @@
-//! Read-only relay model surfaces. Provider/account snapshots and the live
-//! scoped-authority owner are reached through a private host port; route
-//! matching, public catalog normalization, revision and response policy live
-//! here. Streaming inference proxy routes remain with their current owner.
+//! Shared scoped admission and read-only relay model surfaces. The native
+//! entry points use the relay share store and the provider catalog snapshots.
 
 use axum::body::Body;
 use axum::http::{Method, Response};
-use multicc_core::http_gate::{query_value, QueryValue};
+use multicc_core::http_gate::{self, query_value, QueryValue};
 use multicc_core::js::serde::{js_string, truthy};
 use multicc_core::js::string::js_trim;
 use multicc_core::provider_registry::relay_models_of;
 use multicc_core::relay_model_catalog::{normalize_models, revision};
+use multicc_core::{http_entry, js::JsString};
 use serde_json::{json, Map, Value};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 
+use super::App;
 use crate::app::express::{self, RequestCtx};
 use crate::host_port;
 
@@ -56,6 +56,116 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
         "OPTIONS" => Some(Route::Options),
         _ => None,
     }
+}
+
+/// Admit a relay request with the same scoped store that issues and revokes
+/// its credential. Call this once, before the body is read or a WS upgrades.
+pub async fn admission_native(
+    app: &App,
+    ctx: &RequestCtx,
+    peer: &str,
+) -> Result<Vec<(String, String)>, Box<Response<Body>>> {
+    if app.lan_only && !http_gate::is_private_network_address(peer) {
+        return Err(Box::new(express::json(
+            ctx,
+            403,
+            &http_gate::public_peer_rejected_dto(&ctx.ids),
+            &[],
+        )));
+    }
+    let snapshot = app.auth.snapshot().await.ok();
+    if let Some(snapshot) = &snapshot {
+        if snapshot.shutting_down {
+            return Err(Box::new(express::json(
+                ctx,
+                503,
+                &http_gate::error_dto("SERVER_SHUTTING_DOWN", "server is shutting down", &[], &ctx.ids),
+                &[("Retry-After", "1")],
+            )));
+        }
+        if ctx.method == Method::GET
+            && http_gate::verify_access_token(
+                &snapshot.secret,
+                http_gate::query_token(&ctx.original_url).as_deref(),
+            )
+        {
+            let cookie = super::auth::cookie(ctx, &snapshot.secret)
+                .map_err(|_| Box::new(express::error(ctx, 500, "authentication cookie failed")))?;
+            return Ok(vec![("Set-Cookie".into(), cookie)]);
+        }
+    }
+    if http_entry::relay_path(&JsString::from_rust_str(&ctx.path)) {
+        let credential = ctx
+            .headers
+            .get("x-api-key")
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let value = JsString::from_rust_str(ctx.headers.get("authorization")?);
+                http_entry::bearer(&value).map(|key| key.to_string_lossy())
+            });
+        if let Some(key) = credential
+            .as_deref()
+            .map(js_trim)
+            .filter(|key| key.starts_with("mcr1."))
+        {
+            let verdict = super::agy_accounts::relay_share_operation(
+                app,
+                "authorize",
+                json!({"credential":key,"pathname":ctx.path,"method":ctx.method.as_str()}),
+            )
+            .await
+            .map_err(|_| Box::new(express::error(ctx, 500, "relay authorization failed")))?;
+            if verdict["ok"] == true {
+                return Ok(Vec::new());
+            }
+        }
+    }
+    let Some(snapshot) = snapshot else {
+        return Err(Box::new(express::json(
+            ctx,
+            403,
+            &http_gate::auth_required_dto(&ctx.ids),
+            &[],
+        )));
+    };
+    match app.gate(ctx, peer, &snapshot).await {
+        None => Ok(Vec::new()),
+        Some(refusal) => Err(Box::new(refusal)),
+    }
+}
+
+pub(crate) async fn admission_for_app(
+    app: &App,
+    ctx: &RequestCtx,
+    peer: &str,
+    host: u16,
+) -> Result<Vec<(String, String)>, Box<Response<Body>>> {
+    if app.node_enabled {
+        return admission(ctx, peer, host).await;
+    }
+    if !app.auth.has_local() {
+        return Err(Box::new(super::auth_runtime_absent()));
+    }
+    admission_native(app, ctx, peer).await
+}
+
+pub(crate) async fn provider_name(
+    app: &std::sync::Arc<App>,
+    kind: &'static str,
+    id: &str,
+) -> Result<Option<String>, String> {
+    let app = app.clone();
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let summary = super::providers::records::summary(&app, kind, &id)?;
+        Ok(summary.map(|record| {
+            record["name"].as_str().filter(|name| !name.trim().is_empty())
+                .unwrap_or(&id).to_owned()
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Invoke the existing Rust HTTP admission owner with the original peer and
@@ -185,6 +295,56 @@ pub async fn handle(route: Route, ctx: &RequestCtx, host: u16) -> Response<Body>
         );
     };
     let (status, body) = source_catalog(&facts, app_type, &id, super::now_ms());
+    express::json(ctx, status, &body, NO_STORE)
+}
+
+pub async fn handle_native(
+    app: &std::sync::Arc<App>,
+    route: Route,
+    ctx: &RequestCtx,
+) -> Response<Body> {
+    if route == Route::Options {
+        return super::options(ctx, "GET,HEAD");
+    }
+    let Some((app_type, raw_id)) = path_parts(&ctx.path) else {
+        return express::error(ctx, 404, "not found");
+    };
+    let Some(id) = super::download::decode_uri_component(raw_id) else {
+        return express::error(ctx, 400, "Failed to decode param");
+    };
+    let task = app.clone();
+    let provider_id = id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        super::providers::records::summary(&task, app_type, &provider_id)
+    })
+    .await;
+    let Ok(Ok(summary)) = result else {
+        return express::json(
+            ctx,
+            500,
+            &json!({"ok":false,"reason":"catalog_unavailable"}),
+            NO_STORE,
+        );
+    };
+    let catalog = if app_type == "codex"
+        && summary
+            .as_ref()
+            .is_some_and(|row| row["isOfficial"] == true)
+    {
+        let refresh = should_refresh(app_type, &ctx.method, &ctx.original_url);
+        super::model_catalogs::provider_runtime::codex(app, &id, refresh, !refresh, refresh)
+            .await
+            .ok()
+            .map(|(_, catalog)| catalog)
+    } else {
+        None
+    };
+    let (status, body) = source_catalog(
+        &json!({"summary":summary,"catalog":catalog}),
+        app_type,
+        &id,
+        super::now_ms(),
+    );
     express::json(ctx, status, &body, NO_STORE)
 }
 

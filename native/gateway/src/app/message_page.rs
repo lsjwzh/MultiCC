@@ -2,6 +2,7 @@ use super::{
     express::{self, RequestCtx},
     App,
 };
+use crate::ws_chat_native::{history::HistoryError, lifecycle};
 use axum::{body::Body, http::Response};
 use base64::Engine;
 use multicc_core::{
@@ -11,6 +12,85 @@ use multicc_core::{
 };
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
+use std::sync::Arc;
+
+pub(super) async fn delete_message(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    session: &str,
+    message: &str,
+) -> Response<Body> {
+    let result = match query_value(&ctx.original_url, "shellId") {
+        QueryValue::Missing => {
+            app.native_chat
+                .hide_history_message(app, session, message)
+                .await
+        }
+        QueryValue::Text(shell_id) if !shell_id.is_empty() => {
+            hide_shell_message(app, &shell_id, session, message).await
+        }
+        _ => return express::json(ctx, 400, &json!({"error":"invalid shellId"}), &[]),
+    };
+
+    match result {
+        Ok(()) => express::json(ctx, 200, &json!({"ok":true}), &[]),
+        Err(HistoryError::SessionMissing | HistoryError::ScopeChanged) => {
+            express::json(ctx, 404, &json!({"error":"session not found"}), &[])
+        }
+        Err(HistoryError::MessageMissing) => {
+            express::json(ctx, 404, &json!({"error":"message not found"}), &[])
+        }
+        Err(HistoryError::Storage(error)) => {
+            eprintln!("[message-page] delete failed: {error}");
+            express::json(
+                ctx,
+                500,
+                &json!({"error":"chat history delete failed"}),
+                &[],
+            )
+        }
+    }
+}
+
+async fn hide_shell_message(
+    app: &Arc<App>,
+    shell_id: &str,
+    source: &str,
+    message: &str,
+) -> Result<(), HistoryError> {
+    let scope = lifecycle::shell_read(app, json!({"op":"chat","shellId":shell_id}))
+        .await
+        .map_err(|error| {
+            let rule = error
+                .strip_prefix("TASK_RULE:")
+                .and_then(|body| serde_json::from_str::<Value>(body).ok());
+            let code = rule
+                .as_ref()
+                .and_then(|rule| rule["code"].as_str())
+                .unwrap_or(&error);
+            match code {
+                "invalid_input"
+                | "invalid shellId"
+                | "shell_not_found"
+                | "source_session_missing"
+                | "task_not_found"
+                | "task_not_linked"
+                | "Execution is outside this shell"
+                | "Tasks must belong to the same project" => HistoryError::ScopeChanged,
+                _ => HistoryError::Storage(error),
+            }
+        })?;
+    let source_in_scope = scope["sessionIds"]
+        .as_array()
+        .is_some_and(|sessions| sessions.iter().any(|id| id == source));
+    let execution = scope["executionSessionId"]
+        .as_str()
+        .filter(|_| source_in_scope)
+        .ok_or(HistoryError::ScopeChanged)?;
+    app.native_chat
+        .hide_shell_history_message(app, execution, shell_id, source, message)
+        .await
+}
 
 pub async fn serve(
     app: &App,

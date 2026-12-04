@@ -1,0 +1,160 @@
+use super::*;
+
+struct Root(PathBuf);
+
+impl Root {
+    fn new() -> Self {
+        let name = crate::random_id::prefixed_id("multicc-records").unwrap();
+        let path = std::env::temp_dir().join(name);
+        fs::create_dir(&path).unwrap();
+        Self(fs::canonicalize(path).unwrap())
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn row(id: &str, directory: &str) -> V {
+    V::object(vec![
+        ("id", id.into()),
+        ("dirId", directory.into()),
+        ("kind", "chat".into()),
+    ])
+}
+
+#[test]
+fn replays_torn_legacy_directory_delete_before_publishing_tables() {
+    let root = Root::new();
+    let paths = Paths::new(root.0.clone());
+    paths
+        .directories
+        .save(&V::Array(vec![V::object(vec![("id", "dir".into())])]))
+        .unwrap();
+    paths
+        .sessions
+        .save(&V::Array(vec![row("old", "dir")]))
+        .unwrap();
+    let entry = JournalEntry {
+        id: "legacy-delete".into(),
+        kind: "delete-directory".into(),
+        ts: "1".into(),
+        files: vec![
+            journal_file(&paths.directories, "[]".into()),
+            journal_file(&paths.sessions, "[]".into()),
+        ],
+    };
+    let journal = state_tx::write_journal(&paths.journal, &entry).unwrap();
+    state_tx::apply_file(&entry.files[0]).unwrap();
+
+    let owner = SessionRecords::open(&root.0).unwrap();
+    assert_eq!(owner.boot_report().journal.replayed, 1);
+    assert!(!journal.exists());
+    assert!(owner
+        .read(|tables| tables.sessions.is_empty() && tables.directories.is_empty())
+        .unwrap());
+    let previous = fs::read_to_string(paths.root.join("directories.json.bak1")).unwrap();
+    assert!(previous.contains("\"id\": \"dir\""));
+    assert!(!paths.root.join("directories.json.bak2").exists());
+}
+
+#[test]
+fn backup_recovery_preserves_the_last_good_generation() {
+    let root = Root::new();
+    let paths = Paths::new(root.0.clone());
+    paths
+        .sessions
+        .save(&V::Array(vec![row("first", "dir")]))
+        .unwrap();
+    paths
+        .sessions
+        .save(&V::Array(vec![row("second", "dir")]))
+        .unwrap();
+    fs::write(&paths.sessions.file, b"{damaged").unwrap();
+
+    let owner = SessionRecords::open(&root.0).unwrap();
+    let backup = root.0.join("sessions.json.bak1");
+    assert_eq!(
+        owner.boot_report().sessions_recovered_from.as_ref(),
+        Some(&backup)
+    );
+    assert_eq!(
+        fs::read(&paths.sessions.file).unwrap(),
+        fs::read(backup).unwrap()
+    );
+    assert!(owner
+        .read(|tables| tables.sessions.get(&"first".into()).is_some())
+        .unwrap());
+}
+
+#[test]
+fn failed_mutation_preserves_earlier_staged_task_state_until_flush() {
+    let root = Root::new();
+    let id = JsString::from("session");
+    let owner = SessionRecords::open(&root.0).unwrap();
+    assert!(SessionRecords::open(&root.0).is_err());
+    owner
+        .mutate("create", |tables| {
+            tables.sessions.insert(row("session", "dir"))
+        })
+        .unwrap();
+    let patch = V::object(vec![("classifyState", "A".into())]);
+    owner
+        .stage(|table| table.patch_task_state(&id, &patch, 42.0))
+        .unwrap();
+    assert!(owner.is_dirty().unwrap());
+    assert_eq!(
+        owner.transact("delete", |tables| {
+            tables.sessions.remove(&id);
+            Err::<(), _>("aborted".into())
+        }),
+        Err(MutationError::Rejected("aborted".into()))
+    );
+    assert!(owner.is_dirty().unwrap());
+    owner.flush("task-state").unwrap();
+    assert!(!owner.is_dirty().unwrap());
+    drop(owner);
+
+    let reopened = SessionRecords::open(&root.0).unwrap();
+    let task_state = reopened
+        .read(|tables| tables.sessions.task_state(&id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(task_state.get("classifyState"), Some(&"A".into()));
+    assert_eq!(task_state.get("classifyUpdatedAt"), Some(&V::Number(42.0)));
+}
+
+#[test]
+fn out_of_band_write_requires_recovery_and_keeps_snapshots_detached() {
+    let root = Root::new();
+    let paths = Paths::new(root.0.clone());
+    let local = JsString::from("local");
+    paths
+        .sessions
+        .save(&V::Array(vec![row("local", "dir")]))
+        .unwrap();
+    let owner = SessionRecords::open(&root.0).unwrap();
+    let before = owner.snapshot().unwrap();
+    paths
+        .sessions
+        .save(&V::Array(vec![row("external", "dir")]))
+        .unwrap();
+
+    assert!(matches!(
+        owner.transact("remove", |tables| Ok(tables.sessions.remove(&local))),
+        Err(MutationError::RefreshRequired(_))
+    ));
+    assert!(matches!(
+        owner.transact::<()>("remove", |_| panic!("must recover first")),
+        Err(MutationError::RecoveryRequired)
+    ));
+    owner.recover().unwrap();
+    assert!(before.sessions.get(&local).is_some());
+    assert_eq!(owner.session(&local).unwrap(), None);
+    assert_eq!(
+        owner.session(&"external".into()).unwrap(),
+        Some(row("external", "dir"))
+    );
+}

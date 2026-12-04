@@ -258,6 +258,14 @@ impl TaskStore {
         Ok(titles)
     }
 
+    pub fn document_session_task(file: &Path, session: &str) -> Result<Option<String>> {
+        let Some(store) = Self::open_chat_reader(file)? else {
+            return Ok(None);
+        };
+        let task = store.chat_task_for_session(session)?;
+        Ok(task["id"].as_str().map(str::to_owned))
+    }
+
     fn open_chat_reader(file: &Path) -> Result<Option<Self>> {
         if !file.try_exists().map_err(err)? {
             return Ok(None);

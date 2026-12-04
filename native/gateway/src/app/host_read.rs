@@ -642,3 +642,39 @@ mod tests {
         multicc_core::js::serde::js_json_stringify(value)
     }
 }
+
+/// Compose native host services after the shared route gate has authorized
+/// the request. Tunnel status is read from its runtime owner.
+pub async fn handle_local<TunnelFacts>(
+    app: &super::App,
+    ctx: &RequestCtx,
+    route: Route,
+    peer: &str,
+    token: &str,
+    tunnel_facts: impl FnOnce(Route) -> TunnelFacts,
+) -> Response<Body>
+where
+    TunnelFacts: std::future::Future<Output = Result<Value, std::io::Error>>,
+{
+    match route {
+        Route::AccessToken => access_token(ctx, token, peer),
+        Route::VapidKey => super::web_push::vapid(ctx, &app.vapid_key).await,
+        Route::PushHealth => super::web_push::health(app, ctx).await,
+        Route::Notify => super::notification_reads::settings(app, ctx).await,
+        Route::Power => {
+            let local = http_gate::is_local_request(peer, &ctx.headers);
+            match app.power.settings(local).await {
+                Ok(settings) => express::json(ctx, 200, &settings, &[]),
+                Err(()) => internal(ctx, None, "cannot read power settings"),
+            }
+        }
+        Route::Battery => express::json(ctx, 200, &app.battery.read(&app.power).await, &[]),
+        Route::Tunnel | Route::Funnel | Route::Ipv6 | Route::Sakurafrp => {
+            match tunnel_facts(route).await {
+                Ok(facts) if route == Route::Funnel => echo_status_wrapper(ctx, Some(&facts)),
+                Ok(facts) => echo_json(ctx, Some(&facts)),
+                Err(_) => internal(ctx, None, "cannot read tunnel status"),
+            }
+        }
+    }
+}

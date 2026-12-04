@@ -157,7 +157,7 @@ function build({ platform = process.platform, arch = process.arch,
   targetDir = process.env.CARGO_TARGET_DIR,
   profile = process.env.MULTICC_RUST_PROFILE || 'release',
   requireRemote = process.env.MULTICC_REQUIRE_RUST_BUNDLE === '1',
-  remoteOnly = false, cdpdOnly = false, gatewayOnly = false, repoRoot, run = spawnSync, probe = probeStagedAddon, logger = console } = {}) {
+  remoteOnly = false, cdpdOnly = false, gatewayOnly = false, distribution = false, repoRoot, run = spawnSync, probe = probeStagedAddon, logger = console } = {}) {
   const repo = path.resolve(repoRoot || path.resolve(__dirname, '..'));
   const target = targetFor(platform, arch);
   const buildProfile = normalizeProfile(profile);
@@ -180,7 +180,7 @@ function build({ platform = process.platform, arch = process.arch,
   };
   const produced = [];
 
-  if (!remoteOnly && !cdpdOnly && !gatewayOnly) {
+  if (!distribution && !remoteOnly && !cdpdOnly && !gatewayOnly) {
     cargo('multicc-addon');
     const library = platform === 'win32' ? 'multicc_addon.dll'
       : platform === 'darwin' ? 'libmulticc_addon.dylib' : 'libmulticc_addon.so';
@@ -286,6 +286,20 @@ function build({ platform = process.platform, arch = process.arch,
     try {
       cargo(GATEWAY_CRATE);
       cargo('multicc-core');
+      if (distribution) {
+        cargo('multicc-writer-launcher');
+        const suffix = platform === 'win32' ? '.exe' : '';
+        for (const bin of ['multicc-standalone', 'multicc-writer']) {
+          const binary = `${bin}${suffix}`;
+          const binarySource = path.resolve(targetDir, target, profileDir, binary);
+          const binaryFile = path.resolve(out, `${platform}-${arch}`, binary);
+          verify(binarySource, platform, arch);
+          const temporary = copyStaged(binarySource, binaryFile, { executable: true });
+          try { fs.renameSync(temporary, binaryFile); }
+          finally { fs.rmSync(temporary, { force: true }); }
+          produced.push({ kind: bin, file: binaryFile });
+        }
+      }
       const restartName = restartBinaryName(platform);
       const restartSource = path.resolve(targetDir, target, profileDir, restartName);
       const restartFile = path.resolve(out, `${platform}-${arch}`, restartName);
@@ -367,12 +381,13 @@ function parseArgs(argv, env = process.env) {
     const flag = argv[i];
     if (flag === '--remote-only') { options.remoteOnly = true; continue; }
     if (flag === '--cdpd-only') { options.cdpdOnly = true; continue; }
+    if (flag === '--distribution') { options.distribution = true; options.requireRemote = true; continue; }
     if (flag === '--gateway-only') { options.gatewayOnly = true; continue; }
     if (flag === '--require-remote') { options.requireRemote = true; continue; }
     if (flag === '--dev') { options.profile = 'dev'; continue; }
     const key = { '--out': 'out', '--platform': 'platform', '--arch': 'arch', '--target-dir': 'targetDir', '--profile': 'profile' }[flag];
     if (!key || !argv[i + 1]) {
-      throw new Error('参数：--out 目录 --platform 平台 --arch 架构 --target-dir 编译缓存目录 [--profile dev|release] [--dev] [--remote-only] [--cdpd-only] [--gateway-only] [--require-remote]');
+      throw new Error('参数：--out 目录 --platform 平台 --arch 架构 --target-dir 编译缓存目录 [--profile dev|release] [--dev] [--remote-only] [--cdpd-only] [--gateway-only] [--distribution] [--require-remote]');
     }
     const value = argv[++i];
     options[key] = key === 'profile' ? normalizeProfile(value) : value;

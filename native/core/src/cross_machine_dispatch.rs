@@ -418,8 +418,10 @@ pub async fn request_peer_json(
     body: Option<&Value>,
 ) -> Value {
     let result = async {
-        let peer = machines::peer_handle(root, machine_id)?;
-        let (self_id, self_name) = machines::self_identity(root)?;
+        let machine_id = machine_id.to_owned();
+        let (peer, (self_id, self_name)) = machines::registry_io(root, move |root| {
+            Ok((machines::peer_handle(root, &machine_id)?, machines::self_identity(root)?))
+        }).await?;
         if !network::api_path(path) {
             return Ok(json!({
                 "status": 403,
@@ -452,7 +454,7 @@ pub async fn request_peer_json(
                 .header("content-type", "application/json")
                 .body(serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec()));
         }
-        let response = req
+        let mut response = req
             .send()
             .await
             .map_err(|e| network::transport_error(&e, "暂时连接不上目标电脑"))?;
@@ -463,10 +465,14 @@ pub async fn request_peer_json(
             }));
         }
         let status = response.status().as_u16();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| network::transport_error(&e, "读取目标电脑响应失败"))?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await
+            .map_err(|e| network::transport_error(&e, "读取目标电脑响应失败"))? {
+            if bytes.len() + chunk.len() > MAX_SSE_BUFFER_BYTES {
+                return Err(machines::error_reply_err(502, "machine_response_too_large", "目标电脑返回的内容过大"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         let data: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
             let text = String::from_utf8_lossy(&bytes);
             json!({ "ok": status < 400, "error": text.chars().take(500).collect::<String>() })
@@ -518,8 +524,8 @@ pub async fn stream_peer_receipts<F, Fut>(
         let delay = backoff_delay(attempt);
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            change = stop_rx.changed() => {
+                if change.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }
@@ -544,7 +550,10 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let peer = match machines::peer_handle(root, machine_id) {
+    let peer_id = machine_id.to_owned();
+    let peer = match machines::registry_io(root, move |root| machines::peer_handle(root, &peer_id))
+        .await
+    {
         Ok(p) => p,
         Err(_) => return StreamSessionEnd::Unauthorized,
     };
@@ -592,8 +601,8 @@ where
     loop {
         let next_chunk = tokio::select! {
             chunk = tokio::time::timeout(SSE_CLIENT_READ_TIMEOUT, response.chunk()) => chunk,
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            change = stop_rx.changed() => {
+                if change.is_err() || *stop_rx.borrow() {
                     return StreamSessionEnd::Stopped;
                 }
                 continue;

@@ -230,12 +230,8 @@ pub struct Store {
 }
 impl Store {
     pub fn open(file: PathBuf, key_file: Option<PathBuf>) -> Result<Self, String> {
-        let value = crate::durable_state::load_or_recover(&file)?.unwrap_or(V::Array(vec![]));
-        let V::Array(records) = value else {
-            return Err(
-                "RELAY_STORE_INVALID: provider relay share store data must be an array".into(),
-            );
-        };
+        let _lock = Self::transaction_lock(&file)?;
+        let records = Self::load(&file)?;
         let key_file = key_file.unwrap_or_else(|| {
             let mut name = file.as_os_str().to_os_string();
             name.push(".key");
@@ -244,9 +240,24 @@ impl Store {
         Ok(Self {
             file,
             key_file,
-            records: records.into_iter().map(copy_object).collect(),
+            records,
             seal_key: None,
         })
+    }
+
+    fn transaction_lock(file: &std::path::Path) -> Result<fs::File, String> {
+        let mut name = file.as_os_str().to_os_string();
+        name.push(".transaction");
+        crate::provider_store::lock_wait(std::path::Path::new(&name))
+    }
+    fn load(file: &std::path::Path) -> Result<Vec<V>, String> {
+        match crate::durable_state::load_or_recover(file)? {
+            None => Ok(Vec::new()),
+            Some(V::Array(records)) => Ok(records.into_iter().map(copy_object).collect()),
+            Some(_) => {
+                Err("RELAY_STORE_INVALID: provider relay share store data must be an array".into())
+            }
+        }
     }
     fn commit(&mut self, next: Vec<V>) -> Result<(), String> {
         crate::durable_state::save(&self.file, "provider-relay-shares", &V::Array(next.clone()))?;
@@ -257,30 +268,34 @@ impl Store {
         if let Some(key) = self.seal_key {
             return Some(key);
         }
-        if let Ok(value) = fs::read_to_string(&self.key_file) {
-            let value = js::string::js_trim(&value);
-            if value.len() == 64
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
+        match fs::read_to_string(&self.key_file) {
+            Ok(value) => {
+                let value = js::string::js_trim(&value);
+                if value.len() != 64
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return None;
+                }
                 let key: [u8; 32] = unhex(value).try_into().ok()?;
                 self.seal_key = Some(key);
-                return Some(key);
+                Some(key)
             }
+            Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
+                let key = random::<32>().ok()?;
+                crate::state_file::write_text_atomic(&self.key_file, &hex(&key), 0o600, 0o700)
+                    .ok()?;
+                self.seal_key = Some(key);
+                Some(key)
+            }
+            Err(_) => None,
         }
-        if !create {
-            return None;
-        }
-        let key = random::<32>().ok()?;
-        crate::state_file::write_text_atomic(&self.key_file, &hex(&key), 0o600, 0o700).ok()?;
-        self.seal_key = Some(key);
-        Some(key)
     }
     fn seal(&mut self, credential: &str, id: &str) -> Result<V, String> {
-        let Some(key) = self.key(true) else {
-            return Ok(V::Null);
-        };
+        let key = self
+            .key(true)
+            .ok_or("RELAY_SEAL_FAILED: relay key unavailable")?;
         let iv = random::<12>()?;
         let encrypted = Aes256Gcm::new_from_slice(&key)
             .unwrap()
@@ -347,6 +362,11 @@ impl Store {
         Ok(expected.len() == 32 && bool::from(actual.as_slice().ct_eq(expected.as_slice())))
     }
     pub fn run(&mut self, operation: &str, input: &V, now: f64) -> Result<V, String> {
+        // The compatibility addon and gateway can run in separate processes.
+        // Refresh inside the same lock that protects sealing and mutation.
+        let _lock = Self::transaction_lock(&self.file)?;
+        self.records = Self::load(&self.file)?;
+        self.seal_key = None;
         match operation {
             "create" => self.create(input, now),
             "list" => {

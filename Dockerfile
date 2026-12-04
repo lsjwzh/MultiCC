@@ -4,12 +4,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY .cargo/ .cargo/
 COPY native/ native/
+COPY install.sh install.ps1 ./
 RUN cargo build --release --locked --manifest-path native/Cargo.toml \
     -p multicc-core -p multicc-gateway -p multicc-writer-launcher -p multicc-remote -p multicc-cdpd --bin restart-supervisor --bin multicc-gateway --bin multicc-writer --bin multicc-remote --bin multicc-cdpd
 
 COPY package.json .
 COPY public/ public/
 COPY plugins/ plugins/
+COPY skills/multicc-artifact/ skills/multicc-artifact/
 COPY scripts/stage-rust-runtime.sh scripts/
 RUN sh scripts/stage-rust-runtime.sh /runtime
 

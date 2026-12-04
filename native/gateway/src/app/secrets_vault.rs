@@ -6,27 +6,19 @@
 //! * `DELETE /api/secrets/:name`
 //! * `GET/HEAD /api/secrets/:name/value`
 //!
-//! Path matching (two decoded parameters), request validation, status codes,
-//! response field order and error mapping live here. What stays in Node is the
-//! store itself: the entries with their values, `createdAt`/`updatedAt`, the
-//! 500-entry capacity, the `localeCompare` ordering and the audit rows. It is
-//! reached through one host port, [`crate::host_port`], served by the Node shim
-//! on `/api/__host/secrets-vault`; that side owns the projection to
-//! `{name,description,source,createdAt,updatedAt,updatedBy?}` (values never
-//! leave it except through `reveal`).
-//!
-//! In standalone mode the list reads the startup metadata snapshot only after
-//! the local audit journal records access. The remaining operations and all
-//! compatibility-mode operations still use the live store in the host.
-//!
-//! Node answered each request to completion on one thread. Each host operation
-//! awaits the host once, so [`App::secrets_vault`] serializes requests: the
-//! rename's old/new pair and the capacity check both read store state before
-//! writing it, and a request must not see another's half-finished round trip.
+//! The standalone gateway uses the shared native vault owner. The host adapter
+//! remains for compatibility mode, whose child still owns its live vault.
 
 use axum::body::Body;
 use axum::http::{Method, Response};
-use multicc_core::js::string::{js_trim, utf16_len};
+use multicc_core::{
+    js::{
+        self,
+        string::{js_trim, utf16_len},
+        JsString, JsValue as V,
+    },
+    vault_store::{AuditContext, FileVault, Upsert, VaultError},
+};
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
@@ -38,18 +30,15 @@ const HOST_PATH: &str = "/api/__host/secrets-vault";
 
 /// `NAME_RULE` in src/secrets-vault.js: the one 400 message a bad new name
 /// gets, on create and on rename.
-const NAME_RULE: &str = "name must be a valid env var identifier ([A-Za-z_][A-Za-z0-9_]*, 1-64 chars) so it can be injected as $NAME";
+use multicc_core::vault_store::{valid_name as is_name, NAME_RULE};
 
 /// `MAX_VALUE_LENGTH`: compared with JS `value.length`, i.e. UTF-16 code units.
 pub const MAX_VALUE_LENGTH: usize = 64 * 1024;
 
-/// The store's entry cap (`MAX_ENTRIES` in src/secrets-vault.js). The store
-/// lives in Node, so it is the host that reports `reason:"full"`; the number is
-/// documented here, not enforced.
-pub const MAX_ENTRIES: usize = 500;
+/// The entry cap shared by the standalone and compatibility vaults.
+pub const MAX_ENTRIES: usize = multicc_core::vault_store::MAX_ENTRIES;
 
-/// `MAX_DESCRIPTION`: the store trims and cuts a description to this many
-/// UTF-16 units. The cut is a store rule, so the host applies it.
+/// The store trims and cuts a description to this many UTF-16 units.
 pub const MAX_DESCRIPTION: usize = 500;
 
 /// Express matched route literals case-insensitively and parameters exactly as
@@ -116,21 +105,6 @@ pub fn path_name(path: &str) -> Option<String> {
     Some(js_trim(&decode(raw)).to_string())
 }
 
-/// `NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/` (ASCII, so bytes are units).
-fn is_name(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > 64 {
-        return false;
-    }
-    let first = bytes[0];
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-}
-
 /// `LEGACY_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/`: lookup names may still be the
 /// pre-tightening entries, which is what keeps them readable and deletable.
 use multicc_core::vault_metadata::legacy_name as is_legacy_name;
@@ -192,6 +166,81 @@ fn host_ok(answer: &Value) -> bool {
     answer.get("ok") == Some(&Value::Bool(true))
 }
 
+const HTTP_AUDIT: AuditContext<'static> = AuditContext {
+    source: "http",
+    session_id: None,
+    turn_id: None,
+    task_id: None,
+};
+
+fn entry_answer(entry: V) -> V {
+    V::object(vec![("ok", V::Bool(true)), ("entry", entry)])
+}
+
+async fn native(
+    app: &App,
+    ctx: &RequestCtx,
+    call: impl FnOnce(&FileVault) -> Result<(u16, V), VaultError> + Send + 'static,
+) -> Response<Body> {
+    let Some(vault) = app.auth.local_vault() else {
+        return unavailable(ctx);
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let (status, reply) = call(&vault)?;
+        let bytes = js::json_stringify(&reply)
+            .ok_or(VaultError::Unavailable)?
+            .into_bytes();
+        Ok::<_, VaultError>((status, bytes))
+    })
+    .await;
+    match result {
+        Ok(Ok((status, bytes))) => {
+            express::send(ctx, status, "application/json; charset=utf-8", bytes, &[])
+        }
+        Ok(Err(VaultError::Missing)) => not_found(ctx),
+        Ok(Err(VaultError::Full)) => {
+            express::json(ctx, 409, &json!({"error": "vault is full"}), &[])
+        }
+        Ok(Err(VaultError::Exists)) => express::json(
+            ctx,
+            409,
+            &json!({"error": "target name already exists"}),
+            &[],
+        ),
+        Ok(Err(VaultError::InvalidName)) => {
+            express::json(ctx, 400, &json!({"error": NAME_RULE}), &[])
+        }
+        Ok(Err(VaultError::InvalidValue)) => value_error(ctx),
+        _ => unavailable(ctx),
+    }
+}
+
+/// Shared audited lookup for the provider routing test and live classifier.
+pub(crate) async fn read_key(
+    app: &App,
+    name: &str,
+    source: &'static str,
+    session_id: Option<&str>,
+) -> Option<String> {
+    let vault = app.auth.local_vault()?;
+    let name = name.to_owned();
+    let session_id = session_id.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let context = AuditContext {
+            source,
+            session_id: session_id.as_deref(),
+            ..HTTP_AUDIT
+        };
+        let value = vault.reveal(context, &name).ok()?;
+        let value = value.to_string_lossy();
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// The trimmed, legacy-valid `:name` of a claimed `/:name…` path.
 fn lookup_name(ctx: &RequestCtx) -> Option<String> {
     let name = path_name(&ctx.path)?;
@@ -201,17 +250,10 @@ fn lookup_name(ctx: &RequestCtx) -> Option<String> {
 /// `GET|HEAD /api/secrets`: the metadata-only projection, already sorted by
 /// the store, re-emitted as received.
 pub async fn list(app: &App, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let _serialized = app.secrets_vault.lock().await;
     if !app.node_enabled {
-        let Some(catalog) = app.vault_metadata.get().cloned() else {
-            return unavailable(ctx);
-        };
-        let audit = app.data_root.join("logs/secret-audit.jsonl");
-        return match tokio::task::spawn_blocking(move || catalog.list(&audit)).await {
-            Ok(Ok(bytes)) => express::send(ctx, 200, "application/json; charset=utf-8", bytes, &[]),
-            _ => unavailable(ctx),
-        };
+        return native(app, ctx, |vault| Ok((200, vault.list(HTTP_AUDIT)?))).await;
     }
+    let _serialized = app.secrets_vault.lock().await;
     let Some(answer) = host(host_port_num, json!({ "op": "list" })).await else {
         return unavailable(ctx);
     };
@@ -234,7 +276,6 @@ pub async fn create(
     body: &Value,
     host_port_num: u16,
 ) -> Response<Body> {
-    let _serialized = app.secrets_vault.lock().await;
     // `req.body || {}`: a JSON array or scalar body has no fields either.
     let object = body.as_object();
     let name = match object.and_then(|object| object.get("name")) {
@@ -251,15 +292,41 @@ pub async fn create(
     if value.is_empty() || utf16_len(value) > MAX_VALUE_LENGTH {
         return value_error(ctx);
     }
-    let mut payload = Map::new();
-    payload.insert("op".to_string(), Value::String("upsert".to_string()));
-    payload.insert("name".to_string(), Value::String(name));
-    payload.insert("value".to_string(), Value::String(value.clone()));
     // `body.source === 'agent' ? 'agent' : 'user'`: strict string equality.
     let source = match object.and_then(|object| object.get("source")) {
         Some(Value::String(text)) if text == "agent" => "agent",
         _ => "user",
     };
+    if !app.node_enabled {
+        let value = JsString::from(value.as_str());
+        let description = body["description"].as_str().map(JsString::from);
+        let session = body.get("sessionId").filter(|id| js::serde::truthy(id));
+        let updated_by = session.map(|id| JsString::from(js::serde::js_string(id)));
+        let session_id = session.and_then(Value::as_str).map(str::to_owned);
+        return native(app, ctx, move |vault| {
+            let audit = AuditContext {
+                session_id: session_id.as_deref(),
+                ..HTTP_AUDIT
+            };
+            let (entry, created) = vault.upsert(
+                audit,
+                Upsert {
+                    name: &name,
+                    value: &value,
+                    description: description.as_ref(),
+                    source,
+                    updated_by: updated_by.as_ref(),
+                },
+            )?;
+            Ok((if created { 201 } else { 200 }, entry_answer(entry)))
+        })
+        .await;
+    }
+    let _serialized = app.secrets_vault.lock().await;
+    let mut payload = Map::new();
+    payload.insert("op".to_string(), Value::String("upsert".to_string()));
+    payload.insert("name".to_string(), Value::String(name));
+    payload.insert("value".to_string(), Value::String(value.clone()));
     payload.insert("source".to_string(), Value::String(source.to_string()));
     // Passed through only when the body field was a string / present; the host
     // applies trim, the description cut, and keep-existing for a missing one.
@@ -295,7 +362,6 @@ pub async fn rename(
     body: &Value,
     host_port_num: u16,
 ) -> Response<Body> {
-    let _serialized = app.secrets_vault.lock().await;
     let Some(name) = lookup_name(ctx) else {
         return not_found(ctx);
     };
@@ -306,6 +372,14 @@ pub async fn rename(
     if !is_name(&to) {
         return express::json(ctx, 400, &json!({ "error": NAME_RULE }), &[]);
     }
+    if !app.node_enabled {
+        return native(app, ctx, move |vault| {
+            let entry = vault.rename(HTTP_AUDIT, &name, &to)?;
+            Ok((200, entry_answer(entry)))
+        })
+        .await;
+    }
+    let _serialized = app.secrets_vault.lock().await;
     let Some(answer) = host(
         host_port_num,
         json!({ "op": "rename", "name": name, "to": to }),
@@ -332,10 +406,17 @@ pub async fn rename(
 
 /// `DELETE /api/secrets/:name`.
 pub async fn remove(app: &App, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let _serialized = app.secrets_vault.lock().await;
     let Some(name) = lookup_name(ctx) else {
         return not_found(ctx);
     };
+    if !app.node_enabled {
+        return native(app, ctx, move |vault| {
+            vault.remove(HTTP_AUDIT, &name)?;
+            Ok((200, V::object(vec![("ok", V::Bool(true))])))
+        })
+        .await;
+    }
+    let _serialized = app.secrets_vault.lock().await;
     let Some(answer) = host(host_port_num, json!({ "op": "remove", "name": name })).await else {
         return unavailable(ctx);
     };
@@ -351,10 +432,24 @@ pub async fn remove(app: &App, ctx: &RequestCtx, host_port_num: u16) -> Response
 /// `GET|HEAD /api/secrets/:name/value`: the panel's reveal action. The value
 /// is re-emitted from the host answer and never logged or put in an error.
 pub async fn reveal(app: &App, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let _serialized = app.secrets_vault.lock().await;
     let Some(name) = lookup_name(ctx) else {
         return not_found(ctx);
     };
+    if !app.node_enabled {
+        return native(app, ctx, move |vault| {
+            let value = vault.reveal(HTTP_AUDIT, &name)?;
+            Ok((
+                200,
+                V::object(vec![
+                    ("ok", V::Bool(true)),
+                    ("name", V::from(name)),
+                    ("value", V::String(value)),
+                ]),
+            ))
+        })
+        .await;
+    }
+    let _serialized = app.secrets_vault.lock().await;
     let Some(answer) = host(host_port_num, json!({ "op": "reveal", "name": name })).await else {
         return unavailable(ctx);
     };

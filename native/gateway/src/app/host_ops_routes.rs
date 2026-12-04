@@ -4,26 +4,10 @@
 //! env-doctor}.js` — the 40 routes listed in
 //! [`multicc_core::host_ops_routes`].
 //!
-//! Path matching, parameter decoding, the automatic `OPTIONS` answer and the
-//! session access guard live in `multicc_core::host_ops_routes` and
-//! [`super::session_admin`]. Everything else is a Node or host fact: the
-//! detached restart/update launchers (`src/server-restart.js`,
-//! `src/update-runner.js`), the Xcode/Git toolchain probes, the macOS TCC and
-//! power services, the Agent provisioner, the shell environment probe and
-//! repair terminal, the `.env` writer and the tunnel/push runtimes, the skill
-//! sync runtime, and the doctor / environment-doctor services. Node keeps
-//! exactly those behind one host port, `POST /api/__host/host-ops`
-//! (`native/addon/src/host_ops_host.rs`). Doctor operations return their service
-//! result for the gateway to present. Other operations answer `{ status, body, headers }`
-//! — the status, JSON body and response headers the retired Express handler
-//! produced — so the public contract stays byte-identical.
-//!
-//! Two process-level routes are deliberately only *validated* here:
-//! `POST /api/restart` and `POST /api/update` decide the DTO (202/409/503,
-//! `activeStreaming`, `targetVersion`, request ids) in Rust but the detached
-//! launcher stays in the host port. The front door never starts a restart or
-//! an update itself, so a differential that injects a fake spawn can drive the
-//! whole branch without changing the running service.
+//! Path matching, body parsing and session guards are shared with the other
+//! gateway routes. The Rust runtime owns host lifecycle, power, system
+//! settings, diagnosis, the operations terminal and standalone updates.
+//! Explicit Node mode uses the existing host port for these operations.
 //!
 //! Locality is decided here, on the real client address, and passed to the
 //! host as one boolean. The Node child sees every host-port call as loopback
@@ -50,9 +34,10 @@ use multicc_core::http_gate::{
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
-use crate::app::session_admin::guard_facts;
+use crate::app::session_admin::guard_for_app;
 use crate::app::App;
 use crate::host_port;
+use crate::terminal::ops;
 
 /// The host port the Node child serves (`native/addon/src/host_ops_host.rs`).
 const HOST_PATH: &str = "/api/__host/host-ops";
@@ -276,13 +261,22 @@ fn relay(ctx: &RequestCtx, answer: Value) -> Response<Body> {
 /// `/api/sessions/:id/doctor` routes — before the handler and before OPTIONS,
 /// exactly like the `app.use` mount it replaces.
 async fn guarded(
+    app: &App,
     ctx: &RequestCtx,
     index: usize,
     parts: &[&str],
     host: u16,
 ) -> Option<Response<Body>> {
-    let id = parts.get(index).copied().unwrap_or("");
-    let found = match guard_facts(host, id, ctx.method.as_str()).await {
+    let raw_id = parts.get(index).copied().unwrap_or("");
+    let id = if app.node_enabled {
+        raw_id.to_owned()
+    } else {
+        match decoded(ctx, raw_id) {
+            Ok(id) => id,
+            Err(response) => return Some(response),
+        }
+    };
+    let found = match guard_for_app(app, host, &id, ctx.method.as_str()).await {
         Ok(found) => found,
         Err(_) => return Some(unavailable(ctx)),
     };
@@ -319,7 +313,7 @@ pub async fn handle(
         _ => host_ops_routes::guard_index(&parts),
     };
     if let Some(index) = guard_segment {
-        if let Some(refusal) = guarded(ctx, index, &parts, host).await {
+        if let Some(refusal) = guarded(app, ctx, index, &parts, host).await {
             return refusal;
         }
     }
@@ -342,11 +336,63 @@ pub async fn handle(
         },
     };
 
-    if !app.node_enabled && route == Route::SettingsNotify {
-        return super::notification_reads::save(app, ctx, request_body).await;
-    }
-    if !app.node_enabled && route == Route::UpdateStatus {
-        return super::update_status::read(app, ctx).await;
+    let local = http_gate::is_local_request(peer, &ctx.headers);
+    if !app.node_enabled {
+        let offset = |value: f64| {
+            if value.is_finite() && value > 0.0 {
+                value as u64
+            } else {
+                0
+            }
+        };
+        match route {
+            Route::SettingsNotify => {
+                return super::notification_reads::save(app, ctx, request_body).await;
+            }
+            Route::UpdateStatus => return super::update_status::read(app, ctx).await,
+            Route::Update => {
+                return super::update_start::start(
+                    app,
+                    ctx,
+                    &request_body,
+                    snapshot.shutting_down || app.host_lifecycle.pending(),
+                )
+                .await;
+            }
+            Route::OpsEnv => {
+                return express::json(ctx, 200, &ops::environment(&app.home_dir).await, &[]);
+            }
+            Route::OpsRunStart => {
+                let (status, result) = app.ops_terminal.start(&request_body, &app.home_dir);
+                return express::json(ctx, status, &result, &[]);
+            }
+            Route::OpsRunStatus => {
+                let from = query_string(&query_value(&ctx.original_url, "from"));
+                let from = offset(multicc_core::js::serde::js_string_to_number(&from));
+                return express::json(ctx, 200, &app.ops_terminal.status(from), &[]);
+            }
+            Route::OpsRunStop => {
+                let from = offset(multicc_core::js::serde::js_to_number(&request_body["from"]));
+                return express::json(ctx, 200, &app.ops_terminal.stop(from), &[]);
+            }
+            _ => {}
+        }
+        if let Some(response) =
+            super::host_lifecycle::handle(app, route, ctx, &request_body, snapshot.shutting_down)
+                .await
+        {
+            return response;
+        }
+        if let Some(response) =
+            super::host_power::handle(app, route, ctx, &request_body, local).await
+        {
+            return response;
+        }
+        if let Some(response) =
+            super::host_system::handle(app, route, ctx, &request_body, local).await
+        {
+            return response;
+        }
     }
     let Some(op) = route.op() else {
         return express::error(ctx, 500, "native route has no host op");
@@ -371,6 +417,14 @@ pub async fn handle(
         }
     }
     if let Some(input) = doctor_input(&route, &payload, &request_body) {
+        if !app.node_enabled {
+            let result = if matches!(route, Route::EnvDoctorStart | Route::SessionDoctorStart) {
+                app.host_doctors.start(app, route, input).await
+            } else {
+                app.host_doctors.result(route, &input)
+            };
+            return doctor_response(ctx, &route, json!({"result":result}));
+        }
         return match call(ctx, host, json!({ "op": op, "input": input })).await {
             Ok(answer) => doctor_response(ctx, &route, answer),
             Err(response) => response,
@@ -380,10 +434,7 @@ pub async fn handle(
     payload.insert("body".into(), request_body);
     // The Node child sees every host-port call as loopback; the decision is
     // made here on the real client address and passed as one fact.
-    payload.insert(
-        "local".into(),
-        Value::Bool(http_gate::is_local_request(peer, &ctx.headers)),
-    );
+    payload.insert("local".into(), Value::Bool(local));
     // `req.id` is echoed by the restart/update failure DTOs. Both sides derive
     // it from the same `X-Request-Id` rule (`http_gate::request_ids`).
     payload.insert("requestId".into(), Value::String(ctx.ids.0.clone()));

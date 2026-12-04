@@ -19,12 +19,15 @@
 //! interleave. That loop now awaits the host port once per session; the host
 //! side owns the serialization it needs.
 
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+
 use axum::body::Body;
 use axum::http::{Method, Response};
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
-use crate::app::Route;
+use crate::app::{App, Route};
 use crate::host_port;
 
 /// The host port the Node child serves (`src/routes/host-read-host.js`).
@@ -184,6 +187,10 @@ pub async fn skills(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
     if !host_ok(&answer) {
         return unavailable(ctx);
     }
+    skills_response(ctx, &answer)
+}
+
+fn skills_response(ctx: &RequestCtx, answer: &Value) -> Response<Body> {
     let skills = answer
         .get("skills")
         .cloned()
@@ -219,6 +226,10 @@ pub async fn presets(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
     if !host_ok(&answer) {
         return presets_unavailable(ctx);
     }
+    presets_response(ctx, &answer)
+}
+
+fn presets_response(ctx: &RequestCtx, answer: &Value) -> Response<Body> {
     // `{ source, version, generatedAt, categories, featured, presets }` in
     // that order; `JSON.stringify` drops the keys the host left undefined.
     let mut body = Map::new();
@@ -273,6 +284,10 @@ pub async fn claude_sessions(ctx: &RequestCtx, host_port_num: u16) -> Response<B
     if !host_ok(&answer) {
         return unavailable(ctx);
     }
+    history_response(ctx, &answer)
+}
+
+fn history_response(ctx: &RequestCtx, answer: &Value) -> Response<Body> {
     let sessions = match answer.get("sessions") {
         Some(value @ Value::Array(_)) => value.clone(),
         _ => Value::Array(Vec::new()),
@@ -319,7 +334,11 @@ pub async fn delete_session(ctx: &RequestCtx, host_port_num: u16) -> Response<Bo
     let Some(answer) = answer else {
         return unavailable(ctx);
     };
-    if host_ok(&answer) {
+    remove_response(ctx, &answer)
+}
+
+fn remove_response(ctx: &RequestCtx, answer: &Value) -> Response<Body> {
+    if host_ok(answer) {
         let mut body = Map::new();
         body.insert("ok".to_string(), Value::Bool(true));
         if let Some(freed) = answer.get("freed") {
@@ -344,22 +363,9 @@ pub async fn delete_session(ctx: &RequestCtx, host_port_num: u16) -> Response<Bo
 
 /// `DELETE /api/agent-resources/claude-sessions?olderThanDays=N`.
 pub async fn purge_sessions(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    // `Number(String(req.query.olderThanDays || ''))`.
-    let raw = multicc_core::http_gate::query_string(&multicc_core::http_gate::query_value(
-        &ctx.original_url,
-        "olderThanDays",
-    ));
-    let older_than_days = multicc_core::js::serde::js_string_to_number(&raw);
-    if !older_than_days.is_finite() || older_than_days < 1.0 {
-        return express::json(
-            ctx,
-            400,
-            &json!({ "error": "olderThanDays must be at least 1" }),
-            &[],
-        );
-    }
-    let now = super::now_ms() as f64;
-    let cutoff = now - older_than_days * 86_400.0 * 1000.0;
+    let Some(cutoff) = purge_cutoff(ctx) else {
+        return invalid_cutoff(ctx);
+    };
 
     let Some(answer) = host(host_port_num, json!({ "op": "claude-sessions" })).await else {
         return unavailable(ctx);
@@ -429,4 +435,324 @@ fn date_ms(text: &str) -> Option<f64> {
     chrono::DateTime::parse_from_rfc3339(text)
         .ok()
         .map(|date| date.timestamp_millis() as f64)
+}
+
+fn purge_cutoff(ctx: &RequestCtx) -> Option<f64> {
+    let raw = multicc_core::http_gate::query_string(&multicc_core::http_gate::query_value(
+        &ctx.original_url,
+        "olderThanDays",
+    ));
+    let days = multicc_core::js::serde::js_string_to_number(&raw);
+    (days.is_finite() && days >= 1.0).then(|| super::now_ms() as f64 - days * 86_400_000.0)
+}
+
+fn invalid_cutoff(ctx: &RequestCtx) -> Response<Body> {
+    express::json(
+        ctx,
+        400,
+        &json!({"error":"olderThanDays must be at least 1"}),
+        &[],
+    )
+}
+
+enum Resource {
+    Skills,
+    Presets(Option<String>),
+    History,
+    Delete(String, String),
+    Purge(f64),
+}
+
+/// The callback reads the authoritative session registry. Callers can hold the
+/// registry's read guard while invoking the operation, including deletions.
+pub async fn handle_local(
+    app: &App,
+    ctx: &RequestCtx,
+    route: Route,
+    with_records: impl FnOnce(&mut dyn FnMut(&[Value]) -> Result<Value, String>) -> Result<Value, String>
+        + Send
+        + 'static,
+) -> Response<Body> {
+    let resource = match route {
+        Route::AgentResourcesSkills => Resource::Skills,
+        Route::AgentPresets => Resource::Presets(None),
+        Route::AgentPreset => match preset_id_from_path(&ctx.path) {
+            Some(id) => Resource::Presets(Some(id)),
+            None => return not_found(ctx),
+        },
+        Route::AgentClaudeSessions => Resource::History,
+        Route::AgentClaudeSessionDelete => match session_delete_params_from_path(&ctx.path) {
+            Some((project, id)) => Resource::Delete(project, id),
+            None => return not_found(ctx),
+        },
+        Route::AgentClaudeSessionsPurge => match purge_cutoff(ctx) {
+            Some(cutoff) => Resource::Purge(cutoff),
+            None => return invalid_cutoff(ctx),
+        },
+        _ => return not_found(ctx),
+    };
+    let paths = ResourcePaths {
+        data: app.data_root.clone(),
+        package: app.package_root.clone(),
+        home: app.home_dir.clone(),
+    };
+    let result = tokio::task::spawn_blocking(move || match &resource {
+        Resource::Presets(id) => paths.presets(id.as_deref()),
+        Resource::Skills | Resource::History => {
+            let mut snapshot = Vec::new();
+            with_records(&mut |records| {
+                snapshot.extend_from_slice(records);
+                Ok(Value::Null)
+            })?;
+            paths.answer(&resource, &snapshot)
+        }
+        Resource::Delete(..) | Resource::Purge(_) => {
+            with_records(&mut |records| paths.answer(&resource, records))
+        }
+    })
+    .await;
+    let result = match result {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) | Err(_) => {
+            let error = match route {
+                Route::AgentPresets | Route::AgentPreset => return presets_unavailable(ctx),
+                Route::AgentClaudeSessionDelete => "history delete failed",
+                _ => "agent resources unavailable",
+            };
+            return express::error(ctx, 500, error);
+        }
+    };
+    match route {
+        Route::AgentResourcesSkills => skills_response(ctx, &result),
+        Route::AgentPresets => presets_response(ctx, &result),
+        Route::AgentPreset if result.is_null() => not_found(ctx),
+        Route::AgentClaudeSessions => history_response(ctx, &result),
+        Route::AgentClaudeSessionDelete => remove_response(ctx, &result),
+        _ => express::json(ctx, 200, &result, &[]),
+    }
+}
+
+struct ResourcePaths {
+    data: PathBuf,
+    package: PathBuf,
+    home: PathBuf,
+}
+
+impl ResourcePaths {
+    fn answer(&self, resource: &Resource, records: &[Value]) -> Result<Value, String> {
+        use multicc_core::skills;
+        if matches!(resource, Resource::Skills) {
+            let mut roots = vec![
+                std::env::current_dir().map_err(|error| error.to_string())?,
+                self.package.clone(),
+            ];
+            let directories = super::directory_list::records(&self.data.join("directories.json"))?;
+            roots.extend(directories.iter().filter_map(|dir| path_field(dir, "path")));
+            roots.extend(
+                records
+                    .iter()
+                    .filter_map(|session| path_field(session, "worktreePath")),
+            );
+            let bundle = skills::BundledSkills::new(self.package.join("skills"));
+            let mut installed = skills::installed(&self.home, &roots, &bundle);
+            if let Some(rows) = installed.as_array_mut() {
+                rows.sort_by_cached_key(|skill| {
+                    let provider = skill["provider"].as_str().unwrap_or_default();
+                    let name = skill["name"].as_str().unwrap_or_default();
+                    (provider.to_owned(), name.to_lowercase())
+                });
+            }
+            return Ok(json!({"skills":installed}));
+        }
+
+        let linked = records
+            .iter()
+            .filter_map(|session| {
+                let cli = session["cli"]
+                    .as_str()
+                    .filter(|cli| !cli.is_empty())
+                    .unwrap_or("claude");
+                (cli == "claude")
+                    .then(|| session["cliSessionId"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+            .collect::<HashSet<_>>();
+        let home = self.home.join(".claude");
+        match resource {
+            Resource::History => {
+                Ok(json!({"sessions":multicc_core::js::to_serde(&skills::history(&home, &linked))}))
+            }
+            Resource::Delete(project, id) => remove_local(&home, project, id, &linked),
+            Resource::Purge(cutoff) => {
+                let sessions = multicc_core::js::to_serde(&skills::history(&home, &linked));
+                let mut deleted = 0usize;
+                let mut freed = 0u64;
+                for row in sessions.as_array().into_iter().flatten() {
+                    let (Some(project), Some(id)) = (row["project"].as_str(), row["id"].as_str())
+                    else {
+                        continue;
+                    };
+                    if linked.contains(id)
+                        || !row["updatedAt"]
+                            .as_str()
+                            .and_then(date_ms)
+                            .is_some_and(|when| when < *cutoff)
+                    {
+                        continue;
+                    }
+                    if let Ok(result) = remove_local(&home, project, id, &linked) {
+                        if host_ok(&result) {
+                            deleted += 1;
+                            freed =
+                                freed.saturating_add(result["freed"].as_u64().unwrap_or_default());
+                        }
+                    }
+                }
+                Ok(json!({"ok":true,"deleted":deleted,"freed":freed}))
+            }
+            Resource::Skills | Resource::Presets(_) => {
+                unreachable!("filesystem operation was dispatched earlier")
+            }
+        }
+    }
+
+    fn presets(&self, wanted: Option<&str>) -> Result<Value, String> {
+        let bytes = std::fs::read(self.package.join("public/agent-presets.json"))
+            .map_err(|error| error.to_string())?;
+        let mut data: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        let Some(presets) = data["presets"].as_array_mut() else {
+            return Err("invalid agent presets".into());
+        };
+        let providers = multicc_core::provider_catalog_snapshot::read(&self.data, &self.home)
+            .map(|snapshot| snapshot.providers)
+            .unwrap_or_default();
+        let commander: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../addon/src/agent_resources/commander.json"
+        )))
+        .map_err(|error| error.to_string())?;
+        for preset in presets {
+            if wanted.is_some_and(|id| preset["id"] != id) {
+                continue;
+            }
+            if preset["id"] == commander["AGENT_COMMANDER_PRESET_ID"] {
+                preset["description"] = json!("Route-first workspace entrypoint: prefers Worker routing while allowing light local analysis.");
+                preset["vibe"] = json!("Prefers durable worker routing, but may handle lightweight planning or checks itself.");
+                preset["prompt"] = commander["COMMANDER_ROUTER_PROMPT"].clone();
+                preset["defaultEffort"] = json!("high");
+                preset["defaultModelNote"] =
+                    json!("route-first role; host enforces delivery and worker scaling");
+            }
+            enrich_preset(preset, &providers);
+            if wanted.is_some() {
+                return Ok(preset.clone());
+            }
+            if let Some(row) = preset.as_object_mut() {
+                row.shift_remove("prompt");
+            }
+        }
+        Ok(if wanted.is_some() { Value::Null } else { data })
+    }
+}
+
+fn path_field(value: &Value, key: &str) -> Option<PathBuf> {
+    value[key]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+fn enrich_preset(preset: &mut Value, providers: &[Value]) {
+    if !preset.is_object() {
+        return;
+    }
+    let cli = if preset["defaultCli"] == "claude" {
+        "claude"
+    } else {
+        "codex"
+    };
+    let key = preset["defaultProviderKey"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    let model = preset["defaultModel"].as_str().unwrap_or_default().trim();
+    let mut fallback = None;
+    let mut selected = None;
+    for row in providers.iter().filter(|row| row["appType"] == cli) {
+        let name = row["name"].as_str().unwrap_or_default().to_lowercase();
+        let options = row["modelOptions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        match key.as_str() {
+            "openai-codex" => {
+                if ["openai", "官方", "official"]
+                    .iter()
+                    .any(|pattern| name.contains(*pattern))
+                {
+                    selected = Some(row);
+                    break;
+                }
+                if fallback.is_none()
+                    && options
+                        .into_iter()
+                        .any(|name| name.to_ascii_lowercase().starts_with("gpt-"))
+                {
+                    fallback = Some(row);
+                }
+            }
+            "xf-maas-coding" => {
+                if !model.is_empty() && options.into_iter().any(|candidate| candidate == model) {
+                    selected = Some(row);
+                    break;
+                }
+                if fallback.is_none()
+                    && ["讯飞", "xf", "maas"]
+                        .iter()
+                        .any(|pattern| name.contains(*pattern))
+                {
+                    fallback = Some(row);
+                }
+            }
+            _ => break,
+        }
+    }
+    let selected = selected.or(fallback);
+    preset["defaultProviderId"] = selected.map(|row| row["id"].clone()).unwrap_or(Value::Null);
+    preset["defaultProviderName"] = selected
+        .map(|row| {
+            row.get("name")
+                .filter(|name| multicc_core::js::serde::truthy(name))
+                .unwrap_or(&row["id"])
+                .clone()
+        })
+        .unwrap_or(Value::Null);
+}
+
+fn remove_local(
+    home: &Path,
+    project: &str,
+    id: &str,
+    linked: &HashSet<String>,
+) -> Result<Value, String> {
+    use multicc_core::skills;
+    let mut components = Path::new(project).components();
+    let allowed = project == "."
+        || (matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none());
+    let missing = || json!({"ok":false,"error":"Claude session not found"});
+    let Some(path) = skills::history_file(home, project, id).filter(|_| allowed) else {
+        return Ok(missing());
+    };
+    if project != "."
+        && !path.parent().is_some_and(|dir| {
+            std::fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir())
+        })
+    {
+        return Ok(missing());
+    }
+    if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(missing());
+    }
+    skills::remove(home, project, id, linked).map_err(|failure| failure.error.to_string())
 }

@@ -34,19 +34,10 @@ fn log<'a>(p: L<'a>, level: &CStr, event: &str, detail: L<'a>) -> Result<()> {
     Ok(())
 }
 fn matches(v: L<'_>, narrow: bool) -> Result<bool> {
-    let v = fold_string(clean(v)?)?.to_ascii_lowercase();
-    Ok([
-        "refresh token was already used",
-        "log out and sign in",
-        "not logged in",
-        "no login found",
-    ]
-    .iter()
-    .any(|x| v.contains(x))
-        || (!narrow
-            && ["failed to refresh token", "authentication expired"]
-                .iter()
-                .any(|x| v.contains(x))))
+    Ok(multicc_core::provider_credentials::codex_auth_dead(
+        &fold_string(clean(v)?)?,
+        narrow,
+    ))
 }
 pub(crate) fn stripped(v: L<'_>) -> Result<L<'_>> {
     let e = spread(v)?;

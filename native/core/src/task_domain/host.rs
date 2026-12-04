@@ -39,6 +39,26 @@ impl Dates {
 pub struct Order(HashMap<String, usize>);
 
 impl Order {
+    pub fn for_board(board: &Value) -> Self {
+        use icu_collator::{options::CollatorOptions, Collator};
+
+        let mut ids = board["tasks"]
+            .as_object()
+            .into_iter()
+            .flat_map(|tasks| tasks.keys())
+            .collect::<Vec<_>>();
+        if let Ok(collator) = Collator::try_new(Default::default(), CollatorOptions::default()) {
+            ids.sort_by(|a, b| collator.compare(a, b));
+        }
+        Self(
+            ids.into_iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, id)| (id, i))
+                .collect(),
+        )
+    }
+
     pub fn from_ids(ids: &Value) -> Self {
         let mut order = HashMap::new();
         for (i, id) in ids.as_array().into_iter().flatten().enumerate() {

@@ -288,24 +288,20 @@ test('desktop-env resolves packaged and dev layouts', () => {
     resourcesPath: '/Applications/Resources',
     userData: '/Users/u/Library/Application Support/MultiCC',
   });
-  assert.equal(packaged.serverEntry, '/Applications/Resources/app-server/server.js');
+  assert.equal(packaged.serverDir, '/Applications/Resources/app-server');
   assert.equal(packaged.dataRoot, '/Users/u/Library/Application Support/MultiCC/data');
   assert.equal(packaged.memoryRoot, path.join(packaged.dataRoot, 'memories'));
   assert.equal(packaged.envFile, '/Users/u/Library/Application Support/MultiCC/multicc.env');
   assert.equal(packaged.logsDir, '/Users/u/Library/Application Support/MultiCC/logs');
-  // The shell wraps a standalone tree: the server runs on the runtime staged
-  // next to it, never on Electron's own Node (desktop/main.js spawns this path).
+  // Packaged session CLIs may use the staged Node runtime.
   assert.equal(packaged.runtimeNode, '/Applications/Resources/runtime/bin/node');
-  assert.equal(packaged.electronRuntime, false);
   assert.equal(packaged.launcherDir, '/Applications/Resources/launcher');
 
   const dev = desktopEnv.resolveDesktopEnv({ isPackaged: false, userData: '/ignored', repoRoot: '/repo' });
-  assert.equal(dev.serverEntry, '/repo/server.js');
+  assert.equal(dev.serverDir, '/repo');
   assert.equal(dev.dataRoot, '/repo/.desktop-dev-data');
   assert.equal(dev.envFile, '/repo/.desktop-dev-data/multicc.env');
-  // A checkout has no staged runtime, so dev keeps using the Electron binary.
-  assert.equal(dev.runtimeNode, process.execPath);
-  assert.equal(dev.electronRuntime, true);
+  assert.equal(dev.runtimeNode, undefined);
   assert.equal(dev.launcherDir, null);
 });
 
@@ -341,13 +337,16 @@ test('buildChildEnv: dotenv fills gaps, desktop knobs always win, bundled runtim
   const kernels = path.join(layout.serverDir, 'native', 'prebuilt');
   assert.equal(packaged.MULTICC_RUST_PREBUILT_DIR, kernels);
   assert.equal(packaged.MULTICC_RUST_ADDON, path.join(kernels, `${process.platform}-${process.arch}`, 'multicc_core.node'));
-  const launch = desktopEnv.gatewayLaunch({ serverEntry: layout.serverEntry, node: layout.runtimeNode,
-    packaged: true, env: stale, platform: 'darwin', arch: 'arm64', exists: () => true });
+  const launch = desktopEnv.gatewayLaunch({ serverDir: layout.serverDir, packaged: true,
+    env: { ...stale, MULTICC_GATEWAY_BIN: '/old/multicc-gateway' }, platform: 'darwin', arch: 'arm64', exists: () => true });
   assert.equal(launch.command, path.join(kernels, 'darwin-arm64', 'multicc-gateway'));
   const shellEnv = desktopEnv.buildChildEnv({
-    port: 3457, desktopEnv: layout, baseEnv: { MULTICC_DESKTOP_SHELL: 'stale' }, dotenv: {}, desktopShell: true,
+    port: 3457, desktopEnv: layout, baseEnv: { ...stale, MULTICC_DESKTOP_SHELL: 'stale' }, desktopShell: true,
   });
   assert.equal(shellEnv.MULTICC_DESKTOP_SHELL, '1');
+  assert.equal(shellEnv.MULTICC_RESTART_EXACT_PORT, '1');
+  assert.equal(shellEnv.MULTICC_RUST_PREBUILT_DIR, kernels);
+  assert.equal(shellEnv.MULTICC_RUST_ADDON, undefined);
   // Launchers up to 2.10.0 marked their background child with an env var that
   // then leaked into the server and the web UI's update run, whose final
   // `multicc start` refused to detach and never returned.
@@ -355,21 +354,17 @@ test('buildChildEnv: dotenv fills gaps, desktop knobs always win, bundled runtim
     port: 3457, desktopEnv: layout, baseEnv: { MULTICC_STANDALONE_DETACHED: '1' }, dotenv: {},
   });
   assert.equal(leaked.MULTICC_STANDALONE_DETACHED, undefined, 'the launcher background marker never reaches the server');
-  // The child is the staged Node runtime, not the Electron binary: the flag
-  // that turns Electron into Node must not leak into a real Node process.
-  assert.equal(env.ELECTRON_RUN_AS_NODE, undefined, 'packaged children run the bundled runtime');
-  // ...and that runtime leads PATH, so session CLIs use the same Node.
+  assert.equal(env.ELECTRON_RUN_AS_NODE, undefined);
   assert.equal(env.PATH, `${path.dirname(layout.runtimeNode)}${path.delimiter}/bin`);
   // existing env wins over .env; empty slots get filled
   assert.equal(env.SOME_KEY, 'from-env');
   assert.equal(env.EMPTY_KEY, 'filled');
   assert.equal(env.ACCESS_TOKEN, 'abc');
 
-  // Dev mode has no staged runtime: the child IS the Electron binary, so it
-  // needs the flag — and there is no bin/ dir to put on PATH.
   const dev = desktopEnv.resolveDesktopEnv({ isPackaged: false, userData: '/u', repoRoot: '/repo' });
-  const devEnv = desktopEnv.buildChildEnv({ port: 1, desktopEnv: dev, baseEnv: { PATH: '/bin' }, dotenv: {} });
-  assert.equal(devEnv.ELECTRON_RUN_AS_NODE, '1');
+  const devEnv = desktopEnv.buildChildEnv({ port: 1, desktopEnv: dev, desktopShell: true,
+    baseEnv: { PATH: '/bin', ELECTRON_RUN_AS_NODE: '1' } });
+  assert.equal(devEnv.ELECTRON_RUN_AS_NODE, undefined);
   assert.equal(devEnv.PATH, '/bin');
 
   // Windows spells it Path, and a second PATH key would be a coin flip.
@@ -382,7 +377,7 @@ test('buildChildEnv: dotenv fills gaps, desktop knobs always win, bundled runtim
   assert.deepEqual(desktopEnv.parseEnvFile('# c\nA=1\n\n  B = spaced \n'), { A: '1', B: 'spaced' });
 });
 
-test('the front door is found where the native module is, and a missing one refuses to launch', () => {
+test('the desktop launches the Rust backend from its build directory', () => {
   const serverDir = path.join(path.sep, 'srv', 'app-server');
   const prebuilt = path.join(serverDir, 'native', 'prebuilt', 'darwin-arm64', 'multicc-gateway');
   assert.equal(desktopEnv.gatewayBinary({ serverDir, env: {}, platform: 'darwin', arch: 'arm64' }), prebuilt);
@@ -393,17 +388,17 @@ test('the front door is found where the native module is, and a missing one refu
     platform: 'darwin', arch: 'arm64' }), path.resolve('/cache/x/darwin-arm64/multicc-gateway'));
   assert.equal(desktopEnv.gatewayBinary({ serverDir, env: { MULTICC_RUST_PREBUILT_DIR: '/ci/prebuilt' },
     platform: 'linux', arch: 'x64' }), path.join('/ci/prebuilt', 'linux-x64', 'multicc-gateway'));
+  assert.equal(desktopEnv.gatewayBinary({ serverDir, env: { MULTICC_GATEWAY_BIN: '/ci/rust/multicc-gateway' } }),
+    path.resolve('/ci/rust/multicc-gateway'));
 
-  const entry = path.join(serverDir, 'server.js');
-  const launch = desktopEnv.gatewayLaunch({ serverEntry: entry, node: '/rt/node', env: {},
+  const launch = desktopEnv.gatewayLaunch({ serverDir, env: { MULTICC_COMPAT_HOST: '1' },
     platform: 'darwin', arch: 'arm64', exists: () => true });
   assert.deepEqual(launch, { command: prebuilt,
-    args: ['serve', '--cwd', serverDir, '--stdin-lifeline', '--node', '/rt/node', entry] });
-  const noNodeLaunch = desktopEnv.gatewayLaunch({ serverEntry: entry, node: '/rt/node', env: { MULTICC_NO_NODE: '1' },
+    args: ['serve', '--cwd', serverDir, '--stdin-lifeline'] });
+  const standaloneLaunch = desktopEnv.gatewayLaunch({ serverEntry: path.join(serverDir, 'server.js'), env: {},
     platform: 'darwin', arch: 'arm64', exists: () => true });
-  assert.deepEqual(noNodeLaunch, { command: prebuilt,
-    args: ['serve', '--cwd', serverDir, '--stdin-lifeline', '--no-node'] });
-  assert.throws(() => desktopEnv.gatewayLaunch({ serverEntry: entry, node: '/rt/node', env: {},
+  assert.deepEqual(standaloneLaunch, launch);
+  assert.throws(() => desktopEnv.gatewayLaunch({ serverDir, env: {},
     platform: 'darwin', arch: 'arm64', exists: () => false }),
   error => error.code === 'GATEWAY_MISSING' && error.message.includes(prebuilt));
 });
@@ -490,6 +485,7 @@ test('standalone supervisor adopts a verified requested restart port', async () 
     assert.equal(desktopEnv.readRestartPort(dir), null, 'a stale port marker cannot redirect a restart');
     fs.writeFileSync(path.join(dir, '.restart-port'), `fixture-generation:${target}`);
     await waitFor(() => sup.getState().state === 'ready' && sup.getState().port === target, { timeoutMs: 12000, what: 'ready on requested port' });
+    assert.equal(phases.find(p => p.phase === 'respawning').info.requested, true);
     assert.equal((await httpGet(`http://127.0.0.1:${target}/readyz`)).status, 200);
   } finally { await sup.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
@@ -638,103 +634,76 @@ test('supervisor: stop() after an already-exited never-ready child returns promp
 
 // ── integration: orphan reclaim ─────────────────────────────────────────────
 
-// ── integration: backend-supervisor + the real Rust front door ──────────────
-// Production never starts server.js directly (docs/gateway.md §8). These run the
-// real multicc-gateway built next to the native module (CI builds it in the
-// same step as the module).
+// ── integration: backend-supervisor + the Rust backend ──────────────────────
 
-function gatewayLaunchForFixture() {
-  const launch = desktopEnv.gatewayLaunch({ serverEntry: FIXTURE, node: process.execPath, env: { ...process.env, MULTICC_COMPAT_HOST: '1' } });
-  return { command: launch.command, args: launch.args };
+function gatewayTestEnv(dir) {
+  return {
+    HOME: dir,
+    USERPROFILE: dir,
+    HOST: '127.0.0.1',
+    MULTICC_DESKTOP: '1',
+    MULTICC_DESKTOP_SHELL: '1',
+    MULTICC_RESTART_EXACT_PORT: '1',
+    MULTICC_DATA_DIR: path.join(dir, 'data'),
+    MULTICC_MEMORY_ROOT: path.join(dir, 'data', 'memories'),
+    MULTICC_ENV_FILE: path.join(dir, 'multicc.env'),
+    ASR_LOCAL: 'off',
+  };
 }
 
-const GATEWAY_TEST_ENV = { MULTICC_GATEWAY_BACKOFF_SCALE: '0.01', MULTICC_GATEWAY_UPSTREAM_WAIT_MS: '5000' };
-
-test('front door: ready through it, a Node crash is relaunched by it, stop drains the whole tree', async () => {
+test('Rust backend: readiness, crash recovery and stop', { timeout: 150_000 }, async () => {
   const dir = tmpdir('desktop-gw-');
   const runtimeInfoFile = path.join(dir, 'desktop-runtime.json');
-  const pidfile = path.join(dir, 'child.pid');
   const port = await reservePort();
   const { sup, phases } = makeSupervisor({
-    ...gatewayLaunchForFixture(),
-    env: { ...GATEWAY_TEST_ENV, SPAWN_CHILD_PIDFILE: pidfile, EXIT_AFTER_READY_MS: '200', EXIT_CODE: '1',
-      EXIT_ONCE_MARKER: path.join(dir, 'crashed') },
+    ...desktopEnv.gatewayLaunch({ serverDir: ROOT }),
+    env: gatewayTestEnv(dir),
     logsDir: dir,
     runtimeInfoFile,
-    opts: { healthTimeoutMs: 15_000 },
-  });
-  await sup.start({ port });
-  let stopped = false;
-  try {
-  await waitFor(() => phases.some(p => p.phase === 'ready'), { what: 'ready phase', timeoutMs: 15_000 });
-  const gatewayPid = JSON.parse(fs.readFileSync(runtimeInfoFile, 'utf8')).pid;
-  assert.equal(gatewayPid, sup.getState().childPid, 'the supervised process is the front door');
-  await waitFor(() => /node exited with 1; scheduling a restart/.test(sup.getLogTail()),
-    { what: 'front door relaunching node', timeoutMs: 10_000 });
-  await waitFor(async () => (await httpGet(`http://127.0.0.1:${port}/readyz`).catch(() => ({}))).status === 200,
-    { what: 'relaunched node serving through the front door', timeoutMs: 10_000 });
-  assert.equal(phases.filter(p => p.phase === 'respawning').length, 0,
-    'a Node crash is the front door\'s to fix; the supervisor never saw it');
-  assert.ok(pidAlive(gatewayPid));
-  const grandchildPid = Number(fs.readFileSync(pidfile, 'utf8'));
-
-  await sup.stop();
-  stopped = true;
-  assert.equal(sup.getState().state, 'stopped');
-  assert.equal(pidAlive(gatewayPid), false, 'the front door exits when Node drains');
-  await waitFor(() => !pidAlive(grandchildPid), { what: 'grandchild reaped' });
-  await assert.rejects(httpGet(`http://127.0.0.1:${port}/readyz`), 'nothing listens after stop');
-  } finally {
-    if (!stopped) await sup.stop();
-  }
-});
-
-test('front door: a clean Node exit (desktop /api/restart) is handed back to the supervisor', async () => {
-  const dir = tmpdir('desktop-gw-restart-');
-  const port = await reservePort();
-  const { sup, phases } = makeSupervisor({
-    ...gatewayLaunchForFixture(),
-    // Well after the supervisor's own readiness probe (every 400ms): only an
-    // exit from a server it already saw ready counts as a requested restart.
-    env: { ...GATEWAY_TEST_ENV, EXIT_AFTER_READY_MS: '1500', EXIT_CODE: '0', EXIT_ONCE_MARKER: path.join(dir, 'restarted') },
-    logsDir: dir,
-    runtimeInfoFile: path.join(dir, 'desktop-runtime.json'),
-    opts: { healthTimeoutMs: 15_000, restartBackoffMs: 100 },
+    opts: { healthTimeoutMs: FIXTURE_STARTUP_MS, restartBackoffMs: 100 },
   });
   await sup.start({ port });
   try {
-    await waitFor(() => phases.filter(p => p.phase === 'ready').length >= 2,
-      { what: 'second ready after the requested restart', timeoutMs: 15_000 });
+    await waitForFixtureStartup(sup, phases, 'ready');
+    const gatewayPid = JSON.parse(fs.readFileSync(runtimeInfoFile, 'utf8')).pid;
+    assert.equal(gatewayPid, sup.getState().childPid);
+    process.kill(gatewayPid, 'SIGKILL');
+    await waitFor(() => phases.filter(p => p.phase === 'ready').length === 2, {
+      what: 'Rust backend ready after respawn', timeoutMs: FIXTURE_STARTUP_MS + 5_000,
+    });
     const respawn = phases.find(p => p.phase === 'respawning');
-    assert.equal(respawn.info.code, 0, JSON.stringify(respawn.info));
-    assert.equal(respawn.info.requested, true, 'a clean exit after ready is a requested restart, not a crash');
-    assert.match(sup.getLogTail(), /node exited with 0 on its own; stopping/);
+    assert.equal(respawn.info.requested, false);
+    const newPid = sup.getState().childPid;
+    assert.notEqual(newPid, gatewayPid);
+    assert.equal((await httpGet(`http://127.0.0.1:${port}/readyz`)).status, 200);
+    await sup.stop();
+    assert.equal(sup.getState().state, 'stopped');
+    assert.equal(pidAlive(newPid), false);
+    await assert.rejects(httpGet(`http://127.0.0.1:${port}/readyz`));
   } finally {
     await sup.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('front door: killing the supervising process takes the front door and Node down with it', { timeout: 60_000 }, async () => {
+test('Rust backend exits when its supervisor disappears', { timeout: 90_000 }, async () => {
   const dir = tmpdir('desktop-gw-lifeline-');
   const runtimeInfoFile = path.join(dir, 'desktop-runtime.json');
-  const pidfile = path.join(dir, 'child.pid');
   const port = await reservePort();
   const host = spawn(process.execPath, [FOREGROUND_SUPERVISOR], {
-    env: { ...process.env, ...GATEWAY_TEST_ENV, GATEWAY: '1', MULTICC_COMPAT_HOST: '1', PORT: String(port), READY_TARGET: '99',
-      LOGS_DIR: dir, RUNTIME_INFO_FILE: runtimeInfoFile, SPAWN_CHILD_PIDFILE: pidfile },
+    env: { ...process.env, ...gatewayTestEnv(dir), GATEWAY: '1', PORT: String(port), READY_TARGET: '99',
+      LOGS_DIR: dir, RUNTIME_INFO_FILE: runtimeInfoFile },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '';
   host.stdout.on('data', chunk => { out += chunk; });
   host.stderr.on('data', chunk => { out += chunk; });
   try {
-    await waitFor(() => /phase ready/.test(out), { what: `ready behind the front door\n${out}`, timeoutMs: 15_000 });
+    await waitFor(() => /phase ready/.test(out), { what: 'Rust backend ready', timeoutMs: FIXTURE_STARTUP_MS })
+      .catch(error => { throw new Error(error.message + '\n' + out, { cause: error }); });
     const gatewayPid = JSON.parse(fs.readFileSync(runtimeInfoFile, 'utf8')).pid;
-    const grandchildPid = Number(fs.readFileSync(pidfile, 'utf8'));
-    // No stop(), no signal handler: the supervising process just vanishes.
     host.kill('SIGKILL');
-    await waitFor(() => !pidAlive(gatewayPid), { what: 'front door gone after its parent died', timeoutMs: 15_000 });
-    await waitFor(() => !pidAlive(grandchildPid), { what: 'Node drained (it reaps its grandchild)', timeoutMs: 15_000 });
+    await waitFor(() => !pidAlive(gatewayPid), { what: 'Rust backend exited after its parent died', timeoutMs: 15_000 });
     await assert.rejects(httpGet(`http://127.0.0.1:${port}/readyz`), 'the port is released');
   } finally {
     try { host.kill('SIGKILL'); } catch (_) {}
@@ -1081,7 +1050,26 @@ test('packaged Rust gate rejects missing and wrong-target addons without executi
   assert.throws(() => verifyDesktopResources({ resourcesDir: resources, execute: false }), /平台或架构不匹配/);
 });
 
-test('extraResources preserves server dependencies with the real electron-builder copier', async t => {
+function nativeResourceFixture(resources) {
+  writeBundleFile(resources, 'app-server/multicc-release.json', '{"version":"1.0.0"}');
+  for (const page of ['air.html', 'chat.html']) writeBundleFile(resources, `app-server/public/${page}`);
+  const header = Buffer.alloc(32);
+  header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
+  header.writeUInt16LE(0x3e, 18);
+  for (const rel of [
+    'multicc-standalone', 'app-server/native/prebuilt/linux-x64/multicc-gateway',
+    'app-server/native/prebuilt/linux-x64/multicc-writer',
+    'app-server/native/prebuilt/linux-x64/multicc-cdpd',
+    'app-server/native/prebuilt/linux-x64/multicc-remote',
+    'app-server/native/prebuilt/linux-x64/restart-supervisor',
+  ]) {
+    writeBundleFile(resources, rel, header);
+    fs.chmodSync(path.join(resources, rel), 0o755);
+  }
+  writeBundleFile(resources, 'bundle-manifest.json', JSON.stringify({ platform: 'linux', arch: 'x64', backend: 'rust' }));
+}
+
+test('extraResources preserves native backend files with the real electron-builder copier', async t => {
   let copier;
   try { copier = require(require.resolve('app-builder-lib/out/fileMatcher', { paths: [DESKTOP] })); }
   catch (error) {
@@ -1092,7 +1080,7 @@ test('extraResources preserves server dependencies with the real electron-builde
   const root = tmpdir('desktop-resource-copy-');
   try {
     const source = path.join(root, '.staging/resources');
-    dependencyFixture(source);
+    nativeResourceFixture(source);
     const pluginCore = 'app-server/plugins/chrome-proxy-launcher/bin/darwin-arm64/meow';
     const archive = fs.readFileSync(path.join(ROOT, 'plugins/chrome-proxy-launcher/bin/darwin-arm64/meow.gz'));
     writeBundleFile(source, `${pluginCore}.gz`, archive);
@@ -1105,20 +1093,18 @@ test('extraResources preserves server dependencies with the real electron-builde
     await copier.copyFiles(copier.getFileMatchers({ extraResources: [{
       from: '.staging/resources/app-server', to: 'app-server', filter: ['**/*'],
     }] }, 'extraResources', broken, options));
-    assert.ok(fs.existsSync(path.join(broken, 'app-server/server.js')));
-    assert.equal(fs.existsSync(path.join(broken, 'app-server/node_modules')), false,
-      'the old config copies code but silently drops the entire dependency directory');
-    assert.throws(() => verifyServerDependencies(path.join(broken, 'app-server')), /missing/);
+    assert.ok(fs.existsSync(path.join(broken, 'app-server/public/air.html')));
+    assert.equal(fs.existsSync(path.join(broken, 'multicc-standalone')), false);
 
     const packaged = path.join(root, 'packaged');
     await copier.copyFiles(copier.getFileMatchers(require(path.join(DESKTOP, 'package.json')).build,
       'extraResources', packaged, options));
-    assert.equal(verifyDesktopResources({ resourcesDir: packaged, execute: false }).dependencies.length, 1);
+    assert.equal(verifyDesktopResources({ resourcesDir: packaged, execute: false }).dependencies.length, 0);
     const hook = require('../desktop/after-pack');
     const context = { appOutDir: packaged, arch: 1,
       packager: { getResourcesDir: dir => dir,
         platform: { nodeName: process.platform === 'win32' ? 'linux' : 'win32' } } };
-    assert.equal(hook(context).dependencies.length, 1, 'local packaging runs the gate too');
+    assert.equal(hook(context).executed, false, 'the packaging hook checks resources without executing a foreign target');
     assert.ok(fs.existsSync(path.join(packaged, `${pluginCore}.gz`)), 'other platforms keep compressed resources');
     hook({ ...context, arch: -1, packager: { ...context.packager, platform: { nodeName: 'darwin' } } });
     const plainCore = path.join(packaged, pluginCore);
@@ -1132,7 +1118,7 @@ test('extraResources preserves server dependencies with the real electron-builde
     assert.ok((await walkAsync(packaged)).includes(plainCore), 'the real macOS signer must discover the expanded executable');
     hook({ ...context, arch: -1, packager: { ...context.packager, platform: { nodeName: 'darwin' } } });
     assert.deepEqual(fs.readFileSync(plainCore), require('node:zlib').gunzipSync(archive), 'repeated preparation is safe');
-    assert.throws(() => hook({ ...context, appOutDir: broken }), /missing/);
+    assert.throws(() => hook({ ...context, appOutDir: broken }), /ENOENT|missing/);
     assert.equal(fs.existsSync(path.join(packaged, 'must-not-ship.txt')), false);
     assert.equal(fs.existsSync(path.join(packaged, 'app-server/app-server')), false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -1304,37 +1290,31 @@ test('host-env honors MULTICC_ENV_FILE for read and write', withEnv({ MULTICC_EN
 const stagingDeadline = process.platform === 'darwin' ? 480_000 : 180_000;
 test('desktop-stage-standalone stages the same Resources tree a package ships', { timeout: stagingDeadline + 15_000 }, async () => {
   const out = tmpdir('desktop-stage-res-');
-  const child = spawn(process.execPath, [path.join(ROOT, 'scripts', 'desktop-stage-standalone.js'),
-    '--out', out, '--no-install', '--no-runtime'], { detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
-  let stderr = '', expired = false;
-  child.stderr.on('data', chunk => { stderr += chunk; });
-  child.stdout.resume();
-  const res = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      expired = true;
-      if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-      else { try { process.kill(-child.pid, 'SIGKILL'); } catch (_) {} }
-    }, stagingDeadline);
-    child.once('error', error => { clearTimeout(timer); reject(error); });
-    child.once('close', status => { clearTimeout(timer); resolve({ status, stderr }); });
-  });
-  assert.equal(expired, false, `desktop staging exceeded ${stagingDeadline} ms: ${stderr.slice(-2000)}`);
+  const prebuiltRoot = path.join(out, 'prebuilt');
+  const targetDir = path.join(prebuiltRoot, 'linux-x64');
+  const fixture = path.join(out, 'fixture');
+  nativeResourceFixture(fixture);
+  fs.cpSync(path.join(fixture, 'app-server/native/prebuilt/linux-x64'), targetDir, { recursive: true });
+  fs.copyFileSync(path.join(fixture, 'multicc-standalone'), path.join(targetDir, 'multicc-standalone'));
+  const staged = path.join(out, 'staged');
+  const res = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'desktop-stage-standalone.js'),
+    '--out', staged, '--platform', 'linux', '--arch', 'x64', '--no-verify'],
+  { env: { ...process.env, MULTICC_RUST_PREBUILT_DIR: prebuiltRoot, MULTICC_REQUIRE_RUST_BUNDLE: '0' },
+    encoding: 'utf8', timeout: stagingDeadline });
   assert.equal(res.status, 0, `staging failed: ${res.stderr}`);
-  for (const must of ['app-server/server.js', 'app-server/public/air.html',
-    'launcher/standalone-launcher.js', 'launcher/standalone-cli.js',
-    'launcher/lib/backend-supervisor.js', 'launcher/lib/desktop-env.js',
-    'bundle-manifest.json']) {
-    assert.ok(fs.existsSync(path.join(out, must)), `staged resources missing ${must}`);
+  for (const must of ['app-server/public/air.html', 'app-server/multicc-release.json',
+    'app-server/native/prebuilt/linux-x64/multicc-gateway', 'multicc-standalone', 'bundle-manifest.json']) {
+    assert.ok(fs.existsSync(path.join(staged, must)), `staged resources missing ${must}`);
   }
-  assert.equal(fs.existsSync(path.join(out, 'runtime')), false, '--no-runtime stages no runtime');
-  const manifest = JSON.parse(fs.readFileSync(path.join(out, 'bundle-manifest.json'), 'utf8'));
+  assert.equal(fs.existsSync(path.join(staged, 'runtime')), false);
+  const manifest = JSON.parse(fs.readFileSync(path.join(staged, 'bundle-manifest.json'), 'utf8'));
   assert.equal(manifest.name, 'multicc-standalone');
   assert.equal(manifest.version, require(path.join(ROOT, 'package.json')).version);
   assert.equal(manifest.nodeRuntime, 'none');
   // The bundle root is a package thing: inside an .app those paths do not
   // exist, so the desktop tree must not carry a half-valid copy of them.
   for (const bundleOnly of ['multicc', 'multicc.cmd', 'MultiCC.app']) {
-    assert.equal(fs.existsSync(path.join(out, bundleOnly)), false, `${bundleOnly} belongs to a package, not the shell`);
+    assert.equal(fs.existsSync(path.join(staged, bundleOnly)), false, `${bundleOnly} belongs to a package, not the shell`);
   }
 });
 
@@ -1351,15 +1331,9 @@ test('main.js: hardened window, single instance, local-only navigation', () => {
   assert.match(src, /shell\.openExternal/);
   assert.match(src, /before-quit/, 'teardown hook exists');
   assert.doesNotMatch(src, /loadURL\(\s*['"]https?:\/\/(?!127\.0\.0\.1)/, 'no remote page loads');
-  // The shell runs the staged standalone tree: its backend child is the
-  // bundled runtime, and a packaged app without one is a broken build rather
-  // than a reason to silently fall back to Electron's Node.
-  assert.match(src, /gatewayLaunch\(\{ serverEntry: desktopEnv\.serverEntry, node: desktopEnv\.runtimeNode/,
-    'the backend runs behind the Rust front door, on the runtime staged inside the app');
-  assert.doesNotMatch(src, /node: process\.execPath/,
-    'Electron\'s own Node is not the server runtime in a packaged app');
-  assert.doesNotMatch(src, /execPath:/, 'nothing starts server.js without the front door');
-  assert.match(src, /missing-runtime/, 'a packaged app with no bundled runtime must say so');
+  assert.match(src, /gatewayLaunch\(\{ serverDir: desktopEnv\.serverDir, packaged: app\.isPackaged/);
+  assert.doesNotMatch(src, /serverEntry|runtimeNode|process\.execPath/);
+  assert.match(src, /missing-backend/);
 });
 
 test('preload.js: minimal bridge, no privileged requires', () => {
@@ -1400,7 +1374,7 @@ test('desktop packaging config: pinned versions, stable names, user-scope instal
   // electron-builder skips root node_modules in every directory mapping, so
   // app-server must be nested under the source instead of being its root.
   assert.deepEqual(b.extraResources, [{ from: '.staging/resources', to: '.',
-    filter: ['app-server/**/*', 'runtime/**/*', 'launcher/**/*', 'bundle-manifest.json'] }]);
+    filter: ['app-server/**/*', 'multicc-standalone', 'multicc-standalone.exe', 'bundle-manifest.json'] }]);
   assert.match(pkg.scripts['stage:resources'], /desktop-stage-standalone\.js/,
     'the staging step must be the standalone tree, not a bare app-server copy');
   assert.doesNotMatch(pkg.scripts.dist, /stage:server/,
@@ -1482,7 +1456,7 @@ test('desktop-release workflow: three native runners, publishes before Android, 
     'a cross-arch target cannot boot its runtime, and only that half may be skipped');
   // And the packaged bundle has to be checked, not just the staging dir: a bad
   // extraResources mapping builds an installer whose window shows an error page.
-  assert.match(wf, /packaged app carries the standalone tree/);
+  assert.match(wf, /packaged app carries the Rust backend/);
   assert.match(wf, /desktop-verify-resources\.js[\s\S]*--resources "\$app_resources"/,
     'dependency verification must inspect the packaged app, after resource copying');
   assert.match(wf, /dependency_verify_flags\+=\(--no-execute\)/);

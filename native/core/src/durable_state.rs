@@ -22,17 +22,28 @@ impl Drop for SessionsLock {
 }
 
 pub(crate) fn sessions_lock(file: &Path) -> Result<SessionsLock, String> {
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent)
+    if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(crate::state_file::DIR_MODE);
+        }
+        builder
+            .create(parent)
             .map_err(|_| "STATE_WRITE_FAILED: state lock directory".to_string())?;
     }
     let mut lock_name = file.as_os_str().to_os_string();
     lock_name.push(".lock");
-    let lock = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(crate::state_file::FILE_MODE);
+    }
+    let lock = options
         .open(PathBuf::from(lock_name))
         .map_err(|_| "STATE_WRITE_FAILED: state lock".to_string())?;
     FileExt::try_lock_exclusive(&lock)
@@ -130,6 +141,7 @@ fn rotate_backups(file: &Path, rotate: usize) {
 pub enum LoadFailure {
     Unreadable { detail: String },
     Corrupt { raw: String, detail: String },
+    UnexpectedLegacyArray,
     MissingEnvelope,
 }
 
@@ -138,6 +150,7 @@ impl LoadFailure {
         match self {
             LoadFailure::Unreadable { .. } => "unreadable",
             LoadFailure::Corrupt { .. } => "corrupt",
+            LoadFailure::UnexpectedLegacyArray => "legacy-array",
             LoadFailure::MissingEnvelope => "envelope",
         }
     }
@@ -153,13 +166,14 @@ impl LoadFailure {
             LoadFailure::Unreadable { detail } | LoadFailure::Corrupt { detail, .. } => {
                 Some(detail)
             }
-            LoadFailure::MissingEnvelope => None,
+            LoadFailure::MissingEnvelope | LoadFailure::UnexpectedLegacyArray => None,
         }
     }
     pub fn code(&self) -> &'static str {
         match self {
             LoadFailure::Unreadable { .. } => "STATE_UNREADABLE: unreadable state file",
             LoadFailure::Corrupt { .. } => "STATE_CORRUPTED: corrupt state JSON",
+            LoadFailure::UnexpectedLegacyArray => "STATE_CORRUPTED: unexpected bare-array shape",
             LoadFailure::MissingEnvelope => "STATE_CORRUPTED: state envelope missing",
         }
     }
@@ -172,9 +186,69 @@ pub struct Loaded {
     pub recovered_from: Option<PathBuf>,
 }
 
+pub const SCHEMA_KEY: &str = "__multiccSchema";
+pub const DEFAULT_BACKUPS: usize = 3;
+
+#[derive(Debug, PartialEq)]
+pub struct Document {
+    pub data: JsValue,
+    pub envelope: JsValue,
+    pub recovered_from: Option<PathBuf>,
+}
+
+/// File-backed StateStore for a Rust domain. Its on-disk format is shared with
+/// the compatibility runtime and with the state transaction journal.
+pub struct Store {
+    pub file: PathBuf,
+    pub kind: String,
+    pub schema_version: u32,
+    pub legacy_is_array: bool,
+    pub rotate: usize,
+}
+
+impl Store {
+    pub fn new(file: impl Into<PathBuf>, kind: impl Into<String>) -> Self {
+        Self {
+            file: file.into(),
+            kind: kind.into(),
+            schema_version: 1,
+            legacy_is_array: true,
+            rotate: DEFAULT_BACKUPS,
+        }
+    }
+
+    pub fn load(&self) -> Result<Option<Document>, LoadFailure> {
+        read_document(&self.file, self.legacy_is_array)
+    }
+
+    pub fn recover_from_backup(&self) -> Option<Document> {
+        recover_document(&self.file, self.legacy_is_array, self.rotate)
+    }
+
+    pub fn load_or_recover(&self) -> Result<Option<Document>, LoadFailure> {
+        self.load()
+            .or_else(|error| self.recover_from_backup().map(Some).ok_or(error))
+    }
+
+    pub fn save(&self, value: &JsValue) -> Result<(), String> {
+        let data = js::json_stringify(value).ok_or("STATE_WRITE_FAILED: missing JSON payload")?;
+        save_compact_with(
+            &self.file,
+            &self.kind,
+            self.schema_version,
+            self.rotate,
+            Some(&data),
+        )
+    }
+}
+
 /// The body of one state file: a legacy bare array or the `data` field of the
 /// `{ "__multiccSchema": …, data }` envelope.
 pub fn read(file: &Path) -> Result<Option<JsValue>, LoadFailure> {
+    read_document(file, true).map(|loaded| loaded.map(|doc| doc.data))
+}
+
+pub fn read_document(file: &Path, legacy_is_array: bool) -> Result<Option<Document>, LoadFailure> {
     let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -194,15 +268,47 @@ pub fn read(file: &Path) -> Result<Option<JsValue>, LoadFailure> {
             })
         }
     };
-    if matches!(value, JsValue::Array(_)) {
-        return Ok(Some(value));
-    }
-    if value.get("__multiccSchema").is_some_and(js::truthy) {
-        if let Some(data) = value.get("data") {
-            return Ok(Some(data.clone()));
+    let (data, envelope) = if matches!(value, JsValue::Array(_)) {
+        if !legacy_is_array {
+            return Err(LoadFailure::UnexpectedLegacyArray);
+        }
+        (
+            value,
+            JsValue::object(vec![
+                ("kind", "legacy-array".into()),
+                ("version", 0.0.into()),
+            ]),
+        )
+    } else {
+        let JsValue::Object(mut fields) = value else {
+            return Err(LoadFailure::MissingEnvelope);
+        };
+        let data = fields.iter().position(|(key, _)| key == "data");
+        let schema = fields
+            .iter()
+            .position(|(key, value)| key == SCHEMA_KEY && js::truthy(value));
+        let (Some(data), Some(schema)) = (data, schema) else {
+            return Err(LoadFailure::MissingEnvelope);
+        };
+        let envelope = std::mem::replace(&mut fields[schema].1, JsValue::Undefined);
+        (fields.swap_remove(data).1, envelope)
+    };
+    Ok(Some(Document {
+        data,
+        envelope,
+        recovered_from: None,
+    }))
+}
+
+fn recover_document(file: &Path, legacy_is_array: bool, rotate: usize) -> Option<Document> {
+    for index in 1..=rotate {
+        let path = backup(file, index);
+        if let Ok(Some(mut doc)) = read_document(&path, legacy_is_array) {
+            doc.recovered_from = Some(path);
+            return Some(doc);
         }
     }
-    Err(LoadFailure::MissingEnvelope)
+    None
 }
 
 /// Missing primary is empty, as in StateStore. Backup recovery occurs only
@@ -213,18 +319,12 @@ pub fn load_or_recover_report(file: &Path) -> Result<Loaded, LoadFailure> {
             value,
             recovered_from: None,
         }),
-        Err(failure) => {
-            for index in 1..=3 {
-                let path = backup(file, index);
-                if let Ok(Some(value)) = read(&path) {
-                    return Ok(Loaded {
-                        value: Some(value),
-                        recovered_from: Some(path),
-                    });
-                }
-            }
-            Err(failure)
-        }
+        Err(failure) => recover_document(file, true, DEFAULT_BACKUPS)
+            .map(|doc| Loaded {
+                value: Some(doc.data),
+                recovered_from: doc.recovered_from,
+            })
+            .ok_or(failure),
     }
 }
 
@@ -314,7 +414,8 @@ fn envelope(kind: &str, version: u32, data: Option<&str>) -> String {
 }
 
 pub fn save(file: &Path, kind: &str, data: &JsValue) -> Result<(), String> {
-    save_compact(file, kind, &js::json_stringify(data).expect("JSON payload"))
+    let compact = js::json_stringify(data).ok_or("STATE_WRITE_FAILED: missing JSON payload")?;
+    save_compact(file, kind, &compact)
 }
 
 /// Same file and envelope as [`save`], but the `data` document is already
@@ -335,7 +436,7 @@ pub fn save_compact_with(
     rotate: usize,
     data: Option<&str>,
 ) -> Result<(), String> {
-    let _lock = if kind == "sessions" {
+    let _lock = if matches!(kind, "sessions" | "directories") {
         Some(sessions_lock(file)?)
     } else {
         None
@@ -350,18 +451,27 @@ pub(crate) fn save_compact_with_unlocked(
     rotate: usize,
     data: Option<&str>,
 ) -> Result<(), String> {
+    write_compact_unlocked(file, kind, version, rotate, data)
+        .map_err(|_| "STATE_WRITE_FAILED: state write failed".into())
+}
+
+pub(crate) fn write_compact_unlocked(
+    file: &Path,
+    kind: &str,
+    version: u32,
+    rotate: usize,
+    data: Option<&str>,
+) -> Result<(), crate::state_file::WriteFailure> {
     let compact = envelope(kind, version, data);
-    crate::state_file::write_text_atomic_before_rename(
+    crate::state_file::write_bytes_atomic_with(
         file,
-        &pretty_compact(&compact),
-        0o600,
-        0o700,
+        pretty_compact(&compact).as_bytes(),
+        crate::state_file::AtomicWriteOptions::default(),
         || {
             rotate_backups(file, rotate);
             Ok(())
         },
     )
-    .map_err(|_| "STATE_WRITE_FAILED: state write failed".into())
 }
 
 #[cfg(test)]

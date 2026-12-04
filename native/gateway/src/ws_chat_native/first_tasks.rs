@@ -1,11 +1,11 @@
 //! Adopt persisted ordinary chats before the standalone gateway accepts traffic.
 //! SQLite owns identity and roles. The board projection precedes its SQLite
 //! completion marker, so a crash at either file boundary is retryable.
-use super::{shell, store};
+use super::{lifecycle, shell, store};
 use multicc_core::{
-    durable_state,
-    js::{self, JsValue},
+    js::{self, JsString, JsValue},
     quota_guard, random_id,
+    session_records::SessionRecords,
     task_domain::{classification, normalize, repository, text, truth},
 };
 use serde_json::{json, Value};
@@ -51,19 +51,16 @@ pub(crate) fn index(file: &Path, board: &mut Value, task: &Value) -> Result<(), 
     Ok(())
 }
 
-pub(super) fn migrate(root: &Path) -> Result<(), String> {
-    let records = store::records(root)?;
-    if records.is_empty() {
-        return Ok(());
-    }
-    let directories = match durable_state::load_or_recover(&root.join("directories.json"))? {
-        Some(JsValue::Array(rows)) => rows
-            .into_iter()
-            .map(|row| (store::text(&row, "id"), js::to_serde(&row)))
-            .collect::<HashMap<_, _>>(),
-        None => return Ok(()),
-        _ => return Err("invalid directory records".into()),
-    };
+pub(super) fn migrate(root: &Path, owner: &SessionRecords) -> Result<Vec<String>, String> {
+    let (records, directories) = owner.read(|tables| {
+        let records = tables.sessions.values().cloned().collect::<Vec<_>>();
+        let directories = tables
+            .directories
+            .values()
+            .map(|row| (store::text(row, "id"), js::to_serde(row)))
+            .collect::<HashMap<_, _>>();
+        (records, directories)
+    })?;
     let eligible = records.iter().filter(|r| {
         store::text(r, "kind") == "chat"
             && !["aux", "gateway"].contains(&store::text(r, "type").as_str())
@@ -73,7 +70,7 @@ pub(super) fn migrate(root: &Path) -> Result<(), String> {
     });
     let mut eligible = eligible.peekable();
     if eligible.peek().is_none() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let file = root.join("task_board.json");
     let mut board = repository::read_board_snapshot(&file)?;
@@ -125,25 +122,27 @@ pub(super) fn migrate(root: &Path) -> Result<(), String> {
             bindings.insert(session, task_id);
         }
     }
-    if !bindings.is_empty() {
-        // The listener has not accepted any requests yet. Bind all completed
-        // projections in one StateStore replacement and one backup rotation.
-        let mut latest = store::records(root)?;
-        for record in latest.iter_mut().rev() {
-            let Some(id) = bindings.remove(&store::text(record, "id")) else {
+    if bindings.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Bind the completed projections in one replacement. Revalidate the live
+    // row so retrying adoption cannot overwrite an existing task binding.
+    let ids: Vec<_> = bindings.keys().map(|id| JsString::from(id.as_str())).collect();
+    lifecycle::transact_sessions(owner, "chat.adopt-first-tasks", &ids, |tables| {
+        let mut updated = Vec::new();
+        for (session, task) in bindings {
+            let Some(record) = tables.sessions.get_mut(&JsString::from(session.as_str())) else {
                 continue;
             };
-            if !js::truthy_opt(record.get("taskBoundTaskId")) {
-                quota_guard::set(record, "taskBoundTaskId", JsValue::from(id));
+            if !js::truthy_opt(record.get("taskBoundTaskId"))
+                && !js::truthy_opt(record.get("taskExecutionSlot"))
+            {
+                quota_guard::set(record, "taskBoundTaskId", JsValue::from(task));
+                updated.push(session);
             }
         }
-        durable_state::save(
-            &root.join("sessions.json"),
-            "sessions",
-            &JsValue::Array(latest),
-        )?;
-    }
-    Ok(())
+        Ok(updated)
+    })
 }
 
 #[cfg(test)]
@@ -168,7 +167,8 @@ mod tests {
             json!({"schemaVersion":2,"revision":4,"tasks":{
             "taken":{"id":"taken","title":"existing","chatSessionId":"original"}},"deletedTaskIds":["gone"]}),
         );
-        migrate(&root).unwrap();
+        let owner = SessionRecords::open(&root).unwrap();
+        migrate(&root, &owner).unwrap();
         let board = repository::read_board_snapshot(&root.join("task_board.json")).unwrap();
         let adopted = shell::task_store(&root)
             .unwrap()
@@ -187,9 +187,15 @@ mod tests {
         assert!(tasks.first_task_is_indexed(id).unwrap());
         drop(tasks);
         // Interruption after projection/marker, before the session table was saved.
-        write("sessions.json", records);
-        migrate(&root).unwrap();
-        let rows = store::records(&root).unwrap();
+        owner
+            .mutate("test.recover-first-task-binding", |tables| {
+                let record = tables.sessions.get_mut(&JsString::from("chat")).unwrap();
+                quota_guard::set(record, "taskBoundTaskId", JsValue::Null);
+                Ok(())
+            })
+            .unwrap();
+        migrate(&root, &owner).unwrap();
+        let rows = store::records(&owner).unwrap();
         assert_eq!(
             store::text(store::lookup(&rows, "chat").unwrap(), "taskBoundTaskId"),
             id

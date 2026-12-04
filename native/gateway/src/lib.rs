@@ -38,7 +38,12 @@ pub mod intelligence_catalog_update;
 pub mod outbound;
 pub mod proxy_header;
 pub mod remote_child;
+pub mod router_mcp;
+pub mod router_tools;
+#[doc(hidden)]
+pub mod standalone_update;
 pub mod task_eval_rules_update;
+pub mod terminal;
 pub mod ws_agy_relay;
 pub mod ws_chat;
 pub mod ws_chat_hub;
@@ -58,17 +63,8 @@ static RESTART_GENERATION: std::sync::OnceLock<Option<String>> = std::sync::Once
 
 /// Capture a restart marker once before serving requests. This also supports
 /// launchd, whose static environment cannot carry a newly created generation.
-pub fn init_restart_generation(cwd: &std::path::Path) -> bool {
-    let base = std::env::current_dir().unwrap_or_else(|_| cwd.to_path_buf());
-    let root = std::env::var_os("MULTICC_DATA_DIR")
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| base.clone());
-    let root = if root.is_absolute() {
-        root
-    } else {
-        base.join(root)
-    };
+pub fn init_restart_generation(package_root: &std::path::Path) -> bool {
+    let root = app::App::data_root_from_env(package_root);
     let marker = std::fs::read_to_string(root.join(".restart-generation")).ok();
     let valid = |s: &str| {
         !s.is_empty()

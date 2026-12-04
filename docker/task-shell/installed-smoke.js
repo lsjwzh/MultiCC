@@ -13,16 +13,16 @@ assert.equal(process.cwd(), '/home/node/installed');
 assert.equal(process.env.MULTICC_STANDALONE_HOME, '/home/node/.multicc-standalone',
   'the bundle must be told where its writable state lives');
 assert.equal(process.env.ACCESS_TOKEN, undefined, 'Use the config install.sh wrote, not the environment');
-assert.equal(fs.existsSync(process.env.MULTICC_DATA_DIR), false, 'First boot must start without state');
+assert.equal(fs.existsSync(path.join(process.env.MULTICC_STANDALONE_HOME, 'data')), false,
+  'First boot must start without backend state');
 
 const installed = process.cwd();
 const cli = path.join(installed, 'multicc');
-const runtime = path.join(installed, 'Resources', 'runtime', 'bin', 'node');
 const base = 'http://127.0.0.1:3000';
 
 // The bundle's own runtime, never the one that happens to be on PATH.
 function multicc(args, options = {}) {
-  return spawnSync(runtime, [path.join(installed, 'Resources', 'launcher', 'standalone-cli.js'), ...args], {
+  return spawnSync(cli, args, {
     encoding: 'utf8', env: process.env, ...options,
   });
 }

@@ -9,10 +9,11 @@ use axum::{
 };
 
 use multicc_core::{
-    cli_switch, durable_state,
+    cli_switch,
     http_gate::encode_uri_component,
     js::{self, serde::truthy},
-    session_records, state_file,
+    session_records::{self, SessionRecords},
+    state_file,
     task_domain::{normalize, repository, text},
     task_store::TaskStore,
 };
@@ -25,6 +26,7 @@ pub enum Read {
     Calendar,
     Runs,
     Run,
+    Rebind,
     Modify,
 }
 
@@ -46,10 +48,14 @@ pub(crate) fn claim(standalone: bool, method: &Method, path: &str) -> Option<Rou
         (None, None, None) if method == Method::POST => Read::Create,
         (Some(id), Some(end), None)
             if !id.is_empty()
-                && end.eq_ignore_ascii_case("run")
+                && (end.eq_ignore_ascii_case("run") || end.eq_ignore_ascii_case("rebind"))
                 && (method == Method::POST || method == Method::OPTIONS) =>
         {
-            Read::Run
+            if end.eq_ignore_ascii_case("rebind") {
+                Read::Rebind
+            } else {
+                Read::Run
+            }
         }
         (Some(id), None, None)
             if !id.is_empty()
@@ -308,10 +314,15 @@ pub(super) struct Bindings<'a> {
     home: &'a Path,
     db: TaskStore,
     board: Value,
+    owner: &'a SessionRecords,
     records: Vec<Value>,
 }
 impl<'a> Bindings<'a> {
-    pub(super) fn open(root: &'a Path, home: &'a Path) -> Result<Self, String> {
+    pub(super) fn open(
+        root: &'a Path,
+        home: &'a Path,
+        owner: &'a SessionRecords,
+    ) -> Result<Self, String> {
         let mut board = repository::read_board_snapshot(&root.join("task_board.json"))?;
         if board.is_null() {
             board = normalize::empty();
@@ -320,7 +331,8 @@ impl<'a> Bindings<'a> {
             root,
             home,
             board,
-            records: super::directory_list::records(&root.join("sessions.json"))?,
+            owner,
+            records: owner.read(|tables| tables.sessions.values().map(js::to_serde).collect())?,
             db: TaskStore::open(
                 root.join("task-shells.sqlite")
                     .to_str()
@@ -362,105 +374,114 @@ impl<'a> Bindings<'a> {
                 fallback(&t["taskSessionId"], Value::Null),
             );
         } else {
-            let title = text(&t["name"]);
-            if title.trim().is_empty() || title.encode_utf16().count() > 120 {
-                return Err("Directory, title and clientMsgId required".into());
+            let client = format!("cron-task:{}", text(&t["id"]));
+            self.create_binding(t, dir, &client)?;
+        }
+        Self::clear_binding_error(t);
+        Ok(())
+    }
+
+    fn create_binding(&mut self, t: &mut Value, dir: &Value, raw: &str) -> Result<(), String> {
+        let title = text(&t["name"]);
+        if title.trim().is_empty() || title.encode_utf16().count() > 120 {
+            return Err("Directory, title and clientMsgId required".into());
+        }
+        let cli = t["cli"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("claude");
+        if !cli_switch::SUPPORTED_CHAT_CLIS.contains(&cli) {
+            return Err(format!(
+                "cli must be {}",
+                cli_switch::SUPPORTED_CHAT_CLIS.join(", ")
+            ));
+        }
+        let client = raw
+            .encode_utf16()
+            .take(160)
+            .map(|u| {
+                u8::try_from(u)
+                    .ok()
+                    .filter(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(b))
+                    .map(char::from)
+                    .unwrap_or('_')
+            })
+            .collect::<String>();
+        let (key, task) = self
+            .db
+            .reserve_schedule_task(&dir["id"], &client, title.trim(), cli)?;
+        let sid = text(&task["sessionId"]);
+        let id = text(&task["id"]);
+        let record = if let Some(r) = self.records.iter().find(|r| r["id"] == sid) {
+            if r["dirId"] != dir["id"] || r["taskBoundTaskId"] != id {
+                return Err("execution_identity_conflict".into());
             }
-            let cli = t["cli"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("claude");
-            if !cli_switch::SUPPORTED_CHAT_CLIS.contains(&cli) {
-                return Err(format!(
-                    "cli must be {}",
-                    cli_switch::SUPPORTED_CHAT_CLIS.join(", ")
-                ));
-            }
-            let raw = format!("cron-task:{}", t["id"].as_str().unwrap_or(""));
-            let client = raw
-                .encode_utf16()
-                .take(160)
-                .map(|u| {
-                    u8::try_from(u)
-                        .ok()
-                        .filter(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(b))
-                        .map(char::from)
-                        .unwrap_or('_')
-                })
-                .collect::<String>();
-            let (key, task) =
-                self.db
-                    .reserve_schedule_task(&dir["id"], &client, title.trim(), cli)?;
-            let sid = text(&task["sessionId"]);
-            let id = text(&task["id"]);
-            let record = if let Some(r) = self.records.iter().find(|r| r["id"] == sid) {
-                if r["dirId"] != dir["id"] || r["taskBoundTaskId"] != id {
+            r.clone()
+        } else {
+            let at = session_records::iso_timestamp_now();
+            let p = Path::new(text(&dir["path"]))
+                .join(".multicc-worktrees")
+                .join(sid);
+            let provider = if let Some(pool) =
+                multicc_core::provider_registry::app_type_for_cli(cli)
+            {
+                let defaults = multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
+                    self.root.join("provider-defaults.json"),
+                );
+                defaults.assert_readable()?;
+                multicc_core::provider_catalog::normalize_default(
+                    self.root,
+                    self.home,
+                    pool,
+                    &js::to_serde(&defaults.get(pool)),
+                )?
+            } else {
+                Value::Null
+            };
+            let mut r = json!({"id":sid,"dirId":dir["id"],"cli":cli,"kind":"chat","cliSessionId":null,"label":title.trim(),"model":null,"effort":null,"agent":null,"provider":provider,"providerSelection":null,"autoCommit":true,"streaming":true,"autoContinue":true,"createdAt":at,"workspaceState":"planned","workspaceBaseCommit":null,"lastWorkAt":at,"worktreePath":p,"workspaceOwnerSessionId":null,"branch":format!("multicc/{sid}"),"taskBoundTaskId":id});
+            r["cliStates"][cli] = cli_switch::active_state(
+                &r,
+                &json!(chrono::Utc::now().timestamp_millis()),
+                multicc_core::cli_capability::is_providerless(cli),
+                &[],
+            )?;
+            let session_key = sid.into();
+            self.owner.mutate("cron_bind", |tables| {
+                if tables.directories.get(&text(&dir["id"]).into()).is_none() {
+                    return Err("目标目录不存在".into());
+                }
+                if tables.sessions.get(&session_key).is_some() {
                     return Err("execution_identity_conflict".into());
                 }
-                r.clone()
-            } else {
-                let at = session_records::iso_timestamp_now();
-                let p = Path::new(text(&dir["path"]))
-                    .join(".multicc-worktrees")
-                    .join(sid);
-                let provider =
-                    if let Some(pool) = multicc_core::provider_registry::app_type_for_cli(cli) {
-                        let defaults =
-                            multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
-                                self.root.join("provider-defaults.json"),
-                            );
-                        defaults.assert_readable()?;
-                        multicc_core::provider_catalog::normalize_default(
-                            self.root,
-                            self.home,
-                            pool,
-                            &js::to_serde(&defaults.get(pool)),
-                        )?
-                    } else {
-                        Value::Null
-                    };
-                let mut r = json!({"id":sid,"dirId":dir["id"],"cli":cli,"kind":"chat","cliSessionId":null,"label":title.trim(),"model":null,"effort":null,"agent":null,"provider":provider,"providerSelection":null,"autoCommit":true,"streaming":true,"autoContinue":true,"createdAt":at,"workspaceState":"planned","workspaceBaseCommit":null,"lastWorkAt":at,"worktreePath":p,"workspaceOwnerSessionId":null,"branch":format!("multicc/{sid}"),"taskBoundTaskId":id});
-                r["cliStates"][cli] = cli_switch::active_state(
-                    &r,
-                    &json!(chrono::Utc::now().timestamp_millis()),
-                    multicc_core::cli_capability::is_providerless(cli),
-                    &[],
-                )?;
-                let mut all =
-                    match durable_state::load_or_recover(&self.root.join("sessions.json"))? {
-                        Some(js::JsValue::Array(rows)) => rows,
-                        None => vec![],
-                        _ => return Err("invalid session table".into()),
-                    };
-                all.push(js::from_serde(&r));
-                durable_state::save(
-                    &self.root.join("sessions.json"),
-                    "sessions",
-                    &js::JsValue::Array(all),
-                )?;
-                self.records.push(r.clone());
-                r
-            };
-            crate::ws_chat_native::first_tasks::index(
-                &self.root.join("task_board.json"),
-                &mut self.board,
-                &task,
-            )?;
-            self.db.complete_schedule_task(&key, &record, dir)?;
-            t["taskId"] = json!(id);
-            t["taskSessionId"] = json!(sid);
-        }
+                tables.sessions.insert(js::from_serde(&r))?;
+                Ok(())
+            })?;
+            self.records.push(r.clone());
+            r
+        };
+        crate::ws_chat_native::first_tasks::index(
+            &self.root.join("task_board.json"),
+            &mut self.board,
+            &task,
+        )?;
+        self.db.complete_schedule_task(&key, &record, dir)?;
+        t["taskId"] = json!(id);
+        t["taskSessionId"] = json!(sid);
+        Ok(())
+    }
+
+    fn clear_binding_error(t: &mut Value) {
         t["taskBindingVersion"] = 1.into();
         t["taskBindingError"] = json!("");
         t["taskBindingBrokenAt"] = Value::Null;
         t["taskBindingNotifiedFor"] = Value::Null;
-        Ok(())
     }
 }
 fn load(
     root: &Path,
     package: &Path,
     home: &Path,
+    owner: &SessionRecords,
     read: Read,
     param: &str,
     body: &Value,
@@ -474,13 +495,10 @@ fn load(
         &path
     };
     let raw = match std::fs::read(source) {
-        Ok(bytes) if matches!(read, Read::Create | Read::Modify) => {
-            serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .filter(Value::is_array)
-                .ok_or("invalid schedule store")?
-        }
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .filter(Value::is_array)
+            .ok_or("invalid schedule store")?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
         Err(e) => return Err(e.to_string()),
     };
@@ -491,7 +509,62 @@ fn load(
         }
         return history(&tasks, param);
     }
-    let dirs = super::directory_list::records(&root.join("directories.json"))?;
+    let dirs: Vec<Value> =
+        owner.read(|tables| tables.directories.values().map(js::to_serde).collect())?;
+    if read == Read::Rebind {
+        let Some(rule) = tasks.iter_mut().find(|t| t["id"] == param) else {
+            return Ok((404, js::from_serde(&json!({"error":"task not found"}))));
+        };
+        if rule["kind"] == "script" {
+            return Ok((
+                409,
+                js::from_serde(&json!({"error":"脚本任务没有固定 Air 任务，无需重新绑定"})),
+            ));
+        }
+        let previous = rule["taskId"].clone();
+        let mut bindings = Bindings::open(root, home, owner)?;
+        let summary = bindings.summary(text(&previous))?;
+        if body["force"] != true && !summary["sessionId"].is_null() && summary["readOnly"] != true {
+            return Ok((
+                409,
+                js::from_serde(&json!({"error":"binding_healthy","taskId":previous})),
+            ));
+        }
+        let Some(dir) = dirs.iter().find(|d| d["id"] == rule["dirId"]) else {
+            return Ok((
+                409,
+                js::from_serde(&json!({"error":"target_directory_not_found","taskId":previous})),
+            ));
+        };
+        let key = format!(
+            "cron-rebind:{param}:{}",
+            previous.as_str().unwrap_or("unbound")
+        );
+        bindings.create_binding(rule, dir, &key)?;
+        Bindings::clear_binding_error(rule);
+        rule["lastSessionId"] = rule["taskSessionId"].clone();
+        let reason = fallback(&body["reason"], json!("manual"));
+        let mut history = rule["taskRebindHistory"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        history.push(json!({"from":previous,"to":rule["taskId"],"at":chrono::Utc::now().timestamp_millis(),"reason":reason}));
+        history.drain(..history.len().saturating_sub(10));
+        rule["taskRebindHistory"] = json!(history);
+        let summary = bindings.summary(text(&rule["taskId"]))?;
+        let rendered = view(
+            rule,
+            Some(dir),
+            &summary,
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        let mut answer = js::from_serde(
+            &json!({"ok":true,"taskId":rule["taskId"],"sessionId":rule["taskSessionId"],"previousTaskId":previous}),
+        );
+        multicc_core::quota_guard::set(&mut answer, "task", rendered);
+        state_file::write_json_atomic(&path, &json!(tasks)).map_err(|e| e.to_string())?;
+        return Ok((200, answer));
+    }
     if read == Read::Modify {
         let Some(idx) = tasks.iter().position(|t| t["id"] == param) else {
             return Ok((404, js::from_serde(&json!({"error":"task not found"}))));
@@ -539,7 +612,7 @@ fn load(
         t["_tickKey"] = Value::Null;
         let dir = dirs.iter().find(|d| d["id"] == t["dirId"]);
         let summary = if let Some(id) = t["taskId"].as_str() {
-            Bindings::open(root, home)?.summary(id)?
+            Bindings::open(root, home, owner)?.summary(id)?
         } else {
             Value::Null
         };
@@ -562,13 +635,13 @@ fn load(
             task = committed.clone();
         } else {
             if task["kind"] != "script" {
-                Bindings::open(root, home)?.bind(&mut task, dir)?;
+                Bindings::open(root, home, owner)?.bind(&mut task, dir)?;
             }
             tasks.push(task.clone());
             state_file::write_json_atomic(&path, &json!(tasks)).map_err(|e| e.to_string())?;
         }
         if let Some(id) = task["taskId"].as_str() {
-            summary = Bindings::open(root, home)?.summary(id)?;
+            summary = Bindings::open(root, home, owner)?.summary(id)?;
         }
         std::fs::remove_file(pending).map_err(|e| e.to_string())?;
         return Ok((
@@ -587,7 +660,7 @@ fn load(
         let mut summary = Value::Null;
         if t["kind"] != "script" && t.is_object() {
             if binding.is_none() {
-                binding = Some(Bindings::open(root, home)?);
+                binding = Some(Bindings::open(root, home, owner)?);
             }
             let b = binding.as_mut().unwrap();
             if let Err(error) = b.bind(t, dir) {
@@ -617,6 +690,7 @@ fn load(
 }
 pub(crate) async fn handle(
     app: &Arc<App>,
+    owner: &Arc<SessionRecords>,
     ctx: &RequestCtx,
     read: Read,
     body: Value,
@@ -637,7 +711,7 @@ pub(crate) async fn handle(
             };
             id
         }
-        Read::Runs | Read::Run => {
+        Read::Runs | Read::Run | Read::Rebind => {
             let raw = ctx
                 .path
                 .trim_end_matches('/')
@@ -657,32 +731,41 @@ pub(crate) async fn handle(
                 Read::Create | Read::List => "GET,HEAD,POST",
                 Read::Calendar => "PATCH,DELETE,GET,HEAD",
                 Read::Runs => "GET,HEAD",
-                Read::Run => "POST",
+                Read::Run | Read::Rebind => "POST",
                 Read::Modify => "PATCH,DELETE",
             },
         );
     }
     if read == Read::Run {
-        return match super::cron_runtime::manual(app, param).await {
+        return match super::cron_runtime::manual(app, owner, param).await {
             Ok((status, body)) => express::json(ctx, status, &body, &[]),
             Err(_) => express::error(ctx, 500, "schedule storage unavailable"),
         };
     }
     let app = app.clone();
+    let owner = owner.clone();
     let delete = ctx.method == "DELETE";
     let result = tokio::spawn(async move {
-        let _execution = if read == Read::Modify {
-            Some(app.cron_execution.for_rule(&param).await.lock_owned().await)
+        let execution = if matches!(read, Read::Modify | Read::Rebind) {
+            Some(app.cron_execution.for_rule(&param).await)
+        } else {
+            None
+        };
+        let _execution = if let Some(execution) = &execution {
+            if delete {
+                execution.cancelled.send_replace(());
+            }
+            Some(execution.lock.lock().await)
         } else {
             None
         };
         let _cron = app.cron_lock.lock().await;
-        let _records = app.native_chat.records.lock().await;
+        let _tasks = app.task_shell_write.lock().await;
         let root = app.data_root.clone();
         let package = app.package_root.clone();
         let home = app.home_dir.clone();
         tokio::task::spawn_blocking(move || {
-            let (status, body) = load(&root, &package, &home, read, &param, &body, delete)?;
+            let (status, body) = load(&root, &package, &home, &owner, read, &param, &body, delete)?;
             js::json_stringify(&body)
                 .map(|s| (status, s))
                 .ok_or_else(|| String::from("invalid schedule response"))

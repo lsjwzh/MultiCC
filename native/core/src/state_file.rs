@@ -30,6 +30,22 @@ pub fn temporary_suffix() -> String {
 pub const FILE_MODE: u32 = 0o600;
 pub const DIR_MODE: u32 = 0o700;
 
+pub struct AtomicWriteOptions {
+    pub mode: u32,
+    pub dir_mode: u32,
+    pub enforce_dir_mode: bool,
+}
+
+impl Default for AtomicWriteOptions {
+    fn default() -> Self {
+        Self {
+            mode: FILE_MODE,
+            dir_mode: DIR_MODE,
+            enforce_dir_mode: false,
+        }
+    }
+}
+
 fn tolerated_fsync(error: &io::Error) -> bool {
     #[cfg(unix)]
     {
@@ -82,6 +98,15 @@ fn fsync_dir(dir: &Path) -> Result<(), (WriteStage, io::Error)> {
         let _ = dir;
         Ok(())
     }
+}
+
+/// Commit a directory entry change made separately from an atomic write.
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fsync_dir(parent).map_err(|(_, error)| error)
 }
 
 /// The step that failed inside an atomic write. The history file repository
@@ -165,6 +190,29 @@ pub fn write_bytes_atomic_traced_before_rename(
     dir_mode: u32,
     before_rename: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), WriteFailure> {
+    write_bytes_atomic_with(
+        target,
+        bytes,
+        AtomicWriteOptions {
+            mode,
+            dir_mode,
+            enforce_dir_mode: false,
+        },
+        before_rename,
+    )
+}
+
+pub fn write_bytes_atomic_with(
+    target: &Path,
+    bytes: &[u8],
+    options: AtomicWriteOptions,
+    before_rename: impl FnOnce() -> io::Result<()>,
+) -> Result<(), WriteFailure> {
+    let AtomicWriteOptions {
+        mode,
+        dir_mode,
+        enforce_dir_mode,
+    } = options;
     let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -186,7 +234,7 @@ pub fn write_bytes_atomic_traced_before_rename(
             return Err(WriteFailure::new(WriteStage::Mkdir, error, dir));
         }
     }
-    if !existed {
+    if !existed || enforce_dir_mode {
         set_mode(dir, dir_mode)
             .map_err(|error| WriteFailure::new(WriteStage::ChmodDir, error, dir))?;
     }

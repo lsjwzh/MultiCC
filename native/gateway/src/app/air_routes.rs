@@ -23,13 +23,13 @@
 //! subprocesses, the pins/todos/ignore state files and the live-sync
 //! broadcaster.
 //!
-//! The snapshot host supplies its cached bytes and ETag. For task details the
-//! host resolves task access and metadata; the gateway reads and serializes
-//! the requested transcript page and computes its weak ETag.
+//! The standalone backend assembles Air cards from the same board, session
+//! records and task registry used by chat. The read model keeps its cursor
+//! history and serialized ETag across requests. Task detail delegates
+//! transcript access and pagination to the shared message-page reader.
 //!
-//! Every write handler awaits one host round trip that mutates a state file,
-//! the task store or a worktree, so [`App::air_write`] serializes them the way
-//! the single Node event-loop thread did.
+//! Air mutations use the task-board lock in standalone mode so planning,
+//! retention and bulk archive share the same revision owner.
 
 #![allow(clippy::result_large_err)]
 
@@ -48,6 +48,8 @@ use serde_json::{json, Map, Value};
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::host_port;
+
+pub(crate) mod native;
 
 /// The host port the Node child serves (`src/workspace/air-routes-host.js`).
 const HOST_PATH: &str = "/api/__host/air";
@@ -306,12 +308,24 @@ fn error_facts(answer: &Value) -> ErrorFacts {
 /// front door must send: the rendered error envelope with the route's own
 /// default code / message rule, or the 503 when the child is gone.
 async fn call(
+    app: &Arc<App>,
     ctx: &RequestCtx,
     host_port_num: u16,
     payload: Value,
     default_code: &str,
     generic_message: bool,
 ) -> Result<Value, Response<Body>> {
+    if !app.node_enabled && native::supports(payload["op"].as_str().unwrap_or_default()) {
+        return native::call(app, payload).await.map_err(|failure| {
+            let facts = ErrorFacts {
+                code: Some(failure.code),
+                status: Some(i64::from(failure.status)),
+                message: Some(failure.message),
+            };
+            let (status, body) = error_body(default_code, generic_message, &facts);
+            express::json(ctx, status, &body, &[])
+        });
+    }
     match host_port::call(host_port_num, HOST_PATH, &payload).await {
         Ok(answer) => {
             if answer.get("ok") == Some(&Value::Bool(true)) {
@@ -416,16 +430,32 @@ pub async fn handle(
     host_port_num: u16,
 ) -> Response<Body> {
     let write = ctx.method == Method::POST;
-    let _serialized = if write {
+    let serialized = if write {
         Some(app.air_write.lock().await)
     } else {
         None
     };
-    answer(app, ctx, route, body, host_port_num).await
+    let visit = !app.node_enabled
+        && matches!(ctx.method, Method::GET | Method::HEAD)
+        && matches!(route, Route::TaskOpenGet | Route::TaskDetailGet);
+    let board_write = if !app.node_enabled && (write || visit) {
+        Some(app.task_routes_write.lock().await)
+    } else {
+        None
+    };
+    let response = answer(app, ctx, route, body, host_port_num).await;
+    drop(board_write);
+    drop(serialized);
+    if !app.node_enabled && (write || visit) && response.status().is_success() {
+        if let Err(error) = native::refresh_after_write(app).await {
+            eprintln!("[multicc/air] refresh after write: {error}");
+        }
+    }
+    response
 }
 
 async fn answer(
-    app: &App,
+    app: &Arc<App>,
     ctx: &RequestCtx,
     route: Route,
     body: &Value,
@@ -457,7 +487,7 @@ async fn answer(
             push_optional(&mut fields, "include", q_value(ctx, "include"));
             finish(
                 ctx,
-                call(ctx, host, payload("sync", fields), AIR, false).await,
+                call(app, ctx, host, payload("sync", fields), AIR, false).await,
             )
         }
         Route::PageGet => {
@@ -473,7 +503,7 @@ async fn answer(
             }
             finish(
                 ctx,
-                call(ctx, host, payload("page", fields), AIR, false).await,
+                call(app, ctx, host, payload("page", fields), AIR, false).await,
             )
         }
         Route::SnapshotGet => {
@@ -487,12 +517,20 @@ async fn answer(
             );
             conditional(
                 ctx,
-                call(ctx, host, payload("snapshot", fields), AIR, false).await,
+                call(app, ctx, host, payload("snapshot", fields), AIR, false).await,
             )
         }
         Route::ArchiveInactivePost => finish(
             ctx,
-            call(ctx, host, payload("archive-inactive", vec![]), AIR, false).await,
+            call(
+                app,
+                ctx,
+                host,
+                payload("archive-inactive", vec![]),
+                AIR,
+                false,
+            )
+            .await,
         ),
         Route::ReclaimPost => {
             let dir_id = body_field(body, "dirId")
@@ -500,6 +538,7 @@ async fn answer(
                 .map(|value| js_string(&value));
             let force = body_true(body, "force");
             let result = call(
+                app,
                 ctx,
                 host,
                 payload(
@@ -534,7 +573,7 @@ async fn answer(
             push_optional(&mut fields, "task", q_value(ctx, "task"));
             push_optional(&mut fields, "session", q_value(ctx, "session"));
             push_optional(&mut fields, "shell", q_value(ctx, "shell"));
-            let value = match call(ctx, host, payload("resolve", fields), AIR, false).await {
+            let value = match call(app, ctx, host, payload("resolve", fields), AIR, false).await {
                 Ok(value) => value,
                 Err(response) => return response,
             };
@@ -545,6 +584,7 @@ async fn answer(
         Route::TasksPost => finish(
             ctx,
             call(
+                app,
                 ctx,
                 host,
                 payload("create-task", vec![("body", body.clone())]),
@@ -562,11 +602,19 @@ async fn answer(
             if ctx.method == Method::GET && q_value(ctx, "visit") == Some(json!("1")) {
                 fields.push(("visit", json!(true)));
             }
-            let mut detail =
-                match call(ctx, host, payload("task-detail-scope", fields), AIR, false).await {
-                    Ok(detail) => detail,
-                    Err(response) => return response,
-                };
+            let mut detail = match call(
+                app,
+                ctx,
+                host,
+                payload("task-detail-scope", fields),
+                AIR,
+                false,
+            )
+            .await
+            {
+                Ok(detail) => detail,
+                Err(response) => return response,
+            };
             let Some(scope) = detail
                 .as_object_mut()
                 .and_then(|o| o.remove("messageScope"))
@@ -587,7 +635,7 @@ async fn answer(
             }
             finish(
                 ctx,
-                call(ctx, host, payload("task-open", fields), AIR, false).await,
+                call(app, ctx, host, payload("task-open", fields), AIR, false).await,
             )
         }
         Route::ReconcilePost => {
@@ -598,6 +646,7 @@ async fn answer(
             finish(
                 ctx,
                 call(
+                    app,
                     ctx,
                     host,
                     payload("reconcile", vec![("taskId", json!(id))]),
@@ -616,6 +665,7 @@ async fn answer(
             finish(
                 ctx,
                 call(
+                    app,
                     ctx,
                     host,
                     payload("roles", vec![("taskId", json!(id)), ("body", body.clone())]),
@@ -634,6 +684,7 @@ async fn answer(
             finish(
                 ctx,
                 call(
+                    app,
                     ctx,
                     host,
                     payload(
@@ -648,7 +699,7 @@ async fn answer(
         }
         Route::PinsGet => finish(
             ctx,
-            call(ctx, host, payload("pins-read", vec![]), AIR, false)
+            call(app, ctx, host, payload("pins-read", vec![]), AIR, false)
                 .await
                 .map(|value| ok_field("taskIds", value)),
         ),
@@ -656,6 +707,7 @@ async fn answer(
             Some(items) => finish(
                 ctx,
                 call(
+                    app,
                     ctx,
                     host,
                     payload("pins-replace", vec![("taskIds", Value::Array(items))]),
@@ -673,6 +725,7 @@ async fn answer(
         Route::PinsTogglePost => finish(
             ctx,
             call(
+                app,
                 ctx,
                 host,
                 payload(
@@ -687,7 +740,7 @@ async fn answer(
         ),
         Route::TodosGet => finish(
             ctx,
-            call(ctx, host, payload("todos-read", vec![]), AIR, false)
+            call(app, ctx, host, payload("todos-read", vec![]), AIR, false)
                 .await
                 .map(|value| ok_field("taskIds", value)),
         ),
@@ -695,6 +748,7 @@ async fn answer(
             Some(items) => finish(
                 ctx,
                 call(
+                    app,
                     ctx,
                     host,
                     payload("todos-replace", vec![("taskIds", Value::Array(items))]),
@@ -712,6 +766,7 @@ async fn answer(
         Route::TodosTogglePost => finish(
             ctx,
             call(
+                app,
                 ctx,
                 host,
                 payload(
@@ -727,6 +782,7 @@ async fn answer(
         Route::TodosIgnorePost => finish(
             ctx,
             call(
+                app,
                 ctx,
                 host,
                 payload(

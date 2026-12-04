@@ -1,60 +1,41 @@
-//! The serving half of `src/artifacts.js`, answered here instead of by Node
-//! (rules: [`multicc_core::static_web`], the same send engine the public/
-//! static root uses):
-//!
-//! ```text
-//! GET|HEAD  /artifacts/<id>[/<file>]  -> express.static over two roots:
-//!                                        <data root>/artifacts, then the
-//!                                        legacy ~/.multicc/artifacts
-//! ```
-//!
-//! The retired mount (`app.use('/artifacts', headers, ...roots.map(static))`)
-//! prepended a headers middleware that turns `?download=1` / `?dl=1` into a
-//! `Content-Disposition: attachment`, then ran one `serve-static` per root
-//! with `{ index: 'index.html', dotfiles: 'ignore' }` and a `setHeaders` of
-//! `Cache-Control: no-store, must-revalidate` + `X-Content-Type-Options:
-//! nosniff`. Unlike the public/ root there is no `extensions` retry: a file
-//! miss falls through to the next root, and a miss in every root is a plain
-//! `next()` that has to keep travelling to Node (where the public/ static
-//! layer, and then the default 404, waited) — so [`claim`] resolves the
-//! filesystem once and only claims when a response exists.
-//!
-//! The mount point matched case-insensitively (`/ARTIFACTS/...` was served
-//! too) while the auth capability regex stayed case-sensitive; [`handle`]
-//! therefore decides the gate from the shared `http_entry::public_path` rule
-//! instead of from how this router matched. The headers middleware ran on
-//! every match — including requests that later fell through — so the
-//! attachment disposition also rides the 301 and 500 this router answers.
-//! The one shape it cannot ride is the forwarded fallthrough itself; the
-//! differential `docs/rust-migration/differential/artifacts-root.js`
-//! documents that single byte difference.
+//! Artifact publication and serving. Each public URL grants access within one
+//! artifact directory, with the primary data root checked before the legacy root.
 
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Response, Uri};
+use multicc_core::artifact_cleanup::files::{self, ArtifactFile, Entry};
 use multicc_core::auth_runtime::Snapshot;
-use multicc_core::http_gate::{self, is_private_network_address};
+use multicc_core::http_gate::{self, is_private_network_address, query_param, QueryParam};
 use multicc_core::http_send::{self, Header, SendPlan};
 use multicc_core::static_web::{self, PathPlan};
 
 use super::download;
 use super::express::{self, RequestCtx};
-use super::static_web_root::{probe, Entry};
 use super::App;
+use serde_json::json;
 
-/// What [`claim`] resolved the request to, carried to [`handle`] as a request
-/// extension so the filesystem is read exactly once per request.
-#[derive(Debug, Clone)]
+/// Resolution carried to the handler so a file stays scoped to the directory
+/// opened during the claim.
+#[derive(Clone)]
 pub enum Resolved {
-    /// One of the two roots serves this absolute file.
-    File { file: PathBuf },
-    /// `serve-static`'s directory listener: 301 to the path with a slash.
-    Directory { location: String },
-    /// `send`'s `onStatError` produced a 500, which `fallthrough` forwards to
-    /// `safeErrorHandler` as `next(err)` — and skips the second root, exactly
-    /// like Express's error-first `next`.
-    Failed { code: &'static str, detail: String },
+    File {
+        file: Arc<ArtifactFile>,
+        name: String,
+    },
+    Directory {
+        location: String,
+    },
+    Failed {
+        code: &'static str,
+        detail: String,
+    },
+    Denied,
 }
 
 /// `index: 'index.html'`, the only index the retired mount registered.
@@ -65,10 +46,7 @@ const INDEX: &str = "index.html";
 /// `/artifacts` left `req.url` as `/`.
 fn strip_prefix(path: &str) -> Option<&str> {
     const PREFIX: &str = "/artifacts";
-    if path.len() < PREFIX.len() {
-        return None;
-    }
-    let (head, rest) = path.split_at(PREFIX.len());
+    let (head, rest) = path.split_at_checked(PREFIX.len())?;
     if !head.eq_ignore_ascii_case(PREFIX) {
         return None;
     }
@@ -169,85 +147,200 @@ fn download_disposition(ctx: &RequestCtx) -> Option<String> {
     ))
 }
 
-/// `send`'s `sendIndex`: one `index.html` probe, a directory or a 404-class
-/// error meaning this root falls through to the next.
-fn resolve_index(root: &Path, directory: &str) -> Option<Resolved> {
-    let candidate = root.join(directory).join(INDEX);
-    match probe(&candidate) {
-        Entry::File => Some(Resolved::File { file: candidate }),
-        Entry::Directory => None,
-        Entry::Error(_, 404) => None,
-        Entry::Error(code, _) => Some(Resolved::Failed {
-            code,
-            detail: format!("{} {}", code, candidate.display()),
-        }),
-    }
+pub fn is_publish(method: &Method, path: &str) -> bool {
+    *method == Method::POST && path == "/api/artifacts"
 }
 
-/// `send`'s `sendFile` with no `extensions` retry: a miss here is the next
-/// root's turn, not a `.html` probe.
-fn resolve_file(root: &Path, relative: &str, original_url: &str) -> Option<Resolved> {
-    let target = root.join(relative);
-    match probe(&target) {
-        Entry::File => Some(Resolved::File { file: target }),
-        // serve-static's `createRedirectDirectoryListener`. The trailing slash
-        // case never reaches here: it took `sendIndex` instead.
-        Entry::Directory => Some(Resolved::Directory {
-            location: static_web::directory_location(original_url),
-        }),
-        Entry::Error(_, 404) => None,
-        Entry::Error(code, _) => Some(Resolved::Failed {
-            code,
-            detail: format!("{} {}", code, target.display()),
-        }),
-    }
-}
-
-/// `send`'s dotfile rule for an explicit `dotfiles: 'ignore'`: unlike the
-/// legacy rule `path_plan` implements for the public root (only the *last*
-/// segment decides), *any* normalized segment longer than one character that
-/// starts with `.` is a 404, which `fallthrough` turned into a plain `next()`.
-/// The check reads only the decoded path, so one test in front of both roots
-/// is exactly the two per-layer tests the retired mount ran.
-fn dotfile_fallthrough(plan: &PathPlan) -> bool {
-    let relative = match plan {
-        PathPlan::File { relative } => relative.as_str(),
-        PathPlan::Index { directory } => directory.as_str(),
-        PathPlan::Fallthrough { .. } => return false,
-    };
-    relative
-        .split('/')
-        .any(|part| part.len() > 1 && part.starts_with('.'))
-}
-
-/// The retired mount's layers in order: root one, then the legacy root, then
-/// the `next()` that has to reach Node. `None` is that `next()`.
+/// The mounted serving routes still precede generic static handling.
 pub fn claim(app: &App, method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<Resolved> {
-    if !(method == Method::GET || method == Method::HEAD) {
-        return None;
-    }
-    // Node's HTTP server hands an upgrade to the `upgrade` listener, so the
-    // retired Express chain never received one.
-    if headers.contains_key("upgrade") {
+    if !matches!(*method, Method::GET | Method::HEAD) || headers.contains_key("upgrade") {
         return None;
     }
     let stripped = strip_prefix(uri.path())?;
-    let original_url = uri.path_and_query().map(|value| value.as_str())?;
-    let plan = static_web::path_plan(stripped);
-    if dotfile_fallthrough(&plan) {
+    let original = uri.path_and_query()?.as_str();
+    let decoded = static_web::decode_uri_component(stripped);
+    if decoded
+        .as_ref()
+        .is_some_and(|path| path.split(['/', '\\']).any(|part| part == ".."))
+    {
+        return Some(Resolved::Denied);
+    }
+    let (relative, index) = match static_web::path_plan(stripped) {
+        PathPlan::Index { directory } => (directory, true),
+        PathPlan::File { relative } => (relative, false),
+        PathPlan::Fallthrough { .. } => return (!app.node_enabled).then_some(Resolved::Denied),
+    };
+    if relative
+        .split(['/', '\\'])
+        .any(|part| part.starts_with('.'))
+    {
+        return (!app.node_enabled).then_some(Resolved::Denied);
+    }
+    let roots = served_roots(app);
+    let location = static_web::directory_location(original);
+    resolve(&roots, &relative, index, location)
+}
+
+pub async fn claim_async(
+    app: Arc<App>,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Option<Resolved> {
+    if !is_read(method, uri, headers) {
         return None;
     }
-    for root in served_roots(app) {
-        let resolved = match &plan {
-            PathPlan::Fallthrough { .. } => None,
-            PathPlan::Index { directory } => resolve_index(&root, directory),
-            PathPlan::File { relative } => resolve_file(&root, relative, original_url),
-        };
-        if resolved.is_some() {
-            return resolved;
+    let (method, uri) = (method.clone(), uri.clone());
+    match tokio::task::spawn_blocking(move || claim(&app, &method, &uri, &HeaderMap::new())).await {
+        Ok(result) => result,
+        Err(error) => Some(Resolved::Failed {
+            code: "EIO",
+            detail: error.to_string(),
+        }),
+    }
+}
+
+/// Checked after the public web root has declined a request in standalone mode.
+pub fn is_read(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        && !headers.contains_key("upgrade")
+        && strip_prefix(uri.path()).is_some()
+}
+
+fn resolve(roots: &[PathBuf], relative: &str, index: bool, location: String) -> Option<Resolved> {
+    let (id, rest) = relative.split_once('/').unwrap_or((relative, ""));
+    let mut components = Path::new(id).components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return None;
+    }
+    let name = if index {
+        if rest.is_empty() {
+            INDEX.to_owned()
+        } else {
+            format!("{rest}/{INDEX}")
+        }
+    } else {
+        rest.to_owned()
+    };
+    for root in roots {
+        match files::lookup(root, id, &name) {
+            Ok(Entry::File(file)) => {
+                return Some(Resolved::File {
+                    file: Arc::new(file),
+                    name,
+                })
+            }
+            Ok(Entry::Directory) if !index => return Some(Resolved::Directory { location }),
+            Ok(Entry::Directory) => continue,
+            Err(error) => {
+                let (status, code) = download::fs_error(&error);
+                if error.raw_os_error().is_none() && error.kind() == io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(symlink_loop_error())
+                {
+                    return Some(Resolved::Denied);
+                }
+                if status != 404 {
+                    return Some(Resolved::Failed {
+                        code,
+                        detail: error.to_string(),
+                    });
+                }
+            }
         }
     }
     None
+}
+
+#[cfg(unix)]
+fn symlink_loop_error() -> i32 {
+    libc::ELOOP
+}
+#[cfg(not(unix))]
+fn symlink_loop_error() -> i32 {
+    -1
+}
+
+pub async fn publish(
+    app: &App,
+    ctx: &RequestCtx,
+    peer: &str,
+    snapshot: &Snapshot,
+    body: Body,
+) -> Response<Body> {
+    if let Some(refusal) = app.gate(ctx, peer, snapshot).await {
+        return refusal;
+    }
+    if !multicc_core::service_routes::same_origin_host(
+        ctx.headers.get("origin"),
+        ctx.headers.get("host"),
+    ) {
+        return express::json(ctx, 403, &json!({"error": "origin_mismatch"}), &[]);
+    }
+    let name = match query_param(&ctx.original_url, "name") {
+        QueryParam::Text(name)
+            if !name.is_empty()
+                && name.len() <= 200
+                && !name.starts_with('.')
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) =>
+        {
+            name
+        }
+        _ => return express::json(ctx, 400, &json!({"error": "invalid_artifact_name"}), &[]),
+    };
+    let Some(slot) = super::file_transfer::Admission::acquire() else {
+        return express::json(ctx, 429, &json!({"error": "artifact_upload_busy"}), &[]);
+    };
+    let bytes = match super::file_transfer::collect_complete(ctx, body, 25 * 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(error) => return express::error(ctx, error.status, error.reason),
+    };
+    let snapshot = match app.auth.snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(_) => return express::error(ctx, 503, "authentication runtime unavailable"),
+    };
+    if snapshot.shutting_down {
+        return express::json(
+            ctx,
+            503,
+            &http_gate::error_dto(
+                "SERVER_SHUTTING_DOWN",
+                "server is shutting down",
+                &[],
+                &ctx.ids,
+            ),
+            &[("Retry-After", "1")],
+        );
+    }
+    if let Some(refusal) = app.gate(ctx, peer, &snapshot).await {
+        return refusal;
+    }
+    let root = app.data_root.join("artifacts");
+    let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        for _ in 0..3 {
+            let mut entropy = [0u8; 16];
+            getrandom::fill(&mut entropy).map_err(|error| io::Error::other(error.to_string()))?;
+            let id: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
+            match files::publish(&root, &id, &name, &bytes) {
+                Ok(()) => {
+                    let path = root.join(&id).join(&name);
+                    let url = format!("/artifacts/{id}/{name}");
+                    return Ok(json!({"id": id, "name": name, "path": path, "url": url}));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::AlreadyExists))
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => express::json(ctx, 201, &value, &[("Cache-Control", "no-store")]),
+        Ok(Err(error)) => express::error(ctx, 500, &error.to_string()),
+        Err(error) => express::error(ctx, 500, &error.to_string()),
+    }
 }
 
 /// The two headers the retired mount's `setHeaders` stamped on every served
@@ -264,54 +357,54 @@ fn preset(disposition: Option<&str>) -> Vec<Header> {
 }
 
 /// `express.static(root, options)` for a resolved file.
-async fn serve_file(ctx: &RequestCtx, file: &Path, disposition: Option<&str>) -> Response<Body> {
-    let text = file.to_string_lossy().into_owned();
-    // send stats the file itself, after the route's own stat.
-    let meta = match tokio::fs::metadata(file).await {
-        Ok(meta) => meta,
-        Err(error) => {
-            let (status, code) = download::fs_error(&error);
-            if status == 404 {
-                // The file vanished between the two stats: a plain `next()`,
-                // which with nothing left to match is finalhandler's 404.
-                return express::not_found(ctx);
-            }
-            return download::error_after_send(
-                ctx,
-                status,
-                Some(code),
-                &preset(disposition)[2..],
-                &error.to_string(),
-            );
-        }
-    };
-    if meta.is_dir() {
-        return express::not_found(ctx);
-    }
-    let stat = download::file_stat(&meta);
+async fn serve_file(
+    ctx: &RequestCtx,
+    file: Arc<ArtifactFile>,
+    name: &str,
+    disposition: Option<&str>,
+) -> Response<Body> {
     let header = |name: &str| ctx.headers.get(name).map(str::to_string);
-    match http_send::plan_with_preset(
-        &text,
-        &stat,
+    let plan = http_send::plan_with_preset(
+        name,
+        &file.stat,
         ctx.method.as_str(),
         &header,
         &preset(disposition),
-    ) {
-        SendPlan::Error { status, headers } => {
-            // 404 before any header is the legacy dotfile branch, which
-            // `fallthrough` turned into a plain `next()`.
-            if status == 404 {
-                return express::not_found(ctx);
+    );
+    if let SendPlan::File {
+        head_only: false,
+        ref headers,
+        ..
+    } = plan
+    {
+        match tokio::task::spawn_blocking(move || file.open()).await {
+            Ok(Ok(opened)) => {
+                return download::write_open_plan(ctx, tokio::fs::File::from_std(opened), plan)
+                    .await;
             }
-            let detail = match status {
-                412 => "Precondition Failed",
-                416 => "Range Not Satisfiable",
-                _ => "send error",
-            };
-            download::error_after_send(ctx, status, None, &headers, detail)
+            Ok(Err(error)) => {
+                let (status, code) = download::fs_error(&error);
+                if status == 404
+                    || (error.raw_os_error().is_none()
+                        && error.kind() == io::ErrorKind::PermissionDenied)
+                {
+                    return express::not_found(ctx);
+                }
+                return download::error_after_send(
+                    ctx,
+                    status,
+                    Some(code),
+                    headers,
+                    &error.to_string(),
+                );
+            }
+            Err(error) => return express::error(ctx, 500, &error.to_string()),
         }
-        plan => download::write_plan(ctx, &text, plan).await,
     }
+    if matches!(&plan, SendPlan::Error { status: 404, .. }) {
+        return express::not_found(ctx);
+    }
+    download::write_plan(ctx, name, plan).await
 }
 
 /// The 301 `serve-static` writes for a directory without a trailing slash: a
@@ -365,7 +458,10 @@ pub async fn handle(
     }
     let disposition = download_disposition(ctx);
     match resolved {
-        Some(Resolved::File { file }) => serve_file(ctx, file, disposition.as_deref()).await,
+        Some(Resolved::File { file, name }) => {
+            serve_file(ctx, file.clone(), name, disposition.as_deref()).await
+        }
+        Some(Resolved::Denied) => express::not_found(ctx),
         Some(Resolved::Directory { location }) => directory(ctx, location, disposition.as_deref()),
         Some(Resolved::Failed { code, detail }) => {
             let headers = match disposition {

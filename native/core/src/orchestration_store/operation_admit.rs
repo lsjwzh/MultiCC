@@ -245,6 +245,20 @@ fn execute(store: &mut Store, input: &Value, planning: bool) -> Result<Value> {
             ("lastError", JsValue::Null),
         ])
     };
+    if !planning && !idempotent && kind == "detached" && input["backgroundScoped"] == true {
+        let entry = super::background_delivery::new_registration(
+            store.conn()?,
+            &to_serde(&owner),
+            wall_millis(false) as i64,
+        )?;
+        if let JsValue::Object(fields) = &mut operation {
+            put(
+                fields,
+                "metadata",
+                crate::js::from_serde(&json!({"createdInEntryId":entry})),
+            );
+        }
+    }
     let op_id_value = field(&operation, "id");
     let op_id = match &op_id_value {
         JsValue::String(_) | JsValue::Number(_) | JsValue::Bool(_) | JsValue::Null => {
@@ -377,6 +391,13 @@ fn execute(store: &mut Store, input: &Value, planning: bool) -> Result<Value> {
         return Ok(json!({"pending":true}));
     }
     let result = public(operation.clone(), idempotent)?;
+    if let Some(timer) = input["timerId"].as_str() {
+        let target = field(&field(&operation, "spec"), "chatId");
+        if !super::standalone::take_timer(store.conn()?, timer, &target, wall_millis(false) as i64)? {
+            store.end()?;
+            return Ok(json!({"errorKind":"timer_not_due","message":"scheduled message is no longer due"}));
+        }
+    }
     store.commit_started = Some(Instant::now());
     store.redacted = false;
     let mut bytes = 0;

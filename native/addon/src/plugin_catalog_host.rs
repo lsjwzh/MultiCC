@@ -1,6 +1,8 @@
 //! Signed plugin catalogs and host compatibility metadata.
 use crate::host_api::*;
-use multicc_core::js::is_js_whitespace_char;
+use multicc_core::plugin_routes::catalog::{
+    compare, parse_version, satisfies, terms, API_VERSION, KEY_ID, KEY_SPKI, ORDER, SOURCES,
+};
 use napi_derive::napi;
 use std::ffi::CStr;
 mod cache;
@@ -97,113 +99,6 @@ fn text_of(v: L<'_>) -> Result<String> {
         fold_string(v)
     }
 }
-#[derive(Clone)]
-struct Version {
-    parts: [f64; 3],
-    pre: String,
-}
-fn parse_version(s: &str) -> Option<Version> {
-    let s = s.trim_matches(is_js_whitespace_char);
-    let s = s.strip_prefix('v').unwrap_or(s);
-    let (n, pre) = match s.split_once('-') {
-        None => (s, ""),
-        Some((n, pre))
-            if !pre.is_empty()
-                && pre
-                    .bytes()
-                    .all(|x| x.is_ascii_alphanumeric() || x == b'.' || x == b'-') =>
-        {
-            (n, pre)
-        }
-        _ => return None,
-    };
-    let mut parts = [0.; 3];
-    for (i, v) in n.split('.').enumerate() {
-        if i >= 3 || v.is_empty() || !v.bytes().all(|x| x.is_ascii_digit()) {
-            return None;
-        }
-        parts[i] = v.parse().ok()?;
-    }
-    Some(Version {
-        parts,
-        pre: pre.into(),
-    })
-}
-fn cmp(a: &Version, b: &Version) -> f64 {
-    for (a, b) in a.parts.into_iter().zip(b.parts) {
-        if a != b {
-            return a - b;
-        }
-    }
-    if a.pre == b.pre {
-        0.
-    } else if a.pre.is_empty() {
-        1.
-    } else if b.pre.is_empty() || a.pre < b.pre {
-        -1.
-    } else {
-        1.
-    }
-}
-fn compare(a: &str, b: &str) -> f64 {
-    parse_version(a)
-        .zip(parse_version(b))
-        .map(|(a, b)| cmp(&a, &b))
-        .unwrap_or(f64::NAN)
-}
-fn terms(s: &str) -> Option<Vec<(&str, Version)>> {
-    let s = s.trim_matches(is_js_whitespace_char);
-    if s == "*" || s.is_empty() {
-        return Some(vec![]);
-    }
-    s.split(is_js_whitespace_char)
-        .filter(|t| !t.is_empty())
-        .map(|t| {
-            let op = [">=", "<", "^", "="]
-                .iter()
-                .find(|op| t.starts_with(**op))
-                .copied()
-                .unwrap_or("");
-            Some((op, parse_version(&t[op.len()..])?))
-        })
-        .collect()
-}
-fn satisfies(v: &str, s: &str) -> bool {
-    let (Some(v), Some(terms)) = (parse_version(v), terms(s)) else {
-        return false;
-    };
-    terms.into_iter().all(|(op, t)| {
-        let n = cmp(&v, &t);
-        match op {
-            ">=" => n >= 0.,
-            "<" => n < 0.,
-            "^" => {
-                let p = if t.parts[0] > 0. {
-                    [t.parts[0] + 1., 0., 0.]
-                } else {
-                    [0., t.parts[1] + 1., 0.]
-                };
-                n >= 0.
-                    && cmp(
-                        &v,
-                        &Version {
-                            parts: p,
-                            pre: String::new(),
-                        },
-                    ) < 0.
-            }
-            _ => n == 0.,
-        }
-    })
-}
-const ORDER: &[&str] = &[
-    "update",
-    "incompatible",
-    "builtin",
-    "installed",
-    "installable",
-    "unsupported",
-];
 #[napi]
 pub fn plugin_catalog_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_value> {
     let p = L::new(&env, ports);
@@ -237,25 +132,8 @@ pub fn plugin_catalog_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_valu
             ("createPluginCatalog", 0, 1, cache::create),
         ],
     )?;
-    let keys = fields(
-        p,
-        &[(
-            "catalog-2026-10",
-            text(
-                p,
-                "MCowBQYDK2VwAyEAdfDhN/oSaq1KgWb7bn7RqaT7uovSmg/5Hg6iQNEtD1I=",
-            )?,
-        )],
-    )?
-    .freeze()?;
-    let sources = strings(
-        p,
-        &[
-            "https://raw.githubusercontent.com/lsjwzh/multicc-plugins/main/index.json",
-            "https://cdn.jsdelivr.net/gh/lsjwzh/multicc-plugins@main/index.json",
-        ],
-    )?
-    .freeze()?;
+    let keys = fields(p, &[(KEY_ID, text(p, KEY_SPKI)?)])?.freeze()?;
+    let sources = strings(p, SOURCES)?.freeze()?;
     p.set(c"keys", keys)?;
     p.set(c"sources", sources)?;
     out.set(c"CATALOG_KEYS", keys)?;
@@ -263,7 +141,7 @@ pub fn plugin_catalog_api(env: Env, ports: Unknown<'_>) -> Result<sys::napi_valu
     let order = strings(p, ORDER)?;
     p.set(c"stateOrder", order)?;
     out.set(c"STATE_ORDER", order)?;
-    out.set(c"PLUGIN_API_VERSION", num(p, 2.)?)?;
+    out.set(c"PLUGIN_API_VERSION", num(p, API_VERSION as f64)?)?;
     out.set(c"CATALOG_SCHEMA", num(p, 1.)?)?;
     Ok(out.raw())
 }

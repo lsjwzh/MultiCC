@@ -6,7 +6,10 @@ use multicc_core::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
 
 const MAX_COUNT: u64 = 9_007_199_254_740_991;
 
@@ -367,4 +370,82 @@ pub(super) fn role(usage: &Value, provider: &str, name: &str, model: &Value) -> 
             "inputTokens":counts.fresh,"outputTokens":counts.output,"cacheWrite":counts.write,"cacheRead":counts.read}],
         "sub":null,"subByProvider":[]
     }))
+}
+
+#[derive(Default)]
+pub(super) struct ObservedRoles {
+    messages: BTreeMap<(bool, String), (String, Counts)>,
+}
+
+impl ObservedRoles {
+    pub(super) fn observe(&mut self, event: &Value) {
+        let message = &event["message"];
+        let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let Some(counts) = Counts::result(&message["usage"]) else {
+            return;
+        };
+        let model = message["model"]
+            .as_str()
+            .filter(|model| !model.is_empty())
+            .unwrap_or("_default_");
+        let sub = event["parent_tool_use_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty());
+        self.messages
+            .insert((sub, id.to_owned()), (model.to_owned(), counts));
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        provider: &str,
+        name: &str,
+        model: &Value,
+        result: &Value,
+        has_agent_tool: bool,
+    ) -> Option<Value> {
+        if self.messages.is_empty() {
+            return (!has_agent_tool)
+                .then(|| role(result, provider, name, model))
+                .flatten();
+        }
+        let mut snapshot = json!({"main":null,"sub":null,"mainByProvider":[],"subByProvider":[]});
+        for (sub, key, by_provider) in [
+            (false, "main", "mainByProvider"),
+            (true, "sub", "subByProvider"),
+        ] {
+            let mut by_model = BTreeMap::<&str, Counts>::new();
+            let mut aggregate = Counts::default();
+            for (_, (model, counts)) in self
+                .messages
+                .iter()
+                .filter(|((is_sub, _), _)| *is_sub == sub)
+            {
+                by_model.entry(model).or_default().add(*counts);
+                aggregate.add(*counts);
+            }
+            if by_model.is_empty() {
+                continue;
+            }
+            snapshot[key] = role_bucket(aggregate);
+            snapshot[by_provider] = Value::Array(
+                by_model
+                    .into_iter()
+                    .map(|(model, counts)| {
+                        let mut row = role_bucket(counts);
+                        row["providerId"] = json!(provider);
+                        row["name"] = json!(name);
+                        row["model"] = json!(model);
+                        row
+                    })
+                    .collect(),
+            );
+        }
+        Some(snapshot)
+    }
+}
+
+fn role_bucket(counts: Counts) -> Value {
+    json!({"inputTokens":counts.fresh,"outputTokens":counts.output,"cacheWrite":counts.write,"cacheRead":counts.read})
 }

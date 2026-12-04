@@ -13,6 +13,83 @@ use multicc_core::{
 };
 use serde_json::{json, Value};
 
+pub(super) fn history_page(
+    session: &Session,
+    archive: bool,
+    shell_history: Option<Vec<V>>,
+) -> (Vec<V>, bool, bool, V) {
+    let stored = &session.stored;
+    let record = &stored.record;
+    let codex = store::is_codex(record);
+    let mut token_usage = stored.token_usage.clone();
+    let (mut page, has_more, scoped) = match shell_history {
+        Some(mut history) => {
+            let start = history.len().saturating_sub(HISTORY_PAGE);
+            (history.split_off(start), start > 0, true)
+        }
+        None => {
+            let is_visible = |row: &V| {
+                archive
+                    || !matches!(row.get("id"), Some(V::String(id)) if stored.hidden.contains(id))
+            };
+            let mut visible = stored
+                .messages
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, row)| is_visible(row));
+            let mut page: Vec<_> = visible
+                .by_ref()
+                .take(HISTORY_PAGE)
+                .map(|(index, row)| (index, row.clone()))
+                .collect();
+            page.reverse();
+            if codex {
+                let per_turn = store::is_codex_app(record);
+                let mut usage = super::usage::History::default();
+                let mut page_rows = page.iter_mut().peekable();
+                for (index, row) in stored.messages.iter().enumerate() {
+                    let projected = usage.observe(row, per_turn);
+                    if page_rows.peek().is_some_and(|entry| entry.0 == index) {
+                        let (_, row) = page_rows.next().expect("visible history row");
+                        super::usage::wire_row(row, projected);
+                    }
+                }
+                if !per_turn {
+                    token_usage = usage.total();
+                }
+            }
+            let page = page.into_iter().map(|(_, row)| row).collect();
+            (page, visible.next().is_some(), false)
+        }
+    };
+    if let Some(active) = session.active.as_ref().filter(|_| !scoped) {
+        if !active.content.is_empty() || !active.delta.is_empty() || !active.tools.is_empty() {
+            let mut message = value(
+                json!({"role":"assistant", "content":format!("{}{}", active.content,active.delta),
+                "ts":auth_runtime::now_ms(), "streaming":true}),
+            );
+            if !active.tools.is_empty() {
+                quota_guard::set(&mut message, "tools", value(json!(active.tools)));
+            }
+            if page
+                .last()
+                .is_some_and(|row| is_role(row, "assistant") && js::truthy_opt(row.get("_interim")))
+            {
+                let tail = page.last_mut().expect("interim message");
+                if let V::Object(fields) = message {
+                    for (key, value) in fields {
+                        quota_guard::set(tail, &key.as_str_lossy(), value);
+                    }
+                }
+            } else {
+                page.push(message);
+            }
+        }
+    }
+    (page, has_more, scoped, token_usage)
+}
+
 pub(super) async fn initial_frames(
     app: &App,
     id: &str,
@@ -137,72 +214,7 @@ pub(super) async fn initial_frames(
         "providerTokenWindows":windows,
         "cliStates":cli_states, "cliAvailability":cli_availability, "pendingCliHandoff":null,
     }))];
-    let mut token_usage = stored.token_usage.clone();
-    let (mut page, has_more, scoped) = match shell_history {
-        Some(mut history) => {
-            let start = history.len().saturating_sub(HISTORY_PAGE);
-            (history.split_off(start), start > 0, true)
-        }
-        None => {
-            let is_visible = |row: &V| {
-                archive
-                    || !matches!(row.get("id"), Some(V::String(id)) if stored.hidden.contains(id))
-            };
-            let mut visible = stored
-                .messages
-                .iter()
-                .enumerate()
-                .rev()
-                .filter(|(_, row)| is_visible(row));
-            let mut page: Vec<_> = visible
-                .by_ref()
-                .take(HISTORY_PAGE)
-                .map(|(index, row)| (index, row.clone()))
-                .collect();
-            page.reverse();
-            if codex {
-                let per_turn = store::is_codex_app(&record);
-                let mut usage = super::usage::History::default();
-                let mut page_rows = page.iter_mut().peekable();
-                for (index, row) in stored.messages.iter().enumerate() {
-                    let projected = usage.observe(row, per_turn);
-                    if page_rows.peek().is_some_and(|entry| entry.0 == index) {
-                        let (_, row) = page_rows.next().expect("visible history row");
-                        super::usage::wire_row(row, projected);
-                    }
-                }
-                if !per_turn {
-                    token_usage = usage.total();
-                }
-            }
-            let page = page.into_iter().map(|(_, row)| row).collect();
-            (page, visible.next().is_some(), false)
-        }
-    };
-    if let Some(active) = session.active.as_ref().filter(|_| !scoped) {
-        if !active.content.is_empty() || !active.delta.is_empty() || !active.tools.is_empty() {
-            let mut message = value(
-                json!({"role":"assistant", "content":format!("{}{}", active.content,active.delta),
-                "ts":auth_runtime::now_ms(), "streaming":true}),
-            );
-            if !active.tools.is_empty() {
-                quota_guard::set(&mut message, "tools", value(json!(active.tools)));
-            }
-            if page
-                .last()
-                .is_some_and(|row| is_role(row, "assistant") && js::truthy_opt(row.get("_interim")))
-            {
-                let tail = page.last_mut().expect("interim message");
-                if let V::Object(fields) = message {
-                    for (key, value) in fields {
-                        quota_guard::set(tail, &key.as_str_lossy(), value);
-                    }
-                }
-            } else {
-                page.push(message);
-            }
-        }
-    }
+    let (page, has_more, scoped, token_usage) = history_page(session, archive, shell_history);
     let fitted = chat_history_frame::fit(&page, has_more, &Default::default());
     let seed = task_state(stored);
     let facts = chat_connect_replay::Facts {
@@ -243,10 +255,19 @@ pub(super) async fn initial_frames(
                 .filter_map(|frame| std::str::from_utf8(frame).ok().map(ToOwned::to_owned)),
         );
     }
+    let unattended = if archive {
+        Value::Null
+    } else if let Ok(records) = app.session_records() {
+        crate::app::unattended_runtime::chat_state(&records, id)
+            .await
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     frames.extend(
         [
             json!({"type":"background_tasks","tasks":[]}),
-            json!({"type":"unattended_state","unattended":null}),
+            json!({"type":"unattended_state","unattended":unattended}),
         ]
         .into_iter()
         .filter_map(|frame| wire(&value(frame))),

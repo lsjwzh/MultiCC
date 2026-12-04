@@ -55,15 +55,6 @@ fn initial(record: &V) -> V {
 
 pub(super) fn read(root: &Path, id: &str, record: &V) -> Result<Snapshot, String> {
     let file = root.join("orchestration.sqlite");
-    if !file.try_exists().map_err(|error| error.to_string())?
-        && root
-            .join("orchestration.json")
-            .try_exists()
-            .map_err(|error| error.to_string())?
-    {
-        // Restore legacy question rows before resolving ownership or version.
-        shell::queue_store(root)?;
-    }
     let saved = orchestration_store::chat_question_snapshot(&file, id)?;
     let Some(saved) = saved else {
         return Ok(Snapshot {
@@ -99,7 +90,7 @@ pub(super) struct Transition {
 }
 
 pub(super) fn transition(
-    root: &Path,
+    scheduler: &crate::app::orchestration_routes::Scheduler,
     id: &str,
     record: &V,
     mut command: V,
@@ -128,7 +119,7 @@ pub(super) fn transition(
         ]),
     );
     let request = js::json_stringify(&command).ok_or("invalid session question command")?;
-    let response = shell::queue_store(root)?.request(
+    let response = scheduler.request_blocking(
         "sessionWorkQuestionExperimental",
         &json!({"requestJson":request}),
     )?;
@@ -143,7 +134,7 @@ pub(super) fn transition(
 struct Tool {
     host: Arc<Host>,
     session: Arc<Mutex<Session>>,
-    root: std::path::PathBuf,
+    scheduler: crate::app::orchestration_routes::Scheduler,
     id: String,
     turn: String,
     token: String,
@@ -195,7 +186,7 @@ pub(super) async fn open(
     let tool = Arc::new(Tool {
         host: Arc::clone(&app.native_chat),
         session: Arc::clone(session),
-        root: app.data_root.clone(),
+        scheduler: app.orchestration.clone(),
         id: id.into(),
         turn: turn.into(),
         token,
@@ -296,14 +287,14 @@ async fn record(tool: &Tool, args: &V) -> Result<Value, Value> {
     {
         return Err(json!({"code":"turn_not_active"}));
     }
-    let (root, id, record) = (
-        tool.root.clone(),
+    let (scheduler, id, record) = (
+        tool.scheduler.clone(),
         tool.id.clone(),
         state.stored.record.clone(),
     );
     let saved = shell::blocking(move || {
         transition(
-            &root,
+            &scheduler,
             &id,
             &record,
             V::object(vec![("action", V::from("record")), ("signal", signal)]),

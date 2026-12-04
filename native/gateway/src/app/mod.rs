@@ -39,9 +39,12 @@ pub mod external_workspaces;
 pub mod file_transfer;
 pub mod global_auto_provider;
 mod host_battery;
+mod host_doctor;
+mod host_lifecycle;
 pub mod host_ops_routes;
 mod host_power;
 pub mod host_read;
+mod host_system;
 mod message_page;
 pub mod model_catalogs;
 mod notification_reads;
@@ -76,6 +79,9 @@ pub(crate) mod session_merge;
 pub mod session_routes;
 pub mod share_entry;
 mod share_machine_routes;
+pub(crate) use share_machine_routes::{
+    claim_proxy as claims_machine_proxy, handle_proxy as handle_machine_proxy,
+};
 pub mod smart_eval;
 pub mod source_workspaces;
 mod ssh_tunnel;
@@ -89,16 +95,20 @@ pub mod task_shell;
 pub mod token_usage_by_role;
 pub mod token_usage_global;
 pub mod turn_ledger;
+pub(crate) mod unattended_runtime;
+mod update_start;
 mod update_status;
 pub mod uploads;
 pub mod voice_gateway;
 pub mod voice_routes;
 pub mod voice_runtime;
-mod web_push;
+pub(crate) mod standalone_events;
+pub(crate) mod web_push;
+pub(crate) mod workspace_stream;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::http::{Method, Request, Response};
@@ -106,6 +116,7 @@ use multicc_core::download_ticket::DownloadTickets;
 use multicc_core::http_gate::{self, GateDecision, GatePolicy, GateRequest};
 use multicc_core::js::string::js_trim;
 use multicc_core::network_policy::{env_enabled, NetworkPolicy};
+use multicc_core::session_records::SessionRecords;
 
 use crate::args::ServeOptions;
 use express::RequestCtx;
@@ -246,6 +257,7 @@ pub enum Route {
     Artifacts,
     ServerCore(server_core::Route),
     Plugins(plugins::Route),
+    ImChannel(resident_channels::im::Route),
     Employees(employees::Route),
     FilesGet,
     FilesOptions,
@@ -441,6 +453,9 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
     }
     if let Some(route) = services::claim(path) {
         return Some(Route::Services(route));
+    }
+    if artifacts::is_publish(method, path) {
+        return Some(Route::Artifacts);
     }
     if let Some(route) = auth::claim(method, path) {
         return Some(Route::Auth(route));
@@ -714,6 +729,7 @@ pub struct App {
     pub public_dir: PathBuf,
     /// `MULTICC_PATHS.root` (src/paths.js `resolveDataDir`).
     pub data_root: PathBuf,
+    pub(crate) session_records: OnceLock<Arc<SessionRecords>>,
     pub services: std::sync::OnceLock<Arc<services::Runtime>>,
     pub external_workspaces:
         std::sync::OnceLock<Arc<multicc_core::workspace_sharing::external::Runtime>>,
@@ -729,11 +745,16 @@ pub struct App {
     pub remote_ws: std::sync::OnceLock<Arc<crate::ws_remote_screen::RemoteScreenWs>>,
     pub remote_annotation: std::sync::OnceLock<Arc<remote_annotation::RemoteAnnotation>>,
     pub auth: Arc<crate::auth_control::Bridge>,
-    pub source_workspaces: Arc<crate::auth_control::Bridge>,
+    pub source_workspaces: tokio::sync::OnceCell<Arc<source_workspaces::Runtime>>,
     /// The private stream that hands `/ws/chat` client sockets to the chat
     /// engine in the Node child (`chat_bridge.rs`).
     pub chat: Arc<crate::chat_bridge::ChatBridge>,
     pub(crate) native_chat: Arc<crate::ws_chat_native::Host>,
+    pub(crate) router_tools: std::sync::OnceLock<crate::router_tools::RouterTools>,
+    pub(crate) terminals: crate::terminal::TerminalManager,
+    pub(crate) ops_terminal: crate::terminal::ops::OpsTerminal,
+    pub(crate) host_lifecycle: host_lifecycle::Lifecycle,
+    pub(crate) host_doctors: host_doctor::Doctors,
     pub lan_only: bool,
     pub allow_legacy_token_query: bool,
     /// `--node` was given. The authentication runtime (access token, sessions,
@@ -744,7 +765,10 @@ pub struct App {
     git_push_states: directory_list::PushStates,
     pub(crate) ws_clients: repo_operations::Gauge,
     battery: host_battery::Reader,
+    pub(crate) power: Arc<host_power::Power>,
     vapid_key: tokio::sync::OnceCell<String>,
+    push_delivery: web_push::PushDelivery,
+    pub(crate) workspace_stream: Arc<workspace_stream::WorkspaceStream>,
     notifications: notification_reads::Config,
     bind_host: String,
     public_port: u16,
@@ -771,7 +795,6 @@ pub struct App {
     /// The vault answered each request to completion on one thread in Node;
     /// every route here awaits one host round trip, so serialize them.
     pub secrets_vault: tokio::sync::Mutex<()>,
-    pub vault_metadata: std::sync::OnceLock<Arc<multicc_core::vault_metadata::Catalog>>,
     /// `src/routes/providers.js` ran each write handler to completion on the
     /// event loop; these routes await host round trips instead.
     pub providers_write: tokio::sync::Mutex<()>,
@@ -808,6 +831,7 @@ pub struct App {
     /// `.env` writes, macOS settings, shell jobs).
     pub host_ops_write: tokio::sync::Mutex<()>,
     pub orchestration_write: tokio::sync::Mutex<()>,
+    pub(crate) orchestration: orchestration_routes::Scheduler,
     pub cross_machine_hub: Arc<multicc_core::cross_machine_dispatch::CrossMachineHub>,
     /// Serializes the release-asset/chat-history writes (the one-time UDID
     /// token issue and consume, and the transcript message delete).
@@ -826,6 +850,7 @@ pub struct App {
     /// the event loop; these routes await host round trips that mutate pins,
     /// todos, tasks and worktrees, so serialize them.
     pub air_write: tokio::sync::Mutex<()>,
+    pub(crate) air_read_model: Arc<Mutex<air_routes::native::Index>>,
     /// `src/events/routes.js`, `src/triggers/index.js` and the global-rule
     /// write path ran each handler to completion on the event loop; these
     /// routes await host round trips that mutate the rule store, session
@@ -848,10 +873,8 @@ pub struct App {
     /// every write to completion on the event loop; these routes await several
     /// host round trips each.
     pub voice_runtime_write: tokio::sync::Mutex<()>,
-    /// `src/docs-registry.js`, the memory browser, the memo router and the
-    /// notes store ran each write handler to completion on the event loop;
-    /// these routes await host round trips that mutate the registry table, the
-    /// memory store, a memo file or a chat turn, so serialize them.
+    /// Serializes registry commits, service lifecycle, and scoped memory
+    /// writes. Service probes validate their snapshot before writing back.
     pub docs_memory_write: tokio::sync::Mutex<()>,
     /// `src/directory/service.js` ran each write handler (register, sample,
     /// reorder, update, delete, push, commit, layout writes) to completion on
@@ -916,19 +939,25 @@ impl App {
             .unwrap_or_else(|| options.cwd.clone())
     }
 
-    pub fn from_env(options: &ServeOptions, policy: &NetworkPolicy) -> Self {
-        let package_root = Self::package_root(options);
+    pub(crate) fn data_root_from_env(package_root: &Path) -> PathBuf {
         let raw_data = env_text("MULTICC_DATA_DIR");
         let raw_data = js_trim(&raw_data);
-        let data_root = if raw_data.is_empty() {
-            package_root.clone()
+        if raw_data.is_empty() {
+            package_root.to_path_buf()
         } else {
             package_root.join(raw_data)
-        };
+        }
+    }
+
+    pub fn from_env(options: &ServeOptions, policy: &NetworkPolicy) -> Self {
+        let package_root = Self::package_root(options);
+        let data_root = Self::data_root_from_env(&package_root);
+        let home_dir = user_home();
         let subscriptions = Arc::new(account_subscription::Shared::new(&data_root));
         Self {
             public_dir: package_root.join("public"),
             data_root,
+            session_records: OnceLock::new(),
             services: std::sync::OnceLock::new(),
             external_workspaces: std::sync::OnceLock::new(),
             remote_child: std::sync::OnceLock::new(),
@@ -936,16 +965,26 @@ impl App {
             remote_ws: std::sync::OnceLock::new(),
             remote_annotation: std::sync::OnceLock::new(),
             auth: Arc::new(crate::auth_control::Bridge::default()),
-            source_workspaces: Arc::new(crate::auth_control::Bridge::default()),
+            source_workspaces: tokio::sync::OnceCell::new(),
             chat: Arc::new(crate::chat_bridge::ChatBridge::default()),
             native_chat: Arc::new(crate::ws_chat_native::Host::default()),
+            router_tools: Default::default(),
+            terminals: Default::default(),
+            ops_terminal: Default::default(),
+            host_lifecycle: host_lifecycle::Lifecycle::new(
+                !options.node_enabled() && options.stdin_lifeline,
+            ),
+            host_doctors: host_doctor::Doctors::default(),
             lan_only: policy.lan_only,
             allow_legacy_token_query: env_enabled(&env_text("MULTICC_ALLOW_LEGACY_TOKEN_QUERY")),
             node_enabled: options.node_enabled(),
             git_push_states: directory_list::PushStates::default(),
             ws_clients: Default::default(),
             battery: host_battery::Reader::default(),
+            power: Arc::new(host_power::Power::new(&home_dir, &package_root)),
             vapid_key: tokio::sync::OnceCell::new(),
+            push_delivery: web_push::PushDelivery::default(),
+            workspace_stream: Arc::new(workspace_stream::WorkspaceStream::default()),
             notifications: notification_reads::Config::from_env(),
             bind_host: policy.host.clone(),
             public_port: policy.port,
@@ -957,7 +996,6 @@ impl App {
             token_usage_global: Mutex::new(token_usage_global::State::default()),
             subagent_defaults: tokio::sync::Mutex::new(()),
             secrets_vault: tokio::sync::Mutex::new(()),
-            vault_metadata: Default::default(),
             providers_write: tokio::sync::Mutex::new(()),
             session_git_write: tokio::sync::Mutex::new(()),
             task_shell_write: tokio::sync::Mutex::new(()),
@@ -971,6 +1009,7 @@ impl App {
             share_machine_write: tokio::sync::Mutex::new(()),
             host_ops_write: tokio::sync::Mutex::new(()),
             orchestration_write: tokio::sync::Mutex::new(()),
+            orchestration: Default::default(),
             cross_machine_hub: Arc::new(
                 multicc_core::cross_machine_dispatch::CrossMachineHub::new(),
             ),
@@ -978,6 +1017,7 @@ impl App {
             task_routes_write: tokio::sync::Mutex::new(()),
             push_write: tokio::sync::Mutex::new(()),
             air_write: tokio::sync::Mutex::new(()),
+            air_read_model: Default::default(),
             quota_write: tokio::sync::Mutex::new(()),
             account_write: tokio::sync::Mutex::new(()),
             event_write: tokio::sync::Mutex::new(()),
@@ -990,9 +1030,16 @@ impl App {
             outbound: crate::outbound::Outbound::from_process(),
             package_root,
             node_bin: options.node.clone(),
-            home_dir: user_home(),
+            home_dir,
             node_cwd: physical_dir(&options.cwd),
         }
+    }
+
+    pub(crate) fn session_records(&self) -> Result<Arc<SessionRecords>, String> {
+        self.session_records
+            .get()
+            .cloned()
+            .ok_or_else(|| "session records are not initialized".to_owned())
     }
 
     /// The auth gate in front of every claimed route. Node's
@@ -1081,19 +1128,20 @@ pub fn now_ms() -> i64 {
 /// on: their registration-order `Allow` union. When the path sits under the
 /// public-session access guard, that `app.use` layer runs before the automatic
 /// answer, so an internal execution slot still gets the same 404 as a missing
-/// session (the guard round trip is session-admin's, exactly as before).
-async fn auto_options(ctx: &RequestCtx, host: u16) -> Response<Body> {
+/// session. The guard uses the same records as the session routes.
+async fn auto_options(app: &App, ctx: &RequestCtx, host: u16) -> Response<Body> {
     let allow = options_allow(&ctx.path).unwrap_or_default();
     let Some(index) = guard_segment(&ctx.path) else {
         return options(ctx, &allow);
     };
     let parts = path_segments(&ctx.path).unwrap_or_default();
-    let id = parts.get(index).copied().unwrap_or("");
-    match session_admin::guard_facts(host, id, ctx.method.as_str()).await {
-        Ok(found) if found.internal => session_admin::guarded_404(ctx, is_v1_path(&ctx.path)),
-        Ok(_) => options(ctx, &allow),
-        Err(_) => session_admin::unavailable(ctx),
+    let raw = parts.get(index).copied().unwrap_or("");
+    if let Err(response) =
+        session_admin::guard_public_path(app, ctx, host, raw, is_v1_path(&ctx.path)).await
+    {
+        return response;
     }
+    options(ctx, &allow)
 }
 
 /// Express's automatic OPTIONS answer for a path with these methods.
@@ -1152,28 +1200,29 @@ pub async fn handle(
     // original peer when the live host validates mcr1/fleet credentials.
     if matches!(route, Route::AgyRelayPing) {
         drop(body);
-        return crate::ws_agy_relay::handle_ping(&ctx, &peer, host).await;
+        return crate::ws_agy_relay::handle_ping(&app, &ctx, &peer, host).await;
     }
     if matches!(route, Route::AgyRelayQuota) {
         drop(body);
-        return crate::ws_agy_relay::handle_quota(&ctx, &peer, host).await;
+        return crate::ws_agy_relay::handle_quota(&app, &ctx, &peer, host).await;
     }
     if matches!(route, Route::AgyRelayModels) {
         drop(body);
-        return crate::ws_agy_relay::handle_models(&ctx, &peer, host).await;
+        return crate::ws_agy_relay::handle_models(&app, &ctx, &peer, host).await;
     }
     if matches!(route, Route::ClaudeCliRelayPing) {
         drop(body);
-        return crate::ws_claude_relay::handle_ping(&ctx, &peer, host).await;
+        return crate::ws_claude_relay::handle_ping(&app, &ctx, &peer, host).await;
     }
     if matches!(route, Route::CodexCliRelayPing) {
         drop(body);
-        return crate::ws_codex_relay::handle_ping(&ctx, &peer, host).await;
+        return crate::ws_codex_relay::handle_ping(&app, &ctx, &peer, host).await;
     }
     if matches!(route, Route::ProviderRelay(_))
         || matches!(route, Route::ProviderBalance(route) if provider_balance::is_relay(route))
     {
-        let headers = match provider_relay::admission(&ctx, &peer, host).await {
+        let admission = provider_relay::admission_for_app(&app, &ctx, &peer, host).await;
+        let headers = match admission {
             Ok(headers) => headers,
             Err(response) => return *response,
         };
@@ -1181,6 +1230,9 @@ pub async fn handle(
         // ignores its body. Parsing here would reject formerly accepted reads.
         drop(body);
         let mut response = match route {
+            Route::ProviderRelay(route) if !app.node_enabled => {
+                provider_relay::handle_native(&app, route, &ctx).await
+            }
             Route::ProviderRelay(route) => provider_relay::handle(route, &ctx, host).await,
             Route::ProviderBalance(route) => {
                 provider_balance::handle(&app, route, &ctx, host).await
@@ -1246,8 +1298,6 @@ pub async fn handle(
     if let Route::ShareMachine(route) = route {
         return share_machine_routes::handle(&app, route, &ctx, body, &peer, &snapshot, host).await;
     }
-    // One host port for the host-and-system operations cluster. It decides
-    // locality from the real client address before asking Node.
     if let Route::HostOps(route) = route {
         return host_ops_routes::handle(&app, route, &ctx, body, &peer, &snapshot, host).await;
     }
@@ -1278,6 +1328,9 @@ pub async fn handle(
     // lets through (`http_entry::public_path`), so this cluster runs the peer
     // check itself and skips the ordinary gate only for those public shapes.
     if let Route::Artifacts = route {
+        if artifacts::is_publish(&ctx.method, &ctx.path) {
+            return artifacts::publish(&app, &ctx, &peer, &snapshot, body).await;
+        }
         return artifacts::handle(
             &app,
             &ctx,
@@ -1345,6 +1398,9 @@ pub async fn handle(
     // body, exactly like the retired `app.use('/api/sessions/:id')` layer that
     // sat in front of the global `express.json`.
     if let Route::CliSwitch(route) = route {
+        if !app.node_enabled {
+            return cli_switch::handle_native(&app, route, &ctx, body).await;
+        }
         return cli_switch::handle(route, &ctx, body, host).await;
     }
     // The ticket route sits in front of the global `express.json` with its
@@ -1369,13 +1425,24 @@ pub async fn handle(
             )
             .await
         }
-        Route::StandaloneCron(read) => return cron_list::handle(&app, &ctx, read, body).await,
+        Route::StandaloneCron(read) => {
+            let Ok(records) = app.session_records() else {
+                return express::error(&ctx, 503, "Session records unavailable");
+            };
+            return cron_list::handle(&app, &records, &ctx, read, body).await;
+        }
         Route::Plugins(plugins::Route::Channels) if !app.node_enabled => {
             return resident_channels::list(&app, &ctx).await
         }
+        Route::Plugins(plugins::Route::Management(op)) => {
+            return plugins::handle_management(&app, op, &ctx, &body, &peer).await;
+        }
+        Route::ImChannel(route) => {
+            return resident_channels::im::handle(&app, route, &ctx, &body).await;
+        }
         Route::Plugins(route) => return plugins::handle(route, &ctx, &body, &peer, host).await,
         Route::Employees(route) => return employees::handle(&app, route, &ctx, &body, host).await,
-        Route::AutoOptions => return auto_options(&ctx, host).await,
+        Route::AutoOptions => return auto_options(&app, &ctx, host).await,
         Route::ModelCatalogOptions(_)
         | Route::ProviderModelsOptions
         | Route::CodexModelsOptions => return options(&ctx, "GET,HEAD"),
@@ -1383,12 +1450,45 @@ pub async fn handle(
         Route::ModelCatalogGet(catalog) => {
             return model_catalogs::catalog(catalog, &ctx, host).await
         }
-        Route::ProviderModelsGet => return model_catalogs::provider(&ctx, host).await,
-        Route::CodexModelsGet => return model_catalogs::codex(&ctx, &body, host, false).await,
-        Route::CodexModelsSync => return model_catalogs::codex(&ctx, &body, host, true).await,
+        Route::ProviderModelsGet => {
+            return if app.node_enabled {
+                model_catalogs::provider(&ctx, host).await
+            } else {
+                model_catalogs::provider_native(&app, &ctx).await
+            };
+        }
+        Route::CodexModelsGet | Route::CodexModelsSync => {
+            let sync = matches!(route, Route::CodexModelsSync);
+            return if app.node_enabled {
+                model_catalogs::codex(&ctx, &body, host, sync).await
+            } else {
+                model_catalogs::codex_native(&app, &ctx, &body, sync).await
+            };
+        }
         Route::AgentResourcesOptionsGet => return options(&ctx, "GET,HEAD"),
         Route::AgentResourcesOptionsDelete => return options(&ctx, "DELETE"),
         Route::AgentResourcesOptionsShared => return options(&ctx, "GET,HEAD,DELETE"),
+        route @ (Route::AgentResourcesSkills
+        | Route::AgentPresets
+        | Route::AgentPreset
+        | Route::AgentClaudeSessions
+        | Route::AgentClaudeSessionDelete
+        | Route::AgentClaudeSessionsPurge)
+            if !app.node_enabled =>
+        {
+            let records = app.session_records();
+            return agent_resources::handle_local(&app, &ctx, route, move |operation| {
+                records?.read(|tables| {
+                    let rows: Vec<_> = tables
+                        .sessions
+                        .values()
+                        .map(multicc_core::js::to_serde)
+                        .collect();
+                    operation(&rows)
+                })?
+            })
+            .await;
+        }
         Route::AgentResourcesSkills => return agent_resources::skills(&ctx, host).await,
         Route::AgentPresets => return agent_resources::presets(&ctx, host).await,
         Route::AgentPreset => return agent_resources::preset(&ctx, host).await,
@@ -1477,8 +1577,9 @@ pub async fn handle(
                 Err(_) => express::error(&ctx, 500, "native route panicked"),
             };
         }
-        // The host port is the Node child's internal listener; a route that
-        // needs in-process Node state asks it only through that one call.
+        Route::TokenUsageByRoleGet if !app.node_enabled => {
+            return token_usage_by_role::get_native(&app, &ctx).await;
+        }
         Route::TokenUsageByRoleGet => return token_usage_by_role::get(&ctx, host).await,
         Route::HostReadGet(host_read::Route::AccessToken) if !app.node_enabled => {
             return host_read::access_token(&ctx, &snapshot.secret, &peer);
@@ -1494,17 +1595,17 @@ pub async fn handle(
         }
         Route::HostReadGet(host_read::Route::Power) if !app.node_enabled => {
             let local = http_gate::is_local_request(&peer, &ctx.headers);
-            return match host_power::settings(&app.home_dir, local).await {
+            return match app.power.settings(local).await {
                 Ok(settings) => express::json(&ctx, 200, &settings, &[]),
                 Err(()) => express::error(&ctx, 500, "cannot read power settings"),
             };
         }
         Route::HostReadGet(host_read::Route::Battery) if !app.node_enabled => {
-            return express::json(&ctx, 200, &app.battery.read().await, &[]);
+            return express::json(&ctx, 200, &app.battery.read(&app.power).await, &[]);
         }
         Route::HostReadGet(route) => return host_read::handle(&ctx, route, host, &peer).await,
         Route::TurnLedger(route) => return turn_ledger::handle(&ctx, route, host).await,
-        Route::FilesGet => return file_transfer::files(&ctx, host).await,
+        Route::FilesGet => return file_transfer::files(&app, &ctx, host).await,
         Route::SubagentDefaultsGet => return subagent_defaults::get(&app, &ctx, host).await,
         Route::SubagentDefaultsSync => {
             return subagent_defaults::sync(&app, &ctx, &body, host).await
@@ -1525,7 +1626,9 @@ pub async fn handle(
         }
         Route::Push(route) => return push_routes::handle(&app, route, &ctx, &body, host).await,
         Route::Air(route) => return air_routes::handle(&app, route, &ctx, &body, host).await,
-        Route::AgyAccounts(route) => return agy_accounts::handle(&ctx, route, &body, host).await,
+        Route::AgyAccounts(route) => {
+            return agy_accounts::handle(&app, &ctx, route, &body, host).await
+        }
         Route::SshTunnel(route) => {
             return ssh_tunnel::handle(&app, &ctx, route, &body, &peer).await
         }
@@ -1538,7 +1641,10 @@ pub async fn handle(
             return docs_memory_routes::handle(&app, route, &ctx, &body, host).await
         }
         Route::Directory(route) => {
-            return directory_routes::handle(&app, route, &ctx, &body, host).await
+            return directory_routes::handle(&app, route, &ctx, &body, |app, session, force| {
+                Box::pin(session_routes::destroy_for_directory(app, session, force))
+            })
+            .await;
         }
         Route::ProviderBalance(route) => {
             return provider_balance::handle(&app, route, &ctx, host).await

@@ -1,9 +1,12 @@
-//! Service-route configuration. One gateway-owned store; publish the new
-//! in-memory snapshot only after the atomic disk write succeeds.
+//! Service-route configuration. The gateway-owned snapshot follows the
+//! atomic replacement of the persisted routes.
 use crate::js::{self, JsValue};
+use crate::state_file::{self, WriteStage, DIR_MODE, FILE_MODE};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use url::Url;
+
+pub mod process;
 
 pub const WARNING: &str = "免密码会让任何能访问 MultiCC 入口的人访问此服务的全部页面、接口及 WebSocket，包括写入和删除操作。路由与 MultiCC 同域，只能接入你信任的服务：其页面脚本可使用当前登录身份访问 MultiCC。鉴权仅保护此入口，不保护上游原始端口。";
 
@@ -87,9 +90,28 @@ impl Store {
         if let Some(route) = route {
             next.push(route);
         }
-        crate::state_file::write_json_atomic(&self.file, &Value::Array(next.clone()))
-            .map_err(|e| e.to_string())?;
-        self.routes = next;
+        let bytes = js::serde::js_json_stringify_indent(&Value::Array(next.clone()), "  ");
+        match state_file::write_bytes_atomic_traced(
+            &self.file,
+            bytes.as_bytes(),
+            FILE_MODE,
+            DIR_MODE,
+        ) {
+            Ok(()) => self.routes = next,
+            Err(failure) => {
+                // Once rename succeeds, a chmod or directory-sync failure
+                // still leaves the new state visible to readers and restarts.
+                if matches!(
+                    failure.stage,
+                    WriteStage::ChmodTarget
+                        | WriteStage::OpenDirectory
+                        | WriteStage::FsyncDirectory
+                ) {
+                    self.routes = next;
+                }
+                return Err(failure.error.to_string());
+            }
+        }
         Ok(())
     }
 }

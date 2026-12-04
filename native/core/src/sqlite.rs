@@ -1,7 +1,7 @@
 //! SQLite 所有权、参数绑定、执行及事务均由 Rust 管理；不依赖 Node。
 pub use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 #[derive(Debug)]
 pub struct Error {
@@ -43,7 +43,12 @@ pub struct Database {
 }
 
 impl Database {
-    pub fn open(file: &str, readonly: bool, must_exist: bool, timeout: u32) -> Result<Self> {
+    pub fn open(
+        file: impl AsRef<Path>,
+        readonly: bool,
+        must_exist: bool,
+        timeout: u32,
+    ) -> Result<Self> {
         let mut flags = if readonly {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
@@ -188,6 +193,24 @@ impl Database {
         Ok(id)
     }
 
+    /// Run a synchronous Rust write using the existing transaction/savepoint
+    /// stack. The database owner runs blocking SQLite work on an I/O worker.
+    pub fn transaction<T>(
+        &mut self,
+        mode: &str,
+        apply: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let id = self.begin(mode)?;
+        let frame = TransactionFrame {
+            db: self,
+            id,
+            open: true,
+        };
+        let result = apply(&*frame.db);
+        frame.finish(result.is_ok())?;
+        result
+    }
+
     pub fn finish(&mut self, id: u32, commit: bool) -> Result<()> {
         let Some((last, name)) = self.frames.last() else {
             return Err(invalid("no active transaction frame"));
@@ -219,6 +242,28 @@ impl Database {
             let _ = rollback(self);
         }
         result
+    }
+}
+
+struct TransactionFrame<'a> {
+    db: &'a mut Database,
+    id: u32,
+    open: bool,
+}
+
+impl TransactionFrame<'_> {
+    fn finish(mut self, commit: bool) -> Result<()> {
+        let result = self.db.finish(self.id, commit);
+        self.open = false;
+        result
+    }
+}
+
+impl Drop for TransactionFrame<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            let _ = self.db.finish(self.id, false);
+        }
     }
 }
 

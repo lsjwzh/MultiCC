@@ -10,18 +10,13 @@
 use std::path::Path;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
 
-use multicc_core::agy_remote::{RemoteAgyTarget, FILE_MODE_REMOTE_MCP};
+use multicc_core::agy_remote::RemoteAgyTarget;
 
 use crate::cli_relay_client::{
-    build_ws_relay_url, dial_relay_ws, is_auth_rejected_http, ClientRpcDispatcher,
-    LocalRouterConfig,
+    is_auth_rejected_http, run_relay_turn, LocalRouterConfig, RelayCli, RelayTurn, RelayTurnError,
 };
-use crate::host_exec::{generate_token, start_host_exec_server, HostExecServerConfig};
 
 fn emit_relay_error(message: &str) {
     let evt = json!({
@@ -43,169 +38,65 @@ pub async fn serve_relay_turn(
     agy_args: &[String],
     prompt: &str,
 ) -> i32 {
-    let Some(base_url) = target.relay_base_url.as_deref() else {
-        emit_relay_error("反重力借道账号缺少 relayBaseUrl");
-        return 1;
-    };
-    let Some(token) = target.relay_auth_token.as_deref() else {
-        emit_relay_error("反重力借道账号缺少安全凭据");
-        return 1;
-    };
-    let ws_url = match build_ws_relay_url(base_url, "turn") {
-        Ok(u) => u,
-        Err(err) => {
-            emit_relay_error(&err);
-            return 1;
-        }
-    };
-
-    let local_token = match generate_token() {
-        Ok(t) => t,
-        Err(err) => {
-            emit_relay_error(&err);
-            return 1;
-        }
-    };
-    let local_root_str = local_root.to_string_lossy().into_owned();
-    let (local_addr, server_handle) = match start_host_exec_server(HostExecServerConfig {
-        local_root: local_root.to_path_buf(),
-        remote_root: local_root_str.clone(),
-        file_mode: FILE_MODE_REMOTE_MCP.to_string(),
-        token: local_token.clone(),
-        before_exec: None,
-        after_exec: None,
-    })
+    match run_agy_relay_turn(
+        target,
+        local_root,
+        agy_args,
+        prompt,
+        LocalRouterConfig::from_env(),
+        std::future::pending(),
+        |line| async move {
+            println!("{line}");
+            Ok(())
+        },
+    )
     .await
     {
-        Ok(pair) => pair,
-        Err(err) => {
-            emit_relay_error(&err);
-            return 1;
-        }
-    };
-
-    let ws = match dial_relay_ws(&ws_url, token, "反重力").await {
-        Ok(s) => s,
-        Err(err) => {
-            server_handle.abort();
-            emit_relay_error(&err);
-            return 1;
-        }
-    };
-
-    let (mut ws_sink, mut ws_stream) = ws.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-
-    let writer_task = tokio::spawn(async move {
-        while let Some(text) = rx.recv().await {
-            if ws_sink.send(Message::Text(text.into())).await.is_err() {
-                break;
-            }
-        }
-        let _ = ws_sink.send(Message::Close(None)).await;
-    });
-
-    let router_cfg = LocalRouterConfig::from_env();
-    let attachments =
-        crate::cli_relay_attachments::collect_prompt_image_attachments(prompt, local_root);
-    let skills = crate::cli_relay_skills::collect_client_skills(local_root);
-    let mcp_specs = crate::cli_relay_mcp_tunnel::discover_client_mcp_servers(local_root);
-    let mcp_manager = (!mcp_specs.is_empty()).then(|| {
-        std::sync::Arc::new(crate::cli_relay_mcp_tunnel::ClientMcpManager::new(
-            mcp_specs,
-            local_root.to_path_buf(),
-        ))
-    });
-    let mut start_obj = json!({
-        "type": "start",
-        "agyArgs": agy_args,
-        "prompt": prompt,
-        "localRoot": local_root_str,
-        "localOs": std::env::consts::OS,
-    });
-    if !attachments.is_empty() {
-        if let Some(map) = start_obj.as_object_mut() {
-            map.insert("attachments".to_string(), json!(attachments));
-        }
-    }
-    if !skills.is_empty() {
-        if let Some(map) = start_obj.as_object_mut() {
-            map.insert("skills".to_string(), json!(skills));
-        }
-    }
-    if let Some(mgr) = mcp_manager.as_ref() {
-        if let Some(map) = start_obj.as_object_mut() {
-            map.insert("mcpServers".to_string(), json!(mgr.server_names()));
-        }
-    }
-    if let Some(rc) = router_cfg.as_ref() {
-        if let Some(map) = start_obj.as_object_mut() {
-            map.insert("routerContext".to_string(), rc.to_start_frame_json());
-        }
-    }
-    if tx.send(start_obj.to_string()).is_err() {
-        server_handle.abort();
-        emit_relay_error("发送借道启动帧失败");
-        return 1;
-    }
-
-    let dispatcher =
-        ClientRpcDispatcher::with_mcp(local_addr.port(), local_token, router_cfg, mcp_manager);
-    let mut exit_code: Option<i32> = None;
-    let mut saw_result = false;
-
-    while let Some(msg_res) = ws_stream.next().await {
-        let Ok(msg) = msg_res else { break };
-        match msg {
-            Message::Text(text) => {
-                let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                if dispatcher.handle_frame(&val, &tx).await {
-                    continue;
-                }
-                match val.get("type").and_then(Value::as_str) {
-                    Some("agy_event") => {
-                        if let Some(line) = val.get("line").and_then(Value::as_str) {
-                            if line.contains("\"event\":\"result\"")
-                                || line.contains("\"event\": \"result\"")
-                            {
-                                saw_result = true;
-                            }
-                            println!("{line}");
-                        }
-                    }
-                    Some("exit") => {
-                        exit_code = Some(
-                            val.get("code")
-                                .and_then(Value::as_i64)
-                                .and_then(|n| i32::try_from(n).ok())
-                                .unwrap_or(0),
-                        );
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            Message::Close(_) => break,
-            _ => {}
-        }
-    }
-
-    dispatcher.abort_all().await;
-    drop(tx);
-    let _ = writer_task.await;
-    server_handle.abort();
-
-    match exit_code {
-        Some(code) => code,
-        None => {
-            if !saw_result {
-                emit_relay_error("与远端反重力借道服务的连接意外中断");
-            }
+        Ok(code) => code,
+        Err(RelayTurnError::Failed(message)) => {
+            emit_relay_error(&message);
             1
         }
+        Err(RelayTurnError::Cancelled | RelayTurnError::DisconnectedAfterResult) => 1,
     }
+}
+
+pub async fn run_agy_relay_turn<F, Fut>(
+    target: &RemoteAgyTarget,
+    local_root: &Path,
+    agy_args: &[String],
+    prompt: &str,
+    router: Option<LocalRouterConfig>,
+    cancel: impl std::future::Future<Output = ()>,
+    emit: F,
+) -> Result<i32, RelayTurnError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let base_url = target
+        .relay_base_url
+        .as_deref()
+        .ok_or_else(|| RelayTurnError::Failed("反重力借道账号缺少 relayBaseUrl".into()))?;
+    let token = target
+        .relay_auth_token
+        .as_deref()
+        .ok_or_else(|| RelayTurnError::Failed("反重力借道账号缺少安全凭据".into()))?;
+    let start = json!({"agyArgs": agy_args});
+    run_relay_turn(
+        RelayTurn {
+            cli: RelayCli::Agy,
+            base_url,
+            token,
+            prompt,
+            cwd: local_root,
+            start,
+        },
+        router,
+        cancel,
+        emit,
+    )
+    .await
 }
 
 /// 借道用量查询（`GET <relayBaseUrl>/quota`）的分类错误。
@@ -826,8 +717,6 @@ exit 0
         std::fs::create_dir_all(&host_home).unwrap();
         std::fs::create_dir_all(&client_ws).unwrap();
         std::fs::create_dir_all(&bin_dir).unwrap();
-        let fake_router_script = bin_dir.join("router-override.js");
-        std::fs::write(&fake_router_script, "// mock router mcp\n").unwrap();
 
         let created = multicc_core::agy_accounts::create_account_with_egress(
             &host_home,
@@ -949,8 +838,8 @@ exit 0
         let host_home_srv = host_home.clone();
         let acct_srv = account_id.clone();
         let router_spec = crate::cli_relay_bridge::RouterMcpSpec {
-            node_bin: "/usr/bin/node".to_string(),
-            script_path: fake_router_script.clone(),
+            command: "/opt/multicc/multicc-gateway".to_string(),
+            args: vec!["router-mcp".to_string()],
         };
         let server_task = tokio::spawn(async move {
             let (tcp, _) = ws_listener.accept().await.unwrap();
@@ -1000,11 +889,11 @@ exit 0
         assert!(mcp_cfg["mcpServers"]["multicc_host_exec"].is_object());
         assert_eq!(
             mcp_cfg["mcpServers"]["multicc_router"]["command"],
-            "/usr/bin/node"
+            "/opt/multicc/multicc-gateway"
         );
         assert_eq!(
             mcp_cfg["mcpServers"]["multicc_router"]["args"][0],
-            fake_router_script.to_string_lossy().as_ref()
+            "router-mcp"
         );
 
         std::env::remove_var("MULTICC_AGY_BIN");

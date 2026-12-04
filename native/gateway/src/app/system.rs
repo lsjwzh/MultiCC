@@ -19,7 +19,8 @@
 //! retargets the fetch (and may be plain HTTP), which is how the integration
 //! tests and the differential harness script the upstream answer.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -120,6 +121,94 @@ pub async fn codex_proxy_trace(ctx: &RequestCtx, host: u16) -> Response<Body> {
     }
 }
 
+/// The Codex proxy can admit an entry and update it when streaming completes.
+#[derive(Default)]
+pub struct ProxyTrace {
+    state: Mutex<TraceState>,
+}
+
+#[derive(Default)]
+struct TraceState {
+    seq: u64,
+    entries: VecDeque<Value>,
+}
+
+impl ProxyTrace {
+    /// Entries carry only the public trace fields. The caller passes an
+    /// already parsed route and identifiers, never headers or an entire URL.
+    pub fn record(&self, facts: &Value) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        state.seq = state.seq.saturating_add(1);
+        let seq = state.seq;
+        let short_text = |field: &str, limit: usize| {
+            facts[field]
+                .as_str()
+                .map(|text| text.chars().take(limit).collect::<String>())
+        };
+        let route = short_text("route", 128).filter(|route| !route.contains(['?', '#']));
+        state.entries.push_front(json!({
+            "seq": seq,
+            "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "requestId": short_text("requestId", 128),
+            "method": short_text("method", 12),
+            "route": route,
+            "providerId": short_text("providerId", 120),
+            "session": short_text("session", 120),
+            "role": short_text("role", 32),
+            "model": short_text("model", 80),
+            "stage": null,
+            "status": null,
+            "durationMs": null,
+            "ended": false,
+            "aborted": false,
+            "expressResponded": null,
+        }));
+        state.entries.truncate(200);
+        seq
+    }
+
+    pub fn finish(
+        &self,
+        seq: u64,
+        stage: Option<&str>,
+        status: Option<u16>,
+        duration_ms: u64,
+        aborted: bool,
+        responded: bool,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(entry) = state
+            .entries
+            .iter_mut()
+            .find(|entry| entry["seq"].as_u64() == Some(seq))
+        {
+            if entry["ended"] == false {
+                entry["stage"] =
+                    json!(stage.map(|value| value.chars().take(80).collect::<String>()));
+                entry["status"] = json!(status);
+                entry["durationMs"] = json!(duration_ms);
+                entry["ended"] = Value::Bool(true);
+                entry["aborted"] = Value::Bool(aborted);
+                entry["expressResponded"] = Value::Bool(responded);
+            }
+        }
+    }
+}
+
+pub fn local_codex_proxy_trace(ctx: &RequestCtx, trace: &ProxyTrace) -> Response<Body> {
+    let limit = system_info::proxy_trace_limit(&query_value(&ctx.original_url, "limit"));
+    let entries: Vec<_> = trace
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .iter()
+        .take(limit as usize)
+        .cloned()
+        .collect();
+    express::json(ctx, 200, &json!({"entries":entries}), &[])
+}
+
 /// The frozen fallback DTO: `res.json({ ...DEFAULT_VERSION_RESULT })` after
 /// `readInstallMetadata` threw.
 fn default_version_result(ctx: &RequestCtx) -> Response<Body> {
@@ -139,7 +228,7 @@ fn default_version_result(ctx: &RequestCtx) -> Response<Body> {
 /// `readInstallMetadata` on the package root the front door itself resolved.
 /// Any failure (missing or malformed package.json) maps to the default DTO,
 /// exactly the retired handler's catch.
-fn read_install_metadata(app: &App) -> Option<(String, String)> {
+pub(super) fn read_install_metadata(app: &App) -> Option<(String, String)> {
     let package_json = match std::fs::read_to_string(app.package_root.join("multicc-release.json"))
     {
         Ok(metadata) => metadata,
@@ -152,14 +241,17 @@ fn read_install_metadata(app: &App) -> Option<(String, String)> {
     system_info::install_metadata(&package_json, channel_sidecar.as_deref())
 }
 
+fn release_source_override() -> Option<String> {
+    std::env::var("MULTICC_VERSION_CHECK_RELEASES_URL")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
 /// `fetchLatestRelease`: the shared outbound client with the two documented
 /// headers and no status check — the retired code parsed the body whatever
 /// the status, so a 404 with a JSON body was a quiet "no tag", not an error.
-async fn fetch_latest_release(outbound: &Outbound) -> Result<Option<String>, ()> {
-    let url = std::env::var("MULTICC_VERSION_CHECK_RELEASES_URL")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| RELEASES_URL.to_owned());
+pub(super) async fn fetch_latest_release(outbound: &Outbound) -> Result<Option<String>, ()> {
+    let url = release_source_override().unwrap_or_else(|| RELEASES_URL.to_owned());
     let url = Url::parse(&url).map_err(|_| ())?;
     let mut request = Request::get(url, FETCH_TIMEOUT);
     request.headers = vec![
@@ -172,6 +264,7 @@ async fn fetch_latest_release(outbound: &Outbound) -> Result<Option<String>, ()>
             "application/vnd.github+json".to_string(),
         ),
     ];
+    request.max_body = Some(1024 * 1024);
     let reply = outbound.send(request).await.map_err(|_| ())?;
     let parsed: Value = serde_json::from_slice(&reply.body).map_err(|_| ())?;
     // `release && release.tag_name ? release.tag_name : null`.
@@ -185,7 +278,11 @@ async fn fetch_latest_release(outbound: &Outbound) -> Result<Option<String>, ()>
 /// everything into the frozen default DTO, and a failed tag discovery (API
 /// error or git fallback miss) is data, not an outage.
 pub async fn version_check(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Response<Body> {
-    let Some((current, channel)) = read_install_metadata(app) else {
+    let install = {
+        let app = Arc::clone(app);
+        tokio::task::spawn_blocking(move || read_install_metadata(&app)).await
+    };
+    let Ok(Some((current, channel))) = install else {
         return default_version_result(ctx);
     };
     let mut latest: Option<String> = None;
@@ -195,16 +292,23 @@ pub async fn version_check(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Respo
         Err(_) => api_error = true,
     }
     if latest.is_none() {
-        // The git fallback keeps repo-actor's semantics (queue, PATH, env) by
-        // asking the host to run it; a failure here is silent, like the
-        // retired `catch (_) {}`.
-        if let Ok(value) = host_port::call(host, HOST_PATH, &json!({ "op": "ls-remote" })).await {
-            if value.get("ok").and_then(Value::as_bool) == Some(true) {
-                latest = system_info::latest_tag_from_remote(
-                    value.get("output").and_then(Value::as_str).unwrap_or(""),
-                );
-            }
-        }
+        latest = if app.node_enabled {
+            host_port::call(host, HOST_PATH, &json!({"op":"ls-remote"}))
+                .await
+                .ok()
+                .filter(|answer| answer["ok"] == true)
+                .and_then(|answer| {
+                    system_info::latest_tag_from_remote(
+                        answer["output"].as_str().unwrap_or_default(),
+                    )
+                })
+        } else if release_source_override().is_none() {
+            local_latest_tag(app).await
+        } else {
+            // A configured standalone source owns the result, including a
+            // missing tag. Keep fixture checks on their configured source.
+            None
+        };
     }
     express::json(
         ctx,
@@ -217,4 +321,27 @@ pub async fn version_check(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Respo
         })),
         &[],
     )
+}
+
+async fn local_latest_tag(app: &App) -> Option<String> {
+    let mut git = tokio::process::Command::new("git");
+    git.current_dir(&app.package_root)
+        .args([
+            "ls-remote",
+            "--tags",
+            "https://github.com/lsjwzh/MultiCC.git",
+            "refs/tags/v*",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null());
+    let answer = tokio::time::timeout(FETCH_TIMEOUT, git.output())
+        .await
+        .ok()?
+        .ok()?;
+    if answer.status.success() {
+        system_info::latest_tag_from_remote(&String::from_utf8_lossy(&answer.stdout))
+    } else {
+        None
+    }
 }

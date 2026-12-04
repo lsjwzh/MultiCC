@@ -6,10 +6,13 @@
 !native/*/build.rs
 !native/*/src/**
 !native/*/examples/**
+!install.sh
+!install.ps1
 !package.json
 !public/**
 !plugins/*/ui/**
 !plugins/*/public/**
+!skills/multicc-artifact/**
 !scripts/stage-rust-runtime.sh
 **/.env*
 **/.DS_Store

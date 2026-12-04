@@ -53,6 +53,7 @@ pub struct CommandFailure {
     pub code: crate::js::JsValue,
     pub command: String,
     pub message: String,
+    pub stdout: String,
     pub stderr: String,
 }
 
@@ -90,6 +91,7 @@ pub async fn run_command(file: &str, args: &[String], ms: u64) -> Result<String,
             code: V::from(code),
             command: command.clone(),
             message: format!("spawn {file} {code}"),
+            stdout: String::new(),
             stderr: String::new(),
         }
     })?;
@@ -114,6 +116,7 @@ pub async fn run_command(file: &str, args: &[String], ms: u64) -> Result<String,
         code: V::Null,
         message: format!("Command failed: {command}\n{stderr}"),
         command,
+        stdout: String::new(),
         stderr,
     };
     match result {
@@ -122,6 +125,7 @@ pub async fn run_command(file: &str, args: &[String], ms: u64) -> Result<String,
         }
         Ok(Ok((status, (), ()))) => {
             failure.code = status.code().map_or(V::Null, |n| V::Number(n.into()));
+            failure.stdout = String::from_utf8_lossy(&stdout).into_owned();
             Err(failure)
         }
         _ => {

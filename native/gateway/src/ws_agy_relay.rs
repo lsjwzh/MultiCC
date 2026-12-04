@@ -20,15 +20,11 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
 use futures_util::{SinkExt, StreamExt};
-use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::{
-    tungstenite::{protocol::Role, Message},
-    WebSocketStream,
-};
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
 use multicc_core::account_subscription::valid_account;
 use multicc_core::agy_accounts::{self as agy_store, ResolvedAgyAccount};
@@ -39,9 +35,9 @@ use multicc_core::egress_plugin::LOOPBACK_NO_PROXY;
 use multicc_core::state_file;
 
 use crate::app::express::{self, RequestCtx};
-use crate::app::provider_relay;
+use crate::app::{provider_relay, App};
 use crate::cli_relay_bridge::{
-    resolve_host_exec_mcp_bin, stable_session_scratch_dir, upgrade_ws, ws_config, HostRelayBridge,
+    resolve_host_exec_mcp_bin, serve_admitted_ws, stable_session_scratch_dir, HostRelayBridge,
     RouterContext, RouterMcpSpec, START_FRAME_TIMEOUT,
 };
 
@@ -137,11 +133,11 @@ pub fn claims_models(path: &str) -> bool {
 ///
 /// 强制通过 `provider_relay::admission` 校验 `mcr1.` 凭据、撤销状态与单账号作用域；
 /// 仅在 Host 本地按账号独立缓存并注入账号绑定的专用出口（fail-closed），绝不泄露凭据或原始会话信息。
-pub async fn handle_models(ctx: &RequestCtx, peer: &str, host_port: u16) -> Response<Body> {
+pub async fn handle_models(app: &App, ctx: &RequestCtx, peer: &str, host_port: u16) -> Response<Body> {
     let Some(account_id) = parse_models_account_id(&ctx.path) else {
         return express::error(ctx, 404, "not found");
     };
-    let headers = match provider_relay::admission(ctx, peer, host_port).await {
+    let headers = match provider_relay::admission_for_app(app, ctx, peer, host_port).await {
         Ok(h) => h,
         Err(refusal) => return *refusal,
     };
@@ -225,11 +221,11 @@ pub async fn handle_models(ctx: &RequestCtx, peer: &str, host_port: u16) -> Resp
 ///
 /// 强制通过 `provider_relay::admission` 校验 `mcr1.` 凭据、撤销状态与单账号作用域；
 /// 仅在 Host 本地按账号独立缓存并注入账号绑定的专用出口（fail-closed），绝不泄露凭据或原始 CLI 输出。
-pub async fn handle_quota(ctx: &RequestCtx, peer: &str, host_port: u16) -> Response<Body> {
+pub async fn handle_quota(app: &App, ctx: &RequestCtx, peer: &str, host_port: u16) -> Response<Body> {
     let Some(account_id) = parse_quota_account_id(&ctx.path) else {
         return express::error(ctx, 404, "not found");
     };
-    let headers = match provider_relay::admission(ctx, peer, host_port).await {
+    let headers = match provider_relay::admission_for_app(app, ctx, peer, host_port).await {
         Ok(h) => h,
         Err(refusal) => return *refusal,
     };
@@ -280,11 +276,11 @@ pub async fn handle_quota(ctx: &RequestCtx, peer: &str, host_port: u16) -> Respo
 }
 
 /// `GET /agy-proxy/<16hex>/ping`：供借用方点击「测试连通」时探测分享码有效性与 Host 账号状态。
-pub async fn handle_ping(ctx: &RequestCtx, peer: &str, host_port: u16) -> Response<Body> {
+pub async fn handle_ping(app: &App, ctx: &RequestCtx, peer: &str, host_port: u16) -> Response<Body> {
     let Some(account_id) = parse_ping_account_id(&ctx.path) else {
         return express::error(ctx, 404, "not found");
     };
-    let headers = match provider_relay::admission(ctx, peer, host_port).await {
+    let headers = match provider_relay::admission_for_app(app, ctx, peer, host_port).await {
         Ok(h) => h,
         Err(refusal) => return *refusal,
     };
@@ -325,10 +321,11 @@ pub async fn handle_ping(ctx: &RequestCtx, peer: &str, host_port: u16) -> Respon
 
 /// `WS /agy-proxy/<16hex>/turn`：认证通过后升级为 WebSocket 并执行一轮受控 `agy` 对话。
 pub async fn handle_ws(
+    app: &App,
     peer: SocketAddr,
     host_port: u16,
     router_mcp: Option<RouterMcpSpec>,
-    mut request: Request<Body>,
+    request: Request<Body>,
 ) -> Response<Body> {
     let path = request.uri().path().to_string();
     let Some(account_id) = parse_turn_account_id(&path) else {
@@ -341,9 +338,10 @@ pub async fn handle_ws(
     // 先做认证与作用域校验（拒绝时直接返回 HTTP 401/403，不升级 101）。
     let (parts, body) = request.into_parts();
     let ctx = RequestCtx::new(&parts);
-    if let Err(refusal) = provider_relay::admission(&ctx, &peer.ip().to_string(), host_port).await {
-        return *refusal;
-    }
+    let headers = match provider_relay::admission_for_app(app, &ctx, &peer.ip().to_string(), host_port).await {
+        Ok(headers) => headers,
+        Err(refusal) => return *refusal,
+    };
     let Some(home) = home_dir() else {
         return express::json(
             &ctx,
@@ -361,23 +359,27 @@ pub async fn handle_ws(
         );
     }
 
-    request = Request::from_parts(parts, body);
-    let (response, upgrade) = match upgrade_ws(&mut request) {
-        Ok(pair) => pair,
-        Err(rejected) => return rejected,
-    };
+    handle_admitted_ws(
+        Request::from_parts(parts, body),
+        &headers,
+        home,
+        account_id,
+        router_mcp,
+    )
+}
 
-    tokio::spawn(async move {
-        let Ok(upgraded) = upgrade.await else { return };
-        let socket = WebSocketStream::from_raw_socket(
-            TokioIo::new(upgraded),
-            Role::Server,
-            Some(ws_config()),
-        )
-        .await;
-        serve_relay_session_with_router(socket, home, account_id, router_mcp).await;
-    });
-    response
+/// Upgrade only after the caller has checked the request's scoped relay grant
+/// and resolved the account or provider from the same route.
+pub(crate) fn handle_admitted_ws(
+    request: Request<Body>,
+    response_headers: &[(String, String)],
+    home: PathBuf,
+    account_id: String,
+    router_mcp: Option<RouterMcpSpec>,
+) -> Response<Body> {
+    serve_admitted_ws(request, response_headers, move |socket| {
+        serve_relay_session_with_router(socket, home, account_id, router_mcp)
+    })
 }
 
 fn ensure_host_relay_mcp_config(
@@ -429,11 +431,9 @@ fn ensure_host_relay_mcp_config(
     });
     map.insert("multicc_host_exec".to_string(), desired_exec);
     if let Some(spec) = router_mcp {
-        let desired_router = json!({
-            "command": spec.node_bin,
-            "args": [spec.script_path.to_string_lossy().into_owned()],
-        });
-        map.insert("multicc_router".to_string(), desired_router);
+        map.insert("multicc_router".to_string(), spec.stdio_config());
+    } else {
+        map.remove("multicc_router");
     }
     for name in bridged_mcp_servers {
         if crate::cli_relay_mcp_tunnel::is_valid_external_mcp_name(name) && !map.contains_key(name)

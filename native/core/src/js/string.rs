@@ -281,6 +281,27 @@ impl std::str::FromStr for JsString {
     }
 }
 
+/// Compare UTF-8 strings using the process default ICU locale, as localeCompare does.
+pub fn locale_comparator() -> impl Fn(&str, &str) -> std::cmp::Ordering {
+    use icu_collator::{options::CollatorOptions, Collator};
+    use icu_locale_core::Locale;
+    let tag = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    let locale: Locale = tag
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("")
+        .replace('_', "-")
+        .parse()
+        .unwrap_or(icu_locale_core::locale!("en-US"));
+    let collator = Collator::try_new(locale.into(), CollatorOptions::default())
+        .expect("compiled ICU collation data");
+    move |a, b| collator.compare(a, b)
+}
+
 /// ECMAScript WhiteSpace (`\t`, `\v`, `\f`, space, NBSP, ZWNBSP and the
 /// Unicode space separators) plus LineTerminator (`\n`, `\r`, U+2028, U+2029).
 /// U+0085 is *not* whitespace in JS; Rust's `char::is_whitespace` says it is,

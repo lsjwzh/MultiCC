@@ -976,6 +976,9 @@ fn complete_inner(
             write_record_json(&tx, "outbox", &id, &record::encode(&item)?)?;
         }
     }
+    if let (Some(entry), Some(outcome)) = (input["expectedDeliveryId"].as_str(), input.get("dispatchOutcome")) {
+        super::standalone::finish_delivery(&tx, session, entry, outcome, at)?;
+    }
     let superseded = field(&completed, "supersededByEntryId");
     let superseded_truthy = truthy(&superseded);
     put(

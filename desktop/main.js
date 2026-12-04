@@ -2,15 +2,10 @@
 
 // MultiCC desktop shell — Electron main process.
 //
-// This is a shell around the standalone release, not a second build of the
-// product: Contents/Resources carries the same tree a `multicc-standalone-*`
-// package does (app-server + the pinned Node runtime + launcher, staged by
-// scripts/desktop-stage-standalone.js), and the supervised backend child runs
-// on that bundled runtime — the identical code and Node that install.sh puts on
-// a server. Everything OS-specific lives in lib/ modules that never import
-// electron; the entire UI is the existing MultiCC web app. The window only ever
-// loads two local origins: our backend (http://127.0.0.1:<port>) and our own
-// splash / error pages (file://). No remote content is executed.
+// Electron hosts the existing MultiCC web app and supervises the local Rust
+// backend. Packaged builds load the executable and web assets from app-server
+// in Resources. The window loads the loopback backend and its local splash
+// and error pages.
 
 const { app, BrowserWindow, Menu, shell } = require('electron');
 const fs = require('fs');
@@ -52,16 +47,6 @@ function logLine(...args) {
   const text = args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
   console.log(`[desktop] ${text}`);
   if (supervisorLog) { try { supervisorLog.write(`${new Date().toISOString()} ${text}\n`); } catch (_) {} }
-}
-
-function sanitizedBaseEnv() {
-  const env = { ...process.env };
-  // Electron sets ELECTRON_RUN_AS_NODE=1 for itself when it is relaunched as
-  // Node; the backend child decides that for itself in desktop-env, so it must
-  // never be inherited. (Launching our GUI from a terminal that had it set
-  // would otherwise turn the whole app into a headless process.)
-  delete env.ELECTRON_RUN_AS_NODE;
-  return env;
 }
 
 // ── Desktop self-update ─────────────────────────────────────────────────────
@@ -240,16 +225,7 @@ async function startBackend() {
     });
     if (reclaim.reclaimed) logLine(`reclaimed previous backend (${reclaim.method})`);
 
-    // The server must run on the runtime staged inside this app, not on
-    // Electron's own Node: that is what makes the dmg and the tarball the same
-    // product, and it is the Node the release smoke-tested end to end. A
-    // packaged app with no runtime is a broken build, not something to paper
-    // over by falling back to Electron's Node.
-    if (app.isPackaged && !fs.existsSync(desktopEnv.runtimeNode)) {
-      logLine(`bundled runtime missing at ${desktopEnv.runtimeNode}`);
-      showError({ reason: 'missing-runtime', message: desktopEnv.runtimeNode }, null);
-      return;
-    }
+    const launch = gatewayLaunch({ serverDir: desktopEnv.serverDir, packaged: app.isPackaged });
 
     // The same rule as the standalone launcher: an explicit port is used
     // verbatim and a taken one stops the start with a message; only an
@@ -269,10 +245,7 @@ async function startBackend() {
       pinnedPort,
       startPort: configuredValid ? configuredPort : DEFAULT_PORT,
     });
-    logLine(`starting backend on 127.0.0.1:${port}${pinnedPort !== null ? ' (pinned)' : ''} (server: ${desktopEnv.serverEntry}, runtime: ${desktopEnv.runtimeNode})`);
-    // The server only ever runs behind the Rust front door (docs/gateway.md §8),
-    // on the runtime staged next to the shell.
-    const launch = gatewayLaunch({ serverEntry: desktopEnv.serverEntry, node: desktopEnv.runtimeNode, packaged: app.isPackaged, env: process.env });
+    logLine(`starting backend on 127.0.0.1:${port}${pinnedPort !== null ? ' (pinned)' : ''} (${launch.command})`);
     supervisor = createBackendSupervisor({
       spawn: childProcess.spawn,
       command: launch.command,
@@ -280,12 +253,9 @@ async function startBackend() {
       buildEnv: ({ port: childPort }) => buildChildEnv({
         port: childPort,
         desktopEnv,
-        baseEnv: sanitizedBaseEnv(),
-        dotenv,
-        runtimeNode: desktopEnv.runtimeNode,
-        // Tells the server it is hosted by this shell (not a standalone
-        // install), so the web UI's update entry refuses instead of running
-        // install.sh against the folder that holds MultiCC.app.
+        // The gateway reads MULTICC_ENV_FILE on each launch.
+        baseEnv: process.env,
+        // Route desktop upgrades through Electron's bundle updater.
         desktopShell: true,
       }),
       logsDir: desktopEnv.logsDir,
@@ -296,7 +266,7 @@ async function startBackend() {
     await supervisor.start({ port });
   } catch (error) {
     logLine(`startup failed: ${error.message}`);
-    showError({ reason: 'spawn-error', message: error.message }, null);
+    showError({ reason: error.code === 'GATEWAY_MISSING' ? 'missing-backend' : 'spawn-error', message: error.message }, null);
   } finally {
     startingNewRun = false;
   }

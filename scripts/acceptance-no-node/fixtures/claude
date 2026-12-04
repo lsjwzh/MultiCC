@@ -1,0 +1,61 @@
+#!/bin/sh
+# Local deterministic provider protocol fixture. No third-party CLI is loaded.
+resume=no
+configuration=
+capture=no
+for arg in "$@"; do
+    if [ "$capture" = yes ]; then
+        configuration=$arg
+        capture=no
+    fi
+    case "$arg" in
+        --resume=*) resume=yes ;;
+        --mcp-config) capture=yes ;;
+    esac
+done
+printf 'launch resume=%s\n' "$resume" >> "$HOME/claude-protocol.log"
+
+ask_user() {
+    url=$(printf '%s\n' "$configuration" | /usr/bin/sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+    authorization=$(printf '%s\n' "$configuration" | /usr/bin/sed -n 's/.*"Authorization":"\([^"]*\)".*/\1/p')
+    case "$url" in
+        http://127.0.0.1:*) ;;
+        *) return 1 ;;
+    esac
+    /usr/bin/curl --noproxy '*' --silent --show-error --max-time 5 \
+        -H "Authorization: $authorization" -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait_for_user_answer","arguments":{"question":"Which workspace?","options":["local","remote"]}}}' "$url"
+}
+
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$HOME/claude-protocol.log"
+    case "$line" in
+        *'"subtype":"initialize"'*|*'"subtype":"interrupt"'*)
+            case "$line" in
+                *'"subtype":"interrupt"'*) printf 'cancelled\n' >> "$HOME/interrupted" ;;
+            esac
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
+            ;;
+        *'"type":"user"'*'"text":"hold"'*)
+            printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"fixture holding"}}}'
+            ;;
+        *'"type":"user"'*'"text":"ask"'*)
+            response=$(ask_user)
+            case "$response" in
+                *waiting_reply_signal_recorded*)
+                    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Which workspace?","usage":{}}' ;;
+                *)
+                    printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["question fixture failed"]}' ;;
+            esac
+            ;;
+        *'"type":"user"'*'"text":"fail"'*)
+            printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["fixture upstream timeout"]}'
+            ;;
+        *'"type":"user"'*)
+            if [ "$resume" = yes ]; then reply='fixture resumed'; else reply='fixture first'; fi
+            printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$reply"
+            printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0,"usage":{"input_tokens":11,"output_tokens":7}}'
+            ;;
+    esac
+done

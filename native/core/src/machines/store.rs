@@ -119,6 +119,13 @@ pub struct Locked {
 }
 
 impl Locked {
+    pub fn ensure_persisted(&self) -> Result<(), Error> {
+        if self.path.exists() {
+            return Ok(());
+        }
+        self.save()
+    }
+
     pub fn open(root: &str) -> Result<Self, Error> {
         let root = Path::new(root);
         if !root.is_absolute() || !root.is_dir() {

@@ -4,21 +4,19 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use super::HISTORY_PAGE;
+use super::{lifecycle, HISTORY_PAGE};
 use multicc_core::{
     chat_history_budget::Budget,
     chat_history_cache::TranscriptCache,
     chat_history_file, chat_history_index_db as index_db,
     chat_history_maintenance::AUX_SESSION,
-    durable_state,
     js::{self, JsString, JsValue as V},
     quota_guard, random_id,
-    session_records::{self, SessionDirectory},
+    session_records::{self, SessionDirectory, SessionRecords},
     state_file,
     task_shell::{chat::Rejection, reference::SNAPSHOT_BYTES},
     task_store::TaskStore,
 };
-use sha2::{Digest, Sha256};
 
 pub struct Stored {
     pub record: V,
@@ -30,24 +28,8 @@ pub struct Stored {
     pub token_usage: V,
 }
 
-pub fn records(root: &Path) -> Result<Vec<V>, String> {
-    match durable_state::load_or_recover(&root.join("sessions.json"))? {
-        Some(V::Array(mut records)) => {
-            for record in &mut records {
-                if matches!(text(record, "cli").as_str(), "" | "claude" | "claude-exp")
-                    && text(record, "effort") == "ultracode"
-                {
-                    let effort =
-                        multicc_core::cli_capability::legacy_claude_effort(&text(record, "model"));
-                    quota_guard::set(record, "effort", effort.map(V::from).unwrap_or(V::Null));
-                    quota_guard::set(record, "claudeWorkflow", V::Bool(true));
-                }
-            }
-            Ok(records)
-        }
-        None => Ok(Vec::new()),
-        _ => Err("sessions.json payload is not an array".into()),
-    }
+pub fn records(owner: &SessionRecords) -> Result<Vec<V>, String> {
+    owner.read(|tables| tables.sessions.values().cloned().collect())
 }
 
 pub fn lookup<'a>(records: &'a [V], session: &str) -> Option<&'a V> {
@@ -56,16 +38,20 @@ pub fn lookup<'a>(records: &'a [V], session: &str) -> Option<&'a V> {
         .rfind(|row| matches!(row.get("id"), Some(V::String(id)) if id == session))
 }
 
-pub fn update_record(root: &Path, session: &str, apply: impl FnOnce(&mut V)) -> Result<V, String> {
-    let mut all = records(root)?;
-    let record = all
-        .iter_mut()
-        .rfind(|row| matches!(row.get("id"), Some(V::String(id)) if id == session))
-        .ok_or("chat session disappeared before update")?;
-    apply(record);
-    let record = record.clone();
-    durable_state::save(&root.join("sessions.json"), "sessions", &V::Array(all))?;
-    Ok(record)
+pub fn update_record(
+    owner: &SessionRecords,
+    session: &str,
+    apply: impl FnOnce(&mut V),
+) -> Result<V, String> {
+    lifecycle::transact_session(owner, "chat.update-session", session, |tables| {
+        let record = tables
+            .sessions
+            .get_mut(&JsString::from(session))
+            .filter(|record| public_chat(record))
+            .ok_or("chat session disappeared before update")?;
+        apply(record);
+        Ok(record.clone())
+    })
 }
 
 fn transcript_stem(session: &str) -> Result<(), String> {
@@ -80,7 +66,7 @@ fn gateway_transcript_cache() -> &'static Mutex<TranscriptCache> {
     CACHE.get_or_init(|| Mutex::new(TranscriptCache::default()))
 }
 
-fn read_messages(path: &Path, session: &str) -> Result<Vec<V>, String> {
+pub(super) fn read_messages(path: &Path, session: &str) -> Result<Vec<V>, String> {
     let mut messages = match gateway_transcript_cache().lock().ok().map(|mut cache| {
         match cache.get_or_load(path) {
             Ok(entry) => Ok(entry.messages.to_vec()),
@@ -101,15 +87,10 @@ fn read_messages(path: &Path, session: &str) -> Result<Vec<V>, String> {
 
 fn legacy_message_id(message: &mut V, session: &str, index: usize) {
     if js::truthy_opt(message.get("role")) && !js::truthy_opt(message.get("id")) {
-        // Legacy rows need a stable ID even on a read-only reconnect.
-        let mut hash = Sha256::new();
-        hash.update(session.as_bytes());
-        hash.update((index as u64).to_be_bytes());
-        hash.update(js::json_stringify_or_undefined(message).as_bytes());
         quota_guard::set(
             message,
             "id",
-            V::from(format!("m_legacy_{:x}", hash.finalize())),
+            V::from(multicc_core::message_page::disk_legacy_id(session, index)),
         );
     }
 }
@@ -234,12 +215,13 @@ pub(super) fn session_in_directory(
 
 pub fn replay_shell_input(
     root: &Path,
+    owner: &SessionRecords,
     shell: Option<&str>,
     session: &str,
     shared: bool,
     message: &V,
 ) -> Result<Option<V>, Rejection> {
-    let all = records(root).map_err(|error| Rejection::state("task_shell_failed", error))?;
+    let all = records(owner).map_err(|error| Rejection::state("task_shell_failed", error))?;
     TaskStore::replay_chat_input(
         &root.join("task-shells.sqlite"),
         shell,
@@ -250,7 +232,7 @@ pub fn replay_shell_input(
     )
 }
 
-fn shell_message_order(left: &V, right: &V) -> std::cmp::Ordering {
+pub(super) fn shell_message_order(left: &V, right: &V) -> std::cmp::Ordering {
     let time = |row: &V| {
         let number = js::js_to_number(row.get("ts").unwrap_or(&V::Undefined));
         if number.is_nan() {
@@ -266,7 +248,7 @@ fn shell_message_order(left: &V, right: &V) -> std::cmp::Ordering {
         .then_with(|| streaming(left).cmp(&streaming(right)))
 }
 
-fn apply_shell_attribution(store: &TaskStore, row: &mut V) -> Result<(), String> {
+pub(super) fn apply_shell_attribution(store: &TaskStore, row: &mut V) -> Result<(), String> {
     let (Some(session), Some(turn)) = (
         optional_text(row, "sourceSessionId"),
         optional_text(row, "turnId"),
@@ -289,20 +271,21 @@ fn apply_shell_attribution(store: &TaskStore, row: &mut V) -> Result<(), String>
     Ok(())
 }
 
-pub fn restore(root: &Path, home: &Path, package: &Path, session: &str) -> Result<Stored, String> {
-    // The legacy on-disk codec replaces every character outside this set.
+pub fn restore(
+    owner: &SessionRecords,
+    root: &Path,
+    home: &Path,
+    package: &Path,
+    session: &str,
+) -> Result<Stored, String> {
     // Reject ambiguous ids before resolving the shared history pathname.
     transcript_stem(session)?;
-    let mut all = records(root)?;
-    let index = all
-        .iter()
-        .rposition(|row| matches!(row.get("id"), Some(V::String(id)) if id == session))
+    let key = JsString::from(session);
+    let mut record = owner
+        .session(&key)?
+        .filter(public_chat)
         .ok_or("chat session disappeared before restoration")?;
-    let record = &mut all[index];
-    if record.get("taskExecutionSlot") == Some(&V::Bool(true)) {
-        return Err("chat session disappeared before restoration".into());
-    }
-    let cwd = resolve_cwd(record, root, home, package, session)?;
+    let cwd = resolve_cwd(&record, root, home, package, session)?;
     let history_root = root.join("chat_history");
     let history_path = chat_history_file::transcript_path(&history_root, session);
     let messages = read_messages(&history_path, session)?;
@@ -316,19 +299,15 @@ pub fn restore(root: &Path, home: &Path, package: &Path, session: &str) -> Resul
         .and_then(|text| js::json_parse(&text).ok())
         .and_then(|value| value.get(session).cloned())
         .unwrap_or(V::Null);
-    let old_id =
-        optional_text(record, "cliSessionId").or_else(|| optional_text(record, "_streamSessionId"));
-    let (record, native_id) = match old_id {
-        Some(id) => (record.clone(), id),
-        None if is_claude(record) => {
-            let id = random_id::random_uuid_v4().map_err(|error| error.to_string())?;
-            quota_guard::set(record, "cliSessionId", V::from(id.clone()));
-            let record = record.clone();
-            durable_state::save(&root.join("sessions.json"), "sessions", &V::Array(all))?;
-            (record, id)
-        }
-        None => (record.clone(), String::new()),
-    };
+    if native_id(&record).is_none() && is_claude(&record) {
+        let id = random_id::random_uuid_v4().map_err(|error| error.to_string())?;
+        record = update_record(owner, session, |record| {
+            if native_id(record).is_none() && is_claude(record) {
+                quota_guard::set(record, "cliSessionId", V::from(id));
+            }
+        })?;
+    }
+    let native_id = native_id(&record).unwrap_or_default();
     Ok(Stored {
         record,
         cwd,
@@ -338,6 +317,16 @@ pub fn restore(root: &Path, home: &Path, package: &Path, session: &str) -> Resul
         hidden,
         token_usage,
     })
+}
+
+pub(super) fn public_chat(record: &V) -> bool {
+    matches!(record, V::Object(_))
+        && record.get("taskExecutionSlot") != Some(&V::Bool(true))
+        && (!js::truthy_opt(record.get("kind")) || text(record, "kind") == "chat")
+}
+
+fn native_id(record: &V) -> Option<String> {
+    optional_text(record, "cliSessionId").or_else(|| optional_text(record, "_streamSessionId"))
 }
 
 pub(super) fn resolve_cwd(

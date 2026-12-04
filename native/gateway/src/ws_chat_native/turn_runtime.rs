@@ -1,0 +1,446 @@
+//! Durable execution fences for the shared native chat host.
+use super::{
+    codex, error_frame, observe, question, question_delivery, remember_codex_thread, shell, store,
+    value, Session,
+};
+use crate::{
+    app::App,
+    cli_relay_client::{
+        run_bound_relay_turn, LocalRouterConfig, RelayCli, RelayCompletion, RelayTurn,
+        RelayTurnError, RelayWriterTurn,
+    },
+};
+use multicc_core::{
+    chat_turn_host::{self, Outcome, RunResult},
+    exact_secret::{normalize_secrets, Secrets},
+    js::{self, JsString, JsValue as V},
+    writer_group::{self, ChatWriter},
+};
+use serde_json::{json, Value};
+use std::{ops::ControlFlow, path::Path, sync::Arc};
+use tokio::sync::{oneshot, Mutex};
+
+pub(super) fn reservation(turn: &str, attempt: &str, workspace: Option<&Value>) -> Value {
+    json!({
+        "turnId":turn, "attemptId":attempt, "transport":"reserved",
+        "workspaceWriter":workspace
+    })
+}
+
+pub(super) fn pending_writer(category: &V) -> Option<&V> {
+    category
+        .get("nativeWriter")
+        .filter(|writer| matches!(writer, V::Object(_)))
+}
+
+pub(super) async fn assert_idle(app: &App, id: &str, record: &V) -> Result<(), String> {
+    let (root, id, record) = (app.data_root.clone(), id.to_owned(), record.clone());
+    shell::blocking(move || {
+        let snapshot = question::read(&root, &id, &record)?;
+        if pending_writer(&snapshot.category).is_some() {
+            return Err("writer_stop_unverified".into());
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub(super) async fn transition(
+    app: &App,
+    id: &str,
+    record: &V,
+    command: Value,
+) -> Result<(), String> {
+    let (scheduler, session, record) = (app.orchestration.clone(), id.to_owned(), record.clone());
+    shell::blocking(move || {
+        let outcome = question::transition(&scheduler, &session, &record, value(command))?;
+        if outcome.result["ok"] == true {
+            Ok(())
+        } else {
+            Err(outcome.result["code"]
+                .as_str()
+                .unwrap_or("writer_transition_rejected")
+                .to_owned())
+        }
+    })
+    .await
+}
+
+pub(super) async fn local_guard(app: &App, turn: &str) -> Result<ChatWriter, String> {
+    let path = ChatWriter::path(&app.data_root, turn).map_err(|error| error.to_string())?;
+    shell::blocking(move || ChatWriter::acquire(&path).map_err(|error| error.to_string())).await
+}
+
+pub(super) async fn local_start(
+    app: &App,
+    id: &str,
+    record: &V,
+    turn: &str,
+    pid: i32,
+) -> Result<(), String> {
+    let group = u32::try_from(pid).map_err(|_| "invalid native writer pid")?;
+    let birth = shell::blocking(move || Ok(writer_group::birth(group))).await?;
+    transition(
+        app, id, record,
+        json!({"action":"startNativeWriter","turnId":turn,"transport":"local","pid":pid,"birth":birth}),
+    )
+    .await
+}
+
+pub(super) async fn stop_proof(
+    app: &App,
+    id: &str,
+    record: &V,
+    turn: &str,
+    stopped: bool,
+) -> Result<(), String> {
+    if !stopped {
+        return Err("writer_stop_unverified".into());
+    }
+    let path = ChatWriter::path(&app.data_root, turn).map_err(|error| error.to_string())?;
+    let held =
+        shell::blocking(move || ChatWriter::held(&path).map_err(|error| error.to_string())).await?;
+    if held {
+        return Err("writer_stop_unverified".into());
+    }
+    transition(
+        app,
+        id,
+        record,
+        json!({"action":"confirmNativeWriterExit","turnId":turn}),
+    )
+    .await
+}
+
+pub(super) async fn remove_guard(app: &App, turn: &str) {
+    if let Ok(path) = ChatWriter::path(&app.data_root, turn) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
+#[derive(Default)]
+struct PriorTurn {
+    succeeded: bool,
+    anchor: Option<String>,
+    task: Option<String>,
+    delivery: Option<String>,
+}
+
+fn prior_result(root: &Path, id: &str, turn: &str) -> Result<PriorTurn, String> {
+    if multicc_core::chat_history_file::safe_stem(id.encode_utf16()) != id {
+        return Err("invalid recovery session id".into());
+    }
+    let path = multicc_core::chat_history_file::transcript_path(&root.join("chat_history"), id);
+    let mut prior = PriorTurn::default();
+    let turn = V::from(turn);
+    multicc_core::chat_history_file::visit_transcript(&path, |row| {
+        let assistant = super::is_role(&row, "assistant");
+        if row.get("turnId") != Some(&turn) || (!assistant && !super::is_role(&row, "user")) {
+            return;
+        }
+        prior.succeeded |= assistant && row.get("partial") != Some(&V::Bool(true));
+        if let Some(anchor) = store::optional_text(&row, "id") {
+            prior.anchor = Some(anchor);
+        }
+        if let Some(task) = store::optional_text(&row, "taskId") {
+            prior.task = Some(task);
+        }
+        if let Some(delivery) = store::optional_text(&row, "deliveryId") {
+            prior.delivery = Some(delivery);
+        }
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(prior)
+}
+
+async fn recover_writer(app: &App, id: &str, record: &V, writer: &V) -> Result<Option<Value>, String> {
+    let turn = store::optional_text(writer, "turnId").ok_or("invalid recovery turn")?;
+    let path = ChatWriter::path(&app.data_root, &turn).map_err(|error| error.to_string())?;
+    let transport = store::text(writer, "transport");
+    match transport.as_str() {
+        "reserved" | "stopped" => {}
+        "local" => {
+            #[cfg(not(unix))]
+            return Err("local writer exit could not be verified after restart".into());
+            #[cfg(unix)]
+            {
+                let pid = writer
+                    .get("pid")
+                    .and_then(|pid| match pid {
+                        V::Number(pid)
+                            if *pid >= 2.0 && pid.fract() == 0.0 && *pid <= i32::MAX as f64 =>
+                        {
+                            Some(*pid as u32)
+                        }
+                        _ => None,
+                    })
+                    .ok_or("missing local writer pid")?;
+                if writer_group::alive(pid) {
+                    let expected = store::optional_text(writer, "birth")
+                        .ok_or("missing writer birth identity")?;
+                    let observed = shell::blocking(move || Ok(writer_group::birth(pid))).await?;
+                    if observed.as_deref() != Some(expected.as_str())
+                        || !writer_group::stop_owned(pid).await
+                    {
+                        return Err("orphan process group exit could not be verified".into());
+                    }
+                }
+            }
+        }
+        "remote" => return Err("remote writer exit was not confirmed".into()),
+        _ => return Err("invalid native writer state".into()),
+    }
+    stop_proof(app, id, record, &turn, true).await?;
+    let (root, execution, turn_id, workspace) = (
+        app.data_root.clone(),
+        id.to_owned(),
+        turn.clone(),
+        writer
+            .get("workspaceWriter")
+            .cloned()
+            .filter(|workspace| matches!(workspace, V::Object(_))),
+    );
+    let prior = shell::blocking(move || {
+        let prior = prior_result(&root, &execution, &turn_id)?;
+        if let Some(workspace) = workspace {
+            use multicc_core::js::to_serde;
+            let facts = to_serde(&workspace);
+            if facts["sessionId"] != execution.as_str() {
+                return Err("workspace writer scope mismatch".into());
+            }
+            shell::task_store(&root)?.recover_stopped_chat_writer(&facts, shell::now())?;
+        }
+        Ok(prior)
+    })
+    .await?;
+    transition(
+        app,
+        id,
+        record,
+        json!({"action":"finishNative","turnId":turn,"succeeded":prior.succeeded}),
+    )
+    .await?;
+    let _ = tokio::fs::remove_file(path).await;
+
+    let Some(anchor) = prior.anchor else { return Ok(None) };
+    let (root, id, record) = (app.data_root.clone(), id.to_owned(), record.clone());
+    let pending = shell::blocking(move || Ok(question::read(&root, &id, &record)?.pending)).await?;
+    let awaiting = pending.get("turnId") == Some(&V::from(turn.as_str()))
+        && store::optional_text(&pending, "requestId").is_some()
+        && multicc_core::session_question::is_open(&pending);
+    let mut facts = if awaiting || prior.succeeded {
+        json!({"kind":"settle","settle":if awaiting { "W" } else { "D" }})
+    } else {
+        json!({"kind":"cancel","cancelSource":"restart_recovery"})
+    };
+    facts["turnId"] = json!(turn);
+    facts["taskId"] = json!(prior.task);
+    facts["anchorMessageId"] = json!(anchor);
+    facts["deliveryId"] = json!(prior.delivery);
+    Ok(Some(facts))
+}
+
+/// Before execution-queue recovery, reap local groups whose prior turn can
+/// be proven. Uncertain records remain fenced in the same session-work row.
+pub(super) async fn recover(app: &App) -> Result<Vec<(String, Value)>, String> {
+    let (root, records) = (app.data_root.clone(), app.session_records()?);
+    let writers = shell::blocking(move || {
+        let mut writers = Vec::new();
+        for record in store::records(&records)? {
+            let id = store::optional_text(&record, "id").ok_or("missing session id")?;
+            let snapshot = question::read(&root, &id, &record)?;
+            if let Some(writer) = pending_writer(&snapshot.category) {
+                writers.push((id, record, writer.clone()));
+            }
+        }
+        Ok(writers)
+    })
+    .await?;
+    let mut recovered = Vec::new();
+    for (id, record, writer) in writers {
+        match recover_writer(app, &id, &record, &writer).await {
+            Ok(Some(facts)) => recovered.push((id, facts)),
+            Ok(None) => (),
+            Err(error) => eprintln!("[multicc-gateway] native chat writer recovery ({id}): {error}"),
+        }
+    }
+    Ok(recovered)
+}
+
+pub(super) async fn codex_event(
+    app: &App,
+    id: &str,
+    session: &Mutex<Session>,
+    turn: &str,
+    event: codex::Event,
+) -> Result<ControlFlow<()>, String> {
+    match event {
+        codex::Event::Thread(thread) => {
+            remember_codex_thread(app, id, session, turn, thread).await?;
+        }
+        codex::Event::Frame(frame) => return Ok(codex_frame(app, id, session, turn, frame).await),
+        codex::Event::Frames(frames) => {
+            for frame in frames {
+                if codex_frame(app, id, session, turn, frame).await.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+async fn codex_frame(
+    app: &App,
+    id: &str,
+    session: &Mutex<Session>,
+    turn: &str,
+    frame: Value,
+) -> ControlFlow<()> {
+    if frame["type"] != "user_input_signal" {
+        observe(&app.native_chat, id, session, turn, frame).await;
+        return ControlFlow::Continue(());
+    }
+
+    // The question owner takes the session lock and publishes the durable
+    // notification itself. A provider question stops the runner only after that write.
+    match question_delivery::provider_signal(app, id, turn, js::from_serde(&frame)).await {
+        Ok(saved) if saved["ok"] == true => return ControlFlow::Break(()),
+        Err(error) if error["code"] == "turn_not_active" => return ControlFlow::Continue(()),
+        _ => {}
+    }
+    if let Some(fallback) = frame["fallbackText"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+    {
+        // observe checks that this turn is still active before publishing.
+        observe(
+            &app.native_chat,
+            id,
+            session,
+            turn,
+            json!({
+                "type":"stream_event",
+                "event":{"type":"content_block_delta","index":0,
+                    "delta":{"type":"text_delta","text":fallback}},
+            }),
+        )
+        .await;
+    }
+    ControlFlow::Continue(())
+}
+
+enum RelayEvent {
+    Claude(Value),
+    Codex(codex::Event),
+}
+
+#[derive(Default)]
+struct RelayOutput {
+    codex: codex::Decoder,
+    terminal: Option<Outcome>,
+}
+
+impl RelayOutput {
+    fn receive(
+        &mut self,
+        cli: RelayCli,
+        line: &str,
+        secrets: &Secrets,
+    ) -> Result<Option<RelayEvent>, String> {
+        if self.terminal.is_some() {
+            return Ok(None);
+        }
+        let line = multicc_core::provider_scrub_json::scrub_json(line, secrets)?;
+        let frame: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
+        match cli {
+            RelayCli::Claude if chat_turn_host::is_turn_result(&frame) => {
+                self.terminal = Some(chat_turn_host::result_outcome(frame));
+                Ok(None)
+            }
+            RelayCli::Claude => Ok(Some(RelayEvent::Claude(frame))),
+            RelayCli::Codex => match self.codex.decode_relay(frame) {
+                Ok(event) => Ok(event.map(RelayEvent::Codex)),
+                Err(outcome) => {
+                    self.terminal = Some(outcome);
+                    Ok(None)
+                }
+            },
+            RelayCli::Agy => Err("unsupported chat relay CLI".into()),
+        }
+    }
+}
+
+pub(super) async fn run_relay(
+    app: &App,
+    id: &str,
+    session: &Mutex<Session>,
+    turn_id: &str,
+    attempt_id: &str,
+    turn: RelayTurn<'_>,
+    router: Option<LocalRouterConfig>,
+    cancel: oneshot::Receiver<()>,
+    starting: impl std::future::Future<Output = Result<(), String>>,
+) -> RunResult {
+    let cli = turn.cli;
+    let secrets = normalize_secrets(
+        std::iter::once(turn.token)
+            .chain(router.iter().map(|config| config.capability.as_str()))
+            .map(JsString::from_rust_str),
+    );
+    let mut output = RelayOutput::default();
+    let writer_turn = RelayWriterTurn::new(turn_id, attempt_id);
+    let (result, writer_stopped) = run_bound_relay_turn(
+        turn,
+        router,
+        &writer_turn,
+        async {
+            let _ = cancel.await;
+        },
+        |line| {
+            let event = output.receive(cli, &line, &secrets);
+            async move {
+                match event? {
+                    Some(RelayEvent::Claude(frame)) => {
+                        observe(&app.native_chat, id, session, turn_id, frame).await;
+                        Ok(ControlFlow::Continue(()))
+                    }
+                    Some(RelayEvent::Codex(event)) => {
+                        codex_event(app, id, session, turn_id, event).await
+                    }
+                    None => Ok(ControlFlow::Continue(())),
+                }
+            }
+        },
+        starting,
+    )
+    .await;
+    let outcome = match result {
+        Err(RelayTurnError::Cancelled) => Outcome::Cancelled,
+        Err(RelayTurnError::Failed(error)) => Outcome::Failed(error),
+        Err(RelayTurnError::DisconnectedAfterResult) => {
+            Outcome::Failed("remote CLI disconnected before exit was confirmed".into())
+        }
+        Ok(RelayCompletion::WaitingForUser) => Outcome::WaitingForUser,
+        Ok(RelayCompletion::Exited(code)) => match output.terminal {
+            Some(Outcome::Result(event))
+                if code != 0 && chat_turn_host::completed_result(&event) =>
+            {
+                Outcome::Failed(format!("remote CLI exited with code {code}"))
+            }
+            Some(outcome) => outcome,
+            None => Outcome::Failed(format!(
+                "remote CLI exited with code {code} before returning a result"
+            )),
+        },
+    };
+    RunResult {
+        outcome,
+        writer_stopped,
+    }
+}
+
+pub(super) fn publish_unverified(app: &App, id: &str, error: &str) {
+    app.native_chat
+        .publish(id, error_frame("writer_stop_unverified", error), false);
+}

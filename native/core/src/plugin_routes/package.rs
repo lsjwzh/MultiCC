@@ -1,4 +1,4 @@
-use multicc_core::handoff_zip::{read_zip, ZipOptions};
+use crate::handoff_zip::{read_zip, ZipOptions};
 use std::{
     fs,
     io::{self, Write},
@@ -6,10 +6,10 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-pub(super) fn exists(path: &Path) -> bool {
+pub fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
-pub(super) fn remove(path: &Path) -> io::Result<()> {
+pub fn remove(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
@@ -17,17 +17,20 @@ pub(super) fn remove(path: &Path) -> io::Result<()> {
         Err(e) => Err(e),
     }
 }
-pub(super) fn version(path: &Path) -> Option<String> {
+pub fn version(path: &Path) -> Option<String> {
     let json: serde_json::Value =
         serde_json::from_slice(&fs::read(path.join("plugin.json")).ok()?).ok()?;
     json["version"].as_str().map(str::to_owned)
 }
-pub(super) fn sweep(path: &Path, now: f64) {
+pub fn sweep(path: &Path, now: f64) {
     let Ok(entries) = fs::read_dir(path) else {
         return;
     };
     for ent in entries.flatten() {
         let file = ent.path();
+        if file.extension().is_some_and(|ext| ext == "recovery") {
+            continue;
+        }
         if fs::symlink_metadata(&file)
             .and_then(|m| m.modified())
             .ok()
@@ -38,7 +41,7 @@ pub(super) fn sweep(path: &Path, now: f64) {
         }
     }
 }
-pub(super) fn swap(current: &Path, kept: &Path, incoming: &Path) -> io::Result<()> {
+pub fn swap(current: &Path, kept: &Path, incoming: &Path) -> io::Result<()> {
     let replaced = exists(current);
     if replaced {
         fs::create_dir_all(kept.parent().unwrap())?;
@@ -53,7 +56,7 @@ pub(super) fn swap(current: &Path, kept: &Path, incoming: &Path) -> io::Result<(
     }
     Ok(())
 }
-pub(super) fn rollback(current: &Path, kept: &Path, parked: &Path) -> io::Result<()> {
+pub fn rollback(current: &Path, kept: &Path, parked: &Path) -> io::Result<()> {
     if exists(current) {
         fs::rename(current, parked)?
     }
@@ -68,7 +71,7 @@ pub(super) fn rollback(current: &Path, kept: &Path, parked: &Path) -> io::Result
     }
     Ok(())
 }
-pub(super) fn executable(path: &Path) -> io::Result<()> {
+pub fn executable(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -87,7 +90,7 @@ fn file_error(e: io::Error) -> String {
         _ => e.to_string(),
     }
 }
-pub(super) fn unpack(buffer: Vec<u8>, dir: PathBuf) -> Result<(), String> {
+pub fn unpack(buffer: Vec<u8>, dir: PathBuf) -> Result<(), String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let entries =
         read_zip(&buffer, ZipOptions::default()).map_err(|e| format!("not a usable zip: {e}"))?;
@@ -116,6 +119,41 @@ pub(super) fn unpack(buffer: Vec<u8>, dir: PathBuf) -> Result<(), String> {
                 Path::new(part).components().next(),
                 Some(std::path::Component::Normal(_))
             ) {
+                return Err(format!("unsafe zip entry name: {}", entry.name));
+            }
+            if cfg!(windows)
+                && (part.contains(':')
+                    || part.ends_with([' ', '.'])
+                    || matches!(
+                        part.split('.')
+                            .next()
+                            .unwrap_or("")
+                            .to_ascii_uppercase()
+                            .as_str(),
+                        "CON"
+                            | "PRN"
+                            | "AUX"
+                            | "NUL"
+                            | "COM1"
+                            | "COM2"
+                            | "COM3"
+                            | "COM4"
+                            | "COM5"
+                            | "COM6"
+                            | "COM7"
+                            | "COM8"
+                            | "COM9"
+                            | "LPT1"
+                            | "LPT2"
+                            | "LPT3"
+                            | "LPT4"
+                            | "LPT5"
+                            | "LPT6"
+                            | "LPT7"
+                            | "LPT8"
+                            | "LPT9"
+                    ))
+            {
                 return Err(format!("unsafe zip entry name: {}", entry.name));
             }
             target.push(part);

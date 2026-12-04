@@ -377,6 +377,27 @@ pub fn log_line(level: &str, event: &str, fields: &[(&str, Value)]) {
     }
 }
 
+fn log_path(path: &str) -> String {
+    let mut segments: Vec<_> = path.split('/').collect();
+    match segments.as_mut_slice() {
+        ["", root, token, ..] if root.eq_ignore_ascii_case("share") => *token = "[redacted]",
+        ["", api, share, token, ..]
+            if api.eq_ignore_ascii_case("api") && share.eq_ignore_ascii_case("share") =>
+        {
+            *token = "[redacted]";
+        }
+        ["", api, sessions, _, share, token, ..]
+            if api.eq_ignore_ascii_case("api")
+                && sessions.eq_ignore_ascii_case("sessions")
+                && share.eq_ignore_ascii_case("share") =>
+        {
+            *token = "[redacted]";
+        }
+        _ => return path.to_owned(),
+    }
+    segments.join("/")
+}
+
 pub fn log_request(ctx: &RequestCtx, status: u16) {
     let elapsed = ctx.started.elapsed().as_secs_f64() * 1000.0;
     let rounded = (elapsed * 1000.0).round() / 1000.0;
@@ -387,7 +408,7 @@ pub fn log_request(ctx: &RequestCtx, status: u16) {
             ("requestId", Value::String(ctx.ids.0.clone())),
             ("correlationId", Value::String(ctx.ids.1.clone())),
             ("method", Value::String(ctx.method.to_string())),
-            ("path", Value::String(ctx.path.clone())),
+            ("path", Value::String(log_path(&ctx.path))),
             ("status", Value::from(status)),
             (
                 "durationMs",

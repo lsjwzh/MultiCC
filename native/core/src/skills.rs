@@ -10,6 +10,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+const BUNDLED_UPDATES: &str = ".multicc-bundled-updates";
+
 fn entries(path: &Path) -> Vec<fs::DirEntry> {
     let mut rows: Vec<_> = fs::read_dir(path)
         .into_iter()
@@ -61,6 +63,160 @@ impl BundledSkills {
             .contains(name)
     }
 }
+
+fn bundled_version(path: &Path) -> io::Result<Option<u64>> {
+    let marker = path.join(".skill-version");
+    match fs::symlink_metadata(&marker) {
+        Ok(metadata) if metadata.is_file() => Ok(fs::read_to_string(marker)?.trim().parse().ok()),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn copy_bundled_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::create_dir(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = destination.join(entry.file_name());
+        if kind.is_dir() {
+            copy_bundled_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), target)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid bundled skill file",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_bundled_scripts_executable(skill: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (directory, all) in [("bin", true), ("scripts", false)] {
+        for entry in entries(&skill.join(directory)) {
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let mut magic = [0; 2];
+            if all || (fs::File::open(&path)?.read_exact(&mut magic).is_ok() && magic == *b"#!") {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn replace_bundled_skill(
+    source: &Path,
+    dest: &Path,
+    work: &Path,
+    version: u64,
+) -> io::Result<bool> {
+    fs::create_dir_all(work)?;
+    if !fs::symlink_metadata(work)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid skill staging directory",
+        ));
+    }
+    let previous = work.join("previous");
+    let next = work.join("next");
+    let mut existing = match fs::symlink_metadata(dest) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if previous.try_exists()? && existing.is_none() {
+        if !fs::symlink_metadata(&previous)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid previous bundled skill",
+            ));
+        }
+        fs::rename(&previous, dest)?;
+        existing = Some(fs::symlink_metadata(dest)?);
+    }
+    let install = match &existing {
+        Some(metadata) if metadata.is_dir() => {
+            let Some(current) = bundled_version(dest)? else {
+                return Ok(false);
+            };
+            current != version
+        }
+        Some(_) => return Ok(false),
+        None => true,
+    };
+    for path in [&previous, &next] {
+        if path.try_exists()? {
+            fs::remove_dir_all(path)?;
+        }
+    }
+    if !install {
+        return Ok(false);
+    }
+    copy_bundled_tree(source, &next)?;
+    #[cfg(unix)]
+    make_bundled_scripts_executable(&next)?;
+    if existing.is_some() {
+        fs::rename(dest, &previous)?;
+    }
+    if let Err(error) = fs::rename(&next, dest) {
+        if existing.is_some() {
+            fs::rename(&previous, dest)?;
+        }
+        return Err(error);
+    }
+    if existing.is_some() {
+        fs::remove_dir_all(previous)?;
+    }
+    Ok(true)
+}
+
+/// Publish complete, versioned bundled skills into the shared user directory.
+pub fn install_bundled(package: &Path, home: &Path) -> io::Result<Vec<(String, io::Result<bool>)>> {
+    let source = package.join("skills");
+    if !source.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let shared = home.join(".agents/skills");
+    let updates = shared.join(BUNDLED_UPDATES);
+    fs::create_dir_all(&updates)?;
+    if !fs::symlink_metadata(&updates)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid bundled skill update directory",
+        ));
+    }
+    let _lock = crate::provider_store::lock(&updates.join("install")).map_err(io::Error::other)?;
+    let mut report = Vec::new();
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if !path.join("SKILL.md").is_file() {
+            continue;
+        }
+        let install = || {
+            let Some(version) = bundled_version(&path)? else {
+                return Ok(false);
+            };
+            replace_bundled_skill(&path, &shared.join(&name), &updates.join(&name), version)
+        };
+        report.push((name.to_string_lossy().into_owned(), install()));
+    }
+    Ok(report)
+}
+
 fn metadata(path: &Path, provider: &str, source: &str, bundled: &BundledSkills) -> Value {
     static DELIMITER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^---\s*$").unwrap());
     static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^name:\s*(.+)$").unwrap());
@@ -138,7 +294,7 @@ fn scan(
             }
         } else if kind.is_dir()
             && depth > 0
-            && !["node_modules", ".git", ".converted"]
+            && !["node_modules", ".git", ".converted", BUNDLED_UPDATES]
                 .iter()
                 .any(|s| name == *s)
         {

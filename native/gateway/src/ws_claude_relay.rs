@@ -14,20 +14,18 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
 use futures_util::{SinkExt, StreamExt};
-use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::{
-    tungstenite::{protocol::Role, Message},
-    WebSocketStream,
-};
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
 use multicc_core::agy_remote::FILE_MODE_REMOTE_MCP;
 use multicc_core::egress_plugin::LOOPBACK_NO_PROXY;
@@ -36,9 +34,8 @@ use multicc_core::http_gate::encode_uri_component;
 use crate::app::download::decode_uri_component;
 use crate::cli_relay_attachments::{build_claude_stream_json_user_line, parse_start_attachments};
 use crate::cli_relay_bridge::{
-    build_cli_remote_guidance, build_inline_mcp_servers_json_with_external,
-    stable_session_scratch_dir, upgrade_ws, ws_config, HostRelayBridge, RouterContext,
-    RouterMcpSpec, START_FRAME_TIMEOUT,
+    build_cli_remote_guidance, build_inline_mcp_servers_json_with_external, serve_admitted_ws,
+    stable_session_scratch_dir, HostRelayBridge, RouterContext, RouterMcpSpec, START_FRAME_TIMEOUT,
 };
 use crate::cli_relay_mcp_tunnel::parse_start_mcp_servers;
 use crate::cli_relay_skills::{format_skills_guidance, parse_start_skills};
@@ -47,7 +44,7 @@ use crate::cli_relay_skills::{format_skills_guidance, parse_start_skills};
 pub const CLAUDE_RELAY_BUILTIN_TOOLS: &str =
     "WebSearch,WebFetch,Agent,TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet";
 use crate::app::express::{self, RequestCtx};
-use crate::app::provider_relay;
+use crate::app::{provider_relay, App};
 use crate::host_port;
 
 const CLAUDE_ALT_TRANSPORT_KEYS: &[&str] = &[
@@ -142,15 +139,25 @@ async fn lookup_host_claude_provider(
 }
 
 /// `GET /claude-proxy/<providerId>/remote/cli-ping`
-pub async fn handle_ping(ctx: &RequestCtx, peer: &str, host_port_num: u16) -> Response<Body> {
+pub async fn handle_ping(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    peer: &str,
+    host_port_num: u16,
+) -> Response<Body> {
     let Some(provider_id) = parse_cli_ping_provider_id(&ctx.path) else {
         return express::error(ctx, 404, "not found");
     };
-    let headers = match provider_relay::admission(ctx, peer, host_port_num).await {
+    let headers = match provider_relay::admission_for_app(app, ctx, peer, host_port_num).await {
         Ok(h) => h,
         Err(refusal) => return *refusal,
     };
-    let provider_name = match lookup_host_claude_provider(host_port_num, &provider_id).await {
+    let lookup = if app.node_enabled {
+        lookup_host_claude_provider(host_port_num, &provider_id).await
+    } else {
+        provider_relay::provider_name(app, "claude", &provider_id).await
+    };
+    let provider_name = match lookup {
         Ok(Some(name)) => name,
         Ok(None) => {
             let mut resp = express::json(
@@ -210,7 +217,7 @@ pub async fn handle_ws(
     host_port_num: u16,
     public_port: u16,
     router_mcp: Option<RouterMcpSpec>,
-    mut request: Request<Body>,
+    request: Request<Body>,
 ) -> Response<Body> {
     let path = request.uri().path().to_string();
     let Some(provider_id) = parse_cli_turn_provider_id(&path) else {
@@ -222,11 +229,11 @@ pub async fn handle_ws(
 
     let (parts, body) = request.into_parts();
     let ctx = RequestCtx::new(&parts);
-    if let Err(refusal) =
-        provider_relay::admission(&ctx, &peer.ip().to_string(), host_port_num).await
+    let headers = match provider_relay::admission(&ctx, &peer.ip().to_string(), host_port_num).await
     {
-        return *refusal;
-    }
+        Ok(headers) => headers,
+        Err(refusal) => return *refusal,
+    };
     match lookup_host_claude_provider(host_port_num, &provider_id).await {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -242,23 +249,27 @@ pub async fn handle_ws(
         }
     }
 
-    request = Request::from_parts(parts, body);
-    let (response, upgrade) = match upgrade_ws(&mut request) {
-        Ok(pair) => pair,
-        Err(rejected) => return rejected,
-    };
+    handle_admitted_ws(
+        Request::from_parts(parts, body),
+        &headers,
+        provider_id,
+        public_port,
+        router_mcp,
+    )
+}
 
-    tokio::spawn(async move {
-        let Ok(upgraded) = upgrade.await else { return };
-        let socket = WebSocketStream::from_raw_socket(
-            TokioIo::new(upgraded),
-            Role::Server,
-            Some(ws_config()),
-        )
-        .await;
-        serve_claude_relay_session(socket, provider_id, public_port, router_mcp).await;
-    });
-    response
+/// Upgrade only after the caller has checked the request's scoped relay grant
+/// and resolved the account or provider from the same route.
+pub(crate) fn handle_admitted_ws(
+    request: Request<Body>,
+    response_headers: &[(String, String)],
+    provider_id: String,
+    public_port: u16,
+    router_mcp: Option<RouterMcpSpec>,
+) -> Response<Body> {
+    serve_admitted_ws(request, response_headers, move |socket| {
+        serve_claude_relay_session(socket, provider_id, public_port, router_mcp)
+    })
 }
 
 fn send_claude_error_and_exit(tx: &mpsc::UnboundedSender<String>, message: &str) {
@@ -271,7 +282,9 @@ fn send_claude_error_and_exit(tx: &mpsc::UnboundedSender<String>, message: &str)
     })
     .to_string();
     let _ = tx.send(json!({ "type": "cli_event", "line": evt }).to_string());
-    let _ = tx.send(json!({ "type": "exit", "code": 1, "stderr": message }).to_string());
+    let _ = tx.send(
+        json!({ "type": "exit", "code": 1, "stderr": message, "writerStopped": true }).to_string(),
+    );
 }
 
 /// 在已认证的 WebSocket 上执行一轮受控 Host `claude -p` 回合（单元测试可直接调用）。
@@ -520,6 +533,8 @@ pub async fn serve_claude_relay_session<S>(
         router_ctx.as_ref(),
     );
 
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -559,6 +574,9 @@ pub async fn serve_claude_relay_session<S>(
             match msg {
                 Message::Text(text) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                        if val["type"] == "cancel" {
+                            break;
+                        }
                         bridge_handle.handle_client_frame(&val).await;
                     }
                 }
@@ -606,19 +624,29 @@ pub async fn serve_claude_relay_session<S>(
         collected
     });
 
-    let (exit_code, client_cancelled) = tokio::select! {
+    let pid = child.id().unwrap_or_default();
+    let (exit_code, client_cancelled, reaped) = tokio::select! {
         status = child.wait() => {
-            (status.ok().and_then(|s| s.code()).unwrap_or(1), false)
+            let reaped = status.is_ok();
+            (status.ok().and_then(|s| s.code()).unwrap_or(1), false, reaped)
         }
         _ = &mut cancel_rx => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            (130, true)
+            let _ = child.start_kill();
+            (130, true, child.wait().await.is_ok())
         }
     };
+    let writer_stopped = reaped && multicc_core::writer_group::stop_owned(pid).await;
 
-    let saw_result = stdout_task.await.unwrap_or(false);
-    let stderr_text = stderr_task.await.unwrap_or_default();
+    let mut stdout_task = stdout_task;
+    let mut stderr_task = stderr_task;
+    let (stdout, stderr) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(2), &mut stdout_task),
+        tokio::time::timeout(Duration::from_secs(2), &mut stderr_task)
+    );
+    let saw_result = stdout.ok().and_then(Result::ok).unwrap_or(false);
+    let stderr_text = stderr.ok().and_then(Result::ok).unwrap_or_default();
+    stdout_task.abort();
+    stderr_task.abort();
     reader_task.abort();
     let _ = reader_task.await;
     bridge.shutdown().await;
@@ -626,7 +654,14 @@ pub async fn serve_claude_relay_session<S>(
         let _ = std::fs::remove_dir_all(&scratch_dir);
     }
 
-    if !client_cancelled {
+    if !writer_stopped || client_cancelled {
+        let _ = ws_tx.send(
+            json!({
+                "type":"exit","code":exit_code,"writerStopped":writer_stopped
+            })
+            .to_string(),
+        );
+    } else {
         if exit_code != 0 && !saw_result {
             let msg = if stderr_text.trim().is_empty() {
                 format!("Host 借道 Claude CLI 异常退出（exit {exit_code}）")
@@ -639,7 +674,7 @@ pub async fn serve_claude_relay_session<S>(
             send_claude_error_and_exit(&ws_tx, &msg);
         } else {
             let _ = ws_tx.send(
-                json!({ "type": "exit", "code": exit_code, "stderr": stderr_text }).to_string(),
+                json!({ "type": "exit", "code": exit_code, "stderr": stderr_text, "writerStopped": true }).to_string(),
             );
         }
     }

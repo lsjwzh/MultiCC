@@ -119,10 +119,10 @@ async fn claude_agent() -> Option<String> {
     }
     Some(format!("claude-cli/{v} (external, cli)"))
 }
-async fn query(port: u16, vendor: &str, id: &str) -> Value {
+async fn query(app: &Arc<super::App>, vendor: &str, id: &str) -> Value {
     let fail = || json!({"ok":false,"reason":"unavailable"});
     let facts =
-        match provider_balance::host(port, json!({"op":"facts","appType":vendor,"id":id})).await {
+        match provider_balance::facts(app, json!({"op":"facts","appType":vendor,"id":id})).await {
             Ok(v) => v,
             Err(_) => return fail(),
         };
@@ -177,7 +177,7 @@ async fn query(port: u16, vendor: &str, id: &str) -> Value {
     } else {
         "MultiCC".into()
     };
-    let auth = match provider_balance_adapters::credentials(port, target).await {
+    let auth = match provider_balance_adapters::credentials(app, target).await {
         Ok(v) => v,
         Err(_) => return fail(),
     };
@@ -226,7 +226,7 @@ async fn query(port: u16, vendor: &str, id: &str) -> Value {
     };
     inventory(vendor, &body, super::now_ms()).unwrap_or_else(fail)
 }
-pub(super) async fn handle(ctx: &RequestCtx, port: u16) -> Response<Body> {
+pub(super) async fn handle(app: &Arc<super::App>, ctx: &RequestCtx) -> Response<Body> {
     let parts: Vec<_> = ctx.path.trim_end_matches('/').split('/').collect();
     let vendor = parts
         .get(3)
@@ -240,7 +240,7 @@ pub(super) async fn handle(ctx: &RequestCtx, port: u16) -> Response<Body> {
     if !matches!(vendor.as_str(), "claude" | "codex") || id.is_empty() || id.len() > 200 {
         return express::error(ctx, 400, "invalid provider");
     }
-    let key = format!("{port}:{vendor}:{id}");
+    let key = format!("{}:{vendor}:{id}", app.data_root.display());
     let slot = {
         let mut all = slots().lock().unwrap_or_else(|e| e.into_inner());
         if all.len() >= 512 && !all.contains_key(&key) {
@@ -278,7 +278,7 @@ pub(super) async fn handle(ctx: &RequestCtx, port: u16) -> Response<Body> {
     let result = match answer {
         Some(v) => v,
         None => {
-            let v = query(port, &vendor, &id).await;
+            let v = query(app, &vendor, &id).await;
             *state = Some((Instant::now(), v.clone()));
             v
         }

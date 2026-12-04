@@ -1,26 +1,32 @@
-use super::{
-    cron_list::{field, Bindings},
-    App,
-};
+use super::{cron_list::Bindings, App};
 use chrono::{Datelike, Local, Timelike};
-use multicc_core::{js::serde::truthy, random_id::random_uuid_v4, state_file};
+use multicc_core::{
+    js::serde::truthy, random_id::random_uuid_v4, recurring::Expression,
+    session_records::SessionRecords, state_file,
+};
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 #[derive(Default)]
 pub(crate) struct ExecutionLocks(
-    Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
+    Mutex<std::collections::HashMap<String, std::sync::Weak<Execution>>>,
 );
 
+#[derive(Default)]
+pub(super) struct Execution {
+    pub(super) lock: Arc<Mutex<()>>,
+    pub(super) cancelled: watch::Sender<()>,
+}
+
 impl ExecutionLocks {
-    pub(super) async fn for_rule(&self, id: &str) -> Arc<Mutex<()>> {
+    pub(super) async fn for_rule(&self, id: &str) -> Arc<Execution> {
         let mut rules = self.0.lock().await;
         if let Some(lock) = rules.get(id).and_then(std::sync::Weak::upgrade) {
             return lock;
         }
         rules.retain(|_, lock| lock.strong_count() > 0);
-        let lock = Arc::new(Mutex::new(()));
+        let lock = Arc::new(Execution::default());
         rules.insert(id.to_owned(), Arc::downgrade(&lock));
         lock
     }
@@ -43,42 +49,11 @@ fn save(root: &Path, tasks: &[Value]) -> Result<(), String> {
     state_file::write_json_atomic(&root.join("scheduled_tasks.json"), &json!(tasks))
         .map_err(|e| e.to_string())
 }
-fn matches(expr: &str, time: &chrono::DateTime<Local>) -> bool {
-    let fields: Vec<_> = expr.split_whitespace().collect();
-    if fields.len() != 5 {
-        return false;
-    }
-    let values = [
-        time.minute(),
-        time.hour(),
-        time.day(),
-        time.month(),
-        time.weekday().num_days_from_sunday(),
-    ];
-    let bounds = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 6)];
-    let mut hit = [false; 5];
-    let mut restricted = [false; 5];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        let Some(mask) = field(fields[i], lo, hi) else {
-            return false;
-        };
-        hit[i] = mask & (1 << values[i]) != 0;
-        restricted[i] = mask.count_ones() != hi - lo + 1;
-    }
-    hit[0]
-        && hit[1]
-        && hit[3]
-        && if restricted[2] && restricted[4] {
-            hit[2] || hit[4]
-        } else {
-            hit[2] && hit[4]
-        }
-}
-
 // Recognize the legacy minute key on upgrades. New keys distinguish dates and
 // local times that have the same unpadded digits, including DST repeats.
 fn schedule_key(task: &Value, now: &chrono::DateTime<Local>) -> Option<String> {
-    if !truthy(&task["enabled"]) || !matches(task["cron"].as_str().unwrap_or_default(), now) {
+    let expression = Expression::parse(task["cron"].as_str()?)?;
+    if !truthy(&task["enabled"]) || !expression.at(now) {
         return None;
     }
     let minute = format!("m{}", now.timestamp().div_euclid(60));
@@ -105,7 +80,12 @@ struct Claim {
     error: Option<String>,
     interrupted: bool,
 }
-fn claim(app: &App, id: &str, reason: &Reason) -> Result<Option<Claim>, String> {
+fn claim(
+    app: &App,
+    owner: &SessionRecords,
+    id: &str,
+    reason: &Reason,
+) -> Result<Option<Claim>, String> {
     let mut tasks = rules(&app.data_root, &app.package_root)?;
     let Some(t) = tasks.iter_mut().find(|t| t["id"] == id) else {
         return Ok(None);
@@ -126,15 +106,17 @@ fn claim(app: &App, id: &str, reason: &Reason) -> Result<Option<Claim>, String> 
         t["_pendingFire"] =
             json!({"reason":reason,"key":key,"at":chrono::Utc::now().timestamp_millis()});
     }
-    let dirs = super::directory_list::records(&app.data_root.join("directories.json"))?;
-    let dir = dirs
-        .into_iter()
-        .find(|d| d["id"] == t["dirId"])
-        .unwrap_or_default();
+    let dir = match t["dirId"].as_str() {
+        Some(id) => owner
+            .directory(&id.into())?
+            .map(|v| multicc_core::js::to_serde(&v))
+            .unwrap_or_default(),
+        None => Value::Null,
+    };
     let error = if dir.is_null() {
         Some("目标目录不存在".into())
     } else if t["kind"] != "script" {
-        Bindings::open(&app.data_root, &app.home_dir)?
+        Bindings::open(&app.data_root, &app.home_dir, owner)?
             .bind(t, Some(&dir))
             .err()
     } else {
@@ -152,7 +134,7 @@ fn claim(app: &App, id: &str, reason: &Reason) -> Result<Option<Claim>, String> 
 fn prefix(text: &str, limit: usize) -> String {
     String::from_utf16_lossy(&text.encode_utf16().take(limit).collect::<Vec<_>>())
 }
-async fn execute(app: &Arc<App>, claim: &Claim) -> Value {
+async fn execute(app: &Arc<App>, claim: &Claim, cancel: &mut watch::Receiver<()>) -> Value {
     let t = &claim.task;
     if let Some(e) = &claim.error {
         return json!({"ok":false,"error":e});
@@ -164,15 +146,19 @@ async fn execute(app: &Arc<App>, claim: &Claim) -> Value {
         let Some(dir) = claim.dir["path"].as_str().filter(|p| !p.is_empty()) else {
             return json!({"ok":false,"error":"目标目录不存在"});
         };
-        let (code, out, timed) = super::cron_script::execute(
+        let Some((code, out, timed)) = super::cron_script::execute(
             t["command"].as_str().unwrap_or_default(),
             Path::new(dir),
             t["scriptTimeoutMs"]
                 .as_u64()
                 .filter(|n| *n > 0)
                 .unwrap_or(120000),
+            cancel,
         )
-        .await;
+        .await
+        else {
+            return json!({"ok":false,"error":"脚本已取消","exitCode":null});
+        };
         let mut error = if timed {
             "脚本超时".into()
         } else {
@@ -202,8 +188,11 @@ async fn execute(app: &Arc<App>, claim: &Claim) -> Value {
             }
         })
         .collect();
-    let request = json!({"op":"task-message","taskId":t["taskId"],"body":{"text":t["prompt"],"clientMsgId":client,"intent":"work","taskSource":"cron","taskText":t["name"]}});
-    match crate::ws_chat_native::shell_delivery(app, request).await {
+    let Some(task) = t["taskId"].as_str().filter(|id| !id.is_empty()) else {
+        return json!({"ok":false,"error":"目标任务不存在"});
+    };
+    let body = json!({"text":t["prompt"],"clientMsgId":client,"intent":"work"});
+    match crate::ws_chat_native::shell_system_delivery(app, task, body, "cron").await {
         Ok(v) => v,
         Err(e) => {
             let detail = e
@@ -281,17 +270,24 @@ fn finish(app: &App, claim: &Claim, result: Value) -> Result<Value, String> {
     save(&app.data_root, &tasks)?;
     Ok(body)
 }
-async fn fire(app: &Arc<App>, id: String, reason: Reason) -> Result<Option<Value>, String> {
+async fn fire(
+    app: &Arc<App>,
+    records: &Arc<SessionRecords>,
+    id: String,
+    reason: Reason,
+    cancelled: &mut watch::Receiver<()>,
+) -> Result<Option<Value>, String> {
     let claim = {
         let _lock = app.cron_lock.lock().await;
-        let _records = app.native_chat.records.lock().await;
+        let _tasks = app.task_shell_write.lock().await;
+        let records = records.clone();
         let owner = app.clone();
-        tokio::task::spawn_blocking(move || claim(&owner, &id, &reason))
+        tokio::task::spawn_blocking(move || claim(&owner, &records, &id, &reason))
             .await
             .map_err(|e| e.to_string())??
     };
     let Some(claim) = claim else { return Ok(None) };
-    let result = execute(app, &claim).await;
+    let result = execute(app, &claim, cancelled).await;
     let _lock = app.cron_lock.lock().await;
     let owner = app.clone();
     tokio::task::spawn_blocking(move || finish(&owner, &claim, result))
@@ -299,12 +295,19 @@ async fn fire(app: &Arc<App>, id: String, reason: Reason) -> Result<Option<Value
         .map_err(|e| e.to_string())?
         .map(Some)
 }
-pub(super) async fn manual(app: &Arc<App>, id: String) -> Result<(u16, Value), String> {
+pub(super) async fn manual(
+    app: &Arc<App>,
+    records: &Arc<SessionRecords>,
+    id: String,
+) -> Result<(u16, Value), String> {
     let app = app.clone();
+    let records = records.clone();
     tokio::spawn(async move {
-        let _execution = app.cron_execution.for_rule(&id).await.lock_owned().await;
-        fire(&app, id.clone(), Reason::Recover).await?;
-        fire(&app, id, Reason::Manual).await
+        let execution = app.cron_execution.for_rule(&id).await;
+        let mut cancelled = execution.cancelled.subscribe();
+        let _execution = execution.lock.lock().await;
+        fire(&app, &records, id.clone(), Reason::Recover, &mut cancelled).await?;
+        fire(&app, &records, id, Reason::Manual, &mut cancelled).await
     })
     .await
     .map_err(|e| e.to_string())?
@@ -313,14 +316,30 @@ pub(super) async fn manual(app: &Arc<App>, id: String) -> Result<(u16, Value), S
             .unwrap_or_else(|| (404, json!({"error":"task not found"})))
     })
 }
-pub(crate) async fn run(app: Arc<App>) {
+pub(crate) async fn run(app: Arc<App>, records: Arc<SessionRecords>) {
     let mut workers = tokio::task::JoinSet::new();
     let mut ticks = tokio::time::interval(Duration::from_secs(30));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut recovery = true;
+    let mut supervision = tokio::time::interval(Duration::from_secs(1));
+    supervision.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = ticks.tick() => (),
+            _ = supervision.tick() => {
+                let execution = app.cron_execution.for_rule("\0unattended-sweep").await;
+                if let Ok(guard) = execution.lock.clone().try_lock_owned() {
+                    let (owner, records) = (app.clone(), records.clone());
+                    workers.spawn(async move {
+                        let _execution = execution;
+                        let _guard = guard;
+                        if super::unattended_runtime::sweep(owner, records).await.is_err() {
+                            eprintln!("[multicc-gateway] unattended state unavailable");
+                        }
+                    });
+                }
+                continue;
+            }
             Some(_) = workers.join_next(), if !workers.is_empty() => continue,
         }
         let owner = app.clone();
@@ -343,13 +362,20 @@ pub(crate) async fn run(app: Arc<App>) {
         .await;
         if let Ok(Ok(jobs)) = jobs {
             for (id, reason) in jobs {
-                let Ok(execution) = app.cron_execution.for_rule(&id).await.try_lock_owned() else {
+                let execution = app.cron_execution.for_rule(&id).await;
+                let mut cancelled = execution.cancelled.subscribe();
+                let Ok(guard) = execution.lock.clone().try_lock_owned() else {
                     continue;
                 };
                 let owner = app.clone();
+                let records = records.clone();
                 workers.spawn(async move {
                     let _execution = execution;
-                    if fire(&owner, id, reason).await.is_err() {
+                    let _guard = guard;
+                    if fire(&owner, &records, id, reason, &mut cancelled)
+                        .await
+                        .is_err()
+                    {
                         eprintln!("[multicc-gateway] cron storage unavailable");
                     }
                 });

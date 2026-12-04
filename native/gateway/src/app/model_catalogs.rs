@@ -9,17 +9,8 @@
 //! * `GET/HEAD /api/codex/models` and `POST /api/codex/models/sync`
 //!   (src/routes/codex-models.js)
 //!
-//! Path matching (including the `:id` parameter), query parsing, status codes,
-//! response field order, `Cache-Control` and error mapping live here. What stays
-//! in Node is exactly the state Rust cannot see: CLI child processes and their
-//! process-local caches, the provider store projection, the relay HTTP fetch and
-//! the official Codex catalog runtime (provider store + egress binding + native
-//! `codexModelsPeek`/`Refresh`). Those are reached through one host port,
-//! [`crate::host_port`], served by `src/routes/model-catalogs-host.js`.
-//!
-//! Node answered every one of these routes on the event loop; the CLI spawns
-//! were already asynchronous, so two concurrent refreshes could both spawn. This
-//! module keeps no lock: the host side owns its own single-flight state.
+//! The picker DTOs use the native command, provider and Codex catalog
+//! runtimes. The host entry points remain available while dispatch switches.
 
 use std::time::Duration;
 
@@ -31,6 +22,11 @@ use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
 use crate::host_port;
+
+#[path = "provider_cli_catalog.rs"]
+mod cli_catalog;
+#[path = "provider_model_runtime.rs"]
+pub(super) mod provider_runtime;
 
 /// The host port the Node child serves (`src/routes/model-catalogs-host.js`).
 use multicc_core::cli_catalog_host::HOST_PATH;
@@ -217,7 +213,7 @@ fn js_length_nonzero(value: Option<&Value>) -> bool {
 }
 
 /// `GET|HEAD /api/{opencode,qoder,grok,commandcode,codebuddy}/models`.
-pub async fn catalog(catalog: Catalog, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+pub async fn catalog(catalog: Catalog, ctx: &RequestCtx, _host_port_num: u16) -> Response<Body> {
     if catalog == Catalog::Agy {
         let refresh = flag(&query_text(ctx, "refresh"));
         let raw_account = query_text(ctx, "accountId");
@@ -258,42 +254,14 @@ pub async fn catalog(catalog: Catalog, ctx: &RequestCtx, host_port_num: u16) -> 
     } else {
         flag(&raw)
     };
-    let answer = host(
-        host_port_num,
-        json!({ "op": catalog.slug(), "refresh": refresh }),
-    )
-    .await;
-    let Some(answer) = answer else {
-        return express::json(
-            ctx,
-            503,
-            &json!({ "error": catalog.unavailable(), "models": [] }),
-            &[],
-        );
-    };
-    if answer.get("ok") != Some(&Value::Bool(true)) {
-        return express::json(
-            ctx,
-            503,
-            &json!({ "error": catalog.unavailable(), "models": [] }),
-            &[],
-        );
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    match cli_catalog::query(&home, catalog, refresh).await {
+        Ok(answer) => express::json(ctx, 200, &answer, &[]),
+        Err(error) => express::json(ctx, 503, &json!({"error":error,"models":[]}), &[]),
     }
-    let models = answer
-        .get("models")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-    let source = answer
-        .get("source")
-        .cloned()
-        .unwrap_or_else(|| Value::String(String::new()));
-    let cached = source.as_str() == Some("cache");
-    express::json(
-        ctx,
-        200,
-        &json!({ "models": models, "source": source, "cached": cached }),
-        &[],
-    )
 }
 
 /// `GET|HEAD /api/providers/:id/models`.
@@ -320,6 +288,41 @@ pub async fn provider(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
     let body = answer.get("body").cloned().unwrap_or(Value::Null);
     // The retired handler set this before its availability check, so 404s carry
     // it too.
+    express::json(ctx, status, &body, &[("Cache-Control", "no-store")])
+}
+
+pub async fn provider_native(app: &std::sync::Arc<super::App>, ctx: &RequestCtx) -> Response<Body> {
+    let Some(id) = provider_id_from_path(&ctx.path) else {
+        return express::json(ctx, 404, &json!({"error":"provider not found"}), &[]);
+    };
+    let refresh = flag(&query_text(ctx, "refresh"));
+    let (status, body) = provider_runtime::provider(app, &id, refresh)
+        .await
+        .unwrap_or_else(|_| (500, json!({"error":"provider catalog lookup failed"})));
+    express::json(ctx, status, &body, &[("Cache-Control", "no-store")])
+}
+
+pub async fn codex_native(
+    app: &std::sync::Arc<super::App>,
+    ctx: &RequestCtx,
+    body: &Value,
+    sync: bool,
+) -> Response<Body> {
+    let query_provider = query_text(ctx, "providerId");
+    let body_provider = value_or_empty(body.get("providerId"));
+    let id = if !query_provider.is_empty() {
+        query_provider.as_str()
+    } else if !body_provider.is_empty() {
+        body_provider.as_str()
+    } else {
+        "codex-official"
+    };
+    let refresh = flag(&query_text(ctx, "refresh"));
+    let wait = !sync && query_absent(ctx, "providerId") && query_absent(ctx, "poll");
+    let poll_only = !sync && !refresh && flag(&query_text(ctx, "poll"));
+    let (status, body) = provider_runtime::codex(app, id, refresh, poll_only, wait)
+        .await
+        .unwrap_or_else(|_| (500, json!({"error":"codex catalog refresh failed"})));
     express::json(ctx, status, &body, &[("Cache-Control", "no-store")])
 }
 

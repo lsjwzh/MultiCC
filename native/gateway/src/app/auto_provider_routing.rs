@@ -16,17 +16,13 @@
 //! retargets the call (and may be plain HTTP), which is how the integration
 //! and differential tests script the gateway answer.
 
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Method, Response};
 use multicc_core::{
-    provider_misc, secret_audit,
+    provider_misc,
     smart_routing::{self, ExternalVerdict},
-    vault_metadata,
 };
 use serde_json::{json, Value};
 use url::Url;
@@ -144,45 +140,6 @@ async fn vault_key(host_port_num: u16, name: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn read_local_key(
-    root: &Path,
-    name: &str,
-    source: &str,
-    session_id: Option<&str>,
-) -> Option<String> {
-    if !vault_metadata::legacy_name(name) {
-        return None;
-    }
-    let audit_path = root.join("logs/secret-audit.jsonl");
-    let audit_path = audit_path.to_str()?;
-    let started = Instant::now();
-    let receipt = secret_audit::record(audit_path, &json!({
-        "operation": "reveal", "phase": "started", "source": source, "sessionId": session_id, "names": [name],
-    }).to_string()).ok()?;
-    let receipt: Value = serde_json::from_str(&receipt).ok()?;
-    let key = std::fs::read(root.join("secrets.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
-        .and_then(|rows| {
-            rows.into_iter().rev().find_map(|row| {
-                (row["name"].as_str() == Some(name))
-                    .then(|| {
-                        row["value"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .flatten()
-            })
-        });
-    secret_audit::record(audit_path, &json!({
-        "operation": "reveal", "phase": "completed", "source": source, "sessionId": session_id,
-        "callId": receipt["callId"], "names": [name], "durationMs": now_ms(started), "failed": key.is_none(),
-    }).to_string()).ok()?;
-    key
-}
-
 async fn classify(
     outbound: &Outbound,
     plan: &provider_misc::RoutingPlan,
@@ -220,15 +177,13 @@ pub(crate) async fn evaluate(
     request["text"] = json!(prompt);
     let verdict = match provider_misc::routing_plan(&request) {
         Ok(plan) => {
-            let root = app.data_root.clone();
-            let name = plan.api_key_name.clone();
-            let session_id = session_id.map(str::to_owned);
-            let key = tokio::task::spawn_blocking(move || {
-                read_local_key(&root, &name, "auto_provider_routing", session_id.as_deref())
-            })
-            .await
-            .ok()
-            .flatten();
+            let key = super::secrets_vault::read_key(
+                app,
+                &plan.api_key_name,
+                "auto_provider_routing",
+                session_id,
+            )
+            .await;
             classify(&app.outbound, &plan, &plan.endpoint, key, 2500).await
         }
         Err(verdict) => verdict,
@@ -251,13 +206,8 @@ pub async fn handle(
         Ok(plan) => plan,
         Err(dto) => return express::json(ctx, 400, &dto, &[]),
     };
-    let key = if host_port_num == 0 {
-        let root = app.data_root.clone();
-        let name = plan.api_key_name.clone();
-        tokio::task::spawn_blocking(move || read_local_key(&root, &name, VAULT_SOURCE, None))
-            .await
-            .ok()
-            .flatten()
+    let key = if !app.node_enabled {
+        super::secrets_vault::read_key(app, &plan.api_key_name, VAULT_SOURCE, None).await
     } else {
         vault_key(host_port_num, &plan.api_key_name).await
     };

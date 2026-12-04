@@ -18,6 +18,7 @@ const MAX_PENDING_EVENTS: usize = 128;
 
 pub enum Outcome {
     Result(Value),
+    WaitingForUser,
     Cancelled,
     Failed(String),
 }
@@ -44,11 +45,18 @@ where
     Started: FnOnce(i32) -> StartFuture,
     StartFuture: Future<Output = Result<(), String>>,
 {
+    if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return RunResult {
+            outcome: Outcome::Cancelled,
+            writer_stopped: true,
+        };
+    }
     let secrets = normalize_secrets(
         [
             "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_API_KEY",
             "CLAUDE_CODE_OAUTH_TOKEN",
+            "MULTICC_ROUTER_CAPABILITY",
         ]
         .into_iter()
         .filter_map(|key| {
@@ -74,29 +82,24 @@ where
             overflow.send_replace(true);
         }
     });
-    let startup = async {
-        process
-            .start_native(options)
-            .await
-            .map_err(|error| error.to_string())?;
-        started(process.pid()).await?;
-        process
-            .send_user(prompt.to_string())
-            .await
-            .map_err(|error| error.to_string())
-    };
-    let started = tokio::select! {
-        biased;
-        _ = &mut cancel => {
-            stop(&process, &mut events, true).await;
-            return stopped(&process, Outcome::Cancelled);
-        }
-        result = startup => result,
-    };
+    let started = process.start_native_bound(options, started).await;
     if let Err(error) = started {
         let detail = with_stderr(error.to_string(), &process.stderr_tail(), &secrets);
         stop(&process, &mut events, false).await;
-        return stopped(&process, Outcome::Failed(detail));
+        return stopped(&process, Outcome::Failed(detail)).await;
+    }
+    let sent = tokio::select! {
+        biased;
+        _ = &mut cancel => {
+            stop(&process, &mut events, true).await;
+            return stopped(&process, Outcome::Cancelled).await;
+        }
+        result = process.send_user(prompt.to_string()) => result,
+    };
+    if let Err(error) = sent {
+        let detail = with_stderr(error.to_string(), &process.stderr_tail(), &secrets);
+        stop(&process, &mut events, false).await;
+        return stopped(&process, Outcome::Failed(detail)).await;
     }
     let result = loop {
         tokio::select! {
@@ -105,8 +108,8 @@ where
             _ = saturated.changed() => break Outcome::Failed("Claude process output exceeded the turn event queue".into()),
             event = timeout(PULSE_TIMEOUT, events.recv()) => match event {
                 Ok(Some(Event::Message(line))) => match decode_event(&line, &secrets) {
-                    Ok(event) if main_result(&event) => {
-                        break if cancelled_result(&event) { Outcome::Cancelled } else { Outcome::Result(event) };
+                    Ok(event) if is_turn_result(&event) => {
+                        break result_outcome(event);
                     }
                     Ok(event) => emit(event).await,
                     Err(error) => break Outcome::Failed(format!("invalid Claude event: {error}")),
@@ -133,37 +136,33 @@ where
         }
     };
     stop(&process, &mut events, matches!(result, Outcome::Cancelled)).await;
-    stopped(&process, result)
+    stopped(&process, result).await
 }
 
-fn stopped(process: &ClaudeProcess, outcome: Outcome) -> RunResult {
-    let writer_stopped = !process.alive();
-    #[cfg(unix)]
-    let writer_stopped = if writer_stopped && process.pid() > 0 {
-        // The child is a group leader. The writer is still live if a
-        // descendant survives it, or if the OS cannot prove the group gone.
-        let running = unsafe { libc::kill(-process.pid(), 0) } == 0;
-        !running && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    } else {
-        writer_stopped
-    };
+async fn stopped(process: &ClaudeProcess, outcome: Outcome) -> RunResult {
+    let writer_stopped =
+        !process.alive() && crate::writer_group::stop_owned(process.pid().max(0) as u32).await;
     RunResult {
         outcome,
         writer_stopped,
     }
 }
 
-fn main_result(event: &Value) -> bool {
+pub fn is_turn_result(event: &Value) -> bool {
     event["type"] == "result"
         && event["parent_tool_use_id"].is_null()
         && event["origin"]["kind"] != "task-notification"
 }
 
-fn cancelled_result(event: &Value) -> bool {
-    matches!(
+pub fn result_outcome(event: Value) -> Outcome {
+    if matches!(
         event["terminal_reason"].as_str(),
         Some("cancelled" | "aborted" | "interrupted")
-    )
+    ) {
+        Outcome::Cancelled
+    } else {
+        Outcome::Result(event)
+    }
 }
 
 pub fn completed_result(event: &Value) -> bool {

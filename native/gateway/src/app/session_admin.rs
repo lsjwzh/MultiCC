@@ -220,12 +220,84 @@ pub(crate) fn unavailable(ctx: &RequestCtx) -> Response<Body> {
     )
 }
 
-/// One host round trip. A transport/parse failure is the route's 503: the Node
-/// child that owns the records is the only process that could have answered.
-async fn call(ctx: &RequestCtx, host: u16, payload: Value) -> Result<Value, Response<Body>> {
-    host_port::call(host, HOST_PATH, &payload)
+#[derive(Clone, Copy)]
+struct Backend<'a> {
+    app: &'a App,
+    port: u16,
+}
+
+impl Backend<'_> {
+    fn native(self) -> bool {
+        !self.app.node_enabled
+    }
+}
+
+async fn call(ctx: &RequestCtx, host: Backend<'_>, payload: Value) -> Result<Value, Response<Body>> {
+    if host.native() {
+        if let Some(result) = native_call(host.app, &payload).await {
+            return result.map_err(|error| {
+                if error == "session is still active" {
+                    return error_json(ctx, 409, &error);
+                }
+                eprintln!("[multicc-gateway] session admin {} failed: {error}", payload["op"]);
+                error_json(ctx, 500, "session state operation failed")
+            });
+        }
+    }
+    host_port::call(host.port, HOST_PATH, &payload)
         .await
         .map_err(|_| unavailable(ctx))
+}
+
+async fn native_call(app: &App, payload: &Value) -> Option<Result<Value, String>> {
+    use crate::ws_chat_native::lifecycle as owner;
+
+    let id = payload["id"].as_str().unwrap_or_default();
+    let operation = payload["op"].as_str().unwrap_or_default();
+    Some(match operation {
+        "records" => owner::read_records(app).await.map(|records| {
+            Value::Array(records.as_array().into_iter().flatten()
+                .map(|row| json!([row["id"], row])).collect())
+        }),
+        "directory" => owner::read_directory(app, id).await,
+        "record" => owner::read_record(app, id).await,
+        "task-state" => owner::task_state(app, id).await,
+        "chat-flag" => Ok(owner::live(app, id).await),
+        "history" | "reply" => owner::read_history(app, id).await.map(|history| {
+            let rows = Value::Array(history.iter().map(multicc_core::js::to_serde).collect());
+            if operation == "reply" {
+                json!(rules::latest_string_assistant(&rows, 20))
+            } else {
+                json!({"history":rows,"failed":false})
+            }
+        }),
+        "detail-dto" => owner::runtime_facts(app, &payload["record"]).await,
+        "list-dto" | "dir-dto" | "v1-dto" | "workspace-dto" => batch_facts(app, payload).await,
+        "dispatch-state" | "set-goal-achieved" => owner::patch_task_state(app, id, operation, payload)
+            .await.map(|()| Value::Null),
+        _ => return None,
+    })
+}
+
+async fn batch_facts(app: &App, payload: &Value) -> Result<Value, String> {
+    use crate::ws_chat_native::lifecycle as owner;
+
+    let workspace = payload["op"] == "workspace-dto";
+    let mut rows = Vec::new();
+    for item in payload["items"].as_array().into_iter().flatten() {
+        let mut facts = owner::runtime_facts(app, &item["record"]).await?;
+        if workspace {
+            let id = item["id"].as_str().ok_or("invalid session record")?;
+            let task_state = owner::task_state(app, id).await?;
+            facts["facts"] = json!({
+                "taskState":task_state,"classifyState":task_state["classifyState"],"goal":task_state["goal"],
+                "phase":task_state["phase"],"goalState":task_state["goalState"],
+                "streaming":facts["runtime"]["chatStreaming"],
+            });
+        }
+        rows.push(facts);
+    }
+    Ok(Value::Array(rows))
 }
 
 fn payload(op: &str, fields: Vec<(&str, Value)>) -> Value {
@@ -339,10 +411,42 @@ pub(crate) struct Guarded {
 
 /// `publicSessionAccessGuard` before any business logic — and before OPTIONS,
 /// exactly like the `app.use` mount it replaces. The host logs the denial.
-async fn guard(ctx: &RequestCtx, host: u16, id: &str) -> Result<Guarded, Response<Body>> {
-    guard_facts(host, id, ctx.method.as_str())
-        .await
-        .map_err(|_| unavailable(ctx))
+async fn guard(ctx: &RequestCtx, host: Backend<'_>, id: &str) -> Result<Guarded, Response<Body>> {
+    guard_for_app(host.app, host.port, id, ctx.method.as_str()).await.map_err(|_| {
+        if host.native() {
+            error_json(ctx, 500, "session records unavailable")
+        } else {
+            unavailable(ctx)
+        }
+    })
+}
+
+pub(crate) async fn guard_for_app(app: &App, host: u16, id: &str, method: &str) -> Result<Guarded, ()> {
+    if app.node_enabled {
+        return guard_facts(host, id, method).await;
+    }
+    let record = crate::ws_chat_native::lifecycle::read_record(app, id).await.map_err(|_| ())?;
+    Ok(Guarded {
+        internal: record.get("taskExecutionSlot") == Some(&Value::Bool(true)),
+        task_state_writable: true,
+        record,
+    })
+}
+
+/// Check a public session path before running the route or returning its Allow header.
+pub(crate) async fn guard_public_path(
+    app: &App,
+    ctx: &RequestCtx,
+    host: u16,
+    raw_id: &str,
+    v1: bool,
+) -> Result<String, Response<Body>> {
+    let id = decoded(ctx, raw_id)?;
+    let found = guard(ctx, Backend { app, port: host }, &id).await?;
+    if found.internal {
+        return Err(guarded_404(ctx, v1));
+    }
+    Ok(id)
 }
 
 /// The guard round trip with the 503 left to the caller, so a cluster that
@@ -414,33 +518,26 @@ pub async fn handle(
     } else {
         None
     };
-    answer(ctx, route, body, host).await
+    answer(ctx, route, body, Backend { app, port: host }).await
 }
 
-async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Response<Body> {
+async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>) -> Response<Body> {
     let parts = segments(&ctx.path).unwrap_or_default();
     match route {
         Route::Options {
             allow,
             guard_segment,
-        } => match guard_segment {
-            None => super::options(ctx, allow),
-            Some(index) => {
-                // The retired `app.use('/api[/v1]/sessions/:id', guard)` layer
-                // answered OPTIONS too: it 404s internal execution slots before
-                // the automatic Allow row is produced.
-                let found = match guard(ctx, host, part(&parts, index)).await {
-                    Ok(found) => found,
-                    Err(response) => return response,
-                };
-                if found.internal {
-                    let v1 = parts.first().is_some_and(|head| lit(head, "v1"));
-                    guarded_404(ctx, v1)
-                } else {
-                    super::options(ctx, allow)
+        } => {
+            if let Some(index) = guard_segment {
+                let v1 = parts.first().is_some_and(|head| lit(head, "v1"));
+                if let Err(response) =
+                    guard_public_path(host.app, ctx, host.port, part(&parts, index), v1).await
+                {
+                    return response;
                 }
             }
-        },
+            super::options(ctx, allow)
+        }
         Route::V1SessionsGet => v1_sessions(ctx, host).await,
         Route::V1SessionGet => v1_session(ctx, host, part(&parts, 2)).await,
         Route::V1WorkspaceGet => v1_workspace(ctx, host, part(&parts, 2)).await,
@@ -459,7 +556,7 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Resp
 
 // ── /api/v1 ────────────────────────────────────────────────────────────────
 
-async fn v1_sessions(ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn v1_sessions(ctx: &RequestCtx, host: Backend<'_>) -> Response<Body> {
     let records = match call(ctx, host, payload("records", vec![])).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -492,7 +589,7 @@ async fn v1_sessions(ctx: &RequestCtx, host: u16) -> Response<Body> {
     )
 }
 
-async fn v1_session(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body> {
+async fn v1_session(ctx: &RequestCtx, host: Backend<'_>, raw: &str) -> Response<Body> {
     let id = match decoded(ctx, raw) {
         Ok(value) => value,
         Err(response) => return response,
@@ -534,7 +631,7 @@ async fn v1_session(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body> {
     )
 }
 
-async fn v1_workspace(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body> {
+async fn v1_workspace(ctx: &RequestCtx, host: Backend<'_>, raw: &str) -> Response<Body> {
     // `snapshot(req.params.id)`: the directory lookup AND the record filter both
     // use the raw decoded parameter.
     let dir_id = match decoded(ctx, raw) {
@@ -568,7 +665,7 @@ async fn v1_workspace(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body> 
 
 // ── /api/sessions ─────────────────────────────────────────────────────────
 
-async fn sessions_list(ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn sessions_list(ctx: &RequestCtx, host: Backend<'_>) -> Response<Body> {
     let records = match call(ctx, host, payload("records", vec![])).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -610,7 +707,7 @@ async fn sessions_list(ctx: &RequestCtx, host: u16) -> Response<Body> {
     ok(ctx, Value::Array(entries))
 }
 
-async fn session_detail(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body> {
+async fn session_detail(ctx: &RequestCtx, host: Backend<'_>, raw: &str) -> Response<Body> {
     let id = match decoded(ctx, raw) {
         Ok(value) => value,
         Err(response) => return response,
@@ -647,7 +744,7 @@ async fn session_detail(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body
 
 // ── the three POST actions ────────────────────────────────────────────────
 
-async fn reclassify(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body> {
+async fn reclassify(ctx: &RequestCtx, host: Backend<'_>, raw: &str) -> Response<Body> {
     let id = match decoded(ctx, raw) {
         Ok(value) => value,
         Err(response) => return response,
@@ -711,7 +808,7 @@ async fn reclassify(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body> {
     )
 }
 
-async fn mark_task_done(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body> {
+async fn mark_task_done(ctx: &RequestCtx, host: Backend<'_>, raw: &str) -> Response<Body> {
     let id = match decoded(ctx, raw) {
         Ok(value) => value,
         Err(response) => return response,
@@ -789,7 +886,7 @@ async fn mark_task_done(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body
     )
 }
 
-async fn mark_goal_achieved(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body> {
+async fn mark_goal_achieved(ctx: &RequestCtx, host: Backend<'_>, raw: &str) -> Response<Body> {
     let id = match decoded(ctx, raw) {
         Ok(value) => value,
         Err(response) => return response,
@@ -853,7 +950,7 @@ async fn mark_goal_achieved(ctx: &RequestCtx, host: u16, raw: &str) -> Response<
     )
 }
 
-async fn reclassify_all(ctx: &RequestCtx, host: u16, body: &Value) -> Response<Body> {
+async fn reclassify_all(ctx: &RequestCtx, host: Backend<'_>, body: &Value) -> Response<Body> {
     let only_junk = !matches!(body.get("onlyJunk"), Some(Value::Bool(false)));
     let records = match call(ctx, host, payload("records", vec![])).await {
         Ok(value) => value,
@@ -908,7 +1005,7 @@ async fn reclassify_all(ctx: &RequestCtx, host: u16, body: &Value) -> Response<B
 
 // ── /api/directories ──────────────────────────────────────────────────────
 
-async fn directory_sessions(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body> {
+async fn directory_sessions(ctx: &RequestCtx, host: Backend<'_>, raw: &str) -> Response<Body> {
     let id = match decoded(ctx, raw) {
         Ok(value) => value,
         Err(response) => return response,
@@ -951,7 +1048,7 @@ async fn directory_sessions(ctx: &RequestCtx, host: u16, raw: &str) -> Response<
     ok(ctx, json!({ "directory": directory, "sessions": sessions }))
 }
 
-async fn directory_workspace(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body> {
+async fn directory_workspace(ctx: &RequestCtx, host: Backend<'_>, raw: &str) -> Response<Body> {
     let id = match decoded(ctx, raw) {
         Ok(value) => value,
         Err(response) => return response,
@@ -984,7 +1081,7 @@ async fn directory_workspace(ctx: &RequestCtx, host: u16, raw: &str) -> Response
 /// two workspace projections share.
 async fn workspace_contexts(
     ctx: &RequestCtx,
-    host: u16,
+    host: Backend<'_>,
     dir_id: &Value,
     include_hidden: bool,
 ) -> Result<Vec<(Value, Value, Value, Option<Value>)>, Response<Body>> {
@@ -1016,7 +1113,7 @@ async fn workspace_contexts(
 
 // ── /api/debug/classify ───────────────────────────────────────────────────
 
-async fn debug_classify(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body> {
+async fn debug_classify(ctx: &RequestCtx, host: Backend<'_>, raw: &str) -> Response<Body> {
     let id = match decoded(ctx, raw) {
         Ok(value) => value,
         Err(response) => return response,
@@ -1097,7 +1194,7 @@ async fn debug_classify(ctx: &RequestCtx, host: u16, raw: &str) -> Response<Body
     )
 }
 
-async fn debug_cases(ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn debug_cases(ctx: &RequestCtx, host: Backend<'_>) -> Response<Body> {
     let records = match call(ctx, host, payload("records", vec![])).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -1149,7 +1246,7 @@ async fn debug_cases(ctx: &RequestCtx, host: u16) -> Response<Body> {
 }
 
 /// `viewChatHistory(id)`; a throwing loader is Node's 500, not a 503.
-async fn read_history(ctx: &RequestCtx, host: u16, id: &str) -> Result<Value, Response<Body>> {
+async fn read_history(ctx: &RequestCtx, host: Backend<'_>, id: &str) -> Result<Value, Response<Body>> {
     let answer = call(ctx, host, payload("history", vec![("id", json!(id))])).await?;
     if matches!(answer.get("failed"), Some(Value::Bool(true))) {
         return Err(express::error(ctx, 500, "chat history unavailable"));

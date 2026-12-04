@@ -17,7 +17,7 @@ pub struct AuthorizedGrant {
     pub name: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct PeerHandle {
     pub id: String,
     pub name: String,
@@ -64,7 +64,8 @@ pub fn authorize_grant(
         || credential.len() != 52
         || !network::api_path(path)
         || !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD")
-        || (path.split('?').next() == Some("/api/machines/connection") && method != "DELETE")
+        || (path.split('?').next().is_some_and(|path| path.eq_ignore_ascii_case("/api/machines/connection"))
+            && method != "DELETE")
     {
         return None;
     }
@@ -98,7 +99,7 @@ pub(crate) fn peer_handle(root: &str, id: &str) -> Result<PeerHandle, Error> {
 
 pub(crate) fn self_identity(root: &str) -> Result<(String, String), Error> {
     let locked = Locked::open(root)?;
-    locked.save()?;
+    locked.ensure_persisted()?;
     Ok((locked.registry.id.clone(), locked.registry.name.clone()))
 }
 
@@ -114,15 +115,23 @@ pub fn grant_active(root: &str, id: &str) -> bool {
     Locked::open(root).is_ok_and(|locked| locked.registry.grants.iter().any(|g| g.id == id))
 }
 
+pub fn peer_connection_active(root: &str, id: &str, grant_id: &str) -> bool {
+    !grant_id.is_empty() && peer(root, id).is_ok_and(|peer| peer.grant_id == grant_id)
+}
+
+pub fn allows_ws_path(path: &str) -> bool {
+    network::ws_path(path)
+}
+
 fn local(root: &str, operation: &str, input: &Value) -> Result<Value, Error> {
     let mut locked = Locked::open(root)?;
     match operation {
         "self" => {
-            locked.save()?;
+            locked.ensure_persisted()?;
             Ok(result(self_dto(&locked.registry)))
         }
         "list" => {
-            locked.save()?;
+            locked.ensure_persisted()?;
             Ok(result(
                 json!({ "self": self_dto(&locked.registry), "machines": locked.registry.peers.iter().map(peer_dto).collect::<Vec<_>>() }),
             ))
@@ -157,6 +166,10 @@ fn local(root: &str, operation: &str, input: &Value) -> Result<Value, Error> {
             Ok(result(json!({ "ok": true })))
         }
         "pair" => {
+            let expected = text(input, "targetMachineId");
+            if !expected.is_empty() && expected != locked.registry.id {
+                return Err(fail(409, "machine_identity_changed", "此地址对应另一台电脑，请核对地址或将其单独添加"));
+            }
             let owner = text(input, "ownerId");
             if !store::valid_id(owner) || owner == locked.registry.id {
                 return Err(fail(
@@ -211,11 +224,6 @@ async fn add(root: &str, input: &Value) -> Result<Value, Error> {
         .origin()
         .ascii_serialization();
     let name = store::name(text(input, "name"))?;
-    let (owner_id, owner_name) = {
-        let locked = Locked::open(root)?;
-        locked.save()?;
-        (locked.registry.id.clone(), locked.registry.name.clone())
-    };
     let token = text(input, "password");
     if token.is_empty() || token.len() > 4096 {
         return Err(fail(
@@ -224,7 +232,14 @@ async fn add(root: &str, input: &Value) -> Result<Value, Error> {
             "请在连接窗口输入目标电脑的访问密码",
         ));
     }
-    if !text(input, "expectedId").is_empty() {
+    let (owner_id, owner_name, peers) = registry_io(root, |root| {
+        let locked = Locked::open(root)?;
+        locked.ensure_persisted()?;
+        let ids = locked.registry.peers.iter().map(|peer| peer.id.clone()).collect::<Vec<_>>();
+        Ok((locked.registry.id.clone(), locked.registry.name.clone(), ids))
+    }).await?;
+    let expected_id = text(input, "expectedId");
+    let target_id = if !expected_id.is_empty() || peers.len() >= 32 {
         let response = network::request(
             &origin,
             "/api/machines/self",
@@ -234,32 +249,48 @@ async fn add(root: &str, input: &Value) -> Result<Value, Error> {
             &json!({}),
         )
         .await?;
-        if text(&network::response_json_pairing(&response)?, "id") != text(input, "expectedId") {
+        let identity = network::response_json_pairing(&response)?;
+        let id = text(&identity, "id");
+        if !expected_id.is_empty() && id != expected_id {
             return Err(fail(
                 409,
                 "machine_identity_changed",
                 "此地址对应另一台电脑，请核对地址或将其单独添加",
             ));
         }
-    }
+        if peers.len() >= 32 && !peers.iter().any(|existing| existing == id) {
+            return Err(fail(409, "machine_limit", "最多连接三十二台电脑，请先移除不再使用的连接"));
+        }
+        id.to_owned()
+    } else {
+        String::new()
+    };
     let response = network::request(
         &origin,
         "/api/machines/pair",
         "POST",
         ("x-access-token", token),
-        Some(serde_json::to_vec(&json!({ "ownerId": owner_id, "name": owner_name })).unwrap()),
+        Some(serde_json::to_vec(&json!({ "ownerId": owner_id, "name": owner_name, "targetMachineId": target_id })).unwrap()),
         &json!({ "headers": { "content-type": "application/json" } }),
     )
     .await?;
     let paired = network::response_json_pairing(&response)?;
     let id = text(&paired["machine"], "id");
-    if !store::valid_id(id) || id == owner_id || !text(&paired, "grant").starts_with("mcg_") {
+    let secret = text(&paired, "grant");
+    if !target_id.is_empty() && id != target_id {
+        return Err(fail(409, "machine_identity_changed", "此地址对应另一台电脑，请核对地址或将其单独添加"));
+    }
+    if !store::valid_id(id) || id == owner_id || !secret.starts_with("mcg_") || secret.len() != 52 {
         return Err(fail(
             400,
             "machine_pair_invalid",
             "目标电脑的身份无效或与当前电脑相同",
         ));
     }
+    let id = id.to_owned();
+    let grant = text(&paired, "grant").to_owned();
+    let grant_id = text(&paired, "grantId").to_owned();
+    registry_io(root, move |root| {
     let mut locked = Locked::open(root)?;
     if locked.registry.peers.len() >= 32 && !locked.registry.peers.iter().any(|p| p.id == id) {
         return Err(fail(
@@ -276,21 +307,39 @@ async fn add(root: &str, input: &Value) -> Result<Value, Error> {
         .map(|p| p.added_at.clone())
         .unwrap_or_else(store::now);
     let next = Peer {
-        id: id.into(),
+        id,
         name,
         origin,
-        grant: text(&paired, "grant").into(),
-        grant_id: text(&paired, "grantId").into(),
+        grant,
+        grant_id,
         added_at,
     };
-    locked.registry.peers.retain(|p| p.id != id);
+    locked.registry.peers.retain(|p| p.id != next.id);
     locked.registry.peers.push(next.clone());
     locked.save()?;
     Ok(result(peer_dto(&next)))
+    }).await
+}
+
+pub const PROXY_BODY_LIMIT: usize = network::BODY_LIMIT;
+
+pub(crate) async fn registry_io<T: Send + 'static>(
+    root: &str,
+    operation: impl FnOnce(&str) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || operation(&root))
+        .await
+        .map_err(|_| fail(503, "machine_native_unavailable", "多电脑组件尚未就绪"))?
+}
+
+async fn load_peer(root: &str, id: &str) -> Result<Peer, Error> {
+    let id = id.to_owned();
+    registry_io(root, move |root| peer(root, &id)).await
 }
 
 async fn proxy(root: &str, input: &Value) -> Result<Value, Error> {
-    let peer = peer(root, text(input, "id"))?;
+    let peer = load_peer(root, text(input, "id")).await?;
     let path = text(input, "path");
     if !network::api_path(path) {
         return Err(fail(
@@ -319,7 +368,7 @@ async fn proxy(root: &str, input: &Value) -> Result<Value, Error> {
 }
 
 async fn websocket(root: &str, input: &Value) -> Result<Value, Error> {
-    let peer = peer(root, text(input, "id"))?;
+    let peer = load_peer(root, text(input, "id")).await?;
     let path = text(input, "path");
     if !network::ws_path(path) {
         return Err(fail(403, "machine_ws_denied", "不支持此实时连接地址"));
@@ -362,13 +411,13 @@ async fn websocket(root: &str, input: &Value) -> Result<Value, Error> {
     // one-use URL and pinned address, never the durable pairing credential.
     let addresses = network::addresses(&network::origin(&peer.origin)?).await?;
     Ok(result(
-        json!({ "url": url.as_str(), "path": path.split('?').next().unwrap(),
+        json!({ "url": url.as_str(), "path": path.split('?').next().unwrap(), "grantId": peer.grant_id,
         "addresses": addresses.iter().map(|address| json!({ "address": address.ip().to_string(), "family": if address.is_ipv4() { 4 } else { 6 } })).collect::<Vec<_>>() }),
     ))
 }
 
 async fn remove(root: &str, input: &Value) -> Result<Value, Error> {
-    let peer = peer(root, text(input, "id"))?;
+    let peer = load_peer(root, text(input, "id")).await?;
     let revoked = network::request(
         &peer.origin,
         "/api/machines/connection",
@@ -383,7 +432,11 @@ async fn remove(root: &str, input: &Value) -> Result<Value, Error> {
             .as_u64()
             .is_some_and(|status| (200..300).contains(&status))
     });
-    local(root, "remove", input)?;
+    registry_io(root, move |root| {
+        let mut locked = Locked::open(root)?;
+        locked.registry.peers.retain(|p| p.id != peer.id || p.grant != peer.grant);
+        locked.save()
+    }).await?;
     Ok(result(json!({ "ok": true, "remoteRevoked": revoked })))
 }
 
@@ -398,14 +451,21 @@ pub fn local_operation(root: &str, operation: &str, input: &Value) -> Value {
 
 pub async fn operate(root: &str, operation: &str, raw: &str) -> String {
     let input: Value = crate::json_lenient::from_str(raw).unwrap_or(Value::Null);
+    operation_value(root, operation, input).await.to_string()
+}
+
+pub async fn operation_value(root: &str, operation: &str, input: Value) -> Value {
     let response = match operation {
         "add" => add(root, &input).await,
         "proxy" => proxy(root, &input).await,
         "websocket" => websocket(root, &input).await,
         "remove" => remove(root, &input).await,
-        _ => local(root, operation, &input),
+        _ => {
+            let operation = operation.to_owned();
+            registry_io(root, move |root| local(root, &operation, &input)).await
+        }
     };
-    reply(response).to_string()
+    reply(response)
 }
 
 /// Incremental SSE transport. Each chunk waits for the consumer's acknowledgement
@@ -417,7 +477,7 @@ where
 {
     let response = async {
         let input: Value = crate::json_lenient::from_str(raw).unwrap_or(Value::Null);
-        let peer = peer(root, text(&input, "id"))?;
+        let peer = load_peer(root, text(&input, "id")).await?;
         let path = text(&input, "path");
         if !network::api_path(path) { return Err(fail(403, "machine_path_denied", "此地址不能通过电脑连接访问")); }
         let origin = network::origin(&peer.origin)?;

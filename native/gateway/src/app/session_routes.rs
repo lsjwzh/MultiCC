@@ -62,7 +62,14 @@ pub use multicc_core::session_routes::Route;
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
-use crate::app::session_admin::guard_facts;
+use crate::app::session_admin::guard_public_path;
+use crate::cli_bin::{self, TerminalCommand, TerminalOptions};
+
+mod native;
+pub(crate) use native::{
+    check_directory_removal, destroy_for_directory, destroy_task_session, retry_directory_cleanup,
+};
+pub(crate) use native::{login_terminal_flow, login_terminal_stop_ids};
 use crate::app::App;
 use crate::host_port;
 
@@ -88,6 +95,154 @@ const QUERY_KEYS: &[&str] = &[
 
 pub fn claim(method: &Method, path: &str) -> Option<Route> {
     session_routes::claim(method.as_str(), path)
+}
+
+/// Session identity reserved by the task owner. Older bound sessions can have
+/// an unrelated session ID, whereas allocations use the task-derived ID.
+#[derive(Clone, Copy)]
+pub(crate) struct TaskSessionBinding<'a> {
+    pub(crate) task_id: &'a str,
+    pub(crate) session_id: &'a str,
+    pub(crate) dir_id: &'a str,
+}
+
+pub(crate) struct TaskSessionRequest<'a> {
+    pub(crate) binding: TaskSessionBinding<'a>,
+    pub(crate) title: &'a str,
+    pub(crate) runtime: &'a Value,
+    pub(crate) workspace_base_commit: Option<&'a str>,
+    pub(crate) workspace_owner_session_id: Option<&'a str>,
+    pub(crate) assignee_employee_id: Option<&'a str>,
+    pub(crate) assignee_snapshot: Option<&'a Value>,
+}
+
+pub(crate) struct TaskSessionAllocation {
+    pub(crate) record: Value,
+    /// Git head for a resident checkout. Planned workspaces have no baseline yet.
+    pub(crate) baseline: Option<Value>,
+    pub(crate) reused: bool,
+}
+
+/// Called with a durable TaskStore reservation. Publish task readiness only
+/// after this returns the committed session record.
+pub(crate) async fn allocate_task_session(
+    app: &App,
+    request: TaskSessionRequest<'_>,
+) -> Result<TaskSessionAllocation, String> {
+    let _directory = app.directory_write.lock().await;
+    native::allocate_task_session(app, request).await
+}
+
+pub(crate) async fn bind_task_session(
+    app: &App,
+    binding: TaskSessionBinding<'_>,
+) -> Result<bool, String> {
+    let _directory = app.directory_write.lock().await;
+    native::change_task_binding(app, binding, true).await
+}
+
+/// Preserve the session and its history. Clear the task's scheduler/registry
+/// ownership before invoking this operation.
+pub(crate) async fn unbind_task_session(
+    app: &App,
+    binding: TaskSessionBinding<'_>,
+) -> Result<bool, String> {
+    native::change_task_binding(app, binding, false).await
+}
+
+/// Settle old panes and persist the login session under terminal admission.
+pub(crate) async fn open_login_terminal(app: &Arc<App>, cli: &str) -> Result<Value, String> {
+    let (app, cli) = (app.clone(), cli.to_owned());
+    tokio::spawn(async move {
+        let _directory = app.directory_write.lock().await;
+        let _write = app.session_routes_write.lock().await;
+        native::open_login_terminal(&app, &cli).await
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Stop the old terminal and persist its reset. Use restart_terminal when the
+/// replacement must start under the same admission lock.
+pub(crate) async fn prepare_terminal_restart(app: &App, id: &str) -> Result<Value, String> {
+    native::prepare_terminal_workspace(app, id).await?;
+    let _directory = app.directory_write.lock().await;
+    let _write = app.session_routes_write.lock().await;
+    native::prepare_terminal_restart(app, id).await
+}
+
+/// Supply resolved provider overrides in options and keep cwd and the account
+/// environment on the TerminalSpec owned by the PTY caller.
+pub(crate) fn terminal_command_for_session<'a>(
+    record: &'a Value,
+    mut options: TerminalOptions<'a>,
+) -> Result<TerminalCommand, String> {
+    if let Some(flow) = record["loginFlow"].as_str() {
+        return cli_bin::login_terminal_command(flow, options.executable)?
+            .ok_or_else(|| native::fail(400, "unknown login terminal"));
+    }
+    options.cli = record["cli"]
+        .as_str()
+        .ok_or_else(|| native::fail(400, "terminal CLI is missing"))?;
+    options.model = options.model.or_else(|| record["model"].as_str());
+    options.effort = options.effort.or_else(|| record["effort"].as_str());
+    options.agent = options.agent.or_else(|| record["agent"].as_str());
+    options.session_id = options
+        .session_id
+        .or_else(|| record["cliSessionId"].as_str());
+    options.agy_account = options
+        .agy_account
+        .or_else(|| record["cliAccounts"]["agy"].as_str());
+    options.claude_workflow |= record["claudeWorkflow"] == true;
+    cli_bin::terminal_command(options)
+}
+
+pub(crate) async fn restart_terminal<F>(
+    app: &Arc<App>,
+    id: &str,
+    build: impl FnOnce(Value) -> F + Send + 'static,
+) -> Result<Value, String>
+where
+    F: std::future::Future<Output = Result<crate::terminal::TerminalSpec, String>> + Send + 'static,
+{
+    let (app, id) = (app.clone(), id.to_owned());
+    tokio::spawn(async move {
+        native::prepare_terminal_workspace(&app, &id).await?;
+        let _directory = app.directory_write.lock().await;
+        let _write = app.session_routes_write.lock().await;
+        native::restart_terminal(&app, &id, build).await
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Run before taking the chat state mutex or admitting a turn.
+pub(crate) async fn restore_session_workspace(app: &Arc<App>, id: &str) -> Result<Value, String> {
+    let (app, id) = (app.clone(), id.to_owned());
+    tokio::spawn(async move { native::restore_session_workspace(&app, &id).await })
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Commit the workspace prepared by the worktree owner under its restore lease.
+/// The caller holds directory_write from checkout validation through this commit.
+pub(crate) async fn commit_workspace_recovery(
+    app: &App,
+    id: &str,
+    expected: &Value,
+    restored: &Value,
+) -> Result<Value, String> {
+    native::commit_workspace_recovery(app, id, expected, restored).await
+}
+
+pub(crate) async fn release_agy_account(app: &App, id: &str) -> Result<(), String> {
+    release_agy_account_references(app, id).await.map(|_| ())
+}
+
+/// The legacy release route also reports how many session records changed.
+pub(crate) async fn release_agy_account_references(app: &App, id: &str) -> Result<usize, String> {
+    let _write = app.session_routes_write.lock().await;
+    crate::ws_chat_native::lifecycle::release_agy_account_references(app, id).await
 }
 
 /// This cluster's own share of Express's automatic `OPTIONS` `Allow` for the
@@ -233,15 +388,38 @@ pub async fn handle(
     body: &Value,
     host: u16,
 ) -> Response<Body> {
-    let _serialized = if route.is_write() {
+    // Directory cascade already holds directory_write when it enters the
+    // session writer. Take the locks in that order for standalone mutations.
+    let _directory = if !app.node_enabled
+        && matches!(
+            route,
+            Route::DirectorySessionCreatePost
+                | Route::VendorLoginPost
+                | Route::ForkPost
+                | Route::RelocatePost
+                | Route::SessionDelete
+        )
+    {
+        Some(app.directory_write.lock().await)
+    } else {
+        None
+    };
+    // The native terminal replacement keeps both locks in its own task.
+    let _serialized = if route.is_write() && (app.node_enabled || route != Route::RestartPost) {
         Some(app.session_routes_write.lock().await)
     } else {
         None
     };
-    answer(ctx, route, body, host).await
+    answer(app, ctx, route, body, host).await
 }
 
-async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Response<Body> {
+async fn answer(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    route: Route,
+    body: &Value,
+    host: u16,
+) -> Response<Body> {
     let parts = segments(&ctx.path).unwrap_or_default();
 
     if let Route::Options {
@@ -249,36 +427,21 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Resp
         guard_segment,
     } = route
     {
-        // The retired `app.use('/api/sessions/:id', guard)` layer answered
-        // OPTIONS too: it 404s internal execution slots before the automatic
-        // Allow row is produced.
         if let Some(index) = guard_segment {
-            let found = match guard_facts(host, part(&parts, index), ctx.method.as_str()).await {
-                Ok(found) => found,
-                Err(_) => return unavailable(ctx),
-            };
-            if found.internal {
-                return super::session_admin::guarded_404(ctx, false);
+            if let Err(response) = guard_public_path(app, ctx, host, part(&parts, index), false).await
+            {
+                return response;
             }
         }
         return super::options(ctx, allow);
     }
 
-    // The same fail-closed guard in front of every business handler.
-    if let Some(index) = guard_index(&parts) {
-        let found = match guard_facts(host, part(&parts, index), ctx.method.as_str()).await {
-            Ok(found) => found,
-            Err(_) => return unavailable(ctx),
-        };
-        if found.internal {
-            return super::session_admin::guarded_404(ctx, false);
+    let id = if let Some(index) = guard_index(&parts) {
+        match guard_public_path(app, ctx, host, part(&parts, index), false).await {
+            Ok(id) => Some(id),
+            Err(response) => return response,
         }
-    }
-
-    // Decode the path parameters the retired handler read (`req.params.id`,
-    // `req.params.presetId`). `import` carries no session id.
-    let id = if guard_index(&parts).is_some() || part(&parts, 0).eq_ignore_ascii_case("directories")
-    {
+    } else if part(&parts, 0).eq_ignore_ascii_case("directories") {
         match decoded(ctx, part(&parts, 1)) {
             Ok(value) => Some(value),
             Err(response) => return response,
@@ -295,6 +458,13 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Resp
         None
     };
 
+    let query = query_json(ctx);
+    if !app.node_enabled {
+        if let Some(response) = native::handle(app, route, ctx, id.as_deref().unwrap_or(""), body, &query).await {
+            return response;
+        }
+    }
+
     let Some(op) = route.op() else {
         return express::error(ctx, 500, "native route has no host op");
     };
@@ -310,7 +480,7 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Resp
     if let Some(preset_id) = preset_id {
         payload.insert("presetId".into(), Value::String(preset_id));
     }
-    payload.insert("query".into(), query_json(ctx));
+    payload.insert("query".into(), query);
     payload.insert("body".into(), request_value(body));
 
     match call(ctx, host, Value::Object(payload)).await {

@@ -1,43 +1,9 @@
 #!/usr/bin/env node
 'use strict';
 
-// Build a self-contained MultiCC bundle: the server, its production
-// node_modules, and a pinned official Node runtime — nothing to install on the
-// target machine, no compiler, no Homebrew.
-//
-// Why this exists: the Electron desktop build needs macOS 13+ (Electron 44 =
-// Chromium 152), and Homebrew no longer supports macOS 12 or builds Intel
-// bottles, so an older Mac (e.g. Mac Pro 2013, macOS 12.7) cannot install
-// either one. The Node project still builds darwin-x64 with
-// `-mmacosx-version-min=11.0`, so a bundle pinned to Node 22 runs there
-// untouched — provided nothing in it has to be compiled. Storage no longer
-// does: src/native/sqlite-ports.js loads the bundled Rust SQLite module.
-//
-//   node scripts/standalone-bundle.js --platform darwin --arch x64
-//
-// Result:
-//   <out>/multicc-standalone-<version>-<platform>-<arch>/     bundle directory
-//   <out>/multicc-standalone-<version>-<platform>-<arch>.tar.gz(+ .sha256)
-//   <out>/multicc-standalone-<version>-<platform>-<arch>.zip   (win32: nobody
-//     un-tars a tarball on Windows, and Explorer opens a zip natively)
-//
-// Layout (macOS; Linux/Windows use the same Resources/ tree without the .app):
-//   MultiCC.app/Contents/Resources/app-server/   server.js + src/ + public/ + node_modules
-//   MultiCC.app/Contents/Resources/runtime/      the pinned Node runtime
-//   MultiCC.app/Contents/Resources/launcher/     standalone-launcher.js + lib/ (desktop/lib)
-//
-// The desktop app is a shell around that same Resources tree, not a second
-// build of the server: scripts/desktop-stage-standalone.js stages it with
-// stageResources() below and Electron spawns the bundled runtime inside it, so
-// `multicc-standalone-*.tar.gz` and `MultiCC.dmg` run identical code on the
-// identical pinned Node.
-//
-// The runtime's internal layout is the official one, not ours: the unix
-// tarballs put the binary at runtime/bin/node, while the Windows zip keeps
-// node.exe at the root of runtime/ with no bin/ level. Everything that needs
-// that path goes through runtimeNodePath() so the two cannot drift apart — the
-// first Windows build died on exactly this.
-
+// Assemble the standalone archive from target binaries staged by
+// build-rust-kernels.js --distribution. Linux and macOS use tar.gz, Windows
+// uses zip. The desktop shell shares the app-server Resources tree.
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
@@ -47,6 +13,7 @@ const { spawnSync } = require('child_process');
 const { stageServer } = require('./desktop-bundle-server');
 const { nativeBinaryArch, nativeBinaryPlatform, verifyNativeArch } = require('./native-arch');
 const { createZipArchive } = require('./zip-archive');
+const { nativeResources, verifyNativeResources } = require('./standalone-native-resources');
 
 // Pinned on purpose. Node 24/26 official macOS binaries are built with
 // -mmacosx-version-min=13.5, so following "latest" would silently drop every
@@ -300,7 +267,7 @@ function macosInfoPlist({ version, resourcesName }) {
   <key>LSMinimumSystemVersion</key>
   <string>${MACOS_FLOOR}</string>
   <key>NSHumanReadableCopyright</key>
-  <string>MultiCC — MIT licensed; bundled Node runtime is MIT licensed</string>
+  <string>MultiCC — MIT licensed</string>
   <key>NSDesktopFolderUsageDescription</key>
   <string>MultiCC 需要访问「桌面」才能把工作目录设在这里。</string>
   <key>NSDocumentsFolderUsageDescription</key>
@@ -318,14 +285,22 @@ function macosInfoPlist({ version, resourcesName }) {
 `;
 }
 
+// Keep wrapper path resolution inside POSIX sh so restricted PATH launchers
+// do not need a second executable just to locate Resources.
+const LOCATE_WRAPPER = `case "$0" in
+  */*) HERE=\${0%/*} ;;
+  *) HERE=. ;;
+esac
+HERE="$(CDPATH= cd -- "$HERE" && pwd -P)"`;
+
 function macosLauncherScript() {
   return `#!/bin/sh
 # MultiCC standalone entry point. LaunchServices runs this file directly (no
-# Terminal window appears); it hands over to the bundled Node runtime.
+# Terminal window appears); it hands over to the packaged Rust launcher.
 set -e
-HERE="$(cd "$(dirname "$0")" && pwd)"
-RESOURCES="$(cd "$HERE/../Resources" && pwd)"
-exec "$RESOURCES/runtime/bin/node" "$RESOURCES/launcher/standalone-launcher.js" --start "$@"
+${LOCATE_WRAPPER}
+RESOURCES="$(CDPATH= cd -- "$HERE/../Resources" && pwd -P)"
+exec "$RESOURCES/multicc-standalone" __app "$@"
 `;
 }
 
@@ -336,7 +311,7 @@ function macosCommandScript({ subcommand }) {
   return `#!/bin/sh
 # Double-click wrapper: multicc ${subcommand}. Keep this file next to MultiCC.app.
 set -e
-HERE="$(cd "$(dirname "$0")" && pwd)"
+${LOCATE_WRAPPER}
 exec "$HERE/multicc" ${subcommand} "$@"
 `;
 }
@@ -345,7 +320,7 @@ function posixScript({ subcommand }) {
   return `#!/bin/sh
 # MultiCC standalone: multicc ${subcommand}. Keep this file next to Resources/.
 set -e
-HERE="$(cd "$(dirname "$0")" && pwd)"
+${LOCATE_WRAPPER}
 exec "$HERE/multicc" ${subcommand} "$@"
 `;
 }
@@ -372,55 +347,28 @@ call "%HERE%multicc.cmd" ${subcommand} %*
 // The user-facing command of the bundle. On macOS it has to reach through
 // MultiCC.app/Contents/Resources; elsewhere Resources/ is a sibling.
 function multiccWrapper({ platform }) {
-  if (platform === 'darwin') {
-    return `#!/bin/sh
-# MultiCC standalone — the command you type. See "multicc help".
-set -e
-HERE="$(cd "$(dirname "$0")" && pwd)"
-RESOURCES="$HERE/MultiCC.app/Contents/Resources"
-if [ ! -x "$RESOURCES/runtime/bin/node" ]; then
-  echo "找不到内置运行时：$RESOURCES/runtime/bin/node" >&2
-  echo "请确认 MultiCC.app 与本文件在同一目录，且已完整解压（不要只拷部分文件）。" >&2
-  exit 1
-fi
-exec "$RESOURCES/runtime/bin/node" "$RESOURCES/launcher/standalone-cli.js" "$@"
-`;
-  }
+  const rel = platform === 'darwin' ? 'MultiCC.app/Contents/Resources' : 'Resources';
   return `#!/bin/sh
-# MultiCC standalone — the command you type. See "multicc help".
 set -e
-HERE="$(cd "$(dirname "$0")" && pwd)"
-RESOURCES="$HERE/Resources"
-if [ ! -x "$RESOURCES/runtime/bin/node" ]; then
-  echo "bundled runtime not found at $RESOURCES/runtime/bin/node" >&2
-  echo "keep multicc next to Resources/ and unpack the archive fully." >&2
-  exit 1
-fi
-exec "$RESOURCES/runtime/bin/node" "$RESOURCES/launcher/standalone-cli.js" "$@"
+${LOCATE_WRAPPER}
+exec "$HERE/${rel}/multicc-standalone" "$@"
 `;
 }
 
 function multiccWrapperWindows() {
-  // The guard stays on one physical line and the file keeps to no labels: this
-  // is the one script every Windows invocation runs through, so it only uses
-  // the constructs cmd.exe is least likely to trip over. ASCII only — cmd
-  // reads a .cmd in the OEM codepage, not UTF-8.
   return `@echo off
-rem MultiCC standalone - the command you type. See "multicc help".
 setlocal
-set "HERE=%~dp0"
-set "RESOURCES=%HERE%Resources"
-if not exist "%RESOURCES%\\runtime\\node.exe" (echo bundled runtime not found at "%RESOURCES%\\runtime\\node.exe" 1>&2 & echo keep multicc.cmd next to Resources\\ and unpack the archive fully. 1>&2 & exit /b 1)
-"%RESOURCES%\\runtime\\node.exe" "%RESOURCES%\\launcher\\standalone-cli.js" %*
+"%~dp0Resources\\multicc-standalone.exe" %*
+exit /b %errorlevel%
 `;
 }
 
-function bundleReadme({ version, platform, nodeVersion, macosFloor }) {
+function bundleReadme({ version, platform, macosFloor }) {
   const mac = platform === 'darwin';
   const cmd = mac ? './multicc' : platform === 'win32' ? 'multicc.cmd' : './multicc';
   const lines = [
     `MultiCC 单文件版（standalone）${version}`,
-    `${platform} / 内置 Node ${nodeVersion} —— 不需要你机器上装 Node、Homebrew、Xcode 或 Git。`,
+    `${platform} / 内置 Rust 后端。运行 MultiCC 的工作区功能需要 Git。`,
     '',
     '## 最快的用法',
     '',
@@ -437,13 +385,13 @@ function bundleReadme({ version, platform, nodeVersion, macosFloor }) {
     '',
     '```',
     `${cmd} start             启动（后台运行 + 自动开浏览器）`,
-    `${cmd} start -f          前台启动（日志直接打在终端，Ctrl-C 停止）`,
+    `${cmd} start -f          前台启动（Ctrl-C 停止）`,
     `${cmd} stop              优雅停止`,
     `${cmd} restart           重启`,
     `${cmd} status            看运行状态和访问地址`,
     `${cmd} url               只打印访问地址`,
     `${cmd} open              打开界面`,
-    `${cmd} log -f            跟踪日志`,
+    `${cmd} log --follow      跟踪日志`,
     `${cmd} config list       看配置`,
     `${cmd} config set PORT 8123     改端口（下次 start 生效）`,
     `${cmd} update            升级到最新版（自动下载、校验、替换，数据不动）`,
@@ -458,7 +406,7 @@ function bundleReadme({ version, platform, nodeVersion, macosFloor }) {
     mac
       ? '- 会话、provider、聊天记录、记忆：`~/Library/Application Support/MultiCCStandalone/`'
       : '- 会话、provider、聊天记录、记忆：用户配置目录下的 `MultiCCStandalone/`',
-    '- 日志：上面这个目录里的 `logs/`（`server-*.log`、`standalone.log`）',
+    '- 日志：上面这个目录里的 `logs/`（`server.log`、`standalone.log`）',
     `- 升级时只替换程序本体（${mac ? '`MultiCC.app`' : '`Resources/`'}），数据目录不要动；\n`
     + `  \`${cmd} update\` 会自动做到这一点。`,
     '',
@@ -466,8 +414,7 @@ function bundleReadme({ version, platform, nodeVersion, macosFloor }) {
     mac
       ? `- macOS ${macosFloor} 及以上（Intel 与 Apple Silicon 均可）。`
       : '- 64 位 Linux / Windows 10 及以上。',
-    `- 内置 Node 运行时 ${nodeVersion}；不要把它换成 Node 24+：Node 24+ 要求 macOS 13.5 起。`,
-    '- 数据库由随包提供的 Rust SQLite 模块读写；用户无需安装 Rust、Cargo 或 SQLite。',
+    '- 数据库由随包提供的 Rust 服务读写；用户无需安装 Rust、Cargo 或 SQLite。',
     '',
     '## 已知限制',
     '- 本地语音识别（sherpa-onnx）需要 macOS 15 及以上；更老系统上会自动回退到云端 ASR。',
@@ -485,8 +432,8 @@ function writeFileMode(file, content, mode) {
   if (mode) fs.chmodSync(file, mode);
 }
 
-function writePlatformShell({ bundleDir, resourcesDir, version, platform, nodeVersion, logger = console }) {
-  const macosFloor = macosFloorForNode(nodeVersion);
+function writePlatformShell({ bundleDir, resourcesDir, version, platform, logger = console }) {
+  const macosFloor = MACOS_FLOOR;
   // The `multicc` command sits at the bundle root on every platform: it is the
   // documented surface (installer scripts, README, desktop shell all point here),
   // so its location must not depend on the OS.
@@ -528,7 +475,7 @@ function writePlatformShell({ bundleDir, resourcesDir, version, platform, nodeVe
       windowsScript(windowsCommandScript({ subcommand: 'status' })));
   }
   writeFileMode(path.join(bundleDir, platform === 'darwin' ? BUNDLE_README : 'README.txt'),
-    bundleReadme({ version, platform, nodeVersion, macosFloor }));
+    bundleReadme({ version, platform, macosFloor }));
   logger.log(`[standalone-bundle] ${platform} wrappers written`);
 }
 
@@ -739,7 +686,7 @@ function bundledPlugins(resourcesDir) {
     .sort();
 }
 
-function writeManifest({ resourcesDir, version, platform, arch, nodeVersion, nodeRuntime, install }) {
+function writeManifest({ resourcesDir, version, platform, arch, nodeVersion, nodeRuntime, install, backend }) {
   const manifest = {
     name: 'multicc-standalone',
     version,
@@ -747,9 +694,10 @@ function writeManifest({ resourcesDir, version, platform, arch, nodeVersion, nod
     arch,
     nodeVersion,
     nodeRuntime,
+    backend,
     productionDependencies: install,
     builtAt: new Date().toISOString(),
-    macosMinimum: platform === 'darwin' ? macosFloorForNode(nodeVersion) : null,
+    macosMinimum: platform === 'darwin' ? (backend === 'rust' ? MACOS_FLOOR : macosFloorForNode(nodeVersion)) : null,
     builtinPlugins: bundledPlugins(resourcesDir),
   };
   fs.writeFileSync(path.join(resourcesDir, 'bundle-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
@@ -791,52 +739,29 @@ async function buildStandaloneBundle(args, { logger = console } = {}) {
   const resourcesDir = args.platform === 'darwin'
     ? path.join(bundleDir, 'MultiCC.app', 'Contents', 'Resources')
     : path.join(bundleDir, 'Resources');
-  assertNodeVersionSupported(args.nodeVersion);
-  if (args.platform === 'darwin' && Number(String(args.nodeVersion).split('.')[0]) >= 24) {
-    logger.error(`[standalone-bundle] WARNING: Node ${args.nodeVersion} requires macOS 13.5+ — `
-      + 'this bundle will no longer start on macOS 11/12.');
-  }
-
-  logger.log(`[standalone-bundle] building ${name} (node ${args.nodeVersion}) -> ${bundleDir}`);
+  logger.log(`[standalone-bundle] building ${name} -> ${bundleDir}`);
   fs.rmSync(bundleDir, { recursive: true, force: true });
-  fs.mkdirSync(resourcesDir, { recursive: true });
-
-  const { staged, runtime } = await stageResources({
-    repoRoot,
-    resourcesDir,
-    platform: args.platform,
-    arch: args.arch,
-    nodeVersion: args.nodeVersion,
-    agent: args.agent !== false,
-    install: args.install,
-    runtime: args.runtime,
-    verify: args.verify,
-    cacheDir: args.cacheDir,
-    runtimeTarball: args.runtimeTarball,
-    logger,
+  const staged = nativeResources({
+    repoRoot, resourcesDir, platform: args.platform, arch: args.arch, logger,
   });
-
-  writePlatformShell({
-    bundleDir, resourcesDir, version, platform: args.platform, nodeVersion: args.nodeVersion, logger,
-  });
-  sanityGate({
-    bundleDir,
-    resourcesDir,
-    platform: args.platform,
-    arch: args.arch,
-    install: args.install,
-    runtime: args.runtime,
-    appServerDir: staged.out,
-    logger,
-  });
+  if (args.platform === 'darwin' && args.agent !== false) {
+    prebuildMacosAgent({ serverDir: staged.out, logger });
+  }
+  writePlatformShell({ bundleDir, resourcesDir, version, platform: args.platform, logger });
+  if (args.platform === 'darwin' && process.platform === 'darwin') {
+    const plist = path.join(bundleDir, 'MultiCC.app', 'Contents', 'Info.plist');
+    const lint = spawnSync('plutil', ['-lint', plist], { encoding: 'utf8' });
+    if (lint.error || lint.status !== 0) {
+      throw new Error(`standalone Info.plist failed validation: ${lint.error?.message || lint.stdout || lint.stderr}`);
+    }
+  }
   const manifest = writeManifest({
-    resourcesDir,
-    version,
-    platform: args.platform,
-    arch: args.arch,
-    nodeVersion: args.nodeVersion,
-    nodeRuntime: args.runtime ? (runtime && runtime.verified ? 'bundled-verified' : 'bundled') : 'none',
-    install: args.install,
+    resourcesDir, version, platform: args.platform, arch: args.arch,
+    backend: 'rust', nodeRuntime: 'none', install: false,
+  });
+  verifyNativeResources({
+    resourcesDir, platform: args.platform, arch: args.arch,
+    execute: args.verify !== false && process.platform === args.platform && process.arch === args.arch,
   });
 
   let archive = null;
@@ -849,8 +774,8 @@ async function buildStandaloneBundle(args, { logger = console } = {}) {
 
 function usage() {
   console.log(`usage: standalone-bundle.js [--platform darwin|linux|win32] [--arch x64|arm64]
-                            [--node-version ${DEFAULT_NODE_VERSION}] [--out <dir>] [--runtime-tarball <path>]
-                            [--no-install] [--no-runtime] [--no-verify] [--no-archive] [--no-agent] [--repo-root <dir>]`);
+                            [--out <dir>] [--no-verify] [--no-archive] [--no-agent] [--repo-root <dir>]
+Build target executables first with build-rust-kernels.js --distribution.`);
 }
 
 async function main(argv = process.argv.slice(2)) {

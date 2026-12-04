@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BODY_LIMIT: usize = 48 * 1024 * 1024;
+pub(super) const BODY_LIMIT: usize = 48 * 1024 * 1024;
 /// One request deadline; the pooled client itself carries none so event
 /// streams and short calls can share it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
@@ -278,7 +278,7 @@ pub async fn request(
         )
     })?;
     let status = response.status().as_u16();
-    if response.status().is_redirection() {
+    if response.status().is_redirection() && response.status() != reqwest::StatusCode::NOT_MODIFIED {
         return Err(fail(
             502,
             "machine_redirect_rejected",

@@ -1,5 +1,4 @@
-//! The docs / memory / memo / directory-event route cluster retired from four
-//! Node modules:
+//! Document registry, memory browser and workspace notes HTTP surface.
 //!
 //! * `src/docs-registry.js` — `GET|POST /api/docs-registry`,
 //!   `PATCH|DELETE /api/docs-registry/:id`,
@@ -11,23 +10,9 @@
 //!   `POST /api/directories/:id/memo/send`
 //! * `src/notes-store.js` — `GET|HEAD /api/directories/:id/events`
 //!
-//! The decision trees (sanitizing, validation, the memory-store `rel` verdict
-//! and traversal containment, the view/DTO assembly and the memo request
-//! validation) live in `multicc_core::docs_memory_routes`. Node keeps the
-//! process-local world behind one host port, `POST /api/__host/docs-memory`
-//! (`src/routes/docs-memory-host.js`): the registry table and its file, the
-//! artifact dependency graph, task/directory lookups, service supervision
-//! (spawn/kill/probe/log), the memory-store filesystem with its realpath
-//! ancestors and scans, the memo filesystem and `runTurn`, and the directory
-//! event ring + JSONL.
-//!
-//! The three `/api/directories/:id/*` shapes do not overlap the session-admin
-//! (`/sessions`, `/workspace`) or voice-gateway claims, so this cluster is
-//! claimed after them and never shadows a migrated route.
-//!
-//! Every write handler awaits host round trips that mutate the registry table,
-//! the memory store, a memo file or a chat turn; [`App::docs_memory_write`]
-//! serializes them the way the single Node event-loop thread did.
+//! Standalone requests use the native registry and filesystem. The retained
+//! host protocol accepts requests in legacy Node-managed deployments, where
+//! the child still has live callers and owns its stores.
 
 #![allow(clippy::result_large_err)]
 
@@ -333,7 +318,66 @@ fn first_item(value: &Value, name: &str, index: usize) -> Value {
 }
 
 /// `entry.artifactId || artifactIdFromUrl(entry.url)`.
+mod memory;
+pub(crate) mod notes;
 mod registry;
+
+type Reply = Result<(u16, Value), ReplyError>;
+
+#[derive(Debug)]
+struct ReplyError {
+    status: u16,
+    value: Value,
+    code: Option<&'static str>,
+}
+
+impl ReplyError {
+    fn new(status: u16, error: impl Into<String>) -> Self {
+        Self {
+            status,
+            value: json!({"error":error.into()}),
+            code: None,
+        }
+    }
+
+    fn storage(error: impl std::fmt::Display) -> Self {
+        Self::new(500, error.to_string())
+    }
+
+    fn memo(status: u16, code: &'static str, message: &'static str) -> Self {
+        let mut error = Self::new(status, message);
+        error.code = Some(code);
+        error
+    }
+
+    fn response(self, ctx: &RequestCtx) -> Response<Body> {
+        let value = match self.code {
+            Some(code) => error_dto(
+                code,
+                self.value["error"].as_str().unwrap_or("internal_error"),
+                &[],
+                &ctx.ids,
+            ),
+            None => self.value,
+        };
+        express::json(ctx, self.status, &value, &[])
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn reply(ctx: &RequestCtx, result: Reply) -> Response<Body> {
+    match result {
+        Ok((status, value)) => express::json(ctx, status, &value, &[]),
+        Err(error) => error.response(ctx),
+    }
+}
+
+pub(crate) async fn run_service_probes(app: Arc<App>) {
+    registry::run(app).await;
+}
 
 fn artifact_of(entry: &Value) -> Value {
     if let Some(stored) = entry.get("artifactId") {
@@ -456,7 +500,7 @@ fn ok(ctx: &RequestCtx, value: Value) -> Response<Body> {
 }
 
 fn current_iso() -> String {
-    iso_time(super::now_ms())
+    iso_time(now_ms())
 }
 
 /// The `docs-clean-url` host answer for an absolute URL (WHATWG `new URL`).
@@ -494,6 +538,9 @@ pub async fn handle(
     body: &Value,
     host: u16,
 ) -> Response<Body> {
+    if !app.node_enabled {
+        return standalone(app, route, ctx, body).await;
+    }
     let write = matches!(
         route,
         Route::DocsRegisterPost
@@ -511,16 +558,128 @@ pub async fn handle(
     } else {
         None
     };
-    if !app.node_enabled && route == Route::DocsListGet {
-        let root = app.data_root.clone();
-        let artifacts = super::artifacts::served_roots(app);
-        let result = tokio::task::spawn_blocking(move || registry::views(&root, &artifacts)).await;
-        return match result {
-            Ok(Ok(views)) => list_response(ctx, registry::probe_services(views).await),
-            _ => unavailable(ctx),
-        };
-    }
     answer(ctx, route, body, host).await
+}
+
+async fn standalone(
+    app: &Arc<App>,
+    route: Route,
+    ctx: &RequestCtx,
+    body: &Value,
+) -> Response<Body> {
+    if let Route::Options { allow } = route {
+        return super::options(ctx, allow);
+    }
+    let parts = segments(&ctx.path).unwrap_or_default();
+    let id = match param(ctx, part(&parts, 1)) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let is_registry = parts
+        .first()
+        .is_some_and(|part| part.eq_ignore_ascii_case("docs-registry"));
+    if route == Route::DocsListGet {
+        // Keep the on-demand result fresh even when the periodic probe has not
+        // seen a newly registered or externally stopped service yet.
+        if let Err(error) = registry::refresh(app).await {
+            return ReplyError::storage(error).response(ctx);
+        }
+    }
+    let rel = query_rel(ctx);
+    let dir = q_json(ctx, "dirId").filter(truthy).as_ref().map(js_string);
+    let body = request_value(body);
+    let worker = app.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        // The worker owns the guard through commit, including if the HTTP
+        // connection is dropped while a start or a file write is in flight.
+        let _guard = if matches!(
+            route,
+            Route::MemGraphGet | Route::MemTreeGet | Route::DocsListGet
+        ) {
+            None
+        } else {
+            Some(worker.docs_memory_write.blocking_lock())
+        };
+        if is_registry {
+            let roots = super::artifacts::served_roots(&worker);
+            registry::request(&worker, &roots, route, &id, &body)
+        } else {
+            match route {
+                Route::MemoGet | Route::MemoPut | Route::MemoSendPost | Route::NotesEventsGet => {
+                    notes::directory(&worker, route, &id, &body)
+                }
+                _ => memory::browser(&worker, route, &rel, dir.as_deref(), &body),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|error| Err(ReplyError::storage(error)));
+    match (route, result) {
+        (Route::DocsListGet, Ok((_, Value::Array(views)))) => list_response(ctx, views),
+        (Route::DocsStartPost, Ok((status, value))) => {
+            let worker = app.clone();
+            tokio::spawn(async move {
+                if let Err(error) = registry::refresh(&worker).await {
+                    eprintln!("[multicc/docs-registry] probe: {error}");
+                }
+            });
+            express::json(ctx, status, &value, &[])
+        }
+        (Route::DocsLogGet, Ok((_, Value::String(text)))) => express::send(
+            ctx,
+            200,
+            "text/plain; charset=utf-8",
+            text.into_bytes(),
+            &[],
+        ),
+        (Route::MemoSendPost, Ok((_, prepared))) => {
+            let id = prepared["sessionId"].as_str().unwrap_or_default();
+            let text = prepared["text"].as_str().unwrap_or_default();
+            match notes::send_memo(app, id, text).await {
+                Ok(()) => ok(ctx, json!({"ok":true, "sentTo":id})),
+                Err(error) => {
+                    eprintln!("[multicc/memo] native turn admission: {error}");
+                    ReplyError::memo(500, "internal_error", "internal_error").response(ctx)
+                }
+            }
+        }
+        (_, result) => reply(ctx, result),
+    }
+}
+
+pub(crate) fn owns_session(route: multicc_core::session_routes::Route) -> bool {
+    use multicc_core::session_routes::Route::*;
+    matches!(
+        route,
+        MemoryGet | MemoryPut | MemoryDelete | MemoryActionPost
+    )
+}
+
+pub(crate) async fn handle_session(
+    app: &Arc<App>,
+    route: multicc_core::session_routes::Route,
+    ctx: &RequestCtx,
+    id: &str,
+    body: &Value,
+) -> Response<Body> {
+    let app = app.clone();
+    let id = id.to_owned();
+    let body = request_value(body);
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = app.docs_memory_write.blocking_lock();
+        let session = app
+            .session_records()
+            .and_then(|records| records.session(&multicc_core::js::JsString::from(id.as_str())))
+            .map_err(ReplyError::storage)?
+            .as_ref()
+            .map(multicc_core::js::to_serde)
+            .filter(|row| row["taskExecutionSlot"] != true)
+            .ok_or_else(|| ReplyError::new(404, "session not found"))?;
+        memory::session(&app, route, &session, &body)
+    })
+    .await
+    .unwrap_or_else(|error| Err(ReplyError::storage(error)));
+    reply(ctx, result)
 }
 
 async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Response<Body> {

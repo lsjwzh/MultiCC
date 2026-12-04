@@ -4,13 +4,15 @@ use multicc_core::{
     auth_control as wire,
     auth_runtime::{AuthRuntime, Request, Response, Snapshot},
     auth_security,
+    vault_store::FileVault,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     io,
+    path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -24,6 +26,11 @@ struct Client {
     generation: u64,
     stream: AsyncMutex<Option<TcpStream>>,
     capacity: Semaphore,
+}
+
+struct LocalOwner {
+    runtime: Option<Arc<Mutex<AuthRuntime>>>,
+    vault: Option<Arc<FileVault>>,
 }
 impl Client {
     async fn request<Q: Serialize, R: DeserializeOwned>(
@@ -67,7 +74,7 @@ pub struct Bridge {
     /// (access token, shutdown flag, revision and WS tickets). It is never
     /// installed while a Node child exists: two owners could mint tickets
     /// from different revisions or disagree about the shutdown flag.
-    local: Mutex<Option<AuthRuntime>>,
+    local: OnceLock<LocalOwner>,
 }
 impl Bridge {
     /// Takes ownership of the authentication runtime for `--no-node`.
@@ -80,15 +87,57 @@ impl Bridge {
             return Err("ACCESS_TOKEN is empty");
         }
         AuthRuntime::validate_secret(&secret)?;
-        *self.local.lock().unwrap_or_else(|e| e.into_inner()) = Some(AuthRuntime::new(secret));
-        Ok(())
+        self.local
+            .set(LocalOwner {
+                runtime: Some(Arc::new(Mutex::new(AuthRuntime::new(secret)))),
+                vault: None,
+            })
+            .map_err(|_| "local authentication runtime is already installed")
+    }
+
+    /// Initialize the standalone owners before accepting requests.
+    /// The vault is also available to the separate turn capability owner when
+    /// public HTTP authentication has no usable access token.
+    pub fn initialize_native(
+        &self,
+        data_root: &Path,
+        secret: Option<String>,
+    ) -> Result<bool, &'static str> {
+        let secret = secret.filter(|value| !value.is_empty());
+        let valid = secret
+            .as_deref()
+            .map_or(Ok(()), AuthRuntime::validate_secret);
+        let runtime = secret
+            .filter(|_| valid.is_ok())
+            .map(|secret| Arc::new(Mutex::new(AuthRuntime::new(secret))));
+        let has_authentication = runtime.is_some();
+        self.local
+            .set(LocalOwner {
+                runtime,
+                vault: Some(Arc::new(FileVault::new(data_root))),
+            })
+            .map_err(|_| "local authentication and vault owners are already installed")?;
+        valid.map(|()| has_authentication)
+    }
+
+    pub fn local_runtime(&self) -> Option<Arc<Mutex<AuthRuntime>>> {
+        self.local.get()?.runtime.clone()
+    }
+
+    pub fn with_local_runtime<T>(&self, call: impl FnOnce(&mut AuthRuntime) -> T) -> Option<T> {
+        let runtime = self.local_runtime()?;
+        let mut runtime = runtime.lock().ok()?;
+        Some(call(&mut runtime))
+    }
+
+    pub fn local_vault(&self) -> Option<Arc<FileVault>> {
+        self.local.get()?.vault.clone()
     }
     /// Whether this process holds the authentication runtime itself.
     pub fn has_local(&self) -> bool {
         self.local
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+            .get()
+            .is_some_and(|owner| owner.runtime.is_some())
     }
     /// Constant-time verification of the active Node child's loopback capability.
     pub fn verify_capability(&self, candidate: &str) -> bool {
@@ -114,25 +163,24 @@ impl Bridge {
     /// need a snapshot answer 503 `SERVER_SHUTTING_DOWN` before the process
     /// exits. Returns false in `--node` mode, where Node owns the flag.
     pub fn begin_shutdown(&self) -> bool {
-        match self
-            .local
+        let Some(state) = self.local_runtime() else {
+            return false;
+        };
+        state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-        {
-            Some(state) => {
-                state.shutting_down = true;
-                true
-            }
-            None => false,
-        }
+            .shutting_down = true;
+        true
     }
     pub async fn request(&self, request: Request) -> io::Result<Response> {
-        {
-            let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(state) = local.as_mut() {
-                return Ok(state.respond(request));
-            }
+        if let Some(state) = self.local_runtime() {
+            return Ok(state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .respond(request));
+        }
+        if self.local.get().is_some() {
+            return Err(io::ErrorKind::NotConnected.into());
         }
         self.exchange(&request, false).await
     }
@@ -186,6 +234,9 @@ impl Bridge {
         }
     }
     pub fn open(self: &Arc<Self>) -> io::Result<Registration> {
+        if self.local.get().is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *self.client.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;

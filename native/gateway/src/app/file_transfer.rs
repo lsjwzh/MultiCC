@@ -8,14 +8,9 @@
 //! with multer 2.2 / busboy 1.6 limits, the media-type policy, the
 //! temp-directory quota, upload file naming, and the exact error table.
 //!
-//! Two facts stay on the Node side:
-//!
-//! * `/api/files` reads the in-process session table (`sessions` /
-//!   `persistedSessions`) when only `?session=` is given, and orders entries
-//!   with ICU `localeCompare` — a collation Rust cannot reproduce byte for
-//!   byte. `src/routes/file-transfer-host.js` resolves the directory and
-//!   returns its already-ordered entries; this module still owns the response
-//!   shape, `parent`, status codes and the 400 error mapping.
+//! * A standalone gateway resolves file listings from its native session owner,
+//!   then reads the filesystem on a blocking worker. Compatibility instances
+//!   continue to use their live host's session tables and directory reader.
 //! * `POST /api/upload` needs no host round trip. The admission gate's slot is
 //!   held for the parse and the write and released when the response is built,
 //!   where Node released it on `res` `finish`/`close`; a concurrent burst sees
@@ -28,6 +23,7 @@
 
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
@@ -133,7 +129,7 @@ fn internal(ctx: &RequestCtx, detail: &str) -> Response<Body> {
     express::error(ctx, 500, detail)
 }
 
-pub async fn files(ctx: &RequestCtx, host: u16) -> Response<Body> {
+pub async fn files(app: &super::App, ctx: &RequestCtx, host: u16) -> Response<Body> {
     let path = match query_text(ctx, "path") {
         Ok(path) => path,
         Err(message) => return internal(ctx, &message),
@@ -142,6 +138,9 @@ pub async fn files(ctx: &RequestCtx, host: u16) -> Response<Body> {
         Ok(session) => session,
         Err(message) => return internal(ctx, &message),
     };
+    if !app.node_enabled {
+        return native_files(app, ctx, path, session).await;
+    }
     let answer = match host_port::call(
         host,
         HOST_PATH,
@@ -190,6 +189,83 @@ fn parent_of(dir: &str) -> Option<String> {
 #[cfg(not(windows))]
 fn parent_of(dir: &str) -> Option<String> {
     parent_of_with(dir, false)
+}
+
+async fn native_files(
+    app: &super::App,
+    ctx: &RequestCtx,
+    path: String,
+    session: String,
+) -> Response<Body> {
+    use multicc_core::js::{JsString, JsValue};
+
+    let mut selected = path;
+    if selected.is_empty() && !session.is_empty() {
+        selected = match app.native_chat.active_cwd(&session).await {
+            Some(cwd) => cwd.to_string_lossy().into_owned(),
+            None => {
+                let key = JsString::from(session.as_str());
+                match super::directory_list::read_records(app, move |tables| {
+                    let cwd = tables.sessions.get(&key).and_then(|row| row.get("cwd"));
+                    match cwd {
+                        Some(JsValue::String(s)) => Ok(s.to_string_lossy()),
+                        Some(value) if multicc_core::js::truthy(value) => {
+                            Err("invalid session cwd")
+                        }
+                        _ => Ok(String::new()),
+                    }
+                })
+                .await
+                {
+                    Ok(Ok(cwd)) => cwd,
+                    _ => return internal(ctx, "session state unavailable"),
+                }
+            }
+        };
+    }
+    let home = app.home_dir.to_string_lossy();
+    if selected.is_empty() || selected == "~" {
+        selected = home.into_owned();
+    } else if selected.starts_with("~/") || selected.starts_with("~\\") {
+        selected = format!("{home}/{}", &selected[2..]);
+    }
+    let dir = super::download::resolve(&app.node_cwd, &selected);
+    match tokio::task::spawn_blocking(move || list_files(&dir)).await {
+        Ok(Ok(listing)) => express::json(ctx, 200, &listing, &[]),
+        Ok(Err(message)) => express::json(ctx, 400, &json!({ "error": message }), &[]),
+        Err(_) => internal(ctx, "file listing worker failed"),
+    }
+}
+
+fn list_files(dir: &str) -> Result<Value, String> {
+    use multicc_core::node_fs_error;
+    let scan_error = |error: std::io::Error| {
+        let info = node_fs_error::classify(&error);
+        format!("{}: {}, scandir '{dir}'", info.code, info.description)
+    };
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(scan_error)? {
+        let entry = entry.map_err(scan_error)?;
+        let name = entry.file_name();
+        let full = std::path::Path::new(dir).join(name.to_string_lossy().as_ref());
+        let is_dir = entry.file_type().map_err(scan_error)?.is_dir();
+        let size = if is_dir {
+            None
+        } else {
+            std::fs::metadata(&full).ok().map(|stat| stat.len())
+        };
+        entries.push((is_dir, name, full, size));
+    }
+    let compare = multicc_core::js::string::locale_comparator();
+    entries.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| compare(&a.1.to_string_lossy(), &b.1.to_string_lossy()))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let files = entries.into_iter().map(|(is_dir, name, full, size)| {
+        json!({"name": name.to_string_lossy(), "isDir": is_dir, "path": full.to_string_lossy(), "size": size})
+    }).collect::<Vec<_>>();
+    Ok(json!({"path":dir, "parent":parent_of(dir), "files":files}))
 }
 
 /// `path.parse(dir).root` for the platform whose separator rules are selected.
@@ -366,13 +442,13 @@ fn no_file(ctx: &RequestCtx) -> Response<Body> {
 }
 
 /// `createAdmissionGate(UPLOAD_LIMITS.maxActive)`: four concurrent uploads.
-struct Admission;
+pub(super) struct Admission;
 
 /// Active uploads, process wide, like the gate's closure counter.
 static ACTIVE_UPLOADS: AtomicUsize = AtomicUsize::new(0);
 
 impl Admission {
-    fn acquire() -> Option<Self> {
+    pub(super) fn acquire() -> Option<Self> {
         let mut current = ACTIVE_UPLOADS.load(Ordering::Relaxed);
         loop {
             if current >= MAX_ACTIVE_UPLOADS {
@@ -625,8 +701,12 @@ fn parse_multipart(raw: &[u8], boundary: &str) -> Result<Option<FilePart>, Failu
     let mut file: Option<FilePart> = None;
     let mut parts = 0usize;
     loop {
-        if raw[cursor..].starts_with(b"--") {
-            return Ok(file);
+        if let Some(end) = raw[cursor..].strip_prefix(b"--") {
+            return if end.is_empty() || end.starts_with(b"\r\n") {
+                Ok(file)
+            } else {
+                Err(Failure::failed())
+            };
         }
         if !raw[cursor..].starts_with(b"\r\n") {
             return Err(Failure::failed());
@@ -635,7 +715,18 @@ fn parse_multipart(raw: &[u8], boundary: &str) -> Result<Option<FilePart>, Failu
         let header_end = find_from(raw, b"\r\n\r\n", cursor).ok_or_else(Failure::failed)?;
         let headers = part_headers(&raw[cursor..header_end])?;
         let content_start = header_end + 4;
-        let next = find_from(raw, &terminator, content_start).ok_or_else(Failure::failed)?;
+        let mut search = content_start;
+        let next = loop {
+            let next = find_from(raw, &terminator, search).ok_or_else(Failure::failed)?;
+            let suffix = &raw[next + terminator.len()..];
+            let end = suffix.strip_prefix(b"--");
+            if suffix.starts_with(b"\r\n")
+                || end.is_some_and(|end| end.is_empty() || end.starts_with(b"\r\n"))
+            {
+                break next;
+            }
+            search = next + terminator.len();
+        };
         let data = &raw[content_start..next];
         cursor = next + terminator.len();
 
@@ -788,6 +879,11 @@ fn unique_name(extension: &str) -> Result<String, Failure> {
 }
 
 fn write_exclusive(target: &str, data: &[u8]) -> std::io::Result<()> {
+    let target = std::path::Path::new(target);
+    let staging = target.with_file_name(format!(
+        ".upload-{}",
+        target.file_name().unwrap_or_default().to_string_lossy()
+    ));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -795,15 +891,23 @@ fn write_exclusive(target: &str, data: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut handle = options.open(target)?;
-    handle.write_all(data)
+    let mut handle = options.open(&staging)?;
+    let result = handle.write_all(data).and_then(|_| handle.sync_all());
+    drop(handle);
+    // Linking publishes a complete file without overwriting an existing path.
+    let result = result.and_then(|_| std::fs::hard_link(&staging, target));
+    let _ = std::fs::remove_file(&staging);
+    result
 }
 
 /// `persistChatUpload`: quota, name, three `wx` attempts.
 fn persist(file: &FilePart) -> Result<(String, String), Failure> {
+    static WRITES: Mutex<()> = Mutex::new(());
+    let _guard = WRITES.lock().map_err(|_| Failure::failed())?;
     let dir = uploads::tmpdir();
     let (count, bytes) = uploads::temp_usage(&dir).map_err(|_| Failure::failed())?;
-    if count >= TEMP_FILES_LIMIT || bytes + file.data.len() as u64 > TEMP_BYTES_LIMIT {
+    if count >= TEMP_FILES_LIMIT || bytes.saturating_add(file.data.len() as u64) > TEMP_BYTES_LIMIT
+    {
         return Err(Failure::quota_exceeded());
     }
     let name = sanitize_name(&file.filename);
@@ -817,6 +921,23 @@ fn persist(file: &FilePart) -> Result<(String, String), Failure> {
         }
     }
     Err(Failure::failed())
+}
+
+pub(super) async fn collect_complete(
+    ctx: &RequestCtx,
+    body: Body,
+    limit: usize,
+) -> Result<Vec<u8>, express::BodyError> {
+    let bytes = express::collect(body, limit).await?;
+    if let Some(length) = ctx.headers.get("content-length") {
+        if length.parse::<usize>() != Ok(bytes.len()) {
+            return Err(express::BodyError {
+                status: 400,
+                reason: "request size did not match content length",
+            });
+        }
+    }
+    Ok(bytes)
 }
 
 /// `POST /api/upload`. Dispatched before the global `express.json` because
@@ -834,29 +955,34 @@ pub async fn upload(ctx: &RequestCtx, body: Body) -> Response<Body> {
     if essence != "multipart/form-data" {
         return no_file(ctx);
     }
-    let Some(_slot) = Admission::acquire() else {
+    let Some(slot) = Admission::acquire() else {
         return failure_response(ctx, Failure::busy());
     };
     let boundary = match boundary_of(content_type) {
         Some(boundary) if !boundary.is_empty() => boundary,
         _ => return failure_response(ctx, Failure::failed()),
     };
-    let raw = match express::collect(body, MAX_BODY_BYTES).await {
+    let raw = match collect_complete(ctx, body, MAX_BODY_BYTES).await {
         Ok(raw) => raw,
         Err(error) if error.status == 413 => return failure_response(ctx, Failure::too_large()),
         Err(error) => return express::error(ctx, error.status, error.reason),
     };
-    let file = match parse_multipart(&raw, &boundary) {
-        Ok(Some(file)) => file,
-        Ok(None) => return no_file(ctx),
-        Err(failure) => return failure_response(ctx, failure),
-    };
-    match persist(&file) {
-        Ok((path, name)) => {
+    let saved = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        parse_multipart(&raw, &boundary)?
+            .as_ref()
+            .map(persist)
+            .transpose()
+    })
+    .await;
+    match saved {
+        Ok(Ok(Some((path, name)))) => {
             println!("[multicc] Uploaded: {path} ({name})");
             express::json(ctx, 200, &json!({ "path": path, "name": name }), &[])
         }
-        Err(failure) => failure_response(ctx, failure),
+        Ok(Ok(None)) => no_file(ctx),
+        Ok(Err(failure)) => failure_response(ctx, failure),
+        Err(_) => failure_response(ctx, Failure::failed()),
     }
 }
 

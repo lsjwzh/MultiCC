@@ -878,6 +878,20 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
         notification = crate::session_question::required_frame(&pending);
         json!({"ok":true,"duplicate":false})
     } else if action == JsValue::string("beginTurn") {
+        if truthy(&field(&category, "nativeWriter")) {
+            return Ok(json!({"result":{"ok":false,"code":"session_busy"}}));
+        }
+        if let Some(writer) = request.get("nativeWriter") {
+            let turn = field(&request, "turnId");
+            if !valid_native_turn(&turn)
+                || field(writer, "turnId") != turn
+                || field(writer, "transport") != JsValue::string("reserved")
+                || field(&field(&field(&request, "activeTurn"), "_activeTurn"), "turnId") != turn
+            {
+                return Err(err("invalid native writer reservation"));
+            }
+            put(&mut category, "nativeWriter", writer.clone())?;
+        }
         let answer = field(&request, "answerRequestId");
         if truthy(&answer) {
             let code = if pending.get("requestId") != Some(&answer) {
@@ -943,8 +957,66 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
         put(&mut category, "classifyState", JsValue::string("P"))?;
         put(&mut category, "goalState", JsValue::Null)?;
         json!({"ok":true})
+    } else if action == JsValue::string("startNativeWriter") {
+        let mut writer = field(&category, "nativeWriter");
+        if field(&writer, "turnId") != field(&request, "turnId")
+            || field(&writer, "transport") != JsValue::string("reserved")
+        {
+            return Ok(json!({"result":{"ok":false,"code":"writer_lease_stale"}}));
+        }
+        let transport = field(&request, "transport");
+        if transport == JsValue::string("local") {
+            let pid = field(&request, "pid");
+            if !matches!(&pid, JsValue::Number(pid) if *pid >= 2.0 && *pid <= i32::MAX as f64 && pid.fract() == 0.0) {
+                return Err(err("invalid local native writer pid"));
+            }
+            put(&mut writer, "pid", pid)?;
+            let birth = field(&request, "birth");
+            if matches!(&birth, JsValue::String(value) if !value.is_empty()) {
+                put(&mut writer, "birth", birth)?;
+            }
+        } else if transport != JsValue::string("remote") {
+            return Err(err("invalid native writer transport"));
+        }
+        put(&mut writer, "transport", transport)?;
+        put(&mut category, "nativeWriter", writer)?;
+        json!({"ok":true})
+    } else if action == JsValue::string("confirmNativeWriterExit") {
+        let mut writer = field(&category, "nativeWriter");
+        if field(&writer, "turnId") != field(&request, "turnId") {
+            return Ok(json!({"result":{"ok":false,"code":"writer_lease_stale"}}));
+        }
+        put(&mut writer, "transport", JsValue::string("stopped"))?;
+        put(&mut category, "nativeWriter", writer)?;
+        json!({"ok":true})
+    } else if action == JsValue::string("completeNativeWriter") {
+        let writer = field(&category, "nativeWriter");
+        if field(&writer, "turnId") != field(&request, "turnId")
+            || field(&writer, "transport") != JsValue::string("stopped")
+            || truthy(&field(&active, "_activeTurn"))
+        {
+            return Ok(json!({"result":{"ok":false,"code":"writer_lease_stale"}}));
+        }
+        put(&mut category, "nativeWriter", JsValue::Null)?;
+        json!({"ok":true})
     } else if action == JsValue::string("finishNative") {
-        if field(&field(&active, "_activeTurn"), "turnId") != field(&request, "turnId") {
+        let turn_id = field(&request, "turnId");
+        let writer = field(&category, "nativeWriter");
+        let active_id = field(&field(&active, "_activeTurn"), "turnId");
+        if truthy(&writer) {
+            if field(&writer, "turnId") != turn_id {
+                return Ok(json!({"result":{"ok":false,"code":"writer_lease_stale"}}));
+            }
+            if field(&writer, "transport") != JsValue::string("stopped") {
+                return Ok(json!({"result":{"ok":false,"code":"writer_stop_unverified"}}));
+            }
+            if truthy(&active_id) && active_id != turn_id {
+                return Ok(json!({"result":{"ok":false,"code":"turn_not_active"}}));
+            }
+            if field(&request, "keepWriter") != JsValue::Bool(true) {
+                put(&mut category, "nativeWriter", JsValue::Null)?;
+            }
+        } else if active_id != turn_id {
             return Ok(json!({"result":{"ok":false,"code":"turn_not_active"}}));
         }
         let waiting = crate::session_question::is_open(&pending);
@@ -1045,6 +1117,16 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
     let notification_json = record::encode(&notification)?;
     tx.commit().map_err(err)?;
     Ok(json!({"result":result,"snapshot":saved,"notificationJson":notification_json}))
+}
+
+fn valid_native_turn(turn: &JsValue) -> bool {
+    match turn {
+        JsValue::String(turn) if turn.is_well_formed() => {
+            let id = turn.to_string_lossy();
+            id.starts_with("turn_") && crate::turn_ledger_contract::valid_id(&id)
+        }
+        _ => false,
+    }
 }
 
 /// Apply one compare-and-write on the caller's already locked SQLite

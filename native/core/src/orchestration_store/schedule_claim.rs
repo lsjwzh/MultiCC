@@ -1,7 +1,9 @@
 //! Confirm a transport lease against the canonical outbox row and move the
 //! session into starting in the same write transaction.
 use super::{
-    err, header, meta, record,
+    err, header, meta,
+    queue_preview::{wait_delivery_text, WAIT_TYPES},
+    record,
     schedule_admit_live::{
         fallback, field, initial_schedule, is, kind, public_schedule, put, queue_rows,
         related_control, select, task_id,
@@ -183,14 +185,24 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
-    let Some(raw) = record::get_json(&tx, "sessionSchedules", session, &[])? else {
-        return Ok(Value::Null);
-    };
-    let mut schedule = record::parse(&raw)?;
-    if !is(&field(&schedule, "state"), "idle") || truthy(&field(&schedule, "active")) {
+    let mut schedule = record::get_json(&tx, "sessionSchedules", session, &[])?
+        .map(|raw| record::parse(&raw))
+        .transpose()?
+        .unwrap_or_else(|| initial_schedule(session, at as f64));
+    if input["standalone"] != true
+        && (!is(&field(&schedule, "state"), "idle") || truthy(&field(&schedule, "active"))) {
         return Ok(Value::Null);
     }
-    let snapshot = session_work_state::snapshot_in_write_transaction(&tx, session)?;
+    let mut snapshot = session_work_state::snapshot_in_write_transaction(&tx, session)?;
+    if snapshot["exists"] != true {
+        let Some(initial) = input.get("initial") else { return Ok(Value::Null) };
+        let encode = |key: &str| -> Result<String> { record::encode(&crate::js::from_serde(&initial[key])) };
+        snapshot = session_work_state::initialize_in_transaction(&tx, session, &session_work_state::EncodedState {
+            pending_question_json: encode("pendingQuestion")?,
+            active_turn_json: "null".into(),
+            category_json: encode("category")?,
+        })?;
+    }
     let pending = record::parse(
         snapshot["pendingQuestionJson"]
             .as_str()
@@ -221,14 +233,48 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
     else {
         return Ok(Value::Null);
     };
-    let payload = field(&item, "payload");
+    let mut payload = field(&item, "payload");
+    let typ = field(&payload, "type");
     let options = field(&payload, "options");
-    if !is(&field(&payload, "type"), "session.work")
-        || !is(&field(&payload, "source"), "task-shell")
-        || !is(&task_id(&item), task)
-        || field(&options, "nativeShellWork") != V::Bool(true)
-    {
+    let shell = is(&typ, "session.work") && is(&field(&payload, "source"), "task-shell")
+        && field(&options, "nativeShellWork") == V::Bool(true);
+    let dispatch = is(&typ, "dispatch.request");
+    let manual = is(&typ, "session.work") && is(&field(&payload, "source"), "manual-resolution")
+        && field(&options, "nativeStandalone") == V::Bool(true);
+    let wait = WAIT_TYPES.iter().any(|kind| is(&typ, kind));
+    let explicit_text = matches!(payload.get("deliveryText"), Some(V::String(text)) if !text.is_empty());
+    if wait && !explicit_text {
+        // Render the claimed copy for the worker. The stored payload and its
+        // hash still describe the original outbox entry.
+        let text = wait_delivery_text(&payload)
+            .map(V::String)
+            .ok_or("invalid wait result payload")?;
+        put(&mut payload, "deliveryText", text)?;
+    }
+    let callback = wait
+        || (explicit_text
+            && ["dispatch.result", "detached.result", "task.interrupted"]
+                .iter()
+                .any(|kind| is(&typ, kind)));
+    if !(shell || (input["standalone"] == true && (dispatch || callback || manual)))
+        || (!callback && !is(&task_id(&item), task)) {
         return Ok(Value::Null);
+    }
+    if dispatch {
+        let op_id = crate::js::to_serde(&field(&payload, "operationId"));
+        let Some(op_id) = op_id.as_str() else { return Ok(Value::Null) };
+        let operation = super::standalone::row(&tx, "operations", op_id)?;
+        let spec = field(&operation, "spec");
+        if operation == V::Null || field(&operation, "requestOutboxId") != selected
+            || !is(&field(&operation, "status"), "admitted")
+            || !is(&field(&spec, "chatId"), session) || !is(&field(&spec, "taskId"), task) {
+            return Ok(Value::Null);
+        }
+    }
+    if callback {
+        put(&mut item, "turnLineage", V::object(vec![
+            ("taskId", V::string(task)), ("workKind", V::string("callback"))
+        ]))?;
     }
     let V::String(id) = selected else {
         return Err(err("invalid selected outbox entry"));
@@ -258,6 +304,9 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
         ("updatedAt", V::Number(at as f64)),
     ] {
         put(&mut item, key, val)?;
+    }
+    if input["standalone"] == true {
+        put(&mut item, "nativeClaim", V::Bool(true))?;
     }
     if !start_claim(&mut schedule, &item, at as f64)? {
         return Err(err("selected delivery could not be claimed"));
@@ -351,6 +400,11 @@ pub(super) fn release_chat(store: &mut Store, input: &Value) -> Result<Value> {
         session,
         &record::encode(&schedule)?,
     )?;
+    if !defer && input["standalone"] == true {
+        super::standalone::finish_delivery(&tx, session, entry, &json!({
+            "status":"failed","error":input["reason"],"source":"dispatch_start_failed",
+        }), at)?;
+    }
     advance_revision(&tx, &json!(at))?;
     tx.commit().map_err(err)?;
     Ok(json!({"ok":true}))
@@ -441,10 +495,27 @@ pub(super) fn handoff(store: &mut Store, input: &Value) -> Result<Value> {
         return reject("lease_lost");
     }
     let mut payload = field(&item, "payload");
-    if !is(&field(&payload, "type"), "session.work") {
+    let typ = field(&payload, "type");
+    let dispatch = is(&typ, "dispatch.request");
+    if !is(&typ, "session.work") && input["standalone"] != true {
         return reject("delivery_type_mismatch");
     }
-    let native = field(&field(&payload, "options"), "nativeShellWork") == V::Bool(true);
+    let native = input["standalone"] == true
+        || field(&field(&payload, "options"), "nativeShellWork") == V::Bool(true);
+    if dispatch {
+        let op_id = crate::js::to_serde(&field(&payload, "operationId"));
+        let Some(op_id) = op_id.as_str() else { return reject("dispatch_execution_mismatch") };
+        let mut op = super::standalone::row(&tx, "operations", op_id)?;
+        if !is(&field(&op, "status"), "admitted")
+            || !is(&field(&op, "requestOutboxId"), entry)
+            || !is(&field(&field(&op, "spec"), "chatId"), session) {
+            return reject("dispatch_execution_mismatch");
+        }
+        put(&mut op, "status", V::string("running"))?;
+        put(&mut op, "startedAt", V::Number(at))?;
+        put(&mut op, "updatedAt", V::Number(at))?;
+        super::standalone::write(&tx, "operations", op_id, &op)?;
+    }
     let clock = V::Number(at);
     put(&mut item, "state", V::string("delivered"))?;
     put(&mut item, "deliveredAt", clock.clone())?;

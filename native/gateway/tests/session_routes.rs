@@ -171,18 +171,6 @@ impl Gateway {
         fs::read_to_string(self.dir.join("gateway.log")).unwrap_or_default()
     }
 
-    fn wait_for_source(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !self.state.join("source-ready").exists() {
-            assert!(
-                Instant::now() < deadline,
-                "share store never registered\n{}",
-                self.log()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     fn lines(&self, name: &str) -> Vec<Value> {
         fs::read_to_string(self.state.join(name))
             .unwrap_or_default()
@@ -199,10 +187,6 @@ impl Gateway {
 
     fn session_admin_calls(&self) -> Vec<Value> {
         self.lines("session-admin-calls.jsonl")
-    }
-
-    fn authorizations(&self) -> Vec<Value> {
-        self.lines("source-authorize.jsonl")
     }
 
     fn exchange(
@@ -518,24 +502,31 @@ fn role_workers_put_decodes_both_parameters() {
 
 #[test]
 fn directory_create_session_is_a_fleet_scoped_write() {
+    let token = "fleet_share_token";
+    let grant = "fixture-grant";
     let gateway = Gateway::start(
         "directory-create-fleet",
         json!({
             "sessionRoutes": { "ops": {
                 "directory-create-session": relay(200, json!({"ok": true, "id": "s9"}))
             }},
-            "fleet": { "authorize": {
-                "/api/directories/shared-workspace/sessions": true,
-                "/api/directories/other-workspace/sessions": false,
-            }},
         }),
     );
-    gateway.wait_for_source();
+    // The Rust gateway loads the share store on the first scoped request.
+    fs::write(
+        gateway.dir.join("data/fleet-shares.json"),
+        json!({"shares": {(token): {
+            "token": token, "fleetId": "shared-workspace", "accessGrant": grant,
+            "expiresAt": 9_000_000_000_000i64,
+        }}})
+        .to_string(),
+    )
+    .unwrap();
     let allowed = gateway.send_with(
         "POST",
         "/api/directories/shared-workspace/sessions",
         &json!({"kind": "chat"}),
-        &fleet_headers("fleet_share_token", "grant"),
+        &fleet_headers(token, grant),
     );
     assert_eq!(allowed.status, 200, "{}\n{}", allowed.body, gateway.log());
     assert_eq!(allowed.json()["id"], json!("s9"));
@@ -547,23 +538,11 @@ fn directory_create_session_is_a_fleet_scoped_write() {
         "POST",
         "/api/directories/other-workspace/sessions",
         &json!({"kind": "chat"}),
-        &fleet_headers("fleet_share_token", "grant"),
+        &fleet_headers(token, grant),
     );
     assert_eq!(denied.status, 403, "{}\n{}", denied.body, gateway.log());
     assert_eq!(denied.json()["code"], json!("AUTH_REQUIRED"));
     assert_eq!(gateway.calls().len(), 1, "an unauthorized write never ran");
-    let asked: Vec<Value> = gateway
-        .authorizations()
-        .into_iter()
-        .map(|input| input["pathname"].clone())
-        .collect();
-    assert_eq!(
-        asked,
-        vec![
-            json!("/api/directories/shared-workspace/sessions"),
-            json!("/api/directories/other-workspace/sessions"),
-        ]
-    );
 }
 
 // ── meta ────────────────────────────────────────────────────────────────────

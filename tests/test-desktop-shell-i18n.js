@@ -108,5 +108,5 @@ test('the startup-failure page speaks English for a non-Chinese system', () => {
   assert.strictEqual(shell.t('detail'), 'End of the backend log');
   assert.strictEqual(shell.t('logsLabel'), 'Logs');
   assert.strictEqual(shell.t('labelSep'), ': ');
-  assert.strictEqual(shell.t('reasonMissingRuntime').slice(0, 8), 'The bund');
+  assert.match(shell.t('reasonMissingBackend'), /backend executable is missing/);
 });

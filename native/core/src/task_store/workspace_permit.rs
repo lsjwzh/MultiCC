@@ -179,10 +179,33 @@ impl TaskStore {
         now: i64,
         run: &Value,
     ) -> Result<()> {
+        let pid = u32::try_from(pid).ok().filter(|pid| *pid > 1)
+            .ok_or("writer_lease_identity_required")?;
+        self.start_bound_chat_writer(writer, Some(pid), now, run)
+    }
+
+    pub fn start_remote_chat_writer(
+        &mut self,
+        writer: &Value,
+        now: i64,
+        run: &Value,
+    ) -> Result<()> {
+        self.start_bound_chat_writer(writer, None, now, run)
+    }
+
+    fn start_bound_chat_writer(
+        &mut self,
+        writer: &Value,
+        pid: Option<u32>,
+        now: i64,
+        run: &Value,
+    ) -> Result<()> {
         self.atomic(|store| {
             let mut update = writer.clone();
-            update["pid"] = json!(pid);
-            store.writer_lease_annotate_pid(&update)?;
+            if let Some(pid) = pid {
+                update["pid"] = json!(pid);
+                store.writer_lease_annotate_pid(&update)?;
+            }
             update["state"] = json!("running");
             update["now"] = json!(now);
             update["fields"] = json!({"pid":pid});
@@ -209,6 +232,28 @@ impl TaskStore {
                 "state":"running","attemptId":attempt,"createdAt":now}))?;
             store.put("delivery:latest", session, &json!({"runId":turn}))?;
             Ok(())
+        })
+    }
+
+    /// Call after the chat owner proves that its own writer stopped. A
+    /// previous recovery can have released the workspace before the daemon
+    /// persisted the corresponding session-work transition.
+    pub fn recover_stopped_chat_writer(&mut self, writer: &Value, now: i64) -> Result<()> {
+        self.atomic(|store| {
+            let workspace = text(&writer["workspaceId"]);
+            let mut current = store.get(LEASE, workspace)?;
+            if current["id"] != writer["leaseId"]
+                || current["generation"] != writer["generation"]
+                || current["sessionId"] != writer["sessionId"]
+            {
+                return Err("workspace_lease_stale".into());
+            }
+            if current["state"] == "released" {
+                return Ok(());
+            }
+            let mut recovered = writer.clone();
+            recovered["epoch"] = current["epoch"].take();
+            store.finish_chat_writer(&recovered, true, now, None)
         })
     }
 

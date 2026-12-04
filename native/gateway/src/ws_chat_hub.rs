@@ -29,8 +29,11 @@ impl Drop for Attached {
     fn drop(&mut self) {
         if let Some(hub) = self.hub.upgrade() {
             let mut sessions = hub.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if sessions.get(&self.session).is_some() {
-                sessions.session(&self.session).leave(&self.connection.id);
+            if let Some(state) = sessions.get_mut(&self.session) {
+                state.leave(&self.connection.id);
+                if state.clients().is_empty() && state.replay().is_empty() {
+                    sessions.remove(&self.session);
+                }
             }
         }
         // `connection` is dropped immediately afterwards and unregisters its
@@ -70,7 +73,13 @@ impl ChatHub {
     /// events fan out without entering the replay window.
     pub fn publish(&self, session: &str, event: Bytes, replay: bool) -> BroadcastResults {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let state = sessions.session(session);
+        let state = if replay {
+            sessions.session(session)
+        } else if let Some(state) = sessions.get_mut(session) {
+            state
+        } else {
+            return Vec::new();
+        };
         if replay {
             state.push(event.clone());
             state.limit_replay_bytes(MAX_REPLAY_BYTES, Bytes::len);
@@ -90,10 +99,41 @@ impl ChatHub {
             .map_or(0, |s| s.clients().len())
     }
 
+    pub(crate) fn publish_except(&self, session: &str, event: Bytes, except: Option<u64>) {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = sessions.get(session) {
+            for &id in state.clients() {
+                if Some(id) != except {
+                    let _ = self.registry.dispatch(id, Frame::Text(event.clone()));
+                }
+            }
+        }
+    }
+
     pub fn clear_replay(&self, session: &str) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if sessions.get(session).is_some() {
-            sessions.session(session).clear_replay();
+        if let Some(state) = sessions.get_mut(session) {
+            state.clear_replay();
+            if state.clients().is_empty() {
+                sessions.remove(session);
+            }
+        }
+    }
+
+    /// Retire the old membership together with its replay. A new session can
+    /// reuse the id without sending any of its events to the old connections.
+    pub(crate) fn disconnect(&self, session: &str, code: u16, reason: &str) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = sessions.remove(session) {
+            for id in state.clients() {
+                let _ = self.registry.dispatch(
+                    *id,
+                    Frame::Close {
+                        code,
+                        reason: reason.to_owned(),
+                    },
+                );
+            }
         }
     }
 }

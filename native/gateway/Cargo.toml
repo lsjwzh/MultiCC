@@ -8,6 +8,10 @@ publish = false
 name = "multicc-gateway"
 path = "src/main.rs"
 
+[[bin]]
+name = "multicc-standalone"
+path = "src/bin/multicc-standalone/main.rs"
+
 [lib]
 name = "multicc_gateway"
 path = "src/lib.rs"
@@ -33,7 +37,8 @@ chrono-tz = "0.10"
 serde_json = { version = "1", features = ["preserve_order"] }
 serde = "1"
 regex = "1.13.1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "json"] }
+ring = "0.17"
 sha1 = "0.10"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std", "signal", "fs", "process"] }
@@ -55,4 +60,5 @@ tokio = { version = "1", features = ["test-util"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+portable-pty = "0.9"
 windows-sys = {version = "0.61", features = ["Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }

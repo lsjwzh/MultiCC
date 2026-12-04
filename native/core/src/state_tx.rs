@@ -9,9 +9,10 @@
 use crate::{
     durable_state,
     js::{self, JsString, JsValue},
+    state_file,
 };
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -87,6 +88,10 @@ pub fn encode(entry: &JournalEntry) -> String {
         out.push_str(&js::json_quote_str(&file.kind));
         out.push_str(",\"schemaVersion\":");
         out.push_str(&file.version.to_string());
+        if file.rotate != durable_state::DEFAULT_BACKUPS {
+            out.push_str(",\"rotate\":");
+            out.push_str(&file.rotate.to_string());
+        }
         out.push('}');
     }
     out.push_str("]}");
@@ -112,11 +117,11 @@ fn number_field(value: &JsValue, key: &str) -> Option<f64> {
 pub fn decode(value: &JsValue) -> Result<JournalEntry, String> {
     let files = match value.get("files") {
         Some(JsValue::Array(files)) => files,
-        _ => return Err(malformed(value)),
+        _ => return Err("[state-tx] malformed journal entry".into()),
     };
     let mut decoded = Vec::with_capacity(files.len());
     for file in files {
-        let Some(path) = string_field(file, "path") else {
+        let Some(path) = string_field(file, "path").filter(|path| !path.is_empty()) else {
             return Err("[state-tx] journal file entry missing path".into());
         };
         let payload = file.get("payload").and_then(js::json_stringify);
@@ -140,15 +145,9 @@ pub fn decode(value: &JsValue) -> Result<JournalEntry, String> {
     Ok(JournalEntry {
         id: string_field(value, "id").unwrap_or_default(),
         kind: string_field(value, "kind").unwrap_or_default(),
-        ts: "0".into(),
+        ts: number_field(value, "ts").map_or_else(|| "0".into(), js::number_to_string),
         files: decoded,
     })
-}
-
-fn malformed(value: &JsValue) -> String {
-    let text = js::json_stringify(value).unwrap_or_default();
-    let excerpt: String = text.chars().take(200).collect();
-    format!("[state-tx] malformed journal entry: {excerpt}")
 }
 
 /// Write one journal file entry atomically with its recorded rotation and
@@ -161,6 +160,26 @@ pub fn apply_file(file: &JournalFile) -> Result<(), String> {
         file.rotate,
         file.payload.as_deref(),
     )
+}
+
+pub(crate) fn write_journal(journal_dir: &Path, entry: &JournalEntry) -> Result<PathBuf, String> {
+    let path = journal_file(journal_dir, &entry.id);
+    durable_state::save_compact_with(&path, "state-tx-journal", 1, 0, Some(&encode(entry)))?;
+    // The first transaction can create .journal. Make its own entry durable
+    // in the data root before replacing any primary.
+    state_file::sync_parent(journal_dir)
+        .map_err(|error| format!("[state-tx] sync journal directory: {error}"))?;
+    Ok(path)
+}
+
+pub(crate) fn finish_journal(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("[state-tx] remove journal: {error}")),
+    }
+    state_file::sync_parent(path)
+        .map_err(|error| format!("[state-tx] sync journal removal: {error}"))
 }
 
 #[derive(Default)]
@@ -239,22 +258,34 @@ fn replay_entry(
 
 /// Best-effort `broken/<name>.<Date.now()>` move for an unusable journal.
 pub fn move_aside(file: &Path) {
+    let _ = quarantine(file);
+}
+
+pub(crate) fn quarantine(file: &Path) -> Result<(), String> {
+    fn failure(error: io::Error) -> String {
+        format!("[state-tx] quarantine journal: {error}")
+    }
     let Some(parent) = file.parent() else {
-        return;
+        return Err("[state-tx] journal parent is missing".into());
     };
     let broken = parent.join("broken");
-    if fs::create_dir_all(&broken).is_err() {
-        return;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(state_file::DIR_MODE);
     }
+    builder.create(&broken).map_err(failure)?;
     let Some(name) = file.file_name() else {
-        return;
+        return Err("[state-tx] journal name is missing".into());
     };
-    let mut destination = broken.join(name);
-    let suffix = format!(".{}", now_millis() as u64);
-    let mut name = destination.as_os_str().to_os_string();
-    name.push(suffix);
-    destination = PathBuf::from(name);
-    let _ = fs::rename(file, destination);
+    let mut name = name.to_os_string();
+    name.push(format!(".{}", now_millis() as u64));
+    let destination = broken.join(name);
+    fs::rename(file, &destination).map_err(failure)?;
+    state_file::sync_parent(&destination).map_err(failure)?;
+    state_file::sync_parent(file).map_err(failure)
 }
 
 /// `JsString` helper kept here so callers do not re-implement the comparison.

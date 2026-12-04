@@ -576,18 +576,39 @@ fn the_fallthrough_errors_reach_node_untouched() {
     let gateway = Gateway::start("fallthrough");
     // A missing file, a dotfile in the last segment, a dot *directory* (the
     // explicit `dotfiles: 'ignore'` this mount passed ignores every segment,
-    // unlike the public root's legacy rule), an index-less directory and an
-    // escaping `..` were all a plain `next()`.
+    // unlike the public root's legacy rule), and an index-less directory are
+    // all a plain `next()` in compatibility mode.
     for url in [
         "/artifacts/art-1/nope.txt",
         "/artifacts/art-1/.secret",
         "/artifacts/art-1/.hidden/bar.txt",
         "/artifacts/art-1/emptydir/",
-        "/artifacts/../etc/passwd",
     ] {
         let response = gateway.get(url);
         assert_eq!(response.status, 200, "{url}: {}", gateway.log());
         assert!(gateway.forwarded("GET", url), "{url} should reach Node");
+    }
+}
+
+#[test]
+fn an_artifact_capability_cannot_cross_its_directory() {
+    let gateway = Gateway::start("scope");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        "../both-roots/shared.txt",
+        primary_file(&gateway, "art-1/escape.txt"),
+    )
+    .unwrap();
+    let paths = [
+        "/artifacts/art-1/%2e%2e/both-roots/shared.txt",
+        "/artifacts/art-1/escape.txt",
+    ];
+    for (index, url) in paths.into_iter().enumerate() {
+        if index == 1 && !cfg!(unix) {
+            continue;
+        }
+        assert_eq!(gateway.get(url).status, 404, "{url}: {}", gateway.log());
+        assert!(!gateway.forwarded("GET", url));
     }
 }
 

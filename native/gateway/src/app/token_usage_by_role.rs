@@ -24,6 +24,7 @@ use multicc_core::http_gate::{query_value, QueryValue};
 use serde_json::{json, Value};
 
 use crate::app::express::{self, RequestCtx};
+use crate::app::App;
 use crate::host_port;
 
 /// What the retired Node handler answered when the tracker threw
@@ -42,6 +43,27 @@ fn empty_snapshot() -> Value {
 
 fn failure(ctx: &RequestCtx) -> Response<Body> {
     express::json(ctx, 500, &json!({ "error": PUBLIC_ERROR }), &[])
+}
+
+pub async fn get_native(app: &App, ctx: &RequestCtx) -> Response<Body> {
+    let snapshot = match query_value(&ctx.original_url, "session") {
+        QueryValue::Text(session) if !session.is_empty() => app
+            .native_chat
+            .role_usage_snapshot(&session)
+            .await
+            .unwrap_or_else(empty_snapshot),
+        QueryValue::Missing | QueryValue::Text(_) => {
+            let root = app.data_root.clone();
+            match tokio::task::spawn_blocking(move || multicc_core::usage::read_role_ledger(&root))
+                .await
+            {
+                Ok(Ok(ledger)) => ledger,
+                _ => return failure(ctx),
+            }
+        }
+        QueryValue::List(_) | QueryValue::Object => empty_snapshot(),
+    };
+    express::json(ctx, 200, &snapshot, &[])
 }
 
 /// `GET|HEAD /api/token-usage/by-role`.

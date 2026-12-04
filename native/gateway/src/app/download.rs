@@ -185,6 +185,9 @@ pub async fn download(app: &App, ctx: &RequestCtx) -> Response<Body> {
         if meta.is_dir() {
             return express::json(ctx, 400, &json!({ "error": "不能下载目录" }), &[]);
         }
+        if !meta.is_file() {
+            continue;
+        }
         return send_file(ctx, &resolved, !inline).await;
     }
     express::json(ctx, 404, &json!({ "error": "文件不存在" }), &[])
@@ -308,7 +311,7 @@ pub(super) async fn send_file(ctx: &RequestCtx, path: &str, attachment: bool) ->
             return error_after_send(ctx, status, Some(code), &[], &error.to_string());
         }
     };
-    if meta.is_dir() {
+    if !meta.is_file() {
         // Express sendFile calls next() for EISDIR instead of redirecting.
         return express::not_found(ctx);
     }
@@ -321,6 +324,27 @@ pub(super) async fn send_file(ctx: &RequestCtx, path: &str, attachment: bool) ->
 /// Writes a [`SendPlan`] out: the 200/206 stream, the 304, or
 /// `safeErrorHandler` on the headers send had already set.
 pub(super) async fn write_plan(ctx: &RequestCtx, path: &str, plan: SendPlan) -> Response<Body> {
+    write_plan_from(ctx, FileSource::Path(path), plan).await
+}
+
+pub(super) async fn write_open_plan(
+    ctx: &RequestCtx,
+    file: tokio::fs::File,
+    plan: SendPlan,
+) -> Response<Body> {
+    write_plan_from(ctx, FileSource::Open(file), plan).await
+}
+
+enum FileSource<'a> {
+    Path(&'a str),
+    Open(tokio::fs::File),
+}
+
+async fn write_plan_from(
+    ctx: &RequestCtx,
+    source: FileSource<'_>,
+    plan: SendPlan,
+) -> Response<Body> {
     match plan {
         SendPlan::Error { status, headers } => {
             let detail = match status {
@@ -352,7 +376,7 @@ pub(super) async fn write_plan(ctx: &RequestCtx, path: &str, plan: SendPlan) -> 
             let body = if head_only {
                 Body::empty()
             } else {
-                match open_range(path, start, content_length).await {
+                match open_range(source, start, content_length).await {
                     Ok(body) => body,
                     Err(error) => {
                         let (status, code) = fs_error(&error);
@@ -385,15 +409,38 @@ pub(super) async fn write_plan(ctx: &RequestCtx, path: &str, plan: SendPlan) -> 
     }
 }
 
-async fn open_range(path: &str, start: u64, length: u64) -> std::io::Result<Body> {
-    let mut file = tokio::fs::File::open(path).await?;
+async fn open_range(source: FileSource<'_>, start: u64, length: u64) -> std::io::Result<Body> {
+    let mut file = match source {
+        FileSource::Path(path) => {
+            let mut options = tokio::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            options.custom_flags(libc::O_NONBLOCK);
+            let file = options.open(path).await?;
+            if !file.metadata().await?.is_file() {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            file
+        }
+        FileSource::Open(file) => file,
+    };
     if start > 0 {
         file.seek(SeekFrom::Start(start)).await?;
     }
-    let reader = file.take(length);
-    Ok(Body::from_stream(
-        tokio_util::io::ReaderStream::with_capacity(reader, STREAM_CHUNK),
-    ))
+    let stream =
+        futures_util::stream::try_unfold((file, length), |(mut file, remaining)| async move {
+            if remaining == 0 {
+                return Ok(None);
+            }
+            let mut bytes = vec![0; remaining.min(STREAM_CHUNK as u64) as usize];
+            let count = file.read(&mut bytes).await?;
+            if count == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            bytes.truncate(count);
+            Ok(Some((bytes, (file, remaining - count as u64))))
+        });
+    Ok(Body::from_stream(stream))
 }
 
 #[cfg(test)]

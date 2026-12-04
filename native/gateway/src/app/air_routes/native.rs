@@ -1,0 +1,1219 @@
+use super::super::{task_routes::native as shared, App};
+
+mod creation;
+mod employee;
+mod evidence;
+mod relocation;
+mod sources;
+pub(crate) mod workspace;
+use multicc_core::{
+    durable_state,
+    js::{self, string::js_trim},
+    random_id::random_uuid_v4,
+    task_domain::{air, board, cards, js_string, num, objects, text, truth},
+    task_read_model::ReadModel,
+    task_store::TaskStore,
+};
+pub(crate) use relocation::relocate_task;
+use serde_json::{json, Map, Value};
+use std::{collections::HashSet, path::Path, sync::Arc};
+use tokio::sync::watch;
+
+#[derive(Default)]
+pub(crate) struct Index {
+    model: ReadModel,
+    opened: bool,
+    checked_at: Option<i64>,
+    version: Option<sources::Version>,
+    task_store: Option<sources::ResidentStore>,
+    run_state_deadline: Option<f64>,
+    issue: Option<Value>,
+    publication: Option<watch::Sender<()>>,
+}
+
+const _: fn() = || {
+    fn require<T: Default + Send>() {}
+    require::<Index>();
+};
+
+#[derive(Debug)]
+pub(super) struct Failure {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+}
+
+impl Failure {
+    fn new(status: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        eprintln!("[multicc/air] {error}");
+        Self::new(500, "air_request_failed", "Request failed")
+    }
+}
+
+type Result<T> = std::result::Result<T, Failure>;
+
+struct Inputs {
+    board: Value,
+    shell: Vec<Value>,
+    records: Map<String, Value>,
+    directories: Vec<Value>,
+}
+
+impl Inputs {
+    fn load(app: &App, store: &mut TaskStore) -> Result<Self> {
+        let (sessions, directories) = shared::records(app)?;
+        Self::from_snapshot(
+            shared::read_board(&app.data_root)?,
+            sessions,
+            directories,
+            store,
+        )
+    }
+
+    fn from_snapshot(
+        board: Value,
+        sessions: Vec<Value>,
+        directories: Vec<Value>,
+        store: &mut TaskStore,
+    ) -> Result<Self> {
+        let records = sessions
+            .into_iter()
+            .filter_map(|record| {
+                let id = record["id"].as_str()?.to_owned();
+                Some((id, record))
+            })
+            .collect();
+        let mut shell = shared::store_call(store, json!({"op":"list","kind":"task"}))?;
+        Ok(Self {
+            board,
+            shell: shell.as_array_mut().map(std::mem::take).unwrap_or_default(),
+            records,
+            directories,
+        })
+    }
+
+    fn record(&self, session: &Value) -> &Value {
+        self.records.get(text(session)).unwrap_or(&Value::Null)
+    }
+
+    fn dir(&self, task: &Value, record: &Value) -> Value {
+        let id = board::dir(&self.board, task);
+        if id.is_null() {
+            record["dirId"].clone()
+        } else {
+            id
+        }
+    }
+}
+
+fn event_session(task: &Value) -> &Value {
+    [
+        &task["routing"]["workerSessionId"],
+        &task["chatSessionId"],
+        &task["sessionId"],
+    ]
+    .into_iter()
+    .find(|id| truth(id))
+    .unwrap_or(&Value::Null)
+}
+
+fn session_id(task: &Value) -> &Value {
+    [&task["chatSessionId"], &task["sessionId"]]
+        .into_iter()
+        .find(|id| truth(id))
+        .unwrap_or(&Value::Null)
+}
+
+fn session_run_state(record: &Value) -> &Value {
+    record
+        .get("runState")
+        .filter(|v| truth(v))
+        .unwrap_or(&record["taskState"]["runState"])
+}
+
+fn run_facts(records: &Map<String, Value>) -> Value {
+    Value::Object(
+        records
+            .iter()
+            .map(|(id, record)| {
+                (
+                    id.clone(),
+                    json!({
+                        "runState": session_run_state(record),
+                        "taskState": record["taskState"],
+                    }),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn directory_rows(inputs: &Inputs, info: &Value) -> Vec<Value> {
+    inputs.directories.iter().filter_map(|dir| {
+        let id = dir["id"].as_str()?;
+        let life = &info["lifecycle"][id];
+        Some(json!({
+            "id":id,"name":dir["name"],"path":dir["path"],
+            "worktreeCount":num(&info["worktreeCounts"][id]),
+            "worktreeLifecycle":if life.is_null() {
+                json!({"resident":0,"retained":0,"hibernated":0,"planned":0,"leased":0,"onDisk":0,"total":0})
+            } else {life.clone()},
+        }))
+    }).collect()
+}
+
+fn records_map(inputs: &Inputs) -> Value {
+    Value::Object(inputs.records.clone())
+}
+
+fn task_access(
+    store: &mut TaskStore,
+    task: &Value,
+    lifecycle: &Value,
+    records: &Value,
+) -> Result<Value> {
+    let owner = shared::store_call(
+        store,
+        json!({
+            "op":"rule","action":"ownerPlan","task":task,"records":records,"taskFirst":true,
+        }),
+    )?;
+    let shell = if let Some(id) = owner["shellId"].as_str() {
+        store.shell_record(id)?
+    } else {
+        Value::Null
+    };
+    Ok(shared::store_call(
+        store,
+        json!({
+            "op":"rule","action":"taskAccess","task":task,"owner":shell,"lifecycle":lifecycle,
+        }),
+    )?)
+}
+
+fn first<'a>(left: &'a Value, right: &'a Value) -> &'a Value {
+    if truth(left) {
+        left
+    } else {
+        right
+    }
+}
+
+fn runtime(record: &Value, open: bool) -> Value {
+    let chosen_model = if record["providerSelection"]["mode"] == "auto" {
+        first(&record["autoProviderLastRoute"]["model"], &record["model"])
+    } else {
+        &record["model"]
+    };
+    let mut config = json!({
+        "cli":record["cli"],"model":record["model"],"effectiveModel":chosen_model,
+        "claudeWorkflow":record["claudeWorkflow"],"preferSubtasks":record["preferSubtasks"],
+        "effort":record["effort"],"provider":record["provider"],
+        "providerName":first(&record["providerName"],&record["provider"]),
+        "providerSelection":record["providerSelection"],
+        "subagent":record["subagent"],"pendingConfiguration":record["pendingConfiguration"],
+    });
+    if !open {
+        config["effectiveEffort"] = record["effort"].clone();
+        config["rolePresetId"] = record["rolePresetId"].clone();
+    }
+    config
+}
+
+fn millis(value: &Value) -> Value {
+    value
+        .as_i64()
+        .map(|at| json!(at))
+        .or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(text(value))
+                .ok()
+                .map(|date| json!(date.timestamp_millis()))
+        })
+        .unwrap_or(Value::Null)
+}
+
+fn admission(store: &mut TaskStore) -> Result<Value> {
+    Ok(json!({
+        "workspaces":shared::store_call(store,json!({"op":"list","kind":"workspace:record"}))?,
+        "leases":shared::store_call(store,json!({"op":"list","kind":"workspace:lease"}))?,
+    }))
+}
+
+fn resource(
+    task: &Value,
+    record: &Value,
+    lifecycle: &Value,
+    dir: &Value,
+    access: &Value,
+    admission: &Value,
+) -> Value {
+    let sid = first(&record["workspaceOwnerSessionId"], session_id(task));
+    let workspace = admission["workspaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|w| !w["ownerId"].is_null() && w["ownerId"] == *sid)
+        .unwrap_or(&Value::Null);
+    let lease = admission["leases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| !l["workspaceId"].is_null() && l["workspaceId"] == workspace["id"])
+        .unwrap_or(&Value::Null);
+    card_base(lifecycle, record, dir, access, workspace, lease)
+}
+
+fn card_base(
+    lifecycle: &Value,
+    record: &Value,
+    dir: &Value,
+    access: &Value,
+    workspace: &Value,
+    lease: &Value,
+) -> Value {
+    cards::base(&json!({
+        "task":lifecycle,"record":record,"dirId":dir,"access":access,
+        "workspace":workspace,"lease":lease,
+        "providerName":first(&record["providerName"],&record["provider"]),
+    }))["card"]
+        .clone()
+}
+
+fn project(
+    store: &mut TaskStore,
+    inputs: &Inputs,
+    lists: &sources::AirLists,
+    at: f64,
+) -> Result<(Value, Option<f64>)> {
+    let records = records_map(inputs);
+    let facts = run_facts(&inputs.records);
+    let admission = admission(store)?;
+    let info = air::projection_inputs(
+        &inputs.board,
+        &json!({
+            "records":records,"admission":admission,"shellTasks":inputs.shell,"resourceIndex":true,
+        }),
+    );
+    let mut tasks = Vec::new();
+    let mut entries: std::collections::HashMap<_, _> = inputs
+        .shell
+        .iter()
+        .filter_map(|task| task["id"].as_str().map(|id| (id, task)))
+        .collect();
+    let visible = info["tasks"].as_array().map_or(&[][..], Vec::as_slice);
+    let candidates = visible
+        .iter()
+        .map(|task| {
+            let mut entry = entries.remove(text(&task["id"])).unwrap_or(task).clone();
+            if entry["origin"].is_null() {
+                entry["origin"] = task
+                    .get("origin")
+                    .cloned()
+                    .unwrap_or_else(|| multicc_core::task_domain::normalize::origin(&task["id"]));
+            }
+            (task, entry)
+        })
+        .collect::<Vec<_>>();
+    let items = candidates
+        .iter()
+        .map(|(task, entry)| json!({"task":entry,"lifecycle":task}))
+        .collect::<Vec<_>>();
+    let accesses = store.air_access(&json!({"records":records,"taskFirst":true,"items":items}))?;
+    let accesses: Value =
+        multicc_core::json_lenient::from_str(&accesses).map_err(|err| err.to_string())?;
+    for (i, (task, entry)) in candidates.iter().enumerate() {
+        let id = text(&task["id"]);
+        let record = inputs.record(session_id(task));
+        let access = if accesses[i].is_object() && accesses[i]["pending"] != true {
+            accesses[i].clone()
+        } else {
+            task_access(store, entry, task, &records)?
+        };
+        let resource = &info["resourceIndex"][id];
+        let lookup = |kind: &str, index: &Value| {
+            index
+                .as_u64()
+                .and_then(|index| admission[kind].get(index as usize))
+                .unwrap_or(&Value::Null)
+        };
+        let mut card = card_base(
+            task,
+            record,
+            &info["taskDirs"][id],
+            &access,
+            lookup("workspaces", &resource[0]),
+            lookup("leases", &resource[1]),
+        );
+        if !card["updatedAt"].is_number() {
+            card["updatedAt"] = millis(&card["updatedAt"]);
+        }
+        card = cards::overlay_parts(task, &card, &facts, at, &Value::Null, &Value::Null);
+        let unattended = &inputs.record(event_session(task))["unattended"];
+        if unattended.is_object() {
+            card["unattended"] = json!({
+                "status":unattended["status"],"rounds":num(&unattended["rounds"]).floor().max(0.),
+                "deadlineAt":unattended["deadlineAt"].as_f64().filter(|at| *at > 0.),
+                "evaluating":unattended["evaluating"] == true,
+            });
+        }
+        tasks.push(card);
+    }
+    cards::sort(&mut tasks);
+    let terminals = inputs.records.values()
+        .filter(|r| r["kind"] == "terminal" && !matches!(text(&r["type"]), "aux" | "gateway"))
+        .map(|r| json!({
+            "id":r["id"],"dirId":r["dirId"],"label":first(&r["label"],&r["id"]),
+            "kind":"terminal","cli":r["cli"],
+            "state":if truth(&r["provider"]) && !truth(&r["proxyRouteToken"]) { "route_dead" } else { "stopped" },
+            "lastActivityAt":null,"createdAt":millis(&r["createdAt"]),
+        })).collect::<Vec<_>>();
+    let last = inputs
+        .records
+        .values()
+        .filter(|r| {
+            r["kind"] == "chat"
+                && r["taskExecutionSlot"] != true
+                && !matches!(text(&r["type"]), "aux" | "gateway")
+        })
+        .max_by_key(|r| text(first(&r["lastWorkAt"], &r["createdAt"])));
+    let last = last.map(|r| {
+        json!({
+            "cli":r["cli"],"provider":r["provider"],
+            "providerName":first(&r["providerName"],&r["provider"]),
+            "providerSelection":r["providerSelection"],"model":r["model"],
+            "claudeWorkflow":r["claudeWorkflow"],"preferSubtasks":r["preferSubtasks"],
+            "effort":r["effort"],"subagent":r["subagent"],
+        })
+    });
+    let known = visible
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect::<HashSet<_>>();
+    let ignores = effective_ignores(&lists.ignores, visible, inputs, &facts, at);
+    let next_deadline = visible
+        .iter()
+        .filter_map(cards::run_state_deadline)
+        .filter(|deadline| *deadline >= at)
+        .min_by(f64::total_cmp);
+    let snapshot = json!({
+        "ok":true,
+        "directories":directory_rows(inputs,&info),
+        "taskPins":normalize_ids(&lists.pins,100,&known),
+        "taskTodos":normalize_ids(&lists.todos,500,&known),
+        "taskTodoIgnored":ignored_ids(&ignores),
+        "clis":multicc_core::cli_switch::SUPPORTED_CHAT_CLIS,
+        "migration":shared::store_call(store,json!({"op":"migration"}))?,
+        "lastRuntime":last,
+        "sessions":terminals,
+        "tasks":tasks,
+    });
+    Ok((snapshot, next_deadline))
+}
+
+impl Index {
+    fn command(&mut self, command: Value) -> Result<Value> {
+        let response = self
+            .model
+            .run(&json!({"op":"air","command":command}).to_string())?;
+        Ok(multicc_core::json_lenient::from_str(&response).map_err(|err| err.to_string())?)
+    }
+
+    fn refresh(&mut self, app: &App) -> Result<()> {
+        let result = self.rebuild(app);
+        let issue = result
+            .as_ref()
+            .err()
+            .filter(|_| self.checked_at.is_some())
+            .map(|error| {
+                let (code, message) = if multicc_core::air_routes::data_volume_full(&app.data_root)
+                {
+                    multicc_core::air_routes::DISK_FULL_ISSUE
+                } else {
+                    (error.code.as_str(), "首页摘要刷新失败，请稍后重试")
+                };
+                json!({"code":code,"message":message})
+            });
+        let notify = result.as_ref().is_ok_and(|changed| *changed) || self.issue != issue;
+        self.issue = issue;
+        if let Some(sender) = self.publication.as_ref().filter(|_| notify) {
+            sender.send_replace(());
+        }
+        result.map(|_| ())
+    }
+
+    fn rebuild(&mut self, app: &App) -> Result<bool> {
+        // The index guard lives on the blocking thread. A source may change
+        // through another route during assembly, so publish only a stable capture.
+        // Link resolution can remove a stale index row and rebuild it on the next pass.
+        for _ in 0..3 {
+            let store = sources::task_store(app, &mut self.task_store)?;
+            let Some(version) = sources::Version::capture(app, store)? else {
+                continue;
+            };
+            let now = shared::now();
+            if self.version.as_ref() == Some(&version)
+                && self.checked_at.is_some_and(|checked| now >= checked)
+                && self
+                    .run_state_deadline
+                    .is_none_or(|deadline| now as f64 <= deadline)
+            {
+                self.checked_at = Some(now);
+                return Ok(false);
+            }
+            let (sessions, directories) = &version.records;
+            let inputs = Inputs::from_snapshot(
+                version.board(&app.data_root)?,
+                sessions.clone(),
+                directories.clone(),
+                &mut store.db,
+            )?;
+            let (snapshot, deadline) = project(&mut store.db, &inputs, &version.lists, now as f64)?;
+            if sources::Version::capture(app, store)?.as_ref() != Some(&version) {
+                continue;
+            }
+            if !self.opened {
+                let epoch = random_uuid_v4().map_err(|e| e.to_string())?;
+                self.command(json!({"op":"open","epoch":epoch}))?;
+                self.opened = true;
+            }
+            let event = self.command(json!({"op":"apply","snapshot":snapshot}))?;
+            self.version = Some(version);
+            self.run_state_deadline = deadline;
+            self.checked_at = Some(now);
+            return Ok(!event.is_null());
+        }
+        Err("Air sources changed during projection".to_owned().into())
+    }
+
+    fn sync(&mut self, app: &App, command: Value) -> Result<Value> {
+        if let Err(failure) = self.refresh(app) {
+            if self.checked_at.is_none() {
+                return Err(failure);
+            }
+        }
+        let mut answer = self.command(command)?;
+        answer["checkedAt"] = json!(self.checked_at);
+        answer["degraded"] = json!(self.issue.is_some());
+        if let Some(issue) = &self.issue {
+            answer["issue"] = issue.clone();
+        }
+        Ok(answer)
+    }
+}
+
+async fn with_index<T: Send + 'static>(
+    app: &Arc<App>,
+    operation: impl FnOnce(&App, &mut Index) -> Result<T> + Send + 'static,
+) -> std::result::Result<T, String> {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut index = app
+            .air_read_model
+            .lock()
+            .map_err(|_| "Air index lock poisoned".to_owned())?;
+        operation(&app, &mut index).map_err(|error| error.code)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// After a durable source write, refresh the same index used by HTTP and WebSocket.
+/// A projection failure leaves the prior publication available for subsequent sync.
+pub(crate) async fn refresh_after_write(app: &Arc<App>) -> std::result::Result<(), String> {
+    with_index(app, |app, index| index.refresh(app)).await
+}
+
+/// Subscribe before replaying the client's cursor. Notifications can coalesce, so
+/// each wake calls `socket_sync` with the last cursor actually sent to the client.
+pub(crate) async fn subscribe(app: &Arc<App>) -> std::result::Result<watch::Receiver<()>, String> {
+    with_index(app, |_, index| {
+        Ok(index
+            .publication
+            .get_or_insert_with(|| watch::channel(()).0)
+            .subscribe())
+    })
+    .await
+}
+
+/// Replay bounded deltas or a reset, with day-specific task counts and health.
+pub(crate) async fn socket_sync(
+    app: &Arc<App>,
+    cursor: String,
+    day_start: f64,
+) -> std::result::Result<Value, String> {
+    with_index(app, move |app, index| {
+        index.sync(
+            app,
+            json!({"op":"sync","since":cursor,"dayStart":day_start}),
+        )
+    })
+    .await
+}
+
+pub(crate) async fn changes(app: &Arc<App>, cursor: String) -> std::result::Result<Value, String> {
+    with_index(app, move |app, index| {
+        index.refresh(app)?;
+        index.command(json!({"op":"changes","since":cursor}))
+    })
+    .await
+}
+
+/// Run after the record owner and task store are available, before accepting
+/// new turns. Each interrupted operation retains its identity on failure.
+pub(crate) async fn recover_pending_operations(
+    app: &Arc<App>,
+) -> std::result::Result<Value, String> {
+    let _write = app.task_routes_write.lock().await;
+    let root = app.data_root.clone();
+    let (assignments, moves) = tokio::task::spawn_blocking(move || {
+        if !shared::store_file(&root)
+            .try_exists()
+            .map_err(|error| error.to_string())?
+        {
+            return Ok::<_, String>((Value::Null, Value::Null));
+        }
+        let mut store = shared::store(&root)?;
+        Ok((
+            shared::store_call(
+                &mut store,
+                json!({"op":"list","kind":"task-employee:session-fence"}),
+            )?,
+            shared::store_call(&mut store, json!({"op":"list","kind":"task:relocation"}))?,
+        ))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let maintenance = workspace::recover_pending(app, &assignments)
+        .await
+        .map_err(|error| error.code)?;
+    let mut employees = Vec::new();
+    for entry in assignments
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["airAssignment"] == true)
+    {
+        let request = json!({"taskId":entry["taskId"],"body":{"assigneeEmployeeId":entry["target"],"expectedVersion":entry["baselineVersion"]}});
+        let result = employee::assign(app, request).await;
+        employees.push(match result {
+            Ok(value) => value,
+            Err(error) => json!({"taskId":entry["taskId"],"ok":false,"error":error.code}),
+        });
+    }
+    let mut relocations = Vec::new();
+    for entry in moves.as_array().into_iter().flatten() {
+        let request = json!({"taskId":entry["taskId"],"body":{"dirId":entry["targetDirId"],"carry":entry["carry"]}});
+        let result = relocate_task(app, request).await;
+        relocations.push(match result {
+            Ok(value) => value,
+            Err(error) => json!({"taskId":entry["taskId"],"ok":false,"error":error}),
+        });
+    }
+    Ok(
+        json!({"workspaceMaintenance":maintenance,"employeeAssignments":employees,"relocations":relocations}),
+    )
+}
+
+fn csv(value: &Value) -> Value {
+    json!(js_string(value)
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>())
+}
+
+fn read_model(app: &App, request: &Value) -> Result<Value> {
+    // Take the index lock before assembly so an older capture cannot publish
+    // after a newer one. All filesystem and SQLite work is off the async worker.
+    let mut index = app
+        .air_read_model
+        .lock()
+        .map_err(|_| "Air index lock poisoned".to_owned())?;
+    let op = text(&request["op"]);
+    if matches!(op, "snapshot" | "page") {
+        index.refresh(app)?;
+    }
+    match op {
+        "snapshot" => index.command(json!({"op":"serialized"})),
+        "page" => {
+            let mut options = request.clone();
+            options.as_object_mut().unwrap().shift_remove("op");
+            let visits = request["visits"].as_str().map(|s| {
+                String::from_utf16_lossy(&s.encode_utf16().take(10000).collect::<Vec<_>>())
+            });
+            options["visits"] = visits
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| json!({}));
+            options["ids"] = request.get("ids").map(csv).unwrap_or(Value::Null);
+            index.command(json!({"op":"page","options":options}))
+        }
+        _ => {
+            let day = num(&request["dayStart"]);
+            let command = if truth(&request["cursor"]) {
+                json!({"op":"sync","since":js_string(&request["cursor"]),"dayStart":day})
+            } else {
+                let include = request.get("include").map(csv).unwrap_or_else(|| json!([]));
+                json!({"op":"bootstrap","include":include,"dayStart":day})
+            };
+            index.sync(app, command)
+        }
+    }
+}
+
+fn read_list(root: &Path, kind: &str, field: &str) -> std::result::Result<Vec<Value>, String> {
+    let file = root.join(format!("{kind}.json"));
+    let value = durable_state::load_or_recover(&file)
+        .map_err(|error| format!("{kind}: unreadable file: {error}"))?;
+    Ok(value
+        .and_then(|value| js::to_serde(&value)[field].as_array().cloned())
+        .unwrap_or_default())
+}
+
+fn load_list(root: &Path, kind: &str, field: &str) -> Vec<Value> {
+    read_list(root, kind, field).unwrap_or_else(|error| {
+        eprintln!("[multicc/air] {error}");
+        Vec::new()
+    })
+}
+
+fn save_list(root: &Path, kind: &str, value: &Value, code: &str, message: &str) -> Result<()> {
+    durable_state::save_compact(&root.join(format!("{kind}.json")), kind, &value.to_string())
+        .map_err(|error| {
+            eprintln!("[multicc/{kind}] save failed: {error}");
+            Failure::new(500, code, message)
+        })
+}
+
+fn normalize_ids(values: &[Value], limit: usize, known: &HashSet<&str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    values
+        .iter()
+        .filter_map(Value::as_str)
+        .map(js_trim)
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .take(limit)
+        .filter(|id| known.contains(id))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn read_ids(root: &Path, kind: &str, limit: usize, known: &HashSet<&str>) -> Vec<String> {
+    normalize_ids(&load_list(root, kind, "taskIds"), limit, known)
+}
+
+pub(crate) fn pins(root: &Path, state: &Value, shell: &Value) -> Vec<String> {
+    let visible = air::visible(state, shell);
+    let known = visible.iter().filter_map(|t| t["id"].as_str()).collect();
+    read_ids(root, "air-pins", 100, &known)
+}
+
+fn task_id<'a>(request: &'a Value, known: &HashSet<&str>) -> Result<&'a str> {
+    let id = js_trim(text(&request["taskId"]));
+    if id.is_empty() {
+        return Err(Failure::new(400, "task_id_required", "taskId is required"));
+    }
+    if !known.contains(id) {
+        return Err(Failure::new(404, "task_not_found", "任务不存在"));
+    }
+    Ok(id)
+}
+
+fn problem(task: &Value, inputs: &Inputs, facts: &Value, now: f64) -> (Value, f64) {
+    let state = cards::run_state(task, facts, now);
+    let record = inputs.record(event_session(task));
+    let rs = &record["taskState"];
+    let at = [
+        num(&rs["endedAt"]),
+        num(&rs["pendingUserInput"]["createdAt"]),
+        num(&rs["lastTurnEndedAt"]),
+    ]
+    .into_iter()
+    .find(|at| *at != 0.)
+    .unwrap_or(0.)
+    .max(0.);
+    (
+        if matches!(text(&state), "error" | "waiting") {
+            state
+        } else {
+            Value::Null
+        },
+        at,
+    )
+}
+
+fn effective_ignores(
+    items: &[Value],
+    tasks: &[Value],
+    inputs: &Inputs,
+    facts: &Value,
+    now: f64,
+) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let tasks = tasks
+        .iter()
+        .map(|t| (text(&t["id"]), t))
+        .collect::<std::collections::HashMap<_, _>>();
+    items
+        .iter()
+        .filter_map(|entry| {
+            let id = js_trim(entry["taskId"].as_str()?);
+            if id.is_empty() || !seen.insert(id.to_owned()) {
+                return None;
+            }
+            let kind = if matches!(text(&entry["kind"]), "error" | "waiting") {
+                &entry["kind"]
+            } else {
+                &Value::Null
+            };
+            Some(json!({"taskId":id,"kind":kind,"stamp":num(&entry["stamp"])}))
+        })
+        .take(500)
+        .filter(|entry| {
+            let Some(task) = tasks.get(text(&entry["taskId"])) else {
+                return false;
+            };
+            let stamp = num(&entry["stamp"]);
+            let updated = num(&task["updatedAt"]);
+            if entry["kind"].is_null() {
+                return updated <= stamp;
+            }
+            let (kind, at) = problem(task, inputs, facts, now);
+            kind == entry["kind"] && at <= stamp && (at > 0. || updated <= stamp)
+        })
+        .collect()
+}
+
+fn ignored_ids(ignores: &[Value]) -> Vec<&Value> {
+    ignores.iter().map(|entry| &entry["taskId"]).collect()
+}
+
+fn lists(root: &Path, request: &Value, inputs: &Inputs) -> Result<Value> {
+    let visible = air::visible(&inputs.board, &json!(inputs.shell));
+    let known = visible
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect::<HashSet<_>>();
+    let op = text(&request["op"]);
+    if op == "todos-ignore" {
+        let id = task_id(request, &known)?;
+        let facts = run_facts(&inputs.records);
+        let now = shared::now() as f64;
+        let stored = load_list(root, "air-todo-ignores", "items");
+        let mut ignores = effective_ignores(&stored, &visible, inputs, &facts, now);
+        let existing = ignores.iter().position(|entry| entry["taskId"] == id);
+        let kind = if let Some(i) = existing {
+            ignores.remove(i)["kind"].clone()
+        } else {
+            let task = visible
+                .iter()
+                .find(|task| task["id"] == id)
+                .expect("visible id");
+            let (kind, at) = problem(task, inputs, &facts, now);
+            if kind.is_null() {
+                return Err(Failure::new(
+                    400,
+                    "todo_ignore_not_applicable",
+                    "只有出错或等待回复的任务可以忽略",
+                ));
+            }
+            if ignores.len() >= 500 {
+                return Err(Failure::new(
+                    409,
+                    "todo_ignore_limit_reached",
+                    "最多只能忽略 500 个任务",
+                ));
+            }
+            let stamp = [at, num(&task["updatedAt"]), shared::now() as f64]
+                .into_iter()
+                .find(|n| *n > 0.)
+                .unwrap_or_default();
+            ignores.push(json!({"taskId":id,"kind":kind,"stamp":stamp}));
+            kind
+        };
+        save_list(
+            root,
+            "air-todo-ignores",
+            &json!({"items":ignores}),
+            "todo_ignore_save_failed",
+            "忽略状态无法保存",
+        )?;
+        return Ok(
+            json!({"ignored":existing.is_none(),"kind":kind,"taskIds":ignored_ids(&ignores),
+            "todos":read_ids(root,"air-todos",500,&known)}),
+        );
+    }
+
+    let (kind, label, prefix, limit) = if op.starts_with("pins-") {
+        ("air-pins", " Pin", "pin", 100)
+    } else {
+        ("air-todos", "标记待办", "todo", 500)
+    };
+    let ids = if op.ends_with("-replace") {
+        normalize_ids(
+            request["taskIds"].as_array().map_or(&[], Vec::as_slice),
+            limit,
+            &known,
+        )
+    } else {
+        let mut ids = read_ids(root, kind, limit, &known);
+        if op.ends_with("-read") {
+            return Ok(json!(ids));
+        }
+        let id = task_id(request, &known)?;
+        if let Some(index) = ids.iter().position(|old| old == id) {
+            ids.remove(index);
+        } else {
+            if ids.len() == limit {
+                return Err(Failure::new(
+                    409,
+                    format!("{prefix}_limit_reached"),
+                    format!("最多只能{label} {limit} 个任务"),
+                ));
+            }
+            ids.push(id.into());
+        }
+        ids
+    };
+    save_list(
+        root,
+        kind,
+        &json!({"taskIds":ids}),
+        &format!("{prefix}_save_failed"),
+        &format!("{} state could not be saved", label.trim()),
+    )?;
+    Ok(json!(ids))
+}
+
+fn archive_inactive(
+    root: &Path,
+    store: &mut TaskStore,
+    inputs: &mut Inputs,
+    live: &HashSet<String>,
+) -> Result<Value> {
+    let mut busy_sessions = live.clone();
+    let mut busy_tasks = Vec::new();
+    let mut activity = Map::new();
+    for (id, record) in &inputs.records {
+        if record["kind"] != "chat" {
+            continue;
+        }
+        activity.insert(id.clone(), record["lastWorkAt"].clone());
+        if matches!(
+            text(session_run_state(record)),
+            "running" | "queued" | "waiting" | "background"
+        ) {
+            busy_sessions.insert(id.clone());
+        }
+        if busy_sessions.contains(id) {
+            busy_tasks.extend(
+                [&record["taskBoundTaskId"], &record["taskState"]["taskId"]]
+                    .into_iter()
+                    .filter(|id| truth(id)),
+            );
+        }
+    }
+    let at = shared::now();
+    let eligible = air::inactive_done(
+        &inputs.board,
+        &json!({
+            "shellTasks":inputs.shell,"busySessions":busy_sessions,"busyTasks":busy_tasks,"activity":activity,"now":at,
+        }),
+    );
+    let mut archived = Vec::new();
+    for id in eligible.as_array().into_iter().flatten() {
+        let task = board::resolve(&inputs.board, text(id));
+        if shared::mutation_fenced(store, &task)? {
+            continue;
+        }
+        board::apply(
+            &mut inputs.board,
+            &json!({"action":"lifecycle","operation":"archive","taskId":id,"now":at}),
+        )?;
+        archived.push(id);
+    }
+    if !archived.is_empty() {
+        shared::persist(root, &mut inputs.board).map_err(|error| {
+            eprintln!("[multicc/air] archive failed: {error}");
+            Failure::new(500, "archive_failed", "归档保存失败")
+        })?;
+    }
+    Ok(json!({"ok":true,"archived":archived}))
+}
+
+pub(super) fn supports(op: &str) -> bool {
+    matches!(
+        op,
+        "snapshot"
+            | "sync"
+            | "page"
+            | "archive-inactive"
+            | "reclaim"
+            | "resolve"
+            | "pins-read"
+            | "pins-replace"
+            | "pins-toggle"
+            | "todos-read"
+            | "todos-replace"
+            | "todos-toggle"
+            | "todos-ignore"
+            | "task-detail-scope"
+            | "task-open"
+            | "roles"
+            | "employee"
+            | "reconcile"
+            | "create-task"
+    )
+}
+
+pub(super) async fn call(app: &Arc<App>, request: Value) -> Result<Value> {
+    if request["op"] == "reconcile" {
+        return evidence::reconcile(app, request).await;
+    }
+    if request["op"] == "reclaim" {
+        return workspace::reclaim(app, &request).await;
+    }
+    if request["op"] == "employee" {
+        return employee::assign(app, request).await;
+    }
+    let live = if request["op"] == "archive-inactive" {
+        shared::busy_sessions(app).await?
+    } else {
+        HashSet::new()
+    };
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let op = text(&request["op"]);
+        if matches!(op, "snapshot" | "sync" | "page") {
+            return read_model(&app, &request);
+        }
+        let mut store = shared::store(&app.data_root)?;
+        let mut inputs = Inputs::load(&app, &mut store)?;
+        match op {
+            "archive-inactive" => archive_inactive(&app.data_root, &mut store, &mut inputs, &live),
+            "resolve" => resolve(&mut store, &inputs, &request),
+            "create-task" => creation::create(&app, &mut store, &inputs, &request["body"]),
+            "task-detail-scope" | "task-open" => {
+                if creation::bind(&app, &mut store, &inputs, text(&request["taskId"]))?.is_some() {
+                    inputs = Inputs::load(&app, &mut store)?;
+                }
+                let detail = detail(&mut store, &inputs, &request)?;
+                if op == "task-open" {
+                    if let Err(error) =
+                        mark_seen(&app.data_root, &mut inputs.board, text(&detail["taskId"]))
+                    {
+                        eprintln!("[multicc/air] mark seen: {error}");
+                    }
+                }
+                Ok(detail)
+            }
+            "roles" => detail(&mut store, &inputs, &request),
+            _ => lists(&app.data_root, &request, &inputs),
+        }
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+fn mark_seen(root: &Path, state: &mut Value, id: &str) -> std::result::Result<(), String> {
+    let task = board::resolve(state, id);
+    let result = cards::attention(&json!({"action":"seen","task":task,"at":shared::now()}));
+    if result["changed"] == true {
+        state["tasks"][text(&task["id"])] = result["task"].clone();
+        shared::persist(root, state)?;
+    }
+    Ok(())
+}
+
+fn resolve(store: &mut TaskStore, inputs: &Inputs, q: &Value) -> Result<Value> {
+    let mut id = if truth(&q["task"]) {
+        js_string(&q["task"])
+    } else {
+        String::new()
+    };
+    if id.is_empty() && truth(&q["session"]) {
+        let session = js_string(&q["session"]);
+        let record = inputs.records.get(&session).unwrap_or(&Value::Null);
+        let task = store.chat_task_for_session(&session)?;
+        id = text(first(&record["taskBoundTaskId"], &task["id"])).to_owned();
+    }
+    if id.is_empty() && truth(&q["shell"]) {
+        let shell = store.shell_record(&js_string(&q["shell"]))?;
+        id = text(first(&shell["currentTaskId"], &shell["activeTaskId"])).to_owned();
+    }
+    if id.is_empty() {
+        return Ok(json!({"taskId":null,"dirId":null}));
+    }
+    let task = board::resolve(&inputs.board, &id);
+    let entry = inputs
+        .shell
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap_or(&task);
+    if entry.is_null() {
+        return Err(Failure::new(404, "task_not_found", "任务不存在"));
+    }
+    let record = inputs.record(session_id(entry));
+    Ok(json!({"taskId":id,"dirId":inputs.dir(entry,record)}))
+}
+
+fn detail(store: &mut TaskStore, inputs: &Inputs, q: &Value) -> Result<Value> {
+    let id = text(&q["taskId"]);
+    let mut task = board::resolve(&inputs.board, id);
+    let entry = inputs
+        .shell
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .cloned()
+        .unwrap_or_else(|| task.clone());
+    if entry.is_null()
+        || entry["embedded"] == true
+        || (truth(&entry["separatedFromTaskId"]) && !truth(&entry["ready"]))
+    {
+        return Err(Failure::new(404, "task_not_found", "任务不存在"));
+    }
+    if task.is_null() {
+        task = entry.clone();
+    }
+    let task_id = text(&task["id"]);
+    let access = task_access(store, &entry, &task, &records_map(inputs))?;
+    let sid = first(session_id(&entry), session_id(&task));
+    let record = inputs.record(sid);
+    let dir_id = inputs.dir(&task, record);
+    let directory = inputs
+        .directories
+        .iter()
+        .find(|d| !dir_id.is_null() && d["id"] == dir_id)
+        .unwrap_or(&Value::Null);
+    let open = q["op"] == "task-open";
+    if q["op"] == "roles" {
+        if access["readOnly"] == true {
+            return Err(Failure::new(409, "task_not_writable", "任务为只读"));
+        }
+        if shared::mutation_fenced(store, &task)? {
+            return Err(Failure::new(409, "task_busy", "任务正在更新归属"));
+        }
+        return shared::store_call(
+            store,
+            json!({
+                "op":"rule","action":"roleUpdate","taskId":task_id,"input":q["body"],
+                "record":record,"directory":directory,"now":shared::now(),
+            }),
+        )
+        .map_err(store_failure);
+    }
+    if q["visit"] == true || (open && q.get("visit").is_none()) {
+        shared::store_call(store, json!({"op":"retentionVisit","id":task_id}))?;
+    }
+    let roles = if inputs.shell.iter().any(|entry| entry["id"] == task_id) {
+        shared::store_call(store, json!({
+            "op":"rule","action":"roleCurrent","taskId":task_id,"record":record,"directory":directory,
+        })).map_err(store_failure)?
+    } else {
+        json!({"taskId":task_id,"version":0,"bindings":[]})
+    };
+    let readonly = access["readOnly"] == true;
+    let source_sid = &access["sourceSessionId"];
+    if open {
+        let r = if readonly {
+            inputs.record(source_sid)
+        } else {
+            record
+        };
+        let allowed = r["kind"] == "chat"
+            && r["taskExecutionSlot"] != true
+            && !matches!(text(&r["type"]), "aux" | "gateway");
+        let session = allowed.then(|| {
+            json!({
+                "id":r["id"],"kind":"chat","dirId":r["dirId"],"label":r["label"],"cli":r["cli"],
+                "cwd":first(&r["worktreePath"],&directory["path"]),"createdAt":r["createdAt"],
+                "taskBoundTaskId":r["taskBoundTaskId"],"autoCommit":r["autoCommit"] != false,
+            })
+        });
+        return Ok(json!({
+            "ok":true,"taskId":task_id,"readOnly":readonly,"sessionId":sid,"sourceSessionId":source_sid,
+            "configuration":allowed.then(||runtime(r,true)),"roleBindings":roles,"session":session,
+        }));
+    }
+    let mut sessions = board::run_ids(&task);
+    sessions.extend([sid.clone(), source_sid.clone()].into_iter().filter(truth));
+    sessions.extend(
+        entry["historySessionIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|id| truth(id))
+            .cloned(),
+    );
+    let sessions = board::unique(sessions);
+    let snapshots = entry["snapshotIds"].as_array().cloned().unwrap_or_default();
+    let task_dto = shared::task_dto(
+        &inputs.board,
+        &task,
+        &inputs.records.values().cloned().collect::<Vec<_>>(),
+        multicc_core::task_domain::host::Facts::default().host(),
+    );
+    let admission = admission(store)?;
+    let card = resource(&entry, record, &task, &dir_id, &access, &admission);
+    Ok(json!({
+        "ok":true,"task":task_dto,"readOnly":readonly,"sessionId":sid,"sourceSessionId":source_sid,
+        "resource":card["resource"],"configuration":runtime(record,false),"roleBindings":roles,
+        "messageScope":{"sessionIds":sessions,"snapshotIds":snapshots,"streaming":[]},
+    }))
+}
+
+fn store_failure(error: String) -> Failure {
+    if let Some(facts) = error
+        .strip_prefix("TASK_RULE:")
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    {
+        return Failure::new(
+            facts["status"].as_u64().unwrap_or(500) as u16,
+            text(&facts["code"]),
+            text(&facts["message"]),
+        );
+    }
+    Failure::from(error)
+}
+
+pub(crate) fn chat_session(app: &App, id: &str) -> std::result::Result<Value, String> {
+    let inner = || -> Result<Value> {
+        let mut store = shared::store(&app.data_root)?;
+        let inputs = Inputs::load(app, &mut store)?;
+        let card = board::resolve(&inputs.board, id);
+        if card.is_null() {
+            return Err(Failure::new(404, "task_not_found", "任务不存在"));
+        }
+        let id = text(&card["id"]);
+        if let Some(created) = creation::bind(app, &mut store, &inputs, id)? {
+            return Ok(json!({"ok":true,"sessionId":created["sessionId"],"created":true}));
+        }
+        let request = json!({"op":"task-open","taskId":id,"visit":false});
+        let entry = detail(&mut store, &inputs, &request)?;
+        if entry["readOnly"] == true {
+            let mut entry = entry;
+            entry["sessionId"] = Value::Null;
+            return Ok(entry);
+        }
+        if entry["sessionId"].is_string() && entry["session"].is_object() {
+            return Ok(json!({"ok":true,"sessionId":entry["sessionId"],"created":false}));
+        }
+        Err(Failure::new(409, "directory_not_found", "工作目录无效"))
+    };
+    match inner() {
+        Ok(value) => Ok(value),
+        Err(failure) if failure.status < 500 => Ok(json!({
+            "reply":{"status":failure.status,"body":{"error":failure.code}},
+        })),
+        Err(failure) => Err(failure.code),
+    }
+}

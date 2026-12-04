@@ -15,21 +15,18 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
 use futures_util::{SinkExt, StreamExt};
-use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::{
-    tungstenite::{protocol::Role, Message},
-    WebSocketStream,
-};
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
 use multicc_core::agy_remote::FILE_MODE_REMOTE_MCP;
 use multicc_core::egress_plugin::LOOPBACK_NO_PROXY;
@@ -37,12 +34,12 @@ use multicc_core::http_gate::encode_uri_component;
 
 use crate::app::download::decode_uri_component;
 use crate::app::express::{self, RequestCtx};
-use crate::app::provider_relay;
+use crate::app::{provider_relay, App};
 use crate::cli_relay_bridge::{
-    build_cli_remote_guidance, resolve_host_exec_mcp_bin, stable_session_scratch_dir, upgrade_ws,
-    ws_config, HostRelayBridge, RouterContext, RouterMcpSpec, ROUTER_MCP_ENV_VARS,
-    START_FRAME_TIMEOUT,
+    build_cli_remote_guidance, resolve_host_exec_mcp_bin, serve_admitted_ws,
+    stable_session_scratch_dir, HostRelayBridge, RouterContext, RouterMcpSpec, START_FRAME_TIMEOUT,
 };
+use crate::cli_relay_client::RelayWriterTurn;
 use crate::host_port;
 
 const HOST_EXEC_ENV_VARS: &[&str] = &[
@@ -162,25 +159,7 @@ fn build_codex_mcp_config_args(
         "mcp_servers.multicc_host_exec.default_tools_approval_mode=\"approve\"".to_string(),
     ];
     if let Some(spec) = router_mcp {
-        cfg.extend([
-            format!(
-                "mcp_servers.multicc_router.command={}",
-                json!(spec.node_bin)
-            ),
-            format!(
-                "mcp_servers.multicc_router.args={}",
-                json!([spec.script_path.to_string_lossy().into_owned()])
-            ),
-            format!(
-                "mcp_servers.multicc_router.env_vars={}",
-                json!(ROUTER_MCP_ENV_VARS)
-            ),
-            "mcp_servers.multicc_router.enabled=true".to_string(),
-            "mcp_servers.multicc_router.required=true".to_string(),
-            "mcp_servers.multicc_router.startup_timeout_sec=60".to_string(),
-            "mcp_servers.multicc_router.tool_timeout_sec=21630".to_string(),
-            "mcp_servers.multicc_router.default_tools_approval_mode=\"approve\"".to_string(),
-        ]);
+        cfg.extend(spec.codex_config_args());
     }
     for name in bridged_mcp_servers {
         if crate::cli_relay_mcp_tunnel::is_valid_external_mcp_name(name) {
@@ -228,15 +207,25 @@ async fn lookup_host_codex_provider(
 }
 
 /// `GET /codex-proxy/<providerId>/cli-ping`
-pub async fn handle_ping(ctx: &RequestCtx, peer: &str, host_port_num: u16) -> Response<Body> {
+pub async fn handle_ping(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    peer: &str,
+    host_port_num: u16,
+) -> Response<Body> {
     let Some(provider_id) = parse_cli_ping_provider_id(&ctx.path) else {
         return express::error(ctx, 404, "not found");
     };
-    let headers = match provider_relay::admission(ctx, peer, host_port_num).await {
+    let headers = match provider_relay::admission_for_app(app, ctx, peer, host_port_num).await {
         Ok(h) => h,
         Err(refusal) => return *refusal,
     };
-    let provider_name = match lookup_host_codex_provider(host_port_num, &provider_id).await {
+    let lookup = if app.node_enabled {
+        lookup_host_codex_provider(host_port_num, &provider_id).await
+    } else {
+        provider_relay::provider_name(app, "codex", &provider_id).await
+    };
+    let provider_name = match lookup {
         Ok(Some(name)) => name,
         Ok(None) => {
             let mut resp = express::json(
@@ -296,7 +285,7 @@ pub async fn handle_ws(
     host_port_num: u16,
     public_port: u16,
     router_mcp: Option<RouterMcpSpec>,
-    mut request: Request<Body>,
+    request: Request<Body>,
 ) -> Response<Body> {
     let path = request.uri().path().to_string();
     let Some(provider_id) = parse_cli_turn_provider_id(&path) else {
@@ -308,11 +297,11 @@ pub async fn handle_ws(
 
     let (parts, body) = request.into_parts();
     let ctx = RequestCtx::new(&parts);
-    if let Err(refusal) =
-        provider_relay::admission(&ctx, &peer.ip().to_string(), host_port_num).await
+    let headers = match provider_relay::admission(&ctx, &peer.ip().to_string(), host_port_num).await
     {
-        return *refusal;
-    }
+        Ok(headers) => headers,
+        Err(refusal) => return *refusal,
+    };
     match lookup_host_codex_provider(host_port_num, &provider_id).await {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -328,26 +317,39 @@ pub async fn handle_ws(
         }
     }
 
-    request = Request::from_parts(parts, body);
-    let (response, upgrade) = match upgrade_ws(&mut request) {
-        Ok(pair) => pair,
-        Err(rejected) => return rejected,
-    };
+    handle_admitted_ws(
+        Request::from_parts(parts, body),
+        &headers,
+        provider_id,
+        public_port,
+        router_mcp,
+    )
+}
 
-    tokio::spawn(async move {
-        let Ok(upgraded) = upgrade.await else { return };
-        let socket = WebSocketStream::from_raw_socket(
-            TokioIo::new(upgraded),
-            Role::Server,
-            Some(ws_config()),
-        )
-        .await;
-        serve_codex_relay_session(socket, provider_id, public_port, router_mcp).await;
-    });
-    response
+/// Upgrade only after the caller has checked the request's scoped relay grant
+/// and resolved the account or provider from the same route.
+pub(crate) fn handle_admitted_ws(
+    request: Request<Body>,
+    response_headers: &[(String, String)],
+    provider_id: String,
+    public_port: u16,
+    router_mcp: Option<RouterMcpSpec>,
+) -> Response<Body> {
+    serve_admitted_ws(request, response_headers, move |socket| {
+        serve_codex_relay_session(socket, provider_id, public_port, router_mcp)
+    })
 }
 
 fn send_codex_error_and_exit(tx: &mpsc::UnboundedSender<String>, message: &str) {
+    send_codex_error(tx, message);
+    send_codex_exit(
+        tx,
+        None,
+        json!({ "type": "exit", "code": 1, "stderr": message, "writerStopped": true }),
+    );
+}
+
+fn send_codex_error(tx: &mpsc::UnboundedSender<String>, message: &str) {
     let evt = json!({
         "method": "turn/completed",
         "params": {
@@ -359,7 +361,17 @@ fn send_codex_error_and_exit(tx: &mpsc::UnboundedSender<String>, message: &str) 
     })
     .to_string();
     let _ = tx.send(json!({ "type": "cli_event", "line": evt }).to_string());
-    let _ = tx.send(json!({ "type": "exit", "code": 1, "stderr": message }).to_string());
+}
+
+fn send_codex_exit(
+    tx: &mpsc::UnboundedSender<String>,
+    writer_turn: Option<&RelayWriterTurn>,
+    mut exit: Value,
+) {
+    if let Some(writer_turn) = writer_turn {
+        exit["writerTurn"] = json!(writer_turn);
+    }
+    let _ = tx.send(exit.to_string());
 }
 
 async fn write_jsonrpc(stdin: &mut tokio::process::ChildStdin, val: &Value) -> Result<(), String> {
@@ -423,6 +435,13 @@ pub async fn serve_codex_relay_session<S>(
         }
     };
 
+    let writer_turn = RelayWriterTurn::read(&start_val);
+    if start_val.get("writerTurn").is_some() && writer_turn.is_none() {
+        send_codex_error_and_exit(&ws_tx, "Codex CLI 借道回合标识无效");
+        drop(ws_tx);
+        let _ = writer_task.await;
+        return;
+    }
     let clean_opt = |key: &str| {
         start_val
             .get(key)
@@ -511,6 +530,7 @@ pub async fn serve_codex_relay_session<S>(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env("HOME", &isolated_home)
+        .env("USERPROFILE", &isolated_home)
         .env("CODEX_HOME", &codex_home)
         .env("MULTICC_CODEX_RELAY_KEY", "multicc-cli-relay")
         .env("NO_PROXY", LOOPBACK_NO_PROXY)
@@ -526,6 +546,8 @@ pub async fn serve_codex_relay_session<S>(
         router_ctx.as_ref(),
     );
 
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -547,14 +569,33 @@ pub async fn serve_codex_relay_session<S>(
     let child_stdout = child.stdout.take().expect("codex stdout");
     let child_stderr = child.stderr.take();
 
-    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    enum ClientStop {
+        CancelOrDisconnect,
+        WaitingForUser,
+    }
+    let (stop_tx, mut stop_rx) = oneshot::channel::<ClientStop>();
     let bridge_handle = bridge.handle();
+    let expected_writer = writer_turn.clone();
     let reader_task = tokio::spawn(async move {
+        let mut stop = ClientStop::CancelOrDisconnect;
         while let Some(msg_res) = ws_stream.next().await {
             let Ok(msg) = msg_res else { break };
             match msg {
                 Message::Text(text) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                        if val["type"] == "cancel" {
+                            break;
+                        }
+                        if val["type"] == "stop" && val["reason"] == "user_input_required" {
+                            if expected_writer
+                                .as_ref()
+                                .is_some_and(|turn| turn.matches_frame(&val))
+                            {
+                                stop = ClientStop::WaitingForUser;
+                                break;
+                            }
+                            continue;
+                        }
                         bridge_handle.handle_client_frame(&val).await;
                     }
                 }
@@ -563,7 +604,7 @@ pub async fn serve_codex_relay_session<S>(
             }
         }
         bridge_handle.fail_all_pending().await;
-        let _ = cancel_tx.send(());
+        let _ = stop_tx.send(stop);
     });
 
     let stderr_task = tokio::spawn(async move {
@@ -592,8 +633,21 @@ pub async fn serve_codex_relay_session<S>(
         ) {
             Ok(staged) => Some(staged),
             Err(err) => {
+                drop(child_stdin);
+                let writer_stopped = stop_relay_child(&mut child, false).await;
+                reader_task.abort();
+                stderr_task.abort();
                 bridge.shutdown().await;
-                send_codex_error_and_exit(&ws_tx, &err);
+                if writer_stopped {
+                    send_codex_error(&ws_tx, &err);
+                }
+                send_codex_exit(
+                    &ws_tx,
+                    writer_turn.as_ref(),
+                    json!({
+                        "type":"exit","code":1,"writerStopped":writer_stopped
+                    }),
+                );
                 drop(ws_tx);
                 let _ = writer_task.await;
                 return;
@@ -631,6 +685,7 @@ pub async fn serve_codex_relay_session<S>(
     let mut next_rpc_id: u64 = 1;
     let mut rpc_failed: Option<String> = None;
     let mut client_cancelled = false;
+    let mut waiting_for_user = false;
 
     let init_id = next_rpc_id;
     next_rpc_id += 1;
@@ -669,8 +724,9 @@ pub async fn serve_codex_relay_session<S>(
     while rpc_failed.is_none() && phase != Phase::Done {
         let next_line = tokio::select! {
             line = lines.next_line() => line,
-            _ = &mut cancel_rx => {
-                client_cancelled = true;
+            stop = &mut stop_rx => {
+                waiting_for_user = matches!(stop, Ok(ClientStop::WaitingForUser));
+                client_cancelled = !waiting_for_user;
                 break;
             }
         };
@@ -692,6 +748,19 @@ pub async fn serve_codex_relay_session<S>(
         {
             let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
             let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+            if method == "item/tool/requestUserInput"
+                && active_thread_id.as_deref().is_some_and(|id| {
+                    msg["params"]["threadId"]
+                        .as_str()
+                        .is_none_or(|source| source == id)
+                })
+                && ws_tx
+                    .send(json!({"type": "cli_event", "line": trimmed}).to_string())
+                    .is_err()
+            {
+                client_cancelled = true;
+                break;
+            }
             let reply = if method.contains("requestApproval") || method.ends_with("Approval") {
                 json!({
                     "jsonrpc": "2.0",
@@ -921,9 +990,14 @@ pub async fn serve_codex_relay_session<S>(
     }
 
     drop(child_stdin);
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    let stderr_text = stderr_task.await.unwrap_or_default();
+    let writer_stopped = stop_relay_child(&mut child, waiting_for_user).await;
+    let mut stderr_task = stderr_task;
+    let stderr_text = tokio::time::timeout(Duration::from_secs(2), &mut stderr_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    stderr_task.abort();
     reader_task.abort();
     let _ = reader_task.await;
     bridge.shutdown().await;
@@ -931,22 +1005,54 @@ pub async fn serve_codex_relay_session<S>(
         let _ = std::fs::remove_dir_all(&scratch_dir);
     }
 
-    if !client_cancelled {
-        if let Some(err) = rpc_failed {
-            let full = if stderr_text.trim().is_empty() {
-                err
-            } else {
-                format!("{err}（{}）", stderr_text.trim())
-            };
-            send_codex_error_and_exit(&ws_tx, &full);
+    let mut exit = json!({"type":"exit","writerStopped":writer_stopped});
+    let exit_code = if waiting_for_user {
+        exit["reason"] = json!("user_input_required");
+        if writer_stopped {
+            0
         } else {
-            let _ =
-                ws_tx.send(json!({ "type": "exit", "code": 0, "stderr": stderr_text }).to_string());
+            1
         }
-    }
+    } else if !writer_stopped || client_cancelled {
+        if client_cancelled {
+            130
+        } else {
+            1
+        }
+    } else if let Some(err) = rpc_failed {
+        let full = if stderr_text.trim().is_empty() {
+            err
+        } else {
+            format!("{err}（{}）", stderr_text.trim())
+        };
+        send_codex_error(&ws_tx, &full);
+        exit["stderr"] = json!(full);
+        1
+    } else {
+        exit["stderr"] = json!(stderr_text);
+        0
+    };
+    exit["code"] = json!(exit_code);
+    send_codex_exit(&ws_tx, writer_turn.as_ref(), exit);
 
     drop(ws_tx);
     let _ = writer_task.await;
+}
+
+async fn stop_relay_child(child: &mut tokio::process::Child, graceful: bool) -> bool {
+    let pid = child.id().unwrap_or_default();
+    if graceful
+        && tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .is_ok_and(|status| status.is_ok())
+    {
+        return multicc_core::writer_group::stop_owned(pid).await;
+    }
+    let _ = child.start_kill();
+    let stopped = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .is_ok_and(|status| status.is_ok());
+    stopped && multicc_core::writer_group::stop_owned(pid).await
 }
 
 #[cfg(test)]
@@ -969,8 +1075,8 @@ mod tests {
     #[test]
     fn codex_mcp_config_uses_env_vars_and_never_embeds_secrets() {
         let router = RouterMcpSpec {
-            node_bin: "/usr/local/bin/node".to_string(),
-            script_path: PathBuf::from("/opt/multicc/src/native/detached-client-entry.js"),
+            command: "/usr/local/bin/multicc-gateway".to_string(),
+            args: vec!["router-mcp".to_string()],
         };
         let args = build_codex_mcp_config_args(
             "/usr/local/bin/multicc-gateway",
@@ -980,8 +1086,9 @@ mod tests {
         let joined = args.join("\n");
         assert!(joined.contains("mcp_servers.multicc_host_exec.env_vars="));
         assert!(joined.contains("mcp_servers.multicc_router.env_vars="));
-        assert!(joined.contains("\"MULTICC_RUST_ADDON\""));
-        assert!(joined.contains("\"MULTICC_RUST_PREBUILT_DIR\""));
+        assert!(joined.contains("mcp_servers.multicc_router.args=[\"router-mcp\"]"));
+        assert!(joined.contains("\"MULTICC_ROUTER_CAPABILITY\""));
+        assert!(!joined.contains("MULTICC_RUST_ADDON"));
         assert!(joined.contains(
             "mcp_servers.playwright.args=[\"mcp-relay-proxy\",\"--server\",\"playwright\"]"
         ));

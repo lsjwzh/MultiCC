@@ -11,10 +11,18 @@ use serde_json::{json, Value};
 use super::{express, host_read, notification_reads, push_routes::Route};
 use express::RequestCtx;
 
+mod business;
+mod delivery;
+
 const PUBLIC: &str = "VAPID_PUBLIC_KEY";
 const PRIVATE: &str = "VAPID_PRIVATE_KEY";
 
-fn configured(public: &str, private: &str) -> io::Result<String> {
+struct Vapid {
+    public: String,
+    private: [u8; 32],
+}
+
+fn configured(public: &str, private: &str) -> io::Result<Vapid> {
     let invalid = || io::Error::other("invalid VAPID configuration");
     let bytes = URL_SAFE_NO_PAD.decode(private).map_err(|_| invalid())?;
     let key = SecretKey::from_slice(&bytes).map_err(|_| invalid())?;
@@ -23,12 +31,15 @@ fn configured(public: &str, private: &str) -> io::Result<String> {
     {
         return Err(invalid());
     }
-    Ok(public.to_owned())
+    Ok(Vapid {
+        public: public.to_owned(),
+        private: key.to_bytes().into(),
+    })
 }
 
 // The environment wins over the writable configuration. Serialize first use and
 // replace both assignments in one atomic write so a restart reuses the same key.
-fn public_key() -> io::Result<String> {
+fn key_pair() -> io::Result<Vapid> {
     let public = std::env::var(PUBLIC).unwrap_or_default();
     let private = std::env::var(PRIVATE).unwrap_or_default();
     if !public.is_empty() && !private.is_empty() {
@@ -39,7 +50,7 @@ fn public_key() -> io::Result<String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         other => other,
     };
-    let existing = |text: &str| -> Option<io::Result<String>> {
+    let existing = |text: &str| -> Option<io::Result<Vapid>> {
         let value = |name: &str| {
             text.lines()
                 .filter_map(dotenv::parse_line)
@@ -68,13 +79,16 @@ fn public_key() -> io::Result<String> {
     }
     out.push_str(&format!("{PUBLIC}={public}\n{PRIVATE}={private}\n"));
     state_file::write_text_atomic(&file, &out, state_file::FILE_MODE, state_file::DIR_MODE)?;
-    Ok(public)
+    Ok(Vapid {
+        public,
+        private: key.to_bytes().into(),
+    })
 }
 
 pub async fn vapid(ctx: &RequestCtx, key: &tokio::sync::OnceCell<String>) -> Response<Body> {
     let value = key
         .get_or_try_init(|| async {
-            tokio::task::spawn_blocking(public_key)
+            tokio::task::spawn_blocking(|| key_pair().map(|key| key.public))
                 .await
                 .map_err(io::Error::other)?
         })
@@ -180,14 +194,228 @@ pub async fn health(app: &super::App, ctx: &RequestCtx) -> Response<Body> {
         return host_read::internal_from_answer(ctx, &json!({"detail":"push storage unavailable"}));
     };
     let endpoints: Vec<_> = rows.iter().map(|row| &row["endpoint"]).collect();
-    // Delivery statistics in the legacy runtime are process-local. Standalone
-    // currently has no sender, so no sends have been recorded in this process.
+    let health = app.push_delivery.health.lock().unwrap();
     host_read::push_health(
         ctx,
         Some(&json!({
             "endpoints": endpoints, "barkConfigured": devices.iter().any(|row| row["enabled"] == true),
             "webhookConfigured": !cfg.webhook.is_empty(),
-            "barkHealth":{"lastSuccess":true}, "webhookHealth":{"lastSuccess":true}
+            "globalStats":{"totalSent":health.sent,"totalSuccess":health.delivered,"totalFail":health.failed,
+                "lastPushTime":health.last.as_ref().map(|(time, _)| *time),
+                "lastPushType":health.last.as_ref().map(|(_, kind)| kind)},
+            "barkHealth":channel_health(health.bark), "webhookHealth":channel_health(health.webhook),
         })),
     )
+}
+
+#[derive(Default)]
+pub(super) struct PushDelivery {
+    business: business::Business,
+    health: std::sync::Mutex<DeliveryHealth>,
+}
+
+#[derive(Default)]
+struct DeliveryHealth {
+    sent: usize,
+    delivered: usize,
+    failed: usize,
+    last: Option<(i64, String)>,
+    cooldown: HashMap<String, i64>,
+    webhook: Option<(i64, bool)>,
+    bark: Option<(i64, bool)>,
+}
+
+async fn deliver(app: &super::App, payload: &Value) -> io::Result<delivery::Counts> {
+    let stats = delivery::broadcast(app, payload).await?;
+    if stats.subscriber_count > 0 {
+        let mut health = app.push_delivery.health.lock().unwrap();
+        health.sent += stats.subscriber_count;
+        health.delivered += stats.delivery_count;
+        health.failed += stats.failure_count;
+        health.last = Some((
+            super::now_ms(),
+            payload["type"].as_str().unwrap_or("").into(),
+        ));
+    }
+    Ok(stats)
+}
+
+fn channel_health(last: Option<(i64, bool)>) -> Value {
+    let (time, success) = last.unwrap_or((0, true));
+    json!({"lastSendTime":time,"lastSuccess":success,
+        "lastError":if success { "" } else { "delivery_error" }})
+}
+
+async fn webhook(app: &super::App, url: &str, payload: &Value) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let mut request = crate::outbound::Request::get(url, std::time::Duration::from_secs(8));
+    request.method = reqwest::Method::POST;
+    request
+        .headers
+        .push(("Content-Type".into(), "application/json".into()));
+    request.body = Some(payload.to_string().into_bytes());
+    request.max_body = Some(64 * 1024);
+    let time = super::now_ms();
+    let success = app
+        .outbound
+        .send(request)
+        .await
+        .is_ok_and(|reply| (200..300).contains(&reply.status));
+    app.push_delivery.health.lock().unwrap().webhook = Some((time, success));
+    success
+}
+
+async fn bark(
+    app: &super::App,
+    addresses: Vec<url::Url>,
+    title: &str,
+    body: &str,
+    link: &str,
+) -> bool {
+    use futures_util::{stream, StreamExt};
+    let time = super::now_ms();
+    let success = stream::iter(addresses.into_iter().map(|mut url| async move {
+        let Ok(mut path) = url.path_segments_mut() else {
+            return false;
+        };
+        path.pop_if_empty().push(title).push(body);
+        drop(path);
+        url.query_pairs_mut()
+            .append_pair("group", "multicc")
+            .append_pair("url", link);
+        let mut request = crate::outbound::Request::get(url, std::time::Duration::from_secs(8));
+        request.max_body = Some(64 * 1024);
+        app.outbound.send(request).await.is_ok_and(|reply| {
+            (200..300).contains(&reply.status)
+                && serde_json::from_slice::<Value>(&reply.body)
+                    .is_ok_and(|body| body["code"] == 200)
+        })
+    }))
+    .buffer_unordered(8)
+    .fold(true, |all, item| async move { all && item })
+    .await;
+    app.push_delivery.health.lock().unwrap().bark = Some((time, success));
+    success
+}
+
+pub(super) async fn action(
+    app: &std::sync::Arc<super::App>,
+    ctx: &RequestCtx,
+    route: Route,
+    body: &Value,
+) -> Response<Body> {
+    let (status, value) = match route {
+        Route::NotifyPost => {
+            let essence = express::media_type(ctx.headers.get("content-type").unwrap_or("")).0;
+            if essence != "application/json" {
+                (415, dto::unsupported_media_body())
+            } else {
+                business::notify(app, body).await
+            }
+        }
+        Route::TestPost => {
+            let payload = json!({"title":"MultiCC Test","body":"Push test","type":"test",
+                "tag":"multicc-test","url":"/manage"});
+            match deliver(app, &payload).await {
+                Ok(stats) => (200, dto::test_ok_body(stats.subscriber_count as i64)),
+                Err(_) => (500, json!({"error":"push request failed"})),
+            }
+        }
+        Route::TestWebhookPost => {
+            let url = app.notifications.snapshot().webhook;
+            if url.is_empty() {
+                (400, dto::webhook_not_configured_body())
+            } else {
+                let payload = json!({"title":"MultiCC Test","body":"Webhook test","type":"test"});
+                webhook(app, &url, &payload).await;
+                (200, dto::ok_body())
+            }
+        }
+        Route::TestBarkPost => {
+            let cfg = app.notifications.snapshot();
+            match notification_reads::bark_addresses(&app.data_root, &cfg.bark).await {
+                None => (503, json!({"error":"bark_storage_unavailable"})),
+                Some(urls) if urls.is_empty() => (400, dto::bark_not_configured_body()),
+                Some(urls) => {
+                    if bark(app, urls, "MultiCC Test", "Bark test", "/manage").await {
+                        (200, dto::ok_body())
+                    } else {
+                        (502, dto::bark_test_failed_body())
+                    }
+                }
+            }
+        }
+        _ => unreachable!("only standalone notification actions are dispatched here"),
+    };
+    express::json(ctx, status, &value, &[])
+}
+
+/// Only called for a durable native outcome. The runner owns execution
+/// deferrals and hands us the final user-visible outcome after release.
+pub(crate) fn turn_notification(app: &std::sync::Arc<super::App>, record: &Value, waiting: bool) {
+    let Some(session) = record["id"].as_str() else {
+        return;
+    };
+    let kind = if waiting { "waiting" } else { "succeeded" };
+    let time = super::now_ms();
+    {
+        let mut state = app.push_delivery.health.lock().unwrap();
+        state
+            .cooldown
+            .retain(|_, sent| time.saturating_sub(*sent) < 8000);
+        if state.cooldown.contains_key(session) {
+            return;
+        }
+        state.cooldown.insert(session.into(), time);
+    }
+    let label = record["label"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(session);
+    let summary: String = label.chars().take(160).collect();
+    let vocab = multicc_core::classify_vocab::catalog_value();
+    let letter = if waiting { "W" } else { "D" };
+    let title = vocab["classifyDisplay"][letter]["pushTitle"]
+        .as_str()
+        .unwrap_or(kind);
+    let payload = json!({
+        "title":format!("MultiCC #{session}: {title}"), "body":summary,
+        "sessionId":session,"type":kind,"locale":"zh","tag":format!("multicc-{session}"),
+        "url":"/manage"
+    });
+    let app = app.clone();
+    tokio::spawn(async move {
+        let cfg = app.notifications.snapshot();
+        let web = async {
+            if deliver(&app, &payload).await.is_err() {
+                eprintln!("[multicc/push] native browser delivery unavailable");
+            }
+        };
+        let webhook = async {
+            if !cfg.webhook.is_empty() {
+                webhook(&app, &cfg.webhook, &payload).await;
+            }
+        };
+        let bark = async {
+            if let Some(urls) = notification_reads::bark_addresses(&app.data_root, &cfg.bark).await
+            {
+                if !urls.is_empty() {
+                    bark(
+                        &app,
+                        urls,
+                        payload["title"].as_str().unwrap_or_default(),
+                        payload["body"].as_str().unwrap_or_default(),
+                        "/manage",
+                    )
+                    .await;
+                }
+            }
+        };
+        tokio::join!(web, webhook, bark);
+    });
 }

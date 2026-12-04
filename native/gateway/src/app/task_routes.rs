@@ -3,13 +3,9 @@
 //! `src/routes/task-goal.js`, `src/routes/task-graph.js` and
 //! `src/task-shell/attribution-settings.js`.
 //!
-//! Path matching, parameter decoding, query extraction and its limits, the
-//! Express OPTIONS answer, the planning error→status ladder, the retention
-//! ordering (through [`multicc_core::task_domain::retention`]), the response
-//! envelopes and the mark-achieved eligibility ladder live here and in
-//! `multicc_core::task_routes`. The loopback host port connects the gateway
-//! to the resident board and live sessions. The addon queues planning mutations,
-//! waits for workspace moves and owns the board search operations.
+//! Routes share HTTP validation and response envelopes between the standalone
+//! Rust backend and the compatibility host. The standalone path uses the
+//! board revision check, shared session records and task-shell SQLite store.
 //!
 //! `POST /api/air/tasks/mark-achieved` is the one path this cluster shares with
 //! the Air cluster: Air registers `GET /api/air/tasks/:id` on it *after* this
@@ -17,16 +13,11 @@
 //! literal and the automatic `OPTIONS` union (`POST,GET,HEAD`) belong here.
 //! `mod.rs` therefore claims this cluster before Air.
 //!
-//! The status, delete, relocate, chat-session and message-search bodies are
-//! produced inside transactional helpers that hold process-local state
-//! (`holdTaskOperation`, the lifecycle `pending` set, the per-directory
-//! retention flights and the index runtime); the host returns those as a
-//! finished `{ status, body }` reply and this module renders it unchanged.
-
 #![allow(clippy::result_large_err)]
 
 use std::sync::Arc;
 use std::time::Instant;
+use std::{future::Future, path::PathBuf, pin::Pin};
 
 use axum::body::Body;
 use axum::http::{Method, Response};
@@ -44,6 +35,25 @@ use serde_json::{json, Map, Value};
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::host_port;
+
+pub(super) mod native;
+
+/// The orphan scanner supplies the repository guard and adds session claims.
+pub(crate) fn task_worktree_paths(
+    app: &App,
+) -> Pin<Box<dyn Future<Output = Result<Vec<PathBuf>, String>> + Send + '_>> {
+    let root = app.data_root.clone();
+    Box::pin(async move {
+        tokio::task::spawn_blocking(move || {
+            multicc_core::task_domain::worktree_paths::collect(
+                &root.join("task_board.json"),
+                &native::store_file(&root),
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    })
+}
 
 /// The host port the Node child serves (`native/addon/src/task_routes_host.rs`).
 const HOST_PATH: &str = "/api/__host/task-routes";
@@ -316,6 +326,16 @@ fn answered(ctx: &RequestCtx, result: Result<Value, Response<Body>>) -> Response
     }
 }
 
+fn native_reply(ctx: &RequestCtx, result: Result<Value, String>) -> Response<Body> {
+    match result {
+        Ok(value) => answered(ctx, Ok(value)),
+        Err(error) => {
+            eprintln!("[multicc/task-routes] {error}");
+            express::json(ctx, 500, &json!({"error":"internal_error"}), &[])
+        }
+    }
+}
+
 fn payload(op: &str, fields: Vec<(&str, Value)>) -> Value {
     let mut object = Map::new();
     object.insert("op".into(), Value::String(op.to_string()));
@@ -358,15 +378,23 @@ pub async fn handle(
     host_port_num: u16,
 ) -> Response<Body> {
     let write = ctx.method == Method::POST || ctx.method == Method::DELETE;
-    let _serialized = if write {
+    let serialized = if write {
         Some(app.task_routes_write.lock().await)
     } else {
         None
     };
-    answer(app, ctx, route, body, host_port_num).await
+    let response = answer(app, ctx, route, body, host_port_num).await;
+    drop(serialized);
+    if !app.node_enabled && write && response.status().is_success() {
+        if let Err(error) = super::air_routes::native::refresh_after_write(app).await {
+            eprintln!("[multicc/task-board] Air refresh after write: {error}");
+        }
+    }
+    response
 }
 
 async fn planning(
+    app: &Arc<App>,
     ctx: &RequestCtx,
     host: u16,
     op: &str,
@@ -377,7 +405,48 @@ async fn planning(
     if let Some(task_id) = task_id {
         fields.push(("taskId", json!(task_id)));
     }
-    let value = match call(ctx, host, payload(op, fields)).await {
+    let request = payload(op, fields);
+    let result = if app.node_enabled {
+        call(ctx, host, request).await
+    } else {
+        let app = app.clone();
+        let outcome = async {
+            let live = if matches!(op, "planning-update" | "planning-move")
+                && body["workflowStage"] == "done"
+            {
+                native::busy_sessions(&app).await?
+            } else {
+                Default::default()
+            };
+            let resident = app.clone();
+            tokio::task::spawn_blocking(move || {
+                native::planning_request(&resident, &request, &live)
+            })
+            .await
+            .map_err(|err| err.to_string())?
+        }
+        .await;
+        match outcome {
+            Ok(value) => {
+                if let Some(task) = value.get("renamed").filter(|task| task.is_object()) {
+                    if let Err(reason) = native::sync_title(&app, task).await {
+                        eprintln!("[multicc/task-planning] title sync failed: {reason}");
+                    }
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                eprintln!("[multicc/task-planning] {error}");
+                Err(express::json(
+                    ctx,
+                    500,
+                    &json!({"ok":false,"error":"persistence_failed"}),
+                    &[],
+                ))
+            }
+        }
+    };
+    let value = match result {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -400,7 +469,7 @@ async fn planning(
 }
 
 async fn answer(
-    app: &App,
+    app: &Arc<App>,
     ctx: &RequestCtx,
     route: Route,
     body: &Value,
@@ -418,17 +487,17 @@ async fn answer(
                 &[("Allow", allow.as_str())],
             )
         }
-        Route::PlanningCreatePost => planning(ctx, host, "planning-create", None, body).await,
+        Route::PlanningCreatePost => planning(app, ctx, host, "planning-create", None, body).await,
         Route::PlanningUpdatePost => match decoded(ctx, part(&parts, 2)) {
-            Ok(id) => planning(ctx, host, "planning-update", Some(id), body).await,
+            Ok(id) => planning(app, ctx, host, "planning-update", Some(id), body).await,
             Err(response) => response,
         },
         Route::PlanningRenamePost => match decoded(ctx, part(&parts, 2)) {
-            Ok(id) => planning(ctx, host, "planning-rename", Some(id), body).await,
+            Ok(id) => planning(app, ctx, host, "planning-rename", Some(id), body).await,
             Err(response) => response,
         },
         Route::PlanningMovePost => match decoded(ctx, part(&parts, 2)) {
-            Ok(id) => planning(ctx, host, "planning-move", Some(id), body).await,
+            Ok(id) => planning(app, ctx, host, "planning-move", Some(id), body).await,
             Err(response) => response,
         },
         Route::RetentionGet => {
@@ -436,6 +505,9 @@ async fn answer(
                 Ok(value) => value,
                 Err(response) => return response,
             };
+            if !app.node_enabled {
+                return native_reply(ctx, native::deletion::retention(app, dir_id, None).await);
+            }
             let value = match call(
                 ctx,
                 host,
@@ -469,6 +541,12 @@ async fn answer(
                 Err(response) => return response,
             };
             let task_ids = body.get("taskIds").cloned().unwrap_or(Value::Null);
+            if !app.node_enabled {
+                return native_reply(
+                    ctx,
+                    native::deletion::retention(app, dir_id, Some(task_ids)).await,
+                );
+            }
             let value = match call(
                 ctx,
                 host,
@@ -502,6 +580,21 @@ async fn answer(
                 Ok(value) => value,
                 Err(response) => return response,
             };
+            if !app.node_enabled {
+                let app = app.clone();
+                let request = payload(
+                    "task-status",
+                    vec![("taskId", json!(id)), ("body", body.clone())],
+                );
+                let result = async {
+                    let live = native::busy_sessions(&app).await?;
+                    tokio::task::spawn_blocking(move || native::status(&app, &request, &live))
+                        .await
+                        .map_err(|err| err.to_string())?
+                }
+                .await;
+                return native_reply(ctx, result);
+            }
             answered(
                 ctx,
                 call(
@@ -520,6 +613,12 @@ async fn answer(
                 Ok(value) => value,
                 Err(response) => return response,
             };
+            if !app.node_enabled {
+                return native_reply(
+                    ctx,
+                    native::deletion::delete(app, json!({"taskId":id,"body":body})).await,
+                );
+            }
             answered(
                 ctx,
                 call(
@@ -538,6 +637,30 @@ async fn answer(
                 Ok(value) => value,
                 Err(response) => return response,
             };
+            if !app.node_enabled {
+                let owner = app.clone();
+                let request = json!({"taskId":id,"body":body});
+                let input = request.clone();
+                let result = async {
+                    let live = native::busy_sessions(&owner).await?;
+                    tokio::task::spawn_blocking(move || {
+                        native::relocate_board(&owner, &input, &live)
+                    })
+                    .await
+                    .map_err(|err| err.to_string())?
+                }
+                .await;
+                match result {
+                    Ok(Some(value)) => return native_reply(ctx, Ok(value)),
+                    Err(error) => return native_reply(ctx, Err(error)),
+                    Ok(None) => {
+                        return native_reply(
+                            ctx,
+                            super::air_routes::native::relocate_task(app, request).await,
+                        )
+                    }
+                }
+            }
             answered(
                 ctx,
                 call(
@@ -556,6 +679,16 @@ async fn answer(
                 Ok(value) => value,
                 Err(response) => return response,
             };
+            if !app.node_enabled {
+                let app = app.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    super::air_routes::native::chat_session(&app, &id)
+                })
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|result| result);
+                return native_reply(ctx, result);
+            }
             answered(
                 ctx,
                 call(
@@ -627,9 +760,18 @@ async fn answer(
             // The retired handler resolves the index runtime before it validates
             // anything, so the round trip comes first: a host that cannot open
             // its index answers 503 exactly like an unwired one.
-            let scope = match call(ctx, host, payload("search-messages-scope", vec![])).await {
-                Ok(value) => value,
-                Err(response) => return response,
+            let scope = if app.node_enabled {
+                match call(ctx, host, payload("search-messages-scope", vec![])).await {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                }
+            } else {
+                let root = app.data_root.clone();
+                let opened = tokio::task::spawn_blocking(move || {
+                    multicc_core::task_domain::message_search::open(&root).map(drop)
+                })
+                .await;
+                json!({"unavailable":!matches!(opened, Ok(Ok(()))),"warming":false})
             };
             if scope.get("unavailable") == Some(&Value::Bool(true)) {
                 return express::json(
@@ -672,9 +814,35 @@ async fn answer(
             if !task_id.is_empty() {
                 fields.push(("taskId", json!(task_id)));
             }
-            let value = match call(ctx, host, payload("search-messages", fields)).await {
-                Ok(value) => value,
-                Err(response) => return response,
+            let request = payload("search-messages", fields);
+            let value = if app.node_enabled {
+                match call(ctx, host, request).await {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                }
+            } else {
+                let app = app.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let root = &app.data_root;
+                    let board = native::read_board(root).unwrap_or(Value::Null);
+                    let (records, _) = native::records(&app)?;
+                    multicc_core::task_domain::message_search::search(
+                        root, &board, &records, &request,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(results)) => json!({"results":results}),
+                    failure => {
+                        eprintln!("[multicc/task-search] {failure:?}");
+                        return express::json(
+                            ctx,
+                            503,
+                            &json!({"error":"message_search_unavailable"}),
+                            &[],
+                        );
+                    }
+                }
             };
             if let Some(response) = reply(ctx, &value) {
                 return response;
@@ -686,6 +854,9 @@ async fn answer(
             let task_id = body_text(body, "taskId").unwrap_or_default();
             if task_id.is_empty() {
                 return express::json(ctx, 400, &task_id_required(), &[]);
+            }
+            if !app.node_enabled {
+                return native_reply(ctx, native::mark_achieved(app, &task_id).await);
             }
             let facts_value = match call(
                 ctx,
@@ -734,6 +905,17 @@ async fn answer(
                 QueryValue::Missing => "all".to_string(),
                 other => non_empty(query_string(&other)).unwrap_or_else(|| "all".to_string()),
             };
+            if !app.node_enabled {
+                let app = app.clone();
+                let graph = tokio::task::spawn_blocking(move || native::graph(&app, &dir_id))
+                    .await
+                    .map_err(|err| err.to_string())
+                    .and_then(|result| result);
+                return native_reply(
+                    ctx,
+                    graph.map(|graph| task_graph_body(graph, started.elapsed().as_millis() as i64)),
+                );
+            }
             let value = match call(
                 ctx,
                 host,
@@ -752,6 +934,12 @@ async fn answer(
             express::json(ctx, 200, &task_graph_body(graph, duration), &[])
         }
         Route::AttributionGet => {
+            if !app.node_enabled {
+                use multicc_core::task_routing::{normalize_mode, DEFAULT_MODE};
+                let setting = std::env::var("MULTICC_TASK_ATTRIBUTION_MODE").ok();
+                let mode = normalize_mode(setting.as_deref()).unwrap_or(DEFAULT_MODE);
+                return express::json(ctx, 200, &attribution_body(&json!(mode)), &[]);
+            }
             let value = match call(ctx, host, payload("attribution-mode", vec![])).await {
                 Ok(value) => value,
                 Err(response) => return response,

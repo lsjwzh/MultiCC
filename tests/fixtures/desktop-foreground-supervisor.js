@@ -43,10 +43,10 @@ function finish(code, note) {
   process.exit(code);
 }
 
-// GATEWAY=1: run the fixture behind the real Rust front door, as production does.
+// GATEWAY=1 runs the Rust backend used by the desktop app.
 const launch = process.env.GATEWAY === '1'
   ? require(path.join(__dirname, '..', '..', 'desktop', 'lib', 'desktop-env.js'))
-    .gatewayLaunch({ serverEntry: FIXTURE, node: process.execPath })
+    .gatewayLaunch({ serverDir: path.resolve(__dirname, '..', '..') })
   : { command: process.execPath, args: [FIXTURE] };
 
 const supervisor = createBackendSupervisor({

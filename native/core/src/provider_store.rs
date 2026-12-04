@@ -44,7 +44,7 @@ fn revision(v: &Option<Value>) -> String {
         Sha1::digest(serde_json::to_vec(v).unwrap_or_default())
     )
 }
-pub(crate) fn records(v: &Option<Value>) -> Result<Vec<Value>, String> {
+pub fn records(v: &Option<Value>) -> Result<Vec<Value>, String> {
     match v {
         None => Ok(vec![]),
         Some(v) => v
@@ -65,6 +65,20 @@ fn private_options() -> OpenOptions {
     opts
 }
 pub fn lock(file: &Path) -> Result<File, String> {
+    let handle = lock_file(file)?;
+    handle
+        .try_lock_exclusive()
+        .map_err(|_| "PROVIDER_STORE_BUSY")?;
+    Ok(handle)
+}
+
+pub(crate) fn lock_wait(file: &Path) -> Result<File, String> {
+    let handle = lock_file(file)?;
+    FileExt::lock_exclusive(&handle).map_err(|_| "PROVIDER_STORE_LOCK_FAILED")?;
+    Ok(handle)
+}
+
+fn lock_file(file: &Path) -> Result<File, String> {
     let parent = file.parent().ok_or("PROVIDER_STORE_INVALID_PATH")?;
     if !parent.exists() {
         fs::create_dir_all(parent).map_err(|_| "PROVIDER_STORE_WRITE_FAILED")?;
@@ -77,15 +91,11 @@ pub fn lock(file: &Path) -> Result<File, String> {
     }
     let mut name = file.as_os_str().to_os_string();
     name.push(".lock");
-    let handle = private_options()
+    private_options()
         .create(true)
         .truncate(false)
         .open(name)
-        .map_err(|_| "PROVIDER_STORE_LOCK_FAILED")?;
-    handle
-        .try_lock_exclusive()
-        .map_err(|_| "PROVIDER_STORE_BUSY")?;
-    Ok(handle)
+        .map_err(|_| "PROVIDER_STORE_LOCK_FAILED".into())
 }
 pub fn atomic_write(file: &Path, v: &Value) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(v).map_err(|_| "PROVIDER_STORE_INVALID_JSON")?;
@@ -144,14 +154,19 @@ pub fn access(file: &str, input: &str) -> Result<String, String> {
     if op["revision"].as_str() != Some(&current) {
         return Err("PROVIDER_STORE_CONFLICT".into());
     }
-    let mut next = previous.unwrap_or_else(|| json!([]));
-    if next.is_object() {
-        next["providers"] = op["records"].clone();
-    } else {
-        next = op["records"].clone();
-    }
+    let next = with_records(previous, op["records"].clone());
     atomic_write(file, &next)?;
     Ok(json!({"revision": revision(&Some(next))}).to_string())
+}
+
+pub fn with_records(previous: Option<Value>, records: Value) -> Value {
+    let mut next = previous.unwrap_or_else(|| json!([]));
+    if next.is_object() {
+        next["providers"] = records;
+    } else {
+        next = records;
+    }
+    next
 }
 
 #[cfg(test)]

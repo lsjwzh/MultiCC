@@ -82,6 +82,23 @@ pub fn stored(data: &Value) -> Value {
     json!({"ok":true,"accessToken":text(data,"access_token"),"refreshToken":text(data,"refresh_token"),
         "expiresAt":millis(&data["expired"]),"cliCopy":data["source"] == "cli-import"})
 }
+/// Classify an explicit CLI login loss without exposing command output.
+pub fn codex_auth_dead(output: &str, narrow: bool) -> bool {
+    let output = output.to_ascii_lowercase();
+    [
+        "refresh token was already used",
+        "log out and sign in",
+        "not logged in",
+        "no login found",
+    ]
+    .iter()
+    .any(|phrase| output.contains(phrase))
+        || (!narrow
+            && ["failed to refresh token", "authentication expired"]
+                .iter()
+                .any(|phrase| output.contains(phrase)))
+}
+
 pub fn codex_credential(auth: &Value, now: f64) -> Value {
     if auth.is_null() {
         return json!({"ok":false,"reason":"credential_unreadable"});

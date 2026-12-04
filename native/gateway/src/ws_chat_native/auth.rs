@@ -5,10 +5,11 @@ use axum::{body::Body, http::Request};
 use multicc_core::auth_runtime::{self, Request as AuthRequest, Response as AuthResponse};
 use multicc_core::auth_security;
 use multicc_core::http_gate::{self, NodeHeaders};
-use multicc_core::network_policy::env_enabled;
+use multicc_core::js::JsString;
 use multicc_core::ws_admission::{self, Facts, ShareAccess};
-use serde_json::Value;
+use multicc_core::{network_policy::env_enabled, session_share};
 
+use super::{shell, store};
 use crate::app::App;
 use crate::ws_chat::PATH;
 
@@ -45,9 +46,13 @@ impl ConnectionRequest {
         }
     }
 
+    pub(super) fn query_param(&self, field: &str) -> Option<&str> {
+        param(&self.query, field)
+    }
+
     pub async fn facts(&self, app: &App) -> Facts {
         let peer = self.peer.to_string();
-        let get = |field| param(&self.query, field);
+        let get = |field| self.query_param(field);
         let cookies = http_gate::parse_cookies(self.headers.get("cookie"));
         let cookie = cookies
             .get("multicc_auth")
@@ -80,11 +85,11 @@ impl ConnectionRequest {
             ..Facts::default()
         };
         if ws_admission::needs_share_record(&facts) {
-            let file = app.data_root.join("shares.json");
+            let root = app.data_root.clone();
             let token = facts.share_param.clone();
             let cookie = cookies.get(&format!("multicc_share_{token}")).cloned();
             facts.share_access = tokio::task::spawn_blocking(move || {
-                read_share(&file, &token, cookie.as_deref(), now)
+                read_share(&root, &token, cookie.as_deref(), now)
             })
             .await
             .ok()
@@ -97,6 +102,25 @@ impl ConnectionRequest {
             };
             if let Ok(AuthResponse::Redeemed { metadata, .. }) = app.auth.request(request).await {
                 facts.consumed_ticket = ws_admission::ticket_from(&metadata);
+            }
+            if facts
+                .consumed_ticket
+                .as_ref()
+                .is_some_and(|ticket| !ticket.fleet_directory_id.is_empty())
+            {
+                if let (Some(id), Ok(records)) =
+                    (&facts.addressed_session_id, app.session_records())
+                {
+                    let key = JsString::from(id.as_str());
+                    facts.addressed_directory_id = shell::blocking(move || {
+                        Ok(records
+                            .session(&key)?
+                            .and_then(|row| store::optional_text(&row, "dirId")))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                }
             }
             if let Some(id) = facts
                 .consumed_ticket
@@ -128,30 +152,13 @@ fn flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|value| env_enabled(&value))
 }
 
-fn read_share(file: &Path, token: &str, cookie: Option<&str>, now: f64) -> Option<ShareAccess> {
-    let json = std::fs::read(file).ok()?;
-    let document: Value = serde_json::from_slice(&json).ok()?;
-    let record = document.get(token)?;
-    let access = record["access"].as_str()?;
-    if !matches!(access, "view" | "operate")
-        || record["type"] == "messages"
-        || record["expiresAt"]
-            .as_f64()
-            .is_some_and(|expiry| expiry != 0.0 && now > expiry)
-    {
+fn read_share(root: &Path, token: &str, cookie: Option<&str>, now: f64) -> Option<ShareAccess> {
+    let record = session_share::read(root, token, now).ok()??;
+    if record["type"] == "messages" {
         return None;
-    }
-    let password = record["pwHash"]
-        .as_str()
-        .is_some_and(|hash| !hash.is_empty());
-    if password || access == "operate" {
-        let secret = record["secret"].as_str()?;
-        if !password || !auth_security::verify_session_share_cookie(secret, token, cookie?) {
-            return None;
-        }
     }
     Some(ShareAccess {
         session_id: Some(record["sessionId"].as_str()?.to_owned()),
-        access: access.to_owned(),
+        access: session_share::access(&record, token, cookie)?,
     })
 }

@@ -29,11 +29,10 @@
 //! sends the rest through `App::gate` (`handle_file`), exactly like the other
 //! clusters that decide gate-or-not themselves.
 //!
-//! The Node process stays the owner of the two facts this front door cannot
-//! see: which directory an id resolves to (the built-in plugin roots, their
-//! manifests and the `readManifest` validation) and whether a task's question
-//! is still open (the in-process channel registry). Both cross one host port,
-//! `POST /api/__host/plugins` (src/routes/plugins-host.js):
+//! In compatibility mode the Node process supplies plugin discovery and channel
+//! facts through `POST /api/__host/plugins`. The standalone daemon uses its
+//! own plugin roots, catalog and resident owner for files and management.
+//! The compatibility port exchanges:
 //!
 //! * `findPlugin {id}` -> `{ok:true,found:false}` or
 //!   `{ok:true,found:true,dir,ui}`; the front door redoes every realpath and
@@ -45,7 +44,7 @@
 //!   door applies the retired `inUse`/`subscriptions`/`uses` projection.
 //!
 //! Anything else — a transport failure, a malformed answer, a length mismatch,
-//! `--no-node` (port 0 fails at once) — is the route's 503
+//! or an unavailable host port — is the compatibility route's 503
 //! `rust_backend_unavailable`, the same unavailable shape as the other host
 //! port clusters. The one well-formed non-success answer the host can produce
 //! (`{ok:false}` for a manifest whose `ui` is not a string) replays the 500
@@ -71,11 +70,18 @@ use serde_json::{json, Value};
 use crate::app::express::{self, RequestCtx};
 use crate::host_port;
 
+pub(crate) mod catalog;
+mod command;
+pub(crate) mod discovery;
+mod install;
+mod management;
+
 /// The host port the Node child serves (`src/routes/plugins-host.js`).
 const HOST_PATH: &str = "/api/__host/plugins";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
+    Management(management::Operation),
     /// `POST /api/channels/recheck`
     Recheck,
     /// Express's automatic OPTIONS for the one registered method.
@@ -164,6 +170,20 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
         }
     }
     None
+}
+
+pub(crate) fn claim_standalone(method: &Method, path: &str) -> Option<super::Route> {
+    management::claim(method, path).map(|op| super::Route::Plugins(Route::Management(op)))
+}
+
+pub(crate) async fn handle_management(
+    app: &std::sync::Arc<super::App>,
+    op: management::Operation,
+    ctx: &RequestCtx,
+    body: &Value,
+    peer: &str,
+) -> Response<Body> {
+    management::handle(app, op, ctx, body, peer).await
 }
 
 fn unavailable(ctx: &RequestCtx) -> Response<Body> {
@@ -403,7 +423,7 @@ fn read_plugin_file(dir: String, ui: String, relative: String) -> FileOutcome {
     }
 }
 
-async fn serve_file(ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn serve_file(app: &super::App, ctx: &RequestCtx, host: u16) -> Response<Body> {
     let Some((id_raw, wildcard_raw)) = file_params(&ctx.path) else {
         return express::error(ctx, 500, "plugins route claimed without path parameters");
     };
@@ -417,9 +437,32 @@ async fn serve_file(ctx: &RequestCtx, host: u16) -> Response<Body> {
         Ok(wildcard) => wildcard,
         Err(response) => return response,
     };
-    let fact = match find_plugin(ctx, host, &id).await {
-        Ok(fact) => fact,
-        Err(response) => return response,
+    let fact = if app.node_enabled {
+        match find_plugin(ctx, host, &id).await {
+            Ok(fact) => fact,
+            Err(response) => return response,
+        }
+    } else {
+        let roots = discovery::roots(app);
+        let name = id.clone();
+        match tokio::task::spawn_blocking(move || discovery::find(&roots, &name)).await {
+            Ok(Some(plugin)) => {
+                let raw = &plugin.manifest["ui"];
+                let ui = if !multicc_core::js::serde::truthy(raw) {
+                    plugin_routes::DEFAULT_UI
+                } else if let Some(ui) = raw.as_str() {
+                    ui
+                } else {
+                    return express::error(ctx, 500, "invalid plugin manifest ui");
+                };
+                Some(PluginFact {
+                    dir: plugin.dir.to_string_lossy().into_owned(),
+                    ui: ui.to_owned(),
+                })
+            }
+            Ok(None) => None,
+            Err(e) => return express::error(ctx, 500, &e.to_string()),
+        }
     };
     let Some(fact) = fact else {
         return error_json(ctx, 404, &plugin_routes::plugin_not_found_message(&id));
@@ -524,7 +567,7 @@ pub async fn handle_file(
     }
     match route {
         Route::FileOptions => super::options(ctx, "GET,HEAD"),
-        _ => serve_file(ctx, host).await,
+        _ => serve_file(app, ctx, host).await,
     }
 }
 
@@ -545,6 +588,11 @@ pub async fn handle(
         Route::File | Route::FileOptions => {
             express::error(ctx, 500, "plugin file route reached the gated handler")
         }
+        Route::Management(_) => express::error(
+            ctx,
+            500,
+            "plugin management route reached the legacy handler",
+        ),
     }
 }
 

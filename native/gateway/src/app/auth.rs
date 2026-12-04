@@ -101,6 +101,19 @@ fn invalid(ctx: &RequestCtx, ticket: bool) -> Response<Body> {
     )
 }
 
+async fn machine_ticket_grant(app: &App, ctx: &RequestCtx, credential: &str) -> Option<String> {
+    let root = app.data_root.clone();
+    let credential = credential.to_owned();
+    let route = ctx.original_url.clone();
+    tokio::task::spawn_blocking(move || {
+        multicc_core::machines::authorize(&root.to_string_lossy(), &credential, "POST", &route)
+    }).await.ok().flatten()
+}
+
+fn machine_ticket_denied(ctx: &RequestCtx) -> Response<Body> {
+    express::json(ctx, 403, &http_gate::auth_required_dto(&ctx.ids), &[])
+}
+
 pub async fn handle(
     app: &App,
     route: Route,
@@ -119,7 +132,17 @@ pub async fn handle(
     }
     let public = matches!(route, Route::Page | Route::Login | Route::Logout)
         || matches!(ctx.path.as_str(), "/login" | "/logout");
-    if !public {
+    let machine_credential = ctx.headers.get("x-multicc-machine-grant").filter(|v| !v.is_empty());
+    let machine_ticket = !app.node_enabled && matches!(route, Route::Ticket) && machine_credential.is_some();
+    let standalone_grant_id = if machine_ticket {
+        match machine_ticket_grant(app, ctx, machine_credential.unwrap_or_default()).await {
+            Some(id) => Some(id),
+            None => return machine_ticket_denied(ctx),
+        }
+    } else {
+        None
+    };
+    if !public && !machine_ticket {
         if let Some(refusal) = app.gate(ctx, peer, &snapshot).await {
             return refusal;
         }
@@ -235,8 +258,10 @@ pub async fn handle(
                 Ok(value) => value,
                 Err(_) => return express::error(ctx, 503, "authentication runtime unavailable"),
             };
-            if let Some(refusal) = app.gate(ctx, peer, &snapshot).await {
-                return refusal;
+            if !machine_ticket {
+                if let Some(refusal) = app.gate(ctx, peer, &snapshot).await {
+                    return refusal;
+                }
             }
             let path_value = value.get("path");
             let path = match path_value.filter(|v| multicc_core::js::truthy(v)) {
@@ -248,27 +273,17 @@ pub async fn handle(
                 return invalid(ctx, true);
             }
             let mut metadata = json!({"correlationId": ctx.ids.1, "requestId": ctx.ids.0});
-            if let Some(grant) = ctx
-                .headers
-                .get("x-multicc-machine-grant")
-                .filter(|v| !v.is_empty())
-            {
-                let root = app.data_root.to_string_lossy().into_owned();
-                match multicc_core::machines::authorize(
-                    &root,
-                    grant,
-                    ctx.method.as_str(),
-                    &ctx.original_url,
-                ) {
+            if let Some(grant) = machine_credential {
+                if machine_ticket && !multicc_core::machines::allows_ws_path(&path) {
+                    return invalid(ctx, true);
+                }
+                let grant_id = match standalone_grant_id {
+                    Some(id) => Some(id),
+                    None => machine_ticket_grant(app, ctx, grant).await,
+                };
+                match grant_id {
                     Some(id) => metadata["machineGrantId"] = json!(id),
-                    None => {
-                        return express::json(
-                            ctx,
-                            403,
-                            &http_gate::auth_required_dto(&ctx.ids),
-                            &[],
-                        )
-                    }
+                    None => return machine_ticket_denied(ctx),
                 }
             }
             match app

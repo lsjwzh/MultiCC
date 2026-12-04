@@ -68,6 +68,8 @@ impl Drop for SlotGuard {
 }
 
 pub struct Shared {
+    pub(super) logins: super::account_routes::LoginFlows,
+    pub(super) refresh: super::account_routes::RefreshState,
     cache_file: PathBuf,
     /// Same lifetime as the Node module: one system-proxy slot per process.
     policy: Mutex<outbound_proxy::Cache>,
@@ -82,6 +84,8 @@ pub struct Shared {
 impl Shared {
     pub fn new(data_root: &Path) -> Self {
         Self {
+            logins: Default::default(),
+            refresh: Default::default(),
             cache_file: data_root.join(FILE_NAME),
             policy: Mutex::new(outbound_proxy::Cache {
                 slot: outbound_proxy::SystemSlot::default(),
@@ -221,19 +225,7 @@ impl Shared {
             rules::plan("claude", Path::new(""), token.as_deref().unwrap_or(""))
                 .map_err(|_| ProxyError("subscription plan failed"))?
         } else {
-            // The CLI's own login. On macOS this reads the Keychain item
-            // "Claude Code-credentials" through the absolute /usr/bin/security
-            // (native/cpr/src/provider_host.rs), exactly like the Node route.
-            // Tests never take this branch: they cover the rule with an
-            // injected credential document instead.
-            let document = json!({
-                "platform": platform_name(),
-                "file": rules::cli_credentials_file(home).to_string_lossy(),
-                "service": "Claude Code-credentials",
-            });
-            let read = multicc_cpr::provider_host::read_cli(&document.to_string())
-                .await
-                .map_err(|_| ProxyError("credential read failed"))?;
+            let read = super::account_routes::read_global_claude(home).await;
             let token = rules::global_claude_token(&read, now);
             rules::plan("claude", Path::new(""), token.as_deref().unwrap_or(""))
                 .map_err(|_| ProxyError("subscription plan failed"))?

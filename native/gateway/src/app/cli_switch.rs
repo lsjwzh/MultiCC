@@ -135,6 +135,44 @@ fn status_and_body(answer: &Value) -> Option<(u16, Value)> {
     Some((u16::try_from(status).ok()?, body.clone()))
 }
 
+pub(crate) async fn handle_native(
+    app: &super::App,
+    route: Route,
+    ctx: &RequestCtx,
+    body: Body,
+) -> Response<Body> {
+    let parts = segments(&ctx.path).unwrap_or_default();
+    let raw = parts.get(1).copied().unwrap_or("");
+    let id = match decoded(ctx, raw) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let record = match crate::ws_chat_native::lifecycle::read_record(app, &id).await {
+        Ok(record) => record,
+        Err(_) => return unavailable(ctx),
+    };
+    if record["taskExecutionSlot"] == true {
+        return error_json(ctx, 404, "session not found");
+    }
+    if route == Route::Options {
+        return super::options(ctx, "POST");
+    }
+    let body = match express::json_body(ctx, body, express::JSON_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => return express::error(ctx, error.status, error.reason),
+    };
+    match crate::ws_chat_native::switch_cli(app, &id, record, body).await {
+        Ok((status, body)) => express::json(ctx, status, &body, &[]),
+        Err(error) => {
+            let safe = multicc_core::api_contract::sanitize(
+                &multicc_core::js::JsValue::from(error.as_str()),
+                &multicc_core::js::JsString::from("CLI_SWITCH_FAILED"),
+            );
+            express::json(ctx, 500, &json!({"error":safe.to_string_lossy(),"code":"CLI_SWITCH_FAILED"}), &[])
+        }
+    }
+}
+
 pub async fn handle(route: Route, ctx: &RequestCtx, body: Body, host: u16) -> Response<Body> {
     let parts = segments(&ctx.path).unwrap_or_default();
     let raw = parts.get(1).copied().unwrap_or("");

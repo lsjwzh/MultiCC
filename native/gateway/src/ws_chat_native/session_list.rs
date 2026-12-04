@@ -1,9 +1,11 @@
 //! Legacy session-list facts for a gateway that owns its own WebSocket runtime.
-use super::{store, Host};
+use super::{lifecycle, store, Host};
 use crate::app::App;
 use multicc_core::{
-    auth_runtime, chat_history_file, cli_capability, cli_switch, cli_switch_runtime, durable_state,
-    js, js::serde::truthy, model_default, provider_store, session_admin, session_records,
+    auth_runtime, chat_history_file, cli_capability, cli_switch, cli_switch_runtime,
+    js::{self, serde::truthy, JsString, JsValue},
+    model_default, provider_store, session_admin,
+    session_records::{self, SessionRecords},
 };
 use serde_json::{json, Value};
 use std::{
@@ -16,26 +18,34 @@ use std::{
 #[derive(Default)]
 pub(super) struct HistoryTimes(Mutex<HashMap<PathBuf, (SystemTime, u64, f64)>>);
 
-pub(crate) fn ensure_aux(root: &Path, package: &Path) -> Result<(), String> {
-    let mut records = store::records(root)?;
-    if let Some(record) = records
-        .iter_mut()
-        .rev()
-        .find(|r| store::text(r, "id") == "__aux__")
-    {
-        if store::text(record, "type") == "aux" {
-            return Ok(());
-        }
-        multicc_core::quota_guard::set(record, "type", js::JsValue::from("aux"));
-        multicc_core::quota_guard::set(record, "label", js::JsValue::from("AI Assistant"));
-    } else {
-        records.push(js::from_serde(&json!({"id":"__aux__","cwd":package,"createdAt":session_records::iso_timestamp_now(),"type":"aux","label":"AI Assistant"})));
+pub(crate) async fn ensure_aux(app: &App) -> Result<(), String> {
+    let host = &app.native_chat;
+    let _lifecycle = host.lock_lifecycle("__aux__").await;
+    let owner = app.session_records()?;
+    let package = app.package_root.clone();
+    let updated = super::shell::blocking(move || {
+        let id = JsString::from("__aux__");
+        lifecycle::transact_session(&owner, "chat.ensure-aux", "__aux__", |tables| {
+            if let Some(record) = tables.sessions.get_mut(&id) {
+                if store::text(record, "type") == "aux" {
+                    return Ok(false);
+                }
+                multicc_core::quota_guard::set(record, "type", JsValue::from("aux"));
+                multicc_core::quota_guard::set(record, "label", JsValue::from("AI Assistant"));
+            } else {
+                tables.sessions.insert(js::from_serde(&json!({
+                    "id":"__aux__", "cwd":package, "createdAt":session_records::iso_timestamp_now(),
+                    "type":"aux", "label":"AI Assistant"
+                })))?;
+            }
+            Ok(true)
+        })
+    })
+    .await?;
+    if updated {
+        host.invalidate("__aux__").await?;
     }
-    durable_state::save(
-        &root.join("sessions.json"),
-        "sessions",
-        &js::JsValue::Array(records),
-    )
+    Ok(())
 }
 
 fn aux(record: &Value, clients: usize, status: Value) -> Value {
@@ -237,19 +247,33 @@ pub(crate) async fn list(app: &Arc<App>) -> Result<Value, String> {
     let app = app.clone();
     let host = app.native_chat.clone();
     let active = host.activity().await;
-    tokio::task::spawn_blocking(move || snapshot(&app, &host, active))
+    let owner = app.session_records()?;
+    tokio::task::spawn_blocking(move || snapshot(&app, &owner, &host, active))
         .await
         .map_err(|e| e.to_string())?
 }
 
 fn snapshot(
     app: &App,
+    owner: &SessionRecords,
     host: &Host,
     active: HashMap<String, (bool, Option<u64>)>,
 ) -> Result<Value, String> {
-    let dirs = crate::app::directory_list::records(&app.data_root.join("directories.json"))?;
+    let (dirs, sessions) = owner.read(|tables| {
+        let dirs = tables
+            .directories
+            .values()
+            .map(js::to_serde)
+            .collect::<Vec<_>>();
+        let sessions = tables
+            .sessions
+            .values()
+            .map(js::to_serde)
+            .collect::<Vec<_>>();
+        (dirs, sessions)
+    })?;
     let mut all = serde_json::Map::new();
-    for mut row in crate::app::directory_list::records(&app.data_root.join("sessions.json"))? {
+    for mut row in sessions {
         normalize_provider(&mut row);
         if let Some(id) = row["id"].as_str().filter(|s| !s.is_empty()) {
             all.insert(id.into(), row);

@@ -656,13 +656,12 @@ impl<'a> Runtime<'a> {
         ids.for_each(|value| add.call(next, &[value]).map(|_| ()))?;
         let hidden_ids = array(self.anchor)?;
         next.for_each(|value| push(hidden_ids, value))?;
-        let state = object(
-            self.anchor,
-            &[
-                (c"version", number(self.anchor, 1.0)?),
-                (c"hiddenIds", hidden_ids),
-            ],
-        )?;
+        let state = self
+            .anchor
+            .from_value(&multicc_core::chat_history_file::visibility_state(
+                Vec::new(),
+            ))?;
+        state.set(c"hiddenIds", hidden_ids)?;
         let state_json = string(self.stringify(state)?)?;
         object(
             self.anchor,

@@ -200,6 +200,48 @@ fn default_account(selection: &Value, kind: &str, accounts: &[Account]) -> Resul
         .unwrap_or(selected))
 }
 
+fn official_record(
+    kind: &str,
+    id: &str,
+    account: Option<&Account>,
+    default: Option<&str>,
+    stored: &[Value],
+) -> Value {
+    let title = if kind == "codex" { "Codex" } else { "Claude" };
+    let mut cfg = if kind == "codex" {
+        json!({"auth":{"auth_mode":"chatgpt"},"config":""})
+    } else {
+        json!({"env":{}})
+    };
+    let mut name = format!("同 {title} 终端");
+    if let Some(a) = account {
+        let label = [&a.label, &a.email]
+            .into_iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .unwrap_or(&a.id[..6]);
+        name = format!("{title} 账号 · {label}");
+        cfg["officialAccount"] = json!({"id":a.id});
+    }
+    let mut row = json!({"id":id,"name":name,"appType":kind,"source":"builtin","builtinOfficial":true,
+        "activeAccountId":account.map_or("global",|a|&a.id),"isDefaultOfficial":account.is_some_and(|a|Some(a.id.as_str())==default),
+        "needsLogin":account.is_some_and(|a|!a.logged_in),"accountEmail":account.map(|a|&a.email).filter(|s|!s.is_empty()),"subscription":account.map(|a|&a.subscription),"settingsConfig":cfg});
+    if let Some(saved) = stored
+        .iter()
+        .find(|p| p["id"] == id && p["appType"] == kind)
+    {
+        row["egressIpAllowlist"] = saved["egressIpAllowlist"].clone();
+        let binding = &saved["egressBinding"];
+        if ["pluginId", "profileId"]
+            .iter()
+            .all(|k| binding[k].as_str().is_some_and(|s| !s.is_empty()))
+        {
+            row["egressBinding"] = binding.clone();
+        }
+    }
+    row
+}
+
 fn list_official(
     selection: &Value,
     home: &Path,
@@ -208,45 +250,59 @@ fn list_official(
 ) -> Result<Vec<Value>, ()> {
     let accounts = accounts_of(home, kind);
     let default = default_account(selection, kind, &accounts)?;
-    let title = if kind == "codex" { "Codex" } else { "Claude" };
-    let mut rows = vec![];
-    for account in std::iter::once(None).chain(accounts.iter().filter(|a| a.logged_in).map(Some)) {
-        let mut cfg = if kind == "codex" {
-            json!({"auth":{"auth_mode":"chatgpt"},"config":""})
-        } else {
-            json!({"env":{}})
-        };
-        let mut id = official_id(kind);
-        let mut name = format!("同 {title} 终端");
-        if let Some(a) = account {
-            id = format!("{id}-{}", a.id);
-            let label = [&a.label, &a.email]
-                .into_iter()
-                .map(|s| s.trim())
-                .find(|s| !s.is_empty())
-                .unwrap_or(&a.id[..6]);
-            name = format!("{title} 账号 · {label}");
-            cfg["officialAccount"] = json!({"id":a.id});
-        }
-        let mut row = json!({"id":id,"name":name,"appType":kind,"source":"builtin","builtinOfficial":true,
-            "activeAccountId":account.map_or("global",|a|&a.id),"isDefaultOfficial":account.is_some_and(|a|a.id==default),
-            "accountEmail":account.map(|a|&a.email).filter(|s|!s.is_empty()),"subscription":account.map(|a|&a.subscription),"settingsConfig":cfg});
-        if let Some(saved) = stored
-            .iter()
-            .find(|p| p["id"] == id && p["appType"] == kind)
-        {
-            row["egressIpAllowlist"] = saved["egressIpAllowlist"].clone();
-            let binding = &saved["egressBinding"];
-            if ["pluginId", "profileId"]
-                .iter()
-                .all(|k| binding[k].as_str().is_some_and(|s| !s.is_empty()))
-            {
-                row["egressBinding"] = binding.clone();
-            }
-        }
-        rows.push(row);
+    let alias = official_id(kind);
+    let mut rows = vec![official_record(kind, &alias, None, Some(&default), stored)];
+    for account in accounts.iter().filter(|a| a.logged_in) {
+        let id = format!("{alias}-{}", account.id);
+        rows.push(official_record(
+            kind,
+            &id,
+            Some(account),
+            Some(&default),
+            stored,
+        ));
     }
     Ok(rows)
+}
+
+/// Point lookups keep explicit logged-out accounts and historical official IDs
+/// addressable even when those records are excluded from the picker.
+pub fn lookup(data_root: &Path, home: &Path, kind: &str, id: &str) -> Result<Option<Value>, ()> {
+    let stored = records(data_root)?;
+    for vendor in TYPES
+        .into_iter()
+        .filter(|vendor| kind.is_empty() || kind == *vendor)
+    {
+        let alias = official_id(vendor);
+        if id == alias {
+            return Ok(Some(official_record(vendor, id, None, None, &stored)));
+        }
+        if let Some(account) = id
+            .strip_prefix(&format!("{alias}-"))
+            .filter(|id| is_account_id(id))
+        {
+            return Ok(accounts_of(home, vendor)
+                .iter()
+                .find(|row| row.id == account)
+                .map(|row| official_record(vendor, id, Some(row), None, &stored)));
+        }
+    }
+    let Some(row) = stored
+        .iter()
+        .find(|row| row["id"] == id && (kind.is_empty() || row["appType"] == kind))
+    else {
+        return Ok(None);
+    };
+    if !is_official(row)? {
+        return Ok(Some(row.clone()));
+    }
+    let kind = row["appType"].as_str().ok_or(())?;
+    let cfg = config_of(row)?;
+    let accounts = accounts_of(home, kind);
+    let account = cfg["officialAccount"]["id"]
+        .as_str()
+        .and_then(|id| accounts.iter().find(|row| row.id == id));
+    Ok(Some(official_record(kind, id, account, None, &stored)))
 }
 
 /// `src/providers/official-catalog.js` `configOf`; a parsed `null` is the one
@@ -369,7 +425,7 @@ fn records(data_root: &Path) -> Result<Vec<Value>, ()> {
 }
 
 /// `officialCatalog.list(type)`.
-pub(super) fn list(data_root: &Path, home: &Path, kind: &str) -> Result<Vec<Value>, ()> {
+pub fn list(data_root: &Path, home: &Path, kind: &str) -> Result<Vec<Value>, ()> {
     let mut rows = Vec::new();
     let stored = records(data_root)?;
     let selection = read_selection(data_root)?;

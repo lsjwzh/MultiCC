@@ -18,23 +18,16 @@
 //! `rel` rules and traversal verdict, the file/graph/tree DTO envelopes, the
 //! UTF-16 length and token estimate, and the memo request validation.
 //!
-//! Everything that needs the process-local world stays in Node behind one host
-//! port, `POST /api/__host/docs-memory` (`src/routes/docs-memory-host.js`): the
-//! registry table and its file, the artifact dependency graph and
-//! `servedRoots()`, task-shell title/dir lookups, service spawn/kill/log
-//! supervision, the memory-store filesystem and its `realpath` ancestors, the
-//! graph/tree directory scans (with their markdown front-matter parser), the
-//! memo filesystem and its `runTurn`, and the directory event ring + JSONL.
-//!
-//! `cleanUrl`'s absolute branch is the one WHATWG-normalization rule that is not
-//! portable: the host answers `docs-clean-url` for it (and only for it), and
-//! every other URL rule stays here. `Math.random`-shaped doc ids are generated
-//! here from a caller-supplied sample so the format stays identical; the
-//! differential blanks the random part.
+//! The standalone gateway owns the registry and memory files. A compatibility
+//! deployment with a Node child uses the same rules with its live host facts.
+//! Absolute HTTP(S) URLs use WHATWG normalization. The callers supply the
+//! normalized URL and the random sample for registry IDs.
 //!
 //! Byte-for-byte parity is the contract: the front door serializes through the
 //! V8-compatible `js_json_stringify`, so every object built here keeps the key
 //! order the retired handlers produced.
+
+pub mod files;
 
 use serde_json::{Map, Value};
 

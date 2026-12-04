@@ -1,4 +1,4 @@
-//! 只读 Token 统计。目录顺序、窗口边界由 Node 传入；逐行解析不展开无关正文。
+//! Token 用量统计。全局扫描逐行解析 CLI 记录，角色统计保留既有日账本格式。
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,93 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{BufRead, BufReader},
+    path::Path,
 };
+
+pub fn read_role_ledger(root: &Path) -> Result<Value, String> {
+    let path = root.join("token_by_role.json");
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let ledger: Value =
+                serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            if !ledger.is_object() {
+                return Err("invalid role usage ledger".into());
+            }
+            Ok(ledger)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Fold one completed native turn into the existing day → role → provider
+/// ledger. Each provider contributes a turn once per execution role.
+pub fn record_role_turn(root: &Path, day: &str, snapshot: &Value) -> Result<(), String> {
+    let file = root.join("token_by_role.json");
+    let _lock = crate::provider_store::lock(&file)?;
+    let mut ledger = read_role_ledger(root)?;
+    for (role, key) in [("main", "mainByProvider"), ("sub", "subByProvider")] {
+        let Some(rows) = snapshot[key].as_array().filter(|rows| !rows.is_empty()) else {
+            continue;
+        };
+        let mut providers = HashSet::new();
+        for row in rows {
+            let provider = row["providerId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .unwrap_or("_default_");
+            let mut bucket = &mut ledger;
+            for key in [day, role, provider] {
+                if bucket.is_null() {
+                    *bucket = serde_json::json!({});
+                }
+                bucket = bucket
+                    .as_object_mut()
+                    .ok_or("invalid role usage group")?
+                    .entry(key)
+                    .or_insert(Value::Null);
+            }
+            if bucket.is_null() {
+                *bucket = serde_json::json!({
+                    "name": row["name"].as_str().unwrap_or(provider),
+                    "inputTokens": 0, "outputTokens": 0, "cacheWrite": 0, "cacheRead": 0, "turns": 0,
+                });
+            }
+            if !bucket.is_object() {
+                return Err("invalid role usage bucket".into());
+            }
+            for field in [
+                "inputTokens",
+                "outputTokens",
+                "cacheWrite",
+                "cacheRead",
+                "turns",
+            ] {
+                let delta = if field == "turns" {
+                    if !providers.insert(provider) {
+                        continue;
+                    }
+                    1
+                } else {
+                    row[field].as_u64().unwrap_or(0)
+                };
+                let previous = &bucket[field];
+                bucket[field] = match previous {
+                    Value::String(value) => Value::String(format!("{value}{delta}")),
+                    Value::Number(value) => {
+                        serde_json::json!(value.as_f64().unwrap_or(0.0) + delta as f64)
+                    }
+                    Value::Null => serde_json::json!(delta),
+                    _ => return Err("invalid role usage counter".into()),
+                };
+            }
+            if let Some(name) = row["name"].as_str().filter(|name| !name.is_empty()) {
+                bucket["name"] = serde_json::json!(name);
+            }
+        }
+    }
+    crate::state_file::write_json_atomic(&file, &ledger).map_err(|error| error.to_string())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

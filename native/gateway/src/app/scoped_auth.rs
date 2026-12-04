@@ -5,17 +5,13 @@
 //! `x-multicc-machine-grant` scope, already handled inside
 //! `multicc_core::http_gate`) OR `fleetSharingRuntime.authorizeRequest({
 //! token, grant, method, pathname })` (the `x-multicc-fleet-token` /
-//! `x-multicc-fleet-grant` pair). The second half lives here because its live
-//! state — the published share record plus the member sessions of the shared
-//! workspace — is owned by the Node child, reached through the same source
-//! control channel (`App::source_workspaces`) the share routes use.
+//! `x-multicc-fleet-grant` pair). The Rust source workspace store checks the
+//! published grant and reads members from the shared session records.
 //!
 //! The scope itself is not re-implemented here: the store's `authorizePlan`
 //! (path → shared workspace, session membership, `dirId` queries, the small
-//! global read set) and `authorizeMembers` (live member ids) are the Node
-//! authority, already migrated to `multicc_core::workspace_sharing::authority`.
-//! This module only supplies the request, awaits the host membership read and
-//! fails closed.
+//! global read set) and `authorizeMembers` (live member ids) are resolved by
+//! `multicc_core::workspace_sharing::authority`.
 //!
 //! Locality: the decision never replaces the request's peer. `App::gate` judges
 //! every request with the address the PROXY line carried, so a fleet grant
@@ -48,8 +44,8 @@ fn fleet_credentials(headers: &NodeHeaders) -> Option<(&str, &str)> {
 /// A request without both headers cannot be scoped by a share: Node passes
 /// `undefined` into `authorizeRequest`, whose `state.authorized` fails on the
 /// missing token/grant before any policy runs, so skipping the round trip is
-/// the same answer. Every other outcome — malformed encoding, an unreachable
-/// control channel, a denial — is `false`; the caller then continues to the
+/// the same answer. Malformed encoding, an unavailable store or a denial
+/// returns `false`. The caller then continues to the
 /// ordinary credential check and its refusal, which is the fail-closed path.
 pub async fn fleet_scoped(app: &App, ctx: &RequestCtx) -> bool {
     let Some((token, grant)) = fleet_credentials(&ctx.headers) else {
@@ -66,11 +62,8 @@ pub async fn fleet_scoped(app: &App, ctx: &RequestCtx) -> bool {
     };
     let request = control::Request::Authorize { input: encoded };
     matches!(
-        app.source_workspaces
-            .workspace(&request)
-            .await
-            .and_then(|raw| control::decode(&raw)),
-        Ok(Ok(V::Bool(true)))
+        super::source_workspaces::execute(app, request).await,
+        Ok(V::Bool(true))
     )
 }
 

@@ -27,13 +27,17 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use futures_util::Stream;
+use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{
+    tungstenite::protocol::{Role, WebSocketConfig},
+    WebSocketStream,
+};
 
 use multicc_core::host_exec::{verify_bearer_token, verify_raw_token};
 
@@ -56,20 +60,6 @@ pub const ROUTER_ENV_KEYS: &[&str] = &[
     "MULTICC_ORIGIN_DISPATCH_ID",
     "MULTICC_ROUTER_CAPABILITY",
     "MULTICC_IMAGE_BRIDGE",
-];
-
-/// Codex `mcp_servers.multicc_router.env_vars` 白名单：在每回合编排上下文之外，
-/// 必须放行 Rust 原生模块定位变量，否则源码运行模式下 `detached-client-entry.js`
-/// 找不到同目录 `multicc_core.node` 而在 MCP `initialize` 握手前直接退出。
-pub const ROUTER_MCP_ENV_VARS: &[&str] = &[
-    "MULTICC_SESSION_ID",
-    "MULTICC_BASE_URL",
-    "MULTICC_TURN_ID",
-    "MULTICC_ORIGIN_DISPATCH_ID",
-    "MULTICC_ROUTER_CAPABILITY",
-    "MULTICC_IMAGE_BRIDGE",
-    "MULTICC_RUST_ADDON",
-    "MULTICC_RUST_PREBUILT_DIR",
 ];
 
 pub fn ws_config() -> WebSocketConfig {
@@ -128,13 +118,7 @@ pub fn build_inline_mcp_servers_json_with_external(
         }),
     );
     if let Some(spec) = router_mcp {
-        servers.insert(
-            "multicc_router".to_string(),
-            json!({
-                "command": spec.node_bin,
-                "args": [spec.script_path.to_string_lossy().into_owned()],
-            }),
-        );
+        servers.insert("multicc_router".to_string(), spec.stdio_config());
     }
     for name in bridged_mcp_servers {
         if crate::cli_relay_mcp_tunnel::is_valid_external_mcp_name(name)
@@ -176,34 +160,46 @@ pub fn resolve_host_exec_mcp_bin() -> Result<String, String> {
 /// Host 侧用于启动 Router MCP 进程的命令配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterMcpSpec {
-    pub node_bin: String,
-    pub script_path: PathBuf,
+    pub command: String,
+    pub args: Vec<String>,
 }
 
 impl RouterMcpSpec {
-    /// 从 `App` 的 `package_root` / `node_bin` 解析默认入口，允许显式覆盖。
-    pub fn resolve(package_root: &Path, app_node_bin: Option<&str>) -> Option<Self> {
-        let script_path = std::env::var_os("MULTICC_ROUTER_MCP_SCRIPT")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| package_root.join("src/native/detached-client-entry.js"));
-        if !script_path.is_file() {
-            return None;
-        }
-        let node_bin = std::env::var("MULTICC_NODE_BIN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                app_node_bin
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "node".to_string());
-        Some(Self {
-            node_bin,
-            script_path,
+    pub fn native() -> Result<Self, String> {
+        let command = std::env::current_exe()
+            .map_err(|err| format!("无法定位 Router MCP 可执行文件: {err}"))?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Router MCP 可执行文件路径不是 UTF-8".to_string())?;
+        Ok(Self {
+            command,
+            args: vec!["router-mcp".to_string()],
         })
+    }
+
+    // 供现有 forward 接线过渡使用。原生接线直接调用 native()。
+    pub fn resolve(_package_root: &Path, _app_node_bin: Option<&str>) -> Option<Self> {
+        Self::native().ok()
+    }
+
+    pub fn stdio_config(&self) -> Value {
+        json!({ "command": self.command, "args": self.args })
+    }
+
+    pub fn codex_config_args(&self) -> [String; 8] {
+        [
+            format!("mcp_servers.multicc_router.command={}", json!(self.command)),
+            format!("mcp_servers.multicc_router.args={}", json!(self.args)),
+            format!(
+                "mcp_servers.multicc_router.env_vars={}",
+                json!(ROUTER_ENV_KEYS)
+            ),
+            "mcp_servers.multicc_router.enabled=true".to_string(),
+            "mcp_servers.multicc_router.required=true".to_string(),
+            "mcp_servers.multicc_router.startup_timeout_sec=60".to_string(),
+            "mcp_servers.multicc_router.tool_timeout_sec=21630".to_string(),
+            "mcp_servers.multicc_router.default_tools_approval_mode=\"approve\"".to_string(),
+        ]
     }
 }
 
@@ -322,6 +318,34 @@ pub fn upgrade_ws(
         .body(Body::empty())
         .expect("handshake response");
     Ok((response, upgrade))
+}
+
+pub(crate) fn serve_admitted_ws<F, Fut>(
+    mut request: Request<Body>,
+    response_headers: &[(String, String)],
+    serve: F,
+) -> Response<Body>
+where
+    F: FnOnce(WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (mut response, upgrade) = match upgrade_ws(&mut request) {
+        Ok(pair) => pair,
+        Err(rejected) => return rejected,
+    };
+    crate::app::provider_relay::append_headers(&mut response, response_headers);
+    tokio::spawn(async move {
+        if let Ok(upgraded) = upgrade.await {
+            let socket = WebSocketStream::from_raw_socket(
+                TokioIo::new(upgraded),
+                Role::Server,
+                Some(ws_config()),
+            )
+            .await;
+            serve(socket).await;
+        }
+    });
+    response
 }
 
 enum RouterHead {
@@ -475,18 +499,6 @@ impl HostRelayBridge {
                 .env("MULTICC_TURN_ID", &rc.turn_id)
                 .env("MULTICC_ORIGIN_DISPATCH_ID", &rc.origin_dispatch_id)
                 .env("MULTICC_IMAGE_BRIDGE", &rc.image_bridge);
-            let addon_unset = std::env::var_os("MULTICC_RUST_ADDON")
-                .map(|v| v.is_empty())
-                .unwrap_or(true);
-            if addon_unset {
-                if let Some(sibling) = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|dir| dir.join("multicc_core.node")))
-                    .filter(|p| p.is_file())
-                {
-                    cmd.env("MULTICC_RUST_ADDON", sibling);
-                }
-            }
         } else {
             for key in ROUTER_ENV_KEYS {
                 cmd.env_remove(key);

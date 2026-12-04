@@ -1,0 +1,477 @@
+//! The Gateway's internal Router MCP endpoint. Only the turn host can issue a
+//! capability. The scheduler, wait and task owners remain the writers.
+
+#[path = "router_tools/arguments.rs"]
+mod arguments;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use axum::body::{to_bytes, Body, Bytes};
+use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use multicc_core::{http_gate, router_mcp_catalog};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, watch};
+
+use crate::app::{express::RequestCtx, orchestration_routes, App};
+use crate::cli_relay_client::LocalRouterConfig;
+use crate::router_mcp::{loopback_endpoint, CAPABILITY_HEADER, TOOL_PATH};
+
+pub use arguments::{
+    dispatch_owned_by, Call, Dispatch, DispatchMode, Receipt, ReceiptAction, Target,
+    WaitRegistration,
+};
+
+const CAPABILITY_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+const MAX_BODY: usize = 50 * 1024 * 1024;
+
+/// Facts from the execution owner after it has acquired the turn. No caller
+/// input, request body or forwarding header can substitute any of these.
+#[derive(Debug)]
+pub struct Turn {
+    pub session_id: String,
+    pub turn_id: String,
+    pub origin_dispatch_id: String,
+    pub request_id: String,
+    pub task_id: String,
+    pub user_text: String,
+    pub task_start: bool,
+    pub image_bridge: bool,
+}
+
+pub struct Error {
+    pub status: StatusCode,
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl Error {
+    pub fn new(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+            retryable: false,
+        }
+    }
+
+    fn json(self, id: &str, streaming: bool) -> Value {
+        if streaming {
+            return json!({"type": "error", "code": self.code, "message": self.message,
+                "retryable": self.retryable, "requestId": id});
+        }
+        json!({"ok": false, "code": self.code, "error": self.message,
+            "retryable": self.retryable, "requestId": id})
+    }
+
+    fn response(self, id: &str) -> Response {
+        (self.status, Json(self.json(id, false))).into_response()
+    }
+}
+
+/// Live progress is optional. Dropping the waiting HTTP client stops progress
+/// and observation. An owner that has admitted work must leave it recoverable.
+#[derive(Clone)]
+pub struct Progress(Option<mpsc::Sender<Value>>);
+
+impl Progress {
+    pub async fn send(&self, update: Value) -> bool {
+        if let Some(sender) = &self.0 {
+            return sender
+                .send(json!({"type": "progress", "progress": update}))
+                .await
+                .is_ok();
+        }
+        true
+    }
+}
+
+pub type CallFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, Error>> + Send + 'a>>;
+
+/// Implement on the existing owners. Return an admission only after the owner
+/// has persisted it. Complete/cancel and result-version checks belong in the
+/// same owner transaction as the mutation, so HTTP disconnects and retries do
+/// not create another queue, wait registry or receipt ledger.
+pub trait Owner: Send + Sync + 'static {
+    fn call(&self, turn: Arc<Turn>, call: Call, progress: Progress) -> CallFuture<'_>;
+}
+
+struct AppOwner(Weak<App>);
+
+impl Owner for AppOwner {
+    fn call(&self, turn: Arc<Turn>, call: Call, progress: Progress) -> CallFuture<'_> {
+        Box::pin(async move {
+            let app = self.0.upgrade().ok_or_else(|| {
+                Error::new(StatusCode::CONFLICT, "gateway_stopping", "Gateway is stopping")
+            })?;
+            if matches!(&call, Call::ListSecrets) {
+                return list_secret_metadata(&app, &turn).await;
+            }
+            if orchestration_routes::background_delivery::handles_call(&call) {
+                return orchestration_routes::background_delivery::router(&app, &turn, call).await;
+            }
+            if let Some(result) =
+                crate::app::cross_machine_dispatch::router(&app, &turn, &call, &progress).await
+            {
+                return result;
+            }
+            orchestration_routes::dispatch(&app, turn, call, progress)
+                .await
+                .unwrap_or_else(|| Err(Error::new(
+                    StatusCode::CONFLICT,
+                    "tool_unavailable",
+                    "This tool has no active owner in this gateway",
+                )))
+        })
+    }
+}
+
+async fn list_secret_metadata(app: &App, turn: &Arc<Turn>) -> Result<Value, Error> {
+    use multicc_core::vault_store::AuditContext;
+
+    let unavailable = || Error::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "vault_unavailable",
+        "Cannot read secret metadata",
+    );
+    let vault = app.auth.local_vault().ok_or_else(unavailable)?;
+    let turn = Arc::clone(turn);
+    let entries = tokio::task::spawn_blocking(move || {
+        vault.list(AuditContext {
+            source: "router-mcp",
+            session_id: Some(&turn.session_id),
+            turn_id: Some(&turn.turn_id),
+            task_id: (!turn.task_id.is_empty()).then_some(turn.task_id.as_str()),
+        })
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())?;
+    let entries = multicc_core::js::to_serde(&entries);
+    let secrets: Vec<Value> = entries.as_array().into_iter().flatten().map(|entry| {
+        json!({"name":entry["name"],"description":entry["description"],"updatedAt":entry["updatedAt"]})
+    }).collect();
+    Ok(json!({"secrets":secrets}))
+}
+
+pub(crate) fn install(app: &Arc<App>, bound: SocketAddr) -> Result<(), &'static str> {
+    let endpoint = match bound.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, bound.port()))
+        }
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, bound.port()))
+        }
+        _ if loopback_endpoint(&format!("http://{bound}")) == Some(bound) => bound,
+        _ => return Ok(()),
+    };
+    let tools = RouterTools::new(endpoint, Arc::new(AppOwner(Arc::downgrade(app))))?;
+    app.router_tools
+        .set(tools)
+        .map_err(|_| "Router tools already installed")
+}
+
+type TokenKey = [u8; 32];
+
+struct Entry {
+    turn: Arc<Turn>,
+    expires: Instant,
+    revoke: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct Entries {
+    by_token: HashMap<TokenKey, Entry>,
+    by_session: HashMap<String, TokenKey>,
+}
+
+struct Capabilities {
+    endpoint: SocketAddr,
+    entries: Mutex<Entries>,
+}
+
+/// Keep this in the active turn through CLI startup and execution. Dropping it
+/// also interrupts any still-open sync observations for that turn.
+pub struct Lease {
+    entries: Arc<Capabilities>,
+    turn: Arc<Turn>,
+    token: String,
+    base_url: String,
+}
+
+impl Lease {
+    pub(crate) fn local_config(&self) -> LocalRouterConfig {
+        LocalRouterConfig {
+            base_url: self.base_url.clone(),
+            capability: self.token.clone(),
+            session_id: self.turn.session_id.clone(),
+            turn_id: self.turn.turn_id.clone(),
+            origin_dispatch_id: self.turn.origin_dispatch_id.clone(),
+            image_bridge: if self.turn.image_bridge { "1" } else { "0" }.into(),
+        }
+    }
+
+    pub fn process_env(&self) -> [(&'static str, &str); 6] {
+        [
+            ("MULTICC_SESSION_ID", &self.turn.session_id),
+            ("MULTICC_BASE_URL", &self.base_url),
+            ("MULTICC_TURN_ID", &self.turn.turn_id),
+            ("MULTICC_ORIGIN_DISPATCH_ID", &self.turn.origin_dispatch_id),
+            ("MULTICC_ROUTER_CAPABILITY", &self.token),
+            (
+                "MULTICC_IMAGE_BRIDGE",
+                if self.turn.image_bridge { "1" } else { "0" },
+            ),
+        ]
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let key = token_key(&self.token);
+        if let Ok(mut entries) = self.entries.entries.lock() {
+            entries.by_token.remove(&key);
+            if entries.by_session.get(&self.turn.session_id) == Some(&key) {
+                entries.by_session.remove(&self.turn.session_id);
+            }
+        }
+    }
+}
+
+fn token_key(token: &str) -> TokenKey {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+pub struct RouterTools {
+    capabilities: Arc<Capabilities>,
+    owner: Arc<dyn Owner>,
+    catalog: Value,
+}
+
+/// Claim the route even for an unknown tool so it cannot fall through to a
+/// public or Node route and opt into a different authentication policy.
+pub fn claim(method: &Method, path: &str) -> bool {
+    method == Method::POST && path.starts_with(TOOL_PATH)
+}
+
+impl RouterTools {
+    pub fn new(endpoint: SocketAddr, owner: Arc<dyn Owner>) -> Result<Self, &'static str> {
+        if loopback_endpoint(&format!("http://{endpoint}")) != Some(endpoint) {
+            return Err("Router tools require a bound loopback endpoint");
+        }
+        Ok(Self {
+            capabilities: Arc::new(Capabilities {
+                endpoint,
+                entries: Mutex::default(),
+            }),
+            owner,
+            catalog: router_mcp_catalog::catalog(true),
+        })
+    }
+
+    pub fn issue(&self, turn: Turn) -> Result<Lease, &'static str> {
+        if turn.session_id.is_empty() || turn.turn_id.is_empty() {
+            return Err("Router tools require an active turn");
+        }
+        let mut random = [0; 32];
+        getrandom::fill(&mut random).map_err(|_| "Router capability generation failed")?;
+        let token = URL_SAFE_NO_PAD.encode(random);
+        let key = token_key(&token);
+        let turn = Arc::new(turn);
+        let mut entries = self
+            .capabilities
+            .entries
+            .lock()
+            .map_err(|_| "Router capability store failed")?;
+        if let Some(prior) = entries.by_session.insert(turn.session_id.clone(), key) {
+            entries.by_token.remove(&prior);
+        }
+        entries.by_token.insert(
+            key,
+            Entry {
+                turn: turn.clone(),
+                expires: Instant::now() + CAPABILITY_TTL,
+                revoke: watch::channel(()).0,
+            },
+        );
+        Ok(Lease {
+            entries: self.capabilities.clone(),
+            turn,
+            token,
+            base_url: format!("http://{}", self.capabilities.endpoint),
+        })
+    }
+
+    fn authorize(
+        &self,
+        ctx: &RequestCtx,
+        peer: SocketAddr,
+        local: SocketAddr,
+    ) -> Result<(Arc<Turn>, watch::Receiver<()>, Instant), Error> {
+        let origin = format!("http://{}", ctx.headers.get("host").unwrap_or_default());
+        if local != self.capabilities.endpoint
+            || !http_gate::is_local_request(&peer.ip().to_string(), &ctx.headers)
+            || loopback_endpoint(&origin) != Some(self.capabilities.endpoint)
+        {
+            return Err(Error::new(
+                StatusCode::FORBIDDEN,
+                "local_only",
+                "Router tools require the expected loopback listener",
+            ));
+        }
+        let invalid = || {
+            Error::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_capability",
+                "router capability is invalid",
+            )
+        };
+        let token = ctx
+            .headers
+            .get(CAPABILITY_HEADER)
+            .filter(|value| value.len() == 43)
+            .ok_or_else(invalid)?;
+        let entries = self.capabilities.entries.lock().map_err(|_| invalid())?;
+        let entry = entries
+            .by_token
+            .get(&token_key(token))
+            .ok_or_else(invalid)?;
+        if Instant::now() >= entry.expires {
+            return Err(Error::new(
+                StatusCode::UNAUTHORIZED,
+                "expired_capability",
+                "router capability has expired",
+            ));
+        }
+        Ok((entry.turn.clone(), entry.revoke.subscribe(), entry.expires))
+    }
+
+    pub async fn handle(
+        &self,
+        ctx: &RequestCtx,
+        body: Body,
+        peer: SocketAddr,
+        local: SocketAddr,
+    ) -> Response {
+        let id = &ctx.ids.0;
+        let (turn, mut revoked, expires) = match self.authorize(ctx, peer, local) {
+            Ok(scope) => scope,
+            Err(error) => return error.response(id),
+        };
+        let tool = ctx.path.strip_prefix(TOOL_PATH).unwrap_or_default();
+        let definition = ["tools", "hidden"].into_iter().find_map(|key| {
+            self.catalog[key]
+                .as_array()?
+                .iter()
+                .find(|item| item["name"] == tool)
+        });
+        let Some(definition) = definition else {
+            return Error::new(StatusCode::NOT_FOUND, "unknown_tool", "unknown router tool")
+                .response(id);
+        };
+        if tool == "generate_image" && !turn.image_bridge {
+            return Error::new(
+                StatusCode::CONFLICT,
+                "image_generation_unavailable",
+                "image generation is unavailable for this session",
+            )
+            .response(id);
+        }
+        let call = async {
+            let bytes = to_bytes(body, MAX_BODY).await.map_err(|_| {
+                Error::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                    "Router request body exceeds the limit",
+                )
+            })?;
+            let body: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| arguments::invalid("Invalid JSON request body"))?;
+            let arguments = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            arguments::map(&turn, tool, &definition["inputSchema"], arguments)
+        };
+        let call = match tokio::select! {
+            biased;
+            _ = revoked.changed() => Err(inactive()),
+            _ = tokio::time::sleep_until(expires.into()) => Err(inactive()),
+            call = call => call,
+        } {
+            Ok(call) => call,
+            Err(error) => return error.response(id),
+        };
+        if call.streaming() {
+            return self.stream(turn, call, revoked, expires, id.clone());
+        }
+        match tokio::select! {
+            biased;
+            _ = revoked.changed() => Err(inactive()),
+            _ = tokio::time::sleep_until(expires.into()) => Err(inactive()),
+            result = self.owner.call(turn, call, Progress(None)) => result,
+        } {
+            Ok(result) => {
+                Json(json!({"ok": true, "result": result, "requestId": id})).into_response()
+            }
+            Err(error) => error.response(id),
+        }
+    }
+
+    fn stream(
+        &self,
+        turn: Arc<Turn>,
+        call: Call,
+        mut revoked: watch::Receiver<()>,
+        expires: Instant,
+        id: String,
+    ) -> Response {
+        let owner = self.owner.clone();
+        let (send, receive) = mpsc::channel(32);
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = send.closed() => return,
+                _ = revoked.changed() => Err(inactive()),
+                _ = tokio::time::sleep_until(expires.into()) => Err(inactive()),
+                result = owner.call(turn, call, Progress(Some(send.clone()))) => result,
+            };
+            let frame = match result {
+                Ok(result) => json!({"type": "result", "result": result, "requestId": id}),
+                Err(error) => error.json(&id, true),
+            };
+            let _ = send.send(frame).await;
+        });
+        let stream = futures_util::stream::unfold(receive, |mut receive| async move {
+            let mut line = receive.recv().await?.to_string();
+            line.push('\n');
+            Some((
+                Ok::<Bytes, std::convert::Infallible>(Bytes::from(line)),
+                receive,
+            ))
+        });
+        (
+            [
+                ("content-type", "application/x-ndjson; charset=utf-8"),
+                ("cache-control", "no-store"),
+            ],
+            Body::from_stream(stream),
+        )
+            .into_response()
+    }
+}
+
+fn inactive() -> Error {
+    Error::new(
+        StatusCode::CONFLICT,
+        "turn_not_active",
+        "router tools require an active turn",
+    )
+}

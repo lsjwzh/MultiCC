@@ -122,6 +122,33 @@ impl WaitPreview {
     }
 }
 
+/// Format an actual delivery, including unabridged data in historical
+/// wait outbox rows that predate an explicit deliveryText.
+pub fn wait_delivery_text(payload: &JsValue) -> Option<JsString> {
+    let Some(JsValue::String(kind)) = payload.get("type") else {
+        return None;
+    };
+    if !WAIT_TYPES.iter().any(|name| kind == *name) {
+        return None;
+    }
+    if let Some(JsValue::String(message)) = payload.get("deliveryText").filter(|v| truthy(v)) {
+        return Some(message.clone());
+    }
+    let mode = match payload.get("mode") {
+        Some(JsValue::String(mode)) => Some(mode),
+        _ => None,
+    };
+    let prefix = match payload.get("injectPrefix").filter(|v| truthy(v)) {
+        Some(value) => js_to_string(value),
+        None => default_wait_prefix(mode).into(),
+    };
+    let rendered = match payload.get("data").unwrap_or(&JsValue::Undefined) {
+        JsValue::String(s) => s.clone(),
+        value => json_stringify_or_undefined(value).into(),
+    };
+    Some(JsString::join(&[prefix, rendered], &JsString::from("\n")))
+}
+
 pub(super) fn queue_text(payload: &JsValue) -> JsValue {
     for key in ["message", "taskText", "deliveryText"] {
         if let Some(value) = payload.get(key).filter(|v| truthy(v)) {

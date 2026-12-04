@@ -18,7 +18,21 @@ pub struct Signatures(HashMap<String, (u64, String, String)>);
 pub fn prepare(
     b: &Value,
     v: &Value,
+    memo: Option<(&HashMap<String, u64>, &mut Signatures)>,
+) -> Value {
+    prepare_inputs(b, v, memo, true)
+}
+
+/// Resolve Air projection inputs without computing host-side card cache keys.
+pub fn projection_inputs(b: &Value, v: &Value) -> Value {
+    prepare_inputs(b, v, None, false)
+}
+
+fn prepare_inputs(
+    b: &Value,
+    v: &Value,
     mut memo: Option<(&HashMap<String, u64>, &mut Signatures)>,
+    signatures_enabled: bool,
 ) -> Value {
     let records = &v["records"];
     let snapshot = &v["admission"];
@@ -138,6 +152,17 @@ pub fn prepare(
         } else if let Some(d) = records[text(&sid)].get("dirId") {
             task_dirs[text(&t["id"])] = d.clone();
         }
+        let own = &records[text(&sid)]["workspaceOwnerSessionId"];
+        let workspace = owner.get(if truth(own) { text(own) } else { text(&sid) });
+        let w = workspace.map_or(&Value::Null, |(row, _)| *row);
+        let lease = leases.get(text(&w["id"]));
+        let l = lease.map_or(&Value::Null, |(row, _)| *row);
+        if v["resourceIndex"] == true {
+            resources[text(&t["id"])] = json!([workspace.map(|(_, i)| i), lease.map(|(_, i)| i)]);
+        }
+        if !signatures_enabled {
+            continue;
+        }
         let mut ids = vec![
             sid.clone(),
             t.get("sessionId").cloned().unwrap_or(json!("undefined")),
@@ -150,16 +175,8 @@ pub fn prepare(
                 .iter()
                 .map(|r| r.get("sessionId").cloned().unwrap_or(json!("undefined"))),
         );
-        let own = &records[text(&sid)]["workspaceOwnerSessionId"];
         if truth(own) {
             ids.push(own.clone());
-        }
-        let workspace = owner.get(if truth(own) { text(own) } else { text(&sid) });
-        let w = workspace.map_or(&Value::Null, |(row, _)| *row);
-        let lease = leases.get(text(&w["id"]));
-        let l = lease.map_or(&Value::Null, |(row, _)| *row);
-        if v["resourceIndex"] == true {
-            resources[text(&t["id"])] = json!([workspace.map(|(_, i)| i), lease.map(|(_, i)| i)]);
         }
         let mut s = String::new();
         for id in unique(ids) {
@@ -214,7 +231,7 @@ pub fn prepare(
     }
     // 任务仓储的依赖已逐卡并入签名（宿主把批量算出的权限结果拼进每卡签名），这里
     // 只剩任务板级的模块/分组；cacheable=false（缓存关闭）时放弃缓存。
-    let global = if v["cacheable"] == false {
+    let global = if !signatures_enabled || v["cacheable"] == false {
         Value::Null
     } else if let Some(emp_epoch) = v.get("employeesEpoch").filter(|x| !x.is_null()) {
         json!(digest(&wire(&json!([

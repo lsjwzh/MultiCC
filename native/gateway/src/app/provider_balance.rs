@@ -1,5 +1,4 @@
-//! 供应商余额与借道余量入口。查询、并发合并、失败回退在 Rust；宿主仅提供
-//! provider store/凭据事实与缓存记录/通知副作用。展示直接调用共享内核。
+//! 供应商余额与借道余量入口，复用供应商记录、额度缓存和展示内核。
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -13,7 +12,6 @@ use tokio::sync::watch;
 
 use super::express::{self, RequestCtx};
 use super::{provider_balance_adapters as adapters, App};
-use crate::host_port;
 
 pub const HOST_PATH: &str = "/api/__host/provider-balance";
 
@@ -96,19 +94,9 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
     }
 }
 
-pub(super) async fn host(port: u16, payload: Value) -> Result<Value, String> {
-    let value = host_port::call(port, HOST_PATH, &payload)
-        .await
-        .map_err(|_| "provider balance host unavailable".to_string())?;
-    if value["ok"] == true {
-        Ok(value)
-    } else {
-        Err(value["detail"]
-            .as_str()
-            .unwrap_or("provider balance host failed")
-            .to_string())
-    }
-}
+#[path = "provider_balance_store.rs"]
+mod store;
+pub(super) use store::call as facts;
 
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or("")
@@ -166,9 +154,9 @@ fn stale_fallback(
     Some(result)
 }
 
-async fn cached(port: u16, app_type: &str, id: &str) -> Result<Value, String> {
-    host(
-        port,
+async fn cached(app: &Arc<App>, app_type: &str, id: &str) -> Result<Value, String> {
+    facts(
+        app,
         json!({ "op":"cached", "appType":app_type, "id":id, "now":super::now_ms() }),
     )
     .await
@@ -200,7 +188,7 @@ fn query_one(
     allow_cached: bool,
 ) -> Pin<Box<dyn Future<Output = Value> + Send>> {
     Box::pin(async move {
-        let key = format!("{port}:{allow_cached}:{app_type}:{id}");
+        let key = format!("{}:{allow_cached}:{app_type}:{id}", app.data_root.display());
         let mut receiver = {
             let mut pending = flights().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = pending.get(&key) {
@@ -236,14 +224,14 @@ async fn fetch_one(
     id: String,
     allow_cached: bool,
 ) -> Result<Value, String> {
-    let facts = host(port, json!({ "op":"facts", "appType":app_type, "id":id })).await?;
+    let facts = facts(&app, json!({ "op":"facts", "appType":app_type, "id":id })).await?;
     if facts["found"] != true {
         return Ok(json!({ "ok":false, "reason":"not_found" }));
     }
     let actual_type = text(&facts["provider"]["appType"]);
     if facts["provider"]["virtual"] == true {
-        let selected = host(
-            port,
+        let selected = store::call(
+            &app,
             json!({ "op":"virtualMember", "appType":app_type, "id":id }),
         )
         .await?;
@@ -273,22 +261,18 @@ async fn fetch_one(
             json!({ "ok":false, "reason":"unsupported", "providerId":id, "appType":actual_type }),
         );
     }
-    let (dto, detail) = if facts["egress"]["allowed"] == false {
-        (None, facts["egress"]["detail"].as_str().map(str::to_string))
-    } else {
-        match adapters::poll(&app, target, super::now_ms(), port).await {
-            Ok(dto) => (dto, None),
-            Err(detail) => (None, Some(detail.chars().take(300).collect::<String>())),
-        }
+    let (dto, detail) = match adapters::poll(&app, target, super::now_ms(), port).await {
+        Ok(dto) => (dto, None),
+        Err(detail) => (None, Some(detail.chars().take(300).collect::<String>())),
     };
     let Some(mut dto) = dto else {
         let mut failure = json!({ "ok":false, "reason":"fetch_failed", "providerId":id, "appType":actual_type, "strategy":strategy });
         if let Some(detail) = detail.as_deref().filter(|s| !s.is_empty()) {
             failure["detail"] = json!(detail);
         }
-        let _ = host(port, json!({ "op":"record", "appType":actual_type, "id":id, "result":failure, "now":super::now_ms() })).await;
+        let _ = store::call(&app, json!({ "op":"record", "appType":actual_type, "id":id, "result":failure, "now":super::now_ms() })).await;
         if allow_cached {
-            if let Ok(answer) = cached(port, actual_type, &id).await {
+            if let Ok(answer) = cached(&app, actual_type, &id).await {
                 if let Some(fallback) = stale_fallback(
                     &answer["entry"],
                     actual_type,
@@ -311,7 +295,7 @@ async fn fetch_one(
         super::now_ms() as f64,
     ));
     let mut success = json!({ "ok":true, "providerId":id, "appType":actual_type, "strategy":strategy, "dto":dto, "bar":bar, "fetchedAt":fetched_at });
-    if let Ok(recorded) = host(port, json!({ "op":"record", "appType":actual_type, "id":id, "result":success, "now":fetched_at })).await {
+    if let Ok(recorded) = store::call(&app, json!({ "op":"record", "appType":actual_type, "id":id, "result":success, "now":fetched_at })).await {
         if !recorded["snapshot"].is_null() { success["snapshot"] = recorded["snapshot"].clone(); }
     }
     // 余额刷新完成后立即同步线路健康上下文（充值恢复后即时解除旧的额度/故障冷却）
@@ -337,7 +321,7 @@ async fn fetch_one(
 }
 
 async fn query_all(app: &Arc<App>, port: u16) -> Result<Value, String> {
-    let answer = host(port, json!({ "op":"list" })).await?;
+    let answer = facts(app, json!({ "op":"list" })).await?;
     let providers = answer["providers"]
         .as_array()
         .ok_or("provider list unavailable")?;
@@ -380,7 +364,7 @@ pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx, port: u16) -
         _ => {}
     }
     if route == Route::ResetCards {
-        return super::provider_reset_cards::handle(ctx, port).await;
+        return super::provider_reset_cards::handle(app, ctx).await;
     }
     let relay = is_relay(route);
     let headers: &[(&str, &str)] = if relay {
@@ -412,7 +396,7 @@ pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx, port: u16) -
         if !relay
             && matches!(query_param(&ctx.original_url, "cached"), QueryParam::Text(value) if value == "1")
         {
-            cached(port, &app_type, &id).await.map(|answer| {
+            cached(app, &app_type, &id).await.map(|answer| {
                 if answer["found"] != true {
                     json!({ "ok":false, "reason":"not_found" })
                 } else if let Some(mut snapshot) = answer["snapshot"].as_object().cloned() {

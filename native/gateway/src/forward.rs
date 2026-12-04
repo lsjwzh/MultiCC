@@ -232,7 +232,6 @@ pub fn native_routes(app: Arc<App>) -> Router {
                 crate::ws_probe::PATH,
                 axum::routing::any(crate::ws_probe::handle),
             )
-            .layer(Extension(Arc::new(crate::ws_chat_hub::ChatHub::default())))
             .layer(Extension(Arc::new(crate::ws_registry::Registry::default())));
     }
     router.fallback(dispatch).layer(Extension(app))
@@ -298,26 +297,23 @@ async fn dispatch(
         if upstream.node_absent() && !app.auth.has_local() {
             return forward(upstream, request, None).await;
         }
-        return crate::ws_machines::handle(app, request).await;
+        return crate::ws_machines::handle_for_peer(app, upstream.addresses().0.ip(), request).await;
     }
     // 反重力（agy）借道分享码 WebSocket 入口：`/agy-proxy/<16hex>/turn`。
     // 升级前先走 provider_relay::admission 校验 mcr1 分享凭据与撤销状态，拒绝则直接返回 HTTP 401/403。
     if crate::ws_agy_relay::claims_ws(request.uri().path())
         && is_websocket_upgrade(request.headers())
     {
-        if upstream.node_absent() {
-            return forward(upstream, request, None).await;
-        }
         let (peer, _local) = upstream.addresses();
         let host_port = upstream.state.port.load(Ordering::SeqCst);
-        if host_port == 0 {
+        if app.node_enabled && (upstream.node_absent() || host_port == 0) {
             return forward(upstream, request, None).await;
         }
         let router_mcp = crate::cli_relay_bridge::RouterMcpSpec::resolve(
             &app.package_root,
             app.node_bin.as_deref(),
         );
-        return crate::ws_agy_relay::handle_ws(peer, host_port, router_mcp, request).await;
+        return crate::ws_agy_relay::handle_ws(&app, peer, host_port, router_mcp, request).await;
     }
     // Claude Code CLI 级借道 WebSocket 入口：`/claude-proxy/<providerId>/remote/cli-turn`。
     if crate::ws_claude_relay::claims_ws(request.uri().path())
@@ -394,13 +390,26 @@ async fn dispatch(
         let (peer, _local) = upstream.addresses();
         return screen.handle(app, peer.ip(), request).await;
     }
-    // The chat upgrade is shared by the native host and the compatibility bridge.
+    if !app.node_enabled
+        && app.auth.has_local()
+        && crate::app::workspace_stream::claims(&request)
+        && is_websocket_upgrade(request.headers())
+    {
+        let (peer, _) = upstream.addresses();
+        return crate::app::workspace_stream::upgrade(app, peer.ip(), request).await;
+    }
     if (crate::ws_chat::claims(request.uri().path())
-        || (upstream.node_absent() && app.auth.has_local() && request.uri().path() == "/ws/aux"))
+        || (upstream.node_absent() && crate::ws_chat::claims_air(request.uri())))
         && is_websocket_upgrade(request.headers())
     {
         let (peer, local) = upstream.addresses();
         return crate::ws_chat::handle(app, peer, local, request).await;
+    }
+    if !app.node_enabled
+        && app.auth.has_local()
+        && crate::app::claims_machine_proxy(request.uri().path())
+    {
+        return crate::app::handle_machine_proxy(&app, request, upstream.addresses().0).await;
     }
     // `/artifacts` was mounted before every other static layer in Node
     // (`artifacts.mount(app)` ahead of the public/ static mount), so its
@@ -409,8 +418,13 @@ async fn dispatch(
     // artifact roots still falls through to the public/ root below, exactly
     // like the retired chain. The resolution rides the request so the
     // filesystem is read once.
-    if let Some(resolved) =
-        crate::app::artifacts::claim(&app, request.method(), request.uri(), request.headers())
+    if let Some(resolved) = crate::app::artifacts::claim_async(
+        app.clone(),
+        request.method(),
+        request.uri(),
+        request.headers(),
+    )
+    .await
     {
         let host = upstream.state.port.load(Ordering::SeqCst);
         request.extensions_mut().insert(resolved);
@@ -424,9 +438,35 @@ async fn dispatch(
         )
         .await;
     }
-    if let Some(route) = crate::app::claim_uri(request.method(), request.uri()).or_else(|| {
-        crate::app::cron_list::claim(!app.node_enabled, request.method(), request.uri().path())
-    }) {
+    if !app.node_enabled && crate::router_tools::claim(request.method(), request.uri().path()) {
+        let (parts, body) = request.into_parts();
+        let ctx = crate::app::express::RequestCtx::new(&parts);
+        let Some(tools) = app.router_tools.get() else {
+            return crate::app::express::error(&ctx, 404, "Router tools are unavailable");
+        };
+        let (peer, local) = upstream.addresses();
+        return tools.handle(&ctx, body, peer, local).await;
+    }
+    if let Some(route) = crate::app::claim_uri(request.method(), request.uri())
+        .or_else(|| {
+            crate::app::cron_list::claim(!app.node_enabled, request.method(), request.uri().path())
+        })
+        .or_else(|| {
+            crate::app::resident_channels::im::claim(
+                !app.node_enabled,
+                request.method(),
+                request.uri().path(),
+            )
+            .map(crate::app::Route::ImChannel)
+        })
+        .or_else(|| {
+            if app.node_enabled {
+                None
+            } else {
+                crate::app::plugins::claim_standalone(request.method(), request.uri().path())
+            }
+        })
+    {
         let host = upstream.state.port.load(Ordering::SeqCst);
         return crate::app::handle(app, route, request, upstream.state.client, host, upstream)
             .await;
@@ -444,6 +484,21 @@ async fn dispatch(
         return crate::app::handle(
             app,
             crate::app::Route::StaticWebRoot,
+            request,
+            upstream.state.client,
+            host,
+            upstream,
+        )
+        .await;
+    }
+    if upstream.node_absent()
+        && crate::app::artifacts::is_read(request.method(), request.uri(), request.headers())
+    {
+        let host = upstream.state.port.load(Ordering::SeqCst);
+        request.extensions_mut().insert(crate::app::artifacts::Resolved::Denied);
+        return crate::app::handle(
+            app,
+            crate::app::Route::Artifacts,
             request,
             upstream.state.client,
             host,

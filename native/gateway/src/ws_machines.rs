@@ -96,6 +96,8 @@ pub fn claims(path: &str) -> bool {
 struct Admission {
     url: String,
     addresses: Vec<(String, u8)>,
+    machine_id: String,
+    grant_id: Option<String>,
 }
 
 /// `!ticket?.machineId || url.pathname !== ... || !ticket.upstream?.addresses?.length`.
@@ -126,6 +128,8 @@ fn admit(metadata: &serde_json::Value, path: &str) -> Option<Admission> {
     Some(Admission {
         url: upstream.get("url")?.as_str()?.to_string(),
         addresses: pinned,
+        machine_id: machine_id.to_owned(),
+        grant_id: upstream.get("grantId").and_then(serde_json::Value::as_str).map(str::to_owned),
     })
 }
 
@@ -240,6 +244,22 @@ pub(crate) fn close_frame(code: u16, reason: &str) -> Message {
     }))
 }
 
+pub async fn handle_for_peer(
+    app: Arc<App>,
+    peer: std::net::IpAddr,
+    request: Request<Body>,
+) -> Response<Body> {
+    if !app.node_enabled && app.lan_only
+        && !multicc_core::http_gate::is_private_network_address(&peer.to_string())
+    {
+        let (parts, _) = request.into_parts();
+        let ctx = crate::app::express::RequestCtx::new(&parts);
+        return crate::app::express::json(&ctx, 403,
+            &multicc_core::http_gate::public_peer_rejected_dto(&ctx.ids), &[]);
+    }
+    handle(app, request).await
+}
+
 pub async fn handle(app: Arc<App>, mut request: Request<Body>) -> Response<Body> {
     let header = |name| {
         request
@@ -297,6 +317,34 @@ pub async fn handle(app: Arc<App>, mut request: Request<Body>) -> Response<Body>
         .expect("handshake response")
 }
 
+async fn connection_active(app: &App, admission: &Admission) -> bool {
+    if app.node_enabled {
+        return true;
+    }
+    let (root, id, grant_id) = (
+        app.data_root.clone(),
+        admission.machine_id.clone(),
+        admission.grant_id.clone().unwrap_or_default(),
+    );
+    tokio::task::spawn_blocking(move || {
+        multicc_core::machines::peer_connection_active(&root.to_string_lossy(), &id, &grant_id)
+    }).await.unwrap_or(false)
+}
+
+/// Use from a native endpoint after its one-use ticket has yielded the grant ID.
+pub async fn wait_for_grant_revocation(root: &std::path::Path, grant_id: &str) {
+    loop {
+        let (root, id) = (root.to_owned(), grant_id.to_owned());
+        let active = tokio::task::spawn_blocking(move || {
+            multicc_core::machines::grant_active(&root.to_string_lossy(), &id)
+        }).await.unwrap_or(false);
+        if !active {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 async fn bridge<S>(app: Arc<App>, client: WebSocketStream<S>, path: String, ticket: String)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -322,6 +370,11 @@ where
         let _ = writer.close().await;
         return;
     };
+    if !connection_active(&app, &admission).await {
+        let _ = writer.send(close_frame(TICKET_INVALID.0, TICKET_INVALID.1)).await;
+        let _ = writer.close().await;
+        return;
+    }
 
     // Frames the client sends before the upstream is open are queued, exactly
     // like the retired `queue`/`bytes` pair; crossing 1 MiB fails the bridge.
@@ -380,6 +433,8 @@ where
     let mut sink = ClientSink::default();
     let mut kernel = Wrapper::new(Limits::default());
     let mut closing: Option<(u16, &'static str)> = None;
+    let mut grant_check = tokio::time::interval(Duration::from_secs(1));
+    grant_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         kernel.set_now(now_ms());
         // Drain what the last kernel call decided before taking new input.
@@ -407,6 +462,11 @@ where
             return;
         }
         tokio::select! {
+            _ = grant_check.tick(), if !app.node_enabled => {
+                if !connection_active(&app, &admission).await {
+                    closing = Some((4003, "电脑授权已撤销"));
+                }
+            }
             incoming = reader.next() => match incoming {
                 Some(Ok(frame)) if frame.is_text() || frame.is_binary() => {
                     if frame.len() > BUFFERED_LIMIT || up_writer.send(frame).await.is_err() {

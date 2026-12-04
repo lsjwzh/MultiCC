@@ -2,6 +2,8 @@
 //! The compatibility host holds transaction-local proxies; SQLite is authority.
 mod activity;
 mod assignment_fence;
+mod background_delivery;
+mod cross_machine;
 mod draft_cow;
 mod legacy;
 mod operation_admit;
@@ -23,6 +25,7 @@ mod schedule_metadata;
 mod schedule_recover;
 pub use schedule_recover::transition as recover_schedule_transition;
 mod schedule_settle;
+mod standalone;
 mod schema;
 mod session_work_state;
 mod wait_cancel;
@@ -1115,6 +1118,13 @@ impl Store {
                 | "handoffProtectedLeases"
                 | "waitCancelCheck"
                 | "scheduleSettlePlan"
+                | "dispatchStatus"
+                | "dispatchByKey"
+                | "dispatchRecoveryCandidates"
+                | "schedulerQueue"
+                | "timerDue"
+                | "timerList"
+                | "schedulerReadySessions"
                 | "operationAdmitPlan"
                 | "operationRunningPlan"
                 | "outboxRecoverPlan"
@@ -1126,6 +1136,10 @@ impl Store {
                 | "checkpoint"
                 | "export"
                 | "taskActivity"
+                | "backgroundWaitList"
+                | "backgroundWaitGet"
+                | "backgroundDetachedList"
+                | "backgroundDetachedActive"
                 | "close"
                 | "closeShared"
         ) {
@@ -1315,6 +1329,12 @@ impl Store {
                 claim_metadata(self.conn()?)
             }
             "waitCancelCheck" => wait_cancel::check(self.conn()?, input),
+            "backgroundWaitList" | "backgroundWaitGet" | "backgroundWaitRegister"
+            | "backgroundWaitCallback" | "backgroundWaitCancel" | "backgroundWaitClaim"
+            | "backgroundWaitFinish" | "backgroundDetachedList" | "backgroundDetachedActive"
+            | "backgroundDetachedSettle" | "backgroundDetachedResult" => {
+                background_delivery::command(self, op, input)
+            }
             "scheduleSettlePlan" => schedule_settle::plan(self.conn()?, input),
             "sessionWorkState" if input.get("encoding").and_then(Value::as_str) == Some("json") => {
                 match input.get("action").and_then(Value::as_str) {
@@ -1380,6 +1400,10 @@ impl Store {
                     .ok_or_else(|| err("database closed"))?;
                 session_work_state::question_transition(connection, input)
             }
+            "dispatchStatus" | "dispatchByKey" | "dispatchSettle" | "timerAdmit" | "timerCancel" | "timerResolve"
+            | "timerDue" | "timerList" | "schedulerReadySessions" | "dispatchRecoveryCandidates"
+            | "dispatchRecover" | "schedulerQueue" | "schedulerQueueChange" | "schedulerQueueResolve" =>
+                standalone::command(self, op, input),
             "scheduleAdmit" => schedule_admit::commit(self, input),
             "scheduleClaim" => schedule_claim::commit(self, input),
             "scheduleClaimChat" => schedule_claim::claim_chat(self, input),
@@ -1418,6 +1442,11 @@ impl Store {
                     let _ = self.end();
                 }
                 result
+            }
+            "crossMachinePendingReceipts" | "crossMachineOutgoing" | "crossMachineAck"
+            | "crossMachineObserve" | "crossMachineReceipt" | "crossMachineAckSent"
+            | "crossMachineReject" | "crossMachineCancelRequested" => {
+                cross_machine::command(self, op, input)
             }
             "operationAdmit" => {
                 let result = operation_admit::commit(self, input);

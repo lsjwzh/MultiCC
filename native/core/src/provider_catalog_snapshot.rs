@@ -253,6 +253,17 @@ pub fn read(root: &Path, home: &Path) -> Result<Catalog, &'static str> {
     Ok(Catalog { providers, aux })
 }
 
+pub fn summarize(home: &Path, record: &Value) -> Result<Value, &'static str> {
+    project(record, |account, official| {
+        if official {
+            official_models(home, &json!(account))
+        } else {
+            vec![]
+        }
+    })
+    .map(|(summary, _)| summary)
+}
+
 /// Private input to the Aux transport. Callers must never serialize this as a catalog row.
 pub struct AuxProvider {
     pub record: Value,

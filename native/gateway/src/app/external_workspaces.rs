@@ -16,6 +16,19 @@ use multicc_core::{
 use sharing::{get, text, truth};
 use std::{net::SocketAddr, sync::Arc};
 
+/// Install the one imported-workspace store before serving its HTTP routes.
+pub(crate) async fn initialize(app: &App) -> sharing::Result<()> {
+    let file = app.data_root.join("external-fleets.json");
+    let runtime = tokio::task::spawn_blocking(move || sharing::external::Runtime::open(file))
+        .await
+        .map_err(|_| {
+            sharing::Error::new("WORKSPACE_SHARING_INTERNAL", "无法初始化导入工作区", 500)
+        })??;
+    app.external_workspaces
+        .set(Arc::new(runtime))
+        .map_err(|_| sharing::Error::new("WORKSPACE_SHARING_INTERNAL", "导入工作区已初始化", 500))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     List,

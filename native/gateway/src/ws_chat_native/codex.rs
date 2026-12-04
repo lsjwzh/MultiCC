@@ -1,5 +1,7 @@
 //! Native chat uses the same app-server protocol bridge as the compatibility
 //! runtime. The WebSocket host owns the turn and checkpoints its thread ID.
+use crate::cli_relay_bridge::RouterMcpSpec;
+use crate::cli_relay_client::LocalRouterConfig;
 use multicc_core::chat_turn_host::{Outcome, RunResult};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -7,6 +9,7 @@ use std::{
     collections::HashSet,
     ffi::OsString,
     fs, io,
+    ops::ControlFlow,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -34,6 +37,7 @@ pub(super) struct Launch {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub proxy: Option<Managed>,
+    pub artifact_env: Vec<(&'static str, OsString)>,
 }
 
 pub(super) struct Managed {
@@ -109,7 +113,23 @@ pub(super) async fn managed_home(home: &Path, session: &str) -> Result<PathBuf, 
 }
 
 impl Launch {
-    fn spawn(&self) -> io::Result<Child> {
+    pub(super) fn relay_options(
+        &self,
+        prompt: &str,
+    ) -> crate::codex_relay_client::CodexCliRelayTurnOptions {
+        crate::codex_relay_client::CodexCliRelayTurnOptions {
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            thread_id: self.thread.clone(),
+            prompt: prompt.to_owned(),
+        }
+    }
+
+    fn spawn(
+        &self,
+        router: Option<&LocalRouterConfig>,
+        writer: Option<&multicc_core::writer_group::ChatWriter>,
+    ) -> io::Result<Child> {
         let mut command = if self.app_server {
             let mut command = Command::new(std::env::current_exe()?);
             command
@@ -146,7 +166,8 @@ impl Launch {
             .current_dir(&self.cwd)
             .env_clear()
             .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home);
+            .env("USERPROFILE", &self.home)
+            .envs(self.artifact_env.iter().map(|(key, value)| (*key, value)));
         for key in [
             "PATH",
             "SystemRoot",
@@ -176,8 +197,8 @@ impl Launch {
         if let Some(model) = &self.model {
             command.arg("--model").arg(model);
         }
+        let flag = if self.app_server { "--config" } else { "-c" };
         if let Some(proxy) = &self.proxy {
-            let flag = if self.app_server { "--config" } else { "-c" };
             for setting in [
                 "model_provider=\"multicc_native\"".to_owned(),
                 "model_providers.multicc_native.name=\"MultiCC\"".to_owned(),
@@ -195,9 +216,24 @@ impl Launch {
             command
                 .env("CODEX_HOME", &proxy.home)
                 .env("MULTICC_CODEX_ROUTE_KEY", &proxy.token);
+        }
+        if let Some(router) = router {
+            if !router.is_valid() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid Codex turn Router MCP context",
+                ));
+            }
+            let spec = RouterMcpSpec::native().map_err(io::Error::other)?;
+            for setting in spec.codex_config_args() {
+                command.arg(flag).arg(setting);
+            }
+            command.envs(router.process_env());
+        }
+        if self.proxy.is_some() || router.is_some() {
             for key in ["NO_PROXY", "no_proxy"] {
                 let inherited = std::env::var(key).unwrap_or_default();
-                command.env(key, format!("127.0.0.1,{inherited}"));
+                command.env(key, format!("localhost,127.0.0.1,::1,{inherited}"));
             }
         }
         if !self.app_server {
@@ -208,6 +244,9 @@ impl Launch {
         }
         #[cfg(unix)]
         command.process_group(0);
+        if let Some(writer) = writer {
+            writer.inherit(&mut command);
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -228,52 +267,84 @@ async fn stderr_tail(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
     tail
 }
 
-#[cfg(unix)]
-fn signal_group(pid: Option<u32>, signal: i32) -> bool {
-    let Some(pid) = pid else { return false };
-    // The bridge and its app-server share the process group created at spawn.
-    unsafe { libc::kill(-(pid as i32), signal) == 0 }
-}
-
 async fn stop(child: &mut Child) -> bool {
-    #[cfg(unix)]
-    let pid = child.id();
+    let pid = child.id().unwrap_or_default();
     let stopped = match timeout(EXIT_TIMEOUT, child.wait()).await {
         Ok(result) => result.is_ok(),
         Err(_) => {
-            #[cfg(unix)]
-            signal_group(pid, libc::SIGKILL);
             let _ = child.start_kill();
             timeout(EXIT_TIMEOUT, child.wait())
                 .await
                 .is_ok_and(|result| result.is_ok())
         }
     };
-    #[cfg(unix)]
-    if signal_group(pid, 0) {
-        signal_group(pid, libc::SIGKILL);
-        for _ in 0..30 {
-            if !signal_group(pid, 0) {
-                return stopped;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        return false;
-    }
-    stopped
+    stopped && multicc_core::writer_group::stop_owned(pid).await
 }
 
 pub(super) async fn run<F, Fut>(
     launch: Launch,
     prompt: &str,
-    mut cancel: oneshot::Receiver<()>,
-    mut emit: F,
+    cancel: oneshot::Receiver<()>,
+    emit: F,
 ) -> RunResult
 where
     F: FnMut(Event) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    let mut child = match launch.spawn() {
+    run_bound(launch, prompt, cancel, None, emit, |_| async { Ok(()) }).await
+}
+
+pub(super) async fn run_bound<F, Fut, Started, StartFuture>(
+    launch: Launch,
+    prompt: &str,
+    cancel: oneshot::Receiver<()>,
+    router: Option<&LocalRouterConfig>,
+    mut emit: F,
+    started: Started,
+) -> RunResult
+where
+    F: FnMut(Event) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+    Started: FnOnce(i32) -> StartFuture,
+    StartFuture: std::future::Future<Output = Result<(), String>>,
+{
+    run_owned(
+        launch,
+        prompt,
+        cancel,
+        router,
+        None,
+        |event| {
+            let emitted = emit(event);
+            async move { emitted.await.map(|()| ControlFlow::Continue(())) }
+        },
+        started,
+    )
+    .await
+}
+
+pub(super) async fn run_owned<F, Fut, Started, StartFuture>(
+    launch: Launch,
+    prompt: &str,
+    mut cancel: oneshot::Receiver<()>,
+    router: Option<&LocalRouterConfig>,
+    writer: Option<&multicc_core::writer_group::ChatWriter>,
+    mut emit: F,
+    started: Started,
+) -> RunResult
+where
+    F: FnMut(Event) -> Fut,
+    Fut: std::future::Future<Output = Result<ControlFlow<()>, String>>,
+    Started: FnOnce(i32) -> StartFuture,
+    StartFuture: std::future::Future<Output = Result<(), String>>,
+{
+    if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return RunResult {
+            outcome: Outcome::Cancelled,
+            writer_stopped: true,
+        };
+    }
+    let mut child = match launch.spawn(router, writer) {
         Ok(child) => child,
         Err(error) => {
             return RunResult {
@@ -282,6 +353,16 @@ where
             }
         }
     };
+    let pid = child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .unwrap_or_default();
+    if let Err(error) = started(pid).await {
+        return RunResult {
+            outcome: Outcome::Failed(error),
+            writer_stopped: stop(&mut child).await,
+        };
+    }
     let input = child.stdin.take().expect("piped stdin");
     let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut stderr = tokio::spawn(stderr_tail(child.stderr.take().expect("piped stderr")));
@@ -350,11 +431,11 @@ where
                 decoder.decode_exec(frame, launch.thread.as_deref())
             };
             match event {
-                Ok(Some(event)) => {
-                    if let Err(error) = emit(event).await {
-                        break Outcome::Failed(error);
-                    }
-                }
+                Ok(Some(event)) => match emit(event).await {
+                    Ok(ControlFlow::Continue(())) => (),
+                    Ok(ControlFlow::Break(())) => break Outcome::WaitingForUser,
+                    Err(error) => break Outcome::Failed(error),
+                },
                 Ok(None) => (),
                 Err(outcome) => break outcome,
             }
@@ -382,8 +463,13 @@ where
     if !writer_stopped && matches!(outcome, Outcome::Result(_)) {
         outcome = Outcome::Failed("Codex process did not release the native thread".into());
     }
-    if let (Some(proxy), Outcome::Failed(error)) = (&launch.proxy, &mut outcome) {
-        *error = error.replace(&proxy.token, "[redacted]");
+    if let Outcome::Failed(error) = &mut outcome {
+        if let Some(proxy) = &launch.proxy {
+            *error = error.replace(&proxy.token, "[redacted]");
+        }
+        if let Some(router) = router {
+            *error = error.replace(&router.capability, "[redacted]");
+        }
     }
     RunResult {
         outcome,
@@ -392,7 +478,7 @@ where
 }
 
 #[derive(Default)]
-struct Decoder {
+pub(super) struct Decoder {
     ready: bool,
     turn_id: Option<String>,
     deltas: HashSet<String>,
@@ -401,6 +487,16 @@ struct Decoder {
 }
 
 impl Decoder {
+    pub(super) fn decode_relay(&mut self, frame: Value) -> Result<Option<Event>, Outcome> {
+        if frame["method"] == "thread/started" && !self.ready {
+            return self.decode(json!({
+                "method": "multicc/chat_thread_ready",
+                "params": {"threadId": frame["params"]["thread"]["id"]},
+            }));
+        }
+        self.decode(frame)
+    }
+
     fn decode(&mut self, frame: Value) -> Result<Option<Event>, Outcome> {
         let params = &frame["params"];
         let item = &params["item"];
@@ -428,6 +524,13 @@ impl Decoder {
             "turn/started" => {
                 self.turn_id = turn["id"].as_str().map(String::from);
                 return Ok(None);
+            }
+            "item/tool/requestUserInput" if !frame["id"].is_null() => {
+                let Some(mut question) = user_input_signal(params) else {
+                    return Ok(None);
+                };
+                question["nativeRequestId"] = frame["id"].clone();
+                question
             }
             "item/agentMessage/delta" => {
                 if let Some(id) = params["itemId"].as_str() {
@@ -630,6 +733,61 @@ impl Decoder {
         };
         Ok(Some(Event::Frame(event)))
     }
+}
+
+fn user_input_signal(params: &Value) -> Option<Value> {
+    let questions = params["questions"].as_array()?;
+    let first = questions.first()?;
+    let question = [first["header"].as_str(), first["question"].as_str()]
+        .into_iter()
+        .flatten()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if question.is_empty() {
+        return None;
+    }
+    let options = first["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| option["label"].as_str())
+        .filter(|label| !label.is_empty())
+        .collect::<Vec<_>>();
+    let fallback = questions
+        .iter()
+        .map(|item| {
+            let mut rows = Vec::new();
+            if let Some(header) = item["header"].as_str().filter(|header| !header.is_empty()) {
+                rows.push(format!("**{header}**"));
+            }
+            if let Some(question) = item["question"].as_str() {
+                rows.push(question.to_owned());
+            }
+            for option in item["options"].as_array().into_iter().flatten() {
+                if let Some(label) = option["label"].as_str() {
+                    let row = match option["description"]
+                        .as_str()
+                        .filter(|description| !description.is_empty())
+                    {
+                        Some(description) => format!("  - {label}：{description}"),
+                        None => format!("  - {label}"),
+                    };
+                    rows.push(row);
+                }
+            }
+            rows.join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Some(json!({
+        "type": "user_input_signal",
+        "toolName": "request_user_input",
+        "question": question,
+        "options": options,
+        "allowMultiple": false,
+        "fallbackText": fallback,
+    }))
 }
 
 fn text_frame(text: &Value) -> Value {

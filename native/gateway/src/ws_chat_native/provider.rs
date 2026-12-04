@@ -46,7 +46,40 @@ pub(super) struct Provider {
     data_root: std::path::PathBuf,
 }
 
+pub(super) enum CliRelay {
+    Claude(crate::claude_relay_client::ClaudeCliRelayTarget),
+    Codex(crate::codex_relay_client::CodexCliRelayTarget),
+}
+
 impl Provider {
+    /// Resolve the CLI transport from the selected provider before creating a
+    /// local inference proxy. The credential stays in the client relay.
+    pub(super) fn cli_relay(&self, public_port: u16) -> Option<CliRelay> {
+        let target = multicc_core::provider_routing::targets::relay(
+            self.protocol,
+            &self.provider,
+            std::env::var("MULTICC_CLI_RELAY_FORCE").as_deref() == Ok("1"),
+            &public_port.to_string(),
+        );
+        let relay_base_url = target["relayBaseUrl"].as_str()?.to_owned();
+        let relay_auth_token = target["relayAuthToken"].as_str()?.to_owned();
+        match self.protocol {
+            "claude" => Some(CliRelay::Claude(
+                crate::claude_relay_client::ClaudeCliRelayTarget {
+                    relay_base_url,
+                    relay_auth_token,
+                },
+            )),
+            "codex" => Some(CliRelay::Codex(
+                crate::codex_relay_client::CodexCliRelayTarget {
+                    relay_base_url,
+                    relay_auth_token,
+                },
+            )),
+            _ => None,
+        }
+    }
+
     pub async fn load(
         app: &crate::app::App,
         record: &V,
@@ -322,13 +355,7 @@ impl Provider {
                 .env
                 .insert(key.into(), json!(format!("127.0.0.1,{previous}")));
         }
-        launch.model = self.model.clone();
-        if let Some(flag) = self.claude_workflow {
-            launch.claude_workflow = flag;
-        }
-        if let Some(level) = &self.effort {
-            launch.effort = Some(level.clone());
-        }
+        self.apply_claude_model(launch);
         let (proxy, endpoint, token) = self.start_proxy(session).await?;
         launch.env.insert(
             "ANTHROPIC_BASE_URL".into(),
@@ -338,6 +365,17 @@ impl Provider {
             .env
             .insert("ANTHROPIC_AUTH_TOKEN".into(), json!(token));
         Ok(proxy)
+    }
+
+    /// Apply selected model and effort for both local and CLI-relayed turns.
+    pub(super) fn apply_claude_model(&self, launch: &mut LaunchInput) {
+        launch.model = self.model.clone();
+        if let Some(flag) = self.claude_workflow {
+            launch.claude_workflow = flag;
+        }
+        if let Some(level) = &self.effort {
+            launch.effort = Some(level.clone());
+        }
     }
 
     pub async fn start_proxy(self, session: &str) -> io::Result<(Proxy, String, String)> {

@@ -1,0 +1,900 @@
+//! Transactional operation and timer endpoints of the standalone scheduler.
+use super::{
+    err, meta, operation_admit, record,
+    schedule_admit_live::{field, is, put},
+    set_meta, write_record_json, Result, Store,
+};
+use crate::js::{from_serde, to_serde, JsValue as V};
+use rusqlite::{params, Connection, TransactionBehavior};
+use serde_json::{json, Value};
+
+pub(super) fn row(db: &Connection, table: &str, id: &str) -> Result<V> {
+    let Some(raw) = record::get_json(db, table, id, &[])? else {
+        return Ok(V::Null);
+    };
+    record::parse(&raw)
+}
+
+pub(super) fn write(db: &Connection, table: &str, id: &str, value: &V) -> Result<()> {
+    write_record_json(db, table, id, &record::encode(value)?)?;
+    Ok(())
+}
+
+pub(super) fn bump(db: &Connection, at: i64) -> Result<()> {
+    let next = meta(db, "revision")?
+        .as_u64()
+        .filter(|rev| *rev < 9_007_199_254_740_991)
+        .ok_or("schedule revision exhausted")?
+        + 1;
+    set_meta(db, "revision", &json!(next))?;
+    set_meta(db, "updatedAt", &json!(at))
+}
+
+fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str> {
+    input[name]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{name} required"))
+}
+
+fn terminal(op: &V) -> bool {
+    ["completed", "failed", "cancelled", "interrupted"]
+        .iter()
+        .any(|status| is(&field(op, "status"), status))
+}
+
+fn public(op: &V) -> Value {
+    let mut value = to_serde(op);
+    if let Some(fields) = value.as_object_mut() {
+        for field in ["requestHash", "idempotencyKeyHash", "resultHash"] {
+            fields.remove(field);
+        }
+    }
+    value
+}
+
+fn query_ids<P: rusqlite::Params>(db: &Connection, sql: &str, args: P) -> Result<Vec<String>> {
+    let mut query = db.prepare(sql).map_err(err)?;
+    let ids = query
+        .query_map(args, |row| row.get(0))
+        .map_err(err)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(err)?;
+    Ok(ids)
+}
+
+fn failure(code: &str) -> Value {
+    json!({"ok":false,"code":code})
+}
+
+fn dispatch_status(db: &Connection, input: &Value) -> Result<Value> {
+    if let Some(id) = input["operationId"].as_str() {
+        let op = row(db, "operations", id)?;
+        return Ok(if is(&field(&op, "kind"), "dispatch") {
+            projected(db, &op)?
+        } else {
+            Value::Null
+        });
+    }
+    let session = text(input, "sessionId")?;
+    let relation = input["relation"].as_str().unwrap_or("owner");
+    let ids = query_ids(
+        db,
+        "SELECT id FROM orchestration_operations WHERE kind='dispatch'
+         AND ((?2!='target' AND owner_session_id=?1) OR (?2!='owner' AND
+              json_extract(data_json,'$.spec.chatId')=?1))
+         AND (?3 IS NULL OR json_extract(data_json,'$.spec.targetId')=?3)
+         AND (NOT ?4 OR status NOT IN ('completed','failed','cancelled','interrupted'))
+         ORDER BY updated_at DESC,id LIMIT ?5",
+        params![
+            session,
+            relation,
+            input["targetId"].as_str(),
+            input["activeOnly"] == true,
+            input["limit"].as_u64().unwrap_or(50).clamp(1, 200)
+        ],
+    )?;
+    let items = ids
+        .into_iter()
+        .map(|id| projected(db, &row(db, "operations", &id)?))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!(items))
+}
+
+fn dispatch_by_key(db: &Connection, input: &Value) -> Result<Value> {
+    let owner = text(input, "sessionId")?;
+    let key = operation_admit::digest(text(input, "idempotencyKey")?);
+    let ids = query_ids(
+        db,
+        "SELECT id FROM orchestration_operations WHERE owner_session_id=?1 AND kind='dispatch'
+          AND json_extract(data_json,'$.idempotencyKeyHash')=?2 ORDER BY id LIMIT 1",
+        params![owner, key],
+    )?;
+    match ids.first() {
+        Some(id) => projected(db, &row(db, "operations", id)?),
+        None => Ok(Value::Null),
+    }
+}
+
+fn projected(db: &Connection, op: &V) -> Result<Value> {
+    let mut value = public(op);
+    let target = value["spec"]["chatId"].as_str().unwrap_or_default();
+    let schedule = row(db, "sessionSchedules", target)?;
+    let request = value["requestOutboxId"].as_str().unwrap_or_default();
+    let queue = super::schedule_admit_live::queue_rows(db, target, &schedule)?;
+    let position = queue
+        .iter()
+        .position(|item| is(&field(item, "id"), request));
+    let active = is(&field(&field(&schedule, "active"), "deliveryId"), request);
+    value["queueState"] = json!(if terminal(op) {
+        "terminal"
+    } else if active {
+        "started"
+    } else if position.is_some() {
+        "queued"
+    } else if value["status"] == "running" {
+        "running"
+    } else {
+        "unknown"
+    });
+    if let Some(position) = position {
+        value["queuePosition"] = json!(position + 1);
+        value["queueLength"] = json!(queue.len());
+    }
+    Ok(value)
+}
+
+fn enqueue_result(
+    db: &Connection,
+    op: &V,
+    id: &str,
+    result: &V,
+    at: i64,
+    version: u64,
+    corrected: bool,
+) -> Result<V> {
+    if is(&field(result, "status"), "cancelled") {
+        return Ok(V::Null);
+    }
+    let spec = field(op, "spec");
+    if !field(&spec, "remoteMasterMachineId").is_nullish()
+        || !["async", "tool"]
+            .iter()
+            .any(|mode| is(&field(&spec, "resultMode"), mode))
+    {
+        return Ok(V::Null);
+    }
+    let session = field(op, "resultSessionId");
+    if !matches!(&session, V::String(s) if !s.is_empty()) {
+        return Ok(V::Null);
+    }
+    let sequence = meta(db, "nextOutboxSequence")?
+        .as_u64()
+        .filter(|n| *n < 9_007_199_254_740_991)
+        .ok_or("outbox sequence exhausted")?;
+    let outbox = if version == 1 {
+        format!("operation:{id}:result")
+    } else {
+        format!("operation:{id}:result:{version}")
+    };
+    let result = to_serde(result);
+    let target = to_serde(&field(&spec, "targetId"));
+    let label = target.as_str().unwrap_or_default();
+    let detail = result["error"]
+        .as_str()
+        .or(result["text"].as_str())
+        .unwrap_or_default();
+    let correction = if corrected {
+        "📜 dispatch 迟到回执（已校正此前的自动判失败）\n"
+    } else {
+        ""
+    };
+    let failed = if result["status"] == "completed" {
+        ""
+    } else {
+        "❌ "
+    };
+    let payload = from_serde(&json!({
+        "type":"dispatch.result", "operationId":id, "targetId":target, "result":result,
+        "deliveryText":format!("{correction}📜 dispatch 结果回流 [{label}]: {failed}{detail}"),
+    }));
+    let hash = operation_admit::digest(&operation_admit::canonical(&payload)?);
+    let mut item = from_serde(&json!({
+        "id":outbox,"sequence":sequence,"state":"pending","attempts":0,"payloadHash":hash,
+        "source":{"type":"operation","operationId":id,"kind":"dispatch"},
+        "availableAt":at,"createdAt":at,"updatedAt":at,
+    }));
+    put(&mut item, "sessionId", session)?;
+    put(&mut item, "payload", payload)?;
+    write(db, "outbox", &outbox, &item)?;
+    set_meta(db, "nextOutboxSequence", &json!(sequence + 1))?;
+    Ok(V::string(&outbox))
+}
+
+pub(super) fn finish(
+    db: &Connection,
+    id: &str,
+    op: &mut V,
+    result: V,
+    at: i64,
+    corrected: bool,
+) -> Result<()> {
+    let status = field(&result, "status");
+    let hash = operation_admit::digest(&operation_admit::canonical(&result)?);
+    let prior = to_serde(&field(op, "resultSettles"))
+        .as_f64()
+        .unwrap_or(if corrected { 1.0 } else { 0.0 });
+    let version = (prior as u64)
+        .checked_add(1)
+        .ok_or("dispatch result version exhausted")?;
+    let outbox = enqueue_result(db, op, id, &result, at, version, corrected)?;
+    let clock = from_serde(&json!(at));
+    let error = result.get("error").cloned().unwrap_or(V::Null);
+    if is(&status, "cancelled") {
+        put(op, "cancelledAt", clock.clone())?;
+    }
+    for (name, value) in [
+        ("status", status),
+        ("resultOutboxId", outbox),
+        ("resultSettles", V::Number(version as f64)),
+        ("lastError", error),
+        ("result", result),
+        ("resultHash", V::string(&hash)),
+        ("completedAt", clock.clone()),
+        ("updatedAt", clock),
+    ] {
+        put(op, name, value)?;
+    }
+    write(db, "operations", id, op)
+}
+
+pub(super) fn finish_delivery(
+    db: &Connection,
+    session: &str,
+    entry: &str,
+    result: &Value,
+    at: i64,
+) -> Result<()> {
+    let item = row(db, "outbox", entry)?;
+    let payload = field(&item, "payload");
+    if !is(&field(&payload, "type"), "dispatch.request") {
+        return Ok(());
+    }
+    let Some(id) = to_serde(&field(&payload, "operationId"))
+        .as_str()
+        .map(ToOwned::to_owned)
+    else {
+        return Err("missing dispatch operation".into());
+    };
+    let mut op = row(db, "operations", &id)?;
+    if !is(&field(&op, "requestOutboxId"), entry)
+        || !is(&field(&field(&op, "spec"), "chatId"), session)
+    {
+        return Err("dispatch execution binding changed".into());
+    }
+    if terminal(&op) {
+        return Ok(());
+    }
+    let result = outcome(&op, result);
+    finish(db, &id, &mut op, result, at, false)
+}
+
+fn outcome(op: &V, result: &Value) -> V {
+    let mut result = result.clone();
+    if result["status"] == "cancelled" && !field(op, "cancelRequestedAt").is_nullish() {
+        result["source"] = json!("dispatch_cancel");
+        result["error"] = to_serde(&field(op, "cancelReason"));
+    }
+    let mode = to_serde(&field(&field(op, "spec"), "resultMode"));
+    if matches!(mode.as_str(), Some("async" | "tool"))
+        && result["source"] == "turn_end"
+        && result["status"] != "cancelled"
+    {
+        result["status"] = json!("failed");
+        result["source"] = json!("missing_dispatch_slave");
+        result["error"] = json!("The dispatched turn ended without calling dispatch_slave.");
+    }
+    from_serde(&result)
+}
+
+fn settle(db: &Connection, input: &Value, at: i64) -> Result<Value> {
+    let id = text(input, "operationId")?;
+    let mut op = row(db, "operations", id)?;
+    if !is(&field(&op, "kind"), "dispatch") {
+        return Ok(failure("operation_not_found"));
+    }
+    let spec = field(&op, "spec");
+    let session = text(input, "sessionId")?;
+    let cancel = input["action"] == "cancel";
+    let scope = if cancel {
+        field(&op, "ownerSessionId")
+    } else {
+        field(&spec, "chatId")
+    };
+    if !is(&scope, session) {
+        return Ok(failure("forbidden"));
+    }
+    let mode = field(&spec, "resultMode");
+    if !cancel && !["async", "tool"].iter().any(|value| is(&mode, value)) {
+        return Ok(failure("invalid_result_mode"));
+    }
+    let missing = is(
+        &field(&field(&op, "result"), "source"),
+        "missing_dispatch_slave",
+    );
+    if !cancel && !field(&op, "cancelRequestedAt").is_nullish() && !terminal(&op) {
+        return Ok(failure("dispatch_cancellation_in_progress"));
+    }
+    let corrected = is(&field(&op, "status"), "failed")
+        && !cancel
+        && missing
+        && input["correctMissingReceipt"] == true;
+    if terminal(&op) && !corrected {
+        return Ok(json!({"ok":true,"duplicate":true,"operation":public(&op)}));
+    }
+    if cancel && !field(&op, "cancelRequestedAt").is_nullish() {
+        return Ok(
+            json!({"ok":true,"duplicate":true,"cancellationPending":true,"operation":public(&op)}),
+        );
+    }
+    let mut result = input["result"].clone();
+    if cancel {
+        let execution = to_serde(&field(&spec, "chatId"));
+        let execution = execution.as_str().unwrap_or_default();
+        let entry = to_serde(&field(&op, "requestOutboxId"));
+        let entry = entry.as_str().unwrap_or_default();
+        let mut item = row(db, "outbox", entry)?;
+        if is(&field(&item, "state"), "pending") && !super::schedule_handoff::protected(db, entry)?
+        {
+            put(&mut item, "state", V::string("cancelled"))?;
+            put(&mut item, "updatedAt", from_serde(&json!(at)))?;
+            put(&mut item, "cancelledAt", from_serde(&json!(at)))?;
+            write(db, "outbox", entry, &item)?;
+        } else if !entry.is_empty()
+            && input["activeEntryId"] == entry
+            && input["cancelRunning"] == true
+            && is(
+                &field(
+                    &field(&row(db, "sessionSchedules", execution)?, "active"),
+                    "deliveryId",
+                ),
+                entry,
+            )
+        {
+            let duplicate = !field(&op, "cancelRequestedAt").is_nullish();
+            if !duplicate {
+                put(&mut op, "cancelRequestedAt", V::Number(at as f64))?;
+                put(&mut op, "cancelReason", from_serde(&input["reason"]))?;
+                put(&mut op, "updatedAt", V::Number(at as f64))?;
+                write(db, "operations", id, &op)?;
+                bump(db, at)?;
+            }
+            return Ok(
+                json!({"ok":true,"duplicate":duplicate,"interrupt":true,"operation":public(&op)}),
+            );
+        } else {
+            return Ok(failure("dispatch_already_started"));
+        }
+        result = json!({"status":"cancelled","source":"dispatch_cancel","error":input["reason"]});
+    } else {
+        let entry = to_serde(&field(&op, "requestOutboxId"));
+        let schedule = row(db, "sessionSchedules", session)?;
+        let live = entry.as_str().is_some_and(|entry| {
+            is(&field(&field(&schedule, "active"), "deliveryId"), entry)
+                && input["activeEntryId"] == entry
+        });
+        if !is(
+            &field(&spec, "taskId"),
+            input["taskId"].as_str().unwrap_or_default(),
+        ) || (!corrected && (!live || input["originDispatchId"] != id))
+        {
+            return Ok(failure("dispatch_execution_mismatch"));
+        }
+    }
+    finish(db, id, &mut op, from_serde(&result), at, corrected)?;
+    bump(db, at)?;
+    Ok(
+        json!({"ok":true,"duplicate":false,"corrected":corrected,"interrupt":false,"operation":public(&op)}),
+    )
+}
+
+fn scheduled(wait: &V) -> bool {
+    is(
+        &field(&field(wait, "metadata"), "kind"),
+        "scheduled_message",
+    )
+}
+
+fn scheduled_view(wait: &V) -> Value {
+    let wait = to_serde(wait);
+    let meta = &wait["metadata"];
+    json!({
+        "id":wait["id"],"sessionId":wait["sessionId"],"message":
+            meta["scheduledMessageText"].as_str().or(meta["scheduledMessagePreview"].as_str()).unwrap_or_default(),
+        "dueAt":meta["dueAt"],"delaySeconds":meta["delaySec"],"status":wait["status"],
+        "createdAt":wait["createdAt"],"resolvedAt":wait["resolvedAt"],"cancelledAt":wait["cancelledAt"],
+    })
+}
+
+pub(super) fn take_timer(db: &Connection, timer: &str, session: &V, at: i64) -> Result<bool> {
+    let mut wait = row(db, "waits", timer)?;
+    let due = to_serde(&field(&field(&wait, "metadata"), "dueAt"));
+    if !scheduled(&wait)
+        || field(&wait, "sessionId") != *session
+        || !is(&field(&wait, "status"), "pending")
+        || due.as_f64().is_none_or(|due| due > at as f64)
+    {
+        return Ok(false);
+    }
+    let at = V::Number(at as f64);
+    put(&mut wait, "status", V::string("resolved"))?;
+    put(&mut wait, "resolvedAt", at.clone())?;
+    put(&mut wait, "updatedAt", at)?;
+    write(db, "waits", timer, &wait)?;
+    Ok(true)
+}
+
+fn timer_change(db: &Connection, action: &str, input: &Value, at: i64) -> Result<Value> {
+    let id = text(input, "id")?;
+    let session = text(input, "sessionId")?;
+    let mut wait = row(db, "waits", id)?;
+    if action == "timerAdmit" {
+        if scheduled(&wait) {
+            if field(&field(&wait, "metadata"), "scheduledMessageFingerprint")
+                != from_serde(&input["fingerprint"])
+            {
+                return Ok(failure("SCHEDULED_MESSAGE_CONFLICT"));
+            }
+            return Ok(
+                json!({"ok":true,"duplicate":true,"scheduledMessage":scheduled_view(&wait)}),
+            );
+        }
+        if wait != V::Null {
+            return Ok(failure("SCHEDULED_MESSAGE_CONFLICT"));
+        }
+        let delay = input["delaySeconds"]
+            .as_i64()
+            .filter(|d| (1..=604800).contains(d))
+            .ok_or("invalid timer delay")?;
+        let due = at + delay * 1000;
+        wait = from_serde(
+            &json!({"id":id,"sessionId":session,"mode":"delay","status":"pending",
+            "createdAt":at,"updatedAt":at,"metadata":{
+                "source":"chat-composer","kind":"scheduled_message","dueAt":due,"nextAt":due,"delaySec":delay,
+                "scheduledMessageText":input["message"],"scheduledMessageFingerprint":input["fingerprint"],
+                "clientScheduleId":input["clientScheduleId"],
+            }}),
+        );
+    } else if !scheduled(&wait) || !is(&field(&wait, "sessionId"), session) {
+        return Ok(failure("not_found"));
+    } else if !is(&field(&wait, "status"), "pending") {
+        return Ok(failure("already_settled"));
+    } else {
+        let status = if action == "timerCancel" {
+            "cancelled"
+        } else {
+            "resolved"
+        };
+        let clock = from_serde(&json!(at));
+        put(&mut wait, "status", V::string(status))?;
+        put(&mut wait, "updatedAt", clock.clone())?;
+        put(
+            &mut wait,
+            if action == "timerCancel" {
+                "cancelledAt"
+            } else {
+                "resolvedAt"
+            },
+            clock,
+        )?;
+    }
+    write(db, "waits", id, &wait)?;
+    bump(db, at)?;
+    Ok(json!({"ok":true,"duplicate":false,"scheduledMessage":scheduled_view(&wait)}))
+}
+
+fn timers(db: &Connection, action: &str, input: &Value) -> Result<Value> {
+    let ids = if action == "timerDue" {
+        query_ids(db, "SELECT id FROM orchestration_waits WHERE status='pending' AND next_at<=?1
+            AND json_extract(data_json,'$.metadata.kind')='scheduled_message' ORDER BY next_at,id LIMIT 128",
+            [input["at"].as_i64().ok_or("clock required")?])?
+    } else {
+        query_ids(
+            db,
+            "SELECT id FROM orchestration_waits WHERE status='pending' AND session_id=?1
+            AND json_extract(data_json,'$.metadata.kind')='scheduled_message' ORDER BY next_at,id",
+            [text(input, "sessionId")?],
+        )?
+    };
+    let waits = ids
+        .into_iter()
+        .map(|id| Ok(scheduled_view(&row(db, "waits", &id)?)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!(waits))
+}
+
+fn recovery_candidates(db: &Connection) -> Result<Value> {
+    let ids = query_ids(db, "SELECT id FROM orchestration_operations op
+        WHERE kind='dispatch' AND (
+          status='running'
+          OR (status='admitted' AND EXISTS (SELECT 1 FROM orchestration_outbox
+              WHERE id=json_extract(op.data_json,'$.requestOutboxId') AND state='leased'))
+          OR EXISTS (SELECT 1 FROM orchestration_session_schedules
+              WHERE session_id=json_extract(op.data_json,'$.spec.chatId')
+              AND json_extract(data_json,'$.active.deliveryId')=json_extract(op.data_json,'$.requestOutboxId'))
+        ) ORDER BY id", [])?;
+    let mut candidates = Vec::new();
+    for id in ids {
+        let op = public(&row(db, "operations", &id)?);
+        if op["spec"]["remoteMachineId"].is_string() || op["requestOutboxId"].is_null() {
+            continue;
+        }
+        candidates.push(json!({"operationId":id,"entryId":op["requestOutboxId"],
+            "sessionId":op["spec"]["chatId"],"status":op["status"]}));
+    }
+    Ok(json!(candidates))
+}
+
+fn idle_schedule(
+    db: &Connection,
+    session: &str,
+    mut schedule: V,
+    active: &V,
+    at: i64,
+    recovering: bool,
+) -> Result<()> {
+    let saved = super::session_work_state::snapshot_in_write_transaction(db, session)?;
+    let mut category = if saved["exists"] == true {
+        record::parse(text(&saved, "categoryJson")?)?
+    } else {
+        V::Null
+    };
+    let pending = if recovering && is(&field(&category, "classifyState"), "W") {
+        record::parse(text(&saved, "pendingQuestionJson")?)?
+    } else {
+        V::Null
+    };
+    let awaiting = if crate::session_question::is_open(&pending) {
+        field(&pending, "requestId")
+    } else {
+        V::Null
+    };
+    let classification = V::string(if awaiting.is_nullish() { "D" } else { "W" });
+    let clock = V::Number(at as f64);
+    for (key, val) in [
+        ("active", V::Null),
+        ("state", V::string("idle")),
+        ("freezeReason", V::Null),
+        ("awaitingRequestId", awaiting),
+        ("classifyState", classification.clone()),
+        ("updatedAt", clock.clone()),
+    ] {
+        put(&mut schedule, key, val)?;
+    }
+    if !active.is_nullish() {
+        put(&mut schedule, "lastDecision", active.clone())?;
+    }
+    write(db, "sessionSchedules", session, &schedule)?;
+    if saved["exists"] == true {
+        if matches!(category, V::Object(_)) {
+            put(&mut category, "classifyState", classification)?;
+        } else {
+            category = V::object(vec![
+                ("classifyState", classification),
+                ("recoveryRecordType", V::Null),
+            ]);
+        }
+        let snapshot = super::session_work_state::EncodedState {
+            pending_question_json: text(&saved, "pendingQuestionJson")?.into(),
+            active_turn_json: "null".into(),
+            category_json: record::encode(&category)?,
+        };
+        super::session_work_state::write_in_transaction(
+            db,
+            session,
+            saved["version"]
+                .as_u64()
+                .ok_or("invalid session work version")?,
+            &snapshot,
+        )?;
+    }
+    Ok(())
+}
+
+fn native_writer_pending(db: &Connection, session: &str) -> Result<bool> {
+    let saved = super::session_work_state::snapshot_encoded(db, session)?;
+    if saved["exists"] != true {
+        return Ok(false);
+    }
+    let category = record::parse(text(&saved, "categoryJson")?)?;
+    Ok(matches!(category.get("nativeWriter"), Some(V::Object(_))))
+}
+
+fn recover_native_leases(db: &Connection, at: i64) -> Result<usize> {
+    let ids = query_ids(db, "SELECT id FROM orchestration_outbox WHERE state='leased' AND
+        json_extract(data_json,'$.nativeClaim')=1 AND json_extract(data_json,'$.payload.type')!='dispatch.request'
+        ORDER BY sequence", [])?;
+    let mut count = 0;
+    for id in ids {
+        if super::schedule_handoff::protected(db, &id)? {
+            continue;
+        }
+        let mut item = row(db, "outbox", &id)?;
+        let session = to_serde(&field(&item, "sessionId"));
+        let session = session.as_str().ok_or("invalid recovery session")?;
+        if native_writer_pending(db, session)? {
+            continue;
+        }
+        let schedule = row(db, "sessionSchedules", session)?;
+        if is(&field(&field(&schedule, "active"), "deliveryId"), &id) {
+            idle_schedule(db, session, schedule, &V::Null, at, true)?;
+        }
+        reset_lease(&mut item, at)?;
+        write(db, "outbox", &id, &item)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn reset_lease(item: &mut V, at: i64) -> Result<()> {
+    for key in ["leaseOwner", "leaseTokenHash", "leasedAt", "leasedUntil"] {
+        put(item, key, V::Null)?;
+    }
+    put(item, "state", V::string("pending"))?;
+    put(item, "availableAt", V::Number(at as f64))?;
+    put(item, "updatedAt", V::Number(at as f64))
+}
+
+fn recover(db: &Connection, input: &Value, at: i64) -> Result<Value> {
+    let outcomes = input["outcomes"]
+        .as_array()
+        .ok_or("dispatch recovery outcomes required")?;
+    let mut recovered = recover_native_leases(db, at)?;
+    for outcome in outcomes {
+        let id = text(outcome, "operationId")?;
+        let mut op = row(db, "operations", id)?;
+        if op == V::Null {
+            continue;
+        }
+        let op_json = public(&op);
+        let session = text(&op_json["spec"], "chatId")?;
+        if native_writer_pending(db, session)? {
+            continue;
+        }
+        let entry = text(&op_json, "requestOutboxId")?;
+        let mut item = row(db, "outbox", entry)?;
+        if super::schedule_handoff::protected(db, entry)? {
+            continue;
+        }
+        if op_json["status"] == "admitted" && is(&field(&item, "state"), "leased") {
+            // Handoff never happened. The chat owner can reuse a durable
+            // transcript input by delivery ID before starting the provider.
+            reset_lease(&mut item, at)?;
+            write(db, "outbox", entry, &item)?;
+        } else if op_json["status"] == "running" {
+            if outcome["result"]["status"] == "completed" {
+                let result = self::outcome(&op, &outcome["result"]);
+                finish(db, id, &mut op, result, at, false)?;
+            } else {
+                let result = from_serde(&json!({"status":"interrupted","source":"restart",
+                    "error":"No durable final result exists for the dispatched turn."}));
+                finish(db, id, &mut op, result, at, false)?;
+            }
+        } else if !terminal(&op) {
+            continue;
+        }
+        let schedule = row(db, "sessionSchedules", session)?;
+        if is(&field(&field(&schedule, "active"), "deliveryId"), entry) {
+            idle_schedule(db, session, schedule, &V::Null, at, true)?;
+        }
+        recovered += 1;
+    }
+    if recovered > 0 {
+        bump(db, at)?;
+    }
+    Ok(json!({"recovered":recovered}))
+}
+
+fn resolve_queue(db: &Connection, input: &Value, at: i64) -> Result<Value> {
+    let session = text(input, "sessionId")?;
+    let schedule = row(db, "sessionSchedules", session)?;
+    let mut active = field(&schedule, "active");
+    if active.is_nullish() {
+        return Ok(failure("no_active_task"));
+    }
+    if !is(&field(&schedule, "state"), "frozen") {
+        return Ok(failure("active_task_not_frozen"));
+    }
+    let entry = to_serde(&field(&active, "deliveryId"));
+    if let Some(entry) = entry.as_str() {
+        let item = row(db, "outbox", entry)?;
+        if is(&field(&item, "state"), "leased") || super::schedule_handoff::protected(db, entry)? {
+            return Ok(failure("queued_entry_already_claimed"));
+        }
+        finish_delivery(
+            db,
+            session,
+            entry,
+            &json!({"status":"cancelled","source":"queue_resolution",
+            "error":input["reason"]}),
+            at,
+        )?;
+    }
+    put(&mut active, "action", from_serde(&input["action"]))?;
+    put(&mut active, "reason", from_serde(&input["reason"]))?;
+    put(&mut active, "actor", V::string("user"))?;
+    put(&mut active, "at", V::Number(at as f64))?;
+    idle_schedule(db, session, schedule, &active, at, false)?;
+    bump(db, at)?;
+    Ok(json!({"ok":true,"resolved":to_serde(&active)}))
+}
+
+fn insert_queue(
+    db: &Connection,
+    item: &mut V,
+    session: &str,
+    entry: &str,
+    at: i64,
+) -> Result<Value> {
+    let mut schedule = row(db, "sessionSchedules", session)?;
+    if schedule == V::Null {
+        schedule = super::schedule_admit_live::initial_schedule(session, at as f64);
+    }
+    let mut active = field(&schedule, "active");
+    let superseded = field(&active, "supersededByEntryId");
+    if !superseded.is_nullish() && !is(&superseded, entry) {
+        return Ok(failure("active_supersession_in_progress"));
+    }
+    if !active.is_nullish() {
+        put(&mut active, "supersededByEntryId", V::string(entry))?;
+        put(&mut active, "supersededAt", V::Number(at as f64))?;
+        put(&mut schedule, "active", active)?;
+    }
+    let snapshot = super::session_work_state::snapshot_in_write_transaction(db, session)?;
+    let pending = snapshot["pendingQuestionJson"]
+        .as_str()
+        .map(record::parse)
+        .transpose()?
+        .unwrap_or(V::Null);
+    let request = field(&pending, "requestId");
+    put(
+        item,
+        "userInputOverrideId",
+        if request.is_nullish() {
+            V::Null
+        } else {
+            request
+        },
+    )?;
+    put(item, "directRun", V::Bool(true))?;
+    put(&mut schedule, "priorityEntryId", V::string(entry))?;
+    put(&mut schedule, "updatedAt", V::Number(at as f64))?;
+    write(db, "sessionSchedules", session, &schedule)?;
+    Ok(json!({"ok":true,"inserted":{"entryId":entry,"actor":"user","at":at}}))
+}
+
+fn queue_change(db: &Connection, input: &Value, at: i64) -> Result<Value> {
+    let session = text(input, "sessionId")?;
+    let entry = text(input, "entryId")?;
+    let check = super::schedule_admit_live::reorder_check(db, input)?;
+    if check["ok"] != true {
+        return Ok(check);
+    }
+    if super::schedule_handoff::protected(db, entry)? {
+        return Ok(failure("queued_entry_already_claimed"));
+    }
+    let mut item = row(db, "outbox", entry)?;
+    let mut payload = field(&item, "payload");
+    let action = text(input, "action")?;
+    let dispatch = is(&field(&payload, "type"), "dispatch.request");
+    let clock = V::Number(at as f64);
+    let result = if action == "insert_queued" {
+        let inserted = insert_queue(db, &mut item, session, entry, at)?;
+        if inserted["ok"] != true {
+            return Ok(inserted);
+        }
+        inserted
+    } else {
+        json!({"ok":true,"entryId":entry})
+    };
+    if action == "cancel_queued" {
+        put(&mut item, "state", V::string("cancelled"))?;
+        put(&mut item, "cancelledAt", clock.clone())?;
+        if dispatch {
+            let operation = to_serde(&field(&payload, "operationId"));
+            let id = operation
+                .as_str()
+                .ok_or("invalid dispatch operation reference")?;
+            let mut op = row(db, "operations", id)?;
+            if !is(&field(&field(&op, "spec"), "chatId"), session)
+                || !is(&field(&op, "requestOutboxId"), entry)
+            {
+                return Ok(failure("dispatch_execution_mismatch"));
+            }
+            if !terminal(&op) {
+                finish(
+                    db,
+                    id,
+                    &mut op,
+                    from_serde(&json!({
+                        "status":"cancelled","source":"queue_cancel","error":input["reason"],
+                    })),
+                    at,
+                    false,
+                )?;
+            }
+        }
+    } else if action == "edit_queued" {
+        let message = text(input, "text")?;
+        if message.encode_utf16().count() > 262_144 {
+            return Ok(failure("queued_entry_text_required"));
+        }
+        put(&mut payload, "message", V::string(message))?;
+        let hash = operation_admit::digest(&operation_admit::canonical(&payload)?);
+        put(&mut item, "payloadHash", V::string(&hash))?;
+        put(&mut item, "payload", payload)?;
+    } else if action != "insert_queued" {
+        return Ok(failure("invalid_action"));
+    }
+    put(&mut item, "updatedAt", clock)?;
+    write(db, "outbox", entry, &item)?;
+    bump(db, at)?;
+    Ok(result)
+}
+
+pub(super) fn command(store: &mut Store, action: &str, input: &Value) -> Result<Value> {
+    if store.active || store.pending {
+        return Err(err(
+            "standalone operation requires an idle owner connection",
+        ));
+    }
+    match action {
+        "dispatchStatus" => return dispatch_status(store.conn()?, input),
+        "dispatchByKey" => return dispatch_by_key(store.conn()?, input),
+        "timerDue" | "timerList" => return timers(store.conn()?, action, input),
+        "dispatchRecoveryCandidates" => return recovery_candidates(store.conn()?),
+        "schedulerQueue" => {
+            let db = store.conn()?;
+            let session = text(input, "sessionId")?;
+            let schedule = row(db, "sessionSchedules", session)?;
+            let schedule = if schedule == V::Null {
+                super::schedule_admit_live::initial_schedule(
+                    session,
+                    input["at"].as_f64().unwrap_or_default(),
+                )
+            } else {
+                schedule
+            };
+            let queue = super::schedule_admit_live::queue_rows(db, session, &schedule)?;
+            return Ok(to_serde(&super::schedule_admit_live::public_schedule(
+                db, &schedule, &queue,
+            )?));
+        }
+
+        "schedulerReadySessions" => {
+            return Ok(json!(query_ids(store.conn()?, "SELECT DISTINCT session_id FROM orchestration_outbox
+                WHERE state='pending' AND available_at<=?1 AND session_id IS NOT NULL
+                AND json_extract(data_json,'$.payload.type') IN
+                    ('dispatch.request','dispatch.result','session.work','wait.result','wait.callback','wait.resolved','detached.result','task.interrupted')
+                ORDER BY session_id", [input["at"].as_i64().ok_or("clock required")?])?));
+        }
+        _ => {}
+    }
+    let at = input["at"].as_i64().ok_or("clock required")?;
+    let tx = store
+        .connection
+        .as_mut()
+        .ok_or("database closed")?
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(err)?;
+    let result = match action {
+        "dispatchSettle" => settle(&tx, input, at)?,
+        "dispatchRecover" => recover(&tx, input, at)?,
+        "schedulerQueueChange" => queue_change(&tx, input, at)?,
+        "schedulerQueueResolve" => resolve_queue(&tx, input, at)?,
+        "timerAdmit" | "timerCancel" | "timerResolve" => timer_change(&tx, action, input, at)?,
+        _ => return Err("unknown standalone scheduler operation".into()),
+    };
+    tx.commit().map_err(err)?;
+    Ok(result)
+}

@@ -65,6 +65,15 @@ impl Queue {
             pool: pool as i64,
         })
     }
+    pub fn contains(&self, id: &str) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(invalid)
+    }
     pub fn enqueue(&self, id: &str, job: &Value, interactive: bool) -> Result<bool> {
         let lane = if matches!(
             job["type"].as_str(),
@@ -118,9 +127,14 @@ impl Queue {
         Ok(Some((id, job)))
     }
     pub fn cancel(&self, id: &str) -> Result<bool> {
-        let updated=self.db.execute("UPDATE jobs SET cancelled=1,ended=CASE WHEN state='queued' THEN ? ELSE ended END,
-            ok=CASE WHEN state='queued' THEN 0 ELSE ok END,answer=CASE WHEN state='queued' THEN 'cancelled' ELSE answer END,
-            state=CASE WHEN state='queued' THEN 'done' ELSE state END WHERE id=? AND state!='done'",params![now(),id]).map_err(invalid)?;
+        let updated = self
+            .db
+            .execute(
+                "UPDATE jobs SET cancelled=1,ended=?,ok=0,answer='cancelled',state='done'
+             WHERE id=? AND state IN ('queued','running')",
+                params![now(), id],
+            )
+            .map_err(invalid)?;
         Ok(updated > 0)
     }
     pub fn finish(
@@ -128,20 +142,24 @@ impl Queue {
         id: &str,
         transport: &Value,
         outcome: &std::result::Result<String, String>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let tx = self.db.transaction().map_err(invalid)?;
         let at = now();
         let (ok, msg) = match outcome {
             Ok(s) => (true, s),
             Err(s) => (false, s),
         };
-        let cancelled: bool = tx
+        let cancelled: Option<bool> = tx
             .query_row(
                 "SELECT cancelled FROM jobs WHERE id=? AND state='running'",
                 [id],
                 |r| r.get(0),
             )
+            .optional()
             .map_err(invalid)?;
+        let Some(cancelled) = cancelled else {
+            return Ok(false);
+        };
         let mut transport = transport.clone();
         if !cancelled {
             let mut h = decode(
@@ -205,7 +223,8 @@ impl Queue {
             params![at, ok, msg, transport.to_string(), id],
         )
         .map_err(invalid)?;
-        tx.commit().map_err(invalid)
+        tx.commit().map_err(invalid)?;
+        Ok(true)
     }
     pub fn result(&self, id: &str) -> Result<Option<Value>> {
         self.db
@@ -259,6 +278,61 @@ impl Queue {
         Ok(
             json!({"processing":!running.is_empty(),"queueDepth":queued,"currentTask":running.first(),"active":running.len(),"capacity":self.pool+1,"concurrency":self.pool,"running":running,"lanes":lanes,"totalProcessed":processed,"lastTaskTime":last,"health":health}),
         )
+    }
+    pub fn session_runs(&self, session: &str) -> Result<Vec<Value>> {
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT id,payload,started,ended,transport,answer,ok,cancelled FROM (
+             SELECT * FROM jobs WHERE state='done' AND started IS NOT NULL
+             AND COALESCE(NULLIF(json_extract(payload,'$.meta.sessionName'),''),
+                          NULLIF(json_extract(payload,'$.meta.sid'),''),
+                          json_extract(payload,'$.meta.sessionId')) = ?
+             ORDER BY ended DESC,seq DESC LIMIT 200) ORDER BY ended,seq",
+            )
+            .map_err(invalid)?;
+        let mut rows = statement.query([session]).map_err(invalid)?;
+        let mut runs = Vec::new();
+        while let Some(row) = rows.next().map_err(invalid)? {
+            let id: String = row.get(0).map_err(invalid)?;
+            let job = decode(row.get(1).map_err(invalid)?)?;
+            let transport = decode(
+                row.get::<_, Option<String>>(4)
+                    .map_err(invalid)?
+                    .unwrap_or_else(|| "{}".into()),
+            )?;
+            let started: i64 = row.get(2).map_err(invalid)?;
+            let ended: i64 = row.get(3).map_err(invalid)?;
+            let answer: String = row.get(5).map_err(invalid)?;
+            let ok: bool = row.get(6).map_err(invalid)?;
+            let cancelled: bool = row.get(7).map_err(invalid)?;
+            let clip = |text: &str| {
+                String::from_utf16_lossy(&text.encode_utf16().take(20000).collect::<Vec<_>>())
+            };
+            let parsed = if ok && job["type"] == "unattended_verdict" {
+                crate::unattended::parse_verdict(&answer)
+                    .ok()
+                    .and_then(|reply| serde_json::from_str::<Value>(&reply).ok())
+                    .map(|reply| reply["verdict"].clone())
+                    .unwrap_or_default()
+            } else {
+                Value::Null
+            };
+            runs.push(json!({
+                "runId": id, "at": ended, "kind": job["type"], "sessionId": session,
+                "source":job["meta"]["source"], "turnId":job["meta"]["turnId"],
+                "taskId":job["meta"]["taskId"], "priorTaskId":job["meta"]["priorTaskId"],
+                "anchorMessageId":job["meta"]["anchorMessageId"],
+                "observedAnchorMessageId":job["meta"]["observedAnchorMessageId"],
+                "model":transport["model"], "latencyMs":ended.saturating_sub(started),
+                "systemPrompt":clip(job["systemPrompt"].as_str().unwrap_or_default()),
+                "prompt":clip(job["prompt"].as_str().unwrap_or_default()),
+                "rawText":if ok {clip(&answer)} else {String::new()}, "parsed":parsed,
+                "error":(!ok).then(|| clip(&answer)), "cancelled":cancelled,
+                "superseded":false, "supersededReason":null
+            }));
+        }
+        Ok(runs)
     }
     pub fn history(&self, root: &Path, limit: i64) -> Result<Value> {
         let cap = if limit < 0 {

@@ -461,7 +461,7 @@ pub async fn handle(
             | Route::SessionTriggerPut
             | Route::SessionTriggerDelete
             | Route::SessionTriggerTestPost
-    );
+    ) && (app.node_enabled || route != Route::EventsTestPost);
     let _serialized = if write {
         Some(app.event_write.lock().await)
     } else {
@@ -500,6 +500,12 @@ async fn answer(
         Route::CatalogGet => ok(ctx, catalog_body()),
         Route::RecentGet => {
             let limit = recent_limit(q_json(ctx, "limit").as_ref());
+            if !app.node_enabled {
+                return match super::standalone_events::recent(app, limit as usize).await {
+                    Ok(value) => ok(ctx, recent_body(&value)),
+                    Err(error) => threw(ctx, &error),
+                };
+            }
             match call(ctx, host, payload("recent", vec![("limit", json!(limit))])).await {
                 Ok(value) => ok(ctx, recent_body(&value)),
                 Err(response) => response,
@@ -516,7 +522,7 @@ async fn answer(
         Route::RulesPost => rules_post(ctx, body, host).await,
         Route::RulePut => rule_put(ctx, body, host, part(&parts, 1)).await,
         Route::RuleDelete => rule_delete(ctx, host, part(&parts, 1)).await,
-        Route::EventsTestPost => events_test(ctx, body, host).await,
+        Route::EventsTestPost => events_test(app, ctx, body, host).await,
         Route::SessionTriggersGet => session_triggers_get(ctx, host, &parts).await,
         Route::SessionTriggersPost => session_triggers_post(ctx, body, host, &parts).await,
         Route::SessionTriggerPut => session_trigger_put(ctx, body, host, &parts).await,
@@ -662,12 +668,18 @@ async fn rule_delete(ctx: &RequestCtx, host: u16, raw_id: &str) -> Response<Body
     ok(ctx, json!({ "ok": true }))
 }
 
-async fn events_test(ctx: &RequestCtx, body: &Value, host: u16) -> Response<Body> {
+async fn events_test(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) -> Response<Body> {
     let request = request_value(body);
     let Some(kind) = event_type(&request) else {
         return bad_request(ctx, "unknown event type");
     };
     let input = event_emit_input(&request);
+    if !app.node_enabled {
+        return match super::standalone_events::manual(app, &input, kind).await {
+            Ok(id) => ok(ctx, event_test_body(Some(&id))),
+            Err(error) => threw(ctx, &error),
+        };
+    }
     let answer = match call(
         ctx,
         host,

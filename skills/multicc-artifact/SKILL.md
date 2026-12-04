@@ -5,11 +5,12 @@ description: multicc 自带「临时产物」技能。把一段 HTML 网页或�
 
 # multicc-artifact
 
-本技能由 multicc 随安装自动铺设到 `~/.claude/skills/`。它让你把内容发布成一个**临时链接**交给用户。
+本技能随 MultiCC 分发，已安装的副本通常位于 `~/.agents/skills/multicc-artifact/`。它让你把内容发布成一个**临时链接**交给用户。
 
 运行环境由 multicc 注入：
 - `MULTICC_BASE_URL` — multicc 本机 API 地址（默认 `http://127.0.0.1:3000`）
-- `MULTICC_ARTIFACTS_DIR` — 服务端解析后的制品目录；由 MultiCC 自动注入
+- `MULTICC_ARTIFACTS_DIR` — 服务端解析后的产物目录。省略时使用 `MULTICC_DATA_DIR/artifacts`，两者都省略时使用 `~/.multicc/artifacts`
+- `MULTICC_SESSION_ID` — 登记时关联当前会话
 
 原理：内容写到 `MULTICC_DATA_DIR/artifacts/<随机id>/<文件名>`，multicc 服务端在 `/artifacts/<id>/<文件名>` 提供访问。迁移期间服务端仍只读兼容旧的 `~/.multicc/artifacts`。随机 id 本身就是访问凭证（像分享链接），所以链接**免登录**、本机和隧道外网都能打开。产物会在 7 天后自动清理——只用于临时、可丢弃的东西。
 
@@ -19,7 +20,9 @@ description: multicc 自带「临时产物」技能。把一段 HTML 网页或�
 
 ## 工具
 
-技能目录下的 `bin/artifact`（Node 脚本，用 Bash 调用）。若不确定路径，先 `ls` 本技能目录；常见为 `"$CLAUDE_SKILL_DIR"/bin/artifact`。
+技能目录下的 `bin/artifact` 调用 Rust 网关的 `artifact` 子命令。Windows 可用 `bin\artifact.cmd`，也可在 PowerShell 直接运行 `& $env:MULTICC_GATEWAY_BIN artifact file --from .\data.csv`。
+
+已安装的技能可通过 `MULTICC_GATEWAY_BIN` 指定现有网关的完整路径，或从 `PATH` 查找 `multicc-gateway`。随独立包运行时，技能入口会查找包内的 `bin/multicc-gateway`（Windows 为 `bin/multicc-gateway.exe`）。从源码目录运行时，它会查找 `native/target` 下已构建的 `release` 或 `debug` 版本，也支持 `CARGO_TARGET_DIR`。
 
 ```bash
 # 发布一个网页（HTML）。内容从 stdin 或 --from 文件读取。
@@ -39,6 +42,7 @@ artifact rm <id>       # 删除某个
 - `page`：发布 .html，浏览器直接渲染。若传入的是 HTML 片段（没有 `<html>`），脚本会自动套一个带 UTF-8、移动端适配、浅/深色样式的外壳；传入完整 HTML 则原样发布。
 - `file`：发布任意文件，浏览器内联预览；加 `--download` 则点链接直接下载。图片类（png/jpg/svg…）也可以选择用图片内联（见下）。
 - 多文件网页：命令会打印**素材目录**路径，把 `style.css`、`app.js`、图片等放进同一目录，HTML 里用相对路径（如 `./style.css`）引用即可一起被访问。复用同一目录用 `--id <id>`。
+- `--quiet` 只打印产物相对链接。发布后会尝试通过现有文档登记接口记录产物。登记失败时仍生成文件和链接，按登记规则补录。
 
 ## 把链接交给用户
 

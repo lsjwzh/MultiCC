@@ -15,11 +15,13 @@ function options(argv) {
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
     if (key === '--expect-sigill') result.expectSigill = true;
+    else if (key === '--distribution') result.distribution = true;
     else if (['--node', '--addon', '--companions', '--report', '--qemu'].includes(key) && argv[i + 1]) {
       result[key.slice(2)] = path.resolve(argv[++i]);
     } else throw new Error(`未知参数或缺少参数值：${key}`);
   }
-  for (const key of ['node', 'addon', 'report', 'qemu']) assert.ok(result[key], `缺少 --${key}`);
+  const required = result.distribution ? ['companions', 'report', 'qemu'] : ['node', 'addon', 'report', 'qemu'];
+  for (const key of required) assert.ok(result[key], `缺少 --${key}`);
   return result;
 }
 
@@ -49,8 +51,10 @@ function main(argv) {
       emulatorSource: fs.existsSync(`${opts.qemu}.source.json`)
         ? JSON.parse(fs.readFileSync(`${opts.qemu}.source.json`, 'utf8')) : null,
     };
-    report.nodeSha256 = createHash('sha256').update(fs.readFileSync(opts.node)).digest('hex');
-    report.addonSha256 = createHash('sha256').update(fs.readFileSync(opts.addon)).digest('hex');
+    if (!opts.distribution) {
+      report.nodeSha256 = createHash('sha256').update(fs.readFileSync(opts.node)).digest('hex');
+      report.addonSha256 = createHash('sha256').update(fs.readFileSync(opts.addon)).digest('hex');
+    }
     const probe = path.join(temp, 'cpu-probe');
     passed(run('rustc', [path.join(__dirname, 'fixtures/linux-cpu-probe.rs'), '--edition=2021',
       '-C', 'target-cpu=x86-64', '-D', 'warnings', '-o', probe]), '编译 CPU 探针');
@@ -83,11 +87,13 @@ function main(argv) {
       if (cpu === 'IvyBridge') assert.equal(row.features.f16c, true);
       row.negativeControl = emulate(probe, ['--avx2-negative-control']);
       assert.ok(sigill(row.negativeControl), `${cpu} 未拒绝 AVX2 指令，模拟器不足以验证兼容性`);
-      row.node = emulate(opts.node, ['-e', 'console.log(process.version)']);
-      passed(row.node, `${cpu} Node 启动`);
-      row.addon = emulate(opts.node, [path.join(__dirname, 'fixtures/linux-cpu-addon-smoke.js'), opts.addon]);
-      if (opts.expectSigill) assert.ok(sigill(row.addon), `${cpu} 旧版未复现 SIGILL：${JSON.stringify(row.addon)}`);
-      else passed(row.addon, `${cpu} 原生模块与 SQLite`);
+      if (!opts.distribution) {
+        row.node = emulate(opts.node, ['-e', 'console.log(process.version)']);
+        passed(row.node, `${cpu} Node 启动`);
+        row.addon = emulate(opts.node, [path.join(__dirname, 'fixtures/linux-cpu-addon-smoke.js'), opts.addon]);
+        if (opts.expectSigill) assert.ok(sigill(row.addon), `${cpu} 旧版未复现 SIGILL：${JSON.stringify(row.addon)}`);
+        else passed(row.addon, `${cpu} 原生模块与 SQLite`);
+      }
       if (opts.companions && !opts.expectSigill) {
         row.companions = {};
         for (const name of ['multicc-remote', 'multicc-cdpd', 'multicc-gateway', 'restart-supervisor']) {
@@ -95,6 +101,12 @@ function main(argv) {
           row.companions[name] = result;
           passed(result, `${cpu} ${name}`);
           assert.ok(result.stdout.startsWith(`${name} `), `${name} 版本协议不正确`);
+        }
+        if (opts.distribution) {
+          const launcher = path.resolve(opts.companions, '../../../..', 'multicc-standalone');
+          row.launcher = emulate(launcher, ['--version']);
+          passed(row.launcher, `${cpu} multicc-standalone`);
+          assert.match(row.launcher.stdout.trim(), /^\d+\.\d+\.\d+$/);
         }
       }
       console.log(`${cpu}：${opts.expectSigill ? '已复现旧版 SIGILL' : '无 AVX2 运行验证通过'}`);

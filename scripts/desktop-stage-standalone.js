@@ -1,42 +1,15 @@
 #!/usr/bin/env node
 'use strict';
 
-// Stage the standalone Resources tree that the Electron desktop app wraps.
-//
-// The desktop app is a shell around the standalone release, not a second build
-// of the server: this stages the exact tree scripts/standalone-bundle.js puts
-// in `multicc-standalone-<version>-<platform>-<arch>` — app-server (server +
-// production deps), the pinned Node runtime, and the launcher — and
-// electron-builder ships it as extraResources. desktop/lib/desktop-env.js then
-// resolves the bundled runtime from there, so the dmg and the tarball run the
-// same code on the same pinned Node (22.x, node:sqlite included) instead of the
-// Electron binary's own Node.
-//
-//   node scripts/desktop-stage-standalone.js --out desktop/.staging/resources
-//
-// What a bundle root would add on top (the `multicc` command, the
-// `.command`/`.sh`/`.cmd` wrappers, the archive) is deliberately NOT written
-// here: inside an .app none of those paths exist, and a half-valid copy of the
-// user-facing command would be worse than none.
-//
-// Flags mirror standalone-bundle.js so a build machine has one vocabulary:
-//   --out <dir>            where to stage (default desktop/.staging/resources)
-//   --platform, --arch     target (defaults to the host — see the arch gate)
-//   --node-version         pinned runtime (default 22.23.2)
-//   --runtime-tarball      use a local runtime archive instead of downloading
-//   --repo-root            source checkout (default: this repo)
-//   --no-install           copy the server without npm install (dev only)
-//   --no-runtime           skip the Node runtime (dev only)
-//   --no-verify            skip booting the staged runtime
-
+// Stage the standalone Rust backend and assets for Electron extraResources.
+// Both package builders use standalone-native-resources.js.
 const fs = require('fs');
 const path = require('path');
 
 const {
-  DEFAULT_NODE_VERSION,
   SUPPORTED_ARCHES,
   SUPPORTED_PLATFORMS,
-  stageResources,
+  prebuildMacosAgent,
   writeManifest,
 } = require('./standalone-bundle');
 
@@ -46,12 +19,7 @@ function parseArgs(argv) {
     repoRoot: null,
     platform: process.platform,
     arch: process.arch,
-    nodeVersion: DEFAULT_NODE_VERSION,
-    install: true,
-    runtime: true,
     verify: true,
-    runtimeTarball: null,
-    cacheDir: null,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -60,13 +28,8 @@ function parseArgs(argv) {
     else if (arg === '--repo-root') args.repoRoot = argv[++i];
     else if (arg === '--platform') args.platform = argv[++i];
     else if (arg === '--arch') args.arch = argv[++i];
-    else if (arg === '--node-version') args.nodeVersion = argv[++i];
-    else if (arg === '--runtime-tarball') args.runtimeTarball = path.resolve(argv[++i]);
-    else if (arg === '--cache-dir') args.cacheDir = path.resolve(argv[++i]);
-    else if (arg === '--install') args.install = true;
-    else if (arg === '--no-install') args.install = false;
-    else if (arg === '--runtime') args.runtime = true;
-    else if (arg === '--no-runtime') args.runtime = false;
+    // Older build callers can still pass the flags used to disable Node staging.
+    else if (['--no-install', '--no-runtime', '--install'].includes(arg)) continue;
     else if (arg === '--verify') args.verify = true;
     else if (arg === '--no-verify') args.verify = false;
     else if (arg === '--help' || arg === '-h') args.help = true;
@@ -91,60 +54,24 @@ async function stageDesktopResources(args, { logger = console } = {}) {
   const outDir = path.resolve(args.out || path.join(repoRoot, 'desktop', '.staging', 'resources'));
   const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
 
-  logger.log(`[desktop-stage] staging ${args.platform}/${args.arch} (node ${args.nodeVersion}) -> ${outDir}`);
-  const { staged } = await stageResources({
-    repoRoot,
-    resourcesDir: outDir,
-    platform: args.platform,
-    arch: args.arch,
-    nodeVersion: args.nodeVersion,
-    install: args.install,
-    runtime: args.runtime,
-    verify: args.verify,
-    cacheDir: args.cacheDir || undefined,
-    runtimeTarball: args.runtimeTarball,
-    logger,
-  });
-
-  // Same manifest a standalone package carries: it is how a support request
-  // answers "which server, on which runtime" without inspecting the app.
+  logger.log(`[desktop-stage] staging ${args.platform}/${args.arch} -> ${outDir}`);
+  const { nativeResources, verifyNativeResources } = require('./standalone-native-resources');
+  const staged = nativeResources({ repoRoot, resourcesDir: outDir, platform: args.platform, arch: args.arch, logger });
+  if (args.platform === 'darwin') prebuildMacosAgent({ serverDir: staged.out, logger });
   const manifest = writeManifest({
-    resourcesDir: outDir,
-    version: rootPkg.version,
-    platform: args.platform,
-    arch: args.arch,
-    nodeVersion: args.nodeVersion,
-    nodeRuntime: args.runtime ? 'bundled' : 'none',
-    install: args.install,
+    resourcesDir: outDir, version: rootPkg.version, platform: args.platform, arch: args.arch,
+    backend: 'rust', nodeRuntime: 'none', install: false,
   });
-
-  // electron-builder copies these entries (desktop/package.json extraResources)
-  // into Contents/Resources. A missing one is a dmg that only fails on the
-  // user's machine, so fail the build here instead.
-  const must = [
-    'bundle-manifest.json',
-    'app-server/server.js',
-    'launcher/standalone-launcher.js',
-    'launcher/standalone-cli.js',
-    'launcher/lib/backend-supervisor.js',
-    'launcher/lib/desktop-env.js',
-  ];
-  if (args.runtime) {
-    must.push(args.platform === 'win32' ? 'runtime/node.exe' : 'runtime/bin/node');
-  }
-  for (const rel of must) {
-    if (!fs.existsSync(path.join(outDir, rel))) {
-      throw new Error(`staged desktop resources are missing ${rel}`);
-    }
-  }
+  verifyNativeResources({
+    resourcesDir: outDir, platform: args.platform, arch: args.arch,
+    execute: args.verify && process.platform === args.platform && process.arch === args.arch,
+  });
   logger.log(`[desktop-stage] done: ${outDir}`);
   return { outDir, manifest, staged };
 }
 
 function usage() {
-  console.log(`usage: desktop-stage-standalone.js [--out <dir>] [--platform darwin|linux|win32] [--arch x64|arm64]
-                                   [--node-version ${DEFAULT_NODE_VERSION}] [--runtime-tarball <path>]
-                                   [--repo-root <dir>] [--no-install] [--no-runtime] [--no-verify]`);
+  console.log('usage: desktop-stage-standalone.js --out <dir> [--platform darwin|linux|win32] [--arch x64|arm64] [--no-verify]');
 }
 
 async function main(argv = process.argv.slice(2)) {

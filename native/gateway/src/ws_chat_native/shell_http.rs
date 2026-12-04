@@ -1,15 +1,14 @@
 //! HTTP deliveries share the task receipt, scheduler and writer owners with chat.
-use super::{provider::Provider, shell, store, Session};
+use super::{lifecycle, provider::Provider, shell, store};
 use crate::app::App;
 use multicc_core::{
-    durable_state,
-    js::{self, JsValue as V},
+    js::{self, JsString, JsValue as V},
     quota_guard,
+    session_records::SessionRecords,
     task_shell::chat,
 };
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
-use tokio::sync::Mutex;
 
 fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value[key]
@@ -82,13 +81,14 @@ fn target(root: &Path, shell_id: &str, raw: &V) -> Result<(Value, Value), String
 
 fn reserve(
     root: &Path,
+    owner: &SessionRecords,
     shell_id: &str,
     raw: &V,
     state: Value,
-    locked: bool,
+    delivery: Value,
 ) -> Result<Value, String> {
     let (shell, task) = target(root, shell_id, raw)?;
-    let all = store::records(root)?;
+    let all = store::records(owner)?;
     let source = store::lookup(&all, required(&shell, "sourceSessionId")?)
         .ok_or_else(|| refusal("source_session_missing", 409))?;
     let record = task["sessionId"]
@@ -164,82 +164,100 @@ fn reserve(
     );
     shell::task_store(root)?.reserve_http_chat_input(
         &json!({"shellId":shell_id,"state":state,"board":board,
-        "record":js::to_serde(record),"directory":shell::read_directory(root,record)?,
-        "sourceRuntime":runtime,"snapshotBodies":snapshots,"estimatedTokens":0,"delivery":{"taskIdentityLocked":locked}}),
+        "record":js::to_serde(record),"directory":shell::read_directory(owner,record)?,
+        "sourceRuntime":runtime,"snapshotBodies":snapshots,"estimatedTokens":0,"delivery":delivery}),
         raw,
     )
 }
 
-fn execution(root: &Path, task: &Value) -> Result<String, String> {
+pub(super) fn execution(root: &Path, owner: &SessionRecords, task: &Value) -> Result<(), String> {
     let session = required(task, "sessionId")?;
-    let mut all = store::records(root)?;
-    let record = match store::lookup(&all, session) {
-        Some(record) => record.clone(),
-        None => {
-            let directory = shell::read_directory(root, &js::from_serde(task))?;
-            let repo = Path::new(required(&directory, "path")?)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let path = repo
-                .join(multicc_core::docs_memory_routes::WORKTREE_SUBDIR)
-                .join(session);
-            let mut record = js::from_serde(&task["runtime"]);
-            if !matches!(record, V::Object(_)) {
-                record = V::Object(vec![]);
+    let key = JsString::from(session);
+    let record = lifecycle::transact_session(owner, "chat.shell-execution", session, |tables| {
+        if let Some(record) = tables.sessions.get(&key) {
+            if !store::public_chat(record) {
+                return Err(refusal("execution_identity_conflict", 409));
             }
-            for (key, value) in [
-                ("id", json!(session)),
-                ("kind", json!("chat")),
-                ("dirId", task["dirId"].clone()),
-                ("label", task["title"].clone()),
-                ("taskBoundTaskId", task["id"].clone()),
-                ("workspaceState", json!("planned")),
-                ("worktreePath", json!(path)),
-                ("branch", json!(format!("multicc/{session}"))),
-            ] {
-                quota_guard::set(&mut record, key, js::from_serde(&value));
-            }
-            if let Some(commit) = task["forkBaseline"]["commit"].as_str() {
-                quota_guard::set(&mut record, "workspaceBaseCommit", V::from(commit));
-            }
-            all.push(record.clone());
-            durable_state::save(&root.join("sessions.json"), "sessions", &V::Array(all))?;
-            record
+            return Ok(record.clone());
         }
-    };
+        let directory = tables
+            .directories
+            .get(&JsString::from(required(task, "dirId")?))
+            .map_or(Value::Null, js::to_serde);
+        let repo = Path::new(required(&directory, "path")?)
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        let path = repo
+            .join(multicc_core::docs_memory_routes::WORKTREE_SUBDIR)
+            .join(session);
+        let mut record = js::from_serde(&task["runtime"]);
+        if !matches!(record, V::Object(_)) {
+            record = V::Object(vec![]);
+        }
+        for (key, value) in [
+            ("id", json!(session)),
+            ("kind", json!("chat")),
+            ("dirId", task["dirId"].clone()),
+            ("label", task["title"].clone()),
+            ("taskBoundTaskId", task["id"].clone()),
+            ("workspaceState", json!("planned")),
+            ("worktreePath", json!(path)),
+            ("branch", json!(format!("multicc/{session}"))),
+        ] {
+            quota_guard::set(&mut record, key, js::from_serde(&value));
+        }
+        if let Some(commit) = task["forkBaseline"]["commit"].as_str() {
+            quota_guard::set(&mut record, "workspaceBaseCommit", V::from(commit));
+        }
+        tables.sessions.insert(record.clone())?;
+        Ok(record)
+    })?;
     shell::task_store(root)?
         .activate_chat_execution(required(task, "id")?, &js::to_serde(&record))?;
-    Ok(session.to_owned())
+    Ok(())
 }
 
-async fn state(
-    app: &Arc<App>,
-    task: &Value,
-) -> Result<(Option<Arc<Mutex<Session>>>, Value), String> {
+async fn state(app: &App, task: &Value) -> Result<Value, String> {
     let Some(session_id) = task["sessionId"].as_str() else {
-        return Ok((None, json!({"busy":false})));
+        return Ok(json!({"busy":false}));
     };
+    let current = match app.native_chat.loaded(session_id).await {
+        Some(session) => Some(session.lock_owned().await),
+        None => None,
+    };
+    let active_turn = current
+        .as_ref()
+        .and_then(|state| state.active.as_ref())
+        .map(|turn| turn.id.clone());
+    let live = current.as_ref().map(|state| state.stored.record.clone());
+    let owner = app.session_records()?;
     let root = app.data_root.clone();
     let id = session_id.to_owned();
-    let present =
-        shell::blocking(move || Ok(store::lookup(&store::records(&root)?, &id).is_some())).await?;
-    if !present {
-        return Ok((None, json!({"busy":false})));
-    }
-    let session = app.native_chat.session(app, session_id).await?;
-    let current = session.lock().await;
-    let root = app.data_root.clone();
-    let id = session_id.to_owned();
-    let record = current.stored.record.clone();
-    let question = shell::blocking(move || super::question::read(&root, &id, &record)).await?;
-    let facts = json!({"busy":current.active.is_some(),"taskId":task["id"],
-        "turnId":current.active.as_ref().map(|turn|turn.id.clone()).or_else(||store::optional_text(&question.pending,"turnId")),
-        "pending":js::to_serde(&question.pending)});
+    let question = shell::blocking(move || {
+        let record = match live {
+            Some(record) => Some(record),
+            None => owner.session(&JsString::from(id.as_str()))?,
+        };
+        let Some(record) = record.filter(store::public_chat) else {
+            return Ok(None);
+        };
+        super::question::read(&root, &id, &record).map(Some)
+    })
+    .await?;
     drop(current);
-    Ok((Some(session), facts))
+    let Some(question) = question else {
+        return Ok(json!({"busy":false}));
+    };
+    Ok(json!({"busy":active_turn.is_some(),"taskId":task["id"],
+        "turnId":active_turn.or_else(|| store::optional_text(&question.pending,"turnId")),
+        "pending":js::to_serde(&question.pending)}))
 }
 
-pub(super) async fn deliver(app: &Arc<App>, request: Value) -> Result<Value, String> {
+pub(super) async fn deliver(
+    app: &Arc<App>,
+    request: Value,
+    source: Option<&'static str>,
+) -> Result<Value, String> {
     let root = app.data_root.clone();
     let (shell_id, raw, locked) = shell::blocking(move || input(&root, &request)).await?;
     let root = app.data_root.clone();
@@ -269,11 +287,19 @@ pub(super) async fn deliver(app: &Arc<App>, request: Value) -> Result<Value, Str
     let selected_shell = shell_id.clone();
     let selected_raw = raw.clone();
     let (_, task) = shell::blocking(move || target(&root, &selected_shell, &selected_raw)).await?;
-    let (_, facts) = state(app, &task).await?;
-    let root = app.data_root.clone();
     let reserved = match replay {
         Some(replay) => replay,
-        None => shell::blocking(move || reserve(&root, &shell_id, &raw, facts, locked)).await?,
+        None => {
+            let _lifecycle = match task["sessionId"].as_str() {
+                Some(id) => Some(app.native_chat.lock_lifecycle(id).await),
+                None => None,
+            };
+            let facts = state(app, &task).await?;
+            let root = app.data_root.clone();
+            let owner = app.session_records()?;
+            let delivery = json!({"taskIdentityLocked":locked,"systemSource":source});
+            shell::blocking(move || reserve(&root, &owner, &shell_id, &raw, facts, delivery)).await?
+        }
     };
     let receipt = reserved["receipt"].clone();
     if receipt["status"] == "accepted" {
@@ -282,7 +308,8 @@ pub(super) async fn deliver(app: &Arc<App>, request: Value) -> Result<Value, Str
     if receipt["status"] == "rejected" {
         return Err(refusal("stale_control", 409));
     }
-    let result = deliver_reserved(app, reserved).await;
+    let mut admitted = false;
+    let result = deliver_reserved(app, reserved, &mut admitted).await;
     match result {
         Ok(result) => Ok(result),
         Err(error) => {
@@ -293,10 +320,16 @@ pub(super) async fn deliver(app: &Arc<App>, request: Value) -> Result<Value, Str
             let root = app.data_root.clone();
             let id = receipt["id"].clone();
             let detail = fault.clone();
-            shell::blocking(move || {
-                shell::task_store(&root)?.settle_receipt(&json!({"receiptId":id,"error":detail}))
-            })
-            .await?;
+            if !admitted {
+                let settled = shell::blocking(move || {
+                    shell::task_store(&root)?
+                        .settle_receipt(&json!({"receiptId":id,"error":detail}))
+                })
+                .await?;
+                if let Some(result) = settled.get("result") {
+                    return Ok(result.clone());
+                }
+            }
             fault["receiptId"] = receipt["id"].clone();
             fault["taskId"] = receipt["taskId"].clone();
             fault["notDelivered"] = json!(fault["code"] == "stale_control");
@@ -305,17 +338,47 @@ pub(super) async fn deliver(app: &Arc<App>, request: Value) -> Result<Value, Str
     }
 }
 
-async fn deliver_reserved(app: &Arc<App>, reserved: Value) -> Result<Value, String> {
+async fn deliver_reserved(
+    app: &Arc<App>,
+    reserved: Value,
+    admitted: &mut bool,
+) -> Result<Value, String> {
     let receipt = reserved["receipt"].clone();
     let root = app.data_root.clone();
     let task = reserved["task"].clone();
     let task_id = required(&task, "id")?.to_owned();
-    let id = {
-        let _guard = app.native_chat.records.lock().await;
-        shell::blocking(move || execution(&root, &task)).await?
-    };
+    let id = required(&task, "sessionId")?.to_owned();
+    let receipt_id = required(&receipt, "id")?.to_owned();
+    if receipt["payload"]["intent"] != "cancel" {
+        super::air_workspace::restore(app, &id)
+            .await
+            .map_err(|error| {
+                format!(
+                    "TASK_RULE:{}",
+                    json!({"code":"session_workspace_unavailable","message":error,"status":409})
+                )
+            })?;
+    }
+    let lifecycle = app.native_chat.lock_lifecycle(&id).await;
+    let replay = shell::blocking({
+        let root = root.clone();
+        move || shell::task_store(&root)?.delivery_record("receipt", &receipt_id)
+    })
+    .await?;
+    if replay["status"] == "accepted" {
+        return Ok(replay["result"].clone());
+    }
+    if replay["status"] == "rejected" {
+        return Err(refusal("stale_control", 409));
+    }
+    {
+        let _records = app.native_chat.records.lock().await;
+        let owner = app.session_records()?;
+        shell::blocking(move || execution(&root, &owner, &task)).await?;
+    }
     let session = app.native_chat.session(app, &id).await?;
     let mut current = session.lock().await;
+    lifecycle::refresh_chat(app, &id, &mut current).await?;
     if !shell::supported(&current) {
         return Err(refusal("chat_route_unavailable", 409));
     }
@@ -328,7 +391,7 @@ async fn deliver_reserved(app: &Arc<App>, reserved: Value) -> Result<Value, Stri
             || !current
                 .active
                 .as_mut()
-                .and_then(|turn| turn.cancel.take())
+                .and_then(super::Active::take_cancel)
                 .is_some_and(|cancel| cancel.send(()).is_ok())
         {
             return Err(refusal("stale_control", 409));
@@ -338,8 +401,9 @@ async fn deliver_reserved(app: &Arc<App>, reserved: Value) -> Result<Value, Stri
         let record = js::to_serde(&current.stored.record);
         let execution = id.clone();
         let reserved_receipt = receipt.clone();
+        let scheduler = app.orchestration.clone();
         let notification = shell::blocking(move || {
-            shell::admit_receipt(&root, &execution, &record, &reserved_receipt)
+            shell::admit_receipt(&scheduler, &root, &execution, &record, &reserved_receipt)
         })
         .await?;
         if !notification.is_null() {
@@ -347,6 +411,9 @@ async fn deliver_reserved(app: &Arc<App>, reserved: Value) -> Result<Value, Stri
                 .publish(&id, js::from_serde(&notification), false);
         }
     }
+    // An admitted scheduler entry or delivered cancellation is already
+    // visible. A failed receipt write must leave it retryable by receipt id.
+    *admitted = true;
     let root = app.data_root.clone();
     let execution = id.clone();
     let result = shell::blocking(move || {
@@ -355,6 +422,7 @@ async fn deliver_reserved(app: &Arc<App>, reserved: Value) -> Result<Value, Stri
     })
     .await?;
     drop(current);
+    drop(lifecycle);
     shell::wake(app, &id, &session, task_id).await;
     Ok(result["result"].clone())
 }

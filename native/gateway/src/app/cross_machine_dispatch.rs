@@ -33,6 +33,15 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::{options, App};
 use crate::host_port;
 
+mod native;
+mod outgoing;
+mod router;
+pub(crate) use native::{remote_progress, RemoteProgress};
+pub(crate) use outgoing::{
+    cancel_remote, dispatch_remote, list_machines, recover_remote, status_remote,
+};
+pub(crate) use router::router;
+
 /// Reuses the existing orchestration host port (zero new Node Express routes).
 const HOST_PATH: &str = "/api/__host/orchestration";
 const MAX_BODY_BYTES: usize = 512 * 1024;
@@ -58,11 +67,12 @@ fn host_unavailable(ctx: &RequestCtx) -> Response<Body> {
     )
 }
 
-fn require_grant(app: &App, ctx: &RequestCtx) -> Result<AuthorizedGrant, Box<Response<Body>>> {
-    let credential = ctx.headers.get("x-multicc-machine-grant").unwrap_or("");
+async fn require_grant(app: &App, ctx: &RequestCtx) -> Result<AuthorizedGrant, Box<Response<Body>>> {
+    let credential = ctx.headers.get("x-multicc-machine-grant").unwrap_or("").to_owned();
     let root = app.data_root.to_string_lossy().into_owned();
-    machines::authorize_grant(&root, credential, ctx.method.as_str(), &ctx.original_url).ok_or_else(
-        || {
+    let (method, path) = (ctx.method.to_string(), ctx.original_url.clone());
+    tokio::task::spawn_blocking(move || machines::authorize_grant(&root, &credential, &method, &path))
+        .await.ok().flatten().ok_or_else(|| {
             Box::new(express::json(
                 ctx,
                 403,
@@ -107,7 +117,18 @@ async fn read_json_body(ctx: &RequestCtx, body: Body) -> Result<Value, Box<Respo
     })
 }
 
-async fn call_host(ctx: &RequestCtx, host: u16, payload: Value) -> Response<Body> {
+async fn dispatch_call(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    host: u16,
+    grant: &AuthorizedGrant,
+    mut payload: Value,
+) -> Response<Body> {
+    if !app.node_enabled {
+        let (status, body) = native::handle(app, grant, payload).await;
+        return express::json(ctx, status, &body, &[("Cache-Control", "no-store")]);
+    }
+    payload["grant"] = json!({"id":grant.id,"ownerId":grant.owner_id,"name":grant.name});
     match host_port::call(host, HOST_PATH, &payload).await {
         Ok(reply) => {
             let inner = reply.get("value").unwrap_or(&reply);
@@ -200,26 +221,29 @@ pub async fn handle(
         let allow = options_share(&ctx.path).unwrap_or_else(|| "GET,HEAD,POST".to_string());
         return options(ctx, &allow);
     }
-    if let Some(rejected) = app.gate(ctx, peer, snapshot).await {
-        return rejected;
+    if app.lan_only && !http_gate::is_private_network_address(peer) {
+        return express::json(ctx, 403, &http_gate::public_peer_rejected_dto(&ctx.ids), &[]);
     }
-    let grant = match require_grant(app, ctx) {
+    // Standalone peer RPCs have exactly one admission credential. Compatibility
+    // keeps the outer Express gate and its existing denial envelope.
+    if app.node_enabled {
+        if let Some(rejected) = app.gate(ctx, peer, snapshot).await {
+            return rejected;
+        }
+    }
+    let grant = match require_grant(app, ctx).await {
         Ok(g) => g,
         Err(resp) => return *resp,
     };
-    let grant_json = json!({
-        "id": grant.id,
-        "ownerId": grant.owner_id,
-        "name": grant.name,
-    });
     match route {
         Route::TargetsGet => {
-            call_host(
+            dispatch_call(
+                app,
                 ctx,
                 host,
+                &grant,
                 json!({
                     "op": "cross-machine-targets",
-                    "grant": grant_json,
                 }),
             )
             .await
@@ -237,12 +261,13 @@ pub async fn handle(
                     &[],
                 );
             }
-            call_host(
+            dispatch_call(
+                app,
                 ctx,
                 host,
+                &grant,
                 json!({
                     "op": "cross-machine-admit",
-                    "grant": grant_json,
                     "body": parsed,
                 }),
             )
@@ -257,12 +282,13 @@ pub async fn handle(
                     &[],
                 );
             };
-            call_host(
+            dispatch_call(
+                app,
                 ctx,
                 host,
+                &grant,
                 json!({
                     "op": "cross-machine-status",
-                    "grant": grant_json,
                     "operationId": op_id,
                 }),
             )
@@ -281,12 +307,13 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(resp) => return *resp,
             };
-            call_host(
+            dispatch_call(
+                app,
                 ctx,
                 host,
+                &grant,
                 json!({
                     "op": "cross-machine-cancel",
-                    "grant": grant_json,
                     "operationId": op_id,
                     "body": parsed,
                 }),
@@ -309,19 +336,20 @@ pub async fn handle(
                     );
                 }
             };
-            call_host(
+            dispatch_call(
+                app,
                 ctx,
                 host,
+                &grant,
                 json!({
                     "op": "cross-machine-ack",
-                    "grant": grant_json,
                     "operationId": op_id,
                     "settle": settle,
                 }),
             )
             .await
         }
-        Route::ReceiptsStreamGet => handle_receipts_stream(app, grant, host).await,
+        Route::ReceiptsStreamGet => handle_receipts_stream(app, ctx, grant, host).await,
         Route::InternalEventPost | Route::Options => unreachable!(),
     }
 }
@@ -353,9 +381,17 @@ async fn fetch_pending_receipts(host: u16, grant: &AuthorizedGrant) -> Vec<Value
 
 async fn handle_receipts_stream(
     app: &Arc<App>,
+    ctx: &RequestCtx,
     grant: AuthorizedGrant,
     host: u16,
 ) -> Response<Body> {
+    if !app.node_enabled {
+        let initial = match native::pending(app, &grant.owner_id).await {
+            Ok(rows) => rows,
+            Err(_) => return host_unavailable(ctx),
+        };
+        return stream_native(app, grant, initial);
+    }
     // Subscribe BEFORE fetching catch-up receipts so no settlement occurring
     // during catch-up can be missed between SQLite read and live subscription.
     let mut rx = app.cross_machine_hub.subscribe();
@@ -411,6 +447,79 @@ async fn handle_receipts_stream(
         }
     });
 
+    sse_response(stream_rx)
+}
+
+fn stream_native(app: &Arc<App>, grant: AuthorizedGrant, initial: Vec<Value>) -> Response<Body> {
+    let mut live = app.cross_machine_hub.subscribe();
+    let app = Arc::downgrade(app);
+    let (tx, stream_rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        if tx.send(": connected\n\n".into()).await.is_err() {
+            return;
+        }
+        let mut previous = std::collections::HashSet::new();
+        let mut initial = Some(initial);
+        let mut next_heartbeat = tokio::time::Instant::now() + SSE_HEARTBEAT_INTERVAL;
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            let Some(app) = app.upgrade() else { break };
+            let root = app.data_root.clone();
+            let id = grant.id.clone();
+            let active = tokio::task::spawn_blocking(move || machines::grant_active(&root.to_string_lossy(), &id))
+                .await.unwrap_or(false);
+            if !active {
+                let _ = tx.send(format_sse("revoked", &json!({"code":"machine_grant_revoked"}))).await;
+                break;
+            }
+            let rows = match initial.take() {
+                Some(rows) => rows,
+                None => match native::pending(&app,&grant.owner_id).await {
+                    Ok(rows) => rows,
+                    Err(_) => break,
+                },
+            };
+            let mut current = std::collections::HashSet::new();
+            for receipt in rows {
+                let key = (receipt["operationId"].as_str().unwrap_or_default().to_owned(),
+                    receipt["settle"].as_u64().unwrap_or_default());
+                if !previous.contains(&key) && tx.send(format_sse("receipt",&receipt)).await.is_err() {
+                    return;
+                }
+                current.insert(key);
+            }
+            previous = current;
+            drop(app);
+            if tokio::time::Instant::now() >= next_heartbeat {
+                if tx.send(": heartbeat\n\n".into()).await.is_err() {
+                    break;
+                }
+                next_heartbeat = tokio::time::Instant::now() + SSE_HEARTBEAT_INTERVAL;
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    _ = tick.tick() => break,
+                    event = live.recv() => match event {
+                        Ok(event) if event.event == "progress" && event.master_machine_id == grant.owner_id => {
+                            if tx.send(format_sse("progress", &event.payload)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            }
+        }
+    });
+    sse_response(stream_rx)
+}
+
+fn sse_response(stream_rx: mpsc::Receiver<String>) -> Response<Body> {
     let body_stream = stream::unfold(stream_rx, |mut rx| async move {
         rx.recv()
             .await

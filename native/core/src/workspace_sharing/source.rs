@@ -20,26 +20,58 @@ pub fn scope_forbidden() -> Error {
         .meta(V::object(vec![("scope", "session".into())]))
 }
 
-/// Scope, live membership and single-use ticket insertion remain one native
-/// workflow. Only the authoritative host membership read crosses the VM.
+fn ticket_unavailable() -> Error {
+    Error::new("WS_TICKET_UNAVAILABLE", "WebSocket 凭证服务不可用", 501).meta(V::object(vec![
+        ("category", "runtime".into()),
+        ("action", "restart".into()),
+        ("scope", "host".into()),
+    ]))
+}
+
+/// Compatibility entry for the source control stream and the addon.
 pub async fn issue_ticket<C, CFut>(
     store: &Store,
     auth: Option<&Mutex<AuthRuntime>>,
     revision: u64,
-    mut input: V,
+    input: V,
     context: &C,
 ) -> Result<V>
 where
     C: Fn(String) -> CFut,
     CFut: std::future::Future<Output = Option<String>>,
 {
-    let auth = auth.ok_or_else(|| {
-        Error::new("WS_TICKET_UNAVAILABLE", "WebSocket 凭证服务不可用", 501).meta(V::object(vec![
-            ("category", "runtime".into()),
-            ("action", "restart".into()),
-            ("scope", "host".into()),
-        ]))
-    })?;
+    let auth = auth.ok_or_else(ticket_unavailable)?;
+    issue_ticket_with(
+        store,
+        revision,
+        input,
+        context,
+        |revision, path, metadata| {
+            let ticket = auth
+                .lock()
+                .map_err(|_| internal())?
+                .issue_ticket(revision, path, metadata);
+            Ok(Some(ticket))
+        },
+    )
+    .await
+}
+
+/// Resolve live membership and recheck share authority before calling the
+/// synchronous signer. The signer acquires the existing auth runtime only
+/// for ticket insertion. None means the runtime is unavailable.
+pub async fn issue_ticket_with<C, CFut, Sign>(
+    store: &Store,
+    revision: u64,
+    mut input: V,
+    context: &C,
+    sign: Sign,
+) -> Result<V>
+where
+    C: Fn(String) -> CFut,
+    CFut: std::future::Future<Output = Option<String>>,
+    Sign: FnOnce(u64, &str, Metadata) -> Result<Option<Response>>,
+{
     put(&mut input, "webSocket", true.into());
     let plan = store.query("authorizePlan", &input, clock(None))?;
     if plan == V::Bool(false) {
@@ -68,11 +100,8 @@ where
             ("fleetDirectoryId", get(&input, "directoryId"))
         };
         let metadata = Metadata::Native(V::object(vec![(key, value.clone())]));
-        let result = auth.lock().map_err(|_| internal())?.issue_ticket(
-            revision,
-            &text(get(&input, "pathname")),
-            metadata,
-        );
+        let result = sign(revision, &text(get(&input, "pathname")), metadata)?
+            .ok_or_else(ticket_unavailable)?;
         match result {
             Response::Ticket {
                 ticket,

@@ -112,6 +112,19 @@ fn scan_in(
     collect_jsonl(&projects, &mut claude_files);
     let mut codex_files = Vec::new();
     collect_jsonl(&codex, &mut codex_files);
+    // Configured native providers keep each execution's rollout in its
+    // managed Codex home. The kernel deduplicates these with default rollouts.
+    if let Ok(homes) = std::fs::read_dir(home.join(".multicc/codex-session-homes")) {
+        for home in homes
+            .flatten()
+            .filter(|home| home.file_type().is_ok_and(|kind| kind.is_dir()))
+        {
+            let sessions = home.path().join("sessions");
+            if std::fs::symlink_metadata(&sessions).is_ok_and(|metadata| metadata.is_dir()) {
+                collect_jsonl(&sessions, &mut codex_files);
+            }
+        }
+    }
     codex_files.sort_by_key(|left| utf16(left));
 
     let input = json!({

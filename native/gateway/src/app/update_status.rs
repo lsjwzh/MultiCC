@@ -47,6 +47,16 @@ fn location(package: &Path) -> (PathBuf, &'static str) {
         return (package.join("logs/update.log"), "git");
     }
     let resources = package.parent().unwrap_or(package);
+    let cli = resources.join(if cfg!(windows) {
+        "multicc-standalone.exe"
+    } else {
+        "multicc-standalone"
+    });
+    if !switch_on("MULTICC_DESKTOP_SHELL") && cli.is_file() {
+        if let Some(root) = std::env::var_os("MULTICC_STANDALONE_HOME").filter(|p| !p.is_empty()) {
+            return (PathBuf::from(root).join("logs/update.log"), "standalone");
+        }
+    }
     let runtime = if cfg!(windows) {
         "runtime/node.exe"
     } else {
@@ -290,4 +300,12 @@ pub(super) async fn read(app: &App, ctx: &express::RequestCtx) -> Response<Body>
         Ok(body) => express::send(ctx, 200, "application/json; charset=utf-8", body, &[]),
         Err(_) => express::error(ctx, 500, "could not read update status"),
     }
+}
+
+pub(super) fn install_details(package: &Path) -> (PathBuf, &'static str) {
+    location(package)
+}
+
+pub(super) fn facts(path: &Path, kind: &str) -> serde_json::Value {
+    multicc_core::js::to_serde(&status(path, kind))
 }

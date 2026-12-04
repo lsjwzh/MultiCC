@@ -1,15 +1,16 @@
 //! Native delivery through the durable scheduler and workspace writer fence.
 use super::{
-    error_frame, prepare_turn, provider::Provider, run_turn, store, Session, ShellRoute, TurnEnd,
-    TurnInput,
+    error_frame, lifecycle, prepare_turn, provider::Provider, run_turn, store, Session, ShellRoute,
+    TurnEnd, TurnInput,
 };
-use crate::app::App;
+use crate::app::{orchestration_routes::Scheduler, App};
 use multicc_core::{
-    auth_runtime, code_revision, durable_state,
+    auth_runtime, code_revision,
     js::{self, JsValue as V},
-    orchestration_retention::RetentionPolicy,
-    orchestration_store::{self, Store},
+    orchestration_owner::OwnerClient,
+    orchestration_store,
     quota_guard, random_id,
+    session_records::SessionRecords,
     task_shell::chat::{self, Intent},
     task_store::TaskStore,
 };
@@ -30,17 +31,6 @@ pub(super) fn task_store(root: &Path) -> Result<TaskStore, String> {
     TaskStore::open(path.to_str().ok_or("invalid task store path")?)
 }
 
-pub(super) fn queue_store(root: &Path) -> Result<Store, String> {
-    let path = root.join("orchestration.sqlite");
-    let legacy = root.join("orchestration.json");
-    Store::open(
-        path.to_str().ok_or("invalid queue store path")?,
-        Some(legacy.to_str().ok_or("invalid legacy queue store path")?),
-        now(),
-        RetentionPolicy::default(),
-    )
-}
-
 pub(super) fn adoption_facts(
     root: &Path,
     id: &str,
@@ -55,8 +45,12 @@ pub(super) fn adoption_facts(
     )
 }
 
-pub(super) fn registry(root: &Path, request: &Value) -> Result<Value, String> {
-    let all = store::records(root)?;
+pub(super) fn registry(
+    root: &Path,
+    owner: &SessionRecords,
+    request: &Value,
+) -> Result<Value, String> {
+    let all = store::records(owner)?;
     let mut tasks = task_store(root)?;
     let shell_id = request["shellId"].as_str().unwrap_or_default();
     match request["op"].as_str() {
@@ -114,18 +108,19 @@ fn response(value: Value) -> Result<Value, String> {
 
 pub(super) fn supported(state: &Session) -> bool {
     let record = &state.stored.record;
-    store::is_claude(record)
+    supported_cli(record)
         && store::text(record, "kind") == "chat"
         && !["gateway", "aux", "commander"].contains(&store::text(record, "type").as_str())
         && ![
             "subagent",
             "experimentalMode",
-            "pendingCliHandoff",
             "cliAccounts",
             "unattended",
         ]
         .iter()
         .any(|field| js::truthy_opt(record.get(field)))
+        && (!js::truthy_opt(record.get("pendingCliHandoff"))
+            || super::history::pending_checkpoint(record).is_some())
         && matches!(
             store::text(record, "workspaceState").as_str(),
             "" | "awake" | "planned"
@@ -133,8 +128,13 @@ pub(super) fn supported(state: &Session) -> bool {
         && !store::text(record, "worktreePath").is_empty()
 }
 
+pub(super) fn supported_cli(record: &V) -> bool {
+    store::is_claude(record)
+        || (store::is_codex(record) && !super::codex_requires_provider_host(record))
+}
+
 pub(super) fn workspace_request(
-    root: &Path,
+    owner: &SessionRecords,
     id: &str,
     record: &V,
     cwd: &Path,
@@ -146,7 +146,7 @@ pub(super) fn workspace_request(
         {
             return Err("workspace_identity_conflict".into());
         }
-        let directory = read_directory(root, record)?;
+        let directory = read_directory(owner, record)?;
         let base = PathBuf::from(required(&directory, "path")?);
         let repo = base
             .canonicalize()
@@ -183,28 +183,26 @@ fn optional_base_commit(record: &V) -> Result<Option<String>, String> {
     Ok(commit)
 }
 
-pub(super) fn read_directory(root: &Path, record: &V) -> Result<Value, String> {
-    Ok(
-        durable_state::load_or_recover(&root.join("directories.json"))?
-            .and_then(|all| match all {
-                V::Array(dirs) => dirs
-                    .into_iter()
-                    .find(|dir| dir.get("id") == record.get("dirId")),
-                _ => None,
-            })
-            .map_or(Value::Null, |directory| js::to_serde(&directory)),
-    )
+pub(super) fn read_directory(owner: &SessionRecords, record: &V) -> Result<Value, String> {
+    match record.get("dirId") {
+        Some(V::String(id)) => Ok(owner
+            .directory(id)?
+            .as_ref()
+            .map_or(Value::Null, js::to_serde)),
+        _ => Ok(Value::Null),
+    }
 }
 
 pub(super) async fn linked_target(
-    root: &Path,
+    app: &App,
     shell: &str,
     id: &str,
     intent: Intent,
 ) -> Result<(String, String), String> {
-    let (root, shell, id) = (root.to_owned(), shell.to_owned(), id.to_owned());
+    let owner = app.session_records()?;
+    let (root, shell, id) = (app.data_root.clone(), shell.to_owned(), id.to_owned());
     blocking(move || {
-        let all = store::records(&root)?;
+        let all = store::records(&owner)?;
         TaskStore::linked_chat_target(
             &root.join("task-shells.sqlite"),
             &shell,
@@ -217,15 +215,28 @@ pub(super) async fn linked_target(
 }
 
 pub(super) async fn submit(
-    app: &App,
+    app: &Arc<App>,
     id: &str,
     session: &Mutex<Session>,
     route: ShellRoute<'_>,
     message: &V,
     control_task: Option<&str>,
 ) -> V {
-    let mut state = session.lock().await;
     let intent = chat::intent(message);
+    if intent != Intent::Cancel {
+        if let Err(error) = super::air_workspace::restore(app, id).await {
+            return error_frame("session_workspace_unavailable", &error);
+        }
+    }
+    let _lifecycle = app.native_chat.lock_lifecycle(id).await;
+    let mut state = session.lock().await;
+    if let Err(error) = lifecycle::refresh_chat(app, id, &mut state).await {
+        return error_frame("session_state_unavailable", &error);
+    }
+    let owner = match app.session_records() {
+        Ok(owner) => owner,
+        Err(error) => return error_frame("session_state_unavailable", &error),
+    };
     if !supported(&state) {
         return error_frame(
             "chat_route_unavailable",
@@ -246,6 +257,7 @@ pub(super) async fn submit(
         }
     }
     let submit_root = root.clone();
+    let scheduler = app.orchestration.clone();
     let cwd = state.stored.cwd.clone();
     let record = state.stored.record.clone();
     let client_id = message.get("clientMsgId").cloned().unwrap_or(V::Undefined);
@@ -253,7 +265,7 @@ pub(super) async fn submit(
     let execution = id.clone();
     let result = blocking(move || {
         let id = execution;
-        let workspace = workspace_request(&submit_root, &id, &record, &cwd)?;
+        let workspace = workspace_request(&owner, &id, &record, &cwd)?;
         let mut tasks = task_store(&submit_root)?;
         if workspace["repo"].is_null() {
             tasks.resident_chat_workspace(&workspace)?;
@@ -261,7 +273,7 @@ pub(super) async fn submit(
         let board = multicc_core::task_domain::repository::read_board_snapshot(
             &submit_root.join("task_board.json"),
         )?;
-        let directory = read_directory(&submit_root, &record)?;
+        let directory = read_directory(&owner, &record)?;
         if intent == Intent::Answer {
             let question = super::question::read(&submit_root, &id, &record)?;
             let current = question.category.get("userInputSignalTurnId");
@@ -278,7 +290,7 @@ pub(super) async fn submit(
             &message,
         )?;
         let receipt = &reserved["receipt"];
-        let notification = admit_receipt(&submit_root, &id, &record, receipt)?;
+        let notification = admit_receipt(&scheduler, &submit_root, &id, &record, receipt)?;
         Ok((receipt.clone(), notification))
     })
     .await;
@@ -289,7 +301,7 @@ pub(super) async fn submit(
                     .publish(&id, super::value(notification), false);
             }
             if intent == Intent::Cancel && receipt["status"] != "accepted" {
-                let cancelled = state.active.as_mut().and_then(|turn| turn.cancel.take());
+                let cancelled = state.active.as_mut().and_then(super::Active::take_cancel);
                 if !cancelled.is_some_and(|cancelled| cancelled.send(()).is_ok()) {
                     return chat::Rejection::new(
                         "stale_control",
@@ -330,7 +342,7 @@ pub(super) fn delivery_error(error: &str) -> V {
     error_frame("task_shell_failed", error)
 }
 
-pub(super) fn admit_queue(queue: &mut Store, request: String) -> Result<Value, String> {
+pub(super) fn admit_queue(queue: &mut OwnerClient, request: String) -> Result<Value, String> {
     let mut input = json!({"requestJson":request});
     for retry in 0..=4 {
         input["expectedRevision"] =
@@ -345,6 +357,7 @@ pub(super) fn admit_queue(queue: &mut Store, request: String) -> Result<Value, S
 }
 
 pub(super) fn admit_receipt(
+    scheduler: &Scheduler,
     root: &Path,
     session: &str,
     record: &Value,
@@ -356,15 +369,19 @@ pub(super) fn admit_receipt(
     let receipt_id = required(receipt, "id")?;
     let task_id = required(receipt, "taskId")?;
     let payload = &receipt["payload"];
+    let source = receipt["systemSource"].as_str().unwrap_or("task-shell");
     let mut tasks = task_store(root)?;
     let role = tasks.delivery_role_prompt(receipt)?;
     let mut request = json!({"sessionId":session,"text":payload["text"],"source":"task-shell",
         "idempotencyKey":receipt_id,"hostAdmission":true,"initialState":{
             "pendingQuestion":record["taskState"]["pendingUserInput"],"activeTurn":null,
             "category":{"classifyState":record["taskState"]["classifyState"]}},
-        "options":{"taskId":task_id,"taskSource":"task-shell","taskStart":payload["intent"] == "work",
+        "options":{"taskId":task_id,"taskSource":source,"taskStart":payload["intent"] == "work",
             "taskShellReceiptId":receipt_id,"clientMsgId":receipt_id,"nativeShellWork":true,
             "originContinue":true,"rolePrompt":role}});
+    if source == "unattended" {
+        request["options"]["unattendedSystem"] = Value::Bool(true);
+    }
     if payload["intent"] != "work" {
         request["options"]["taskShellControl"] =
             json!({"intent":payload["intent"],"turnId":payload["turnId"]});
@@ -372,7 +389,7 @@ pub(super) fn admit_receipt(
     if payload["intent"] == "answer" {
         request["options"]["userInputRequestId"] = payload["requestId"].clone();
     }
-    let admitted = admit_queue(&mut queue_store(root)?, request.to_string())?;
+    let admitted = scheduler.with(|owner| admit_queue(owner, request.to_string()))?;
     if admitted["ok"] != true {
         let code = required(&admitted, "code")?;
         tasks.settle_receipt(&json!({"receiptId":receipt_id,"error":{"code":code}}))?;
@@ -385,8 +402,19 @@ pub(super) fn admit_receipt(
 }
 
 pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>, task: String) {
+    let _lifecycle = app.native_chat.lock_lifecycle(id).await;
     let mut state = session.lock().await;
-    if state.shell_worker || state.active.is_some() || !supported(&state) {
+    if app.native_chat.draining.load(std::sync::atomic::Ordering::Acquire)
+        || state.shell_worker || state.active.is_some() || !lifecycle::available(&state)
+    {
+        return;
+    }
+    if let Err(error) = lifecycle::refresh_chat(app, id, &mut state).await {
+        app.native_chat
+            .publish(id, error_frame("session_state_unavailable", &error), false);
+        return;
+    }
+    if !supported(&state) {
         return;
     }
     state.shell_worker = true;
@@ -408,8 +436,32 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
         let mut deferrals = 0;
         loop {
             let mut state = session.lock().await;
-            let next = claim(&app.data_root, &id, &task, &worker).await;
-            let delivery = match next {
+            if app.native_chat.draining.load(std::sync::atomic::Ordering::Acquire)
+                || !lifecycle::available(&state)
+            {
+                state.shell_worker = false;
+                return;
+            }
+            if let Err(error) = lifecycle::apply_pending(&app, &id, &mut state).await {
+                state.shell_worker = false;
+                app.native_chat.publish(
+                    &id,
+                    error_frame("session_state_unavailable", &error),
+                    false,
+                );
+                return;
+            }
+            if !supported(&state) {
+                state.shell_worker = false;
+                return;
+            }
+            if let Err(error) = super::turn_runtime::assert_idle(&app, &id, &state.stored.record).await {
+                state.shell_worker = false;
+                super::turn_runtime::publish_unverified(&app, &id, &error);
+                return;
+            }
+            let next = claim(&app, &id, &task, &worker, state.stored.record.clone()).await;
+            let mut delivery = match next {
                 Ok(Some(delivery)) => delivery,
                 Ok(None) => {
                     state.shell_worker = false;
@@ -422,6 +474,16 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                     return;
                 }
             };
+            if let Err(error) = delivery.bind_receipt(&app, &state.stored.record).await {
+                let released = delivery.release(&error, false).await;
+                let unconfirmed = released.is_err();
+                app.native_chat.publish(&id, error_frame("chat_receipt_failed", &released.err().unwrap_or(error)), false);
+                if unconfirmed {
+                    state.shell_worker = false;
+                    return;
+                }
+                continue;
+            }
             let writer = match Writer::acquire(&app, &delivery, &mut state, &worker).await {
                 Ok(writer) => writer,
                 Err(error) => {
@@ -456,7 +518,7 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                 &mut state,
                 &delivery.prompt,
                 Some(&delivery.receipt),
-                TurnInput::Shell(&delivery),
+                TurnInput::Shell(&delivery, &writer),
             )
             .await;
             drop(state);
@@ -472,7 +534,22 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                     )
                     .await;
                     match writer.stop(end.stopped, Some(&end)).await {
-                        Ok(()) if end.stopped => delivery.complete(&end).await,
+                        Ok(()) if end.stopped => {
+                            let record = session.lock().await.stored.record.clone();
+                            match super::turn_runtime::transition(
+                                &app, &id, &record,
+                                json!({"action":"completeNativeWriter","turnId":end.id}),
+                            ).await {
+                                Ok(()) => {
+                                    let completion = delivery.complete(&end).await;
+                                    if completion.is_ok() {
+                                        end.report_unattended(&app, &id).await;
+                                    }
+                                    completion
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
                         Ok(()) => Err("writer_stop_unverified".into()),
                         Err(error) => Err(error),
                     }
@@ -509,22 +586,30 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
 }
 
 async fn claim(
-    root: &Path,
+    app: &App,
     id: &str,
     task: &str,
     worker: &str,
+    record: V,
 ) -> Result<Option<Delivery>, String> {
     let (root, id, task, worker) = (
-        root.to_owned(),
+        app.data_root.clone(),
         id.to_owned(),
         task.to_owned(),
         worker.to_owned(),
     );
+    let scheduler = app.orchestration.clone();
     blocking(move || {
-        let picked = queue_store(&root)?.request(
+        let current_task = task_store(&root)?.chat_task_for_session(&id)?;
+        if current_task["id"] != task {
+            return Ok(None);
+        }
+        let facts = super::question::read(&root, &id, &record)?;
+        let picked = scheduler.request_blocking(
             "scheduleClaimChat",
             &json!({
-                "sessionId":id,"taskId":task,"workerId":worker,"at":now()
+                "sessionId":id,"taskId":task,"workerId":worker,"at":now(),"standalone":true,
+                "initial":{"category":js::to_serde(&facts.category),"pendingQuestion":js::to_serde(&facts.pending)}
             }),
         )?;
         if picked.is_null() {
@@ -534,20 +619,38 @@ async fn claim(
             multicc_core::json_lenient::from_str(required(&picked, "payloadJson")?)
                 .map_err(|error| error.to_string())?;
         let options = &payload["options"];
+        let entry = required(&picked, "entryId")?.to_owned();
+        let dispatch = payload["type"] == "dispatch.request";
+        let shell_receipt = options["taskShellReceiptId"].as_str()
+            .or_else(|| payload["taskShellReceiptId"].as_str()).map(ToOwned::to_owned);
+        let client = payload["clientMsgId"].as_str().map(ToOwned::to_owned)
+            .or_else(|| shell_receipt.clone()).unwrap_or_else(|| entry.clone());
+        let prompt = if dispatch || payload["type"] == "session.work" {
+            required(&payload, "message")?
+        } else {
+            required(&payload, "deliveryText")?
+        };
+        let origin_dispatch = if dispatch { Some(required(&payload, "operationId")?.into()) } else { None };
         Ok(Some(Delivery {
             root,
+            scheduler,
             id,
             task,
-            entry: required(&picked, "entryId")?.into(),
+            entry,
             token: required(&picked, "leaseToken")?.into(),
             attempt: picked["attempt"].clone(),
-            receipt: required(options, "taskShellReceiptId")?.into(),
+            receipt: client,
+            shell_receipt,
+            origin_dispatch,
             answer: options["userInputRequestId"].is_string(),
+            task_start: if dispatch { payload["taskStart"] == true } else { !options["userInputRequestId"].is_string() },
+            source: payload["taskSource"].as_str().or(options["taskSource"].as_str())
+                .or(payload["source"].as_str()).unwrap_or("orchestration").into(),
             role_prompt: options["rolePrompt"]
                 .as_str()
                 .filter(|text| !text.is_empty())
                 .map(ToOwned::to_owned),
-            prompt: required(&payload, "message")?.into(),
+            prompt: prompt.into(),
         }))
     })
     .await
@@ -555,29 +658,78 @@ async fn claim(
 
 pub(super) struct Delivery {
     root: PathBuf,
+    scheduler: Scheduler,
     id: String,
     pub task: String,
     pub entry: String,
     token: String,
     attempt: Value,
     receipt: String,
+    shell_receipt: Option<String>,
+    pub(super) origin_dispatch: Option<String>,
+    pub(super) task_start: bool,
+    pub(super) source: String,
     prompt: String,
     pub answer: bool,
     pub role_prompt: Option<String>,
 }
 
 impl Delivery {
+    pub(super) fn shell_receipt(&self) -> Option<&str> {
+        self.shell_receipt.as_deref()
+    }
+
+    async fn bind_receipt(&mut self, app: &App, record: &V) -> Result<(), String> {
+        if self.shell_receipt.is_some() {
+            return Ok(());
+        }
+        let root = self.root.clone();
+        let owner = app.session_records()?;
+        let (execution, task, entry, prompt) = (self.id.clone(), self.task.clone(), self.entry.clone(), self.prompt.clone());
+        let record = record.clone();
+        let (receipt, role) = blocking(move || {
+            use sha2::{Digest, Sha256};
+            let mut tasks = task_store(&root)?;
+            let task = tasks.delivery_record("task", &task)?;
+            let shell_id = required(&task, "ownerShellId")?;
+            if task["sessionId"] != execution || task["id"] != store::text(&record,"taskBoundTaskId") {
+                return Err("execution_identity_conflict".into());
+            }
+            let raw = js::from_serde(&json!({
+                "clientMsgId":format!("orchestration_{:x}",Sha256::digest(entry.as_bytes())),
+                "taskId":task["id"],"text":prompt,
+            }));
+            let board = multicc_core::task_domain::repository::read_board_snapshot(&root.join("task_board.json"))?;
+            let directory = read_directory(&owner, &record)?;
+            let prepared = tasks.reserve_scheduler_chat_input(&json!({
+                "shellId":shell_id,"state":{"busy":false},"board":board,
+                "directory":directory,"record":js::to_serde(&record),
+                "delivery":{"taskIdentityLocked":true},"estimatedTokens":0,
+            }), &raw)?;
+            let receipt = &prepared["receipt"];
+            let receipt_id = required(receipt, "id")?;
+            tasks.settle_receipt(&json!({"receiptId":receipt_id,"sessionId":execution}))?;
+            let role = tasks.delivery_role_prompt(receipt)?;
+            Ok((receipt_id.to_owned(), role.as_str().filter(|role| !role.is_empty()).map(ToOwned::to_owned)))
+        }).await?;
+        self.receipt.clone_from(&receipt);
+        self.shell_receipt = Some(receipt);
+        self.role_prompt = role;
+        Ok(())
+    }
+
     pub async fn reference_seed(&self, first: bool) -> Result<String, String> {
         if !first {
             return Ok(String::new());
         }
         let (root, task, session) = (self.root.clone(), self.task.clone(), self.id.clone());
-        let receipt_id = self.receipt.clone();
+        let receipt_id = self.shell_receipt.clone();
         blocking(move || {
             let mut tasks = task_store(&root)?;
             let seed = tasks.shell_context_seed(&task, true, "", || {
                 store::session_snapshot(&root, &session, &task, None)
             })?;
+            let Some(receipt_id) = receipt_id else { return Ok(seed) };
             let record = tasks.delivery_record("task", &task)?;
             let mut receipt = tasks.delivery_record("receipt", &receipt_id)?;
             receipt["contextSeedSnapshotIds"] =
@@ -592,14 +744,14 @@ impl Delivery {
     }
 
     async fn change(&self, op: &'static str, mut input: Value) -> Result<Value, String> {
-        let root = self.root.clone();
         let at = now();
+        input["standalone"] = json!(true);
         input["sessionId"] = json!(self.id);
         input["entryId"] = json!(self.entry);
         input["leaseToken"] = json!(self.token);
         input["at"] = json!(at);
         input["updatedAt"] = json!(at);
-        blocking(move || queue_store(&root)?.request(op, &input)).await
+        self.scheduler.request(op, input).await
     }
 
     pub async fn handoff(&self) -> Result<(), String> {
@@ -611,30 +763,46 @@ impl Delivery {
     }
 
     async fn release(&self, reason: &str, defer: bool) -> Result<(), String> {
-        self.change(
-            "scheduleReleaseChat",
-            json!({"reason":reason,"defer":defer}),
-        )
-        .await?;
-        Ok(())
+        let released = self.change("scheduleReleaseChat", json!({"reason":reason,"defer":defer})).await;
+        match released {
+            Err(error) if !defer && error.contains("active_delivery_mismatch") => {
+                // A transcript handoff can succeed before turn setup fails.
+                // The caller has already released the writer without a child.
+                self.complete_outcome("failed", None, json!({
+                    "status":"failed","source":"dispatch_start_failed","error":reason,
+                })).await
+            }
+            result => result.map(|_| ()),
+        }
     }
 
     async fn complete(&self, end: &TurnEnd) -> Result<(), String> {
-        let result = response(
-            self.change(
-                "scheduleCompleteAtomicExperimental",
-                json!({
-                    "expectedTaskIdJson":json!(self.task).to_string(),
-                    "expectedDeliveryId":self.entry,"expectedAttempt":self.attempt,
-                    "reasonJson":json!(end.phase).to_string(),"awaitingRequestIdJson":json!(end.awaiting).to_string(),
-                    "classifyStateJson":json!(if end.awaiting.is_some() { "W" } else if end.phase == "failed" { "E" } else { "D" }).to_string()
-                }),
-            )
-            .await?,
-        )?;
+        let status = match end.phase {
+            "succeeded" | "waiting" => "completed",
+            "released" => "cancelled",
+            _ => "failed",
+        };
+        let mut outcome = json!({
+            "status":status,"text":end.text,"source":"turn_end","turnId":end.id,
+        });
+        if end.phase == "waiting" {
+            outcome["waitingForUser"] = json!(true);
+        }
+        self.complete_outcome(end.phase, end.awaiting.as_deref(), outcome).await
+    }
+
+    async fn complete_outcome(&self, phase: &str, awaiting: Option<&str>, outcome: Value) -> Result<(), String> {
+        let result = response(self.change("scheduleCompleteAtomicExperimental", json!({
+            "expectedTaskIdJson":json!(self.task).to_string(),
+            "expectedDeliveryId":self.entry,"expectedAttempt":self.attempt,
+            "dispatchOutcome":outcome,
+            "reasonJson":json!(phase).to_string(),"awaitingRequestIdJson":json!(awaiting).to_string(),
+            "classifyStateJson":json!(if awaiting.is_some() { "W" } else if phase == "failed" { "E" } else { "D" }).to_string()
+        })).await?)?;
         if result["ok"] != true {
             return Err(required(&result, "code")?.into());
         }
+        self.scheduler.wake();
         Ok(())
     }
 }
@@ -665,8 +833,9 @@ impl Writer {
         } else {
             None
         };
+        let owner = app.session_records()?;
         let (writer, updated) = blocking(move || {
-            let mut request = workspace_request(&root, &id, &record, &cwd)?;
+            let mut request = workspace_request(&owner, &id, &record, &cwd)?;
             request["epoch"] = json!(worker);
             request["requestId"] = json!(entry);
             request["now"] = json!(now());
@@ -703,7 +872,7 @@ impl Writer {
                     return Err(error);
                 }
             };
-            let updated = match store::update_record(&root, &id, |record| {
+            let updated = match store::update_record(&owner, &id, |record| {
                 quota_guard::set(record, "workspaceState", V::from("awake"));
                 quota_guard::set(record, "worktreePath", V::from(cwd.to_string_lossy().as_ref()));
                 quota_guard::set(record, "workspaceId", js::from_serde(&lease["workspaceId"]));
@@ -719,22 +888,31 @@ impl Writer {
         })
         .await?;
         if let Some(record) = updated {
-            state.stored.cwd = writer.cwd.clone();
-            state.stored.record = record;
+            lifecycle::refresh_live(state, record, Some(writer.cwd.clone()));
         }
         Ok(writer)
     }
 
+    pub(super) fn facts(&self) -> &Value {
+        &self.facts
+    }
+
     pub async fn started(
         &self,
-        pid: i32,
+        pid: Option<i32>,
         turn: &str,
         attempt: &str,
         delivery: &Delivery,
     ) -> Result<(), String> {
         let (root, facts) = (self.root.clone(), self.facts.clone());
-        let run = json!({"turnId":turn,"attemptId":attempt,"receiptId":delivery.receipt,"taskId":delivery.task});
-        blocking(move || task_store(&root)?.start_chat_writer(&facts, pid, now(), &run)).await
+        let run = json!({"turnId":turn,"attemptId":attempt,"receiptId":delivery.shell_receipt,"taskId":delivery.task});
+        blocking(move || {
+            let mut tasks = task_store(&root)?;
+            match pid {
+                Some(pid) => tasks.start_chat_writer(&facts, pid, now(), &run),
+                None => tasks.start_remote_chat_writer(&facts, now(), &run),
+            }
+        }).await
     }
 
     async fn stop(&self, stopped: bool, end: Option<&TurnEnd>) -> Result<(), String> {
@@ -742,7 +920,7 @@ impl Writer {
         let cwd = self.cwd.clone();
         let result = end.filter(|_| stopped).map(|end| json!({"turnId":end.id,"result":{
             "attemptId":end.attempt,"outcome":if end.phase == "released" { "cancelled" } else { end.phase },
-            "resultDurable":end.phase == "succeeded","usageDurable":end.usage_durable,"pendingInput":false
+            "resultDurable":end.phase == "succeeded","usageDurable":end.usage_durable,"pendingInput":end.awaiting.is_some()
         }}));
         blocking(move || {
             let result = result.map(|mut completion| {

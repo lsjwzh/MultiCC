@@ -126,8 +126,8 @@ jobs:
         working-directory: desktop
         run: npm ci --no-audit --no-fund
 
-      - name: Check extraResources copies server dependencies
-        run: node --test --test-name-pattern="extraResources preserves server dependencies" tests/test-desktop-shell.js
+      - name: Check extraResources copies native backend files
+        run: node --test --test-name-pattern="extraResources preserves native backend files" tests/test-desktop-shell.js
         env:
           MULTICC_REQUIRE_BUILDER_TEST: '1'
 
@@ -181,13 +181,10 @@ jobs:
           esac
 
           for arch in ${{ matrix.archs }}; do
-            node ../scripts/build-rust-kernels.js --platform "${{ matrix.native_platform }}" --arch "$arch"
+            node ../scripts/build-rust-kernels.js --distribution --platform "${{ matrix.native_platform }}" --arch "$arch"
             node ../scripts/build-plugin-binaries.js --platform "${{ matrix.native_platform }}" --arch "$arch"
-            # The app is a shell around the standalone tree: this stages exactly
-            # what a multicc-standalone-* package carries (server + production
-            # deps + the pinned Node runtime + launcher). Cross-arch targets skip
-            # only the "boot the staged runtime" half — this runner cannot
-            # execute the target binary, and CI builds every arch natively too.
+            # Stage the same Rust backend and assets shipped in the standalone archive.
+            # Cross-arch targets keep the file and architecture checks.
             verify_flags=""
             if [ "$host_arch" != "$arch" ]; then
               verify_flags="--no-verify"
@@ -196,18 +193,13 @@ jobs:
             rm -rf .staging
             node ../scripts/desktop-stage-standalone.js \
               --out .staging/resources \
-              --install \
               --arch "$arch" --platform "${{ matrix.native_platform }}" \
               $verify_flags
             echo "::endgroup::"
 
             echo "::group::arch gate ($arch)"
-            # Rust SQLite and ASR use N-API with target-specific prebuilt modules.
-            # What still needs proving is that whatever prebuilt binary
-            # did land belongs to this arch — a build-host binary installs fine
-            # and only fails at the first require() on the target machine.
-            # --allow-none: that binary is optional, so a platform without it is
-            # a valid tree, not a silently empty one.
+            # This scanner also covers other prebuilt assets. The native resource
+            # gate requires each expected Rust executable independently.
             node ../scripts/native-arch.js \
               --root .staging/resources/app-server \
               --expect-arch "$arch" \
@@ -232,32 +224,19 @@ jobs:
             npx electron-builder --publish never "${target_args[@]}" ${identity_args[@]+"${identity_args[@]}"}
             echo "::endgroup::"
 
-            echo "::group::packaged app carries the standalone tree ($arch)"
-            # extraResources is a declarative mapping, and a typo in it produces
-            # an installer that builds, signs, ships and then shows the user an
-            # error page: no server, or no runtime to run it with. Check the
-            # packaged bundle, not the staging directory it came from.
+            echo "::group::packaged app carries the Rust backend ($arch)"
             case "${{ matrix.platform }}" in
               macos)
                 if [ "$arch" = "arm64" ]; then app_resources="dist/mac-arm64/MultiCC.app/Contents/Resources"
-                else app_resources="dist/mac/MultiCC.app/Contents/Resources"; fi
-                app_runtime="runtime/bin/node" ;;
-              windows) app_resources="dist/win-unpacked/resources"; app_runtime="runtime/node.exe" ;;
-              linux) app_resources="dist/linux-unpacked/resources"; app_runtime="runtime/bin/node" ;;
+                else app_resources="dist/mac/MultiCC.app/Contents/Resources"; fi ;;
+              windows) app_resources="dist/win-unpacked/resources" ;;
+              linux) app_resources="dist/linux-unpacked/resources" ;;
             esac
-            for rel in app-server/server.js launcher/standalone-cli.js bundle-manifest.json "$app_runtime"; do
-              if [ ! -f "$app_resources/$rel" ]; then
-                echo "::error::$app_resources/$rel is missing from the packaged app — the shell would have no server or runtime to run"
-                exit 1
-              fi
-            done
-            # 「🖥 屏幕」的远控进程、浏览器 CDP 网关和 Rust 前门都和原生模块同目录。
-            # 它们不会被 require() 时发现：缺件或丢了可执行位，只有用户用到时才会暴露
-            # （v2.12.0 就这样漏发了 multicc-cdpd）。前门缺了，桌面壳根本起不来服务。
             exe_suffix=""
             if [ "${{ matrix.platform }}" = windows ]; then exe_suffix=.exe; fi
             companions=("multicc-remote:remote screen" "multicc-cdpd:the browser CDP gateway"
-              "multicc-gateway:the Rust front door" "restart-supervisor:the restart supervisor")
+              "multicc-gateway:the Rust front door" "restart-supervisor:the restart supervisor"
+              "multicc-writer:the task writer")
             for companion in "${companions[@]}"; do
               companion_rel="app-server/native/prebuilt/${{ matrix.native_platform }}-$arch/${companion%%:*}$exe_suffix"
               if [ ! -f "$app_resources/$companion_rel" ]; then
@@ -269,7 +248,7 @@ jobs:
                 exit 1
               fi
               # macOS: extraResources land inside the .app, so @electron/osx-sign
-              # treats extensionless binaries like runtime/bin/node. Prove each was
+              # treats extensionless helper binaries. Prove each was
               # signed instead of assuming the walk covered it.
               if [ "${{ matrix.platform }}" = macos ] && [ "${DESKTOP_SIGNED:-0}" = 1 ]; then
                 codesign --verify --strict --verbose=2 "$app_resources/$companion_rel"
@@ -277,6 +256,7 @@ jobs:
             done
             if [ "${{ matrix.platform }}" = macos ] && [ "${DESKTOP_SIGNED:-0}" = 1 ]; then
               if [ "$arch" = "arm64" ]; then app_bundle="dist/mac-arm64/MultiCC.app"; else app_bundle="dist/mac/MultiCC.app"; fi
+              codesign --verify --strict --verbose=2 "$app_resources/multicc-standalone"
               codesign --verify --deep --strict --verbose=2 "$app_bundle"
             fi
             echo "$app_resources carries the standalone tree"
@@ -396,8 +376,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # The standalone packages (scripts/standalone-bundle.js): the server + its
-  # production deps + a pinned official Node runtime. This is the desktop-compatible
+  # Standalone packages ship the Rust launcher, server and assets. This is the desktop-compatible
   # distribution form — install.sh downloads exactly these — and it is also what
   # the Electron desktop app is a shell around, so a failed build here has to
   # stop the release rather than publish a Release whose assets are incomplete.
@@ -437,8 +416,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          # Builds the bundle; the runtime that ships inside it is pinned
-          # separately (--node-version, Node 22 for the macOS 11 floor).
+          # Node runs the package assembly and verification tools.
           node-version: 22
 
       - uses: dtolnay/rust-toolchain@stable
@@ -458,7 +436,7 @@ jobs:
             sudo apt-get install -y gcc-aarch64-linux-gnu
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
           fi
-          node scripts/build-rust-kernels.js --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}"
+          node scripts/build-rust-kernels.js --distribution --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}"
 
       # 内置插件（chrome-proxy-launcher 等）的二进制和第三方内核按目标平台现编现下，
       # 打包时只留这一份（scripts/stage-plugin-binaries.js）。Linux 产物是 musl 静态
@@ -506,7 +484,7 @@ jobs:
 
       # 远控二进制、CDP 网关和 Rust 前门必须真的进了 tar/zip：tar 会保留权限位，
       # zip 不需要，但都必须在解包后还能执行、还能说出协议版本。这里直接看产物目录
-      # （v2.12.0 只查了远控，multicc-cdpd 就这样漏发了）。Windows 上没有前门。
+      # （v2.12.0 只查了远控，multicc-cdpd 就这样漏发了）。
       - name: 校验远控、CDP 网关与 Rust 前门二进制随包发布
         shell: bash
         run: |
@@ -573,10 +551,8 @@ jobs:
 
 
       # The bundle is only "built" until someone boots it. This runs the real
-      # entry points (--start/--status/--stop through the shipped launcher and
-      # runtime) on every runner that can execute the target runtime — including
-      # windows-latest, where the stop path goes through a marker file instead
-      # of a signal and had never been executed in CI before.
+      # entry points (start/status/stop through the shipped launcher) on every
+      # runner that can execute the target binaries.
       - name: Smoke the built bundle
         shell: bash
         run: |
@@ -610,8 +586,7 @@ jobs:
           resources="$extracted/$name/Resources"
           native="$resources/app-server/native/prebuilt/linux-x64"
           node scripts/check-linux-cpu-compat.js --qemu "$RUNNER_TEMP/multicc-qemu/qemu-x86_64" \
-            --node "$resources/runtime/bin/node" \
-            --addon "$native/multicc_core.node" --companions "$native" \
+            --distribution --companions "$native" \
             --report "$RUNNER_TEMP/cpu-compat-bundle.json"
 
       - name: 保存 Linux x64 归档 CPU 验证证据

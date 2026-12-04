@@ -5,8 +5,9 @@
 //! Path matching, the Express OPTIONS answer, the `:id` decode, the request
 //! body gates ([`multicc_core::push_routes`]), the FCM id/token shapes, the
 //! plugin channel catalog and every response envelope (with its key order) are
-//! decided here. Node keeps every runtime fact and every real side effect
-//! behind one host port, `POST /api/__host/push`
+//! decided here. Standalone handles browser subscription and delivery plus
+//! the Bark and webhook sends. Compatibility mode keeps its runtime facts
+//! and side effects behind one host port, `POST /api/__host/push`
 //! (`src/routes/push-host.js`): the in-process subscription/health Maps, the
 //! FCM and Bark device stores, the plugin channel subscriptions, the web-push
 //! / FCM / Bark / webhook senders and the delivery accounting. The same Maps
@@ -367,6 +368,14 @@ pub async fn handle(
 ) -> Response<Body> {
     if !app.node_enabled && route == Route::BarkList {
         return super::notification_reads::bark_list(app, ctx).await;
+    }
+    if !app.node_enabled
+        && matches!(
+            route,
+            Route::NotifyPost | Route::TestPost | Route::TestBarkPost | Route::TestWebhookPost
+        )
+    {
+        return super::web_push::action(app, ctx, route, body).await;
     }
     let write =
         ctx.method == Method::POST || ctx.method == Method::PUT || ctx.method == Method::DELETE;

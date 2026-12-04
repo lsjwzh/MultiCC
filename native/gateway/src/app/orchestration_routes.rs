@@ -1,40 +1,16 @@
-//! The orchestration and unattended route cluster retired from
-//! `src/routes/{aux-goal,aux-runs,orchestration}.js` and
-//! `src/unattended/routes.js` -- the 30 routes listed in
-//! [`multicc_core::orchestration_routes`].
-//!
-//! Path matching, parameter decoding, the automatic `OPTIONS` answer, the
-//! public-session access guard (both the `/api/sessions/:id` and the
-//! `/api/v1/sessions/:id` mounts) and the query subset live here and in the
-//! core crate. Everything else is a Node fact: the session record map, the
-//! unattended supervisor, the Aux queue and its provider/model configuration,
-//! the durable orchestration runtime (scheduled messages, operations, the FIFO
-//! scheduler), the Aux run log and the live chat turn engine. Node keeps exactly
-//! those behind one host port, `POST /api/__host/orchestration`
-//! (`native/addon/src/orchestration_host.rs`), which answers `{ status, body,
-//! headers }` -- the status, JSON body and response headers the retired Express
-//! handler produced -- so the public contract stays byte-identical.
-//!
-//! Seven neighbouring routes (the wait injector and the detached set) are
-//! deliberately not claimed and keep running on Node. In particular
-//! `GET /api/v1/sessions/:id/waits` is ours and `GET /api/sessions/:id/waits` is
-//! not; see the core module for how [`claim`] tells them apart.
-//!
-//! The internal-execution-slot guard is session-admin's, reused as-is
-//! ([`guard_facts`] / [`guarded_404`]): an internal slot gets the same 404 as a
-//! missing session before any handler runs, in the v1 error envelope under
-//! `/api/v1/` and the bare envelope everywhere else. The guard runs before the
-//! global JSON parser (that is where the retired `app.use` was mounted), so a
-//! malformed body on an internal slot is still the guard's 404.
-//!
-//! No route here is local-only. The `local` fact is nevertheless forwarded so a
-//! host operation never has to guess it from the loopback connection it sees.
-//!
-//! Writes are serialized behind [`App::orchestration_write`] except the three
-//! that wait for an Aux model call (`aux/enqueue`, `goal/precheck`) or exist to
-//! interrupt such a wait (`aux/cancel`); see [`Route::serializes`].
+//! HTTP mounts for orchestration and unattended work. The standalone gateway
+//! owns its scheduler and shares the same SQLite writer with native chat.
+//! The host-port compatibility path preserves the Node-enabled front door.
 
 #![allow(clippy::result_large_err)]
+
+pub(crate) mod background_delivery;
+mod native;
+mod scheduler;
+
+pub(crate) use native::{dispatch, handles as handles_dispatch};
+pub(crate) use native::admission as admit_operation;
+pub(crate) use scheduler::{initialize, start, Scheduler};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -415,9 +391,23 @@ pub async fn handle(
     };
     let mut session_id = None;
     if let Some(index) = guard_segment {
-        match guarded(ctx, index, &parts, host).await {
-            Ok(id) => session_id = Some(id),
-            Err(refusal) => return refusal,
+        if !app.node_enabled {
+            let id = match decoded(ctx, parts.get(index).copied().unwrap_or("")) {
+                Ok(id) => id,
+                Err(response) => return response,
+            };
+            match crate::ws_chat_native::question_access(app, &id).await {
+                Ok(Some(true)) => return guarded_404(ctx, is_v1(&parts)),
+                Ok(None) if native::owns(route) || background_delivery::owns(route) =>
+                    return express::json(ctx, 404, &json!({"error":"session_not_found"}), &[]),
+                Ok(_) => session_id = Some(id),
+                Err(_) => return host_failed(ctx),
+            }
+        } else {
+            match guarded(ctx, index, &parts, host).await {
+                Ok(id) => session_id = Some(id),
+                Err(refusal) => return refusal,
+            }
         }
     }
 
@@ -441,6 +431,36 @@ pub async fn handle(
         return super::standalone_catalog::handle(app, ctx, None).await;
     }
     if !app.node_enabled {
+        match route {
+            Route::UnattendedGet
+            | Route::UnattendedPost
+            | Route::SessionAuxRuns
+            | Route::SessionAuxRun => {
+                let Ok(records) = app.session_records() else {
+                    return unavailable(ctx);
+                };
+                let Some(id) = session_id.as_deref() else {
+                    return express::error(ctx, 400, "Missing session id");
+                };
+                if matches!(route, Route::UnattendedGet | Route::UnattendedPost) {
+                    return super::unattended_runtime::handle(
+                        app, &records, ctx, route, id, &request_body,
+                    )
+                    .await;
+                }
+                let run_id = if route == Route::SessionAuxRun {
+                    match decoded(ctx, parts.get(3).copied().unwrap_or("")) {
+                        Ok(id) => Some(id),
+                        Err(response) => return response,
+                    }
+                } else {
+                    None
+                };
+                return super::aux_runtime::session_runs(app, &records, ctx, id, run_id.as_deref())
+                    .await;
+            }
+            _ => {}
+        }
         if let Some(answer) = super::aux_runtime::handle(app, ctx, route, &request_body).await {
             return answer;
         }
@@ -479,6 +499,26 @@ pub async fn handle(
     payload.insert("requestId".into(), Value::String(ctx.ids.0.clone()));
     payload.insert("correlationId".into(), Value::String(ctx.ids.1.clone()));
 
+    if !app.node_enabled && (native::owns(route) || background_delivery::owns(route)) {
+        let payload = Value::Object(payload);
+        let answered = if background_delivery::owns(route) {
+            background_delivery::http(app, route, &payload).await
+        } else {
+            native::http(app, route, &payload).await
+        };
+        return match answered {
+            Ok(mut answer) => {
+                if let Some(origin) = callback_origin {
+                    rewrite_wait_callback(&mut answer, &origin);
+                }
+                relay(ctx, answer)
+            }
+            Err(error) => {
+                eprintln!("[multicc-gateway] orchestration HTTP request failed: {error}");
+                host_failed(ctx)
+            }
+        };
+    }
     let budget = route.long_poll().then_some(LONG_POLL);
     match call(ctx, host, Value::Object(payload), budget).await {
         Ok(mut answer) => {

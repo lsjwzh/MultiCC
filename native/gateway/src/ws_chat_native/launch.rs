@@ -1,8 +1,10 @@
 use super::{optional_text, Session};
 use crate::app::App;
+use crate::cli_relay_bridge::RouterMcpSpec;
+use crate::cli_relay_client::LocalRouterConfig;
 use multicc_core::{claude_lane::LaunchInput, claude_process::StartInput};
 use serde_json::{json, Map, Value};
-use std::path::Path;
+use std::{ffi::OsString, path::Path};
 
 pub(super) fn launch_options(state: &Session) -> StartInput {
     let record = &state.stored.record;
@@ -37,6 +39,7 @@ pub(super) fn launch_options(state: &Session) -> StartInput {
         .collect::<Map<_, _>>();
     StartInput {
         binary: claude_binary(),
+        binary_args: crate::cli_bin::launch_env_args("CLAUDE_ARGS"),
         cwd: Some(state.stored.cwd.to_string_lossy().into_owned()),
         launch: LaunchInput {
             session_id: state.stored.native_id.clone(),
@@ -51,9 +54,88 @@ pub(super) fn launch_options(state: &Session) -> StartInput {
             include_partial_messages: true,
             permission_mode: Some("bypassPermissions".into()),
             allow_dangerously_skip_permissions: true,
+            disallowed_tools: std::env::var("CLAUDE_CHAT_DISALLOWED_TOOLS")
+                .unwrap_or_else(|_| "AskUserQuestion".into())
+                .split(',')
+                .map(str::trim)
+                .filter(|tool| !tool.is_empty())
+                .map(str::to_owned)
+                .collect(),
             ..Default::default()
         },
         ..Default::default()
+    }
+}
+
+pub(super) fn configure_router(
+    options: &mut StartInput,
+    context: &LocalRouterConfig,
+) -> Result<(), String> {
+    if !context.is_valid() {
+        return Err("Invalid Claude turn Router MCP context".into());
+    }
+    let spec = RouterMcpSpec::native()?;
+    let mcp = options
+        .launch
+        .mcp_servers
+        .get_or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("Invalid Claude MCP server configuration")?;
+    mcp.insert("multicc_router".into(), spec.stdio_config());
+    options.launch.env.extend(
+        context
+            .process_env()
+            .map(|(key, value)| (key.to_owned(), json!(value))),
+    );
+    for key in ["NO_PROXY", "no_proxy"] {
+        let prior = options
+            .launch
+            .env
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        options.launch.env.insert(
+            key.into(),
+            json!(format!("localhost,127.0.0.1,::1,{prior}")),
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn artifact_env(
+    app: &App,
+    session: &str,
+    router: Option<&LocalRouterConfig>,
+) -> Vec<(&'static str, OsString)> {
+    let base_url = router
+        .map(|context| context.base_url.clone())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", app.public_port()));
+    let mut env = vec![
+        (
+            "MULTICC_ARTIFACTS_DIR",
+            app.data_root.join("artifacts").into_os_string(),
+        ),
+        ("MULTICC_BASE_URL", base_url.into()),
+        ("MULTICC_SESSION_ID", session.into()),
+    ];
+    if let Ok(binary) = std::env::current_exe() {
+        env.push(("MULTICC_GATEWAY_BIN", binary.into_os_string()));
+    }
+    env
+}
+
+pub(super) fn relay_options(
+    options: &StartInput,
+    prompt: &str,
+) -> crate::claude_relay_client::ClaudeCliRelayTurnOptions {
+    let launch = &options.launch;
+    crate::claude_relay_client::ClaudeCliRelayTurnOptions {
+        model: launch.model.clone(),
+        effort: launch.effort.clone(),
+        session_id: (!launch.session_id.is_empty()).then(|| launch.session_id.clone()),
+        resume: launch.resume,
+        system_prompt_append: launch.system_prompt_append.clone(),
+        prompt: prompt.to_owned(),
     }
 }
 

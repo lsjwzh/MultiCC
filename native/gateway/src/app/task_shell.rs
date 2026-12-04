@@ -40,6 +40,7 @@ use multicc_core::task_shell::{
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
+use crate::app::session_admin::guard_public_path;
 use crate::app::App;
 use crate::host_port;
 
@@ -486,6 +487,15 @@ fn error_facts(answer: &Value) -> ErrorFacts {
     }
 }
 
+/// The internal error wire shared by the task/session boundary and TaskStore.
+pub(super) fn task_rule(code: &str, status: u16, message: &str, detail: Option<Value>) -> String {
+    let mut body = json!({"code":code,"message":message,"status":status});
+    if let Some(detail) = detail {
+        body["detail"] = detail;
+    }
+    format!("TASK_RULE:{body}")
+}
+
 #[derive(Clone, Copy)]
 struct Backend<'a> {
     app: &'a Arc<App>,
@@ -500,38 +510,33 @@ async fn call(
     backend: Backend<'_>,
     payload: Value,
 ) -> Result<Value, Response<Body>> {
-    if !backend.app.node_enabled
-        && matches!(
-            payload["op"].as_str(),
-            Some(
-                "open"
-                    | "view"
-                    | "context"
-                    | "select-target"
-                    | "shell-message"
-                    | "receipt-retry"
-                    | "task-message"
-            )
-        )
-    {
-        let result = if matches!(
-            payload["op"].as_str(),
-            Some("shell-message" | "receipt-retry" | "task-message")
-        ) {
-            crate::ws_chat_native::shell_delivery(backend.app, payload).await
-        } else {
-            crate::ws_chat_native::shell_registry(backend.app, payload).await
+    if !backend.app.node_enabled {
+        let result = match payload["op"].as_str() {
+            Some("shell-message" | "receipt-retry" | "task-message") =>
+                Some(crate::ws_chat_native::shell_delivery(backend.app, payload.clone()).await),
+            Some("open" | "view" | "context" | "select-target") =>
+                Some(crate::ws_chat_native::shell_registry(backend.app, payload.clone()).await),
+            Some("chat" | "shell-history" | "shell-artifacts-scope"
+                | "relations-list" | "relations-create" | "relations-remove") =>
+                Some(crate::ws_chat_native::lifecycle::shell_read(backend.app, payload.clone()).await),
+            _ => None,
         };
-        return result.map_err(|error| {
-            let answer = error
-                .strip_prefix("TASK_RULE:")
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .unwrap_or_else(
-                    || json!({"code":"task_shell_failed","message":error,"status":500}),
-                );
-            let (status, body) = error_body(&error_facts(&json!({"error":answer})));
-            express::json(ctx, status, &body, &[])
-        });
+        if let Some(result) = result {
+            return result.map_err(|error| {
+                let answer = error
+                    .strip_prefix("TASK_RULE:")
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .unwrap_or_else(|| match error.as_str() {
+                        "shell_not_found" | "task_not_found" =>
+                            json!({"code":error,"message":error,"status":404}),
+                        "Execution is outside this shell" =>
+                            json!({"code":"task_not_linked","message":error,"status":403}),
+                        _ => json!({"code":"task_shell_failed","message":error,"status":500}),
+                    });
+                let (status, body) = error_body(&error_facts(&json!({"error":answer})));
+                express::json(ctx, status, &body, &[])
+            });
+        }
     }
     match host_port::call(backend.port, HOST_PATH, &payload).await {
         Ok(answer) => {
@@ -637,6 +642,13 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>)
     let parts = segments(&ctx.path).unwrap_or_default();
     match route {
         Route::Options => {
+            if parts.len() >= 2 && part(&parts, 0).eq_ignore_ascii_case("sessions") {
+                if let Err(response) =
+                    guard_public_path(host.app, ctx, host.port, part(&parts, 1), false).await
+                {
+                    return response;
+                }
+            }
             let allow = allow_for(&ctx.path).unwrap_or_default();
             express::send(
                 ctx,
@@ -762,10 +774,11 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>)
             )
         }
         Route::ContextGet => {
-            let session_id = match decoded(ctx, part(&parts, 1)) {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
+            let session_id =
+                match guard_public_path(host.app, ctx, host.port, part(&parts, 1), false).await {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
             let mut fields: Vec<(&str, Value)> = vec![
                 ("sessionId", json!(session_id)),
                 (
@@ -777,10 +790,11 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>)
             finish(ctx, call(ctx, host, payload("context", fields)).await)
         }
         Route::SeparationGet => {
-            let session_id = match decoded(ctx, part(&parts, 1)) {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
+            let session_id =
+                match guard_public_path(host.app, ctx, host.port, part(&parts, 1), false).await {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
             let result = call(
                 ctx,
                 host,
@@ -790,10 +804,11 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>)
             finish_wrapped(ctx, "suggestion", result)
         }
         Route::SeparationDecidePost => {
-            let session_id = match decoded(ctx, part(&parts, 1)) {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
+            let session_id =
+                match guard_public_path(host.app, ctx, host.port, part(&parts, 1), false).await {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
             let suggestion_id = match decoded(ctx, part(&parts, 3)) {
                 Ok(value) => value,
                 Err(response) => return response,

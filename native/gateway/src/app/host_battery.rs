@@ -1,4 +1,5 @@
 //! Battery telemetry in the gateway process. Concurrent requests share one probe.
+use super::host_power::Power;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -7,14 +8,23 @@ use tokio::sync::Mutex;
 pub struct Reader(Mutex<Option<(Instant, Value)>>);
 
 impl Reader {
-    pub async fn read(&self) -> Value {
+    pub async fn read(&self, power: &Power) -> Value {
         let mut cache = self.0.lock().await;
         if let Some((at, value)) = cache.as_ref() {
             if at.elapsed() < Duration::from_secs(5) {
                 return value.clone();
             }
         }
-        let value = probe().await.unwrap_or_else(|| json!({"available": false}));
+        let observed = if power.fixture_active() {
+            power
+                .exec("/usr/bin/pmset", &["-g", "batt"], 5000)
+                .await
+                .ok()
+                .and_then(|text| parse_pmset(&text))
+        } else {
+            probe().await
+        };
+        let value = observed.unwrap_or_else(|| json!({"available": false}));
         *cache = Some((Instant::now(), value.clone()));
         value
     }
@@ -25,7 +35,6 @@ async fn probe() -> Option<Value> {
     parse_pmset(&multicc_core::host_battery::pmset_output().await?)
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn parse_pmset(text: &str) -> Option<Value> {
     use regex::Regex;
     use std::sync::LazyLock;

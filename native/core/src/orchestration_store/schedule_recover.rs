@@ -693,6 +693,9 @@ fn commit_impl(
                         .as_str()
                         .ok_or_else(|| err("invalid owned recovery category"))?,
                 )?;
+                if matches!(category.get("nativeWriter"), Some(JsValue::Object(_))) {
+                    continue;
+                }
                 let active = record::parse(
                     current["activeTurnJson"]
                         .as_str()

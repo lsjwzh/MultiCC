@@ -16,7 +16,7 @@
 #
 # You do NOT need Node, npm, git, Homebrew or Xcode to run this script: it only downloads
 # the standalone package for your platform, verifies its checksum and unpacks
-# it; the package carries its own Node runtime and its own dependencies. The
+# it; the package carries its own Rust server and launcher. The
 # only tools it needs are curl (or wget), tar and a SHA-256 utility.
 # MultiCC itself does need a working git at runtime (one worktree per session);
 # this script checks for it at the end and prints how to install it.
@@ -165,7 +165,7 @@ Or download and run it locally:
   chmod +x install.sh && ./install.sh
 
 No Node, npm, git, Homebrew or Xcode required to install: the standalone
-package ships its own runtime. MultiCC does need a working git to run;
+package ships its own Rust launcher and server. MultiCC does need a working git to run;
 the installer checks and tells you how to get it.
 
 Options:
@@ -385,6 +385,8 @@ if [ -z "$INSTALL_DIR" ]; then
   if [ "$PLATFORM" = darwin ]; then
     configured_runtime="$(plist_value "${HOME}/Library/LaunchAgents/com.multicc.server.plist" ProgramArguments:0)"
     case "$configured_runtime" in
+      */MultiCC.app/Contents/Resources/multicc-standalone)
+        find_standalone_choice "${configured_runtime%/MultiCC.app/Contents/Resources/multicc-standalone}" ;;
       */MultiCC.app/Contents/Resources/runtime/bin/node)
         find_standalone_choice "${configured_runtime%/MultiCC.app/Contents/Resources/runtime/bin/node}" ;;
     esac
@@ -512,17 +514,41 @@ INSTALL_DIR="$(cd "$PARENT_DIR" && pwd)/$(basename "$INSTALL_DIR")"
 PARENT_DIR="$(dirname "$INSTALL_DIR")"
 
 # The bundle's own command, plus the two spellings we show the user. `multicc`
-# is a shell script; on Windows (Git Bash / MSYS) the wrapper is a .cmd, so the
-# bundled runtime and CLI are invoked directly instead. Both routes reach the
-# same code and the same config file.
+# is a shell script; on Windows the CLI executable also works under Git Bash.
+case "$PLATFORM" in
+  darwin)
+    RESOURCES_REL="MultiCC.app/Contents/Resources"
+    LEGACY_RUNTIME_REL="$RESOURCES_REL/runtime/bin/node"
+    ;;
+  win32)
+    RESOURCES_REL="Resources"
+    LEGACY_RUNTIME_REL="$RESOURCES_REL/runtime/node.exe"
+    ;;
+  *)
+    RESOURCES_REL="Resources"
+    LEGACY_RUNTIME_REL="$RESOURCES_REL/runtime/bin/node"
+    ;;
+esac
+NATIVE_CLI_REL="$RESOURCES_REL/multicc-standalone"
+GATEWAY_REL="$RESOURCES_REL/app-server/native/prebuilt/$PLATFORM-$ARCH/multicc-gateway"
 MULTICC_BIN="$INSTALL_DIR/multicc"
-if [ "$PLATFORM" = "win32" ]; then
-  MULTICC_CMD=("$INSTALL_DIR/Resources/runtime/node.exe" "$INSTALL_DIR/Resources/launcher/standalone-cli.js")
+if [ "$PLATFORM" = win32 ]; then
+  NATIVE_CLI_REL="$NATIVE_CLI_REL.exe"
+  GATEWAY_REL="$GATEWAY_REL.exe"
   CMD_NAME="multicc.cmd"
 else
-  MULTICC_CMD=("$MULTICC_BIN")
   CMD_NAME="./multicc"
 fi
+select_multicc_command() {
+  if [ "$PLATFORM" != win32 ]; then
+    MULTICC_CMD=("$MULTICC_BIN")
+  elif [ -f "$INSTALL_DIR/$NATIVE_CLI_REL" ]; then
+    MULTICC_CMD=("$INSTALL_DIR/$NATIVE_CLI_REL")
+  else
+    MULTICC_CMD=("$INSTALL_DIR/$LEGACY_RUNTIME_REL" "$INSTALL_DIR/Resources/launcher/standalone-cli.js")
+  fi
+}
+select_multicc_command
 START_CMD="$CMD_NAME start"
 
 # Anything we create on the way out: the staging area and, during a replace,
@@ -531,6 +557,8 @@ STAGE_DIR=""
 OLD_DIR=""
 UPGRADE_SERVICE_PAUSED=false
 UPGRADE_SERVICE_RESTORED=false
+UPGRADE_MIGRATE_SERVICE=false
+UPGRADE_SERVICE_WRITTEN=false
 UPGRADE_COMMITTED=false
 UPGRADE_START_ATTEMPTED=false
 UPGRADE_PREVIOUS_RUNNING=false
@@ -540,6 +568,18 @@ UPGRADE_STOP_ATTEMPTED=false
 UPGRADE_NEW_INSTALLED=false
 INSTALL_LOCK_DIR=""
 UPGRADE_PLIST="${HOME}/Library/LaunchAgents/com.multicc.server.plist"
+UPGRADE_SERVICE_FILE="$UPGRADE_PLIST"
+if [ "$PLATFORM" = linux ]; then
+  UPGRADE_SERVICE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/multicc.service"
+fi
+
+resume_selected_service() {
+  if [ "$PLATFORM" = linux ]; then
+    systemctl --user daemon-reload && systemctl --user start multicc
+  else
+    launchctl load "$UPGRADE_PLIST"
+  fi
+}
 cleanup() {
   local result=$?
   # Before first boot, restoring the previous program is safe. After first
@@ -555,8 +595,12 @@ cleanup() {
         warn "升级未完成，已恢复旧版本。"
       fi
     fi
+    select_multicc_command
+    if [ "$UPGRADE_SERVICE_WRITTEN" = true ]; then
+      cp "$STAGE_DIR/previous-startup" "$UPGRADE_SERVICE_FILE" || warn "无法恢复旧版开机配置。"
+    fi
     if [ "$UPGRADE_SERVICE_PAUSED" = true ]; then
-      launchctl load "$UPGRADE_PLIST" >/dev/null 2>&1 \
+      resume_selected_service >/dev/null 2>&1 \
         || warn "旧版文件已保留，但后台服务恢复失败，请手动检查。"
     elif [ "$UPGRADE_STOP_ATTEMPTED" = true ] && [ "$UPGRADE_PREVIOUS_RUNNING" = true ] && [ "$UPGRADE_SERVICE_RESTORED" = false ]; then
       "${MULTICC_CMD[@]}" start --no-open >/dev/null 2>&1 \
@@ -584,13 +628,33 @@ INSTALL_LOCK_DIR="$installation_lock"
 # Never unload the shared label just because it exists: it may belong to a
 # different standalone installation. Check the plist AND the loaded job.
 pause_selected_service() {
+  if [ "$PLATFORM" = linux ] && [ -f "$UPGRADE_SERVICE_FILE" ]; then
+    local exec_start quoted_native
+    quoted_native="$(printf '"%s" ' "$INSTALL_DIR/$NATIVE_CLI_REL")"
+    exec_start="$(sed -n 's/^ExecStart=//p' "$UPGRADE_SERVICE_FILE")"
+    case "$exec_start" in
+      "$INSTALL_DIR/$LEGACY_RUNTIME_REL "*) UPGRADE_MIGRATE_SERVICE=true ;;
+      "$quoted_native"*) ;;
+      *) NO_SERVICE=true; return 0 ;;
+    esac
+    NO_SERVICE=true
+    if systemctl --user is-active --quiet multicc; then
+      snapshot_selected_installation
+      systemctl --user stop multicc || { err "无法暂停开机服务，未替换安装。"; exit 1; }
+      UPGRADE_SERVICE_PAUSED=true
+    fi
+    return 0
+  fi
   [ "$PLATFORM" = darwin ] && [ -f "$UPGRADE_PLIST" ] || return 0
   local configured loaded
   configured="$(plist_value "$UPGRADE_PLIST" ProgramArguments:0)"
-  if [ "$configured" != "$INSTALL_DIR/$RUNTIME_REL" ]; then
+  if [ "$configured" != "$INSTALL_DIR/$LEGACY_RUNTIME_REL" ] && [ "$configured" != "$INSTALL_DIR/$NATIVE_CLI_REL" ]; then
     warn "开机服务属于另一个安装，本次保留其配置和运行状态。"
     NO_SERVICE=true
     return 0
+  fi
+  if [ "$configured" = "$INSTALL_DIR/$LEGACY_RUNTIME_REL" ]; then
+    UPGRADE_MIGRATE_SERVICE=true
   fi
   # list -x gives the actual registered arguments, not merely the plist a user
   # may have edited after loading it. A loaded but unidentifiable job is unsafe.
@@ -614,18 +678,22 @@ pause_selected_service() {
 
 snapshot_selected_installation() {
   local state pid
-  state="$("${MULTICC_CMD[@]}" status --json)" || { err "无法核对旧实例状态，未替换安装。"; exit 1; }
-  # Use the bundled runtime, never require a host Node. Keep the snapshot
-  # outside the bundle: stopping can remove the pid files, even on failure.
-  UPGRADE_PREVIOUS_PIDS="$("$INSTALL_DIR/$RUNTIME_REL" -e '
-    const fs = require("fs"), path = require("path");
-    const state = JSON.parse(process.argv[1]);
-    const ids = [state.pid];
-    if (!state.dataDir) process.exit(1);
-    try { ids.push(Number(fs.readFileSync(path.join(state.dataDir, "standalone-launcher.pid"), "utf8").trim())); }
-    catch (e) { if (e.code !== "ENOENT") throw e; }
-    console.log([...new Set(ids.filter(p => Number.isInteger(p) && p > 0))].join("\n"));
-  ' "$state")" || { err "无法读取旧实例进程信息，未替换安装。"; exit 1; }
+  if [ -f "$INSTALL_DIR/$NATIVE_CLI_REL" ]; then
+    UPGRADE_PREVIOUS_PIDS="$("${MULTICC_CMD[@]}" __pids)" \
+      || { err "无法读取旧实例进程信息，未替换安装。"; exit 1; }
+  else
+    state="$("${MULTICC_CMD[@]}" status --json)" || { err "无法核对旧实例状态，未替换安装。"; exit 1; }
+    # An old package still uses its own Node when interpreting its status.
+    UPGRADE_PREVIOUS_PIDS="$("$INSTALL_DIR/$LEGACY_RUNTIME_REL" -e '
+      const fs = require("fs"), path = require("path");
+      const state = JSON.parse(process.argv[1]);
+      const ids = [state.pid];
+      if (!state.dataDir) process.exit(1);
+      try { ids.push(Number(fs.readFileSync(path.join(state.dataDir, "standalone-launcher.pid"), "utf8").trim())); }
+      catch (e) { if (e.code !== "ENOENT") throw e; }
+      console.log([...new Set(ids.filter(p => Number.isInteger(p) && p > 0))].join("\n"));
+    ' "$state")" || { err "无法读取旧实例进程信息，未替换安装。"; exit 1; }
+  fi
   while IFS= read -r pid; do
     [ -n "$pid" ] || continue
     if kill -0 "$pid" 2>/dev/null; then UPGRADE_PREVIOUS_RUNNING=true; fi
@@ -655,24 +723,12 @@ stop_selected_installation() {
 is_multicc_install() {
   # A source checkout also has a root `multicc` command. Treating that single
   # filename as an installed bundle would let the default ~/MultiCC path replace
-  # a developer's repository. Require the platform's shipped manifest + runtime.
-  case "$PLATFORM" in
-    darwin)
-      [ -f "$1/multicc" ] \
-        && [ -f "$1/MultiCC.app/Contents/Resources/bundle-manifest.json" ] \
-        && [ -f "$1/MultiCC.app/Contents/Resources/runtime/bin/node" ]
-      ;;
-    win32)
-      [ -f "$1/multicc.cmd" ] \
-        && [ -f "$1/Resources/bundle-manifest.json" ] \
-        && [ -f "$1/Resources/runtime/node.exe" ]
-      ;;
-    *)
-      [ -f "$1/multicc" ] \
-        && [ -f "$1/Resources/bundle-manifest.json" ] \
-        && [ -f "$1/Resources/runtime/bin/node" ]
-      ;;
-  esac
+  # a developer's repository. Both previously shipped layouts remain upgradable.
+  local entry=multicc
+  [ "$PLATFORM" != win32 ] || entry=multicc.cmd
+  [ -f "$1/$entry" ] && [ -f "$1/$RESOURCES_REL/bundle-manifest.json" ] || return 1
+  { [ -f "$1/$NATIVE_CLI_REL" ] && [ -f "$1/$GATEWAY_REL" ]; } \
+    || [ -f "$1/$LEGACY_RUNTIME_REL" ]
 }
 
 # ── Installations from before the standalone package ──────────────────────
@@ -1351,13 +1407,13 @@ fi
 
 # Refuse to install something that is not a complete MultiCC bundle — a
 # truncated download would otherwise only fail later, at `multicc start`.
-case "$PLATFORM" in
-  darwin) RUNTIME_REL="MultiCC.app/Contents/Resources/runtime/bin/node" ;;
-  win32)  RUNTIME_REL="Resources/runtime/node.exe" ;;
-  *)      RUNTIME_REL="Resources/runtime/bin/node" ;;
-esac
-if [ ! -f "$UNPACK_DIR/$RUNTIME_REL" ] || { [ ! -f "$UNPACK_DIR/multicc" ] && [ ! -f "$UNPACK_DIR/multicc.cmd" ]; }; then
-  err "The package is incomplete (missing multicc or $RUNTIME_REL)."
+BUNDLE_ENTRY=multicc
+[ "$PLATFORM" != win32 ] || BUNDLE_ENTRY=multicc.cmd
+if ! is_multicc_install "$UNPACK_DIR" \
+  || { [ ! -f "$UNPACK_DIR/$NATIVE_CLI_REL" ] \
+    && { [ ! -f "$UNPACK_DIR/$RESOURCES_REL/launcher/standalone-cli.js" ] \
+      || [ ! -f "$UNPACK_DIR/$RESOURCES_REL/app-server/server.js" ]; }; }; then
+  err "The package is incomplete (missing $BUNDLE_ENTRY, manifest or target executables)."
   echo "       Delete $STAGE_DIR and retry; if it persists, report it at ${RELEASES_URL}."
   exit 1
 fi
@@ -1413,11 +1469,12 @@ if ! mv "$UNPACK_DIR" "$INSTALL_DIR"; then
 fi
 UPGRADE_NEW_INSTALLED=true
 chmod +x "$INSTALL_DIR/multicc" 2>/dev/null || true
+select_multicc_command
 ok "Installed MultiCC ${VERSION_NUMBER}"
 
 # Plugins someone installed by hand live in the package's plugins/ next to the
 # built-in ones, and the old tree is about to go: the new package's own CLI
-# copies them across (standalone-cli.js carryUserPlugins). Copied, so a failed
+# copies them across. Copied, so a failed
 # start can still put the old tree back whole; if copying fails, the previous
 # installation stays on disk instead of taking the plugins with it.
 PLUGINS_LEFT_BEHIND=""
@@ -1431,7 +1488,7 @@ fi
 
 # ── Check git ─────────────────────────────────────────────────────────────
 # MultiCC gives every session its own git worktree, so git has to actually work
-# here. The package ships its own Node runtime, but it cannot ship git. On macOS
+# here. The package supplies the launcher and backend. Git comes from the host. On macOS
 # /usr/bin/git is only a Command Line Tools shim: it exists even when the tools
 # do not, and every call then pops an install dialog and exits non-zero — which
 # surfaces much later as "无法将目录初始化为 git 仓库" the first time a directory
@@ -1722,6 +1779,14 @@ if [ "$NO_SERVICE" = false ]; then
   fi
 fi
 
+# Rewrite the selected legacy login job before loading it. A paused job
+# stays unloaded with --no-start. Keep its previous file through rollback.
+if [ "$UPGRADE_MIGRATE_SERVICE" = true ] && [ -f "$INSTALL_DIR/$NATIVE_CLI_REL" ]; then
+  cp "$UPGRADE_SERVICE_FILE" "$STAGE_DIR/previous-startup"
+  UPGRADE_SERVICE_WRITTEN=true
+  "${MULTICC_CMD[@]}" service __write || { err "无法迁移开机服务，未启动新版。"; exit 1; }
+fi
+
 # ── Start now ─────────────────────────────────────────────────────────────
 # Installation is only "one click" if the user reaches a working UI before the
 # command returns. This call is safe even when service install already started
@@ -1732,7 +1797,7 @@ if [ "$NO_START" = false ]; then
   step "Starting MultiCC"
   UPGRADE_START_ATTEMPTED=true
   if [ "$UPGRADE_SERVICE_PAUSED" = true ]; then
-    launchctl load "$UPGRADE_PLIST" || { err "无法恢复开机服务。"; exit 1; }
+    resume_selected_service || { err "无法恢复开机服务。"; exit 1; }
     UPGRADE_SERVICE_PAUSED=false
     UPGRADE_SERVICE_RESTORED=true
     # Loading is asynchronous. Wait for the service before invoking start,

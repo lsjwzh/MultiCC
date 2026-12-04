@@ -20,7 +20,7 @@
 use axum::body::Body;
 use axum::http::{Method, Response};
 use multicc_core::http_gate;
-use multicc_core::js::serde::truthy;
+use multicc_core::turn_ledger_contract::snapshot;
 use serde_json::{json, Value};
 
 use crate::app::express::{self, RequestCtx};
@@ -120,58 +120,6 @@ fn is_session_id(text: &str) -> bool {
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-}
-
-fn liveness(ownership: &Value) -> Value {
-    let (state, reason) = multicc_core::turn_ledger_contract::liveness(ownership.as_str());
-    json!({ "state": state, "reason": reason })
-}
-
-/// `isAbnormalLetter(state) ? (boundary || 'unknown-interruption') : null`.
-fn reason(state: &Value, boundary: &Value) -> Value {
-    if state.as_str() != Some("E") {
-        return Value::Null;
-    }
-    if truthy(boundary) {
-        boundary.clone()
-    } else {
-        Value::String("unknown-interruption".to_string())
-    }
-}
-
-/// `TurnLedger#snapshot`, in `JSON.stringify` key order, rebuilt from the raw
-/// record the host port answers with.
-fn snapshot(record: Option<&Value>) -> Value {
-    let Some(record) = record.filter(|value| value.is_object()) else {
-        return Value::Null;
-    };
-    let field = |name: &str| record.get(name).cloned().unwrap_or(Value::Null);
-    let ownership = field("ownership");
-    let state = field("state");
-    let boundary = field("boundary");
-    let last_event_at = field("lastEventAt");
-    json!({
-        "sessionId": field("sessionId"),
-        "epoch": field("epoch"),
-        "cli": field("cli"),
-        "cliSessionId": field("cliSessionId"),
-        "cliPid": field("cliPid"),
-        "ownership": ownership.clone(),
-        "liveness": liveness(&ownership),
-        "turnId": field("turnId"),
-        "state": state.clone(),
-        "evidence": field("evidence"),
-        "reason": reason(&state, &boundary),
-        "boundary": boundary,
-        "pendingUserInput": field("pendingUserInput"),
-        "backgroundPending": field("backgroundPending"),
-        "stopPending": field("stopPending"),
-        "promptHead": field("promptHead"),
-        "needsReview": field("needsReview"),
-        // `rec.lastEventAt || null`
-        "lastEventAt": if truthy(&last_event_at) { last_event_at } else { Value::Null },
-        "lastTransitionId": field("lastTransitionId"),
-    })
 }
 
 /// `safeErrorHandler` for a failure that has no client-safe message.

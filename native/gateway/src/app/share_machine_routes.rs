@@ -15,17 +15,12 @@
 //! * `GET|HEAD            /api/workspaces/overview`, `POST /api/workspaces/sweep`
 //!
 //! Path matching, parameter decoding, the automatic `OPTIONS` answer and the
-//! internal execution-slot guard live in `multicc_core::share_machine_routes`
-//! and [`super::session_admin`]. Everything else is a Node fact: the machine
-//! registry and its grant store (already `multicc_core::machines`, reached
-//! through the addon), the remote machine HTTP transport, the WS-ticket table
-//! owned by the child's `AuthRuntime`, the share store and its password
-//! cookies and the workspace scan/sweep runtime. The gateway renders the share page.
-//! Node keeps exactly those behind one host port,
+//! internal execution-slot guard are shared with the other session routes.
+//! The standalone gateway serves session sharing from the durable share file
+//! used by its WebSocket admission. Compatibility-mode share operations and
+//! the remaining machine/workspace operations use the host port
 //! `POST /api/__host/share-machines` (`src/routes/share-machines-host.js`),
-//! which answers `{ status, body, headers }` — the status, JSON body and
-//! response headers the retired Express handler produced — so the public
-//! contract stays byte-identical.
+//! which answers `{ status, body, headers }`.
 //!
 //! Two paths are special:
 //!
@@ -33,17 +28,9 @@
 //!   token's own authority: Node's `httpEntry` exempts them from the access
 //!   token/cookie gate for every method, and this module reuses that same
 //!   predicate (never a second rule) so a guest can reach them.
-//! * `POST /api/machines/:machineId/ws-ticket` mints its ticket through the
-//!   child's `AuthRuntime` (`Reply::Ticket`), the same table the WS router in
-//!   `src/ws/machines.js` consumes — the front door keeps no second store.
-//!
-//! `DELETE /api/machines/:machineId/proxy` and the SSE proxy stay whole in
-//! Node: they stream binaries and never fit a JSON host port. Every method on
-//! that path — including the `app.use` layer that answered its OPTIONS — is
-//! forwarded.
-//!
-//! Every mutating op is serialized behind [`App::share_machine_write`] so the
-//! single-threaded Node event-loop semantics survive.
+//! * `POST /api/machines/:machineId/ws-ticket` and the WebSocket bridge use the
+//!   same AuthRuntime ticket table in both modes.
+//! * Standalone binary and SSE proxy requests enter through `handle_proxy`.
 
 // Express refusals are values here (`Err(Response)`), so the error variant is a
 // full response body; the same shape is allowed elsewhere in the workspace.
@@ -67,6 +54,9 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::session_admin::guard_facts;
 use crate::app::App;
 use crate::host_port;
+
+mod machines_native;
+pub(crate) use machines_native::{claim_proxy, handle_proxy};
 
 /// The host port the Node child serves (`src/routes/share-machines-host.js`).
 const HOST_PATH: &str = "/api/__host/share-machines";
@@ -102,6 +92,17 @@ pub fn options_share(path: &str) -> Option<String> {
 fn is_machine_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower == "/api/machines" || lower.starts_with("/api/machines/")
+}
+
+fn cross_site_refusal(ctx: &RequestCtx) -> Option<Response<Body>> {
+    (is_machine_path(&ctx.path)
+        && ctx.headers.get("sec-fetch-site")
+            .is_some_and(|value| value.eq_ignore_ascii_case("cross-site")))
+        .then(|| express::json(ctx, 403, &json!({
+            "ok": false,
+            "code": "machine_cross_site_denied",
+            "error": "不允许从其他网站访问多电脑接口",
+        }), &[]))
 }
 
 /// `decodeURIComponent` for one parameter; `None` is Express's 400.
@@ -231,12 +232,24 @@ pub(super) fn relay(ctx: &RequestCtx, answer: Value) -> Response<Body> {
 /// `/api/sessions/:id/…` share routes — before the handler and before OPTIONS,
 /// exactly like the `app.use` mount it replaces.
 async fn guarded(
+    app: &App,
     ctx: &RequestCtx,
     index: usize,
     parts: &[&str],
     host: u16,
 ) -> Option<Response<Body>> {
     let id = parts.get(index).copied().unwrap_or("");
+    if !app.node_enabled {
+        let id = match decoded(ctx, id) {
+            Ok(id) => id,
+            Err(response) => return Some(response),
+        };
+        return match super::share_entry::guard(app, &id).await {
+            Ok(true) => Some(super::session_admin::guarded_404(ctx, false)),
+            Ok(false) => None,
+            Err(()) => Some(unavailable(ctx)),
+        };
+    }
     let found = match guard_facts(host, id, ctx.method.as_str()).await {
         Ok(found) => found,
         Err(_) => return Some(unavailable(ctx)),
@@ -268,7 +281,9 @@ pub async fn handle(
     // exactly these paths public for every method. Everything else keeps the
     // ordinary gate (machine grants, fleet grants, cookie or access token).
     let public = http_entry::public_path(ctx.method.as_str(), &JsString::from(ctx.path.as_str()));
-    if !public {
+    let standalone_disconnect = !app.node_enabled && route == Route::MachinesConnectionDelete
+        && ctx.headers.get("x-multicc-machine-grant").is_some_and(|value| !value.is_empty());
+    if !public && !standalone_disconnect {
         if let Some(refusal) = app.gate(ctx, peer, snapshot).await {
             return refusal;
         }
@@ -276,22 +291,8 @@ pub async fn handle(
     // `app.use('/api/machines', …)`: a cross-site page must never borrow the
     // loopback bypass or the paired grant. It ran after the auth gate and
     // before every machine route, OPTIONS included.
-    if is_machine_path(&ctx.path)
-        && ctx
-            .headers
-            .get("sec-fetch-site")
-            .is_some_and(|value| value.eq_ignore_ascii_case("cross-site"))
-    {
-        return express::json(
-            ctx,
-            403,
-            &json!({
-                "ok": false,
-                "code": "machine_cross_site_denied",
-                "error": "不允许从其他网站访问多电脑接口",
-            }),
-            &[],
-        );
+    if let Some(response) = cross_site_refusal(ctx) {
+        return response;
     }
 
     let parts = segments(&ctx.path).unwrap_or_default();
@@ -300,12 +301,16 @@ pub async fn handle(
         _ => share_machine_routes::guard_index(&parts),
     };
     if let Some(index) = guard_segment {
-        if let Some(refusal) = guarded(ctx, index, &parts, host).await {
+        if let Some(refusal) = guarded(app, ctx, index, &parts, host).await {
             return refusal;
         }
     }
 
-    let _serialized = if route.is_write() {
+    // Inbound registry writes already have a file transaction. They must not
+    // wait behind a local outbound request which may be pairing the other way.
+    let local_registry_write = !app.node_enabled && matches!(route,
+        Route::MachinesPair | Route::MachinesConnectionDelete | Route::MachinesGrantRevoke);
+    let _serialized = if route.is_write() && !local_registry_write {
         Some(app.share_machine_write.lock().await)
     } else {
         None
@@ -369,34 +374,20 @@ pub async fn handle(
         }
     }
     if !app.node_enabled {
-        if matches!(route, Route::ShareEntry | Route::ShareAuth) {
-            let token = payload["token"].as_str().unwrap_or_default().to_owned();
-            return super::share_entry::handle(&app.data_root, ctx, route, token, request_body)
-                .await;
-        }
-        let op = match route {
-            Route::MachinesList => Some("list"),
-            Route::MachinesSelf => Some("self"),
-            Route::MachinesGrants => Some("grants"),
-            Route::MachinesRename => Some("rename"),
-            _ => None,
-        };
-        if let Some(op) = op {
-            let input = json!({ "id": payload.get("machineId"), "name": request_body.get("name") });
-            let root = app.data_root.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                multicc_core::machines::local_operation(&root.to_string_lossy(), op, &input)
-            })
+        if super::share_entry::claims(route) {
+            return super::share_entry::handle(
+                app,
+                ctx,
+                route,
+                Value::Object(payload),
+                request_body,
+                query_json(ctx),
+            )
             .await;
-            return match result {
-                Ok(reply) => express::json(
-                    ctx,
-                    reply["status"].as_u64().unwrap_or(500) as u16,
-                    &reply["data"],
-                    &[("Cache-Control", "no-store")],
-                ),
-                Err(_) => unavailable(ctx),
-            };
+        }
+        if let Some(operation) = machines_native::operation(route) {
+            return machines_native::handle(app, ctx, operation, &Value::Object(payload), request_body)
+                .await;
         }
     }
     payload.insert("query".into(), query_json(ctx));

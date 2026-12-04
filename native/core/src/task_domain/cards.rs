@@ -82,12 +82,18 @@ pub const RUN_STATE_FACT_KEYS: [&str; 7] = [
     "startedAt",
     "endedAt",
 ];
+const RUN_STATE_FRESH_MS: f64 = 60_000.0;
+
+/// A projected running/queued state can change with time alone, even when
+/// none of the underlying records change.
+pub fn run_state_deadline(t: &Value) -> Option<f64> {
+    let stamp = board::claimed_at(t);
+    (matches!(text(&t["runState"]), "running" | "queued") && stamp > 0.0)
+        .then_some(stamp + RUN_STATE_FRESH_MS)
+}
+
 pub fn run_state(t: &Value, facts: &Value, now: f64) -> Value {
-    if t["runState"] != "running" && t["runState"] != "queued" {
-        return t.get("runState").cloned().unwrap_or(Value::Null);
-    }
-    let stamp = num(&or(&t["runStateAt"], &or(&t["updatedAt"], &t["createdAt"])));
-    if stamp <= 0.0 || now - stamp <= 60000.0 {
+    if run_state_deadline(t).is_none_or(|deadline| now <= deadline) {
         return t["runState"].clone();
     }
     let ids = board::run_ids(t)

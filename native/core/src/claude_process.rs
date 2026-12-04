@@ -62,6 +62,8 @@ pub struct StartInput {
     pub hook_callback: bool,
     pub initialize_timeout_ms: Option<f64>,
     pub control_timeout_ms: Option<f64>,
+    #[serde(skip)]
+    pub writer: Option<crate::writer_group::ChatWriter>,
 }
 
 fn error(message: impl Into<String>) -> LaneError {
@@ -349,12 +351,21 @@ impl ClaudeProcess {
         self.claim_start()?;
         let input: StartInput = crate::json_lenient::from_str(config)
             .map_err(|parse| error(format!("invalid Claude lane config: {parse}")))?;
-        self.spawn(input).await
+        self.spawn(input, |_| std::future::ready(Ok(()))).await
     }
 
     pub async fn start_native(&self, input: StartInput) -> Result<()> {
+        self.start_native_bound(input, |_| std::future::ready(Ok(())))
+            .await
+    }
+
+    pub async fn start_native_bound<F, Fut>(&self, input: StartInput, started: F) -> Result<()>
+    where
+        F: FnOnce(i32) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<(), String>>,
+    {
         self.claim_start()?;
-        self.spawn(input).await.map(drop)
+        self.spawn(input, started).await.map(drop)
     }
 
     fn claim_start(&self) -> Result<()> {
@@ -364,7 +375,11 @@ impl ClaudeProcess {
         Ok(())
     }
 
-    async fn spawn(&self, input: StartInput) -> Result<String> {
+    async fn spawn<F, Fut>(&self, input: StartInput, started: F) -> Result<String>
+    where
+        F: FnOnce(i32) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<(), String>>,
+    {
         if input.binary.trim().is_empty() {
             return Err(error("Claude binary is missing"));
         }
@@ -418,6 +433,9 @@ impl ClaudeProcess {
             // spawns itself stay registered under the same lease.
             command.process_group(0);
         }
+        if let Some(writer) = &input.writer {
+            writer.inherit(&mut command);
+        }
         let mut child = command
             .spawn()
             .map_err(|spawn| error(format!("failed to spawn Claude Code: {spawn}")))?;
@@ -448,6 +466,7 @@ impl ClaudeProcess {
             stdout_task,
             stderr_task,
         ));
+        started(pid).await.map_err(error)?;
 
         let request_id = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());

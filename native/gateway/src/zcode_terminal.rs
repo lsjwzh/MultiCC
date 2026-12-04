@@ -2,6 +2,7 @@
 //! Replaces `src/cli-adapters/zcode-terminal.cjs`.
 
 use multicc_core::zcode_app_server::{is_zcode_script_path, zcode_builtin_provider_config};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -24,11 +25,17 @@ fn vendor_config_path() -> PathBuf {
     base.join(".zcode").join("cli").join("config.json")
 }
 
-fn resolve_node_executable() -> String {
-    std::env::var("MULTICC_NODE_BIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "node".to_string())
+/// The installed ZCode JavaScript engine is a vendor executable. Native
+/// installations can provide a directly executable engine with the same CLI.
+pub(crate) fn engine_command(engine: &str) -> (OsString, Vec<OsString>) {
+    if is_zcode_script_path(engine) {
+        let runtime = std::env::var_os("MULTICC_NODE_BIN")
+            .filter(|value| !value.to_string_lossy().trim().is_empty())
+            .unwrap_or_else(|| "node".into());
+        (runtime, vec![engine.into()])
+    } else {
+        (engine.into(), Vec::new())
+    }
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -74,20 +81,11 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
-    let engine_is_script = is_zcode_script_path(&engine);
-    let command = if engine_is_script {
-        resolve_node_executable()
-    } else {
-        engine.clone()
-    };
-    let mut child_args = Vec::new();
-    if engine_is_script {
-        child_args.push(engine.clone());
-    }
-    child_args.push("tui".to_string());
+    let (command, mut child_args) = engine_command(&engine);
+    child_args.push("tui".into());
     if let Some(ref sid) = resume {
-        child_args.push("--resume".to_string());
-        child_args.push(sid.clone());
+        child_args.push("--resume".into());
+        child_args.push(sid.as_str().into());
     }
 
     let mut cmd = Command::new(&command);

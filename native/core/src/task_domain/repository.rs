@@ -215,6 +215,27 @@ pub fn read_board_snapshot(file: &Path) -> Result<Value, String> {
     }
     Ok(value)
 }
+
+/// Called under the board lock when loading or replacing a legacy copy.
+fn preserve_pre_planning(file: &Path, raw: &Value) -> Result<(), String> {
+    if !raw.is_object()
+        || num(&raw["schemaVersion"]) >= 2.0
+        || !["tasks", "modules"].iter().any(|key| {
+            raw[*key]
+                .as_object()
+                .is_some_and(|entries| !entries.is_empty())
+        })
+    {
+        return Ok(());
+    }
+    let backup = sibling(file, ".pre-planning-v1.json");
+    if fs::symlink_metadata(&backup).is_ok() {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec_pretty(raw).map_err(err)?;
+    write(&backup, &bytes)
+}
+
 pub fn run(v: &Value) -> Result<Value, String> {
     let file = Path::new(text(&v["file"]));
     if text(&v["action"]) == "save" {
@@ -254,31 +275,7 @@ pub fn run(v: &Value) -> Result<Value, String> {
                     raw["schemaVersion"]
                 ));
             }
-            if raw.is_object()
-                && num(&raw["schemaVersion"]) < 2.0
-                && (!super::board::values(&raw["tasks"]).is_empty()
-                    || !super::board::values(&raw["modules"]).is_empty())
-            {
-                let backup = sibling(file, ".pre-planning-v1.json");
-                if !backup.exists() {
-                    let bytes = serde_json::to_vec_pretty(&raw).map_err(err)?;
-                    let mut opt = OpenOptions::new();
-                    opt.write(true).create_new(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        opt.mode(0o600);
-                    }
-                    match opt.open(&backup) {
-                        Ok(mut f) => {
-                            f.write_all(&bytes).map_err(err)?;
-                            f.sync_all().map_err(err)?;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-                        Err(e) => return Err(err(e)),
-                    }
-                }
-            }
+            preserve_pre_planning(file, &raw)?;
             Ok(json!({"raw":raw,"restored":restored,"quarantined":quarantined}))
         }
         _ => Err("invalid_task_board_repository_command".into()),
@@ -295,11 +292,12 @@ pub struct DiskStamp {
     files: [(u64, u128, u64); 2],
     revision: f64,
 }
-fn file_stamp(file: &Path) -> Option<(u64, u128, u64)> {
+type FileStamp = (u64, u128, u64);
+
+fn metadata_stamp(m: &fs::Metadata) -> Option<FileStamp> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let m = fs::metadata(file).ok()?;
         let modified = m
             .modified()
             .ok()?
@@ -311,10 +309,39 @@ fn file_stamp(file: &Path) -> Option<(u64, u128, u64)> {
     // 拿不到 inode 的平台始终走完整检查。
     #[cfg(not(unix))]
     {
-        let _ = file;
+        let _ = m;
         None
     }
 }
+
+fn file_stamp(file: &Path) -> Option<FileStamp> {
+    metadata_stamp(&fs::metadata(file).ok()?)
+}
+
+#[derive(PartialEq, Eq)]
+pub struct SnapshotStamp([Option<FileStamp>; 2]);
+
+/// Both files participate in recovery. Observe their stamps under the same
+/// lock as a board read, so a replacement cannot expose half a revision.
+pub fn snapshot_stamp(file: &Path) -> Result<Option<SnapshotStamp>, String> {
+    let _lock = locked(file)?;
+    let mut stamps = [None; 2];
+    let recovery = sibling(file, ".planning-v2.json");
+    for (index, copy) in [file, recovery.as_path()].into_iter().enumerate() {
+        match fs::metadata(copy) {
+            Ok(metadata) => {
+                let Some(stamp) = metadata_stamp(&metadata) else {
+                    return Ok(None);
+                };
+                stamps[index] = Some(stamp);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(err(error)),
+        }
+    }
+    Ok(Some(SnapshotStamp(stamps)))
+}
+
 fn stamp_of(file: &Path, recovery: &Path, revision: f64) -> Option<DiskStamp> {
     Some(DiskStamp {
         path: file.to_path_buf(),
@@ -352,6 +379,11 @@ pub fn save_board_stamped(
         None => {
             let primary = read(file);
             let secondary = read(&recovery);
+            if [&primary, &secondary].iter().any(
+                |state| matches!(state, ReadState::Parsed(raw) if num(&raw["schemaVersion"]) > 2.0),
+            ) {
+                return Err("TASK_BOARD_SCHEMA_UNSUPPORTED".into());
+            }
             // 写前先把读不出的旧文件原样保全，下一次写入才能安全覆盖它。
             if matches!(&primary, ReadState::Corrupt) {
                 quarantine(file)?;
@@ -387,6 +419,16 @@ pub fn save_board_stamped(
             };
             board["revision"] = json!(disk_revision + 1.0);
             conflict = Some((disk_revision, backup));
+        }
+    }
+    // A standalone writer can reach save without the compatibility startup
+    // loader. Retain the legacy file under the lock before replacing either copy.
+    if num(&board["schemaVersion"]) == 2.0 {
+        if let ReadState::Parsed(raw) = &primary {
+            if let Err(error) = preserve_pre_planning(file, raw) {
+                board["revision"] = previous;
+                return Err(error);
+            }
         }
     }
     let written = serde_json::to_vec_pretty(&*board)

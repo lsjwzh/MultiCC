@@ -15,8 +15,17 @@ impl TaskStore {
         title: &str,
         cli: &str,
     ) -> Result<(String, Value)> {
+        self.reserve_standalone_task(directory, client, title, json!({"cli":cli}))
+    }
+
+    pub fn reserve_standalone_task(
+        &mut self,
+        directory: &Value,
+        client: &str,
+        title: &str,
+        runtime: Value,
+    ) -> Result<(String, Value)> {
         let key = format!("create_{}", &hash(&json!([directory, client]))[..40]);
-        let runtime = json!({"cli":cli});
         let fingerprint = hash(&json!([title, runtime]));
         self.atomic(|store| {
             let receipt = store.get("task-create", &key)?;

@@ -44,6 +44,8 @@ const FIELDS: &[&str] = &[
     "resultSessionId",
     "resultSettles",
     "remoteReceiptAckedSettle",
+    "crossMachineReceivedSettle",
+    "crossMachineSentAck",
     "externalId",
     "toolUseId",
     "outputFile",

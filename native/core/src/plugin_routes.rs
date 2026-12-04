@@ -22,6 +22,9 @@
 //!   (`root/ui`) is *not* inside `root/ui/`, so it is 403, not 200;
 //! * the MIME table and `path.extname(...).toLowerCase()`.
 
+pub mod catalog;
+pub mod package;
+
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};

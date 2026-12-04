@@ -17,28 +17,7 @@
 //! * `GET|HEAD      /api/{claude,codex}/oauth/status`, `POST /api/{claude,codex}/oauth/login`
 //! * `GET|HEAD      /api/commandcode/auth/status`, `POST /api/commandcode/auth/login`
 //!
-//! Path matching, `:id`/`:cli` decoding and the automatic `OPTIONS` answer live
-//! here and in `multicc_core::account_routes`. The handlers themselves are the
-//! part Rust cannot see: they read the keychain and `~/.codex/auth.json` /
-//! `~/.claude` credential files, drive the PKCE login state machines, spawn the
-//! interactive login terminals, sync a desktop API key into a CLI config, and
-//! project the account store to credential-free DTOs. Node keeps exactly those
-//! facts behind one host port, `POST /api/__host/account-routes`
-//! (`src/routes/account-routes-host.js`), which answers `{ status, body }` —
-//! the status and JSON body the retired Express handler produced — so the public
-//! contract stays byte-identical and masking stays single-sourced in Node.
-//!
-//! Two routes deliberately stay in Node: `POST /api/zcode/auth/login` and
-//! `POST /api/kimi/auth/login` block for up to five minutes on a child process,
-//! which the 60 s host-port ceiling cannot carry. They are re-mounted publicly
-//! as a login-only subset; the front door forwards them.
-//!
-//! Every mutating handler is serialized behind [`App::account_write`] so the
-//! single-threaded Node event-loop semantics survive.
-
-// Express refusals are values here (`Err(Response)`), so the error variant is a
-// full response body; the same shape is allowed elsewhere in the workspace.
-#![allow(clippy::result_large_err)]
+//! The standalone front door owns credential storage, PKCE and vendor CLI auth.
 
 use std::sync::Arc;
 
@@ -52,6 +31,40 @@ use serde_json::{json, Map, Value};
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::host_port;
+use multicc_core::official_accounts::Vendor;
+
+mod cli_auth;
+mod key_accounts;
+mod oauth;
+mod official;
+mod refresh;
+
+pub use key_accounts::read_cli_key;
+pub(super) use oauth::LoginFlows;
+pub(super) use refresh::{read_global_claude, RefreshState};
+
+type Reply = (u16, Value);
+
+async fn blocking<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|_| "account operation interrupted")?
+}
+
+fn error(status: u16, message: &str) -> Reply {
+    (status, json!({"ok":false,"error":message}))
+}
+
+/// Owns the periodic credential refresh and usage polling loops.
+pub fn start_refresh(app: &Arc<App>) -> tokio::task::JoinHandle<()> {
+    refresh::start(app)
+}
+
+pub async fn refresh_account(app: &Arc<App>, vendor: Vendor, id: &str, force: bool) -> Value {
+    refresh::check(app, vendor, id, force).await
+}
 
 /// The host port the Node child serves (`src/routes/account-routes-host.js`).
 const HOST_PATH: &str = "/api/__host/account-routes";
@@ -149,40 +162,89 @@ pub async fn handle(
     body: &Value,
     host: u16,
 ) -> Response<Body> {
-    let _serialized = if route.is_write() {
+    // Vendor login runs its own subprocess, independently of credential file writes.
+    let exclusive =
+        route.is_write() && !matches!(route, Route::KimiAuthLogin | Route::ZcodeAuthLogin);
+    let _serialized = if exclusive {
         Some(app.account_write.lock().await)
     } else {
         None
     };
-    answer(ctx, route, body, host).await
+    answer(app, ctx, route, body, host).await
 }
 
-async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Response<Body> {
+async fn answer(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    route: Route,
+    body: &Value,
+    host: u16,
+) -> Response<Body> {
     if route == Route::Options {
         let allow = account_routes::allow_for(&ctx.path).unwrap_or_default();
         return super::options(ctx, &allow);
     }
     let parts = segments(&ctx.path).unwrap_or_default();
 
-    let Some(op) = route.op() else {
-        return express::error(ctx, 500, "native route has no host op");
-    };
-
-    let mut payload = Map::new();
-    payload.insert("op".into(), Value::String(op.to_string()));
-    payload.insert(
-        "method".into(),
-        Value::String(ctx.method.as_str().to_string()),
-    );
+    let mut parameters = Map::new();
     for (name, index) in route.params() {
         let raw = parts.get(*index).copied().unwrap_or("");
         match decoded(ctx, raw) {
             Ok(value) => {
-                payload.insert((*name).to_string(), Value::String(value));
+                parameters.insert((*name).to_owned(), Value::String(value));
             }
             Err(response) => return response,
         }
     }
+    let parameter = |name: &str| {
+        parameters
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    if app.node_enabled && !matches!(route, Route::KimiAuthLogin | Route::ZcodeAuthLogin) {
+        return legacy(ctx, host, route, parameters, body).await;
+    }
+    let response = if let Some(vendor) = official::vendor(route) {
+        official::handle(app, route, vendor, parameter("id"), body).await
+    } else {
+        use Route::*;
+        match route {
+            ZcodeAuthGet | ZcodeAuthSync | ZcodeAuthPut | ZcodeAuthCheck | ZcodeAuthLogin
+            | KimiAuthGet | KimiAuthCheck | KimiAuthPut | KimiAuthLogin => {
+                cli_auth::handle(app, route, body.clone()).await
+            }
+            CliAccountsGet | CliAccountsPost | CliAccountPatch | CliAccountDelete => {
+                key_accounts::handle(app, route, parameter("cli"), parameter("id"), body.clone())
+                    .await
+            }
+            ClaudeOauthLogin | CodexOauthLogin | CommandcodeAuthLogin => {
+                login_terminal_reply(app, route).await
+            }
+            ClaudeOauthStatus | CodexOauthStatus => local_oauth_status(app, route).await,
+            CommandcodeAuthStatus => commandcode_status(app).await,
+            _ => unreachable!("account and OPTIONS routes handled separately"),
+        }
+    };
+    match response {
+        Ok((status, body)) => express::json(ctx, status, &body, &[]),
+        Err(_) => express::error(ctx, 500, "account route failed"),
+    }
+}
+
+async fn legacy(
+    ctx: &RequestCtx,
+    host: u16,
+    route: Route,
+    mut payload: Map<String, Value>,
+    body: &Value,
+) -> Response<Body> {
+    let Some(op) = route.op() else {
+        return express::error(ctx, 500, "native route has no host op");
+    };
+    payload.insert("op".into(), json!(op));
+    payload.insert("method".into(), json!(ctx.method.as_str()));
     // `body` is what `express::json_body` parsed: `{}` when body-parser would
     // have left `req.body` empty, `Value::Null` for a JSON `null`. The host sets
     // `req.body = payload.body`, so the retired handler sees the same value —
@@ -193,6 +255,105 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: u16) -> Resp
         Ok(answer) => relay(ctx, answer),
         Err(response) => response,
     }
+}
+
+async fn login_terminal_reply(app: &Arc<App>, route: Route) -> Result<Reply, String> {
+    let cli = match route {
+        Route::ClaudeOauthLogin => "claude",
+        Route::CodexOauthLogin => "codex",
+        Route::CommandcodeAuthLogin => "commandcode",
+        _ => unreachable!("validated login terminal route"),
+    };
+    let no_directory = "no directory available";
+    let add_directory = "请先添加一个项目目录，再打开登录终端。";
+    let result = match super::session_routes::open_login_terminal(app, cli).await {
+        Ok(result) => result,
+        Err(message) if cli == "commandcode" && message == no_directory => {
+            return Ok(error(409, add_directory));
+        }
+        Err(_) if cli == "commandcode" => {
+            return Ok(error(500, "无法打开 Command Code 登录终端。"));
+        }
+        Err(message) => {
+            let message = multicc_core::public_safety::public_error(
+                Some(&message),
+                "login session unavailable",
+            );
+            return Ok(error(500, &message));
+        }
+    };
+    let Some(session_id) = result["sessionId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && result["ok"] != false)
+    else {
+        if cli == "commandcode" && result["error"] == no_directory {
+            return Ok(error(409, add_directory));
+        }
+        let message = if cli == "commandcode" {
+            "无法创建 Command Code 登录终端。".to_owned()
+        } else {
+            multicc_core::public_safety::public_error(
+                result["error"].as_str(),
+                "login session unavailable",
+            )
+        };
+        return Ok(error(500, &message));
+    };
+    let mut dto = json!({"ok":true,"sessionId":session_id,"reused":result["reused"]==true});
+    match cli {
+        "claude" => {
+            dto["hint"] = json!("在打开的终端里完成 Claude 登录，登录成功后该终端会自动关闭")
+        }
+        "codex" => dto["hint"] = json!("在打开的终端里完成浏览器登录，登录后 multicc 会自动恢复"),
+        _ => {}
+    }
+    Ok((200, dto))
+}
+
+async fn local_oauth_status(app: &Arc<App>, route: Route) -> Result<Reply, String> {
+    let vendor = if route == Route::ClaudeOauthStatus {
+        Vendor::Claude
+    } else {
+        Vendor::Codex
+    };
+    let observed = refresh::status(app, vendor, "");
+    let outcome = &observed["lastOutcome"]["outcome"];
+    let needs =
+        observed["needsLogin"].is_object() || (vendor == Vendor::Claude && outcome == "failed");
+    let mut result = json!({"ok":true,"enabled":observed["enabled"].as_bool().unwrap_or_else(|| refresh::enabled(vendor)),
+        "needsLogin":needs,"lastOutcome":outcome,
+        "consecutiveFailures":observed["consecutiveFailures"].as_i64().unwrap_or(0)});
+    if vendor == Vendor::Codex {
+        result["needsLoginSince"] = observed["needsLogin"]["since"].clone();
+        result["retryAfter"] = observed["retryAfter"].clone();
+        result["loginCommand"] = json!(needs.then_some("codex login"));
+    } else {
+        let exists = super::directory_list::read_records(app, |tables| {
+            tables.sessions.get(&"claude-auth-login".into()).is_some()
+        })
+        .await?;
+        result["loginSessionId"] = json!(exists.then_some("claude-auth-login"));
+        result["loginCommand"] = json!(needs.then_some("claude auth login"));
+    }
+    Ok((200, result))
+}
+
+async fn commandcode_status(app: &App) -> Result<Reply, String> {
+    let home = app.home_dir.clone();
+    blocking(move || {
+        let file = match std::env::var("COMMANDCODE_API_ENV").ok().as_deref() {
+            Some("local") => "auth.local.json",
+            Some("staging") => "auth.staging.json",
+            _ => "auth.json",
+        };
+        let value = multicc_core::provider_store::read(&home.join(".commandcode").join(file)).ok().flatten().unwrap_or_default();
+        let saved = value["apiKey"].as_str().is_some_and(|key| !key.trim().is_empty());
+        let user: String = value["userName"].as_str().filter(|_| saved).unwrap_or_default().chars()
+            .filter(|ch| *ch >= ' ' && *ch != '\x7f').collect();
+        let user = multicc_core::js::JsString::from(user.as_str()).slice_units(0, 120);
+        let environment = std::env::var("COMMAND_CODE_API_KEY").is_ok_and(|key| !key.trim().is_empty());
+        Ok((200, json!({"ok":true,"credentialSaved":saved,"userName":user.to_string_lossy(),"environmentKey":environment})))
+    }).await
 }
 
 #[cfg(test)]
@@ -213,7 +374,10 @@ mod tests {
             claim(&Method::PUT, "/api/kimi/auth"),
             Some(Route::KimiAuthPut)
         );
-        assert_eq!(claim(&Method::POST, "/api/zcode/auth/login"), None);
+        assert_eq!(
+            claim(&Method::POST, "/api/zcode/auth/login"),
+            Some(Route::ZcodeAuthLogin)
+        );
         assert_eq!(claim(&Method::GET, "/api/claude/models"), None);
     }
 
@@ -231,8 +395,14 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_login_paths_have_no_options_share() {
-        assert_eq!(options_share("/api/zcode/auth/login"), None);
-        assert_eq!(options_share("/api/kimi/auth/login"), None);
+    fn vendor_login_paths_advertise_post() {
+        assert_eq!(
+            options_share("/api/zcode/auth/login").as_deref(),
+            Some("POST")
+        );
+        assert_eq!(
+            options_share("/api/kimi/auth/login").as_deref(),
+            Some("POST")
+        );
     }
 }

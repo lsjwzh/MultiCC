@@ -31,17 +31,7 @@
 //! * `GET|HEAD             /api/commandcode/auth/status`
 //! * `POST                 /api/commandcode/auth/login`
 //!
-//! Two routes deliberately keep running in Node and are **not** claimed:
-//! `POST /api/zcode/auth/login` and `POST /api/kimi/auth/login`. Both block for
-//! up to five minutes waiting for a child process (the OAuth login terminal /
-//! the managed browser surface) to report back, then answer from the captured
-//! child output. A host-port round trip has a 60 s ceiling, so they cannot ride
-//! the JSON port without changing the observable timeout; serving them from the
-//! front door would also make a 5-minute request occupy a connection the real
-//! child has to keep open. They stay whole (public route + handler) in Node,
-//! re-mounted publicly as a login-only subset, so the front door claims neither
-//! the request nor its automatic `OPTIONS`: everything about those paths is
-//! forwarded.
+//! Login POSTs can await a vendor process for up to five minutes.
 //!
 //! Everything a route needs to match exactly like Express — literal segments
 //! case-insensitively, parameters as `[^/]+?`, one optional trailing slash, and
@@ -88,6 +78,7 @@ pub enum Route {
     ZcodeAuthSync,
     ZcodeAuthPut,
     ZcodeAuthCheck,
+    ZcodeAuthLogin,
     CliAccountsGet,
     CliAccountsPost,
     CliAccountPatch,
@@ -95,6 +86,7 @@ pub enum Route {
     KimiAuthGet,
     KimiAuthCheck,
     KimiAuthPut,
+    KimiAuthLogin,
     ClaudeOauthStatus,
     ClaudeOauthLogin,
     CodexOauthStatus,
@@ -129,6 +121,7 @@ impl Route {
             Route::ZcodeAuthSync => "zcode-auth-sync",
             Route::ZcodeAuthPut => "zcode-auth-put",
             Route::ZcodeAuthCheck => "zcode-auth-check",
+            Route::ZcodeAuthLogin => "zcode-auth-login",
             Route::CliAccountsGet => "cli-accounts-list",
             Route::CliAccountsPost => "cli-accounts-create",
             Route::CliAccountPatch => "cli-account-patch",
@@ -136,6 +129,7 @@ impl Route {
             Route::KimiAuthGet => "kimi-auth-status",
             Route::KimiAuthCheck => "kimi-auth-check",
             Route::KimiAuthPut => "kimi-auth-put",
+            Route::KimiAuthLogin => "kimi-auth-login",
             Route::ClaudeOauthStatus => "claude-oauth-status",
             Route::ClaudeOauthLogin => "claude-oauth-login",
             Route::CodexOauthStatus => "codex-oauth-status",
@@ -164,10 +158,12 @@ impl Route {
                 | Route::CodexAccountDelete
                 | Route::ZcodeAuthSync
                 | Route::ZcodeAuthPut
+                | Route::ZcodeAuthLogin
                 | Route::CliAccountsPost
                 | Route::CliAccountPatch
                 | Route::CliAccountDelete
                 | Route::KimiAuthPut
+                | Route::KimiAuthLogin
                 | Route::ClaudeOauthLogin
                 | Route::CodexOauthLogin
                 | Route::CommandcodeAuthLogin
@@ -350,6 +346,11 @@ static LAYERS: &[Layer] = &[
         kind: Route::ZcodeAuthSync,
     },
     Layer {
+        segs: &["zcode", "auth", "login"],
+        method: "POST",
+        kind: Route::ZcodeAuthLogin,
+    },
+    Layer {
         segs: &["zcode", "auth", "check"],
         method: "GET",
         kind: Route::ZcodeAuthCheck,
@@ -363,6 +364,11 @@ static LAYERS: &[Layer] = &[
         segs: &["kimi", "auth"],
         method: "PUT",
         kind: Route::KimiAuthPut,
+    },
+    Layer {
+        segs: &["kimi", "auth", "login"],
+        method: "POST",
+        kind: Route::KimiAuthLogin,
     },
     Layer {
         segs: &["kimi", "auth", "check"],
@@ -509,6 +515,7 @@ mod tests {
             ("PUT", "/api/zcode/auth", ZcodeAuthPut),
             ("POST", "/api/zcode/auth/sync", ZcodeAuthSync),
             ("GET", "/api/zcode/auth/check", ZcodeAuthCheck),
+            ("POST", "/api/zcode/auth/login", ZcodeAuthLogin),
             ("GET", "/api/cli-accounts/claude", CliAccountsGet),
             ("POST", "/api/cli-accounts/claude", CliAccountsPost),
             ("PATCH", "/api/cli-accounts/claude/k1", CliAccountPatch),
@@ -516,6 +523,7 @@ mod tests {
             ("GET", "/api/kimi/auth", KimiAuthGet),
             ("PUT", "/api/kimi/auth", KimiAuthPut),
             ("GET", "/api/kimi/auth/check", KimiAuthCheck),
+            ("POST", "/api/kimi/auth/login", KimiAuthLogin),
             ("GET", "/api/claude/oauth/status", ClaudeOauthStatus),
             ("POST", "/api/claude/oauth/login", ClaudeOauthLogin),
             ("GET", "/api/codex/oauth/status", CodexOauthStatus),
@@ -587,17 +595,25 @@ mod tests {
     }
 
     #[test]
-    fn the_two_forwarded_login_routes_are_not_claimed() {
-        // `POST /api/zcode/auth/login` and `POST /api/kimi/auth/login` stay in
-        // Node: they block up to five minutes on a child process.
-        assert_eq!(claim("POST", "/api/zcode/auth/login"), None);
-        assert_eq!(claim("POST", "/api/kimi/auth/login"), None);
-        // The whole path is forwarded, its automatic OPTIONS included: Node's
-        // login-only public mount answers `Allow: POST`.
-        assert_eq!(allow_for("/api/zcode/auth/login"), None);
-        assert_eq!(allow_for("/api/kimi/auth/login"), None);
-        assert_eq!(claim("OPTIONS", "/api/zcode/auth/login"), None);
-        assert_eq!(claim("OPTIONS", "/api/kimi/auth/login"), None);
+    fn vendor_login_routes_claim_post_and_options() {
+        assert_eq!(
+            claim("POST", "/api/zcode/auth/login"),
+            Some(Route::ZcodeAuthLogin)
+        );
+        assert_eq!(
+            claim("POST", "/api/kimi/auth/login"),
+            Some(Route::KimiAuthLogin)
+        );
+        assert_eq!(allow_for("/api/zcode/auth/login").as_deref(), Some("POST"));
+        assert_eq!(allow_for("/api/kimi/auth/login").as_deref(), Some("POST"));
+        assert_eq!(
+            claim("OPTIONS", "/api/zcode/auth/login"),
+            Some(Route::Options)
+        );
+        assert_eq!(
+            claim("OPTIONS", "/api/kimi/auth/login"),
+            Some(Route::Options)
+        );
     }
 
     #[test]
@@ -666,9 +682,8 @@ mod tests {
             assert_eq!(options_share(path), allow_for(path), "{path}");
         }
         assert_eq!(allow_for("/api/claude/models"), None);
-        // Forwarded wholesale (login-only subset kept in Node).
-        assert_eq!(allow_for("/api/zcode/auth/login"), None);
-        assert_eq!(allow_for("/api/kimi/auth/login"), None);
+        assert_eq!(allow_for("/api/zcode/auth/login").as_deref(), Some("POST"));
+        assert_eq!(allow_for("/api/kimi/auth/login").as_deref(), Some("POST"));
     }
 
     #[test]

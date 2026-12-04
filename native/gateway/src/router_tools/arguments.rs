@@ -1,0 +1,699 @@
+use axum::http::StatusCode;
+use multicc_core::js::{js_trim, serde::js_string};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+use super::{Error, Turn};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DispatchMode {
+    OneWay,
+    Async,
+    Sync,
+}
+
+impl DispatchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OneWay => "none",
+            Self::Async => "async",
+            Self::Sync => "sync",
+        }
+    }
+}
+
+pub enum Target {
+    Existing(String),
+    /// Canonical creation input, including `dirId` when supplied. Resolve the
+    /// directory and execution session from the trusted owner or paired peer.
+    NewTask(Value),
+}
+
+pub struct Dispatch {
+    pub mode: DispatchMode,
+    pub timeout: Option<Duration>,
+    pub target: Target,
+    pub machine_id: Option<String>,
+    pub allow_terminal: bool,
+    pub message: String,
+    pub retry_key: Option<String>,
+}
+
+impl Dispatch {
+    pub fn tool(&self) -> &'static str {
+        if self.mode == DispatchMode::OneWay {
+            "route_task"
+        } else {
+            "dispatch_master"
+        }
+    }
+
+    /// `target_key` is the canonical existing target or the canonical creation
+    /// input (excluding dirId/clientMsgId for a local creation). The peer owner
+    /// uses `machine:target` or `machine:new_task:dirId:title` as before.
+    pub fn identity(&self, turn: &Turn, target_key: &str) -> String {
+        if let Some(key) = &self.retry_key {
+            return format!("router:{}:{key}", self.tool());
+        }
+        format!(
+            "router:{}",
+            stable(&[
+                self.tool(),
+                &turn.session_id,
+                &turn.turn_id,
+                target_key,
+                &self.message
+            ])
+        )
+    }
+
+    pub fn creation_client_id(&self, turn: &Turn, identity: &str) -> String {
+        format!(
+            "router_{}",
+            stable(&[&turn.session_id, self.tool(), identity])
+        )
+    }
+
+    pub fn local_receipt_id(&self, turn: &Turn, target: &str, identity: &str) -> Option<String> {
+        (self.mode == DispatchMode::Async).then(|| {
+            format!(
+                "op_{}",
+                stable(&[
+                    "dispatch-slave",
+                    self.tool(),
+                    &turn.session_id,
+                    target,
+                    identity
+                ])
+            )
+        })
+    }
+
+    pub fn peer_operation_id(
+        &self,
+        turn: &Turn,
+        machine: &str,
+        target_key: &str,
+        identity: &str,
+    ) -> String {
+        format!(
+            "op_{}",
+            stable(&[
+                "dispatch-remote",
+                self.tool(),
+                &turn.session_id,
+                machine,
+                target_key,
+                identity
+            ])
+        )
+    }
+
+    pub fn local_message(&self, turn: &Turn, label: &str, operation_id: Option<&str>) -> String {
+        let verb = if self.mode == DispatchMode::OneWay {
+            "Dispatched"
+        } else {
+            "Dispatched (two-way)"
+        };
+        let mut message = format!(
+            "[{verb} by: {label} · {}]\n\n{}",
+            turn.session_id, self.message
+        );
+        match self.mode {
+            DispatchMode::Async => {
+                if let Some(id) = operation_id {
+                    message.push_str(&include_str!("../../../addon/src/router_tool_runtime/receipt.txt")
+                        .trim_end_matches('\n').replace("{operationId}", id));
+                }
+            }
+            DispatchMode::Sync => message.push_str(concat!(
+                "\n---\n[Sync relay] The host is streaming the reasoning/thinking this turn emits explicitly, ",
+                "plus safe dialogue progress, straight back to the dispatcher.\n",
+                "Just complete the task normally and give your final answer; no receipt tool call is needed."
+            )),
+            DispatchMode::OneWay => {}
+        }
+        message
+    }
+}
+
+pub struct Receipt {
+    pub operation_id: String,
+    pub result: String,
+    pub failed: bool,
+}
+
+pub enum ReceiptAction {
+    Duplicate(Value),
+    Settle {
+        payload: Value,
+        correct_missing_receipt: bool,
+    },
+}
+
+impl Receipt {
+    /// Evaluate against the current operation inside the durable owner, under
+    /// the same fence that applies settlement and produces the result outbox.
+    pub fn authorize(&self, turn: &Turn, operation: &Value) -> Result<ReceiptAction, Error> {
+        if operation["kind"] != "dispatch" || operation["id"] != self.operation_id.as_str() {
+            return Err(Error::new(
+                StatusCode::NOT_FOUND,
+                "operation_not_found",
+                "dispatch operation not found",
+            ));
+        }
+        if operation["spec"]["chatId"] != turn.session_id.as_str() {
+            return Err(Error::new(
+                StatusCode::FORBIDDEN,
+                "dispatch_not_addressed_to_caller",
+                "this dispatch was sent to another session",
+            ));
+        }
+        if !matches!(
+            operation["spec"]["resultMode"].as_str(),
+            Some("async" | "tool")
+        ) {
+            return Err(Error::new(
+                StatusCode::CONFLICT,
+                "invalid_result_mode",
+                "dispatch_slave is only accepted for an async dispatch",
+            ));
+        }
+        let terminal = operation["status"]
+            .as_str()
+            .is_some_and(multicc_core::orchestration_store::is_terminal_task_status);
+        if terminal && operation["result"]["source"] != "missing_dispatch_slave" {
+            return Ok(ReceiptAction::Duplicate(json!({
+                "ok": operation["status"] == "completed", "accepted": true, "duplicate": true,
+                "status": operation["status"], "operation_id": self.operation_id,
+            })));
+        }
+        let mut payload = json!({
+            "status": if self.failed { "failed" } else { "completed" },
+            "sessionName": turn.session_id, "text": self.result, "source": "dispatch_slave",
+        });
+        if self.failed {
+            payload["error"] = json!(self.result);
+        }
+        Ok(ReceiptAction::Settle {
+            payload,
+            correct_missing_receipt: terminal,
+        })
+    }
+}
+
+/// Scope status lookups before returning any operation information to the caller.
+pub fn dispatch_owned_by(turn: &Turn, operation: &Value) -> bool {
+    operation["kind"] == "dispatch" && operation["ownerSessionId"] == turn.session_id.as_str()
+}
+
+pub enum Call {
+    /// Admit durably before any sync observation. NewTask uses the canonical
+    /// task-shell owner, existing targets use the current execution mapping.
+    Dispatch(Dispatch),
+    /// Scope both single lookups and lists to dispatch.ownerSessionId.
+    DispatchStatus {
+        operation_id: Option<String>,
+        target_session_id: Option<String>,
+        active_only: bool,
+        limit: u32,
+    },
+    /// Only ownerSessionId can cancel. The owner fences both FIFO removal and
+    /// live-turn interruption against current assignment.
+    DispatchCancel {
+        operation_id: String,
+        reason: String,
+        cancel_running: bool,
+    },
+    /// Only spec.chatId can settle an async/tool operation. Permit one late
+    /// correction of missing_dispatch_slave; normal duplicates are no-ops.
+    DispatchReceipt(Receipt),
+    ListMachines {
+        machine_id: Option<String>,
+    },
+    /// Use session_id and current request/receipt to resolve task-shell scope.
+    TaskContext(Value),
+    /// Both public and compatibility names reach the same owner method.
+    Question(Value),
+    SecretInput(Value),
+    ListSecrets,
+    RunWithSecrets(Value),
+    HttpWithSecret(Value),
+    GenerateImage(Value),
+    /// Register with the durable wait owner; async results wake the session.
+    RegisterWait(WaitRegistration),
+    /// Reads and cancellation must verify source == router-mcp and sessionId.
+    ExternalWait {
+        wait_id: String,
+        cancel: bool,
+    },
+    /// Scope to the owner and use the exact version when acknowledging.
+    DetachedResult {
+        operation_id: String,
+        acknowledge_version: Option<String>,
+    },
+}
+
+pub struct WaitRegistration {
+    pub callback: bool,
+    pub seconds: f64,
+    pub reason: String,
+    pub retry_key: Option<String>,
+}
+
+impl WaitRegistration {
+    pub fn registration(&self, turn: &Turn) -> Value {
+        let mode = if self.callback { "callback" } else { "delay" };
+        let value = multicc_core::js::format_f64(self.seconds);
+        let (timeout, delay) = if self.callback {
+            (value.as_str(), "")
+        } else {
+            ("", value.as_str())
+        };
+        let fingerprint = stable(&[mode, &self.reason, timeout, delay]);
+        let suffix = match &self.retry_key {
+            Some(key) => stable(&["external-wait", &turn.session_id, key]),
+            None => stable(&[
+                "external-wait",
+                &turn.session_id,
+                &turn.turn_id,
+                mode,
+                &fingerprint,
+            ]),
+        };
+        let mut request = json!({
+            "id": format!("wait-router-{suffix}"), "session": turn.session_id, "mode": mode,
+            "reason": self.reason, "registrationFingerprint": fingerprint, "source": "router-mcp",
+        });
+        let timing = if self.callback {
+            "timeoutSec"
+        } else {
+            "delaySec"
+        };
+        request[timing] = json!(self.seconds);
+        if !turn.task_id.is_empty() {
+            request["taskId"] = json!(turn.task_id);
+        }
+        if !turn.origin_dispatch_id.is_empty() {
+            request["originDispatchId"] = json!(turn.origin_dispatch_id);
+        }
+        request
+    }
+}
+
+impl Call {
+    pub(super) fn streaming(&self) -> bool {
+        matches!(self, Self::Dispatch(dispatch) if dispatch.mode == DispatchMode::Sync)
+    }
+}
+
+pub(super) fn invalid(message: impl Into<String>) -> Error {
+    Error::new(StatusCode::BAD_REQUEST, "invalid_arguments", message)
+}
+
+pub fn stable(parts: &[&str]) -> String {
+    let digest = Sha256::digest(parts.join("\0").as_bytes());
+    format!("{digest:x}")[..24].to_owned()
+}
+
+fn stripped(value: &Value) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+    js_trim(&js_string(value)).to_owned()
+}
+
+fn field_id(value: &Value, field: &str) -> Result<String, Error> {
+    let value = stripped(value);
+    if value.is_empty()
+        || value.len() > 256
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+    {
+        return Err(invalid(format!("{field} is invalid")));
+    }
+    Ok(value)
+}
+
+fn optional_id(value: &Value, field: &str) -> Result<Option<String>, Error> {
+    (!value.is_null())
+        .then(|| field_id(value, field))
+        .transpose()
+}
+
+fn retry_key(value: &Value) -> Result<Option<String>, Error> {
+    (!stripped(value).is_empty())
+        .then(|| field_id(value, "idempotency_key"))
+        .transpose()
+}
+
+fn clean(value: &Value, field: &str, max: usize) -> Result<String, Error> {
+    let value = stripped(value);
+    if value.is_empty() {
+        return Err(invalid(format!("{field} is required")));
+    }
+    if value.encode_utf16().count() > max {
+        return Err(Error::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!("{field} exceeds {max} characters"),
+        ));
+    }
+    Ok(value)
+}
+
+fn number(value: &Value) -> f64 {
+    multicc_core::js::serde::js_to_number(value)
+}
+
+fn hex_exact(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn dispatch(tool: &str, args: &Value) -> Result<Call, Error> {
+    let mode = if tool == "route_task" {
+        DispatchMode::OneWay
+    } else {
+        match args["mode"].as_str() {
+            Some("async") => DispatchMode::Async,
+            Some("sync") => DispatchMode::Sync,
+            _ => return Err(invalid("mode must be sync or async")),
+        }
+    };
+    let timeout = match (mode, &args["timeout_seconds"]) {
+        (DispatchMode::Sync, Value::Null) => Some(Duration::from_secs(3600)),
+        (DispatchMode::Sync, supplied) => {
+            let seconds = number(supplied);
+            if !seconds.is_finite() || seconds <= 0.0 {
+                return Err(invalid("timeout_seconds must be positive"));
+            }
+            Some(Duration::from_millis(
+                (seconds * 1000.0).round().clamp(1000.0, 21_600_000.0) as u64,
+            ))
+        }
+        (DispatchMode::Async, supplied) if !supplied.is_null() => {
+            return Err(invalid("timeout_seconds is only valid when mode is sync"))
+        }
+        _ => None,
+    };
+    let machine_id = optional_id(&args["machine_id"], "machine_id")?;
+    let allow_terminal = args["allow_terminal"] == true;
+    let message = clean(&args["message"], "message", 256 * 1024)?;
+    let target = match (&args["target_session_id"], &args["new_task"]) {
+        (target, Value::Null) if !target.is_null() => {
+            Target::Existing(field_id(target, "target_session_id")?)
+        }
+        (Value::Null, Value::Object(task)) if !allow_terminal => {
+            let mut create =
+                json!({"title": clean(&args["new_task"]["title"], "new_task.title", 120)?});
+            for key in task.keys() {
+                if !["title", "dir_id", "cli", "model", "provider", "effort"]
+                    .contains(&key.as_str())
+                {
+                    return Err(invalid(format!("{key} is not accepted by this tool")));
+                }
+            }
+            if let Some(dir) = optional_id(&args["new_task"]["dir_id"], "new_task.dir_id")? {
+                if machine_id.is_none() {
+                    return Err(invalid("dir_id is not accepted by this tool"));
+                }
+                create["dirId"] = json!(dir);
+            }
+            // Keep the legacy serialization order in the implicit retry hash.
+            for key in ["cli", "model", "provider", "effort"] {
+                let value = &args["new_task"][key];
+                if !value.is_null() {
+                    create[key] = json!(clean(value, &format!("new_task.{key}"), 256)?);
+                }
+            }
+            Target::NewTask(create)
+        }
+        (Value::Null, Value::Null) => {
+            return Err(invalid(
+                "Provide exactly one of target_session_id or new_task",
+            ))
+        }
+        (Value::Null, _) => return Err(invalid("new_task must be a chat task configuration")),
+        _ => {
+            return Err(invalid(
+                "Provide exactly one of target_session_id or new_task",
+            ))
+        }
+    };
+    Ok(Call::Dispatch(Dispatch {
+        mode,
+        timeout,
+        target,
+        machine_id,
+        allow_terminal,
+        message,
+        retry_key: retry_key(&args["idempotency_key"])?,
+    }))
+}
+
+fn external_wait(args: &Value) -> Result<Call, Error> {
+    let (callback, field, unused, minimum, default) = match args["mode"].as_str() {
+        Some("callback") => (true, "timeout_seconds", "delay_seconds", 10.0, Some(1800.0)),
+        Some("delay") => (false, "delay_seconds", "timeout_seconds", 1.0, None),
+        _ => return Err(invalid("mode must be callback or delay")),
+    };
+    let reason = clean(&args["reason"], "reason", 4096)?;
+    if !args[unused].is_null() {
+        return Err(invalid(format!(
+            "{unused} is valid only for {} mode",
+            if callback { "delay" } else { "callback" }
+        )));
+    }
+    let value = &args[field];
+    let seconds = if value.is_null() || value == "" {
+        default.ok_or_else(|| invalid(format!("{field} is required")))?
+    } else {
+        number(value)
+    };
+    if !(minimum..=604_800.0).contains(&seconds) {
+        return Err(invalid(format!(
+            "{field} must be between {minimum} and 604800"
+        )));
+    }
+    Ok(Call::RegisterWait(WaitRegistration {
+        callback,
+        seconds,
+        reason,
+        retry_key: retry_key(&args["idempotency_key"])?,
+    }))
+}
+
+fn task_context(args: Value) -> Result<Call, Error> {
+    for field in ["task_id", "before", "message_id"] {
+        if let Some(value) = args.get(field) {
+            if !value.as_str().is_some_and(|text| {
+                (1..=400).contains(&text.len())
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+            }) {
+                return Err(invalid(format!("invalid {field}")));
+            }
+        }
+    }
+    if args.get("limit").is_some_and(|value| {
+        !value
+            .as_f64()
+            .is_some_and(|n| n.fract() == 0.0 && (1.0..=50.0).contains(&n))
+    }) || args.get("offset").is_some_and(|value| {
+        args.get("message_id").is_none()
+            || !value
+                .as_f64()
+                .is_some_and(|n| n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&n))
+    }) {
+        return Err(invalid("invalid pagination"));
+    }
+    Ok(Call::TaskContext(args))
+}
+
+fn secret_input(turn: &Turn, args: Value) -> Result<Call, Error> {
+    let name = stripped(&args["name"]);
+    let mut bytes = name.bytes();
+    if name.len() > 64
+        || !bytes
+            .next()
+            .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+        || !bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+    {
+        return Err(invalid(
+            "name must be a valid env var identifier ([A-Za-z_][A-Za-z0-9_]*) and 1-64 characters",
+        ));
+    }
+    let question = clean(&args["question"], "question", 16_384)?;
+    let reason = if stripped(&args["reason"]).is_empty() {
+        String::new()
+    } else {
+        clean(&args["reason"], "reason", 4096)?
+    };
+    let id = stable(&[
+        &turn.session_id,
+        &turn.turn_id,
+        "secret",
+        &name,
+        &question,
+        &reason,
+    ]);
+    Ok(Call::SecretInput(json!({
+        "requestId": format!("usrq-{id}"), "sessionId": turn.session_id, "turnId": turn.turn_id,
+        "question": question, "reason": reason, "options": [], "allowMultiple": false,
+        "inputType": "secret", "secretName": name,
+    })))
+}
+
+pub(super) fn map(turn: &Turn, tool: &str, schema: &Value, args: Value) -> Result<Call, Error> {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("tool arguments must be an object"))?;
+    for key in object.keys() {
+        if schema["properties"].get(key).is_none() {
+            return Err(invalid(format!("{key} is not accepted by this tool")));
+        }
+    }
+    Ok(match tool {
+        "route_task" | "dispatch_master" => return dispatch(tool, &args),
+        "dispatch_status" => {
+            let limit = if args["limit"].is_null() {
+                20.0
+            } else {
+                number(&args["limit"])
+            };
+            if limit.fract() != 0.0 || !(1.0..=100.0).contains(&limit) {
+                return Err(invalid("limit must be an integer from 1 through 100"));
+            }
+            Call::DispatchStatus {
+                operation_id: (!stripped(&args["operation_id"]).is_empty())
+                    .then(|| field_id(&args["operation_id"], "operation_id"))
+                    .transpose()?,
+                target_session_id: optional_id(&args["target_session_id"], "target_session_id")?,
+                active_only: args["active_only"] != false,
+                limit: limit as u32,
+            }
+        }
+        "dispatch_cancel" => Call::DispatchCancel {
+            operation_id: field_id(&args["operation_id"], "operation_id")?,
+            reason: if stripped(&args["reason"]).is_empty() {
+                "cancelled by dispatcher".into()
+            } else {
+                clean(&args["reason"], "reason", 500)?
+            },
+            cancel_running: args["cancel_running"] == true,
+        },
+        "dispatch_slave" => {
+            let operation_id = field_id(&args["operation_id"], "operation_id")?;
+            let failed = match &args["status"] {
+                Value::Null => false,
+                v if v == "completed" => false,
+                v if v == "failed" => true,
+                _ => return Err(invalid("status must be completed or failed")),
+            };
+            Call::DispatchReceipt(Receipt {
+                operation_id,
+                result: clean(&args["result"], "result", 512 * 1024)?,
+                failed,
+            })
+        }
+        "list_machines" => Call::ListMachines {
+            machine_id: optional_id(&args["machine_id"], "machine_id")?,
+        },
+        "get_task_context" => return task_context(args),
+        "wait_for_user_answer" | "request_user_input" => {
+            let signal = multicc_core::session_question::tool_signal(
+                &turn.session_id,
+                &turn.turn_id,
+                &multicc_core::js::from_serde(&args),
+            )
+            .map_err(|error| {
+                let value = multicc_core::js::to_serde(&error);
+                let status = value["status"]
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .and_then(|n| StatusCode::from_u16(n).ok())
+                    .unwrap_or(StatusCode::BAD_REQUEST);
+                Error::new(
+                    status,
+                    value["code"].as_str().unwrap_or("invalid_arguments"),
+                    value["message"].as_str().unwrap_or("Invalid question"),
+                )
+            })?;
+            Call::Question(multicc_core::js::to_serde(&signal))
+        }
+        "request_secret_input" => return secret_input(turn, args),
+        "list_secrets" => Call::ListSecrets,
+        "run_with_secrets" => Call::RunWithSecrets(args),
+        "http_request_with_secret" => Call::HttpWithSecret(args),
+        "generate_image" => {
+            let prompt = clean(&args["prompt"], "prompt", 16_384)?;
+            let paths = if args["reference_image_paths"].is_null() {
+                json!([])
+            } else {
+                args["reference_image_paths"].clone()
+            };
+            if !paths.as_array().is_some_and(|items| {
+                items.len() <= 4
+                    && items
+                        .iter()
+                        .all(|p| p.as_str().is_some_and(|s| s.encode_utf16().count() <= 1024))
+            }) {
+                return Err(invalid("reference_image_paths is invalid"));
+            }
+            Call::GenerateImage(json!({"prompt": prompt, "referenceImagePaths": paths}))
+        }
+        "wait_for_external_result" => return external_wait(&args),
+        "get_external_wait" | "cancel_external_wait" => {
+            let wait_id = field_id(&args["wait_id"], "wait_id")?;
+            if !wait_id
+                .strip_prefix("wait-router-")
+                .is_some_and(|id| hex_exact(id, 24))
+            {
+                return Err(Error::new(
+                    StatusCode::NOT_FOUND,
+                    "external_wait_not_found",
+                    format!("external wait {wait_id} was not found for this session"),
+                ));
+            }
+            Call::ExternalWait {
+                wait_id,
+                cancel: tool == "cancel_external_wait",
+            }
+        }
+        "detached_result" => {
+            if !args["operation_id"].is_string() {
+                return Err(invalid("operation_id must be a string"));
+            }
+            let operation_id = field_id(&args["operation_id"], "operation_id")?;
+            let acknowledge_version = args
+                .get("acknowledge_version")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|id| hex_exact(id, 64))
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            invalid("acknowledge_version must be the returned result_version")
+                        })
+                })
+                .transpose()?;
+            Call::DetachedResult {
+                operation_id,
+                acknowledge_version,
+            }
+        }
+        _ => {
+            return Err(Error::new(
+                StatusCode::NOT_FOUND,
+                "unknown_tool",
+                "unknown router tool",
+            ))
+        }
+    })
+}

@@ -1,0 +1,734 @@
+use super::{
+    board, busy_queue, mutation_fenced, now, persist, read_board, records, reject, store,
+    store_call, text, truth,
+};
+use crate::{
+    app::{directory_list, session_routes, App},
+    terminal::TerminalStatus,
+    ws_chat_native::lifecycle,
+};
+use multicc_core::{
+    chat_history_file, js,
+    task_domain::{array, num, objects, MAX_TASKS_PER_DIRECTORY},
+    task_store::TaskStore,
+};
+use serde_json::{json, Map, Value};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub(super) fn lineage(state: &mut Value, id: &str) -> Result<Vec<Value>, String> {
+    Ok(array(
+        &board::apply(state, &json!({"action":"taskLineageIds","taskId":id}))?["result"],
+    ))
+}
+
+fn linked(task: &Value, record: &Value) -> bool {
+    let sid = &record["id"];
+    !sid.is_null()
+        && (task["chatSessionId"] == *sid
+            || task["sessionId"] == *sid
+            || task["routing"]["workerSessionId"] == *sid
+            || array(&task["refs"]).iter().any(|r| r["sessionId"] == *sid))
+}
+
+fn history_cites(
+    root: &Path,
+    record: &Value,
+    tasks: &[Value],
+    allowed: &[Value],
+) -> Result<bool, String> {
+    let sid = text(&record["id"]);
+    let history = chat_history_file::transcript_path(&root.join("chat_history"), sid);
+    let mut used = false;
+    chat_history_file::visit_transcript(&history, |row| {
+        let task = row.get("taskId").map(js::to_serde).unwrap_or(Value::Null);
+        if !task.is_null()
+            && !allowed.contains(&task)
+            && tasks
+                .iter()
+                .any(|t| t["id"] == task && t["deleting"] != true)
+        {
+            used = true;
+        }
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(used)
+}
+
+#[derive(PartialEq, Eq)]
+struct Tree {
+    repo: PathBuf,
+    path: PathBuf,
+    branch: String,
+    base: String,
+}
+
+impl Tree {
+    fn from(row: &Value, directories: &[Value], dir: &Value) -> Result<Option<Self>, String> {
+        if !truth(&row["worktreePath"]) {
+            return Ok(None);
+        }
+        let directory = directories
+            .iter()
+            .find(|d| d["id"] == *dir)
+            .ok_or("directory_not_found")?;
+        let branch = text(&row["branch"]);
+        let base = text(&directory["baseBranch"]);
+        if branch.is_empty() || base.is_empty() {
+            return Err("task_workspace_unverifiable".into());
+        }
+        Ok(Some(Self {
+            repo: PathBuf::from(text(&directory["path"])),
+            path: PathBuf::from(text(&row["worktreePath"])),
+            branch: branch.into(),
+            base: base.into(),
+        }))
+    }
+
+    fn inspect(&self, force: bool) -> Result<(), &'static str> {
+        let err = "task_workspace_unverifiable";
+        let id = self
+            .branch
+            .strip_prefix("multicc/")
+            .filter(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+                    && !id.starts_with('.')
+            })
+            .ok_or(err)?;
+        let repo = self.repo.canonicalize().map_err(|_| err)?;
+        let expected = repo.join(".multicc-worktrees").join(id);
+        let parent = self.path.parent().ok_or(err)?;
+        if self.path.file_name() != expected.file_name()
+            || parent.file_name() != expected.parent().and_then(Path::file_name)
+            || parent
+                .parent()
+                .ok_or(err)?
+                .canonicalize()
+                .map_err(|_| err)?
+                != repo
+        {
+            return Err(err);
+        }
+        if self.path.try_exists().map_err(|_| err)? {
+            if self.path.canonicalize().map_err(|_| err)? != expected
+                || std::fs::symlink_metadata(&self.path)
+                    .map_err(|_| err)?
+                    .is_symlink()
+            {
+                return Err(err);
+            }
+            let status = std::process::Command::new("git")
+                .current_dir(&expected)
+                .args([
+                    "status",
+                    "--porcelain",
+                    "-z",
+                    "--ignored=matching",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ])
+                .output()
+                .map_err(|_| err)?;
+            if !status.status.success() {
+                return Err(err);
+            }
+            if status
+                .stdout
+                .split(|b| *b == 0)
+                .any(|row| row.starts_with(b"!! "))
+            {
+                // The worktree backup covers tracked and untracked files. It
+                // cannot preserve ignored files, so deletion must refuse.
+                return Err("task_workspace_ignored");
+            }
+            if !force && !status.stdout.is_empty() {
+                return Err("task_workspace_dirty");
+            }
+        }
+        if !force {
+            let branch = format!("refs/heads/{}", self.branch);
+            let found = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(["show-ref", "--verify", "--quiet", &branch])
+                .status()
+                .map_err(|_| err)?;
+            if found.success() {
+                let range = format!("refs/heads/{}..{branch}", self.base);
+                let ahead = std::process::Command::new("git")
+                    .current_dir(&repo)
+                    .args(["rev-list", "--count", &range, "--"])
+                    .output()
+                    .map_err(|_| err)?;
+                if !ahead.status.success() {
+                    return Err(err);
+                }
+                if std::str::from_utf8(&ahead.stdout).map_err(|_| err)?.trim() != "0" {
+                    return Err("task_workspace_unmerged");
+                }
+            } else if found.code() != Some(1) {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove(self, force: bool) -> Result<(), String> {
+        directory_list::remove_worktree(&self.repo, &self.path, &self.branch, &self.base, force)
+            .await
+    }
+}
+
+struct DeletePlan {
+    ids: Vec<Value>,
+    sessions: Vec<Value>,
+    trees: Vec<Tree>,
+}
+
+fn same_session(left: &Value, right: &Value) -> bool {
+    [
+        "id",
+        "kind",
+        "createdAt",
+        "taskBoundTaskId",
+        "dirId",
+        "worktreePath",
+        "branch",
+        "workspaceOwnerSessionId",
+    ]
+    .iter()
+    .all(|key| left[*key] == right[*key])
+}
+
+fn prepare(
+    app: &App,
+    req: &Value,
+    live: &HashSet<String>,
+    paused_plan: Option<&DeletePlan>,
+) -> Result<Result<DeletePlan, Value>, String> {
+    let root = &app.data_root;
+    let mut state = read_board(root)?;
+    let input = text(&req["taskId"]);
+    let task = board::resolve(&state, input);
+    if task.is_null() {
+        if array(&state["deletedTaskIds"]).iter().any(|id| id == input) {
+            return Ok(Err(json!({"ok":true,"deleted":true})));
+        }
+        return Ok(Err(reject(404, "task_not_found")));
+    }
+    let expected = req["body"]
+        .get("expectedRevision")
+        .filter(|v| !v.is_null())
+        .unwrap_or(&req["body"]["revision"]);
+    let check = board::apply(
+        &mut state,
+        &json!({"action":"lifecycleValidate","task":task,"expectedRevision":expected}),
+    )?;
+    if check["result"]["ok"] != true {
+        return Ok(Err(reject(409, "revision_conflict")));
+    }
+    let ids = lineage(&mut state, text(&task["id"]))?;
+    let (rows, dirs) = records(app)?;
+    let all = objects(&state["tasks"]).cloned().collect::<Vec<_>>();
+    let members = all
+        .iter()
+        .filter(|task| ids.contains(&task["id"]))
+        .collect::<Vec<_>>();
+    let others = all
+        .iter()
+        .filter(|task| !ids.contains(&task["id"]))
+        .cloned()
+        .collect::<Vec<_>>();
+    let sessions = rows
+        .iter()
+        .filter(|record| ids.contains(&record["taskBoundTaskId"]))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut trees = Vec::new();
+    let mut paths = HashSet::new();
+    for member in &members {
+        if busy_queue(root, member, live, "当前任务仍在执行")?.is_some()
+            || rows
+                .iter()
+                .any(|record| linked(member, record) && live.contains(text(&record["id"])))
+        {
+            return Ok(Err(reject(409, "task_busy")));
+        }
+    }
+    let mut db = store(root)?;
+    for member in &members {
+        if mutation_fenced(&mut db, member)? {
+            return Ok(Err(reject(409, "task_busy")));
+        }
+    }
+    let links = store_call(&mut db, json!({"op":"list","kind":"task"}))?;
+    for record in &sessions {
+        let sid = text(&record["id"]);
+        lifecycle::check_id(sid)?;
+        let shared = !sid.is_empty()
+            && (others.iter().any(|task| linked(task, record))
+                || links.as_array().into_iter().flatten().any(|task| {
+                    !ids.contains(&task["id"])
+                        && (linked(task, record)
+                            || array(&task["historySessionIds"]).contains(&record["id"]))
+                })
+                || rows.iter().any(|row| {
+                    row["workspaceOwnerSessionId"] == record["id"]
+                        && !ids.contains(&row["taskBoundTaskId"])
+                }));
+        if shared || history_cites(root, record, &all, &ids)? {
+            return Ok(Err(reject(409, "TASK_HISTORY_REFERENCED")));
+        }
+        if live.contains(sid)
+            || matches!(
+                text(&record["runState"]),
+                "queued" | "running" | "waiting" | "background"
+            )
+        {
+            return Ok(Err(reject(409, "task_busy")));
+        }
+    }
+    for (row, dir) in sessions
+        .iter()
+        .filter(|r| !truth(&r["workspaceOwnerSessionId"]))
+        .map(|r| (r, r["dirId"].clone()))
+        .chain(members.iter().map(|task| (*task, board::dir(&state, task))))
+    {
+        let path = text(&row["worktreePath"]);
+        if path.is_empty() || !paths.insert(path) {
+            continue;
+        }
+        if others.iter().any(|task| task["worktreePath"] == path)
+            || rows.iter().any(|record| {
+                record["worktreePath"] == path && !ids.contains(&record["taskBoundTaskId"])
+            })
+        {
+            return Ok(Err(reject(409, "shell_workspace_referenced")));
+        }
+        match Tree::from(row, &dirs, &dir) {
+            Ok(Some(tree)) => {
+                if let Err(code) = tree.inspect(req["body"]["force"] == true) {
+                    return Ok(Err(reject(409, code)));
+                }
+                trees.push(tree);
+            }
+            Ok(None) => {}
+            Err(_) => return Ok(Err(reject(409, "task_workspace_unverifiable"))),
+        }
+    }
+    if let Some(previous) = paused_plan {
+        if ids != previous.ids
+            || trees != previous.trees
+            || sessions.len() != previous.sessions.len()
+            || !sessions.iter().all(|record| {
+                previous
+                    .sessions
+                    .iter()
+                    .any(|paused| same_session(record, paused))
+            })
+        {
+            return Ok(Err(reject(409, "task_delete_plan_changed")));
+        }
+        board::apply(
+            &mut state,
+            &json!({"action":"lifecycle","operation":"barrier","ids":ids}),
+        )?;
+        persist(root, &mut state)?;
+    }
+    Ok(Ok(DeletePlan {
+        ids,
+        sessions,
+        trees,
+    }))
+}
+
+fn purge_registry(db: &mut TaskStore, ids: &[Value]) -> Result<(), String> {
+    let frame = store_call(db, json!({"op":"begin"}))?;
+    let changed = (|| -> Result<(), String> {
+        let old = store_call(db, json!({"op":"list","kind":"task"}))?;
+        let mut unused = HashSet::new();
+        for task in old
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| ids.contains(&t["id"]))
+        {
+            unused.extend(
+                array(&task["snapshotIds"])
+                    .into_iter()
+                    .filter_map(|id| id.as_str().map(str::to_owned)),
+            );
+        }
+        store_call(
+            db,
+            json!({"op":"purgeTaskRefs","kinds":["task","link","claim","receipt","answer","fork",
+            "task-separation","context-ledger","context-source"],"ids":ids}),
+        )?;
+        let remaining = store_call(db, json!({"op":"list","kind":"task"}))?;
+        let remaining = remaining.as_array().map_or(&[][..], Vec::as_slice);
+        for task in remaining {
+            for id in array(&task["snapshotIds"]) {
+                unused.remove(text(&id));
+            }
+        }
+        for id in unused {
+            store_call(db, json!({"op":"remove","kind":"snapshot","id":id}))?;
+        }
+        for mut shell in array(&store_call(db, json!({"op":"list","kind":"shell"}))?) {
+            let owned = ids.contains(&shell["defaultTaskId"]);
+            if owned
+                && shell["standalone"] == true
+                && !remaining
+                    .iter()
+                    .any(|task| task["ownerShellId"] == shell["id"])
+            {
+                store_call(db, json!({"op":"remove","kind":"shell","id":shell["id"]}))?;
+            } else if owned || ids.contains(&shell["currentTaskId"]) {
+                for key in ["defaultTaskId", "currentTaskId"] {
+                    if ids.contains(&shell[key]) {
+                        shell[key] = Value::Null;
+                    }
+                }
+                shell["cursorVersion"] = json!(num(&shell["cursorVersion"]) + 1.);
+                store_call(
+                    db,
+                    json!({"op":"set","kind":"shell","id":shell["id"],"body":shell.to_string()}),
+                )?;
+            }
+        }
+        Ok(())
+    })();
+    if changed.is_ok() {
+        store_call(db, json!({"op":"commit","frame":frame}))?;
+    } else {
+        store_call(db, json!({"op":"rollback","frame":frame}))?;
+    }
+    changed
+}
+
+pub(in crate::app::task_routes) async fn delete(
+    app: &Arc<App>,
+    request: Value,
+) -> Result<Value, String> {
+    let app = app.clone();
+    tokio::spawn(async move { delete_paused(&app, request).await })
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+async fn delete_paused(app: &Arc<App>, request: Value) -> Result<Value, String> {
+    let live = super::busy_sessions(app).await?;
+    let force = request["body"]["force"] == true;
+    let state = app.clone();
+    let initial = request.clone();
+    let plan = tokio::task::spawn_blocking(move || prepare(&state, &initial, &live, None))
+        .await
+        .map_err(|err| err.to_string())??;
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(response) => return Ok(response),
+    };
+    let _terminal_mutation = if plan
+        .sessions
+        .iter()
+        .any(|record| record["kind"] == "terminal")
+    {
+        Some(app.session_routes_write.lock().await)
+    } else {
+        None
+    };
+    let mut paused = std::collections::HashMap::new();
+    for record in &plan.sessions {
+        let id = text(&record["id"]);
+        if record["kind"] == "terminal"
+            && matches!(
+                app.terminals.status(id),
+                Some(TerminalStatus::Running { .. })
+            )
+        {
+            return Ok(reject(409, "task_busy"));
+        }
+        let (pause, _) =
+            match lifecycle::pause_and_wait(app, id, lifecycle::PausePolicy::Idle).await {
+                Ok(result) => result,
+                Err(error) if error == "session is still active" => {
+                    return Ok(reject(409, "task_busy"))
+                }
+                Err(error) if error == "session not found" => {
+                    return Ok(reject(409, "task_delete_plan_changed"))
+                }
+                Err(error) => return Err(error),
+            };
+        paused.insert(id.to_owned(), pause);
+    }
+    let live = super::busy_sessions(app).await?;
+    let state = app.clone();
+    let plan =
+        match tokio::task::spawn_blocking(move || prepare(&state, &request, &live, Some(&plan)))
+            .await
+            .map_err(|error| error.to_string())??
+        {
+            Ok(plan) => plan,
+            Err(response) => return Ok(response),
+        };
+    for (removed, tree) in plan.trees.into_iter().enumerate() {
+        if let Err(error) = tree.remove(force).await {
+            eprintln!("[multicc/task-delete] {error}");
+            let reason = if error.contains("dirty") {
+                "task_workspace_dirty"
+            } else if error.contains("unmerged") {
+                "task_workspace_unmerged"
+            } else {
+                "task_workspace_unverifiable"
+            };
+            if removed == 0 && matches!(reason, "task_workspace_dirty" | "task_workspace_unmerged")
+            {
+                let root = app.data_root.clone();
+                let ids = plan.ids;
+                tokio::task::spawn_blocking(move || {
+                    let mut board = read_board(&root)?;
+                    board::apply(
+                        &mut board,
+                        &json!({"action":"lifecycle","operation":"rollback","ids":ids}),
+                    )?;
+                    persist(&root, &mut board)
+                })
+                .await
+                .map_err(|err| err.to_string())??;
+            }
+            return Ok(reject(409, reason));
+        }
+    }
+    for record in &plan.sessions {
+        let sid = text(&record["id"]);
+        let pause = paused.get(sid).ok_or("task_delete_plan_changed")?;
+        let expected = record.clone();
+        let ids = plan.ids.clone();
+        let root = app.data_root.clone();
+        session_routes::destroy_task_session(
+            app,
+            sid,
+            pause,
+            move |latest, tables| {
+                let current = read_board(&root)?;
+                let remaining = objects(&current["tasks"])
+                    .filter(|task| !ids.contains(&task["id"]))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let path = &latest["worktreePath"];
+                if !same_session(latest, &expected)
+                    || remaining.iter().any(|task| {
+                        linked(task, latest) || (truth(path) && task["worktreePath"] == *path)
+                    })
+                    || tables.sessions.values().map(js::to_serde).any(|row| {
+                        row["id"] != latest["id"]
+                            && !ids.contains(&row["taskBoundTaskId"])
+                            && (row["workspaceOwnerSessionId"] == latest["id"]
+                                || (truth(path) && row["worktreePath"] == *path))
+                    })
+                    || history_cites(&root, latest, &remaining, &ids)?
+                {
+                    return Err("TASK_HISTORY_REFERENCED".into());
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    }
+    let root = app.data_root.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut db = store(&root)?;
+        purge_registry(&mut db, &plan.ids)?;
+        let mut board = read_board(&root)?;
+        board::apply(
+            &mut board,
+            &json!({"action":"lifecycle","operation":"delete","ids":plan.ids,"now":now()}),
+        )?;
+        persist(&root, &mut board)?;
+        Ok(json!({"ok":true,"deleted":true,"taskIds":plan.ids}))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+pub(in crate::app::task_routes) fn preview(
+    app: &App,
+    dir: &str,
+    live: &HashSet<String>,
+) -> Result<Value, String> {
+    let root = &app.data_root;
+    let mut state = read_board(root)?;
+    let (records, dirs) = records(app)?;
+    if !dirs.iter().any(|d| d["id"] == dir) {
+        return Ok(super::reply(
+            404,
+            json!({"ok":false,"code":"directory_not_found"}),
+        ));
+    }
+    let mut store = store(root)?;
+    let shell = store_call(&mut store, json!({"op":"list","kind":"task"}))?;
+    let count = shell
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["dirId"] == dir)
+        .count();
+    let pins = crate::app::air_routes::native::pins(root, &state, &shell);
+    let mut facts = Map::new();
+    for task in shell
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["dirId"] == dir && s["ready"] == true)
+    {
+        let id = text(&task["id"]);
+        let item = state["tasks"][id].clone();
+        if item.is_null() {
+            continue;
+        }
+        let Some(record) = records
+            .iter()
+            .find(|r| r["id"] == task["sessionId"] && !r["id"].is_null())
+        else {
+            continue;
+        };
+        let mut projected = item.clone();
+        if let Some(refs) = projected["refs"].as_array_mut() {
+            for r in refs {
+                r["timestamp"] = json!(stamp(&r["ts"]));
+            }
+        }
+        let mut activity_record = record.clone();
+        activity_record["lastWorkTimestamp"] = json!(stamp(&record["lastWorkAt"]));
+        let activity =
+            multicc_core::task_domain::retention::interaction(&projected, &activity_record);
+        let line = lineage(&mut state, id)?;
+        let others = objects(&state["tasks"])
+            .filter(|t| !line.contains(&t["id"]))
+            .cloned()
+            .collect::<Vec<_>>();
+        if others.iter().any(|t| linked(t, record)) || history_cites(root, record, &others, &line)?
+        {
+            continue;
+        }
+        if Tree::from(record, &dirs, &record["dirId"])
+            .and_then(|tree| tree.map_or(Ok(()), |tree| tree.inspect(false).map_err(str::to_owned)))
+            .is_err()
+        {
+            continue;
+        }
+        let run = if truth(&record["runState"]) {
+            record["runState"].clone()
+        } else if truth(&record["taskState"]["runState"]) {
+            record["taskState"]["runState"].clone()
+        } else {
+            json!("idle")
+        };
+        facts.insert(
+            id.into(),
+            json!({"dirId":board::dir(&state,&item),"lineage":line,"record":record,
+            "runState":run,"busy":live.contains(text(&record["id"])),"lastInteraction":activity}),
+        );
+    }
+    let order = multicc_core::task_domain::host::Order::for_board(&state);
+    let hosts = multicc_core::task_domain::host::Facts {
+        order,
+        ..Default::default()
+    };
+    let entries = multicc_core::task_domain::retention::apply(
+        &state,
+        &json!({"dirId":dir,
+        "shellTasks":shell,"facts":facts,"pinnedIds":pins}),
+        hosts.host(),
+    );
+    let answer = entries.as_array().into_iter().flatten().map(|v| json!({
+        "id":v["id"],"title":state["tasks"][text(&v["id"])]["title"],"lastInteractionAt":v["at"],
+    })).collect::<Vec<_>>();
+    Ok(super::reply(
+        200,
+        json!({"ok":true,"limit":MAX_TASKS_PER_DIRECTORY,"count":count,"maxBatch":100,"tasks":answer}),
+    ))
+}
+
+fn stamp(value: &Value) -> f64 {
+    value
+        .as_f64()
+        .or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(text(value))
+                .ok()
+                .map(|at| at.timestamp_millis() as f64)
+        })
+        .unwrap_or_default()
+}
+
+pub(in crate::app::task_routes) async fn retention(
+    app: &Arc<App>,
+    dir: String,
+    selection: Option<Value>,
+) -> Result<Value, String> {
+    let preview = |app: &Arc<App>, dir: String| {
+        let app = Arc::clone(app);
+        async move {
+            let live = super::busy_sessions(&app).await?;
+            tokio::task::spawn_blocking(move || self::preview(&app, &dir, &live))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+    };
+    let initial = preview(app, dir.clone()).await?;
+    let options = &initial["reply"]["body"];
+    if options["ok"] != true {
+        return Ok(initial);
+    }
+    let Some(ids) = selection else {
+        return Ok(initial);
+    };
+    let mut distinct = HashSet::new();
+    let Some(ids) = ids.as_array().filter(|ids| {
+        (1..=100).contains(&ids.len())
+            && ids.iter().all(|id| {
+                id.as_str()
+                    .is_some_and(|id| !id.is_empty() && distinct.insert(id.to_owned()))
+            })
+    }) else {
+        return Ok(super::reply(
+            400,
+            json!({"ok":false,"code":"invalid_selection"}),
+        ));
+    };
+    let mut deleted = Vec::new();
+    let mut skipped = Vec::new();
+    for id in ids {
+        let current = preview(app, dir.clone()).await?;
+        let eligible = current["reply"]["body"]["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|task| task["id"] == *id);
+        if !eligible {
+            skipped.push(json!({"id":id,"reason":"no_longer_eligible"}));
+            continue;
+        }
+        match delete(app, json!({"taskId":id,"body":{}})).await {
+            Ok(result) if result["deleted"] == true => deleted.push(id),
+            Ok(result) => skipped.push(json!({"id":id,"reason":result["reply"]["body"]["error"]})),
+            Err(error) => {
+                eprintln!("[multicc/retention] {error}");
+                skipped.push(json!({"id":id,"reason":"delete_failed"}));
+            }
+        }
+    }
+    let after = preview(app, dir).await?;
+    let count = &after["reply"]["body"]["count"];
+    Ok(multicc_core::task_routes::retention_delete(
+        &json!(deleted),
+        &json!(skipped),
+        count,
+        &json!(MAX_TASKS_PER_DIRECTORY),
+    ))
+}
