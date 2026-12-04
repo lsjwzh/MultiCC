@@ -6,7 +6,8 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 fn err(e: impl std::fmt::Display) -> String {
@@ -158,8 +159,20 @@ fn conflict_backup(file: &Path, disk: f64) -> Result<PathBuf, String> {
     prune_backups(file, ".conflict-r", 10);
     Ok(dest)
 }
-// 同目录 .lock 互斥：返回值持有锁，作用域结束即释放。
-fn locked(file: &Path) -> Result<fs::File, String> {
+struct BoardLock(fs::File);
+
+impl Drop for BoardLock {
+    fn drop(&mut self) {
+        // Explicit unlock prevents a forked child that inherited the open file
+        // description from keeping the advisory flock pinned after we return.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+const LOCK_WAIT_BUDGET: Duration = Duration::from_secs(5);
+
+// 同目录 .lock 互斥：纯读使用共享锁，写/恢复使用排他锁；遇瞬时竞争时短退避重试。
+fn acquire_lock(file: &Path, exclusive: bool) -> Result<BoardLock, String> {
     if file.as_os_str().is_empty() {
         return Err("TASK_BOARD_STORAGE: missing path".into());
     }
@@ -174,9 +187,32 @@ fn locked(file: &Path) -> Result<fs::File, String> {
         opts.mode(0o600);
     }
     let lock = opts.open(sibling(file, ".lock")).map_err(err)?;
-    lock.try_lock_exclusive()
-        .map_err(|_| "TASK_BOARD_STORAGE: busy".to_string())?;
-    Ok(lock)
+    let deadline = Instant::now() + LOCK_WAIT_BUDGET;
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        let attempt = if exclusive {
+            FileExt::try_lock_exclusive(&lock)
+        } else {
+            FileExt::try_lock_shared(&lock)
+        };
+        if attempt.is_ok() {
+            return Ok(BoardLock(lock));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("TASK_BOARD_STORAGE: busy".to_string());
+        }
+        thread::sleep(backoff.min(deadline - now));
+        backoff = (backoff * 2).min(Duration::from_millis(10));
+    }
+}
+
+fn locked(file: &Path) -> Result<BoardLock, String> {
+    acquire_lock(file, true)
+}
+
+fn locked_shared(file: &Path) -> Result<BoardLock, String> {
+    acquire_lock(file, false)
 }
 
 fn snapshot(primary: &ReadState, secondary: &ReadState) -> (Value, bool) {
@@ -196,7 +232,7 @@ fn snapshot(primary: &ReadState, secondary: &ReadState) -> (Value, bool) {
 
 /// Read the newest coherent task-board copy without repairing or migrating it.
 pub fn read_board_snapshot(file: &Path) -> Result<Value, String> {
-    let _lock = locked(file)?;
+    let _lock = locked_shared(file)?;
     let primary = read(file);
     let secondary = read(&sibling(file, ".planning-v2.json"));
     if let ReadState::Parsed(value) = &primary {
@@ -324,7 +360,7 @@ pub struct SnapshotStamp([Option<FileStamp>; 2]);
 /// Both files participate in recovery. Observe their stamps under the same
 /// lock as a board read, so a replacement cannot expose half a revision.
 pub fn snapshot_stamp(file: &Path) -> Result<Option<SnapshotStamp>, String> {
-    let _lock = locked(file)?;
+    let _lock = locked_shared(file)?;
     let mut stamps = [None; 2];
     let recovery = sibling(file, ".planning-v2.json");
     for (index, copy) in [file, recovery.as_path()].into_iter().enumerate() {
@@ -449,4 +485,45 @@ pub fn save_board_stamped(
         out["conflict"] = json!({"diskRevision":disk,"backup":backup});
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_board(label: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-board-lock-{label}-{}-{}",
+            std::process::id(),
+            unix_millis()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("task_board.json");
+        let mut initial = json!({"schemaVersion": 2, "revision": 1, "tasks": {}});
+        save_board(&file, &mut initial, None, false).unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn concurrent_readers_share_lock_and_wait_for_brief_writer() {
+        let (dir, file) = temp_board("concurrent");
+        // Multiple shared locks can be held simultaneously without contending.
+        let r1 = locked_shared(&file).expect("first shared lock");
+        let r2 = locked_shared(&file).expect("second shared lock");
+        assert!(read_board_snapshot(&file).is_ok());
+        assert!(snapshot_stamp(&file).is_ok());
+        drop(r1);
+        drop(r2);
+
+        // An exclusive lock held briefly blocks a concurrent reader until released,
+        // rather than failing immediately with TASK_BOARD_STORAGE: busy.
+        let writer = locked(&file).expect("exclusive lock");
+        let reader_file = file.clone();
+        let handle = thread::spawn(move || read_board_snapshot(&reader_file));
+        thread::sleep(Duration::from_millis(40));
+        drop(writer);
+        let board = handle.join().unwrap().expect("reader should succeed after writer drops");
+        assert_eq!(board["revision"], json!(1));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
