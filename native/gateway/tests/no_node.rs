@@ -77,6 +77,10 @@ impl Gateway {
     fn start_with(tag: &str, stdin_lifeline: bool) -> Self {
         let dir = unique(tag);
         fs::create_dir_all(&dir).unwrap();
+        Self::spawn_in(dir, stdin_lifeline)
+    }
+
+    fn spawn_in(dir: PathBuf, stdin_lifeline: bool) -> Self {
         let home = dir.join("home");
         let empty_path = dir.join("empty-path");
         fs::create_dir_all(&home).unwrap();
@@ -167,6 +171,20 @@ impl Gateway {
     fn get(&self, path: &str) -> Response {
         self.request(&format!(
             "GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+        ))
+    }
+
+    fn get_auth(&self, path: &str, token: &str) -> Response {
+        self.request(&format!(
+            "GET {path} HTTP/1.1\r\nHost: test\r\nX-Access-Token: {token}\r\nConnection: close\r\n\r\n"
+        ))
+    }
+
+    fn post_json_auth(&self, path: &str, token: &str, body: &serde_json::Value) -> Response {
+        let payload = body.to_string();
+        self.request(&format!(
+            "POST {path} HTTP/1.1\r\nHost: test\r\nX-Access-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
         ))
     }
 
@@ -451,4 +469,164 @@ fn the_compatibility_runtime_must_be_explicit() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn air_create_reclaims_deleted_ghosts_and_evicts_safe_completed_tasks_at_capacity() {
+    use multicc_core::{task_domain::MAX_TASKS_PER_DIRECTORY, task_store::TaskStore};
+    use serde_json::{json, Map};
+
+    let token = "local-secret-123";
+    let dir = unique("retention-evict");
+    fs::create_dir_all(&dir).unwrap();
+    let project = dir.join("repo");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(dir.join(".env"), format!("ACCESS_TOKEN={token}\n")).unwrap();
+
+    fs::write(
+        dir.join("directories.json"),
+        json!([{"id": "d1", "name": "repo", "path": project}]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sessions.json"),
+        json!([{
+            "id": "s_done",
+            "dirId": "d1",
+            "kind": "chat",
+            "cli": "claude",
+            "taskBoundTaskId": "t_done",
+            "runState": "idle",
+            "createdAt": "2026-08-01T00:00:00.000Z",
+            "lastWorkAt": "2026-08-01T00:00:00.000Z",
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut board_tasks = Map::new();
+    let mut store =
+        TaskStore::open(dir.join("task-shells.sqlite").to_str().unwrap()).expect("open task store");
+    let frame = store.run(r#"{"op":"begin"}"#).unwrap();
+    for i in 0..(MAX_TASKS_PER_DIRECTORY - 2) {
+        let id = format!("t_act_{i}");
+        board_tasks.insert(
+            id.clone(),
+            json!({"id": id, "dirId": "d1", "title": id, "status": "active", "createdAt": 1000, "updatedAt": 1000, "revision": 1}),
+        );
+        store
+            .run(
+                &json!({
+                    "op": "set", "kind": "task", "id": id,
+                    "body": json!({"id": id, "dirId": "d1", "sessionId": format!("s_act_{i}"), "ready": true}).to_string(),
+                })
+                .to_string(),
+            )
+            .unwrap();
+    }
+    board_tasks.insert(
+        "t_done".into(),
+        json!({
+            "id": "t_done",
+            "dirId": "d1",
+            "title": "Old completed task",
+            "status": "done",
+            "sessionId": "s_done",
+            "chatSessionId": "s_done",
+            "createdAt": 1000,
+            "updatedAt": 2000,
+            "revision": 1,
+            "refs": [{"sessionId": "s_done", "userMsgId": "m1", "ts": 2000}],
+        }),
+    );
+    store
+        .run(
+            &json!({
+                "op": "set", "kind": "task", "id": "t_done",
+                "body": json!({"id": "t_done", "dirId": "d1", "sessionId": "s_done", "ready": true}).to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+    store
+        .run(
+            &json!({
+                "op": "set", "kind": "task", "id": "t_ghost",
+                "body": json!({"id": "t_ghost", "dirId": "d1", "sessionId": "s_ghost_gone", "ready": true}).to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+    store
+        .run(&format!(r#"{{"op":"commit","frame":{frame}}}"#))
+        .unwrap();
+    drop(store);
+
+    fs::write(
+        dir.join("task_board.json"),
+        json!({
+            "schemaVersion": 2,
+            "tasks": board_tasks,
+            "deletedTaskIds": ["t_ghost"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let gateway = Gateway::spawn_in(dir, false);
+
+    // 1. Preview returns only the 1 safe completed task quickly (skipping 1,022 active tasks).
+    let started = Instant::now();
+    let preview = gateway.get_auth("/api/task-board/directories/d1/retention", token);
+    assert_eq!(preview.status, 200, "{}", preview.text());
+    let body: serde_json::Value = serde_json::from_str(&preview.text()).unwrap();
+    assert_eq!(body["count"], MAX_TASKS_PER_DIRECTORY);
+    assert_eq!(body["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(body["tasks"][0]["id"], "t_done");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "preview took {:?}",
+        started.elapsed()
+    );
+
+    // 2. First create reclaims the already-deleted ghost without deleting t_done.
+    let first = gateway.post_json_auth(
+        "/api/air/tasks",
+        token,
+        &json!({"dirId": "d1", "title": "New task 1", "clientMsgId": "msg-cap-1", "cli": "claude"}),
+    );
+    assert_eq!(first.status, 200, "{}", first.text());
+    let after_first: serde_json::Value = serde_json::from_str(
+        &gateway
+            .get_auth("/api/task-board/directories/d1/retention", token)
+            .text(),
+    )
+    .unwrap();
+    assert_eq!(after_first["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(after_first["tasks"][0]["id"], "t_done");
+
+    // 3. Second create at 1024/1024 auto-evicts t_done and succeeds.
+    let second = gateway.post_json_auth(
+        "/api/air/tasks",
+        token,
+        &json!({"dirId": "d1", "title": "New task 2", "clientMsgId": "msg-cap-2", "cli": "claude"}),
+    );
+    assert_eq!(second.status, 200, "{}", second.text());
+    let after_second: serde_json::Value = serde_json::from_str(
+        &gateway
+            .get_auth("/api/task-board/directories/d1/retention", token)
+            .text(),
+    )
+    .unwrap();
+    assert_eq!(after_second["tasks"].as_array().unwrap().len(), 0);
+
+    // 4. Third create at 1024/1024 with zero safe candidates fails closed with 409.
+    let third = gateway.post_json_auth(
+        "/api/air/tasks",
+        token,
+        &json!({"dirId": "d1", "title": "New task 3", "clientMsgId": "msg-cap-3", "cli": "claude"}),
+    );
+    assert_eq!(third.status, 409, "{}", third.text());
+    let third_body: serde_json::Value = serde_json::from_str(&third.text()).unwrap();
+    assert_eq!(third_body["code"], "task_shell_task_limit");
 }

@@ -1050,6 +1050,40 @@ pub(super) fn supports(op: &str) -> bool {
     )
 }
 
+async fn create_task(app: &Arc<App>, request: Value) -> Result<Value> {
+    let run = |app: &Arc<App>, body: Value| {
+        let app = app.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let mut store = shared::store(&app.data_root)?;
+                let inputs = Inputs::load(&app, &mut store)?;
+                creation::create(&app, &mut store, &inputs, &body)
+            })
+            .await
+            .map_err(|err| Failure::from(err.to_string()))?
+        }
+    };
+    let body = request["body"].clone();
+    let first = run(app, body.clone()).await;
+    match first {
+        Err(ref failure) if failure.code == "task_shell_task_limit" => {
+            let dir_id = text(&body["dirId"]);
+            if !dir_id.is_empty()
+                && crate::app::task_routes::native::ensure_task_slot(app, dir_id)
+                    .await
+                    .unwrap_or_else(|error| {
+                        eprintln!("[multicc/retention] ensure slot failed: {error}");
+                        false
+                    })
+            {
+                return run(app, body).await;
+            }
+            first
+        }
+        other => other,
+    }
+}
+
 pub(super) async fn call(app: &Arc<App>, request: Value) -> Result<Value> {
     if request["op"] == "reconcile" {
         return evidence::reconcile(app, request).await;
@@ -1059,6 +1093,9 @@ pub(super) async fn call(app: &Arc<App>, request: Value) -> Result<Value> {
     }
     if request["op"] == "employee" {
         return employee::assign(app, request).await;
+    }
+    if request["op"] == "create-task" {
+        return create_task(app, request).await;
     }
     let live = if request["op"] == "archive-inactive" {
         shared::busy_sessions(app).await?
@@ -1076,7 +1113,6 @@ pub(super) async fn call(app: &Arc<App>, request: Value) -> Result<Value> {
         match op {
             "archive-inactive" => archive_inactive(&app.data_root, &mut store, &mut inputs, &live),
             "resolve" => resolve(&mut store, &inputs, &request),
-            "create-task" => creation::create(&app, &mut store, &inputs, &request["body"]),
             "task-detail-scope" | "task-open" => {
                 if creation::bind(&app, &mut store, &inputs, text(&request["taskId"]))?.is_some() {
                     inputs = Inputs::load(&app, &mut store)?;

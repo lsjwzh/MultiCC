@@ -14,9 +14,9 @@ use multicc_core::{
 };
 use serde_json::{json, Map, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 pub(super) fn lineage(state: &mut Value, id: &str) -> Result<Vec<Value>, String> {
@@ -581,6 +581,14 @@ pub(in crate::app::task_routes) fn preview(
         .filter(|s| s["dirId"] == dir)
         .count();
     let pins = crate::app::air_routes::native::pins(root, &state, &shell);
+    let pins_set: HashSet<&str> = pins.iter().map(String::as_str).collect();
+    let records_by_id: HashMap<&str, &Value> = records
+        .iter()
+        .filter_map(|r| {
+            let sid = text(&r["id"]);
+            (!sid.is_empty()).then_some((sid, r))
+        })
+        .collect();
     let mut facts = Map::new();
     for task in shell
         .as_array()
@@ -590,15 +598,45 @@ pub(in crate::app::task_routes) fn preview(
     {
         let id = text(&task["id"]);
         let item = state["tasks"][id].clone();
-        if item.is_null() {
+        if item.is_null()
+            || board::dir(&state, &item) != dir
+            || truth(&item["deleting"])
+            || truth(&item["mergedIntoTaskId"])
+            || !(item["status"] == "done"
+                || (item["status"] == "archived" && item["archivedFromStatus"] == "done"))
+        {
             continue;
         }
-        let Some(record) = records
-            .iter()
-            .find(|r| r["id"] == task["sessionId"] && !r["id"].is_null())
-        else {
+        let sid = text(&task["sessionId"]);
+        let Some(&record) = (!sid.is_empty()).then(|| records_by_id.get(sid)).flatten() else {
             continue;
         };
+        if record["taskBoundTaskId"] != item["id"]
+            || record["dirId"] != dir
+            || truth(&record["workspaceOwnerSessionId"])
+        {
+            continue;
+        }
+        let run = if truth(&record["runState"]) {
+            record["runState"].clone()
+        } else if truth(&record["taskState"]["runState"]) {
+            record["taskState"]["runState"].clone()
+        } else {
+            json!("idle")
+        };
+        if live.contains(sid)
+            || !truth(&run)
+            || matches!(
+                text(&run),
+                "queued" | "running" | "waiting" | "background"
+            )
+        {
+            continue;
+        }
+        let line = lineage(&mut state, id)?;
+        if line.len() != 1 || line.iter().any(|entry| pins_set.contains(text(entry))) {
+            continue;
+        }
         let mut projected = item.clone();
         if let Some(refs) = projected["refs"].as_array_mut() {
             for r in refs {
@@ -609,7 +647,9 @@ pub(in crate::app::task_routes) fn preview(
         activity_record["lastWorkTimestamp"] = json!(stamp(&record["lastWorkAt"]));
         let activity =
             multicc_core::task_domain::retention::interaction(&projected, &activity_record);
-        let line = lineage(&mut state, id)?;
+        if activity <= 0.0 {
+            continue;
+        }
         let others = objects(&state["tasks"])
             .filter(|t| !line.contains(&t["id"]))
             .cloned()
@@ -624,17 +664,10 @@ pub(in crate::app::task_routes) fn preview(
         {
             continue;
         }
-        let run = if truth(&record["runState"]) {
-            record["runState"].clone()
-        } else if truth(&record["taskState"]["runState"]) {
-            record["taskState"]["runState"].clone()
-        } else {
-            json!("idle")
-        };
         facts.insert(
             id.into(),
             json!({"dirId":board::dir(&state,&item),"lineage":line,"record":record,
-            "runState":run,"busy":live.contains(text(&record["id"])),"lastInteraction":activity}),
+            "runState":run,"busy":false,"lastInteraction":activity}),
         );
     }
     let order = multicc_core::task_domain::host::Order::for_board(&state);
@@ -648,13 +681,148 @@ pub(in crate::app::task_routes) fn preview(
         "shellTasks":shell,"facts":facts,"pinnedIds":pins}),
         hosts.host(),
     );
-    let answer = entries.as_array().into_iter().flatten().map(|v| json!({
-        "id":v["id"],"title":state["tasks"][text(&v["id"])]["title"],"lastInteractionAt":v["at"],
-    })).collect::<Vec<_>>();
+    let answer = entries
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(100)
+        .map(|v| {
+            json!({
+                "id":v["id"],"title":state["tasks"][text(&v["id"])]["title"],"lastInteractionAt":v["at"],
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(super::reply(
         200,
         json!({"ok":true,"limit":MAX_TASKS_PER_DIRECTORY,"count":count,"maxBatch":100,"tasks":answer}),
     ))
+}
+
+fn at_capacity(root: &Path, dir: &str) -> Result<bool, String> {
+    let mut db = store(root)?;
+    Ok(store_call(
+        &mut db,
+        json!({"op":"rule","action":"directoryCapacity","dirId":dir}),
+    )? == true)
+}
+
+fn reclaim_deleted_ghosts(app: &App, dir: &str) -> Result<bool, String> {
+    let root = &app.data_root;
+    let mut db = store(root)?;
+    if store_call(
+        &mut db,
+        json!({"op":"rule","action":"directoryCapacity","dirId":dir}),
+    )? != true
+    {
+        return Ok(true);
+    }
+    let board = read_board(root)?;
+    let (records, _) = records(app)?;
+    let deleted: HashSet<&str> = board["deletedTaskIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let session_ids: HashSet<&str> = records
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    let bound_tasks: HashSet<&str> = records
+        .iter()
+        .filter_map(|r| r["taskBoundTaskId"].as_str())
+        .collect();
+    let shell = store_call(&mut db, json!({"op":"list","kind":"task"}))?;
+    let ghosts: Vec<Value> = shell
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|task| {
+            let id = text(&task["id"]);
+            let sid = text(&task["sessionId"]);
+            task["dirId"] == dir
+                && !id.is_empty()
+                && deleted.contains(id)
+                && board["tasks"][id].is_null()
+                && !bound_tasks.contains(id)
+                && (sid.is_empty() || !session_ids.contains(sid))
+        })
+        .map(|task| task["id"].clone())
+        .collect();
+    if !ghosts.is_empty() {
+        purge_registry(&mut db, &ghosts)?;
+    }
+    Ok(store_call(
+        &mut db,
+        json!({"op":"rule","action":"directoryCapacity","dirId":dir}),
+    )? != true)
+}
+
+/// Ensure the directory has at least one task slot available before admitting a
+/// new task: first reclaim already-deleted SQLite ghost rows that have no board
+/// card or live session, then safely auto-evict the oldest eligible completed
+/// task (`force: false`). Returns `Ok(true)` if a slot is now available.
+pub(crate) async fn ensure_task_slot(app: &Arc<App>, dir: &str) -> Result<bool, String> {
+    static EVICT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _guard = EVICT_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let state = app.clone();
+    let dir_owned = dir.to_owned();
+    if tokio::task::spawn_blocking(move || reclaim_deleted_ghosts(&state, &dir_owned))
+        .await
+        .map_err(|e| e.to_string())??
+    {
+        return Ok(true);
+    }
+    let live = super::busy_sessions(app).await?;
+    let state = app.clone();
+    let dir_owned = dir.to_owned();
+    let initial = tokio::task::spawn_blocking(move || preview(&state, &dir_owned, &live))
+        .await
+        .map_err(|e| e.to_string())??;
+    let candidates = initial["reply"]["body"]["tasks"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for candidate in candidates {
+        let root = app.data_root.clone();
+        let dir_owned = dir.to_owned();
+        if !tokio::task::spawn_blocking(move || at_capacity(&root, &dir_owned))
+            .await
+            .map_err(|e| e.to_string())??
+        {
+            return Ok(true);
+        }
+        let id = candidate["id"].clone();
+        if !id.is_string() {
+            continue;
+        }
+        match delete(app, json!({"taskId":id,"body":{}})).await {
+            Ok(result) if result["deleted"] == true => {
+                let root = app.data_root.clone();
+                let dir_owned = dir.to_owned();
+                if !tokio::task::spawn_blocking(move || at_capacity(&root, &dir_owned))
+                    .await
+                    .map_err(|e| e.to_string())??
+                {
+                    return Ok(true);
+                }
+                break;
+            }
+            Ok(_) => continue,
+            Err(error) => {
+                eprintln!("[multicc/retention] auto-evict {}: {error}", text(&id));
+                continue;
+            }
+        }
+    }
+    let root = app.data_root.clone();
+    let dir_owned = dir.to_owned();
+    Ok(!tokio::task::spawn_blocking(move || at_capacity(&root, &dir_owned))
+        .await
+        .map_err(|e| e.to_string())??)
 }
 
 fn stamp(value: &Value) -> f64 {
