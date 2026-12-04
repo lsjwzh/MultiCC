@@ -852,6 +852,7 @@
   }
 
   function renderCards() {
+    renderGlobalAutoExclusions();
     const grid = el('air-provider-cards');
     if (!grid || !data) return;
     el('air-provider-count').textContent = t('airProviderCount', {
@@ -886,6 +887,61 @@
   // ── 全局自动 Provider（智能切换 / 顺序切换预留） ─────────────────────────
   let globalAutoState = null;
   let globalAutoPresets = [];
+  let globalAutoExcluded = new Set();
+
+  function globalAutoPrimaryProviders() {
+    const list = Array.isArray(data?.providers) ? data.providers : [];
+    const seen = new Set();
+    const out = [];
+    for (const p of list) {
+      if (!p || !p.id) continue;
+      const appType = p.appType === 'codex' ? 'codex' : (!p.appType || p.appType === 'claude' ? 'claude' : '');
+      if (!appType) continue;
+      const key = `${appType}:${p.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ key, cli: appType, id: String(p.id), name: p.name || p.id });
+    }
+    return out;
+  }
+
+  function renderGlobalAutoExclusions() {
+    const wrap = el('air-global-auto-exclude-wrap');
+    const listHost = el('air-global-auto-exclude-list');
+    const summary = el('air-global-auto-exclude-summary');
+    const restoreBtn = el('air-global-auto-exclude-restore');
+    if (!wrap || !listHost || !summary) return;
+    const scope = el('air-global-auto-scope')?.value || globalAutoState?.scope || 'all_available';
+    wrap.hidden = scope !== 'all_available';
+    if (wrap.hidden) return;
+    const items = globalAutoPrimaryProviders();
+    const excludedCount = items.filter(item => globalAutoExcluded.has(item.key) || globalAutoExcluded.has(item.id)).length;
+    summary.textContent = !items.length
+      ? '暂无原始线路（添加 Claude / Codex Provider 后可在此按需排除）'
+      : excludedCount > 0
+        ? `共 ${items.length} 条原始线路 · 已排除 ${excludedCount} 条（模型与推理强度由 AI 自动决定）`
+        : `共 ${items.length} 条原始线路 · 全部参与（点击可排除不用的线路；模型与强度由 AI 决定）`;
+    if (restoreBtn) restoreBtn.hidden = excludedCount === 0;
+    listHost.replaceChildren();
+    for (const item of items) {
+      const off = globalAutoExcluded.has(item.key) || globalAutoExcluded.has(item.id);
+      const chip = make('button', null, `air-global-auto-exclude-chip${off ? ' is-excluded' : ''}`);
+      chip.type = 'button';
+      chip.dataset.key = item.key;
+      chip.setAttribute('aria-pressed', String(off));
+      chip.append(
+        make('span', off ? '✕' : '✓', 'air-global-auto-exclude-mark'),
+        make('span', `${cliName(item.cli)} · ${item.name}`, 'air-global-auto-exclude-name'),
+        make('span', off ? '已排除' : '参与', 'air-global-auto-exclude-state'),
+      );
+      chip.onclick = () => {
+        if (off) { globalAutoExcluded.delete(item.key); globalAutoExcluded.delete(item.id); }
+        else globalAutoExcluded.add(item.key);
+        renderGlobalAutoExclusions();
+      };
+      listHost.append(chip);
+    }
+  }
 
   function globalAutoCard() {
     const section = make('section', null, 'admin-panel air-global-auto');
@@ -935,7 +991,7 @@
     scopeLabel.append(make('span', '候选范围'));
     const scopeSelect = make('select');
     scopeSelect.id = 'air-global-auto-scope';
-    const scAll = make('option', '全部可用线路'); scAll.value = 'all_available';
+    const scAll = make('option', '排除模式（全部原始线路，可排除不用线路）'); scAll.value = 'all_available';
     const scPreset = make('option', '引用已保存预设'); scPreset.value = 'preset';
     scopeSelect.append(scAll, scPreset);
     scopeLabel.append(scopeSelect);
@@ -963,9 +1019,25 @@
     presetSelect.id = 'air-global-auto-preset';
     presetLabel.append(presetSelect);
 
-    scopeSelect.onchange = () => { presetLabel.hidden = scopeSelect.value !== 'preset'; };
+    scopeSelect.onchange = () => {
+      presetLabel.hidden = scopeSelect.value !== 'preset';
+      renderGlobalAutoExclusions();
+    };
 
     grid.append(evalLabel, prefLabel, reevalLabel, scopeLabel, presetLabel);
+
+    const excludeWrap = make('div', null, 'air-global-auto-exclude');
+    excludeWrap.id = 'air-global-auto-exclude-wrap';
+    const excludeHead = make('div', null, 'air-global-auto-exclude-head');
+    const excludeSummary = make('span', '正在读取原始线路…', 'air-global-auto-meta');
+    excludeSummary.id = 'air-global-auto-exclude-summary';
+    const excludeRestore = button('全部参与', () => { globalAutoExcluded.clear(); renderGlobalAutoExclusions(); });
+    excludeRestore.id = 'air-global-auto-exclude-restore';
+    excludeRestore.hidden = true;
+    excludeHead.append(excludeSummary, excludeRestore);
+    const excludeList = make('div', null, 'air-global-auto-exclude-list');
+    excludeList.id = 'air-global-auto-exclude-list';
+    excludeWrap.append(excludeHead, excludeList);
 
     const flags = make('div', null, 'air-global-auto-flags');
     const makeFlag = (id, text, checked) => {
@@ -976,7 +1048,6 @@
       return lbl;
     };
     flags.append(
-      makeFlag('air-global-auto-effort', '自动调整推理强度（effort）', true),
       makeFlag('air-global-auto-cross-cli', '允许跨 CLI 切换', true),
       makeFlag('air-global-auto-cross-trust', '允许官方账号与第三方中转站混切', false),
     );
@@ -1010,7 +1081,7 @@
     healthClearBtn.id = 'air-global-auto-health-clear';
     healthBar.append(healthText, healthClearBtn);
 
-    body.append(enableRow, grid, flags, actions, healthBar, previewRow);
+    body.append(enableRow, grid, excludeWrap, flags, actions, healthBar, previewRow);
     section.append(head, body);
     return section;
   }
@@ -1050,11 +1121,12 @@
     setVal('air-global-auto-preference', cfg.smart?.preference || 'balanced');
     setVal('air-global-auto-reeval', String(cfg.smart?.reevalIntervalMs ?? (24 * 60 * 60 * 1000)));
     setVal('air-global-auto-scope', cfg.scope || 'all_available');
-    setChecked('air-global-auto-effort', cfg.smart?.allowAutoEffort !== false);
     setChecked('air-global-auto-cross-cli', cfg.allowCrossCli !== false);
     setChecked('air-global-auto-cross-trust', cfg.allowCrossTrust === true);
+    globalAutoExcluded = new Set(Array.isArray(cfg.excludedProviders) ? cfg.excludedProviders : []);
     const wrap = el('air-global-auto-preset-wrap');
     if (wrap) wrap.hidden = (cfg.scope || 'all_available') !== 'preset';
+    renderGlobalAutoExclusions();
     const presetSel = el('air-global-auto-preset');
     if (presetSel) {
       presetSel.replaceChildren();
@@ -1118,13 +1190,14 @@
       strategy: 'smart',
       scope,
       presetId: scope === 'preset' ? (el('air-global-auto-preset')?.value || null) : null,
+      excludedProviders: scope === 'all_available' ? [...globalAutoExcluded] : [],
       allowCrossCli: el('air-global-auto-cross-cli')?.checked !== false,
       allowCrossTrust: !!el('air-global-auto-cross-trust')?.checked,
       smart: {
         evaluator: el('air-global-auto-evaluator')?.value === 'local' ? 'local' : 'aux',
         auxTimeoutMs: globalAutoState?.smart?.auxTimeoutMs || 2500,
         preference: el('air-global-auto-preference')?.value || 'balanced',
-        allowAutoEffort: el('air-global-auto-effort')?.checked !== false,
+        allowAutoEffort: true,
         preferMaxQuota: true,
         sticky: true,
         reevalIntervalMs: Math.max(0, Number(el('air-global-auto-reeval')?.value ?? (24 * 60 * 60 * 1000))),

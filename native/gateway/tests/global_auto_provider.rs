@@ -379,7 +379,7 @@ async fn route_fault_feeds_next_aux_context_and_recovers_on_quota_refresh() {
     );
     assert_eq!(analysis.kind, route_health::FaultKind::LoadConflict);
 
-    // 2. 下一次智能判定：应自动避让智谱主力选备用主力，且发往 Aux 的上下文中包含智谱 409 异常说明
+    // 2. 下一次智能判定：应自动避让智谱主力选备用主力，且发往 Aux 的上下文中包含智谱 409 异常说明以及可用模型/effort 表
     let (st1, res1) = global_auto_provider::preview_async(
         &root,
         &root,
@@ -396,8 +396,10 @@ async fn route_fault_feeds_next_aux_context_and_recovers_on_quota_refresh() {
     assert_eq!(prompts_after_fault.len(), 1);
     assert!(
         prompts_after_fault[0].contains("智谱主力")
-            && prompts_after_fault[0].contains("负载/并发冲突"),
-        "Aux prompt 必须包含线路异常上下文: {}",
+            && prompts_after_fault[0].contains("负载/并发冲突")
+            && prompts_after_fault[0].contains("可用线路与模型/强度表")
+            && prompts_after_fault[0].contains("efforts:["),
+        "Aux prompt 必须包含线路异常上下文与模型/effort表: {}",
         prompts_after_fault[0]
     );
 

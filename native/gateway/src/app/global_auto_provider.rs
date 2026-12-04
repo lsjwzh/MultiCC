@@ -155,6 +155,80 @@ pub fn preview(data_root: &Path, body: &Value) -> (u16, Value) {
     preview_with_verdict(data_root, body, None)
 }
 
+fn build_preview_candidates(
+    data_root: &Path,
+    selection: &Value,
+    providers: &[Value],
+    home_cli: &str,
+    now: f64,
+) -> Vec<SmartCandidateInput> {
+    let limit_snapshot = read_limit_entries(data_root);
+    let entries_map = limit_snapshot.get("entries").and_then(Value::as_object);
+    selection["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(idx, row)| {
+            let pid = row["providerId"].as_str().unwrap_or("").to_string();
+            let cli = row["cli"].as_str().unwrap_or(home_cli).to_string();
+            let meta = providers
+                .iter()
+                .find(|p| p["id"].as_str() == Some(pid.as_str()));
+            let app_type =
+                meta.and_then(|p| p["appType"].as_str())
+                    .unwrap_or(if cli.starts_with("codex") {
+                        "codex"
+                    } else {
+                        "claude"
+                    });
+            let limit_entry = entries_map
+                .and_then(|m| m.get(&format!("{app_type}:{pid}")))
+                .cloned();
+            if let Some(ref entry) = limit_entry {
+                route_health::sync_limit_entry(Some(data_root), &cli, &pid, entry, now);
+            }
+            let model = row["model"]
+                .as_str()
+                .or_else(|| meta.and_then(|p| p["model"].as_str()))
+                .map(str::to_string);
+            let route_health_sig =
+                route_health::evaluate_route(Some(data_root), &cli, &pid, model.as_deref(), now);
+            let model_options: Vec<String> = meta
+                .and_then(|p| p["modelOptions"].as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            SmartCandidateInput {
+                index: idx,
+                cli,
+                provider_id: pid.clone(),
+                provider_name: meta
+                    .and_then(|p| p["name"].as_str())
+                    .map(str::to_string)
+                    .unwrap_or(pid),
+                enabled: true,
+                model,
+                model_options,
+                auto_model: row["autoModel"] == true,
+                effort: row["effort"].as_str().map(str::to_string),
+                priority: row["priority"].as_i64().unwrap_or(idx as i64 + 1),
+                is_official: meta.is_some_and(|p| p["isOfficial"] == true),
+                cli_available: true,
+                limit_entry,
+                guard_blocked_reason: None,
+                in_flight_turns: 0,
+                claude_workflow: None,
+                route_health: Some(route_health_sig),
+            }
+        })
+        .collect()
+}
+
 /// `POST /api/global-auto-provider/preview`（异步入口：默认优先 Aux 辅助模型语义判定，超时或未配置自动回退本地规则）
 pub async fn preview_async(data_root: &Path, home_dir: &Path, body: &Value) -> (u16, Value) {
     let text = body
@@ -163,6 +237,13 @@ pub async fn preview_async(data_root: &Path, home_dir: &Path, body: &Value) -> (
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("帮我重构核心路由状态机并分析全部并发边界 case")
+        .to_string();
+    let home_cli = body
+        .get("cli")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("claude")
         .to_string();
     let config = match body.get("config") {
         Some(raw) if raw.is_object() => match global_auto_provider::normalize(raw) {
@@ -193,9 +274,13 @@ pub async fn preview_async(data_root: &Path, home_dir: &Path, body: &Value) -> (
         .unwrap_or(config.smart.evaluator.as_str())
         .to_string();
     let timeout_ms = config.smart.aux_timeout_ms;
-    // 在调用 Aux 构建评估上下文之前，先用最新额度/余额缓存同步健康账本并生成异常/恢复参考摘要
+    let preference = SmartPreference::parse(Some(&config.smart.preference));
+    // 在调用 Aux 之前，同步额度/异常健康账本并构建「候选线路 + 模型智能表 + effort 表」传给 AI
     let root_for_notes = data_root.to_path_buf();
-    let health_notes = tokio::task::spawn_blocking(move || {
+    let mut preview_cfg_for_aux = config.clone();
+    preview_cfg_for_aux.enabled = true;
+    let home_cli_for_aux = home_cli.clone();
+    let (health_notes, candidate_catalog) = tokio::task::spawn_blocking(move || {
         let now = auth_runtime::now_ms() as f64;
         let limit_snapshot = read_limit_entries(&root_for_notes);
         if let Some(entries_map) = limit_snapshot.get("entries").and_then(Value::as_object) {
@@ -205,13 +290,35 @@ pub async fn preview_async(data_root: &Path, home_dir: &Path, body: &Value) -> (
                 }
             }
         }
-        route_health::active_context_notes(Some(&root_for_notes), now)
+        let notes = route_health::active_context_notes(Some(&root_for_notes), now);
+        let providers = read_providers(&root_for_notes);
+        let presets = read_presets(&root_for_notes);
+        let specs = global_auto_provider::build_selection(
+            &preview_cfg_for_aux,
+            &providers,
+            &presets,
+            &home_cli_for_aux,
+        )
+        .map(|sel| {
+            let cands =
+                build_preview_candidates(&root_for_notes, &sel, &providers, &home_cli_for_aux, now);
+            smart_routing::build_aux_candidate_specs(
+                &cands,
+                now,
+                5.0 * 60_000.0,
+                preview_cfg_for_aux.smart.allow_auto_effort,
+            )
+        })
+        .unwrap_or_default();
+        (notes, specs)
     })
     .await
     .unwrap_or_default();
     let eval_input = TaskEvalInput {
         text,
         route_health_notes: health_notes,
+        candidate_catalog,
+        preference: Some(preference),
         ..Default::default()
     };
     let external = super::smart_eval::evaluate_for_smart(
@@ -292,72 +399,8 @@ fn preview_with_verdict(
         );
     };
 
-    let limit_snapshot = read_limit_entries(data_root);
-    let entries_map = limit_snapshot.get("entries").and_then(Value::as_object);
     let now = auth_runtime::now_ms() as f64;
-    let candidates: Vec<SmartCandidateInput> = selection["candidates"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .map(|(idx, row)| {
-            let pid = row["providerId"].as_str().unwrap_or("").to_string();
-            let cli = row["cli"].as_str().unwrap_or(home_cli).to_string();
-            let meta = providers
-                .iter()
-                .find(|p| p["id"].as_str() == Some(pid.as_str()));
-            let app_type =
-                meta.and_then(|p| p["appType"].as_str())
-                    .unwrap_or(if cli.starts_with("codex") {
-                        "codex"
-                    } else {
-                        "claude"
-                    });
-            let limit_entry = entries_map
-                .and_then(|m| m.get(&format!("{app_type}:{pid}")))
-                .cloned();
-            if let Some(ref entry) = limit_entry {
-                route_health::sync_limit_entry(Some(data_root), &cli, &pid, entry, now);
-            }
-            let model = row["model"]
-                .as_str()
-                .or_else(|| meta.and_then(|p| p["model"].as_str()))
-                .map(str::to_string);
-            let route_health_sig =
-                route_health::evaluate_route(Some(data_root), &cli, &pid, model.as_deref(), now);
-            let model_options: Vec<String> = meta
-                .and_then(|p| p["modelOptions"].as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            SmartCandidateInput {
-                index: idx,
-                cli,
-                provider_id: pid.clone(),
-                provider_name: meta
-                    .and_then(|p| p["name"].as_str())
-                    .map(str::to_string)
-                    .unwrap_or(pid),
-                enabled: true,
-                model,
-                model_options,
-                auto_model: row["autoModel"] == true,
-                effort: row["effort"].as_str().map(str::to_string),
-                priority: row["priority"].as_i64().unwrap_or(idx as i64 + 1),
-                is_official: meta.is_some_and(|p| p["isOfficial"] == true),
-                cli_available: true,
-                limit_entry,
-                guard_blocked_reason: None,
-                in_flight_turns: 0,
-                claude_workflow: None,
-                route_health: Some(route_health_sig),
-            }
-        })
-        .collect();
+    let candidates = build_preview_candidates(data_root, &selection, &providers, home_cli, now);
 
     let health_notes: Vec<String> = candidates
         .iter()

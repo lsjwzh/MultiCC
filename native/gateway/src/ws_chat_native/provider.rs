@@ -561,6 +561,29 @@ pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
     Ok(Some(normalized))
 }
 
+fn collect_provider_models(provider: &Provider) -> Vec<String> {
+    let mut models = Vec::new();
+    for key in MODEL_KEYS {
+        if let Some(v) = provider.env[key].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+            let owned = v.to_string();
+            if !models.contains(&owned) {
+                models.push(owned);
+            }
+        }
+    }
+    if let Some(opts) = provider.provider["modelOptions"].as_array() {
+        for item in opts {
+            if let Some(v) = item.as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                let owned = v.to_string();
+                if !models.contains(&owned) {
+                    models.push(owned);
+                }
+            }
+        }
+    }
+    models
+}
+
 async fn prepare_smart_verdict(
     app: &crate::app::App,
     record: &Value,
@@ -644,35 +667,103 @@ async fn prepare_smart_verdict(
     let timeout_ms = routing["auxTimeoutMs"]
         .as_u64()
         .unwrap_or(multicc_core::smart_routing::DEFAULT_AUX_EVAL_TIMEOUT_MS);
+    let preference = multicc_core::smart_routing::SmartPreference::parse(
+        routing["preference"].as_str(),
+    );
+    let allow_auto_effort = routing["allowAutoEffort"] != false;
     let root_for_health = root.to_path_buf();
-    let health_notes = tokio::task::spawn_blocking(move || {
+    let selection_for_aux = selection.clone();
+    let (health_notes, candidate_catalog) = tokio::task::spawn_blocking(move || {
         let now = auth_runtime::now_ms();
         let limits_file = root_for_health.join("provider-limit-cache.db");
-        if let Ok(store) = provider_limit_store::Store::open_existing(&limits_file) {
-            if let Ok(snap) = store.snapshot() {
-                let snap_json = js::to_serde(&snap);
-                if let Some(map) = snap_json.get("entries").and_then(Value::as_object) {
-                    for (k, entry) in map {
-                        if let Some((cli, pid)) = k.split_once(':') {
-                            multicc_core::route_health::sync_limit_entry(
-                                Some(&root_for_health),
-                                cli,
-                                pid,
-                                entry,
-                                now,
-                            );
-                        }
-                    }
+        let snap_json = provider_limit_store::Store::open_existing(&limits_file)
+            .ok()
+            .and_then(|store| store.snapshot().ok())
+            .map(|snap| js::to_serde(&snap))
+            .unwrap_or(Value::Null);
+        if let Some(map) = snap_json.get("entries").and_then(Value::as_object) {
+            for (k, entry) in map {
+                if let Some((cli, pid)) = k.split_once(':') {
+                    multicc_core::route_health::sync_limit_entry(
+                        Some(&root_for_health),
+                        cli,
+                        pid,
+                        entry,
+                        now,
+                    );
                 }
             }
         }
-        multicc_core::route_health::active_context_notes(Some(&root_for_health), now)
+        let notes = multicc_core::route_health::active_context_notes(Some(&root_for_health), now);
+        let mut smart_cands = Vec::new();
+        if let Ok(list) = catalog(&root_for_health) {
+            if let Some(rows) = selection_for_aux["candidates"].as_array() {
+                for (idx, row) in rows.iter().enumerate() {
+                    if row["enabled"] == false {
+                        continue;
+                    }
+                    let Some(id) = row["providerId"].as_str() else {
+                        continue;
+                    };
+                    let Ok(provider) = lookup(&list, id).and_then(|config| {
+                        Provider::configured(
+                            config.clone(),
+                            id.to_owned(),
+                            row["model"].as_str().map(ToOwned::to_owned),
+                            &root_for_health,
+                        )
+                    }) else {
+                        continue;
+                    };
+                    let key = format!("claude:{id}");
+                    let entry = snap_json
+                        .get("entries")
+                        .and_then(|m| m.get(&key))
+                        .cloned();
+                    let route_health_sig = multicc_core::route_health::evaluate_route(
+                        Some(&root_for_health),
+                        "claude",
+                        id,
+                        provider.model.as_deref(),
+                        now,
+                    );
+                    smart_cands.push(multicc_core::smart_routing::SmartCandidateInput {
+                        index: idx,
+                        cli: "claude".to_string(),
+                        provider_id: id.to_string(),
+                        provider_name: provider.name.clone(),
+                        enabled: true,
+                        model: provider.model.clone(),
+                        model_options: collect_provider_models(&provider),
+                        auto_model: row["autoModel"] == true,
+                        effort: row["effort"].as_str().map(ToOwned::to_owned),
+                        priority: row["priority"].as_i64().unwrap_or(idx as i64 + 1),
+                        is_official: provider.provider["isOfficial"] == true,
+                        cli_available: true,
+                        limit_entry: entry,
+                        guard_blocked_reason: None,
+                        in_flight_turns: 0,
+                        claude_workflow: row["claudeWorkflow"].as_bool(),
+                        route_health: Some(route_health_sig),
+                    });
+                }
+            }
+        }
+        let specs = multicc_core::smart_routing::build_aux_candidate_specs(
+            &smart_cands,
+            now,
+            5.0 * 60_000.0,
+            allow_auto_effort,
+        );
+        (notes, specs)
     })
     .await
     .unwrap_or_default();
     let eval_input = multicc_core::smart_routing::TaskEvalInput {
         text: prompt_text.to_string(),
         route_health_notes: health_notes,
+        candidate_catalog,
+        preference: Some(preference),
         ..Default::default()
     };
     crate::app::smart_eval::evaluate_for_smart(
@@ -858,14 +949,7 @@ fn choose(
                 );
                 let models: Vec<String> = providers
                     .get(idx)
-                    .map(|p| {
-                        MODEL_KEYS
-                            .iter()
-                            .filter_map(|k| p.env[*k].as_str())
-                            .filter(|v| !v.is_empty())
-                            .map(ToOwned::to_owned)
-                            .collect()
-                    })
+                    .map(collect_provider_models)
                     .unwrap_or_default();
                 multicc_core::smart_routing::SmartCandidateInput {
                     index: idx,

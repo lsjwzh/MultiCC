@@ -1286,6 +1286,18 @@ button.admin-stat:hover { transform: translateY(-1px); }
 .air-global-auto-meta { color: #5f7489; font-size: 11px; }
 .air-global-auto-preview { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding-top: 8px; border-top: 1px dashed #dde7f1; }
 .air-global-auto-preview-out { grid-column: 1 / -1; margin: 0; color: #2b5a88; font-size: 12px; min-height: 16px; }
+.air-global-auto-exclude { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid #dde8f3; border-radius: 10px; background: #f8fbff; }
+.air-global-auto-exclude[hidden] { display: none; }
+.air-global-auto-exclude-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.air-global-auto-exclude-list { display: flex; flex-wrap: wrap; gap: 7px; }
+.air-global-auto-exclude-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid #cde0f3; border-radius: 999px; background: #fff; color: #2a4663; font-size: 11px; cursor: pointer; }
+.air-global-auto-exclude-chip:hover { border-color: #8bbce9; background: #eef6ff; }
+.air-global-auto-exclude-chip.is-excluded { border-color: #e4e9ef; background: #f3f5f8; color: #8494a5; }
+.air-global-auto-exclude-chip.is-excluded .air-global-auto-exclude-name { text-decoration: line-through; }
+.air-global-auto-exclude-mark { font-weight: 700; color: #1678e8; }
+.air-global-auto-exclude-chip.is-excluded .air-global-auto-exclude-mark { color: #b2523d; }
+.air-global-auto-exclude-state { padding: 1px 6px; border-radius: 999px; background: #e5f3ea; color: #1f7a4c; font-size: 10px; }
+.air-global-auto-exclude-chip.is-excluded .air-global-auto-exclude-state { background: #f2e6e3; color: #a34d39; }
 .air-provider-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .air-provider-tabs { min-width: 0; display: flex; gap: 6px; overflow: auto; padding: 1px; }
 .air-provider-tab { flex: 0 0 auto; min-height: 32px; padding: 5px 10px; color: #617991; border-color: #d8e4ef; background: rgba(255, 255, 255, .72); font-size: 9px; }

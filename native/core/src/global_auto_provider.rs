@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 const MAX_LIST_ITEMS: usize = 64;
+const MAX_SMART_CANDIDATES: usize = 32;
+/// 仅借用别家 provider 协议的 CLI（无独立托管池），智能切换中只保留主 CLI 配原始 provider。
+const BORROWED_ONLY_CLIS: [&str; 2] = ["zcode", "kimi"];
 pub const DEFAULT_REEVAL_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_REEVAL_INTERVAL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const DEFAULT_AUX_TIMEOUT_MS: u64 = 2_500;
@@ -412,6 +415,9 @@ pub fn build_selection(
                 continue;
             };
             let cli = provider_cli(p);
+            if config.strategy == "smart" && BORROWED_ONLY_CLIS.contains(&cli.as_str()) {
+                continue;
+            }
             if !config.allow_cross_cli && cli != home_cli {
                 continue;
             }
@@ -419,36 +425,50 @@ pub fn build_selection(
                 continue;
             }
             let composite = format!("{cli}:{pid}");
-            if excluded.contains(pid) || excluded.contains(composite.as_str()) {
+            let chat_composite = if cli == "codex" {
+                format!("codex-exp:{pid}")
+            } else {
+                composite.clone()
+            };
+            if excluded.contains(pid)
+                || excluded.contains(composite.as_str())
+                || excluded.contains(chat_composite.as_str())
+            {
                 continue;
             }
             if config.scope == "selected"
                 && !selected.contains(pid)
                 && !selected.contains(composite.as_str())
+                && !selected.contains(chat_composite.as_str())
             {
                 continue;
             }
             if !seen.insert(composite) {
                 continue;
             }
-            let has_multiple_models = p["modelOptions"].as_array().is_some_and(|m| m.len() >= 2);
             let mut item = json!({
                 "providerId": pid,
                 "cli": cli,
                 "priority": (candidates.len() as i64) + 1,
                 "enabled": true,
             });
-            if config.strategy == "smart" && has_multiple_models {
+            if config.strategy == "smart" {
+                // 智能切换由 AI 根据模型与 effort 表统一决定模型与推理强度，不锁定具体模型
                 item["autoModel"] = json!(true);
                 item["model"] = Value::Null;
+                if config.smart.allow_auto_effort {
+                    item["effort"] = json!("auto");
+                }
             } else {
                 item["model"] = p["model"].clone();
             }
-            if config.strategy == "smart" && config.smart.allow_auto_effort {
-                item["effort"] = json!("auto");
-            }
             candidates.push(item);
-            if candidates.len() >= 12 {
+            let max_candidates = if config.strategy == "smart" {
+                MAX_SMART_CANDIDATES
+            } else {
+                12
+            };
+            if candidates.len() >= max_candidates {
                 break;
             }
         }
@@ -603,5 +623,34 @@ mod tests {
         let psel = build_selection(&preset_cfg, &providers, &presets, "claude").unwrap();
         assert_eq!(psel["candidates"].as_array().unwrap().len(), 2);
         assert_eq!(psel["presetId"], "p1");
+    }
+
+    #[test]
+    fn smart_mode_forces_auto_model_and_effort_excludes_lines_and_skips_borrowed_clis() {
+        let providers = vec![
+            json!({ "id": "p-claude", "appType": "claude", "isOfficial": true, "model": "claude-sonnet-4-6" }),
+            json!({ "id": "p-codex", "appType": "codex", "isOfficial": true, "model": "gpt-5.4" }),
+            json!({ "id": "p-excluded", "appType": "claude", "isOfficial": true, "model": "claude-haiku-4-5" }),
+            json!({ "id": "p-zcode", "appType": "zcode", "isOfficial": true, "model": "gpt-5.4" }),
+        ];
+        let cfg = normalize(&json!({
+            "enabled": true,
+            "strategy": "smart",
+            "scope": "all_available",
+            "excludedProviders": ["claude:p-excluded"],
+            "allowCrossCli": true,
+            "allowCrossTrust": true,
+        }))
+        .unwrap();
+        let sel = build_selection(&cfg, &providers, &[], "claude").unwrap();
+        let cands = sel["candidates"].as_array().unwrap();
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0]["providerId"], "p-claude");
+        assert_eq!(cands[0]["autoModel"], true);
+        assert!(cands[0]["model"].is_null());
+        assert_eq!(cands[0]["effort"], "auto");
+        assert_eq!(cands[1]["providerId"], "p-codex");
+        assert_eq!(cands[1]["autoModel"], true);
+        assert_eq!(cands[1]["effort"], "auto");
     }
 }

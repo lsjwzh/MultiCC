@@ -69,6 +69,97 @@ pub fn auto_provider_routing_defaults() -> Result<String> {
 #[napi]
 pub fn smart_routing_build_aux_prompt(env: Env, request: Unknown<'_>) -> Result<String> {
     let request = data(env, request)?;
+    let preference = request
+        .get("preference")
+        .and_then(Value::as_str)
+        .map(|s| multicc_core::smart_routing::SmartPreference::parse(Some(s)));
+    let allow_auto_effort = request.get("allowAutoEffort") != Some(&Value::Bool(false));
+    let now_ms = request
+        .get("now")
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or_else(|| multicc_core::auth_runtime::now_ms());
+    let candidate_catalog = if let Some(specs) = request
+        .get("candidateCatalog")
+        .and_then(|v| serde_json::from_value::<Vec<multicc_core::smart_routing::AuxCandidateSpec>>(v.clone()).ok())
+    {
+        specs
+    } else if let Some(raw_candidates) = request.get("candidates").and_then(Value::as_array) {
+        let home_cli = request
+            .get("cli")
+            .and_then(Value::as_str)
+            .unwrap_or("claude");
+        let smart_inputs: Vec<multicc_core::smart_routing::SmartCandidateInput> = raw_candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.get("enabled") != Some(&Value::Bool(false)))
+            .map(|(idx, c)| {
+                let cli = c
+                    .get("cli")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(home_cli)
+                    .to_string();
+                let pid = c
+                    .get("providerId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let pname = c
+                    .get("providerName")
+                    .or_else(|| c.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&pid)
+                    .to_string();
+                let model = c
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let model_options: Vec<String> = c
+                    .get("modelOptions")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let limit_entry = c.get("limitEntry").filter(|v| v.is_object()).cloned();
+                multicc_core::smart_routing::SmartCandidateInput {
+                    index: idx,
+                    cli,
+                    provider_id: pid,
+                    provider_name: pname,
+                    enabled: true,
+                    model,
+                    model_options,
+                    auto_model: c.get("autoModel") == Some(&Value::Bool(true)),
+                    effort: c.get("effort").and_then(Value::as_str).map(str::to_string),
+                    priority: c.get("priority").and_then(Value::as_i64).unwrap_or(idx as i64 + 1),
+                    is_official: c.get("isOfficial") == Some(&Value::Bool(true)),
+                    cli_available: true,
+                    limit_entry,
+                    guard_blocked_reason: None,
+                    in_flight_turns: 0,
+                    claude_workflow: c.get("claudeWorkflow").and_then(Value::as_bool),
+                    route_health: None,
+                }
+            })
+            .collect();
+        multicc_core::smart_routing::build_aux_candidate_specs(
+            &smart_inputs,
+            now_ms,
+            5.0 * 60_000.0,
+            allow_auto_effort,
+        )
+    } else {
+        Vec::new()
+    };
     let input = multicc_core::smart_routing::TaskEvalInput {
         text: request
             .get("text")
@@ -100,6 +191,8 @@ pub fn smart_routing_build_aux_prompt(env: Env, request: Unknown<'_>) -> Result<
                     .collect()
             })
             .unwrap_or_default(),
+        candidate_catalog,
+        preference,
     };
     let short_circuit = multicc_core::smart_routing::should_short_circuit_aux(&input);
     let (system_prompt, prompt) = if short_circuit {

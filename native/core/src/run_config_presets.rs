@@ -208,6 +208,8 @@ struct Preset {
     tiering: String,
     smart_preference: String,
     evaluator: String,
+    pool_mode: Option<String>,
+    excluded_providers: Vec<String>,
     allow_auto_effort: bool,
     prefer_max_quota: bool,
     reeval_interval_ms: Option<i64>,
@@ -276,6 +278,31 @@ impl Preset {
             Some("jev") => "jev".to_owned(),
             _ => "aux".to_owned(),
         };
+        let pool_mode = match object
+            .get("poolMode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            Some("exclude") => Some("exclude".to_owned()),
+            Some("include") => Some("include".to_owned()),
+            _ => None,
+        };
+        let mut excluded_providers = Vec::new();
+        if let Some(items) = object.get("excludedProviders").and_then(Value::as_array) {
+            let mut seen = HashSet::new();
+            for item in items.iter().take(64) {
+                if let Some(s) = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && char_len(s) <= MAX_PROVIDER_ID)
+                {
+                    let owned = s.to_owned();
+                    if seen.insert(owned.clone()) {
+                        excluded_providers.push(owned);
+                    }
+                }
+            }
+        }
         let allow_auto_effort = object
             .get("allowAutoEffort")
             .and_then(Value::as_bool)
@@ -327,6 +354,8 @@ impl Preset {
             tiering,
             smart_preference,
             evaluator,
+            pool_mode,
+            excluded_providers,
             allow_auto_effort,
             prefer_max_quota,
             reeval_interval_ms,
@@ -354,6 +383,21 @@ impl Preset {
         }
         if self.evaluator != "aux" {
             object.insert("evaluator".into(), Value::String(self.evaluator.clone()));
+        }
+        if let Some(pm) = &self.pool_mode {
+            object.insert("poolMode".into(), Value::String(pm.clone()));
+        }
+        if !self.excluded_providers.is_empty() {
+            object.insert(
+                "excludedProviders".into(),
+                Value::Array(
+                    self.excluded_providers
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
         }
         if !self.allow_auto_effort {
             object.insert("allowAutoEffort".into(), Value::Bool(false));

@@ -18,8 +18,9 @@ pub const DEFAULT_STICKY_HYSTERESIS: f64 = 7.0;
 pub const DEFAULT_CROSS_CLI_PENALTY: f64 = 14.0;
 pub const DEFAULT_SMART_EVALUATOR: &str = "aux";
 pub const DEFAULT_AUX_EVAL_TIMEOUT_MS: u64 = 2500;
-const MAX_EXPANDED_MODELS_PER_PROVIDER: usize = 8;
+const MAX_EXPANDED_MODELS_PER_PROVIDER: usize = 12;
 const MAX_AUX_PROMPT_CHARS: usize = 2400;
+const MAX_AUX_CANDIDATES_IN_PROMPT: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,6 +86,53 @@ impl SmartPreference {
             _ => Self::Balanced,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quality => "quality",
+            Self::Balanced => "balanced",
+            Self::QuotaSaver => "quota_saver",
+        }
+    }
+
+    pub fn zh_label(self) -> &'static str {
+        match self {
+            Self::Quality => "质量优先",
+            Self::Balanced => "均衡",
+            Self::QuotaSaver => "省额度",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuxModelSpec {
+    pub model: String,
+    pub base_score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuxCandidateSpec {
+    pub index: usize,
+    pub cli: String,
+    pub provider_id: String,
+    #[serde(default)]
+    pub provider_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_percent: Option<f64>,
+    #[serde(default)]
+    pub quota_pressure: f64,
+    #[serde(default)]
+    pub usable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_note: Option<String>,
+    #[serde(default)]
+    pub models: Vec<AuxModelSpec>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -115,6 +163,16 @@ pub struct ExternalVerdict {
     pub complexity_score: Option<f64>,
     #[serde(default)]
     pub confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_candidate_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_cli: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_effort: Option<String>,
 }
 
 pub fn jev_external_verdict(raw: &serde_json::Value, latency_ms: Option<f64>) -> ExternalVerdict {
@@ -154,6 +212,12 @@ pub struct TaskEvalInput {
     /// 近期 CLI/Provider 异常分析与额度刷新恢复摘要，供 Aux 判定构建上下文使用。
     #[serde(default)]
     pub route_health_notes: Vec<String>,
+    /// 当前可用候选线路、模型智能表与各模型支持的推理强度（effort）表，供 Aux AI 直接选型。
+    #[serde(default)]
+    pub candidate_catalog: Vec<AuxCandidateSpec>,
+    /// 策略偏好（quality / balanced / quota_saver），供 Aux AI 权衡质量与额度。
+    #[serde(default)]
+    pub preference: Option<SmartPreference>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -237,25 +301,172 @@ pub fn should_short_circuit_aux(input: &TaskEvalInput) -> bool {
     false
 }
 
-/// 构造给 Aux 辅助模型使用的紧凑语义评估 `(system_prompt, user_prompt)`。
+/// 根据当前候选池构建传给 Aux AI 的「线路 + 模型智能表 + 推理强度（effort）表 + 额度」清单。
+pub fn build_aux_candidate_specs(
+    candidates: &[SmartCandidateInput],
+    now_ms: f64,
+    stale_after_ms: f64,
+    allow_auto_effort: bool,
+) -> Vec<AuxCandidateSpec> {
+    let mut specs = Vec::new();
+    for c in candidates.iter().take(MAX_AUX_CANDIDATES_IN_PROMPT) {
+        if !c.enabled || !c.cli_available {
+            continue;
+        }
+        let base_health = if c.cli == "agy" && c.auto_model {
+            evaluate_quota_health(
+                c.limit_entry.as_ref(),
+                now_ms,
+                stale_after_ms,
+                None,
+                "agy_account_only",
+                c.is_official,
+                c.in_flight_turns,
+                c.guard_blocked_reason.as_deref(),
+            )
+        } else {
+            evaluate_quota_health(
+                c.limit_entry.as_ref(),
+                now_ms,
+                stale_after_ms,
+                c.model.as_deref(),
+                &c.cli,
+                c.is_official,
+                c.in_flight_turns,
+                c.guard_blocked_reason.as_deref(),
+            )
+        };
+        if !base_health.usable {
+            continue;
+        }
+        let mut model_specs = Vec::new();
+        for model_opt in candidate_models(c) {
+            if c.cli == "agy" && model_opt.is_some() {
+                let mh = evaluate_quota_health(
+                    c.limit_entry.as_ref(),
+                    now_ms,
+                    stale_after_ms,
+                    model_opt.as_deref(),
+                    &c.cli,
+                    c.is_official,
+                    c.in_flight_turns,
+                    c.guard_blocked_reason.as_deref(),
+                );
+                if !mh.usable {
+                    continue;
+                }
+            }
+            let model_str = model_opt.as_deref().unwrap_or("");
+            let resolved = intelligence_catalog::resolve_model(model_str);
+            let efforts: Vec<String> = candidate_efforts(c, model_opt.as_deref(), allow_auto_effort)
+                .into_iter()
+                .flatten()
+                .collect();
+            model_specs.push(AuxModelSpec {
+                model: model_str.to_string(),
+                base_score: (resolved.profile.base_score * 10.0).round() / 10.0,
+                relative_cost: resolved.profile.relative_cost,
+                efforts,
+            });
+        }
+        if model_specs.is_empty() {
+            continue;
+        }
+        specs.push(AuxCandidateSpec {
+            index: c.index,
+            cli: c.cli.clone(),
+            provider_id: c.provider_id.clone(),
+            provider_name: if c.provider_name.is_empty() {
+                c.provider_id.clone()
+            } else {
+                c.provider_name.clone()
+            },
+            remaining_percent: base_health.effective_remaining_pct.map(|v| v.round()),
+            quota_pressure: (base_health.pressure * 100.0).round() / 100.0,
+            usable: true,
+            health_note: c
+                .route_health
+                .as_ref()
+                .and_then(|h| h.context_note.clone()),
+            models: model_specs,
+        });
+    }
+    specs
+}
+
+/// 生成候选线路与模型/强度表的稳定指纹，供 Aux 缓存隔离不同候选池与偏好。
+pub fn aux_catalog_fingerprint(
+    specs: &[AuxCandidateSpec],
+    preference: Option<SmartPreference>,
+) -> String {
+    let mut parts = Vec::with_capacity(specs.len() + 1);
+    parts.push(format!(
+        "pref={}",
+        preference.unwrap_or_default().as_str()
+    ));
+    for s in specs {
+        let models = s
+            .models
+            .iter()
+            .map(|m| format!("{}:{}", m.model, m.efforts.join("/")))
+            .collect::<Vec<_>>()
+            .join(",");
+        let rem = s
+            .remaining_percent
+            .map(|v| format!("{}", (v / 10.0).round() as i64 * 10))
+            .unwrap_or_else(|| "u".to_string());
+        parts.push(format!("{}|{}|{}|{}|{}", s.index, s.cli, s.provider_id, rem, models));
+    }
+    parts.join(";")
+}
+
+/// 构造给 Aux 辅助模型使用的紧凑语义评估与直选 `(system_prompt, user_prompt)`。
 pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
-    let system_prompt = concat!(
-        "你是 MultiCC 的任务难度与路由评估器。请根据用户消息的真实语义、技术深度与推理需求，",
-        "评估它适合什么智能档位的 AI 模型处理，并严格只返回一个单行 JSON 对象（不要输出 Markdown 代码块或任何解释）。\n",
-        "JSON 字段定义：\n",
-        "- tier: 必选，取值 simple | standard | complex | frontier\n",
-        "  * simple (0-39): 简短问答、翻译润色、概念解释、简单命令或轻度文本处理\n",
-        "  * standard (40-64): 常规代码编写、单文件功能修改、普通报错排查、常见文案\n",
-        "  * complex (65-84): 多模块重构、疑难 Bug 定位、算法/性能优化、复杂接口或脚本设计\n",
-        "  * frontier (85-100): 大规模系统架构、并发/分布式/安全核心设计、极难根因分析、极高可靠要求\n",
-        "- domain: 必选，取值 coding | architecture | debug | writing | quick | general\n",
-        "- complexity: 必选，0 到 100 的整数\n",
-        "- confidence: 必选，0.0 到 1.0 的小数\n",
-        "- effortHint: 可选，仅当用户明显要求深度思考(high)或快速简答(low)时填写 \"high\"|\"low\"，否则 null\n",
-        "- escalatedByRetry: 布尔值，若用户在纠错、指出上次不对或要求重做，填 true，否则 false\n",
-        "- reason: 不超过 20 个字的简短中文判定理由"
-    )
-    .to_string();
+    let has_catalog = !input.candidate_catalog.is_empty();
+    let effort_ref = {
+        let defaults = &intelligence_catalog::snapshot().defaults;
+        let ordered = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+        let mut items = Vec::new();
+        for level in ordered {
+            if let (Some(delta), Some(mult)) = (
+                defaults.effort_delta.get(level),
+                defaults.effort_cost_multiplier.get(level),
+            ) {
+                items.push(format!("{level}({delta:+.1}分/{mult:.2}x)"));
+            }
+        }
+        items.join(", ")
+    };
+
+    let mut system_prompt = String::from(
+        "你是 MultiCC 的智能切换路由决策器。请根据用户消息的真实语义、技术深度、策略偏好、以及可用线路的模型智能表、推理强度（effort）表和当前额度，\
+        直接评估任务难度并决定最合适的线路、模型与推理强度，严格只返回一个单行 JSON 对象（不要输出 Markdown 代码块或任何解释）。\n\
+        JSON 字段定义：\n\
+        - tier: 必选，取值 simple | standard | complex | frontier\n\
+          * simple (0-39): 简短问答、翻译润色、概念解释、简单命令或轻度文本处理\n\
+          * standard (40-64): 常规代码编写、单文件功能修改、普通报错排查、常见文案\n\
+          * complex (65-84): 多模块重构、疑难 Bug 定位、算法/性能优化、复杂接口或脚本设计\n\
+          * frontier (85-100): 大规模系统架构、并发/分布式/安全核心设计、极难根因分析、极高可靠要求\n\
+        - domain: 必选，取值 coding | architecture | debug | writing | quick | general\n\
+        - complexity: 必选，0 到 100 的整数\n\
+        - confidence: 必选，0.0 到 1.0 的小数\n\
+        - effortHint: 可选，仅当用户明显要求深度思考(high)或快速简答(low)时填写 \"high\"|\"low\"，否则 null\n\
+        - escalatedByRetry: 布尔值，若用户在纠错、指出上次不对或要求重做，填 true，否则 false\n\
+        - reason: 不超过 20 个字的简短中文判定理由",
+    );
+    if has_catalog {
+        system_prompt.push_str(
+            "\n- selectedCandidateIndex: 必选（整数），从下方「可用线路与模型/强度表」选出的候选编号（#后的数字）\n\
+            - selectedProviderId: 必选，对应候选的 providerId\n\
+            - selectedCli: 必选，对应候选的 cli\n\
+            - selectedModel: 必选，从该候选的 models 列表中选出的精确模型名（若列表仅默认模型且为空字符串则填 null）\n\
+            - selectedEffort: 可选，必须从所选模型的 efforts 列表中选一个精确档位；若该模型无 efforts 列表则填 null\n\
+            选型原则：简单任务优先低耗轻量模型或低 effort；复杂/前沿任务选高智能模型与合适 effort；额度吃紧时优先降 effort 或切换余量更充裕的线路；优先避开有异常/冷却提示的线路。",
+        );
+    }
+    if !effort_ref.is_empty() {
+        system_prompt.push_str(&format!("\n推理强度参考（智能增益/额度消耗倍率）：{effort_ref}"));
+    }
 
     let raw = input.text.trim();
     let chars: Vec<char> = raw.chars().collect();
@@ -271,6 +482,9 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
     };
 
     let mut meta_parts: Vec<String> = Vec::new();
+    if let Some(pref) = input.preference {
+        meta_parts.push(format!("preference={}({})", pref.as_str(), pref.zh_label()));
+    }
     if input.context_tokens > 0 {
         meta_parts.push(format!("contextTokens={}", input.context_tokens));
     }
@@ -290,6 +504,52 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
     let mut sections: Vec<String> = Vec::new();
     if !meta_parts.is_empty() {
         sections.push(format!("元信息：{}", meta_parts.join(", ")));
+    }
+    if has_catalog {
+        let mut lines = Vec::with_capacity(input.candidate_catalog.len() + 1);
+        lines.push("可用线路与模型/强度表：".to_string());
+        for c in input
+            .candidate_catalog
+            .iter()
+            .take(MAX_AUX_CANDIDATES_IN_PROMPT)
+        {
+            let quota_str = match c.remaining_percent {
+                Some(rem) => format!("余量{rem:.0}%"),
+                None => "余量未知".to_string(),
+            };
+            let health_str = c
+                .health_note
+                .as_deref()
+                .map(|n| format!(" 状态:{n}"))
+                .unwrap_or_default();
+            let models_str = c
+                .models
+                .iter()
+                .map(|m| {
+                    let name = if m.model.is_empty() {
+                        "(默认)"
+                    } else {
+                        m.model.as_str()
+                    };
+                    let cost = m
+                        .relative_cost
+                        .map(|v| format!(",费{v:.1}"))
+                        .unwrap_or_default();
+                    let eff = if m.efforts.is_empty() {
+                        String::new()
+                    } else {
+                        format!(",efforts:[{}]", m.efforts.join("/"))
+                    };
+                    format!("{name}(分{:.0}{cost}{eff})", m.base_score)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "[#{}] cli={} providerId={} name={} {}{} models=[{}]",
+                c.index, c.cli, c.provider_id, c.provider_name, quota_str, health_str, models_str
+            ));
+        }
+        sections.push(lines.join("\n"));
     }
     if !input.route_health_notes.is_empty() {
         let joined = input
@@ -373,7 +633,17 @@ fn default_complexity_for_tier(tier: TaskTier) -> f64 {
     }
 }
 
-/// 严格解析 Aux 辅助模型返回的语义评估 JSON，失败时返回错误码以便回退本地规则。
+fn normalize_aux_effort(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "none" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => {
+            Some(lower)
+        }
+        _ => None,
+    }
+}
+
+/// 严格解析 Aux 辅助模型返回的语义评估与选型 JSON，失败时返回错误码以便回退本地规则。
 pub fn parse_aux_eval_response(
     raw: &str,
     latency_ms: Option<f64>,
@@ -381,6 +651,40 @@ pub fn parse_aux_eval_response(
     let slice = extract_first_json_object(raw).ok_or("aux_parse_no_json")?;
     let val: Value = serde_json::from_str(slice).map_err(|_| "aux_parse_invalid_json")?;
     let obj = val.as_object().ok_or("aux_parse_not_object")?;
+
+    let selected_candidate_index = obj
+        .get("selectedCandidateIndex")
+        .or_else(|| obj.get("candidateIndex"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().trim_start_matches('#').parse::<u64>().ok()))
+        })
+        .map(|n| n as usize);
+    let selected_provider_id = obj
+        .get("selectedProviderId")
+        .or_else(|| obj.get("providerId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 180)
+        .map(str::to_string);
+    let selected_cli = obj
+        .get("selectedCli")
+        .or_else(|| obj.get("cli"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s.len() <= 40);
+    let selected_model = obj
+        .get("selectedModel")
+        .or_else(|| obj.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "(默认)" && s.len() <= 160)
+        .map(str::to_string);
+    let selected_effort = obj
+        .get("selectedEffort")
+        .or_else(|| obj.get("effort"))
+        .and_then(Value::as_str)
+        .and_then(normalize_aux_effort);
 
     let tier = obj
         .get("tier")
@@ -398,6 +702,9 @@ pub fn parse_aux_eval_response(
                 n.clamp(0.0, 100.0)
             }
         });
+    let has_direct_pick = selected_candidate_index.is_some()
+        || selected_provider_id.is_some()
+        || selected_model.is_some();
     let resolved_tier = match (tier, complexity_opt) {
         (Some(t), _) => t,
         (None, Some(c)) => {
@@ -412,6 +719,7 @@ pub fn parse_aux_eval_response(
                 TaskTier::Simple
             }
         }
+        (None, None) if has_direct_pick => TaskTier::Standard,
         (None, None) => return Err("aux_parse_missing_tier"),
     };
     let complexity = complexity_opt.unwrap_or_else(|| default_complexity_for_tier(resolved_tier));
@@ -459,6 +767,11 @@ pub fn parse_aux_eval_response(
         tier_count: Some(4),
         complexity_score: Some(complexity),
         confidence: Some(confidence),
+        selected_candidate_index,
+        selected_provider_id,
+        selected_cli,
+        selected_model,
+        selected_effort,
     })
 }
 
@@ -1678,8 +1991,103 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             .then_with(|| a.candidate_index.cmp(&b.candidate_index))
     });
 
-    let chosen = scored.first().map(|(p, _)| p.clone());
-    let alternatives: Vec<SmartPick> = scored.into_iter().skip(1).take(4).map(|(p, _)| p).collect();
+    // 若 Aux AI 已结合「模型智能表 + effort 表 + 额度」直接给出了合法且可用的选型，优先尊重 AI 决策；
+    // 否则无缝回退到本地综合打分最高项。所有硬性护栏（额度耗尽/跨信任/跨CLI/重试排除）已由 eligible/scored 保障。
+    let mut ai_direct_picked = false;
+    let chosen_pos = req
+        .task
+        .external_verdict
+        .as_ref()
+        .filter(|ext| ext.ok && ext.source.as_deref() == Some("aux"))
+        .and_then(|ext| {
+            let wants_cand = ext.selected_candidate_index.is_some()
+                || ext.selected_provider_id.is_some();
+            let wants_model = ext.selected_model.is_some();
+            let wants_effort = ext.selected_effort.is_some();
+            if !wants_cand && !wants_model && !wants_effort {
+                return None;
+            }
+            let same_cli = |pick_cli: &str, wanted_cli: &str| -> bool {
+                let a = pick_cli.strip_suffix("-exp").unwrap_or(pick_cli);
+                let b = wanted_cli.strip_suffix("-exp").unwrap_or(wanted_cli);
+                a.eq_ignore_ascii_case(b)
+            };
+            let matches_cand = |pick: &SmartPick| -> bool {
+                if let Some(pid) = ext.selected_provider_id.as_deref() {
+                    if !pick.provider_id.eq_ignore_ascii_case(pid) {
+                        return false;
+                    }
+                    if let Some(cli) = ext.selected_cli.as_deref() {
+                        if !same_cli(&pick.cli, cli) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                if let Some(idx) = ext.selected_candidate_index {
+                    return pick.candidate_index == idx;
+                }
+                true
+            };
+            let matches_model = |pick: &SmartPick| -> bool {
+                let Some(wanted) = ext.selected_model.as_deref() else {
+                    return true;
+                };
+                let Some(actual) = pick.model.as_deref() else {
+                    return false;
+                };
+                actual.eq_ignore_ascii_case(wanted)
+                    || intelligence_catalog::normalize_model_id(actual)
+                        == intelligence_catalog::normalize_model_id(wanted)
+            };
+            let matches_effort = |pick: &SmartPick| -> bool {
+                let Some(wanted) = ext.selected_effort.as_deref() else {
+                    return true;
+                };
+                pick.effort
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(wanted))
+            };
+            // 1. 精确命中 (线路 + 模型 + effort)
+            if let Some(pos) = scored.iter().position(|(p, _)| {
+                matches_cand(p) && matches_model(p) && matches_effort(p)
+            }) {
+                return Some(pos);
+            }
+            // 2. 命中 (线路 + 模型)，若 AI 给的 effort 不在该模型支持列表里则取该模型最优 effort
+            if wants_model {
+                if let Some(pos) = scored
+                    .iter()
+                    .position(|(p, _)| matches_cand(p) && matches_model(p))
+                {
+                    return Some(pos);
+                }
+            }
+            // 3. 仅指定线路（未指定模型）时取该线路下最优组合
+            if wants_cand && !wants_model {
+                if let Some(pos) = scored.iter().position(|(p, _)| matches_cand(p)) {
+                    return Some(pos);
+                }
+            }
+            None
+        });
+
+    let (chosen, alternatives) = if let Some(pos) = chosen_pos {
+        ai_direct_picked = true;
+        let pick = scored[pos].0.clone();
+        let alts: Vec<SmartPick> = scored
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| *i != pos)
+            .take(4)
+            .map(|(_, (p, _))| p)
+            .collect();
+        (Some(pick), alts)
+    } else {
+        let pick = scored.first().map(|(p, _)| p.clone());
+        let alts: Vec<SmartPick> = scored.into_iter().skip(1).take(4).map(|(p, _)| p).collect();
+        (pick, alts)
+    };
 
     let mut health_notes: Vec<String> = Vec::new();
     for c in &req.candidates {
@@ -1719,17 +2127,37 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             } else {
                 String::new()
             };
-            format!(
-                "{}任务（需≥{:.0}分）→ {} / {}{}（智能 {:.0} 分{}）{}",
-                demand.tier.zh_label(),
-                demand.required_score,
-                pick.provider_name,
-                model_label,
-                effort_part,
-                pick.effective_intelligence,
-                quota_part,
-                health_part,
-            )
+            if ai_direct_picked {
+                let why = demand
+                    .reason
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|r| format!("（{r}）"))
+                    .unwrap_or_default();
+                format!(
+                    "AI 直选 · {}任务{} → {} / {}{}（智能 {:.0} 分{}）{}",
+                    demand.tier.zh_label(),
+                    why,
+                    pick.provider_name,
+                    model_label,
+                    effort_part,
+                    pick.effective_intelligence,
+                    quota_part,
+                    health_part,
+                )
+            } else {
+                format!(
+                    "{}任务（需≥{:.0}分）→ {} / {}{}（智能 {:.0} 分{}）{}",
+                    demand.tier.zh_label(),
+                    demand.required_score,
+                    pick.provider_name,
+                    model_label,
+                    effort_part,
+                    pick.effective_intelligence,
+                    quota_part,
+                    health_part,
+                )
+            }
         }
         None => "当前候选池中没有可用的线路（全部已耗尽、冷却或受限）".to_string(),
     };
@@ -2184,5 +2612,66 @@ mod tests {
         ));
         let recovered = select_best(&base_req("帮我写一个工具函数", vec![c_zhipu, c_backup]));
         assert_eq!(recovered.chosen.as_ref().unwrap().provider_id, "zhipu");
+    }
+
+    #[test]
+    fn aux_prompt_carries_model_and_effort_tables_and_select_best_honors_ai_direct_pick() {
+        let mut c_claude = mk_candidate(0, "claude", "p-claude", "claude-sonnet-4-6", Some(20.0), None);
+        c_claude.auto_model = true;
+        c_claude.model_options = vec![
+            "claude-haiku-4-5".to_string(),
+            "claude-sonnet-4-6".to_string(),
+            "claude-opus-4-6".to_string(),
+        ];
+        c_claude.effort = Some("auto".to_string());
+
+        let mut c_codex = mk_candidate(1, "codex", "p-codex", "gpt-5.4", Some(15.0), None);
+        c_codex.auto_model = true;
+        c_codex.model_options = vec!["gpt-5.4".to_string(), "gpt-5.4-mini".to_string()];
+        c_codex.effort = Some("auto".to_string());
+
+        let cands = vec![c_claude.clone(), c_codex.clone()];
+        let specs = build_aux_candidate_specs(&cands, 1_700_000_000_000.0, 300_000.0, true);
+        assert_eq!(specs.len(), 2);
+        let (sys_prompt, user_prompt) = build_aux_eval_prompt(&TaskEvalInput {
+            text: "帮我做一个中等难度的协议重构".to_string(),
+            candidate_catalog: specs,
+            preference: Some(SmartPreference::Balanced),
+            ..Default::default()
+        });
+        assert!(sys_prompt.contains("selectedModel"));
+        assert!(sys_prompt.contains("selectedEffort"));
+        assert!(sys_prompt.contains("推理强度参考"));
+        assert!(user_prompt.contains("可用线路与模型/强度表"));
+        assert!(user_prompt.contains("claude-opus-4-6"));
+        assert!(user_prompt.contains("gpt-5.4"));
+        assert!(user_prompt.contains("efforts:["));
+
+        // AI 直接决定线路、模型与 effort，select_best 必须直接尊重合法的 AI 选型
+        let verdict = parse_aux_eval_response(
+            r#"{"tier":"complex","domain":"coding","complexity":72,"confidence":0.93,"selectedCandidateIndex":1,"selectedProviderId":"p-codex","selectedCli":"codex","selectedModel":"gpt-5.4","selectedEffort":"high","reason":"Codex 额度更宽裕且适合代码重构"}"#,
+            Some(310.0),
+        )
+        .expect("should parse direct AI selection");
+        assert_eq!(verdict.selected_provider_id.as_deref(), Some("p-codex"));
+        assert_eq!(verdict.selected_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(verdict.selected_effort.as_deref(), Some("high"));
+
+        let mut req = base_req("帮我做一个中等难度的协议重构", cands.clone());
+        req.task.external_verdict = Some(verdict);
+        let res = select_best(&req);
+        let pick = res.chosen.expect("should pick AI direct choice");
+        assert_eq!(pick.provider_id, "p-codex");
+        assert_eq!(pick.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(pick.effort.as_deref(), Some("high"));
+        assert!(res.reason_summary.contains("AI 直选"));
+
+        // 硬护栏：若 AI 选中的线路已耗尽，必须拒绝并回退到可用候选
+        let mut c_exhausted = c_codex;
+        c_exhausted.guard_blocked_reason = Some("quota_exhausted".to_string());
+        let mut guarded_req = base_req("帮我做一个中等难度的协议重构", vec![c_claude, c_exhausted]);
+        guarded_req.task.external_verdict = req.task.external_verdict;
+        let guarded_res = select_best(&guarded_req);
+        assert_eq!(guarded_res.chosen.as_ref().unwrap().provider_id, "p-claude");
     }
 }

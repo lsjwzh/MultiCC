@@ -105,9 +105,11 @@ fn prepare_aux<'a>(
     sid: L<'a>,
     hash: L<'a>,
     message: L<'a>,
+    selection: L<'a>,
     config: L<'a>,
     inflight: L<'a>,
     health_notes: L<'a>,
+    cli: L<'a>,
 ) -> Result<L<'a>> {
     let built = parse(native(
         s.get(c"api")?,
@@ -116,6 +118,13 @@ fn prepare_aux<'a>(
             s,
             &[
                 ("text", message),
+                ("cli", nullable(cli)?),
+                ("candidates", nullable(selection.optional(c"candidates")?)?),
+                ("preference", nullable(config.optional(c"preference")?)?),
+                (
+                    "allowAutoEffort",
+                    flag(s, !config.optional(c"allowAutoEffort")?.is_false()?)?,
+                ),
                 ("routeHealthNotes", nullable(health_notes)?),
             ],
         )?],
@@ -164,7 +173,7 @@ fn prepare_aux<'a>(
                     s,
                     &[
                         ("timeout", num(s, timeout_ms)?),
-                        ("maxTokens", num(s, 256.0)?),
+                        ("maxTokens", num(s, 384.0)?),
                         ("interactive", flag(s, true)?),
                         ("sessionId", sid),
                     ],
@@ -354,9 +363,11 @@ fn prepare<'a>(s: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
                 sid,
                 hash,
                 message,
+                scope.get(c"selection")?,
                 config,
                 inflight,
                 o.optional(c"routeHealthNotes")?,
+                session.optional(c"cli")?,
             );
         }
     }

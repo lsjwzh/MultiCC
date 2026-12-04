@@ -30,14 +30,22 @@ fn cache_lock() -> &'static Mutex<BTreeMap<String, CachedVerdict>> {
     EVAL_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn cache_key(root: &Path, session_id: Option<&str>, text: &str, health_fp: &str) -> String {
+fn cache_key(
+    root: &Path,
+    session_id: Option<&str>,
+    text: &str,
+    health_fp: &str,
+    catalog_fp: &str,
+) -> String {
     let root_hash =
         auto_provider_routing::text_hash(Some(&Value::String(root.to_string_lossy().into_owned())));
     let hash = auto_provider_routing::text_hash(Some(&Value::String(text.to_string())));
     let health_sig = auto_provider_routing::text_hash(Some(&Value::String(health_fp.to_string())));
+    let catalog_sig =
+        auto_provider_routing::text_hash(Some(&Value::String(catalog_fp.to_string())));
     match session_id.filter(|s| !s.is_empty()) {
-        Some(sid) => format!("{root_hash}:{sid}:{hash}:{health_sig}"),
-        None => format!("{root_hash}:_preview_:{hash}:{health_sig}"),
+        Some(sid) => format!("{root_hash}:{sid}:{hash}:{health_sig}:{catalog_sig}"),
+        None => format!("{root_hash}:_preview_:{hash}:{health_sig}:{catalog_sig}"),
     }
 }
 
@@ -106,7 +114,9 @@ pub async fn evaluate_for_smart(
 
     let now_ms = auth_runtime::now_ms();
     let health_fp = multicc_core::route_health::health_fingerprint(Some(root), now_ms);
-    let key = cache_key(root, session_id, &input.text, &health_fp);
+    let catalog_fp =
+        smart_routing::aux_catalog_fingerprint(&input.candidate_catalog, input.preference);
+    let key = cache_key(root, session_id, &input.text, &health_fp, &catalog_fp);
     if let Some(hit) = get_cached(&key, now_ms) {
         return Some(hit);
     }
@@ -119,7 +129,7 @@ pub async fn evaluate_for_smart(
         system_prompt,
         user_prompt,
         timeout_ms,
-        256,
+        384,
     )
     .await;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
