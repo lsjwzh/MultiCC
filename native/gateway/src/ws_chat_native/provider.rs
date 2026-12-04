@@ -64,6 +64,13 @@ pub(super) enum CliRelay {
 }
 
 impl Provider {
+    /// Only for a one-way in-memory spawn-contract digest. This includes the
+    /// credentials so credential rotation forces a resident process recycle.
+    pub(super) fn resident_contract(&self) -> Value {
+        json!({"id":self.id,"model":self.model,"effort":self.effort,
+            "workflow":self.claude_workflow,"revision":self.revision,
+            "protocol":self.protocol,"provider":self.provider,"env":self.env})
+    }
     /// Resolve the CLI transport from the selected provider before creating a
     /// local inference proxy. The credential stays in the client relay.
     pub(super) fn cli_relay(&self, public_port: u16) -> Option<CliRelay> {

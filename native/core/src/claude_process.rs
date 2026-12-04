@@ -518,6 +518,34 @@ impl ClaudeProcess {
         Ok(())
     }
 
+    /// MCP configuration can carry per-turn credentials; never print the
+    /// request or response. Call only while the session is idle.
+    pub async fn set_mcp_servers(&self, servers: Value) -> Result<()> {
+        if !servers.is_object() {
+            return Err(error("Claude MCP servers must be an object"));
+        }
+        let id = self.inner.next_id();
+        let line = claude_lane::set_mcp_servers_line(&id, &servers);
+        let response = self
+            .inner
+            .control(
+                PendingKind::SetMcpServers,
+                line,
+                self.inner.control_timeout(),
+            )
+            .await?;
+        let response: Value = serde_json::from_str(&response)
+            .map_err(|_| error("invalid Claude MCP update response"))?;
+        let errors = response
+            .get("errors")
+            .and_then(Value::as_object)
+            .ok_or_else(|| error("invalid Claude MCP update response"))?;
+        if !errors.is_empty() {
+            return Err(error("Claude MCP server update failed"));
+        }
+        Ok(())
+    }
+
     pub async fn get_task_output(&self, task_id: String) -> Result<String> {
         let id = self.inner.next_id();
         let line = claude_lane::get_task_output_line(&id, &task_id);

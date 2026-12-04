@@ -886,9 +886,18 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
             if !valid_native_turn(&turn)
                 || field(writer, "turnId") != turn
                 || field(writer, "transport") != JsValue::string("reserved")
-                || field(&field(&field(&request, "activeTurn"), "_activeTurn"), "turnId") != turn
+                || field(
+                    &field(&field(&request, "activeTurn"), "_activeTurn"),
+                    "turnId",
+                ) != turn
             {
                 return Err(err("invalid native writer reservation"));
+            }
+            let resident = field(&category, "residentWriter");
+            if truthy(&resident)
+                && field(writer, "workspaceWriter") != field(&resident, "workspaceWriter")
+            {
+                return Ok(json!({"result":{"ok":false,"code":"resident_writer_scope_changed"}}));
             }
             put(&mut category, "nativeWriter", writer.clone())?;
         }
@@ -967,7 +976,8 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
         let transport = field(&request, "transport");
         if transport == JsValue::string("local") {
             let pid = field(&request, "pid");
-            if !matches!(&pid, JsValue::Number(pid) if *pid >= 2.0 && *pid <= i32::MAX as f64 && pid.fract() == 0.0) {
+            if !matches!(&pid, JsValue::Number(pid) if *pid >= 2.0 && *pid <= i32::MAX as f64 && pid.fract() == 0.0)
+            {
                 return Err(err("invalid local native writer pid"));
             }
             put(&mut writer, "pid", pid)?;
@@ -975,24 +985,92 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
             if matches!(&birth, JsValue::String(value) if !value.is_empty()) {
                 put(&mut writer, "birth", birth)?;
             }
+            let resident = field(&category, "residentWriter");
+            if truthy(&resident)
+                && (field(&writer, "pid") != field(&resident, "pid")
+                    || field(&writer, "birth") != field(&resident, "birth")
+                    || field(&writer, "workspaceWriter") != field(&resident, "workspaceWriter"))
+            {
+                return Ok(json!({"result":{"ok":false,"code":"resident_writer_changed"}}));
+            }
         } else if transport != JsValue::string("remote") {
             return Err(err("invalid native writer transport"));
         }
         put(&mut writer, "transport", transport)?;
         put(&mut category, "nativeWriter", writer)?;
         json!({"ok":true})
+    } else if action == JsValue::string("parkNativeWriter") {
+        let mut writer = field(&category, "nativeWriter");
+        let turn = field(&request, "turnId");
+        let pid = field(&writer, "pid");
+        let birth = field(&writer, "birth");
+        if field(&writer, "turnId") != turn
+            || field(&writer, "transport") != JsValue::string("local")
+            || !matches!(&pid, JsValue::Number(n) if *n >= 2.0 && n.fract() == 0.0)
+            || !matches!(&birth, JsValue::String(value) if !value.is_empty())
+        {
+            return Ok(json!({"result":{"ok":false,"code":"resident_writer_unverified"}}));
+        }
+        let existing = field(&category, "residentWriter");
+        if truthy(&existing)
+            && (field(&existing, "pid") != pid
+                || field(&existing, "birth") != birth
+                || field(&existing, "workspaceWriter") != field(&writer, "workspaceWriter"))
+        {
+            return Ok(json!({"result":{"ok":false,"code":"resident_writer_changed"}}));
+        }
+        let guard_turn = if truthy(&existing) {
+            field(&existing, "guardTurnId")
+        } else {
+            turn.clone()
+        };
+        if !valid_native_turn(&guard_turn) {
+            return Err(err("invalid resident writer guard"));
+        }
+        let resident = JsValue::object(vec![
+            ("pid", pid),
+            ("birth", birth),
+            ("guardTurnId", guard_turn),
+            ("workspaceWriter", field(&writer, "workspaceWriter")),
+        ]);
+        put(&mut category, "residentWriter", resident)?;
+        put(&mut writer, "transport", JsValue::string("parked"))?;
+        put(&mut category, "nativeWriter", writer)?;
+        json!({"ok":true})
+    } else if action == JsValue::string("confirmResidentWriterExit") {
+        let resident = field(&category, "residentWriter");
+        if !truthy(&resident)
+            || truthy(&field(&category, "nativeWriter"))
+            || field(&resident, "pid") != field(&request, "pid")
+            || field(&resident, "birth") != field(&request, "birth")
+            || field(&resident, "guardTurnId") != field(&request, "guardTurnId")
+        {
+            return Ok(json!({"result":{"ok":false,"code":"resident_writer_stale"}}));
+        }
+        put(&mut category, "residentWriter", JsValue::Null)?;
+        json!({"ok":true})
     } else if action == JsValue::string("confirmNativeWriterExit") {
         let mut writer = field(&category, "nativeWriter");
         if field(&writer, "turnId") != field(&request, "turnId") {
             return Ok(json!({"result":{"ok":false,"code":"writer_lease_stale"}}));
+        }
+        let resident = field(&category, "residentWriter");
+        if truthy(&resident)
+            && field(&resident, "pid") == field(&writer, "pid")
+            && field(&resident, "birth") == field(&writer, "birth")
+        {
+            put(&mut category, "residentWriter", JsValue::Null)?;
         }
         put(&mut writer, "transport", JsValue::string("stopped"))?;
         put(&mut category, "nativeWriter", writer)?;
         json!({"ok":true})
     } else if action == JsValue::string("completeNativeWriter") {
         let writer = field(&category, "nativeWriter");
+        let transport = field(&writer, "transport");
         if field(&writer, "turnId") != field(&request, "turnId")
-            || field(&writer, "transport") != JsValue::string("stopped")
+            || (transport != JsValue::string("stopped") && transport != JsValue::string("parked"))
+            || (transport == JsValue::string("parked")
+                && !resident_matches_writer(&category, &writer))
             || truthy(&field(&active, "_activeTurn"))
         {
             return Ok(json!({"result":{"ok":false,"code":"writer_lease_stale"}}));
@@ -1007,8 +1085,14 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
             if field(&writer, "turnId") != turn_id {
                 return Ok(json!({"result":{"ok":false,"code":"writer_lease_stale"}}));
             }
-            if field(&writer, "transport") != JsValue::string("stopped") {
+            let transport = field(&writer, "transport");
+            if transport != JsValue::string("stopped") && transport != JsValue::string("parked") {
                 return Ok(json!({"result":{"ok":false,"code":"writer_stop_unverified"}}));
+            }
+            if transport == JsValue::string("parked")
+                && !resident_matches_writer(&category, &writer)
+            {
+                return Ok(json!({"result":{"ok":false,"code":"resident_writer_unverified"}}));
             }
             if truthy(&active_id) && active_id != turn_id {
                 return Ok(json!({"result":{"ok":false,"code":"turn_not_active"}}));
@@ -1127,6 +1211,15 @@ fn valid_native_turn(turn: &JsValue) -> bool {
         }
         _ => false,
     }
+}
+
+fn resident_matches_writer(category: &JsValue, writer: &JsValue) -> bool {
+    let resident = field(category, "residentWriter");
+    truthy(&resident)
+        && valid_native_turn(&field(&resident, "guardTurnId"))
+        && field(&resident, "pid") == field(writer, "pid")
+        && field(&resident, "birth") == field(writer, "birth")
+        && field(&resident, "workspaceWriter") == field(writer, "workspaceWriter")
 }
 
 /// Apply one compare-and-write on the caller's already locked SQLite
@@ -1284,6 +1377,118 @@ mod tests {
     fn update(id: &str, version: u64, category: Value) -> Value {
         json!({"sessionId":id,"expectedVersion":version,"pendingQuestion":{"requestId":"r"},
             "activeTurn":{"turnId":"t"},"category":category})
+    }
+
+    #[test]
+    fn parked_resident_keeps_its_identity_across_turns_until_verified_exit() {
+        let mut db = Connection::open_in_memory().unwrap();
+        init(&db);
+        read_or_initialize(
+            &mut db,
+            &json!({"sessionId":"s","initial":{
+            "pendingQuestion":null,"activeTurn":null,"category":{}}}),
+        )
+        .unwrap();
+        let apply = |db: &mut Connection, mut command: Value| {
+            command["sessionId"] = json!("s");
+            command["at"] = json!(1);
+            question_transition(db, &json!({"requestJson":command.to_string()})).unwrap()["result"]
+                .clone()
+        };
+        let workspace = json!({"workspaceId":"w","writerId":"writer"});
+        let begin = |turn: &str, workspace: Value| {
+            json!({"action":"beginTurn","turnId":turn,
+            "nativeWriter":{"turnId":turn,"transport":"reserved","workspaceWriter":workspace},
+            "activeTurn":{"_activeTurn":{"turnId":turn},"isStreaming":true}})
+        };
+        assert_eq!(
+            apply(&mut db, begin("turn_one", workspace.clone()))["ok"],
+            true
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"startNativeWriter","turnId":"turn_one","transport":"local","pid":42,"birth":"birth"})
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"parkNativeWriter","turnId":"turn_one"})
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"finishNative","turnId":"turn_one","keepWriter":true,"succeeded":true})
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"completeNativeWriter","turnId":"turn_one"})
+            )["ok"],
+            true
+        );
+        let state = read(&db, &json!({"sessionId":"s"})).unwrap();
+        assert_eq!(
+            state["category"]["residentWriter"]["guardTurnId"],
+            "turn_one"
+        );
+        assert!(state["category"]["nativeWriter"].is_null());
+        assert_eq!(
+            apply(&mut db, begin("turn_two", json!({"workspaceId":"other"})))["code"],
+            "resident_writer_scope_changed"
+        );
+        assert_eq!(apply(&mut db, begin("turn_two", workspace))["ok"], true);
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"startNativeWriter","turnId":"turn_two","transport":"local","pid":43,"birth":"birth"})
+            )["code"],
+            "resident_writer_changed"
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"startNativeWriter","turnId":"turn_two","transport":"local","pid":42,"birth":"birth"})
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"parkNativeWriter","turnId":"turn_two"})
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"finishNative","turnId":"turn_two","succeeded":true})
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"confirmResidentWriterExit","pid":42,"birth":"wrong","guardTurnId":"turn_one"})
+            )["code"],
+            "resident_writer_stale"
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"confirmResidentWriterExit","pid":42,"birth":"birth","guardTurnId":"turn_one"})
+            )["ok"],
+            true
+        );
+        assert!(
+            read(&db, &json!({"sessionId":"s"})).unwrap()["category"]["residentWriter"].is_null()
+        );
     }
 
     #[test]

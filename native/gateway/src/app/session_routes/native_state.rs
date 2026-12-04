@@ -162,6 +162,7 @@ pub(super) async fn load_chat(app: &App, id: &str) -> Result<Arc<Mutex<Session>>
                         shell_worker: false,
                         last_activity: None,
                         lifecycle_busy: Arc::new(AtomicBool::new(false)),
+                        resident_claude: None,
                     })))
                 })
                 .await
@@ -233,19 +234,20 @@ pub(crate) async fn read_history(app: &App, id: &str) -> Result<Vec<V>, String> 
 
 pub(crate) async fn live(app: &App, id: &str) -> Value {
     let state = loaded(&app.native_chat, id).await;
-    let (streaming, working, activity) = match state {
+    let (streaming, working, activity, resident) = match state {
         Some(state) => {
             let state = state.lock().await;
             (
                 state.active.is_some(),
                 state.shell_worker,
                 state.last_activity,
+                state.resident_claude.as_ref().is_some_and(|resident| resident.lane.alive()),
             )
         }
-        None => (false, false, None),
+        None => (false, false, None, false),
     };
     let clients = app.native_chat.hub.client_count(id);
-    json!({"exists":streaming || working || clients > 0,"streaming":streaming,
+    json!({"exists":streaming || working || resident || clients > 0,"streaming":streaming,"resident":resident,
         "working":working,"clients":clients,"lastActivity":activity})
 }
 
@@ -976,11 +978,12 @@ pub(crate) async fn pause_for_lifecycle(
             _lifecycle: lifecycle,
         }));
         let busy = state.active.is_some();
+        let pid = state.resident_claude.as_ref().filter(|resident| resident.lane.alive()).map(|resident| resident.lane.pid());
         if let Some(cancel) = state.active.as_mut().and_then(super::Active::take_cancel) {
             let _ = cancel.send(());
         }
         let before =
-            json!({"alive":busy,"busy":busy,"queued":queued,"pid":null,"isStreaming":busy});
+            json!({"alive":busy || pid.is_some(),"busy":busy,"queued":queued,"pid":pid,"isStreaming":busy});
         (pause, before)
     };
     let stop = async {
@@ -996,7 +999,11 @@ pub(crate) async fn pause_for_lifecycle(
     tokio::time::timeout(Duration::from_secs(10), stop)
         .await
         .map_err(|_| "session is still active")?;
-    let record = state.lock().await.stored.record.clone();
+    let record = {
+        let mut state = state.lock().await;
+        super::retire_claude_resident(app, id, &mut state).await?;
+        state.stored.record.clone()
+    };
     super::turn_runtime::assert_idle(app, id, &record).await?;
     Ok((pause, before))
 }

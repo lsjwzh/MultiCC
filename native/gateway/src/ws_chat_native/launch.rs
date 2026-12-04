@@ -6,6 +6,23 @@ use multicc_core::{claude_lane::LaunchInput, claude_process::StartInput};
 use serde_json::{json, Map, Value};
 use std::{ffi::OsString, path::Path};
 
+/// Stable across turns; excludes resume and turn-scoped router/proxy tokens.
+/// The digest, never the underlying values, may be retained by the host.
+pub(super) fn resident_contract(options: &StartInput, provider: Option<&super::provider::Provider>) -> String {
+    let launch = &options.launch;
+    multicc_core::background_hold::spawn_contract(&json!({
+        "binary":options.binary,"args":options.binary_args,"cwd":options.cwd,
+        "session":launch.session_id,"model":launch.model,"effort":launch.effort,
+        "workflow":launch.claude_workflow,"agent":launch.agent,"maxTurns":launch.max_turns,
+        "disallowedTools":launch.disallowed_tools,"mcp":launch.mcp_servers,
+        "systemPrompt":launch.system_prompt_append,"settings":launch.settings,
+        "env":launch.env,"settingsPath":launch.settings_path,
+        "partial":launch.include_partial_messages,"permission":launch.permission_mode,
+        "skipPermissions":launch.allow_dangerously_skip_permissions,
+        "provider":provider.map(super::provider::Provider::resident_contract)
+    }))
+}
+
 pub(super) fn launch_options(state: &Session) -> StartInput {
     let record = &state.stored.record;
     let env = std::env::vars()
@@ -100,6 +117,20 @@ pub(super) fn configure_router(
         );
     }
     Ok(())
+}
+
+/// Recreate the router MCP subprocess with this turn's capability. The
+/// resident Claude process never receives a new session-wide token.
+pub(super) fn resident_router_servers(options: &StartInput, context: &LocalRouterConfig) -> Result<Value, String> {
+    if !context.is_valid() { return Err("Invalid Claude turn Router MCP context".into()); }
+    let mut servers = options.launch.mcp_servers.clone().unwrap_or_else(|| json!({}));
+    let servers = servers.as_object_mut().ok_or("Invalid Claude MCP server configuration")?;
+    let mut router = RouterMcpSpec::native()?.stdio_config();
+    let mut env = Map::new();
+    for (key, value) in context.process_env() { env.insert(key.to_owned(), json!(value)); }
+    router["env"] = Value::Object(env);
+    servers.insert("multicc_router".into(), router);
+    Ok(Value::Object(servers.clone()))
 }
 
 pub(super) fn artifact_env(

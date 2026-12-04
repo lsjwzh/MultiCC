@@ -15,7 +15,9 @@ pub(crate) async fn context_level(
     let home = app.home_dir.clone();
     let package = app.package_root.clone();
     let session_id = session.to_owned();
-    let busy = app.native_chat.busy(session).await;
+    let runtime = app.native_chat.runtime(session).await;
+    let busy = runtime.busy();
+    let alive = busy || runtime.resident_alive;
     shell::blocking(move || {
         if cli.as_deref() == Some("opencode") {
             let native = store::optional_text(&record, "_streamSessionId")
@@ -50,7 +52,7 @@ pub(crate) async fn context_level(
         let level = prune::measure_file(file.as_deref(), &Default::default());
         let mut response = json!({"ok":true,"supported":true,"cli":cli,
             "transcript":js::to_serde(&prune::level_value(&level)),
-            "process":{"alive":busy,"busy":busy,"recycleRequested":false}});
+            "process":{"alive":alive,"busy":busy,"recycleRequested":false}});
         if level.found && plan {
             let options = prune::Options {
                 dry_run: true,

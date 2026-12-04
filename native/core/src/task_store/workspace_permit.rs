@@ -14,7 +14,7 @@ const LEASES: &str = "rows:workspace:lease";
 fn active(lease: &Value) -> bool {
     matches!(
         text(&lease["state"]),
-        "reserved" | "materializing" | "starting" | "running" | "uncertain"
+        "reserved" | "materializing" | "starting" | "running" | "parked" | "uncertain"
     )
 }
 
@@ -27,6 +27,107 @@ fn budget(input: &Value, key: &str) -> Result<usize> {
 }
 
 impl TaskStore {
+    /// Commit the current run while retaining its live session writer and
+    /// workspace lease. Unlike stopped finalization, this does NOT create a
+    /// writer barrier: integration remains unavailable until process exit is
+    /// proved. The caller must first establish protocol-level quiescence.
+    pub fn park_chat_writer(&mut self, writer: &Value, now: i64, completion: &Value) -> Result<()> {
+        self.atomic(|store| {
+            let workspace = text(&writer["workspaceId"]);
+            let id = text(&writer["writerId"]);
+            let lease = store.get(LEASE, workspace)?;
+            if workspace.is_empty()
+                || id.is_empty()
+                || text(&writer["writerKind"]) != "session"
+                || lease["id"] != writer["leaseId"]
+                || lease["sessionId"] != writer["sessionId"]
+                || lease["epoch"] != writer["epoch"]
+                || lease["generation"] != writer["generation"]
+                || lease["state"] != "running"
+            {
+                return Err("workspace_lease_stale".into());
+            }
+            let registry = store.writer_lease_list(writer)?;
+            if registry["leaseId"] != writer["leaseId"]
+                || registry["sessionId"] != writer["sessionId"]
+                || registry["generation"] != writer["generation"]
+            {
+                return Err("writer_lease_stale".into());
+            }
+            let writers = registry["writers"]
+                .as_object()
+                .ok_or("writer_lease_invalid")?;
+            let own = writers.get(id).ok_or("writer_lease_stale")?;
+            if own["state"] != "active"
+                || own["kind"] != "session"
+                || own["pid"].as_u64().is_none_or(|pid| pid <= 1)
+            {
+                return Err("writer_lease_stale".into());
+            }
+            if writers
+                .iter()
+                .any(|(other, item)| other != id && item["state"] != "released")
+            {
+                return Err("workspace_writer_active".into());
+            }
+            let turn = text(&completion["turnId"]);
+            if turn.is_empty() {
+                return Err("run_identity_required".into());
+            }
+            let run = store.get("delivery:run", turn)?;
+            if run["binding"]["sessionId"] != writer["sessionId"]
+                || run["binding"]["workspaceId"] != writer["workspaceId"]
+                || run["attemptId"] != completion["result"]["attemptId"]
+                || run["state"] != "running"
+            {
+                return Err("run_identity_required".into());
+            }
+            let mut activity = writer.clone();
+            activity["writerKind"] = json!("session");
+            store.writer_fence_activity(&activity)?;
+            store.finalize_delivery(completion)?;
+            let mut update = writer.clone();
+            update["now"] = json!(now);
+            update["state"] = json!("parked");
+            update["fields"] = json!({"materializing":false,"reason":"resident_idle","lastParkedTurnId":turn});
+            store.workspace_transition(&update)?;
+            Ok(())
+        })
+    }
+
+    /// Re-enter a parked session without dropping or replacing its process
+    /// lease. Capacity and receipt admission are rechecked in one transaction.
+    pub fn resume_parked_chat_writer(
+        &mut self,
+        writer: &Value,
+        pid: i32,
+        now: i64,
+        run: &Value,
+        budgets: &Value,
+    ) -> Result<()> {
+        self.atomic(|store| {
+            let workspace = text(&writer["workspaceId"]);
+            let lease = store.get(LEASE, workspace)?;
+            if lease["id"] != writer["leaseId"]
+                || lease["sessionId"] != writer["sessionId"]
+                || lease["epoch"] != writer["epoch"]
+                || lease["generation"] != writer["generation"]
+                || lease["state"] != "parked"
+            {
+                return Err("workspace_lease_stale".into());
+            }
+            store.refresh_cache(LEASE, "rows", LEASES)?;
+            let running = items(&store.cache[LEASES].rows)
+                .iter()
+                .filter(|lease| active(lease) && lease["state"] != "parked")
+                .count();
+            if running >= budget(budgets, "executionLimit")? {
+                return Err("workspace_execution_capacity".into());
+            }
+            store.start_chat_writer(writer, pid, now, run)
+        })
+    }
+
     pub fn reserve_chat_materialization(&mut self, input: &Value) -> Result<Value> {
         self.atomic(|store| {
             let session = text(&input["sessionId"]);
@@ -179,7 +280,9 @@ impl TaskStore {
         now: i64,
         run: &Value,
     ) -> Result<()> {
-        let pid = u32::try_from(pid).ok().filter(|pid| *pid > 1)
+        let pid = u32::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 1)
             .ok_or("writer_lease_identity_required")?;
         self.start_bound_chat_writer(writer, Some(pid), now, run)
     }
@@ -208,7 +311,7 @@ impl TaskStore {
             }
             update["state"] = json!("running");
             update["now"] = json!(now);
-            update["fields"] = json!({"pid":pid});
+            update["fields"] = json!({"pid":pid,"lastParkedTurnId":null});
             store.workspace_transition(&update)?;
             let turn = text(&run["turnId"]);
             let attempt = text(&run["attemptId"]);
@@ -239,6 +342,10 @@ impl TaskStore {
     /// previous recovery can have released the workspace before the daemon
     /// persisted the corresponding session-work transition.
     pub fn recover_stopped_chat_writer(&mut self, writer: &Value, now: i64) -> Result<()> {
+        self.recover_stopped_chat_writer_with_completion(writer, now, None)
+    }
+
+    pub fn recover_stopped_chat_writer_with_completion(&mut self, writer: &Value, now: i64, completion: Option<&Value>) -> Result<()> {
         self.atomic(|store| {
             let workspace = text(&writer["workspaceId"]);
             let mut current = store.get(LEASE, workspace)?;
@@ -253,7 +360,7 @@ impl TaskStore {
             }
             let mut recovered = writer.clone();
             recovered["epoch"] = current["epoch"].take();
-            store.finish_chat_writer(&recovered, true, now, None)
+            store.finish_chat_writer(&recovered, true, now, completion)
         })
     }
 
@@ -272,7 +379,12 @@ impl TaskStore {
         }
         self.refresh_cache(LEASE, "rows", LEASES)?;
         let current = items(&self.cache[LEASES].rows).iter().filter(|v| active(v));
-        if current.clone().count() >= budget(input, "executionLimit")? {
+        if current
+            .clone()
+            .filter(|lease| lease["state"] != "parked")
+            .count()
+            >= budget(input, "executionLimit")?
+        {
             return Ok(Some("workspace_execution_capacity"));
         }
         if workspace["residency"] == "resident" {

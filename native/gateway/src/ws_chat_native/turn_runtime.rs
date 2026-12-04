@@ -33,6 +33,12 @@ pub(super) fn pending_writer(category: &V) -> Option<&V> {
         .filter(|writer| matches!(writer, V::Object(_)))
 }
 
+pub(super) fn resident_writer(category: &V) -> Option<&V> {
+    category
+        .get("residentWriter")
+        .filter(|writer| matches!(writer, V::Object(_)))
+}
+
 pub(super) async fn assert_idle(app: &App, id: &str, record: &V) -> Result<(), String> {
     let (root, id, record) = (app.data_root.clone(), id.to_owned(), record.clone());
     shell::blocking(move || {
@@ -153,13 +159,18 @@ fn prior_result(root: &Path, id: &str, turn: &str) -> Result<PriorTurn, String> 
     Ok(prior)
 }
 
-async fn recover_writer(app: &App, id: &str, record: &V, writer: &V) -> Result<Option<Value>, String> {
+async fn recover_writer(
+    app: &App,
+    id: &str,
+    record: &V,
+    writer: &V,
+) -> Result<Option<Value>, String> {
     let turn = store::optional_text(writer, "turnId").ok_or("invalid recovery turn")?;
     let path = ChatWriter::path(&app.data_root, &turn).map_err(|error| error.to_string())?;
     let transport = store::text(writer, "transport");
     match transport.as_str() {
         "reserved" | "stopped" => {}
-        "local" => {
+        "local" | "parked" => {
             #[cfg(not(unix))]
             return Err("local writer exit could not be verified after restart".into());
             #[cfg(unix)]
@@ -222,7 +233,9 @@ async fn recover_writer(app: &App, id: &str, record: &V, writer: &V) -> Result<O
     .await?;
     let _ = tokio::fs::remove_file(path).await;
 
-    let Some(anchor) = prior.anchor else { return Ok(None) };
+    let Some(anchor) = prior.anchor else {
+        return Ok(None);
+    };
     let (root, id, record) = (app.data_root.clone(), id.to_owned(), record.clone());
     let pending = shell::blocking(move || Ok(question::read(&root, &id, &record)?.pending)).await?;
     let awaiting = pending.get("turnId") == Some(&V::from(turn.as_str()))
@@ -240,6 +253,90 @@ async fn recover_writer(app: &App, id: &str, record: &V, writer: &V) -> Result<O
     Ok(Some(facts))
 }
 
+/// Reap a process whose session-level guard survived the gateway. This is
+/// done before recovering a pending turn, including a reserved turn that may
+/// not yet have recorded the resident PID.
+async fn stop_orphan_resident(app: &App, resident: &V) -> Result<(), String> {
+    let pid = match resident.get("pid") {
+        Some(V::Number(n)) if *n >= 2.0 && n.fract() == 0.0 && *n <= i32::MAX as f64 => *n as u32,
+        _ => return Err("missing resident writer pid".into()),
+    };
+    let expected =
+        store::optional_text(resident, "birth").ok_or("missing resident writer birth")?;
+    let guard =
+        store::optional_text(resident, "guardTurnId").ok_or("missing resident writer guard")?;
+    let path = ChatWriter::path(&app.data_root, &guard).map_err(|error| error.to_string())?;
+    #[cfg(not(unix))]
+    return Err("resident writer exit could not be verified after restart".into());
+    #[cfg(unix)]
+    {
+        if writer_group::alive(pid) {
+            let observed = shell::blocking(move || Ok(writer_group::birth(pid))).await?;
+            if observed.as_deref() != Some(expected.as_str())
+                || !writer_group::stop_owned(pid).await
+            {
+                return Err("orphan resident process group exit could not be verified".into());
+            }
+        }
+        if shell::blocking(move || ChatWriter::held(&path).map_err(|error| error.to_string()))
+            .await?
+        {
+            return Err("orphan resident writer guard is still held".into());
+        }
+        Ok(())
+    }
+}
+
+async fn clear_orphan_resident(
+    app: &App,
+    id: &str,
+    record: &V,
+    resident: &V,
+) -> Result<(), String> {
+    let guard =
+        store::optional_text(resident, "guardTurnId").ok_or("missing resident writer guard")?;
+    if let Some(workspace) = resident
+        .get("workspaceWriter")
+        .filter(|v| matches!(v, V::Object(_)))
+    {
+        let (root, facts) = (app.data_root.clone(), js::to_serde(workspace));
+        if facts["sessionId"] != id {
+            return Err("resident workspace scope mismatch".into());
+        }
+        shell::blocking(move || {
+            let mut tasks = shell::task_store(&root)?;
+            let workspace = facts["workspaceId"].as_str().ok_or("missing resident workspace")?;
+            let lease = tasks.delivery_record("workspace:lease", workspace)?;
+            let completion = if lease["state"] == "parked" {
+                let turn = lease["lastParkedTurnId"].as_str().filter(|turn| !turn.is_empty());
+                if let Some(turn) = turn {
+                    let record = tasks.delivery_record("workspace:record", workspace)?;
+                    let path = record["path"].as_str().ok_or("missing resident workspace path")?;
+                    let mut completion = json!({"turnId":turn,"result":null});
+                    match multicc_core::code_revision::observe_revision(std::path::Path::new(path), multicc_core::code_revision::DEFAULT_MAX_BYTES, multicc_core::code_revision::DEFAULT_MAX_FILES, 0) {
+                        Ok(code) => { completion["code"] = json!({"repoId":code.repo_id,"head":code.head,"revision":code.revision,"dirty":code.dirty}); completion["error"] = Value::Null; }
+                        Err(error) => completion["error"] = json!(error),
+                    }
+                    Some(completion)
+                } else { None }
+            } else { None };
+            tasks.recover_stopped_chat_writer_with_completion(&facts, shell::now(), completion.as_ref())
+        })
+        .await?;
+    }
+    transition(
+        app,
+        id,
+        record,
+        json!({"action":"confirmResidentWriterExit",
+        "pid":js::to_serde(resident.get("pid").unwrap_or(&V::Null)),
+        "birth":js::to_serde(resident.get("birth").unwrap_or(&V::Null)),"guardTurnId":guard}),
+    )
+    .await?;
+    remove_guard(app, &guard).await;
+    Ok(())
+}
+
 /// Before execution-queue recovery, reap local groups whose prior turn can
 /// be proven. Uncertain records remain fenced in the same session-work row.
 pub(super) async fn recover(app: &App) -> Result<Vec<(String, Value)>, String> {
@@ -249,19 +346,50 @@ pub(super) async fn recover(app: &App) -> Result<Vec<(String, Value)>, String> {
         for record in store::records(&records)? {
             let id = store::optional_text(&record, "id").ok_or("missing session id")?;
             let snapshot = question::read(&root, &id, &record)?;
-            if let Some(writer) = pending_writer(&snapshot.category) {
-                writers.push((id, record, writer.clone()));
+            let writer = pending_writer(&snapshot.category).cloned();
+            let resident = resident_writer(&snapshot.category).cloned();
+            if writer.is_some() || resident.is_some() {
+                writers.push((id, record, writer, resident));
             }
         }
         Ok(writers)
     })
     .await?;
     let mut recovered = Vec::new();
-    for (id, record, writer) in writers {
-        match recover_writer(app, &id, &record, &writer).await {
-            Ok(Some(facts)) => recovered.push((id, facts)),
-            Ok(None) => (),
-            Err(error) => eprintln!("[multicc-gateway] native chat writer recovery ({id}): {error}"),
+    for (id, record, writer, resident) in writers {
+        if let Some(resident) = &resident {
+            if let Err(error) = stop_orphan_resident(app, resident).await {
+                eprintln!("[multicc-gateway] resident writer recovery ({id}): {error}");
+                continue;
+            }
+        }
+        if let Some(writer) = &writer {
+            match recover_writer(app, &id, &record, writer).await {
+                Ok(Some(facts)) => recovered.push((id.clone(), facts)),
+                Ok(None) => (),
+                Err(error) => {
+                    eprintln!("[multicc-gateway] native chat writer recovery ({id}): {error}");
+                    continue;
+                }
+            }
+        }
+        if let Some(resident) = &resident {
+            let (root, session, current_record) =
+                (app.data_root.clone(), id.clone(), record.clone());
+            let still_present = shell::blocking(move || {
+                Ok(
+                    resident_writer(&question::read(&root, &session, &current_record)?.category)
+                        .is_some(),
+                )
+            })
+            .await?;
+            if still_present {
+                if let Err(error) = clear_orphan_resident(app, &id, &record, resident).await {
+                    eprintln!("[multicc-gateway] resident writer cleanup ({id}): {error}");
+                }
+            } else if let Some(guard) = store::optional_text(resident, "guardTurnId") {
+                remove_guard(app, &guard).await;
+            }
         }
     }
     Ok(recovered)

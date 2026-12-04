@@ -3,6 +3,7 @@
 //! runs outside this lock, and connection loss does not abandon a turn.
 mod air;
 mod auth;
+mod claude_resident;
 mod codex;
 mod cli_handoff;
 mod cli_runner;
@@ -96,6 +97,60 @@ struct Session {
     shell_worker: bool,
     last_activity: Option<u64>,
     lifecycle_busy: Arc<AtomicBool>,
+    resident_claude: Option<ClaudeResident>,
+}
+
+struct ClaudeResident {
+    lane: chat_turn_host::ResidentClaude,
+    proxy: Option<provider::Proxy>,
+    writer: Option<shell::Writer>,
+    guard_turn: String,
+    birth: String,
+    contract: String,
+    last_end: Option<TurnEnd>,
+}
+
+/// Close the idle session process before workspace maintenance, route change,
+/// or eviction. Its first turn's inherited guard survives across every turn.
+async fn retire_claude_resident(app: &App, id: &str, state: &mut Session) -> Result<(), String> {
+    let Some(mut resident) = state.resident_claude.take() else { return Ok(()) };
+    let pid = resident.lane.pid();
+    let result = async {
+        if !resident.lane.close(false).await { return Err("resident process exit unverified".into()); }
+        let path = multicc_core::writer_group::ChatWriter::path(&app.data_root, &resident.guard_turn)
+            .map_err(|error| error.to_string())?;
+        if shell::blocking(move || multicc_core::writer_group::ChatWriter::held(&path).map_err(|error| error.to_string())).await? {
+            return Err("resident writer guard is still held".into());
+        }
+        if let Some(writer) = &resident.writer {
+            writer.stop(true, resident.last_end.as_ref()).await?;
+        }
+        turn_runtime::transition(app, id, &state.stored.record, json!({
+            "action":"confirmResidentWriterExit","pid":pid,"birth":resident.birth,
+            "guardTurnId":resident.guard_turn
+        })).await?;
+        turn_runtime::remove_guard(app, &resident.guard_turn).await;
+        Ok(())
+    }.await;
+    if result.is_err() { state.resident_claude = Some(resident); }
+    result
+}
+
+fn schedule_claude_resident_reap(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>, turn: &str) {
+    let (app, id, session, turn) = (Arc::clone(app), id.to_owned(), Arc::downgrade(session), turn.to_owned());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let Some(session) = session.upgrade() else { return };
+        let _lifecycle = app.native_chat.lock_lifecycle(&id).await;
+        let mut state = session.lock().await;
+        let same = state.resident_claude.as_ref().and_then(|resident| resident.last_end.as_ref())
+            .is_some_and(|last| last.id == turn);
+        if same && state.active.is_none() && !state.shell_worker {
+            if let Err(error) = retire_claude_resident(&app, &id, &mut state).await {
+                eprintln!("[multicc-gateway] resident idle cleanup ({id}): {error}");
+            }
+        }
+    });
 }
 
 #[derive(Default)]
@@ -104,6 +159,7 @@ pub(crate) struct SessionRuntime {
     pub(crate) shell_worker: bool,
     pub(crate) clients: usize,
     pub(crate) last_activity: Option<u64>,
+    pub(crate) resident_alive: bool,
 }
 
 impl SessionRuntime {
@@ -178,7 +234,7 @@ impl Host {
         active
     }
 
-    pub(crate) async fn drain(&self) -> bool {
+    pub(crate) async fn drain(&self, app: &App) -> bool {
         self.draining.store(true, Ordering::Release);
         let mut had_unverified = false;
         let drained = tokio::time::timeout(Duration::from_secs(25), async {
@@ -204,6 +260,14 @@ impl Host {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }).await.is_ok();
+        if drained {
+            let sessions: Vec<_> = self.sessions.lock().await.iter()
+                .filter_map(|(id, cell)| cell.get().cloned().map(|state| (id.clone(), state))).collect();
+            for (id, session) in sessions {
+                let mut state = session.lock().await;
+                if retire_claude_resident(app, &id, &mut state).await.is_err() { had_unverified = true; }
+            }
+        }
         drained && !had_unverified
     }
 
@@ -239,6 +303,7 @@ impl Host {
             runtime.active_turn_id = state.active.as_ref().map(|turn| turn.id.clone());
             runtime.shell_worker = state.shell_worker;
             runtime.last_activity = state.last_activity;
+            runtime.resident_alive = state.resident_claude.as_ref().is_some_and(|resident| resident.lane.alive());
         }
         runtime.clients = self.hub.client_count(id);
         runtime
@@ -253,6 +318,15 @@ impl Host {
             Some(session) => cancel_active(&session).await,
             None => false,
         }
+    }
+
+    /// The caller holds the session lifecycle lock. Never let a Git/worktree
+    /// operation run while an idle resident process still owns that workspace.
+    pub(crate) async fn retire_idle_resident(&self, app: &App, id: &str) -> Result<(), String> {
+        let Some(session) = self.loaded(id).await else { return Ok(()) };
+        let mut state = session.lock().await;
+        if state.active.is_some() || state.shell_worker { return Err("session is still active".into()); }
+        retire_claude_resident(app, id, &mut state).await
     }
 
     /// Call with the lifecycle guard after the durable change. Existing
@@ -272,7 +346,7 @@ impl Host {
                 _ => continue,
             }
             if let Some(state) = state.as_mut() {
-                if state.active.is_some() || state.shell_worker {
+                if state.active.is_some() || state.shell_worker || state.resident_claude.is_some() {
                     return Err("session is still active".into());
                 }
                 state.stored.record = V::Null;
@@ -1212,7 +1286,11 @@ async fn admit(
             "The session workspace is temporarily unavailable".into(),
         ));
     }
-    let launched = prepare_turn(
+    if state.resident_claude.as_ref().is_some_and(|resident| resident.writer.is_some()) {
+        retire_claude_resident(app, id, &mut state).await
+            .map_err(|error| ("writer_stop_unverified", error))?;
+    }
+    let mut launched = prepare_turn(
         app,
         id,
         &mut state,
@@ -1221,16 +1299,25 @@ async fn admit(
         TurnInput::Direct {
             answer,
             incoming,
-            previous: replayed_answer,
+            previous: replayed_answer.clone(),
         },
     )
-    .await?;
+    .await;
+    if matches!(&launched, Err(("resident_recycle_required", _))) {
+        retire_claude_resident(app, id, &mut state).await
+            .map_err(|error| ("writer_stop_unverified", error))?;
+        launched = prepare_turn(app, id, &mut state, prompt, client_id, TurnInput::Direct {
+            answer, incoming, previous: replayed_answer,
+        }).await;
+    }
+    let launched = launched?;
     let app = Arc::clone(app);
     let prompt = prompt.to_owned();
     let session = Arc::clone(session);
     let id = id.to_owned();
     tokio::spawn(async move {
         let end = run_turn(&app, &id, &session, launched, &prompt, None).await;
+        if end.parked { schedule_claude_resident_reap(&app, &id, &session, &end.id); }
         end.report_unattended(&app, &id).await;
     });
     Ok(())
@@ -1249,6 +1336,7 @@ struct RunningTurn {
     relay: Option<provider::CliRelay>,
     record: V,
     cwd: PathBuf,
+    claude_contract: Option<String>,
 }
 
 enum TurnRunner {
@@ -1488,10 +1576,19 @@ async fn prepare_turn(
         }
     }
     .map_err(|error| ("chat_provider_unavailable", error))?;
+    let claude_contract = match &runner {
+        TurnRunner::Claude(options) => Some(launch::resident_contract(options, provider.as_ref())),
+        _ => None,
+    };
     let route = app
         .native_chat
         .route(&turn_id, &state.stored.record, provider.as_ref())?;
     let relay = provider.as_ref().and_then(|provider| provider.cli_relay(app.public_port()));
+    if let Some(resident) = &state.resident_claude {
+        if relay.is_some() || claude_contract.as_deref() != Some(resident.contract.as_str()) {
+            return Err(("resident_recycle_required", "Claude session configuration changed".into()));
+        }
+    }
     let provider_proxy = match (provider, &mut runner) {
         (Some(provider), TurnRunner::Claude(options)) if relay.is_some() => {
             provider.apply_claude_model(&mut options.launch);
@@ -1705,6 +1802,7 @@ async fn prepare_turn(
         relay,
         record: admission_record,
         cwd: state.stored.cwd.clone(),
+        claude_contract,
     })
 }
 
@@ -1732,7 +1830,7 @@ async fn run_turn(
     app: &Arc<App>,
     id: &str,
     session: &Arc<Mutex<Session>>,
-    launched: RunningTurn,
+    mut launched: RunningTurn,
     prompt: &str,
     scheduled: Option<(&shell::Writer, &shell::Delivery)>,
 ) -> TurnEnd {
@@ -1749,6 +1847,8 @@ async fn run_turn(
             .to_mut()
             .push_str(multicc_core::message_composer::SUBTASK_HINT);
     }
+    let mut parked_resident: Option<ClaudeResident> = None;
+    let mut prior_guard: Option<String> = None;
     let execution = async {
         let remote_progress = if let Some(operation) = scheduled
             .and_then(|(_, delivery)| delivery.origin_dispatch.as_deref())
@@ -1775,18 +1875,19 @@ async fn run_turn(
                 .map_err(str::to_owned)?;
             active.router_lease.as_ref().map(|lease| lease.local_config())
         };
+        let resumed = session.lock().await.resident_claude.is_some();
         let record = &launched.record;
         let local_start = |pid| async move {
             turn_runtime::local_start(app, id, record, turn_id, pid).await?;
             if let Some((writer, delivery)) = scheduled {
-                writer.started(Some(pid), turn_id, attempt_id, delivery).await?;
+                writer.started(Some(pid), turn_id, attempt_id, delivery, resumed).await?;
             }
             Ok(())
         };
         let result = if let Some(relay) = launched.relay {
             let remote_start = async {
                 if let Some((writer, delivery)) = scheduled {
-                    writer.started(None, turn_id, attempt_id, delivery).await?;
+                    writer.started(None, turn_id, attempt_id, delivery, false).await?;
                 }
                 turn_runtime::transition(app, id, record,
                     json!({"action":"startNativeWriter","turnId":turn_id,"transport":"remote"}))
@@ -1829,12 +1930,18 @@ async fn run_turn(
                     options.launch.env.extend(artifact_env.into_iter().map(|(key, value)| {
                         (key.to_owned(), json!(value.to_string_lossy()))
                     }));
-                    launch::prepare_history(app, &options).await;
+                    if !resumed { launch::prepare_history(app, &options).await; }
                     let _tool = question::open(&mut options.launch, app, session, id, turn_id).await?;
-                    chat_turn_host::run(
-                        *options, &provider_prompt, &launched.prompt_uuid, launched.cancelled,
+                    let previous = session.lock().await.resident_claude.take();
+                    prior_guard = previous.as_ref().map(|resident| resident.guard_turn.clone());
+                    let (result, resident) = claude_resident::run(
+                        *options, previous, launched.provider_proxy.take(), scheduled.map(|(writer, _)| writer.clone()),
+                        turn_id, launched.claude_contract.clone().unwrap_or_default(), &provider_prompt,
+                        &launched.prompt_uuid, launched.cancelled, router.as_ref(),
                         |event| observe(host, id, session, turn_id, event), local_start,
-                    ).await
+                    ).await;
+                    parked_resident = resident;
+                    result
                 }
                 TurnRunner::Codex(mut options) => {
                     options.artifact_env = artifact_env;
@@ -1861,10 +1968,28 @@ async fn run_turn(
         }
     }
     drop(launched.provider_proxy);
-    let result = execution.unwrap_or_else(|error| chat_turn_host::RunResult {
-        outcome: chat_turn_host::Outcome::Failed(error),
-        writer_stopped: true,
-    });
+    let mut result = match execution {
+        Ok(result) => result,
+        Err(error) => chat_turn_host::RunResult {
+            outcome: chat_turn_host::Outcome::Failed(error),
+            // An existing resident cannot be assumed stopped when setup fails.
+            writer_stopped: session.lock().await.resident_claude.is_none(),
+        },
+    };
+    let mut parked = false;
+    if let Some(mut resident) = parked_resident.take() {
+        match turn_runtime::transition(app, id, &launched.record, json!({"action":"parkNativeWriter","turnId":turn_id})).await {
+            Ok(()) => {
+                session.lock().await.resident_claude = Some(resident);
+                parked = true;
+            }
+            Err(error) => {
+                result.writer_stopped = resident.lane.close(false).await;
+                result.outcome = chat_turn_host::Outcome::Failed(error);
+            }
+        }
+    }
+    if !parked {
     if let Err(error) = turn_runtime::stop_proof(app, id, &launched.record, turn_id, result.writer_stopped).await {
         {
             let mut state = session.lock().await;
@@ -1875,26 +2000,35 @@ async fn run_turn(
         turn_runtime::publish_unverified(app, id, &error);
         return TurnEnd {
             id: launched.turn_id, attempt: launched.attempt_id, phase: "failed",
-            awaiting: None, text: String::new(), stopped: false, usage_durable: false,
+            awaiting: None, text: String::new(), stopped: false, parked: false, usage_durable: false,
             unattended: None,
         };
+    }
     }
     let usage_durable = matches!(&result.outcome, chat_turn_host::Outcome::Result(event) if event["usage"].is_object());
     let (phase, awaiting, text, unattended) = finish(app, id, session, turn_id, result.outcome).await;
     let finalized = !session.lock().await.active.as_ref().is_some_and(|active| active.id == turn_id);
-    if finalized {
+    if finalized && !parked {
         turn_runtime::remove_guard(app, turn_id).await;
+        if let Some(guard) = prior_guard.as_deref().filter(|guard| *guard != turn_id) {
+            turn_runtime::remove_guard(app, guard).await;
+        }
     }
-    TurnEnd {
+    let end = TurnEnd {
         id: launched.turn_id,
         attempt: launched.attempt_id,
         phase,
         awaiting,
         text,
-        stopped: finalized,
+        stopped: finalized && !parked,
+        parked: finalized && parked,
         usage_durable: usage_durable && phase == "succeeded",
         unattended,
+    };
+    if end.parked {
+        if let Some(resident) = session.lock().await.resident_claude.as_mut() { resident.last_end = Some(end.clone()); }
     }
+    end
 }
 
 async fn remember_codex_thread(
@@ -1924,6 +2058,7 @@ async fn remember_codex_thread(
     Ok(())
 }
 
+#[derive(Clone)]
 struct TurnEnd {
     id: String,
     attempt: String,
@@ -1931,13 +2066,14 @@ struct TurnEnd {
     awaiting: Option<String>,
     text: String,
     stopped: bool,
+    parked: bool,
     usage_durable: bool,
     unattended: Option<Value>,
 }
 
 impl TurnEnd {
     async fn report_unattended(&self, app: &App, id: &str) {
-        let Some(facts) = self.unattended.clone().filter(|_| self.stopped) else {
+        let Some(facts) = self.unattended.clone().filter(|_| self.stopped || self.parked) else {
             return;
         };
         report_unattended(app, id, facts).await;

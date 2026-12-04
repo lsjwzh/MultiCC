@@ -29,7 +29,7 @@ const VOICE_EDITED_SUFFIX: &str = r###"
 
 "###;
 pub const SUBTASK_HINT: &str =
-    "\n\n任务包含可独立完成的部分时，优先使用可用的子任务工具并行处理，由主会话核对并汇总结果。简单任务直接完成。";
+    "\n\n任务包含可独立完成的部分时，优先使用可用的子任务工具并行处理，由主会话核对并汇总结果。除非用户明确要求后台交接，否则等待本轮子任务全部结束并核对结果后再结束本轮；进度更新不能代替最终答复。简单任务直接完成。";
 pub const ENGLISH_SUFFIX: &str = "\n\nAll output must be in English.";
 pub const CHINESE_SUFFIX: &str = "\n\n所有输出都用中文输出。";
 pub const NOTES_PREFIX: &str =

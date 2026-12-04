@@ -534,6 +534,14 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                 }
                 continue;
             }
+            if state.resident_claude.as_ref().is_some_and(|resident| resident.writer.is_none()) {
+                if let Err(error) = super::retire_claude_resident(&app, &id, &mut state).await {
+                    let _ = delivery.release("writer_stop_unverified", true).await;
+                    state.shell_worker = false;
+                    super::turn_runtime::publish_unverified(&app, &id, &error);
+                    return;
+                }
+            }
             let writer = match Writer::acquire(&app, &delivery, &mut state, &worker).await {
                 Ok(writer) => writer,
                 Err(error) => {
@@ -583,8 +591,10 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                         Some((&writer, &delivery)),
                     )
                     .await;
-                    match writer.stop(end.stopped, Some(&end)).await {
-                        Ok(()) if end.stopped => {
+                    let writer_result = if end.parked { writer.park(&end).await }
+                        else { writer.stop(end.stopped, Some(&end)).await };
+                    match writer_result {
+                        Ok(()) if end.stopped || end.parked => {
                             let record = session.lock().await.stored.record.clone();
                             match super::turn_runtime::transition(
                                 &app, &id, &record,
@@ -593,6 +603,7 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                                 Ok(()) => {
                                     let completion = delivery.complete(&end).await;
                                     if completion.is_ok() {
+                                        if end.parked { super::schedule_claude_resident_reap(&app, &id, &session, &end.id); }
                                         end.report_unattended(&app, &id).await;
                                     }
                                     completion
@@ -605,11 +616,23 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                     }
                 }
                 Err((code, detail)) => {
-                    app.native_chat
-                        .publish(&id, error_frame(code, &detail), false);
-                    match writer.stop(true, None).await {
-                        Ok(()) => delivery.release(code, false).await,
-                        Err(error) => Err(error),
+                    if code != "resident_recycle_required" {
+                        app.native_chat.publish(&id, error_frame(code, &detail), false);
+                    }
+                    let mut state = session.lock().await;
+                    if state.resident_claude.is_some() {
+                        let retired = super::retire_claude_resident(&app, &id, &mut state).await;
+                        drop(state);
+                        match retired {
+                            Ok(()) => delivery.release(code, code == "resident_recycle_required").await,
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        drop(state);
+                        match writer.stop(true, None).await {
+                            Ok(()) => delivery.release(code, false).await,
+                            Err(error) => Err(error),
+                        }
                     }
                 }
             };
@@ -857,6 +880,7 @@ impl Delivery {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Writer {
     root: PathBuf,
     cwd: PathBuf,
@@ -870,6 +894,9 @@ impl Writer {
         state: &mut Session,
         worker: &str,
     ) -> Result<Self, String> {
+        if let Some(writer) = state.resident_claude.as_ref().and_then(|resident| resident.writer.as_ref()) {
+            return Ok(writer.clone());
+        }
         let (root, id, entry, worker) = (
             delivery.root.clone(),
             delivery.id.clone(),
@@ -953,19 +980,27 @@ impl Writer {
         turn: &str,
         attempt: &str,
         delivery: &Delivery,
+        resumed: bool,
     ) -> Result<(), String> {
         let (root, facts) = (self.root.clone(), self.facts.clone());
         let run = json!({"turnId":turn,"attemptId":attempt,"receiptId":delivery.shell_receipt,"taskId":delivery.task});
         blocking(move || {
             let mut tasks = task_store(&root)?;
             match pid {
+                Some(pid) if resumed => {
+                    let limit = match std::env::var("MULTICC_WORKSPACE_RUN_LIMIT") {
+                        Ok(text) => text.parse::<u64>().map_err(|_| "invalid MULTICC_WORKSPACE_RUN_LIMIT")?,
+                        Err(_) => 64,
+                    };
+                    tasks.resume_parked_chat_writer(&facts, pid, now(), &run, &json!({"executionLimit":limit}))
+                },
                 Some(pid) => tasks.start_chat_writer(&facts, pid, now(), &run),
                 None => tasks.start_remote_chat_writer(&facts, now(), &run),
             }
         }).await
     }
 
-    async fn stop(&self, stopped: bool, end: Option<&TurnEnd>) -> Result<(), String> {
+    pub(super) async fn stop(&self, stopped: bool, end: Option<&TurnEnd>) -> Result<(), String> {
         let (root, facts) = (self.root.clone(), self.facts.clone());
         let cwd = self.cwd.clone();
         let result = end.filter(|_| stopped).map(|end| json!({"turnId":end.id,"result":{
@@ -983,7 +1018,31 @@ impl Writer {
                 }
                 completion
             });
-            task_store(&root)?.finish_chat_writer(&facts, stopped, now(), result.as_ref())
+            let mut tasks = task_store(&root)?;
+            if stopped {
+                let workspace = required(&facts, "workspaceId")?;
+                let lease = tasks.delivery_record("workspace:lease", workspace)?;
+                if lease["state"] == "released" && lease["id"] == facts["leaseId"]
+                    && lease["sessionId"] == facts["sessionId"] && lease["generation"] == facts["generation"] {
+                    return Ok(());
+                }
+            }
+            tasks.finish_chat_writer(&facts, stopped, now(), result.as_ref())
+        }).await
+    }
+
+    async fn park(&self, end: &TurnEnd) -> Result<(), String> {
+        let (root, facts, cwd) = (self.root.clone(), self.facts.clone(), self.cwd.clone());
+        let mut completion = json!({"turnId":end.id,"result":{
+            "attemptId":end.attempt,"outcome":if end.phase == "released" { "cancelled" } else { end.phase },
+            "resultDurable":end.phase == "succeeded","usageDurable":end.usage_durable,"pendingInput":end.awaiting.is_some()
+        }});
+        blocking(move || {
+            match code_revision::observe_revision(&cwd, code_revision::DEFAULT_MAX_BYTES, code_revision::DEFAULT_MAX_FILES, 0) {
+                Ok(code) => { completion["code"] = json!({"repoId":code.repo_id,"head":code.head,"revision":code.revision,"dirty":code.dirty}); completion["error"] = Value::Null; }
+                Err(error) => completion["error"] = json!(error),
+            }
+            task_store(&root)?.park_chat_writer(&facts, now(), &completion)
         }).await
     }
 }

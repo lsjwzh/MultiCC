@@ -524,7 +524,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         worker.abort();
         let _ = worker.await;
     }
-    if !options.node_enabled() && !app.native_chat.drain().await {
+    if !options.node_enabled() && !app.native_chat.drain(&app).await {
         log("native chat writers still require exit verification");
     }
     if let Some(worker) = orchestration_worker {

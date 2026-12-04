@@ -147,6 +147,23 @@ function handleUser(message) {
       num_turns: 1, session_id: sessionId });
     return;
   }
+  if (text.includes('EVT_NATIVE_HOLD_PENDING')) {
+    emit({ type: 'system', subtype: 'task_started', task_id: 'held-pending' });
+    result('starting');
+    return;
+  }
+  if (text.includes('EVT_NATIVE_HOLD')) {
+    emit({ type: 'system', subtype: 'task_started', task_id: 'held-1' });
+    result('starting', { usage: { input_tokens: 3 } });
+    setTimeout(() => {
+      emit({ type: 'system', subtype: 'task_notification', task_id: 'held-1', status: 'completed' });
+      emit({ type: 'user', message: { role: 'user', content: '<task-notification>done</task-notification>' } });
+      emit({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'final answer' }] } });
+      emit({ type: 'result', subtype: 'success', is_error: false, origin: { kind: 'task-notification' },
+        result: 'final answer', usage: { input_tokens: 7 } });
+    }, 300);
+    return;
+  }
   if (text.includes('EVT_BG_TASK')) {
     emit({ type: 'system', subtype: 'task_started', task_id: 'bg_evt_1',
       description: 'background probe', session_id: sessionId });
@@ -251,6 +268,12 @@ input.on('line', line => {
     return;
   }
   if (request.subtype === 'set_model') { emit(success(message)); return; }
+  if (request.subtype === 'mcp_set_servers') {
+    const reply = success(message);
+    reply.response.response = { added: [], removed: [], errors: request.servers?.bad ? { bad: 'failed' } : {} };
+    emit(reply);
+    return;
+  }
   if (request.subtype === 'get_task_output') {
     emit({ type: 'control_response', response: { subtype: 'success',
       request_id: message.request_id,

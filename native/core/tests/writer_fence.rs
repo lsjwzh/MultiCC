@@ -79,6 +79,134 @@ fn finalize(version: Value) -> Value {
 fn read(store: &mut TaskStore, kind: &str, id: &str) -> Value {
     call(store, json!({"op":"get","kind":kind,"id":id})).unwrap()
 }
+
+#[test]
+fn parked_resident_keeps_workspace_fenced_without_claiming_writer_exit() {
+    let mut f = Fixture::new();
+    let mut writer = identity("writerLeaseAcquire");
+    writer["writerId"] = json!("resident");
+    writer["writerKind"] = json!("session");
+    call(&mut f.store, writer.clone()).unwrap();
+    let mut annotate = writer.clone();
+    annotate["op"] = json!("writerLeaseAnnotatePid");
+    annotate["pid"] = json!(4321);
+    call(&mut f.store, annotate).unwrap();
+    let completion = finalize(Value::Null);
+    f.store.park_chat_writer(&writer, 2, &completion).unwrap();
+    assert_eq!(
+        read(&mut f.store, "workspace:lease", "w")["state"],
+        "parked"
+    );
+    assert_eq!(
+        read(&mut f.store, "delivery:run", "turn")["state"],
+        "finalized"
+    );
+    assert!(call(&mut f.store, identity("writerFenceSnapshot"))
+        .unwrap_err()
+        .contains("workspace_writer_active"));
+    assert_eq!(
+        read(&mut f.store, "workspace:writer-leases", "w")["writers"]["resident"]["state"],
+        "active"
+    );
+    // Release is only legal after the host really stops the process group.
+    f.store.finish_chat_writer(&writer, true, 3, None).unwrap();
+    assert_eq!(
+        read(&mut f.store, "workspace:lease", "w")["state"],
+        "released"
+    );
+}
+
+#[test]
+fn parking_rejects_a_foreign_or_concurrent_writer_without_finalizing() {
+    let mut f = Fixture::new();
+    let mut writer = identity("writerLeaseAcquire");
+    writer["writerId"] = json!("resident");
+    writer["writerKind"] = json!("session");
+    call(&mut f.store, writer.clone()).unwrap();
+    let mut annotate = writer.clone();
+    annotate["op"] = json!("writerLeaseAnnotatePid");
+    annotate["pid"] = json!(4321);
+    call(&mut f.store, annotate).unwrap();
+    let mut other = writer.clone();
+    other["writerId"] = json!("other");
+    other["writerKind"] = json!("background");
+    call(&mut f.store, other).unwrap();
+    assert!(f
+        .store
+        .park_chat_writer(&writer, 2, &finalize(Value::Null))
+        .unwrap_err()
+        .contains("workspace_writer_active"));
+    assert_eq!(
+        read(&mut f.store, "delivery:run", "turn")["state"],
+        "running"
+    );
+    assert_eq!(
+        read(&mut f.store, "workspace:lease", "w")["state"],
+        "running"
+    );
+}
+
+#[test]
+fn parked_writer_resumes_with_same_pid_and_new_receipt_only_if_capacity_allows() {
+    let mut f = Fixture::new();
+    let mut writer = identity("writerLeaseAcquire");
+    writer["writerId"] = json!("resident");
+    writer["writerKind"] = json!("session");
+    call(&mut f.store, writer.clone()).unwrap();
+    let mut annotate = writer.clone();
+    annotate["op"] = json!("writerLeaseAnnotatePid");
+    annotate["pid"] = json!(4321);
+    call(&mut f.store, annotate).unwrap();
+    f.store
+        .park_chat_writer(&writer, 2, &finalize(Value::Null))
+        .unwrap();
+    let workspace = json!({"id":"w","path":"/test/path","baseRef":"main"});
+    let receipt = json!({"status":"accepted","nativeAdmission":true,"result":{"sessionId":"s"},"taskId":"task","roleSnapshotId":null});
+    let other_lease = json!({"id":"other-lease","workspaceId":"other","sessionId":"other","epoch":"e","generation":1,"state":"running","operationId":"other-op"});
+    for (kind, id, body) in [
+        ("workspace:record", "w", workspace),
+        ("receipt", "next-receipt", receipt),
+        ("workspace:lease", "other", other_lease),
+    ] {
+        call(
+            &mut f.store,
+            json!({"op":"set","kind":kind,"id":id,"body":body.to_string()}),
+        )
+        .unwrap();
+    }
+    let run =
+        json!({"turnId":"turn-next","attemptId":"a2","receiptId":"next-receipt","taskId":"task"});
+    assert!(f
+        .store
+        .resume_parked_chat_writer(&writer, 4321, 3, &run, &json!({"executionLimit":1}))
+        .unwrap_err()
+        .contains("workspace_execution_capacity"));
+    assert_eq!(
+        read(&mut f.store, "workspace:lease", "w")["state"],
+        "parked"
+    );
+    assert!(
+        f.store
+            .resume_parked_chat_writer(&writer, 4322, 3, &run, &json!({"executionLimit":2}))
+            .is_err(),
+        "a different PID cannot adopt the old lease"
+    );
+    f.store
+        .resume_parked_chat_writer(&writer, 4321, 3, &run, &json!({"executionLimit":2}))
+        .unwrap();
+    assert_eq!(
+        read(&mut f.store, "workspace:lease", "w")["state"],
+        "running"
+    );
+    assert_eq!(
+        read(&mut f.store, "delivery:run", "turn-next")["attemptId"],
+        "a2"
+    );
+    assert_eq!(
+        read(&mut f.store, "workspace:writer-leases", "w")["writers"]["resident"]["pid"],
+        4321
+    );
+}
 fn reactivated(kind: &str) {
     let mut f = Fixture::new();
     let snapshot = call(&mut f.store, identity("writerFenceSnapshot")).unwrap();

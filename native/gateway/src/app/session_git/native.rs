@@ -90,7 +90,7 @@ async fn base(dir: &Value) -> String {
 async fn active(app: &App, row: &Value) -> bool {
     let id = field(row, "id").unwrap_or_default();
     let live = crate::ws_chat_native::lifecycle::live(app, id).await;
-    live["streaming"] == true || live["working"] == true
+    live["streaming"] == true || live["working"] == true || live["resident"] == true
 }
 
 async fn read_diff_file(root: &str, relative: &str) -> Option<Vec<u8>> {
@@ -144,6 +144,9 @@ async fn transaction(app: Arc<App>, params: Value) -> Result<Value, String> {
     // The session owner serializes admission/lifecycle. Use the same ordering
     // as restore: lifecycle before the repository lock.
     let _lifecycle = app.native_chat.lock_lifecycle(id).await;
+    if let Err(error) = app.native_chat.retire_idle_resident(&app, id).await {
+        return Ok(json!({"result":{"ok":false,"blocked":true,"reasons":["busy"],"error":error}}));
+    }
     let repo_lock = directory_list::repo_lock(repo).await;
     let permit = repo_lock.lock().await;
     // Record ownership may have changed while the request waited.

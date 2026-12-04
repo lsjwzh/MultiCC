@@ -234,6 +234,7 @@ impl TaskStore {
                     "materializing",
                     "starting",
                     "running",
+                    "parked",
                     "uncertain",
                 ]
                 .contains(&text(&lease["state"]))
@@ -319,6 +320,7 @@ impl TaskStore {
                     "materializing",
                     "starting",
                     "running",
+                    "parked",
                     "uncertain",
                 ]
                 .contains(&text(&lease["state"]));
@@ -469,7 +471,7 @@ impl TaskStore {
         self.atomic(|store| {
             let lease = store.get("workspace:lease", workspace)?;
             if text(&lease["id"]) != lease_id || text(&lease["epoch"]) != epoch || text(&lease["sessionId"]) != session || text(&lease["workspaceId"]) != workspace || lease["generation"] != generation
-                || !["reserved", "materializing", "starting", "running", "uncertain"].contains(&text(&lease["state"])) {
+                || !["reserved", "materializing", "starting", "running", "parked", "uncertain"].contains(&text(&lease["state"])) {
                 return Err("workspace_lease_stale".into());
             }
             store.ensure_no_writer_leases(workspace)?;

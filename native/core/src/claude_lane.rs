@@ -324,6 +324,7 @@ pub enum PendingKind {
     Initialize,
     Interrupt,
     SetModel,
+    SetMcpServers,
     GetTaskOutput,
     StopTask,
 }
@@ -621,6 +622,13 @@ pub fn set_model_line(request_id: &str, model: Option<&str>) -> String {
         "type": "control_request",
         "request": request,
     })
+    .to_string()
+}
+
+/// Replace the dynamically managed MCP server set at a turn boundary.
+pub fn set_mcp_servers_line(request_id: &str, servers: &Value) -> String {
+    json!({"request_id":request_id,"type":"control_request",
+        "request":{"subtype":"mcp_set_servers","servers":servers}})
     .to_string()
 }
 
