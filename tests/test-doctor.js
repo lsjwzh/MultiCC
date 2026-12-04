@@ -144,14 +144,21 @@ test('tool loop reports unknown tools back to the model and stops at maxTurns', 
   assert.match(seen[1].messages.at(-1).content, /未知工具/);
 });
 
-test('session doctor completes a real run and exposes the report to its host port', async () => {
+test('session doctor diagnoses from the session worktree and exposes the report to its host port', async t => {
   const { tools: _ignore, ...fx } = fixture(false);
+  t.after(() => fs.rmSync(fx.root, { recursive: true, force: true }));
+  const gitCalls = [];
   const doctor = createDoctorService({
     getSession: id => (id === 's1' ? { id: 's1', worktreePath: fx.worktree } : null), loadHistory: () => [], cwdOf: () => fx.worktree,
     resolveTarget: () => ({ target: { wireApi: 'messages', url: 'http://x', apiKey: 'k' }, model: 'm' }),
-    repoRoot: fx.root, dataDir: fx.root, logDirs: [], exec: async () => ({ code: 0, stdout: '## main', stderr: '' }),
-    loop: async ({ user, tools }) => {
+    repoRoot: fx.root, dataDir: fx.root, logDirs: [], exec: async (argv, cwd) => {
+      gitCalls.push({ argv, cwd });
+      return { code: 0, stdout: '## multicc/s1', stderr: '' };
+    },
+    loop: async ({ user, tools, system }) => {
       assert.match(user, /Preliminary snapshot/);
+      assert.match(user, /## multicc\/s1/);
+      assert.match(system, /queueState=completed records the latest queue work settlement/);
       assert.ok(!tools.some(t => t.name === 'edit_file'));
       return { finished: true, turns: 2, report: { summary: 'ok', rootCause: 'stale lock' } };
     },
@@ -164,6 +171,7 @@ test('session doctor completes a real run and exposes the report to its host por
   const run = doctor.get(started.runId);
   assert.equal(run.status, 'done');
   assert.equal(run.report.rootCause, 'stale lock');
+  assert.deepEqual(gitCalls, [{ argv: ['git', 'status', '--short', '--branch'], cwd: fx.worktree }]);
 });
 
 test('service refuses politely when Aux is unavailable', () => {
@@ -326,7 +334,8 @@ test('native doctor lifecycle matches the frozen service with synthetic IO', asy
       exec: async argv => { trace.push(argv); return { code: 0, stdout: 'clean', stderr: '' }; },
       onChange: run => trace.push([run.status, run.events.length, run.actions.length]),
       loop: async args => {
-        trace.push([args.user, args.system, args.maxTurns, args.timeoutMs]);
+        const system = args.system.replace(/^- (?:Diagnose the session repository|queueState=completed).*\n/gm, '');
+        trace.push([args.user, system, args.maxTurns, args.timeoutMs]);
         entered();
         if (mode === 'cancel') await new Promise((resolve, reject) => {
           args.signal.addEventListener('abort', () => { const e = new Error('cancel'); e.cancelled = true; reject(e); });
