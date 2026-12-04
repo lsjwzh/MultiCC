@@ -10,8 +10,8 @@
       "migrationStrategy": "Introduce an explicit config root, copy forward atomically, keep a read-only legacy fallback for one release, then remove package-root writes.",
       "sources": [
         {
-          "file": "src/native/binding.js",
-          "anchor": "envPath: () => process.env.MULTICC_ENV_FILE"
+          "file": "native/core/src/dotenv.rs",
+          "anchor": "std::env::var_os(\"MULTICC_ENV_FILE\")"
         },
         {
           "file": "native/addon/src/host_write_routes.rs",
@@ -27,8 +27,8 @@
       "migrationStrategy": "Wire the existing MULTICC_MEMORY_ROOT override through createPaths, then perform a directory-level copy-forward with rollback metadata.",
       "sources": [
         {
-          "file": "server.js",
-          "anchor": "const MEMORY_STORE_ROOT = process.env.MULTICC_MEMORY_ROOT || path.join(__dirname, 'memories');"
+          "file": "native/gateway/src/app/employees.rs",
+          "anchor": "if let Some(env_val) = std::env::var_os(\"MULTICC_MEMORY_ROOT\") {"
         }
       ]
     },
@@ -261,8 +261,8 @@
       "migrationStrategy": "Keep the write private (0700 directory, 0600 file) and idempotent; if the agent root ever moves, copy power-settings.json forward together with the agent's other config and keep a read-only fallback for one release rather than relocating this file alone.",
       "sources": [
         {
-          "file": "src/native/binding.js",
-          "anchor": "const createPowerPreferences = ({ dir = process.env.MULTICC_AGENT_DIR || path.join(require('node:os').homedir(), '.multicc', 'agent') } = {}) =>"
+          "file": "native/gateway/src/app/host_power.rs",
+          "anchor": "override_path(\"MULTICC_AGENT_DIR\", || self.home.join(\".multicc/agent\"))"
         },
         {
           "file": "native/addon/src/host_power_services.rs",
@@ -355,8 +355,8 @@
           "anchor": "&[home, text(ports, \".multicc\")?, text(ports, \"git\")?]"
         },
         {
-          "file": "src/native/bootstrap-apis.js",
-          "anchor": "return env.MULTICC_PORTABLE_GIT_DIR || path.join(os.homedir(), '.multicc', 'git');"
+          "file": "native/gateway/src/app/host_ops_routes/developer_tools.rs",
+          "anchor": "let dir = std::env::var_os(\"MULTICC_PORTABLE_GIT_DIR\")"
         }
       ]
     },
@@ -586,8 +586,8 @@
       "migrationStrategy": "Derive the override root from MULTICC_DATA_DIR, copy existing per-session files forward atomically with private permissions, keep the historical root as a read-only fallback for one release, and prune overrides whose session no longer exists.",
       "sources": [
         {
-          "file": "src/native/binding.js",
-          "anchor": "const settingsOverridesDir = path.join(require('node:os').homedir(), '.multicc', 'claude-settings-overrides');"
+          "file": "native/core/src/turn_hook/settings.rs",
+          "anchor": "pub fn claude_settings("
         },
         {
           "file": "native/addon/src/claude_settings_override.rs",

@@ -32,12 +32,12 @@ const {
   PortUnavailableError, findFreePort, probePort, selectPort,
 } = require(path.join(DESKTOP, 'lib', 'port-chooser.js'));
 const { waitForReadiness } = require(path.join(DESKTOP, 'lib', 'health-probe.js'));
-const { MACOS_AGENT_FILES, POWERD_FILES, LINUX_AGENT_FILES, WINDOWS_AGENT_FILES } = require(path.join(ROOT, 'scripts', 'desktop-bundle-server.js'));
 const desktopEnv = require(path.join(DESKTOP, 'lib', 'desktop-env.js'));
 const { createBackendSupervisor } = require(path.join(DESKTOP, 'lib', 'backend-supervisor.js'));
 const { reclaimOrphan, pidAlive } = require(path.join(DESKTOP, 'lib', 'orphan-reclaim.js'));
 const releaseArtifacts = require(path.join(DESKTOP, 'lib', 'release-artifacts.js'));
-const { verifyServerDependencies, verifyDesktopResources } = require('../scripts/desktop-verify-resources');
+const { verifyDesktopResources } = require('../scripts/desktop-verify-resources');
+const { nativeResources } = require('../scripts/standalone-native-resources');
 
 function tmpdir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -293,27 +293,18 @@ test('desktop-env resolves packaged and dev layouts', () => {
   assert.equal(packaged.memoryRoot, path.join(packaged.dataRoot, 'memories'));
   assert.equal(packaged.envFile, '/Users/u/Library/Application Support/MultiCC/multicc.env');
   assert.equal(packaged.logsDir, '/Users/u/Library/Application Support/MultiCC/logs');
-  // Packaged session CLIs may use the staged Node runtime.
-  assert.equal(packaged.runtimeNode, '/Applications/Resources/runtime/bin/node');
-  assert.equal(packaged.launcherDir, '/Applications/Resources/launcher');
+  assert.equal(packaged.runtimeNode, undefined);
+  assert.equal(packaged.launcherDir, undefined);
 
   const dev = desktopEnv.resolveDesktopEnv({ isPackaged: false, userData: '/ignored', repoRoot: '/repo' });
   assert.equal(dev.serverDir, '/repo');
   assert.equal(dev.dataRoot, '/repo/.desktop-dev-data');
   assert.equal(dev.envFile, '/repo/.desktop-dev-data/multicc.env');
   assert.equal(dev.runtimeNode, undefined);
-  assert.equal(dev.launcherDir, null);
+  assert.equal(dev.launcherDir, undefined);
 });
 
-test('desktop-env resolves the runtime path the bundle actually writes', () => {
-  const bundleScript = require(path.join(ROOT, 'scripts', 'standalone-bundle.js'));
-  for (const platform of ['darwin', 'linux', 'win32']) {
-    assert.equal(desktopEnv.runtimeNodeIn('/r', platform), bundleScript.runtimeNodePath('/r', platform),
-      `${platform}: the shell and the bundle builder must agree on where node lives`);
-  }
-});
-
-test('buildChildEnv: dotenv fills gaps, desktop knobs always win, bundled runtime first on PATH', () => {
+test('buildChildEnv: dotenv fills gaps, desktop knobs always win, pure-Rust env stays clean', () => {
   const layout = desktopEnv.resolveDesktopEnv({ isPackaged: true, resourcesPath: '/r', userData: '/u' });
   const env = desktopEnv.buildChildEnv({
     port: 3457,
@@ -328,15 +319,12 @@ test('buildChildEnv: dotenv fills gaps, desktop knobs always win, bundled runtim
   assert.equal(env.MULTICC_MEMORY_ROOT, layout.memoryRoot);
   assert.equal(env.MULTICC_ENV_FILE, layout.envFile);
   assert.equal(env.MULTICC_DESKTOP, '1');
-  // No file tree can tell this shell from a standalone install (both stage
-  // app-server/ + runtime/ + launcher/), so the backend carries an explicit
-  // marker; the standalone launcher calls the same module without it.
   assert.equal(env.MULTICC_DESKTOP_SHELL, undefined, 'standalone-style children carry no shell marker');
   const stale = { MULTICC_RUST_ADDON: '/old/kernel.node', MULTICC_RUST_PREBUILT_DIR: '/old/prebuilt' };
   const packaged = desktopEnv.buildChildEnv({ port: 3457, desktopEnv: layout, baseEnv: stale });
   const kernels = path.join(layout.serverDir, 'native', 'prebuilt');
   assert.equal(packaged.MULTICC_RUST_PREBUILT_DIR, kernels);
-  assert.equal(packaged.MULTICC_RUST_ADDON, path.join(kernels, `${process.platform}-${process.arch}`, 'multicc_core.node'));
+  assert.equal(packaged.MULTICC_RUST_ADDON, undefined);
   const launch = desktopEnv.gatewayLaunch({ serverDir: layout.serverDir, packaged: true,
     env: { ...stale, MULTICC_GATEWAY_BIN: '/old/multicc-gateway' }, platform: 'darwin', arch: 'arm64', exists: () => true });
   assert.equal(launch.command, path.join(kernels, 'darwin-arm64', 'multicc-gateway'));
@@ -355,7 +343,7 @@ test('buildChildEnv: dotenv fills gaps, desktop knobs always win, bundled runtim
   });
   assert.equal(leaked.MULTICC_STANDALONE_DETACHED, undefined, 'the launcher background marker never reaches the server');
   assert.equal(env.ELECTRON_RUN_AS_NODE, undefined);
-  assert.equal(env.PATH, `${path.dirname(layout.runtimeNode)}${path.delimiter}/bin`);
+  assert.equal(env.PATH, '/bin');
   // existing env wins over .env; empty slots get filled
   assert.equal(env.SOME_KEY, 'from-env');
   assert.equal(env.EMPTY_KEY, 'filled');
@@ -383,21 +371,15 @@ test('the desktop launches the Rust backend from its build directory', () => {
   assert.equal(desktopEnv.gatewayBinary({ serverDir, env: {}, platform: 'darwin', arch: 'arm64' }), prebuilt);
   assert.equal(desktopEnv.gatewayBinary({ serverDir, env: {}, platform: 'win32', arch: 'x64' }),
     path.join(serverDir, 'native', 'prebuilt', 'win32-x64', 'multicc-gateway.exe'));
-  // Same precedence as src/native/binding.js: an explicit addon, then a prebuilt dir.
-  assert.equal(desktopEnv.gatewayBinary({ serverDir, env: { MULTICC_RUST_ADDON: '/cache/x/darwin-arm64/multicc_core.node' },
-    platform: 'darwin', arch: 'arm64' }), path.resolve('/cache/x/darwin-arm64/multicc-gateway'));
   assert.equal(desktopEnv.gatewayBinary({ serverDir, env: { MULTICC_RUST_PREBUILT_DIR: '/ci/prebuilt' },
     platform: 'linux', arch: 'x64' }), path.join('/ci/prebuilt', 'linux-x64', 'multicc-gateway'));
   assert.equal(desktopEnv.gatewayBinary({ serverDir, env: { MULTICC_GATEWAY_BIN: '/ci/rust/multicc-gateway' } }),
     path.resolve('/ci/rust/multicc-gateway'));
 
-  const launch = desktopEnv.gatewayLaunch({ serverDir, env: { MULTICC_COMPAT_HOST: '1' },
+  const launch = desktopEnv.gatewayLaunch({ serverDir, env: {},
     platform: 'darwin', arch: 'arm64', exists: () => true });
   assert.deepEqual(launch, { command: prebuilt,
     args: ['serve', '--cwd', serverDir, '--stdin-lifeline'] });
-  const standaloneLaunch = desktopEnv.gatewayLaunch({ serverEntry: path.join(serverDir, 'server.js'), env: {},
-    platform: 'darwin', arch: 'arm64', exists: () => true });
-  assert.deepEqual(standaloneLaunch, launch);
   assert.throws(() => desktopEnv.gatewayLaunch({ serverDir, env: {},
     platform: 'darwin', arch: 'arm64', exists: () => false }),
   error => error.code === 'GATEWAY_MISSING' && error.message.includes(prebuilt));
@@ -773,282 +755,11 @@ test('release-artifacts: name validation, digest-only sidecars, manifest', () =>
 
 // ── staging script ──────────────────────────────────────────────────────────
 
-test('desktop-bundle-server stages a runnable server tree without the APK', { timeout: 120_000 }, () => {
-  const out = tmpdir('desktop-stage-');
-  const res = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'desktop-bundle-server.js'),
-    '--out', path.join(out, 'app-server'), '--no-install'], { encoding: 'utf8' });
-  assert.equal(res.status, 0, `staging failed: ${res.stderr}`);
-  const staged = path.join(out, 'app-server');
-  assert.equal(fs.existsSync(path.join(staged, 'scripts/multicc-router-mcp.js')), false);
-  for (const must of ['server.js', 'src/native/binding.js', 'public/air.html', 'public/chat.html',
-    // The offline fallback the voice panel names when the in-app download keeps
-    // failing. Without it in the bundle, on-device ASR is unreachable on every
-    // standalone install — the exact hole this file exists to close.
-    'scripts/setup-local-asr.sh',
-    // The portable-git installer the one-click fix and install.sh run on a Mac
-    // without the Command Line Tools (src/portable-git.js looks for it here).
-    'install-git.sh',
-    'src/native/binding.js',
-    'src/native/detached-client-entry.js',
-    'native/addon/src/provider_binding_catalog.json',
-    'skills/multicc-artifact/references/registration-rule.md',
-    'package.json', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES]) {
-    assert.ok(fs.existsSync(path.join(staged, must)), `staged tree missing ${must}`);
-  }
-  for (const retired of ['src/voice/qwen-audio-installer.js', 'src/network/sdk-bridges.js', 'plugins/cron/cron-tasks.js', 'plugins/cron/fanout-migration.js', 'plugins/utils/git-push.js']) {
-    assert.equal(fs.existsSync(path.join(staged, retired)), false, `retired Node implementation was packaged: ${retired}`);
-  }
-  assert.match(fs.readFileSync(path.join(staged, 'src/native/binding.js'), 'utf8'), /native\.cronTasksApi/);
-  assert.match(fs.readFileSync(path.join(staged, 'src/native/binding.js'), 'utf8'), /getNative\(\)\.sdkBridgesApi/);
-  // The macOS agent installer is run by the server at startup, the powerd
-  // installer is run inside the one admin prompt 「关盖运行」 raises, and the ASR
-  // fetcher is run by hand: all three must stay executable or they would
-  // silently do nothing.
-  for (const sh of [...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES, 'scripts/setup-local-asr.sh', 'install-git.sh']
-    .filter(f => f.endsWith('.sh'))) {
-    assert.ok(fs.statSync(path.join(staged, sh)).mode & 0o100, `${sh} must stay executable`);
-  }
-  // server.js requires every plugins/* module unconditionally at boot; a tree
-  // without them dies before /readyz (caught for real by the local smoke run).
-  const rootPlugins = require('child_process').execFileSync(
-    'git', ['ls-files', 'plugins'], { cwd: ROOT }).toString().trim().split('\n').filter(Boolean);
-  for (const rel of rootPlugins) {
-    assert.ok(fs.existsSync(path.join(staged, rel)), `staged tree missing ${rel}`);
-  }
-  assert.equal(fs.existsSync(path.join(staged, 'public', 'multicc.apk')), false, '62MB APK must not ship inside desktop bundles');
-  const pkg = JSON.parse(fs.readFileSync(path.join(staged, 'package.json'), 'utf8'));
-  assert.ok(pkg.optionalDependencies['sherpa-onnx-node'], 'sherpa becomes optional (graceful ASR degrade)');
-  assert.equal(pkg.dependencies['sherpa-onnx-node'], undefined);
-  assert.equal(pkg.dependencies['@iarna/toml'], undefined, 'the packaged server uses the native Grok config writer');
-  assert.equal(pkg.version, require(path.join(ROOT, 'package.json')).version);
-  const { builtinMemoryRules } = require(path.join(staged, 'src/native/binding'));
-  for (const [key, reference] of [
-    ['DOCS_REGISTRY_RULE', 'multicc-artifact/references/registration-rule.md'],
-    ['SECRET_VAULT_RULE', 'multicc-secrets/references/secret-vault-rule.md'],
-    ['SHARED_FILES_RULE', 'multicc-workspaces/references/shared-files-rule.md'],
-  ]) {
-    assert.equal(builtinMemoryRules[key], fs.readFileSync(path.join(staged, 'skills', reference), 'utf8').trim());
-  }
-});
-
-// A stub repo root is enough for the staging script: it copies these entries and
-// only reaches the runtime sanity gate after a successful install.
-function stubRepoRoot(dir) {
-  fs.writeFileSync(path.join(dir, 'package.json'),
-    `${JSON.stringify({ name: 'stub', version: '1.0.0', dependencies: {} }, null, 2)}\n`);
-  for (const rel of ['server.js', 'public/chat.html', 'public/air.html',
-    'plugins/.keep',
-    'scripts/setup-local-asr.sh', 'install-git.sh',
-    'src/native/binding.js',
-    'src/native/detached-client-entry.js', ...MACOS_AGENT_FILES, ...POWERD_FILES, ...LINUX_AGENT_FILES, ...WINDOWS_AGENT_FILES,
-    'skills/multicc-artifact/references/registration-rule.md',
-    'native/core/src/task_planning_status.json', 'native/addon/src/provider_binding_catalog.json']) {
-    const file = path.join(dir, rel);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, '');
-  }
-  for (const asset of ['native/core/src/task_planning_status.json', 'native/addon/src/provider_binding_catalog.json']) {
-    fs.copyFileSync(path.join(__dirname, '..', asset), path.join(dir, asset));
-  }
-  return dir;
-}
-
-function stageWithStubNpm(body, extraArgs = []) {
-  const root = stubRepoRoot(tmpdir('desktop-stage-root-'));
-  // These tests exercise npm behavior, including failures. Supply the native
-  // staging prerequisite for every target so a missing addon cannot hide npm.
-  const fixtureEnv = {};
-  {
-    const platformIndex = extraArgs.indexOf('--platform');
-    const archIndex = extraArgs.indexOf('--arch');
-    const platform = platformIndex < 0 ? process.platform : extraArgs[platformIndex + 1];
-    const arch = archIndex < 0 ? process.arch : extraArgs[archIndex + 1];
-    const prebuilt = path.join(root, 'fixture-prebuilt');
-    const dir = path.join(prebuilt, `${platform}-${arch}`);
-    fs.mkdirSync(dir, { recursive: true });
-    const header = Buffer.alloc(32);
-    if (platform === 'darwin') {
-      header.writeUInt32LE(0xfeedfacf, 0);
-      header.writeUInt32LE(arch === 'arm64' ? 0x0100000c : 0x01000007, 4);
-    } else {
-      header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
-      header.writeUInt16LE(arch === 'arm64' ? 0xb7 : 0x3e, 18);
-    }
-    fs.writeFileSync(path.join(dir, 'multicc_core.node'), header);
-    fixtureEnv.MULTICC_RUST_PREBUILT_DIR = prebuilt;
-  }
-  const bin = tmpdir('desktop-stage-bin-');
-  const npm = path.join(bin, process.platform === 'win32' ? 'npm.cmd' : 'npm');
-  fs.writeFileSync(npm, `#!/bin/sh\n${body}\n`);
-  fs.chmodSync(npm, 0o755);
-  return spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'desktop-bundle-server.js'),
-    '--out', path.join(root, 'staged'), '--repo-root', root, '--install', ...extraArgs], {
-    encoding: 'utf8',
-    env: { ...process.env, ...fixtureEnv, PATH: [bin, ...process.env.PATH.split(path.delimiter)].join(path.delimiter) },
-  });
-}
-
-test('desktop-bundle-server stages for the target arch, not the build host', { timeout: 60_000 }, () => {
-  if (process.platform === 'win32') return; // the stub npm is a POSIX shell script
-  const { parseArgs, crossArchNpmEnv } = require(path.join(ROOT, 'scripts', 'desktop-bundle-server.js'));
-  assert.equal(parseArgs(['--arch', 'x64', '--platform', 'darwin']).arch, 'x64');
-  assert.deepEqual(crossArchNpmEnv({ arch: 'x64', platform: 'darwin' }), {
-    npm_config_arch: 'x64', npm_config_cpu: 'x64', npm_config_platform: 'darwin', npm_config_os: 'darwin',
-  });
-  assert.deepEqual(crossArchNpmEnv({}), {}, 'no target flags must leave the host defaults alone');
-  // A typo has to fail here: --arch arn64 would quietly stage for the host and
-  // put the host's architecture into the x64 dmg again.
-  const bad = spawnSync(process.execPath,
-    [path.join(ROOT, 'scripts', 'desktop-bundle-server.js'), '--arch', 'arn64'], { encoding: 'utf8' });
-  assert.equal(bad.status, 2);
-  assert.match(bad.stderr, /unsupported --arch arn64/);
-
-  // npm's own view of the target is the --os/--cpu flag pair; the npm_config_*
-  // environment is what the optional prebuilt packages (sherpa-onnx) resolve
-  // against, and what keeps a cross-arch build from staging the host's binary.
-  const staged = stageWithStubNpm(
-    'mkdir -p node_modules/express\n'
-    + 'echo "ARGS:$@"; env | grep -E "^npm_config_(os|cpu|arch|platform)=" | sort',
-    ['--arch', 'x64', '--platform', 'darwin']);
-  assert.equal(staged.status, 0, staged.stderr);
-  assert.match(staged.stdout, /ARGS:install --omit=dev --no-audit --no-fund --os=darwin --cpu=x64/);
-  for (const key of ['npm_config_arch=x64', 'npm_config_cpu=x64',
-    'npm_config_platform=darwin', 'npm_config_os=darwin']) {
-    assert.match(staged.stdout, new RegExp(`^${key}$`, 'm'), `${key} must reach the staged npm`);
-  }
-});
-
-test('desktop-bundle-server names why npm did not complete', { timeout: 60_000 }, () => {
-  if (process.platform === 'win32') return; // the stub npm is a POSIX shell script
-  const killed = stageWithStubNpm('kill -TERM $$');
-  assert.equal(killed.status, 1);
-  // Signal death leaves status null; "failed with status null" named no cause and
-  // sent three desktop release runs chasing an OOM that never happened.
-  assert.match(killed.stderr, /npm install never completed \(killed by signal SIGTERM\)/);
-  const exited = stageWithStubNpm('exit 3');
-  assert.equal(exited.status, 1);
-  assert.match(exited.stderr, /npm install failed with status 3/);
-});
-
-test('desktop-bundle-server spawns npm through a shell on Windows', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'scripts', 'desktop-bundle-server.js'), 'utf8');
-  // Node >= 20.12 rejects .cmd/.bat without shell: true, so windows-latest never
-  // even started the install. Only that runner can exercise it; pin the source.
-  assert.match(src, /const win = process\.platform === 'win32';/);
-  assert.match(src, /shell: win,/);
-});
-
-// ── gates: MULTICC_DESKTOP server-side behavior ─────────────────────────────
-
 function writeBundleFile(resources, rel, content = '') {
   const file = path.join(resources, rel);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, content);
 }
-
-function dependencyFixture(resources) {
-  writeBundleFile(resources, 'app-server/server.js');
-  writeBundleFile(resources, 'app-server/package.json', JSON.stringify({ dependencies: {
-    'cli-provider-router': '0.5.1',
-  } }));
-  writeBundleFile(resources, 'app-server/node_modules/@iarna/toml/index.js',
-    'exports.parse = () => ({ value: 1 });');
-  writeBundleFile(resources, 'app-server/node_modules/cli-provider-router/index.js',
-    "require('@iarna/toml'); exports.API_VERSION = '1.1.0';");
-  for (const rel of ['launcher/standalone-cli.js', 'launcher/standalone-launcher.js']) {
-    writeBundleFile(resources, rel);
-  }
-  // Labelled ELF header for non-executing copier/architecture tests only.
-  // The executing smoke below replaces it with a real host addon.
-  writeBundleFile(resources, 'bundle-manifest.json', JSON.stringify({ platform: 'linux', arch: 'x64' }));
-  const header = Buffer.alloc(32);
-  header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
-  header.writeUInt16LE(0x3e, 18);
-  writeBundleFile(resources, 'app-server/native/prebuilt/linux-x64/multicc_core.node', header);
-  const nodeBin = process.platform === 'win32' ? 'runtime/node.exe' : 'runtime/bin/node';
-  writeBundleFile(resources, nodeBin);
-  return path.join(resources, nodeBin);
-}
-
-test('packaged dependency gate rejects missing modules and build-host fallback resolution', t => {
-  const resources = tmpdir('desktop-deps-');
-  t.after(() => fs.rmSync(resources, { recursive: true, force: true }));
-  dependencyFixture(resources);
-  const server = path.join(resources, 'app-server');
-  assert.equal(verifyServerDependencies(server).length, 1);
-  fs.rmSync(path.join(server, 'node_modules/cli-provider-router'), { recursive: true });
-  assert.throws(() => verifyServerDependencies(server), /cli-provider-router.*missing/);
-  // A development checkout can make a broken installed tree appear healthy:
-  // Node searches ancestors. Such a package must never satisfy this gate.
-  // Use a fresh tree because Node caches successful resolutions from above.
-  const fallback = tmpdir('desktop-deps-fallback-');
-  t.after(() => fs.rmSync(fallback, { recursive: true, force: true }));
-  dependencyFixture(fallback);
-  fs.rmSync(path.join(fallback, 'app-server/node_modules/cli-provider-router'), { recursive: true });
-  writeBundleFile(fallback, 'node_modules/cli-provider-router/index.js', "exports.API_VERSION = '1.1.0';");
-  assert.throws(() => verifyServerDependencies(path.join(fallback, 'app-server')), /cli-provider-router.*outside its node_modules/);
-});
-
-test('packaged dependency gate checks cross-arch trees and detects transitive load failures', t => {
-  const resources = tmpdir('desktop-deps-smoke-');
-  t.after(() => fs.rmSync(resources, { recursive: true, force: true }));
-  const runtime = dependencyFixture(resources);
-  assert.equal(verifyDesktopResources({ resourcesDir: resources, execute: false }).executed, false);
-  writeBundleFile(resources, 'bundle-manifest.json', JSON.stringify({ platform: process.platform, arch: process.arch }));
-  const { stageRustKernels } = require('../scripts/stage-rust-kernels');
-  const rustFile = stageRustKernels({ repoRoot: ROOT, out: path.join(resources, 'app-server'), logger: { log() {} } });
-  fs.cpSync(path.join(ROOT, 'src/native'), path.join(resources, 'app-server/src/native'), { recursive: true });
-  assert.ok(fs.existsSync(path.join(resources, 'app-server/src/native/binding.js')), 'packaged native ports include binding');
-  if (process.platform === 'win32') fs.copyFileSync(process.execPath, runtime);
-  else {
-    // Homebrew Node relies on dylibs relative to its real executable; copying
-    // just that executable to a temp tree cannot run it on macOS.
-    fs.unlinkSync(runtime);
-    fs.symlinkSync(process.execPath, runtime);
-  }
-  assert.equal(verifyDesktopResources({ resourcesDir: resources }).executed, true);
-  // A host addon must not mask a broken packaged addon.
-  const binary = fs.readFileSync(rustFile);
-  const hostAddon = path.join(resources, 'host-addon.node');
-  fs.writeFileSync(hostAddon, binary);
-  // Retain the platform/CPU header, but invalidate the loader's file type.
-  const damaged = Buffer.from(binary);
-  if (process.platform === 'darwin') damaged.writeUInt32LE(0, 12);
-  else if (process.platform === 'win32') damaged.writeUInt16LE(0, damaged.readUInt32LE(0x3c) + 24);
-  else damaged.writeUInt16LE(0, 16);
-  fs.writeFileSync(rustFile, damaged);
-  const result = spawnSync(process.execPath, ['-e',
-    'require(process.argv[1]).verifyDesktopResources({resourcesDir:process.argv[2]})',
-    path.join(ROOT, 'scripts/desktop-verify-resources.js'), resources], {
-    encoding: 'utf8', env: { ...process.env, MULTICC_RUST_ADDON: hostAddon },
-  });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /smoke failed:[\s\S]*Rust SQLite/);
-  fs.writeFileSync(rustFile, binary);
-  writeBundleFile(resources, 'app-server/node_modules/cli-provider-router/index.js',
-    "require('./missing-transitive'); exports.API_VERSION = '1.1.0';");
-  assert.throws(() => verifyDesktopResources({ resourcesDir: resources }), /smoke failed:[\s\S]*missing-transitive/);
-  fs.rmSync(path.join(resources, 'app-server/node_modules/@iarna/toml'), { recursive: true });
-  writeBundleFile(resources, 'app-server/node_modules/cli-provider-router/index.js',
-    "require('@iarna/toml'); exports.API_VERSION = '1.1.0';");
-  assert.throws(() => verifyDesktopResources({ resourcesDir: resources }), /smoke failed:[\s\S]*@iarna\/toml/);
-});
-
-test('packaged Rust gate rejects missing and wrong-target addons without executing them', t => {
-  const resources = tmpdir('desktop-rust-gate-');
-  t.after(() => fs.rmSync(resources, { recursive: true, force: true }));
-  dependencyFixture(resources);
-  const rustFile = path.join(resources, 'app-server/native/prebuilt/linux-x64/multicc_core.node');
-  fs.rmSync(rustFile);
-  assert.throws(() => verifyDesktopResources({ resourcesDir: resources, execute: false }), /missing Rust SQLite/);
-  const header = Buffer.alloc(32);
-  header.writeUInt32LE(0xfeedfacf, 0); header.writeUInt32LE(0x01000007, 4);
-  fs.writeFileSync(rustFile, header);
-  assert.throws(() => verifyDesktopResources({ resourcesDir: resources, execute: false }), /平台或架构不匹配/);
-  header.fill(0); header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]); header.writeUInt16LE(0xb7, 18);
-  fs.writeFileSync(rustFile, header);
-  assert.throws(() => verifyDesktopResources({ resourcesDir: resources, execute: false }), /平台或架构不匹配/);
-});
 
 function nativeResourceFixture(resources) {
   writeBundleFile(resources, 'app-server/multicc-release.json', '{"version":"1.0.0"}');
@@ -1057,7 +768,9 @@ function nativeResourceFixture(resources) {
   header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
   header.writeUInt16LE(0x3e, 18);
   for (const rel of [
-    'multicc-standalone', 'app-server/native/prebuilt/linux-x64/multicc-gateway',
+    'multicc-standalone',
+    'app-server/bin/multicc-gateway',
+    'app-server/native/prebuilt/linux-x64/multicc-gateway',
     'app-server/native/prebuilt/linux-x64/multicc-writer',
     'app-server/native/prebuilt/linux-x64/multicc-cdpd',
     'app-server/native/prebuilt/linux-x64/multicc-remote',
@@ -1066,8 +779,80 @@ function nativeResourceFixture(resources) {
     writeBundleFile(resources, rel, header);
     fs.chmodSync(path.join(resources, rel), 0o755);
   }
-  writeBundleFile(resources, 'bundle-manifest.json', JSON.stringify({ platform: 'linux', arch: 'x64', backend: 'rust' }));
+  writeBundleFile(resources, 'bundle-manifest.json', JSON.stringify({
+    platform: 'linux', arch: 'x64', backend: 'rust', nodeRuntime: 'none',
+  }));
 }
+
+test('standalone-native-resources stages a pure-Rust server tree without APK or Node runtime', t => {
+  const out = tmpdir('desktop-stage-native-');
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  const prebuiltRoot = path.join(out, 'prebuilt');
+  const fixture = path.join(out, 'fixture');
+  nativeResourceFixture(fixture);
+  const targetDir = path.join(prebuiltRoot, 'linux-x64');
+  fs.cpSync(path.join(fixture, 'app-server/native/prebuilt/linux-x64'), targetDir, { recursive: true });
+  fs.copyFileSync(path.join(fixture, 'multicc-standalone'), path.join(targetDir, 'multicc-standalone'));
+  const resources = path.join(out, 'resources');
+  const staged = path.join(resources, 'app-server');
+  const prevPrebuilt = process.env.MULTICC_RUST_PREBUILT_DIR;
+  process.env.MULTICC_RUST_PREBUILT_DIR = prebuiltRoot;
+  try {
+    nativeResources({ repoRoot: ROOT, resourcesDir: resources, out: staged, platform: 'linux', arch: 'x64', logger: { log() {} } });
+  } finally {
+    if (prevPrebuilt === undefined) delete process.env.MULTICC_RUST_PREBUILT_DIR;
+    else process.env.MULTICC_RUST_PREBUILT_DIR = prevPrebuilt;
+  }
+  for (const must of [
+    'public/air.html', 'public/chat.html', 'multicc-release.json',
+    'scripts/setup-local-asr.sh', 'install-git.sh',
+    'bin/multicc-gateway', 'native/prebuilt/linux-x64/multicc-gateway',
+    'native/prebuilt/linux-x64/multicc-writer', 'native/prebuilt/linux-x64/restart-supervisor',
+    'native/prebuilt/linux-x64/multicc-cdpd', 'native/prebuilt/linux-x64/multicc-remote',
+  ]) {
+    assert.ok(fs.existsSync(path.join(staged, must)), `staged tree missing ${must}`);
+  }
+  for (const forbidden of ['server.js', 'package.json', 'node_modules', 'public/multicc.apk']) {
+    assert.equal(fs.existsSync(path.join(staged, forbidden)), false, `pure-Rust tree must not ship ${forbidden}`);
+  }
+  const relMeta = JSON.parse(fs.readFileSync(path.join(staged, 'multicc-release.json'), 'utf8'));
+  assert.equal(relMeta.version, require(path.join(ROOT, 'package.json')).version);
+});
+
+test('packaged pure-Rust gate rejects missing binaries, wrong-target headers, and Node artifacts', t => {
+  const resources = tmpdir('desktop-rust-gate-');
+  t.after(() => fs.rmSync(resources, { recursive: true, force: true }));
+  nativeResourceFixture(resources);
+  assert.equal(verifyDesktopResources({ resourcesDir: resources, execute: false }).executed, false);
+
+  const gateway = path.join(resources, 'app-server/native/prebuilt/linux-x64/multicc-gateway');
+  const validHeader = fs.readFileSync(gateway);
+  fs.rmSync(gateway);
+  assert.throws(() => verifyDesktopResources({ resourcesDir: resources, execute: false }), /ENOENT|missing|平台或架构不匹配/);
+
+  const macHeader = Buffer.alloc(32);
+  macHeader.writeUInt32LE(0xfeedfacf, 0);
+  macHeader.writeUInt32LE(0x01000007, 4);
+  fs.writeFileSync(gateway, macHeader);
+  fs.chmodSync(gateway, 0o755);
+  assert.throws(() => verifyDesktopResources({ resourcesDir: resources, execute: false }), /平台或架构不匹配/);
+
+  const arm64Elf = Buffer.alloc(32);
+  arm64Elf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
+  arm64Elf.writeUInt16LE(0xb7, 18);
+  fs.writeFileSync(gateway, arm64Elf);
+  fs.chmodSync(gateway, 0o755);
+  assert.throws(() => verifyDesktopResources({ resourcesDir: resources, execute: false }), /平台或架构不匹配/);
+
+  fs.writeFileSync(gateway, validHeader);
+  fs.chmodSync(gateway, 0o755);
+  writeBundleFile(resources, 'app-server/server.js', '// legacy');
+  assert.throws(() => verifyDesktopResources({ resourcesDir: resources, execute: false }), /unexpected Node or server-side script/);
+  fs.rmSync(path.join(resources, 'app-server/server.js'));
+
+  writeBundleFile(resources, 'bundle-manifest.json', JSON.stringify({ platform: 'linux', arch: 'x64', backend: 'rust' }));
+  assert.throws(() => verifyDesktopResources({ resourcesDir: resources, execute: false }), /nodeRuntime=none/);
+});
 
 test('extraResources preserves native backend files with the real electron-builder copier', async t => {
   let copier;
@@ -1123,166 +908,6 @@ test('extraResources preserves native backend files with the real electron-build
     assert.equal(fs.existsSync(path.join(packaged, 'app-server/app-server')), false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
-
-function fakeApp() {
-  const handlers = {};
-  return {
-    handlers,
-    app: {
-      post: (p, h) => { handlers[`POST ${p}`] = h; },
-      get: (p, h) => { handlers[`GET ${p}`] = h; },
-    },
-  };
-}
-
-function fakeRouteRes() {
-  const res = { statusCode: 200, body: null };
-  res.status = c => { res.statusCode = c; return res; };
-  res.json = b => { res.body = b; return res; };
-  return res;
-}
-
-function withEnv(vars, fn) {
-  const saved = {};
-  return async () => {
-    for (const [k, v] of Object.entries(vars)) { saved[k] = process.env[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; }
-    try { await fn(); } finally {
-      for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
-    }
-  };
-}
-
-test('restart route: desktop waits for Rust supervisor before requesting respawn', withEnv({ MULTICC_DESKTOP: '1' }, async () => {
-  const { createServerRestartRoute } = require(path.join(ROOT, 'src', 'native', 'binding.js')).serverRestartRoute;
-  let exited = null;
-  const spawns = [];
-  const { app, handlers } = fakeApp();
-  createServerRestartRoute({
-    chatSessions: new Map(),
-    spawn: (...a) => { spawns.push(a); return { on: () => {}, unref: () => {} }; },
-    rootDir: ROOT,
-    scheduleRestart: async () => ({ mode: 'desktop' }),
-    getShuttingDown: () => false,
-    desktopExit: reason => { exited = reason; },
-  }).mountRoutes(app);
-
-  const res = fakeRouteRes();
-  handlers['POST /api/restart']({ id: 'r1' }, res);
-  await new Promise(r => setTimeout(r, 350));
-  assert.equal(res.statusCode, 202);
-  assert.equal(res.body.mode, 'desktop');
-  assert.equal(exited, 'restart');
-  assert.equal(spawns.length, 0, 'no detached /bin/bash re-launcher in desktop mode');
-
-  // second call while the scheduled exit is pending → 409 debounce
-  const res2 = fakeRouteRes();
-  handlers['POST /api/restart']({ id: 'r2' }, res2);
-  assert.equal(res2.statusCode, 409);
-
-  const res3 = fakeRouteRes();
-  handlers['POST /api/desktop-shutdown']({ id: 'r3' }, res3);
-  assert.equal(res3.statusCode, 202);
-}));
-
-test('desktop-shutdown route: 404 outside desktop mode, 409 while already shutting down', withEnv({ MULTICC_DESKTOP: undefined }, async () => {
-  const { createServerRestartRoute } = require(path.join(ROOT, 'src', 'native', 'binding.js')).serverRestartRoute;
-  let shuttingDown = false;
-  const { app, handlers } = fakeApp();
-  createServerRestartRoute({
-    chatSessions: new Map(), spawn: () => ({}), rootDir: ROOT,
-    getShuttingDown: () => shuttingDown,
-    desktopExit: () => { shuttingDown = true; },
-  }).mountRoutes(app);
-  const res = fakeRouteRes();
-  handlers['POST /api/desktop-shutdown']({ id: 'r1' }, res);
-  assert.equal(res.statusCode, 404, 'route must not exist for non-desktop installs');
-
-  // same construction, desktop on: first call 202, second (already draining) 409
-  const { app: app2, handlers: h2 } = fakeApp();
-  let sd = false;
-  createServerRestartRoute({
-    chatSessions: new Map(), spawn: () => ({}), rootDir: ROOT,
-    getShuttingDown: () => sd,
-    desktopExit: () => { sd = true; },
-    isDesktopMode: () => true,
-  }).mountRoutes(app2);
-  const ok = fakeRouteRes();
-  h2['POST /api/desktop-shutdown']({ id: 'r2' }, ok);
-  await new Promise(r => setImmediate(r));
-  assert.equal(ok.statusCode, 202);
-  const conflict = fakeRouteRes();
-  h2['POST /api/desktop-shutdown']({ id: 'r3' }, conflict);
-  assert.equal(conflict.statusCode, 409);
-}));
-
-test('update route: desktop installs refuse git-based self-update', withEnv({ MULTICC_DESKTOP: '1' }, async () => {
-  const { createUpdateRoute } = require(path.join(ROOT, 'src', 'native', 'binding')).updateRoute;
-  const { app, handlers } = fakeApp();
-  createUpdateRoute({
-    chatSessions: new Map(), spawn: () => ({}), rootDir: ROOT, getShuttingDown: () => false,
-  }).mountRoutes(app);
-  const res = fakeRouteRes();
-  handlers['POST /api/update']({ id: 'u1', body: {} }, res);
-  assert.equal(res.statusCode, 409);
-  assert.equal(res.body.code, 'DESKTOP_UPDATE_UNSUPPORTED');
-}));
-
-test('update route: a desktop shell staging the standalone tree still reports kind "desktop" and refuses', withEnv({ MULTICC_DESKTOP: '1', MULTICC_DESKTOP_SHELL: '1' }, async () => {
-  // The packaged app really does carry launcher/ + runtime/ (that is how it
-  // runs the same server a standalone install ships), so the old layout-only
-  // detection saw "standalone" and ran install.sh with --dir <folder holding
-  // MultiCC.app>. The shell marker is what keeps that from happening.
-  const base = tmpdir('multicc-desktop-shell-');
-  const resources = path.join(base, 'MultiCC.app', 'Contents', 'Resources');
-  const rootDir = path.join(resources, 'app-server');
-  fs.mkdirSync(path.join(resources, 'launcher'), { recursive: true });
-  fs.mkdirSync(path.join(resources, 'runtime', 'bin'), { recursive: true });
-  fs.writeFileSync(path.join(resources, 'launcher', 'standalone-cli.js'), '');
-  fs.writeFileSync(path.join(resources, 'runtime', 'bin', 'node'), '', { mode: 0o755 });
-
-  const { createUpdateRoute } = require(path.join(ROOT, 'src', 'native', 'binding')).updateRoute;
-  const { app, handlers } = fakeApp();
-  const spawned = [];
-  createUpdateRoute({
-    chatSessions: new Map(),
-    spawn: (...args) => { spawned.push(args); return { unref() {}, on() {}, pid: 1 }; },
-    rootDir,
-    getShuttingDown: () => false,
-  }).mountRoutes(app);
-
-  const status = fakeRouteRes();
-  handlers['GET /api/update/status']({ id: 's1' }, status);
-  assert.equal(status.body.kind, 'desktop');
-
-  const res = fakeRouteRes();
-  handlers['POST /api/update']({ id: 'u1', body: {} }, res);
-  assert.equal(res.statusCode, 409);
-  assert.equal(res.body.code, 'DESKTOP_UPDATE_UNSUPPORTED');
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(spawned.length, 0, 'install.sh must never run from inside the desktop shell');
-}));
-
-test('host-env honors MULTICC_ENV_FILE for read and write', withEnv({ MULTICC_ENV_FILE: undefined }, async () => {
-  const dir = tmpdir('desktop-envfile-');
-  const file = path.join(dir, 'multicc.env');
-  process.env.MULTICC_ENV_FILE = file;
-  const hostEnv = require(path.join(ROOT, 'src', 'native', 'binding')).hostEnv;
-  assert.equal(hostEnv.envPath(), file);
-  hostEnv.writeEnvFile({ VAPID_PUBLIC_KEY: 'pub-1' });
-  assert.equal(fs.readFileSync(file, 'utf8').trim(), 'VAPID_PUBLIC_KEY=pub-1');
-  assert.equal(hostEnv.readEnvFile().VAPID_PUBLIC_KEY, 'pub-1');
-  hostEnv.writeEnvFile({ VAPID_PUBLIC_KEY: 'pub-2' });
-  assert.equal(hostEnv.readEnvFile().VAPID_PUBLIC_KEY, 'pub-2');
-  fs.writeFileSync(file, '# keep\nDUP=first\n\n  DUP = second  \nREMOVE=yes\n');
-  assert.equal(hostEnv.readEnvFile().DUP, 'second');
-  const parentMode = fs.statSync(dir).mode & 0o777;
-  hostEnv.writeEnvFile({ DUP: 'both', REMOVE: null, ADDED: 42 });
-  assert.equal(fs.readFileSync(file, 'utf8'), '# keep\nDUP=both\nDUP=both\nADDED=42\n');
-  if (process.platform !== 'win32') {
-    assert.equal(fs.statSync(dir).mode & 0o777, parentMode);
-    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-  }
-}));
 
 // ── static: security posture, purity, packaging, workflow, icon ─────────────
 

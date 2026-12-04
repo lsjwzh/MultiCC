@@ -144,6 +144,7 @@ function buildChildEnv({ port, desktopEnv, baseEnv = {}, dotenv = {}, runtimeNod
   if (desktopEnv.mode === 'packaged') {
     // Child tools should resolve executables from this installation.
     env.MULTICC_RUST_PREBUILT_DIR = path.join(desktopEnv.serverDir, 'native', 'prebuilt');
+    delete env.MULTICC_RUST_ADDON;
   }
   // The detached restart supervisor publishes one generation before the old
   // gateway exits. Re-read it on each spawn, including crash-loop retries.

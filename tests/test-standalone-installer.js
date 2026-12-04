@@ -46,36 +46,50 @@ function resourcesRel(platform = PLATFORM) {
   return platform === 'darwin' ? path.join('MultiCC.app', 'Contents', 'Resources') : 'Resources';
 }
 
-// A bundle that is complete enough for install.sh (which checks the wrapper and
-// the runtime) and for the CLI's `config` command (which checks the launcher and
-// app-server/server.js before running anything).
+function resolveStandaloneBinary() {
+  const exe = PLATFORM === 'win32' ? 'multicc-standalone.exe' : 'multicc-standalone';
+  const candidates = [
+    process.env.MULTICC_STANDALONE_BIN,
+    process.env.MULTICC_RUST_PREBUILT_DIR && path.join(process.env.MULTICC_RUST_PREBUILT_DIR, `${PLATFORM}-${ARCH}`, exe),
+    process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, 'debug', exe),
+    process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, 'release', exe),
+    path.join(ROOT, 'native', 'target', 'debug', exe),
+    path.join(ROOT, 'native', 'target', 'release', exe),
+    path.join(ROOT, 'native', 'prebuilt', `${PLATFORM}-${ARCH}`, exe),
+  ].filter(Boolean);
+  for (const file of candidates) {
+    if (fs.existsSync(file)) return file;
+  }
+  throw new Error(`missing multicc-standalone binary; checked: ${candidates.join(', ')}`);
+}
+
+// A pure-Rust bundle complete enough for install.sh (which checks the wrapper,
+// manifest, and native executables) and for the real Rust `multicc-standalone`
+// CLI (`config`, `start`, `stop`, `status`, `__carry-plugins`, `__pids`).
 function buildFixtureBundle({ bootable = false, version = '9.9.9' } = {}) {
   const scratch = tmpdir('multicc-installer-fixture-');
   const name = `multicc-standalone-${version}-${PLATFORM}-${ARCH}`;
   const root = path.join(scratch, name);
   const resources = path.join(root, resourcesRel());
-  if (bootable) stageDesktopKernels(ROOT, path.join(resources, 'app-server'));
-  write(path.join(resources, 'runtime', 'bin', 'node'),
-    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`, 0o755);
-  write(path.join(resources, 'app-server', 'server.js'), `require(${JSON.stringify(FIXTURE_SERVER)});\n`);
-  write(path.join(resources, 'app-server', 'package.json'), `${JSON.stringify({ name: 'multicc', version }, null, 2)}\n`);
+  const target = `${PLATFORM}-${ARCH}`;
+  const cliDest = path.join(resources, PLATFORM === 'win32' ? 'multicc-standalone.exe' : 'multicc-standalone');
+  fs.mkdirSync(path.dirname(cliDest), { recursive: true });
+  fs.copyFileSync(resolveStandaloneBinary(), cliDest);
+  fs.chmodSync(cliDest, 0o755);
+  const gatewayDest = path.join(resources, 'app-server', 'native', 'prebuilt', target,
+    PLATFORM === 'win32' ? 'multicc-gateway.exe' : 'multicc-gateway');
+  write(gatewayDest, bootable
+    ? `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FIXTURE_SERVER)} "$@"\n`
+    : '#!/bin/sh\nexit 0\n', 0o755);
+  write(path.join(resources, 'app-server', 'multicc-release.json'), `${JSON.stringify({ version })}\n`);
   write(path.join(resources, 'bundle-manifest.json'),
-    `${JSON.stringify({ version, platform: PLATFORM, arch: ARCH }, null, 2)}\n`);
+    `${JSON.stringify({ version, platform: PLATFORM, arch: ARCH, backend: 'rust', nodeRuntime: 'none' }, null, 2)}\n`);
   write(path.join(resources, 'app-server', 'plugins', 'chrome-proxy-launcher', 'plugin.json'),
     `${JSON.stringify({ id: 'chrome-proxy-launcher', version })}\n`);
-  fs.mkdirSync(path.join(resources, 'launcher', 'lib'), { recursive: true });
-  for (const file of ['standalone-launcher.js', 'standalone-cli.js']) {
-    fs.copyFileSync(path.join(ROOT, 'scripts', file), path.join(resources, 'launcher', file));
-  }
-  for (const file of bundleScript.LAUNCHER_LIB_FILES) {
-    fs.copyFileSync(path.join(ROOT, 'desktop', 'lib', file), path.join(resources, 'launcher', 'lib', file));
-  }
-  // Fixture of a previously shipped package. The installer must still call
-  // the old bundled CLI when it stops or carries state from this layout.
   const rel = resourcesRel().split(path.sep).join('/');
   write(path.join(root, 'multicc'), `#!/bin/sh
 root="$(cd "$(dirname "$0")" && pwd)"
-exec "$root/${rel}/runtime/bin/node" "$root/${rel}/launcher/standalone-cli.js" "$@"
+exec "$root/${rel}/multicc-standalone" "$@"
 `, 0o755);
   write(path.join(root, '使用说明.txt'), 'fixture\n');
   return { scratch, name, root };
@@ -85,7 +99,10 @@ exec "$root/${rel}/runtime/bin/node" "$root/${rel}/launcher/standalone-cli.js" "
 // own top-level directory — the shape install.sh has to shed.
 function archiveFixture({ scratch, name, root }, { corrupt = false } = {}) {
   const archive = path.join(scratch, `${name}.tar.gz`);
-  const tar = spawnSync('tar', ['-czf', archive, '-C', scratch, name], { encoding: 'utf8' });
+  const tar = spawnSync('tar', ['-czf', archive, '-C', scratch, name], {
+    encoding: 'utf8',
+    env: { ...process.env, GZIP: '-1', COPYFILE_DISABLE: '1' },
+  });
   assert.equal(tar.status, 0, `tar failed: ${tar.stderr}`);
   const digest = crypto.createHash('sha256').update(fs.readFileSync(archive)).digest('hex');
   fs.writeFileSync(`${archive}.sha256`, `${corrupt ? 'f'.repeat(64) : digest}  ${path.basename(archive)}\n`);
@@ -173,8 +190,10 @@ test('install.sh unpacks, configures, starts, and safely replaces a previous ins
   assert.doesNotMatch(first.stdout + first.stderr, /installer-test-token/, '升级重定向的日志必须省略访问令牌');
   assert.match(first.stdout, /MultiCC is ready/, 'a normal install must return with a ready server');
   assert.equal(fs.existsSync(path.join(installDir, 'multicc')), true, 'the multicc command must be installed');
-  assert.equal(fs.existsSync(path.join(installDir, resourcesRel(), 'runtime', 'bin', 'node')), true,
-    'the bundled runtime must be installed');
+  assert.equal(fs.existsSync(path.join(installDir, resourcesRel(), 'multicc-standalone')), true,
+    'the native standalone CLI must be installed');
+  assert.equal(fs.existsSync(path.join(installDir, resourcesRel(), 'runtime', 'bin', 'node')), false,
+    'no bundled Node runtime may be installed');
   assert.equal(fs.existsSync(path.join(installDir, fixture.name)), false,
     'the archive directory level must be stripped, not nested');
   const shortcutName = PLATFORM === 'darwin' ? 'MultiCC.app'
@@ -225,7 +244,7 @@ test('install.sh unpacks, configures, starts, and safely replaces a previous ins
   const leftovers = fs.readdirSync(targetParent).filter(name => name.includes('.old-'));
   assert.deepEqual(leftovers, [], 'the replaced installation must not be left behind');
   // …but the plugin installed by hand came along; the built-in is the new package's.
-  assert.match(second.stdout, /kept plugin gapaw-creator-workbench/);
+  assert.match(second.stdout, /kept plugin.*gapaw-creator-workbench/i);
   assert.equal(JSON.parse(fs.readFileSync(path.join(installedPlugins, 'gapaw-creator-workbench', 'plugin.json'), 'utf8')).version, '0.10.0',
     'an upgrade must not lose a plugin someone installed by hand');
   assert.ok(fs.statSync(path.join(installedPlugins, 'gapaw-creator-workbench', 'bin', 'tool')).mode & 0o100, 'still executable');
@@ -659,9 +678,9 @@ test('install.sh refuses a package whose checksum does not match', () => {
   assert.equal(fs.existsSync(installDir), false, 'nothing may be installed from an unverified package');
 });
 
-test('install.sh rejects a package that is missing its runtime', () => {
+test('install.sh rejects a package that is missing its native standalone executable', () => {
   const fixture = buildFixtureBundle();
-  fs.rmSync(path.join(fixture.root, resourcesRel(), 'runtime'), { recursive: true });
+  fs.rmSync(path.join(fixture.root, resourcesRel(), 'multicc-standalone'));
   const archive = archiveFixture(fixture);
   const targetParent = tmpdir('multicc-installer-incomplete-');
   const installDir = path.join(targetParent, 'MultiCC');
@@ -978,15 +997,14 @@ test('a service that cannot be paused blocks the swap', { skip: PLATFORM !== 'da
 
 test('暂停服务清除 PID 记录后，升级仍须确认此前的进程已退出', { skip: PLATFORM !== 'darwin' }, () => {
   const f = serviceFixture();
-  const statusFile = path.join(f.home, 'old-status.json');
-  write(statusFile, JSON.stringify({ pid: process.pid, dataDir: f.env.MULTICC_STANDALONE_HOME }));
+  const statusFile = path.join(f.home, 'old-status.txt');
+  write(statusFile, `${process.pid}\n`);
   // 只模拟状态和停机命令，不向真实进程发信号。
   write(path.join(f.target, 'multicc'), `#!/bin/sh
 echo "old:$1" >> "$TEST_EVENTS"
 case "$1" in
-  status)
-    if [ -f "$TEST_STATUS" ]; then cat "$TEST_STATUS"
-    else printf '{"pid":null,"dataDir":"%s"}\\n' "$MULTICC_STANDALONE_HOME"; fi ;;
+  __pids)
+    if [ -f "$TEST_STATUS" ]; then cat "$TEST_STATUS"; fi ;;
   stop|start) exit 0 ;;
   *) exit 1 ;;
 esac
@@ -1002,7 +1020,7 @@ esac
   assert.match(res.stdout, /旧进程.*仍在运行/);
   assert.equal(fs.readFileSync(path.join(f.target, 'old-marker'), 'utf8'), 'previous version');
   const events = fs.readFileSync(f.events, 'utf8').trim().split('\n');
-  assert.ok(events.indexOf('old:status') < events.indexOf('unload'), events.join('\n'));
+  assert.ok(events.indexOf('old:__pids') < events.indexOf('unload'), events.join('\n'));
   assert.equal(fs.readdirSync(f.home).some(name => name.startsWith('MultiCC.old-')), false);
 });
 
@@ -1045,12 +1063,11 @@ test('a loaded job with different arguments blocks the upgrade without unloading
 
 test('a stop that reports success while its recorded pid remains alive cannot swap files', { skip: PLATFORM !== 'darwin' }, () => {
   const f = serviceFixture();
-  const state = JSON.stringify({ pid: process.pid, dataDir: path.join(f.home, 'state') });
   // A false-success stop; the test runner is only probed with kill -0. No
   // command in this fixture signals it, and start is also intercepted.
   write(path.join(f.target, 'multicc'), `#!/bin/sh
 case "$1" in
-  status) echo '${state}' ;;
+  __pids) echo '${process.pid}' ;;
   stop|start) exit 0 ;;
   *) exit 1 ;;
 esac

@@ -201,9 +201,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  # Node-free runtime image: build the Rust-only stage and prove it runs without
-  # Node. This does not claim a Node-free server — the front door still spawns
-  # `node server.js` as its upstream (docs/backend-rust-exit-plan.md).
+  # Node-free runtime image: build the pure-Rust stage and prove it runs
+  # without any Node runtime (server.js has been retired).
   node-free-runtime:
     runs-on: ubuntu-latest
     timeout-minutes: 25

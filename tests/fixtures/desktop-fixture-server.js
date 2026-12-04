@@ -93,7 +93,7 @@ const server = http.createServer((req, res) => {
     if (!readyAt || Date.now() - readyAt < READY_DELAY_MS) {
       res.writeHead(503).end(JSON.stringify({ status: 'not_ready' }));
     } else {
-      res.writeHead(200).end(JSON.stringify({ status: 'ready' }));
+      res.writeHead(200, { 'x-multicc-gateway-pid': String(process.pid) }).end(JSON.stringify({ status: 'ready' }));
     }
     return;
   }
@@ -131,18 +131,10 @@ function onListening() {
 
 process.on('SIGINT', () => exitSoon(0));
 process.on('SIGTERM', () => exitSoon(0));
+if (process.argv.includes('--stdin-lifeline')) {
+  process.stdin.resume();
+  process.stdin.on('end', () => exitSoon(0));
+}
 
 // Direct supervisor fixtures need only the loopback HTTP server.
-const gatewayChild = process.env.MULTICC_GATEWAY_CHILD?.trim() === '1'
-  ? require('../../src/native/binding').gatewayChild
-  : null;
-if (gatewayChild?.isGatewayChild(process.env)) {
-  // The real gateway now requires a live auth snapshot even for /readyz.
-  // Keep the native owner reachable until this isolated fixture exits.
-  globalThis.__fixtureAuth = require('../../src/native/binding').authSecurity.createAuthSecurity({ secret: 'fixture-token' });
-  gatewayChild.connectAuthControl(globalThis.__fixtureAuth);
-  gatewayChild.watchGatewayLifeline();
-  gatewayChild.listenBehindGateway(server, { port: gatewayChild.internalPort(process.env), onListening });
-} else {
-  server.listen(PORT, '127.0.0.1', onListening);
-}
+server.listen(PORT, '127.0.0.1', onListening);
