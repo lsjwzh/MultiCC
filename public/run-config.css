@@ -251,6 +251,7 @@ dialog .air-config-field input { margin-top: 7px; }
 .rc-more-body .rc-field { max-width: 220px; }
 .rc-check { display: flex; align-items: center; gap: 7px; color: #5f7286; font-size: 11px; }
 .rc-check input[type="checkbox"] { width: 15px; height: 15px; flex: 0 0 15px; margin: 0; }
+.rc-subtasks-block .rc-subtasks-hint { margin: 4px 0 0 22px; }
 @media (max-width: 720px) {
 .rc-two { grid-template-columns: 1fr; }
 .rc-modes, .rc-efforts { flex-wrap: wrap; }

@@ -144,7 +144,13 @@
     const legacy = config.effort === 'ultracode';
     const workflow = toggle(doc, 'rc-workflow', tt('claudeDynamicWorkflow', 'Claude 动态工作流'), config.claudeWorkflow === true || legacy);
     const subtasks = toggle(doc, 'rc-prefer-subtasks', tt('preferSubtasks', '多用子任务'), config.preferSubtasks === true);
-    return { workflow, subtasks, fields(allowWorkflow) {
+    // 大白话说明：这个开关只往会话提示词里加一句话，提醒 AI 把能同时做的部分
+    // 拆给子任务并行跑。不解释的话用户不知道「多用子任务」到底开了会发生什么。
+    const subtasksHint = doc.createElement('p');
+    subtasksHint.className = 'rc-fine rc-subtasks-hint';
+    subtasksHint.textContent = tt('preferSubtasksHint',
+      '开了之后：AI 干活时会把能同时做的部分拆成几个子任务一起跑（走下面的「子 agent」线路），主会话汇总结果，更快也更省额度。不开就全部由主会话一步一步做。');
+    return { workflow, subtasks, subtasksHint, fields(allowWorkflow) {
       const enabled = allowWorkflow && workflow.input.checked;
       return {
         ...(enabled || config.claudeWorkflow || legacy ? { claudeWorkflow: enabled } : {}),

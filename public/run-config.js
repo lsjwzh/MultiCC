@@ -1291,7 +1291,12 @@
     // 子 agent 线路/模型是「固定一条」和「自动挑选」共用的一节 —— 两种模式下
     // 都只有这一处，摆在当前模式内容的下面（固定模式下 autoSection 是隐藏的，这
     // 块自然跟在固定段后面）。显示/隐藏由 renderSub 按主线路的 CLI 决定。
-    if (!terminalDraft) form.append(preferences.subtasks.label);
+    if (!terminalDraft) {
+      const subtasksBlock = doc.createElement('div');
+      subtasksBlock.className = 'rc-subtasks-block';
+      subtasksBlock.append(preferences.subtasks.label, preferences.subtasksHint);
+      form.append(subtasksBlock);
+    }
     form.append(subSection);
 
     const error = el(doc, 'p', 'air-config-error');
