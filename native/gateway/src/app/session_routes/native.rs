@@ -153,14 +153,19 @@ fn provider_rows(root: &Path) -> Result<Vec<Value>, String> {
     Ok(Vec::new())
 }
 
-fn provider_exists(rows: &[Value], cli: &str, id: &str) -> bool {
-    let cli = create_rules::provider_family(cli);
+fn provider_exists(rows: &[Value], raw_cli: &str, id: &str) -> bool {
+    let cli = create_rules::provider_family(raw_cli);
     id == format!("{cli}-official")
         || id == format!("{cli}-native:default")
         || (create_rules::is_vendor_native_line(id) && id.starts_with(&format!("{cli}-native:")))
-        || rows
-            .iter()
-            .any(|row| row["id"] == id && (row["appType"] == cli || row["appType"].is_null()))
+        || rows.iter().any(|row| {
+            row["id"] == id
+                && (row["appType"] == cli
+                    || row["appType"].is_null()
+                    || row["compatibleClis"]
+                        .as_array()
+                        .is_some_and(|clis| clis.iter().any(|c| c == raw_cli || c == cli)))
+        })
 }
 
 fn apply_profile(root: &Path, record: &mut Value, body: &Value) -> Result<(), String> {
@@ -393,6 +398,9 @@ async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<
         if route_mutation {
             let mut draft = record.clone();
             let pending = &record["pendingConfiguration"];
+            if let Some(pending_cli) = pending["cli"].as_str().filter(|s| !s.is_empty()) {
+                draft["cli"] = json!(pending_cli);
+            }
             if let Some(profile) = pending["profile"].as_object() {
                 draft
                     .as_object_mut()
@@ -405,8 +413,12 @@ async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<
                     .into_iter()
                     .map(|key| (key.to_owned(), draft[key].clone()))
                     .collect::<Map<String, Value>>();
-                record["pendingConfiguration"] = json!({"cli":draft["cli"],"profile":profile,
+                let mut next_pending = json!({"cli":draft["cli"],"profile":profile,
                     "fresh":pending["fresh"] == true, "updatedAt":iso_timestamp_now()});
+                if let Some(source) = pending.get("source").filter(|v| !v.is_null()) {
+                    next_pending["source"] = source.clone();
+                }
+                record["pendingConfiguration"] = next_pending;
             } else {
                 *record = draft;
                 if record["kind"] == "chat" {
@@ -460,6 +472,9 @@ pub(super) async fn patch_provider_session(
     }
     let mut draft = row.clone();
     let pending = &row["pendingConfiguration"];
+    if let Some(pending_cli) = pending["cli"].as_str().filter(|s| !s.is_empty()) {
+        draft["cli"] = json!(pending_cli);
+    }
     if let Some(profile) = pending["profile"].as_object() {
         if let Some(map) = draft.as_object_mut() {
             map.extend(profile.clone());
