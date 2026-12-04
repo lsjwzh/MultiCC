@@ -340,6 +340,21 @@ fn choose_smart(
             complexity_score: field(Some(routing_decision), "complexityScore")
                 .and_then(Value::as_f64),
             confidence: field(Some(routing_decision), "confidence").and_then(Value::as_f64),
+            selected_candidate_index: field(Some(routing_decision), "selectedCandidateIndex")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            selected_provider_id: field(Some(routing_decision), "selectedProviderId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            selected_cli: field(Some(routing_decision), "selectedCli")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            selected_model: field(Some(routing_decision), "selectedModel")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            selected_effort: field(Some(routing_decision), "selectedEffort")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         })
     } else if dec_source == Some("jev") {
         Some(smart_routing::jev_external_verdict(

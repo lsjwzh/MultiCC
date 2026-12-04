@@ -275,6 +275,24 @@ dialog .air-config-field input { margin-top: 7px; }
 .rc-smart-catalog-sync { padding:4px 10px; color:#2b6eb5; border:1px solid #bcd7f2; border-radius:8px; background:#fff; font-size:11px; cursor:pointer; }
 .rc-smart-catalog-sync:hover:not(:disabled) { background:#eef6ff; border-color:#7db3e8; }
 .rc-smart-catalog-sync:disabled { opacity:.6; cursor:wait; }
+.rc-cli-static { padding: 3px 8px 3px 29px; color: #33587a; border: 1px solid #dbe6f1; border-radius: 8px; background: #f5f9fd; font-size: 11px; font-weight: 600; }
+.rc-cli-static[hidden], .rc-row-cli[hidden], .rc-handle[hidden] { display: none; }
+.rc-ai-auto-tag { color: #5b7a98; font-size: 11px; }
+.rc-smart-pool-mode { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.rc-smart-pool-mode[hidden], .rc-exclude-host[hidden] { display: none; }
+.rc-exclude-host { display: grid; gap: 8px; }
+.rc-exclude-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.rc-exclude-summary { color: #526a82; font-size: 11px; }
+.rc-exclude-restore { min-height: 26px; padding: 3px 9px; color: #2b6eb5; border: 1px solid #bcd7f2; border-radius: 8px; background: #fff; font-size: 11px; cursor: pointer; }
+.rc-exclude-list { max-height: 280px; overflow: auto; display: grid; gap: 5px; padding: 2px; }
+.rc-exclude-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid #d7e7f7; border-radius: 10px; background: #f8fbff; text-align: left; cursor: pointer; }
+.rc-exclude-item:hover { border-color: #9ec5ee; background: #eef6ff; }
+.rc-exclude-item.is-excluded { border-color: #e5ebf1; background: #f6f8fa; opacity: .66; }
+.rc-exclude-item.is-excluded .rc-picker-name { text-decoration: line-through; color: #7f90a2; }
+.rc-exclude-check { width: 18px; height: 18px; flex: 0 0 18px; display: grid; place-items: center; border-radius: 6px; background: #1678e8; color: #fff; font-size: 11px; font-weight: 700; }
+.rc-exclude-item.is-excluded .rc-exclude-check { background: #cbd6e2; color: #5a6d82; }
+.rc-exclude-state { flex: none; padding: 2px 7px; border-radius: 999px; background: #e5f3ea; color: #1f7a4c; font-size: 10px; font-weight: 600; }
+.rc-exclude-item.is-excluded .rc-exclude-state { background: #f1e6e2; color: #a34d39; }
 html.provider-overlay #sidebar { display:none !important; }
 html.provider-overlay body { grid-template-columns:minmax(0,1fr); }
 html.provider-overlay main { margin-left:0; width:100%; min-width:0; }

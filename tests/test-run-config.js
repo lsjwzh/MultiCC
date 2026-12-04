@@ -858,3 +858,81 @@ test('智能切换保存 JEV 网关和密钥条目名，改用其他方式时移
     ...draft, evaluator: 'jev', routing: { gateway: 'custom' },
   }).code, 'invalid_provider_routing');
 });
+
+test('智能切换不手动锁定模型与 effort，支持排除模式；顺序模式保留手动模型与 effort', () => {
+  const smart = run.buildAutoSelection({
+    pick: run.PICK_SMART,
+    poolMode: run.POOL_MODE_EXCLUDE,
+    excludedProviders: ['claude:ignored-1', 'codex-exp:ignored-2'],
+    rows: [
+      { providerId: 'a', cli: 'claude', model: 'claude-opus-4-6', effort: 'high' },
+      { providerId: 'b', cli: 'codex-exp', model: 'gpt-5.4', effort: 'xhigh' },
+    ],
+  });
+  assert.equal(smart.ok, true);
+  assert.equal(smart.value.routing.poolMode, 'exclude');
+  assert.deepEqual(smart.value.routing.excludedProviders, ['claude:ignored-1', 'codex-exp:ignored-2']);
+  assert.equal(smart.value.routing.allowAutoEffort, true);
+  for (const c of smart.value.candidates) {
+    assert.equal(c.autoModel, true);
+    assert.equal(c.model, undefined);
+    assert.equal(c.effort, 'auto');
+  }
+
+  const tooFewExcluded = run.buildAutoSelection({
+    pick: run.PICK_SMART,
+    poolMode: run.POOL_MODE_EXCLUDE,
+    rows: [{ providerId: 'a', cli: 'claude' }],
+  });
+  assert.equal(tooFewExcluded.ok, false);
+  assert.match(tooFewExcluded.error, /排除后可用线路不足 2 条/);
+
+  // 顺序模式依然需要用户手动选择模型与 effort
+  const ordered = run.buildAutoSelection({
+    pick: run.PICK_ORDER,
+    rows: [
+      { providerId: 'a', cli: 'claude', model: 'claude-opus-4-6', effort: 'high' },
+      { providerId: 'b', cli: 'codex-exp', model: 'gpt-5.4', effort: 'xhigh' },
+    ],
+  });
+  assert.equal(ordered.ok, true);
+  assert.equal(ordered.value.candidates[0].model, 'claude-opus-4-6');
+  assert.equal(ordered.value.candidates[0].effort, 'high');
+  assert.equal(ordered.value.candidates[0].autoModel, undefined);
+  assert.equal(ordered.value.candidates[1].model, 'gpt-5.4');
+  assert.equal(ordered.value.candidates[1].effort, 'xhigh');
+});
+
+test('智能切换仅采集主 CLI 配原始 provider，不引入 zcode/kimi 等复用别家的冗余条目', () => {
+  const controls = require('../public/run-config-controls');
+  const claudeLine = { id: 'c1', name: 'Claude 官方', appType: 'claude', model: 'claude-opus-4-6' };
+  const codexLine = { id: 'x1', name: 'Codex Responses', appType: 'codex', model: 'gpt-5.4' };
+  const lines = controls.collectPrimarySmartLines({
+    availableClis: [
+      { cli: 'claude', ok: true },
+      { cli: 'codex-exp', ok: true },
+      { cli: 'zcode', ok: true },
+      { cli: 'kimi', ok: true },
+      { cli: 'dsh', ok: true },
+      { cli: 'agy', ok: true },
+    ],
+    nativePickerItems: () => [],
+    vendorNativeSet: new Set(['dsh', 'agy']),
+    vendorNativeProvidersFor: cli => [{ value: `${cli}-native:${cli}`, label: `${cli} 原生` }],
+    providersOf: cli => {
+      if (cli === 'claude') return [claudeLine];
+      if (cli === 'codex-exp') return [codexLine];
+      if (cli === 'zcode') return [claudeLine, codexLine];
+      if (cli === 'kimi') return [codexLine];
+      if (cli === 'dsh') return [claudeLine];
+      return [];
+    },
+    cliChoiceLabel: cli => cli,
+  });
+  assert.deepEqual(
+    lines.map(item => `${item.cli}:${item.providerId}`),
+    ['claude:c1', 'codex-exp:x1', 'dsh:dsh-native:dsh', 'agy:agy-native:agy'],
+  );
+  assert.equal(controls.isOriginalProviderForCli(codexLine, 'zcode'), false);
+  assert.equal(controls.isOriginalProviderForCli(codexLine, 'codex-exp'), true);
+});

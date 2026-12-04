@@ -59,6 +59,8 @@ const MODEL_ID_PATTERN: &str = r"^[A-Za-z0-9._:/\[\]-]{1,100}$";
 const ROUTING_MODEL_ID_PATTERN: &str = r"^[A-Za-z0-9._:/\[\]~-]{1,100}$";
 const AUTO_PROVIDER_ID_PATTERN: &str = r"(?i)^auto(?::|$)";
 const MAX_CANDIDATES: usize = 12;
+const MAX_SMART_CANDIDATES: usize = 32;
+const MAX_EXCLUDED_PROVIDERS: usize = 64;
 // Legacy wire ceiling. `maxAttempts` used to cap a turn's physical attempts at
 // four (default three); it is now derived from the enabled candidate count, so
 // the stored/wire value is accepted only for compatibility and never limits a
@@ -105,6 +107,7 @@ const ROUTING_TIERINGS: [&str; 3] = ["manual", "price", "intelligence"];
 const ROUTING_PROVIDERS: [&str; 2] = ["jev", "smart"];
 const ROUTING_PREFERENCES: [&str; 3] = ["quality", "balanced", "quota_saver"];
 const ROUTING_EVALUATORS: [&str; 3] = ["aux", "local", "jev"];
+const ROUTING_POOL_MODES: [&str; 2] = ["exclude", "include"];
 pub const DEFAULT_SMART_AUX_TIMEOUT_MS: i64 = 2_500;
 const MIN_SMART_AUX_TIMEOUT_MS: i64 = 500;
 const MAX_SMART_AUX_TIMEOUT_MS: i64 = 10_000;
@@ -1067,6 +1070,43 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
                 "invalid_provider_routing",
             ));
         }
+        let pool_mode = match get(input, "poolMode") {
+            None => None,
+            Some(value) if value.is_null() || value_is_empty_string(Some(value)) => None,
+            Some(value) => Some(js_trim(&js_string(value)).to_lowercase()),
+        };
+        if let Some(ref pm) = pool_mode {
+            if !ROUTING_POOL_MODES.contains(&pm.as_str()) {
+                return RoutingOutcome::Failed(fail_with_code(
+                    "routing.poolMode must be exclude or include".to_string(),
+                    "invalid_provider_routing",
+                ));
+            }
+        }
+        let mut excluded_providers: Vec<String> = Vec::new();
+        if let Some(raw_excluded) = get(input, "excludedProviders") {
+            if !raw_excluded.is_null() {
+                let Some(items) = raw_excluded.as_array() else {
+                    return RoutingOutcome::Failed(fail_with_code(
+                        "routing.excludedProviders must be an array".to_string(),
+                        "invalid_provider_routing",
+                    ));
+                };
+                let mut seen = HashSet::new();
+                for item in items.iter().take(MAX_EXCLUDED_PROVIDERS) {
+                    if let Some(text) = item
+                        .as_str()
+                        .map(js_trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 180)
+                    {
+                        let owned = text.to_string();
+                        if seen.insert(owned.clone()) {
+                            excluded_providers.push(owned);
+                        }
+                    }
+                }
+            }
+        }
         let mut value = Map::new();
         value.insert("version".to_string(), json!(1));
         value.insert("provider".to_string(), Value::String("smart".to_string()));
@@ -1086,6 +1126,15 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
             json!(reeval_interval_ms as i64),
         );
         value.insert("onUnknown".to_string(), Value::String(on_unknown));
+        if let Some(pm) = pool_mode {
+            value.insert("poolMode".to_string(), Value::String(pm));
+        }
+        if !excluded_providers.is_empty() {
+            value.insert(
+                "excludedProviders".to_string(),
+                Value::Array(excluded_providers.into_iter().map(Value::String).collect()),
+            );
+        }
         // 若用户额外配置了外部 Jev 网关作为语义增强，做合法校验并透传；默认走 Aux（失败本地规则兜底）。
         if has_explicit_gateway || evaluator == "jev" {
             let target = match validate_routing_target_value(facts, Some(input)) {
@@ -1723,13 +1772,25 @@ fn run_selection(
             "invalid_provider_protocol",
         ));
     }
+    let is_smart_input = get(&input, "routing")
+        .filter(|v| is_js_object(v))
+        .is_some_and(|r| {
+            let p = js_trim(&js_string_or_empty(get(r, "provider"))).to_lowercase();
+            let t = js_trim(&js_string_or_empty(get(r, "tiering"))).to_lowercase();
+            p == "smart" || t == "intelligence"
+        });
+    let max_candidates = if is_smart_input {
+        MAX_SMART_CANDIDATES
+    } else {
+        MAX_CANDIDATES
+    };
     let candidates_value = get(&input, "candidates");
     let candidates_len = array_length(candidates_value);
     if candidates_value.is_none_or(|value| !value.is_array())
-        || !(2..=MAX_CANDIDATES).contains(&candidates_len)
+        || !(2..=max_candidates).contains(&candidates_len)
     {
         return Ok(fail_with_code(
-            format!("Auto Provider requires 2-{MAX_CANDIDATES} candidates"),
+            format!("Auto Provider requires 2-{max_candidates} candidates"),
             "invalid_provider_candidates",
         ));
     }
@@ -2765,5 +2826,60 @@ mod tests {
             }
             _ => true,
         }
+    }
+
+    #[test]
+    fn smart_routing_preserves_exclusion_mode_and_supports_more_than_12_candidates() {
+        let facts = sample_facts();
+        let candidates: Vec<Value> = (1..=15)
+            .map(|i| {
+                json!({
+                    "providerId": format!("line-{i}"),
+                    "cli": "claude",
+                    "autoModel": true,
+                    "effort": "auto",
+                    "priority": i,
+                })
+            })
+            .collect();
+        let smart_input = json!({
+            "version": 1,
+            "mode": "auto",
+            "protocol": "anthropic",
+            "candidates": candidates,
+            "routing": {
+                "version": 1,
+                "provider": "smart",
+                "tiering": "intelligence",
+                "evaluator": "aux",
+                "poolMode": "exclude",
+                "excludedProviders": ["claude:ignored-1", "codex-exp:ignored-2", "claude:ignored-1"],
+            }
+        });
+        let req = json!({ "facts": facts.clone(), "input": smart_input });
+        let out: Value = serde_json::from_str(
+            &normalize_stored_provider_selection(&req.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["candidates"].as_array().unwrap().len(), 15);
+        assert_eq!(out["routing"]["poolMode"], "exclude");
+        assert_eq!(
+            out["routing"]["excludedProviders"],
+            json!(["claude:ignored-1", "codex-exp:ignored-2"])
+        );
+
+        // 非智能模式仍维持 12 条上限，保持旧契约兼容
+        let order_input = json!({
+            "version": 1,
+            "mode": "auto",
+            "protocol": "anthropic",
+            "candidates": (1..=13).map(|i| json!({ "providerId": format!("line-{i}"), "cli": "claude" })).collect::<Vec<_>>(),
+        });
+        let order_req = json!({ "facts": facts, "input": order_input });
+        let order_out: Value = serde_json::from_str(
+            &normalize_stored_provider_selection(&order_req.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert!(order_out.is_null());
     }
 }

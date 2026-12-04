@@ -190,12 +190,9 @@ const MIGRATION_DEBT = Object.freeze({
   // 2026-12-02 main 9178ded62: smart routing added the evaluator, recheck
   // interval and rule status. Register the existing blob at 3245 / 165351.
   // The JEV connection panel now lives in run-config-controls.js.
-  'public/run-config.js': Object.freeze({
-    ceiling: 3024,
-    byteCeiling: 155906,
-    target: 3000,
-    reason: 'extract the model field (select + search + custom + status + refresh button) into its own module to return under 3k',
-  }),
+  // 2026-12-04 Smart routing UI controls & model catalog sync extracted to
+  // run-config-controls.js; public/run-config.js returned under 3000 lines,
+  // retiring its migration debt entry.
   // 2026-11-10「后台工作属于本回合」：投递进持有中的回合需要三处接线
   // （构造 heldTurnInjection、tryInjectHeldTurn、heldTurnInjectable/heldForBackground
   // 端口），server.js 因此从 2999 抬到 3013/159953，按棘轮登记实测高水位。

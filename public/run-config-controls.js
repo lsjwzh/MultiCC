@@ -218,10 +218,13 @@
       const main = el(doc, 'div', 'rc-row-main'), first = el(doc, 'div', 'rc-row-l1');
       const chip = el(doc, 'span', 'rc-cli-chip'), cli = el(doc, 'select', 'rc-chip rc-row-cli');
       cli.setAttribute('aria-label', tt('runConfigRowCli', '用哪个 CLI 跑这条线路'));
-      chip.append(cli);
+      const cliStatic = el(doc, 'span', 'rc-cli-static');
+      cliStatic.hidden = true;
+      chip.append(cli, cliStatic);
       const name = el(doc, 'b', 'rc-line-name');
       first.append(chip, name);
       const second = el(doc, 'div', 'rc-row-l2'), issue = el(doc, 'span', 'rc-issue');
+      const aiNote = el(doc, 'span', 'rc-ai-auto-tag', tt('runConfigSmartAutoTag', '模型与推理强度由 AI 自动决定'));
       const model = el(doc, 'select', 'rc-select rc-row-model'), custom = el(doc, 'input', 'rc-row-model-custom');
       model.setAttribute('aria-label', tt('runConfigRowModel', '模型'));
       custom.maxLength = 100;
@@ -235,7 +238,7 @@
       const remove = el(doc, 'button', 'rc-remove', '✕');
       remove.type = 'button'; remove.title = tt('runConfigRowRemove', '移除这条线路');
       ops.append(handle, remove); main.append(first, second); node.append(rank, main, ops);
-      const view = { node, rank, chip, cli, name, first, second, issue, model, custom, effort, workflow, tier, item: null, badge: null, icon: null };
+      const view = { node, rank, chip, cli, cliStatic, name, first, second, issue, aiNote, model, custom, effort, workflow, tier, handle, item: null, badge: null, icon: null };
       cli.onchange = () => onCli(view.item.key, cli.value);
       model.onchange = () => { view.customEdited = model.value === '__custom__'; if (view.customEdited) custom.value = ''; custom.hidden = !view.customEdited; onModel(view.item.key, model.value); };
       custom.oninput = () => { view.customEdited = true; onCustom(view.item.key, custom.value); };
@@ -267,10 +270,20 @@
           if (!same) view.customEdited = false;
           view.item = item;
           view.node.dataset.providerId = item.id; view.node.dataset.cli = item.cli;
-          text(view.rank, String(index + 1)); text(view.name, item.name);
+          const minimal = item.smartMinimal === true;
+          view.node.classList.toggle('is-smart-minimal', minimal);
+          view.node.draggable = !minimal;
+          view.handle.hidden = minimal;
+          text(view.rank, minimal ? '·' : String(index + 1)); text(view.name, item.name);
           if (!same) { view.icon?.remove(); view.icon = mark(doc, item.cli, 's'); view.chip.insertBefore(view.icon, view.cli); }
-          syncOptions(view.cli, item.clis); setValue(view.cli, item.cli);
-          if (view.cli.title !== item.cliTitle) view.cli.title = item.cliTitle;
+          view.cli.hidden = minimal;
+          view.cliStatic.hidden = !minimal;
+          if (minimal) {
+            text(view.cliStatic, item.cliTitle);
+          } else {
+            syncOptions(view.cli, item.clis); setValue(view.cli, item.cli);
+            if (view.cli.title !== item.cliTitle) view.cli.title = item.cliTitle;
+          }
           if (item.badge) {
             if (!view.badge) { view.badge = item.badge; view.first.append(view.badge); }
             else { text(view.badge, item.badge.textContent); view.badge.title = item.badge.title; view.badge.style.cssText = item.badge.style.cssText; }
@@ -278,6 +291,8 @@
           view.node.classList.toggle('rc-warn', !!item.issue);
           if (item.issue) {
             text(view.issue, `⚠ ${item.issue}`); syncChildren(view.second, [view.issue]);
+          } else if (minimal) {
+            syncChildren(view.second, [view.aiNote]);
           } else {
             syncOptions(view.model, item.models);
             const known = item.models.some(choice => choice.value === item.wanted);
@@ -1057,5 +1072,347 @@
     };
   }
 
-  return Object.freeze({ createJevPanel, createAccountSection, createCatalogLoader, createModelPicker, createPoolList, createSubagentSummaries, effortChoiceLabel, poolRows, reasoningValues, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
+  // 智能切换「排除模式」列表：默认使用全部原始线路，用户只需点选排除不用的线路。
+  function createSmartExcludeList({ host, el, mark, tt, onToggle, onRestoreAll }) {
+    const doc = host.ownerDocument;
+    const bar = el(doc, 'div', 'rc-exclude-bar');
+    const summary = el(doc, 'span', 'rc-exclude-summary');
+    const restoreBtn = el(doc, 'button', 'rc-exclude-restore', tt('runConfigExcludeRestoreAll', '全部参与'));
+    restoreBtn.type = 'button';
+    restoreBtn.hidden = true;
+    restoreBtn.onclick = () => onRestoreAll?.();
+    bar.append(summary, restoreBtn);
+    const search = el(doc, 'input', 'rc-search rc-exclude-search');
+    search.type = 'search';
+    search.hidden = true;
+    search.placeholder = tt('runConfigExcludeSearch', '筛选线路…');
+    search.setAttribute('aria-label', search.placeholder);
+    const list = el(doc, 'div', 'rc-exclude-list');
+    host.append(bar, search, list);
+    let lastState = null;
+    search.oninput = () => { if (lastState) paint(lastState); };
+
+    function paint(state) {
+      lastState = state;
+      const items = Array.isArray(state.items) ? state.items : [];
+      const activeCount = items.filter(item => !item.excluded).length;
+      const excludedCount = items.length - activeCount;
+      summary.textContent = state.loading && !items.length
+        ? tt('runConfigLoading', '正在读取线路…')
+        : excludedCount > 0
+          ? tt('runConfigExcludeSummaryWithOff', '共 {total} 条原始线路 · 已参与 {active} 条 · 已排除 {excluded} 条（模型与强度由 AI 决定）',
+            { total: items.length, active: activeCount, excluded: excludedCount })
+          : tt('runConfigExcludeSummaryAll', '共 {total} 条原始线路 · 全部参与（点击可排除不用的线路；模型与强度由 AI 决定）',
+            { total: items.length });
+      restoreBtn.hidden = excludedCount === 0;
+      search.hidden = !search.value && items.length <= 8;
+      const needle = search.value.trim().toLowerCase();
+      const filtered = items.filter(item => !needle
+        || `${item.label} ${item.cliLabel} ${item.model || ''}`.toLowerCase().includes(needle));
+      const keepScroll = list.scrollTop;
+      list.replaceChildren();
+      if (!filtered.length) {
+        list.append(el(doc, 'p', 'rc-faint', state.loading
+          ? tt('runConfigLoading', '正在读取线路…')
+          : items.length
+            ? tt('runConfigExcludeNoMatch', '没有匹配的线路')
+            : tt('runConfigExcludeEmpty', '暂无可用的原始线路，请先添加 Provider')));
+        return;
+      }
+      let currentGroup = '';
+      for (const item of filtered) {
+        if (item.cli !== currentGroup) {
+          currentGroup = item.cli;
+          const head = el(doc, 'div', 'rc-picker-group');
+          head.append(mark(doc, item.cli, 's'), el(doc, 'span', null, item.cliLabel || item.cli));
+          list.append(head);
+        }
+        const btn = el(doc, 'button', `rc-exclude-item${item.excluded ? ' is-excluded' : ''}`);
+        btn.type = 'button';
+        btn.dataset.key = item.key;
+        btn.dataset.cli = item.cli;
+        btn.dataset.providerId = item.providerId;
+        btn.setAttribute('aria-pressed', String(!!item.excluded));
+        const check = el(doc, 'span', 'rc-exclude-check', item.excluded ? '✕' : '✓');
+        const name = el(doc, 'span', 'rc-picker-name', item.label);
+        btn.append(check, name);
+        if (item.badge) btn.append(item.badge);
+        const stateTag = el(doc, 'span', 'rc-exclude-state', item.excluded
+          ? tt('runConfigExcludeStateOff', '已排除')
+          : tt('runConfigExcludeStateOn', '参与'));
+        btn.append(stateTag);
+        btn.onclick = () => onToggle?.(item.key);
+        list.append(btn);
+      }
+      if (state.loading) {
+        list.append(el(doc, 'p', 'rc-faint', tt('runConfigExcludeLoadingMore', '正在读取其他 CLI 线路…')));
+      }
+      list.scrollTop = keepScroll;
+    }
+
+    return { update: paint };
+  }
+
+  const BORROWED_ONLY_CLIS = Object.freeze(new Set(['zcode', 'kimi']));
+
+  // 主 CLI 配原始 provider：managed provider 只归属自身 appType 对应的主 CLI
+  // （claude / codex），不向 zcode / kimi / dsh / grok / opencode 重复展开借用条目。
+  function isOriginalProviderForCli(provider, cli) {
+    if (!provider || typeof provider !== 'object') return false;
+    const lane = String(cli || '').trim();
+    const appType = String(provider.appType || '').trim();
+    if (lane === 'claude' || lane === 'claude-exp') return !appType || appType === 'claude';
+    if (lane === 'codex' || lane === 'codex-exp') return appType === 'codex';
+    return false;
+  }
+
+  function createSmartSection({ doc, el, option, segment, segButton, show, tt, request, isAlive, onPreference, onEvaluator, onReeval, onPoolMode }) {
+    const smartBox = el(doc, 'div', 'rc-smart-box');
+    const prefRow = el(doc, 'div', 'rc-tier-row');
+    prefRow.append(el(doc, 'span', null, tt('runConfigSmartPrefLabel', '策略偏好')));
+    const prefSeg = segment(doc, 'rc-smart-prefs', tt('runConfigSmartPrefLabel', '策略偏好'));
+    const prefQuality = segButton(doc, prefSeg, 'rc-pref-quality', tt('runConfigSmartPrefQuality', '质量优先'), tt('runConfigSmartPrefQualityHint', '优先高智能模型与高强度'));
+    const prefBalanced = segButton(doc, prefSeg, 'rc-pref-balanced', tt('runConfigSmartPrefBalanced', '均衡（推荐）'), tt('runConfigSmartPrefBalancedHint', '按任务难度匹配智能与额度'));
+    const prefSaver = segButton(doc, prefSeg, 'rc-pref-saver', tt('runConfigSmartPrefSaver', '省额度'), tt('runConfigSmartPrefSaverHint', '优先低耗档位并保护紧张额度'));
+    prefRow.append(prefSeg);
+    const evalRow = el(doc, 'label', 'rc-tier-row rc-evaluator-row');
+    evalRow.append(el(doc, 'span', null, tt('runConfigSmartEvalLabel', '怎么判断任务难度')));
+    const evalSelect = el(doc, 'select', 'rc-select');
+    for (const [value, label] of [
+      ['aux', tt('runConfigSmartEvalAssistant', '用 AI 助手里的模型（默认）')],
+      ['jev', tt('runConfigSmartEvalJev', '用 JEV 专用判定服务')],
+      ['local', tt('runConfigSmartEvalLocal', '只用本地规则')],
+    ]) evalSelect.append(option(doc, value, label));
+    const evalHint = el(doc, 'p', 'rc-fine rc-evaluator-hint');
+    evalHint.id = 'rc-evaluator-hint';
+    evalSelect.setAttribute('aria-describedby', evalHint.id);
+    evalRow.append(evalSelect);
+    const reevalRow = el(doc, 'div', 'rc-tier-row');
+    reevalRow.append(el(doc, 'span', null, tt('runConfigSmartReevalLabel', '任务中重评')));
+    const reevalSelect = el(doc, 'select', 'rc-select');
+    for (const [ms, label] of [
+      [24 * 60 * 60 * 1000, '24 小时无活动后重评（推荐，保护缓存）'],
+      [12 * 60 * 60 * 1000, '12 小时后重评'],
+      [6 * 60 * 60 * 1000, '6 小时后重评'],
+      [60 * 60 * 1000, '1 小时后重评'],
+      [0, '每轮都重新智能评估'],
+    ]) reevalSelect.append(option(doc, String(ms), label));
+    reevalRow.append(reevalSelect);
+    const aiNote = el(doc, 'p', 'rc-fine rc-smart-ai-note',
+      tt('runConfigSmartAiFullNote', '模型与推理强度均由 AI 根据模型智能表、effort 表与当前额度自动决定，无需逐行手动挑选。'));
+    const catalogBar = el(doc, 'div', 'rc-smart-catalog');
+    const catalogStatus = el(doc, 'span', 'rc-smart-catalog-status', tt('runConfigCatalogLoading', '智能表与多语言规则：读取中…'));
+    const catalogSyncBtn = el(doc, 'button', 'rc-smart-catalog-sync', tt('runConfigCatalogSync', '同步 GitHub 智能表与规则'));
+    catalogSyncBtn.type = 'button';
+    catalogBar.append(catalogStatus, catalogSyncBtn);
+    smartBox.append(prefRow, evalRow, evalHint, reevalRow, aiNote, catalogBar);
+
+    const poolModeBar = el(doc, 'div', 'rc-smart-pool-mode');
+    poolModeBar.append(el(doc, 'span', 'rc-field-label', tt('runConfigSmartPoolModeLabel', '选线方式')));
+    const poolModeSeg = segment(doc, 'rc-pool-modes', tt('runConfigSmartPoolModeLabel', '选线方式'));
+    const modeExclude = segButton(doc, poolModeSeg, 'rc-pool-mode-exclude', tt('runConfigPoolModeExclude', '排除模式（推荐）'), tt('runConfigPoolModeExcludeHint', '默认用全部原始线路，点选排除不用的'));
+    const modeInclude = segButton(doc, poolModeSeg, 'rc-pool-mode-include', tt('runConfigPoolModeInclude', '手动指定'), tt('runConfigPoolModeIncludeHint', '只使用手动添加的原始线路'));
+    poolModeBar.append(poolModeSeg);
+
+    let catalogMetaLoaded = false;
+    function renderCatalogStatus(info) {
+      if (!info || info.ok === false) {
+        catalogStatus.textContent = info?.error
+          ? tt('runConfigCatalogSyncError', '智能表同步失败（继续使用本地版本）：{error}', { error: String(info.error || '').trim() })
+          : tt('runConfigCatalogLocal', '智能水平表：使用本地内置版本');
+        return;
+      }
+      const sourceName = info.source === 'github' ? 'GitHub' : info.source === 'cache' ? '本地缓存' : '内置快照';
+      const rulesInfo = info.taskEvalRules;
+      const rulesPart = rulesInfo && rulesInfo.revision
+        ? ` · 多语言规则 rev.${rulesInfo.revision}（${(rulesInfo.languages || []).length} 语种）` : '';
+      const auxInfo = info.auxStatus;
+      const auxPart = auxInfo
+        ? (auxInfo.configured
+          ? (auxInfo.model ? tt('runConfigAssistantModel', ' · AI 助手模型：{model}', { model: auxInfo.model })
+            : tt('runConfigAssistantReady', ' · AI 助手模型已配置'))
+          : tt('runConfigAssistantMissing', ' · AI 助手模型未配置'))
+        : '';
+      catalogStatus.textContent = tt('runConfigCatalogReady', '智能水平表 rev.{rev} · {count} 个模型 · {source}{rules}{aux}', {
+        rev: info.revision || 1, count: info.modelCount || 0, source: sourceName, rules: rulesPart, aux: auxPart,
+      });
+    }
+    function loadCatalogMeta() {
+      if (catalogMetaLoaded) return;
+      catalogMetaLoaded = true;
+      request('/api/intelligence-catalog', undefined, 'GET').then(
+        info => { if (!isAlive || isAlive()) renderCatalogStatus(info); },
+        () => { if (!isAlive || isAlive()) renderCatalogStatus(null); },
+      );
+    }
+    catalogSyncBtn.onclick = () => {
+      catalogSyncBtn.disabled = true;
+      catalogStatus.textContent = tt('runConfigCatalogSyncing', '正在从 GitHub 同步智能水平表…');
+      request('/api/intelligence-catalog/refresh', {}, 'POST').then(
+        info => { if (!isAlive || isAlive()) { catalogSyncBtn.disabled = false; renderCatalogStatus(info); } },
+        cause => { if (!isAlive || isAlive()) { catalogSyncBtn.disabled = false; renderCatalogStatus({ ok: false, error: cause?.message || String(cause) }); } },
+      );
+    };
+
+    prefQuality.onclick = () => onPreference?.('quality');
+    prefBalanced.onclick = () => onPreference?.('balanced');
+    prefSaver.onclick = () => onPreference?.('quota_saver');
+    evalSelect.onchange = () => onEvaluator?.(evalSelect.value);
+    reevalSelect.onchange = () => onReeval?.(Math.max(0, Number(reevalSelect.value) || 0));
+    modeExclude.onclick = () => onPoolMode?.('exclude');
+    modeInclude.onclick = () => onPoolMode?.('include');
+
+    const evalHints = {
+      aux: tt('runConfigSmartEvalAssistantHint', '会把可用线路的模型智能表、effort 表与额度传给「设置 → AI 助手」里的模型，由 AI 直接选型；未配置或失败时自动回退本地规则。'),
+      jev: tt('runConfigSmartEvalJevHint', '通过你配置的网关调用 JEV。连接失败时，自动改用本地规则。'),
+      local: tt('runConfigSmartEvalLocalHint', '在本机按规则与智能水平表选型，无需调用外部模型。'),
+    };
+
+    return {
+      smartBox, reevalRow, poolModeBar,
+      sync({ visible, preference, evaluator, reevalIntervalMs, poolMode }) {
+        show(smartBox, visible);
+        show(poolModeBar, visible);
+        if (visible) loadCatalogMeta();
+        prefQuality.setAttribute('aria-checked', String(preference === 'quality'));
+        prefBalanced.setAttribute('aria-checked', String(preference === 'balanced'));
+        prefSaver.setAttribute('aria-checked', String(preference === 'quota_saver'));
+        evalSelect.value = evaluator;
+        reevalSelect.value = String(reevalIntervalMs);
+        evalHint.textContent = evalHints[evaluator] || evalHints.aux;
+        modeExclude.setAttribute('aria-checked', String(poolMode === 'exclude'));
+        modeInclude.setAttribute('aria-checked', String(poolMode !== 'exclude'));
+        modeExclude.classList.toggle('on', poolMode === 'exclude');
+        modeInclude.classList.toggle('on', poolMode !== 'exclude');
+      },
+    };
+  }
+
+  function collectPrimarySmartLines({ availableClis, nativePickerItems, vendorNativeSet, vendorNativeProvidersFor, providersOf, cliChoiceLabel }) {
+    const out = [];
+    const seen = new Set();
+    for (const entry of availableClis) {
+      if (!entry || !entry.ok) continue;
+      const cli = entry.cli;
+      if (BORROWED_ONLY_CLIS.has(cli)) continue;
+      if (cli === 'opencode') {
+        for (const item of nativePickerItems()) {
+          const key = `${item.cli}:${item.providerId}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push({ key, cli: item.cli, cliLabel: cliChoiceLabel(item.cli), providerId: item.providerId, label: item.label, model: '', provider: null });
+        }
+        continue;
+      }
+      if (vendorNativeSet.has(cli)) {
+        const natives = vendorNativeProvidersFor ? vendorNativeProvidersFor(cli) : [];
+        for (const item of natives) {
+          const key = `${cli}:${item.value}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push({ key, cli, cliLabel: cliChoiceLabel(cli), providerId: item.value, label: item.label, model: '', provider: null });
+        }
+        continue;
+      }
+      for (const provider of providersOf(cli)) {
+        if (!isOriginalProviderForCli(provider, cli)) continue;
+        const pid = String(provider.id);
+        const key = `${cli}:${pid}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ key, cli, cliLabel: cliChoiceLabel(cli), providerId: pid, label: provider.name || pid, model: provider.model || '', provider });
+      }
+    }
+    return out;
+  }
+
+  function createModelCatalogSync({
+    scope, aiApi, catalogs, modelSelect, modelStatus,
+    getState, providerById, providerless, currentModelValue, fillModel, setModelValue, setProviders, renderFooter,
+  }) {
+    let modelWatchKey = '';
+    let stopModelWatch = null;
+    let modelCatalogStatus = null;
+
+    function paintModelStatus() {
+      const status = modelCatalogStatus;
+      const code = status && status.diagnostic && status.diagnostic.code;
+      modelStatus.textContent = !modelWatchKey ? '' : !status || status.refreshing
+        ? (modelSelect.options.length > 2 ? '正在后台更新模型…' : '正在加载模型…')
+        : code && code !== 'ok' && code !== 'none' && code !== 'ready'
+          ? (status.diagnostic.message || '模型列表获取失败，请重新打开后重试。')
+          : status.models.length ? '' : '当前账号没有可用模型。';
+      modelStatus.hidden = !modelStatus.textContent;
+    }
+
+    function stop() {
+      if (stopModelWatch) stopModelWatch();
+      stopModelWatch = null;
+      modelWatchKey = '';
+      modelCatalogStatus = null;
+    }
+
+    function watchSelected() {
+      const { closed, open, currentCli, providerValue } = getState();
+      const provider = providerById(currentCli, providerValue);
+      const official = /^(codex)-official(?:-[a-f0-9]{16})?$/.test(providerValue)
+        || !!(provider && (provider.builtinOfficial || provider.isOfficial) && provider.appType === 'codex');
+      const key = !closed && (currentCli === 'codex' || currentCli === 'codex-exp') && official
+        ? `${currentCli}:${providerValue}` : '';
+      if (key !== modelWatchKey) {
+        stop();
+        modelWatchKey = key;
+        const api = scope();
+        if (key && api && typeof api.watchCodexModels === 'function') {
+          const selectedProvider = providerValue;
+          const selectedCli = currentCli;
+          stopModelWatch = api.watchCodexModels({ providerId: selectedProvider }, catalog => {
+            const st = getState();
+            if (st.closed || !st.open || modelWatchKey !== key) return;
+            modelCatalogStatus = catalog;
+            for (const [cli, existing] of catalogs) {
+              if (cli !== 'codex' && cli !== 'codex-exp') continue;
+              const list = existing.providers.map(item => item.id === selectedProvider
+                ? { ...item, modelOptions: catalog.diagnostic.code === 'request_failed' && !catalog.models.length
+                    ? item.modelOptions : catalog.models.map(model => model.model),
+                    model: (catalog.models.find(model => model.isDefault) || {}).model || item.model }
+                : item);
+              catalogs.set(cli, { ...existing, providers: list });
+            }
+            if (st.currentCli !== selectedCli || st.providerValue !== selectedProvider) return;
+            const selected = currentModelValue();
+            fillModel(selectedProvider, selectedCli, selected);
+            setModelValue(currentModelValue());
+            paintModelStatus();
+            renderFooter();
+          });
+        }
+      }
+      paintModelStatus();
+    }
+
+    function warmRelay() {
+      const { closed, open, epoch, currentCli, providerValue } = getState();
+      if (closed || providerless(currentCli) || !providerValue) return;
+      const provider = providerById(currentCli, providerValue);
+      if (!provider || provider.virtual || provider.isOfficial || !provider.baseUrl) return;
+      if (provider.aliasMap && Object.keys(provider.aliasMap).length) return;
+      if (typeof aiApi.warmProviderModels !== 'function') return;
+      const marker = epoch;
+      const selectedCli = currentCli;
+      const selectedProvider = providerValue;
+      void aiApi.warmProviderModels(selectedProvider, () => {
+        const st = getState();
+        if (st.closed || !st.open || marker !== st.epoch || st.currentCli !== selectedCli || st.providerValue !== selectedProvider) return;
+        const selected = currentModelValue();
+        fillModel(selectedProvider, selectedCli, selected);
+        setModelValue(currentModelValue());
+        renderFooter();
+      });
+    }
+
+    return { stop, watchSelected, warmRelay, paintModelStatus };
+  }
+
+  return Object.freeze({ BORROWED_ONLY_CLIS, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createModelCatalogSync, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOriginalProviderForCli, poolRows, reasoningValues, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
 });

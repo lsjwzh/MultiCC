@@ -18,6 +18,8 @@
   const PICK_ORDER = 'order';
   const PICK_SMART = 'smart';
   const PICK_DIFFICULTY = 'difficulty';
+  const POOL_MODE_EXCLUDE = 'exclude';
+  const POOL_MODE_INCLUDE = 'include';
   const SMART_PREFERENCES = Object.freeze(['quality', 'balanced', 'quota_saver']);
   const SMART_EVALUATORS = Object.freeze(['aux', 'jev', 'local']);
   const DEFAULT_EVALUATOR = 'aux';
@@ -220,7 +222,7 @@
 
   const controlApi = (typeof module === 'object' && module.exports
     ? require('./run-config-controls') : scope().MultiCCRunConfigControls);
-  const { samePool, poolIsSubset } = controlApi;
+  const { BORROWED_ONLY_CLIS, isOriginalProviderForCli, samePool, poolIsSubset } = controlApi;
   const { syncSummary, clearSummary } = controlApi.createSubagentSummaries({ tt, clean, subagentFamilyLabel });
 
   // 首次引导只记「看过了」这一个事实；存储被禁（Safari 私密窗口等）时读不到
@@ -401,7 +403,12 @@
       rows.push(row);
     }
     if (rows.length < 2) {
-      return fail('自动挑选至少要两条线路（现在只有 1 条能用的）。', 'insufficient_candidates');
+      return fail(
+        draft.poolMode === POOL_MODE_EXCLUDE
+          ? '排除后可用线路不足 2 条，请至少保留 2 条线路。'
+          : '自动挑选至少要两条线路（现在只有 1 条能用的）。',
+        'insufficient_candidates',
+      );
     }
     const smart = draft.pick === PICK_SMART
       || (draft.pick === PICK_DIFFICULTY && draft.tiering === INTELLIGENCE_TIERING);
@@ -413,11 +420,16 @@
       if (!cli) return fail('每一行都要有一个 CLI。', 'invalid_provider_candidate');
       const candidate = { providerId: clean(row.providerId), cli };
       const model = clean(row.model);
-      // 「自动选模型」只在智能切换或按难度下存在：按顺序就只有具体模型。
-      if (difficulty && row.autoModel === true) candidate.autoModel = true;
-      else if (model) candidate.model = model;
-      if (clean(row.effort)) candidate.effort = clean(row.effort);
-      if (row.claudeWorkflow && canonicalChoiceCli(cli) === 'claude') candidate.claudeWorkflow = true;
+      // 智能切换由 AI 根据模型智能表与 effort 表统一决定模型与推理强度，不手动锁定。
+      if (smart) {
+        candidate.autoModel = true;
+        candidate.effort = 'auto';
+      } else {
+        if (difficulty && row.autoModel === true) candidate.autoModel = true;
+        else if (model) candidate.model = model;
+        if (clean(row.effort)) candidate.effort = clean(row.effort);
+        if (row.claudeWorkflow && canonicalChoiceCli(cli) === 'claude') candidate.claudeWorkflow = true;
+      }
       if (manual) {
         const tier = TIERS.find(value => value === row.tier) || null;
         if (!tier) return fail('「我自己标」时，每行都要标一个档位。', 'provider_routing_requires_tiers');
@@ -466,14 +478,20 @@
           || (typeof module === 'object' && require('./auto-provider-editor'))).customEndpointError(target.endpoint);
         if (error) return fail(error, 'invalid_provider_routing');
       }
+      const poolMode = draft.poolMode === POOL_MODE_EXCLUDE || draft.poolMode === POOL_MODE_INCLUDE
+        ? draft.poolMode : '';
+      const excludedProviders = poolMode === POOL_MODE_EXCLUDE && Array.isArray(draft.excludedProviders)
+        ? [...new Set(draft.excludedProviders.map(clean).filter(Boolean))] : [];
       selection.routing = {
         version: 1,
         provider: 'smart',
         tiering: INTELLIGENCE_TIERING,
         evaluator,
         preference: pref,
-        allowAutoEffort: draft.allowAutoEffort !== false,
+        allowAutoEffort: true,
         reevalIntervalMs: reevalMs,
+        ...(poolMode ? { poolMode } : {}),
+        ...(excludedProviders.length ? { excludedProviders } : {}),
         ...(target ? {
           gateway: target.gateway, apiKeyName: target.apiKeyName,
           ...(target.gateway === 'custom' ? { endpoint: target.endpoint } : {}),
@@ -771,6 +789,9 @@
     let allowAutoEffort = true;
     let preferMaxQuota = true;
     let reevalIntervalMs = DEFAULT_REEVAL_INTERVAL_MS;
+    let smartPoolMode = POOL_MODE_EXCLUDE;
+    let smartExcluded = new Set();
+    let warmingOtherClis = false;
     let rows = [];
     let maxAttempts = MIN_ATTEMPTS;
     let sticky = true;
@@ -784,9 +805,6 @@
       normalize: catalogApi.normalizeCatalog, onLoaded: absorbCatalogDefaults,
     });
     const { catalogs, errors: catalogErrors, load: loadCatalog } = catalogLoader;
-    let modelWatchKey = '';
-    let stopModelWatch = null;
-    let modelCatalogStatus = null;
     let closed = false;
     let pendingNative = '';
     let pickerOpen = false;
@@ -1210,66 +1228,47 @@
     pickHead.append(el(doc, 'h3', null, tt('runConfigPickHead', '怎么挑')), el(doc, 'p', null, tt('runConfigPickNote', '线路之间可以跨 CLI')));
     const pickList = el(doc, 'div', 'rc-radios');
     const orderRow = radio(doc, 'rc-pick-order', tt('runConfigPickOrder', '按顺序'), tt('runConfigPickOrderDetail', '一直用第 1 条；额度用完或报错才往下换'));
-    const difficultyRow = radio(doc, 'rc-pick-smart', tt('runConfigPickSmart', '智能切换'), tt('runConfigPickSmartDetail', '根据任务难度、模型能力和当前额度，自动选择模型与推理强度'));
+    const difficultyRow = radio(doc, 'rc-pick-smart', tt('runConfigPickSmart', '智能切换'), tt('runConfigPickSmartDetail', '由 AI 根据任务难度、模型能力、effort 表与当前额度，自动选择线路、模型与推理强度'));
     pickList.append(orderRow.node, difficultyRow.node);
-    const smartBox = el(doc, 'div', 'rc-smart-box');
-    const prefRow = el(doc, 'div', 'rc-tier-row');
-    prefRow.append(el(doc, 'span', null, tt('runConfigSmartPrefLabel', '策略偏好')));
-    const prefSeg = segment(doc, 'rc-smart-prefs', tt('runConfigSmartPrefLabel', '策略偏好'));
-    const prefQuality = segButton(doc, prefSeg, 'rc-pref-quality', tt('runConfigSmartPrefQuality', '质量优先'), tt('runConfigSmartPrefQualityHint', '优先高智能模型与高强度'));
-    const prefBalanced = segButton(doc, prefSeg, 'rc-pref-balanced', tt('runConfigSmartPrefBalanced', '均衡（推荐）'), tt('runConfigSmartPrefBalancedHint', '按任务难度匹配智能与额度'));
-    const prefSaver = segButton(doc, prefSeg, 'rc-pref-saver', tt('runConfigSmartPrefSaver', '省额度'), tt('runConfigSmartPrefSaverHint', '优先低耗档位并保护紧张额度'));
-    prefRow.append(prefSeg);
-    const autoEffortLabel = el(doc, 'label', 'rc-check rc-smart-effort-check');
-    const autoEffortBox = el(doc, 'input');
-    autoEffortBox.type = 'checkbox';
-    autoEffortBox.checked = true;
-    autoEffortLabel.append(autoEffortBox, el(doc, 'span', null, tt('runConfigSmartAutoEffort', '按任务难度与额度自动调整推理强度')));
-    const evalRow = el(doc, 'label', 'rc-tier-row rc-evaluator-row');
-    evalRow.append(el(doc, 'span', null, tt('runConfigSmartEvalLabel', '怎么判断任务难度')));
-    const evalSelect = el(doc, 'select', 'rc-select');
-    for (const [value, label] of [
-      ['aux', tt('runConfigSmartEvalAssistant', '用 AI 助手里的模型（默认）')],
-      ['jev', tt('runConfigSmartEvalJev', '用 JEV 专用判定服务')],
-      ['local', tt('runConfigSmartEvalLocal', '只用本地规则')],
-    ]) evalSelect.append(option(doc, value, label));
-    const evalHint = el(doc, 'p', 'rc-fine rc-evaluator-hint');
-    evalHint.id = 'rc-evaluator-hint';
-    evalSelect.setAttribute('aria-describedby', evalHint.id);
-    evalRow.append(evalSelect);
     const jevHost = el(doc, 'div', 'rc-jev-host');
-    const reevalRow = el(doc, 'div', 'rc-tier-row');
-    reevalRow.append(el(doc, 'span', null, tt('runConfigSmartReevalLabel', '任务中重评')));
-    const reevalSelect = el(doc, 'select', 'rc-select');
-    for (const [ms, label] of [
-      [24 * 60 * 60 * 1000, '24 小时无活动后重评（推荐，保护缓存）'],
-      [12 * 60 * 60 * 1000, '12 小时后重评'],
-      [6 * 60 * 60 * 1000, '6 小时后重评'],
-      [60 * 60 * 1000, '1 小时后重评'],
-      [0, '每轮都重新智能评估'],
-    ]) {
-      reevalSelect.append(option(doc, String(ms), label));
-    }
-    reevalRow.append(reevalSelect);
-    const catalogBar = el(doc, 'div', 'rc-smart-catalog');
-    const catalogStatus = el(doc, 'span', 'rc-smart-catalog-status', tt('runConfigCatalogLoading', '智能表与多语言规则：读取中…'));
-    const catalogSyncBtn = el(doc, 'button', 'rc-smart-catalog-sync', tt('runConfigCatalogSync', '同步 GitHub 智能表与规则'));
-    catalogSyncBtn.type = 'button';
-    catalogBar.append(catalogStatus, catalogSyncBtn);
-    smartBox.append(prefRow, evalRow, evalHint, reevalRow, autoEffortLabel, catalogBar);
+    const smartSection = controls.createSmartSection({
+      doc, el, option, segment, segButton, show, tt, request, isAlive: () => !closed,
+      onPreference: value => { smartPreference = value; renderAuto(); renderFooter(); },
+      onEvaluator: value => { evaluator = value; renderAuto(); renderFooter(); },
+      onReeval: value => { reevalIntervalMs = value; renderFooter(); },
+      onPoolMode: value => {
+        if (smartPoolMode === value) return;
+        smartPoolMode = value;
+        if (value === POOL_MODE_INCLUDE && !rows.length) rows = activeExcludeRows();
+        renderAuto(); renderFooter();
+      },
+    });
     const tierRow = el(doc, 'div', 'rc-tier-row');
     tierRow.append(el(doc, 'span', null, tt('runConfigTierLabel', '档位')));
     const tierSeg = segment(doc, 'rc-tiers', tt('runConfigTierLabel', '档位'));
     const tierPrice = segButton(doc, tierSeg, 'rc-tier-price', tt('runConfigTierSmart', '智能水平表'), tt('runConfigTierSmartHint', '按智能表、任务难度与额度自动选'));
     const tierManual = segButton(doc, tierSeg, 'rc-tier-manual', tt('runConfigTierManual', '我自己标'), tt('runConfigTierManualHint', '每行标一个简单 / 中等 / 复杂'));
     tierRow.append(tierSeg);
-    autoSection.append(presetBar, pickHead, pickList, smartBox, jevHost, tierRow);
+    autoSection.append(presetBar, pickHead, pickList, smartSection.smartBox, jevHost, tierRow);
 
     const poolHead = el(doc, 'div', 'air-config-section-head');
     const poolTitle = el(doc, 'h3', null, tt('runConfigPoolHead', '线路池'));
     const poolNote = el(doc, 'p', null, tt('runConfigPoolNote', '拖动排序'));
     poolHead.append(poolTitle, poolNote);
     poolHead.append(manageButton());
+    const smartExcludeHost = el(doc, 'div', 'rc-exclude-host');
+    const smartExcludeControl = controls.createSmartExcludeList({
+      host: smartExcludeHost, el, mark, tt,
+      onToggle: key => {
+        if (smartExcluded.has(key)) smartExcluded.delete(key);
+        else smartExcluded.add(key);
+        renderSmartExclude(); renderSub(); renderFooter();
+      },
+      onRestoreAll: () => {
+        smartExcluded.clear();
+        renderSmartExclude(); renderSub(); renderFooter();
+      },
+    });
     const poolList = el(doc, 'div', 'rc-pool');
     const addButton = el(doc, 'button', 'rc-add', `＋ ${tt('runConfigAddLine', '添加线路')}`);
     addButton.type = 'button';
@@ -1287,7 +1286,7 @@
     stickyLabel.append(stickyBox, el(doc, 'span', null, tt('runConfigSticky', '保持当前线路')));
     moreBody.append(maxField, stickyLabel);
     more.append(moreSummary, moreBody);
-    autoSection.append(poolHead, poolList, addButton, pickerHost, more);
+    autoSection.append(poolHead, smartSection.poolModeBar, smartExcludeHost, poolList, addButton, pickerHost, more);
     form.append(autoSection);
     // 子 agent 线路/模型是「固定一条」和「自动挑选」共用的一节 —— 两种模式下
     // 都只有这一处，摆在当前模式内容的下面（固定模式下 autoSection 是隐藏的，这
@@ -1317,7 +1316,7 @@
     try { dialog.focus({ preventScroll: true }); } catch (_) { dialog.focus(); }
     dialog.onclose = () => {
       closed = true; ++epoch; requestOverride = null; catalogLoader.close();
-      if (stopModelWatch) stopModelWatch();
+      modelCatalogSync.stop();
       dialog.remove();
     };
 
@@ -1482,86 +1481,20 @@
       renderEffort();
     }
 
+    const modelCatalogSync = controls.createModelCatalogSync({
+      scope, aiApi, catalogs, modelSelect, modelStatus,
+      getState: () => ({ closed, open: dialog.open, epoch, currentCli, providerValue }),
+      providerById, providerless, currentModelValue, fillModel,
+      setModelValue: v => { modelValue = v; },
+      renderFooter,
+    });
+
     function renderModel() {
       show(modelRefresh, aiApi.REFRESHABLE_MODEL_CLIS.has(currentCli));
       fillModel(providerValue, currentCli, modelValue);
       modelValue = currentModelValue();
-      watchSelectedModels();
-      warmRelayModels();
-    }
-
-    function watchSelectedModels() {
-      const provider = providerById(currentCli, providerValue);
-      // 借道线路继续使用出借方目录，不访问本机官方账号目录。
-      const official = /^(codex)-official(?:-[a-f0-9]{16})?$/.test(providerValue)
-        || !!(provider && (provider.builtinOfficial || provider.isOfficial) && provider.appType === 'codex');
-      const key = !closed && (currentCli === 'codex' || currentCli === 'codex-exp') && official
-        ? `${currentCli}:${providerValue}` : '';
-      if (key !== modelWatchKey) {
-        if (stopModelWatch) stopModelWatch();
-        stopModelWatch = null;
-        modelWatchKey = key;
-        modelCatalogStatus = null;
-        const api = scope();
-        if (key && api && typeof api.watchCodexModels === 'function') {
-          const selectedProvider = providerValue;
-          const selectedCli = currentCli;
-          stopModelWatch = api.watchCodexModels({ providerId: selectedProvider }, catalog => {
-            if (closed || !dialog.open || modelWatchKey !== key) return;
-            modelCatalogStatus = catalog;
-            // normalizeCatalog 返回冻结记录；替换副本，不修改共享目录对象。
-            for (const [cli, existing] of catalogs) {
-              if (cli !== 'codex' && cli !== 'codex-exp') continue;
-              const list = existing.providers.map(item => item.id === selectedProvider
-                ? { ...item, modelOptions: catalog.diagnostic.code === 'request_failed' && !catalog.models.length
-                    ? item.modelOptions : catalog.models.map(model => model.model),
-                    model: (catalog.models.find(model => model.isDefault) || {}).model || item.model }
-                : item);
-              catalogs.set(cli, { ...existing, providers: list });
-            }
-            if (currentCli !== selectedCli || providerValue !== selectedProvider) return;
-            // 读取当前输入，异步返回期间用户选择/输入的模型必须保留。
-            const selected = currentModelValue();
-            fillModel(providerValue, currentCli, selected);
-            modelValue = currentModelValue();
-            paintModelStatus();
-            renderFooter();
-          });
-        }
-      }
-      paintModelStatus();
-    }
-
-    // 借道（自定义）线路的模型目录：先用 provider 的静态 modelOptions 画出，
-    // 服务端 /api/providers/:id/models 拉回实时清单后再重建一次。别名档位
-    // （opus/sonnet/…）是 Claude 的路由概念，不列具体模型，也就不必拉目录。
-    function warmRelayModels() {
-      if (closed || providerless(currentCli) || !providerValue) return;
-      const provider = providerById(currentCli, providerValue);
-      if (!provider || provider.virtual || provider.isOfficial || !provider.baseUrl) return;
-      if (provider.aliasMap && Object.keys(provider.aliasMap).length) return;
-      if (typeof aiApi.warmProviderModels !== 'function') return;
-      const marker = epoch;
-      const selectedCli = currentCli;
-      const selectedProvider = providerValue;
-      void aiApi.warmProviderModels(selectedProvider, () => {
-        if (closed || !dialog.open || marker !== epoch || currentCli !== selectedCli || providerValue !== selectedProvider) return;
-        const selected = currentModelValue();
-        fillModel(providerValue, currentCli, selected);
-        modelValue = currentModelValue();
-        renderFooter();
-      });
-    }
-
-    function paintModelStatus() {
-      const status = modelCatalogStatus;
-      const code = status && status.diagnostic && status.diagnostic.code;
-      modelStatus.textContent = !modelWatchKey ? '' : !status || status.refreshing
-        ? (modelSelect.options.length > 2 ? '正在后台更新模型…' : '正在加载模型…')
-        : code && code !== 'ok' && code !== 'none' && code !== 'ready'
-          ? (status.diagnostic.message || '模型列表获取失败，请重新打开后重试。')
-          : status.models.length ? '' : '当前账号没有可用模型。';
-      modelStatus.hidden = !modelStatus.textContent;
+      modelCatalogSync.watchSelected();
+      modelCatalogSync.warmRelay();
     }
 
     // The sub-task model keeps an explicit "leave it to the main line" as its
@@ -1600,8 +1533,41 @@
     function accountTitle(account) { return accounts.title(account); }
     function accountPatch() { return accounts.patch(); }
 
+    function isSmartMode() {
+      return pick === PICK_SMART || (pick === PICK_DIFFICULTY && tiering === INTELLIGENCE_TIERING);
+    }
+
+    function primarySmartLines() {
+      return controls.collectPrimarySmartLines({
+        availableClis: availableClis(),
+        nativePickerItems,
+        vendorNativeSet: VENDOR_NATIVE_SET,
+        vendorNativeProvidersFor: aiApi.vendorNativeProvidersFor,
+        providersOf,
+        cliChoiceLabel,
+      });
+    }
+
+    function isSmartExcluded(item) {
+      return smartExcluded.has(item.key) || smartExcluded.has(item.providerId);
+    }
+
+    function activeExcludeRows() {
+      return primarySmartLines().filter(item => !isSmartExcluded(item)).map(item => ({
+        providerId: item.providerId, cli: item.cli, model: '', customModel: '',
+        autoModel: true, effort: 'auto', tier: 'medium', name: item.label, enabled: true,
+      }));
+    }
+
+    function effectiveAutoRows() {
+      return isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE ? activeExcludeRows() : rows;
+    }
+
     function primaryProviderId() {
-      if (mode === MODE_AUTO && rows.length) return rows[0].providerId;
+      if (mode === MODE_AUTO) {
+        const list = effectiveAutoRows();
+        return list.length ? list[0].providerId : '';
+      }
       return providerValue;
     }
 
@@ -1609,7 +1575,10 @@
     // 那行的 CLI —— 与 primaryProviderId() 认的主线路一致。主 CLI 不支持子任务就
     // 整块隐藏（和服务端 SUBAGENT_CLIS 一张表）。
     function subCli() {
-      if (mode === MODE_AUTO) return rows.length ? clean(rows[0].cli) : '';
+      if (mode === MODE_AUTO) {
+        const list = effectiveAutoRows();
+        return list.length ? clean(list[0].cli) : '';
+      }
       return currentCli;
     }
 
@@ -1931,88 +1900,36 @@
       paintSubMeta();
     }
 
-    let catalogMetaLoaded = false;
-    function renderCatalogStatus(info) {
-      if (!info || info.ok === false) {
-        catalogStatus.textContent = info?.error
-          ? tt('runConfigCatalogSyncError', '智能表同步失败（继续使用本地版本）：{error}', { error: clean(info.error) })
-          : tt('runConfigCatalogLocal', '智能水平表：使用本地内置版本');
-        return;
-      }
-      const sourceName = info.source === 'github' ? 'GitHub' : info.source === 'cache' ? '本地缓存' : '内置快照';
-      const rulesInfo = info.taskEvalRules;
-      const rulesPart = rulesInfo && rulesInfo.revision
-        ? ` · 多语言规则 rev.${rulesInfo.revision}（${(rulesInfo.languages || []).length} 语种）`
-        : '';
-      const auxInfo = info.auxStatus;
-      const auxPart = auxInfo
-        ? (auxInfo.configured
-          ? (auxInfo.model ? tt('runConfigAssistantModel', ' · AI 助手模型：{model}', { model: auxInfo.model })
-            : tt('runConfigAssistantReady', ' · AI 助手模型已配置'))
-          : tt('runConfigAssistantMissing', ' · AI 助手模型未配置'))
-        : '';
-      catalogStatus.textContent = tt('runConfigCatalogReady', '智能水平表 rev.{rev} · {count} 个模型 · {source}{rules}{aux}', {
-        rev: info.revision || 1,
-        count: info.modelCount || 0,
-        source: sourceName,
-        rules: rulesPart,
-        aux: auxPart,
-      });
-    }
-    function loadCatalogMeta() {
-      if (catalogMetaLoaded) return;
-      catalogMetaLoaded = true;
-      request('/api/intelligence-catalog', undefined, 'GET').then(
-        info => { if (!closed) renderCatalogStatus(info); },
-        () => { if (!closed) renderCatalogStatus(null); },
-      );
-    }
-    catalogSyncBtn.onclick = () => {
-      catalogSyncBtn.disabled = true;
-      catalogStatus.textContent = tt('runConfigCatalogSyncing', '正在从 GitHub 同步智能水平表…');
-      request('/api/intelligence-catalog/refresh', {}, 'POST').then(
-        info => {
-          if (closed) return;
-          catalogSyncBtn.disabled = false;
-          renderCatalogStatus(info);
-        },
-        cause => {
-          if (closed) return;
-          catalogSyncBtn.disabled = false;
-          renderCatalogStatus({ ok: false, error: cause?.message || String(cause) });
-        },
-      );
-    };
-
     // ── 渲染：自动挑选 ───────────────────────────────────────────────────────
+    function renderSmartExclude() {
+      const items = primarySmartLines().map(item => ({
+        ...item,
+        excluded: isSmartExcluded(item),
+        badge: item.provider ? limitBadge(item.provider) : null,
+      }));
+      smartExcludeControl.update({ items, loading: warmingOtherClis });
+    }
+
     function renderAuto() {
-      const isSmart = pick === PICK_SMART || (pick === PICK_DIFFICULTY && tiering === INTELLIGENCE_TIERING);
+      const isSmart = isSmartMode();
       const isLegacyManual = pick === PICK_DIFFICULTY && tiering === DEFAULT_TIERING;
+      const useExclude = isSmart && smartPoolMode === POOL_MODE_EXCLUDE;
       orderRow.set(pick === PICK_ORDER);
       difficultyRow.set(isSmart || isLegacyManual);
       orderRow.node.setAttribute('aria-checked', String(pick === PICK_ORDER));
       difficultyRow.node.setAttribute('aria-checked', String(isSmart || isLegacyManual));
-      show(smartBox, isSmart);
+      smartSection.sync({ visible: isSmart, preference: smartPreference, evaluator, reevalIntervalMs, poolMode: smartPoolMode });
       const useJev = isLegacyManual || (isSmart && evaluator === 'jev');
-      const jevContainer = isSmart ? smartBox : autoSection;
-      if (jevHost.parentNode !== jevContainer) jevContainer.insertBefore(jevHost, isSmart ? reevalRow : tierRow);
+      const jevContainer = isSmart ? smartSection.smartBox : autoSection;
+      if (jevHost.parentNode !== jevContainer) jevContainer.insertBefore(jevHost, isSmart ? smartSection.reevalRow : tierRow);
       show(jevHost, useJev);
       show(tierRow, isLegacyManual);
-      if (isSmart) loadCatalogMeta();
-      prefQuality.setAttribute('aria-checked', String(smartPreference === 'quality'));
-      prefBalanced.setAttribute('aria-checked', String(smartPreference === 'balanced'));
-      prefSaver.setAttribute('aria-checked', String(smartPreference === 'quota_saver'));
-      evalSelect.value = evaluator;
-      reevalSelect.value = String(reevalIntervalMs);
-      autoEffortBox.checked = allowAutoEffort;
+      show(smartExcludeHost, useExclude);
+      show(poolList, !useExclude);
+      show(addButton, !useExclude);
+      show(pickerHost, !useExclude && pickerOpen);
       tierPrice.setAttribute('aria-checked', String(tiering !== DEFAULT_TIERING));
       tierManual.setAttribute('aria-checked', String(tiering === DEFAULT_TIERING));
-      const evalHints = {
-        aux: tt('runConfigSmartEvalAssistantHint', '使用「设置 → AI 助手」里选的模型判断难度。模型未配置或调用失败时，自动改用本地规则。'),
-        jev: tt('runConfigSmartEvalJevHint', '通过你配置的网关调用 JEV。连接失败时，自动改用本地规则。'),
-        local: tt('runConfigSmartEvalLocalHint', '在本机按规则判断难度，无需调用模型。'),
-      };
-      evalHint.textContent = evalHints[evaluator];
       if (useJev && !jev) {
         jev = controls.createJevPanel(doc, {
           dom: catalogApi.dom, tt, editor: editorApi,
@@ -2022,9 +1939,12 @@
         jevHost.append(jev.element);
       }
       poolNote.textContent = isSmart
-        ? tt('runConfigPoolNoteSmart', '智能切换：自动综合智能水平表、任务难度与额度，无需手动标档位')
+        ? (useExclude
+          ? tt('runConfigPoolNoteSmartExclude', '排除模式：默认使用全部原始线路，点击排除不用线路')
+          : tt('runConfigPoolNoteSmartInclude', '手动指定：仅用下列原始线路，模型与强度由 AI 决定'))
         : tt('runConfigPoolNote', '拖动排序');
       renderPool();
+      if (!useExclude && pickerOpen) renderPickerList();
     }
 
     function rowModelChoices(row) {
@@ -2068,7 +1988,7 @@
       const showWorkflow = canonicalChoiceCli(row.cli) === 'claude' && !providerById(row.cli, row.providerId)?.cliRelay && efforts.some(c => c.value === 'xhigh');
       if (!showWorkflow) row.claudeWorkflow = false;
       return { key: row, id: row.providerId, cli: row.cli, cliTitle: cliChoiceLabel(row.cli), clis, efforts, effort: row.effort, workflowEnabled: !!row.claudeWorkflow,
-        showWorkflow,
+        showWorkflow, smartMinimal: isSmart,
         name: lineName(row), badge: native ? null : limitBadge(providerById(row.cli, row.providerId)),
         issue: rowIssue(row, line, cliLabel)?.reason || '', models, tiers, tier: row.tier,
         wanted: row.autoModel ? AUTO_MODEL_VALUE : row.model || '',
@@ -2094,7 +2014,8 @@
     }
 
     function renderPool() {
-      poolControl.update(rows.map(poolProjection));
+      if (isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE) renderSmartExclude();
+      else poolControl.update(rows.map(poolProjection));
       renderMore();
       // 池子第一行就是 Auto 的主线路，子任务高级块跟着它走（换主/排序要重铺）。
       renderSub();
@@ -2103,7 +2024,7 @@
     function renderMore() {
       // Not a user knob any more: the pool size is the attempt budget, so show
       // it and keep the control disabled instead of offering 2/3/4.
-      maxAttempts = Math.max(MIN_ATTEMPTS, rows.length);
+      maxAttempts = Math.max(MIN_ATTEMPTS, effectiveAutoRows().length);
       maxSelect.replaceChildren(option(doc, String(maxAttempts), `${maxAttempts} 条`));
       maxSelect.value = String(maxAttempts);
       maxSelect.disabled = true;
@@ -2260,8 +2181,11 @@
     let savingPreset = false;
     async function savePreset() {
       if (savingPreset) return;
+      const draftRows = effectiveAutoRows();
       const built = buildAutoSelection({
-        rows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        rows: draftRows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        poolMode: isSmartMode() ? smartPoolMode : undefined,
+        excludedProviders: isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE ? [...smartExcluded] : undefined,
         routing: jev ? jev.read() : null,
         providers: allProviders(), maxAttempts, sticky,
       });
@@ -2270,7 +2194,7 @@
       // 一次列出所有被删的线路（原生线路不算，目录拿不到不算）。
       savingPreset = true;
       try {
-        const pooled = rows.filter(row => row && row.enabled !== false);
+        const pooled = draftRows.filter(row => row && row.enabled !== false);
         await warmPoolCatalogs(pooled);
         if (closed) return;
         const gone = missingProviderLines(pooled, catalogs);
@@ -2285,12 +2209,14 @@
       const current = readPresets();
       const existing = current.find(item => clean(item.name).toLowerCase() === name.toLowerCase());
       if (existing && !scope().confirm(tt('runConfigPresetOverwrite', '同名预设已存在。覆盖后无法恢复旧组合，确定覆盖吗？'))) return;
-      const protocol = rows.map(row => protocolOf(rowLine(row))).find(Boolean) || 'anthropic';
+      const protocol = draftRows.map(row => protocolOf(rowLine(row))).find(Boolean) || 'anthropic';
       // 子任务设置（线路 id + 模型，不含任何密钥）跟池子一起存进预设；留空 = 跟随主线路。
       const subagent = collectSubagent();
       const entry = {
         id: existing?.id || `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
         name, protocol, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        ...(isSmartMode() ? { poolMode: smartPoolMode } : {}),
+        ...(isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE && smartExcluded.size ? { excludedProviders: [...smartExcluded] } : {}),
         maxAttempts: built.value.maxAttempts,
         sticky: sticky !== false, savedAt: Date.now(),
         candidates: built.value.candidates.map(candidate => ({
@@ -2396,6 +2322,7 @@
       if (!changedGroup) host.replaceChildren();
       const pooled = new Set(rows.map(row => `${row.cli}\n${row.providerId}`));
       const needle = pickerFilter.trim().toLowerCase();
+      const smart = isSmartMode();
       for (const group of changedGroup ? [changedGroup] : pickerData || []) {
         const section = changedGroup ? [...host.children].find(node => node.dataset.cli === group.cli)
           : el(doc, 'div', 'rc-picker-section');
@@ -2403,7 +2330,12 @@
         section.dataset.cli = group.cli;
         section.replaceChildren();
         if (!changedGroup) host.append(section);
-        const items = group.items.filter(item => !needle || `${item.label} ${item.model}`.toLowerCase().includes(needle));
+        // 智能切换仅展示主 CLI 配原始 provider / 厂商原生线路，不引入 zcode/kimi 等复用别家协议的冗余条目。
+        if (smart && BORROWED_ONLY_CLIS.has(group.cli)) continue;
+        const visibleItems = smart
+          ? group.items.filter(item => isNativeLine(item.providerId) || isOriginalProviderForCli(item.provider, group.cli))
+          : group.items;
+        const items = visibleItems.filter(item => !needle || `${item.label} ${item.model}`.toLowerCase().includes(needle));
         if (group.error) {
           const head = el(doc, 'div', 'rc-picker-group');
           head.append(mark(doc, group.cli, 's'), el(doc, 'span', null, cliChoiceLabel(group.cli)));
@@ -2442,9 +2374,10 @@
     }
 
     function addRow(item) {
+      const smart = isSmartMode();
       rows = [...rows, {
-        providerId: item.providerId, cli: item.cli, model: item.model || '', customModel: '',
-        autoModel: false, tier: 'medium', name: item.label, enabled: true,
+        providerId: item.providerId, cli: item.cli, model: smart ? '' : (item.model || ''), customModel: '',
+        autoModel: smart, effort: smart ? 'auto' : '', tier: 'medium', name: item.label, enabled: true,
       }];
       renderPool();
       renderPickerList();
@@ -2533,6 +2466,13 @@
       if (preset.reevalIntervalMs != null && Number.isFinite(Number(preset.reevalIntervalMs))) {
         reevalIntervalMs = Math.max(0, Math.trunc(Number(preset.reevalIntervalMs)));
       }
+      if (preset.poolMode === POOL_MODE_EXCLUDE) {
+        smartPoolMode = POOL_MODE_EXCLUDE;
+        smartExcluded = new Set(Array.isArray(preset.excludedProviders) ? preset.excludedProviders : []);
+      } else {
+        smartPoolMode = POOL_MODE_INCLUDE;
+        smartExcluded = new Set();
+      }
       if (preset.maxAttempts) maxAttempts = Number(preset.maxAttempts);
       if (preset.sticky != null) sticky = preset.sticky !== false;
       // 预设里的子任务设置。有这一段就是这套池子的显式选择；没有（老预设）
@@ -2575,10 +2515,13 @@
         const account = pickedAccount();
         footCopy.textContent = [cliLabel(currentCli), label, model, account && accountTitle(account)].filter(Boolean).join(' · ');
       } else {
-        footCopy.textContent = tt('runConfigSummaryAuto', '{n} 条线路 · 跨 {m} 个 CLI', {
-          n: rows.length,
-          m: new Set(rows.map(row => chatChoiceCli(row.cli))).size,
+        const active = effectiveAutoRows();
+        const excludedCount = isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE ? smartExcluded.size : 0;
+        const base = tt('runConfigSummaryAuto', '{n} 条线路 · 跨 {m} 个 CLI', {
+          n: active.length,
+          m: new Set(active.map(row => chatChoiceCli(row.cli))).size,
         });
+        footCopy.textContent = excludedCount > 0 ? `${base} · 已排除 ${excludedCount} 条` : base;
       }
       // 主线路换了（模式切换不重铺子任务块时也走这里）：同步预览按新组合重问。
       queueSyncPreview();
@@ -2636,8 +2579,11 @@
         await finishSubagentSync();
         return;
       }
+      const draftRows = effectiveAutoRows();
       const built = buildAutoSelection({
-        rows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        rows: draftRows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        poolMode: isSmartMode() ? smartPoolMode : undefined,
+        excludedProviders: isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE ? [...smartExcluded] : undefined,
         routing: jev ? jev.read() : null,
         providers: allProviders(), maxAttempts, sticky,
       });
@@ -2679,9 +2625,7 @@
 
     function selectCli(cli) {
       cliSwitched = true;
-      if (stopModelWatch) stopModelWatch();
-      stopModelWatch = null;
-      modelWatchKey = '';
+      modelCatalogSync.stop();
       currentCli = cli;
       providerValue = '';
       modelValue = '';
@@ -2738,15 +2682,12 @@
       if (pick === PICK_SMART && tiering === INTELLIGENCE_TIERING) return;
       pick = PICK_SMART;
       tiering = INTELLIGENCE_TIERING;
+      if (smartPoolMode !== POOL_MODE_EXCLUDE && smartPoolMode !== POOL_MODE_INCLUDE) {
+        smartPoolMode = POOL_MODE_EXCLUDE;
+      }
       renderAuto();
       renderFooter();
     };
-    prefQuality.onclick = () => { smartPreference = 'quality'; renderAuto(); renderFooter(); };
-    prefBalanced.onclick = () => { smartPreference = 'balanced'; renderAuto(); renderFooter(); };
-    prefSaver.onclick = () => { smartPreference = 'quota_saver'; renderAuto(); renderFooter(); };
-    autoEffortBox.onchange = () => { allowAutoEffort = autoEffortBox.checked; renderFooter(); };
-    evalSelect.onchange = () => { evaluator = evalSelect.value; renderAuto(); renderFooter(); };
-    reevalSelect.onchange = () => { reevalIntervalMs = Math.max(0, Number(reevalSelect.value) || 0); renderFooter(); };
     tierPrice.onclick = () => {
       pick = PICK_SMART;
       tiering = INTELLIGENCE_TIERING;
@@ -2935,6 +2876,10 @@
     async function warmOtherClis() {
       const wanted = new Set([...availableClis().filter(item => item.ok).map(item => item.cli),
         ...rows.map(row => row.cli)].filter(Boolean));
+      warmingOtherClis = true;
+      if (wanted.has('opencode') && !aiApi.openCodeNativeProviders().length) {
+        aiApi.refreshOpenCodeModels(() => { if (!closed && dialog.open) { renderPool(); renderFooter(); } });
+      }
       for (const cli of wanted) {
         if (cli === currentCli || catalogs.has(cli)) continue;
         const current = epoch;
@@ -2944,7 +2889,10 @@
         // Stored pools may include another product or an older compatible ID.
         // Refresh those rows when their catalog arrives, clearing stale warnings.
         renderPool();
+        renderFooter();
       }
+      warmingOtherClis = false;
+      if (!closed && dialog.open) { renderPool(); renderFooter(); }
     }
 
     if (config.providerSelection && config.providerSelection.mode === 'auto') {
@@ -2958,6 +2906,12 @@
       if (rt && rt.allowAutoEffort != null) allowAutoEffort = rt.allowAutoEffort !== false;
       if (rt && rt.reevalIntervalMs != null && Number.isFinite(Number(rt.reevalIntervalMs))) {
         reevalIntervalMs = Math.max(0, Math.trunc(Number(rt.reevalIntervalMs)));
+      }
+      if (rt && rt.poolMode === POOL_MODE_EXCLUDE) {
+        smartPoolMode = POOL_MODE_EXCLUDE;
+        smartExcluded = new Set(Array.isArray(rt.excludedProviders) ? rt.excludedProviders : []);
+      } else if (pick === PICK_SMART && Array.isArray(config.providerSelection.candidates) && config.providerSelection.candidates.length >= 2) {
+        smartPoolMode = POOL_MODE_INCLUDE;
       }
       preferMaxQuota = config.providerSelection.preferMaxQuota !== false;
       rows = initialRows();
@@ -2985,6 +2939,8 @@
     PICK_DIFFICULTY,
     PICK_ORDER,
     PICK_SMART,
+    POOL_MODE_EXCLUDE,
+    POOL_MODE_INCLUDE,
     PRESET_KEY,
     PRICE_TIERING,
     SMART_EVALUATORS,
