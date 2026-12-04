@@ -137,14 +137,27 @@ impl Provider {
     }
 
     pub async fn load_fixed(root: &Path, record: &V) -> Result<Option<Self>, String> {
-        let Some(id) = super::optional_text(record, "provider") else {
+        let Some(id) = super::optional_text(record, "provider").filter(|id| id != "_default_")
+        else {
             return Ok(None);
         };
         let root = root.to_owned();
         let model = super::optional_text(record, "model");
         tokio::task::spawn_blocking(move || {
-            let list = catalog(&root)?;
-            let provider = lookup(&list, &id)?.clone();
+            let list = match catalog(&root) {
+                Ok(list) => list,
+                Err(err) if err == "provider_not_found" && id == "claude-official" => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
+            let provider = match lookup(&list, &id) {
+                Ok(provider) => provider.clone(),
+                Err(err) if err == "provider_not_found" && id == "claude-official" => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
             Self::configured(provider, id, model, &root).map(Some)
         })
         .await
@@ -243,11 +256,22 @@ impl Provider {
         let home = home.to_owned();
         let model = super::optional_text(record, "model");
         tokio::task::spawn_blocking(move || {
-            let list = catalog(&root)?;
-            let provider = list
+            let list = match catalog(&root) {
+                Ok(list) => list,
+                Err(err) if err == "provider_not_found" && id == "codex-official" => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(provider) = list
                 .into_iter()
                 .find(|provider| provider["id"] == id && provider["appType"] == "codex")
-                .ok_or("provider_not_found")?;
+            else {
+                if id == "codex-official" {
+                    return Ok(None);
+                }
+                return Err("provider_not_found".into());
+            };
             Self::configured_codex(provider, id, model, &home, &root).map(Some)
         })
         .await

@@ -76,6 +76,7 @@ def _seed(ctx):
     stamp = int(time() * 1000)
     ident = "wait_acceptance_10_expired"
     write_json(path, {"schemaVersion": 3, "revision": 0, "updatedAt": stamp, "nextOutboxSequence": 1,
+                      "outbox": {}, "operations": {}, "tasks": {}, "sessionSchedules": {},
                       "waits": {ident: {"id": ident, "sessionId": OWNER, "mode": "callback",
                                        "status": "pending", "injectPrefix": "", "createdAt": stamp - 10000,
                                        "updatedAt": stamp - 10000, "metadata": {"expireAt": stamp - 5000},
@@ -261,8 +262,9 @@ def _check_task_question(ctx):
 
 def _db_row(ctx, kind, ident):
     table = {"wait": "orchestration_waits", "outbox": "orchestration_outbox"}[kind]
-    url = (ctx.state / "orchestration.sqlite").as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(url, uri=True, timeout=2)) as connection:
+    path = ctx.state / "orchestration.sqlite"
+    with closing(sqlite3.connect(str(path), timeout=2)) as connection:
+        connection.execute("PRAGMA query_only = ON")
         rows = connection.execute(f"SELECT data_json FROM {table} WHERE id=?", (ident,)).fetchall()
     ctx.require(len(rows) <= 1, f"{kind} {ident} has a unique durable row")
     return json.loads(rows[0][0]) if rows else None

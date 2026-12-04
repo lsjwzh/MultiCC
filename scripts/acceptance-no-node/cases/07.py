@@ -196,7 +196,8 @@ def _durable_turn(ctx, session):
     path = ctx.state / "orchestration.sqlite"
     if not path.is_file():
         return None
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+    with closing(sqlite3.connect(str(path), timeout=1)) as db:
+        db.execute("PRAGMA query_only = ON")
         try:
             row = db.execute("SELECT active_turn_json, category_json FROM orchestration_session_work_state "
                              "WHERE session_id = ?", (session,)).fetchone()

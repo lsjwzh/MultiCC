@@ -195,13 +195,22 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
     }
     let mut snapshot = session_work_state::snapshot_in_write_transaction(&tx, session)?;
     if snapshot["exists"] != true {
-        let Some(initial) = input.get("initial") else { return Ok(Value::Null) };
-        let encode = |key: &str| -> Result<String> { record::encode(&crate::js::from_serde(&initial[key])) };
-        snapshot = session_work_state::initialize_in_transaction(&tx, session, &session_work_state::EncodedState {
-            pending_question_json: encode("pendingQuestion")?,
-            active_turn_json: "null".into(),
-            category_json: encode("category")?,
-        })?;
+        if let Some(initial) = input.get("initial") {
+            let encode = |key: &str| -> Result<String> {
+                record::encode(&crate::js::from_serde(&initial[key]))
+            };
+            snapshot = session_work_state::initialize_in_transaction(
+                &tx,
+                session,
+                &session_work_state::EncodedState {
+                    pending_question_json: encode("pendingQuestion")?,
+                    active_turn_json: "null".into(),
+                    category_json: encode("category")?,
+                },
+            )?;
+        } else if input["standalone"] == true {
+            return Ok(Value::Null);
+        }
     }
     let pending = record::parse(
         snapshot["pendingQuestionJson"]

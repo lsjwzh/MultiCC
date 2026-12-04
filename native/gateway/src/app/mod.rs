@@ -752,6 +752,7 @@ pub struct App {
     pub(crate) ops_terminal: crate::terminal::ops::OpsTerminal,
     pub(crate) host_lifecycle: host_lifecycle::Lifecycle,
     pub(crate) host_doctors: host_doctor::Doctors,
+    pub(crate) scan_history: scan::ScanHistory,
     pub lan_only: bool,
     pub allow_legacy_token_query: bool,
     /// `--node` was given. The authentication runtime (access token, sessions,
@@ -971,6 +972,7 @@ impl App {
                 !options.node_enabled() && options.stdin_lifeline,
             ),
             host_doctors: host_doctor::Doctors::default(),
+            scan_history: scan::ScanHistory::default(),
             lan_only: policy.lan_only,
             allow_legacy_token_query: env_enabled(&env_text("MULTICC_ALLOW_LEGACY_TOKEN_QUERY")),
             node_enabled: options.node_enabled(),
@@ -1521,6 +1523,9 @@ pub async fn handle(
         Route::ServerInfoGet => return system::server_info(&ctx, host).await,
         Route::VersionCheckGet => return system::version_check(&app, &ctx, host).await,
         Route::CodexProxyTraceGet => return system::codex_proxy_trace(&ctx, host).await,
+        Route::ScanHistoryGet if !app.node_enabled => {
+            return scan::local_history(&ctx, &app.scan_history);
+        }
         Route::ScanHistoryGet => return scan::history(&ctx, host).await,
         Route::ServerInfoOptions
         | Route::VersionCheckOptions
@@ -1600,6 +1605,14 @@ pub async fn handle(
             return express::json(&ctx, 200, &app.battery.read(&app.power).await, &[]);
         }
         Route::HostReadGet(route) => return host_read::handle(&ctx, route, host, &peer).await,
+        Route::TurnLedger(turn_ledger::Route::Ledger) if !app.node_enabled => {
+            return turn_ledger::native_ledger(&app, &ctx).await;
+        }
+        Route::TurnLedger(turn_ledger::Route::TrustGet | turn_ledger::Route::TrustPost)
+            if !app.node_enabled =>
+        {
+            return turn_ledger::native_codex_trust(&app, &ctx, None).await;
+        }
         Route::TurnLedger(route) => return turn_ledger::handle(&ctx, route, host).await,
         Route::FilesGet => return file_transfer::files(&app, &ctx, host).await,
         Route::SubagentDefaultsGet => return subagent_defaults::get(&app, &ctx, host).await,

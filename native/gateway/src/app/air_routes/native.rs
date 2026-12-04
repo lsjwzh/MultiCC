@@ -486,7 +486,16 @@ impl Index {
                 self.command(json!({"op":"open","epoch":epoch}))?;
                 self.opened = true;
             }
-            let event = self.command(json!({"op":"apply","snapshot":snapshot}))?;
+            let mut id_order: Vec<String> = snapshot["tasks"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            id_order.sort();
+            let event = self.command(json!({"op":"apply","snapshot":snapshot,"idOrder":id_order}))?;
             self.version = Some(version);
             self.run_state_deadline = deadline;
             self.checked_at = Some(now);

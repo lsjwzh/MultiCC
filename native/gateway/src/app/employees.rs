@@ -765,9 +765,9 @@ mod tests {
             assert!(String::from_utf8_lossy(&request).contains("/api/__host/air"));
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}").await.unwrap();
         });
-        notify_employee_change(Route::Update, 200, port).await;
+        notify_employee_change(port).await;
         host.await.unwrap();
-        notify_employee_change(Route::Update, 409, 0).await;
+        notify_employee_change(0).await;
     }
 
     async fn redaction_host() -> u16 {

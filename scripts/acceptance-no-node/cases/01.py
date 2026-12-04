@@ -151,7 +151,8 @@ def _patch_session(ctx, session, patch):
 
 def _sqlite_task(ctx, directory, session, task_id):
     path = ctx.state / "task-shells.sqlite"
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+    with closing(sqlite3.connect(str(path), timeout=5)) as db:
+        db.execute("PRAGMA query_only = ON")
         version, = db.execute("PRAGMA user_version").fetchone()
         task_rows = db.execute("SELECT id, body FROM shell_records WHERE kind='task'").fetchall()
         marker_rows = db.execute(

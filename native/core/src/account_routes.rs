@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn claims_every_route() {
         let table = claims();
-        assert_eq!(table.len(), 32, "the cluster retires 32 public routes");
+        assert_eq!(table.len(), 34, "the cluster retires 34 public routes");
         for (method, path, route) in table {
             assert_eq!(claim(method, path), Some(route), "{method} {path}");
         }
@@ -558,7 +558,7 @@ mod tests {
             let op = route.op().unwrap();
             assert!(seen.insert(op), "duplicate op {op}");
         }
-        assert_eq!(seen.len(), 32);
+        assert_eq!(seen.len(), 34);
     }
 
     #[test]
