@@ -7,6 +7,7 @@
   // exactly when the session misbehaves.
   const POLL_MS = 2000;
   const MAX_POLLS = 3600; // ~2h; the run itself has no turn cap
+  const PANEL_GAP = 12;
 
   function formatReport(run, translate) {
     const tr = translate || (key => key);
@@ -22,44 +23,108 @@
 
   function create(options) {
     const doc = options.document;
+    const view = doc?.defaultView;
     const tr = options.translate || (key => key);
     const fetchImpl = options.fetch || global.fetch.bind(global);
     const sleep = options.sleep || (ms => new Promise(r => setTimeout(r, ms)));
     let running = false;
     let panel = null;
+    let panelPosition = null;
 
-    // The diagnosis itself is a stream of tool names, not conversation. Show it
-    // in one small floating box instead of a stack of centred system messages
-    // that keep pushing the real chat content up.
-    function ensurePanel() {
-      if (panel) {
-        if (panel.timer) { clearTimeout(panel.timer); panel.timer = null; }
-        panel.host.classList.remove('done', 'failed');
-        return panel;
+    function placePanel() {
+      if (!panelPosition || !panel || !view) return;
+      const { host } = panel;
+      const { width, height } = host.getBoundingClientRect();
+      const clamp = (value, space) => Math.max(PANEL_GAP, Math.min(value, space - PANEL_GAP));
+      host.style.left = `${clamp(panelPosition.left, view.innerWidth - width)}px`;
+      host.style.top = `${clamp(panelPosition.top, view.innerHeight - height)}px`;
+      host.style.right = 'auto';
+      host.style.bottom = 'auto';
+    }
+
+    function bindPanelDrag(handle, host) {
+      let drag = null;
+      handle.addEventListener('pointerdown', event => {
+        if (event.button !== 0 || drag) return;
+        const { left, top } = host.getBoundingClientRect();
+        drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left, top, moved: false };
+        handle.setPointerCapture(event.pointerId);
+      });
+      handle.addEventListener('pointermove', event => {
+        if (event.pointerId !== drag?.id) return;
+        const dx = event.clientX - drag.x;
+        const dy = event.clientY - drag.y;
+        if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+        drag.moved = true;
+        host.classList.add('dragging');
+        panelPosition = { left: drag.left + dx, top: drag.top + dy };
+        placePanel();
+      });
+      const endDrag = event => {
+        if (event.pointerId !== drag?.id) return;
+        if (drag.moved) {
+          const { left, top } = host.getBoundingClientRect();
+          panelPosition = { left, top };
+        }
+        drag = null;
+        host.classList.remove('dragging');
+      };
+      for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+        handle.addEventListener(type, endDrag);
       }
+    }
+
+    function ensurePanel() {
+      if (panel) return panel;
       if (!doc || typeof doc.createElement !== 'function' || !doc.body) return null;
       doc.getElementById?.('doctor-process-panel')?.remove();
       const host = doc.createElement('section');
       host.id = 'doctor-process-panel';
       host.className = 'doctor-panel';
-      host.setAttribute('role', 'status');
-      host.setAttribute('aria-live', 'polite');
       const head = doc.createElement('div'); head.className = 'doctor-panel-head';
+      const handle = doc.createElement('div'); handle.className = 'doctor-panel-handle';
+      const grip = doc.createElement('span'); grip.className = 'doctor-panel-grip';
+      grip.setAttribute('aria-hidden', 'true');
       const title = doc.createElement('span'); title.className = 'doctor-panel-title';
+      title.id = 'doctor-process-title';
       title.textContent = tr('doctorPanelTitle');
+      host.setAttribute('aria-labelledby', title.id);
       const status = doc.createElement('span'); status.className = 'doctor-panel-status';
+      status.setAttribute('role', 'status');
       status.textContent = tr('doctorPanelRunning');
       const body = doc.createElement('div'); body.className = 'doctor-panel-body';
-      head.appendChild(title); head.appendChild(status);
+      body.id = 'doctor-process-log';
+      body.tabIndex = 0;
+      body.setAttribute('role', 'log');
+      body.setAttribute('aria-labelledby', title.id);
+      const toggle = doc.createElement('button'); toggle.className = 'doctor-panel-toggle';
+      toggle.type = 'button';
+      toggle.setAttribute('aria-controls', body.id);
+      function setCollapsed(collapsed) {
+        body.hidden = collapsed;
+        host.classList.toggle('collapsed', collapsed);
+        toggle.setAttribute('aria-expanded', String(!collapsed));
+        toggle.title = tr(collapsed ? 'airExpand' : 'airCollapse');
+        toggle.setAttribute('aria-label', toggle.title);
+        placePanel();
+        if (!collapsed) body.scrollTop = body.scrollHeight;
+      }
+      toggle.addEventListener('click', () => setCollapsed(!body.hidden));
+      handle.appendChild(grip); handle.appendChild(title); handle.appendChild(status);
+      head.appendChild(handle); head.appendChild(toggle);
       host.appendChild(head); host.appendChild(body);
       doc.body.appendChild(host);
       panel = { host, body, status, timer: null };
+      bindPanelDrag(handle, host);
+      setCollapsed(false);
+      view?.addEventListener('resize', placePanel);
       return panel;
     }
 
     function clearPanel() {
       if (!panel) return;
       if (panel.timer) clearTimeout(panel.timer);
+      view?.removeEventListener('resize', placePanel);
       panel.host?.remove?.();
       panel = null;
     }
@@ -76,11 +141,13 @@
     function showProgress(text) {
       const box = ensurePanel();
       if (!box) { options.addSystemMsg(text); return; }
-      if (box.status.textContent !== tr('doctorPanelRunning')) box.status.textContent = tr('doctorPanelRunning');
+      const { body } = box;
+      const following = body.scrollHeight - body.scrollTop - body.clientHeight <= 4;
       const row = doc.createElement('div'); row.className = 'doctor-panel-line';
       row.textContent = text;
-      box.body.appendChild(row);
-      box.body.scrollTop = box.body.scrollHeight;
+      body.appendChild(row);
+      placePanel();
+      if (following) body.scrollTop = body.scrollHeight;
     }
 
     async function diagnose({ autofix = false } = {}) {
@@ -97,9 +164,8 @@
           options.addSystemMsg(tr('doctorStartFailed', { error: started.error || res.status }));
           return { ok: false };
         }
-        const startedText = tr(autofix ? 'doctorStartedFix' : 'doctorStarted');
-        if (ensurePanel()) showProgress(startedText);
-        else options.addSystemMsg(startedText);
+        clearPanel();
+        showProgress(tr(autofix ? 'doctorStartedFix' : 'doctorStarted'));
         let seen = 0;
         for (let i = 0; i < MAX_POLLS; i++) {
           await sleep(POLL_MS);
@@ -109,7 +175,7 @@
           if (!run) continue;
           const tools = run.events.filter(e => e.type === 'tool');
           if (tools.length > seen) {
-            showProgress(`🩺 ${tools.slice(seen).map(e => e.name).join(' → ')}`);
+            showProgress(tools.slice(seen).map(e => e.name).join(' → '));
             seen = tools.length;
           }
           if (run.status !== 'running') {

@@ -263,11 +263,17 @@ function fakeDocument() {
   class El {
     constructor(tag) {
       this.tagName = tag; this.children = []; this.textContent = ''; this.className = '';
-      this.classList = { set: new Set(), add: (...n) => n.forEach(x => this.classList.set.add(x)), remove: (...n) => n.forEach(x => this.classList.set.delete(x)) };
+      const classes = new Set();
+      this.classList = {
+        set: classes,
+        add: (...names) => names.forEach(name => classes.add(name)),
+        toggle: (name, force) => force ? classes.add(name) : classes.delete(name),
+      };
     }
     appendChild(child) { this.children.push(child); return child; }
     remove() { this.removed = true; }
     setAttribute(name, value) { this.attributes = { ...(this.attributes || {}), [name]: value }; }
+    addEventListener() {}
     find(predicate) { return this.children.find(predicate) || null; }
   }
   const body = new El('body');

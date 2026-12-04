@@ -1,52 +1,75 @@
-/* 会话医生的「诊断过程」小框（DOM 由 chat-doctor.js 造，只有 .doctor-panel*）。
- *
- * 医生每轮工具调用原来都写成一条居中的 system 消息，十几条下来把主内容顶出
- * 屏幕。现在这些过程只进这个右下角的小浮层：流式追加、超出高度自己滚，主聊天
- * 区只保留最后的诊断报告。颜色一律走 --chat-* token，Air 浅色主题会自动接管。 */
-
 .doctor-panel {
+  --doctor-panel-bottom: min(96px, 22vh);
   position: fixed;
-  right: 16px;
-  bottom: 96px;
+  right: max(12px, env(safe-area-inset-right));
+  bottom: max(var(--doctor-panel-bottom), env(safe-area-inset-bottom));
   z-index: 9500;
-  width: min(300px, calc(100vw - 32px));
-  max-height: 210px;
+  box-sizing: border-box;
+  width: min(380px, calc(100% - 24px));
+  max-height: min(320px, calc(100vh - var(--doctor-panel-bottom) - 12px));
+  max-height: min(320px, calc(100dvh - var(--doctor-panel-bottom) - 12px));
   display: flex;
   flex-direction: column;
   overflow: hidden;
   background: var(--chat-surface, #1b2230);
-  color: var(--chat-muted, #9aa7b8);
+  color: var(--chat-text, #dbe4ef);
   border: 1px solid var(--chat-line, rgba(140, 160, 190, .32));
-  border-radius: 10px;
+  border-radius: 12px;
   box-shadow: var(--chat-shadow, 0 8px 24px rgba(0, 0, 0, .28));
-  font-size: 12px;
-  animation: doctor-panel-in .16s ease-out;
+  font-size: 13px;
 }
 
 .doctor-panel-head {
   display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding-inline-end: 4px;
+  border-bottom: 1px solid var(--chat-line, rgba(140, 160, 190, .24));
+}
+
+.doctor-panel-handle {
+  display: flex;
+  flex: 1 1 auto;
   align-items: center;
   gap: 8px;
-  padding: 7px 10px;
-  border-bottom: 1px solid var(--chat-line, rgba(140, 160, 190, .24));
+  min-width: 0;
+  min-height: 44px;
+  padding: 6px 4px 6px 12px;
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.doctor-panel.dragging .doctor-panel-handle { cursor: grabbing; }
+
+.doctor-panel-grip {
+  flex: none;
+  width: 10px;
+  height: 15px;
+  color: var(--chat-muted, #9aa7b8);
+  background: radial-gradient(circle, currentColor 1px, transparent 1.4px) 0 0 / 5px 5px;
 }
 
 .doctor-panel-title {
   font-weight: 600;
-  color: var(--chat-text, #dbe4ef);
+  overflow-wrap: anywhere;
 }
 
 .doctor-panel-status {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  margin-left: auto;
+  margin-inline-start: auto;
   color: var(--chat-muted, #9aa7b8);
+  font-size: 12px;
   white-space: nowrap;
 }
 
 .doctor-panel-status::before {
   content: '';
+  flex: none;
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -57,33 +80,62 @@
 .doctor-panel.done .doctor-panel-status::before { animation: none; background: var(--chat-success, #2ea043); }
 .doctor-panel.failed .doctor-panel-status::before { animation: none; background: var(--chat-danger, #f85149); }
 
-.doctor-panel-body {
+.doctor-panel-toggle {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 6px 10px 8px;
-  overflow-y: auto;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--chat-muted, #9aa7b8);
+  cursor: pointer;
+}
+
+.doctor-panel-toggle:hover { background: var(--chat-soft); color: var(--chat-text); }
+.doctor-panel-toggle:focus-visible, .doctor-panel-body:focus-visible { outline: 2px solid var(--chat-blue); outline-offset: -2px; }
+
+.doctor-panel-toggle::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(2px) rotate(225deg);
+}
+
+.doctor-panel-toggle[aria-expanded="false"]::before { transform: translateY(-2px) rotate(45deg); }
+.doctor-panel.collapsed { width: max-content; max-width: calc(100% - 24px); }
+.doctor-panel.collapsed .doctor-panel-head { border-bottom: 0; }
+.doctor-panel.collapsed .doctor-panel-status { margin-inline-start: 4px; }
+
+.doctor-panel-body {
+  min-height: 0;
+  padding: 4px 12px;
+  overflow: auto;
   overscroll-behavior: contain;
 }
 
 .doctor-panel-line {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  padding: 6px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  line-height: 1.6;
+  font-size: 12px;
+  line-height: 1.55;
   color: var(--chat-muted, #9aa7b8);
 }
 
+.doctor-panel-line + .doctor-panel-line { border-top: 1px solid var(--chat-line, rgba(140, 160, 190, .24)); }
 .doctor-panel-line:last-child { color: var(--chat-text, #dbe4ef); }
-
-@keyframes doctor-panel-in {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: translateY(0); }
-}
 
 @keyframes doctor-panel-pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: .35; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doctor-panel-status::before { animation: none; }
 }
