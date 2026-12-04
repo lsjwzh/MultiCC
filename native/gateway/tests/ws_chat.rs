@@ -811,7 +811,7 @@ async fn native_http_failed_receipt_retries_after_repair_and_restart() {
         });
     };
     gateway.stop_native();
-    set_bound_cli(&gateway, "qoder");
+    set_bound_cli(&gateway, "unsupported-cli");
     gateway.restart_native();
     let (status, rejected) = native_shell_request(
         &gateway,
@@ -2327,4 +2327,188 @@ async fn agy_cli_accounts_patch_and_default_switch_notify_chat_ws_and_init() {
     let init2 = native_frame(&mut socket2, "system").await;
     assert_eq!(init2["cli"], "agy");
     assert_eq!(init2["cliAccounts"]["agy"], borrowed_id);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_task_shell_executes_agy_and_persists_conversation_id() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut gateway = Gateway::start_native();
+    let fake_bin_dir = gateway.state.join("fake-agy-bin");
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+    let fake_agy = fake_bin_dir.join("agy");
+    std::fs::write(
+        &fake_agy,
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = \"--help\" ]; then\n\
+             exit 1\n\
+           fi\n\
+         done\n\
+         printf '{\"event\":\"init\",\"conversation_id\":\"conv_agy_e2e_1\",\"init\":{\"model\":\"gemini-4-neon\"}}\\n'\n\
+         printf '{\"event\":\"step_update\",\"conversation_id\":\"conv_agy_e2e_1\",\"step_update\":{\"step_index\":1,\"step_type\":\"agent_response\",\"state\":\"DONE\",\"text_delta\":\"hello from agy\"}}\\n'\n\
+         printf '{\"event\":\"result\",\"conversation_id\":\"conv_agy_e2e_1\",\"result\":{\"status\":\"SUCCESS\",\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}}\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    mutate_native_records(&gateway, |rows| {
+        let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+        bound["cli"] = Value::from("agy");
+        bound["cliSessionId"] = Value::Null;
+    });
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
+    gateway.restart_native_with_path(&path_env);
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+
+    let (status, accepted) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/task-shells/shell-bound/messages",
+        serde_json::json!({"clientMsgId":"agy-shell-1","text":"ping agy"}),
+    );
+    assert_eq!(status, 200, "agy task-shell delivery should succeed: {accepted}");
+
+    let mut saw_text = false;
+    let mut saw_result = false;
+    let mut seen = Vec::new();
+    loop {
+        let Message::Text(raw) = next_data(&mut socket).await else {
+            continue;
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        seen.push(frame.clone());
+        match frame["type"].as_str().unwrap_or("") {
+            "stream_event"
+                if frame["event"]["delta"]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("hello from agy")) =>
+            {
+                saw_text = true;
+            }
+            "result" => {
+                saw_result = true;
+            }
+            "stream_end" => break,
+            _ => {}
+        }
+    }
+    assert!(saw_text, "expected agy text delta over websocket; seen={seen:#?}");
+    assert!(saw_result, "expected result frame over websocket; seen={seen:#?}");
+
+    // Verify native conversation_id was persisted back to sessions.json.
+    let saved = std::fs::read_to_string(gateway.state.join("sessions.json")).unwrap();
+    let parsed: Value = serde_json::from_str(&saved).unwrap();
+    let rows = parsed["data"].as_array().unwrap();
+    let bound = rows.iter().find(|row| row["id"] == "bound").unwrap();
+    assert_eq!(bound["cliSessionId"], "conv_agy_e2e_1");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut gateway = Gateway::start_native();
+    let fake_bin_dir = gateway.state.join("fake-multi-cli-bin");
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+
+    let scripts: &[(&str, &str)] = &[
+        (
+            "qoderclicn",
+            "#!/bin/sh\n\
+             printf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"qoder_sid_1\"}\\n'\n\
+             printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hello from qoder\"}]}}\\n'\n\
+             printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"hello from qoder\"}\\n'\n",
+        ),
+        (
+            "kimi",
+            "#!/bin/sh\n\
+             printf '{\"role\":\"meta\",\"type\":\"session.resume_hint\",\"session_id\":\"kimi_sid_1\"}\\n'\n\
+             printf '{\"role\":\"assistant\",\"content\":\"hello from kimi\"}\\n'\n",
+        ),
+        (
+            "command-code",
+            "#!/bin/sh\n\
+             printf '{\"event\":{\"type\":\"run_start\",\"sessionId\":\"cc_sid_1\"}}\\n'\n\
+             printf '{\"event\":{\"type\":\"text_delta\",\"delta\":\"hello from commandcode\"}}\\n'\n\
+             printf '{\"type\":\"result\",\"subtype\":\"success\",\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":2,\"outputTokens\":3}}\\n'\n",
+        ),
+        (
+            "pi",
+            "#!/bin/sh\n\
+             printf '{\"type\":\"session\",\"id\":\"pi_sid_1\"}\\n'\n\
+             printf '{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"hello from pi\"}}\\n'\n\
+             printf '{\"type\":\"agent_end\",\"willRetry\":false,\"messages\":[{\"role\":\"assistant\",\"stopReason\":\"end_turn\",\"usage\":{\"input\":1,\"output\":2}}]}\\n'\n",
+        ),
+    ];
+    for (name, body) in scripts {
+        let p = fake_bin_dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
+
+    for (idx, (cli, expected_sid)) in [
+        ("qoder", "qoder_sid_1"),
+        ("kimi", "kimi_sid_1"),
+        ("commandcode", "cc_sid_1"),
+        ("pi", "pi_sid_1"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        gateway.stop_native();
+        mutate_native_records(&gateway, |rows| {
+            let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+            bound["cli"] = Value::from(*cli);
+            bound["cliSessionId"] = Value::Null;
+            // Also verify sessions carrying `subagent` are not rejected.
+            bound["subagent"] = serde_json::json!({"providerId": "p1", "model": "opus", "inherited": true});
+        });
+        gateway.restart_native_with_path(&path_env);
+
+        let mut socket = gateway
+            .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+            .await;
+        until(&mut socket, "session_queue").await;
+
+        let (status, accepted) = native_shell_request(
+            &gateway,
+            "POST",
+            "/api/task-shells/shell-bound/messages",
+            serde_json::json!({"clientMsgId": format!("multi-cli-{idx}"), "text": format!("ping {cli}")}),
+        );
+        assert_eq!(status, 200, "{cli} task-shell delivery should succeed: {accepted}");
+
+        let mut saw_result = false;
+        loop {
+            let Message::Text(raw) = next_data(&mut socket).await else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(&raw).unwrap();
+            if frame["type"] == "result" {
+                saw_result = true;
+            }
+            if frame["type"] == "stream_end" {
+                break;
+            }
+        }
+        assert!(saw_result, "{cli}: expected result frame over websocket");
+
+        let saved = std::fs::read_to_string(gateway.state.join("sessions.json")).unwrap();
+        let parsed: Value = serde_json::from_str(&saved).unwrap();
+        let bound = parsed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "bound")
+            .unwrap();
+        assert_eq!(bound["cliSessionId"], *expected_sid, "{cli} cliSessionId");
+    }
 }

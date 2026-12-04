@@ -198,7 +198,22 @@ pub(super) async fn init_facts(
         } else if codex {
             codex_effort(&cli, &home, effort.as_deref(), model.as_deref())
         } else {
+            let allowed = |s: &String| {
+                multicc_core::cli_capability::supports_effort(
+                    &cli,
+                    model.as_deref().unwrap_or(""),
+                    s,
+                )
+            };
             effort
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(allowed)
+                .or_else(|| {
+                    multicc_core::cli_capability::effort_of(&cli)
+                        .map(|s| s.default)
+                        .filter(|s| !s.is_empty())
+                        .filter(allowed)
+                })
         };
         let mut availability =
             json!({"claude":{"available":available(Path::new(&claude_binary()))}});
@@ -206,6 +221,20 @@ pub(super) async fn init_facts(
             let available = available(Path::new(&super::codex::binary()));
             availability["codex-exp"] = json!({"available":available});
             availability["codex"] = json!({"available":available});
+        } else if !claude {
+            let canonical = multicc_core::cli_capability::name_of(&cli);
+            let is_avail = if canonical == "agy" {
+                available(Path::new(&crate::cli_bin::resolve_agy_bin_string()))
+                    || multicc_core::agy_accounts::has_remote_account(&home)
+            } else {
+                crate::cli_bin::resolve_cli_bin(&canonical)
+                    .map(|bin| crate::cli_bin::is_resolved_runnable(&bin))
+                    .unwrap_or(false)
+            };
+            availability[&cli] = json!({"available": is_avail});
+            if canonical != cli {
+                availability[&canonical] = json!({"available": is_avail});
+            }
         }
         (effort, availability)
     })

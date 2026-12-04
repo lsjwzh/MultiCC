@@ -449,3 +449,33 @@ pub fn is_codex_app(record: &V) -> bool {
 pub fn is_codex(record: &V) -> bool {
     is_codex_app(record) || record.get("cli") == Some(&V::from("codex"))
 }
+
+pub fn supported_cli_name(cli: &str) -> bool {
+    matches!(
+        multicc_core::cli_capability::name_of(cli).as_str(),
+        "claude"
+            | "codex"
+            | "codex-exp"
+            | "agy"
+            | "opencode"
+            | "gemini"
+            | "grok"
+            | "zcode"
+            | "qoder"
+            | "codebuddy"
+            | "kimi"
+            | "dsh"
+            | "commandcode"
+            | "pi"
+    )
+}
+
+pub fn is_supported_chat_cli(record: &V) -> bool {
+    supported_cli_name(&cli(record))
+}
+
+pub fn display_name(cli: &str) -> String {
+    multicc_core::cli_capability::family_of(cli)
+        .map(|family| family.name.to_owned())
+        .unwrap_or_else(|| cli.to_owned())
+}

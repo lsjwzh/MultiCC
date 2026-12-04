@@ -390,6 +390,10 @@ pub struct TerminalOptions<'a> {
     pub codex_configs: &'a [String],
 }
 
+pub fn resolve_cli_bin(cli: &str) -> Result<OsString, String> {
+    terminal_binary(cli, None)
+}
+
 fn terminal_binary(cli: &str, explicit: Option<&OsStr>) -> Result<OsString, String> {
     if let Some(binary) = explicit.filter(|binary| !binary.is_empty()) {
         return Ok(binary.to_owned());

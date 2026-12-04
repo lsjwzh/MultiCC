@@ -99,7 +99,7 @@ pub(super) async fn rotate(app: &App, id: &str) -> Result<(), String> {
         if let Some(event) = rotation_event(&decision) {
             return Ok((event, None));
         }
-        if !store::is_claude(&record) && !store::is_codex(&record) {
+        if !store::is_supported_chat_cli(&record) {
             return Ok((value(json!({
                 "type":"native_context_rotation_rejected","code":"unsupported_cli"
             })), None));

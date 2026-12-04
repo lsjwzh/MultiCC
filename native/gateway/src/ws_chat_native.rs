@@ -5,6 +5,7 @@ mod air;
 mod auth;
 mod codex;
 mod cli_handoff;
+mod cli_runner;
 pub(crate) use cli_handoff::switch_cli;
 pub(crate) mod first_tasks;
 pub(crate) mod orchestration;
@@ -1253,12 +1254,17 @@ struct RunningTurn {
 enum TurnRunner {
     Claude(Box<multicc_core::claude_process::StartInput>),
     Codex(Box<codex::Launch>),
+    Cli(Box<cli_runner::Launch>),
 }
 
 fn codex_requires_provider_host(record: &V) -> bool {
     let provider = record.get("provider");
-    (js::truthy_opt(provider) && !matches!(provider, Some(V::String(_))))
-        || js::truthy_opt(record.get("providerSelection"))
+    let non_string_provider = js::truthy_opt(provider) && !matches!(provider, Some(V::String(_)));
+    let unsupported_selection = record
+        .get("providerSelection")
+        .filter(|raw| js::truthy(raw))
+        .is_some_and(|raw| js::to_serde(raw)["mode"] != "auto");
+    non_string_provider || unsupported_selection
 }
 
 enum TurnInput<'a> {
@@ -1294,23 +1300,17 @@ async fn prepare_turn(
                 .await
                 .map_err(|error| ("session_state_unavailable", error))?;
             let record = &state.stored.record;
-            let codex = store::is_codex(record);
-            if !store::is_claude(record) && !codex {
+            if !store::is_supported_chat_cli(record) {
                 return Err((
                     "chat_provider_unavailable",
-                    "The native chat host supports Claude and Codex sessions".into(),
+                    format!("Unsupported chat CLI: {}", store::cli(record)),
                 ));
             }
-            if [
-                "subagent",
-                "taskBoundTaskId",
-                "experimentalMode",
-            ]
-            .iter()
-            .any(|field| js::truthy_opt(record.get(field)))
+            if ["taskBoundTaskId", "experimentalMode"]
+                .iter()
+                .any(|field| js::truthy_opt(record.get(field)))
                 || (js::truthy_opt(record.get("pendingCliHandoff"))
                     && history::pending_checkpoint(record).is_none())
-                || js::truthy_opt(record.get("cliAccounts"))
                 || incoming["unattended"].is_object()
                 || incoming["goal"] == true
                 || incoming["taskShell"] == true
@@ -1405,7 +1405,7 @@ async fn prepare_turn(
                 .map_err(|error| ("task_shell_context_unavailable", error))?);
         }
         (TurnRunner::Codex(Box::new(options)), context)
-    } else {
+    } else if store::is_claude(&state.stored.record) {
         let mut options = launch::launch_options(state);
         let reference = match delivery {
             Some(delivery) => {
@@ -1420,11 +1420,53 @@ async fn prepare_turn(
             None => String::new(),
         };
         (TurnRunner::Claude(Box::new(options)), reference)
+    } else {
+        let cli = multicc_core::cli_capability::name_of(&store::cli(&state.stored.record));
+        let native_id = (!state.stored.native_id.is_empty()).then(|| state.stored.native_id.clone());
+        let is_first_turn = !state.native_started || native_id.is_none();
+        let role = delivery
+            .and_then(|delivery| delivery.role_prompt.clone())
+            .or_else(|| optional_text(&state.stored.record, "rolePrompt"));
+        let cli_account_id = state
+            .stored
+            .record
+            .get("cliAccounts")
+            .and_then(|accounts| optional_text(accounts, &cli));
+        let options = cli_runner::Launch {
+            cli,
+            cwd: state.stored.cwd.clone(),
+            home: app.home_dir.clone(),
+            data_root: app.data_root.clone(),
+            native_id,
+            is_first_turn,
+            model: optional_text(&state.stored.record, "model"),
+            effort: optional_text(&state.stored.record, "effort"),
+            agent: optional_text(&state.stored.record, "agent"),
+            role_prompt: role.clone(),
+            cli_account_id,
+            vendor_env: Vec::new(),
+            redactions: Vec::new(),
+            artifact_env: Vec::new(),
+        };
+        let mut context = match role.filter(|_| is_first_turn && !options.uses_append_system_prompt()) {
+            Some(role) => format!("[Role prompt]\n{role}\n[End of role prompt]\n\n"),
+            None => String::new(),
+        };
+        if let Some(delivery) = delivery {
+            context.push_str(
+                &delivery
+                    .reference_seed(is_first_turn)
+                    .await
+                    .map_err(|error| ("task_shell_context_unavailable", error))?,
+            );
+        }
+        (TurnRunner::Cli(Box::new(options)), context)
     };
     if let Some(handoff) = history::pending_checkpoint(&state.stored.record) {
         let fresh = match &runner {
             TurnRunner::Claude(options) => !options.launch.resume,
             TurnRunner::Codex(options) => options.thread.is_none(),
+            TurnRunner::Cli(options) => options.is_first_turn,
         };
         if fresh || history::pending_rotation(&state.stored.record).is_none() {
             let checkpoint = multicc_core::cli_switch::render_handoff_prompt(Some(handoff))
@@ -1438,6 +1480,10 @@ async fn prepare_turn(
         }
         TurnRunner::Codex(_) => {
             provider::Provider::load_codex(&app.data_root, &app.home_dir, &state.stored.record)
+                .await
+        }
+        TurnRunner::Cli(_) => {
+            provider::Provider::load_vendor(&app.data_root, &app.home_dir, &state.stored.record)
                 .await
         }
     }
@@ -1476,6 +1522,14 @@ async fn prepare_turn(
                 token,
             });
             Some(proxy)
+        }
+        (Some(provider), TurnRunner::Cli(options)) => {
+            if let Some(model) = provider.model {
+                options.model = Some(model);
+            }
+            options.vendor_env = provider.vendor_env;
+            options.redactions = provider.vendor_redactions;
+            None
         }
         _ => None,
     };
@@ -1591,7 +1645,8 @@ async fn prepare_turn(
         host.publish(id, question.notification, false);
     }
     let codex = store::is_codex(&state.stored.record);
-    if codex {
+    let claude = store::is_claude(&state.stored.record);
+    if !claude {
         if let Some(ack) = codex_input_ack(app, id, &user).await {
             host.publish(id, ack, false);
         }
@@ -1618,13 +1673,13 @@ async fn prepare_turn(
         tools_bytes: 0,
         observed_roles: usage::ObservedRoles::default(),
         error: None,
-        timeline: codex
+        timeline: (!claude)
             .then(|| multicc_core::turn_progress::timeline::Timeline::new(auth_runtime::now_ms())),
         unverified_stop: false,
     });
     host.hub.clear_replay(id);
     let turn = state.active.as_ref().expect("installed turn");
-    if turn.task.is_some() || codex {
+    if turn.task.is_some() || codex || !claude {
         let goal = if turn.task.is_some() { prompt } else { "" };
         host.publish(id, turn.attribute(frames::notify("running", goal)), false);
     }
@@ -1782,6 +1837,13 @@ async fn run_turn(
                 TurnRunner::Codex(mut options) => {
                     options.artifact_env = artifact_env;
                     codex::run_owned(
+                        *options, &provider_prompt, launched.cancelled, router.as_ref(), Some(&guard),
+                        |event| turn_runtime::codex_event(app, id, session, turn_id, event), local_start,
+                    ).await
+                }
+                TurnRunner::Cli(mut options) => {
+                    options.artifact_env = artifact_env;
+                    cli_runner::run_owned(
                         *options, &provider_prompt, launched.cancelled, router.as_ref(), Some(&guard),
                         |event| turn_runtime::codex_event(app, id, session, turn_id, event), local_start,
                     ).await
@@ -2201,7 +2263,7 @@ async fn finish(
                         quota_guard::set(&mut result, "timeline", timeline);
                     }
                     host.publish(id, turn.attempt_frame(result), false);
-                    if !codex {
+                    if store::is_claude(&state.stored.record) {
                         host.publish(id, turn.attempt_frame(value(event)), false);
                     }
                     "succeeded"
@@ -2228,7 +2290,12 @@ async fn finish(
                 })
                 .filter(|error| !error.is_empty())
                 .or_else(|| event["result"].as_str().map(ToOwned::to_owned))
-                .unwrap_or_else(|| "Claude returned a failed result".into());
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} returned a failed result",
+                        store::display_name(&store::cli(&state.stored.record))
+                    )
+                });
             if turn.task.is_some() {
                 let safe = api_contract::sanitize(
                     &V::from(detail.as_str()),

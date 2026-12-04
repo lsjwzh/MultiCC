@@ -44,6 +44,8 @@ pub(super) struct Provider {
     codex_credential: Option<Value>,
     protocol: &'static str,
     data_root: std::path::PathBuf,
+    pub vendor_env: Vec<(String, String)>,
+    pub vendor_redactions: Vec<String>,
 }
 
 pub(super) enum CliRelay {
@@ -87,6 +89,9 @@ impl Provider {
     ) -> Result<Option<Self>, String> {
         if super::store::is_codex(record) {
             return Self::load_codex(&app.data_root, &app.home_dir, record).await;
+        }
+        if !super::store::is_claude(record) {
+            return Self::load_vendor(&app.data_root, &app.home_dir, record).await;
         }
         let root = &app.data_root;
         let effective_selection = match selection(record)? {
@@ -137,6 +142,41 @@ impl Provider {
         })
         .await
         .map_err(|error| error.to_string())?
+    }
+
+    pub async fn load_vendor(root: &Path, home: &Path, record: &V) -> Result<Option<Self>, String> {
+        let cli = super::store::cli(record);
+        if !super::cli_runner::env::supports_vendor_provider(&cli) {
+            return Ok(None);
+        }
+        let root_owned = root.to_owned();
+        let home_owned = home.to_owned();
+        let record_owned = record.clone();
+        let plan = tokio::task::spawn_blocking(move || {
+            super::cli_runner::env::prepare_vendor_provider(
+                &root_owned,
+                &home_owned,
+                &cli,
+                &record_owned,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        Ok(plan.map(|plan| Self {
+            id: plan.id,
+            name: plan.name,
+            model: plan.model,
+            effort: None,
+            claude_workflow: None,
+            revision: plan.revision,
+            provider: Value::Null,
+            env: Value::Null,
+            codex_credential: None,
+            protocol: "vendor",
+            data_root: root.to_path_buf(),
+            vendor_env: plan.env,
+            vendor_redactions: plan.redactions,
+        }))
     }
 
     pub async fn load_fixed(root: &Path, record: &V) -> Result<Option<Self>, String> {
@@ -247,6 +287,8 @@ impl Provider {
             codex_credential: None,
             protocol: "claude",
             data_root: data_root.to_path_buf(),
+            vendor_env: Vec::new(),
+            vendor_redactions: Vec::new(),
         })
     }
 
@@ -410,6 +452,8 @@ impl Provider {
             codex_credential,
             protocol: "codex",
             data_root: data_root.to_path_buf(),
+            vendor_env: Vec::new(),
+            vendor_redactions: Vec::new(),
         })
     }
 

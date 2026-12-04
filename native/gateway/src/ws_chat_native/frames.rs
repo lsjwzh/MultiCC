@@ -146,6 +146,11 @@ pub(super) async fn initial_frames(
             .await
             .ok()
             .flatten()
+    } else if !store::is_claude(&record) && !codex && active_route.is_none() {
+        Provider::load_vendor(&app.data_root, &app.home_dir, &record)
+            .await
+            .ok()
+            .flatten()
     } else {
         None
     };
@@ -179,7 +184,7 @@ pub(super) async fn initial_frames(
     let clis = event_routes::client_clis();
     let raw = js::to_serde(&record);
     let mut remembered = raw["cliStates"].clone();
-    if codex {
+    if !store::is_claude(&record) {
         if !remembered.is_object() {
             remembered = json!({});
         }

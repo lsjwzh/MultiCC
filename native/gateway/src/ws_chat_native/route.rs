@@ -37,15 +37,21 @@ impl Route {
         provider: Option<&Provider>,
     ) -> Self {
         let cli = super::store::cli(record);
-        let (protocol, native_id, native_name) = if super::store::is_codex(record) {
-            (
-                "openai_responses",
-                super::codex::DEFAULT_PROVIDER_ID,
-                super::codex::DEFAULT_PROVIDER_NAME,
-            )
-        } else {
-            ("anthropic", "claude-official", "Claude")
-        };
+        let (protocol, native_id, native_name): (&'static str, String, String) =
+            if super::store::is_codex(record) {
+                (
+                    "openai_responses",
+                    super::codex::DEFAULT_PROVIDER_ID.to_owned(),
+                    super::codex::DEFAULT_PROVIDER_NAME.to_owned(),
+                )
+            } else if super::store::is_claude(record) {
+                ("anthropic", "claude-official".to_owned(), "Claude".to_owned())
+            } else {
+                let canonical = multicc_core::cli_capability::name_of(&cli);
+                let protocol = multicc_core::cli_capability::capability_of(&canonical).protocol;
+                let display = super::store::display_name(&canonical);
+                (protocol, format!("{canonical}-native:{canonical}"), display)
+            };
         let (provider_id, provider_name, model, revision) = match provider {
             Some(provider) => (
                 provider.id.as_str(),
@@ -61,7 +67,7 @@ impl Route {
                         model.as_deref().unwrap_or_default(),
                     )),
                 );
-                (native_id, native_name, model, revision)
+                (native_id.as_str(), native_name.as_str(), model, revision)
             }
         };
         let scope = V::object(vec![

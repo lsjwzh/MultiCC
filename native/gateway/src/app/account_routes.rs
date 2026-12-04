@@ -34,7 +34,7 @@ use crate::host_port;
 use multicc_core::official_accounts::Vendor;
 
 mod cli_auth;
-mod key_accounts;
+pub(crate) mod key_accounts;
 mod oauth;
 mod official;
 mod refresh;

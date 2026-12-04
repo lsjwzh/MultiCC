@@ -162,9 +162,9 @@ pub(super) fn supported(state: &Session) -> bool {
     supported_cli(record)
         && store::text(record, "kind") == "chat"
         && !["gateway", "aux", "commander"].contains(&store::text(record, "type").as_str())
-        && !["subagent", "experimentalMode", "cliAccounts"]
-        .iter()
-        .any(|field| js::truthy_opt(record.get(field)))
+        && !["experimentalMode"]
+            .iter()
+            .any(|field| js::truthy_opt(record.get(field)))
         && (!js::truthy_opt(record.get("pendingCliHandoff"))
             || super::history::pending_checkpoint(record).is_some())
         && matches!(
@@ -177,6 +177,7 @@ pub(super) fn supported(state: &Session) -> bool {
 pub(super) fn supported_cli(record: &V) -> bool {
     store::is_claude(record)
         || (store::is_codex(record) && !super::codex_requires_provider_host(record))
+        || (!store::is_codex(record) && store::is_supported_chat_cli(record))
 }
 
 pub(super) fn workspace_request(
@@ -284,10 +285,13 @@ pub(super) async fn submit(
         Err(error) => return error_frame("session_state_unavailable", &error),
     };
     if !supported(&state) {
-        return error_frame(
-            "chat_route_unavailable",
-            "Task shell delivery is unavailable",
-        );
+        let cli = store::cli(&state.stored.record);
+        let detail = if !supported_cli(&state.stored.record) {
+            format!("Task shell delivery is unavailable (unsupported cli: {cli})")
+        } else {
+            "Task shell delivery is unavailable".into()
+        };
+        return error_frame("chat_route_unavailable", &detail);
     }
     let id = id.to_owned();
     let shell = route.id.map(ToOwned::to_owned);
