@@ -746,9 +746,6 @@ pub struct App {
     pub remote_annotation: std::sync::OnceLock<Arc<remote_annotation::RemoteAnnotation>>,
     pub auth: Arc<crate::auth_control::Bridge>,
     pub source_workspaces: tokio::sync::OnceCell<Arc<source_workspaces::Runtime>>,
-    /// The private stream that hands `/ws/chat` client sockets to the chat
-    /// engine in the Node child (`chat_bridge.rs`).
-    pub chat: Arc<crate::chat_bridge::ChatBridge>,
     pub(crate) native_chat: Arc<crate::ws_chat_native::Host>,
     pub(crate) router_tools: std::sync::OnceLock<crate::router_tools::RouterTools>,
     pub(crate) terminals: crate::terminal::TerminalManager,
@@ -966,7 +963,6 @@ impl App {
             remote_annotation: std::sync::OnceLock::new(),
             auth: Arc::new(crate::auth_control::Bridge::default()),
             source_workspaces: tokio::sync::OnceCell::new(),
-            chat: Arc::new(crate::chat_bridge::ChatBridge::default()),
             native_chat: Arc::new(crate::ws_chat_native::Host::default()),
             router_tools: Default::default(),
             terminals: Default::default(),

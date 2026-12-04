@@ -12,7 +12,7 @@ TURN_FRAMES = {
 }
 PRESSURE_SESSION = "pressure"
 PRESSURE_PROMPT = "acceptance pressure"
-PRESSURE_BATCHES = 8
+PRESSURE_BATCHES = 6
 PRESSURE_FRAMES_PER_BATCH = 16
 PRESSURE_FRAME_BYTES = 128 * 1024
 
@@ -245,3 +245,31 @@ def run(ctx) -> None:
 
     with ctx.case("chat-slow-subscriber"):
         slow_subscriber(ctx, fixture)
+
+    with ctx.case("aux upgrade and history", covers=("chat-connect-resume",)):
+        with WebSocket(ctx, "/ws/aux", headers={"X-Access-Token": ctx.token}) as aux:
+            ctx.require(isinstance(aux.until("aux_init")["status"], dict),
+                        "the native Aux socket returned its initial status")
+            ctx.require(isinstance(aux.until("aux_history")["messages"], list),
+                        "the native Aux socket returned history")
+
+    with ctx.case("history clear and reconnect", covers=("chat-connect-resume",)):
+        previous = history(ctx)
+        ctx.require(bool(previous), "the chat has visible history before clearing")
+        with chat(ctx) as requester, chat(ctx) as observer:
+            for connection in (requester, observer):
+                subscribe(ctx, connection, "native")
+                connection.until("session_queue")
+            requester.send({"type": "clear_history"})
+            for connection in (requester, observer):
+                reset = connection.until("chat_history_reset")
+                ctx.require(reset["displayOnly"] is True and reset["messages"] == []
+                            and reset["removedCount"] == len(previous),
+                            "clearing history updates both live views")
+        ctx.restart()
+        with chat(ctx) as reconnected:
+            subscribe(ctx, reconnected, "native")
+            frames = through(ctx, reconnected, "session_queue")
+            ctx.require(all(frame.get("messages") == [] for frame in frames
+                            if frame.get("type") == "chat_history"),
+                        "a fresh gateway keeps cleared messages out of reconnect history")

@@ -1,15 +1,12 @@
-//! `/ws/chat` through the real front door: the gateway terminates every client
-//! WebSocket and the chat engine is the real Node bridge client
-//! (`src/ws/gateway-chat-bridge.js`) running the scripted engine in
-//! `fixtures/chat-bridge-node.js`. Nothing here is mocked: the bytes cross the
-//! public listener, the Rust frame pump, the private bridge stream and the Node
-//! codec, and come back the same way.
+//! Chat WebSocket integration through the standalone Rust gateway and local CLI fixtures.
+#![cfg(unix)]
+
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -19,36 +16,14 @@ use tokio_tungstenite::{
     tungstenite::{
         client::IntoClientRequest,
         error::Error as WsError,
-        protocol::{frame::coding::CloseCode, CloseFrame},
         Message,
     },
     MaybeTlsStream, WebSocketStream,
 };
 
 const GATEWAY_BIN: &str = env!("CARGO_BIN_EXE_multicc-gateway");
-const FIXTURE: &str = include_str!("fixtures/chat-bridge-node.js");
 
 type Ws = WebSocketStream<MaybeTlsStream<TokioTcp>>;
-
-fn node_binary() -> String {
-    std::env::var("MULTICC_TEST_NODE").unwrap_or_else(|_| "node".to_string())
-}
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("repository root")
-        .to_path_buf()
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 struct Gateway {
     dir: PathBuf,
@@ -66,135 +41,11 @@ impl Drop for Gateway {
 }
 
 impl Gateway {
-    fn start(tag: &str, mode: &str) -> Gateway {
-        // free_port() releases its probe and tests run in parallel, so another
-        // front door may take the number first: retry on a fresh port.
-        for _ in 0..5 {
-            let mut gateway = Gateway::spawn(tag, mode);
-            if gateway.wait_ready() {
-                return gateway;
-            }
-        }
-        panic!("could not find a free public port for the gateway after 5 attempts");
-    }
-
-    fn spawn(tag: &str, mode: &str) -> Gateway {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "multicc-ws-chat-test-{}-{tag}-{nanos}",
-            std::process::id()
-        ));
-        let state = dir.join("state");
-        fs::create_dir_all(&state).unwrap();
-        fs::write(dir.join("server.js"), FIXTURE).unwrap();
-        let port = free_port();
-        let log = fs::File::create(dir.join("gateway.log")).unwrap();
-        let mut command = Command::new(GATEWAY_BIN);
-        command
-            .arg("serve")
-            .arg("--cwd")
-            .arg(&dir)
-            .arg("--node")
-            .arg(node_binary())
-            .arg("server.js")
-            .env_clear()
-            .env(
-                "PATH",
-                std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
-            )
-            .env("PORT", port.to_string())
-            .env("MULTICC_GATEWAY_UPSTREAM_WAIT_MS", "3000")
-            .env("MULTICC_GATEWAY_BACKOFF_SCALE", "0.01")
-            .env("MULTICC_REPO_ROOT", repo_root())
-            .env("FIXTURE_MODE", mode)
-            .env("FIXTURE_STATE_DIR", &state)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log));
-        for key in [
-            "MULTICC_RUST_ADDON",
-            "MULTICC_RUST_PREBUILT_DIR",
-            "HOME",
-            "TMPDIR",
-            "SystemRoot",
-            "SYSTEMROOT",
-            "windir",
-            "TEMP",
-            "TMP",
-            "USERPROFILE",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "PATHEXT",
-            "ComSpec",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        let child = command.spawn().expect("spawn multicc-gateway");
-        Gateway {
-            dir,
-            state,
-            port,
-            child,
-        }
-    }
-
     fn log(&self) -> String {
         fs::read_to_string(self.dir.join("gateway.log")).unwrap_or_default()
     }
 
-    fn wait_ready(&mut self) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !self.state.join("ready").exists() {
-            if self.child.try_wait().unwrap().is_some() && self.log().contains("cannot bind") {
-                return false;
-            }
-            if Instant::now() >= deadline {
-                panic!("gateway/fixture never became ready\n{}", self.log());
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        true
-    }
-
-    fn run(&self) -> u32 {
-        fs::read_to_string(self.state.join("runs"))
-            .ok()
-            .and_then(|text| text.trim().parse().ok())
-            .unwrap_or(0)
-    }
-
-    /// The JSON lines the Node engine appended to `closed.log`.
-    fn events(&self) -> Vec<Value> {
-        fs::read_to_string(self.state.join("closed.log"))
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("closed.log line"))
-            .collect()
-    }
-
-    async fn event(&self, kind: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(found) = self.events().into_iter().find(|e| e["event"] == kind) {
-                return found;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "no `{kind}` event; saw {:?}\n{}",
-                self.events(),
-                self.log()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    /// Upgrades `/ws/chat`, retrying while the front door still answers 503
-    /// (Node has not finished dialling the bridge yet).
+    /// Upgrades a socket through the public Rust gateway.
     async fn connect_with(&self, path: &str, headers: &[(&str, &str)]) -> Ws {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -221,10 +72,6 @@ impl Gateway {
                 Err(error) => panic!("upgrade failed: {error}\n{}", self.log()),
             }
         }
-    }
-
-    async fn connect(&self) -> Ws {
-        self.connect_with("/ws/chat?session=s", &[]).await
     }
 
     /// Sends raw bytes and returns everything the front door wrote back.
@@ -271,197 +118,6 @@ async fn send_text(ws: &mut Ws, value: &str) {
         .unwrap();
 }
 
-/// What a client sees once the socket is gone: no further frame, or an error.
-async fn assert_dropped_without_close_frame(ws: &mut Ws) {
-    loop {
-        match tokio::time::timeout(Duration::from_secs(20), ws.next())
-            .await
-            .expect("timed out waiting for the connection to end")
-        {
-            None | Some(Err(_)) => return,
-            Some(Ok(Message::Close(frame))) => {
-                panic!("a close frame arrived on an abrupt end: {frame:?}")
-            }
-            Some(Ok(_)) => continue,
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn node_sees_the_request_and_peer_the_way_ws_describes_them() {
-    let gateway = Gateway::start("peer", "bridge");
-    let mut ws = gateway
-        .connect_with(
-            "/ws/chat?session=abc&x=%20y",
-            &[
-                ("Cookie", "a=1"),
-                ("Cookie", "b=2"),
-                ("X-Custom", "A"),
-                ("X-Custom", "B"),
-                ("Authorization", "first"),
-                ("Authorization", "second"),
-            ],
-        )
-        .await;
-    let client_port = match ws.get_ref() {
-        MaybeTlsStream::Plain(stream) => stream.local_addr().unwrap().port(),
-        _ => unreachable!("plain socket"),
-    };
-    send_text(&mut ws, "info").await;
-    let Message::Text(body) = next_data(&mut ws).await else {
-        panic!("info must be text");
-    };
-    let info: Value = serde_json::from_str(body.as_str()).unwrap();
-    assert_eq!(info["url"], "/ws/chat?session=abc&x=%20y");
-    assert_eq!(info["method"], "GET");
-    assert_eq!(info["headers"]["cookie"], "a=1; b=2");
-    assert_eq!(info["headers"]["x-custom"], "A, B");
-    assert_eq!(
-        info["headers"]["authorization"], "first",
-        "Node keeps the first value of a repeated `authorization` header and drops the rest"
-    );
-    assert_eq!(info["headers"]["upgrade"], "websocket");
-    assert_eq!(info["headers"]["sec-websocket-version"], "13");
-    assert!(info["headers"]["host"]
-        .as_str()
-        .unwrap()
-        .starts_with("127.0.0.1:"));
-    assert_eq!(info["remoteAddress"], "127.0.0.1");
-    assert_eq!(info["remotePort"], client_port);
-    assert_eq!(info["remoteFamily"], "IPv4");
-    assert_eq!(info["localAddress"], "127.0.0.1");
-    assert_eq!(info["localPort"], gateway.port);
-    assert_eq!(info["readyState"], 1);
-    assert_eq!(info["bufferedAmount"], 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn text_and_binary_frames_round_trip_in_order() {
-    let gateway = Gateway::start("echo", "bridge");
-    let mut ws = gateway.connect().await;
-    let mut expected = Vec::new();
-    for i in 0..300u32 {
-        let message = match i % 4 {
-            0 => Message::Binary(vec![(i % 251) as u8; i as usize].into()),
-            1 => Message::Text(format!("m{i} \u{4f60}\u{597d}").into()),
-            2 => Message::Binary(Vec::new().into()),
-            _ => Message::Text(String::new().into()),
-        };
-        expected.push(message.clone());
-        ws.send(message).await.unwrap();
-    }
-    for want in expected {
-        assert_eq!(next_data(&mut ws).await, want);
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_burst_of_sends_completes_in_order_and_every_callback_fires() {
-    let gateway = Gateway::start("burst", "bridge");
-    let mut ws = gateway.connect().await;
-    send_text(&mut ws, "burst:2000").await;
-    for i in 0..2000 {
-        text(&mut ws, &format!("b{i}")).await;
-    }
-    let Message::Text(done) = next_data(&mut ws).await else {
-        panic!("burst summary must be text");
-    };
-    let done: Value = serde_json::from_str(done.as_str()).unwrap();
-    assert_eq!(done["count"], 2000);
-    assert_eq!(
-        done["peak"], true,
-        "bufferedAmount rose while sends were pending"
-    );
-    let event = gateway.event("burst").await;
-    assert_eq!(event["acks"], 2000, "every send callback ran without error");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn large_frames_cross_in_both_directions_byte_for_byte() {
-    let gateway = Gateway::start("big", "bridge");
-    let mut ws = gateway.connect().await;
-    let size = 5 * 1024 * 1024;
-    send_text(&mut ws, &format!("big:{size}")).await;
-    let Message::Binary(down) = next_data(&mut ws).await else {
-        panic!("big frame must be binary");
-    };
-    assert_eq!(down.len(), size);
-    assert!(down.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
-    let up: Vec<u8> = (0..8 * 1024 * 1024).map(|i| (i % 253) as u8).collect();
-    ws.send(Message::Binary(up.clone().into())).await.unwrap();
-    let Message::Binary(echoed) = next_data(&mut ws).await else {
-        panic!("echo must be binary");
-    };
-    assert_eq!(echoed.as_ref() as &[u8], up.as_slice());
-    let sent = gateway.event("big-sent").await;
-    assert_eq!(sent["error"], Value::Null);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn node_close_reaches_the_client_and_the_handshake_completes() {
-    let gateway = Gateway::start("close", "bridge");
-    let mut ws = gateway.connect().await;
-    send_text(&mut ws, "close:4003:Forbidden: no session").await;
-    match next_data(&mut ws).await {
-        Message::Close(Some(frame)) => {
-            assert_eq!(u16::from(frame.code), 4003);
-            assert_eq!(frame.reason.as_str(), "Forbidden: no session");
-        }
-        other => panic!("expected a close frame, got {other:?}"),
-    }
-    // Reading on lets the client library answer the close; then it ends.
-    assert!(matches!(ws.next().await, None | Some(Err(_))));
-    let closed = gateway.event("close").await;
-    assert_eq!(closed["code"], 4003);
-    assert_eq!(closed["reason"], "Forbidden: no session");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bare_close_carries_no_status_and_is_reported_as_1005() {
-    let gateway = Gateway::start("bare", "bridge");
-    let mut ws = gateway.connect().await;
-    send_text(&mut ws, "close-bare").await;
-    assert_eq!(next_data(&mut ws).await, Message::Close(None));
-    assert!(matches!(ws.next().await, None | Some(Err(_))));
-    let closed = gateway.event("close").await;
-    assert_eq!(closed["code"], 1005);
-    assert_eq!(closed["reason"], "");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_client_close_is_reported_with_its_status_and_answered() {
-    let gateway = Gateway::start("clientclose", "bridge");
-    let mut ws = gateway.connect().await;
-    ws.close(Some(CloseFrame {
-        code: CloseCode::Away,
-        reason: "going away".into(),
-    }))
-    .await
-    .unwrap();
-    // The server's reply, then the end of the stream.
-    let mut saw_reply = false;
-    while let Some(item) = ws.next().await {
-        if let Ok(Message::Close(Some(frame))) = item {
-            assert_eq!(u16::from(frame.code), 1001);
-            saw_reply = true;
-        }
-    }
-    assert!(saw_reply, "the close handshake must be answered");
-    let closed = gateway.event("close").await;
-    assert_eq!(closed["code"], 1001);
-    assert_eq!(closed["reason"], "going away");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn terminate_drops_the_connection_without_a_close_frame() {
-    let gateway = Gateway::start("terminate", "bridge");
-    let mut ws = gateway.connect().await;
-    send_text(&mut ws, "terminate").await;
-    assert_dropped_without_close_frame(&mut ws).await;
-    let closed = gateway.event("close").await;
-    assert_eq!(closed["code"], 1006);
-}
-
 #[tokio::test(start_paused = true)]
 async fn late_heartbeat_tick_leaves_time_for_a_pong() {
     use futures_util::FutureExt;
@@ -493,140 +149,9 @@ async fn late_heartbeat_tick_leaves_time_for_a_pong() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pings_work_in_both_directions() {
-    let gateway = Gateway::start("ping", "bridge");
-    let mut ws = gateway.connect().await;
-    // Node pings, the client library pongs on its next read, Node hears it.
-    send_text(&mut ws, "ping").await;
-    match next(&mut ws).await {
-        Message::Ping(payload) => assert!(payload.is_empty()),
-        other => panic!("expected the Node ping, got {other:?}"),
-    }
-    text(&mut ws, "pong").await;
-    // The client pings, the front door answers by itself with the payload.
-    ws.send(Message::Ping(b"hello".to_vec().into()))
-        .await
-        .unwrap();
-    match next(&mut ws).await {
-        Message::Pong(payload) => assert_eq!(payload.as_ref() as &[u8], b"hello"),
-        other => panic!("expected the pong, got {other:?}"),
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sends_after_close_fail_and_never_reach_the_client() {
-    let gateway = Gateway::start("afterclose", "bridge");
-    let mut ws = gateway.connect().await;
-    send_text(&mut ws, "after-close:5").await;
-    match next_data(&mut ws).await {
-        Message::Close(Some(frame)) => assert_eq!(frame.reason.as_str(), "bye"),
-        other => panic!("expected the close frame first, got {other:?}"),
-    }
-    let late = gateway.event("after-close").await;
-    assert_eq!(late["failures"], 5);
-    while let Some(item) = ws.next().await {
-        if let Ok(Message::Text(stray)) = item {
-            panic!("a send after close reached the client: {stray}");
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fifty_clients_stay_isolated_from_each_other() {
-    let gateway = Gateway::start("fifty", "bridge");
-    let first = gateway.connect().await;
-    let mut tasks = Vec::new();
-    let mut sockets = vec![first];
-    for _ in 1..50 {
-        sockets.push(gateway.connect().await);
-    }
-    for (index, mut ws) in sockets.into_iter().enumerate() {
-        tasks.push(tokio::spawn(async move {
-            for round in 0..20 {
-                let body = format!("client{index}-round{round}");
-                send_text(&mut ws, &body).await;
-                text(&mut ws, &body).await;
-            }
-            ws
-        }));
-    }
-    for task in tasks {
-        task.await.unwrap();
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_client_that_stops_reading_blocks_nobody_and_can_still_be_dropped() {
-    let gateway = Gateway::start("slow", "bridge");
-    let mut stalled = gateway.connect().await;
-    let mut healthy = gateway.connect().await;
-    // 2 x 32 MiB is far beyond what the kernel buffers on a loopback socket,
-    // and this client never reads it.
-    send_text(&mut stalled, "big:33554432").await;
-    send_text(&mut stalled, "big:33554432").await;
-    let started = Instant::now();
-    for i in 0..50 {
-        let body = format!("healthy{i}");
-        send_text(&mut healthy, &body).await;
-        text(&mut healthy, &body).await;
-    }
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "a stalled neighbour slowed a healthy client: {:?}",
-        started.elapsed()
-    );
-    // The stalled client's control frames still get through to Node and take
-    // effect although its writer is blocked.
-    send_text(&mut stalled, "terminate").await;
-    let closed = gateway.event("close").await;
-    assert_eq!(closed["code"], 1006);
-    send_text(&mut healthy, "still here").await;
-    text(&mut healthy, "still here").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn losing_node_ends_clients_abruptly_and_a_new_node_serves_again() {
-    let gateway = Gateway::start("crash", "bridge");
-    let mut doomed = gateway.connect().await;
-    let mut bystander = gateway.connect().await;
-    assert_eq!(gateway.run(), 1);
-    send_text(&mut doomed, "crash").await;
-    assert_dropped_without_close_frame(&mut doomed).await;
-    assert_dropped_without_close_frame(&mut bystander).await;
-    // The supervisor relaunches Node, which dials the bridge again.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while fs::read_to_string(gateway.state.join("ready")).unwrap_or_default() != "2" {
-        assert!(
-            Instant::now() < deadline,
-            "Node was not relaunched\n{}",
-            gateway.log()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let mut again = gateway.connect().await;
-    send_text(&mut again, "back").await;
-    text(&mut again, "back").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn without_a_bridge_the_upgrade_is_a_503_like_any_request_while_node_starts() {
-    let gateway = Gateway::start("nobridge", "no-bridge");
-    let mut request = format!("ws://127.0.0.1:{}/ws/chat", gateway.port)
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("origin", "http://x".parse().unwrap());
-    match connect_async(request).await {
-        Err(WsError::Http(response)) => assert_eq!(response.status(), 503),
-        other => panic!("expected an HTTP 503, got {other:?}"),
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_handshake_is_answered_with_the_planners_status_and_body() {
     use multicc_gateway::ws_handshake::{plan, Request};
-    let gateway = Gateway::start("refuse", "bridge");
+    let gateway = Gateway::start_native();
     // (upgrade, key, version)
     let cases: [(Option<&str>, Option<&str>, Option<&str>); 4] = [
         (Some("websocket"), None, Some("13")),
@@ -829,12 +354,20 @@ impl Gateway {
         Self::launch_native(dir, state, path)
     }
 
-    fn restart_native(&mut self) {
+    fn stop_native(&mut self) {
         if self.child.try_wait().unwrap().is_none() {
             self.child.kill().unwrap();
             self.child.wait().unwrap();
         }
-        let mut next = Self::launch_native(self.dir.clone(), self.state.clone(), "");
+    }
+
+    fn restart_native(&mut self) {
+        self.restart_native_with_path("");
+    }
+
+    fn restart_native_with_path(&mut self, path: &str) {
+        self.stop_native();
+        let mut next = Self::launch_native(self.dir.clone(), self.state.clone(), path);
         std::mem::swap(self, &mut next);
         // Drop the old process handle without removing the reused state.
         next.dir = PathBuf::new();
@@ -1022,7 +555,8 @@ fn add_native_record(gateway: &Gateway, record: Value) {
 #[cfg(unix)]
 #[tokio::test]
 async fn native_shell_registration_is_idempotent_and_rolls_back_an_identity_conflict() {
-    let gateway = Gateway::start_native();
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
     add_native_record(
         &gateway,
         serde_json::json!({"id":"empty","kind":"chat","dirId":"fixture-dir","cli":"claude","label":"Empty"}),
@@ -1031,6 +565,7 @@ async fn native_shell_registration_is_idempotent_and_rolls_back_an_identity_conf
         &gateway,
         serde_json::json!({"id":"conflict","kind":"chat","dirId":"fixture-dir","cli":"claude","taskBoundTaskId":"tsk_bound"}),
     );
+    gateway.restart_native();
     let post = |id: &str| {
         native_shell_request(
             &gateway,
@@ -1068,7 +603,8 @@ async fn native_shell_registration_is_idempotent_and_rolls_back_an_identity_conf
 #[cfg(unix)]
 #[tokio::test]
 async fn native_shell_routes_from_another_session_and_replays_the_target_receipt() {
-    let gateway = Gateway::start_native();
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
     let work = gateway.dir.join("other-worktree");
     fs::create_dir(&work).unwrap();
     let work = work.canonicalize().unwrap();
@@ -1109,6 +645,7 @@ async fn native_shell_routes_from_another_session_and_replays_the_target_receipt
     ] {
         shell_fixture_row(&gateway, kind, id, row);
     }
+    gateway.restart_native();
     let select = |task, version| {
         native_shell_request(
             &gateway,
@@ -1144,6 +681,17 @@ async fn native_shell_routes_from_another_session_and_replays_the_target_receipt
     send_text(&mut source, send).await;
     assert_eq!(until(&mut source, "task_shell_routed").await, receipt);
     assert!(!gateway.state.join("chat_history/bound.json").exists());
+
+    send_text(&mut source, r#"{"type":"clear_history"}"#).await;
+    let reset = until(&mut source, "chat_history_reset").await;
+    assert_eq!(reset["shellId"], "shell-bound");
+    assert_eq!(reset["displayOnly"], true);
+    assert_eq!(reset["removedCount"], 2);
+    assert_eq!(reset["messages"], serde_json::json!([]));
+    assert_eq!(
+        until(&mut target, "chat_history_reset").await["messages"],
+        serde_json::json!([])
+    );
 }
 
 #[cfg(unix)]
@@ -1256,21 +804,15 @@ async fn native_http_failed_receipt_retries_after_repair_and_restart() {
         native_shell_request(&gateway, "GET", "/readyz", Value::Null).0,
         200
     );
-    let records = gateway.state.join("sessions.json");
-    let set_bound_cli = |cli: &str| {
-        use multicc_core::{durable_state, js::JsValue, quota_guard};
-        let mut data = durable_state::load_or_recover(&records).unwrap().unwrap();
-        let JsValue::Array(rows) = &mut data else {
-            panic!("expected session records")
-        };
-        let bound = rows
-            .iter_mut()
-            .find(|row| row.get("id") == Some(&JsValue::from("bound")))
-            .unwrap();
-        quota_guard::set(bound, "cli", JsValue::from(cli));
-        durable_state::save(&records, "sessions", &data).unwrap();
+    let set_bound_cli = |gateway: &Gateway, cli: &str| {
+        mutate_native_records(gateway, |rows| {
+            let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+            bound["cli"] = Value::String(cli.to_owned());
+        });
     };
-    set_bound_cli("codex");
+    gateway.stop_native();
+    set_bound_cli(&gateway, "qoder");
+    gateway.restart_native();
     let (status, rejected) = native_shell_request(
         &gateway,
         "POST",
@@ -1289,7 +831,8 @@ async fn native_http_failed_receipt_retries_after_repair_and_restart() {
         "failed"
     );
     drop(tasks);
-    set_bound_cli("claude");
+    gateway.stop_native();
+    set_bound_cli(&gateway, "claude");
     gateway.restart_native();
     let mut socket = gateway
         .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
@@ -1324,7 +867,8 @@ async fn native_http_failed_receipt_retries_after_repair_and_restart() {
 #[tokio::test]
 async fn native_http_new_task_materializes_and_injects_verified_reference() {
     use multicc_core::{js, task_shell::reference};
-    let gateway = Gateway::start_native_with_path("/usr/bin:/bin");
+    let mut gateway = Gateway::start_native_with_path("/usr/bin:/bin");
+    gateway.stop_native();
     let repo = gateway.dir.join("http-project");
     fs::create_dir(&repo).unwrap();
     let repo = repo.canonicalize().unwrap();
@@ -1387,6 +931,7 @@ async fn native_http_new_task_materializes_and_injects_verified_reference() {
     let expected = reference::snapshot(&js::JsValue::from("tsk_bound"), &history, None, 12_000);
     let fixture = fs::read_to_string(gateway.dir.join("claude-fixture")).unwrap();
     fs::write(gateway.dir.join("claude-fixture"),fixture.replace("        *'\"type\":\"user\"'*)","        *'\"type\":\"user\"'*)\n            printf '%s\\n' \"$line\" >> \"$HOME/provider-input\"" )).unwrap();
+    gateway.restart_native_with_path("/usr/bin:/bin");
     let (status, result) = native_shell_request(
         &gateway,
         "POST",
@@ -1838,6 +1383,7 @@ async fn native_codex_turn(
 async fn native_codex_chat_persists_the_thread_reconnects_and_cancels_without_node() {
     use std::os::unix::fs::PermissionsExt;
     let mut gateway = Gateway::start_native();
+    gateway.stop_native();
     let binary = gateway.dir.join("codex-fixture");
     fs::write(&binary, NATIVE_CODEX).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1852,6 +1398,7 @@ async fn native_codex_chat_persists_the_thread_reconnects_and_cancels_without_no
     let mut missing = record("codex-missing");
     missing["cliSessionId"] = Value::from("missing-fixture-thread");
     add_native_record(&gateway, missing);
+    gateway.restart_native();
 
     let path = "/ws/chat?session=codex-native";
     let mut socket = gateway.connect_with(path, &[]).await;
@@ -2070,7 +1617,8 @@ async fn native_codex_exec_and_fixed_provider_run_through_real_websocket() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap();
     let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-    let gateway = Gateway::start_native();
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
     let binary = gateway.dir.join("codex-fixture");
     fs::write(&binary, NATIVE_CODEX).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2091,6 +1639,7 @@ async fn native_codex_exec_and_fixed_provider_run_through_real_websocket() {
             "config":format!("model = \"fixture-model\"\nmodel_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"http://{endpoint}/v1\"\nwire_api = \"responses\"\n")
         }
     }]).to_string()).unwrap();
+    gateway.restart_native();
 
     let mut socket = gateway
         .connect_with("/ws/chat?session=codex-exec", &[])
@@ -2297,7 +1846,13 @@ async fn native_question_dismisses_through_http_and_replays_settlement() {
 #[cfg(unix)]
 #[tokio::test]
 async fn native_replay_imports_the_legacy_question_before_accepting_input() {
-    let gateway = Gateway::start_native();
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
+    for file in ["orchestration.sqlite", "orchestration.sqlite-wal", "orchestration.sqlite-shm"] {
+        if let Err(error) = fs::remove_file(gateway.state.join(file)) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
     let pending = serde_json::json!({
         "requestId":"old-question","turnId":"old-turn","question":"Reuse the old workspace?",
         "resolved":false,"options":["yes","no"]
@@ -2314,6 +1869,7 @@ async fn native_replay_imports_the_legacy_question_before_accepting_input() {
         .to_string(),
     )
     .unwrap();
+    gateway.restart_native();
     let mut socket = gateway.connect_with("/ws/chat?session=native", &[]).await;
     let replay = until(&mut socket, "user_input_required").await;
     assert_eq!(replay["requestId"], pending["requestId"]);
@@ -2487,7 +2043,8 @@ async fn native_task_shell_routes_configured_provider_without_child_credentials(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap();
     let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let gateway = Gateway::start_native();
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
     mutate_native_records(&gateway, |sessions| {
         let bound = sessions
             .iter_mut()
@@ -2506,6 +2063,7 @@ async fn native_task_shell_routes_configured_provider_without_child_credentials(
         .to_string(),
     )
     .unwrap();
+    gateway.restart_native();
     let mut socket = gateway
         .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
         .await;
@@ -2568,7 +2126,8 @@ async fn native_planned_task_materializes_before_using_the_selected_provider() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap();
     let upstream = tokio::spawn(async move { axum::serve(listener, upstream_app).await.unwrap() });
-    let gateway = Gateway::start_native_with_path("/usr/bin:/bin");
+    let mut gateway = Gateway::start_native_with_path("/usr/bin:/bin");
+    gateway.stop_native();
     let repo = gateway.dir.join("project");
     fs::create_dir(&repo).unwrap();
     let repo = repo.canonicalize().unwrap();
@@ -2642,6 +2201,7 @@ async fn native_planned_task_materializes_before_using_the_selected_provider() {
             "ANTHROPIC_DEFAULT_SONNET_MODEL":"unselected-model"
         }}}
     ]).to_string()).unwrap();
+    gateway.restart_native_with_path("/usr/bin:/bin");
     let path = "/ws/chat?session=bound&shell=shell-bound";
     let mut socket = gateway.connect_with(path, &[]).await;
     let init = native_frame(&mut socket, "system").await;

@@ -443,7 +443,9 @@ async fn delete_paused(app: &Arc<App>, request: Value) -> Result<Value, String> 
         None
     };
     let mut paused = std::collections::HashMap::new();
-    for record in &plan.sessions {
+    let mut lock_order: Vec<_> = plan.sessions.iter().collect();
+    lock_order.sort_unstable_by_key(|record| text(&record["id"]));
+    for record in lock_order {
         let id = text(&record["id"]);
         if record["kind"] == "terminal"
             && matches!(

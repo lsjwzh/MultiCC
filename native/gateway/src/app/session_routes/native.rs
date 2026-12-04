@@ -2153,7 +2153,6 @@ pub(super) async fn prepare_terminal_workspace(app: &App, id: &str) -> Result<()
 }
 
 pub(super) async fn restore_session_workspace(app: &App, id: &str) -> Result<Value, String> {
-    let (pause, _) = owner::pause_and_wait(app, id, owner::PausePolicy::Restore).await?;
     let expected = owner::read_record(app, id).await?;
     let dir_id = expected["dirId"].as_str().ok_or("directory not found")?;
     if !matches!(
@@ -2166,7 +2165,7 @@ pub(super) async fn restore_session_workspace(app: &App, id: &str) -> Result<Val
     let ready = directory_list::ensure_workspace_directory(app, dir_id).await?;
     let _directory = app.directory_write.lock().await;
     let _write = app.session_routes_write.lock().await;
-    let lifecycle = app.native_chat.lock_lifecycle(id).await;
+    let (pause, _) = owner::pause_and_wait(app, id, owner::PausePolicy::Restore).await?;
     if !same_workspace_record(&owner::read_record(app, id).await?, &expected)
         || matches!(app.terminals.status(id), Some(TerminalStatus::Running { .. }))
     {
@@ -2185,7 +2184,7 @@ pub(super) async fn restore_session_workspace(app: &App, id: &str) -> Result<Val
         directory_list::restore_worktree(&target.repo, id, &ready.base_branch).await?
     };
     let restored = json!({"worktreePath":restored,"branch":&target.branch});
-    persist_workspace_recovery(app, id, expected, restored, target, &pause, lifecycle).await
+    persist_workspace_recovery(app, id, expected, restored, target, &pause).await
 }
 
 pub(super) async fn commit_workspace_recovery(
@@ -2195,12 +2194,8 @@ pub(super) async fn commit_workspace_recovery(
     restored: &Value,
 ) -> Result<Value, String> {
     let (pause, _) = owner::pause_and_wait(app, id, owner::PausePolicy::Restore).await?;
-    let lifecycle = app.native_chat.lock_lifecycle(id).await;
     let target = recovery_target(app, id, expected).await?;
-    persist_workspace_recovery(
-        app, id, expected.clone(), restored.clone(), target, &pause, lifecycle,
-    )
-    .await
+    persist_workspace_recovery(app, id, expected.clone(), restored.clone(), target, &pause).await
 }
 
 async fn persist_workspace_recovery(
@@ -2210,7 +2205,6 @@ async fn persist_workspace_recovery(
     restored: Value,
     target: RecoveryTarget,
     pause: &owner::PausedSession,
-    lifecycle: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<Value, String> {
     let path = restored["worktreePath"]
         .as_str()
@@ -2223,7 +2217,7 @@ async fn persist_workspace_recovery(
         return Err("workspace_identity_conflict".into());
     }
     directory_list::validate_worktree(&target.repo, &target.path, &target.branch).await?;
-    owner::change_restored_workspace(app, id, pause, lifecycle, move |tables, row, busy| {
+    owner::change_restored_workspace(app, id, pause, move |tables, row, busy| {
         if busy {
             return Err("session is still active".into());
         }

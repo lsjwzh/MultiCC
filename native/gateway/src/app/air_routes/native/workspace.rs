@@ -403,14 +403,9 @@ async fn maintain_paused(app: &App, record: Value, operation: Operation) -> Resu
         Ok(())
     };
     let updated = if matches!(operation, Operation::Restore) {
-        let lifecycle_guard = app.native_chat.lock_lifecycle(session).await;
-        lifecycle::change_restored_workspace(
-            app,
-            session,
-            &pause,
-            lifecycle_guard,
-            move |_, current, busy| commit(current, busy),
-        )
+        lifecycle::change_restored_workspace(app, session, &pause, move |_, current, busy| {
+            commit(current, busy)
+        })
         .await?
     } else {
         lifecycle::change_paused(app, session, &pause, commit).await?

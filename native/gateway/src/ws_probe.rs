@@ -67,6 +67,7 @@ fn dispatch_probe(registry: &Registry, id: u64, bytes: &[u8]) -> bool {
 pub async fn handle(
     Extension(app): Extension<Arc<App>>,
     Extension(registry): Extension<Arc<Registry>>,
+    Extension(hub): Extension<Arc<ChatHub>>,
     mut request: Request<Body>,
 ) -> Response<Body> {
     let header = |name| request.headers().get(name).and_then(|v| v.to_str().ok());
@@ -142,10 +143,7 @@ pub async fn handle(
             return;
         }
         if use_hub {
-            // Chat session IDs reject control characters, so probe events
-            // cannot attach to or replay into a real chat session.
-            let session = format!("\0gateway-test:{session}");
-            serve_hub_probe(socket, app.native_chat.chat_hub(), session).await;
+            serve_hub_probe(socket, hub, session).await;
             return;
         }
         let (mut writer, mut reader) = socket.split();

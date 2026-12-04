@@ -232,7 +232,8 @@ pub fn native_routes(app: Arc<App>) -> Router {
                 crate::ws_probe::PATH,
                 axum::routing::any(crate::ws_probe::handle),
             )
-            .layer(Extension(Arc::new(crate::ws_registry::Registry::default())));
+            .layer(Extension(Arc::new(crate::ws_registry::Registry::default())))
+            .layer(Extension(Arc::new(crate::ws_chat_hub::ChatHub::default())));
     }
     router.fallback(dispatch).layer(Extension(app))
 }

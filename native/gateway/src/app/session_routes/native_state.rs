@@ -356,13 +356,29 @@ pub(super) async fn lock_session<'a>(host: &'a Host, id: &str) -> LockedSession<
 }
 
 #[derive(Clone)]
-pub(crate) struct PausedSession(Option<Arc<PauseGuard>>);
+pub(crate) struct PausedSession(Arc<PauseGuard>);
 
-struct PauseGuard(Arc<AtomicBool>);
+struct PauseGuard {
+    id: String,
+    busy: Option<Arc<AtomicBool>>,
+    _lifecycle: OwnedMutexGuard<()>,
+}
+
+impl PausedSession {
+    fn check_id(&self, id: &str) -> Result<(), String> {
+        if self.0.id == id {
+            Ok(())
+        } else {
+            Err("session pause does not match session".into())
+        }
+    }
+}
 
 impl Drop for PauseGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if let Some(busy) = &self.busy {
+            busy.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -372,8 +388,8 @@ fn check_pause(state: Option<&Session>, pause: Option<&PausedSession>) -> Result
         return Err("session not found".into());
     }
     let owns_pause = pause
-        .and_then(|p| p.0.as_ref())
-        .is_some_and(|p| Arc::ptr_eq(&state.lifecycle_busy, &p.0));
+        .and_then(|p| p.0.busy.as_ref())
+        .is_some_and(|busy| Arc::ptr_eq(&state.lifecycle_busy, busy));
     if !available(state) && !owns_pause {
         return Err("session is still active".into());
     }
@@ -425,10 +441,9 @@ pub(crate) async fn change_restored_workspace(
     app: &App,
     id: &str,
     pause: &PausedSession,
-    lifecycle: OwnedMutexGuard<()>,
     edit: impl FnOnce(&RecordTables, &mut Value, bool) -> Result<(), String> + Send + 'static,
 ) -> Result<Value, String> {
-    change_record_in_tables(app, id, Some(pause.clone()), Some(lifecycle), true, edit)
+    change_record_in_tables(app, id, Some(pause.clone()), true, edit)
         .await
         .map(|(record, ())| record)
 }
@@ -451,7 +466,7 @@ async fn change_record_with<T: Send + 'static>(
     restored_workspace: bool,
     edit: impl FnOnce(&mut Value, bool) -> Result<T, String> + Send + 'static,
 ) -> Result<(Value, T), String> {
-    change_record_in_tables(app, id, pause, None, restored_workspace, move |_, row, busy| {
+    change_record_in_tables(app, id, pause, restored_workspace, move |_, row, busy| {
         edit(row, busy)
     })
     .await
@@ -462,7 +477,7 @@ pub(crate) async fn change_task_link(
     id: &str,
     edit: impl FnOnce(&RecordTables, &mut Value) -> Result<bool, String> + Send + 'static,
 ) -> Result<bool, String> {
-    change_record_in_tables(app, id, None, None, false, move |tables, row, busy| {
+    change_record_in_tables(app, id, None, false, move |tables, row, busy| {
         let changed = edit(tables, row)?;
         if changed && busy {
             return Err("session is still active".into());
@@ -477,7 +492,6 @@ async fn change_record_in_tables<T: Send + 'static>(
     app: &App,
     id: &str,
     pause: Option<PausedSession>,
-    lifecycle: Option<OwnedMutexGuard<()>>,
     restored_workspace: bool,
     edit: impl FnOnce(&RecordTables, &mut Value, bool) -> Result<T, String> + Send + 'static,
 ) -> Result<(Value, T), String> {
@@ -492,9 +506,12 @@ async fn change_record_in_tables<T: Send + 'static>(
     // Keep the durable write and the corresponding live refresh in one task.
     // Dropping a request after it begins committing does not cancel this task.
     tokio::spawn(async move {
-        let _lifecycle = match lifecycle {
-            Some(guard) => guard,
-            None => host.lock_lifecycle(&id).await,
+        let _lifecycle = match pause.as_ref() {
+            Some(pause) => {
+                pause.check_id(&id)?;
+                None
+            }
+            None => Some(host.lock_lifecycle(&id).await),
         };
         let mut locked = lock_session(&host, &id).await;
         check_pause(locked.live.as_deref(), pause.as_ref())?;
@@ -929,7 +946,11 @@ pub(crate) async fn pause_for_lifecycle(
     let Some(state) = state else {
         super::turn_runtime::assert_idle(app, id, &js::from_serde(&record)).await?;
         return Ok((
-            PausedSession(None),
+            PausedSession(Arc::new(PauseGuard {
+                id: id.to_owned(),
+                busy: None,
+                _lifecycle: lifecycle,
+            })),
             json!({"alive":false,"busy":false,"queued":queued,"pid":null,"isStreaming":false}),
         ));
     };
@@ -946,7 +967,11 @@ pub(crate) async fn pause_for_lifecycle(
             return Err("session is still active".into());
         }
         state.lifecycle_busy.store(true, Ordering::Release);
-        let pause = PausedSession(Some(Arc::new(PauseGuard(state.lifecycle_busy.clone()))));
+        let pause = PausedSession(Arc::new(PauseGuard {
+            id: id.to_owned(),
+            busy: Some(state.lifecycle_busy.clone()),
+            _lifecycle: lifecycle,
+        }));
         let busy = state.active.is_some();
         if let Some(cancel) = state.active.as_mut().and_then(super::Active::take_cancel) {
             let _ = cancel.send(());
@@ -955,7 +980,6 @@ pub(crate) async fn pause_for_lifecycle(
             json!({"alive":busy,"busy":busy,"queued":queued,"pid":null,"isStreaming":busy});
         (pause, before)
     };
-    drop(lifecycle);
     let stop = async {
         loop {
             let state = state.lock().await;
@@ -993,7 +1017,7 @@ where
     let id = id.to_owned();
     let pause = pause.clone();
     tokio::spawn(async move {
-        let _lifecycle = host.lock_lifecycle(&id).await;
+        pause.check_id(&id)?;
         let mut locked = lock_session(&host, &id).await;
         check_pause(locked.live.as_deref(), Some(&pause))?;
         if locked

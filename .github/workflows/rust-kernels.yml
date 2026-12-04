@@ -146,8 +146,7 @@ jobs:
           export MULTICC_TEST_ORCHESTRATION_OWNER="$gateway"
           node --test --test-name-pattern='experimental (isolated owner|owner shares)|owner death' tests/test-orchestration-sqlite-mixed-driver-race.js
 
-      # Rust 前门（native/gateway）：三个平台的启动入口都经它启动 node，集成测试全平台跑；
-      # 放在原生 addon 构建之后，让 ws_chat 等 Node 桥接夹具可直接加载本轮产物。
+      # Rust 前门集成测试放在原生 addon 构建之后，兼容宿主夹具可直接加载本轮产物。
       - name: 测试 Rust 前门
         timeout-minutes: 15
         shell: bash

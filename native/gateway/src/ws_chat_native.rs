@@ -150,10 +150,6 @@ impl Active {
 }
 
 impl Host {
-    pub(crate) fn chat_hub(&self) -> Arc<ChatHub> {
-        self.hub.clone()
-    }
-
     pub(crate) async fn role_usage_snapshot(&self, id: &str) -> Option<Value> {
         self.role_snapshots.lock().await.get(id).cloned()
     }
@@ -655,7 +651,12 @@ where
                 match &frame.frame {
                     Frame::Text(data) => {
                         let Ok(text) = std::str::from_utf8(data) else { break };
-                        if !send_message(&mut socket, Message::Text(text.into())).await { break; }
+                        if !send_message(&mut socket, Message::Text(text.into())).await {
+                            if *attached.connection.overflow.borrow() {
+                                close_socket(&mut socket, Some(1013), "slow_client").await;
+                            }
+                            break;
+                        }
                     }
                     Frame::Close { code, reason } => {
                         close_socket(&mut socket, Some(*code), reason).await;
