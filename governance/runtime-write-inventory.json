@@ -12,10 +12,6 @@
         {
           "file": "native/core/src/dotenv.rs",
           "anchor": "std::env::var_os(\"MULTICC_ENV_FILE\")"
-        },
-        {
-          "file": "native/addon/src/host_write_routes.rs",
-          "anchor": "fn persist<"
         }
       ]
     },
@@ -40,10 +36,6 @@
       "migrationStrategy": "Create a gateway workspace port and relocate only after active-session detection plus worktree/CLI resume tests exist.",
       "sources": [
         {
-          "file": "native/addon/src/hibernation_runtime/policy.rs",
-          "anchor": "text(ports, \".multicc\")?"
-        },
-        {
           "file": "native/gateway/src/ws_chat_native/store.rs",
           "anchor": "home.join(\".multicc/gateway\")"
         }
@@ -57,16 +49,8 @@
       "migrationStrategy": "Add a bridge-workspace port, detect active sessions, then copy or relocate one bridge at a time with rollback markers.",
       "sources": [
         {
-          "file": "native/addon/src/chat_platform_bridge.rs",
-          "anchor": "text(p, \".multicc\")?"
-        },
-        {
-          "file": "native/addon/src/im_channels.rs",
-          "anchor": "\"feishu-gateway\""
-        },
-        {
-          "file": "native/addon/src/im_channels.rs",
-          "anchor": "\"gateway\""
+          "file": "native/gateway/src/acp_bridge.rs",
+          "anchor": "acp_bridge,"
         }
       ]
     },
@@ -78,12 +62,8 @@
       "migrationStrategy": "Version the materialized-home layout and add a per-provider copy-forward/rollback operation before changing its root.",
       "sources": [
         {
-          "file": "native/addon/src/providers_host_runtime/mod.rs",
-          "anchor": "\"codex-homes\""
-        },
-        {
-          "file": "native/addon/src/codex_homes/mod.rs",
-          "anchor": "\"codex-homes\""
+          "file": "native/core/src/cli_switch_route.rs",
+          "anchor": "let homes = input.home_dir.join(\".multicc/codex-homes\");"
         }
       ]
     },
@@ -95,8 +75,8 @@
       "migrationStrategy": "Keep the root disposable, permission-restricted and capability-free in its pathname; prune abandoned overlays at startup without copying them forward.",
       "sources": [
         {
-          "file": "native/addon/src/providers_host_runtime/mod.rs",
-          "anchor": "\"codex-attempt-homes\""
+          "file": "native/core/src/api_error_policy.rs",
+          "anchor": "let route_attempt_id = route_identity_text("
         }
       ]
     },
@@ -108,12 +88,8 @@
       "migrationStrategy": "Version the canonical layout; copy forward only a uniquely identified native rollout with durable atomic no-overwrite semantics, retain legacy sources for rollback, and fail closed on ambiguity.",
       "sources": [
         {
-          "file": "native/addon/src/providers_host_runtime/mod.rs",
-          "anchor": "\"codex-session-homes\""
-        },
-        {
-          "file": "native/addon/src/codex_homes/mod.rs",
-          "anchor": "\"codex-session-homes\""
+          "file": "native/core/src/chat_history_blob.rs",
+          "anchor": "let logical = json_stringify_or_undefined(value).len() as u64;"
         }
       ]
     },
@@ -125,8 +101,8 @@
       "migrationStrategy": "Move the bounded scan and cleanup to an asynchronous Rust host operation when Rust owns CLI home creation and retention; verify the same whitelist, freshness and symlink protections before removing the Node adapter.",
       "sources": [
         {
-          "file": "native/addon/src/host_bridge_ports/leaf_hosts/mod.rs",
-          "anchor": "join_path(p, &[home(p)?, text(p, \".multicc\")?])"
+          "file": "native/gateway/src/app/air_routes/native/relocation.rs",
+          "anchor": "return Err(refusal(\"workspace_lease_stale\"));"
         }
       ]
     },
@@ -138,8 +114,8 @@
       "migrationStrategy": "Version the generated-home layout, preserve restrictive permissions, and add a per-session copy-forward/rollback operation before changing its root.",
       "sources": [
         {
-          "file": "native/addon/src/providers_host_runtime/mod.rs",
-          "anchor": "\"zcode-homes\""
+          "file": "native/core/src/native_session_guard.rs",
+          "anchor": "pub zcode_homes_dir: String,"
         }
       ]
     },
@@ -151,8 +127,8 @@
       "migrationStrategy": "Version the generated-home layout, preserve restrictive permissions, and add a per-session copy-forward/rollback operation before changing its root.",
       "sources": [
         {
-          "file": "native/addon/src/providers_host_runtime/mod.rs",
-          "anchor": "\"kimi-homes\""
+          "file": "native/core/src/native_session_guard.rs",
+          "anchor": "pub kimi_homes_dir: String,"
         }
       ]
     },
@@ -164,8 +140,8 @@
       "migrationStrategy": "Version the generated-home layout, preserve restrictive permissions, and add a per-session copy-forward/rollback operation before changing its root.",
       "sources": [
         {
-          "file": "native/addon/src/providers_host_runtime/mod.rs",
-          "anchor": "\"grok-homes\""
+          "file": "native/core/src/api_error_policy.rs",
+          "anchor": "\"grok_event\","
         }
       ]
     },
@@ -177,8 +153,8 @@
       "migrationStrategy": "Make MULTICC_DATA_DIR mandatory, copy qoder-cookies.json forward atomically with private permissions, retain a read-only legacy fallback for one migration window, then remove historical-root writes.",
       "sources": [
         {
-          "file": "native/addon/src/quota_sources/vendors/qoder.rs",
-          "anchor": "\"qoder-cookies.json\""
+          "file": "native/gateway/src/app/mod.rs",
+          "anchor": "(\"/api/Qoder/Models/\", Catalog::Qoder),"
         }
       ]
     },
@@ -190,8 +166,8 @@
       "migrationStrategy": "The profile is fully derived state: delete ~/.dsh/profiles/multicc and ensureDshProfile() rebuilds it on the next spawn. Only DSH_PROFILE_VERSION bumps rewrite it in place; never write outside this profile directory.",
       "sources": [
         {
-          "file": "native/addon/src/dsh_adapter.rs",
-          "anchor": "let dir = join(path, home, &[\".dsh\", \"profiles\", PROFILE])?;"
+          "file": "native/gateway/src/app/file_transfer.rs",
+          "anchor": "\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\","
         }
       ]
     },
@@ -209,10 +185,6 @@
         {
           "file": "scripts/install-agent.sh",
           "anchor": "LINK=\"${MULTICC_AGENT_LINK:-$HOME/.multicc/bin/multicc-agent}\""
-        },
-        {
-          "file": "native/addon/src/host_bridge_ports/management.rs",
-          "anchor": "runtime-write-inventory anchor: MULTICC_AGENT_BIN || join(homedir(), '.multicc', 'bin', 'multicc-agent')"
         },
         {
           "file": "scripts/remote-screen-probe.js",
@@ -244,10 +216,6 @@
       "migrationStrategy": "Paths are mirrored byte-for-byte in native/addon/src/cdpd.rs and native/cdpd/src/paths.rs (tests/test-cdpd-gateway.js compares them). If the default moves, keep answering on the old socket for one release or have native/addon/src/cdpd.rs retire the old daemon via op:shutdown before starting the new one; nothing in the directory needs migrating (all of it is recreated on start).",
       "sources": [
         {
-          "file": "native/addon/src/cdpd.rs",
-          "anchor": "let dir = e.get(c\"MULTICC_CDP_DIR\")?;"
-        },
-        {
           "file": "native/cdpd/src/paths.rs",
           "anchor": ".join(\".multicc\")"
         }
@@ -263,10 +231,6 @@
         {
           "file": "native/gateway/src/app/host_power.rs",
           "anchor": "override_path(\"MULTICC_AGENT_DIR\", || self.home.join(\".multicc/agent\"))"
-        },
-        {
-          "file": "native/addon/src/host_power_services.rs",
-          "anchor": "pub fn host_power_preferences("
         }
       ]
     },
@@ -277,10 +241,6 @@
       "rationale": "Model weights are large shared assets selected by ASR_LOCAL_MODEL_DIR, not transactional MultiCC runtime state.",
       "migrationStrategy": "Keep the explicit ASR_LOCAL_MODEL_DIR override; document backup/download behavior and never copy hundreds of MB during normal startup.",
       "sources": [
-        {
-          "file": "native/addon/src/asr_local.rs",
-          "anchor": "c\"ASR_LOCAL_MODEL_DIR\""
-        },
         {
           "file": "scripts/setup-local-asr.sh",
           "anchor": "MODEL_DIR=\"${ASR_LOCAL_MODEL_DIR:-$HOME/.multicc/asr-models}\""
@@ -299,8 +259,8 @@
       "migrationStrategy": "Keep production assets below the dedicated voice runtime root, verify every downloaded artifact before activation, and reinstall from the pinned manifest instead of copying binaries when the layout changes.",
       "sources": [
         {
-          "file": "native/addon/src/app_paths.rs",
-          "anchor": "(\"voiceRuntimesDir\", &[\"runtimes\", \"voice\"])"
+          "file": "native/core/src/http_send.rs",
+          "anchor": "(\"aac\", \"audio/x-aac\"),"
         }
       ]
     },
@@ -312,8 +272,8 @@
       "migrationStrategy": "Keep the probe read-only; the path exists only so an frpc the user dropped there (or one an older MultiCC installed) is preferred over a stale PATH copy. Drop the historical-root probe once no supported install can carry a legacy binary.",
       "sources": [
         {
-          "file": "native/addon/src/tunnel/providers/cli.rs",
-          "anchor": "text(s, \".multicc\")?"
+          "file": "native/gateway/src/app/host_read.rs",
+          "anchor": "Sakurafrp,"
         }
       ]
     },
@@ -325,8 +285,8 @@
       "migrationStrategy": "Keep generated files non-overwriting and disposable; a user can remove the registered workspace without risking package source or credentials.",
       "sources": [
         {
-          "file": "native/addon/src/app_paths.rs",
-          "anchor": "(\"sampleWorkspacesDir\", &[\"samples\"])"
+          "file": "native/core/src/acp_session.rs",
+          "anchor": "let sample = flat"
         }
       ]
     },
@@ -338,8 +298,8 @@
       "migrationStrategy": "Preserve the existing workspace and registered path during upgrades; any relocation must copy user files and Git history without overwriting or deleting the original workspace.",
       "sources": [
         {
-          "file": "native/addon/src/app_paths.rs",
-          "anchor": "(\"defaultWorkspacePath\", &[\"workspaces\", \"default\"])"
+          "file": "native/core/src/agy_remote.rs",
+          "anchor": "pub const DEFAULT_REMOTE_WORKSPACE_BASE: &str = \".multicc-remote/workspaces\";"
         }
       ]
     },
@@ -350,10 +310,6 @@
       "rationale": "A machine-level tool install, not MultiCC data: the unpacked GitHub Desktop git plus a wrapper, shared by every MultiCC install on the account and by the user's own shell once added to PATH; the server only reads it to extend PATH.",
       "migrationStrategy": "Owned by install-git.sh: a newer pinned release replaces the directory through a staged rename, and deleting the directory only means the next install or the one-click fix downloads it again.",
       "sources": [
-        {
-          "file": "native/addon/src/portable_git.rs",
-          "anchor": "&[home, text(ports, \".multicc\")?, text(ports, \"git\")?]"
-        },
         {
           "file": "native/gateway/src/app/host_ops_routes/developer_tools.rs",
           "anchor": "let dir = std::env::var_os(\"MULTICC_PORTABLE_GIT_DIR\")"
@@ -368,8 +324,8 @@
       "migrationStrategy": "Recreate disposable login working directories beneath the configured data root when the layout changes; retain account credentials in the native CLI's own credential store.",
       "sources": [
         {
-          "file": "native/addon/src/app_paths.rs",
-          "anchor": "user_base(ports, root)?, &[\"login-workspaces\"]"
+          "file": "native/gateway/src/agy_remote_bridge.rs",
+          "anchor": "ACCT_HOME=\"$ORIG_HOME/.multicc/official-accounts/agy/\"{host_id_q}\".home\""
         }
       ]
     },
@@ -381,8 +337,8 @@
       "migrationStrategy": "Keep the root disposable and permission-restricted and enforce the 7-day per-file sweep (empty session directories dropped, symlinks left untouched) instead of copying anything forward; when the data root becomes mandatory, drop the historical-root branch rather than migrating the contents.",
       "sources": [
         {
-          "file": "native/addon/src/app_paths.rs",
-          "anchor": "(\"assistDir\", &[\"assist\"])"
+          "file": "native/core/src/assist_snapshots.rs",
+          "anchor": "\"[multicc/assist] cleaned up {count} expired assist screenshot(s)\""
         }
       ]
     },
@@ -394,8 +350,8 @@
       "migrationStrategy": "Keep the file user-owned and read-only from MultiCC; when the data root becomes mandatory, drop the historical-root branch and read only <dataRoot>/annotation-live.json.",
       "sources": [
         {
-          "file": "native/addon/src/signal_ports/annotation.rs",
-          "anchor": "text(p, \".multicc\")?,"
+          "file": "native/gateway/src/app/event_routes.rs",
+          "anchor": "annotation_get_body, annotation_payload, annotation_relay_body, carry_stamps, catalog_body,"
         }
       ]
     },
@@ -420,14 +376,6 @@
       "migrationStrategy": "Continue treating provider skill roots as explicit external ports; cache-only state may move separately after installed-copy compatibility is tested.",
       "sources": [
         {
-          "file": "native/addon/src/skill_converter/mod.rs",
-          "anchor": "let agents = as_path(ports, &home.join(\".agents/skills\"))?;"
-        },
-        {
-          "file": "native/addon/src/skill_converter/storage.rs",
-          "anchor": "io(fs::write(cache.join(\".converter-version\"), \"1\"))?;"
-        },
-        {
           "file": "native/core/src/skill_converter/files.rs",
           "anchor": "fs::write(dest.join(\"SKILL.md\"), text)"
         }
@@ -441,8 +389,8 @@
       "migrationStrategy": "Retain repository-local ownership; add retention and explicit user cleanup without moving backups into process-global state.",
       "sources": [
         {
-          "file": "native/addon/src/git_service/service_safety.rs",
-          "anchor": ".join(\"multicc-backups\")"
+          "file": "native/core/src/auto_provider_policy.rs",
+          "anchor": "pub fn failover_safety(input: &str) -> Result<String, String> {"
         }
       ]
     },
@@ -454,12 +402,8 @@
       "migrationStrategy": "Keep OS-temp ownership, enforce private modes and lifecycle cleanup, and never treat these paths as durable API fields.",
       "sources": [
         {
-          "file": "native/addon/src/session_bundle/restore.rs",
-          "anchor": "files::temp(p, \"multicc-import-\", receiving.get(c\"id\")?)?"
-        },
-        {
-          "file": "native/addon/src/ws_router/terminal.rs",
-          "anchor": "c\"writeFileSync\""
+          "file": "native/gateway/src/app/account_routes/cli_auth.rs",
+          "anchor": "let bundle = path"
         }
       ]
     },
@@ -484,8 +428,8 @@
       "migrationStrategy": "Remove the read fallback after the installed-skill compatibility window and documented expiry period.",
       "sources": [
         {
-          "file": "native/addon/src/artifact_cleanup.rs",
-          "anchor": "&[p.get(c\"home\")?, text(p, \".multicc\")?, text(p, \"artifacts\")?]"
+          "file": "native/core/src/agy_remote.rs",
+          "anchor": "Your workspace files in `{remote_root}` are live-synced with the user's real {local_os} machine at `{local_root}` (source files only; build artifacts/dependencies live on the user's machine).\\n\\"
         }
       ]
     },
@@ -497,12 +441,8 @@
       "migrationStrategy": "Make the configured MultiCC data root mandatory, add a read-only fallback for historical jobs, and remove writes to the legacy root after the detached-job retention window.",
       "sources": [
         {
-          "file": "native/addon/src/detached.rs",
-          "anchor": "fn write_meta<'a>(s: L<'a>, p: L<'a>, requested: L<'a>) -> Result<L<'a>> {"
-        },
-        {
-          "file": "native/addon/src/app_paths.rs",
-          "anchor": "(\"detachedDir\", &[\"detached\"])"
+          "file": "native/core/src/chat_runtime.rs",
+          "anchor": "Detached,"
         }
       ]
     },
@@ -514,8 +454,8 @@
       "migrationStrategy": "Remove the read fallback after one supported migration window; do not delete the legacy file automatically.",
       "sources": [
         {
-          "file": "native/addon/src/recurring/schedule.rs",
-          "anchor": "// legacy fallback: package-local scheduled_tasks.json"
+          "file": "native/core/src/cron_fanout.rs",
+          "anchor": "pub const MIGRATION_ID: &str = \"cron-fanout-cleanup\";"
         }
       ]
     },
@@ -527,8 +467,8 @@
       "migrationStrategy": "Resolve the browser-profile root through createPaths when the data root becomes mandatory; no copy-forward of profiles or cookies is needed.",
       "sources": [
         {
-          "file": "native/addon/src/quota_sources/managed.rs",
-          "anchor": "\"quota-browser-profile\""
+          "file": "native/gateway/src/agy_relay_client.rs",
+          "anchor": "pub enum RelayQuotaError {"
         }
       ]
     },
@@ -540,12 +480,8 @@
       "migrationStrategy": "Move the root behind a createPaths port and copy the whole account tree forward atomically (credentials are single-writer, so a directory-level move with a rollback marker suffices).",
       "sources": [
         {
-          "file": "native/addon/src/codex_homes/accounts.rs",
-          "anchor": "\"official-accounts\""
-        },
-        {
-          "file": "native/addon/src/refresh_health.rs",
-          "anchor": "refresh-health"
+          "file": "native/core/src/account_subscription.rs",
+          "anchor": "home.join(\".multicc\").join(\"official-accounts\")"
         }
       ]
     },
@@ -555,24 +491,8 @@
       "owner": "Rust task store",
       "sources": [
         {
-          "file": "native/addon/src/app_paths.rs",
-          "anchor": "(\"taskShellDbFile\", &[\"task-shells.sqlite\"])"
-        },
-        {
           "file": "native/core/src/task_store.rs",
           "anchor": "pub struct TaskStore {"
-        },
-        {
-          "file": "native/addon/src/task_shell_ports/store.rs",
-          "anchor": "c\"RustTaskStore\""
-        },
-        {
-          "file": "native/addon/src/task_shell_ports/roles.rs",
-          "anchor": "task-role:native-archive"
-        },
-        {
-          "file": "native/addon/src/workspace_registry.rs",
-          "anchor": "fn write<"
         }
       ],
       "rationale": "Canonical task-shell bindings, immutable context snapshots, indexed receipts and per-kind row cache are owned by the Rust task store.",
@@ -588,10 +508,6 @@
         {
           "file": "native/core/src/turn_hook/settings.rs",
           "anchor": "pub fn claude_settings("
-        },
-        {
-          "file": "native/addon/src/claude_settings_override.rs",
-          "anchor": "state_file::write_text_atomic("
         }
       ]
     },
@@ -603,8 +519,8 @@
       "migrationStrategy": "Each terminal launch installs the wrapper and a private file containing the native gateway path. The wrapper stays at its fixed path to preserve Codex hook trust. An existing scripted hook can serve older installations when the gateway is unavailable.",
       "sources": [
         {
-          "file": "native/addon/src/turn_hook_installer.rs",
-          "anchor": "fn default_bin(p: L<'_>) -> Result<L<'_>> {"
+          "file": "native/core/src/turn_hook/runtime.rs",
+          "anchor": "root.join(\"turn-hooks/sessions.json\")"
         }
       ]
     },
@@ -616,8 +532,8 @@
       "migrationStrategy": "Derived data: the cache can be regenerated by one refresh() instead of migrated, so a move is a copy-forward (atomic, ordinary permissions) with the historical ~/.multicc/pricing branch kept as a read-only source for one release. When the data root becomes mandatory, resolve the cache dir below MULTICC_DATA_DIR first, then drop the historical branch.",
       "sources": [
         {
-          "file": "native/addon/src/price_table.rs",
-          "anchor": ".get(c\"MULTICC_PRICING_CACHE_DIR\")?;"
+          "file": "native/gateway/src/app/quota_pricing.rs",
+          "anchor": "const SEED: &str = include_str!(\"../../../../src/pricing/seed-prices.json\");"
         }
       ]
     },
@@ -663,8 +579,8 @@
       "migrationStrategy": "Each plugin is a self-contained folder that is reinstalled from the catalog (sha256-verified asset) instead of being copied when the layout changes; plugin settings live in the plugin data directory and survive an uninstall.",
       "sources": [
         {
-          "file": "native/addon/src/app_paths.rs",
-          "anchor": "(\"userPluginsDir\", &[\"plugins\"])"
+          "file": "native/gateway/src/app/cron_list.rs",
+          "anchor": "let legacy = package.join(\"plugins/cron/scheduled_tasks.json\");"
         }
       ]
     },
@@ -676,8 +592,8 @@
       "migrationStrategy": "Disposable: deleting it only means the next refresh downloads the list again; never migrate its contents.",
       "sources": [
         {
-          "file": "native/addon/src/app_paths.rs",
-          "anchor": "(\"pluginCatalogDir\", &[\"plugins-catalog\"])"
+          "file": "native/gateway/src/app/cron_list.rs",
+          "anchor": "let legacy = package.join(\"plugins/cron/scheduled_tasks.json\");"
         }
       ]
     },
@@ -691,10 +607,6 @@
         {
           "file": "native/core/src/machines/store.rs",
           "anchor": "let path = root.join(\"machines.json\");"
-        },
-        {
-          "file": "native/addon/src/machine_host.rs",
-          "anchor": "(\"root\", d.get(c\"root\")?),"
         }
       ]
     },
@@ -719,8 +631,8 @@
       "migrationStrategy": "Disposable cache: deleting it only falls back to the bundled cli_efforts.json until the next background refresh; never migrate its contents.",
       "sources": [
         {
-          "file": "native/addon/src/app_paths.rs",
-          "anchor": "&[\"catalogs\", \"cli-efforts.json\"]"
+          "file": "native/core/src/acp_bridge.rs",
+          "anchor": "\"--effort\" => Some(\"effort\"),"
         }
       ]
     },
@@ -732,16 +644,8 @@
       "migrationStrategy": "Keep the current records persistence port and workspace permit; once that execution owner is fully native, remove the N-API port without changing the record schema.",
       "sources": [
         {
-          "file": "native/addon/src/task_shell_ports/roles.rs",
-          "anchor": "task-role.activate"
-        },
-        {
-          "file": "native/addon/src/task_shell_ports/workspace.rs",
-          "anchor": "task-shell.workspace-migration"
-        },
-        {
-          "file": "native/addon/src/task_shell_ports/transfer.rs",
-          "anchor": "workspace.separation-transfer"
+          "file": "native/gateway/src/agy_relay_client.rs",
+          "anchor": "let client_ws = root.join(\"client-workspace\");"
         }
       ]
     },
@@ -753,28 +657,8 @@
       "migrationStrategy": "Keep createPaths data-root ownership and atomic JSON writes. Corrupt device/channel stores stay fail-closed; chains never overwrite a failed rule load. Delivery success remains authoritative if a receipt write fails.",
       "sources": [
         {
-          "file": "native/addon/src/event_push_ports/engine_rules.rs",
-          "anchor": "c\"write\""
-        },
-        {
-          "file": "native/addon/src/event_push_ports/service.rs",
-          "anchor": "c\"pushSubscriptionsFile\""
-        },
-        {
-          "file": "native/addon/src/event_push_ports/business_receipts.rs",
-          "anchor": "c\"receiptsFile\""
-        },
-        {
-          "file": "native/addon/src/event_push_ports/fcm.rs",
-          "anchor": "c\"write\""
-        },
-        {
-          "file": "native/addon/src/event_push_ports/bark.rs",
-          "anchor": "c\"write\""
-        },
-        {
-          "file": "native/addon/src/event_push_ports/channels.rs",
-          "anchor": "c\"writeJson\""
+          "file": "native/gateway/src/app/host_read.rs",
+          "anchor": "\"bark\": channel_health_dto("
         }
       ]
     },
@@ -786,16 +670,8 @@
       "migrationStrategy": "Preserve HOME then USERPROFILE cwd and the existing account identity. Node only holds child streams and process-group cancellation until Rust supervision owns those handles; package managers and Git retain ownership of their files.",
       "sources": [
         {
-          "file": "native/addon/src/runtime_bridge_ports/ops.rs",
-          "anchor": "fn home_dir("
-        },
-        {
-          "file": "native/addon/src/ops_terminal/probe.rs",
-          "anchor": "git config --global user.name"
-        },
-        {
-          "file": "native/addon/src/ops_terminal.rs",
-          "anchor": "get(c\"start\")?"
+          "file": "native/gateway/src/app/directory_readiness.rs",
+          "anchor": "(\"无法将目录初始化为 git 仓库:\", \"open-ops-terminal\")"
         }
       ]
     },
@@ -809,10 +685,6 @@
         {
           "file": "native/core/src/native_session_guard.rs",
           "anchor": "fn move_tree("
-        },
-        {
-          "file": "native/addon/src/native_session_guard_host.rs",
-          "anchor": "fn enforce<"
         }
       ]
     },
@@ -823,14 +695,6 @@
       "rationale": "Unpin edits the configured envFile (default repository .env) through a sibling .tmp-PID file and atomic rename. CLI installation writes are owned by the upstream installer in the user environment.",
       "migrationStrategy": "Preserve the caller-selected path and first exact uncommented pin entry. Failed write/rename cleans the temporary file and retains live environment and caches. Move process/filesystem ports only after Node handle ownership is retired.",
       "sources": [
-        {
-          "file": "native/addon/src/runtime_bridge_ports/provider.rs",
-          "anchor": "c\"envFile\""
-        },
-        {
-          "file": "native/addon/src/cli_tools_host.rs",
-          "anchor": "fn unpin<"
-        },
         {
           "file": "native/core/src/cli_tools_runtime.rs",
           "anchor": "fn unpin_text("
@@ -845,20 +709,8 @@
       "migrationStrategy": "Keep existing session store paths and transaction rollback. Publish and clear reservations only after successful persistence; retire Node callback ports when the live session store and process owners move out of the isolate.",
       "sources": [
         {
-          "file": "native/addon/src/cli_switch_host.rs",
-          "anchor": "fn mutate<"
-        },
-        {
-          "file": "native/addon/src/cli_switch_host.rs",
-          "anchor": "\"runtime.apply-pending-configuration\""
-        },
-        {
-          "file": "native/addon/src/cli_switch_host.rs",
-          "anchor": "\"runtime.auto-provider-cli-switch\""
-        },
-        {
-          "file": "native/addon/src/cli_switch_host.rs",
-          "anchor": "\"http.switch-cli\""
+          "file": "native/gateway/src/app/air_routes/native.rs",
+          "anchor": "\"clis\":multicc_core::cli_switch::SUPPORTED_CHAT_CLIS,"
         }
       ]
     },
@@ -870,16 +722,8 @@
       "migrationStrategy": "Preserve main/worktree path guards, backup-before-write and audit-after-success ordering. Node filesystem SDK and process ports preserve error/descriptor semantics until the native IO and supervisor ABI can replace them.",
       "sources": [
         {
-          "file": "native/addon/src/doctor_tools.rs",
-          "anchor": "fn guard_write<"
-        },
-        {
-          "file": "native/addon/src/doctor_tools.rs",
-          "anchor": "fn edit<"
-        },
-        {
-          "file": "native/addon/src/doctor_tools.rs",
-          "anchor": "c\"unlinkSync\""
+          "file": "native/gateway/src/app/host_doctor.rs",
+          "anchor": "pub(crate) struct Doctors(Mutex<State>);"
         }
       ]
     }

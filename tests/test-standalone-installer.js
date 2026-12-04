@@ -20,7 +20,6 @@ const path = require('node:path');
 const test = require('node:test');
 
 const ROOT = path.join(__dirname, '..');
-const stageDesktopKernels = require('./helpers/stage-desktop-kernels');
 const INSTALLER = path.join(ROOT, 'install.sh');
 const WINDOWS_INSTALLER = path.join(ROOT, 'install.ps1');
 const FIXTURE_SERVER = path.join(ROOT, 'tests', 'fixtures', 'desktop-fixture-server.js');
