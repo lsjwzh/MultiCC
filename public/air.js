@@ -1234,7 +1234,7 @@
         notice(t('airQuickFirstMessageUnconfirmed', { msg: error.message }));
       } else {
         const full = error.code === 'task_shell_task_limit';
-        quickStatus(full ? t('airRetentionFull', { count: 1024, limit: 1024 }) : error.message, full);
+        quickStatus(full ? t('airRetentionFull', { count: error.count ?? 4096, limit: error.limit ?? 4096 }) : error.message, full);
       }
     } finally {
       $('quick-task-submit').disabled = false;

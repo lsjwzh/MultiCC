@@ -133,10 +133,20 @@ fn owner_from(t: &Value, link: &Value, records: &Value, task_first: bool) -> Val
 }
 impl TaskStore {
     pub(super) fn directory_task_count(&self, directory: &Value) -> Result<usize> {
+        self.directory_task_count_excluding(directory, &HashSet::new())
+    }
+
+    pub(super) fn directory_task_count_excluding(
+        &self,
+        directory: &Value,
+        excluded: &HashSet<&str>,
+    ) -> Result<usize> {
         Ok(self
             .rows("task", true)?
             .iter()
-            .filter(|(_, _, task)| &task["dirId"] == directory)
+            .filter(|(_, id, task)| {
+                &task["dirId"] == directory && !excluded.contains(id.as_str())
+            })
             .count())
     }
 
@@ -316,7 +326,13 @@ impl TaskStore {
             }),
             "assignEmployee" => self.atomic(|s| s.assign_employee(id, v)),
             "directoryCount" | "directoryCapacity" => {
-                let count = self.directory_task_count(&v["dirId"])?;
+                let excluded: HashSet<&str> = v["excludedTaskIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let count = self.directory_task_count_excluding(&v["dirId"], &excluded)?;
                 Ok(if action == "directoryCount" {
                     json!(count)
                 } else {

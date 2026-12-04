@@ -17,7 +17,7 @@ pub mod routing;
 pub mod view;
 pub mod worktree_paths;
 use serde_json::{json, Value};
-pub const MAX_TASKS_PER_DIRECTORY: usize = 1024;
+pub const MAX_TASKS_PER_DIRECTORY: usize = 4096;
 pub fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }

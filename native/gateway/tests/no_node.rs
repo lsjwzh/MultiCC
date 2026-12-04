@@ -472,7 +472,7 @@ fn the_compatibility_runtime_must_be_explicit() {
 }
 
 #[test]
-fn air_create_reclaims_deleted_ghosts_and_evicts_safe_completed_tasks_at_capacity() {
+fn air_create_excludes_historical_tasks_and_auto_archives_stale_active_at_capacity() {
     use multicc_core::{task_domain::MAX_TASKS_PER_DIRECTORY, task_store::TaskStore};
     use serde_json::{json, Map};
 
@@ -504,15 +504,20 @@ fn air_create_reclaims_deleted_ghosts_and_evicts_safe_completed_tasks_at_capacit
     )
     .unwrap();
 
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
     let mut board_tasks = Map::new();
     let mut store =
         TaskStore::open(dir.join("task-shells.sqlite").to_str().unwrap()).expect("open task store");
     let frame = store.run(r#"{"op":"begin"}"#).unwrap();
-    for i in 0..(MAX_TASKS_PER_DIRECTORY - 2) {
+    // Seed MAX_TASKS_PER_DIRECTORY active tasks: 4095 recent + 1 stale (>30d).
+    for i in 0..(MAX_TASKS_PER_DIRECTORY - 1) {
         let id = format!("t_act_{i}");
         board_tasks.insert(
             id.clone(),
-            json!({"id": id, "dirId": "d1", "title": id, "status": "active", "createdAt": 1000, "updatedAt": 1000, "revision": 1}),
+            json!({"id": id, "dirId": "d1", "title": id, "status": "active", "createdAt": now_ms, "updatedAt": now_ms, "revision": 1}),
         );
         store
             .run(
@@ -524,6 +529,21 @@ fn air_create_reclaims_deleted_ghosts_and_evicts_safe_completed_tasks_at_capacit
             )
             .unwrap();
     }
+    board_tasks.insert(
+        "t_stale_active".into(),
+        json!({"id": "t_stale_active", "dirId": "d1", "title": "Stale active task", "status": "active", "createdAt": 1000, "updatedAt": 1000, "revision": 1}),
+    );
+    store
+        .run(
+            &json!({
+                "op": "set", "kind": "task", "id": "t_stale_active",
+                "body": json!({"id": "t_stale_active", "dirId": "d1", "sessionId": "s_stale_gone", "ready": true}).to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+    // Plus 1 done task, 1 archived task, and 1 already-deleted ghost — none of
+    // these historical records may consume the 4096 active task limit.
     board_tasks.insert(
         "t_done".into(),
         json!({
@@ -544,6 +564,19 @@ fn air_create_reclaims_deleted_ghosts_and_evicts_safe_completed_tasks_at_capacit
             &json!({
                 "op": "set", "kind": "task", "id": "t_done",
                 "body": json!({"id": "t_done", "dirId": "d1", "sessionId": "s_done", "ready": true}).to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+    board_tasks.insert(
+        "t_archived".into(),
+        json!({"id": "t_archived", "dirId": "d1", "title": "Archived task", "status": "archived", "archivedFromStatus": "active", "createdAt": 1000, "updatedAt": 1000, "revision": 1}),
+    );
+    store
+        .run(
+            &json!({
+                "op": "set", "kind": "task", "id": "t_archived",
+                "body": json!({"id": "t_archived", "dirId": "d1", "sessionId": "s_arch_gone", "ready": true}).to_string(),
             })
             .to_string(),
         )
@@ -573,13 +606,14 @@ fn air_create_reclaims_deleted_ghosts_and_evicts_safe_completed_tasks_at_capacit
     )
     .unwrap();
 
-    let gateway = Gateway::spawn_in(dir, false);
+    let gateway = Gateway::spawn_in(dir.clone(), false);
 
-    // 1. Preview returns only the 1 safe completed task quickly (skipping 1,022 active tasks).
+    // 1. Preview reports active count = 4096 (excluding done/archived/ghost) and returns only t_done quickly.
     let started = Instant::now();
     let preview = gateway.get_auth("/api/task-board/directories/d1/retention", token);
     assert_eq!(preview.status, 200, "{}", preview.text());
     let body: serde_json::Value = serde_json::from_str(&preview.text()).unwrap();
+    assert_eq!(body["limit"], MAX_TASKS_PER_DIRECTORY);
     assert_eq!(body["count"], MAX_TASKS_PER_DIRECTORY);
     assert_eq!(body["tasks"].as_array().unwrap().len(), 1);
     assert_eq!(body["tasks"][0]["id"], "t_done");
@@ -589,44 +623,29 @@ fn air_create_reclaims_deleted_ghosts_and_evicts_safe_completed_tasks_at_capacit
         started.elapsed()
     );
 
-    // 2. First create reclaims the already-deleted ghost without deleting t_done.
+    // 2. First create at 4096 active tasks triggers non-destructive 30-day auto-archive
+    //    of t_stale_active (preserving it as archived) and succeeds.
     let first = gateway.post_json_auth(
         "/api/air/tasks",
         token,
         &json!({"dirId": "d1", "title": "New task 1", "clientMsgId": "msg-cap-1", "cli": "claude"}),
     );
     assert_eq!(first.status, 200, "{}", first.text());
-    let after_first: serde_json::Value = serde_json::from_str(
-        &gateway
-            .get_auth("/api/task-board/directories/d1/retention", token)
-            .text(),
-    )
-    .unwrap();
-    assert_eq!(after_first["tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(after_first["tasks"][0]["id"], "t_done");
+    let persisted: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("task_board.json")).unwrap()).unwrap();
+    assert_eq!(persisted["tasks"]["t_stale_active"]["status"], "archived");
+    assert_eq!(
+        persisted["tasks"]["t_stale_active"]["archivedFromStatus"],
+        "active"
+    );
 
-    // 3. Second create at 1024/1024 auto-evicts t_done and succeeds.
+    // 3. Second create at 4096 recent active tasks with zero safe candidates fails closed with 409.
     let second = gateway.post_json_auth(
         "/api/air/tasks",
         token,
         &json!({"dirId": "d1", "title": "New task 2", "clientMsgId": "msg-cap-2", "cli": "claude"}),
     );
-    assert_eq!(second.status, 200, "{}", second.text());
-    let after_second: serde_json::Value = serde_json::from_str(
-        &gateway
-            .get_auth("/api/task-board/directories/d1/retention", token)
-            .text(),
-    )
-    .unwrap();
-    assert_eq!(after_second["tasks"].as_array().unwrap().len(), 0);
-
-    // 4. Third create at 1024/1024 with zero safe candidates fails closed with 409.
-    let third = gateway.post_json_auth(
-        "/api/air/tasks",
-        token,
-        &json!({"dirId": "d1", "title": "New task 3", "clientMsgId": "msg-cap-3", "cli": "claude"}),
-    );
-    assert_eq!(third.status, 409, "{}", third.text());
-    let third_body: serde_json::Value = serde_json::from_str(&third.text()).unwrap();
-    assert_eq!(third_body["code"], "task_shell_task_limit");
+    assert_eq!(second.status, 409, "{}", second.text());
+    let second_body: serde_json::Value = serde_json::from_str(&second.text()).unwrap();
+    assert_eq!(second_body["code"], "task_shell_task_limit");
 }

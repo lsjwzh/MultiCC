@@ -343,10 +343,11 @@ pub(super) fn create(
             task["employeeRoleBinding"] = bundle["employeeRoleBinding"].clone();
         }
         receipt = json!({"taskId":id,"fingerprint":fingerprint});
+        let inactive = crate::app::task_routes::native::inactive_capacity_ids(&inputs.board);
         transaction(store, |store| {
             let cap = shared::store_call(
                 store,
-                json!({"op":"rule","action":"directoryCapacity","dirId":dir_id}),
+                json!({"op":"rule","action":"directoryCapacity","dirId":dir_id,"excludedTaskIds":inactive}),
             )?;
             if cap == true {
                 return Err(Failure::new(

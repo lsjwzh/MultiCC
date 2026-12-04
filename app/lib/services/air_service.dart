@@ -133,7 +133,7 @@ class AirTaskActionException implements Exception {
 class AirTaskCapacityException implements Exception {
   const AirTaskCapacityException();
   @override
-  String toString() => '此目录已达到 1024 个任务，且没有可自动淘汰的安全任务。请手动删除，或查看安全清理清单；草稿已保留。';
+  String toString() => '此目录已达到 4096 个活跃任务，且没有可自动淘汰的安全任务。请手动删除或归档旧任务，或查看安全清理清单；草稿已保留。';
 }
 
 /// 这行卡在哪：先说容量/租约这类会自己好转的原因，没有才说目录是计划态还是已经

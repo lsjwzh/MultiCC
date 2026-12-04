@@ -977,12 +977,33 @@ fn archive_inactive(
 ) -> Result<Value> {
     let mut busy_sessions = live.clone();
     let mut busy_tasks = Vec::new();
+    let mut protected_tasks = HashSet::new();
     let mut activity = Map::new();
+    let visible = air::visible(&inputs.board, &Value::Array(inputs.shell.clone()));
+    let known: HashSet<&str> = visible.iter().filter_map(|t| t["id"].as_str()).collect();
+    for id in read_ids(root, "air-pins", 100, &known)
+        .into_iter()
+        .chain(read_ids(root, "air-todos", 500, &known))
+    {
+        protected_tasks.insert(id);
+    }
     for (id, record) in &inputs.records {
         if record["kind"] != "chat" {
             continue;
         }
         activity.insert(id.clone(), record["lastWorkAt"].clone());
+        let workspace_live = matches!(
+            text(&record["workspaceState"]),
+            "awake" | "hibernating" | "thawing"
+        ) || (truth(&record["worktreePath"])
+            && Path::new(text(&record["worktreePath"])).exists());
+        if workspace_live {
+            for bound in [&record["taskBoundTaskId"], &record["taskState"]["taskId"]] {
+                if let Some(tid) = bound.as_str().filter(|tid| !tid.is_empty()) {
+                    protected_tasks.insert(tid.to_owned());
+                }
+            }
+        }
         if matches!(
             text(session_run_state(record)),
             "running" | "queued" | "waiting" | "background"
@@ -997,11 +1018,43 @@ fn archive_inactive(
             );
         }
     }
+    let mut retention_activity = Map::new();
+    if let Ok(rows) = shared::store_call(store, json!({"op":"list","kind":"retention-activity"})) {
+        if let Some(items) = rows.as_array() {
+            for item in items {
+                if let Some(tid) = item["taskId"].as_str().filter(|s| !s.is_empty()) {
+                    retention_activity.insert(tid.to_owned(), item.clone());
+                }
+            }
+        }
+    }
+    // `retention-activity` rows are keyed by task id and may not include a `taskId` field in body.
+    for task in &visible {
+        let tid = text(&task["id"]);
+        if !tid.is_empty() && !retention_activity.contains_key(tid) {
+            if let Ok(row) = shared::store_call(
+                store,
+                json!({"op":"get","kind":"retention-activity","id":tid}),
+            ) {
+                if row.is_object() {
+                    retention_activity.insert(tid.to_owned(), row);
+                }
+            }
+        }
+    }
+    let protected_list: Vec<String> = protected_tasks.into_iter().collect();
     let at = shared::now();
     let eligible = air::inactive_done(
         &inputs.board,
         &json!({
-            "shellTasks":inputs.shell,"busySessions":busy_sessions,"busyTasks":busy_tasks,"activity":activity,"now":at,
+            "shellTasks":inputs.shell,
+            "busySessions":busy_sessions,
+            "busyTasks":busy_tasks,
+            "protectedTasks":protected_list,
+            "retentionActivity":retention_activity,
+            "includeInactiveActive":true,
+            "activity":activity,
+            "now":at,
         }),
     );
     let mut archived = Vec::new();
@@ -1023,6 +1076,47 @@ fn archive_inactive(
         })?;
     }
     Ok(json!({"ok":true,"archived":archived}))
+}
+
+/// Run the 30-day inactive auto-archive pass safely in the background or when
+/// reclaiming capacity. Returns the number of newly archived tasks.
+pub(crate) async fn run_archive_inactive(app: &Arc<App>) -> std::result::Result<usize, String> {
+    let live = shared::busy_sessions(app).await?;
+    let state = app.clone();
+    let count = tokio::task::spawn_blocking(move || -> Result<usize> {
+        let mut store = shared::store(&state.data_root)?;
+        let mut inputs = Inputs::load(&state, &mut store)?;
+        let out = archive_inactive(&state.data_root, &mut store, &mut inputs, &live)?;
+        Ok(out["archived"].as_array().map_or(0, Vec::len))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| err.code)?;
+    if count > 0 {
+        let _ = refresh_after_write(app).await;
+    }
+    Ok(count)
+}
+
+/// Periodic background worker for `--no-node`: archives stale >30-day inactive
+/// tasks (preserving full history) shortly after startup and once per day.
+pub(crate) async fn run_archive_inactive_loop(app: Arc<App>) {
+    if std::env::var("MULTICC_DISABLE_AUTO_ARCHIVE").as_deref() == Ok("1") {
+        return;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    loop {
+        match run_archive_inactive(&app).await {
+            Ok(count) if count > 0 => {
+                eprintln!("[multicc/air] auto-archived {count} inactive tasks (>30d)");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("[multicc/air] auto-archive failed: {error}");
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
+    }
 }
 
 pub(super) fn supports(op: &str) -> bool {

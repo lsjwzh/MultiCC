@@ -574,11 +574,13 @@ pub(in crate::app::task_routes) fn preview(
     }
     let mut store = store(root)?;
     let shell = store_call(&mut store, json!({"op":"list","kind":"task"}))?;
+    let inactive_ids = inactive_capacity_ids(&state);
+    let inactive_set: HashSet<&str> = inactive_ids.iter().filter_map(Value::as_str).collect();
     let count = shell
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|s| s["dirId"] == dir)
+        .filter(|s| s["dirId"] == dir && !inactive_set.contains(text(&s["id"])))
         .count();
     let pins = crate::app::air_routes::native::pins(root, &state, &shell);
     let pins_set: HashSet<&str> = pins.iter().map(String::as_str).collect();
@@ -698,25 +700,52 @@ pub(in crate::app::task_routes) fn preview(
     ))
 }
 
+/// Tasks that are archived, done, or already deleted are historical records and
+/// do not consume the per-directory active task capacity limit.
+pub(crate) fn inactive_capacity_ids(board: &Value) -> Vec<Value> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(tasks) = board["tasks"].as_object() {
+        for (id, task) in tasks {
+            if matches!(text(&task["status"]), "archived" | "done") && seen.insert(id.as_str()) {
+                ids.push(json!(id));
+            }
+        }
+    }
+    if let Some(deleted) = board["deletedTaskIds"].as_array() {
+        for id in deleted {
+            if let Some(key) = id.as_str() {
+                if board["tasks"][key].is_null() && seen.insert(key) {
+                    ids.push(json!(key));
+                }
+            }
+        }
+    }
+    ids
+}
+
 fn at_capacity(root: &Path, dir: &str) -> Result<bool, String> {
+    let board = read_board(root)?;
+    let excluded = inactive_capacity_ids(&board);
     let mut db = store(root)?;
     Ok(store_call(
         &mut db,
-        json!({"op":"rule","action":"directoryCapacity","dirId":dir}),
+        json!({"op":"rule","action":"directoryCapacity","dirId":dir,"excludedTaskIds":excluded}),
     )? == true)
 }
 
 fn reclaim_deleted_ghosts(app: &App, dir: &str) -> Result<bool, String> {
     let root = &app.data_root;
+    let board = read_board(root)?;
+    let excluded = inactive_capacity_ids(&board);
     let mut db = store(root)?;
     if store_call(
         &mut db,
-        json!({"op":"rule","action":"directoryCapacity","dirId":dir}),
+        json!({"op":"rule","action":"directoryCapacity","dirId":dir,"excludedTaskIds":excluded}),
     )? != true
     {
         return Ok(true);
     }
-    let board = read_board(root)?;
     let (records, _) = records(app)?;
     let deleted: HashSet<&str> = board["deletedTaskIds"]
         .as_array()
@@ -754,14 +783,16 @@ fn reclaim_deleted_ghosts(app: &App, dir: &str) -> Result<bool, String> {
     }
     Ok(store_call(
         &mut db,
-        json!({"op":"rule","action":"directoryCapacity","dirId":dir}),
+        json!({"op":"rule","action":"directoryCapacity","dirId":dir,"excludedTaskIds":excluded}),
     )? != true)
 }
 
-/// Ensure the directory has at least one task slot available before admitting a
-/// new task: first reclaim already-deleted SQLite ghost rows that have no board
-/// card or live session, then safely auto-evict the oldest eligible completed
-/// task (`force: false`). Returns `Ok(true)` if a slot is now available.
+/// Ensure the directory has at least one active task slot available before
+/// admitting a new task: first reclaim already-deleted SQLite ghost rows, then
+/// run non-destructive 30-day inactive auto-archive (moving stale hibernated
+/// active tasks to `archived` so full history is preserved), and finally fall
+/// back to safe eviction of the oldest eligible completed task (`force: false`).
+/// Returns `Ok(true)` if a slot is now available.
 pub(crate) async fn ensure_task_slot(app: &Arc<App>, dir: &str) -> Result<bool, String> {
     static EVICT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     let _guard = EVICT_LOCK
@@ -775,6 +806,18 @@ pub(crate) async fn ensure_task_slot(app: &Arc<App>, dir: &str) -> Result<bool, 
         .map_err(|e| e.to_string())??
     {
         return Ok(true);
+    }
+    if let Ok(archived) = crate::app::air_routes::native::run_archive_inactive(app).await {
+        if archived > 0 {
+            let root = app.data_root.clone();
+            let dir_owned = dir.to_owned();
+            if !tokio::task::spawn_blocking(move || at_capacity(&root, &dir_owned))
+                .await
+                .map_err(|e| e.to_string())??
+            {
+                return Ok(true);
+            }
+        }
     }
     let live = super::busy_sessions(app).await?;
     let state = app.clone();

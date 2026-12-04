@@ -258,9 +258,13 @@ pub fn run(v: &Value) -> Value {
 
 /// Bulk archive uses the newest known activity. Old board files used both
 /// ts and timestamp for references; a missing date cannot prove inactivity.
+/// When `includeInactiveActive` is true, idle non-protected `active` tasks
+/// inactive for >30 days are archived alongside `done` tasks (non-destructive:
+/// history and restoreability are preserved).
 pub fn inactive_done(board: &Value, command: &Value) -> Value {
     const MONTH_MS: f64 = 30. * 24. * 60. * 60. * 1000.;
     let cutoff = num(&command["now"]) - MONTH_MS;
+    let include_active = command["includeInactiveActive"] == true;
     let busy_sessions: HashSet<_> = command["busySessions"]
         .as_array()
         .into_iter()
@@ -279,13 +283,29 @@ pub fn inactive_done(board: &Value, command: &Value) -> Value {
                 .to_owned()
         })
         .collect();
+    let protected_tasks: HashSet<_> = command["protectedTasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|id| {
+            board::resolve(board, id)["id"]
+                .as_str()
+                .unwrap_or(id)
+                .to_owned()
+        })
+        .collect();
     let ids: Vec<_> = visible_refs(board, &command["shellTasks"])
         .into_iter()
         .filter(|task| {
-            task["status"] == "done"
+            let status = text(&task["status"]);
+            let id = text(&task["id"]);
+            let status_ok = status == "done"
+                || (include_active && status == "active" && !protected_tasks.contains(id));
+            status_ok
                 && !truth(&task["deleting"])
                 && !truth(&task["mergedInto"])
-                && !busy_tasks.contains(text(&task["id"]))
+                && !busy_tasks.contains(id)
         })
         .filter(|task| {
             let date = |v: &Value| {
@@ -300,6 +320,10 @@ pub fn inactive_done(board: &Value, command: &Value) -> Value {
                 .map(|k| date(&task[k]))
                 .fold(0., f64::max);
             at = at.max(date(&task["attention"]["at"]));
+            let retention = &command["retentionActivity"][text(&task["id"])];
+            at = at
+                .max(date(&retention["visitedAt"]))
+                .max(date(&retention["referencedAt"]));
             let sessions = [
                 &task["sessionId"],
                 &task["chatSessionId"],
@@ -415,5 +439,33 @@ mod tests {
             inactive_done(&board, &json!({"now":2592000010i64})),
             json!(["a"])
         );
+    }
+
+    #[test]
+    fn inactive_active_tasks_archive_only_when_unprotected_and_unvisited() {
+        let now = 30i64 * 24 * 60 * 60 * 1000 + 100;
+        let board = json!({"tasks":{
+            "old_active":{"id":"old_active","status":"active","updatedAt":50},
+            "recent_active":{"id":"recent_active","status":"active","updatedAt":200},
+            "pinned_active":{"id":"pinned_active","status":"active","updatedAt":50},
+            "visited_active":{"id":"visited_active","status":"active","updatedAt":50},
+            "old_done":{"id":"old_done","status":"done","updatedAt":50}
+        }});
+        let mut out: Vec<String> = inactive_done(
+            &board,
+            &json!({
+                "now": now,
+                "includeInactiveActive": true,
+                "protectedTasks": ["pinned_active"],
+                "retentionActivity": {"visited_active": {"visitedAt": 200}},
+            }),
+        )
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+        out.sort();
+        assert_eq!(out, vec!["old_active", "old_done"]);
     }
 }

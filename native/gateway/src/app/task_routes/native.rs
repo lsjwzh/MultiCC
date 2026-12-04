@@ -1,7 +1,7 @@
 use super::super::App;
 
 pub(super) mod deletion;
-pub(crate) use deletion::ensure_task_slot;
+pub(crate) use deletion::{ensure_task_slot, inactive_capacity_ids};
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use multicc_core::{
     js::{self, string::js_trim},
