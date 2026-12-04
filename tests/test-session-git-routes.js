@@ -369,6 +369,45 @@ test('session-merge runs the merge flow and reports the result', async () => {
   assert.deepEqual(failed.body.result.reasons, ['active']);
 });
 
+test('session-merge returns before slow sibling auto-sync finishes and runs sibling sync in background', async () => {
+  let releaseSiblingSync;
+  const siblingGate = new Promise(resolve => { releaseSiblingSync = resolve; });
+  const records = new Map([
+    ['s1', { id: 's1', dirId: 'd1', branch: 'multicc/s1', worktreePath: '/repo/wt-s1' }],
+    ['s2', { id: 's2', dirId: 'd1', branch: 'multicc/s2', worktreePath: '/repo/wt-s2' }],
+  ]);
+  const fixture = createFixture({
+    records,
+    implementations: {
+      gitMergeBack: async (dir, session) => {
+        fixture.calls.merge.push([dir.id, session.id]);
+        return { ok: true, merged: true, commits: 1 };
+      },
+      gitWorktreeMergeState: async (dir, session) => {
+        fixture.calls.mergeState.push([dir.id, session.id]);
+        return { mergeReady: false, dirty: false, ahead: 0, behind: 1, id: session.id };
+      },
+      gitSyncFromBase: async (dir, session, options) => {
+        fixture.calls.sync.push({ dir: dir.id, session: session.id, options });
+        await siblingGate;
+        return { ok: true, merged: true, commits: 1, baseBranch: dir.baseBranch };
+      },
+    },
+  });
+
+  const response = await fixture.host({ op: 'session-merge', sessionId: 's1' });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.body.result, { ok: true, merged: true, commits: 1 });
+  assert.equal(fixture.calls.events.some(([, event, , id]) => event === 'synced' && id === 's2'), false);
+
+  releaseSiblingSync();
+  for (let i = 0; i < 10; i++) await tick();
+  assert.equal(fixture.calls.sync.length, 1);
+  assert.equal(fixture.calls.sync[0].session, 's2');
+  assert.equal(fixture.calls.events.some(([, event, , id]) => event === 'synced' && id === 's2'), true);
+  assert.equal(fixture.calls.logs.some(line => line.includes('auto-synced 1 sibling worktree(s)')), true);
+});
+
 test('session-sync broadcasts conflicts, maps success, and passes force through', async () => {
   const conflict = createFixture({
     implementations: {
@@ -440,6 +479,41 @@ test('task merge merges the task identity and reports a missing worktree', async
   assert.equal(fixture.calls.broadcasts.at(-1)[1].taskId, 't1');
 
   assert.deepEqual((await fixture.host({ op: 'task-merge', taskId: 'gone' })).body, { missing: true });
+});
+
+test('task merge returns without waiting for slow sibling auto-sync and logs background failures', async () => {
+  const info = { dir: { id: 'd1', path: '/repo', baseBranch: 'main' }, worktreePath: '/repo/wt-t1', branch: 'task/t1', token: 't1' };
+  let releaseSiblingSync;
+  const siblingGate = new Promise(resolve => { releaseSiblingSync = resolve; });
+  const records = new Map([
+    ['s1', { id: 's1', dirId: 'd1', branch: 'multicc/s1', worktreePath: '/repo/wt-s1' }],
+  ]);
+  const fixture = createFixture({
+    records,
+    resolveTaskWorktree: id => (id === 't1' ? info : null),
+    implementations: {
+      gitMergeBack: async (dir, identity) => {
+        fixture.calls.merge.push([dir.id, identity.id]);
+        return { ok: true, merged: true, commits: 1 };
+      },
+      gitWorktreeMergeState: async () => ({ mergeReady: false, dirty: false, ahead: 0, behind: 1 }),
+      gitSyncFromBase: async (dir, session) => {
+        fixture.calls.sync.push({ dir: dir.id, session: session.id });
+        await siblingGate;
+        throw new Error('sibling sync failed');
+      },
+    },
+  });
+
+  const response = await fixture.host({ op: 'task-merge', taskId: 't1' });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.body.result, { ok: true, merged: true, commits: 1 });
+  assert.equal(fixture.calls.warnings.length, 0);
+
+  releaseSiblingSync();
+  for (let i = 0; i < 10; i++) await tick();
+  assert.equal(fixture.calls.sync.length, 1);
+  assert.equal(fixture.calls.warnings.some(line => line.includes('sibling sync failed')), true);
 });
 
 test('task cleanup delegates to the board service and reports blocked/missing outcomes', async () => {

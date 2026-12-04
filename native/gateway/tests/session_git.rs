@@ -1559,3 +1559,32 @@ fn a_dead_host_answers_the_feature_unavailable_face() {
     assert_eq!(write.status, 503, "{}", write.body);
     assert_eq!(write.json()["code"], json!("rust_backend_unavailable"));
 }
+
+#[test]
+fn a_slow_host_answers_504_timeout_instead_of_unavailable() {
+    let gateway = Gateway::start_with_env(
+        "timeout",
+        json!({"sessionGit": {
+            "sessions": { "s1": session_facts() },
+            "mergeState": { "session:s1": { "mergeReady": true } },
+            "flows": { "session-merge:s1": { "result": { "ok": true, "merged": true, "commits": 1 } } },
+            "delays": {
+                "session-merge": 600,
+                "merge-state": 600,
+            },
+        }}),
+        &[("MULTICC_SESSION_GIT_HOST_TIMEOUT_MS", "150".to_string())],
+    );
+    let write = gateway.send("POST", "/api/sessions/s1/merge", &json!({}));
+    assert_eq!(write.status, 504, "{}", write.body);
+    assert_eq!(
+        write.json(),
+        json!({
+            "error": "会话 Git 操作超时，后台可能已完成或仍在处理，请刷新状态后确认",
+            "code": "session_git_timeout",
+        })
+    );
+    let read = gateway.get("/api/sessions/s1/merge-status");
+    assert_eq!(read.status, 504, "{}", read.body);
+    assert_eq!(read.json()["code"], json!("session_git_timeout"));
+}

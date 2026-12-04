@@ -1517,9 +1517,18 @@ const server = http.createServer((req, res) => {
       const sg = script.sessionGit || {};
       if (script.hostDown === true || sg.hostDown === true) { req.socket.destroy(); return; }
       const send = (status, value) => {
-        const text = JSON.stringify(value);
-        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) });
-        res.end(text);
+        const deliver = () => {
+          if (res.writableEnded || res.destroyed) return;
+          const text = JSON.stringify(value);
+          res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) });
+          res.end(text);
+        };
+        const delayMs = sg.delays && Number(sg.delays[input.op]);
+        if (Number.isFinite(delayMs) && delayMs > 0) {
+          setTimeout(deliver, delayMs).unref();
+          return;
+        }
+        deliver();
       };
       const own = (table, key) => Object.prototype.hasOwnProperty.call(table, key);
       switch (input.op) {

@@ -29,7 +29,7 @@ use crate::proxy_header::format_proxy_header;
 
 /// How long a host operation may take. Session patches stage configuration and
 /// broadcast frames, so this is deliberately generous.
-const TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// docs/gateway.md §8.1: with `--no-node` there is no child to ask. A port of
 /// 0 means exactly that, and the call must fail at once instead of entering the

@@ -306,27 +306,35 @@ pub(super) fn task_merge<'a>(host: L<'a>, body: L<'a>) -> Result<L<'a>> {
                 emit(p, "merged", note)?;
                 then(broadcast(p, true)?, p, |p, _| {
                     let result = p.get(c"result")?;
-                    if !result.get(c"merged")?.truthy()? {
-                        return output(p, result);
+                    if result.get(c"merged")?.truthy()? {
+                        let sync = async_result(p, || {
+                            call(
+                                d(p)?,
+                                c"autoSyncSiblingWorktrees",
+                                &[
+                                    p.get(c"info")?.get(c"dir")?,
+                                    p.get(c"identity")?.get(c"id")?,
+                                ],
+                            )
+                        })?;
+                        let _ = call(
+                            resolved(sync)?,
+                            c"catch",
+                            &[function(p, "", 1, 1, |p, a| {
+                                let host = p.get(c"host")?;
+                                let message = cat(
+                                    p,
+                                    &[
+                                        text(p, "[multicc] auto-sync sibling worktrees failed: ")?,
+                                        host.get(c"errorText")?.call_plain(&[a[0]])?,
+                                    ],
+                                )?;
+                                call(host.get(c"log")?, c"warn", &[message])?;
+                                undef(p)
+                            })?],
+                        )?;
                     }
-                    then(
-                        call(
-                            d(p)?,
-                            c"autoSyncSiblingWorktrees",
-                            &[
-                                p.get(c"info")?.get(c"dir")?,
-                                p.get(c"identity")?.get(c"id")?,
-                            ],
-                        )?,
-                        p,
-                        |p, a| {
-                            let result = p.get(c"result")?;
-                            if a[0].get(c"length")?.truthy()? {
-                                result.set(c"siblingsSynced", a[0])?;
-                            }
-                            output(p, result)
-                        },
-                    )
+                    output(p, result)
                 })
             })?,
             function(p, "", 1, 1, |p, a| {

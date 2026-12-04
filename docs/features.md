@@ -72,7 +72,7 @@ For Kimi Code, install the official CLI (`npm install -g @moonshot-ai/kimi-code`
 - **In-place cross-CLI handoff (chat sessions only).** A chat can switch among Claude, Codex, OpenCode, ZCode, Kimi Code, Qoder CN, WorkBuddy, and DSH without changing its logical session or worktree. Terminal sessions are fixed to the CLI they were created with. See [Multi-CLI switching](cli-switching.md). Each CLI keeps an independent native session and settings snapshot; a bounded checkpoint of visible conversation, task state, and Git state bridges the semantic context. Vendor JSONL files are never rewritten or shared.
 - **Passive inter-agent notes.** Sessions leave notes for siblings in the same directory; notes are prepended to the target agent's next chat turn.
 - **Syntax-gated merges.** Merge is rejected if a session's changes introduce JS syntax errors — broken code can't reach the base branch.
-- **Auto-commit + auto-sync.** Sessions auto-commit before merging; after a successful merge, sibling worktrees in the same directory are synced to the new base automatically (conflicting ones are skipped and reported as `siblingsSynced` on the merge response).
+- **Auto-commit + auto-sync.** Sessions auto-commit before merging; after a successful merge, sibling worktrees in the same directory are synced to the new base asynchronously in the background (conflicting ones are skipped and logged as workspace events, without blocking the merge HTTP response).
 
 ## Task board
 

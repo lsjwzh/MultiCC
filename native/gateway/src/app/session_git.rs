@@ -17,7 +17,9 @@
 // `native/cdpd` rather than boxing every refusal at every call site.
 #![allow(clippy::result_large_err)]
 
+use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Response};
@@ -205,6 +207,12 @@ fn bad_param(ctx: &RequestCtx) -> Response<Body> {
     express::error(ctx, 400, "Failed to decode param")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HostError {
+    Unavailable,
+    TimedOut,
+}
+
 fn unavailable(ctx: &RequestCtx) -> Response<Body> {
     express::json(
         ctx,
@@ -217,17 +225,53 @@ fn unavailable(ctx: &RequestCtx) -> Response<Body> {
     )
 }
 
+fn timed_out(ctx: &RequestCtx) -> Response<Body> {
+    express::json(
+        ctx,
+        504,
+        &json!({
+            "error": "会话 Git 操作超时，后台可能已完成或仍在处理，请刷新状态后确认",
+            "code": "session_git_timeout",
+        }),
+        &[],
+    )
+}
+
+fn host_failure(ctx: &RequestCtx, error: HostError) -> Response<Body> {
+    match error {
+        HostError::Unavailable => unavailable(ctx),
+        HostError::TimedOut => timed_out(ctx),
+    }
+}
+
+fn host_timeout() -> Duration {
+    std::env::var("MULTICC_SESSION_GIT_HOST_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|ms| *ms >= 50)
+        .map(Duration::from_millis)
+        .unwrap_or(host_port::TIMEOUT)
+}
+
 fn error_json(ctx: &RequestCtx, status: u16, message: &str) -> Response<Body> {
     express::json(ctx, status, &json!({ "error": message }), &[])
 }
 
-async fn host(backend: GitBackend<'_>, payload: Value) -> Option<Value> {
+async fn host(backend: GitBackend<'_>, payload: Value) -> Result<Value, HostError> {
     if !backend.app.node_enabled {
-        return native::call(backend.app, payload).await;
+        return native::call(backend.app, payload)
+            .await
+            .ok_or(HostError::Unavailable);
     }
-    host_port::call(backend.port, HOST_PATH, &payload)
+    host_port::call_with(backend.port, HOST_PATH, &payload, host_timeout())
         .await
-        .ok()
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                HostError::TimedOut
+            } else {
+                HostError::Unavailable
+            }
+        })
 }
 
 /// `req.query[name]` as a string only when it is exactly one plain pair.
@@ -279,7 +323,7 @@ impl GitFailure {
 enum GitResult {
     Output(String),
     Failed(GitFailure),
-    Down,
+    Host(HostError),
 }
 
 /// `deps.gitRunQueued(repo, args, { maxBuffer, raw })`.
@@ -297,8 +341,9 @@ async fn run_git(
         "maxBuffer": max_buffer,
         "raw": raw,
     });
-    let Some(answer) = host(backend, payload).await else {
-        return GitResult::Down;
+    let answer = match host(backend, payload).await {
+        Ok(answer) => answer,
+        Err(error) => return GitResult::Host(error),
     };
     if answer.get("ok") == Some(&Value::Bool(true)) {
         return GitResult::Output(field(&answer, "stdout").unwrap_or("").to_string());
@@ -325,8 +370,9 @@ async fn find_session(
     ctx: &RequestCtx,
     id: &str,
 ) -> Result<Found, Response<Body>> {
-    let Some(answer) = host(backend, json!({ "op": "session", "sessionId": id })).await else {
-        return Err(unavailable(ctx));
+    let answer = match host(backend, json!({ "op": "session", "sessionId": id })).await {
+        Ok(answer) => answer,
+        Err(error) => return Err(host_failure(ctx, error)),
     };
     if let Some(error) = field(&answer, "error") {
         let status: u16 = match error {
@@ -376,8 +422,9 @@ async fn base_branch(
     let Some(path) = field(dir, "path") else {
         return Err(unavailable(ctx));
     };
-    let Some(answer) = host(backend, json!({ "op": "base-branch", "dirPath": path })).await else {
-        return Err(unavailable(ctx));
+    let answer = match host(backend, json!({ "op": "base-branch", "dirPath": path })).await {
+        Ok(answer) => answer,
+        Err(error) => return Err(host_failure(ctx, error)),
     };
     if answer.get("ok") == Some(&Value::Bool(true)) {
         return Ok(field(&answer, "baseBranch").unwrap_or("").to_string());
@@ -397,7 +444,7 @@ async fn merge_state(
     refresh: bool,
     priority: bool,
 ) -> Result<Value, Response<Body>> {
-    let Some(answer) = host(
+    let answer = match host(
         backend,
         json!({
             "op": "merge-state",
@@ -407,8 +454,9 @@ async fn merge_state(
         }),
     )
     .await
-    else {
-        return Err(unavailable(ctx));
+    {
+        Ok(answer) => answer,
+        Err(error) => return Err(host_failure(ctx, error)),
     };
     merge_state_answer(ctx, &answer)
 }
@@ -418,7 +466,7 @@ async fn merge_state_task(
     ctx: &RequestCtx,
     task_id: &str,
 ) -> Result<Value, Response<Body>> {
-    let Some(answer) = host(
+    let answer = match host(
         backend,
         json!({
             "op": "merge-state",
@@ -428,8 +476,9 @@ async fn merge_state_task(
         }),
     )
     .await
-    else {
-        return Err(unavailable(ctx));
+    {
+        Ok(answer) => answer,
+        Err(error) => return Err(host_failure(ctx, error)),
     };
     merge_state_answer(ctx, &answer)
 }
@@ -483,7 +532,7 @@ async fn read_facts(
     worktree: &str,
     paths: &[String],
 ) -> Vec<UntrackedFact> {
-    let Some(answer) = host(
+    let Ok(answer) = host(
         backend,
         json!({ "op": "read-facts", "worktree": worktree, "paths": paths }),
     )
@@ -518,7 +567,8 @@ async fn read_text(backend: GitBackend<'_>, worktree: &str, path: &str) -> Optio
         backend,
         json!({ "op": "read-text", "worktree": worktree, "path": path }),
     )
-    .await?;
+    .await
+    .ok()?;
     Some(TextFact {
         exists: bool_field(&answer, "exists"),
         binary: bool_field(&answer, "binary"),
@@ -619,7 +669,7 @@ async fn diff(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
             diff = session_git::DIFF_TOO_LARGE.to_string();
         }
         GitResult::Failed(failure) => error = Some(failure.text()),
-        GitResult::Down => return unavailable(ctx),
+        GitResult::Host(error) => return host_failure(ctx, error),
     }
     let mut stat = String::new();
     if let GitResult::Output(stdout) = run_git(
@@ -724,7 +774,7 @@ async fn file_list_body(
     {
         GitResult::Output(stdout) => numstat = stdout,
         GitResult::Failed(failure) => error = Some(failure.text()),
-        GitResult::Down => return Err(unavailable(ctx)),
+        GitResult::Host(error) => return Err(host_failure(ctx, error)),
     }
     match run_git(
         backend,
@@ -749,7 +799,7 @@ async fn file_list_body(
                 error = Some(failure.text());
             }
         }
-        GitResult::Down => return Err(unavailable(ctx)),
+        GitResult::Host(error) => return Err(host_failure(ctx, error)),
     }
     let tracked = if error.is_some() {
         Vec::new()
@@ -865,7 +915,7 @@ async fn single_patch(
             error = Some(failure.text());
             patch = String::new();
         }
-        GitResult::Down => return Err(unavailable(ctx)),
+        GitResult::Host(error) => return Err(host_failure(ctx, error)),
     }
     if patch.is_empty() && error.is_none() {
         let untracked_paths = list_untracked(backend, worktree).await;
@@ -912,7 +962,7 @@ async fn lookup(
     session_id: Option<&str>,
     dir_id: Option<&str>,
 ) -> Result<Lookup, Response<Body>> {
-    let Some(answer) = host(
+    let answer = match host(
         backend,
         json!({
             "op": "lookup",
@@ -921,8 +971,9 @@ async fn lookup(
         }),
     )
     .await
-    else {
-        return Err(unavailable(ctx));
+    {
+        Ok(answer) => answer,
+        Err(error) => return Err(host_failure(ctx, error)),
     };
     Ok(Lookup {
         session: answer.get("session").cloned().filter(Value::is_object),
@@ -987,7 +1038,7 @@ async fn git_log(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body> {
             express::json(ctx, 200, &Value::Object(out), &[])
         }
         GitResult::Failed(failure) => error_json(ctx, 500, &failure.text()),
-        GitResult::Down => unavailable(ctx),
+        GitResult::Host(error) => host_failure(ctx, error),
     }
 }
 
@@ -1045,7 +1096,7 @@ async fn commit_files(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Bod
             express::json(ctx, 200, &Value::Object(out), &[])
         }
         GitResult::Failed(failure) => error_json(ctx, 500, &failure.text()),
-        GitResult::Down => unavailable(ctx),
+        GitResult::Host(error) => host_failure(ctx, error),
     }
 }
 
@@ -1115,7 +1166,7 @@ async fn commit_diff(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body
             return commit_diff_truncated(ctx, &hash, &file)
         }
         GitResult::Failed(failure) => return error_json(ctx, 500, &failure.text()),
-        GitResult::Down => return unavailable(ctx),
+        GitResult::Host(error) => return host_failure(ctx, error),
     };
     let changed = match session_git::parse_commit_files(&raw) {
         Value::Array(files) => files
@@ -1157,7 +1208,7 @@ async fn commit_diff(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Body
             commit_diff_truncated(ctx, &hash, &file)
         }
         GitResult::Failed(failure) => error_json(ctx, 500, &failure.text()),
-        GitResult::Down => unavailable(ctx),
+        GitResult::Host(error) => host_failure(ctx, error),
     }
 }
 
@@ -1214,7 +1265,7 @@ async fn commit_diff_without_file(
             diff = session_git::DIFF_TOO_LARGE.to_string();
         }
         GitResult::Failed(failure) => error = Some(failure.text()),
-        GitResult::Down => return unavailable(ctx),
+        GitResult::Host(error) => return host_failure(ctx, error),
     }
     if diff.is_empty() {
         let has_parent = match run_git(
@@ -1228,7 +1279,7 @@ async fn commit_diff_without_file(
         {
             GitResult::Output(_) => true,
             GitResult::Failed(_) => false,
-            GitResult::Down => return unavailable(ctx),
+            GitResult::Host(error) => return host_failure(ctx, error),
         };
         if has_parent {
             match run_git(
@@ -1246,7 +1297,7 @@ async fn commit_diff_without_file(
                     diff = session_git::DIFF_TOO_LARGE.to_string();
                 }
                 GitResult::Failed(failure) => error = Some(failure.text()),
-                GitResult::Down => return unavailable(ctx),
+                GitResult::Host(error) => return host_failure(ctx, error),
             }
             if !diff.is_empty() {
                 error = None;
@@ -1324,10 +1375,10 @@ async fn directory_file_diff(ctx: &RequestCtx, backend: GitBackend<'_>) -> Respo
             {
                 GitResult::Output(stdout) => patch = stdout,
                 GitResult::Failed(_) => error = Some(failure.text()),
-                GitResult::Down => return unavailable(ctx),
+                GitResult::Host(error) => return host_failure(ctx, error),
             }
         }
-        GitResult::Down => return unavailable(ctx),
+        GitResult::Host(error) => return host_failure(ctx, error),
     }
     directory_patch_body(ctx, backend, &repo, &file_path, patch, error).await
 }
@@ -1402,7 +1453,7 @@ async fn directory_status(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response
     {
         GitResult::Output(stdout) => js_trim(&stdout).to_string(),
         GitResult::Failed(failure) => return error_json(ctx, 500, &failure.text()),
-        GitResult::Down => return unavailable(ctx),
+        GitResult::Host(error) => return host_failure(ctx, error),
     };
     let upstream = match run_git(
         backend,
@@ -1510,9 +1561,9 @@ async fn task_info(
     ctx: &RequestCtx,
     task_id: &str,
 ) -> Result<TaskInfo, Response<Body>> {
-    let Some(answer) = host(backend, json!({ "op": "task-worktree", "taskId": task_id })).await
-    else {
-        return Err(unavailable(ctx));
+    let answer = match host(backend, json!({ "op": "task-worktree", "taskId": task_id })).await {
+        Ok(answer) => answer,
+        Err(error) => return Err(host_failure(ctx, error)),
     };
     let Some(info) = answer.get("info").filter(|value| value.is_object()) else {
         return Err(error_json(ctx, 404, "task_not_found"));
@@ -1604,8 +1655,9 @@ async fn task_merge(app: &Arc<App>, ctx: &RequestCtx, backend: GitBackend<'_>) -
         return error_json(ctx, 400, "任务 worktree 不存在");
     }
     let _serialized = app.session_git_write.lock().await;
-    let Some(answer) = host(backend, json!({ "op": "task-merge", "taskId": task_id })).await else {
-        return unavailable(ctx);
+    let answer = match host(backend, json!({ "op": "task-merge", "taskId": task_id })).await {
+        Ok(answer) => answer,
+        Err(error) => return host_failure(ctx, error),
     };
     if bool_field(&answer, "missing") {
         return error_json(ctx, 404, "task_not_found");
@@ -1644,13 +1696,14 @@ async fn task_cleanup(
     };
     let force = body.get("force") == Some(&Value::Bool(true));
     let _serialized = app.session_git_write.lock().await;
-    let Some(answer) = host(
+    let answer = match host(
         backend,
         json!({ "op": "task-cleanup", "taskId": task_id, "force": force }),
     )
     .await
-    else {
-        return unavailable(ctx);
+    {
+        Ok(answer) => answer,
+        Err(error) => return host_failure(ctx, error),
     };
     let result = answer.get("result").cloned().unwrap_or_else(|| {
         answer
@@ -1696,9 +1749,9 @@ async fn session_merge(
         return response;
     }
     let _serialized = app.session_git_write.lock().await;
-    let Some(answer) = host(backend, json!({ "op": "session-merge", "sessionId": id })).await
-    else {
-        return unavailable(ctx);
+    let answer = match host(backend, json!({ "op": "session-merge", "sessionId": id })).await {
+        Ok(answer) => answer,
+        Err(error) => return host_failure(ctx, error),
     };
     if let Some(error) = answer.get("error") {
         let dto = session_git::failed_git_result(error);
@@ -1745,13 +1798,14 @@ async fn session_sync(
         }
     }
     let _serialized = app.session_git_write.lock().await;
-    let Some(answer) = host(
+    let answer = match host(
         backend,
         json!({ "op": "session-sync", "sessionId": persisted_id, "force": force }),
     )
     .await
-    else {
-        return unavailable(ctx);
+    {
+        Ok(answer) => answer,
+        Err(error) => return host_failure(ctx, error),
     };
     if let Some(error) = answer.get("error") {
         let dto = session_git::blocked_git_result(error);
@@ -1772,13 +1826,14 @@ async fn sync_gate(
     backend: GitBackend<'_>,
     session_id: &str,
 ) -> Result<Option<Value>, Response<Body>> {
-    let Some(answer) = host(
+    let answer = match host(
         backend,
         json!({ "op": "sync-gate-facts", "sessionId": session_id }),
     )
     .await
-    else {
-        return Err(unavailable(ctx));
+    {
+        Ok(answer) => answer,
+        Err(error) => return Err(host_failure(ctx, error)),
     };
     let active = bool_field(&answer, "active");
     let classify_state = field(&answer, "classifyState");
@@ -1819,7 +1874,7 @@ async fn session_rebase(
     };
     let force = q_is_one(ctx, "force") || body.get("force") == Some(&Value::Bool(true));
     let _serialized = app.session_git_write.lock().await;
-    let Some(answer) = host(
+    let answer = match host(
         backend,
         json!({
             "op": "session-rebase",
@@ -1829,8 +1884,9 @@ async fn session_rebase(
         }),
     )
     .await
-    else {
-        return unavailable(ctx);
+    {
+        Ok(answer) => answer,
+        Err(error) => return host_failure(ctx, error),
     };
     if let Some(error) = answer.get("error") {
         let dto = session_git::blocked_git_result(error);

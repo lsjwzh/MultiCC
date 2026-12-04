@@ -290,19 +290,23 @@ pub(super) fn execute<'a>(state: L<'a>, a: &mut [L<'a>]) -> Result<L<'a>> {
             f.set(c"result", r)?;
             then(refresh(f)?, f, |f, _| {
                 let r = f.get(c"result")?;
-                if !r.get(c"merged")?.truthy()? {
-                    return Ok(r);
+                if r.get(c"merged")?.truthy()? {
+                    let sync = siblings(
+                        f.get(c"state")?,
+                        &mut [f.get(c"dir")?, f.get(c"session")?.get(c"id")?],
+                    )?;
+                    let _ = recover(sync, f, |f, a| {
+                        warn(
+                            f.get(c"deps")?,
+                            &format!(
+                                "[multicc] auto-sync sibling worktrees failed: {}",
+                                s(error_text(a[0])?)?
+                            ),
+                        )?;
+                        undef(f)
+                    })?;
                 }
-                let sync = siblings(
-                    f.get(c"state")?,
-                    &mut [f.get(c"dir")?, f.get(c"session")?.get(c"id")?],
-                )?;
-                then(sync, r, |r, a| {
-                    if length(a[0])? > 0 {
-                        r.set(c"siblingsSynced", a[0])?;
-                    }
-                    Ok(r)
-                })
+                Ok(r)
             })
         })
     })
