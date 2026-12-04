@@ -199,18 +199,7 @@ impl Launch {
         }
         let flag = if self.app_server { "--config" } else { "-c" };
         if let Some(proxy) = &self.proxy {
-            for setting in [
-                "model_provider=\"multicc_native\"".to_owned(),
-                "model_providers.multicc_native.name=\"MultiCC\"".to_owned(),
-                format!(
-                    "model_providers.multicc_native.base_url={}",
-                    json!(proxy.endpoint)
-                ),
-                "model_providers.multicc_native.wire_api=\"responses\"".to_owned(),
-                "model_providers.multicc_native.env_key=\"MULTICC_CODEX_ROUTE_KEY\"".to_owned(),
-                "model_providers.multicc_native.requires_openai_auth=false".to_owned(),
-                "cli_auth_credentials_store=\"file\"".to_owned(),
-            ] {
+            for setting in proxy_config_settings(&proxy.endpoint) {
                 command.arg(flag).arg(setting);
             }
             command
@@ -254,6 +243,34 @@ impl Launch {
             .kill_on_drop(true)
             .spawn()
     }
+}
+
+/// Bind `multicc_native` and legacy rollout provider IDs (`custom`,
+/// `multicc_official_relay`, `multicc_relay`, `multicc_sync`) to the same
+/// local provider proxy so existing Codex threads created before `--no-node`
+/// can resume without losing context.
+fn proxy_config_settings(endpoint: &str) -> Vec<String> {
+    const PROVIDERS: &[&str] = &[
+        "multicc_native",
+        "custom",
+        "multicc_official_relay",
+        "multicc_relay",
+        "multicc_sync",
+    ];
+    let mut settings = Vec::with_capacity(2 + PROVIDERS.len() * 5);
+    settings.push("model_provider=\"multicc_native\"".to_owned());
+    let base_url = json!(endpoint);
+    for id in PROVIDERS {
+        settings.push(format!("model_providers.{id}.name=\"MultiCC\""));
+        settings.push(format!("model_providers.{id}.base_url={base_url}"));
+        settings.push(format!("model_providers.{id}.wire_api=\"responses\""));
+        settings.push(format!(
+            "model_providers.{id}.env_key=\"MULTICC_CODEX_ROUTE_KEY\""
+        ));
+        settings.push(format!("model_providers.{id}.requires_openai_auth=false"));
+    }
+    settings.push("cli_auth_credentials_store=\"file\"".to_owned());
+    settings
 }
 
 async fn stderr_tail(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
@@ -1002,5 +1019,23 @@ mod tests {
                 { "title": "回归验证", "status": "pending" }
             ])
         );
+    }
+
+    #[test]
+    fn proxy_config_registers_native_and_legacy_rollout_providers() {
+        let settings = proxy_config_settings("http://127.0.0.1:43210");
+        assert!(settings.contains(&"model_provider=\"multicc_native\"".to_owned()));
+        for id in [
+            "multicc_native",
+            "custom",
+            "multicc_official_relay",
+            "multicc_relay",
+            "multicc_sync",
+        ] {
+            assert!(settings.contains(&format!(
+                "model_providers.{id}.base_url=\"http://127.0.0.1:43210\""
+            )));
+            assert!(settings.contains(&format!("model_providers.{id}.wire_api=\"responses\"")));
+        }
     }
 }
