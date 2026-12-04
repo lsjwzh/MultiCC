@@ -35,6 +35,150 @@ const DSH_PATCH: &str = "# multicc chat runner over dsh: disables the shipped on
 - id: headless-runner\n  disabled: true\n- id: headless-startup\n  disabled: true\n\
 - insert:\n    - id: multicc-runner\n      name: multicc-dsh-runner\n";
 
+const PI_ROUTER_EXTENSION: &str = r#"// Pi has no native MCP support. Expose MultiCC's stdio router (`multicc-gateway router-mcp`)
+// as native Pi extension tools; never touch ~/.pi/agent or write capability tokens to disk.
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+
+export function createRouterClient(command, script) {
+  let child = null;
+  let nextId = 1;
+  const pending = new Map();
+
+  function failAll(error) {
+    for (const entry of pending.values()) entry.reject(error);
+    pending.clear();
+  }
+
+  function ensureChild() {
+    if (child) return child;
+    child = spawn(command, [script], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      env: process.env,
+    });
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) return;
+      let msg;
+      try { msg = JSON.parse(trimmed); } catch { return; }
+      if (msg.id == null) return;
+      const entry = pending.get(String(msg.id));
+      if (!entry) return;
+      pending.delete(String(msg.id));
+      if (msg.error) {
+        entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      } else {
+        entry.resolve(msg.result ?? {});
+      }
+    });
+    child.on('error', (err) => { failAll(err); child = null; });
+    child.on('exit', (code, signal) => {
+      failAll(new Error(`MultiCC router exited (${code ?? signal ?? 'closed'})`));
+      child = null;
+    });
+    return child;
+  }
+
+  function write(payload) {
+    const proc = ensureChild();
+    proc.stdin.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  function request(method, params = {}, options = {}) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        if (!pending.has(String(id))) return;
+        pending.delete(String(id));
+        try { write({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id } }); } catch {}
+        reject(new Error('MultiCC router request aborted'));
+      };
+      if (options.signal?.aborted) {
+        reject(new Error('MultiCC router request aborted'));
+        return;
+      }
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+      pending.set(String(id), {
+        resolve: (value) => { options.signal?.removeEventListener('abort', onAbort); resolve(value); },
+        reject: (err) => { options.signal?.removeEventListener('abort', onAbort); reject(err); },
+      });
+      try {
+        write({ jsonrpc: '2.0', id, method, params });
+      } catch (err) {
+        pending.delete(String(id));
+        options.signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    });
+  }
+
+  return {
+    async initialize() {
+      await request('initialize', {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'multicc-pi-extension', version: '1.0.0' },
+      });
+      write({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
+      return request('tools/list', {});
+    },
+    request,
+    close() {
+      failAll(new Error('MultiCC router client closed'));
+      if (child) {
+        try { child.stdin.end(); } catch {}
+        try { child.kill(); } catch {}
+        child = null;
+      }
+    },
+  };
+}
+
+export default function multiccRouterExtension(pi) {
+  pi.registerFlag('multicc-router-node', { description: 'MultiCC router executable', type: 'string' });
+  pi.registerFlag('multicc-router-script', { description: 'MultiCC router subcommand', type: 'string' });
+  let client;
+  pi.on('session_start', async () => {
+    client?.close();
+    if (!process.env.MULTICC_BASE_URL || !process.env.MULTICC_ROUTER_CAPABILITY) return;
+    const command = pi.getFlag('multicc-router-node') || process.env.MULTICC_GATEWAY_BIN;
+    const script = pi.getFlag('multicc-router-script') || 'router-mcp';
+    if (!command) return;
+    client = createRouterClient(command, script);
+    try {
+      const listing = await client.initialize();
+      for (const tool of listing.tools || []) {
+        pi.registerTool({
+          name: `mcp__multicc_router__${tool.name}`,
+          label: tool.title || tool.name,
+          description: tool.description || tool.name,
+          parameters: tool.inputSchema || { type: 'object', properties: {} },
+          async execute(_toolCallId, args, signal) {
+            const result = await client.request('tools/call', { name: tool.name, arguments: args }, { signal });
+            const content = (result.content || []).map((item) => {
+              if (item.type === 'text' || item.type === 'image') return item;
+              return { type: 'text', text: item.resource?.text || item.uri || JSON.stringify(item) };
+            });
+            if (result.isError) {
+              throw new Error(content.filter((item) => item.type === 'text').map((item) => item.text).join('\n') || 'MultiCC tool failed');
+            }
+            return { content, details: result.structuredContent || {} };
+          },
+        });
+      }
+    } catch (error) {
+      client.close();
+      throw error;
+    }
+  });
+  pi.on('session_shutdown', () => {
+    client?.close();
+    client = undefined;
+  });
+}
+"#;
+
 #[derive(Clone, Debug)]
 pub(crate) struct VendorProviderPlan {
     pub id: String,
@@ -317,6 +461,15 @@ pub(super) fn claude_like_mcp_config() -> Option<String> {
     let mut servers = Map::new();
     servers.insert("multicc_router".into(), spec.stdio_config());
     Some(json!({"mcpServers": servers}).to_string())
+}
+
+pub(super) fn ensure_pi_router_extension(home: &Path) -> Result<PathBuf, String> {
+    let path = home
+        .join(".multicc")
+        .join("runtime")
+        .join("pi-router-extension.mjs");
+    write_if_changed(&path, PI_ROUTER_EXTENSION)?;
+    Ok(path)
 }
 
 pub(super) fn ensure_dsh_profile(home: &Path, data_root: &Path) -> Result<(), String> {

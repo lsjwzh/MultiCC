@@ -44,6 +44,7 @@ pub(super) struct Managed {
     pub home: PathBuf,
     pub endpoint: String,
     pub token: String,
+    pub subagent_model: Option<String>,
 }
 
 pub(super) enum Event {
@@ -199,7 +200,8 @@ impl Launch {
         }
         let flag = if self.app_server { "--config" } else { "-c" };
         if let Some(proxy) = &self.proxy {
-            for setting in proxy_config_settings(&proxy.endpoint) {
+            materialize_subagent_agents(&proxy.home, proxy.subagent_model.as_deref())?;
+            for setting in proxy_config_settings(&proxy.endpoint, proxy.subagent_model.is_some()) {
                 command.arg(flag).arg(setting);
             }
             command
@@ -249,7 +251,7 @@ impl Launch {
 /// `multicc_official_relay`, `multicc_relay`, `multicc_sync`) to the same
 /// local provider proxy so existing Codex threads created before `--no-node`
 /// can resume without losing context.
-fn proxy_config_settings(endpoint: &str) -> Vec<String> {
+fn proxy_config_settings(endpoint: &str, with_subagent: bool) -> Vec<String> {
     const PROVIDERS: &[&str] = &[
         "multicc_native",
         "custom",
@@ -257,7 +259,7 @@ fn proxy_config_settings(endpoint: &str) -> Vec<String> {
         "multicc_relay",
         "multicc_sync",
     ];
-    let mut settings = Vec::with_capacity(2 + PROVIDERS.len() * 5);
+    let mut settings = Vec::with_capacity(8 + PROVIDERS.len() * 5);
     settings.push("model_provider=\"multicc_native\"".to_owned());
     let base_url = json!(endpoint);
     for id in PROVIDERS {
@@ -269,8 +271,63 @@ fn proxy_config_settings(endpoint: &str) -> Vec<String> {
         ));
         settings.push(format!("model_providers.{id}.requires_openai_auth=false"));
     }
+    if with_subagent {
+        let sub_url = json!(format!("{}/sub", endpoint.trim_end_matches('/')));
+        settings.push("features.multi_agent=true".to_owned());
+        settings.push("model_providers.cpr_subagent.name=\"MultiCC Subagent\"".to_owned());
+        settings.push(format!("model_providers.cpr_subagent.base_url={sub_url}"));
+        settings.push("model_providers.cpr_subagent.wire_api=\"responses\"".to_owned());
+        settings.push(
+            "model_providers.cpr_subagent.env_key=\"MULTICC_CODEX_ROUTE_KEY\"".to_owned(),
+        );
+        settings.push("model_providers.cpr_subagent.requires_openai_auth=false".to_owned());
+    }
     settings.push("cli_auth_credentials_store=\"file\"".to_owned());
     settings
+}
+
+fn materialize_subagent_agents(home: &Path, subagent_model: Option<&str>) -> io::Result<()> {
+    const ROLES: &[(&str, &str, &str)] = &[
+        (
+            "default",
+            "General-purpose subagent routed by MultiCC.",
+            "Complete the delegated task and return a concise result to the parent agent.",
+        ),
+        (
+            "worker",
+            "Execution-focused subagent routed by MultiCC.",
+            "Implement or verify the delegated task within the scope assigned by the parent agent.",
+        ),
+        (
+            "explorer",
+            "Read-heavy codebase explorer routed by MultiCC.",
+            "Inspect only the requested scope and return concrete findings with file references.",
+        ),
+    ];
+    let agents_dir = home.join("agents");
+    let Some(model) = subagent_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        for (role, _, _) in ROLES {
+            let _ = fs::remove_file(agents_dir.join(format!("{role}.toml")));
+        }
+        return Ok(());
+    };
+    fs::create_dir_all(&agents_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700));
+    }
+    for (role, description, instructions) in ROLES {
+        let body = format!(
+            "name = {}\ndescription = {}\ndeveloper_instructions = {}\nmodel_provider = \"cpr_subagent\"\nmodel = {}\n",
+            json!(role),
+            json!(description),
+            json!(instructions),
+            json!(model),
+        );
+        fs::write(agents_dir.join(format!("{role}.toml")), body)?;
+    }
+    Ok(())
 }
 
 async fn stderr_tail(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
@@ -1023,7 +1080,7 @@ mod tests {
 
     #[test]
     fn proxy_config_registers_native_and_legacy_rollout_providers() {
-        let settings = proxy_config_settings("http://127.0.0.1:43210");
+        let settings = proxy_config_settings("http://127.0.0.1:43210", false);
         assert!(settings.contains(&"model_provider=\"multicc_native\"".to_owned()));
         for id in [
             "multicc_native",
@@ -1037,5 +1094,28 @@ mod tests {
             )));
             assert!(settings.contains(&format!("model_providers.{id}.wire_api=\"responses\"")));
         }
+        assert!(!settings.iter().any(|s| s.contains("cpr_subagent")));
+
+        let sub_settings = proxy_config_settings("http://127.0.0.1:43210", true);
+        assert!(sub_settings.contains(&"features.multi_agent=true".to_owned()));
+        assert!(sub_settings.contains(
+            &"model_providers.cpr_subagent.base_url=\"http://127.0.0.1:43210/sub\"".to_owned()
+        ));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "multicc-codex-subagent-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        materialize_subagent_agents(&tmp, Some("gpt-sub-mini")).unwrap();
+        for role in ["default", "worker", "explorer"] {
+            let content = std::fs::read_to_string(tmp.join("agents").join(format!("{role}.toml")))
+                .unwrap();
+            assert!(content.contains("model_provider = \"cpr_subagent\""));
+            assert!(content.contains("model = \"gpt-sub-mini\""));
+        }
+        materialize_subagent_agents(&tmp, None).unwrap();
+        assert!(!tmp.join("agents/default.toml").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

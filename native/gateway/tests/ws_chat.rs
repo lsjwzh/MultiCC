@@ -2442,6 +2442,7 @@ async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
         (
             "pi",
             "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > \"$HOME/pi-argv.log\"\n\
              printf '{\"type\":\"session\",\"id\":\"pi_sid_1\"}\\n'\n\
              printf '{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"hello from pi\"}}\\n'\n\
              printf '{\"type\":\"agent_end\",\"willRetry\":false,\"messages\":[{\"role\":\"assistant\",\"stopReason\":\"end_turn\",\"usage\":{\"input\":1,\"output\":2}}]}\\n'\n",
@@ -2511,4 +2512,44 @@ async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
             .unwrap();
         assert_eq!(bound["cliSessionId"], *expected_sid, "{cli} cliSessionId");
     }
+
+    // Verify `pi` received the materialized zero-dependency router extension and
+    // that the extension can initialize + list tools from `multicc-gateway router-mcp`.
+    let pi_argv = std::fs::read_to_string(gateway.state.join("pi-argv.log")).unwrap();
+    assert!(pi_argv.contains("--extension"), "pi argv missing --extension: {pi_argv}");
+    assert!(
+        pi_argv.contains("pi-router-extension.mjs"),
+        "pi argv missing extension path: {pi_argv}"
+    );
+    assert!(
+        pi_argv.contains("--multicc-router-script\nrouter-mcp"),
+        "pi argv missing router-mcp subcommand: {pi_argv}"
+    );
+    let ext_path = gateway
+        .state
+        .join(".multicc")
+        .join("runtime")
+        .join("pi-router-extension.mjs");
+    assert!(ext_path.is_file(), "pi-router-extension.mjs should be materialized");
+    let probe = std::process::Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            "const { createRouterClient } = await import(process.argv[1]);\
+             const c = createRouterClient(process.argv[2], 'router-mcp');\
+             const listing = await c.initialize();\
+             c.close();\
+             if (!Array.isArray(listing.tools) || listing.tools.length === 0) process.exit(2);\
+             console.log(listing.tools.map(t => t.name).join(','));",
+        ])
+        .arg(&ext_path)
+        .arg(GATEWAY_BIN)
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "pi-router-extension.mjs handshake with multicc-gateway router-mcp failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&probe.stdout),
+        String::from_utf8_lossy(&probe.stderr)
+    );
 }

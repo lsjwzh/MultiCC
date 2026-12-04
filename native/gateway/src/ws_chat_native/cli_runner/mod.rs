@@ -13,8 +13,8 @@ mod decode;
 use self::{
     decode::{Decoder, Protocol},
     env::{
-        claude_like_mcp_config, configure_agy_router_mcp, ensure_dsh_profile, prepare_cli_account,
-        PreparedAccount,
+        claude_like_mcp_config, configure_agy_router_mcp, ensure_dsh_profile,
+        ensure_pi_router_extension, prepare_cli_account, PreparedAccount,
     },
 };
 use super::codex::Event;
@@ -353,6 +353,19 @@ impl Launch {
                 }
                 if let Some(role) = self.role_prompt.as_deref().filter(|s| !s.is_empty()) {
                     cmd.args(["--append-system-prompt", role]);
+                }
+                if router.is_some() {
+                    if let (Ok(ext_path), Ok(gw)) = (
+                        ensure_pi_router_extension(&self.home),
+                        std::env::current_exe(),
+                    ) {
+                        cmd.arg("--extension")
+                            .arg(ext_path)
+                            .arg("--multicc-router-node")
+                            .arg(gw)
+                            .arg("--multicc-router-script")
+                            .arg(crate::router_mcp::COMMAND);
+                    }
                 }
                 let payload = if prompt.starts_with('-') || prompt.starts_with('@') {
                     format!("\n{prompt}")

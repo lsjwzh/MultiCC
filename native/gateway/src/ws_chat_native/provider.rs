@@ -32,6 +32,15 @@ const MODEL_KEYS: [&str; 5] = [
     "ANTHROPIC_DEFAULT_FABLE_MODEL",
 ];
 
+pub(super) struct SubagentTarget {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub provider: Value,
+    pub env: Value,
+    pub codex_credential: Option<Value>,
+}
+
 pub(super) struct Provider {
     pub id: String,
     pub name: String,
@@ -42,6 +51,7 @@ pub(super) struct Provider {
     provider: Value,
     env: Value,
     codex_credential: Option<Value>,
+    pub subagent: Option<Box<SubagentTarget>>,
     protocol: &'static str,
     data_root: std::path::PathBuf,
     pub vendor_env: Vec<(String, String)>,
@@ -127,7 +137,11 @@ impl Provider {
             None => None,
         };
         let Some(sel) = effective_selection else {
-            return Self::load_fixed(root, record).await;
+            let mut loaded = Self::load_fixed(root, record).await?;
+            if let Some(provider) = loaded.as_mut() {
+                provider.subagent = Self::load_claude_subagent(root, record).await;
+            }
+            return Ok(loaded);
         };
         let mut record_json = js::to_serde(record);
         let external_verdict = if let Some(prompt) = prompt {
@@ -137,11 +151,15 @@ impl Provider {
             None
         };
         let root_owned = root.to_owned();
-        tokio::task::spawn_blocking(move || {
+        let mut loaded = tokio::task::spawn_blocking(move || {
             choose(&root_owned, &record_json, &sel, external_verdict).map(Some)
         })
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())??;
+        if let Some(provider) = loaded.as_mut() {
+            provider.subagent = Self::load_claude_subagent(root, record).await;
+        }
+        Ok(loaded)
     }
 
     pub async fn load_vendor(root: &Path, home: &Path, record: &V) -> Result<Option<Self>, String> {
@@ -172,6 +190,7 @@ impl Provider {
             provider: Value::Null,
             env: Value::Null,
             codex_credential: None,
+            subagent: None,
             protocol: "vendor",
             data_root: root.to_path_buf(),
             vendor_env: plan.env,
@@ -285,6 +304,7 @@ impl Provider {
             provider,
             env,
             codex_credential: None,
+            subagent: None,
             protocol: "claude",
             data_root: data_root.to_path_buf(),
             vendor_env: Vec::new(),
@@ -321,10 +341,12 @@ impl Provider {
         if fixed_id.is_none() && auto_candidates.is_empty() {
             return Ok(None);
         }
+        let root_for_sub = root.to_owned();
+        let home_for_sub = home.to_owned();
         let root = root.to_owned();
         let home = home.to_owned();
         let model = super::optional_text(record, "model");
-        tokio::task::spawn_blocking(move || {
+        let mut loaded = tokio::task::spawn_blocking(move || {
             let list = match catalog(&root) {
                 Ok(list) => list,
                 Err(err)
@@ -377,7 +399,11 @@ impl Provider {
             Err("provider_not_found".into())
         })
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())??;
+        if let Some(provider) = loaded.as_mut() {
+            provider.subagent = Self::load_codex_subagent(&root_for_sub, &home_for_sub, record).await;
+        }
+        Ok(loaded)
     }
 
     fn configured_codex(
@@ -450,11 +476,65 @@ impl Provider {
             provider,
             env: Value::Null,
             codex_credential,
+            subagent: None,
             protocol: "codex",
             data_root: data_root.to_path_buf(),
             vendor_env: Vec::new(),
             vendor_redactions: Vec::new(),
         })
+    }
+
+    async fn load_claude_subagent(root: &Path, record: &V) -> Option<Box<SubagentTarget>> {
+        let (sub_id, sub_model) = subagent_spec(record)?;
+        let root = root.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let list = catalog(&root).ok()?;
+            let row = lookup(&list, &sub_id).ok()?.clone();
+            let configured = Self::configured(row, sub_id, Some(sub_model.clone()), &root).ok()?;
+            let resolved_model = resolve_claude_subagent_model(&configured.env, &sub_model);
+            Some(Box::new(SubagentTarget {
+                id: configured.id,
+                name: configured.name,
+                model: resolved_model,
+                provider: configured.provider,
+                env: configured.env,
+                codex_credential: None,
+            }))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn load_codex_subagent(
+        root: &Path,
+        home: &Path,
+        record: &V,
+    ) -> Option<Box<SubagentTarget>> {
+        let (sub_id, sub_model) = subagent_spec(record)?;
+        let root = root.to_owned();
+        let home = home.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let list = catalog(&root).ok()?;
+            let row = list
+                .iter()
+                .find(|provider| provider["id"] == sub_id && provider["appType"] == "codex")?
+                .clone();
+            let configured =
+                Self::configured_codex(row, sub_id, Some(sub_model.clone()), &home, &root).ok()?;
+            let resolved_model = configured.model.unwrap_or(sub_model);
+            Some(Box::new(SubagentTarget {
+                id: configured.id,
+                name: configured.name,
+                model: resolved_model,
+                provider: configured.provider,
+                env: Value::Null,
+                codex_credential: configured.codex_credential,
+            }))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub async fn open(self, launch: &mut LaunchInput, session: &str) -> io::Result<Proxy> {
@@ -465,6 +545,14 @@ impl Provider {
             if let Some(value) = self.env[key].as_str() {
                 launch.env.insert(key.into(), json!(value));
             }
+        }
+        if let Some(sub) = self.subagent.as_ref() {
+            launch.env.insert(
+                "CLAUDE_CODE_SUBAGENT_MODEL".into(),
+                json!(format!("cpr:{}:{}", sub.id, sub.model)),
+            );
+        } else {
+            launch.env.remove("CLAUDE_CODE_SUBAGENT_MODEL");
         }
         for key in [
             "CLAUDE_CODE_OAUTH_TOKEN",
@@ -530,23 +618,74 @@ impl Provider {
         Ok((Proxy { stop, server }, endpoint, token))
     }
 
-    fn secrets(&self) -> impl Iterator<Item = JsString> + '_ {
-        let config = &self.provider["settingsConfig"];
-        let credential = self.codex_credential.as_ref().unwrap_or(&Value::Null);
-        keys(&self.env).chain(
-            [
-                &config["proxyTarget"]["apiKey"],
-                &config["auth"]["OPENAI_API_KEY"],
-                &config["auth"]["tokens"]["access_token"],
-                &credential["accessToken"],
-                &credential["accountId"],
-            ]
-            .into_iter()
-            .filter_map(Value::as_str)
-            .filter(|secret| !secret.is_empty())
-            .map(JsString::from_rust_str),
-        )
+    fn secrets(&self) -> Vec<JsString> {
+        let mut out = Vec::new();
+        collect_provider_secrets(
+            &self.provider,
+            &self.env,
+            self.codex_credential.as_ref(),
+            &mut out,
+        );
+        if let Some(sub) = self.subagent.as_ref() {
+            collect_provider_secrets(
+                &sub.provider,
+                &sub.env,
+                sub.codex_credential.as_ref(),
+                &mut out,
+            );
+        }
+        out
     }
+}
+
+fn collect_provider_secrets(
+    provider: &Value,
+    env: &Value,
+    codex_credential: Option<&Value>,
+    out: &mut Vec<JsString>,
+) {
+    let config = &provider["settingsConfig"];
+    let credential = codex_credential.unwrap_or(&Value::Null);
+    out.extend(keys(env));
+    out.extend(
+        [
+            &config["proxyTarget"]["apiKey"],
+            &config["auth"]["OPENAI_API_KEY"],
+            &config["auth"]["tokens"]["access_token"],
+            &credential["accessToken"],
+            &credential["accountId"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .filter(|secret| !secret.is_empty())
+        .map(JsString::from_rust_str),
+    );
+}
+
+fn subagent_spec(record: &V) -> Option<(String, String)> {
+    let sub = record.get("subagent").filter(|v| js::truthy(v))?;
+    let obj = js::to_serde(sub);
+    let provider_id = obj["providerId"].as_str()?.trim();
+    let model = obj["model"].as_str()?.trim();
+    if provider_id.is_empty() || model.is_empty() {
+        return None;
+    }
+    Some((provider_id.to_owned(), model.to_owned()))
+}
+
+fn resolve_claude_subagent_model(env: &Value, model: &str) -> String {
+    let key = match model.trim().to_ascii_lowercase().as_str() {
+        "opus" => Some("ANTHROPIC_DEFAULT_OPUS_MODEL"),
+        "sonnet" => Some("ANTHROPIC_DEFAULT_SONNET_MODEL"),
+        "haiku" => Some("ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+        "fable" => Some("ANTHROPIC_DEFAULT_FABLE_MODEL"),
+        "default" => Some("ANTHROPIC_MODEL"),
+        _ => None,
+    };
+    key.and_then(|k| env[k].as_str().filter(|s| !s.trim().is_empty()))
+        .or_else(|| key.and_then(|_| env["ANTHROPIC_MODEL"].as_str().filter(|s| !s.trim().is_empty())))
+        .unwrap_or(model)
+        .to_owned()
 }
 
 pub(super) fn remembered_route(record: &V, route: &super::route::Route) -> Option<V> {
@@ -1258,7 +1397,7 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         (state.provider.protocol, head.method.as_str(), path),
         ("claude", "POST", "v1/messages" | "v1/messages/count_tokens")
             | ("claude", "GET", "v1/models")
-            | ("codex", "POST", "responses")
+            | ("codex", "POST", "responses" | "sub/responses")
     ) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -1266,7 +1405,7 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
     if *stopped.borrow() {
         return StatusCode::GONE.into_response();
     }
-    let raw = match tokio::select! {
+    let mut raw = match tokio::select! {
         _ = stopped.changed() => return StatusCode::GONE.into_response(),
         bytes = to_bytes(body, MAX_REQUEST) => bytes
     } {
@@ -1276,17 +1415,68 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         },
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
-    let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let mut body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let mut selected_provider = &state.provider.provider;
+    let mut selected_provider_id = state.provider.id.clone();
+    let mut selected_provider_name = state.provider.name.clone();
+    let mut selected_codex_credential = state.provider.codex_credential.as_ref();
+    let mut role = "main".to_owned();
+    let mut agent_role = String::new();
+    let mut route_name = "main".to_owned();
+    let mut api_path = format!("/{path}");
+    let mut model = body["model"].as_str().unwrap_or("").to_owned();
+
+    if state.provider.protocol == "claude" {
+        if let Some(encoded) = model
+            .strip_prefix("cpr:")
+            .or_else(|| model.strip_prefix("ccfw:"))
+        {
+            if let Some((sub_id, sub_model)) = encoded.split_once(':') {
+                let (sub_id, sub_model) = (sub_id.trim(), sub_model.trim());
+                if let Some(sub) = state
+                    .provider
+                    .subagent
+                    .as_deref()
+                    .filter(|sub| sub.id == sub_id && !sub_model.is_empty())
+                {
+                    let wire_model = resolve_claude_subagent_model(&sub.env, sub_model);
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.insert("model".into(), json!(wire_model));
+                        raw = body.to_string();
+                    }
+                    model = wire_model;
+                    selected_provider = &sub.provider;
+                    selected_provider_id = sub.id.clone();
+                    selected_provider_name = sub.name.clone();
+                    role = "sub".to_owned();
+                    agent_role = "default".to_owned();
+                    route_name = "default".to_owned();
+                }
+            }
+        }
+    } else if state.provider.protocol == "codex" && path == "sub/responses" {
+        api_path = "/responses".to_owned();
+        if let Some(sub) = state.provider.subagent.as_deref() {
+            selected_provider = &sub.provider;
+            selected_provider_id = sub.id.clone();
+            selected_provider_name = sub.name.clone();
+            selected_codex_credential = sub.codex_credential.as_ref();
+            role = "sub".to_owned();
+            agent_role = "default".to_owned();
+            route_name = "default".to_owned();
+        }
+    }
+
     let route = plan::Route {
         protocol: state.provider.protocol.into(),
-        provider_id: state.provider.id.clone(),
+        provider_id: selected_provider_id.clone(),
         main_provider_id: state.provider.id.clone(),
         session_id: state.session.clone(),
-        role: "main".into(),
-        agent_role: String::new(),
-        route_name: "main".into(),
-        model: body["model"].as_str().unwrap_or("").into(),
-        api_path: format!("/{path}"),
+        role,
+        agent_role,
+        route_name,
+        model: model.clone(),
+        api_path,
         query: head
             .uri
             .query()
@@ -1298,8 +1488,8 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         .iter()
         .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value)))
         .collect::<std::collections::BTreeMap<_, _>>();
-    let planned = match plan::prepare(json!({"route":route,"provider":state.provider.provider,
-        "body":raw,"headers":headers,"method":head.method.as_str(),"codexCredential":state.provider.codex_credential}))
+    let planned = match plan::prepare(json!({"route":route,"provider":selected_provider,
+        "body":raw,"headers":headers,"method":head.method.as_str(),"codexCredential":selected_codex_credential}))
     {
         Ok(plan) => plan,
         Err(error) => return upstream_error(error),
@@ -1318,9 +1508,9 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
                 Some(&state.provider.data_root),
                 &multicc_core::route_health::FaultReport {
                     cli: state.provider.protocol.to_string(),
-                    provider_id: state.provider.id.clone(),
-                    provider_name: Some(state.provider.name.clone()),
-                    model: state.provider.model.clone(),
+                    provider_id: selected_provider_id.clone(),
+                    provider_name: Some(selected_provider_name.clone()),
+                    model: (!model.is_empty()).then(|| model.clone()).or_else(|| state.provider.model.clone()),
                     message: Some(error.clone()),
                     ..Default::default()
                 },
@@ -1339,9 +1529,9 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
             Some(&state.provider.data_root),
             &multicc_core::route_health::FaultReport {
                 cli: state.provider.protocol.to_string(),
-                provider_id: state.provider.id.clone(),
-                provider_name: Some(state.provider.name.clone()),
-                model: state.provider.model.clone(),
+                provider_id: selected_provider_id.clone(),
+                provider_name: Some(selected_provider_name.clone()),
+                model: (!model.is_empty()).then(|| model.clone()).or_else(|| state.provider.model.clone()),
                 http_status: Some(status.as_u16()),
                 message: Some(format!("HTTP {}", status.as_u16())),
                 ..Default::default()
@@ -1352,8 +1542,8 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         multicc_core::route_health::record_success(
             Some(&state.provider.data_root),
             state.provider.protocol,
-            &state.provider.id,
-            state.provider.model.as_deref(),
+            &selected_provider_id,
+            (!model.is_empty()).then_some(model.as_str()).or(state.provider.model.as_deref()),
             auth_runtime::now_ms(),
         );
     }
@@ -1543,5 +1733,214 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["claude-a", "claude-b"]);
         assert_eq!(normalized["routing"]["provider"], "smart");
+    }
+
+    #[tokio::test]
+    async fn claude_and_codex_proxies_dispatch_subagent_requests_to_separate_provider() {
+        use axum::{extract::State as AxumState, http::HeaderMap, routing::post};
+        use std::sync::Mutex;
+
+        type Log = Arc<Mutex<Vec<(String, String, Value)>>>;
+
+        async fn record_handler(
+            AxumState((tag, log)): AxumState<(String, Log)>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response {
+            let auth = headers
+                .get("authorization")
+                .or_else(|| headers.get("x-api-key"))
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            log.lock().unwrap().push((tag.clone(), auth, parsed));
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                json!({"ok": true, "upstream": tag}).to_string(),
+            )
+                .into_response()
+        }
+
+        async fn spawn_mock(tag: &str, log: Log) -> (String, JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new()
+                .route("/v1/messages", post(record_handler))
+                .route("/responses", post(record_handler))
+                .with_state((tag.to_owned(), log));
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (addr, handle)
+        }
+
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let (main_claude_url, _h1) = spawn_mock("main-claude", log.clone()).await;
+        let (sub_claude_url, _h2) = spawn_mock("sub-claude", log.clone()).await;
+        let (main_codex_url, _h3) = spawn_mock("main-codex", log.clone()).await;
+        let (sub_codex_url, _h4) = spawn_mock("sub-codex", log.clone()).await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-subagent-proxy-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("providers.json"),
+            json!([
+                {
+                    "id": "claude-main",
+                    "appType": "claude",
+                    "apiFormat": "anthropic",
+                    "name": "Main Claude",
+                    "settingsConfig": {
+                        "env": {
+                            "ANTHROPIC_BASE_URL": main_claude_url,
+                            "ANTHROPIC_AUTH_TOKEN": "sk-main-claude",
+                            "ANTHROPIC_MODEL": "claude-main-model"
+                        }
+                    }
+                },
+                {
+                    "id": "claude-sub",
+                    "appType": "claude",
+                    "apiFormat": "anthropic",
+                    "name": "Sub Claude",
+                    "settingsConfig": {
+                        "env": {
+                            "ANTHROPIC_BASE_URL": sub_claude_url,
+                            "ANTHROPIC_AUTH_TOKEN": "sk-sub-claude",
+                            "ANTHROPIC_DEFAULT_OPUS_MODEL": "glm-sub-opus"
+                        }
+                    }
+                },
+                {
+                    "id": "codex-main",
+                    "appType": "codex",
+                    "apiFormat": "openai_responses",
+                    "name": "Main Codex",
+                    "settingsConfig": {
+                        "auth": { "OPENAI_API_KEY": "sk-main-codex" },
+                        "config": format!("model = \"gpt-main\"\nmodel_provider = \"custom\"\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"{main_codex_url}\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n")
+                    }
+                },
+                {
+                    "id": "codex-sub",
+                    "appType": "codex",
+                    "apiFormat": "openai_responses",
+                    "name": "Sub Codex",
+                    "settingsConfig": {
+                        "auth": { "OPENAI_API_KEY": "sk-sub-codex" },
+                        "config": format!("model = \"gpt-sub\"\nmodel_provider = \"custom\"\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"{sub_codex_url}\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n")
+                    }
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let client = reqwest::Client::new();
+
+        // 1) Claude main + separate subagent provider
+        let claude_record = js::from_serde(&json!({
+            "id": "sess-c",
+            "cli": "claude",
+            "provider": "claude-main",
+            "model": "claude-main-model",
+            "subagent": { "providerId": "claude-sub", "model": "opus" }
+        }));
+        let mut claude_provider = Provider::load_fixed(&dir, &claude_record)
+            .await
+            .unwrap()
+            .unwrap();
+        claude_provider.subagent = Provider::load_claude_subagent(&dir, &claude_record).await;
+        assert_eq!(
+            claude_provider.subagent.as_ref().map(|s| s.model.as_str()),
+            Some("glm-sub-opus")
+        );
+        let mut launch = LaunchInput::default();
+        let _claude_proxy = claude_provider.open(&mut launch, "sess-c").await.unwrap();
+        assert_eq!(
+            launch.env["CLAUDE_CODE_SUBAGENT_MODEL"],
+            json!("cpr:claude-sub:glm-sub-opus")
+        );
+        let base_url = launch.env["ANTHROPIC_BASE_URL"].as_str().unwrap().to_owned();
+        let token = launch.env["ANTHROPIC_AUTH_TOKEN"].as_str().unwrap().to_owned();
+
+        let r1 = client
+            .post(format!("{base_url}/v1/messages"))
+            .header("x-api-key", &token)
+            .json(&json!({"model": "claude-main-model", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), 200);
+        let r2 = client
+            .post(format!("{base_url}/v1/messages"))
+            .header("x-api-key", &token)
+            .json(&json!({"model": "cpr:claude-sub:glm-sub-opus", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), 200);
+
+        // 2) Codex main + separate subagent provider
+        let codex_record = js::from_serde(&json!({
+            "id": "sess-x",
+            "cli": "codex-exp",
+            "provider": "codex-main",
+            "model": "gpt-main",
+            "subagent": { "providerId": "codex-sub", "model": "gpt-sub" }
+        }));
+        let codex_provider = Provider::load_codex(&dir, &dir, &codex_record)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            codex_provider.subagent.as_ref().map(|s| s.id.as_str()),
+            Some("codex-sub")
+        );
+        let (_codex_proxy, endpoint, codex_token) =
+            codex_provider.start_proxy("sess-x").await.unwrap();
+
+        let r3 = client
+            .post(format!("{endpoint}/responses"))
+            .header("authorization", format!("Bearer {codex_token}"))
+            .json(&json!({"model": "gpt-main", "input": "hi"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), 200);
+        let r4 = client
+            .post(format!("{endpoint}/sub/responses"))
+            .header("authorization", format!("Bearer {codex_token}"))
+            .json(&json!({"model": "gpt-sub", "input": "explore"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), 200);
+
+        let calls = log.lock().unwrap().clone();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].0, "main-claude");
+        assert!(calls[0].1.contains("sk-main-claude"));
+        assert_eq!(calls[0].2["model"], "claude-main-model");
+
+        assert_eq!(calls[1].0, "sub-claude");
+        assert!(calls[1].1.contains("sk-sub-claude"));
+        assert_eq!(calls[1].2["model"], "glm-sub-opus");
+
+        assert_eq!(calls[2].0, "main-codex");
+        assert!(calls[2].1.contains("sk-main-codex"));
+        assert_eq!(calls[2].2["model"], "gpt-main");
+
+        assert_eq!(calls[3].0, "sub-codex");
+        assert!(calls[3].1.contains("sk-sub-codex"));
+        assert_eq!(calls[3].2["model"], "gpt-sub");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

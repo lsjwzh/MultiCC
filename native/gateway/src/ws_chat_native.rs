@@ -1512,6 +1512,7 @@ async fn prepare_turn(
                 .await
                 .map_err(|error| ("chat_provider_unavailable", error))?;
             options.model = provider.model.clone();
+            let subagent_model = provider.subagent.as_deref().map(|sub| sub.model.clone());
             let (proxy, endpoint, token) = provider
                 .start_proxy(id)
                 .await
@@ -1520,6 +1521,7 @@ async fn prepare_turn(
                 home,
                 endpoint,
                 token,
+                subagent_model,
             });
             Some(proxy)
         }
