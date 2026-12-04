@@ -1395,6 +1395,21 @@ fn text_fallback_category(message: &JsValue) -> &'static str {
     "unknown"
 }
 
+fn agy_unspecified_not_found(message: &JsValue) -> bool {
+    let text = string_or_empty(&Some(message.clone()))
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    text.lines().any(|line| {
+        let Some((_, suffix)) = line.split_once("not_found (code 404)") else {
+            return false;
+        };
+        matches!(
+            suffix.trim().trim_end_matches('.'),
+            "" | ": requested entity was not found"
+        )
+    })
+}
+
 fn model_entitlement_text(message: &JsValue) -> bool {
     let text = string_or_empty(&Some(message.clone())).to_lowercase();
     static COMPILED: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -1856,6 +1871,16 @@ pub fn normalize_outcome(
             category = fallback.to_string();
         }
     }
+    // The agy CLI can return a gRPC NOT_FOUND without identifying the resource.
+    // Resend and conversation recovery both need more than this status alone.
+    let agy_resource_not_found = provider == "agy"
+        && (source == "agy_event" || source == "process_stderr")
+        && !raw_category_allowed
+        && matches!(category.as_str(), "invalid_request_model" | "unknown")
+        && agy_unspecified_not_found(&source_message(raw));
+    if agy_resource_not_found {
+        category = "unknown".to_string();
+    }
 
     let structured_rejection = deps.rejection.clone();
     let http_status_is_429 =
@@ -1912,7 +1937,9 @@ pub fn normalize_outcome(
             }
         }
     }
-    let retryable = if !diagnosis.is_nullish() && strict_string(&diag_category, &category) {
+    let retryable = if agy_resource_not_found {
+        JsValue::Bool(false)
+    } else if !diagnosis.is_nullish() && strict_string(&diag_category, &category) {
         get(&diagnosis, "recovery")
             .and_then(|recovery| get(&recovery, "retrySameRequest"))
             .unwrap_or(JsValue::Undefined)
@@ -2011,6 +2038,9 @@ pub fn normalize_outcome(
     let user_action_value = presentation_field(&failure, "userAction")
         .filter(truthy_value)
         .unwrap_or_else(|| {
+            if agy_resource_not_found {
+                return text_value("Antigravity 未说明哪个资源不存在。请用当前账号和模型开启新会话验证，再根据结果检查原会话或模型可用性。");
+            }
             JsValue::String(JsString::from_rust_str(&user_action(
                 &category,
                 &code.to_string(),
@@ -2744,5 +2774,39 @@ mod tests {
             text_fallback_category(&js(r#"Antigravity 出错：conversation "[ID]" not found"#)),
             "adapter_configuration"
         );
+    }
+
+    #[test]
+    fn agy_unspecified_404_preserves_the_error_without_retrying() {
+        let context = js_object(vec![("phase", js("before_first_token"))]);
+        let mut deps = NormalizeDeps {
+            source: "agy_event".into(),
+            provider: "agy".into(),
+            upstream: JsValue::Null,
+            failure: JsValue::Null,
+            rejection: JsValue::Null,
+            now: 0.0,
+            known: false,
+        };
+        let message = "NOT_FOUND (code 404): Requested entity was not found.";
+        let raw = js_object(vec![("message", js(message))]);
+        let decision = decide(&raw, &context, &deps, &no_date, &mut || 0.0);
+        let error = get(&decision, "error").unwrap();
+        assert_eq!(get(&decision, "action"), Some(js("fail_fast")));
+        assert_eq!(get(&error, "category"), Some(js("unknown")));
+        assert_eq!(get(&error, "retryable"), Some(JsValue::Bool(false)));
+        assert_eq!(get(&error, "rootCause"), Some(js(message)));
+
+        let model_error = js_object(vec![(
+            "message",
+            js("NOT_FOUND (code 404): model not found"),
+        )]);
+        let error = normalize(&model_error, &context, &deps, &no_date);
+        assert_eq!(get(&error, "category"), Some(js("invalid_request_model")));
+
+        deps.provider = "codex".into();
+        deps.source = "codex_event".into();
+        let error = normalize(&raw, &context, &deps, &no_date);
+        assert_eq!(get(&error, "category"), Some(js("invalid_request_model")));
     }
 }
