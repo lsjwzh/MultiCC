@@ -264,7 +264,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         ))
     });
     let background_worker = if orchestration_worker.is_some() {
-        match crate::app::orchestration_routes::background_delivery::start(&app) {
+        match crate::app::orchestration_routes::background_delivery::start(&app).await {
             Ok(worker) => Some(worker),
             Err(error) => {
                 log(&format!("cannot start native background delivery: {error}"));

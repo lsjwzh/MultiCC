@@ -106,19 +106,29 @@ pub trait Owner: Send + Sync + 'static {
     fn call(&self, turn: Arc<Turn>, call: Call, progress: Progress) -> CallFuture<'_>;
 }
 
-struct AppOwner(Weak<App>);
+struct AppOwner {
+    app: Weak<App>,
+    callback_origin: String,
+}
 
 impl Owner for AppOwner {
     fn call(&self, turn: Arc<Turn>, call: Call, progress: Progress) -> CallFuture<'_> {
+        let callback_origin = self.callback_origin.clone();
         Box::pin(async move {
-            let app = self.0.upgrade().ok_or_else(|| {
+            let app = self.app.upgrade().ok_or_else(|| {
                 Error::new(StatusCode::CONFLICT, "gateway_stopping", "Gateway is stopping")
             })?;
             if matches!(&call, Call::ListSecrets) {
                 return list_secret_metadata(&app, &turn).await;
             }
             if orchestration_routes::background_delivery::handles_call(&call) {
-                return orchestration_routes::background_delivery::router(&app, &turn, call).await;
+                return orchestration_routes::background_delivery::router(
+                    &app,
+                    &turn,
+                    call,
+                    &callback_origin,
+                )
+                .await;
             }
             if let Some(result) =
                 crate::app::cross_machine_dispatch::router(&app, &turn, &call, &progress).await
@@ -175,7 +185,18 @@ pub(crate) fn install(app: &Arc<App>, bound: SocketAddr) -> Result<(), &'static 
         _ if loopback_endpoint(&format!("http://{bound}")) == Some(bound) => bound,
         _ => return Ok(()),
     };
-    let tools = RouterTools::new(endpoint, Arc::new(AppOwner(Arc::downgrade(app))))?;
+    let callback_origin = std::env::var("MULTICC_CALLBACK_ORIGIN")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_owned())
+        .filter(|value| value.starts_with("http://") || value.starts_with("https://"))
+        .unwrap_or_else(|| format!("http://{endpoint}"));
+    let tools = RouterTools::new(
+        endpoint,
+        Arc::new(AppOwner {
+            app: Arc::downgrade(app),
+            callback_origin,
+        }),
+    )?;
     app.router_tools
         .set(tools)
         .map_err(|_| "Router tools already installed")
