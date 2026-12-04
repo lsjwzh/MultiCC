@@ -451,6 +451,39 @@ pub(super) fn admit_receipt(
     Ok(admitted["notification"].clone())
 }
 
+/// pump 在几个闸门处本来就设计成静默退出（draining / lifecycle 占用 / 车道不受
+/// 支持 / claim 认为没活）。但如果退出时 FIFO 里还有 pending 行，队列就会停摆到
+/// 下一条用户消息或 gateway 重启为止（2026-12-05 实例：tsk_2e2f536f 的消息在
+/// settle 后没人认领、重启恢复又只认 claude 会话，卡了一个半小时无迹可查）。
+/// 退出前留一行 stderr，让「FIFO 不自动跟上」下次有迹可查。
+fn log_stalled_pump(app: &App, id: &str, reason: &str) {
+    let root = app.data_root.clone();
+    let session = id.to_owned();
+    let label = id.to_owned();
+    let why = reason.to_owned();
+    tokio::spawn(async move {
+        let pending = blocking(move || {
+            let frame = orchestration_store::chat_queue_snapshot(
+                &root.join("orchestration.sqlite"),
+                &session,
+            )
+            .map_err(|error| error.to_string())?;
+            let count = match frame.get("items") {
+                Some(V::Array(items)) => items.len(),
+                _ => 0,
+            };
+            Ok(count)
+        })
+        .await
+        .unwrap_or(0);
+        if pending > 0 {
+            eprintln!(
+                "[multicc-gateway] chat pump stopped with pending FIFO ({label}): {why}, {pending} queued; delivery waits for next message or restart"
+            );
+        }
+    });
+}
+
 pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>, task: String) {
     let _lifecycle = app.native_chat.lock_lifecycle(id).await;
     let mut state = session.lock().await;
@@ -490,6 +523,7 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                 || !lifecycle::available(&state)
             {
                 state.shell_worker = false;
+                log_stalled_pump(&app, &id, if app.native_chat.draining.load(std::sync::atomic::Ordering::Acquire) { "gateway draining" } else { "session lifecycle busy" });
                 return;
             }
             if let Err(error) = lifecycle::apply_pending(&app, &id, &mut state).await {
@@ -503,6 +537,7 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
             }
             if !supported(&state) {
                 state.shell_worker = false;
+                log_stalled_pump(&app, &id, "session not supported by native shell pump");
                 return;
             }
             if let Err(error) = super::turn_runtime::assert_idle(&app, &id, &state.stored.record).await {
@@ -515,6 +550,7 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                 Ok(Some(delivery)) => delivery,
                 Ok(None) => {
                     state.shell_worker = false;
+                    log_stalled_pump(&app, &id, "claim returned no entry");
                     return;
                 }
                 Err(error) => {

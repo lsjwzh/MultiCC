@@ -1073,7 +1073,11 @@ pub(crate) async fn recover_shell_queue(
         let tasks = shell::task_store(&root)?;
         let mut pending = Vec::new();
         for record in &all {
-            if !store::is_claude(record) || record.get("taskExecutionSlot") == Some(&V::Bool(true)) {
+            // 恢复候选按「pump 真跑得了」筛，而不是按 claude 筛：codex 会话的
+            // FIFO 同样归这条 shell worker 泵（supported_cli 两种车道都认）。
+            // 只认 claude 会让 codex 会话重启后排队中的消息永远没人来取
+            //（2026-12-05 实例：tsk_2e2f536f 的 continuation 卡了 1.5 小时）。
+            if !shell::supported_cli(record) || record.get("taskExecutionSlot") == Some(&V::Bool(true)) {
                 continue;
             }
             let id = store::text(record, "id");
