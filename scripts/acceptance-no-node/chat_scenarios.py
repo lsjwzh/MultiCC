@@ -24,10 +24,16 @@ def turn(ctx, connection, prompt, *, ident=None, expected=None, task_shell=False
     if task_shell:
         payload["taskShell"] = True
     connection.send(payload)
+    routed = connection.until("task_shell_routed") if task_shell else None
+    if routed is not None:
+        ctx.require(routed.get("ok") is True and routed.get("clientMsgId") == ident
+                    and bool(routed.get("receiptId")),
+                    f"task shell accepted the submitted prompt {ident}")
     meta = connection.until("chat_msg_meta")
     start = connection.until("stream_start")
     route = connection.until("provider_route_event")
-    ctx.require(meta["clientMsgId"] == ident and meta["message"]["content"] == prompt,
+    expected_client_id = routed["receiptId"] if routed is not None else ident
+    ctx.require(meta["clientMsgId"] == expected_client_id and meta["message"]["content"] == prompt,
                 f"acknowledged exactly the submitted prompt {ident}")
     ctx.require(start["turnId"] == meta["message"]["turnId"] == route["turnId"]
                 and route["routePhase"] == "selected" and bool(route["routeAttemptId"]),
@@ -43,11 +49,17 @@ def turn(ctx, connection, prompt, *, ident=None, expected=None, task_shell=False
     return start, route
 
 
-def finish_cancel(ctx, connection, marker, *, task_shell=False):
+def finish_cancel(ctx, connection, marker, *, task_shell=False, turn_id=None):
     payload = {"type": "cancel", "operationId": marker}
     if task_shell:
         payload["taskShell"] = True
+        payload["clientMsgId"] = marker
+        payload["turnId"] = turn_id
     connection.send(payload)
+    if task_shell:
+        routed = connection.until("task_shell_routed")
+        ctx.require(routed.get("decision") == "cancel" and routed.get("clientMsgId") == marker,
+                    "task shell accepted the cancellation")
     event = connection.until("provider_route_event")
     ctx.require(event["routePhase"] == "released", "cancel released the active attempt")
     connection.until("stream_end")

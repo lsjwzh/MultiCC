@@ -512,7 +512,10 @@ async fn evaluate(
         "maxDurationMinutes":state["maxDurationMinutes"],"history":state["history"],
         "lastOutput":last,"recent":recent,"pendingQuestion":question,"classifyState":category["classifyState"]
     });
-    let prompt = rules::build_verdict_prompt(&input.to_string())?;
+    let built = rule(rules::build_verdict_prompt, input)?;
+    let prompt = built["prompt"]
+        .as_str()
+        .ok_or("unattended verdict prompt missing")?;
     let aux = app.aux_jobs.get().ok_or("Aux queue unavailable")?;
     let job = json!({"id":work["id"],"type":"unattended_verdict","prompt":prompt,"meta":{
         "sessionName":id,"unattended":true,"turnId":work["turnId"],"taskId":work["taskId"],"anchorMessageId":work["anchorMessageId"]

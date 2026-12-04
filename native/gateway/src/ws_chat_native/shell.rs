@@ -132,12 +132,7 @@ pub(super) fn supported(state: &Session) -> bool {
     supported_cli(record)
         && store::text(record, "kind") == "chat"
         && !["gateway", "aux", "commander"].contains(&store::text(record, "type").as_str())
-        && ![
-            "subagent",
-            "experimentalMode",
-            "cliAccounts",
-            "unattended",
-        ]
+        && !["subagent", "experimentalMode", "cliAccounts"]
         .iter()
         .any(|field| js::truthy_opt(record.get(field)))
         && (!js::truthy_opt(record.get("pendingCliHandoff"))

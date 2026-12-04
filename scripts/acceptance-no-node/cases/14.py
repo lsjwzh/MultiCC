@@ -538,7 +538,7 @@ def check_busy_provider_delete(ctx, directory, origin):
     pending_path = f"{PROVIDERS}/claude/{pending}?force=1"
     with chat(ctx, sid) as peer:
         peer.until("session_queue")
-        turn(ctx, peer, "hold", ident="14-provider-hold", task_shell=True)
+        start, _ = turn(ctx, peer, "hold", ident="14-provider-hold", task_shell=True)
         peer.until("stream_event", predicate=lambda frame: "fixture holding" in json.dumps(frame))
         json_response(ctx, "DELETE", active_path, status=409)
         ctx.require(json_response(ctx, "GET", session_path).get("provider") == unquote(active),
@@ -550,7 +550,7 @@ def check_busy_provider_delete(ctx, directory, origin):
                     "通过真实会话 PATCH 建立等待下回合生效的目标线路引用")
         json_response(ctx, "DELETE", pending_path, status=409)
         assert_share_usable(ctx, pending, pending_share[1])
-        finish_cancel(ctx, peer, "14-provider-hold-release", task_shell=True)
+        finish_cancel(ctx, peer, "14-provider-hold-release", task_shell=True, turn_id=start["turnId"])
         turn(ctx, peer, "apply-pending-provider", ident="14-provider-next", task_shell=True)
         peer.until("assistant")
         peer.until("stream_end")

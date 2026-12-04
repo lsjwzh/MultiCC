@@ -43,7 +43,7 @@ pub(super) async fn handle(
     let force = query["force"] == "1" || body["force"] == true;
     let result = match route {
         Route::DirectorySessionCreatePost => create(app, id, body).await,
-        Route::SessionPatch => patch(app, id, body).await,
+        Route::SessionPatch => patch(app, id, body, false).await,
         Route::SessionDelete => delete(app, id, force, DeleteScope::Public).await,
         Route::RelocatePost if body["carry"] != true => relocate(app, id, body, force).await,
         Route::VendorLoginPost => vendor_terminal(app, id).await,
@@ -376,7 +376,7 @@ fn apply_preferences(home: &Path, record: &mut Value, body: &Value) -> Result<()
     Ok(())
 }
 
-async fn patch(app: &App, id: &str, body: &Value) -> Result<Value, String> {
+async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<Value, String> {
     if body.get("cli").is_some() {
         return Err(fail(
             400,
@@ -388,6 +388,9 @@ async fn patch(app: &App, id: &str, body: &Value) -> Result<Value, String> {
     let record = owner::change_record(app, id, move |record, busy| {
         if matches!(record["type"].as_str(), Some("aux" | "gateway")) {
             return Err(fail(400, "system session cannot be renamed"));
+        }
+        if require_idle && (busy || !record["pendingConfiguration"].is_null()) {
+            return Err(fail(409, "session configuration is active or pending"));
         }
         apply_preferences(&home, record, &request)?;
         if route_mutation {
@@ -453,9 +456,10 @@ pub(super) async fn patch_provider_session(
     row: &Value,
     body: &Value,
     dry_run: bool,
+    require_idle: bool,
 ) -> Result<Value, String> {
     if !dry_run {
-        return patch(app, id, body).await;
+        return patch(app, id, body, require_idle).await;
     }
     let mut draft = row.clone();
     let pending = &row["pendingConfiguration"];
