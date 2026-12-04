@@ -322,6 +322,10 @@ mod memory;
 pub(crate) mod notes;
 mod registry;
 
+pub(crate) fn load_docs_registry(root: &std::path::Path) -> Result<Vec<Value>, String> {
+    registry::load(root)
+}
+
 type Reply = Result<(u16, Value), ReplyError>;
 
 #[derive(Debug)]

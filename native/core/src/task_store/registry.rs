@@ -43,6 +43,16 @@ fn adopted_id(session: &str) -> String {
     format!("tsk_{}", &digest[..32])
 }
 
+fn trim_title(value: &Value) -> String {
+    let text = text(value).trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    crate::js::JsString::from_rust_str(text)
+        .truncate_units(120)
+        .to_string_lossy()
+}
+
 fn runtime(record: &Value) -> Value {
     let fields = [
         "cli",
@@ -182,6 +192,150 @@ impl TaskStore {
             shell["cursorReceiptId"] = Value::Null;
             store.put("shell", shell_id, &shell)?;
             Ok(json!({"ok":true,"taskId":id,"cursorVersion":version,"changed":true}))
+        })
+    }
+
+    pub fn resolve_chat_shell_task(&mut self, facts: &Value) -> Result<Value> {
+        self.atomic(|store| {
+            let shell_id = text(&facts["shellId"]);
+            let mut shell = store.shell_record(shell_id)?;
+            let task_id = text(&facts["taskId"]);
+            identifier(task_id, "taskId")?;
+            let indexed = &facts["indexed"];
+            if facts["deleted"] == true {
+                return Err(conflict("task_deleted"));
+            }
+            if truth(&indexed["deleting"]) {
+                return Err(conflict("task_deleting"));
+            }
+            if indexed["status"] == "archived" {
+                return Err(conflict("task_archived"));
+            }
+            if truth(&shell["standalone"])
+                && truth(&shell["currentTaskId"])
+                && shell["currentTaskId"] != task_id
+            {
+                return Err(conflict("standalone_task_identity_locked"));
+            }
+            let source = &facts["source"];
+            if source.is_null() {
+                return Err(conflict("source_session_missing"));
+            }
+            let indexed_session = &facts["indexedSession"];
+            if !indexed_session.is_null() && indexed_session.get("dirId") != shell.get("dirId") {
+                return Err(fail(
+                    "project_mismatch",
+                    "Tasks must belong to the same project",
+                    403,
+                ));
+            }
+            let mut task = store.get("task", task_id)?;
+            if !task.is_null() {
+                if task.get("dirId") != shell.get("dirId") {
+                    return Err(fail(
+                        "project_mismatch",
+                        "Tasks must belong to the same project",
+                        403,
+                    ));
+                }
+                let mut owner = task["ownerShellId"].clone();
+                if !truth(&owner) {
+                    owner = store.link_by_task(task_id)?["shellId"].clone();
+                }
+                if truth(&owner) && owner != shell_id {
+                    return Err(fail(
+                        "task_owner_mismatch",
+                        "Open the owning conversation or fork this task",
+                        409,
+                    ));
+                }
+                if truth(&indexed["title"]) && task["title"] != indexed["title"] {
+                    let next_title = trim_title(&indexed["title"]);
+                    if !next_title.is_empty() && task["title"] != next_title {
+                        task["title"] = json!(next_title);
+                        store.set("task", task_id, &task.to_string())?;
+                    }
+                }
+            } else {
+                if store.directory_task_count(&shell["dirId"])? >= super::MAX_TASKS_PER_DIRECTORY {
+                    return Err(fail(
+                        "task_shell_task_limit",
+                        &format!(
+                            "Task limit reached ({} tasks/project)",
+                            super::MAX_TASKS_PER_DIRECTORY
+                        ),
+                        429,
+                    ));
+                }
+                let sid = if indexed_session["kind"] == "chat" {
+                    text(&indexed_session["id"]).to_owned()
+                } else {
+                    format!("task-{}", task_id.strip_prefix("tsk_").unwrap_or(task_id))
+                };
+                let owned = store.chat_task_for_session(&sid)?;
+                if !owned.is_null() && owned["id"] != task_id {
+                    return Err(conflict("task_identity_mismatch"));
+                }
+                let title = [
+                    trim_title(&indexed["title"]),
+                    trim_title(&facts["taskText"]),
+                    trim_title(&facts["title"]),
+                    task_id.to_owned(),
+                ]
+                .into_iter()
+                .find(|v| !v.is_empty())
+                .unwrap_or_else(|| task_id.to_owned());
+                let ready = !indexed_session.is_null();
+                task = json!({
+                    "id": task_id,
+                    "dirId": shell["dirId"],
+                    "sessionId": sid,
+                    "title": title,
+                    "ownerShellId": shell_id,
+                    "taskFirst": facts["taskFirst"] == true,
+                    "parentTaskId": null,
+                    "snapshotIds": [],
+                    "ready": ready,
+                    "adopted": ready,
+                    "createdAt": now(),
+                    "runtime": runtime(source),
+                });
+                if shell.get("dirId").is_none() {
+                    task.as_object_mut().expect("task").shift_remove("dirId");
+                }
+                store.set("task", task_id, &task.to_string())?;
+            }
+            let link_id = format!("{shell_id}:{task_id}");
+            store.set(
+                "link",
+                &link_id,
+                &json!({"shellId": shell_id, "taskId": task_id}).to_string(),
+            )?;
+            let mut owner = task["ownerShellId"].clone();
+            if !truth(&owner) {
+                owner = store.link_by_task(task_id)?["shellId"].clone();
+            }
+            if owner != shell_id {
+                return Err(fail(
+                    "task_owner_mismatch",
+                    "Open the owning conversation or fork this task",
+                    409,
+                ));
+            }
+            let version = shell
+                .get("cursorVersion")
+                .filter(|value| truth(value))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .checked_add(1)
+                .filter(|n| *n <= 9_007_199_254_740_991)
+                .ok_or_else(|| conflict("invalid_shell_cursor"))?;
+            shell["cursorVersion"] = json!(version);
+            shell["cursorReceiptId"] = Value::Null;
+            shell["currentTaskId"] = json!(task_id);
+            shell["defaultTaskId"] = json!(task_id);
+            store.put("shell", shell_id, &shell)?;
+            Ok(task)
         })
     }
 
@@ -500,5 +654,140 @@ impl TaskStore {
         };
         shell["receipts"] = json!(projected_receipts);
         Ok(shell)
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    fn seed_shell(store: &mut TaskStore, shell_id: &str, session_id: &str, standalone: bool) {
+        store
+            .put(
+                "shell",
+                shell_id,
+                &json!({
+                    "id": shell_id,
+                    "sourceSessionId": session_id,
+                    "dirId": "dir-1",
+                    "standalone": standalone,
+                    "currentTaskId": null,
+                    "defaultTaskId": null,
+                    "cursorVersion": 3,
+                    "cursorReceiptId": "sr_old",
+                    "createdAt": 1000
+                }),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn resolve_existing_task_updates_shell_cursor_and_title() {
+        let mut store = TaskStore::open(":memory:").unwrap();
+        seed_shell(&mut store, "sh_1", "task-abc", true);
+        store
+            .put(
+                "task",
+                "tsk_abc",
+                &json!({
+                    "id": "tsk_abc",
+                    "dirId": "dir-1",
+                    "sessionId": "task-abc",
+                    "title": "Old Title",
+                    "ownerShellId": "sh_1",
+                    "taskFirst": true,
+                    "ready": true
+                }),
+            )
+            .unwrap();
+
+        let task = store
+            .resolve_chat_shell_task(&json!({
+                "shellId": "sh_1",
+                "taskId": "tsk_abc",
+                "taskFirst": true,
+                "source": {"id": "task-abc", "dirId": "dir-1", "kind": "chat", "cli": "codex-exp"},
+                "indexed": {"id": "tsk_abc", "title": "New Title"},
+                "indexedSession": null,
+                "deleted": false
+            }))
+            .unwrap();
+
+        assert_eq!(task["id"], "tsk_abc");
+        assert_eq!(task["sessionId"], "task-abc");
+        assert_eq!(task["title"], "New Title");
+
+        let shell = store.shell_record("sh_1").unwrap();
+        assert_eq!(shell["cursorVersion"], 4);
+        assert!(shell["cursorReceiptId"].is_null());
+        assert_eq!(shell["currentTaskId"], "tsk_abc");
+        assert_eq!(shell["defaultTaskId"], "tsk_abc");
+        assert!(!store.get("link", "sh_1:tsk_abc").unwrap().is_null());
+    }
+
+    #[test]
+    fn resolve_creates_missing_task_and_enforces_ownership_and_lifecycle_guards() {
+        let mut store = TaskStore::open(":memory:").unwrap();
+        seed_shell(&mut store, "sh_1", "sess-1", false);
+        seed_shell(&mut store, "sh_2", "sess-2", false);
+        let source = json!({"id": "sess-1", "dirId": "dir-1", "kind": "chat", "cli": "claude"});
+
+        let created = store
+            .resolve_chat_shell_task(&json!({
+                "shellId": "sh_1",
+                "taskId": "tsk_new1",
+                "taskText": "Run hourly sync",
+                "taskFirst": true,
+                "source": source,
+                "indexed": null,
+                "indexedSession": null,
+                "deleted": false
+            }))
+            .unwrap();
+        assert_eq!(created["sessionId"], "task-new1");
+        assert_eq!(created["title"], "Run hourly sync");
+        assert_eq!(created["ownerShellId"], "sh_1");
+        assert_eq!(created["ready"], false);
+
+        // Another shell cannot hijack ownership of an already-owned task
+        let err = store
+            .resolve_chat_shell_task(&json!({
+                "shellId": "sh_2",
+                "taskId": "tsk_new1",
+                "taskFirst": true,
+                "source": {"id": "sess-2", "dirId": "dir-1", "kind": "chat"},
+                "indexed": null,
+                "indexedSession": null,
+                "deleted": false
+            }))
+            .unwrap_err();
+        assert!(err.contains("task_owner_mismatch"), "unexpected err: {err}");
+
+        // Archived and deleted tasks are rejected
+        let archived = store
+            .resolve_chat_shell_task(&json!({
+                "shellId": "sh_1",
+                "taskId": "tsk_new1",
+                "taskFirst": true,
+                "source": source,
+                "indexed": {"status": "archived"},
+                "indexedSession": null,
+                "deleted": false
+            }))
+            .unwrap_err();
+        assert!(archived.contains("task_archived"));
+
+        let deleted = store
+            .resolve_chat_shell_task(&json!({
+                "shellId": "sh_1",
+                "taskId": "tsk_new1",
+                "taskFirst": true,
+                "source": source,
+                "indexed": null,
+                "indexedSession": null,
+                "deleted": true
+            }))
+            .unwrap_err();
+        assert!(deleted.contains("task_deleted"));
     }
 }

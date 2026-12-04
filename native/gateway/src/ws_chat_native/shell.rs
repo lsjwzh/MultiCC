@@ -92,6 +92,36 @@ pub(super) fn registry(
                 "indexed":board["tasks"][task],"deleted":board["deletedTaskIds"].as_array().is_some_and(|ids| ids.iter().any(|id| id == task))
             }))
         }
+        Some("tasks-resolve") => {
+            let board = multicc_core::task_domain::repository::read_board_snapshot(
+                &root.join("task_board.json"),
+            )?;
+            let shell = tasks.shell_record(shell_id)?;
+            let source = shell["sourceSessionId"]
+                .as_str()
+                .and_then(|id| store::lookup(&all, id))
+                .map_or(Value::Null, js::to_serde);
+            let task_id = request["taskId"].as_str().unwrap_or_default();
+            let indexed = board["tasks"].get(task_id).cloned().unwrap_or(Value::Null);
+            let indexed_session = indexed["chatSessionId"]
+                .as_str()
+                .and_then(|id| store::lookup(&all, id))
+                .map_or(Value::Null, js::to_serde);
+            let deleted = board["deletedTaskIds"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == task_id));
+            tasks.resolve_chat_shell_task(&json!({
+                "shellId": shell_id,
+                "taskId": request["taskId"],
+                "taskText": request["taskText"],
+                "title": request["title"],
+                "taskFirst": true,
+                "source": source,
+                "indexed": indexed,
+                "indexedSession": indexed_session,
+                "deleted": deleted,
+            }))
+        }
         Some("context") => tasks.shell_context_trace(&json!({
             "sessionId":request["sessionId"], "receiptId":request["traceId"], "includeMessages":request["includeMessages"]
         })),

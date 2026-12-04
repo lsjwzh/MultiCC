@@ -514,9 +514,10 @@ async fn call(
         let result = match payload["op"].as_str() {
             Some("shell-message" | "receipt-retry" | "task-message") =>
                 Some(crate::ws_chat_native::shell_delivery(backend.app, payload.clone()).await),
-            Some("open" | "view" | "context" | "select-target" | "links") =>
+            Some("open" | "view" | "context" | "select-target" | "links" | "tasks-resolve") =>
                 Some(crate::ws_chat_native::shell_registry(backend.app, payload.clone()).await),
             Some("chat" | "detail" | "shell-history" | "shell-artifacts-scope"
+                | "task-entry" | "artifacts"
                 | "relations-list" | "relations-create" | "relations-remove") =>
                 Some(crate::ws_chat_native::lifecycle::shell_read(backend.app, payload.clone()).await),
             _ => None,
