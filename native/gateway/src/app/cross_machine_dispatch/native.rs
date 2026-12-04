@@ -15,7 +15,7 @@ use crate::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const RECEIPT: &str = include_str!("../../../../addon/src/router_tool_runtime/receipt.txt");
+const RECEIPT: &str = include_str!("../../../../core/src/assets/receipt.txt");
 
 type Reply = (u16, Value);
 type Failure = (u16, &'static str, String);

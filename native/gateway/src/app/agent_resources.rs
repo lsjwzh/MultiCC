@@ -679,7 +679,7 @@ impl ResourcePaths {
             .unwrap_or_default();
         let commander: Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../addon/src/agent_resources/commander.json"
+            "/../core/src/assets/commander.json"
         )))
         .map_err(|error| error.to_string())?;
         for preset in presets {

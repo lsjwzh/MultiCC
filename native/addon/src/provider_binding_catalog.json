@@ -1,9 +1,0 @@
-{
-  "SUPPORTED_CLIS": [
-    "claude", "claude-exp", "codex", "codex-exp", "opencode", "zcode",
-    "qoder", "kimi", "codebuddy", "dsh", "gemini", "grok", "agy",
-    "commandcode", "pi"
-  ],
-  "ROLE_KINDS": ["main", "sub", "aux"],
-  "AGENT_ROLES": ["default", "worker", "explorer", "custom"]
-}

@@ -180,7 +180,7 @@ function build({ platform = process.platform, arch = process.arch,
   };
   const produced = [];
 
-  if (!distribution && !remoteOnly && !cdpdOnly && !gatewayOnly) {
+  if (!distribution && !remoteOnly && !cdpdOnly && !gatewayOnly && workspaceMembers(repo).includes('addon')) {
     cargo('multicc-addon');
     const library = platform === 'win32' ? 'multicc_addon.dll'
       : platform === 'darwin' ? 'libmulticc_addon.dylib' : 'libmulticc_addon.so';

@@ -123,7 +123,7 @@ impl Dispatch {
         match self.mode {
             DispatchMode::Async => {
                 if let Some(id) = operation_id {
-                    message.push_str(&include_str!("../../../addon/src/router_tool_runtime/receipt.txt")
+                    message.push_str(&include_str!("../../../core/src/assets/receipt.txt")
                         .trim_end_matches('\n').replace("{operationId}", id));
                 }
             }
