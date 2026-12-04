@@ -601,7 +601,7 @@ class Context:
                     if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                         found = candidate
                         if os.path.isdir(exec_path):
-                            self.base_env["GIT_EXEC_PATH"] = exec_path
+                            self.env["GIT_EXEC_PATH"] = exec_path
                         break
             if not found:
                 found = shutil.which(name, path="/usr/bin:/bin:/usr/sbin:/sbin")
