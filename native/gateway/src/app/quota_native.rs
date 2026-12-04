@@ -349,8 +349,11 @@ pub(super) async fn kimi(app: &Arc<App>, preferred: &str) -> Value {
             if targets.is_empty() {
                 return quota_routes::fixed("not_configured", "no kimi provider configured");
             }
-            let sites: Vec<_> = stream::iter(targets.iter())
-                .map(|target| adapters::kimi_site(&task, target))
+            let sites: Vec<_> = stream::iter(targets)
+                .map(|target| {
+                    let task = Arc::clone(&task);
+                    async move { adapters::kimi_site(&task, &target).await }
+                })
                 .buffered(8)
                 .collect()
                 .await;

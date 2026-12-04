@@ -245,6 +245,17 @@ pub(crate) async fn release_agy_account_references(app: &App, id: &str) -> Resul
     crate::ws_chat_native::lifecycle::release_agy_account_references(app, id).await
 }
 
+pub(crate) async fn patch_provider_session(
+    app: &App,
+    id: &str,
+    row: &Value,
+    body: &Value,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let _write = app.session_routes_write.lock().await;
+    native::patch_provider_session(app, id, row, body, dry_run).await
+}
+
 /// This cluster's own share of Express's automatic `OPTIONS` `Allow` for the
 /// front-door union (`super::OPTIONS_SOURCES`): `/api/sessions/:id` contributes
 /// `PATCH,DELETE`, the `import` literals `PATCH,POST,DELETE`, and so on.

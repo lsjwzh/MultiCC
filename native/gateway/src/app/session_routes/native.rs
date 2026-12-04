@@ -434,6 +434,39 @@ async fn patch(app: &App, id: &str, body: &Value) -> Result<Value, String> {
     Ok(result)
 }
 
+pub(super) async fn patch_provider_session(
+    app: &App,
+    id: &str,
+    row: &Value,
+    body: &Value,
+    dry_run: bool,
+) -> Result<Value, String> {
+    if !dry_run {
+        return patch(app, id, body).await;
+    }
+    let mut draft = row.clone();
+    let pending = &row["pendingConfiguration"];
+    if let Some(profile) = pending["profile"].as_object() {
+        if let Some(map) = draft.as_object_mut() {
+            map.extend(profile.clone());
+        }
+    }
+    let root = app.data_root.clone();
+    let request = body.clone();
+    let mut preview = tokio::task::spawn_blocking(move || {
+        apply_profile(&root, &mut draft, &request)?;
+        Ok::<Value, String>(draft)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let busy = owner::live(app, id).await["busy"] == true;
+    if busy || !pending.is_null() {
+        preview["deferred"] = json!(true);
+        preview["appliesOn"] = json!("next_turn");
+    }
+    Ok(preview)
+}
+
 async fn create(app: &App, dir_id: &str, body: &Value) -> Result<Value, String> {
     let cli = trimmed(body, "cli")?;
     let kind = trimmed(body, "kind")?;

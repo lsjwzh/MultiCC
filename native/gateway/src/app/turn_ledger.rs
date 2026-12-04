@@ -145,7 +145,7 @@ pub(crate) async fn native_ledger(app: &App, ctx: &RequestCtx) -> Response<Body>
     };
     let root = app.data_root.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let now = multicc_core::auth_runtime::now_ms().max(0) as u64;
+        let now = multicc_core::auth_runtime::now_ms().max(0.0) as u64;
         runtime::sweep(&root, now)?;
         runtime::view(&root, &session)
     })

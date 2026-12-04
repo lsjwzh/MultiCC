@@ -419,10 +419,6 @@ pub async fn handle(
         {
             return response;
         }
-        if let Some(response) = super::system::privacy(app, ctx, route, &request_body, local).await
-        {
-            return response;
-        }
     }
     let Some(op) = route.op() else {
         return express::error(ctx, 500, "native route has no host op");
