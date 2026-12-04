@@ -14,7 +14,7 @@ pub(crate) mod history;
 mod launch;
 #[path = "app/session_routes/native_state.rs"]
 pub(crate) mod lifecycle;
-mod provider;
+pub(crate) mod provider;
 mod question;
 pub(crate) mod question_delivery;
 mod route;

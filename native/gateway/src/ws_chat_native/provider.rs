@@ -85,6 +85,9 @@ impl Provider {
         record: &V,
         prompt: Option<&str>,
     ) -> Result<Option<Self>, String> {
+        if super::store::is_codex(record) {
+            return Self::load_codex(&app.data_root, &app.home_dir, record).await;
+        }
         let root = &app.data_root;
         let effective_selection = match selection(record)? {
             Some(sel) => Some(sel),
@@ -496,6 +499,58 @@ fn catalog(root: &Path) -> Result<Vec<Value>, String> {
         .or_else(|| value["providers"].as_array())
         .cloned()
         .ok_or_else(|| "PROVIDER_STORE_INVALID_SCHEMA".into())
+}
+
+struct ProviderNameCache {
+    path: std::path::PathBuf,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    names: std::sync::Arc<std::collections::HashMap<String, String>>,
+}
+
+pub(crate) fn provider_names(root: &Path) -> std::sync::Arc<std::collections::HashMap<String, String>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<ProviderNameCache>>> =
+        std::sync::OnceLock::new();
+    let file = root.join("providers.json");
+    let stamp = std::fs::metadata(&file)
+        .ok()
+        .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.path == file && cached.stamp == stamp {
+                return cached.names.clone();
+            }
+        }
+    }
+    let mut names = std::collections::HashMap::new();
+    names.insert("claude-official".into(), "同 Claude 终端".into());
+    names.insert("codex-official".into(), "同 Codex 终端".into());
+    if let Ok(list) = catalog(root) {
+        for item in list {
+            if let (Some(id), Some(name)) = (
+                item["id"].as_str().filter(|s| !s.is_empty()),
+                item["name"].as_str().filter(|s| !s.is_empty()),
+            ) {
+                names.insert(id.to_owned(), name.to_owned());
+            }
+        }
+    }
+    let arc = std::sync::Arc::new(names);
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(ProviderNameCache {
+            path: file,
+            stamp,
+            names: arc.clone(),
+        });
+    }
+    arc
+}
+
+pub(crate) fn resolve_provider_name(root: &Path, id: &str) -> Option<String> {
+    if id.is_empty() || id == "_default_" {
+        return None;
+    }
+    provider_names(root).get(id).cloned()
 }
 
 fn lookup<'a>(list: &'a [Value], id: &str) -> Result<&'a Value, String> {
@@ -1294,4 +1349,58 @@ fn upstream_error(message: String) -> Response {
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn load_codex_exp_resolves_codex_provider_and_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-codex-provider-test-{}",
+            auth_runtime::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("providers.json"),
+            json!([
+                {
+                    "id": "prov-codex-1",
+                    "appType": "codex",
+                    "apiFormat": "openai_responses",
+                    "name": "Codex 账号 · 测试",
+                    "settingsConfig": {
+                        "auth": { "OPENAI_API_KEY": "sk-test-123" },
+                        "config": "model = \"gpt-6.2-sol\"\nmodel_provider = \"custom\"\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"https://example.com/codex-proxy/a\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n"
+                    }
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let record = js::from_serde(&json!({
+            "id": "task-1",
+            "cli": "codex-exp",
+            "model": "gpt-6.2-sol",
+            "provider": "prov-codex-1"
+        }));
+        let loaded = Provider::load_codex(&dir, &dir, &record)
+            .await
+            .unwrap()
+            .expect("codex provider");
+        assert_eq!(loaded.id, "prov-codex-1");
+        assert_eq!(loaded.name, "Codex 账号 · 测试");
+        assert_eq!(loaded.protocol, "codex");
+        assert_eq!(
+            resolve_provider_name(&dir, "prov-codex-1").as_deref(),
+            Some("Codex 账号 · 测试")
+        );
+        assert_eq!(
+            resolve_provider_name(&dir, "codex-official").as_deref(),
+            Some("同 Codex 终端")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

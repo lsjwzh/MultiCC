@@ -158,6 +158,12 @@ pub(super) async fn initial_frames(
         })
         .or_else(|| provider.as_ref().map(|provider| json!(provider.name)))
         .or_else(|| {
+            provider_id
+                .as_deref()
+                .and_then(|id| super::provider::resolve_provider_name(&app.data_root, id))
+                .map(Value::String)
+        })
+        .or_else(|| {
             (codex && provider_id.as_deref() == Some(super::codex::DEFAULT_PROVIDER_ID))
                 .then(|| json!(super::codex::DEFAULT_PROVIDER_NAME))
         });

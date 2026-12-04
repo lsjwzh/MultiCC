@@ -67,12 +67,14 @@ struct Inputs {
     shell: Vec<Value>,
     records: Map<String, Value>,
     directories: Vec<Value>,
+    provider_names: Arc<std::collections::HashMap<String, String>>,
 }
 
 impl Inputs {
     fn load(app: &App, store: &mut TaskStore) -> Result<Self> {
         let (sessions, directories) = shared::records(app)?;
         Self::from_snapshot(
+            &app.data_root,
             shared::read_board(&app.data_root)?,
             sessions,
             directories,
@@ -81,6 +83,7 @@ impl Inputs {
     }
 
     fn from_snapshot(
+        root: &Path,
         board: Value,
         sessions: Vec<Value>,
         directories: Vec<Value>,
@@ -99,7 +102,24 @@ impl Inputs {
             shell: shell.as_array_mut().map(std::mem::take).unwrap_or_default(),
             records,
             directories,
+            provider_names: crate::ws_chat_native::provider::provider_names(root),
         })
+    }
+
+    fn provider_name(&self, record: &Value) -> Value {
+        let raw_id = text(&record["provider"]);
+        if let Some(name) = record["providerName"]
+            .as_str()
+            .filter(|name| !name.is_empty() && *name != raw_id)
+        {
+            return json!(name);
+        }
+        if !raw_id.is_empty() {
+            if let Some(name) = self.provider_names.get(raw_id) {
+                return json!(name);
+            }
+        }
+        first(&record["providerName"], &record["provider"]).clone()
     }
 
     fn record(&self, session: &Value) -> &Value {
@@ -248,7 +268,7 @@ fn first<'a>(left: &'a Value, right: &'a Value) -> &'a Value {
     }
 }
 
-fn runtime(record: &Value, open: bool) -> Value {
+fn runtime(record: &Value, open: bool, provider_name: Value) -> Value {
     let chosen_model = if record["providerSelection"]["mode"] == "auto" {
         first(&record["autoProviderLastRoute"]["model"], &record["model"])
     } else {
@@ -258,7 +278,7 @@ fn runtime(record: &Value, open: bool) -> Value {
         "cli":record["cli"],"model":record["model"],"effectiveModel":chosen_model,
         "claudeWorkflow":record["claudeWorkflow"],"preferSubtasks":record["preferSubtasks"],
         "effort":record["effort"],"provider":record["provider"],
-        "providerName":first(&record["providerName"],&record["provider"]),
+        "providerName":provider_name,
         "providerSelection":record["providerSelection"],
         "cliAccounts":record["cliAccounts"],
         "subagent":record["subagent"],"pendingConfiguration":record["pendingConfiguration"],
@@ -296,6 +316,7 @@ fn resource(
     dir: &Value,
     access: &Value,
     admission: &Value,
+    provider_name: Value,
 ) -> Value {
     let sid = first(&record["workspaceOwnerSessionId"], session_id(task));
     let workspace = admission["workspaces"]
@@ -310,7 +331,7 @@ fn resource(
         .flatten()
         .find(|l| !l["workspaceId"].is_null() && l["workspaceId"] == workspace["id"])
         .unwrap_or(&Value::Null);
-    card_base(lifecycle, record, dir, access, workspace, lease)
+    card_base(lifecycle, record, dir, access, workspace, lease, provider_name)
 }
 
 fn card_base(
@@ -320,11 +341,12 @@ fn card_base(
     access: &Value,
     workspace: &Value,
     lease: &Value,
+    provider_name: Value,
 ) -> Value {
     cards::base(&json!({
         "task":lifecycle,"record":record,"dirId":dir,"access":access,
         "workspace":workspace,"lease":lease,
-        "providerName":first(&record["providerName"],&record["provider"]),
+        "providerName":provider_name,
     }))["card"]
         .clone()
 }
@@ -395,6 +417,7 @@ fn project(
             &access,
             lookup("workspaces", &resource[0]),
             lookup("leases", &resource[1]),
+            inputs.provider_name(record),
         );
         if !card["updatedAt"].is_number() {
             card["updatedAt"] = millis(&card["updatedAt"]);
@@ -431,7 +454,7 @@ fn project(
     let last = last.map(|r| {
         json!({
             "cli":r["cli"],"provider":r["provider"],
-            "providerName":first(&r["providerName"],&r["provider"]),
+            "providerName":inputs.provider_name(r),
             "providerSelection":r["providerSelection"],"model":r["model"],
             "claudeWorkflow":r["claudeWorkflow"],"preferSubtasks":r["preferSubtasks"],
             "effort":r["effort"],"subagent":r["subagent"],
@@ -514,6 +537,7 @@ impl Index {
             }
             let (sessions, directories) = &version.records;
             let inputs = Inputs::from_snapshot(
+                &app.data_root,
                 version.board(&app.data_root)?,
                 sessions.clone(),
                 directories.clone(),
@@ -1192,7 +1216,7 @@ fn detail(store: &mut TaskStore, inputs: &Inputs, q: &Value) -> Result<Value> {
         });
         return Ok(json!({
             "ok":true,"taskId":task_id,"readOnly":readonly,"sessionId":sid,"sourceSessionId":source_sid,
-            "configuration":allowed.then(||runtime(r,true)),"roleBindings":roles,"session":session,
+            "configuration":allowed.then(||runtime(r,true,inputs.provider_name(r))),"roleBindings":roles,"session":session,
         }));
     }
     let mut sessions = board::run_ids(&task);
@@ -1214,10 +1238,18 @@ fn detail(store: &mut TaskStore, inputs: &Inputs, q: &Value) -> Result<Value> {
         multicc_core::task_domain::host::Facts::default().host(),
     );
     let admission = admission(store)?;
-    let card = resource(&entry, record, &task, &dir_id, &access, &admission);
+    let card = resource(
+        &entry,
+        record,
+        &task,
+        &dir_id,
+        &access,
+        &admission,
+        inputs.provider_name(record),
+    );
     Ok(json!({
         "ok":true,"task":task_dto,"readOnly":readonly,"sessionId":sid,"sourceSessionId":source_sid,
-        "resource":card["resource"],"configuration":runtime(record,false),"roleBindings":roles,
+        "resource":card["resource"],"configuration":runtime(record,false,inputs.provider_name(record)),"roleBindings":roles,
         "messageScope":{"sessionIds":sessions,"snapshotIds":snapshots,"streaming":[]},
     }))
 }
