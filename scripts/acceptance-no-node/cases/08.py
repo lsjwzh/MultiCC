@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from pathlib import Path
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from http import client
@@ -684,6 +685,161 @@ def _terminal_tmux_lifecycle(ctx, fixture):
         _terminal_snapshot(ctx, path, epoch, "attached-turn", "ended", boundary="unknown-interruption")
 
 
+def _terminal_turn_ledger(ctx, fixture):
+    markers, session, path, target = _terminal_session(ctx, fixture, "08 terminal ledger")
+    epoch = _start_terminal(ctx, markers, path)
+    _send_terminal(ctx, target, "prompt:ledger-turn")
+    _terminal_snapshot(ctx, path, epoch, "ledger-turn", "running")
+    _send_terminal(ctx, target, "complete:ledger-turn")
+    _terminal_snapshot(ctx, path, epoch, "ledger-turn", "yielding", boundary="completed")
+    _send_terminal(ctx, target, "exit")
+    _terminal_snapshot(ctx, path, epoch, "ledger-turn", "ended", boundary="completed")
+    spool_dir = ctx.state / "turn-hooks" / "spool" / session
+    remaining = list(spool_dir.glob("*.json")) if spool_dir.is_dir() else []
+    ctx.require(not remaining, f"turn-hook spool 已被确认清理: {remaining}")
+
+
+def _terminal_claude_settings_merge(ctx, fixture):
+    markers, directory = fixture
+    claude_dir = ctx.home / ".claude"
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    base_settings = {
+        "customSetting": "preserve-08",
+        "hooks": {
+            "Stop": [{"hooks": [{"type": "command", "command": "/bin/echo custom-stop", "timeout": 5}]}]
+        },
+    }
+    write_json(claude_dir / "settings.json", base_settings)
+
+    claude_bin = markers / "claude-terminal-08"
+    claude_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    if line.strip() == 'exit': break\n",
+        encoding="utf-8",
+    )
+    claude_bin.chmod(0o700)
+    ctx.expose("claude", claude_bin)
+
+    route = f"/api/directories/{quote(directory, safe='')}/sessions"
+    record = _terminal_request(ctx, "POST", route, {"kind": "terminal", "cli": "claude", "label": "08 claude merge"})
+    sid = record["id"]
+    path = f"/api/sessions/{quote(sid, safe='')}"
+    for _ in range(2):
+        res = _terminal_request(ctx, "POST", f"{path}/restart", {})
+        ctx.require(res.get("ok") is True, "Claude 终端重启成功")
+    merged_path = ctx.state / "turn-hooks" / "settings" / f"{sid}.json"
+    ctx.require(merged_path.is_file(), f"已生成合并后的 Claude settings: {merged_path}")
+    merged = json.loads(merged_path.read_text(encoding="utf-8"))
+    ctx.require(merged.get("customSetting") == "preserve-08", "自定义字段被保留")
+    stop_hooks = merged.get("hooks", {}).get("Stop") or []
+    commands = [h.get("command", "") for g in stop_hooks for h in (g.get("hooks") or [])]
+    ctx.require("/bin/echo custom-stop" in commands, f"原有自定义 hook 被保留: {commands}")
+    multicc_hooks = [c for c in commands if "multicc-turn-hook" in c]
+    ctx.require(len(multicc_hooks) == 1, f"MultiCC hook 只追加一次: {multicc_hooks}")
+    ctx.event("terminal-claude-settings-merge", evidence=True, settings=str(merged_path), stopCommands=commands)
+
+
+def _terminal_codex_trust_suite(ctx, fixture):
+    markers, directory = fixture
+    hook_cmd = str((ctx.state / "turn-hooks" / "bin" / "multicc-turn-hook").resolve())
+    (markers / "hook-cmd").write_text(hook_cmd, encoding="utf-8")
+
+    providers_path = ctx.state / "providers.json"
+    existing = json.loads(providers_path.read_text(encoding="utf-8")) if providers_path.is_file() else []
+    providers = [p for p in existing if p.get("id") != "08-codex-managed"]
+    providers.append({
+        "id": "08-codex-managed",
+        "appType": "codex",
+        "name": "08 Managed Codex",
+        "settingsConfig": {"config": "model = \"o3\"\n", "auth": {}},
+    })
+    write_json(providers_path, providers)
+
+    route = f"/api/directories/{quote(directory, safe='')}/sessions"
+    record = _terminal_request(ctx, "POST", route, {
+        "kind": "terminal", "cli": "codex", "label": "08 codex managed", "provider": "08-codex-managed"
+    })
+    sid = record["id"]
+    path = f"/api/sessions/{quote(sid, safe='')}"
+    epoch = _start_terminal(ctx, markers / sid, path)
+    rpc_log = markers / "rpc-starts"
+    if rpc_log.exists():
+        rpc_log.unlink()
+
+    before = _terminal_request(ctx, "GET", f"{path}/turn-hooks/codex-trust")
+    ctx.require(before.get("state") == "untrusted" and before.get("total") == 1, f"初始 trust 为 untrusted: {before}")
+    after = _terminal_request(ctx, "POST", f"{path}/turn-hooks/codex-trust", {})
+    ctx.require(after.get("state") == "trusted" and after.get("trusted") == 1, f"POST 后变为 trusted: {after}")
+    rows = rpc_log.read_text(encoding="utf-8").splitlines()
+    ctx.require(len(rows) >= 2 and all("\tA\t" in r for r in rows), f"RPC 由原夹具 A 执行: {rows}")
+    return sid, path, epoch, rpc_log
+
+
+def _terminal_codex_executable_binding(ctx, fixture, managed):
+    markers, _ = fixture
+    sid, path, epoch, rpc_log = managed
+    bin_b = markers / "codex-b"
+    cli_source = markers / "codex.py"
+    cmd_b = (sys.executable, str(cli_source), str(markers), ctx.config["gateway"])
+    bin_b.write_text(
+        f"#!/bin/sh\nMULTICC_08_CODEX_TAG=B exec {shlex.join(cmd_b)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    bin_b.chmod(0o700)
+    ctx.expose("codex", bin_b)
+    ctx.restart()
+    before_count = len(rpc_log.read_text(encoding="utf-8").splitlines()) if rpc_log.is_file() else 0
+    for method in ("GET", "POST"):
+        res = _terminal_request(ctx, method, f"{path}/turn-hooks/codex-trust", {} if method == "POST" else None)
+        ctx.require(res.get("state") == "trusted", f"跨网关重开后 {method} 仍成功: {res}")
+    rows = rpc_log.read_text(encoding="utf-8").splitlines()[before_count:]
+    ctx.require(len(rows) >= 2 and all("\tA\t" in r for r in rows) and not any("\tB\t" in r for r in rows),
+                f"重开后即使 PATH 指向 B，RPC 仍绑定原夹具 A: {rows}")
+    # Restore codex A for subsequent cases.
+    ctx.expose("codex", markers / "codex")
+
+
+def _terminal_codex_trust_without_lease(ctx, fixture):
+    markers, directory = fixture
+    rpc_log = markers / "rpc-starts"
+    before = len(rpc_log.read_text(encoding="utf-8").splitlines()) if rpc_log.is_file() else 0
+    _, sid, path, _ = _terminal_session(ctx, fixture, "08 default codex")
+    _start_terminal(ctx, markers / sid, path)
+    for target in (path, "/api/sessions/unknown-lease-08"):
+        for method in ("GET", "POST"):
+            denied = _terminal_request(ctx, method, f"{target}/turn-hooks/codex-trust",
+                                       {} if method == "POST" else None, status=409)
+            ctx.require(denied.get("error") == "not a launched codex terminal", f"无 lease 拒绝 409: {denied}")
+    after = len(rpc_log.read_text(encoding="utf-8").splitlines()) if rpc_log.is_file() else 0
+    ctx.require(after == before, "无 lease 拒绝路径不得启动 app-server RPC")
+
+
+def _terminal_codex_trust_changed_identity(ctx, fixture, managed):
+    markers, _ = fixture
+    sid, path, epoch, rpc_log = managed
+    before = len(rpc_log.read_text(encoding="utf-8").splitlines()) if rpc_log.is_file() else 0
+    stale = ctx.http("GET", f"{path}/turn-hooks/codex-trust", headers={"X-Multicc-Launch-Epoch": str(epoch - 1)})
+    ctx.require(stale.status in (403, 409), f"旧 epoch 证明被拒绝: {stale.status} {stale.text[:200]}")
+
+    # Replace managed home directory (new inode) and verify 403 before RPC.
+    leases = json.loads((ctx.state / "turn-hooks" / "codex-leases.json").read_text(encoding="utf-8"))
+    home = Path(leases[sid]["managedHome"])
+    moved = home.with_name(home.name + "-moved")
+    home.rename(moved)
+    home.mkdir()
+    try:
+        for method in ("GET", "POST"):
+            res = ctx.http(method, f"{path}/turn-hooks/codex-trust", {} if method == "POST" else None)
+            ctx.require(res.status in (403, 409), f"替换受管 home 后 {method} 拒绝: {res.status} {res.text[:200]}")
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+        moved.rename(home)
+    after = len(rpc_log.read_text(encoding="utf-8").splitlines()) if rpc_log.is_file() else 0
+    ctx.require(after == before, "身份变化拒绝路径不得启动 app-server RPC")
+
+
 def run(ctx):
     prepared = False
     completed = False
@@ -717,31 +873,40 @@ def run(ctx):
             ctx.block("跨执行历史刷新需要启动隔离网关和 Claude 夹具")
         _shared_history_refresh(ctx)
 
+    terminal = None
+    managed_codex = None
     with ctx.case("terminal-turn-ledger"):
-        ctx.block("等待 Rust TerminalManager 的实际交互启动入口，以验证原生 turn-hook 的状态迁移、重放和 spool 确认")
+        terminal = _terminal_fixture(ctx)
+        _terminal_turn_ledger(ctx, terminal)
 
     with ctx.case("terminal-claude-settings-merge", covers=("terminal-turn-ledger",)):
-        ctx.block("等待真实 Claude 终端启动。用含自定义字段和 hook 的原 settings 启动，"
-                  "核对 turn-hooks/settings/<sid>.json 保留原值并只追加一次 MultiCC hook")
+        if terminal is None:
+            ctx.block("等待终端夹具初始化")
+        _terminal_claude_settings_merge(ctx, terminal)
 
     with ctx.case("terminal-codex-trust"):
-        ctx.block("等待实际 Codex 终端启动及受管 home 授权接线，以验证 hooks/list、config/batchWrite 和拒绝路径")
+        if terminal is None:
+            ctx.block("等待终端夹具初始化")
+        managed_codex = _terminal_codex_trust_suite(ctx, terminal)
 
     with ctx.case("terminal-codex-executable-binding", covers=("terminal-codex-trust",)):
-        ctx.block("等待真实 Codex pane 和 lease 可跨网关重开。以绝对夹具 A 启动并记录 cwd、受管 home 和 epoch；"
-                  "重开时让解析环境或 PATH 优先选择 B，通过 RPC 子进程记录确认 GET 和 POST 仍使用 A 及原启动身份")
+        if terminal is None or managed_codex is None:
+            ctx.block("等待受管 Codex 终端初始化")
+        _terminal_codex_executable_binding(ctx, terminal, managed_codex)
 
     with ctx.case("terminal-codex-trust-without-lease", covers=("terminal-codex-trust",)):
-        ctx.block("等待真实 Codex 终端启动入口。实际启动使用默认 home 或查询未知 lease 时，"
-                  "GET 和 POST 均应返回 409，且没有创建 app-server RPC 子进程")
+        if terminal is None:
+            ctx.block("等待终端夹具初始化")
+        _terminal_codex_trust_without_lease(ctx, terminal)
 
     with ctx.case("terminal-codex-trust-changed-identity", covers=("terminal-codex-trust",)):
-        ctx.block("等待真实 Codex 启动守卫及受管 home 所有权接线。分别替换已批准的 home 目录或启动二进制，"
-                  "以及提交旧 epoch 的启动授权证明；均在启动 RPC 前拒绝为 403，lease 已回收时可为 409")
+        if terminal is None or managed_codex is None:
+            ctx.block("等待受管 Codex 终端初始化")
+        _terminal_codex_trust_changed_identity(ctx, terminal, managed_codex)
 
-    terminal = None
     with ctx.case("terminal-failed-restart", covers=("terminal-turn-ledger", "terminal-codex-trust")):
-        terminal = _terminal_fixture(ctx)
+        if terminal is None:
+            terminal = _terminal_fixture(ctx)
         _terminal_failed_restart(ctx, terminal)
 
     with ctx.case("terminal-tmux-attach-lifecycle", covers=("terminal-turn-ledger",)):

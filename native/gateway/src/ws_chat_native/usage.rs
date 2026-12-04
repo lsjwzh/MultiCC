@@ -54,6 +54,24 @@ impl CodexUsage {
         }
     }
 
+    fn is_zero(self) -> bool {
+        self.fresh == 0
+            && self.cached == 0
+            && self.write == 0
+            && self.output == 0
+            && self.reasoning == 0
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            fresh: sum(self.fresh, other.fresh),
+            cached: sum(self.cached, other.cached),
+            write: sum(self.write, other.write),
+            output: sum(self.output, other.output),
+            reasoning: sum(self.reasoning, other.reasoning),
+        }
+    }
+
     fn delta(self, previous: Self) -> Option<Self> {
         Some(Self {
             fresh: self.fresh.checked_sub(previous.fresh)?,
@@ -116,8 +134,9 @@ pub(super) fn exec_turn(usage: &Value, rows: &[V], thread: &str) -> (Value, V, V
     let current = CodexUsage::read(usage);
     let (delta, cumulative) = match previous.as_ref().map(CodexUsage::read) {
         Some(previous) => match current.delta(previous) {
-            Some(delta) => (delta, current),
-            None => (CodexUsage::default(), previous),
+            Some(delta) if !delta.is_zero() => (delta, current),
+            _ if !current.is_zero() => (current, previous.add(current)),
+            _ => (CodexUsage::default(), previous),
         },
         None => (current, current),
     };

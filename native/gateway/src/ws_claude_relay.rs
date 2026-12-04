@@ -284,7 +284,26 @@ pub(crate) fn handle_admitted_ws(
     })
 }
 
+fn send_claude_exit(
+    tx: &mpsc::UnboundedSender<String>,
+    writer_turn: Option<&crate::cli_relay_client::RelayWriterTurn>,
+    mut exit: Value,
+) {
+    if let Some(writer_turn) = writer_turn {
+        exit["writerTurn"] = json!(writer_turn);
+    }
+    let _ = tx.send(exit.to_string());
+}
+
 fn send_claude_error_and_exit(tx: &mpsc::UnboundedSender<String>, message: &str) {
+    send_claude_error_and_exit_for_turn(tx, None, message);
+}
+
+fn send_claude_error_and_exit_for_turn(
+    tx: &mpsc::UnboundedSender<String>,
+    writer_turn: Option<&crate::cli_relay_client::RelayWriterTurn>,
+    message: &str,
+) {
     let evt = json!({
         "type": "result",
         "subtype": "error_during_execution",
@@ -294,8 +313,10 @@ fn send_claude_error_and_exit(tx: &mpsc::UnboundedSender<String>, message: &str)
     })
     .to_string();
     let _ = tx.send(json!({ "type": "cli_event", "line": evt }).to_string());
-    let _ = tx.send(
-        json!({ "type": "exit", "code": 1, "stderr": message, "writerStopped": true }).to_string(),
+    send_claude_exit(
+        tx,
+        writer_turn,
+        json!({ "type": "exit", "code": 1, "stderr": message, "writerStopped": true }),
     );
 }
 
@@ -348,6 +369,13 @@ pub async fn serve_claude_relay_session<S>(
             return;
         }
     };
+    let writer_turn = crate::cli_relay_client::RelayWriterTurn::read(&start_val);
+    if start_val.get("writerTurn").is_some() && writer_turn.is_none() {
+        send_claude_error_and_exit(&ws_tx, "Claude CLI 借道回合标识格式无效");
+        drop(ws_tx);
+        let _ = writer_task.await;
+        return;
+    }
 
     let clean_opt = |key: &str| {
         start_val
@@ -547,6 +575,8 @@ pub async fn serve_claude_relay_session<S>(
 
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -667,11 +697,12 @@ pub async fn serve_claude_relay_session<S>(
     }
 
     if !writer_stopped || client_cancelled {
-        let _ = ws_tx.send(
+        send_claude_exit(
+            &ws_tx,
+            writer_turn.as_ref(),
             json!({
                 "type":"exit","code":exit_code,"writerStopped":writer_stopped
-            })
-            .to_string(),
+            }),
         );
     } else {
         if exit_code != 0 && !saw_result {
@@ -683,10 +714,12 @@ pub async fn serve_claude_relay_session<S>(
                     stderr_text.trim()
                 )
             };
-            send_claude_error_and_exit(&ws_tx, &msg);
+            send_claude_error_and_exit_for_turn(&ws_tx, writer_turn.as_ref(), &msg);
         } else {
-            let _ = ws_tx.send(
-                json!({ "type": "exit", "code": exit_code, "stderr": stderr_text, "writerStopped": true }).to_string(),
+            send_claude_exit(
+                &ws_tx,
+                writer_turn.as_ref(),
+                json!({ "type": "exit", "code": exit_code, "stderr": stderr_text, "writerStopped": true }),
             );
         }
     }

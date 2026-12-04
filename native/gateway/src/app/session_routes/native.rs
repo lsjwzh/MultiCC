@@ -47,10 +47,7 @@ pub(super) async fn handle(
         Route::SessionDelete => delete(app, id, force, DeleteScope::Public).await,
         Route::RelocatePost if body["carry"] != true => relocate(app, id, body, force).await,
         Route::VendorLoginPost => vendor_terminal(app, id).await,
-        Route::RestartPost => {
-            super::restart_terminal(app, id, |record| async move { terminal_restart_spec(&record) })
-                .await
-        }
+        Route::RestartPost => super::restart_managed_terminal(app, id).await,
         Route::RestartSpawnPost => owner::restart_chat(app, id).await.map_err(|error| {
             if error.starts_with("restart-spawn only") {
                 fail(400, &error)
@@ -2067,6 +2064,351 @@ async fn start_terminal_at(
         fail(500, "failed to start terminal session")
     })?;
     Ok(())
+}
+
+fn resolve_executable_path(program: &OsStr) -> Result<PathBuf, String> {
+    let direct = Path::new(program);
+    if direct.is_absolute() {
+        return direct
+            .canonicalize()
+            .map_err(|e| format!("terminal executable unavailable: {e}"));
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if candidate
+                        .metadata()
+                        .map(|m| m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
+                    {
+                        return candidate
+                            .canonicalize()
+                            .map_err(|e| format!("terminal executable unavailable: {e}"));
+                    }
+                }
+                #[cfg(not(unix))]
+                return candidate
+                    .canonicalize()
+                    .map_err(|e| format!("terminal executable unavailable: {e}"));
+            }
+        }
+    }
+    Err(format!(
+        "terminal executable not found in PATH: {}",
+        program.to_string_lossy()
+    ))
+}
+
+fn read_claude_base_settings(app: &App) -> (PathBuf, Option<Value>) {
+    let home = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app.home_dir.join(".claude"));
+    let _ = std::fs::create_dir_all(&home);
+    let path = home.join("settings.json");
+    let base = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(|v| v.is_object());
+    (home, base)
+}
+
+fn prepare_codex_terminal_home(
+    app: &App,
+    id: &str,
+    record: &Value,
+    now_ms: u64,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let provider_id = record["provider"]
+        .as_str()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "_default_");
+    let account_id = record["cliAccounts"]["codex"]
+        .as_str()
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    let managed = provider_id.is_some()
+        || account_id.is_some()
+        || record["managedCodexHome"] == true
+        || record["useManagedCodexHome"] == true;
+    if !managed {
+        let home = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| app.home_dir.join(".codex"));
+        std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+        return Ok((home, None));
+    }
+    let managed_root = app.data_root.join("codex-terminal-homes");
+    std::fs::create_dir_all(&managed_root).map_err(|e| e.to_string())?;
+    let managed_home = managed_root.join(format!("{id}-{now_ms}"));
+    std::fs::create_dir_all(&managed_home).map_err(|e| e.to_string())?;
+    if let Some(pid) = provider_id {
+        let providers_path = app.data_root.join("providers.json");
+        if let Ok(Some(Value::Array(list))) = multicc_core::provider_store::read(&providers_path) {
+            if let Some(provider) = list
+                .iter()
+                .find(|p| p["id"].as_str() == Some(pid) && p["appType"].as_str() == Some("codex"))
+            {
+                if let Some(cfg) = provider["settingsConfig"]["config"].as_str() {
+                    let _ = std::fs::write(managed_home.join("config.toml"), cfg);
+                }
+                if let Some(auth) = provider["settingsConfig"]["auth"].as_object() {
+                    let _ = multicc_core::state_file::write_json_atomic(
+                        &managed_home.join("auth.json"),
+                        &Value::Object(auth.clone()),
+                    );
+                }
+            }
+        }
+    }
+    Ok((managed_home, Some(managed_root)))
+}
+
+fn spawn_terminal_exit_watcher(
+    app: Arc<App>,
+    id: String,
+    epoch: u64,
+    handle: crate::terminal::TerminalHandle,
+) {
+    tokio::spawn(async move {
+        let exit = handle.wait().await;
+        if crate::terminal::is_tmux_detach_exit(&exit) {
+            return;
+        }
+        if exit.requested && app.terminals.has_tmux_session(&id).await {
+            return;
+        }
+        let root = app.data_root.clone();
+        let sid = id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let now = multicc_core::auth_runtime::now_ms().max(0.0) as u64;
+            let _ = multicc_core::turn_hook::runtime::exited(&root, &sid, epoch, now);
+        })
+        .await;
+    });
+}
+
+async fn launch_managed_terminal(
+    app: &Arc<App>,
+    id: &str,
+    record: &Value,
+    cwd: &Path,
+) -> Result<crate::terminal::TerminalHandle, String> {
+    if record["loginFlow"].is_string() {
+        let mut spec = terminal_restart_spec(record)?;
+        spec.cwd = Some(cwd.to_owned());
+        return app.terminals.start(id, spec).await.map_err(|error| {
+            eprintln!("[multicc-gateway] could not start login terminal {id}: {error}");
+            fail(500, "failed to start terminal session")
+        });
+    }
+
+    let cli = text(&record["cli"]);
+    let base_command = super::terminal_command_for_session(record, TerminalOptions::default())?;
+    let mut env: Vec<(OsString, Option<OsString>)> = Vec::new();
+    let backend = if cfg!(unix) && resolve_executable_path(OsStr::new("tmux")).is_ok() {
+        TerminalBackend::Tmux
+    } else {
+        TerminalBackend::Direct
+    };
+
+    if matches!(cli, "claude" | "codex") {
+        let now_ms = multicc_core::auth_runtime::now_ms().max(0.0) as u64;
+        let data_root = app.data_root.clone();
+        let hook_bin = app.data_root.join("turn-hooks/bin");
+        let gateway_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let cwd_buf = cwd.to_owned();
+        let sid = id.to_owned();
+        let cli_owned = cli.to_owned();
+        let raw_exec = base_command.executable.clone();
+        let record_clone = record.clone();
+        let app_clone = Arc::clone(app);
+
+        let (prepared, cli_home, managed_root) = blocking(move || {
+            let abs_exec = resolve_executable_path(&raw_exec)?;
+            let _ = std::fs::create_dir_all(&hook_bin);
+            let (cli_home, managed_root, claude_base) = if cli_owned == "codex" {
+                let (home, mroot) =
+                    prepare_codex_terminal_home(&app_clone, &sid, &record_clone, now_ms)?;
+                (Some(home), mroot, None)
+            } else {
+                let (home, base) = read_claude_base_settings(&app_clone);
+                (Some(home), None, base)
+            };
+            let ultracode = record_clone["effort"].as_str() == Some("ultracode")
+                || record_clone["claudeWorkflow"] == true;
+            let prepared = multicc_core::turn_hook::runtime::prepare(
+                &data_root,
+                multicc_core::turn_hook::runtime::TerminalLaunch {
+                    session: &sid,
+                    cli: &cli_owned,
+                    cwd: &cwd_buf,
+                    executable: &abs_exec,
+                    cli_home: cli_home.as_deref(),
+                    managed_codex_root: managed_root.as_deref(),
+                    claude_base_settings: claude_base.as_ref(),
+                    hook_bin: &hook_bin,
+                    gateway: &gateway_exe,
+                    ultracode,
+                },
+                now_ms,
+            )?;
+            Ok((prepared, cli_home, managed_root))
+        })
+        .await?;
+
+        let mut opts = TerminalOptions::default();
+        opts.executable = Some(prepared.executable.as_os_str());
+        opts.claude_settings = prepared.claude_settings.as_deref().map(Path::as_os_str);
+        opts.codex_configs = &prepared.codex_configs;
+        let command = super::terminal_command_for_session(record, opts)?;
+
+        env.extend(prepared.env);
+        if cli == "codex" {
+            if let Some(home) = &cli_home {
+                env.push(("CODEX_HOME".into(), Some(home.as_os_str().to_owned())));
+            }
+        }
+        let spec = TerminalSpec {
+            program: command.executable,
+            args: command.args,
+            cwd: Some(cwd.to_owned()),
+            env,
+            size: TerminalSize::default(),
+            backend,
+        };
+        let epoch = prepared.epoch;
+        match app.terminals.start(id, spec).await {
+            Ok(handle) => {
+                let root = app.data_root.clone();
+                let sid = id.to_owned();
+                let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+                let mroot = managed_root.clone();
+                let mhome = cli_home.clone();
+                blocking(move || {
+                    let _ = multicc_core::turn_hook::runtime::started(&root, &sid, epoch)?;
+                    if let (Some(managed_root), Some(managed_home)) = (mroot, mhome) {
+                        let lease = crate::app::turn_ledger::CodexLease {
+                            epoch,
+                            cwd: cwd_canon,
+                            managed_root: managed_root
+                                .canonicalize()
+                                .unwrap_or(managed_root),
+                            managed_home: managed_home
+                                .canonicalize()
+                                .unwrap_or(managed_home),
+                        };
+                        let _ = crate::app::turn_ledger::save_codex_lease(&root, &sid, &lease);
+                    } else {
+                        let _ = crate::app::turn_ledger::clear_codex_lease(&root, &sid);
+                    }
+                    Ok(())
+                })
+                .await?;
+                spawn_terminal_exit_watcher(Arc::clone(app), id.to_owned(), epoch, handle.clone());
+                return Ok(handle);
+            }
+            Err(error) => {
+                let root = app.data_root.clone();
+                let sid = id.to_owned();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = multicc_core::turn_hook::runtime::aborted(&root, &sid, epoch);
+                })
+                .await;
+                eprintln!("[multicc-gateway] could not start terminal {id}: {error}");
+                return Err(fail(500, "failed to start terminal session"));
+            }
+        }
+    }
+
+    let spec = TerminalSpec {
+        program: base_command.executable,
+        args: base_command.args,
+        cwd: Some(cwd.to_owned()),
+        env,
+        size: TerminalSize::default(),
+        backend,
+    };
+    app.terminals.start(id, spec).await.map_err(|error| {
+        eprintln!("[multicc-gateway] could not start terminal {id}: {error}");
+        fail(500, "failed to start terminal session")
+    })
+}
+
+pub(super) async fn restart_managed_terminal(app: &Arc<App>, id: &str) -> Result<Value, String> {
+    let record = terminal_restart_record(app, id).await?;
+    let record = reset_terminal(app, id, record).await?;
+    let cwd = if record["loginFlow"].is_string() {
+        &record["cwd"]
+    } else {
+        &record["worktreePath"]
+    };
+    let cwd = cwd.as_str().ok_or("missing terminal working directory")?;
+    let _handle = launch_managed_terminal(app, id, &record, Path::new(cwd)).await?;
+    Ok(json!({"ok":true,"cwd":cwd}))
+}
+
+pub(super) async fn attach_or_start_terminal(
+    app: &Arc<App>,
+    id: &str,
+) -> Result<(crate::terminal::TerminalHandle, String), String> {
+    owner::check_id(id)?;
+    let record = owner::read_record(app, id).await?;
+    if record.is_null() || record.get("taskExecutionSlot") == Some(&Value::Bool(true)) {
+        return Err(fail(404, "Session not found"));
+    }
+    if record["kind"] != "terminal" {
+        return Err(fail(400, "session is not a terminal"));
+    }
+    let cli = text(&record["cli"]).to_owned();
+    if let Some(handle) = app
+        .terminals
+        .get(id)
+        .filter(|h| matches!(h.status(), TerminalStatus::Running { .. }))
+    {
+        return Ok((handle, cli));
+    }
+    if app.terminals.has_tmux_session(id).await {
+        let handle = app
+            .terminals
+            .attach_tmux(id, TerminalSize::default())
+            .await
+            .map_err(|error| {
+                eprintln!("[multicc-gateway] could not reattach terminal {id}: {error}");
+                fail(500, "failed to attach terminal session")
+            })?;
+        let root = app.data_root.clone();
+        let sid = id.to_owned();
+        let existing_epoch = tokio::task::spawn_blocking(move || {
+            multicc_core::turn_hook::runtime::view(&root, &sid)
+                .ok()
+                .and_then(|v| v.launch["epoch"].as_u64())
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(epoch) = existing_epoch {
+            spawn_terminal_exit_watcher(Arc::clone(app), id.to_owned(), epoch, handle.clone());
+        }
+        return Ok((handle, cli));
+    }
+    let cwd = if record["loginFlow"].is_string() {
+        record["cwd"].as_str()
+    } else {
+        record["worktreePath"]
+            .as_str()
+            .or_else(|| record["cwd"].as_str())
+    };
+    let cwd = cwd
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| fail(400, "missing terminal working directory"))?;
+    let handle = launch_managed_terminal(app, id, &record, Path::new(cwd)).await?;
+    Ok((handle, cli))
 }
 
 fn same_workspace_record(current: &Value, expected: &Value) -> bool {

@@ -55,6 +55,7 @@ pub mod ws_machines;
 pub mod ws_probe;
 pub mod ws_registry;
 pub mod ws_remote_screen;
+pub mod ws_terminal;
 pub mod ws_tls;
 pub mod ws_voice;
 pub mod zcode_bridge;

@@ -11,8 +11,7 @@ pub const WRAPPER: &str = concat!(
     "dir=$(dirname \"$0\")\n",
     "worker=$(cat \"$dir/multicc-turn-hook.gateway\" 2>/dev/null)\n",
     "if [ -x \"$worker\" ]; then exec \"$worker\" turn-hook 2>/dev/null; fi\n",
-    "[ -r \"$dir/multicc-turn-hook.js\" ] || exit 0\n",
-    "exec \"${MULTICC_TURN_HOOK_NODE:-node}\" \"$dir/multicc-turn-hook.js\" 2>/dev/null || exit 0\n",
+    "exit 0\n",
 );
 pub const CLAUDE: &[(&str, Option<&str>)] = &[
     ("SessionStart", None),

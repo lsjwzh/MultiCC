@@ -73,6 +73,37 @@ pub struct ScanHistory {
 struct HistoryState {
     sequence: u64,
     passes: std::collections::VecDeque<Value>,
+    active: Option<ScanJobStatus>,
+    latest: Option<ScanJobStatus>,
+}
+
+#[derive(Clone)]
+pub struct ScanJobStatus {
+    pub id: String,
+    pub state: &'static str,
+    pub root: String,
+    pub scanned_files: u64,
+    pub scanned_bytes: u64,
+    pub reason: Option<String>,
+    pub pass: Option<u64>,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+}
+
+impl ScanJobStatus {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "state": self.state,
+            "root": self.root,
+            "scannedFiles": self.scanned_files,
+            "scannedBytes": self.scanned_bytes,
+            "reason": self.reason,
+            "pass": self.pass,
+            "startedAt": self.started_at,
+            "finishedAt": self.finished_at,
+        })
+    }
 }
 
 impl ScanHistory {
@@ -94,6 +125,88 @@ impl ScanHistory {
         state.sequence
     }
 
+    pub fn start_job(&self, root: &std::path::Path) -> ScanJobStatus {
+        let now = multicc_core::auth_runtime::now_ms().max(0.0) as u64;
+        let mut state = self.state.lock().unwrap();
+        let id = format!("scan-{now}-{}", state.sequence.saturating_add(1));
+        let job = ScanJobStatus {
+            id,
+            state: "running",
+            root: root.to_string_lossy().into_owned(),
+            scanned_files: 0,
+            scanned_bytes: 0,
+            reason: None,
+            pass: None,
+            started_at: now,
+            finished_at: None,
+        };
+        state.active = Some(job.clone());
+        state.latest = Some(job.clone());
+        job
+    }
+
+    pub fn update_progress(&self, id: &str, files: u64, bytes: u64) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(job) = state.active.as_mut().filter(|j| j.id == id) {
+            job.scanned_files = files;
+            job.scanned_bytes = bytes;
+            state.latest = Some(job.clone());
+        }
+    }
+
+    pub fn finish_job(&self, id: &str, files: u64, bytes: u64, reason: Option<&str>) -> u64 {
+        let now = multicc_core::auth_runtime::now_ms().max(0.0) as u64;
+        let mut state = self.state.lock().unwrap();
+        state.sequence = state.sequence.saturating_add(1);
+        let seq = state.sequence;
+        let (root, started_at) = state
+            .active
+            .as_ref()
+            .filter(|j| j.id == id)
+            .map(|j| (j.root.clone(), j.started_at))
+            .unwrap_or_else(|| (String::new(), now));
+        let job = ScanJobStatus {
+            id: id.to_owned(),
+            state: if reason.is_some() { "failed" } else { "completed" },
+            root: root.clone(),
+            scanned_files: files,
+            scanned_bytes: bytes,
+            reason: reason.map(str::to_owned),
+            pass: Some(seq),
+            started_at,
+            finished_at: Some(now),
+        };
+        if state.active.as_ref().is_some_and(|j| j.id == id) {
+            state.active = None;
+        }
+        state.latest = Some(job);
+        let pass = json!({
+            "pass": seq,
+            "kind": "workspace-scan",
+            "root": root,
+            "scannedFiles": files,
+            "scannedBytes": bytes,
+            "reason": reason,
+            "startedAt": started_at,
+            "finishedAt": now,
+            "decisions": [],
+        });
+        state.passes.push_front(pass);
+        state.passes.truncate(100);
+        seq
+    }
+
+    pub fn status_snapshot(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        json!({
+            "running": state.active.is_some(),
+            "seq": state.sequence,
+            "kept": state.passes.len(),
+            "active": state.active.as_ref().map(ScanJobStatus::to_json),
+            "latest": state.latest.as_ref().map(ScanJobStatus::to_json),
+        })
+    }
+
     fn snapshot(&self, limit: f64) -> Value {
         let state = self.state.lock().unwrap();
         let kept = state.passes.len();
@@ -113,6 +226,79 @@ impl ScanHistory {
 pub fn local_history(ctx: &RequestCtx, history: &ScanHistory) -> Response<Body> {
     let limit = system_info::scan_history_limit(&query_value(&ctx.original_url, "limit"));
     express::json(ctx, 200, &history.snapshot(limit), &[])
+}
+
+pub fn local_status(ctx: &RequestCtx, history: &ScanHistory) -> Response<Body> {
+    express::json(ctx, 200, &history.status_snapshot(), &[])
+}
+
+pub async fn local_run(
+    app: &std::sync::Arc<crate::app::App>,
+    ctx: &RequestCtx,
+    body: &Value,
+) -> Response<Body> {
+    let requested = body
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let root = match requested {
+        Some(raw) => {
+            let candidate = std::path::PathBuf::from(raw);
+            if !candidate.is_absolute() {
+                return express::json(
+                    ctx,
+                    400,
+                    &json!({"error":"scan path must be absolute"}),
+                    &[],
+                );
+            }
+            match candidate.canonicalize() {
+                Ok(dir) if dir.is_dir() => dir,
+                _ => {
+                    return express::json(
+                        ctx,
+                        400,
+                        &json!({"error":"scan path is not an accessible directory"}),
+                        &[],
+                    )
+                }
+            }
+        }
+        None => app.package_root.clone(),
+    };
+    let job = app.scan_history.start_job(&root);
+    let job_id = job.id.clone();
+    let app_bg = std::sync::Arc::clone(app);
+    tokio::spawn(async move {
+        let scan_root = root.clone();
+        let app_prog = std::sync::Arc::clone(&app_bg);
+        let progress_id = job_id.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut budget = ScanBudget {
+                deadline,
+                files: 0,
+                bytes: 0,
+            };
+            let reason = budget.tree_with_progress(scan_root, ".multicc-worktrees", |files, bytes| {
+                app_prog.scan_history.update_progress(&progress_id, files, bytes);
+            });
+            (budget.files, budget.bytes, reason)
+        })
+        .await;
+        match outcome {
+            Ok((files, bytes, reason)) => {
+                app_bg.scan_history.finish_job(&job_id, files, bytes, reason);
+            }
+            Err(_) => {
+                app_bg
+                    .scan_history
+                    .finish_job(&job_id, 0, 0, Some("scan-worker-failed"));
+            }
+        }
+    });
+    express::json(ctx, 202, &json!({"ok":true,"job":job.to_json()}), &[])
 }
 
 /// Inspect bounded filesystem facts for workspace registration. Caller owns
@@ -199,6 +385,15 @@ impl ScanBudget {
     }
 
     fn tree(&mut self, root: std::path::PathBuf, worktree_dir: &str) -> Option<&'static str> {
+        self.tree_with_progress(root, worktree_dir, |_, _| {})
+    }
+
+    fn tree_with_progress(
+        &mut self,
+        root: std::path::PathBuf,
+        worktree_dir: &str,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Option<&'static str> {
         let mut dirs = vec![root];
         while let Some(dir) = dirs.pop() {
             if std::time::Instant::now() > self.deadline {
@@ -227,11 +422,16 @@ impl ScanBudget {
                     if let Some(reason) =
                         self.count(entry.metadata().map(|stat| stat.len()).unwrap_or(0))
                     {
+                        on_progress(self.files, self.bytes);
                         return Some(reason);
+                    }
+                    if self.files % 16 == 0 {
+                        on_progress(self.files, self.bytes);
                     }
                 }
             }
         }
+        on_progress(self.files, self.bytes);
         None
     }
 }

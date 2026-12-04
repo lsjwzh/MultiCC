@@ -236,11 +236,7 @@ function Assert-Bundle([string]$Root) {
         throw 'Standalone package is incomplete: missing launcher, manifest or target executables.'
     }
     if (-not (Test-Path -LiteralPath (Join-Path $Root 'Resources\multicc-standalone.exe') -PathType Leaf)) {
-        foreach ($relative in @('Resources\launcher\standalone-cli.js', 'Resources\app-server\server.js')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $Root $relative) -PathType Leaf)) {
-                throw "Legacy standalone package is incomplete: missing $relative"
-            }
-        }
+        throw 'Standalone package is incomplete: missing Resources\multicc-standalone.exe'
     }
     $manifest = Get-Content -LiteralPath (Join-Path $Root 'Resources\bundle-manifest.json') -Raw | ConvertFrom-Json
     if ([string]$manifest.version -ne $script:ResolvedVersion) {

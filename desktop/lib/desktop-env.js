@@ -51,10 +51,6 @@ function resolveDesktopEnv({
     return {
       mode: 'packaged',
       serverDir,
-      // Retain the layout field consumed by the standalone launcher.
-      serverEntry: path.join(serverDir, 'server.js'),
-      runtimeNode: runtimeNodeIn(resourcesPath),
-      launcherDir: path.join(resourcesPath, 'launcher'),
       dataRoot,
       memoryRoot: path.join(dataRoot, 'memories'),
       envFile: path.join(userData, 'multicc.env'),
@@ -69,7 +65,6 @@ function resolveDesktopEnv({
   return {
     mode: 'development',
     serverDir: repoRoot,
-    launcherDir: null,
     dataRoot,
     memoryRoot: path.join(dataRoot, 'memories'),
     envFile: path.join(dataRoot, 'multicc.env'),
@@ -78,22 +73,18 @@ function resolveDesktopEnv({
   };
 }
 
-// Use the target-specific executable staged with the backend. Existing dev
-// builds can also locate it by the directory of their native build override.
+// Use the target-specific executable staged with the backend.
 function gatewayBinary({ serverDir, env = process.env, platform = process.platform, arch = process.arch }) {
   if (env.MULTICC_GATEWAY_BIN) return path.resolve(env.MULTICC_GATEWAY_BIN);
   const name = platform === 'win32' ? 'multicc-gateway.exe' : 'multicc-gateway';
-  const dir = env.MULTICC_RUST_ADDON
-    ? path.dirname(path.resolve(env.MULTICC_RUST_ADDON))
-    : path.join(env.MULTICC_RUST_PREBUILT_DIR || path.join(serverDir, 'native', 'prebuilt'), `${platform}-${arch}`);
+  const dir = path.join(env.MULTICC_RUST_PREBUILT_DIR || path.join(serverDir, 'native', 'prebuilt'), `${platform}-${arch}`);
   return path.join(dir, name);
 }
 
 // Rust owns the listener. Closing the supervisor's stdin pipe tells it to
 // shut down, including when the desktop process exits unexpectedly.
 function gatewayLaunch({
-  serverEntry, // Older standalone callers supply the entry path as a layout hint.
-  serverDir = path.dirname(serverEntry),
+  serverDir,
   packaged = false,
   env = process.env,
   platform,
@@ -153,10 +144,6 @@ function buildChildEnv({ port, desktopEnv, baseEnv = {}, dotenv = {}, runtimeNod
   if (desktopEnv.mode === 'packaged') {
     // Child tools should resolve executables from this installation.
     env.MULTICC_RUST_PREBUILT_DIR = path.join(desktopEnv.serverDir, 'native', 'prebuilt');
-    if (!desktopShell) {
-      env.MULTICC_RUST_ADDON = path.join(env.MULTICC_RUST_PREBUILT_DIR,
-        `${process.platform}-${process.arch}`, 'multicc_core.node');
-    }
   }
   // The detached restart supervisor publishes one generation before the old
   // gateway exits. Re-read it on each spawn, including crash-loop retries.
@@ -166,22 +153,14 @@ function buildChildEnv({ port, desktopEnv, baseEnv = {}, dotenv = {}, runtimeNod
   env.MULTICC_ENV_FILE = desktopEnv.envFile;
   env.MULTICC_DESKTOP = '1';
   // Always written explicitly: the marker describes the process tree, never
-  // whatever the launching environment happened to carry. The standalone
-  // launcher leaves it unset, which is exactly what makes it updatable.
+  // whatever the launching environment happened to carry.
   if (desktopShell) {
     env.MULTICC_DESKTOP_SHELL = '1';
     // The renderer and the health probe both use the port picked by Electron.
     env.MULTICC_RESTART_EXACT_PORT = '1';
-    delete env.MULTICC_RUST_ADDON;
   } else delete env.MULTICC_DESKTOP_SHELL;
   delete env.ELECTRON_RUN_AS_NODE;
-  // The standalone launcher's background marker (up to 2.10.0) describes the
-  // launcher process, not the server. Inherited by the server, it reached the
-  // web UI's update run and made its `multicc start` hang in the foreground.
   delete env.MULTICC_STANDALONE_DETACHED;
-  // Keep the bundled runtime available on PATH for Node-based session CLIs.
-  const cliRuntime = runtimeNode || desktopEnv.runtimeNode;
-  if (cliRuntime) prependPathEntry(env, path.dirname(cliRuntime));
   return env;
 }
 

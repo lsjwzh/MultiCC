@@ -1410,9 +1410,7 @@ fi
 BUNDLE_ENTRY=multicc
 [ "$PLATFORM" != win32 ] || BUNDLE_ENTRY=multicc.cmd
 if ! is_multicc_install "$UNPACK_DIR" \
-  || { [ ! -f "$UNPACK_DIR/$NATIVE_CLI_REL" ] \
-    && { [ ! -f "$UNPACK_DIR/$RESOURCES_REL/launcher/standalone-cli.js" ] \
-      || [ ! -f "$UNPACK_DIR/$RESOURCES_REL/app-server/server.js" ]; }; }; then
+  || [ ! -f "$UNPACK_DIR/$NATIVE_CLI_REL" ]; then
   err "The package is incomplete (missing $BUNDLE_ENTRY, manifest or target executables)."
   echo "       Delete $STAGE_DIR and retry; if it persists, report it at ${RELEASES_URL}."
   exit 1

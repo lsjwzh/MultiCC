@@ -455,7 +455,26 @@ fn ensure_host_relay_mcp_config(
     Ok(())
 }
 
+fn send_agy_exit(
+    tx: &mpsc::UnboundedSender<String>,
+    writer_turn: Option<&crate::cli_relay_client::RelayWriterTurn>,
+    mut exit: Value,
+) {
+    if let Some(writer_turn) = writer_turn {
+        exit["writerTurn"] = json!(writer_turn);
+    }
+    let _ = tx.send(exit.to_string());
+}
+
 fn send_agy_error_and_exit(tx: &mpsc::UnboundedSender<String>, message: &str) {
+    send_agy_error_and_exit_for_turn(tx, None, message);
+}
+
+fn send_agy_error_and_exit_for_turn(
+    tx: &mpsc::UnboundedSender<String>,
+    writer_turn: Option<&crate::cli_relay_client::RelayWriterTurn>,
+    message: &str,
+) {
     let evt = json!({
         "event": "result",
         "result": {
@@ -467,7 +486,11 @@ fn send_agy_error_and_exit(tx: &mpsc::UnboundedSender<String>, message: &str) {
     })
     .to_string();
     let _ = tx.send(json!({ "type": "agy_event", "line": evt }).to_string());
-    let _ = tx.send(json!({ "type": "exit", "code": 1, "stderr": message }).to_string());
+    send_agy_exit(
+        tx,
+        writer_turn,
+        json!({ "type": "exit", "code": 1, "stderr": message, "writerStopped": true }),
+    );
 }
 
 /// 在已认证的 WebSocket 连接上运行一次 Host 侧 `agy` 回合（单元测试可直接调用）。
@@ -531,6 +554,13 @@ pub async fn serve_relay_session_with_router<S>(
             return;
         }
     };
+    let writer_turn = crate::cli_relay_client::RelayWriterTurn::read(&start_val);
+    if start_val.get("writerTurn").is_some() && writer_turn.is_none() {
+        send_agy_error_and_exit(&ws_tx, "借道回合标识格式无效");
+        drop(ws_tx);
+        let _ = writer_task.await;
+        return;
+    }
 
     let agy_args: Vec<String> = start_val
         .get("agyArgs")
@@ -702,6 +732,8 @@ pub async fn serve_relay_session_with_router<S>(
             .env("no_proxy", LOOPBACK_NO_PROXY);
     }
 
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -773,40 +805,56 @@ pub async fn serve_relay_session_with_router<S>(
         collected
     });
 
-    let (exit_code, client_cancelled) = tokio::select! {
+    let pid = child.id().unwrap_or_default();
+    let (exit_code, client_cancelled, reaped) = tokio::select! {
         status = child.wait() => {
-            (status.ok().and_then(|s| s.code()).unwrap_or(1), false)
+            let reaped = status.is_ok();
+            (status.ok().and_then(|s| s.code()).unwrap_or(1), false, reaped)
         }
         _ = &mut cancel_rx => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            (130, true)
+            let _ = child.start_kill();
+            (130, true, child.wait().await.is_ok())
         }
     };
+    let writer_stopped = reaped && multicc_core::writer_group::stop_owned(pid).await;
 
-    let saw_result = stdout_task.await.unwrap_or(false);
-    let stderr_text = stderr_task.await.unwrap_or_default();
+    let mut stdout_task = stdout_task;
+    let mut stderr_task = stderr_task;
+    let (stdout, stderr) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(2), &mut stdout_task),
+        tokio::time::timeout(Duration::from_secs(2), &mut stderr_task)
+    );
+    let saw_result = stdout.ok().and_then(Result::ok).unwrap_or(false);
+    let stderr_text = stderr.ok().and_then(Result::ok).unwrap_or_default();
+    stdout_task.abort();
+    stderr_task.abort();
     reader_task.abort();
     let _ = reader_task.await;
     bridge.shutdown().await;
     let _ = std::fs::remove_dir_all(&scratch_dir);
 
-    if !client_cancelled {
-        if exit_code != 0 && !saw_result {
-            let msg = if stderr_text.trim().is_empty() {
-                format!("Host 借道 agy 异常退出（exit {exit_code}）")
-            } else {
-                format!(
-                    "Host 借道 agy 执行异常（exit {exit_code}）：{}",
-                    stderr_text.trim()
-                )
-            };
-            send_agy_error_and_exit(&ws_tx, &msg);
+    if !writer_stopped || client_cancelled {
+        send_agy_exit(
+            &ws_tx,
+            writer_turn.as_ref(),
+            json!({ "type": "exit", "code": exit_code, "writerStopped": writer_stopped }),
+        );
+    } else if exit_code != 0 && !saw_result {
+        let msg = if stderr_text.trim().is_empty() {
+            format!("Host 借道 agy 异常退出（exit {exit_code}）")
         } else {
-            let _ = ws_tx.send(
-                json!({ "type": "exit", "code": exit_code, "stderr": stderr_text }).to_string(),
-            );
-        }
+            format!(
+                "Host 借道 agy 执行异常（exit {exit_code}）：{}",
+                stderr_text.trim()
+            )
+        };
+        send_agy_error_and_exit_for_turn(&ws_tx, writer_turn.as_ref(), &msg);
+    } else {
+        send_agy_exit(
+            &ws_tx,
+            writer_turn.as_ref(),
+            json!({ "type": "exit", "code": exit_code, "stderr": stderr_text, "writerStopped": true }),
+        );
     }
 
     drop(ws_tx);

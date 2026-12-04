@@ -3,7 +3,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from harness import processes
-from wire import json_response, write_json
+from wire import WebSocket, json_response, write_json
 
 
 FILE_COVERAGE = "file-read-scan-deny"
@@ -220,6 +220,94 @@ def check_install_status(ctx):
             ctx.require(rejected["code"] == "NOT_APPLICABLE", f"{suffix} is unavailable on this platform")
 
 
+def check_async_scan(ctx):
+    rejected = json_response(ctx, "POST", "/api/scan/run", {"path": "relative/path"}, status=400)
+    ctx.require("error" in rejected, "relative scan path is rejected with 400")
+
+    started = json_response(ctx, "POST", "/api/scan/run", {"path": str(ctx.work)}, status=202)
+    job = started.get("job") or {}
+    job_id = job.get("id")
+    ctx.require(started.get("ok") is True and bool(job_id), "asynchronous scan accepted and returned a job id")
+
+    def completed():
+        status = json_response(ctx, "GET", "/api/scan/status")
+        latest = status.get("latest") or {}
+        if latest.get("id") == job_id and latest.get("state") == "completed":
+            return latest
+        return None
+
+    done = ctx.wait(completed, "asynchronous workspace scan completes", timeout=10)
+    ctx.require(done.get("scannedFiles", 0) >= 3 and done.get("scannedBytes", 0) >= 4,
+                f"scan counted isolated fixture files: {done}")
+    history = json_response(ctx, "GET", "/api/scan/history?limit=5")
+    ctx.require(history.get("seq", 0) >= 1 and len(history.get("passes") or []) >= 1
+                and history["passes"][0].get("scannedFiles", 0) >= 3,
+                f"scan history recorded the completed pass: {history}")
+    ctx.event("async-scan-progress", evidence=True, job=done, seq=history.get("seq"))
+
+
+def check_interactive_pty(ctx):
+    pty_bin = ctx.root / "pty-fixture"
+    pty_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import fcntl, signal, struct, sys, termios\n"
+        "def show_size(*_):\n"
+        "    try:\n"
+        "        rows, cols = struct.unpack('HHHH', fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b'\\x00'*8))[:2]\n"
+        "        sys.stdout.write(f'RESIZED:{cols}x{rows}\\r\\n')\n"
+        "        sys.stdout.flush()\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "signal.signal(signal.SIGWINCH, show_size)\n"
+        "sys.stdout.write('PTY_READY\\r\\n')\n"
+        "sys.stdout.flush()\n"
+        "for line in sys.stdin:\n"
+        "    text = line.strip()\n"
+        "    if text == 'QUIT':\n"
+        "        break\n"
+        "    sys.stdout.write(f'ECHO:{text}\\r\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    pty_bin.chmod(0o700)
+    ctx.expose("claude", pty_bin)
+
+    sessions_path = ctx.state / "sessions.json"
+    sessions = json_response(ctx, "GET", "/api/sessions")
+    existing = sessions if isinstance(sessions, list) else sessions.get("sessions", [])
+    rows = [s for s in existing if s.get("id") != "pty-21"]
+    rows.append({"id": "pty-21", "kind": "terminal", "cli": "claude", "cwd": str(ctx.work)})
+    write_json(sessions_path, rows)
+    ctx.restart()
+
+    output = []
+    with WebSocket(ctx, "/?" + urlencode({"id": "pty-21"}),
+                   headers={"X-Access-Token": ctx.token}, label="21-interactive-pty") as ws:
+        hello = ws.until("session_id")
+        ctx.require(hello.get("id") == "pty-21", f"terminal WS identified session: {hello}")
+
+        def collect_until(needle):
+            for _ in range(64):
+                if needle in "".join(output):
+                    return True
+                frame = ws.receive()
+                if frame.get("type") in ("snapshot", "output"):
+                    output.append(frame.get("data", ""))
+                elif frame.get("type") in ("exit", "__closed__"):
+                    return needle in "".join(output)
+            return needle in "".join(output)
+
+        ctx.require(collect_until("PTY_READY"), f"PTY emitted ready banner: {output}")
+        ws.send({"type": "input", "data": "HELLO_21\r"})
+        ctx.require(collect_until("ECHO:HELLO_21"), f"PTY echoed interactive input: {output}")
+        ws.send({"type": "resize", "cols": 120, "rows": 40})
+        ctx.require(collect_until("RESIZED:120x40"), f"PTY received resize signal: {output}")
+        ws.send({"type": "stop"})
+        exited = ws.until("exit")
+        ctx.require(exited.get("type") == "exit", f"PTY reported exit after stop: {exited}")
+    ctx.event("interactive-pty", evidence=True, output="".join(output)[-400:])
+
+
 def run(ctx):
     skill, histories = prepare_resources(ctx)
     sample = ctx.work / "sample file.txt"
@@ -256,9 +344,9 @@ def run(ctx):
         check_install_status(ctx)
 
     with ctx.case("asynchronous-scan-progress", covers=[FILE_COVERAGE]):
-        ctx.block("缺少可验证的无 Node 异步扫描进度生产者及公开结果")
+        check_async_scan(ctx)
     with ctx.case("interactive-pty", covers=[TERMINAL_COVERAGE]):
-        ctx.block("缺少经核实的无 Node 交互 PTY 公开入口，无法验证输入、回显、窗口调整和停止")
+        check_interactive_pty(ctx)
     if sys.platform == "darwin":
         with ctx.case("macos-install-side-effects", covers=[TERMINAL_COVERAGE]):
             ctx.block("缺少可验证真实安装和 launchctl 副作用的专用 macOS 隔离环境")

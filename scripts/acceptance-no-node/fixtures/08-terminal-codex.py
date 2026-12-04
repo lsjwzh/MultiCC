@@ -11,9 +11,40 @@ from tempfile import TemporaryDirectory
 root = Path(sys.argv[1])
 gateway = sys.argv[2]
 if sys.argv[3:4] == ["app-server"]:
+    tag = os.environ.get("MULTICC_08_CODEX_TAG", "A")
+    codex_home = os.environ.get("CODEX_HOME", "")
     with (root / "rpc-starts").open("a", encoding="utf-8") as marker:
-        marker.write("app-server\n")
-    sys.exit(1)
+        marker.write(f"app-server\t{tag}\t{codex_home}\n")
+    hook_cmd_file = root / "hook-cmd"
+    hook_cmd = hook_cmd_file.read_text(encoding="utf-8").strip() if hook_cmd_file.is_file() else ""
+    state_file = Path(codex_home) / "trust-state.json" if codex_home else None
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") or {}
+        if method == "initialize":
+            print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"userAgent": "codex/0.164.0"}}), flush=True)
+        elif method == "hooks/list":
+            cwds = params.get("cwds") or [""]
+            trusted = bool(state_file and state_file.is_file())
+            hook = {
+                "key": "k-session-start",
+                "eventName": "SessionStart",
+                "source": "sessionFlags",
+                "command": hook_cmd,
+                "currentHash": "hash-08",
+                "trustStatus": "trusted" if trusted else "untrusted",
+            }
+            print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"data": [{"cwd": cwds[0], "hooks": [hook]}]}}), flush=True)
+        elif method == "config/batchWrite":
+            if state_file:
+                state_file.write_text(json.dumps(params), encoding="utf-8")
+            print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}}), flush=True)
+    sys.exit(0)
 
 session = os.environ.get("MULTICC_TURN_HOOK_SESSION")
 epoch = os.environ.get("MULTICC_TURN_HOOK_EPOCH")

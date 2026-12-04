@@ -1,12 +1,17 @@
 """Exercise admission and writer ownership through the standalone chat socket."""
 
-from contextlib import closing
+import base64
+from contextlib import closing, contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import sqlite3
+import struct
 import sys
+import threading
 from urllib.parse import quote
 
 from chat_scenarios import prepare, turn
@@ -417,6 +422,250 @@ def _switch_after_hold(ctx, trace):
     _verify_handoff(ctx, session, trace, _history(ctx, session))
 
 
+def _ws_read_exact(conn, count):
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = conn.recv(count - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_recv_frame(conn):
+    header = _ws_read_exact(conn, 2)
+    if header is None:
+        return None, b""
+    opcode = header[0] & 0x0F
+    masked = (header[1] & 0x80) != 0
+    length = header[1] & 0x7F
+    if length == 126:
+        ext = _ws_read_exact(conn, 2)
+        if ext is None:
+            return None, b""
+        length = struct.unpack("!H", ext)[0]
+    elif length == 127:
+        ext = _ws_read_exact(conn, 8)
+        if ext is None:
+            return None, b""
+        length = struct.unpack("!Q", ext)[0]
+    mask = _ws_read_exact(conn, 4) if masked else b""
+    payload = _ws_read_exact(conn, length)
+    if payload is None:
+        return None, b""
+    if masked:
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+def _ws_send_frame(conn, opcode, payload=b""):
+    frame = bytearray([0x80 | opcode])
+    n = len(payload)
+    if n < 126:
+        frame.append(n)
+    elif n < 65536:
+        frame.append(126)
+        frame.extend(struct.pack("!H", n))
+    else:
+        frame.append(127)
+        frame.extend(struct.pack("!Q", n))
+    frame.extend(payload)
+    conn.sendall(frame)
+
+
+def _ws_send_json(conn, obj):
+    _ws_send_frame(conn, 0x1, json.dumps(obj).encode("utf-8"))
+
+
+@contextmanager
+def _mock_claude_relay(log):
+    try:
+        server = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        server.bind(("::", 0))
+    except OSError:
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    server.settimeout(0.2)
+    port = server.getsockname()[1]
+    stop = threading.Event()
+
+    def handle(conn):
+        with conn:
+            conn.settimeout(10)
+            req = bytearray()
+            while b"\r\n\r\n" not in req:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                req.extend(chunk)
+            headers = {}
+            for line in req.decode("utf-8", errors="replace").split("\r\n")[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            key = headers.get("sec-websocket-key", "")
+            accept = base64.b64encode(
+                hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+            ).decode("ascii")
+            conn.sendall(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii")
+            )
+            opcode, raw = _ws_recv_frame(conn)
+            if opcode != 0x1:
+                return
+            start = json.loads(raw.decode("utf-8"))
+            prompt = start.get("prompt", "")
+            writer_turn = start.get("writerTurn")
+            log.append({"event": "start", "prompt": prompt, "writerTurn": writer_turn})
+            if prompt == "relay-after-cancel":
+                res = json.dumps({
+                    "type": "result", "subtype": "success", "is_error": False,
+                    "result": "relay-after-cancel ok",
+                    "usage": {"input_tokens": 2, "output_tokens": 1},
+                })
+                _ws_send_json(conn, {"type": "cli_event", "line": json.dumps({
+                    "type": "assistant", "message": {"content": [{"type": "text", "text": "relay-after-cancel ok"}]}
+                })})
+                _ws_send_json(conn, {"type": "cli_event", "line": res})
+                exit_frame = {"type": "exit", "code": 0, "writerStopped": True}
+                if writer_turn:
+                    exit_frame["writerTurn"] = writer_turn
+                _ws_send_json(conn, exit_frame)
+                _ws_send_frame(conn, 0x8, struct.pack("!H", 1000))
+                return
+
+            delta = json.dumps({
+                "type": "stream_event",
+                "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": f"held:{prompt}"}},
+            })
+            _ws_send_json(conn, {"type": "cli_event", "line": delta})
+            while not stop.is_set():
+                op, data = _ws_recv_frame(conn)
+                if op is None or op == 0x8:
+                    return
+                if op != 0x1:
+                    continue
+                msg = json.loads(data.decode("utf-8"))
+                if msg.get("type") == "cancel":
+                    log.append({"event": "cancel", "prompt": prompt})
+                    if prompt == "relay-unverified-close":
+                        # Emit a result frame and close cleanly (1000) WITHOUT writerStopped exit proof.
+                        res = json.dumps({
+                            "type": "result", "subtype": "success", "is_error": False,
+                            "result": "premature-result",
+                            "usage": {"input_tokens": 1, "output_tokens": 1},
+                        })
+                        _ws_send_json(conn, {"type": "cli_event", "line": res})
+                        _ws_send_frame(conn, 0x8, struct.pack("!H", 1000))
+                        return
+                    exit_frame = {"type": "exit", "code": 130, "writerStopped": True}
+                    if writer_turn:
+                        exit_frame["writerTurn"] = writer_turn
+                    _ws_send_json(conn, exit_frame)
+                    _ws_send_frame(conn, 0x8, struct.pack("!H", 1000))
+                    return
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield port
+    finally:
+        stop.set()
+        server.close()
+        thread.join(timeout=2)
+
+
+def _relay_writer_stop_proof(ctx):
+    relay_log = []
+    with _mock_claude_relay(relay_log) as relay_port:
+        providers_path = ctx.state / "providers.json"
+        existing = json.loads(providers_path.read_text(encoding="utf-8")) if providers_path.is_file() else []
+        providers = [p for p in existing if p.get("id") != "07-claude-relay"]
+        providers.append({
+            "id": "07-claude-relay",
+            "appType": "claude",
+            "name": "07 Relay Proof",
+            "settingsConfig": {
+                "cliRelay": True,
+                "env": {
+                    "ANTHROPIC_BASE_URL": f"http://0.0.0.0:{relay_port}/claude-proxy/07-relay/remote",
+                    "ANTHROPIC_AUTH_TOKEN": "mcr1.07-relay-proof-token",
+                },
+            },
+        })
+        providers_path.write_text(json.dumps(providers), encoding="utf-8")
+
+        sessions_path = ctx.state / "sessions.json"
+        raw_sessions = json.loads(sessions_path.read_text(encoding="utf-8")) if sessions_path.is_file() else []
+        if isinstance(raw_sessions, dict) and isinstance(raw_sessions.get("data"), list):
+            sessions = raw_sessions["data"]
+        else:
+            sessions = raw_sessions if isinstance(raw_sessions, list) else []
+        for sid in ("07-relay-unverified", "07-relay-verified"):
+            ws_dir = ctx.work / sid
+            ws_dir.mkdir(exist_ok=True)
+            sessions = [s for s in sessions if isinstance(s, dict) and s.get("id") != sid]
+            sessions.append({
+                "id": sid, "kind": "chat", "cli": "claude", "provider": "07-claude-relay",
+                "worktreePath": str(ws_dir), "workspaceState": "awake", "autoCommit": False,
+            })
+        if isinstance(raw_sessions, dict) and isinstance(raw_sessions.get("data"), list):
+            raw_sessions["data"] = sessions
+            sessions_path.write_text(json.dumps(raw_sessions), encoding="utf-8")
+        else:
+            sessions_path.write_text(json.dumps(sessions), encoding="utf-8")
+        ctx.restart()
+
+        # 1) Unverified close (result + 1000 close without writerStopped) must emit writer_stop_unverified and stay occupied.
+        with chat(ctx, "07-relay-unverified") as peer:
+            peer.until("session_queue")
+            _begin(ctx, peer, "relay-unverified-close", "relay-unverified-1")
+            peer.until("stream_event")
+            peer.send({"type": "cancel", "operationId": "cancel-relay-unverified"})
+            err = peer.until("error")
+            ctx.require(err.get("code") == "writer_stop_unverified",
+                        f"缺少 writerStopped 退出证据时应报 writer_stop_unverified: {err}")
+            peer.send(_message("relay-blocked-after-unverified", "relay-blocked-1"))
+            blocked = peer.until("error")
+            ctx.require(blocked.get("code") in ("writer_stop_unverified", "turn_busy", "session_busy"),
+                        f"未核实退出前会话仍应受占用保护: {blocked}")
+
+        # 2) Verified cancel (exit with writerStopped: true & matching writerTurn) cleanly releases and allows next turn.
+        with chat(ctx, "07-relay-verified") as peer:
+            peer.until("session_queue")
+            _, route = _begin(ctx, peer, "relay-verified-cancel", "relay-verified-1")
+            peer.until("stream_event")
+            peer.send({"type": "cancel", "operationId": "cancel-relay-verified"})
+            released = peer.until("provider_route_event")
+            ctx.require(released.get("routePhase") == "released" and _same_attempt(released, route),
+                        "收到 writerStopped 退出证据后借道尝试正常释放")
+            peer.until("stream_end")
+            turn(ctx, peer, "relay-after-cancel", expected="relay-after-cancel ok")
+
+        ctx.require(any(r.get("event") == "start" and isinstance(r.get("writerTurn"), dict) for r in relay_log),
+                    "正式借道启动帧携带可核对的 writerTurn")
+        ctx.event("relay-writer-stop-proof", evidence=True, events=relay_log)
+
+
 def run(ctx):
     ready = False
     codex_trace = None
@@ -458,4 +707,6 @@ def run(ctx):
             exercise(ctx, codex_trace)
 
     with ctx.case("relay-writer-stop-proof", covers=("turn-cancel-hold",)):
-        ctx.block("借道取消需在正式回合路线验证 result 或 1000 close 后仍占用，直到收到可核对的 writerStopped 退出证据")
+        if not ready:
+            ctx.block("需要就绪的无 Node 网关")
+        _relay_writer_stop_proof(ctx)

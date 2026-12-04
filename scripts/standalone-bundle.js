@@ -10,46 +10,19 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
-const { stageServer } = require('./desktop-bundle-server');
-const { nativeBinaryArch, nativeBinaryPlatform, verifyNativeArch } = require('./native-arch');
 const { createZipArchive } = require('./zip-archive');
 const { nativeResources, verifyNativeResources } = require('./standalone-native-resources');
 
-// Pinned on purpose. Node 24/26 official macOS binaries are built with
-// -mmacosx-version-min=13.5, so following "latest" would silently drop every
-// macOS 11/12 machine this bundle exists for. Node 22 LTS is maintained into
-// 2027-04 and its darwin-x64 build targets macOS 11.0.
-const DEFAULT_NODE_VERSION = '22.23.2';
-const NODE_MAJOR_FLOOR = { major: 22, minor: 16 };
 const MACOS_FLOOR = '11.0';
 const SUPPORTED_PLATFORMS = new Set(['darwin', 'linux', 'win32']);
 const SUPPORTED_ARCHES = new Set(['x64', 'arm64']);
-const NODE_PLATFORM = { darwin: 'darwin', linux: 'linux', win32: 'win' };
-const LAUNCHER_LIB_FILES = ['port-chooser.js', 'health-probe.js', 'backend-supervisor.js', 'orphan-reclaim.js', 'desktop-env.js'];
-// Both entry points travel together: the launcher owns the lifecycle, the CLI
-// is the command a user actually types. Shipping only one would leave the
-// bundle either unusable from a shell or unable to start a server.
-const LAUNCHER_FILES = ['standalone-launcher.js', 'standalone-cli.js'];
-const NODE_DIST_BASE = 'https://nodejs.org/dist';
 const BUNDLE_README = '使用说明.txt';
-// Validate the packaged Rust SQLite with the bundled Node runtime, without
-// accepting a host addon override or the legacy emergency driver.
-const RUNTIME_SMOKE_SCRIPT = "const D=require('./src/native/binding').sqliteDriver.databaseConstructor();"
-  + "const c=require('./src/native/binding').getNative();"
-  + "if(c.cprProtocolVersion?.()!==1||typeof c.cprCreateExchange!=='function')throw Error('Rust CPR module required');"
-  + "if(['bridgeConfigApi','wechatBridgeApi','feishuBridgeApi','chatPlatformBridgeApi'].some(k=>typeof c[k]!=='function'))throw Error('Rust messaging bridges required');"
-  + "if(['taskShellPortsApi','taskShellCodePath'].some(k=>typeof c[k]!=='function'))throw Error('Rust task shell ports required');"
-  + "const db=new D(':memory:');if(db.backend!=='rust')throw Error('Rust SQLite required');"
-  + "db.exec('CREATE TABLE t(x); CREATE VIRTUAL TABLE f USING fts5(x)');"
-  + "db.transaction(()=>db.prepare('INSERT INTO t VALUES(?)').run('rust'))();"
-  + "if(db.prepare('SELECT x FROM t').get().x!=='rust')throw Error('SQLite smoke failed');db.close();";
 
 function parseArgs(argv) {
   const args = {
     platform: process.platform,
     arch: process.arch,
-    nodeVersion: DEFAULT_NODE_VERSION,
-    out: null,
+        out: null,
     repoRoot: null,
     install: true,
     runtime: true,
@@ -96,149 +69,8 @@ function bundleName(version, platform, arch) {
   return `multicc-standalone-${version}-${platform}-${arch}`;
 }
 
-function nodeDistFileName(nodeVersion, platform, arch) {
-  const ext = platform === 'win32' ? 'zip' : 'tar.gz';
-  return `node-v${nodeVersion}-${NODE_PLATFORM[platform]}-${arch}.${ext}`;
-}
-
-function nodeDistUrl(nodeVersion, platform, arch) {
-  return `${NODE_DIST_BASE}/v${nodeVersion}/${nodeDistFileName(nodeVersion, platform, arch)}`;
-}
-
-// Where node lives inside Resources/runtime for a given platform.
-function runtimeNodePath(resourcesDir, platform) {
-  return platform === 'win32'
-    ? path.join(resourcesDir, 'runtime', 'node.exe')
-    : path.join(resourcesDir, 'runtime', 'bin', 'node');
-}
-
-function parseShasums(text, fileName) {
-  for (const line of String(text || '').split('\n')) {
-    const match = line.trim().match(/^([0-9a-f]{64})\s+\*?(.+)$/i);
-    if (match && match[2].trim() === fileName) return match[1].toLowerCase();
-  }
-  return null;
-}
-
 function sha256File(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-}
-
-function assertNodeVersionSupported(nodeVersion) {
-  const [major, minor] = String(nodeVersion).split('.').map(Number);
-  if (!Number.isInteger(major) || !Number.isInteger(minor)) {
-    throw new Error(`invalid node version: ${nodeVersion}`);
-  }
-  if (major < NODE_MAJOR_FLOOR.major
-    || (major === NODE_MAJOR_FLOOR.major && minor < NODE_MAJOR_FLOOR.minor)) {
-    throw new Error(`Node ${nodeVersion} is below the server floor `
-      + `${NODE_MAJOR_FLOOR.major}.${NODE_MAJOR_FLOOR.minor} (package.json engines)`);
-  }
-  return { major, minor };
-}
-
-// Node 24+ raised its macOS floor to 13.5, which would defeat the whole point
-// of the bundle. Warn loudly rather than silently shipping a bundle that no
-// macOS 11/12 machine can start.
-function macosFloorForNode(nodeVersion) {
-  const major = Number(String(nodeVersion).split('.')[0]);
-  return major >= 24 ? '13.5' : MACOS_FLOOR;
-}
-
-// nodejs.org is a single hop away from most builds but not all: undici surfaces
-// a dropped connection as "terminated", which aborted a release build with no
-// usable explanation. Retry a few times (the SHASUMS256 check after this makes
-// a retry safe) and report what actually happened.
-async function downloadFile(url, dest, logger = console, { attempts = 3 } = {}) {
-  let lastError = null;
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    logger.log(`[standalone-bundle] downloading ${url}${attempt > 1 ? ` (attempt ${attempt}/${attempts})` : ''}`);
-    try {
-      const res = await fetch(url, { redirect: 'follow' });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const buffer = Buffer.from(await res.arrayBuffer());
-      if (!buffer.length) throw new Error('empty response body');
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.writeFileSync(dest, buffer);
-      return dest;
-    } catch (error) {
-      lastError = error;
-      logger.log(`[standalone-bundle] download failed (${error.message})`);
-      if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, 2_000 * attempt));
-    }
-  }
-  throw new Error(`download failed after ${attempts} attempts for ${url}: ${lastError && lastError.message}`);
-}
-
-async function fetchNodeRuntime({ nodeVersion, platform, arch, cacheDir, runtimeTarball, logger = console }) {
-  const fileName = nodeDistFileName(nodeVersion, platform, arch);
-  if (runtimeTarball) {
-    if (!fs.existsSync(runtimeTarball)) throw new Error(`--runtime-tarball not found: ${runtimeTarball}`);
-    logger.log(`[standalone-bundle] using local runtime archive ${runtimeTarball} (sha256 not verified)`);
-    return { archive: runtimeTarball, sha256: sha256File(runtimeTarball), verified: false, fileName };
-  }
-  const archive = path.join(cacheDir, fileName);
-  const expectedFile = path.join(cacheDir, `SHASUMS256-${nodeVersion}.txt`);
-  if (!fs.existsSync(archive)) await downloadFile(nodeDistUrl(nodeVersion, platform, arch), archive, logger);
-  if (!fs.existsSync(expectedFile)) {
-    await downloadFile(`${NODE_DIST_BASE}/v${nodeVersion}/SHASUMS256.txt`, expectedFile, logger);
-  }
-  const expected = parseShasums(fs.readFileSync(expectedFile, 'utf8'), fileName);
-  if (!expected) throw new Error(`SHASUMS256.txt has no entry for ${fileName} — refusing to install an unverifiable runtime`);
-  const actual = sha256File(archive);
-  if (actual !== expected) {
-    throw new Error(`runtime checksum mismatch for ${fileName}: expected ${expected}, got ${actual}`);
-  }
-  logger.log(`[standalone-bundle] runtime checksum verified (${fileName})`);
-  return { archive, sha256: actual, verified: true, fileName };
-}
-
-function extractRuntime({ archive, platform, dest, logger = console }) {
-  fs.rmSync(dest, { recursive: true, force: true });
-  fs.mkdirSync(dest, { recursive: true });
-  if (platform === 'win32') {
-    const res = spawnSync('unzip', ['-q', archive, '-d', dest], { stdio: 'inherit' });
-    if (res.status !== 0) throw new Error('unzip failed for the Windows runtime archive (needs unzip on PATH)');
-    const inner = fs.readdirSync(dest).map(name => path.join(dest, name))
-      .find(entry => fs.statSync(entry).isDirectory());
-    if (!inner) throw new Error('runtime archive did not contain a directory');
-    for (const entry of fs.readdirSync(inner)) {
-      fs.renameSync(path.join(inner, entry), path.join(dest, entry));
-    }
-    fs.rmSync(inner, { recursive: true, force: true });
-  } else {
-    const res = spawnSync('tar', ['-xzf', archive, '-C', dest, '--strip-components=1'], { stdio: 'inherit' });
-    if (res.status !== 0) {
-      throw new Error(res.status === null
-        ? `tar never completed (${res.error ? res.error.code || res.error.message : 'unknown error'})`
-        : `tar failed with status ${res.status}`);
-    }
-  }
-  // Headers and man pages are build-time material for people who compile
-  // against Node; a shipped runtime only needs bin/ and lib/.
-  for (const drop of ['include', 'share', 'CHANGELOG.md', 'README.md']) {
-    fs.rmSync(path.join(dest, drop), { recursive: true, force: true });
-  }
-  const nodeBin = runtimeNodePath(path.dirname(dest), platform);
-  if (!fs.existsSync(nodeBin)) throw new Error(`runtime archive has no ${path.relative(dest, nodeBin)}`);
-  if (platform !== 'win32') fs.chmodSync(nodeBin, 0o755);
-  logger.log(`[standalone-bundle] runtime ready (${path.relative(path.dirname(dest), nodeBin)})`);
-  return dest;
-}
-
-function copyLauncher({ repoRoot, resourcesDir, logger = console }) {
-  const launcherDir = path.join(resourcesDir, 'launcher');
-  const libDir = path.join(launcherDir, 'lib');
-  fs.mkdirSync(libDir, { recursive: true });
-  for (const file of LAUNCHER_FILES) {
-    fs.copyFileSync(path.join(repoRoot, 'scripts', file), path.join(launcherDir, file));
-  }
-  for (const file of LAUNCHER_LIB_FILES) {
-    fs.copyFileSync(path.join(repoRoot, 'desktop', 'lib', file), path.join(libDir, file));
-  }
-  logger.log(`[standalone-bundle] launcher staged (${LAUNCHER_FILES.length} entry point(s), `
-    + `${LAUNCHER_LIB_FILES.length} shared lib module(s))`);
-  return launcherDir;
 }
 
 function macosInfoPlist({ version, resourcesName }) {
@@ -479,101 +311,6 @@ function writePlatformShell({ bundleDir, resourcesDir, version, platform, logger
   logger.log(`[standalone-bundle] ${platform} wrappers written`);
 }
 
-function sanityGate({ bundleDir, resourcesDir, platform, arch, install, runtime, appServerDir, logger = console }) {
-  const must = [
-    path.join(appServerDir, 'server.js'),
-    path.join(appServerDir, 'public', 'air.html'),
-    path.join(appServerDir, 'src', 'native', 'binding.js'),
-    path.join(appServerDir, 'native', 'prebuilt', `${platform}-${arch}`, 'multicc_core.node'),
-    path.join(resourcesDir, 'launcher', 'standalone-launcher.js'),
-    path.join(resourcesDir, 'launcher', 'standalone-cli.js'),
-    path.join(bundleDir, platform === 'win32' ? 'multicc.cmd' : 'multicc'),
-    ...LAUNCHER_LIB_FILES.map(file => path.join(resourcesDir, 'launcher', 'lib', file)),
-    ...(install ? [path.join(appServerDir, 'node_modules', 'express')] : []),
-    ...(runtime ? [runtimeNodePath(resourcesDir, platform)] : []),
-  ];
-  for (const file of must) {
-    if (!fs.existsSync(file)) throw new Error(`bundle is missing ${path.relative(bundleDir, file) || file}`);
-  }
-  // Optional packages (sherpa-onnx) still ship prebuilt binaries: presence is
-  // not enough, because one built for the build host installs fine and only
-  // fails at the first require() on the target machine. Storage is not in this
-  // list — it comes from the runtime itself and is proved by the smoke test.
-  verifyNativeArch({ root: appServerDir, arch, platform, allowNone: true, logger });
-  if (platform === 'darwin') {
-    const plist = path.join(bundleDir, 'MultiCC.app', 'Contents', 'Info.plist');
-    if (!fs.readFileSync(plist, 'utf8').includes('<string>MultiCC</string>')) {
-      throw new Error('Info.plist is missing CFBundleExecutable');
-    }
-    const entry = path.join(bundleDir, 'MultiCC.app', 'Contents', 'MacOS', 'MultiCC');
-    if (!(fs.statSync(entry).mode & 0o111)) throw new Error('the .app entry point is not executable');
-    const lint = spawnSync('plutil', ['-lint', plist], { encoding: 'utf8' });
-    if (lint.error && lint.error.code !== 'ENOENT') throw new Error(`plutil failed: ${lint.error.message}`);
-    if (!lint.error && lint.status !== 0) throw new Error(`Info.plist is not valid: ${lint.stdout}${lint.stderr}`);
-  }
-  logger.log('[standalone-bundle] sanity gate passed');
-}
-
-// Prove the bundled runtime can open a SQLite database. This checks storage,
-// not server startup or dependency completeness; desktop packages also run
-// desktop-verify-resources.js after electron-builder copies their resources.
-// Cross-arch builds on a host that cannot execute the target runtime (Linux
-// arm64 building x64) skip instead of failing — CI runs those natively.
-function verifyRuntimeSqlite({
-  runtimeNode,
-  serverDir = path.resolve(__dirname, '..'),
-  logger = console,
-  timeoutMs = 60_000,
-} = {}) {
-  if (!runtimeNode || !fs.existsSync(runtimeNode)) {
-    logger.log('[standalone-bundle] runtime smoke skipped: no bundled runtime to test with');
-    return { ok: false, skipped: true, reason: 'runtime-missing' };
-  }
-  const res = spawnSync(runtimeNode, ['--disable-warning=ExperimentalWarning', '-e', RUNTIME_SMOKE_SCRIPT],
-    { cwd: serverDir, encoding: 'utf8', timeout: timeoutMs,
-      env: { ...process.env, MULTICC_RUST_ADDON: '', MULTICC_RUST_PREBUILT_DIR: '' } });
-  if (res.error) {
-    const code = res.error.code;
-    if (code === 'ENOEXEC' || code === 'EPERM' || code === 'EACCES') {
-      logger.log(`[standalone-bundle] runtime smoke skipped: this host cannot execute the target runtime (${code})`);
-      return { ok: false, skipped: true, reason: code };
-    }
-    throw new Error(`runtime smoke could not run: ${res.error.message}`);
-  }
-  if (res.status !== 0) {
-    const output = `${res.stdout || ''}${res.stderr || ''}`.trim().split('\n').slice(-6).join(' | ');
-    throw new Error(`the bundled runtime cannot open a SQLite database: ${output}`);
-  }
-  logger.log('[standalone-bundle] runtime smoke passed (Rust SQLite works under the bundled runtime)');
-  return { ok: true, skipped: false };
-}
-
-// The runtime is the one binary every install executes first, and it carries no
-// extension for verifyNativeArch to notice: a bundled runtime for the wrong
-// arch or the wrong OS is invisible to a file listing, installs fine, and dies
-// at exec time on the user's machine (the first Windows build shipped a
-// bin/node layout that never existed). Read the header of what actually landed.
-function verifyRuntimeArch({ runtimeNode, arch, platform, logger = console }) {
-  if (!runtimeNode || !fs.existsSync(runtimeNode)) {
-    throw new Error(`no runtime to verify at ${runtimeNode || '(undefined)'}`);
-  }
-  const found = nativeBinaryArch(runtimeNode);
-  if (found !== arch) {
-    throw new Error(`the staged runtime is ${found}, expected ${arch} (${runtimeNode})`);
-  }
-  const format = nativeBinaryPlatform(runtimeNode);
-  if (format !== platform) {
-    throw new Error(`the staged runtime is a ${format || 'unrecognised'} binary, expected ${platform} (${runtimeNode})`);
-  }
-  logger.log(`[standalone-bundle] runtime arch verified (${platform}/${arch})`);
-  return { arch: found, platform: format };
-}
-
-// The macOS package ships a prebuilt universal MultiCC Agent next to its
-// source, so a user's Mac needs no Xcode command line tools: install-agent.sh
-// takes it when prebuilt/source.sha256 matches the source (and builds locally
-// otherwise). Built on the release's macOS runner; a non-macOS host cannot
-// compile Swift for macOS, so it skips and installs fall back to local builds.
 function prebuildMacosAgent({ serverDir, logger = console, hostPlatform = process.platform }) {
   if (hostPlatform !== 'darwin') {
     logger.log('[standalone-bundle] macOS agent prebuild skipped: needs a macOS build host');
@@ -601,80 +338,6 @@ function prebuildMacosAgent({ serverDir, logger = console, hostPlatform = proces
 // root (wrappers + archive, see writePlatformShell/archiveBundle) and the
 // Electron desktop app adds a shell. Staging lives here, once, so the two can
 // never drift into "the dmg runs a different server than the tarball".
-async function stageResources({
-  repoRoot,
-  resourcesDir,
-  platform,
-  arch,
-  nodeVersion = DEFAULT_NODE_VERSION,
-  install = true,
-  runtime: withRuntime = true,
-  verify = true,
-  cacheDir = path.join(os.tmpdir(), 'multicc-standalone-cache'),
-  runtimeTarball = null,
-  agent = true,
-  logger = console,
-}) {
-  assertNodeVersionSupported(nodeVersion);
-  fs.rmSync(resourcesDir, { recursive: true, force: true });
-  fs.mkdirSync(resourcesDir, { recursive: true });
-
-  // Cross-arch builds: the staged production deps (and every prebuilt native
-  // addon left in them) must match the TARGET, not the build host.
-  // prebuild-install reads npm_config_arch/npm_config_target when picking a
-  // binary, so these stay pinned. Rust uses N-API, while sherpa-onnx still needs
-  // the right arch and the right runtime ABI.
-  const npmEnv = {
-    // Target the BUNDLED runtime, not the build host: without this a staged
-    // addon is built for whatever Node runs the build (ABI 147 on a Node 26
-    // host) and the bundle dies at the first require() with ERR_DLOPEN_FAILED.
-    npm_config_target: nodeVersion,
-    npm_config_runtime: 'node',
-    npm_config_arch: arch,
-    npm_config_platform: platform,
-    npm_config_os: platform,
-    npm_config_cpu: arch,
-  };
-  const staged = stageServer({
-    repoRoot,
-    out: path.join(resourcesDir, 'app-server'),
-    install,
-    npmEnv,
-    logger,
-  });
-  if (platform === 'darwin' && agent) {
-    prebuildMacosAgent({ serverDir: path.join(resourcesDir, 'app-server'), logger });
-  }
-
-  let runtime = null;
-  if (withRuntime) {
-    const fetched = await fetchNodeRuntime({
-      nodeVersion,
-      platform,
-      arch,
-      cacheDir,
-      runtimeTarball,
-      logger,
-    });
-    extractRuntime({
-      archive: fetched.archive,
-      platform,
-      dest: path.join(resourcesDir, 'runtime'),
-      logger,
-    });
-    runtime = fetched;
-    verifyRuntimeArch({ runtimeNode: runtimeNodePath(resourcesDir, platform), arch, platform, logger });
-    if (verify) {
-      verifyRuntimeSqlite({ runtimeNode: runtimeNodePath(resourcesDir, platform), serverDir: path.join(resourcesDir, 'app-server'), logger });
-    }
-  } else {
-    logger.log('[standalone-bundle] staging without a Node runtime');
-  }
-
-  copyLauncher({ repoRoot, resourcesDir, logger });
-  return { staged, runtime, resourcesDir };
-}
-
 // The plugins this package ships, so an upgrade can tell them from ones someone
 // installed by hand next to them (standalone-cli.js carryUserPlugins).
 function bundledPlugins(resourcesDir) {
@@ -697,7 +360,7 @@ function writeManifest({ resourcesDir, version, platform, arch, nodeVersion, nod
     backend,
     productionDependencies: install,
     builtAt: new Date().toISOString(),
-    macosMinimum: platform === 'darwin' ? (backend === 'rust' ? MACOS_FLOOR : macosFloorForNode(nodeVersion)) : null,
+    macosMinimum: platform === 'darwin' ? MACOS_FLOOR : null,
     builtinPlugins: bundledPlugins(resourcesDir),
   };
   fs.writeFileSync(path.join(resourcesDir, 'bundle-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
@@ -715,7 +378,10 @@ function archiveBundle({ bundleDir, outDir, name, platform = process.platform, l
     createZipArchive({ rootDir: bundleDir, out: archive, logger });
   } else {
     fs.rmSync(archive, { force: true });
-    const res = spawnSync('tar', ['-czf', archive, '-C', outDir, path.basename(bundleDir)], { stdio: 'inherit' });
+    const res = spawnSync('tar', ['-czf', archive, '-C', outDir, path.basename(bundleDir)], {
+      stdio: 'inherit',
+      env: { ...process.env, COPYFILE_DISABLE: '1' },
+    });
     if (res.status !== 0) {
       throw new Error(res.status === null
         ? `tar never completed (${res.error ? res.error.code || res.error.message : 'unknown error'})`
@@ -794,38 +460,23 @@ if (require.main === module) {
 
 module.exports = {
   BUNDLE_README,
-  DEFAULT_NODE_VERSION,
-  LAUNCHER_LIB_FILES,
   MACOS_FLOOR,
   SUPPORTED_ARCHES,
   SUPPORTED_PLATFORMS,
   archiveBundle,
-  assertNodeVersionSupported,
   bundledPlugins,
   buildStandaloneBundle,
   bundleName,
   bundleReadme,
-  copyLauncher,
-  extractRuntime,
-  fetchNodeRuntime,
-  macosFloorForNode,
   macosCommandScript,
   macosInfoPlist,
   macosLauncherScript,
   prebuildMacosAgent,
   multiccWrapper,
   multiccWrapperWindows,
-  nodeDistFileName,
-  nodeDistUrl,
   parseArgs,
-  parseShasums,
   posixScript,
-  runtimeNodePath,
-  sanityGate,
   sha256File,
-  stageResources,
-  verifyRuntimeArch,
-  verifyRuntimeSqlite,
   windowsCommandScript,
   windowsScript,
   writeManifest,

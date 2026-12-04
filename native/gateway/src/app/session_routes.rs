@@ -197,6 +197,32 @@ pub(crate) fn terminal_command_for_session<'a>(
     cli_bin::terminal_command(options)
 }
 
+pub(crate) async fn restart_managed_terminal(app: &Arc<App>, id: &str) -> Result<Value, String> {
+    let (app, id) = (app.clone(), id.to_owned());
+    tokio::spawn(async move {
+        native::prepare_terminal_workspace(&app, &id).await?;
+        let _directory = app.directory_write.lock().await;
+        let _write = app.session_routes_write.lock().await;
+        native::restart_managed_terminal(&app, &id).await
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+pub(crate) async fn attach_or_start_terminal(
+    app: &Arc<App>,
+    id: &str,
+) -> Result<(crate::terminal::TerminalHandle, String), String> {
+    let (app, id) = (app.clone(), id.to_owned());
+    tokio::spawn(async move {
+        let _directory = app.directory_write.lock().await;
+        let _write = app.session_routes_write.lock().await;
+        native::attach_or_start_terminal(&app, &id).await
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 pub(crate) async fn restart_terminal<F>(
     app: &Arc<App>,
     id: &str,

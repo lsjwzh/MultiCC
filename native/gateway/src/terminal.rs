@@ -23,6 +23,12 @@ mod tmux;
 const BACKLOG_BYTES: usize = 512 * 1024;
 const OUTPUT_FRAME: usize = 8192;
 const OUTPUT_DRAIN: Duration = Duration::from_millis(500);
+pub const TMUX_DETACH_MESSAGE: &str =
+    "tmux client disconnected while its session is still running";
+
+pub fn is_tmux_detach_exit(exit: &TerminalExit) -> bool {
+    exit.error.as_deref() == Some(TMUX_DETACH_MESSAGE)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalBackend {
@@ -304,6 +310,94 @@ impl TerminalManager {
 
         tokio::spawn(supervise(
             process, target, stop_rx, control_rx, output, status_tx,
+        ));
+        Ok(handle)
+    }
+
+    pub async fn has_tmux_session(&self, session_id: &str) -> bool {
+        if session_id.is_empty()
+            || session_id.len() > 200
+            || !session_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return false;
+        }
+        tmux::session_exists(session_id).await
+    }
+
+    pub async fn attach_tmux(
+        &self,
+        session_id: &str,
+        size: TerminalSize,
+    ) -> io::Result<TerminalHandle> {
+        size.validate()?;
+        if session_id.is_empty()
+            || session_id.len() > 200
+            || !session_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid terminal session id",
+            ));
+        }
+        let manager = self.clone();
+        let id = session_id.to_owned();
+        tokio::spawn(async move { manager.attach_tmux_owned(id, size).await })
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    async fn attach_tmux_owned(
+        &self,
+        id: String,
+        size: TerminalSize,
+    ) -> io::Result<TerminalHandle> {
+        let _launch = self.launch.lock().await;
+        {
+            let state = self.state.lock().unwrap();
+            if state.closed {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "terminal manager is shutting down",
+                ));
+            }
+            if let Some(handle) = state
+                .sessions
+                .get(&id)
+                .filter(|handle| matches!(handle.status(), TerminalStatus::Running { .. }))
+            {
+                return Ok(handle.clone());
+            }
+        }
+        let (spec, target) = tmux::attach_existing(&id, size).await?;
+        let process = platform::spawn(spec).await?;
+        let (status_tx, status) = watch::channel(TerminalStatus::Running { pid: process.pid });
+        let (stop, stop_rx) = watch::channel(Stop::Running);
+        let (control, control_rx) = mpsc::channel(16);
+        let output = Arc::new(Mutex::new(Output::new()));
+        let handle = TerminalHandle {
+            status,
+            stop,
+            control,
+            output: Arc::clone(&output),
+            target: Some(target.clone()),
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            state.sessions.insert(id.clone(), handle.clone());
+            state.launches.retain(|previous| previous != &id);
+            state.launches.push_back(id);
+        }
+        tokio::spawn(supervise(
+            process,
+            Some(target),
+            stop_rx,
+            control_rx,
+            output,
+            status_tx,
         ));
         Ok(handle)
     }

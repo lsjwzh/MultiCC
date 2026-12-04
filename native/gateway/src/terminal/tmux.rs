@@ -286,6 +286,57 @@ pub(super) async fn attach_spec(
     Ok((client, target))
 }
 
+#[cfg(unix)]
+pub(super) async fn session_exists(id: &str) -> bool {
+    let target = Target {
+        name: format!("multicc-{id}"),
+        created: false,
+    };
+    target.has_session().await.unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub(super) async fn session_exists(_: &str) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub(super) async fn attach_existing(
+    id: &str,
+    size: TerminalSize,
+) -> io::Result<(TerminalSpec, Target)> {
+    let target = Target {
+        name: format!("multicc-{id}"),
+        created: false,
+    };
+    if !target.has_session().await? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "tmux session not found",
+        ));
+    }
+    let client = TerminalSpec {
+        program: "tmux".into(),
+        args: vec!["attach-session".into(), "-t".into(), target.exact().into()],
+        cwd: None,
+        env: vec![("TMUX".into(), None)],
+        size,
+        backend: TerminalBackend::Direct,
+    };
+    Ok((client, target))
+}
+
+#[cfg(windows)]
+pub(super) async fn attach_existing(
+    _: &str,
+    _: TerminalSize,
+) -> io::Result<(TerminalSpec, Target)> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "tmux terminals require Unix",
+    ))
+}
+
 #[cfg(windows)]
 pub(super) async fn attach_spec(_: &str, _: TerminalSpec) -> io::Result<(TerminalSpec, Target)> {
     Err(io::Error::new(

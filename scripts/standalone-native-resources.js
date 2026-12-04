@@ -40,6 +40,11 @@ function nativeResources({ repoRoot, resourcesDir, platform, arch, logger = cons
   };
   for (const name of COMPANIONS) copyBinary(name, binaries);
   if (platform === 'win32') copyBinary('multicc-desktop-agent', binaries);
+  // Bundled skill CLIs (e.g. skills/multicc-artifact/scripts/artifact) locate the
+  // companion gateway relatively at app-server/bin/multicc-gateway.
+  const appBin = path.join(out, 'bin');
+  fs.mkdirSync(appBin, { recursive: true });
+  copyBinary('multicc-gateway', appBin);
   copyBinary('multicc-standalone', resourcesDir);
 
   fs.cpSync(path.join(repoRoot, 'public'), path.join(out, 'public'), {

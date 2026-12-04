@@ -27,9 +27,108 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::host_port;
 use multicc_core::turn_hook::runtime;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 mod codex_trust;
 pub(crate) use codex_trust::ApprovedPaths;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexLease {
+    pub(crate) epoch: u64,
+    pub(crate) cwd: PathBuf,
+    pub(crate) managed_root: PathBuf,
+    pub(crate) managed_home: PathBuf,
+}
+
+fn codex_lease_path(root: &Path) -> PathBuf {
+    root.join("turn-hooks/codex-leases.json")
+}
+
+pub(crate) fn save_codex_lease(
+    root: &Path,
+    session: &str,
+    lease: &CodexLease,
+) -> Result<(), String> {
+    let path = codex_lease_path(root);
+    let dir = root.join("turn-hooks");
+    multicc_core::turn_hook::spool::mkdir(&dir).map_err(|e| e.to_string())?;
+    let _lock = multicc_core::provider_store::lock(&path)?;
+    let mut table = match multicc_core::provider_store::read(&path)? {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    table.insert(
+        session.to_owned(),
+        serde_json::to_value(lease).map_err(|e| e.to_string())?,
+    );
+    multicc_core::state_file::write_json_atomic(&path, &Value::Object(table))
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn clear_codex_lease(root: &Path, session: &str) -> Result<(), String> {
+    let path = codex_lease_path(root);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let _lock = multicc_core::provider_store::lock(&path)?;
+    let mut table = match multicc_core::provider_store::read(&path)? {
+        Some(Value::Object(map)) => map,
+        _ => return Ok(()),
+    };
+    if table.remove(session).is_some() {
+        multicc_core::state_file::write_json_atomic(&path, &Value::Object(table))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load_codex_lease(root: &Path, session: &str) -> Result<Option<CodexLease>, String> {
+    let path = codex_lease_path(root);
+    let Some(Value::Object(map)) = multicc_core::provider_store::read(&path)? else {
+        return Ok(None);
+    };
+    let Some(entry) = map.get(session) else {
+        return Ok(None);
+    };
+    serde_json::from_value(entry.clone())
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+fn requested_launch_epoch(ctx: &RequestCtx) -> Option<u64> {
+    if let Some(raw) = ctx.headers.get("x-multicc-launch-epoch") {
+        if let Ok(parsed) = raw.trim().parse::<u64>() {
+            return Some(parsed);
+        }
+    }
+    match http_gate::query_value(&ctx.original_url, "epoch") {
+        multicc_core::http_gate::QueryValue::Text(raw) => raw.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+pub(crate) async fn native_codex_trust_for_app(app: &App, ctx: &RequestCtx) -> Response<Body> {
+    let Some(session) = session_id_from_path(&ctx.path).filter(|id| is_session_id(id)) else {
+        return not_launched(ctx);
+    };
+    let root = app.data_root.clone();
+    let sid = session.clone();
+    let lease = tokio::task::spawn_blocking(move || load_codex_lease(&root, &sid)).await;
+    let lease = match lease {
+        Ok(Ok(lease)) => lease,
+        _ => return internal(ctx, "turn hooks: terminal lease read failed"),
+    };
+    let requested_epoch = requested_launch_epoch(ctx);
+    let approved = lease.as_ref().map(|l| ApprovedPaths {
+        epoch: requested_epoch.unwrap_or(l.epoch),
+        cwd: l.cwd.as_path(),
+        managed_root: l.managed_root.as_path(),
+        managed_home: l.managed_home.as_path(),
+    });
+    native_codex_trust(app, ctx, approved).await
+}
 
 /// The host port the Node child serves (`src/routes/host-read-host.js`).
 const HOST_PATH: &str = "/api/__host/turn-ledger";

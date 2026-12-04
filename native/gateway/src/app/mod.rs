@@ -211,6 +211,10 @@ pub enum Route {
     CodexProxyTraceOptions,
     ScanHistoryGet,
     ScanHistoryOptions,
+    ScanStatusGet,
+    ScanStatusOptions,
+    ScanRunPost,
+    ScanRunOptions,
     ModelCatalogGet(model_catalogs::Catalog),
     ModelCatalogOptions(model_catalogs::Catalog),
     ProviderModelsGet,
@@ -720,6 +724,10 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
         ("debug/codex-proxy-trace", "OPTIONS") => Some(Route::CodexProxyTraceOptions),
         ("scan/history", "GET" | "HEAD") => Some(Route::ScanHistoryGet),
         ("scan/history", "OPTIONS") => Some(Route::ScanHistoryOptions),
+        ("scan/status", "GET" | "HEAD") => Some(Route::ScanStatusGet),
+        ("scan/status", "OPTIONS") => Some(Route::ScanStatusOptions),
+        ("scan/run", "POST") => Some(Route::ScanRunPost),
+        ("scan/run", "OPTIONS") => Some(Route::ScanRunOptions),
         _ => None,
     }
 }
@@ -1527,10 +1535,14 @@ pub async fn handle(
             return scan::local_history(&ctx, &app.scan_history);
         }
         Route::ScanHistoryGet => return scan::history(&ctx, host).await,
+        Route::ScanStatusGet => return scan::local_status(&ctx, &app.scan_history),
+        Route::ScanRunPost => return scan::local_run(&app, &ctx, &body).await,
+        Route::ScanRunOptions => return options(&ctx, "POST"),
         Route::ServerInfoOptions
         | Route::VersionCheckOptions
         | Route::CodexProxyTraceOptions
-        | Route::ScanHistoryOptions => return options(&ctx, "GET,HEAD"),
+        | Route::ScanHistoryOptions
+        | Route::ScanStatusOptions => return options(&ctx, "GET,HEAD"),
         Route::DownloadOptions
         | Route::UploadStatsOptions
         | Route::ProviderLimitHistoryOptions
@@ -1611,7 +1623,7 @@ pub async fn handle(
         Route::TurnLedger(turn_ledger::Route::TrustGet | turn_ledger::Route::TrustPost)
             if !app.node_enabled =>
         {
-            return turn_ledger::native_codex_trust(&app, &ctx, None).await;
+            return turn_ledger::native_codex_trust_for_app(&app, &ctx).await;
         }
         Route::TurnLedger(route) => return turn_ledger::handle(&ctx, route, host).await,
         Route::FilesGet => return file_transfer::files(&app, &ctx, host).await,

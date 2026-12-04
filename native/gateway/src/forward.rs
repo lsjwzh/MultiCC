@@ -411,6 +411,14 @@ async fn dispatch(
         let (peer, _) = upstream.addresses();
         return crate::app::workspace_stream::upgrade(app, peer.ip(), request).await;
     }
+    if !app.node_enabled
+        && app.auth.has_local()
+        && crate::ws_terminal::claims(request.uri())
+        && is_websocket_upgrade(request.headers())
+    {
+        let (peer, _) = upstream.addresses();
+        return crate::ws_terminal::handle_ws(app, peer, request).await;
+    }
     if (crate::ws_chat::claims(request.uri().path())
         || (upstream.node_absent() && crate::ws_chat::claims_air(request.uri())))
         && is_websocket_upgrade(request.headers())

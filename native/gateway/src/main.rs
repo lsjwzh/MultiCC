@@ -11,18 +11,14 @@ fn usage() {
     println!(
         "usage:
   multicc-gateway serve --cwd <dir> [--no-node] [--stdin-lifeline] [--ephemeral-loopback]
-  multicc-gateway serve --cwd <dir> --node <node executable> [--stdin-lifeline] [--ephemeral-loopback] [--] <script> [args...]
   multicc-gateway router-mcp
   multicc-gateway artifact <page|file|list|rm> [args...]
   multicc-gateway --version
 
-Rust is the default. With an explicit --node the front door spawns the
-script (default server.js) on 127.0.0.1 with MULTICC_GATEWAY_CHILD=1 and
-MULTICC_GATEWAY_INTERNAL_PORT set, and forwards to it. With --no-node no child
-is spawned: routes it would have forwarded, and native routes that need the
-authentication snapshot Node owns, answer 503 node_runtime_absent. Both
-modes read .env from --cwd and bind the port their bind policy selects.
---stdin-lifeline makes EOF on stdin stop the front door the way SIGINT does.
+Pure-Rust MultiCC server. Reads .env from --cwd (or MULTICC_ENV_FILE) and binds
+the port selected by the network bind policy. --no-node is accepted for
+compatibility and is the default production mode.
+--stdin-lifeline makes EOF on stdin stop the server the way SIGINT does.
 --ephemeral-loopback binds 127.0.0.1 on an OS-assigned port for isolated local
 launches; the listening log reports the actual port."
     );

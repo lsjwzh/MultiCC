@@ -134,6 +134,7 @@ struct Active {
     observed_roles: usage::ObservedRoles,
     error: Option<String>,
     timeline: Option<multicc_core::turn_progress::timeline::Timeline>,
+    unverified_stop: bool,
 }
 
 impl Active {
@@ -178,13 +179,19 @@ impl Host {
 
     pub(crate) async fn drain(&self) -> bool {
         self.draining.store(true, Ordering::Release);
-        tokio::time::timeout(Duration::from_secs(25), async {
+        let mut had_unverified = false;
+        let drained = tokio::time::timeout(Duration::from_secs(25), async {
             loop {
                 let sessions: Vec<_> = self.sessions.lock().await.values()
                     .filter_map(|cell| cell.get().cloned()).collect();
                 let mut busy = false;
                 for session in sessions {
                     let mut state = session.lock().await;
+                    if state.active.as_ref().is_some_and(|turn| turn.unverified_stop) {
+                        had_unverified = true;
+                        busy |= state.shell_worker;
+                        continue;
+                    }
                     busy |= state.active.is_some() || state.shell_worker;
                     if let Some(cancel) = state.active.as_mut().and_then(|turn| turn.take_cancel_for("shutdown")) {
                         let _ = cancel.send(());
@@ -195,7 +202,8 @@ impl Host {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        }).await.is_ok()
+        }).await.is_ok();
+        drained && !had_unverified
     }
 
     /// Serialize admission with maintenance, including for ids that have
@@ -1612,6 +1620,7 @@ async fn prepare_turn(
         error: None,
         timeline: codex
             .then(|| multicc_core::turn_progress::timeline::Timeline::new(auth_runtime::now_ms())),
+        unverified_stop: false,
     });
     host.hub.clear_replay(id);
     let turn = state.active.as_ref().expect("installed turn");
@@ -1793,6 +1802,12 @@ async fn run_turn(
         writer_stopped: true,
     });
     if let Err(error) = turn_runtime::stop_proof(app, id, &launched.record, turn_id, result.writer_stopped).await {
+        {
+            let mut state = session.lock().await;
+            if let Some(active) = state.active.as_mut().filter(|active| active.id == turn_id) {
+                active.unverified_stop = true;
+            }
+        }
         turn_runtime::publish_unverified(app, id, &error);
         return TurnEnd {
             id: launched.turn_id, attempt: launched.attempt_id, phase: "failed",

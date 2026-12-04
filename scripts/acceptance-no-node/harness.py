@@ -324,7 +324,7 @@ class Context:
 (allow network-outbound (remote ip "localhost:*"))
 (deny process-exec (regex #"/(node|nodejs|npm|npx)([.]exe)?$"))
 (deny file-write*)
-(allow file-write* (subpath %s) (literal "/dev/null") (literal "/dev/tty"))
+(allow file-write* (subpath %s) (literal "/dev/null") (literal "/dev/tty") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))
 """
             profile %= json.dumps(str(self.root))
             if self.item == "25":
