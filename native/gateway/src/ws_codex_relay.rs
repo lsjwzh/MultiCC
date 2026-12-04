@@ -281,6 +281,7 @@ pub async fn handle_ping(
 
 /// `WS /codex-proxy/<providerId>/cli-turn`
 pub async fn handle_ws(
+    app: &Arc<App>,
     peer: SocketAddr,
     host_port_num: u16,
     public_port: u16,
@@ -297,12 +298,23 @@ pub async fn handle_ws(
 
     let (parts, body) = request.into_parts();
     let ctx = RequestCtx::new(&parts);
-    let headers = match provider_relay::admission(&ctx, &peer.ip().to_string(), host_port_num).await
+    let headers = match provider_relay::admission_for_app(
+        app,
+        &ctx,
+        &peer.ip().to_string(),
+        host_port_num,
+    )
+    .await
     {
         Ok(headers) => headers,
         Err(refusal) => return *refusal,
     };
-    match lookup_host_codex_provider(host_port_num, &provider_id).await {
+    let lookup = if app.node_enabled {
+        lookup_host_codex_provider(host_port_num, &provider_id).await
+    } else {
+        provider_relay::provider_name(app, "codex", &provider_id).await
+    };
+    match lookup {
         Ok(Some(_)) => {}
         Ok(None) => {
             return express::json(

@@ -253,8 +253,9 @@ pub(crate) async fn patch_provider_session(
     row: &Value,
     body: &Value,
     dry_run: bool,
+    require_idle: bool,
 ) -> Result<Value, String> {
-    native::patch_provider_session(app, id, row, body, dry_run).await
+    native::patch_provider_session(app, id, row, body, dry_run, require_idle).await
 }
 
 /// This cluster's own share of Express's automatic `OPTIONS` `Allow` for the

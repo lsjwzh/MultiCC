@@ -47,7 +47,7 @@ use multicc_core::{
     session_records::{MutationError, RecordTables},
 };
 use serde_json::{json, Value};
-use tokio::{fs, io::AsyncWriteExt};
+use tokio::fs;
 
 use super::directory_list::{self, base_branch, directory_json, git_run, push_state};
 use crate::app::express::{self, RequestCtx};
@@ -1239,24 +1239,18 @@ async fn directory_event(app: &App, dir: &Value, kind: &str, detail: String) {
         return;
     };
     let event = json!({"ts":super::now_ms(), "type":kind, "sessionId":null, "sessionLabel":null, "detail":detail});
-    let path = app.data_root.join("events");
-    let mut line = event.to_string().into_bytes();
-    line.push(b'\n');
-    let result = async {
-        fs::create_dir_all(&path).await?;
-        let mut options = fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        options
-            .open(path.join(format!("{id}.jsonl")))
-            .await?
-            .write_all(&line)
-            .await
-    }
+    let root = app.data_root.clone();
+    let workspace = app.workspace_stream.clone();
+    let id = id.to_owned();
+    let event_id = id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        super::workspace_stream::append(&workspace, &root, &event_id, event)
+    })
     .await;
-    if let Err(err) = result {
-        eprintln!("[multicc] directory event write failed for {id}: {err}");
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => eprintln!("[multicc] directory event write failed for {id}: {err}"),
+        Err(err) => eprintln!("[multicc] directory event task failed for {id}: {err}"),
     }
 }
 

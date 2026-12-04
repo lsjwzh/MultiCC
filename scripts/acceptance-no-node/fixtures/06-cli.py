@@ -118,8 +118,9 @@ def router_inventory():
     data = result.get("structuredContent", {})
     if data.get("code") in ("rust_backend_unavailable", "node_runtime_absent", "router_owner_unavailable"):
         return "blocked: " + data["code"]
-    if result.get("isError") is False and data.get("ok") is True and data.get("machines") == []:
-        return json.dumps({"ok": data["ok"], "machines": data["machines"]})
+    if (result.get("isError") is False and data.get("machines") == []
+            and data.get("self", {}).get("local") is True and data["self"].get("id")):
+        return json.dumps(data)
     return "unexpected router tool result"
 
 

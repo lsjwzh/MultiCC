@@ -404,7 +404,8 @@ def router_reply(ctx, text):
     if text.startswith("blocked: "):
         ctx.block(text)
     inventory = json.loads(text)
-    ctx.require(inventory == {"ok": True, "machines": []}, "the live tool read the isolated machine inventory")
+    ctx.require(inventory.get("machines") == [] and inventory.get("self", {}).get("local") is True
+                and bool(inventory["self"].get("id")), "the live tool read the isolated machine inventory")
     return inventory
 
 
