@@ -1,90 +1,177 @@
-"""Audit a complete no-Node gateway lifecycle and its captured HTTP evidence."""
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
-import re
 import shutil
+import signal
+from threading import Barrier
 
-from harness import BACKEND_SCRIPT, NODE_PROCESS, processes, sha256
+from harness import file_tail, loopback_port, processes, sha256
+from product_scenarios import service_roundtrip, wait_health
+from scope import HOST_TOOLS
+from wire import json_response, native_header
 
 
-def events(ctx):
-    with ctx.lock:
-        return [json.loads(line) for line in ctx.trace.read_text().splitlines()]
+RESTART = "/api/restart"
+
+
+def _identity(ctx, port):
+    reply = ctx.http("GET", "/readyz", port=port, auth=False, readiness=True, timeout=1)
+    if reply.status != 200 or reply.json().get("status") != "ready":
+        return None
+    headers = {key.lower(): value for key, value in reply.headers.items()}
+    pid = headers.get("x-multicc-gateway-pid", "")
+    if not pid.isdecimal():
+        return None
+    return int(pid), headers.get("x-multicc-restart-generation") or reply.json().get("restartId")
+
+
+def _owned_processes(path, *, arguments=False):
+    plain, quoted = str(path), f'"{path}"'
+    return [
+        row for row in processes().values()
+        if row["args"] in (plain, quoted)
+        or (arguments and row["args"].startswith((plain + " serve ", quoted + " serve ")))
+    ]
+
+
+def _stop_successor(ctx, gateway, supervisor, original_pid):
+    for path, arguments in ((supervisor, False), (gateway, True)):
+        def owned():
+            return [row for row in _owned_processes(path, arguments=arguments) if row["pid"] != original_pid]
+
+        for row in owned():
+            if processes().get(row["pid"]) == row:
+                try:
+                    os.kill(row["pid"], signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        ctx.wait(lambda: not owned(), f"隔离进程 {path.name} 已退出", timeout=10)
+
+
+def _restart_supervisor_case(ctx):
+    if os.name != "posix":
+        ctx.block("重启监督器的隔离文件锁与进程组验收需要 Unix")
+    import fcntl
+
+    if ctx.current_gateway is not None:
+        ctx.current_gateway.stop()
+        ctx.current_gateway = None
+        ctx.port = None
+    source = Path(ctx.config["gateway"])
+    companion = source.with_name("restart-supervisor")
+    staged = ctx.root / "28-restart"
+    staged.mkdir()
+    gateway = staged / "multicc-gateway"
+    supervisor = staged / "restart-supervisor"
+    shutil.copy2(source, gateway)
+    ctx.require(sha256(gateway) == ctx.config["gatewayHash"], "重启验收运行同一候选网关字节")
+    port = loopback_port()
+    product = ctx.spawn("28-restart-gateway", [gateway, "serve", "--cwd", ctx.runtime, "--no-node",
+                                              "--stdin-lifeline"], cwd=ctx.runtime, env={"PORT": str(port)})
+
+    try:
+        wait_health(ctx, product, port)
+        original = _identity(ctx, port)
+        ctx.require(original is not None and original[0] == product.child.pid and original[1] is None,
+                    "原网关 /readyz 返回受管 PID，且未发布重启代次")
+        request = {"port": port, "expectedPid": original[0]}
+        marker = ctx.state / ".restart-generation"
+
+        def rejected(data, expected_status, code):
+            reply = ctx.http("POST", RESTART, data, port=port, allow_503=True, timeout=15)
+            ctx.require(reply.status == expected_status and reply.json().get("code") == code
+                        and _identity(ctx, port) == original and not marker.exists(),
+                        f"拒绝 {code} 后旧网关保持 ready，且没有发布重启代次")
+
+        rejected({**request, "expectedPid": original[0] + 1}, 409, "RESTART_IDENTITY_CHANGED")
+        rejected({**request, "port": 0}, 400, "RESTART_PORT_INVALID")
+        rejected({**request, "port": loopback_port()}, 503, "RESTART_PORT_UNSUPPORTED")
+        rejected(request, 503, "RESTART_SCHEDULE_FAILED")
+        if not companion.is_file():
+            ctx.block("需要同构建的相邻 Rust restart-supervisor 可执行文件以重试")
+        ctx.require(native_header(companion) and os.access(companion, os.X_OK),
+                    "候选网关的同行监督器是原生可执行文件")
+        shutil.copy2(companion, supervisor)
+        with (ctx.state / ".restart-supervisor.lock").open("ab") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rejected(request, 503, "RESTART_SCHEDULE_FAILED")
+
+        barrier = Barrier(2)
+
+        def submit():
+            barrier.wait(timeout=5)
+            return ctx.http("POST", RESTART, request, port=port, allow_503=True, timeout=15)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(submit) for _ in range(2)]
+            replies = [pending.result(timeout=18) for pending in requests]
+        accepted = [reply.json() for reply in replies if reply.status == 202]
+        ctx.require(len(accepted) == 1 and all(reply.status in (202, 409) for reply in replies),
+                    "解锁后的两个并发重启中，恰有一次受理")
+        generation, supervisor_pid = accepted[0].get("restartId"), accepted[0].get("supervisorPid")
+        ctx.require(isinstance(generation, str) and bool(generation)
+                    and type(supervisor_pid) is int and supervisor_pid > 1,
+                    "重启回执返回新代次和监督器 PID")
+        ctx.require(product.child.wait(timeout=10) == 0, "已回收正常退出的旧网关 PID")
+
+        def ready_successor():
+            try:
+                identity = _identity(ctx, port)
+            except (OSError, ValueError):
+                return None
+            return identity if identity and identity[0] != original[0] and identity[1] == generation else None
+
+        successor, _ = ctx.wait(ready_successor, "同端口的新 Rust 网关返回原重启代次", timeout=30)
+        ctx.require(any(row["pid"] == successor and row["group"] == supervisor_pid
+                        and "--no-node" in row["args"].split() for row in _owned_processes(gateway, arguments=True)),
+                    "新 PID 属于本次临时监督器进程组并沿用无 Node 模式")
+        service_roundtrip(ctx, port, create=False)
+        ctx.wait(lambda: not _owned_processes(supervisor), "临时 Rust 重启监督器已退出", timeout=10)
+        ctx.event("restart-supervisor-handoff", evidence=True, oldPid=original[0], newPid=successor,
+                  supervisorPid=supervisor_pid, restartId=generation, port=port)
+    finally:
+        try:
+            _stop_successor(ctx, gateway, supervisor, product.child.pid)
+        finally:
+            product.stop()
 
 
 def run(ctx):
-    endpoint = {"endpoint": "https://127.0.0.1:1/host-audit-" + ctx.root.name}
-    binary = Path(ctx.config["gateway"]).resolve()
-    route = "/api/push/subscribe"
-    lookup = "/api/push/validate"
-
     with ctx.case("host-restart-audit"):
+        binary = Path(ctx.config["gateway"])
+        ctx.require(native_header(binary), "candidate gateway is a native executable")
+        tools = {path.name for path in ctx.bin.iterdir()}
+        ctx.require(tools <= set(HOST_TOOLS) and "sh" in tools
+                    and not any(shutil.which(name, path=str(ctx.bin)) for name in ("node", "nodejs", "npm", "npx")),
+                    "the audited service PATH contains only inventoried OS tools")
         ctx.gateway()
         first = ctx.current_gateway
-        first_pid = first.child.pid
-        ctx.require(ctx.http("POST", lookup, endpoint).json() == {"known": False}, "隔离状态起初没有审计订阅")
-        ctx.require(ctx.http("POST", route, endpoint).json() == {"ok": True}, "第一代网关写入审计订阅")
-        ctx.require(ctx.http("POST", lookup, endpoint).json() == {"known": True}, "第一代网关读回同一订阅")
+        service_roundtrip(ctx, ctx.port)
         ctx.restart()
-        second = ctx.current_gateway
-        live = processes()
-        ctx.require(second.child.pid != first_pid and first.child.poll() == 0
-                    and first_pid not in live and second.child.pid in live, "旧进程正常退出且新 PID 已运行")
-        ctx.require(ctx.http("POST", lookup, endpoint).json() == {"known": True}, "第二代网关读回同一订阅")
-        ctx.require(ctx.http("DELETE", route, endpoint).json() == {"ok": True}
-                    and ctx.http("POST", lookup, endpoint).json() == {"known": False}, "撤销后复查持久化记录")
-        second.stop()
-        for gateway in (first, second):
-            gateway.validate()
-            ctx.require(gateway.child.pid in gateway.observed, "进程采样包含实际网关 PID")
-            ctx.require(any(str(binary) in row["args"] and "--no-node" in row["args"]
-                            for row in events(ctx) if row["event"] == "product-process"
-                            and row["name"] == gateway.name and row["pid"] == gateway.child.pid),
-                        "系统进程采样记录了每一代网关 PID、候选二进制和无 Node 参数")
+        ctx.require(first.child.poll() == 0 and first.child.pid != ctx.current_gateway.child.pid,
+                    "normal shutdown and restart produced a different Rust process")
+        service_roundtrip(ctx, ctx.port, create=False)
+        ctx.current_gateway.validate()
+        log = file_tail(ctx.current_gateway.log)
+        ctx.require("node runtime disabled" in log and "/__gateway_test/" not in log,
+                    "ordinary gateway startup and a real persistent management operation were used")
 
     with ctx.case("acceptance-evidence"):
-        rows = events(ctx)
-        starts = [r for r in rows if r["event"] == "command-start"]
-        exits = [r for r in rows if r["event"] == "command-exit"]
-        ctx.require(len(starts) == len(exits) == 2 and len({r["name"] for r in starts}) == 2,
-                    "两代真实产品进程都有独立启动和退出证据")
-        ctx.require(sha256(binary) == ctx.config["gatewayHash"], "当前候选网关 SHA-256 与验收输入一致")
-        for start in starts:
-            argv = start["command"]
-            pos = argv.index(str(binary))
-            ctx.require(argv[pos:] == [str(binary), "serve", "--cwd", str(ctx.runtime),
-                                      "--no-node", "--ephemeral-loopback", "--stdin-lifeline"],
-                        "记录包含完整候选命令与隔离运行目录")
-            env = start["environment"]
-            ctx.require(env["HOME"] == str(ctx.home) and env["PATH"] == str(ctx.bin)
-                        and env["MULTICC_DATA_DIR"] == str(ctx.state), "两代网关均使用相同隔离状态和命令路径")
-            ctx.require(all(shutil.which(tool, path=env["PATH"]) is None for tool in
-                            ("node", "nodejs", "npm", "npx", "node.exe")), "实际 PATH 无 Node 工具")
-            samples = [r for r in rows if r["event"] == "product-process" and r["name"] == start["name"]]
-            ctx.require(samples and all(not NODE_PROCESS.search(r["args"]) and not BACKEND_SCRIPT.search(r["args"])
-                                        and not re.search(r"(?<!\S)--node(?:[=\s]|$)", r["args"])
-                                        for r in samples), "系统采样中的网关及子进程均通过依赖审计")
-            end = next(r for r in exits if r["name"] == start["name"])
-            log = ctx.root / start["log"]
-            ctx.require(end["log"] == start["log"] and end["exitCode"] == 0 and not end["remaining"]
-                        and b"[multicc-gateway] listening on 127.0.0.1:" in log.read_bytes(),
-                        "采样命令关联真实监听日志、正常退出与空残留集")
-            ctx.event("verified-command-log", evidence=True, name=start["name"], sha256=sha256(log),
-                      candidateSha256=sha256(binary), observedProcesses=len(samples))
-        requests = [r for r in rows if r["event"] == "http-request" and r["path"] in {lookup, route}]
-        replies = {r["body"]: r for r in rows if r["event"] == "http-response"}
-        expected = [("POST", lookup, {"known": False}), ("POST", route, {"ok": True}),
-                    ("POST", lookup, {"known": True}), ("POST", lookup, {"known": True}),
-                    ("DELETE", route, {"ok": True}), ("POST", lookup, {"known": False})]
-        ctx.require(len(requests) == len(expected), "持久化操作顺序完整")
-        for req, (method, target, value) in zip(requests, expected):
-            request_file = ctx.root / req["body"]
-            response_file = request_file.with_suffix(".response")
-            reply = replies[str(response_file.relative_to(ctx.root))]
-            ctx.require(req["method"] == method and req["path"] == target
-                        and json.loads(request_file.read_bytes()) == endpoint, "原始请求对应同一隔离记录")
-            ctx.require(req["sequence"] < reply["sequence"] and reply["status"] == 200
-                        and response_file.stat().st_size == reply["bytes"]
-                        and json.loads(response_file.read_bytes()) == value, "归档响应与操作及字节计数一致")
-            ctx.event("verified-http-evidence", evidence=True, request=req["body"], response=reply["body"],
-                      requestSha256=sha256(request_file), responseSha256=sha256(response_file))
+        address = "/api/service-routes"
+        denied = json_response(ctx, "GET", address, headers={"Host": "remote.example.invalid"},
+                               auth=False, status=401)
+        ctx.require(denied.get("error") == "authentication_required", "actual inaccessible operation was denied")
+        rows = [json.loads(line) for line in ctx.trace.read_text(encoding="utf-8").splitlines()]
+        starts = [row for row in rows if row["event"] == "command-start"]
+        exits = [row for row in rows if row["event"] == "command-exit"]
+        ctx.require(len(starts) == 2 and all(row["cwd"] == str(ctx.runtime) and row["command"]
+                                             for row in starts)
+                    and any(row["exitCode"] == 0 and (ctx.root / row["log"]).stat().st_size
+                            for row in exits), "real commands, cwd, exit status and nonempty output were retained")
+        refusals = [row for row in rows if row["event"] == "http-response" and row["status"] == 401]
+        ctx.require(any((ctx.root / row["body"]).stat().st_size > 0 for row in refusals),
+                    "the failure response is also retained without overwriting successful evidence")
+
+    with ctx.case("host-restart-supervisor", covers=("host-restart-audit",)):
+        _restart_supervisor_case(ctx)

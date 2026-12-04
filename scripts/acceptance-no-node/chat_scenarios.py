@@ -5,15 +5,15 @@ from pathlib import Path
 from wire import chat, write_json
 
 
-def prepare(ctx, *, sessions=("native",)):
-    fixture = ctx.here / "fixtures" / "claude"
+def prepare(ctx, *, sessions=("native",), fixture="claude", extra_sessions=()):
+    fixture = ctx.here / "fixtures" / fixture
     binary = ctx.root / "claude-fixture"
     binary.write_bytes(fixture.read_bytes())
     binary.chmod(0o700)
     write_json(ctx.state / "sessions.json", [
         {"id": ident, "kind": "chat", "type": "gateway", "cwd": str(ctx.work), "cli": "claude"}
         for ident in sessions
-    ])
+    ] + list(extra_sessions))
     ctx.gateway(env={"MULTICC_CLAUDE_BIN": str(binary)})
     return binary
 

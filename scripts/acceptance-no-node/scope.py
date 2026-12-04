@@ -23,7 +23,10 @@ ITEMS = {
         "codex-app-server-protocol", "native-cli-relay",
     )),
     "07": ("回合运行时", ("turn-admission-retry", "turn-cancel-hold")),
-    "08": ("历史与用量", ("history-replay-rotation", "usage-attribution")),
+    "08": ("历史与用量", (
+        "history-replay-rotation", "usage-attribution", "history-cross-execution-refresh",
+        "terminal-turn-ledger", "terminal-codex-trust",
+    )),
     "09": ("持久编排", ("operation-queue-complete", "operation-receipt-restart")),
     "10": ("用户等待与后台结果", ("user-question-answer", "external-detached-restart")),
     "11": ("MCP 派工", ("mcp-dispatch-receipt", "mcp-cancel-idempotency")),
@@ -42,7 +45,10 @@ ITEMS = {
     "24": ("Git 与更新", ("git-transaction", "update-release-history")),
     "25": ("电源守护与诊断", ("power-preferences-guard", "host-doctor")),
     "26": ("Electron 桌面", ("desktop-visible-rust-backend",)),
-    "27": ("独立发行包", ("distribution-inventory", "distribution-launch-restart")),
+    "27": ("独立发行包", (
+        "distribution-inventory", "distribution-launch-restart", "distribution-background-stop",
+        "distribution-supervisor-stdin-eof", "distribution-explicit-port-conflict",
+    )),
     "28": ("验收与宿主依赖", ("host-restart-audit", "acceptance-evidence")),
 }
 

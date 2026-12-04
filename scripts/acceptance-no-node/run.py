@@ -62,21 +62,12 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def source_electron():
-    configured = os.environ.get("MULTICC_ACCEPTANCE_ELECTRON")
-    if configured:
-        return Path(configured).expanduser().resolve()
-    dist = REPO / "desktop" / "node_modules" / "electron" / "dist"
-    executable = "Electron.app/Contents/MacOS/Electron" if sys.platform == "darwin" else "electron"
-    return (dist / executable).resolve()
-
-
 def linux_desktop_mounts(config):
-    desktop = config.get("desktop") or config.get("sourceElectron")
+    desktop = config.get("desktop")
     if config["item"] != "26" or not desktop or not Path(desktop).is_file():
         return [], {}
     package = Path(desktop).parent
-    if config.get("desktop") and not (package / "resources").is_dir():
+    if not (package / "resources").is_dir():
         # Let the case describe the malformed package.
         return [], {}
     display = os.environ.get("DISPLAY", "")
@@ -117,10 +108,15 @@ def vehicle(itemdir, config):
         sources = {HERE, Path(sys.executable).resolve()}
         sources.update(Path(config[key]) for key in ("gateway", "runtime", "package", "archive", "desktop")
                        if key in config and Path(config[key]).exists())
-        if config["item"] == "26" and not config.get("desktop"):
-            sources.update(REPO / name for name in ("public", "plugins", "skills", "package.json"))
-            sources.update(REPO / "desktop" / name
-                           for name in ("main.js", "preload.js", "package.json", "assets", "lib"))
+        if config["item"] == "28":
+            supervisor = Path(config["gateway"]).with_name("restart-supervisor")
+            if supervisor.is_file():
+                sources.add(supervisor)
+        if config["item"] == "27" and config.get("archive"):
+            archive = Path(config["archive"])
+            checksum = archive.with_name(f"{archive.name}.sha256")
+            if checksum.is_file():
+                sources.add(checksum)
         desktop_mounts, desktop_env = linux_desktop_mounts(config)
         for path in sorted(sources):
             if (any(path.is_relative_to(parent) for parent in hidden)
@@ -270,8 +266,6 @@ def main():
         value = getattr(args, key)
         if value is not None:
             paths[key] = str(value.resolve())
-    if "26" in requested and "desktop" not in paths:
-        paths["sourceElectron"] = str(source_electron())
     output = args.output.resolve()
     try:
         if output.is_relative_to(REPO) or REPO.is_relative_to(output):
@@ -294,7 +288,7 @@ def main():
     summary = {
         "candidate": args.candidate, "checkout": str(REPO), "cwd": os.getcwd(),
         "argv": [sys.executable, *sys.argv], "started": now(), "inputs": paths,
-        "inputHashes": {key: sha256(Path(paths[key])) for key in ("gateway", "desktop", "sourceElectron", "archive")
+        "inputHashes": {key: sha256(Path(paths[key])) for key in ("gateway", "desktop", "archive")
                         if key in paths and Path(paths[key]).is_file()},
         "requested": requested, "items": [], "plan": str(plan_file),
         "executedItems": 0, "executedCases": 0, "passedCases": 0, "passed": 0,

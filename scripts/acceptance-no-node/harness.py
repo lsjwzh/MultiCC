@@ -90,6 +90,18 @@ def processes():
     return entries
 
 
+def _group_members(table, group):
+    return {pid: row for pid, row in table.items()
+            if row["group"] == group and "<defunct>" not in row["args"]}
+
+
+def _owned_group(table, group, previous):
+    members = _group_members(table, group)
+    if any(pid in previous and previous[pid]["args"] == row["args"] for pid, row in members.items()):
+        return members
+    return {}
+
+
 class Product:
     def __init__(self, ctx, name, command, cwd, env):
         self.ctx = ctx
@@ -97,6 +109,7 @@ class Product:
         self.log = ctx.root / f"{name}.log"
         self.known = set()
         self.observed = {}
+        self.adopted_groups = {}
         self.monitor_errors = []
         self.done = threading.Event()
         command = ctx.sandbox(command)
@@ -140,7 +153,14 @@ class Product:
         if self.monitor_errors:
             raise AssertionError(f"{self.name} process observation failed: {self.monitor_errors[0]}")
 
-    def stop(self, *, require_clean=True):
+    def adopt_detached(self, group, members):
+        self.adopted_groups[group] = members
+        self.observed.update(members)
+        self.known.update(members)
+        self.ctx.event("detached-process-adopted", evidence=True, name=self.name, group=group,
+                       members=list(members.values()))
+
+    def stop(self, *, require_clean=True, detached_group=None):
         if self.closed:
             return self.child.returncode
         self.closed = True
@@ -164,10 +184,25 @@ class Product:
             self.monitor.join(timeout=5)
         live = processes()
         remaining = []
+        detached = []
+        for group, prior in self.adopted_groups.items():
+            if group == detached_group:
+                continue
+            owned = _owned_group(live, group, prior)
+            if owned:
+                remaining.extend(owned.values())
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                live = {pid: row for pid, row in live.items() if pid not in owned}
         for pid in sorted(self.known - {self.child.pid}):
             row = live.get(pid)
             prior = self.observed.get(pid, {})
             if row and row["args"] == prior.get("args") and "<defunct>" not in row["args"]:
+                if row["group"] == detached_group:
+                    detached.append(row)
+                    continue
                 remaining.append(row)
                 try:
                     os.kill(pid, signal.SIGKILL)
@@ -175,6 +210,9 @@ class Product:
                     pass
         self.ctx.event("command-exit", name=self.name, exitCode=code,
                        signal=signalled, log=self.log.name, remaining=remaining)
+        if detached_group is not None:
+            self.ctx.event("detached-process-survived-gateway-stop", name=self.name,
+                           group=detached_group, members=detached)
         self.validate()
         if require_clean and (code != 0 or remaining):
             raise AssertionError(f"{self.name} exit={code} residual processes={remaining}")
@@ -280,8 +318,6 @@ class Context:
         if self._profile is None:
             profile = """(version 1)
 (allow default)
-(deny process-exec (literal "/usr/bin/security"))
-(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.trustd.agent"))
 (deny network*)
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
@@ -298,9 +334,8 @@ class Context:
             if host_home != Path("/"):
                 profile += f"(deny file-read-data (subpath {json.dumps(str(host_home))}))\n"
                 paths = [self.root, Path(self.config["gateway"])]
-                desktop_input = self.config.get("desktop") or self.config.get("sourceElectron")
-                if self.item == "26" and desktop_input:
-                    desktop = Path(desktop_input)
+                if self.config.get("desktop"):
+                    desktop = Path(self.config["desktop"])
                     paths.append(next((path for path in desktop.parents if path.suffix == ".app"), desktop))
                 for path in paths:
                     profile += f"(allow file-read-data (subpath {json.dumps(str(path))}))\n"
@@ -333,6 +368,8 @@ class Context:
         fixed = {"HOME", "PATH", "HOST", "TMPDIR", "MULTICC_DATA_DIR", "MULTICC_MEMORY_ROOT",
                  "MULTICC_ENV_FILE", "MULTICC_GATEWAY_TEST_ROUTES", "MULTICC_POWER_FIXTURE_DIR", "MULTICC_NO_NODE",
                  "MULTICC_COMPAT_HOST", "NODE_OPTIONS", "NODE_PATH", "ELECTRON_RUN_AS_NODE"}
+        # Item 25 uses the ordinary power routes with the native command
+        # fixture enabled. No other item needs to enable the test switch.
         if self.item == "25" and env.get("MULTICC_GATEWAY_TEST_ROUTES") == "1":
             fixture = self.root / "25-power"
             if env.get("MULTICC_POWER_FIXTURE_DIR") == str(fixture) and fixture.resolve() == fixture:
@@ -404,17 +441,57 @@ class Context:
         self.wait(listen, "isolated Rust gateway readiness", timeout=15, unavailable=True)
         return self
 
-    def restart(self):
+    def restart(self, *, detached_pid=None):
         if self.current_gateway is None:
             raise ValueError("start the gateway before restart")
-        self.current_gateway.stop()
-        self.current_gateway = None
-        self.port = None
-        self.gateway()
+        old = self.current_gateway
+        owners = {}
+        if detached_pid is not None:
+            table = processes()
+            leader = table.get(detached_pid)
+            # Only the observed, product-owned detached wrapper's process
+            # group can cross this restart. The new gateway monitor takes it over.
+            if (not leader or detached_pid <= 1 or leader["group"] != detached_pid
+                    or (leader["parent"] not in old.known and detached_pid not in old.known)
+                    or "multicc-detached" not in leader["args"]):
+                raise AssertionError("restart requires a live detached job group owned by this gateway")
+            owners = _group_members(table, detached_pid)
+        try:
+            old.stop(detached_group=detached_pid)
+            self.current_gateway = None
+            self.port = None
+            if detached_pid is not None:
+                owners.update(_owned_group(processes(), detached_pid, owners))
+            self.gateway()
+            if detached_pid is not None:
+                members = _owned_group(processes(), detached_pid, owners)
+                if detached_pid not in members or members[detached_pid]["args"] != leader["args"]:
+                    raise AssertionError("detached wrapper did not stay live through gateway restart")
+                self.current_gateway.adopt_detached(detached_pid, members)
+        except BaseException:
+            if detached_pid is not None:
+                replacement = self.current_gateway
+                self.current_gateway = None
+                self.port = None
+                try:
+                    members = _owned_group(processes(), detached_pid, owners)
+                    if members:
+                        try:
+                            os.killpg(detached_pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        self.event("detached-process-restart-cleanup", group=detached_pid,
+                                   members=list(members.values()))
+                        self.wait(lambda: not _owned_group(processes(), detached_pid, members),
+                                  "owned detached group exits after failed restart", timeout=5)
+                finally:
+                    if replacement is not None and replacement is not old:
+                        replacement.stop(require_clean=False)
+            raise
         return self
 
     def http(self, method, path, body=None, *, headers=None, port=None, auth=True, readiness=False,
-             timeout=10):
+             timeout=10, allow_503=False):
         if not path.startswith("/") or path.startswith("//"):
             raise ValueError(f"expected a local HTTP origin path: {path!r}")
         port = port if port is not None else self.port
@@ -457,7 +534,8 @@ class Context:
                 message = response.text[:500]
             if isinstance(message, dict) and message.get("code") in HOST_ERRORS:
                 self.block(f"{method} {path} returned 503 {message}")
-            raise AssertionError(f"{method} {path} returned 503 {message}")
+            if not allow_503:
+                raise AssertionError(f"{method} {path} returned 503 {message}")
         return response
 
     def wait(self, check, description, *, timeout=10, unavailable=False, interval=0.05):

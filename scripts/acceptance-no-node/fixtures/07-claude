@@ -1,0 +1,54 @@
+#!/bin/sh
+# An isolated Claude stream-json subprocess for the turn admission tests.
+pgid=$("$CLAUDE_CODE_MULTICC_07_PYTHON" -I -S -c 'import os; print(os.getpgrp())') || exit 70
+marker="$HOME/07-claude-marker.tsv"
+
+record() {
+    printf '%s\t%s\t%s\t%s\n' "$1" "$$" "$pgid" "${2:-}" >> "$marker"
+}
+
+reply() {
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"07 fixture success"}]}}'
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0,"usage":{"input_tokens":11,"output_tokens":7}}'
+}
+
+trap 'record exit "$?"' EXIT
+record start
+while IFS= read -r line; do
+    case "$line" in
+        *'"subtype":"initialize"'*|*'"subtype":"interrupt"'*)
+            case "$line" in
+                *'"subtype":"interrupt"'*) record interrupt ;;
+            esac
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
+            ;;
+        *'"type":"user"'*)
+            tag=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
+            record user "$tag"
+            case "$tag" in
+                hold|recover-hold|handoff-claude-hold)
+                    # This event is replayed as a frame, with no text to merge into chat_history.
+                    printf '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"replay-%s"}}}\n' "$tag"
+                    if [ "$tag" = recover-hold ]; then
+                        # Keep this same PID and inherited writer lock alive independently of stdin.
+                        exec /bin/sleep 120
+                    fi
+                    if [ "$tag" = handoff-claude-hold ]; then
+                        while [ ! -f "$HOME/07-release-handoff" ]; do sleep 0.05; done
+                        reply
+                    fi
+                    ;;
+                fail)
+                    printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["fixture failure"]}'
+                    ;;
+                exit-before-result)
+                    exit 42
+                    ;;
+                *)
+                    reply
+                    ;;
+            esac
+            ;;
+    esac
+done

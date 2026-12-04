@@ -36,14 +36,18 @@ CONTRACTS = {
         "初始化、输入输出、线程恢复、取消和进程收理，第三方 CLI 依赖单列",
     ),
     "07": (
-        "/ws/chat 上的回合准入、取消与恢复",
-        "能触发错误、重试、挂起与恢复的本地 provider",
-        "实际回合状态转移、错误关联、重试、取消收尾和后台 hold 后恢复",
+        "/ws/chat 上的回合准入、取消与恢复、POST /api/sessions/:id/switch-cli",
+        "隔离 Claude stream-json 和 Codex app-server、网关持久 writer 恢复及可控制退出证据的借道对端",
+        "重连回放、重复或冲突准入、异常退出与回收、强杀后恢复、借道退出边界、CLI 延后切换与 checkpoint 消费",
     ),
     "08": (
-        "/api/sessions/:id/history、/api/sessions/:id/turn-ledger、/api/token-usage/*",
-        "真实回合及其用量输出、可重现的归档轮转触发条件",
-        "分页和流事件重放、轮转连续性、重复扣除及模型和代理用量归属",
+        "/ws/chat、/api/sessions/:id/history、DELETE /api/sessions/:id/messages/:messageId"
+        "、/api/task-shells/*、/api/share/*、/api/token-usage/*、/api/sessions/:id/turn-ledger"
+        "、/api/sessions/:id/turn-hooks/codex-trust、POST /api/sessions/:id/restart、终端 WebSocket",
+        "隔离回合及用量输出、真实任务壳链接、Rust 交互终端和隔离 tmux、受管 Codex home 和跨网关有效的 pane/lease",
+        "历史分页及轮转、跨执行删除刷新与授权边界、同 ID 消息隔离、归档、用量去重与归属、终端账本回放、"
+        "Claude 原 settings 与 hook 的合并、Codex 启动身份和 RPC 拒绝、启动失败保留旧快照、"
+        "恢复后丢弃旧 epoch hooks、tmux 重接保留 pane 与回合、确认退出才结账",
     ),
     "09": (
         "/api/sessions/:id/scheduled-messages、生产编排及完成回执入口",
@@ -61,9 +65,11 @@ CONTRACTS = {
         "真实派工和目标收件、取消后不执行、幂等、目标隔离及同一回执回流",
     ),
     "12": (
-        "/api/cron、/api/cron/:id/run、/api/aux/enqueue、/api/aux/cancel",
-        "系统 shell、隔离目录、回环模型服务",
-        "定时和手动触发、输出及退出码、日程删除、Aux 消费、取消及重启重放",
+        "/api/cron、/api/cron/:id/run、/runs、/rebind、/api/aux/enqueue、/api/aux/cancel、/ws/aux、"
+        "/api/sessions/:id/unattended 和 /aux-runs",
+        "系统 shell、显式隔离时区、独立状态目录、Claude stream-json 夹具、可阻塞的回环模型服务",
+        "定时和手动触发、脚本取消及进程退出、固定任务回执、Aux 成功及取消重放、"
+        "隔离迟到答复、真实回合后的值守判断、原始运行记录及停止清理后重启",
     ),
     "13": (
         "/api/agy/accounts、/api/codex/accounts 及生产 OAuth 和续期路径",
@@ -71,9 +77,11 @@ CONTRACTS = {
         "身份隔离、回调拒绝、换票和落盘、失败保留、重启后自动续期及删除",
     ),
     "14": (
-        "/api/providers、供应商 relay、额度配置及刷新入口",
-        "局部供应商配置、带鉴权的回环模型和额度服务",
-        "配置读写和重启、实际选路及转发、获取和刷新额度、失败或无权限拒绝",
+        "/api/providers、probe、speedtest、reassign-sessions、供应商 relay、"
+        "/api/pricing/refresh、lookup、search、/api/opencode/quota、/api/quota/bars/*",
+        "隔离供应商配置、带鉴权的回环模型和额度服务、至少 50 条远端报价、Claude CLI 和 03/05 的会话 CAS PATCH",
+        "配置读写和重启、实际选路和转发、诊断成功及错误脱敏、改派预览与持久身份、"
+        "删除时保护活跃及待生效引用和分享、价格与额度刷新、失败保留和缓存重启",
     ),
     "15": (
         "/api/auth/ws-ticket、/ws/chat、/api/secrets、会话分享入口",
@@ -104,9 +112,10 @@ CONTRACTS = {
         "拒绝远端未授权、越界别名和员工记忆写入",
     ),
     "20": (
-        "/api/upload、/api/download、/artifacts、/api/service-routes 与服务进程入口",
-        "隔离上传/产物目录、可启停的回环服务进程",
-        "上传下载和区间字节一致、产物登记并读取、服务启停和重启后发布状态",
+        "/api/upload、/api/download、/artifacts、/api/service-routes、服务进程及原生 artifact CLI",
+        "隔离上传/产物目录、回环服务进程和 --package 提供的同候选内置 CLI",
+        "上传下载和区间字节一致，CLI 输出与登记、大文件流式校验、重启读回、删除和路径拒绝，"
+        "包内入口相对解析、服务启停及发布状态持久化",
     ),
     "21": (
         "/api/files、/api/system/ops-run、扫描、PTY 及 agent 资源入口",
@@ -129,10 +138,11 @@ CONTRACTS = {
         "真实提交、合并祖先、冲突回滚与备份引用、校验及包布局失败后保留原安装、重启读回、APK Range",
     ),
     "25": (
-        "/api/host/battery、/api/settings/power 及子路由、/api/system/env-doctor 及查询和取消",
+        "/api/host/battery、/api/settings/power、/api/system/env-doctor、"
+        "/api/sessions/:id/doctor 和 /api/doctor/runs/:runId",
         "隔离 pmset、凭据及 Agent 命令夹具，回环 Aux 供应商",
-        "电源偏好校验和持久化、守护触发与重新启用、本机权限拒绝、"
-        "诊断运行中复用、完成、取消与失败；网关停机和宿主进程审计在第 28 项",
+        "电源意图与观测、失败重试、守护触发及 AC/电量阈值恢复，"
+        "环境诊断复用、完成、取消与失败，会话诊断事件和报告，重启后运行记录返回 404",
     ),
     "26": (
         "正式 Electron 包内可执行文件、真实 BrowserWindow、/api/restart",
@@ -140,14 +150,20 @@ CONTRACTS = {
         "可见窗口与 IPC、认证拒绝与接受、Rust 子进程、重启前后业务读回和退出清理",
     ),
     "27": (
-        "发行包 ./multicc start -f / status --json / stop、包内 Rust 网关",
-        "--package 与 --archive、同一候选网关、系统 shell",
-        "归档完整性和宿主库存、正式入口启动、真实读写、停启后仍可读及退出清理",
+        "解压目录 ./multicc start [-f] --no-open --port <port> --data <dir>、status --json --data <dir>、"
+        "stop --data <dir>、包内 multicc-standalone 和 multicc-gateway",
+        "同候选执行 node scripts/build-rust-kernels.js --distribution 和 "
+        "node scripts/standalone-bundle.js --platform <platform> --arch <arch> --out dist-standalone；"
+        "--package 指向实际解压目录，--archive 指向发行归档并带同目录 .sha256，--gateway 与包内网关字节一致；"
+        "运行覆盖 macOS/Linux，Windows 发行 .zip 和 multicc.cmd",
+        "归档及 SHA-256、空 PATH 下 POSIX 包装器、data 子目录持久化、前后台启停退出码、"
+        "仅结束主管后的网关 stdin EOF 退出、显式端口冲突拒绝",
     ),
     "28": (
-        "multicc-gateway serve --no-node、生产服务管理与日志入口",
-        "候选 Rust 程序、隔离 PATH、实际请求和审计文件",
-        "原生进程重启和隔离状态往返、拒绝响应、候选与命令/退出/原始证据可追溯",
+        "multicc-gateway serve --no-node、/api/restart、/readyz 和生产服务管理",
+        "候选 Rust 网关及相邻同构建 restart-supervisor、隔离 PATH 和数据目录",
+        "拒绝非法重启和锁冲突、并发单次受理、新旧 PID 与重启代次核对，"
+        "状态读回、监督器退出和无常驻 Node 进程证据",
     ),
 }
 
@@ -163,6 +179,8 @@ def manifest(checkout, entry_argv, deadlines, requested):
                      "--item", item, "--output", "<new output>"]
         if item == "26":
             arguments += ["--desktop", "<candidate desktop executable>"]
+        if item in ("20", "24"):
+            arguments += ["--package", "<extracted release>"]
         if item == "27":
             arguments += ["--package", "<extracted release>", "--archive", "<release archive>"]
         result.append({
