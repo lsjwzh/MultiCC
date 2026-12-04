@@ -2266,3 +2266,65 @@ async fn native_reconnect_keeps_distinct_ids_for_legacy_messages() {
 
     assert_eq!(replay_legacy_page().await, first);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_cli_accounts_patch_and_default_switch_notify_chat_ws_and_init() {
+    let mut gateway = Gateway::start_native();
+    // Create a remote relay AGY account in the gateway's HOME.
+    let remote = multicc_core::agy_accounts::create_remote_account(
+        &gateway.state,
+        "借用反重力",
+        &serde_json::json!({
+            "transport": "relay",
+            "relayBaseUrl": "http://127.0.0.1:9/agy-proxy/0123456789abcdef",
+            "relayAuthToken": "mcr1.0123456789abcdef.secret8888",
+        }),
+    )
+    .unwrap();
+    let borrowed_id = remote["id"].as_str().unwrap().to_owned();
+
+    // Put user session `bound` on `agy` with no pinned account initially.
+    mutate_native_records(&gateway, |rows| {
+        rows.iter_mut()
+            .find(|row| row["id"] == "bound")
+            .unwrap()["cli"] = Value::from("agy");
+    });
+    gateway.restart_native_with_path("/usr/bin:/bin");
+
+    let mut socket = gateway.connect_with("/ws/chat?session=bound", &[]).await;
+    let init = native_frame(&mut socket, "system").await;
+    assert_eq!(init["cli"], "agy");
+    assert!(init["cliAccounts"].is_null());
+
+    // 1) Switching global default AGY account notifies live unpinned AGY session.
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", gateway.port);
+    let act_res = client
+        .post(format!("{base}/api/agy/accounts/{borrowed_id}/activate"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(act_res.status(), 200);
+    let default_evt = until(&mut socket, "session_configuration_applied").await;
+    assert_eq!(default_evt["sessionId"], "bound");
+    assert_eq!(default_evt["agyDefaultChanged"], true);
+
+    // 2) PATCHing ONLY cliAccounts publishes session_configuration_applied.
+    let patch_res = client
+        .patch(format!("{base}/api/sessions/bound"))
+        .json(&serde_json::json!({ "cliAccounts": { "agy": borrowed_id } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_res.status(), 200);
+    let applied_evt = until(&mut socket, "session_configuration_applied").await;
+    assert_eq!(applied_evt["sessionId"], "bound");
+
+    // 3) Reconnecting WS sends cliAccounts inside system init.
+    let mut socket2 = gateway.connect_with("/ws/chat?session=bound", &[]).await;
+    let init2 = native_frame(&mut socket2, "system").await;
+    assert_eq!(init2["cli"], "agy");
+    assert_eq!(init2["cliAccounts"]["agy"], borrowed_id);
+}

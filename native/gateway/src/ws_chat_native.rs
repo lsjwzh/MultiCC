@@ -292,6 +292,41 @@ impl Host {
         }
     }
 
+    /// Notify live AGY chat sessions following the global default account (no
+    /// explicit `cliAccounts.agy` pin) that the default account changed so
+    /// their quota bar refreshes immediately.
+    pub(crate) async fn notify_agy_default_changed(&self) {
+        let cells: Vec<(String, Arc<Mutex<Session>>)> = {
+            let map = self.sessions.lock().await;
+            map.iter()
+                .filter_map(|(id, cell)| cell.get().cloned().map(|s| (id.clone(), s)))
+                .collect()
+        };
+        for (id, cell) in cells {
+            let should_notify = {
+                let state = cell.lock().await;
+                let record = &state.stored.record;
+                let cli = store::text(record, "cli");
+                let pinned = record
+                    .get("cliAccounts")
+                    .and_then(|accounts| accounts.get("agy"))
+                    .is_some_and(js::truthy);
+                cli == "agy" && !pinned
+            };
+            if should_notify {
+                self.publish(
+                    &id,
+                    value(json!({
+                        "type": "session_configuration_applied",
+                        "sessionId": id,
+                        "agyDefaultChanged": true,
+                    })),
+                    false,
+                );
+            }
+        }
+    }
+
     fn send(&self, connection: u64, frame: V) {
         if let Some(wire) = wire(&frame) {
             let _ = self.hub.send(connection, Frame::Text(Bytes::from(wire)));

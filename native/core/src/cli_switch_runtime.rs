@@ -72,7 +72,14 @@ fn current_allowed(input: &Value) -> bool {
 }
 fn session_view(input: &Value, out: &mut Map<String, Value>) {
     let session = &input["session"];
-    for key in ["provider", "providerSelection", "model", "effort", "agent"] {
+    for key in [
+        "provider",
+        "providerSelection",
+        "model",
+        "effort",
+        "agent",
+        "cliAccounts",
+    ] {
         out.insert(key.into(), fallback(session, key, Value::Null));
     }
     copy(out, session, &["claudeWorkflow", "preferSubtasks"]);
@@ -540,9 +547,12 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Sub-agents now use the new lane's family default route (p2, model m2)"));
-        // switchEvent 透传同一字段
-        let event = plan("switchEvent", &replaced).unwrap();
+        // switchEvent 透传同一字段以及 cliAccounts
+        let mut with_accounts = replaced.clone();
+        with_accounts["session"]["cliAccounts"] = json!({ "agy": "008c8b7ced2cdeb9" });
+        let event = plan("switchEvent", &with_accounts).unwrap();
         assert_eq!(event["subagentChange"]["to"]["providerId"], "p2");
+        assert_eq!(event["cliAccounts"]["agy"], "008c8b7ced2cdeb9");
         // 畸形（非对象）输入视为无变化
         let mut malformed = base.clone();
         malformed["subagentChange"] = json!("cleared");

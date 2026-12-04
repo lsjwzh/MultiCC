@@ -1143,13 +1143,13 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
 
       case 'session_configuration_pending':
       case 'session_configuration_applied':
-        // 另一端暂存 → 立刻显示成选好的那条；轮次边界已落地 → 记号清掉。
         if (pendingConfiguration.syncFromEvent(evt.type, evt.payload)) {
           notifyListeners();
         }
-        if (evt.type == 'session_configuration_applied' &&
-            _cli == SessionCli.agy) {
-          unawaited(_syncAgyAccountAndRefresh(onlyIfChanged: true));
+        if (_cli == SessionCli.agy) {
+          final rst = evt.payload is Map && evt.payload['agyDefaultChanged'] == true;
+          if (rst) _agyErrorAt = 0;
+          unawaited(_syncAgyAccountAndRefresh(onlyIfChanged: !rst));
         }
         break;
 

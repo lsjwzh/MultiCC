@@ -411,6 +411,7 @@ pub fn chat_socket_init_frame(
             ),
             ("autoProvider", auto),
             ("providerTokenWindows", windows),
+            ("cliAccounts", fallback(record.get(c"cliAccounts")?, V::Null)?),
             ("cliStates", plain(p, c"cliStateSummary", &[record])?),
             ("cliAvailability", plain(p, c"cliAvailabilitySummary", &[])?),
             (

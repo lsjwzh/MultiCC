@@ -143,6 +143,7 @@ fn config<'a>(p: L<'a>, r: L<'a>, open: bool) -> Result<L<'a>> {
         c"providerSelection",
         nullable(r.optional(c"providerSelection")?)?,
     )?;
+    out.set(c"cliAccounts", nullable(r.optional(c"cliAccounts")?)?)?;
     out.set(
         c"subagent",
         nullable(lookup(

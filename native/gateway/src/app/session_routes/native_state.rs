@@ -699,8 +699,10 @@ fn publish_profile_change(host: &Host, id: &str, before: &Value, current: &Value
             "chatScopeChanged":chat_scope_changed,
             "taskBoundTaskId":current["taskBoundTaskId"]})), false);
     }
-    if before["pendingConfiguration"] != current["pendingConfiguration"]
-        && !current["pendingConfiguration"].is_null()
+    let cli_accounts_changed = before["cliAccounts"] != current["cliAccounts"];
+    if !current["pendingConfiguration"].is_null()
+        && (before["pendingConfiguration"] != current["pendingConfiguration"]
+            || cli_accounts_changed)
     {
         host.publish(
             id,
@@ -711,6 +713,7 @@ fn publish_profile_change(host: &Host, id: &str, before: &Value, current: &Value
             false,
         );
     } else if before["pendingConfiguration"] != current["pendingConfiguration"]
+        || cli_accounts_changed
         || multicc_core::session_pending_configuration::CONFIG_FIELDS
             .iter()
             .any(|key| before[*key] != current[*key])

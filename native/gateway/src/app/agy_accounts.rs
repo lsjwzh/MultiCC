@@ -799,6 +799,7 @@ pub async fn handle(
             match store::set_active(&home, Some(&id)) {
                 Ok(()) => {
                     invalidate_spawn_caches().await;
+                    app.native_chat.notify_agy_default_changed().await;
                     express::json(
                         ctx,
                         200,
@@ -812,6 +813,7 @@ pub async fn handle(
         Route::DeactivatePost => match store::set_active(&home, None) {
             Ok(()) => {
                 invalidate_spawn_caches().await;
+                app.native_chat.notify_agy_default_changed().await;
                 express::json(
                     ctx,
                     200,
@@ -887,6 +889,7 @@ pub async fn handle(
             match deleted {
                 Ok(Ok(())) => {
                     invalidate_spawn_caches().await;
+                    app.native_chat.notify_agy_default_changed().await;
                     clean_deleted_account(app, ctx, host, &id).await;
                     express::json(
                         ctx,

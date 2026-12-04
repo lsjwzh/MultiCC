@@ -211,7 +211,7 @@ pub(super) async fn initial_frames(
         "agent":optional_text(&record,"agent"), "providerRouteProtocolVersion":1,
         "providerRoute":route, "providerId":provider_id, "providerName":provider_name,
         "providerSelection":provider_selection, "autoProvider":last_route,
-        "providerTokenWindows":windows,
+        "providerTokenWindows":windows, "cliAccounts":raw["cliAccounts"],
         "cliStates":cli_states, "cliAvailability":cli_availability, "pendingCliHandoff":null,
     }))];
     let (page, has_more, scoped, token_usage) = history_page(session, archive, shell_history);

@@ -110,7 +110,7 @@ const MIGRATION_DEBT = Object.freeze({
   // 实测 3094 行 / 125089 字节，按棘轮重新登记；拆分条件不变（vendor-quota 集群）。
   'app/lib/providers/chat_provider.dart': Object.freeze({
     ceiling: 3094,
-    byteCeiling: 125089,
+    byteCeiling: 125046,
     target: 3000,
     reason: 'extract the vendor-quota cluster (the ark/kimi/qoder/agy fetchers, their in-flight and backoff state, and their *QuotaView getters) into its own collaborator to return under 3k',
   }),

@@ -775,6 +775,15 @@
       agySlot.refresh();
     }
   }
+  function onAgyGlobalAccountChanged() {
+    if (currentAgyAccountId) return;
+    agySlot.reset();
+    agySlot.render();
+    if (currentCli === 'agy') {
+      agySlot.clearBackoff();
+      agySlot.refresh();
+    }
+  }
   function setProviderBaseUrl(baseUrl, providerId = '', providerMeta = null) {
     const next = String(baseUrl || '');
     const nextId = String(providerId || '');
@@ -846,7 +855,7 @@
   }
 
   const api = Object.freeze({
-    setCli, setAgyAccountId, setProviderBaseUrl,
+    setCli, setAgyAccountId, onAgyGlobalAccountChanged, setProviderBaseUrl,
     consumeRateLimitEvent, consumeBalanceEvent,
     consumeProviderLimitSnapshot,
     restoreFiveHourRateLimit, restoreBalance, restoreClaudeUsage,
