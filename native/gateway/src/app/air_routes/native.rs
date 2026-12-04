@@ -176,16 +176,55 @@ fn records_map(inputs: &Inputs) -> Value {
     Value::Object(inputs.records.clone())
 }
 
+fn access_record_projection(record: &Value) -> Value {
+    let mut out = Map::with_capacity(4);
+    for key in ["kind", "taskExecutionSlot", "experimentalMode", "type"] {
+        if let Some(value) = record.get(key) {
+            out.insert(key.to_owned(), value.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn access_records_map(records: &Map<String, Value>) -> Value {
+    Value::Object(
+        records
+            .iter()
+            .map(|(id, record)| (id.clone(), access_record_projection(record)))
+            .collect(),
+    )
+}
+
+fn task_access_records(task: &Value, records: &Map<String, Value>) -> Value {
+    let mut subset = Map::new();
+    let mut add = |id: &str| {
+        if !id.is_empty() && !subset.contains_key(id) {
+            if let Some(record) = records.get(id) {
+                subset.insert(id.to_owned(), access_record_projection(record));
+            }
+        }
+    };
+    add(text(&task["sessionId"]));
+    add(text(&task["chatSessionId"]));
+    if let Some(refs) = task["refs"].as_array() {
+        for r in refs {
+            add(text(&r["sessionId"]));
+        }
+    }
+    Value::Object(subset)
+}
+
 fn task_access(
     store: &mut TaskStore,
     task: &Value,
     lifecycle: &Value,
-    records: &Value,
+    records: &Map<String, Value>,
 ) -> Result<Value> {
+    let subset = task_access_records(task, records);
     let owner = shared::store_call(
         store,
         json!({
-            "op":"rule","action":"ownerPlan","task":task,"records":records,"taskFirst":true,
+            "op":"rule","action":"ownerPlan","task":task,"records":subset,"taskFirst":true,
         }),
     )?;
     let shell = if let Some(id) = owner["shellId"].as_str() {
@@ -329,7 +368,9 @@ fn project(
         .iter()
         .map(|(task, entry)| json!({"task":entry,"lifecycle":task}))
         .collect::<Vec<_>>();
-    let accesses = store.air_access(&json!({"records":records,"taskFirst":true,"items":items}))?;
+    let access_records = access_records_map(&inputs.records);
+    let accesses =
+        store.air_access(&json!({"records":access_records,"taskFirst":true,"items":items}))?;
     let accesses: Value =
         multicc_core::json_lenient::from_str(&accesses).map_err(|err| err.to_string())?;
     for (i, (task, entry)) in candidates.iter().enumerate() {
@@ -338,7 +379,7 @@ fn project(
         let access = if accesses[i].is_object() && accesses[i]["pending"] != true {
             accesses[i].clone()
         } else {
-            task_access(store, entry, task, &records)?
+            task_access(store, entry, task, &inputs.records)?
         };
         let resource = &info["resourceIndex"][id];
         let lookup = |kind: &str, index: &Value| {
@@ -1095,7 +1136,7 @@ fn detail(store: &mut TaskStore, inputs: &Inputs, q: &Value) -> Result<Value> {
         task = entry.clone();
     }
     let task_id = text(&task["id"]);
-    let access = task_access(store, &entry, &task, &records_map(inputs))?;
+    let access = task_access(store, &entry, &task, &inputs.records)?;
     let sid = first(session_id(&entry), session_id(&task));
     let record = inputs.record(sid);
     let dir_id = inputs.dir(&task, record);

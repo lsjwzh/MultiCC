@@ -45,20 +45,21 @@ impl PushStates {
     }
 
     async fn get(&self, path: &Path, branch: &str) -> Value {
-        // Serialize Git probes across parallel directory-card polls. No network
-        // fetch is needed: the ahead/behind numbers use the local remote refs.
-        let _queued = self.operations.depth.enter();
-        let mut entries = self.entries.lock().await;
         let key = (path.to_owned(), branch.to_owned());
-        entries.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
-        if let Some((_, state)) = entries.get(&key) {
-            return state.clone();
+        {
+            let mut entries = self.entries.lock().await;
+            entries.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
+            if let Some((_, state)) = entries.get(&key) {
+                return state.clone();
+            }
         }
+        let _queued = self.operations.depth.enter();
         let operation = self.operations.start(path);
         let state = push_state(path, branch).await;
         if let Some(operation) = operation {
             operation.finish();
         }
+        let mut entries = self.entries.lock().await;
         entries.insert(key, (Instant::now(), state.clone()));
         state
     }
@@ -271,6 +272,7 @@ pub(crate) fn records(path: &Path) -> Result<Vec<Value>, String> {
 }
 
 pub async fn list(app: &Arc<super::App>) -> Result<Value, String> {
+    use futures_util::stream::{self, StreamExt};
     let (dirs, sessions) = record_snapshot(app).await?;
     let mut by_dir: HashMap<String, Vec<Value>> = HashMap::new();
     for session in sessions {
@@ -278,13 +280,24 @@ pub async fn list(app: &Arc<super::App>) -> Result<Value, String> {
             by_dir.entry(dir.to_owned()).or_default().push(session);
         }
     }
+    let targets: Vec<(PathBuf, String)> = dirs
+        .iter()
+        .map(|dir| {
+            (
+                PathBuf::from(dir["path"].as_str().unwrap_or_default()),
+                dir["baseBranch"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let states: Vec<Value> = stream::iter(targets.into_iter().map(|(path, branch)| {
+        let app = app.clone();
+        async move { app.git_push_states.get(&path, &branch).await }
+    }))
+    .buffered(6)
+    .collect()
+    .await;
     let mut result = Vec::with_capacity(dirs.len());
-    for dir in dirs {
-        let path = Path::new(dir["path"].as_str().unwrap_or_default());
-        let state = app
-            .git_push_states
-            .get(path, dir["baseBranch"].as_str().unwrap_or_default())
-            .await;
+    for (dir, state) in dirs.into_iter().zip(states) {
         let sessions = dir["id"]
             .as_str()
             .and_then(|id| by_dir.get(id))

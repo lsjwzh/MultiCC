@@ -447,8 +447,17 @@ pub async fn handle(
     drop(board_write);
     drop(serialized);
     if !app.node_enabled && (write || visit) && response.status().is_success() {
-        if let Err(error) = native::refresh_after_write(app).await {
-            eprintln!("[multicc/air] refresh after write: {error}");
+        if write {
+            if let Err(error) = native::refresh_after_write(app).await {
+                eprintln!("[multicc/air] refresh after write: {error}");
+            }
+        } else {
+            let app = app.clone();
+            tokio::spawn(async move {
+                if let Err(error) = native::refresh_after_write(&app).await {
+                    eprintln!("[multicc/air] refresh after visit: {error}");
+                }
+            });
         }
     }
     response

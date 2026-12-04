@@ -473,6 +473,7 @@ impl Parser<'_> {
     fn parse_object(&mut self, depth: usize) -> Result<JsValue, JsonParseError> {
         self.position += 1; // '{'
         let mut entries: Vec<(JsString, JsValue)> = Vec::new();
+        let mut index: Option<std::collections::HashMap<JsString, usize>> = None;
         self.skip_whitespace();
         if self.eat(b'}') {
             return Ok(JsValue::Object(entries));
@@ -487,8 +488,24 @@ impl Parser<'_> {
             self.skip_whitespace();
             let value = self.parse_value(depth + 1)?;
             // JSON.parse: the last duplicate wins but the key keeps its first
-            // position.
-            if let Some(existing) = entries.iter_mut().find(|(name, _)| *name == key) {
+            // position. Switch to an O(1) index once an object grows beyond 16
+            // keys so large maps (e.g. task-short-codes.json) stay linear.
+            if index.is_none() && entries.len() >= 16 {
+                let mut map = std::collections::HashMap::with_capacity(entries.len() * 2);
+                for (pos, (name, _)) in entries.iter().enumerate() {
+                    map.insert(name.clone(), pos);
+                }
+                index = Some(map);
+            }
+            if let Some(map) = index.as_mut() {
+                if let Some(&pos) = map.get(&key) {
+                    entries[pos].1 = value;
+                } else {
+                    let pos = entries.len();
+                    map.insert(key.clone(), pos);
+                    entries.push((key, value));
+                }
+            } else if let Some(existing) = entries.iter_mut().find(|(name, _)| *name == key) {
                 existing.1 = value;
             } else {
                 entries.push((key, value));
@@ -842,5 +859,26 @@ mod tests {
         assert!(json_parse("{} x").is_err());
         assert!(json_parse("\"\\ud800\"").is_ok());
         assert!(json_parse("\"\\u12\"").is_err());
+    }
+
+    #[test]
+    fn parse_large_object_preserves_duplicate_order_and_stays_linear() {
+        let mut raw = String::from("{");
+        for i in 0..2000 {
+            if i > 0 {
+                raw.push(',');
+            }
+            raw.push_str(&format!("\"k{i}\":{i}"));
+        }
+        raw.push_str(",\"k0\":9999,\"k500\":8888}");
+        let JsValue::Object(entries) = json_parse(&raw).unwrap() else {
+            panic!("object");
+        };
+        assert_eq!(entries.len(), 2000);
+        assert_eq!(entries[0], (JsString::from("k0"), JsValue::Number(9999.0)));
+        assert_eq!(
+            entries[500],
+            (JsString::from("k500"), JsValue::Number(8888.0))
+        );
     }
 }

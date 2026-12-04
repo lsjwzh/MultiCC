@@ -1266,12 +1266,23 @@ pub(crate) async fn shell_read(app: &App, request: Value) -> Result<Value, Strin
             .as_str()
             .ok_or("invalid shell source")?;
         let current = shell["currentTaskId"].as_str().filter(|id| !id.is_empty());
-        let all: Vec<_> = owner.read(|tables| tables.sessions.values().cloned().collect())?;
         multicc_core::task_store::TaskStore::with_chat_scope(
             &root.join("task-shells.sqlite"),
             shell_id,
             source,
-            |id, directory| store::session_in_directory(&all, id, directory),
+            |id, directory| {
+                owner
+                    .read(|tables| {
+                        tables
+                            .sessions
+                            .get(&JsString::from(id))
+                            .is_some_and(|record| {
+                                record.get("taskExecutionSlot") != Some(&V::Bool(true))
+                                    && record.get("dirId").map(js::to_serde).as_ref() == directory
+                            })
+                    })
+                    .unwrap_or(false)
+            },
             |tasks, sessions| {
                 let task = match current {
                     Some(id) => tasks.delivery_record("task", id)?,
@@ -1297,24 +1308,60 @@ pub(crate) async fn shell_read(app: &App, request: Value) -> Result<Value, Strin
     .await
 }
 
+struct ShortCodeCache {
+    path: PathBuf,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    by_task_id: std::collections::HashMap<String, String>,
+}
+
 fn task_short_code(root: &Path, task: Option<&str>) -> Result<String, String> {
     let Some(task) = task else {
         return Ok(String::new());
     };
-    let codes = multicc_core::durable_state::load_or_recover(&root.join("task-short-codes.json"))?;
-    Ok(codes
-        .and_then(|codes| {
-            codes
-                .get("byTaskId")
-                .and_then(|by_id| by_id.get(task))
-                .cloned()
-        })
-        .and_then(|code| match code {
-            V::String(code) => Some(code.to_string_lossy().trim().to_ascii_uppercase()),
-            _ => None,
-        })
-        .filter(|code| code.len() == 4 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .unwrap_or_default())
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<ShortCodeCache>>> =
+        std::sync::OnceLock::new();
+    let file = root.join("task-short-codes.json");
+    let stamp = std::fs::metadata(&file)
+        .ok()
+        .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.path == file && cached.stamp == stamp {
+                return Ok(cached.by_task_id.get(task).cloned().unwrap_or_default());
+            }
+        }
+    }
+    let mut by_task_id = std::collections::HashMap::new();
+    if let Ok(bytes) = std::fs::read(&file) {
+        if let Ok(doc) = multicc_core::json_lenient::from_slice::<Value>(&bytes) {
+            let map = doc
+                .get("data")
+                .and_then(|d| d.get("byTaskId"))
+                .or_else(|| doc.get("byTaskId"))
+                .and_then(Value::as_object);
+            if let Some(map) = map {
+                by_task_id.reserve(map.len());
+                for (id, value) in map {
+                    if let Some(code) = value.as_str() {
+                        let code = code.trim().to_ascii_uppercase();
+                        if code.len() == 4 && code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                            by_task_id.insert(id.clone(), code);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let found = by_task_id.get(task).cloned().unwrap_or_default();
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(ShortCodeCache {
+            path: file,
+            stamp,
+            by_task_id,
+        });
+    }
+    Ok(found)
 }
 
 fn shell_history(

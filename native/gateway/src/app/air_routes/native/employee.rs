@@ -1,6 +1,6 @@
 use super::{
-    creation, records_map, shared, store_failure, task_access, text, truth, workspace, App,
-    Failure, Inputs, Result,
+    creation, shared, store_failure, task_access, text, truth, workspace, App, Failure, Inputs,
+    Result,
 };
 use crate::ws_chat_native::lifecycle;
 use multicc_core::{
@@ -179,7 +179,7 @@ fn update(
     if task.is_null() || card.is_null() {
         return Err(task_missing());
     }
-    let access = task_access(&mut store, &task, &card, &records_map(&inputs))?;
+    let access = task_access(&mut store, &task, &card, &inputs.records)?;
     if access["readOnly"] == true {
         return Err(conflict("task_board_read_only"));
     }

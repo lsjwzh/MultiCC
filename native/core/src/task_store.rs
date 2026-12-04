@@ -310,11 +310,24 @@ impl TaskStore {
         };
         let source = text(&shell["sourceSessionId"]);
         include(source);
-        let linked: HashSet<_> = self
-            .rows("link", false)?
+        let prefix_lo = format!("{shell_id}:");
+        let prefix_hi = format!("{shell_id};");
+        let mut link_stmt = self
+            .db()?
+            .prepare_cached("SELECT body FROM shell_records WHERE kind='link' AND id >= ?1 AND id < ?2")
+            .map_err(err)?;
+        let linked: HashSet<String> = link_stmt
+            .query_map([&prefix_lo, &prefix_hi], |row| row.get::<_, String>(0))
+            .map_err(err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(err)?
             .into_iter()
-            .filter(|(_, _, link)| link["shellId"] == shell_id)
-            .filter_map(|(_, _, link)| link["taskId"].as_str().map(ToOwned::to_owned))
+            .filter_map(|body| {
+                let link = parse(&body).ok()?;
+                (link["shellId"] == shell_id)
+                    .then(|| link["taskId"].as_str().map(ToOwned::to_owned))
+                    .flatten()
+            })
             .collect();
         let mut tasks = Vec::with_capacity(linked.len());
         let mut statement = self
