@@ -261,11 +261,20 @@ def _check_task_question(ctx):
 
 
 def _db_row(ctx, kind, ident):
-    table = {"wait": "orchestration_waits", "outbox": "orchestration_outbox"}[kind]
+    table, collection = {
+        "wait": ("orchestration_waits", "waits"),
+        "outbox": ("orchestration_outbox", "outbox"),
+    }[kind]
     path = ctx.state / "orchestration.sqlite"
     with closing(sqlite3.connect(str(path), timeout=2)) as connection:
         connection.execute("PRAGMA query_only = ON")
-        rows = connection.execute(f"SELECT data_json FROM {table} WHERE id=?", (ident,)).fetchall()
+        rows = connection.execute(
+            f"SELECT CASE WHEN t.body_ref=1 THEN COALESCE("
+            f"(SELECT b.data_json FROM orchestration_record_bodies AS b "
+            f"WHERE b.collection=? AND b.record_key=t.id), t.data_json) "
+            f"ELSE t.data_json END FROM {table} AS t WHERE t.id=?",
+            (collection, ident),
+        ).fetchall()
     ctx.require(len(rows) <= 1, f"{kind} {ident} has a unique durable row")
     return json.loads(rows[0][0]) if rows else None
 

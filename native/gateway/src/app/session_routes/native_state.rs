@@ -1278,6 +1278,7 @@ pub(crate) async fn shell_read(app: &App, request: Value) -> Result<Value, Strin
                         "sessionIds":sessions,"taskShortCode":task_short_code(&root, current)?})),
                     "shell-artifacts-scope" => Ok(json!({"taskId":current})),
                     "shell-history" => shell_history(&root, tasks, sessions, target, &request),
+                    "detail" => task_detail(&root, tasks, &shell, source, &request),
                     _ => Err("invalid shell read".into()),
                 }
             },
@@ -1386,6 +1387,75 @@ fn shell_history(
         output["hasNewer"] = json!(!messages[start..].is_empty());
     }
     Ok(output)
+}
+
+fn task_detail(
+    root: &Path,
+    tasks: &multicc_core::task_store::TaskStore,
+    shell: &Value,
+    source: &str,
+    request: &Value,
+) -> Result<Value, String> {
+    let shell_id = shell["id"].as_str().unwrap_or_default();
+    let task_id = request["taskId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("task_not_found")?;
+    let task = tasks.delivery_record("task", task_id)?;
+    if task.is_null() {
+        return Err("task_not_found".into());
+    }
+    let linked = task["ownerShellId"] == shell_id
+        || shell["currentTaskId"] == task_id
+        || !tasks
+            .delivery_record("link", &format!("{shell_id}:{task_id}"))?
+            .is_null();
+    if !linked {
+        return Err(crate::app::task_shell::task_rule(
+            "task_not_linked",
+            404,
+            "task is not linked to shell",
+            None,
+        ));
+    }
+    let exec_session = task["sessionId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(source);
+    check_id(exec_session)?;
+    let history_root = root.join("chat_history");
+    let hidden = chat_history_file::read_hidden_ids(&chat_history_file::visibility_path(
+        &history_root,
+        exec_session,
+    ))
+    .map_err(|e| e.to_string())?;
+    let transcript = store::read_messages(
+        &chat_history_file::transcript_path(&history_root, exec_session),
+        exec_session,
+    )?;
+    let mut rows = Vec::new();
+    for mut row in transcript {
+        if let Some(V::String(message_id)) = row.get("id") {
+            if hidden.contains(message_id) {
+                continue;
+            }
+        }
+        store::apply_shell_attribution(tasks, &mut row)?;
+        let item = js::to_serde(&row);
+        let row_task = item["taskId"].as_str().unwrap_or_default();
+        if !row_task.is_empty() && row_task != task_id {
+            continue;
+        }
+        rows.push(item);
+    }
+    Ok(json!({
+        "task": task,
+        "execution": {
+            "sessionId": exec_session,
+            "ready": task["ready"] == true,
+        },
+        "messages": rows,
+    }))
 }
 
 pub(crate) async fn patch_task_state(

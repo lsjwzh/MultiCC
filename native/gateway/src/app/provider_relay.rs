@@ -397,6 +397,327 @@ fn source_catalog(facts: &Value, app_type: &str, id: &str, now: i64) -> (u16, Va
     )
 }
 
+const MAX_INFERENCE_BODY_BYTES: usize = 32 * 1024 * 1024;
+const INFERENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// 解析无 Node 推理代理路径：`/claude-proxy/<providerId>/(aux|remote)/<tail...>`。
+/// `/remote/models`、`/remote/quota`、`/remote/cli-turn` 由其它路由接管，不在此处认领。
+fn parse_inference_path(path: &str) -> Option<(&str, bool, &str)> {
+    let rest = path.strip_prefix("/claude-proxy/")?;
+    let (raw_id, after_id) = rest.split_once('/')?;
+    if raw_id.is_empty() {
+        return None;
+    }
+    let (segment, tail) = match after_id.split_once('/') {
+        Some((seg, tail)) => (seg, tail),
+        None => (after_id, ""),
+    };
+    let is_remote = if segment.eq_ignore_ascii_case("remote") {
+        true
+    } else if segment.eq_ignore_ascii_case("aux") {
+        false
+    } else {
+        return None;
+    };
+    let tail_clean = tail.trim_end_matches('/');
+    if is_remote
+        && (tail_clean.eq_ignore_ascii_case("models")
+            || tail_clean.eq_ignore_ascii_case("quota")
+            || tail_clean.eq_ignore_ascii_case("cli-turn"))
+    {
+        return None;
+    }
+    Some((raw_id, is_remote, tail))
+}
+
+pub fn claims_inference(path: &str) -> bool {
+    parse_inference_path(path).is_some()
+}
+
+fn provider_upstream_config(record: &Value) -> (Option<String>, Option<String>) {
+    let env = record
+        .get("settingsConfig")
+        .and_then(|s| s.get("env"))
+        .and_then(Value::as_object);
+    let pick_str = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let base_url = pick_str(env.and_then(|e| e.get("ANTHROPIC_BASE_URL")))
+        .or_else(|| pick_str(record.get("baseUrl")));
+    let token = pick_str(env.and_then(|e| e.get("ANTHROPIC_AUTH_TOKEN")))
+        .or_else(|| pick_str(env.and_then(|e| e.get("ANTHROPIC_API_KEY"))))
+        .or_else(|| pick_str(record.get("authToken")))
+        .or_else(|| pick_str(record.get("apiKey")));
+    (base_url, token)
+}
+
+fn build_upstream_url(base_url: &str, tail: &str, query: Option<&str>) -> String {
+    let base = base_url.trim_end_matches('/');
+    let mut tail_clean = tail.trim_start_matches('/');
+    if base.ends_with("/v1") && (tail_clean == "v1" || tail_clean.starts_with("v1/")) {
+        tail_clean = tail_clean
+            .strip_prefix("v1/")
+            .or_else(|| tail_clean.strip_prefix("v1"))
+            .unwrap_or(tail_clean);
+    }
+    let mut url = if tail_clean.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}/{tail_clean}")
+    };
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
+        url.push('?');
+        url.push_str(q);
+    }
+    url
+}
+
+fn is_loopback_target(raw: &str) -> bool {
+    url::Url::parse(raw)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| {
+            host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+        })
+}
+
+/// 无 Node 模式下的 `/claude-proxy/<providerId>/(aux|remote)/*` 推理代理转发：
+/// - `remote` 走 scoped relay 分享鉴权（`admission_for_app`）
+/// - `aux` 走常规本地鉴权（`app.gate`）
+/// - 上游返回的 `anthropic-ratelimit-*` 响应头同步写入 `provider-quota-history.db`
+pub async fn handle_inference(
+    app: std::sync::Arc<App>,
+    request: axum::http::Request<Body>,
+    peer: std::net::SocketAddr,
+) -> Response<Body> {
+    use http_body_util::BodyExt;
+
+    let (parts, body) = request.into_parts();
+    let ctx = RequestCtx::new(&parts);
+    let Some((raw_id, is_remote, tail)) = parse_inference_path(&ctx.path) else {
+        return express::error(&ctx, 404, "not found");
+    };
+    let tail_owned = tail.to_owned();
+    let query_owned = parts.uri.query().map(str::to_owned);
+    let Some(provider_id) = super::download::decode_uri_component(raw_id) else {
+        return express::error(&ctx, 400, "Failed to decode param");
+    };
+
+    let peer_str = peer.ip().to_string();
+    let extra_headers = if is_remote {
+        match admission_for_app(&app, &ctx, &peer_str, 0).await {
+            Ok(headers) => headers,
+            Err(refusal) => return *refusal,
+        }
+    } else {
+        if !app.auth.has_local() {
+            return super::auth_runtime_absent();
+        }
+        let snapshot = match app.auth.snapshot().await {
+            Ok(s) => s,
+            Err(_) => return super::auth_runtime_absent(),
+        };
+        if snapshot.shutting_down {
+            return express::json(
+                &ctx,
+                503,
+                &http_gate::error_dto(
+                    "SERVER_SHUTTING_DOWN",
+                    "server is shutting down",
+                    &[],
+                    &ctx.ids,
+                ),
+                &[("Retry-After", "1")],
+            );
+        }
+        if let Some(refusal) = app.gate(&ctx, &peer_str, &snapshot).await {
+            return refusal;
+        }
+        Vec::new()
+    };
+
+    let lookup_app = app.clone();
+    let lookup_id = provider_id.clone();
+    let record = match tokio::task::spawn_blocking(move || {
+        super::providers::records::lookup(&lookup_app, "claude", &lookup_id)
+    })
+    .await
+    {
+        Ok(Ok(Some(row))) => row,
+        Ok(Ok(None)) => {
+            return express::json(
+                &ctx,
+                404,
+                &json!({"error": "provider not found", "code": "PROVIDER_NOT_FOUND"}),
+                NO_STORE,
+            );
+        }
+        _ => {
+            return express::json(
+                &ctx,
+                500,
+                &json!({"error": "provider lookup failed", "code": "PROVIDER_LOOKUP_FAILED"}),
+                NO_STORE,
+            );
+        }
+    };
+
+    let (base_url, token) = provider_upstream_config(&record);
+    let Some(base_url) = base_url else {
+        return express::json(
+            &ctx,
+            502,
+            &json!({"error": "provider baseUrl not configured", "code": "PROVIDER_BASE_URL_MISSING"}),
+            NO_STORE,
+        );
+    };
+
+    let target_url = build_upstream_url(&base_url, &tail_owned, query_owned.as_deref());
+    let collected = match http_body_util::Limited::new(body, MAX_INFERENCE_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(bytes) => bytes.to_bytes(),
+        Err(_) => {
+            return express::json(
+                &ctx,
+                413,
+                &json!({"error": "request body too large", "code": "PAYLOAD_TOO_LARGE"}),
+                NO_STORE,
+            );
+        }
+    };
+
+    let mut client_builder = reqwest::Client::builder().timeout(INFERENCE_TIMEOUT);
+    if is_loopback_target(&target_url) {
+        client_builder = client_builder.no_proxy();
+    }
+    let client = match client_builder.build() {
+        Ok(c) => c,
+        Err(error) => {
+            return express::json(
+                &ctx,
+                502,
+                &json!({"error": format!("proxy client error: {error}"), "code": "PROXY_CLIENT_ERROR"}),
+                NO_STORE,
+            );
+        }
+    };
+
+    let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
+        .unwrap_or(reqwest::Method::POST);
+    let mut req_builder = client.request(method, &target_url);
+    for (name, value) in parts.headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "authorization"
+                | "x-api-key"
+                | "x-access-token"
+                | "cookie"
+                | "keep-alive"
+                | "proxy-connection"
+                | "te"
+                | "trailer"
+                | "upgrade"
+        ) {
+            continue;
+        }
+        if let Ok(val) = value.to_str() {
+            req_builder = req_builder.header(name.as_str(), val);
+        }
+    }
+    if let Some(auth_token) = token {
+        req_builder = req_builder.header("Authorization", format!("Bearer {auth_token}"));
+    }
+    if !collected.is_empty() {
+        req_builder = req_builder.body(collected);
+    }
+
+    let upstream = match req_builder.send().await {
+        Ok(resp) => resp,
+        Err(error) => {
+            return express::json(
+                &ctx,
+                502,
+                &json!({"error": format!("upstream request failed: {error}"), "code": "UPSTREAM_UNREACHABLE"}),
+                NO_STORE,
+            );
+        }
+    };
+
+    let status = upstream.status().as_u16();
+    let mut header_map = Map::new();
+    let mut response_headers: Vec<(String, String)> = Vec::new();
+    for (name, value) in upstream.headers().iter() {
+        let key = name.as_str().to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "connection" | "transfer-encoding" | "content-length" | "keep-alive"
+        ) {
+            continue;
+        }
+        if let Ok(text_val) = value.to_str() {
+            header_map.insert(key, Value::String(text_val.to_owned()));
+            response_headers.push((name.as_str().to_owned(), text_val.to_owned()));
+        }
+    }
+
+    if let Some(summary) = multicc_core::claude_quota::extract(&header_map) {
+        let now = super::now_ms();
+        let data_root = app.data_root.clone();
+        let history_app = app.clone();
+        let pid = provider_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut guard) = history_app.provider_limit_history.lock() {
+                super::provider_limit_history::record(
+                    &data_root,
+                    "claude",
+                    &pid,
+                    &summary,
+                    now,
+                    &mut guard,
+                );
+            }
+        })
+        .await;
+    }
+
+    let resp_bytes = match upstream.bytes().await {
+        Ok(b) => b,
+        Err(error) => {
+            return express::json(
+                &ctx,
+                502,
+                &json!({"error": format!("upstream read failed: {error}"), "code": "UPSTREAM_READ_ERROR"}),
+                NO_STORE,
+            );
+        }
+    };
+
+    let mut builder = Response::builder().status(status);
+    for (name, val) in response_headers {
+        if let (Ok(hn), Ok(hv)) = (
+            axum::http::HeaderName::try_from(name.as_str()),
+            axum::http::HeaderValue::try_from(val.as_str()),
+        ) {
+            builder = builder.header(hn, hv);
+        }
+    }
+    let mut response = builder
+        .body(Body::from(resp_bytes))
+        .unwrap_or_else(|_| express::error(&ctx, 502, "failed to build proxy response"));
+    append_headers(&mut response, &extra_headers);
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

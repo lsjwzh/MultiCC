@@ -162,7 +162,7 @@ def prepare(ctx):
 
 def open_shell(ctx, session):
     opened = json_response(ctx, "POST", "/api/task-shells", {"sessionId": session})
-    shell = opened.get("shellId") or opened.get("shell", {}).get("id")
+    shell = opened.get("id") or opened.get("shellId") or opened.get("shell", {}).get("id")
     ctx.require(bool(shell), f"canonical task shell for {session}")
     return shell
 

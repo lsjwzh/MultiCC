@@ -2367,7 +2367,7 @@ async fn finish(
     host.hub.clear_replay(id);
     host.publish(
         id,
-        turn.attribute(value(json!({"type":"stream_end"}))),
+        turn.attribute(value(json!({"type":"stream_end","turnId":turn_id}))),
         false,
     );
     let unattended = durable.then(|| {

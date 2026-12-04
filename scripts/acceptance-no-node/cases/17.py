@@ -169,7 +169,7 @@ def run(ctx):
             requests = [
                 ({"Origin": "https://example.invalid"}, True, "crossOrigin"),
                 ({"X-Forwarded-For": "203.0.113.101"}, True, "localOnly"),
-                ({}, False, "AUTH_REQUIRED"),
+                ({"Host": "remote.example.invalid"}, False, "AUTH_REQUIRED"),
             ]
             for headers, auth, code in requests:
                 refused = json_response(ctx, "POST", BASE + "/install", {}, headers=headers, auth=auth, status=403)

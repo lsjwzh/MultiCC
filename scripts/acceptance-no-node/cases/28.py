@@ -160,8 +160,8 @@ def run(ctx):
     with ctx.case("acceptance-evidence"):
         address = "/api/service-routes"
         denied = json_response(ctx, "GET", address, headers={"Host": "remote.example.invalid"},
-                               auth=False, status=401)
-        ctx.require(denied.get("error") == "authentication_required", "actual inaccessible operation was denied")
+                               auth=False, status=403)
+        ctx.require(denied.get("code") == "AUTH_REQUIRED", "actual inaccessible operation was denied")
         rows = [json.loads(line) for line in ctx.trace.read_text(encoding="utf-8").splitlines()]
         starts = [row for row in rows if row["event"] == "command-start"]
         exits = [row for row in rows if row["event"] == "command-exit"]

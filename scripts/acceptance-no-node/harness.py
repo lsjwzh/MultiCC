@@ -586,7 +586,17 @@ class Context:
     def _setup_host(self):
         resolved = {}
         for name in HOST_TOOLS:
-            found = shutil.which(name, path="/usr/bin:/bin:/usr/sbin:/sbin")
+            found = None
+            if sys.platform == "darwin" and name == "git":
+                for candidate in (
+                    "/Library/Developer/CommandLineTools/usr/bin/git",
+                    "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+                ):
+                    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                        found = candidate
+                        break
+            if not found:
+                found = shutil.which(name, path="/usr/bin:/bin:/usr/sbin:/sbin")
             if found:
                 (self.bin / name).symlink_to(Path(found).resolve())
                 resolved[name] = found

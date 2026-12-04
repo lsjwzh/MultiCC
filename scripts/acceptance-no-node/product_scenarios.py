@@ -52,7 +52,8 @@ def service_roundtrip(ctx, port, *, create=True):
                                port=port, headers=origin)
         ctx.require(result.get("name") == "acceptance" and result.get("access") == "private",
                     "packaged backend stored a private route")
-    rows = json_response(ctx, "GET", "/api/service-routes", port=port)
+    data = json_response(ctx, "GET", "/api/service-routes", port=port)
+    rows = data.get("routes") if isinstance(data, dict) else data
     ctx.require(isinstance(rows, list) and any(
         row.get("name") == "acceptance" and row.get("target") == "http://127.0.0.1:65534"
         for row in rows), "same route and target are returned by the packaged backend")

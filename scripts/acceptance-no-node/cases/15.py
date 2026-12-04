@@ -94,7 +94,10 @@ def _assert_redacted(ctx, *sensitive):
 
 
 def _check_ticket(ctx):
-    denied = _request(ctx, "GET", "/metrics", status=403, headers=REMOTE, auth=False).json()
+    redirected = _request(ctx, "GET", "/metrics", status=302, headers=REMOTE, auth=False)
+    location = next((v for k, v in redirected.headers.items() if k.lower() == "location"), "")
+    ctx.require(location.startswith("/login"), "anonymous remote /metrics redirects to login")
+    denied = _request(ctx, "GET", "/api/directories", status=403, headers=REMOTE, auth=False).json()
     ctx.require(denied["code"] == "AUTH_REQUIRED", "anonymous remote host receives auth denial")
     endpoint = "/api/auth/ws-ticket"
     request = {"path": f"{CHAT_ROUTE}?session={SESSION}"}

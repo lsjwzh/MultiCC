@@ -40,6 +40,7 @@ const FIELDS: &[&str] = &[
     "idempotencyKeyHash",
     "callbackTokenHash",
     "resolutionPayloadHash",
+    "acknowledgedResultHash",
     "leaseTokenHash",
     "resultSessionId",
     "resultSettles",
@@ -89,6 +90,7 @@ const FIELDS: &[&str] = &[
     "metadata.nextAt",
     "metadata.dueAt",
     "metadata.expireAt",
+    "metadata.checks",
 ];
 
 pub(super) fn is_split_collection(collection: &str) -> bool {

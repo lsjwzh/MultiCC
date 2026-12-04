@@ -393,6 +393,21 @@ async fn dispatch(
     }
     if !app.node_enabled
         && app.auth.has_local()
+        && crate::ws_voice::claims_ws(request.uri().path())
+        && is_websocket_upgrade(request.headers())
+    {
+        let (peer, _) = upstream.addresses();
+        return crate::ws_voice::handle_ws(app, peer, request).await;
+    }
+    if !app.node_enabled
+        && app.auth.has_local()
+        && crate::ws_voice::claims_stt(request.method(), request.uri().path())
+    {
+        let (peer, _) = upstream.addresses();
+        return crate::ws_voice::handle_stt(app, request, peer).await;
+    }
+    if !app.node_enabled
+        && app.auth.has_local()
         && crate::app::workspace_stream::claims(&request)
         && is_websocket_upgrade(request.headers())
     {
@@ -471,6 +486,12 @@ async fn dispatch(
         let host = upstream.state.port.load(Ordering::SeqCst);
         return crate::app::handle(app, route, request, upstream.state.client, host, upstream)
             .await;
+    }
+    if !app.node_enabled
+        && crate::app::provider_relay::claims_inference(request.uri().path())
+    {
+        let (peer, _) = upstream.addresses();
+        return crate::app::provider_relay::handle_inference(app, request, peer).await;
     }
     // The `public/` static web root is claimed last and only when the two
     // retired layers actually resolve a response, because `serve-static`'s

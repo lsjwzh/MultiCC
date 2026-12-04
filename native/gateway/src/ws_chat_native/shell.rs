@@ -95,6 +95,27 @@ pub(super) fn registry(
         Some("context") => tasks.shell_context_trace(&json!({
             "sessionId":request["sessionId"], "receiptId":request["traceId"], "includeMessages":request["includeMessages"]
         })),
+        Some("links") => {
+            let shell = tasks.shell_record(shell_id)?;
+            let task_id = request["taskId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("task_not_found")?;
+            let task = tasks.delivery_record("task", task_id)?;
+            if task.is_null() {
+                return Err("task_not_found".into());
+            }
+            let link_id = format!("{shell_id}:{task_id}");
+            let body = json!({"shellId": shell_id, "taskId": task_id}).to_string();
+            tasks.run(
+                &json!({"op":"set","kind":"link","id":link_id,"body":body}).to_string(),
+            )?;
+            let source = shell["sourceSessionId"]
+                .as_str()
+                .and_then(|id| store::lookup(&all, id))
+                .map_or(Value::Null, js::to_serde);
+            tasks.shell_view(shell_id, &source)
+        }
         _ => Err("invalid task-shell registry operation".into()),
     }
 }

@@ -50,7 +50,8 @@ def records(ctx, event, **fields):
 
 
 def checkpoint(ctx, session):
-    rows = json.loads((ctx.state / "sessions.json").read_text())
+    raw = json.loads((ctx.state / "sessions.json").read_text())
+    rows = raw.get("data", []) if isinstance(raw, dict) else raw
     return next(row for row in rows if row["id"] == session).get("cliSessionId")
 
 

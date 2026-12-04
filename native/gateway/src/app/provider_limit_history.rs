@@ -88,6 +88,30 @@ pub fn get(
     provider_limit_history::available_response(now_ms, since, points, providers)
 }
 
+/// 将单次上游响应头或配额探测摘要持久化到 `provider-quota-history.db`。
+pub fn record(
+    data_root: &Path,
+    app_type: &str,
+    provider_id: &str,
+    summary: &Value,
+    sampled_at: i64,
+    state: &mut State,
+) {
+    if !state.ensure(&data_root.join(FILE_NAME)) {
+        return;
+    }
+    let Some(history) = state.history.as_mut() else {
+        return;
+    };
+    let payload = json!({
+        "appType": app_type,
+        "providerId": provider_id,
+        "summary": summary,
+        "sampledAt": sampled_at,
+    });
+    let _ = history.record(&payload.to_string());
+}
+
 /// The adapter's `recordEntry`/lazy open lived in Node; the handle lives in
 /// [`State`] for the gateway's lifetime, like the adapter's.
 pub type Shared = Mutex<State>;

@@ -256,7 +256,7 @@ def _pair(ctx, a, b):
 
 def _history(ctx, b):
     opened = _json(ctx, b, "POST", "/api/task-shells", {"sessionId": TARGET})
-    shell = opened.get("shellId") or opened.get("shell", {}).get("id")
+    shell = opened.get("id") or opened.get("shellId") or opened.get("shell", {}).get("id")
     ctx.require(bool(shell), "the dispatch target is bound to a real task shell")
     with _socket(ctx, b, f"{CHAT}?session={TARGET}", "direct-history",
                  headers={"X-Access-Token": b.token}) as ws:

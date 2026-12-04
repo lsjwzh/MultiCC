@@ -165,7 +165,7 @@ def _air_incremental_case(ctx, plan):
     ctx.require(bootstrap.get("ok") is True and initial_card.get("title") == title,
                 "起始游标对应包含旧标题的读模型")
 
-    new_title = "acceptance-air-incremental after conditional snapshot"
+    new_title = "air-incremental after snapshot"
     update = _json(ctx, "POST", f"/api/task-board/tasks/{_path(task)}/update",
                    body={"title": new_title, "expectedRevision": revision})
     updated = update.get("task") or {}

@@ -488,7 +488,7 @@ fn error_facts(answer: &Value) -> ErrorFacts {
 }
 
 /// The internal error wire shared by the task/session boundary and TaskStore.
-pub(super) fn task_rule(code: &str, status: u16, message: &str, detail: Option<Value>) -> String {
+pub(crate) fn task_rule(code: &str, status: u16, message: &str, detail: Option<Value>) -> String {
     let mut body = json!({"code":code,"message":message,"status":status});
     if let Some(detail) = detail {
         body["detail"] = detail;
@@ -514,9 +514,9 @@ async fn call(
         let result = match payload["op"].as_str() {
             Some("shell-message" | "receipt-retry" | "task-message") =>
                 Some(crate::ws_chat_native::shell_delivery(backend.app, payload.clone()).await),
-            Some("open" | "view" | "context" | "select-target") =>
+            Some("open" | "view" | "context" | "select-target" | "links") =>
                 Some(crate::ws_chat_native::shell_registry(backend.app, payload.clone()).await),
-            Some("chat" | "shell-history" | "shell-artifacts-scope"
+            Some("chat" | "detail" | "shell-history" | "shell-artifacts-scope"
                 | "relations-list" | "relations-create" | "relations-remove") =>
                 Some(crate::ws_chat_native::lifecycle::shell_read(backend.app, payload.clone()).await),
             _ => None,
