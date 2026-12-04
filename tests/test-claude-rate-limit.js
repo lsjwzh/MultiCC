@@ -1081,3 +1081,36 @@ test('反重力额度按会话账号传 accountId，切换账号时丢弃旧在�
     assert.deepEqual(calls[3], ['/api/agy/quota', 'GET']);
   } finally { f.cleanup(); }
 });
+
+test('反重力全局默认账号切换时，仅刷新跟随默认账号的会话，不影响已固定账号的会话', async () => {
+  const f = freshClient();
+  try {
+    await flushClient();
+    const calls = [];
+    let seq = 0;
+    global.fetch = async (url, opts) => {
+      calls.push([url, opts.method]);
+      seq += 1;
+      return { json: async () => ({ status: 'ok', fetchedAt: Date.now(), bar: {
+        text: `反重力 · 第${seq}次 ⟳`, title: `seq-${seq}`, color: '#58a6ff', action: null,
+      } }) };
+    };
+    f.C.setCli('agy');
+    await flushClient();
+    assert.deepEqual(calls, [['/api/agy/quota', 'GET']]);
+
+    // 跟随全局默认（currentAgyAccountId 为空）：收到全局切换通知后立即重拉
+    f.C.onAgyGlobalAccountChanged();
+    await flushClient();
+    assert.deepEqual(calls, [['/api/agy/quota', 'GET'], ['/api/agy/quota', 'GET']]);
+    assert.equal(f.element('agy-quota-bar').textContent, '反重力 · 第2次 ⟳');
+
+    // 会话已固定具体借用账号：全局默认变化不应打扰本会话的额度条
+    f.C.setAgyAccountId('008c8b7ced2cdeb9');
+    await flushClient();
+    assert.equal(calls.length, 3);
+    f.C.onAgyGlobalAccountChanged();
+    await flushClient();
+    assert.equal(calls.length, 3);
+  } finally { f.cleanup(); }
+});

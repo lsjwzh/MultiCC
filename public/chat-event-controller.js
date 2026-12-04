@@ -346,6 +346,9 @@
       host.refreshNotifyPreference?.();
       if (!host.getSessionName?.() && state.sessionId) host.updateTabIdentity?.(state.sessionId);
       if (message.cwd) host.updateCwdDisplay?.(message.cwd);
+      if (message.cliAccounts !== undefined) {
+        global.MultiCCChatRateLimit?.setAgyAccountId?.(message.cliAccounts?.agy || '');
+      }
       if (message.cli) host.applyCliUi?.(message.cli);
       const parts = [];
       if (state.sessionId) parts.push(`Session: ${state.sessionId.slice(0, 8)}...`);
@@ -646,6 +649,9 @@
           // The bar still on screen describes the OLD lane's 429; keeping it
           // after the user switched makes the new lane look broken too.
           liveUi.clearApiError?.();
+          if (message.agyDefaultChanged) {
+            global.MultiCCChatRateLimit?.onAgyGlobalAccountChanged?.();
+          }
           host.loadSessionModel?.();
           break;
         case 'cli_switched':

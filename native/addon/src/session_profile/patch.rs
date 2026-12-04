@@ -59,7 +59,14 @@ pub(super) fn run(p: L<'_>) -> Result<L<'_>> {
     ] {
         route_mutation |= own(or(b, obj(p)?)?, text(p, key)?)?;
     }
-    let p = copy(p, &[("routeMutation", flag(p, route_mutation)?)])?;
+    let cli_accounts_mutation = own(or(b, obj(p)?)?, text(p, "cliAccounts")?)?;
+    let p = copy(
+        p,
+        &[
+            ("routeMutation", flag(p, route_mutation)?),
+            ("cliAccountsMutation", flag(p, cli_accounts_mutation)?),
+        ],
+    )?;
     if !preview(p)?
         && route_mutation
         && (v.get(c"pendingConfiguration")?.truthy()? || busy(p, v.get(c"id")?)?)
@@ -490,7 +497,7 @@ fn apply(p: L<'_>) -> Result<L<'_>> {
     if !preview(p)? {
         call(p.get(c"mutation")?, c"commit", &[])?;
     }
-    if p.get(c"routeMutation")?.truthy()? {
+    if p.get(c"routeMutation")?.truthy()? || p.get(c"cliAccountsMutation")?.truthy()? {
         let e = fields(
             p,
             &[

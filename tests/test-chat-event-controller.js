@@ -2356,3 +2356,46 @@ test('反重力工具摘要支持 PascalCase 字段，重连 adoptStreamingBubbl
   fixture.controller.finishStreaming();
   assert.ok(fixture.calls.some(c => Array.isArray(c) && c[0] === 'steps-remove'));
 });
+
+test('system init 先同步 cliAccounts.agy 再切 CLI，且 agyDefaultChanged 触发全局默认额度刷新', () => {
+  const order = [];
+  const prevRateLimit = global.MultiCCChatRateLimit;
+  global.MultiCCChatRateLimit = {
+    setAgyAccountId(id) { order.push(['agy-account', id]); },
+    onAgyGlobalAccountChanged() { order.push(['agy-global-changed']); },
+    refreshProviderLimit() {},
+  };
+  try {
+    const fixture = controllerFixture({
+      applyCliUi(cli) { order.push(['apply-cli', cli]); },
+      loadSessionModel() { order.push(['load-session-model']); },
+    });
+    const generation = fixture.controller.beginGeneration();
+    fixture.controller.handleEvent({
+      type: 'system',
+      subtype: 'init',
+      session_id: 's-agy',
+      cli: 'agy',
+      is_streaming: false,
+      cliAccounts: { agy: '008c8b7ced2cdeb9' },
+    }, generation);
+    assert.deepEqual(order.slice(0, 2), [
+      ['agy-account', '008c8b7ced2cdeb9'],
+      ['apply-cli', 'agy'],
+    ]);
+
+    order.length = 0;
+    fixture.controller.handleEvent({
+      type: 'session_configuration_applied',
+      sessionId: 's-agy',
+      agyDefaultChanged: true,
+    }, generation);
+    assert.deepEqual(order, [
+      ['agy-global-changed'],
+      ['load-session-model'],
+    ]);
+  } finally {
+    if (prevRateLimit === undefined) delete global.MultiCCChatRateLimit;
+    else global.MultiCCChatRateLimit = prevRateLimit;
+  }
+});

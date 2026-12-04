@@ -221,6 +221,7 @@ fn runtime(record: &Value, open: bool) -> Value {
         "effort":record["effort"],"provider":record["provider"],
         "providerName":first(&record["providerName"],&record["provider"]),
         "providerSelection":record["providerSelection"],
+        "cliAccounts":record["cliAccounts"],
         "subagent":record["subagent"],"pendingConfiguration":record["pendingConfiguration"],
     });
     if !open {
