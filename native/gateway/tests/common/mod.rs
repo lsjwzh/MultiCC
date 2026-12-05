@@ -109,8 +109,9 @@ pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 pub fn configure_gateway_command(command: &mut Command) {
     // Suites call this after `env_clear()`. Winsock cannot initialise without
     // SystemRoot on Windows (the gateway then fails to bind with os error
-    // 10106), and the temp directories stay reachable on every platform.
-    for key in ["SystemRoot", "SYSTEMROOT", "windir", "TEMP", "TMP"] {
+    // 10106). TEMP and TMP are deliberately not forwarded: suites pin them to
+    // a private upload directory.
+    for key in ["SystemRoot", "SYSTEMROOT", "windir"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
