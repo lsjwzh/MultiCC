@@ -690,6 +690,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/provider_share_test.dart",
+      "tier": "other",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/provider_subscription_test.dart",
       "tier": "other",
       "lane": "flutter"
