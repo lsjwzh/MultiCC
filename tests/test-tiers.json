@@ -1861,15 +1861,6 @@
       ]
     },
     {
-      "path": "tests/test-token-global.js",
-      "tier": "other",
-      "lane": "deterministic",
-      "owner": "npm:test:provider-router",
-      "entrypoints": [
-        "npm:test:provider-router"
-      ]
-    },
-    {
       "path": "tests/test-tts-performance.js",
       "tier": "other",
       "lane": "live"
