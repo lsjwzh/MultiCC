@@ -129,8 +129,51 @@ impl TaskStore {
                 }
             }
         }
+        // The pinned task's last turn outcome. A schedule receipt only proves the
+        // prompt was accepted; callers compare `runStateAt` with the fire time.
+        let run_error = if lifecycle["runState"] == "error" {
+            record
+                .and_then(|r| r["taskState"]["apiError"]["rootCause"].as_str())
+                .filter(|reason| !reason.is_empty())
+        } else {
+            None
+        };
         Ok(
-            json!({"id":id,"sessionId":record.map(|r|&r["id"]),"title":lifecycle.get("title").unwrap_or(&task["title"]),"status":access["status"],"readOnly":access["readOnly"],"runtime":runtime}),
+            json!({"id":id,"sessionId":record.map(|r|&r["id"]),"title":lifecycle.get("title").unwrap_or(&task["title"]),"status":access["status"],"readOnly":access["readOnly"],"runtime":runtime,
+                "runState":lifecycle.get("runState"),"runStateAt":lifecycle.get("runStateAt"),"runError":run_error}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_summary_reports_the_pinned_tasks_last_run_state() {
+        let store = TaskStore::open(":memory:").unwrap();
+        let board = json!({"tasks":{"tsk_1":{
+            "id":"tsk_1","title":"Hourly","status":"active","sessionId":"sess_1",
+            "runState":"error","runStateAt":2000
+        }}});
+        let record = json!({"id":"sess_1","taskState":{"apiError":{"rootCause":"upstream refused"}}});
+        let summary = store.schedule_summary("tsk_1", &board, &[record]).unwrap();
+        assert_eq!(summary["runState"], "error");
+        assert_eq!(summary["runStateAt"], 2000);
+        assert_eq!(summary["runError"], "upstream refused");
+
+        // A successful or unknown run never carries an error reason.
+        let ok = json!({"tasks":{"tsk_1":{
+            "id":"tsk_1","title":"Hourly","status":"active",
+            "runState":"succeeded","runStateAt":3000,"sessionId":"sess_1"
+        }}});
+        let record = json!({"id":"sess_1","taskState":{"apiError":{"rootCause":"stale"}}});
+        let summary = store.schedule_summary("tsk_1", &ok, &[record]).unwrap();
+        assert_eq!(summary["runState"], "succeeded");
+        assert!(summary["runError"].is_null());
+        assert!(store
+            .schedule_summary("tsk_1", &json!({}), &[])
+            .unwrap()
+            .is_null());
     }
 }

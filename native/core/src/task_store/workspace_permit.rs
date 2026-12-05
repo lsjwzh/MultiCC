@@ -85,7 +85,12 @@ impl TaskStore {
             let mut activity = writer.clone();
             activity["writerKind"] = json!("session");
             store.writer_fence_activity(&activity)?;
-            store.finalize_delivery(completion)?;
+            // The caller's completion carries no clock (the gateway builds it
+            // from the turn end), so the run result's `finishedAt` must come
+            // from this transaction's `now`, as `finish_chat_writer` does.
+            let mut finalize = completion.clone();
+            finalize["now"] = json!(now);
+            store.finalize_delivery(&finalize)?;
             let mut update = writer.clone();
             update["now"] = json!(now);
             update["state"] = json!("parked");
@@ -767,8 +772,7 @@ mod tests {
                 "revision": "rev-1",
                 "dirty": false
             },
-            "error": null,
-            "now": 1030
+            "error": null
         });
         assert_eq!(
             store
@@ -792,6 +796,11 @@ mod tests {
         assert_eq!(
             store.get("task-first:run-result", "turn_1").unwrap()["attemptId"],
             "attempt_2"
+        );
+        // The gateway's completion has no clock; the parked run still needs one.
+        assert_eq!(
+            store.get("task-first:run-result", "turn_1").unwrap()["finishedAt"],
+            1030
         );
 
         // 6. Restarting a finalized (non-running) turn is rejected.

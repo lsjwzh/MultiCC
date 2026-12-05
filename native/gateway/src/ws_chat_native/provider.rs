@@ -305,6 +305,13 @@ impl Provider {
 
     pub async fn load_vendor(root: &Path, home: &Path, record: &V) -> Result<Option<Self>, String> {
         let cli = super::store::cli(record);
+        // A native vendor line owns its credential through the CLI itself, but
+        // the model the session's auto pool selected still has to reach the CLI.
+        // Without it the runner falls back to its own default, which can resolve
+        // to a different (BYOK) provider inside the CLI.
+        if let Some(provider) = Self::native_line(root, record, &cli) {
+            return Ok(Some(provider));
+        }
         if !super::cli_runner::env::supports_vendor_provider(&cli) {
             return Ok(None);
         }
@@ -338,6 +345,85 @@ impl Provider {
             vendor_redactions: plan.redactions,
             smart_route: None,
         }))
+    }
+
+    /// Resolve the native vendor line selected for this session.
+    ///
+    /// Native lanes (`<cli>-native:<id>`) never enter the BYOK vendor plan, so
+    /// the auto pool's candidate model used to be dropped and the CLI runner fell
+    /// back to its own default model.
+    fn native_line(root: &Path, record: &V, cli: &str) -> Option<Self> {
+        let (id, model) = Self::native_line_target(record, cli)?;
+        let canonical = multicc_core::cli_capability::name_of(cli);
+        let name = super::store::display_name(&canonical);
+        let revision = provider_attempt_identity::provider_revision(&JsString::from_rust_str(
+            &format!("{canonical}:native:{id}:{}", model.as_deref().unwrap_or("")),
+        ));
+        Some(Self {
+            id,
+            name,
+            model,
+            effort: None,
+            claude_workflow: None,
+            revision,
+            provider: Value::Null,
+            env: Value::Null,
+            codex_credential: None,
+            subagent: None,
+            protocol: "vendor",
+            data_root: root.to_path_buf(),
+            vendor_env: Vec::new(),
+            vendor_redactions: Vec::new(),
+            smart_route: None,
+        })
+    }
+
+    fn native_line_target(record: &V, cli: &str) -> Option<(String, Option<String>)> {
+        let lane = multicc_core::cli_capability::name_of(cli);
+        let record_model =
+            super::optional_text(record, "model").filter(|model| !model.trim().is_empty());
+        let fixed = super::optional_text(record, "provider")
+            .filter(|id| !id.is_empty() && id != "_default_");
+        if let Some(id) = fixed {
+            // A pinned native line uses the session's own model.
+            return multicc_core::provider_registry::NativeProviderLine::parse(&id)
+                .is_some_and(|line| line.cli() == lane)
+                .then_some((id, record_model));
+        }
+        let record = js::to_serde(record);
+        let selection = record.get("providerSelection")?;
+        if selection.get("mode").and_then(Value::as_str) != Some("auto") {
+            return None;
+        }
+        // The first enabled candidate of this lane decides the route. A BYOK
+        // candidate stays with the vendor plan; only a native line needs its
+        // model carried over here.
+        let row = selection
+            .get("candidates")?
+            .as_array()?
+            .iter()
+            .filter(|row| row.get("enabled") != Some(&Value::Bool(false)))
+            .find(|row| {
+                row.get("cli")
+                    .and_then(Value::as_str)
+                    .is_some_and(|row_cli| multicc_core::cli_capability::name_of(row_cli) == lane)
+            })?;
+        let id = row.get("providerId").and_then(Value::as_str)?;
+        let line = multicc_core::provider_registry::NativeProviderLine::parse(id)?;
+        if line.cli() != lane {
+            return None;
+        }
+        // In auto mode the pool's model wins (the retired implementation used
+        // `candidate.model || provider.model`); the session model is only the
+        // fallback for a candidate without one.
+        let model = row
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+            .or(record_model);
+        Some((id.to_owned(), model))
     }
 
     pub async fn load_fixed(root: &Path, record: &V) -> Result<Option<Self>, String> {
@@ -2100,6 +2186,119 @@ fn upstream_error(message: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_line_target_carries_the_auto_candidate_model() {
+        let record = js::from_serde(&json!({
+            "id": "task-cc",
+            "cli": "commandcode",
+            "model": null,
+            "providerSelection": {
+                "version": 1,
+                "mode": "auto",
+                "candidates": [
+                    {"providerId":"claude-provider","model":"fable","cli":"claude-exp","enabled":true},
+                    {"providerId":"commandcode-native:commandcode","model":"deepseek/deepseek-v4.1-flash","cli":"commandcode","enabled":true},
+                    {"providerId":"commandcode-native:commandcode","model":"ignored","cli":"commandcode","enabled":false}
+                ]
+            }
+        }));
+        assert_eq!(
+            Provider::native_line_target(&record, "commandcode"),
+            Some((
+                "commandcode-native:commandcode".to_owned(),
+                Some("deepseek/deepseek-v4.1-flash".to_owned()),
+            ))
+        );
+    }
+
+    #[test]
+    fn native_line_target_prefers_the_candidate_model_in_auto_mode() {
+        // The retired implementation used `candidate.model || provider.model`:
+        // a stale session model must not override what the pool selected.
+        let stale = js::from_serde(&json!({
+            "cli": "commandcode",
+            "model": "stale/old-model",
+            "providerSelection": {"mode":"auto","candidates":[
+                {"providerId":"commandcode-native:commandcode","model":"deepseek/deepseek-v4.1-flash","cli":"commandcode","enabled":true}
+            ]}
+        }));
+        assert_eq!(
+            Provider::native_line_target(&stale, "commandcode").map(|(_, model)| model),
+            Some(Some("deepseek/deepseek-v4.1-flash".to_owned()))
+        );
+        // A candidate without a model falls back to the session model.
+        let bare = js::from_serde(&json!({
+            "cli": "commandcode",
+            "model": "deepseek/deepseek-v4.1-flash-fast",
+            "providerSelection": {"mode":"auto","candidates":[
+                {"providerId":"commandcode-native:commandcode","cli":"commandcode","enabled":true}
+            ]}
+        }));
+        assert_eq!(
+            Provider::native_line_target(&bare, "commandcode").map(|(_, model)| model),
+            Some(Some("deepseek/deepseek-v4.1-flash-fast".to_owned()))
+        );
+        // A pinned native line uses the session model.
+        let pinned = js::from_serde(&json!({
+            "cli": "commandcode",
+            "provider": "commandcode-native:commandcode",
+            "model": "deepseek/deepseek-v4.1-flash"
+        }));
+        assert_eq!(
+            Provider::native_line_target(&pinned, "commandcode"),
+            Some((
+                "commandcode-native:commandcode".to_owned(),
+                Some("deepseek/deepseek-v4.1-flash".to_owned()),
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn load_vendor_carries_the_native_candidate_model() {
+        let dir =
+            std::env::temp_dir().join(format!("multicc-native-line-{}", auth_runtime::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = js::from_serde(&json!({
+            "id": "task-cc",
+            "cli": "commandcode",
+            "model": null,
+            "providerSelection": {
+                "mode": "auto",
+                "candidates": [
+                    {"providerId":"commandcode-native:commandcode","model":"deepseek/deepseek-v4.1-flash","cli":"commandcode","enabled":true}
+                ]
+            }
+        }));
+        let provider = Provider::load_vendor(&dir, &dir, &record)
+            .await
+            .unwrap()
+            .expect("native provider");
+        assert_eq!(provider.id, "commandcode-native:commandcode");
+        assert_eq!(
+            provider.model.as_deref(),
+            Some("deepseek/deepseek-v4.1-flash")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_line_target_ignores_fixed_byok_and_other_cli_candidates() {
+        let fixed = js::from_serde(&json!({
+            "cli": "commandcode",
+            "provider": "some-byok-id",
+            "providerSelection": {"mode":"auto","candidates":[]}
+        }));
+        assert!(Provider::native_line_target(&fixed, "commandcode").is_none());
+        let foreign = js::from_serde(&json!({
+            "cli": "commandcode",
+            "model": null,
+            "providerSelection": {"mode":"auto","candidates":[
+                {"providerId":"claude-a","model":"fable","cli":"claude-exp","enabled":true}
+            ]}
+        }));
+        assert!(Provider::native_line_target(&foreign, "commandcode").is_none());
+    }
 
     #[tokio::test]
     async fn load_codex_exp_resolves_codex_provider_and_name() {

@@ -2642,6 +2642,7 @@ async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
         (
             "command-code",
             "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > \"$HOME/cc-argv.log\"\n\
              printf '{\"event\":{\"type\":\"run_start\",\"sessionId\":\"cc_sid_1\"}}\\n'\n\
              printf '{\"event\":{\"type\":\"text_delta\",\"delta\":\"hello from commandcode\"}}\\n'\n\
              printf '{\"type\":\"result\",\"subtype\":\"success\",\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":2,\"outputTokens\":3}}\\n'\n",
@@ -2662,11 +2663,19 @@ async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
     }
     let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
 
-    for (idx, (cli, expected_sid)) in [
-        ("qoder", "qoder_sid_1"),
-        ("kimi", "kimi_sid_1"),
-        ("commandcode", "cc_sid_1"),
-        ("pi", "pi_sid_1"),
+    // The third column is the model the session's auto pool selects for that lane.
+    // Command Code runs twice: once with a pool candidate (the model must reach
+    // the process) and once without (the gateway must not invent one).
+    for (idx, (cli, expected_sid, pool_model)) in [
+        ("qoder", "qoder_sid_1", None),
+        ("kimi", "kimi_sid_1", None),
+        (
+            "commandcode",
+            "cc_sid_1",
+            Some("deepseek/deepseek-v4.1-flash"),
+        ),
+        ("commandcode", "cc_sid_1", None),
+        ("pi", "pi_sid_1", None),
     ]
     .iter()
     .enumerate()
@@ -2679,6 +2688,24 @@ async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
             // Also verify sessions carrying `subagent` are not rejected.
             bound["subagent"] =
                 serde_json::json!({"providerId": "p1", "model": "opus", "inherited": true});
+            let record = bound.as_object_mut().unwrap();
+            record.remove("providerSelection");
+            if let Some(model) = pool_model {
+                record.insert(
+                    "providerSelection".into(),
+                    serde_json::json!({
+                        "version": 1,
+                        "mode": "auto",
+                        "candidates": [{
+                            "providerId": "commandcode-native:commandcode",
+                            "model": model,
+                            "cli": "commandcode",
+                            "priority": 1,
+                            "enabled": true,
+                        }],
+                    }),
+                );
+            }
         });
         gateway.restart_native_with_path(&path_env);
 
@@ -2722,6 +2749,25 @@ async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
             .find(|row| row["id"] == "bound")
             .unwrap();
         assert_eq!(bound["cliSessionId"], *expected_sid, "{cli} cliSessionId");
+
+        if *cli == "commandcode" {
+            let argv = std::fs::read_to_string(gateway.state.join("cc-argv.log")).unwrap();
+            match pool_model {
+                Some(model) => assert!(
+                    argv.contains(&format!("--model\n{model}\n")),
+                    "commandcode argv must carry the pool model {model}: {argv}"
+                ),
+                None if std::env::var_os("DEEPSEEK_FLASH_MODEL").is_none() => assert!(
+                    !argv.contains("--model"),
+                    "commandcode argv must not invent a model: {argv}"
+                ),
+                None => {}
+            }
+            assert!(
+                !argv.contains("deepseek/deepseek-flash\n"),
+                "commandcode argv must not fall back to the retired default: {argv}"
+            );
+        }
     }
 
     // Verify `pi` received the materialized zero-dependency router extension and

@@ -146,6 +146,26 @@ fn history(tasks: &[Value], id: &str) -> Result<(u16, js::JsValue), String> {
     Ok((200, row))
 }
 
+/// A fire is only *accepted* when the prompt is delivered. When the pinned task
+/// has since ended that fire's turn in error, return the reason to show instead
+/// of the stale receipt. `None` keeps the stored status: scripts report their
+/// own exit code, an `error` receipt already says so, and a task state older
+/// than the fire belongs to an earlier turn.
+fn failed_turn(t: &Value, s: &Value) -> Option<String> {
+    if t["kind"] == "script" || t["lastStatus"] == "error" || s["runState"] != "error" {
+        return None;
+    }
+    if s["runStateAt"].as_f64()? < t["lastRunAt"].as_f64()? {
+        return None;
+    }
+    let reason = s["runError"].as_str().filter(|reason| !reason.is_empty());
+    let text = match reason {
+        Some(reason) => format!("目标任务本次执行失败：{reason}"),
+        None => "目标任务本次执行失败".to_owned(),
+    };
+    Some(multicc_core::js::utf16_truncate(&text, 200))
+}
+
 fn view(t: &Value, dir: Option<&Value>, s: &Value, at: i64) -> Result<js::JsValue, String> {
     let script = t["kind"] == "script";
     let rt = &s["runtime"];
@@ -200,6 +220,13 @@ fn view(t: &Value, dir: Option<&Value>, s: &Value, at: i64) -> Result<js::JsValu
         v[k] = fallback(&t[k], Value::Null);
     }
     v["lastError"] = fallback(&t["lastError"], json!(""));
+    // The stored status is the delivery receipt. If the pinned task has since
+    // ended that fire's turn in error, show the outcome instead of "accepted".
+    let failure = failed_turn(t, s);
+    if let Some(error) = &failure {
+        v["lastStatus"] = json!("error");
+        v["lastError"] = json!(error);
+    }
     v["lastSessionId"] = fallback(
         &t["taskSessionId"],
         fallback(&t["lastSessionId"], Value::Null),
@@ -246,6 +273,10 @@ fn view(t: &Value, dir: Option<&Value>, s: &Value, at: i64) -> Result<js::JsValu
     )));
     v["runCount"] = fallback(&t["runCount"], json!(0));
     let mut recent = recent_runs(t, 10, 400)?;
+    if let (Some(error), Some(row)) = (&failure, recent.first_mut()) {
+        multicc_core::quota_guard::set(row, "status", js::JsValue::from("error"));
+        multicc_core::quota_guard::set(row, "error", js::JsValue::from(error.as_str()));
+    }
     v["nextRunAt"] = json!(if truthy(&t["enabled"]) {
         next_before(text(&t["cron"]), at, None)
     } else {
@@ -309,6 +340,18 @@ fn view(t: &Value, dir: Option<&Value>, s: &Value, at: i64) -> Result<js::JsValu
     }
     Ok(js::JsValue::object(fields))
 }
+/// The pinned task was deleted from the board, or its execution session no
+/// longer exists. The task-shell store keeps its rows after a deletion, so the
+/// summary alone still reads as an active, writable task and the rule would
+/// keep firing at a target that cannot receive the prompt, with no way to
+/// rebind it from the UI (the button only shows for a binding error).
+fn target_gone(board: &Value, id: &str, summary: &Value) -> bool {
+    board["deletedTaskIds"]
+        .as_array()
+        .is_some_and(|deleted| deleted.iter().any(|gone| gone == id))
+        || summary["sessionId"].is_null()
+}
+
 pub(super) struct Bindings<'a> {
     root: &'a Path,
     home: &'a Path,
@@ -363,7 +406,7 @@ impl<'a> Bindings<'a> {
         }
         if let Some(id) = t["taskId"].as_str().filter(|s| !s.is_empty()) {
             let summary = self.summary(id)?;
-            if summary.is_null() {
+            if summary.is_null() || target_gone(&self.board, id, &summary) {
                 return Err("Task not found".into());
             }
             if summary["readOnly"] == true {
@@ -526,7 +569,11 @@ fn load(
         let previous = rule["taskId"].clone();
         let mut bindings = Bindings::open(root, home, owner)?;
         let summary = bindings.summary(text(&previous))?;
-        if body["force"] != true && !summary["sessionId"].is_null() && summary["readOnly"] != true {
+        // Same verdict as `bind`: a deleted target must be rebindable.
+        let healthy = !summary.is_null()
+            && !target_gone(&bindings.board, text(&previous), &summary)
+            && summary["readOnly"] != true;
+        if body["force"] != true && healthy {
             return Ok((
                 409,
                 js::from_serde(&json!({"error":"binding_healthy","taskId":previous})),
@@ -784,5 +831,81 @@ pub(crate) async fn handle(
             &[],
         ),
         _ => express::error(ctx, 500, "schedule read unavailable"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(kind: &str, last_run_at: i64, status: &str) -> Value {
+        json!({
+            "id":"cron_1","name":"Hourly","dirId":"dir_1","kind":kind,"cron":"0 * * * *",
+            "enabled":true,"taskId":"tsk_1","lastRunAt":last_run_at,"lastStatus":status,
+            "lastError":"","runs":[{"at":last_run_at,"reason":"schedule","status":status,"error":""}]
+        })
+    }
+
+    fn task(state: &str, at: i64, error: Option<&str>) -> Value {
+        json!({"status":"active","readOnly":false,"runtime":{},
+            "runState":state,"runStateAt":at,"runError":error})
+    }
+
+    fn render(t: &Value, s: &Value) -> Value {
+        let dir = json!({"name":"marketing"});
+        js::to_serde(&view(t, Some(&dir), s, 0).unwrap())
+    }
+
+    #[test]
+    fn a_pinned_task_that_was_deleted_or_lost_its_session_is_a_broken_binding() {
+        let board = json!({"tasks":{},"deletedTaskIds":["tsk_gone","tsk_other"]});
+        let live = json!({"id":"tsk_live","sessionId":"sess_1","status":"active","readOnly":false});
+        // Healthy: not deleted and it still has an execution session.
+        assert!(!target_gone(&board, "tsk_live", &live));
+        // Deleted from the board even though the task-shell rows remain.
+        assert!(target_gone(&board, "tsk_gone", &live));
+        // The session record is gone (the summary resolves no session id).
+        let orphan = json!({"id":"tsk_live","sessionId":null,"status":"active","readOnly":false});
+        assert!(target_gone(&board, "tsk_live", &orphan));
+        // A board without the tombstone list is not treated as "deleted".
+        assert!(!target_gone(&json!({"tasks":{}}), "tsk_live", &live));
+    }
+
+    #[test]
+    fn a_turn_that_failed_after_the_fire_is_not_reported_as_accepted() {
+        let out = render(
+            &rule("agent", 1_000, "ok"),
+            &task("error", 2_000, Some("upstream refused")),
+        );
+        assert_eq!(out["lastStatus"], "error");
+        assert_eq!(out["lastError"], "目标任务本次执行失败：upstream refused");
+        assert_eq!(out["recentRuns"][0]["status"], "error");
+        assert_eq!(out["recentRuns"][0]["error"], out["lastError"]);
+
+        // A queued receipt is overridden the same way once its turn failed.
+        let queued = render(&rule("agent", 1_000, "queued"), &task("error", 1_000, None));
+        assert_eq!(queued["lastStatus"], "error");
+        assert_eq!(queued["lastError"], "目标任务本次执行失败");
+    }
+
+    #[test]
+    fn the_stored_status_stands_when_the_failure_is_not_this_fires() {
+        // The error belongs to an earlier turn than the fire.
+        let stale = render(&rule("agent", 2_000, "ok"), &task("error", 1_000, Some("old")));
+        assert_eq!(stale["lastStatus"], "ok");
+        assert_eq!(stale["lastError"], "");
+        assert_eq!(stale["recentRuns"][0]["status"], "ok");
+        // Other states and unknown task state keep the receipt.
+        for state in ["succeeded", "running", "waiting", "idle"] {
+            let out = render(&rule("agent", 1_000, "ok"), &task(state, 2_000, None));
+            assert_eq!(out["lastStatus"], "ok", "{state}");
+        }
+        let unknown = render(&rule("agent", 1_000, "ok"), &json!({"runtime":{}}));
+        assert_eq!(unknown["lastStatus"], "ok");
+        // A script reports its own exit code, and an error receipt is kept as is.
+        let script = render(&rule("script", 1_000, "ok"), &task("error", 2_000, Some("x")));
+        assert_eq!(script["lastStatus"], "ok");
+        let receipt = render(&rule("agent", 1_000, "error"), &task("error", 2_000, Some("x")));
+        assert_eq!(receipt["lastError"], "");
     }
 }
