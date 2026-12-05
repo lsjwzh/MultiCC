@@ -1728,6 +1728,59 @@ enum TurnInput<'a> {
     Shell(&'a shell::Delivery, &'a shell::Writer),
 }
 
+async fn apply_auto_cross_cli_switch_record(
+    app: &App,
+    id: &str,
+    target_cli: &str,
+    target_model: Option<&str>,
+) -> Result<Option<V>, String> {
+    let (_, availability) = launch::init_facts(
+        app,
+        &V::object(vec![("cli", V::from(target_cli))]),
+        target_model,
+    )
+    .await;
+    if availability[target_cli]["available"] != true {
+        return Ok(None);
+    }
+    let root = app.data_root.clone();
+    let home = app.home_dir.clone();
+    let session_id = id.to_owned();
+    let target = target_cli.to_owned();
+    let model = target_model.map(ToOwned::to_owned);
+    let _records = app.native_chat.records.lock().await;
+    let owner = app.session_records()?;
+    let updated = shell::blocking(move || {
+        store::update_record(&owner, &session_id, |record| {
+            let mut row = js::to_serde(record);
+            if cli_handoff::apply_auto_switch(
+                &root,
+                &home,
+                &session_id,
+                &mut row,
+                &target,
+                model.as_deref(),
+            )
+            .is_ok()
+            {
+                *record = js::from_serde(&row);
+            }
+        })
+    })
+    .await?;
+    drop(_records);
+    let updated_json = js::to_serde(&updated);
+    if multicc_core::cli_capability::name_of(updated_json["cli"].as_str().unwrap_or(""))
+        != target_cli
+    {
+        return Ok(None);
+    }
+    if let Ok(event) = cli_handoff::switch_event(&updated_json, false) {
+        app.native_chat.publish(id, value(event), false);
+    }
+    Ok(Some(updated))
+}
+
 async fn prepare_turn(
     app: &Arc<App>,
     id: &str,
@@ -1829,6 +1882,15 @@ async fn prepare_turn(
                 "answer_already_resolved",
                 "The question has already been settled".into(),
             ));
+        }
+    }
+    if let Some(target_cli) =
+        provider::should_preempt_cross_cli(&app.data_root, &state.stored.record)
+    {
+        if let Ok(Some(updated)) =
+            apply_auto_cross_cli_switch_record(app, id, &target_cli, None).await
+        {
+            lifecycle::refresh_live(state, updated, None).await;
         }
     }
     let (turn_id, message_id, prompt_uuid) = (
@@ -2430,6 +2492,7 @@ async fn run_turn(
             .to_mut()
             .push_str(multicc_core::message_composer::SUBTASK_HINT);
     }
+    let base_provider_prompt = provider_prompt.clone();
     let mut parked_resident: Option<ClaudeResident> = None;
     let mut prior_guard: Option<String> = None;
     let max_failover_attempts = provider::Provider::max_failover_attempts(&launched.record);
@@ -2459,9 +2522,10 @@ async fn run_turn(
                 .map_err(str::to_owned)?;
             active.router_lease.as_ref().map(|lease| lease.local_config())
         };
-        let record = &launched.record;
+        let mut active_record = launched.record.clone();
         let writer_started_once = Arc::new(AtomicBool::new(false));
         let mut attempted_provider_ids: Vec<String> = Vec::new();
+        let mut attempted_clis: Vec<String> = Vec::new();
         let mut attempt_no: u32 = 1;
         let mut retried_session_resume = false;
         let mut current_runner = launched.runner;
@@ -2474,7 +2538,6 @@ async fn run_turn(
         loop {
             let attempt_id = launched.attempt_id.clone();
             let is_claude_runner = matches!(&current_runner, TurnRunner::Claude(_));
-            let is_codex_runner = matches!(&current_runner, TurnRunner::Codex(_));
             let was_claude_fresh =
                 matches!(&current_runner, TurnRunner::Claude(opts) if !opts.launch.resume);
             let proxy_fault_flag = current_proxy
@@ -2483,16 +2546,18 @@ async fn run_turn(
             let resumed = session.lock().await.resident_claude.is_some();
             let started_flag = Arc::clone(&writer_started_once);
             let attempt_id_for_local = attempt_id.clone();
+            let record_for_local = active_record.clone();
             let turn_id_ref = turn_id.as_str();
             let local_start = |pid| {
                 let started_flag = Arc::clone(&started_flag);
                 let attempt_id_for_local = attempt_id_for_local.clone();
+                let record_for_local = record_for_local.clone();
                 async move {
                     if started_flag.load(Ordering::Acquire) {
                         turn_runtime::local_restart(
                             app,
                             id,
-                            record,
+                            &record_for_local,
                             turn_id_ref,
                             &attempt_id_for_local,
                             pid,
@@ -2504,7 +2569,8 @@ async fn run_turn(
                                 .await?;
                         }
                     } else {
-                        turn_runtime::local_start(app, id, record, turn_id_ref, pid).await?;
+                        turn_runtime::local_start(app, id, &record_for_local, turn_id_ref, pid)
+                            .await?;
                         if let Some((writer, delivery)) = scheduled {
                             writer
                                 .started(
@@ -2525,6 +2591,7 @@ async fn run_turn(
             let attempt_result = if let Some(relay) = current_relay.take() {
                 let started_flag = Arc::clone(&writer_started_once);
                 let attempt_id_for_remote = attempt_id.clone();
+                let record_for_remote = active_record.clone();
                 let remote_start = async move {
                     if started_flag.load(Ordering::Acquire) {
                         if let Some((writer, delivery)) = scheduled {
@@ -2535,7 +2602,7 @@ async fn run_turn(
                         turn_runtime::remote_restart(
                             app,
                             id,
-                            record,
+                            &record_for_remote,
                             turn_id_ref,
                             &attempt_id_for_remote,
                         )
@@ -2549,7 +2616,7 @@ async fn run_turn(
                         turn_runtime::transition(
                             app,
                             id,
-                            record,
+                            &record_for_remote,
                             json!({"action":"startNativeWriter","turnId":turn_id_ref,"transport":"remote"}),
                         )
                         .await?;
@@ -2729,7 +2796,85 @@ async fn run_turn(
                     active.start.elapsed().as_millis() as f64,
                 )
             };
-            if cancelled_by_user || fence != "none" {
+            if cancelled_by_user {
+                break Ok(attempt_result);
+            }
+            let active_cli_canonical =
+                multicc_core::cli_capability::name_of(&js::js_to_string(&active_cli).to_string_lossy());
+            let safe_msg = api_contract::sanitize(
+                &V::from(failure_detail.as_str()),
+                &JsString::from("chat_provider_error"),
+            );
+            let now = auth_runtime::now_ms();
+            let decision = frames::classify_provider_error(
+                &active_cli,
+                &V::String(safe_msg),
+                failure_code.as_deref(),
+                fence,
+                elapsed_ms,
+                now,
+            );
+            let safety = multicc_core::auto_provider_policy::failover_safety_of(&json!({
+                "decision": js::to_serde(&decision),
+                "attempt": {
+                    "replayFence": fence,
+                    "visibleOutputObserved": fence == "visible_output",
+                    "toolIntentObserved": fence == "tool_intent",
+                    "sideEffectObserved": fence == "tool_intent",
+                }
+            }));
+            if active_cli_canonical == "opencode" {
+                if let Some(limit_info) =
+                    cli_runner::opencode_log::rate_limit_info_from_error(&failure_detail, now)
+                {
+                    let info_js = js::from_serde(&limit_info);
+                    let normalized =
+                        multicc_core::quota_bar_view::normalize_window(&info_js, now);
+                    let bar = multicc_core::quota_bar_view::window_bar(&normalized, now);
+                    let limit_evt = V::object(vec![
+                        ("type", V::from("rate_limit_event")),
+                        ("sessionId", V::from(id)),
+                        ("rate_limit_info", info_js),
+                        ("bar", bar),
+                    ]);
+                    host.publish(id, limit_evt, true);
+                }
+            }
+            let prev_provider_name = active_provider_name.clone();
+            if !proxy_fault_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                && !active_provider_id.is_empty()
+                && !multicc_core::api_error_policy::is_session_id_in_use(&failure_detail)
+            {
+                let cat = decision
+                    .get("error")
+                    .and_then(|e| optional_text(e, "category"));
+                let http_status = decision
+                    .get("error")
+                    .and_then(|e| e.get("httpStatus"))
+                    .and_then(|v| match v {
+                        V::Number(n) if n.is_finite() && *n > 0.0 => Some(*n as u16),
+                        _ => None,
+                    });
+                multicc_core::route_health::record_failure(
+                    Some(&app.data_root),
+                    &multicc_core::route_health::FaultReport {
+                        cli: active_cli_canonical.clone(),
+                        provider_id: active_provider_id.clone(),
+                        provider_name: (!active_provider_name.is_empty())
+                            .then_some(active_provider_name),
+                        model: active_model,
+                        http_status,
+                        category: cat,
+                        code: failure_code.clone(),
+                        message: (!failure_detail.is_empty()).then_some(failure_detail.clone()),
+                        ..Default::default()
+                    },
+                    now,
+                );
+            }
+            if fence != "none" {
                 break Ok(attempt_result);
             }
 
@@ -2776,8 +2921,8 @@ async fn run_turn(
                         Err(_) => break Ok(attempt_result),
                     },
                     (None, _) => {
-                        let explicit_official =
-                            optional_text(record, "provider").as_deref() == Some("claude-official");
+                        let explicit_official = optional_text(&active_record, "provider").as_deref()
+                            == Some("claude-official");
                         launch::apply_claude_settings_override(
                             &app.data_root,
                             id,
@@ -2794,71 +2939,9 @@ async fn run_turn(
                 continue;
             }
 
-            // Recovery B: In-turn same-CLI provider failover when safety gates allow.
-            if !(is_claude_runner || is_codex_runner) || attempt_no >= max_failover_attempts {
-                break Ok(attempt_result);
-            }
-            let safe_msg = api_contract::sanitize(
-                &V::from(failure_detail.as_str()),
-                &JsString::from("chat_provider_error"),
-            );
-            let now = auth_runtime::now_ms();
-            let decision = frames::classify_provider_error(
-                &active_cli,
-                &V::String(safe_msg),
-                failure_code.as_deref(),
-                fence,
-                elapsed_ms,
-                now,
-            );
-            let safety = multicc_core::auto_provider_policy::failover_safety_of(&json!({
-                "decision": js::to_serde(&decision),
-                "attempt": {
-                    "replayFence": fence,
-                    "visibleOutputObserved": false,
-                    "toolIntentObserved": false,
-                    "sideEffectObserved": false,
-                }
-            }));
-            let prev_provider_name = active_provider_name.clone();
-            if !proxy_fault_flag
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-                && !active_provider_id.is_empty()
-                && !multicc_core::api_error_policy::is_session_id_in_use(&failure_detail)
-            {
-                let cat = decision
-                    .get("error")
-                    .and_then(|e| optional_text(e, "category"));
-                let http_status = decision
-                    .get("error")
-                    .and_then(|e| e.get("httpStatus"))
-                    .and_then(|v| match v {
-                        V::Number(n) if n.is_finite() && *n > 0.0 => Some(*n as u16),
-                        _ => None,
-                    });
-                multicc_core::route_health::record_failure(
-                    Some(&app.data_root),
-                    &multicc_core::route_health::FaultReport {
-                        cli: if is_codex_runner {
-                            "codex".into()
-                        } else {
-                            "claude".into()
-                        },
-                        provider_id: active_provider_id.clone(),
-                        provider_name: (!active_provider_name.is_empty())
-                            .then_some(active_provider_name),
-                        model: active_model,
-                        http_status,
-                        category: cat,
-                        code: failure_code.clone(),
-                        message: (!failure_detail.is_empty()).then_some(failure_detail.clone()),
-                        ..Default::default()
-                    },
-                    now,
-                );
-            }
-            if safety["ok"] != true {
+            // Recovery B: In-turn provider failover (same-CLI first, then cross-CLI when
+            // `providerSelection.cliSwitch` is enabled) when replay-safety gates allow.
+            if attempt_no >= max_failover_attempts || safety["ok"] != true {
                 break Ok(attempt_result);
             }
             if !active_provider_id.is_empty()
@@ -2868,20 +2951,82 @@ async fn run_turn(
             }
             let next_provider = match provider::Provider::load_with_attempted(
                 app,
-                record,
+                &active_record,
                 Some(prompt),
                 &attempted_provider_ids,
             )
             .await
             {
                 Ok(provider) => provider,
-                Err(_) => break Ok(attempt_result),
+                Err(_) => {
+                    if !attempted_clis.iter().any(|c| c == &active_cli_canonical) {
+                        attempted_clis.push(active_cli_canonical.clone());
+                    }
+                    let mut switched_provider: Option<Option<provider::Provider>> = None;
+                    while let Some((target_cli, _target_pid, target_model)) =
+                        provider::next_cross_cli_candidate(
+                            &app.data_root,
+                            &active_record,
+                            &attempted_provider_ids,
+                            &attempted_clis,
+                        )
+                    {
+                        let Ok(Some(updated_record)) = apply_auto_cross_cli_switch_record(
+                            app,
+                            id,
+                            &target_cli,
+                            target_model.as_deref(),
+                        )
+                        .await
+                        else {
+                            attempted_clis.push(target_cli);
+                            continue;
+                        };
+                        {
+                            let mut state = session.lock().await;
+                            lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
+                        }
+                        if let Some(handoff) = history::pending_checkpoint(&updated_record) {
+                            if let Ok(checkpoint) =
+                                multicc_core::cli_switch::render_handoff_prompt(Some(handoff))
+                            {
+                                provider_prompt = std::borrow::Cow::Owned(format!(
+                                    "{}{}",
+                                    checkpoint.as_str_lossy(),
+                                    base_provider_prompt
+                                ));
+                            }
+                        }
+                        active_record = updated_record.clone();
+                        launched.record = updated_record;
+                        match provider::Provider::load_with_attempted(
+                            app,
+                            &active_record,
+                            Some(prompt),
+                            &attempted_provider_ids,
+                        )
+                        .await
+                        {
+                            Ok(provider) => {
+                                switched_provider = Some(provider);
+                                break;
+                            }
+                            Err(_) => {
+                                attempted_clis.push(target_cli);
+                            }
+                        }
+                    }
+                    let Some(provider) = switched_provider else {
+                        break Ok(attempt_result);
+                    };
+                    provider
+                }
             };
             let next_attempt_no = attempt_no + 1;
             let next_route = match host.route_attempt(
                 turn_id_ref,
                 next_attempt_no,
-                record,
+                &active_record,
                 next_provider.as_ref(),
             ) {
                 Ok(route) => route,
@@ -2892,7 +3037,7 @@ async fn run_turn(
                 .as_ref()
                 .and_then(|p| p.cli_relay(app.public_port()));
 
-            if is_claude_runner {
+            if store::is_claude(&active_record) {
                 // Probe disk transcript before launching the failover Claude process:
                 // attempt 1 may have already created `<native_id>.jsonl` before the
                 // upstream API failed, so attempt 2 must use `--resume` if present.
@@ -2934,8 +3079,8 @@ async fn run_turn(
                         Err(_) => break Ok(attempt_result),
                     },
                     (None, _) => {
-                        let explicit_official =
-                            optional_text(record, "provider").as_deref() == Some("claude-official");
+                        let explicit_official = optional_text(&active_record, "provider").as_deref()
+                            == Some("claude-official");
                         launch::apply_claude_settings_override(
                             &app.data_root,
                             id,
@@ -2948,7 +3093,7 @@ async fn run_turn(
                 current_runner = TurnRunner::Claude(Box::new(next_options));
                 current_proxy = next_proxy;
                 current_contract = next_contract;
-            } else {
+            } else if store::is_codex(&active_record) {
                 let mut next_options = {
                     let state = session.lock().await;
                     let thread = &state.stored.native_id;
@@ -3005,6 +3150,49 @@ async fn run_turn(
                 }
                 current_runner = TurnRunner::Codex(Box::new(next_options));
                 current_proxy = next_proxy;
+                current_contract = None;
+            } else {
+                let mut next_options = {
+                    let state = session.lock().await;
+                    let cli = multicc_core::cli_capability::name_of(&store::cli(&state.stored.record));
+                    let native_id =
+                        (!state.stored.native_id.is_empty()).then(|| state.stored.native_id.clone());
+                    let is_first_turn = !state.native_started || native_id.is_none();
+                    let role = launched
+                        .role_prompt
+                        .clone()
+                        .or_else(|| optional_text(&state.stored.record, "rolePrompt"));
+                    let cli_account_id = state
+                        .stored
+                        .record
+                        .get("cliAccounts")
+                        .and_then(|accounts| optional_text(accounts, &cli));
+                    cli_runner::Launch {
+                        cli,
+                        cwd: state.stored.cwd.clone(),
+                        home: app.home_dir.clone(),
+                        data_root: app.data_root.clone(),
+                        native_id,
+                        is_first_turn,
+                        model: optional_text(&state.stored.record, "model"),
+                        effort: optional_text(&state.stored.record, "effort"),
+                        agent: optional_text(&state.stored.record, "agent"),
+                        role_prompt: role,
+                        cli_account_id,
+                        vendor_env: Vec::new(),
+                        redactions: Vec::new(),
+                        artifact_env: Vec::new(),
+                    }
+                };
+                if let Some(provider) = next_provider.as_ref() {
+                    if let Some(model) = provider.model.clone() {
+                        next_options.model = Some(model);
+                    }
+                    next_options.vendor_env = provider.vendor_env.clone();
+                    next_options.redactions = provider.vendor_redactions.clone();
+                }
+                current_runner = TurnRunner::Cli(Box::new(next_options));
+                current_proxy = None;
                 current_contract = None;
             }
 

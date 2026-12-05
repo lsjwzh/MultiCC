@@ -218,54 +218,20 @@ pub(crate) fn supports_vendor_provider(cli: &str) -> bool {
     )
 }
 
-pub(crate) fn prepare_vendor_provider(
+pub(crate) fn prepare_vendor_provider_for_candidate(
     data_root: &Path,
     home: &Path,
     cli: &str,
     record: &V,
+    provider_id: &str,
+    auto_model: Option<&str>,
 ) -> Result<Option<VendorProviderPlan>, String> {
     let lane = cli_capability::name_of(cli);
     if !supports_vendor_provider(&lane) {
         return Ok(None);
     }
-    let fixed_id = super::super::optional_text(record, "provider").filter(|id| id != "_default_");
-    let auto_candidate: Option<(String, Option<String>)> = if fixed_id.is_none() {
-        record
-            .get("providerSelection")
-            .filter(|raw| js::truthy(raw))
-            .map(js::to_serde)
-            .filter(|sel| sel["mode"] == "auto")
-            .and_then(|sel| sel["candidates"].as_array().cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .find(|row| {
-                row["enabled"] != false
-                    && row["cli"]
-                        .as_str()
-                        .is_some_and(|c| cli_capability::name_of(c) == lane)
-                    && row["providerId"]
-                        .as_str()
-                        .is_some_and(|id| !id.trim().is_empty())
-            })
-            .and_then(|row| {
-                let id = row["providerId"].as_str()?.trim().to_owned();
-                let model = row["model"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
-                Some((id, model))
-            })
-    } else {
-        None
-    };
-    let (provider_id, auto_model) = match (fixed_id, auto_candidate) {
-        (Some(id), _) => (id, None),
-        (None, Some((id, model))) => (id, model),
-        (None, None) => return Ok(None),
-    };
     if provider_catalog::is_official_provider_id(&lane, Some(&json!(provider_id)))
-        || provider_registry::NativeProviderLine::parse(&provider_id).is_some()
+        || provider_registry::NativeProviderLine::parse(provider_id).is_some()
     {
         return Ok(None);
     }
@@ -273,19 +239,14 @@ pub(crate) fn prepare_vendor_provider(
     let Some(row) = catalog
         .providers
         .iter()
-        .find(|row| row["id"].as_str() == Some(provider_id.as_str()))
+        .find(|row| row["id"].as_str() == Some(provider_id))
     else {
         return Err("provider_not_found".into());
     };
     let summary = provider_catalog_snapshot::summarize(home, row).map_err(|err| err.to_owned())?;
     let mut record_json = js::to_serde(record);
-    if let Some(model) = auto_model.as_deref() {
-        if record_json["model"]
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty())
-        {
-            record_json["model"] = json!(model);
-        }
+    if let Some(model) = auto_model.map(str::trim).filter(|s| !s.is_empty()) {
+        record_json["model"] = json!(model);
     }
     let vendor_root = home.join(".multicc").join(format!("{lane}-homes"));
     let built = provider_routing::vendor::build(
@@ -314,11 +275,17 @@ pub(crate) fn prepare_vendor_provider(
         .as_str()
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+        .or_else(|| {
+            auto_model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
         .or_else(|| super::super::optional_text(record, "model"));
     let name = built["providerName"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .unwrap_or(&provider_id)
+        .unwrap_or(provider_id)
         .to_owned();
     let base = summary["baseUrl"].as_str().unwrap_or("");
     let revision =
@@ -327,7 +294,7 @@ pub(crate) fn prepare_vendor_provider(
             model.as_deref().unwrap_or("")
         )));
     Ok(Some(VendorProviderPlan {
-        id: provider_id,
+        id: provider_id.to_owned(),
         name,
         model,
         revision,

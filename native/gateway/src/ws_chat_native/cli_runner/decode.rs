@@ -71,6 +71,14 @@ impl Decoder {
         }
     }
 
+    pub(super) fn seen_session_id(&self) -> Option<&str> {
+        self.seen_session_id.as_deref()
+    }
+
+    pub(super) fn has_last_error(&self) -> bool {
+        self.last_error.is_some()
+    }
+
     pub(super) fn decode_frame(&mut self, frame: Value) -> Result<Vec<Event>, Outcome> {
         match self.protocol {
             Protocol::Agy => self.decode_agy(frame),

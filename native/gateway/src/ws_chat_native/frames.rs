@@ -420,6 +420,26 @@ pub(crate) fn notify_frame(
     (value(raw.clone()), raw)
 }
 
+fn error_source_for_cli(cli: &V) -> &'static str {
+    let raw = js::js_to_string(cli).to_string_lossy();
+    match cli_capability::name_of(&raw).as_str() {
+        "claude" => "claude_result",
+        "codex" => "codex_event",
+        "opencode" => "opencode_event",
+        "qoder" => "qoder_result",
+        "zcode" => "zcode_event",
+        "kimi" => "kimi_event",
+        "codebuddy" => "codebuddy_result",
+        "dsh" => "dsh_event",
+        "gemini" => "gemini_event",
+        "grok" => "grok_event",
+        "agy" => "agy_event",
+        "commandcode" => "commandcode_event",
+        "pi" => "pi_event",
+        _ => "claude_result",
+    }
+}
+
 pub(super) fn classify_provider_error(
     cli: &V,
     safe_message: &V,
@@ -428,15 +448,15 @@ pub(super) fn classify_provider_error(
     elapsed_ms: f64,
     now: f64,
 ) -> V {
+    let source = error_source_for_cli(cli);
     let raw = value(json!({"message":js::to_serde(safe_message),"code":code}));
-    let args =
-        json!({"source":"claude_result","provider":js::to_serde(cli),"error":js::to_serde(&raw)});
+    let args = json!({"source":source,"provider":js::to_serde(cli),"error":js::to_serde(&raw)});
     let failure = provider_error::classify(&args.to_string())
         .ok()
         .and_then(|raw| js::json_parse(&raw).ok())
         .unwrap_or(V::Null);
     let context = value(json!({
-        "source":"claude_result","provider":js::to_serde(cli),"attempt":1,"maxAttempts":1,
+        "source":source,"provider":js::to_serde(cli),"attempt":1,"maxAttempts":1,
         "phase":if fence == "none" { "before_first_token" } else { "after_first_token" },
         "partialOutput":fence == "visible_output","sideEffects":fence == "tool_intent",
         "turnElapsedMs":elapsed_ms
@@ -445,7 +465,7 @@ pub(super) fn classify_provider_error(
         &raw,
         &context,
         &api_error_policy::NormalizeDeps {
-            source: "claude_result".into(),
+            source: source.into(),
             provider: js::js_to_string(cli),
             upstream: V::Null,
             failure,
@@ -600,5 +620,31 @@ mod tests {
         assert_eq!(cancelled["state"], "cancelled");
         assert_eq!(cancelled["classifyState"], "E");
         assert_eq!(cancelled["message"], "已取消：构建");
+    }
+
+    #[test]
+    fn opencode_capacity_error_classifies_as_provider_transient_and_allows_failover() {
+        let msg = V::from("AI_APICallError: Upstream request failed: [prefill_cap_refused] the cell is at capacity; retry shortly (after 5 s)");
+        let decision = classify_provider_error(
+            &V::from("opencode"),
+            &msg,
+            None,
+            "none",
+            12_000.0,
+            1_793_949_000_000.0,
+        );
+        let decision_json = js::to_serde(&decision);
+        assert_eq!(decision_json["error"]["category"], "provider_transient");
+        let safety = multicc_core::auto_provider_policy::failover_safety_of(&json!({
+            "decision": decision_json,
+            "attempt": {
+                "replayFence": "none",
+                "visibleOutputObserved": false,
+                "toolIntentObserved": false,
+                "sideEffectObserved": false,
+            }
+        }));
+        assert_eq!(safety["ok"], true);
+        assert_eq!(safety["reason"], "failover_provider_transient");
     }
 }

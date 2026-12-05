@@ -9,6 +9,7 @@
 //! vendor provider routing.
 mod decode;
 pub(crate) mod env;
+pub(crate) mod opencode_log;
 
 use self::{
     decode::{Decoder, Protocol},
@@ -608,16 +609,37 @@ where
     } else {
         IDLE_TIMEOUT
     };
+    let is_opencode = launch.cli == "opencode";
+    let opencode_log_path = is_opencode
+        .then(|| opencode_log::resolve_log_path(&account, &launch.vendor_env, &launch.home));
+    let opencode_min_silence = opencode_log::min_silence();
+    let opencode_poll = opencode_log::poll_interval();
+    let attempt_start_ms = multicc_core::auth_runtime::now_ms();
     let agy_home = (protocol == Protocol::Agy).then(|| resolve_agy_home(&account, &launch.home));
     let mut silent_since = Instant::now();
     let mut last_activity_wall = SystemTime::now();
 
     let mut outcome = loop {
-        let mut frame = (&mut output).take(MAX_FRAME + 1);
+        let remaining_frame = (MAX_FRAME + 1).saturating_sub(line.len() as u64);
+        let mut frame = (&mut output).take(remaining_frame);
+        let tick_wait = if is_opencode {
+            let elapsed = silent_since.elapsed();
+            let remaining_idle = IDLE_TIMEOUT.saturating_sub(elapsed);
+            let next_check = if elapsed < opencode_min_silence {
+                opencode_min_silence - elapsed
+            } else {
+                opencode_poll
+            };
+            remaining_idle
+                .min(next_check)
+                .max(Duration::from_millis(10))
+        } else {
+            wait_limit
+        };
         let next = tokio::select! {
             biased;
             _ = &mut cancel => break Outcome::Cancelled,
-            result = timeout(wait_limit, frame.read_until(b'\n', &mut line)) => result,
+            result = timeout(tick_wait, frame.read_until(b'\n', &mut line)) => result,
         };
         match next {
             Ok(Ok(0)) => {
@@ -638,6 +660,45 @@ where
                 break Outcome::Failed(format!("{} stdout failed: {error}", launch.cli))
             }
             Err(_) => {
+                if is_opencode {
+                    if silent_since.elapsed() >= opencode_min_silence
+                        && matches!(child.try_wait(), Ok(None))
+                    {
+                        if let Some(log_path) = opencode_log_path.clone() {
+                            let native_id = decoder
+                                .seen_session_id()
+                                .or(launch.native_id.as_deref())
+                                .map(ToOwned::to_owned);
+                            let cwd = launch.cwd.clone();
+                            let at_ms = multicc_core::auth_runtime::now_ms();
+                            let hit = tokio::task::spawn_blocking(move || {
+                                opencode_log::check_correlated_error(
+                                    &log_path,
+                                    native_id.as_deref(),
+                                    &cwd,
+                                    attempt_start_ms,
+                                    at_ms,
+                                )
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(hit) = hit {
+                                let sanitized = opencode_log::sanitize_with_urls(&hit.text);
+                                if !sanitized.is_empty() {
+                                    eprintln!(
+                                        "[multicc-gateway] opencode_log_watchdog surfaced correlated error (session={:?} run={}): {}",
+                                        hit.session_id, hit.run, sanitized
+                                    );
+                                    break Outcome::Failed(sanitized);
+                                }
+                            }
+                        }
+                    }
+                    if silent_since.elapsed() < IDLE_TIMEOUT {
+                        continue;
+                    }
+                }
                 if protocol == Protocol::Agy
                     && silent_since.elapsed() < AGY_MAX_SILENT
                     && matches!(child.try_wait(), Ok(None))
@@ -728,7 +789,38 @@ where
         } else {
             plain_diagnostic.as_str()
         };
+        let had_stdout_error = decoder.has_last_error();
         outcome = decoder.finish_on_eof(exit_code, diag);
+        if is_opencode
+            && !had_stdout_error
+            && diag.trim().is_empty()
+            && matches!(outcome, Outcome::Failed(_))
+        {
+            if let Some(log_path) = opencode_log_path {
+                let native_id = decoder
+                    .seen_session_id()
+                    .or(launch.native_id.as_deref())
+                    .map(ToOwned::to_owned);
+                let cwd = launch.cwd.clone();
+                let at_ms = multicc_core::auth_runtime::now_ms();
+                if let Ok(Some(hit)) = tokio::task::spawn_blocking(move || {
+                    opencode_log::check_correlated_error(
+                        &log_path,
+                        native_id.as_deref(),
+                        &cwd,
+                        attempt_start_ms,
+                        at_ms,
+                    )
+                })
+                .await
+                {
+                    let sanitized = opencode_log::sanitize_with_urls(&hit.text);
+                    if !sanitized.is_empty() {
+                        outcome = Outcome::Failed(sanitized);
+                    }
+                }
+            }
+        }
     } else if let Outcome::Failed(error) = &mut outcome {
         if !stderr_text.is_empty() {
             error.push('\n');
