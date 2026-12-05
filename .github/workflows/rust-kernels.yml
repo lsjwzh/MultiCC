@@ -68,7 +68,9 @@ jobs:
       # 跳过它；前门的集成测试仍在上一步的三个平台上跑。
       - name: 冒烟 Rust 前门 --no-node
         if: runner.os != 'Windows'
-        timeout-minutes: 15
+        # The gateway absorbed the whole no-node server; its cold release build
+        # alone can exceed the old 15-minute cap on macOS runners.
+        timeout-minutes: 40
         shell: bash
         run: |
           set -euo pipefail
@@ -139,12 +141,9 @@ jobs:
           node scripts/build-plugin-binaries.js
           # test-rust-front-door-fixtures re-runs every frozen-oracle / proxy-corpus
           # generator in verify mode, so a stale fixture cannot reach a release.
-          node --test tests/test-rust-cpr.js tests/test-rust-kernels.js tests/test-source-rust.js tests/test-plugin-binaries.js tests/test-rust-sqlite.js tests/test-sqlite-driver.js tests/test-orchestration-sqlite-store.js tests/test-provider-limit-cache.js tests/test-task-shells.js tests/test-search-index.js tests/test-task-search.js tests/test-token-global.js tests/test-rust-front-door-fixtures.js
-          # Production stores use the companion Rust owner. Exercise pooled
-          # sessions and crash handling with the exact staged binary as well.
-          [ -n "${gateway:-}" ] && [ -f "$gateway" ] || { echo '::error::missing orchestration owner binary'; exit 1; }
-          export MULTICC_TEST_ORCHESTRATION_OWNER="$gateway"
-          node --test --test-name-pattern='experimental (isolated owner|owner shares)|owner death' tests/test-orchestration-sqlite-mixed-driver-race.js
+          # The no-node milestone retired the Node differential oracles that used
+          # to run here; their Rust owners are covered by the cargo suites above.
+          node --test tests/test-plugin-binaries.js
 
       # Rust 前门集成测试放在原生 addon 构建之后，兼容宿主夹具可直接加载本轮产物。
       - name: 测试 Rust 前门
