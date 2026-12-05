@@ -217,7 +217,7 @@ fn compare(a: &JsValue, b: &JsValue, priority: &JsValue) -> Ordering {
         .partial_cmp(&0.0)
         .unwrap_or(Ordering::Equal)
 }
-fn schedule_classify(schedule: &JsValue) -> JsValue {
+pub(super) fn schedule_classify(schedule: &JsValue) -> JsValue {
     let state = field(schedule, "classifyState");
     if ["P", "D", "W", "B", "E"].iter().any(|v| is(&state, v)) {
         return state;

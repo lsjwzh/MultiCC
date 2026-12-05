@@ -12,6 +12,7 @@ use multicc_core::{
     random_id::random_uuid_v4,
     task_domain::{air, board, cards, js_string, num, text, truth},
     task_read_model::ReadModel,
+    task_state_reconcile,
     task_store::TaskStore,
 };
 pub(crate) use relocation::relocate_task;
@@ -85,10 +86,11 @@ impl Inputs {
     fn from_snapshot(
         root: &Path,
         board: Value,
-        sessions: Vec<Value>,
+        mut sessions: Vec<Value>,
         directories: Vec<Value>,
         store: &mut TaskStore,
     ) -> Result<Self> {
+        shared::reconcile_records_with_orchestration(root, &mut sessions);
         let records = sessions
             .into_iter()
             .filter_map(|record| {
@@ -166,13 +168,21 @@ fn run_facts(records: &Map<String, Value>) -> Value {
         records
             .iter()
             .map(|(id, record)| {
-                (
-                    id.clone(),
-                    json!({
-                        "runState": session_run_state(record),
-                        "taskState": record["taskState"],
-                    }),
-                )
+                let (reconciled_state, run_state_at) =
+                    task_state_reconcile::reconciled_run_state_fact(
+                        &record["taskState"],
+                        record["runState"].as_str(),
+                    );
+                let run_state = reconciled_state
+                    .map(Value::String)
+                    .unwrap_or_else(|| session_run_state(record).clone());
+                let mut entry = Map::with_capacity(3);
+                entry.insert("runState".to_owned(), run_state);
+                if let Some(at) = run_state_at {
+                    entry.insert("runStateAt".to_owned(), json!(at));
+                }
+                entry.insert("taskState".to_owned(), record["taskState"].clone());
+                (id.clone(), Value::Object(entry))
             })
             .collect(),
     )

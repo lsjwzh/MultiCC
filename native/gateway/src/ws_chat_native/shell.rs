@@ -260,6 +260,20 @@ pub(super) async fn linked_target(
     .await
 }
 
+pub(super) struct AdmittedReceipt {
+    pub notification: Value,
+    pub queue_frame: Option<V>,
+}
+
+impl Default for AdmittedReceipt {
+    fn default() -> Self {
+        Self {
+            notification: Value::Null,
+            queue_frame: None,
+        }
+    }
+}
+
 pub(super) async fn submit(
     app: &Arc<App>,
     id: &str,
@@ -267,21 +281,21 @@ pub(super) async fn submit(
     route: ShellRoute<'_>,
     message: &V,
     control_task: Option<&str>,
-) -> V {
+) -> (V, Option<V>) {
     let intent = chat::intent(message);
     if intent != Intent::Cancel {
         if let Err(error) = super::air_workspace::restore(app, id).await {
-            return error_frame("session_workspace_unavailable", &error);
+            return (error_frame("session_workspace_unavailable", &error), None);
         }
     }
     let _lifecycle = app.native_chat.lock_lifecycle(id).await;
     let mut state = session.lock().await;
     if let Err(error) = lifecycle::refresh_chat(app, id, &mut state).await {
-        return error_frame("session_state_unavailable", &error);
+        return (error_frame("session_state_unavailable", &error), None);
     }
     let owner = match app.session_records() {
         Ok(owner) => owner,
-        Err(error) => return error_frame("session_state_unavailable", &error),
+        Err(error) => return (error_frame("session_state_unavailable", &error), None),
     };
     if !supported(&state) {
         let cli = store::cli(&state.stored.record);
@@ -290,7 +304,7 @@ pub(super) async fn submit(
         } else {
             "Task shell delivery is unavailable".into()
         };
-        return error_frame("chat_route_unavailable", &detail);
+        return (error_frame("chat_route_unavailable", &detail), None);
     }
     let id = id.to_owned();
     let shell = route.id.map(ToOwned::to_owned);
@@ -302,7 +316,7 @@ pub(super) async fn submit(
     let root = app.data_root.clone();
     if matches!(intent, Intent::Work | Intent::Answer) {
         if let Err(error) = Provider::load(app, &state.stored.record, None).await {
-            return error_frame("chat_provider_unavailable", &error);
+            return (error_frame("chat_provider_unavailable", &error), None);
         }
     }
     let submit_root = root.clone();
@@ -339,24 +353,26 @@ pub(super) async fn submit(
             &message,
         )?;
         let receipt = &reserved["receipt"];
-        let notification = admit_receipt(&scheduler, &submit_root, &id, &record, receipt)?;
-        Ok((receipt.clone(), notification))
+        let admitted = admit_receipt(&scheduler, &submit_root, &id, &record, receipt)?;
+        Ok((receipt.clone(), admitted))
     })
     .await;
+    let mut queue_frame = None;
     let result = match result {
-        Ok((receipt, notification)) => {
-            if !notification.is_null() {
+        Ok((receipt, admitted)) => {
+            if !admitted.notification.is_null() {
                 app.native_chat
-                    .publish(&id, super::value(notification), false);
+                    .publish(&id, super::value(admitted.notification), false);
             }
+            queue_frame = admitted.queue_frame;
             if intent == Intent::Cancel && receipt["status"] != "accepted" {
                 let cancelled = state.active.as_mut().and_then(super::Active::take_cancel);
                 if !cancelled.is_some_and(|cancelled| cancelled.send(()).is_ok()) {
-                    return chat::Rejection::new(
-                        "stale_control",
-                        "The task has moved to another turn",
-                    )
-                    .frame(client_id);
+                    return (
+                        chat::Rejection::new("stale_control", "The task has moved to another turn")
+                            .frame(client_id),
+                        None,
+                    );
                 }
             }
             blocking(move || {
@@ -376,7 +392,10 @@ pub(super) async fn submit(
         }
         Err(error) => Err(error),
     };
-    result.unwrap_or_else(|error| delivery_error(&error))
+    match result {
+        Ok(frame) => (frame, queue_frame),
+        Err(error) => (delivery_error(&error), None),
+    }
 }
 
 pub(super) fn delivery_error(error: &str) -> V {
@@ -411,9 +430,9 @@ pub(super) fn admit_receipt(
     session: &str,
     record: &Value,
     receipt: &Value,
-) -> Result<Value, String> {
+) -> Result<AdmittedReceipt, String> {
     if receipt["status"] == "accepted" || receipt["payload"]["intent"] == "cancel" {
-        return Ok(Value::Null);
+        return Ok(AdmittedReceipt::default());
     }
     let receipt_id = required(receipt, "id")?;
     let task_id = required(receipt, "taskId")?;
@@ -447,7 +466,47 @@ pub(super) fn admit_receipt(
             json!({"code":code,"message":if code == "stale_control" { "The question is no longer pending" } else { code },"status":409})
         ));
     }
-    Ok(admitted["notification"].clone())
+    let queue_frame = admitted_queue_frame(&admitted, receipt);
+    Ok(AdmittedReceipt {
+        notification: admitted["notification"].clone(),
+        queue_frame,
+    })
+}
+
+fn admitted_queue_frame(admitted: &Value, receipt: &Value) -> Option<V> {
+    if admitted["duplicate"] == true || admitted["answerConsumed"].is_object() {
+        return None;
+    }
+    let queued = admitted["queued"] == true;
+    // Only broadcast an admission `session_queue` frame when the message
+    // actually queues in the FIFO (e.g. session busy, frozen, or behind other
+    // queued work). Idle immediate admissions proceed straight to `wake()` and
+    // emit `chat_msg_meta` / `stream_start` without an extra queue frame.
+    if !queued {
+        return None;
+    }
+    let schedule = admitted.get("schedule")?.as_object()?;
+    let items = schedule
+        .get("queued")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let position = admitted["position"].as_u64().filter(|p| *p > 0);
+    let entry_id = admitted["entry"]["id"].as_str().map(ToOwned::to_owned);
+    let client_msg_id = receipt["id"].as_str().map(ToOwned::to_owned);
+    let message = receipt["payload"]["text"].as_str().unwrap_or("");
+    Some(super::value(json!({
+        "type": "session_queue",
+        "event": "queued",
+        "state": schedule.get("state").cloned().unwrap_or_else(|| json!("idle")),
+        "freezeReason": schedule.get("freezeReason").cloned().unwrap_or(Value::Null),
+        "active": schedule.get("active").cloned().unwrap_or(Value::Null),
+        "items": items,
+        "queued": true,
+        "queuePosition": position,
+        "entryId": entry_id,
+        "clientMsgId": client_msg_id,
+        "message": message,
+    })))
 }
 
 /// pump 在几个闸门处本来就设计成静默退出（draining / lifecycle 占用 / 车道不受
@@ -1086,7 +1145,7 @@ impl Writer {
         })
         .await?;
         if let Some(record) = updated {
-            lifecycle::refresh_live(state, record, Some(writer.cwd.clone()));
+            lifecycle::refresh_live(state, record, Some(writer.cwd.clone())).await;
         }
         Ok(writer)
     }
@@ -1125,6 +1184,25 @@ impl Writer {
                 }
                 Some(pid) => tasks.start_chat_writer(&facts, pid, now(), &run),
                 None => tasks.start_remote_chat_writer(&facts, now(), &run),
+            }
+        })
+        .await
+    }
+
+    pub async fn restarted(
+        &self,
+        pid: Option<i32>,
+        turn: &str,
+        attempt: &str,
+        delivery: &Delivery,
+    ) -> Result<(), String> {
+        let (root, facts) = (self.root.clone(), self.facts.clone());
+        let run = json!({"turnId":turn,"attemptId":attempt,"receiptId":delivery.shell_receipt,"taskId":delivery.task});
+        blocking(move || {
+            let mut tasks = task_store(&root)?;
+            match pid {
+                Some(pid) => tasks.restart_chat_writer(&facts, pid, now(), &run),
+                None => tasks.restart_remote_chat_writer(&facts, now(), &run),
             }
         })
         .await

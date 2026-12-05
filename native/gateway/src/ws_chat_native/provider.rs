@@ -19,7 +19,15 @@ use multicc_core::{
 };
 use multicc_cpr::{plan, transport::Exchange};
 use serde_json::{json, Value};
-use std::{io, path::Path, sync::Arc, time::Duration};
+use std::{
+    io,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use url::Url;
 
@@ -32,6 +40,7 @@ const MODEL_KEYS: [&str; 5] = [
     "ANTHROPIC_DEFAULT_FABLE_MODEL",
 ];
 
+#[derive(Clone)]
 pub(super) struct SubagentTarget {
     pub id: String,
     pub name: String,
@@ -41,6 +50,14 @@ pub(super) struct SubagentTarget {
     pub codex_credential: Option<Value>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct SmartRouteMeta {
+    pub tier: Option<String>,
+    pub preferred_tier: Option<String>,
+    pub routing: Value,
+}
+
+#[derive(Clone)]
 pub(super) struct Provider {
     pub id: String,
     pub name: String,
@@ -56,6 +73,7 @@ pub(super) struct Provider {
     data_root: std::path::PathBuf,
     pub vendor_env: Vec<(String, String)>,
     pub vendor_redactions: Vec<String>,
+    pub smart_route: Option<SmartRouteMeta>,
 }
 
 pub(super) enum CliRelay {
@@ -104,10 +122,23 @@ impl Provider {
         record: &V,
         prompt: Option<&str>,
     ) -> Result<Option<Self>, String> {
+        Self::load_with_attempted(app, record, prompt, &[]).await
+    }
+
+    pub async fn load_with_attempted(
+        app: &crate::app::App,
+        record: &V,
+        prompt: Option<&str>,
+        attempted: &[String],
+    ) -> Result<Option<Self>, String> {
         if super::store::is_codex(record) {
-            return Self::load_codex(&app.data_root, &app.home_dir, record).await;
+            return Self::load_codex_with_attempted(&app.data_root, &app.home_dir, record, attempted)
+                .await;
         }
         if !super::store::is_claude(record) {
+            if !attempted.is_empty() {
+                return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
+            }
             return Self::load_vendor(&app.data_root, &app.home_dir, record).await;
         }
         let root = &app.data_root;
@@ -144,6 +175,9 @@ impl Provider {
             None => None,
         };
         let Some(sel) = effective_selection else {
+            if !attempted.is_empty() {
+                return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
+            }
             let mut loaded = Self::load_fixed(root, record).await?;
             if let Some(provider) = loaded.as_mut() {
                 provider.subagent = Self::load_claude_subagent(root, record).await;
@@ -151,15 +185,30 @@ impl Provider {
             return Ok(loaded);
         };
         let mut record_json = js::to_serde(record);
-        let external_verdict = if let Some(prompt) = prompt {
-            record_json["lastPromptText"] = json!(prompt);
-            prepare_smart_verdict(app, &record_json, &sel).await
+        let external_verdict = if attempted.is_empty() {
+            if let Some(prompt) = prompt {
+                record_json["lastPromptText"] = json!(prompt);
+                prepare_smart_verdict(app, &record_json, &sel).await
+            } else {
+                None
+            }
         } else {
+            if let Some(prompt) = prompt {
+                record_json["lastPromptText"] = json!(prompt);
+            }
             None
         };
         let root_owned = root.to_owned();
+        let attempted_owned = attempted.to_vec();
         let mut loaded = tokio::task::spawn_blocking(move || {
-            choose(&root_owned, &record_json, &sel, external_verdict).map(Some)
+            choose(
+                &root_owned,
+                &record_json,
+                &sel,
+                external_verdict,
+                &attempted_owned,
+            )
+            .map(Some)
         })
         .await
         .map_err(|error| error.to_string())??;
@@ -167,6 +216,91 @@ impl Provider {
             provider.subagent = Self::load_claude_subagent(root, record).await;
         }
         Ok(loaded)
+    }
+
+    pub(super) fn uses_smart_routing(root: &Path, record: &V) -> bool {
+        if !super::store::is_claude(record) {
+            return false;
+        }
+        if let Ok(Some(sel)) = selection(record) {
+            return sel["routing"]["provider"] == "smart"
+                || sel["routing"]["tiering"] == "intelligence";
+        }
+        if super::optional_text(record, "provider").is_none() {
+            let defaults = multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
+                root.join("provider-defaults.json"),
+            );
+            let snap = js::to_serde(&defaults.snapshot());
+            if let Some(cfg) = snap
+                .get("globalAuto")
+                .and_then(|v| multicc_core::global_auto_provider::normalize(v).ok())
+            {
+                return cfg.enabled && cfg.strategy == "smart";
+            }
+        }
+        false
+    }
+
+    pub(super) fn auto_route_payload(
+        &self,
+        route_phase: &str,
+        override_routing: Option<Value>,
+    ) -> Option<(Value, String)> {
+        let (tier, preferred_tier, routing) = match override_routing {
+            Some(routing) => (
+                self.smart_route.as_ref().and_then(|m| m.tier.clone()),
+                self.smart_route
+                    .as_ref()
+                    .and_then(|m| m.preferred_tier.clone()),
+                routing,
+            ),
+            None => {
+                let meta = self.smart_route.as_ref()?;
+                (
+                    meta.tier.clone(),
+                    meta.preferred_tier.clone(),
+                    meta.routing.clone(),
+                )
+            }
+        };
+        let protocol = match self.protocol {
+            "claude" => "anthropic",
+            "codex" => "openai_responses",
+            other => other,
+        };
+        let payload = json!({
+            "version": 1,
+            "mode": "auto",
+            "routePhase": route_phase,
+            "protocol": protocol,
+            "providerId": self.id,
+            "providerName": self.name,
+            "model": self.model,
+            "effort": self.effort,
+            "tier": tier,
+            "preferredTier": preferred_tier,
+            "routing": routing,
+        });
+        let content = format_auto_route_fallback(&payload);
+        Some((payload, content))
+    }
+
+    pub(super) fn max_failover_attempts(record: &V) -> u32 {
+        let configured = record
+            .get("providerSelection")
+            .filter(|raw| js::truthy(raw))
+            .map(js::to_serde)
+            .and_then(|sel| {
+                if sel["mode"] == "auto" {
+                    sel["maxAttempts"]
+                        .as_u64()
+                        .or_else(|| sel["candidates"].as_array().map(|arr| arr.len() as u64))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(4);
+        configured.clamp(1, 8) as u32
     }
 
     pub async fn load_vendor(root: &Path, home: &Path, record: &V) -> Result<Option<Self>, String> {
@@ -202,6 +336,7 @@ impl Provider {
             data_root: root.to_path_buf(),
             vendor_env: plan.env,
             vendor_redactions: plan.redactions,
+            smart_route: None,
         }))
     }
 
@@ -316,10 +451,20 @@ impl Provider {
             data_root: data_root.to_path_buf(),
             vendor_env: Vec::new(),
             vendor_redactions: Vec::new(),
+            smart_route: None,
         })
     }
 
     pub async fn load_codex(root: &Path, home: &Path, record: &V) -> Result<Option<Self>, String> {
+        Self::load_codex_with_attempted(root, home, record, &[]).await
+    }
+
+    pub async fn load_codex_with_attempted(
+        root: &Path,
+        home: &Path,
+        record: &V,
+        attempted: &[String],
+    ) -> Result<Option<Self>, String> {
         let fixed_id = super::optional_text(record, "provider").filter(|id| id != "_default_");
         let auto_candidates: Vec<(String, Option<String>)> = record
             .get("providerSelection")
@@ -342,6 +487,9 @@ impl Provider {
             })
             .collect();
         if fixed_id.is_none() && auto_candidates.is_empty() {
+            if !attempted.is_empty() {
+                return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
+            }
             return Ok(None);
         }
         let root_for_sub = root.to_owned();
@@ -349,37 +497,49 @@ impl Provider {
         let root = root.to_owned();
         let home = home.to_owned();
         let model = super::optional_text(record, "model");
+        let attempted_owned = attempted.to_vec();
         let mut loaded = tokio::task::spawn_blocking(move || {
+            let is_attempted = |id: &str| attempted_owned.iter().any(|seen| seen == id);
             let list = match catalog(&root) {
                 Ok(list) => list,
                 Err(err)
                     if err == "provider_not_found"
-                        && (fixed_id.as_deref() == Some("codex-official")
-                            || auto_candidates.iter().any(|(id, _)| id == "codex-official")) =>
+                        && ((fixed_id.as_deref() == Some("codex-official")
+                            && !is_attempted("codex-official"))
+                            || auto_candidates
+                                .iter()
+                                .any(|(id, _)| id == "codex-official" && !is_attempted(id))) =>
                 {
                     return Ok(None);
                 }
                 Err(err) => return Err(err),
             };
             if let Some(id) = fixed_id.as_deref() {
-                if let Some(provider) = list
-                    .iter()
-                    .find(|provider| provider["id"] == id && provider["appType"] == "codex")
-                {
-                    return Self::configured_codex(
-                        provider.clone(),
-                        id.to_owned(),
-                        model,
-                        &home,
-                        &root,
-                    )
-                    .map(Some);
-                }
-                if id == "codex-official" {
-                    return Ok(None);
+                if !is_attempted(id) {
+                    if let Some(provider) = list
+                        .iter()
+                        .find(|provider| provider["id"] == id && provider["appType"] == "codex")
+                    {
+                        return Self::configured_codex(
+                            provider.clone(),
+                            id.to_owned(),
+                            model,
+                            &home,
+                            &root,
+                        )
+                        .map(Some);
+                    }
+                    if id == "codex-official" {
+                        return Ok(None);
+                    }
+                } else if auto_candidates.is_empty() {
+                    return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
                 }
             }
             for (cand_id, cand_model) in &auto_candidates {
+                if is_attempted(cand_id) {
+                    continue;
+                }
                 if cand_id == "codex-official" {
                     return Ok(None);
                 }
@@ -397,7 +557,11 @@ impl Provider {
                     .map(Some);
                 }
             }
-            Err("provider_not_found".into())
+            if !attempted_owned.is_empty() {
+                Err("AUTO_PROVIDER_POOL_EXHAUSTED".into())
+            } else {
+                Err("provider_not_found".into())
+            }
         })
         .await
         .map_err(|error| error.to_string())??;
@@ -483,6 +647,7 @@ impl Provider {
             data_root: data_root.to_path_buf(),
             vendor_env: Vec::new(),
             vendor_redactions: Vec::new(),
+            smart_route: None,
         })
     }
 
@@ -574,6 +739,7 @@ impl Provider {
                 .insert(key.into(), json!(format!("127.0.0.1,{previous}")));
         }
         self.apply_claude_model(launch);
+        let data_root = self.data_root.clone();
         let (proxy, endpoint, token) = self.start_proxy(session).await?;
         launch.env.insert(
             "ANTHROPIC_BASE_URL".into(),
@@ -582,6 +748,10 @@ impl Provider {
         launch
             .env
             .insert("ANTHROPIC_AUTH_TOKEN".into(), json!(token));
+        // Mirror routing env into a per-session `--settings` override file and
+        // blank any absent routing keys so `~/.claude/settings.json` cannot
+        // override the managed loopback proxy or leak another provider's models.
+        super::launch::apply_claude_settings_override(&data_root, session, launch, false);
         Ok(proxy)
     }
 
@@ -602,6 +772,7 @@ impl Provider {
         let token = random_id::prefixed_id("proxy-route").map_err(io::Error::other)?;
         let (stop, stopped) = watch::channel(false);
         let mut shutdown = stopped.clone();
+        let fault_recorded = Arc::new(AtomicBool::new(false));
         let app = Router::new()
             .fallback(forward)
             .with_state(Arc::new(ProxyState {
@@ -609,6 +780,7 @@ impl Provider {
                 token: token.clone(),
                 stopped,
                 session: session.into(),
+                fault_recorded: Arc::clone(&fault_recorded),
             }));
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app)
@@ -617,7 +789,15 @@ impl Provider {
                 })
                 .await;
         });
-        Ok((Proxy { stop, server }, endpoint, token))
+        Ok((
+            Proxy {
+                stop,
+                server,
+                fault_recorded,
+            },
+            endpoint,
+            token,
+        ))
     }
 
     fn secrets(&self) -> Vec<JsString> {
@@ -638,6 +818,61 @@ impl Provider {
         }
         out
     }
+}
+
+fn format_auto_route_fallback(payload: &Value) -> String {
+    let provider_name = payload["providerName"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| payload["providerId"].as_str())
+        .unwrap_or("Auto");
+    let model = payload["model"].as_str().filter(|s| !s.is_empty());
+    let effort = payload["effort"].as_str().filter(|s| !s.is_empty());
+    let mut target = match model {
+        Some(m) => format!("{provider_name}（{m}）"),
+        None => provider_name.to_owned(),
+    };
+    if let Some(e) = effort {
+        target.push_str(&format!(" · {e}"));
+    }
+    let routing = &payload["routing"];
+    let source = routing["source"].as_str().unwrap_or("");
+    if source == "smart_cached" {
+        return format!("🧭 复用上次智能路由 · {target}");
+    }
+    if source == "smart_switch" || payload["routePhase"] == "switched" {
+        let prev = routing["prevProviderName"]
+            .as_str()
+            .filter(|s| !s.is_empty());
+        let mut line = match prev {
+            Some(prev) => format!("🧭 自动切线：{prev} → {target}"),
+            None => format!("🧭 自动切线 → {target}"),
+        };
+        if let Some(code) = routing["reasonCode"].as_str().filter(|s| !s.is_empty()) {
+            line.push_str(&format!("（{code}）"));
+        }
+        return line;
+    }
+    let tier_label = routing["tierLabel"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| routing["tier"].as_str().filter(|s| !s.is_empty()));
+    let eval_model = routing["evaluatorModel"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+    let eval_reason = routing["evalReason"].as_str().filter(|s| !s.is_empty());
+    let mut head = String::from("🧭 智能路由");
+    if let Some(m) = eval_model {
+        head.push_str(&format!("（{m}）"));
+    }
+    if let Some(t) = tier_label {
+        head.push_str(&format!("判定为{t}"));
+    }
+    let mut line = format!("{head} · 选用 {target}");
+    if let Some(reason) = eval_reason {
+        line.push_str(&format!(" · {reason}"));
+    }
+    line
 }
 
 fn collect_provider_secrets(
@@ -1093,6 +1328,7 @@ fn choose(
     record: &Value,
     selection: &Value,
     external_verdict: Option<multicc_core::smart_routing::ExternalVerdict>,
+    attempted: &[String],
 ) -> Result<Provider, String> {
     let list = catalog(root)?;
     let limits_file = root.join("provider-limit-cache.db");
@@ -1181,7 +1417,7 @@ fn choose(
             .filter(|n| n.is_finite() && *n >= 0.0)
             .unwrap_or(multicc_core::auto_provider_config::DEFAULT_SMART_REEVAL_INTERVAL_MS as f64);
         // 缓存保留期内（默认 24 小时）：若上次智能线路仍健康且未接近耗尽，直接复用以保护 Prompt Cache
-        if reeval_interval > 0.0 {
+        if attempted.is_empty() && reeval_interval > 0.0 {
             if let Some(last_id) = sticky {
                 let last_active = record["autoProviderLastRoute"]["lastActiveAt"]
                     .as_f64()
@@ -1229,6 +1465,23 @@ fn choose(
                                             reused.model = Some(m.to_string());
                                         }
                                     }
+                                    reused.smart_route = Some(SmartRouteMeta {
+                                        tier: None,
+                                        preferred_tier: None,
+                                        routing: json!({
+                                            "source": "smart_cached",
+                                            "evaluatorSource": "cache",
+                                            "evaluatorModel": null,
+                                            "tier": null,
+                                            "tierLabel": null,
+                                            "evalReason": null,
+                                            "fallbackReason": null,
+                                            "reasonCode": null,
+                                            "prevProviderName": null,
+                                            "latencyMs": null,
+                                            "cacheLocked": true,
+                                        }),
+                                    });
                                     return Ok(reused);
                                 }
                             }
@@ -1290,18 +1543,26 @@ fn choose(
             .iter()
             .filter_map(|c| c.route_health.as_ref().and_then(|h| h.context_note.clone()))
             .collect();
+        let evaluator_model = external_verdict
+            .as_ref()
+            .and_then(|v| v.evaluator_model.clone());
+        let jev_meta = external_verdict
+            .as_ref()
+            .filter(|v| v.source.as_deref() == Some("jev") && v.ok)
+            .map(|v| (v.tier_index, v.tier_count, v.code.clone()));
         let req = multicc_core::smart_routing::SmartSelectRequest {
             home_cli: "claude".to_string(),
             now_ms: now,
             stale_after_ms: 5.0 * 60_000.0,
             task: multicc_core::smart_routing::TaskEvalInput {
                 text: prompt_text.to_string(),
+                previous_failed: !attempted.is_empty(),
                 external_verdict,
                 route_health_notes: health_notes,
                 ..Default::default()
             },
             candidates: smart_candidates,
-            attempted_provider_ids: vec![],
+            attempted_provider_ids: attempted.to_vec(),
             sticky_cli: Some("claude".to_string()),
             sticky_provider_id: sticky.map(ToOwned::to_owned),
             sticky: selection["sticky"] == true,
@@ -1316,9 +1577,8 @@ fn choose(
             sticky_hysteresis: multicc_core::smart_routing::DEFAULT_STICKY_HYSTERESIS,
             cross_cli_penalty: multicc_core::smart_routing::DEFAULT_CROSS_CLI_PENALTY,
         };
-        let picked = multicc_core::smart_routing::select_best(&req)
-            .chosen
-            .ok_or("AUTO_PROVIDER_POOL_EXHAUSTED")?;
+        let result = multicc_core::smart_routing::select_best(&req);
+        let picked = result.chosen.ok_or("AUTO_PROVIDER_POOL_EXHAUSTED")?;
         let mut provider = providers
             .into_iter()
             .nth(picked.candidate_index)
@@ -1329,9 +1589,45 @@ fn choose(
         if let Some(effort) = picked.effort {
             provider.effort = Some(effort);
         }
+        let tier_str = result.demand.tier.as_str().to_owned();
+        let effective_eval_model = matches!(result.demand.source.as_str(), "aux" | "hybrid")
+            .then_some(evaluator_model)
+            .flatten();
+        let mut routing = json!({
+            "source": "smart",
+            "evaluatorSource": result.demand.source,
+            "evaluatorModel": effective_eval_model,
+            "tier": tier_str,
+            "tierLabel": result.demand.tier.zh_label(),
+            "evalReason": result.demand.reason,
+            "fallbackReason": result.demand.fallback_reason,
+            "reasonCode": null,
+            "prevProviderName": null,
+            "latencyMs": result.demand.latency_ms,
+            "cacheLocked": false,
+            "reasonSummary": result.reason_summary,
+        });
+        if let Some((tier_index, tier_count, code)) = jev_meta {
+            if let Some(obj) = routing.as_object_mut() {
+                if let Some(idx) = tier_index {
+                    obj.insert("tierIndex".into(), json!(idx));
+                }
+                if let Some(cnt) = tier_count {
+                    obj.insert("tierCount".into(), json!(cnt));
+                }
+                if let Some(code) = code {
+                    obj.insert("code".into(), json!(code));
+                }
+            }
+        }
+        provider.smart_route = Some(SmartRouteMeta {
+            tier: Some(tier_str.clone()),
+            preferred_tier: Some(tier_str),
+            routing,
+        });
         return Ok(provider);
     }
-    let args = json!({"candidates":candidates,"stickyProviderId":sticky,
+    let args = json!({"candidates":candidates,"attempted":attempted,"stickyProviderId":sticky,
         "preferCli":"claude","byQuota":selection["preferMaxQuota"]});
     let chosen: Value =
         serde_json::from_str(&auto_provider_policy::choose_candidate(&args.to_string())?)
@@ -1348,6 +1644,13 @@ fn choose(
 pub(super) struct Proxy {
     stop: watch::Sender<bool>,
     server: JoinHandle<()>,
+    fault_recorded: Arc<AtomicBool>,
+}
+
+impl Proxy {
+    pub(super) fn fault_recorded_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.fault_recorded)
+    }
 }
 
 impl Drop for Proxy {
@@ -1362,6 +1665,7 @@ struct ProxyState {
     token: String,
     stopped: watch::Receiver<bool>,
     session: String,
+    fault_recorded: Arc<AtomicBool>,
 }
 
 fn keys(env: &Value) -> impl Iterator<Item = JsString> + '_ {
@@ -1514,6 +1818,7 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
     } {
         Ok(value) => value,
         Err(error) => {
+            state.fault_recorded.store(true, Ordering::Release);
             multicc_core::route_health::record_failure(
                 Some(&state.provider.data_root),
                 &multicc_core::route_health::FaultReport {
@@ -1536,7 +1841,67 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         .and_then(|n| u16::try_from(n).ok())
         .and_then(|n| StatusCode::from_u16(n).ok())
         .unwrap_or(StatusCode::BAD_GATEWAY);
+    if status.is_redirection() {
+        return upstream_error("UPSTREAM_REDIRECT_REFUSED".into());
+    }
+    if opened["headers"]["content-encoding"]
+        .as_str()
+        .is_some_and(|value| !value.eq_ignore_ascii_case("identity"))
+    {
+        if status.as_u16() >= 400 {
+            state.fault_recorded.store(true, Ordering::Release);
+            multicc_core::route_health::record_failure(
+                Some(&state.provider.data_root),
+                &multicc_core::route_health::FaultReport {
+                    cli: state.provider.protocol.to_string(),
+                    provider_id: selected_provider_id.clone(),
+                    provider_name: Some(selected_provider_name.clone()),
+                    model: (!model.is_empty())
+                        .then(|| model.clone())
+                        .or_else(|| state.provider.model.clone()),
+                    http_status: Some(status.as_u16()),
+                    message: Some(format!("HTTP {}", status.as_u16())),
+                    ..Default::default()
+                },
+                auth_runtime::now_ms(),
+            );
+        }
+        return upstream_error("UPSTREAM_ENCODING_UNSUPPORTED".into());
+    }
+    let secrets = normalize_secrets(state.provider.secrets());
+    let mut prefetched: Option<Vec<u8>> = None;
     if status.as_u16() >= 400 {
+        let error_body = match tokio::select! {
+            _ = stopped.changed() => return StatusCode::GONE.into_response(),
+            result = exchange.error_body() => result,
+        } {
+            Ok(body) => body,
+            Err(error) => {
+                state.fault_recorded.store(true, Ordering::Release);
+                multicc_core::route_health::record_failure(
+                    Some(&state.provider.data_root),
+                    &multicc_core::route_health::FaultReport {
+                        cli: state.provider.protocol.to_string(),
+                        provider_id: selected_provider_id.clone(),
+                        provider_name: Some(selected_provider_name.clone()),
+                        model: (!model.is_empty())
+                            .then(|| model.clone())
+                            .or_else(|| state.provider.model.clone()),
+                        http_status: Some(status.as_u16()),
+                        message: Some(format!("HTTP {}: {error}", status.as_u16())),
+                        ..Default::default()
+                    },
+                    auth_runtime::now_ms(),
+                );
+                return upstream_error(error);
+            }
+        };
+        let (err_code, err_snippet) = extract_error_snippet(&error_body.data, &secrets);
+        let message = match err_snippet {
+            Some(snippet) => format!("HTTP {}: {snippet}", status.as_u16()),
+            None => format!("HTTP {}", status.as_u16()),
+        };
+        state.fault_recorded.store(true, Ordering::Release);
         multicc_core::route_health::record_failure(
             Some(&state.provider.data_root),
             &multicc_core::route_health::FaultReport {
@@ -1547,11 +1912,24 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
                     .then(|| model.clone())
                     .or_else(|| state.provider.model.clone()),
                 http_status: Some(status.as_u16()),
-                message: Some(format!("HTTP {}", status.as_u16())),
+                code: err_code,
+                message: Some(message),
                 ..Default::default()
             },
             auth_runtime::now_ms(),
         );
+        if error_body.complete {
+            let mut decoder = Utf8Decoder::default();
+            let mut redactor = StreamRedactor::new(state.provider.secrets());
+            let mut text = decoder.feed(&error_body.data);
+            text.push_str(&decoder.finish());
+            let mut output = redactor.push(&JsString::from_rust_str(&text));
+            output.push(&redactor.flush());
+            let mut response = (status, Body::from(output.to_string_lossy())).into_response();
+            copy_sanitized_headers(&opened["headers"], &secrets, response.headers_mut());
+            return response;
+        }
+        prefetched = Some(error_body.data);
     } else if status.is_success() {
         multicc_core::route_health::record_success(
             Some(&state.provider.data_root),
@@ -1563,21 +1941,12 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
             auth_runtime::now_ms(),
         );
     }
-    if status.is_redirection() {
-        return upstream_error("UPSTREAM_REDIRECT_REFUSED".into());
-    }
-    if opened["headers"]["content-encoding"]
-        .as_str()
-        .is_some_and(|value| !value.eq_ignore_ascii_case("identity"))
-    {
-        return upstream_error("UPSTREAM_ENCODING_UNSUPPORTED".into());
-    }
-    let secrets = normalize_secrets(state.provider.secrets());
     let source = ProviderBody {
         exchange,
         stopped,
         decoder: Utf8Decoder::default(),
         redactor: StreamRedactor::new(state.provider.secrets()),
+        prefetched,
         done: false,
     };
     let mut response = (
@@ -1585,17 +1954,7 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         Body::from_stream(stream::unfold(source, ProviderBody::next)),
     )
         .into_response();
-    if let Some(headers) = opened["headers"].as_object() {
-        for (name, value) in headers
-            .iter()
-            .filter(|(name, _)| !matches!(name.as_str(), "content-encoding" | "location"))
-        {
-            let value = sanitized_header(value, &secrets);
-            if let (Ok(name), Some(value)) = (HeaderName::from_bytes(name.as_bytes()), value) {
-                response.headers_mut().insert(name, value);
-            }
-        }
-    }
+    copy_sanitized_headers(&opened["headers"], &secrets, response.headers_mut());
     response
 }
 
@@ -1604,6 +1963,7 @@ struct ProviderBody {
     stopped: watch::Receiver<bool>,
     decoder: Utf8Decoder,
     redactor: StreamRedactor,
+    prefetched: Option<Vec<u8>>,
     done: bool,
 }
 
@@ -1613,6 +1973,14 @@ impl ProviderBody {
             return None;
         }
         loop {
+            if let Some(first) = self.prefetched.take() {
+                let text = self.decoder.feed(&first);
+                let output = self.redactor.push(&JsString::from_rust_str(&text));
+                if !output.is_empty() {
+                    return Some((Ok(Bytes::from(output.to_string_lossy())), self));
+                }
+                continue;
+            }
             let chunk = match tokio::select! {
                 _ = self.stopped.changed() => return None,
                 result = tokio::time::timeout(Duration::from_secs(90), self.exchange.read()) => result
@@ -1641,6 +2009,71 @@ impl ProviderBody {
             }
         }
     }
+}
+
+fn copy_sanitized_headers(
+    headers: &Value,
+    secrets: &Secrets,
+    dest: &mut axum::http::HeaderMap,
+) {
+    if let Some(headers) = headers.as_object() {
+        for (name, value) in headers
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "content-encoding" | "location"))
+        {
+            let value = sanitized_header(value, secrets);
+            if let (Ok(name), Some(value)) = (HeaderName::from_bytes(name.as_bytes()), value) {
+                dest.insert(name, value);
+            }
+        }
+    }
+}
+
+fn extract_error_snippet(raw: &[u8], secrets: &Secrets) -> (Option<String>, Option<String>) {
+    if raw.is_empty() {
+        return (None, None);
+    }
+    let parsed = serde_json::from_slice::<Value>(raw).ok();
+    let code = parsed.as_ref().and_then(|value| {
+        let field = value
+            .pointer("/error/code")
+            .or_else(|| value.get("code"))?;
+        match field {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    });
+    let message = parsed
+        .as_ref()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("message").and_then(Value::as_str))
+                .or_else(|| value.get("error").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            let text = String::from_utf8_lossy(&raw[..raw.len().min(2048)]);
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .map(|text| {
+            let parts = redact_fragments(vec![JsString::from_rust_str(&text)], secrets);
+            let redacted = parts
+                .first()
+                .map(JsString::to_string_lossy)
+                .unwrap_or(text);
+            let mut truncated: String = redacted.chars().take(512).collect();
+            if redacted.chars().count() > 512 {
+                truncated.push_str("...");
+            }
+            truncated
+        });
+    (code, message)
 }
 
 impl Drop for ProviderBody {
@@ -1962,6 +2395,263 @@ mod tests {
         assert_eq!(calls[3].0, "sub-codex");
         assert!(calls[3].1.contains("sk-sub-codex"));
         assert_eq!(calls[3].2["model"], "gpt-sub");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_open_sets_settings_override_path_and_blanks_absent_routing_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-provider-settings-override-{}",
+            random_id::random_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let providers = json!([
+            {
+                "id": "deepseek-flash",
+                "appType": "claude",
+                "name": "DeepSeek Flash",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+                        "ANTHROPIC_AUTH_TOKEN": "sk-deepseek-secret",
+                        "ANTHROPIC_MODEL": "deepseek-flash",
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-v4-flash"
+                    }
+                }
+            }
+        ]);
+        std::fs::write(dir.join("providers.json"), providers.to_string()).unwrap();
+
+        let record = js::from_serde(&json!({
+            "id": "task-settings-check",
+            "cli": "claude",
+            "provider": "deepseek-flash"
+        }));
+        let provider = Provider::load_fixed(&dir, &record)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut launch = LaunchInput::default();
+        launch.env.insert(
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL".into(),
+            json!("stale-zhipu-haiku"),
+        );
+        let _proxy = provider
+            .open(&mut launch, "task-settings-check")
+            .await
+            .unwrap();
+
+        assert!(
+            !launch.settings_path.is_empty(),
+            "Claude provider open must populate settings_path so --settings overrides ~/.claude/settings.json"
+        );
+        assert!(launch.settings_path.contains(".claude-settings-overrides"));
+        assert_eq!(launch.env["ANTHROPIC_MODEL"], json!("deepseek-flash"));
+        assert_eq!(
+            launch.env["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+            json!("deepseek-v4-flash")
+        );
+        // Keys not defined by this provider must be explicitly blanked to ""
+        assert_eq!(launch.env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], json!(""));
+        assert_eq!(launch.env["ANTHROPIC_DEFAULT_SONNET_MODEL"], json!(""));
+        assert_eq!(launch.env["ANTHROPIC_DEFAULT_FABLE_MODEL"], json!(""));
+        assert_eq!(launch.env["ANTHROPIC_API_KEY"], json!(""));
+        assert_eq!(launch.env["ANTHROPIC_CUSTOM_HEADERS"], json!(""));
+        assert_eq!(launch.env["CLAUDE_CODE_SIMPLE"], json!(""));
+        assert!(launch.env["ANTHROPIC_BASE_URL"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_forward_records_http_400_1211_as_model_unsupported_and_preserves_body() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-provider-400-1211-{}",
+            random_id::random_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let err_payload = json!({
+            "error": {
+                "code": "1211",
+                "message": "[1211][模型不存在，请检查模型代码。][req-test-1211]"
+            }
+        });
+        let err_payload_clone = err_payload.clone();
+        let mock_app = Router::new().fallback(move || {
+            let body = err_payload_clone.clone();
+            async move { (StatusCode::BAD_REQUEST, axum::Json(body)) }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _mock_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let providers = json!([
+            {
+                "id": "zhipu-glm",
+                "appType": "claude",
+                "name": "Zhipu GLM",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": format!("http://{addr}"),
+                        "ANTHROPIC_AUTH_TOKEN": "sk-zhipu-secret",
+                        "ANTHROPIC_MODEL": "glm-5.4"
+                    }
+                }
+            }
+        ]);
+        std::fs::write(dir.join("providers.json"), providers.to_string()).unwrap();
+
+        let record = js::from_serde(&json!({
+            "id": "sess-400",
+            "cli": "claude",
+            "provider": "zhipu-glm"
+        }));
+        let provider = Provider::load_fixed(&dir, &record)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut launch = LaunchInput::default();
+        let proxy = provider.open(&mut launch, "sess-400").await.unwrap();
+        let fault_flag = proxy.fault_recorded_flag();
+        let base_url = launch.env["ANTHROPIC_BASE_URL"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let token = launch.env["ANTHROPIC_AUTH_TOKEN"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base_url}/v1/messages"))
+            .header("x-api-key", &token)
+            .json(&json!({"model": "glm-5.4", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body, err_payload);
+        assert!(fault_flag.load(Ordering::Acquire));
+
+        let now = auth_runtime::now_ms();
+        let bad_model_health = multicc_core::route_health::evaluate_route(
+            Some(&dir),
+            "claude",
+            "zhipu-glm",
+            Some("glm-5.4"),
+            now,
+        );
+        assert_eq!(bad_model_health.state, "cooling_down");
+        assert_eq!(
+            bad_model_health.fault_kind,
+            Some(multicc_core::route_health::FaultKind::ModelUnsupported)
+        );
+
+        let other_model_health = multicc_core::route_health::evaluate_route(
+            Some(&dir),
+            "claude",
+            "zhipu-glm",
+            Some("glm-5.3"),
+            now,
+        );
+        assert_eq!(other_model_health.state, "healthy");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn choose_with_attempted_skips_failed_provider_even_within_sticky_window() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-provider-attempted-{}",
+            random_id::random_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let providers = json!([
+            {
+                "id": "prov-a",
+                "appType": "claude",
+                "name": "Provider A",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "https://a.example/anthropic",
+                        "ANTHROPIC_AUTH_TOKEN": "sk-a",
+                        "ANTHROPIC_MODEL": "model-a"
+                    }
+                }
+            },
+            {
+                "id": "prov-b",
+                "appType": "claude",
+                "name": "Provider B",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "https://b.example/anthropic",
+                        "ANTHROPIC_AUTH_TOKEN": "sk-b",
+                        "ANTHROPIC_MODEL": "model-b"
+                    }
+                }
+            }
+        ]);
+        std::fs::write(dir.join("providers.json"), providers.to_string()).unwrap();
+
+        let sel = json!({
+            "version": 1,
+            "mode": "auto",
+            "protocol": "anthropic",
+            "sticky": true,
+            "candidates": [
+                {"providerId": "prov-a", "cli": "claude", "priority": 1, "enabled": true},
+                {"providerId": "prov-b", "cli": "claude", "priority": 2, "enabled": true}
+            ],
+            "routing": {
+                "version": 1,
+                "provider": "smart",
+                "tiering": "intelligence",
+                "reevalIntervalMs": 86400000
+            }
+        });
+        let now = auth_runtime::now_ms();
+        let sel_key = multicc_core::auto_provider_selection_key::key_of(&sel);
+        let record = json!({
+            "id": "sess-auto",
+            "cli": "claude",
+            "providerSelection": sel,
+            "lastPromptText": "hello",
+            "autoProviderLastRoute": {
+                "providerId": "prov-a",
+                "model": "model-a",
+                "selectionKey": sel_key,
+                "lastActiveAt": now
+            }
+        });
+        let normalized_sel = selection(&js::from_serde(&record)).unwrap().unwrap();
+
+        // First attempt respects sticky 24h cache -> prov-a
+        let first = choose(&dir, &record, &normalized_sel, None, &[]).unwrap();
+        assert_eq!(first.id, "prov-a");
+
+        // Second attempt excludes prov-a -> switches to prov-b despite 24h sticky cache
+        let second = choose(&dir, &record, &normalized_sel, None, &["prov-a".to_string()]).unwrap();
+        assert_eq!(second.id, "prov-b");
+
+        // Exhausted pool returns AUTO_PROVIDER_POOL_EXHAUSTED
+        let exhausted = choose(
+            &dir,
+            &record,
+            &normalized_sel,
+            None,
+            &["prov-a".to_string(), "prov-b".to_string()],
+        );
+        assert_eq!(exhausted.err().as_deref(), Some("AUTO_PROVIDER_POOL_EXHAUSTED"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

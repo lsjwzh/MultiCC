@@ -6,6 +6,63 @@ use multicc_core::{claude_lane::LaunchInput, claude_process::StartInput};
 use serde_json::{json, Map, Value};
 use std::{ffi::OsString, path::Path};
 
+/// Routing env keys that `~/.claude/settings.json` may define globally (e.g.
+/// via ccswitch). Claude Code >=2.1.x applies `~/.claude/settings.json`'s `env`
+/// AFTER process env, so every routing key not defined by the active session
+/// provider must be explicitly blanked inside `--settings <override_file>` to
+/// prevent cross-provider URL/model leaks (such as sending one provider's
+/// `--model` to another provider's `ANTHROPIC_BASE_URL`).
+pub(super) const CLAUDE_BLANK_WHEN_ABSENT_KEYS: [&str; 12] = [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "CLAUDE_CODE_SIMPLE",
+];
+
+pub(super) fn claude_settings_override_path(data_root: &Path, session_id: &str) -> String {
+    let mut encoded = String::with_capacity(session_id.len().max(7));
+    let raw = if session_id.is_empty() {
+        "session"
+    } else {
+        session_id
+    };
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    data_root
+        .join(".claude-settings-overrides")
+        .join(format!("{encoded}.json"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub(super) fn apply_claude_settings_override(
+    data_root: &Path,
+    session_id: &str,
+    launch: &mut LaunchInput,
+    clear_inherited_anthropic: bool,
+) {
+    if clear_inherited_anthropic {
+        launch.env.retain(|key, _| !key.starts_with("ANTHROPIC_"));
+    }
+    for key in CLAUDE_BLANK_WHEN_ABSENT_KEYS {
+        launch.env.entry(key).or_insert_with(|| json!(""));
+    }
+    launch.settings_path = claude_settings_override_path(data_root, session_id);
+}
+
 /// Stable across turns; excludes resume and turn-scoped router/proxy tokens.
 /// The digest, never the underlying values, may be retained by the host.
 pub(super) fn resident_contract(

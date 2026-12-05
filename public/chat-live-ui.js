@@ -1410,7 +1410,10 @@
 
     function clearApiError() {
       const bar = doc.getElementById('api-error-bar');
-      if (bar) bar.style.display = 'none';
+      if (!bar) return;
+      bar.style.display = 'none';
+      bar.title = '';
+      if (typeof bar.replaceChildren === 'function') bar.replaceChildren();
     }
 
     function showDisconnectBanner(seconds, error) {

@@ -53,10 +53,59 @@ const _autoRouteAction = {
   'weak': 'autoRouteUseWeak',
   'priority': 'autoRouteUsePriority',
 };
+const _smartTierKey = {
+  'simple': 'autoRouteTierSimple',
+  'standard': 'autoRouteTierStandard',
+  'medium': 'autoRouteTierMedium',
+  'complex': 'autoRouteTierComplex',
+  'frontier': 'autoRouteTierFrontier',
+};
+const _maxSmartReasonLen = 120;
+const _maxSmartJudgeLen = 80;
+const _maxSmartNameLen = 80;
 
-/// The one line a chat shows for "Jev judged this message, so this line/model
-/// answers it", built from a `provider_auto_route` `selected` event. Empty
-/// means there is nothing worth saying.
+String _sanitizeInline(Object? value, {int maxLength = _maxSmartReasonLen}) {
+  if (value is! String) return '';
+  final cleaned = value
+      .replaceAll(RegExp(r'[\u0000-\u001f\u007f]+'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  if (cleaned.isEmpty) return '';
+  if (cleaned.length <= maxLength) return cleaned;
+  var cut = maxLength - 1;
+  if (cut > 0) {
+    final unit = cleaned.codeUnitAt(cut - 1);
+    if (unit >= 0xD800 && unit <= 0xDBFF) cut -= 1;
+  }
+  return '${cleaned.substring(0, cut).trimRight()}…';
+}
+
+String _smartTierLabel(Map<dynamic, dynamic> routing) {
+  final rawTier = (routing['tier'] ?? '').toString().trim().toLowerCase();
+  final key = _smartTierKey[rawTier];
+  if (key != null) return t(key);
+  final fallbackLabel = _sanitizeInline(routing['tierLabel'], maxLength: 40);
+  if (fallbackLabel.isNotEmpty) return fallbackLabel;
+  return t('autoRouteTierStandard');
+}
+
+String _smartFallbackDetail(Object? raw) {
+  final code = (raw ?? '').toString().trim().toLowerCase();
+  if (code.isEmpty) return '';
+  if (code == 'aux_timeout' || code == 'timeout' || code.contains('timeout')) {
+    return t('autoRouteFallbackTimeout');
+  }
+  if (code == 'aux_unconfigured' ||
+      code == 'unconfigured' ||
+      code.contains('unconfigured')) {
+    return t('autoRouteFallbackUnconfigured');
+  }
+  return t('autoRouteFallbackError');
+}
+
+/// The one line a chat shows for "Jev/Smart judged this message, so this
+/// line/model answers it", built from a `provider_auto_route` `selected` or
+/// `switched` event. Empty means there is nothing worth saying.
 ///
 /// A cross-CLI pool adds one thing this formatter knows about: a lane it is
 /// about to move to is announced as `routePhase: 'cli_switch_planned'` with
@@ -76,7 +125,9 @@ String autoRouteNote(Map<dynamic, dynamic> event) {
     if (from == null || to == null || from == to) return '';
     return t('autoRouteCliSwitch', {'from': from, 'to': to});
   }
-  if (routing is! Map || phase != 'selected' || name.isEmpty) {
+  if (routing is! Map ||
+      (phase != 'selected' && phase != 'switched') ||
+      name.isEmpty) {
     return '';
   }
   String tierName(Object? index, Object? count) {
@@ -107,8 +158,98 @@ String autoRouteNote(Map<dynamic, dynamic> event) {
       event['tier'] != event['preferredTier']) {
     target += t('autoRouteTierBusy', {'tier': preferred});
   }
+
+  final source = (routing['source'] ?? '').toString();
+  final isSmartSwitch =
+      source == 'smart_switch' ||
+      (phase == 'switched' &&
+          source != 'jev' &&
+          source != 'fallback' &&
+          (source == 'smart' ||
+              source == 'smart_cached' ||
+              routing['prevProviderName'] != null ||
+              event['fromProviderName'] != null ||
+              routing['reasonCode'] != null));
+  if (isSmartSwitch) {
+    final prev = _sanitizeInline(
+      routing['prevProviderName'] ?? event['fromProviderName'],
+      maxLength: _maxSmartNameLen,
+    );
+    final explicitSwitchReason = source == 'smart_switch'
+        ? _sanitizeInline(routing['evalReason'], maxLength: _maxSmartReasonLen)
+        : '';
+    final switchReason = prev.isNotEmpty
+        ? t('autoRouteReasonFailoverFrom', {'prev': prev})
+        : (explicitSwitchReason.isNotEmpty
+              ? explicitSwitchReason
+              : t('autoRouteReasonFailover'));
+    return t('autoRouteSmartSwitch', {
+      'reason': switchReason,
+      'target': target,
+    });
+  }
+
+  if (phase != 'selected') return '';
+
+  if (source == 'smart_cached') {
+    return t('autoRouteSmartCached', {'target': target});
+  }
+
+  if (source == 'smart') {
+    final tier = _smartTierLabel(routing);
+    final evalSource = (routing['evaluatorSource'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final evalReason = _sanitizeInline(
+      routing['evalReason'],
+      maxLength: _maxSmartReasonLen,
+    );
+    final fallbackDetail = _smartFallbackDetail(routing['fallbackReason']);
+    final String reason;
+    if (evalReason.isNotEmpty && evalSource != 'local_fallback') {
+      reason = evalReason;
+    } else if (evalSource == 'local_fallback' || fallbackDetail.isNotEmpty) {
+      reason = fallbackDetail.isNotEmpty
+          ? t('autoRouteReasonLocalFallback', {'detail': fallbackDetail})
+          : t('autoRouteReasonLocal');
+    } else {
+      reason = t('autoRouteReasonLocal');
+    }
+    final rawJudge = _sanitizeInline(
+      routing['evaluatorModel'],
+      maxLength: _maxSmartJudgeLen,
+    );
+    final judge =
+        (rawJudge.isEmpty ||
+            rawJudge == '_default_' ||
+            evalSource == 'local' ||
+            evalSource == 'local_fallback')
+        ? ''
+        : rawJudge;
+    final ms = routing['latencyMs'] ?? routing['evalLatencyMs'];
+    final seconds = ms is num && ms > 0
+        ? t('autoRouteLatency', {'sec': (ms / 1000).toStringAsFixed(1)})
+        : '';
+    if (judge.isNotEmpty) {
+      return t('autoRouteSmartDecidedWithJudge', {
+            'tier': tier,
+            'reason': reason,
+            'judge': judge,
+            'target': target,
+          }) +
+          seconds;
+    }
+    return t('autoRouteSmartDecided', {
+          'tier': tier,
+          'reason': reason,
+          'target': target,
+        }) +
+        seconds;
+  }
+
   final code = (routing['code'] ?? '').toString();
-  if (routing['source'] == 'jev') {
+  if (source == 'jev') {
     if (preferred.isEmpty) return '';
     final raised = code.isNotEmpty && code != 'jev_choice'
         ? t('autoRouteRaised')
@@ -123,16 +264,16 @@ String autoRouteNote(Map<dynamic, dynamic> event) {
         }) +
         seconds;
   }
-  if (routing['source'] != 'fallback') return '';
+  if (source != 'fallback') return '';
   final http = RegExp(r'^jev_http_(\d+)$').firstMatch(code);
   final why =
       _autoRouteWhy[code] ??
       (http != null ? 'autoRouteWhyHttp' : 'autoRouteWhyOther');
   return t('autoRouteFallback', {
-        'reason': t(why, {'status': http?.group(1) ?? ''}),
-        'action': t(_autoRouteAction[routing['onUnknown']] ?? 'autoRouteUseStrong'),
-        'target': target,
-      });
+    'reason': t(why, {'status': http?.group(1) ?? ''}),
+    'action': t(_autoRouteAction[routing['onUnknown']] ?? 'autoRouteUseStrong'),
+    'target': target,
+  });
 }
 
 /// One history record as a chat message, or null when it draws nothing.
@@ -208,7 +349,8 @@ class AutoRouteLine {
     // not a verdict, and the lane it announces is drawn as its own `cli_switched`
     // line the moment the switch actually happens — so this line stays silent
     // rather than saying the same thing twice.
-    if ((event['routePhase'] ?? event['phase']) != 'selected' || routing is! Map) {
+    final phase = event['routePhase'] ?? event['phase'];
+    if ((phase != 'selected' && phase != 'switched') || routing is! Map) {
       return false;
     }
     final pending = _pending(messages);

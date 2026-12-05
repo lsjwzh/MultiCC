@@ -297,6 +297,97 @@ impl TaskStore {
         self.start_bound_chat_writer(writer, None, now, run)
     }
 
+    pub fn restart_chat_writer(
+        &mut self,
+        writer: &Value,
+        pid: i32,
+        now: i64,
+        run: &Value,
+    ) -> Result<()> {
+        let pid = u32::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 1)
+            .ok_or("writer_lease_identity_required")?;
+        self.restart_bound_chat_writer(writer, Some(pid), now, run)
+    }
+
+    pub fn restart_remote_chat_writer(
+        &mut self,
+        writer: &Value,
+        now: i64,
+        run: &Value,
+    ) -> Result<()> {
+        self.restart_bound_chat_writer(writer, None, now, run)
+    }
+
+    /// Rebind an active running turn's child process and attempt id in place
+    /// during an in-turn retry/failover respawn without releasing the workspace
+    /// lease.
+    pub fn restart_bound_chat_writer(
+        &mut self,
+        writer: &Value,
+        pid: Option<u32>,
+        now: i64,
+        run: &Value,
+    ) -> Result<()> {
+        if let Some(pid) = pid {
+            if pid <= 1 {
+                return Err("writer_lease_identity_required".into());
+            }
+        }
+        self.atomic(|store| {
+            let workspace = text(&writer["workspaceId"]);
+            let session = text(&writer["sessionId"]);
+            let lease = store.get(LEASE, workspace)?;
+            if workspace.is_empty()
+                || session.is_empty()
+                || lease.is_null()
+                || lease["id"] != writer["leaseId"]
+                || lease["sessionId"] != writer["sessionId"]
+                || lease["epoch"] != writer["epoch"]
+                || lease["generation"] != writer["generation"]
+                || lease["state"] != "running"
+            {
+                return Err("workspace_lease_stale".into());
+            }
+            let turn = text(&run["turnId"]);
+            let attempt = text(&run["attemptId"]);
+            if turn.is_empty() || attempt.is_empty() {
+                return Err("run_identity_required".into());
+            }
+            let mut existing_run = store.get("delivery:run", turn)?;
+            let receipt_ok = text(&run["receiptId"]).is_empty()
+                || existing_run["binding"]["receiptId"] == run["receiptId"];
+            let task_ok = text(&run["taskId"]).is_empty()
+                || existing_run["binding"]["taskId"] == run["taskId"];
+            if existing_run.is_null()
+                || existing_run["state"] != "running"
+                || existing_run["binding"]["sessionId"] != session
+                || existing_run["binding"]["workspaceId"] != workspace
+                || !receipt_ok
+                || !task_ok
+            {
+                return Err("run_identity_required".into());
+            }
+            let mut update = writer.clone();
+            if let Some(pid) = pid {
+                update["pid"] = json!(pid);
+                store.writer_lease_replace_pid(&update)?;
+            } else {
+                store.writer_lease_clear_pid(&update)?;
+            }
+            update["state"] = json!("running");
+            update["now"] = json!(now);
+            update["fields"] = json!({"pid":pid,"lastParkedTurnId":null});
+            store.workspace_transition(&update)?;
+            existing_run["attemptId"] = json!(attempt);
+            existing_run["updatedAt"] = json!(now);
+            store.put("delivery:run", turn, &existing_run)?;
+            store.put("delivery:latest", session, &json!({"runId":turn}))?;
+            Ok(())
+        })
+    }
+
     fn start_bound_chat_writer(
         &mut self,
         writer: &Value,
@@ -507,5 +598,208 @@ impl TaskStore {
             store.put(OPERATION, text(&current["operationId"]), &current)?;
             Ok(current)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_active_writer(store: &mut TaskStore) -> (Value, Value) {
+        let session = "sess-1";
+        let task = "tsk_1";
+        let receipt = "rcpt_1";
+        store
+            .put(
+                "receipt",
+                receipt,
+                &json!({
+                    "id": receipt,
+                    "taskId": task,
+                    "roleSnapshotId": "role_1",
+                    "status": "accepted",
+                    "nativeAdmission": true,
+                    "result": { "sessionId": session }
+                }),
+            )
+            .unwrap();
+        let lease = store
+            .reserve_chat_materialization(&json!({
+                "sessionId": session,
+                "dirId": "dir-1",
+                "path": "/tmp/ws-restart-test",
+                "branch": "task/restart",
+                "baseRef": "main",
+                "requestId": "req-1",
+                "epoch": "epoch-1",
+                "now": 1000,
+                "executionLimit": 8,
+                "restoreLimit": 8,
+                "residentLimit": 8
+            }))
+            .unwrap();
+        let writer = store
+            .activate_chat_materialization(
+                &lease,
+                &json!({
+                    "now": 1001,
+                    "head": "abc123",
+                    "commonDir": "/tmp/.git"
+                }),
+            )
+            .unwrap();
+        let run = json!({
+            "turnId": "turn_1",
+            "attemptId": "attempt_1",
+            "receiptId": receipt,
+            "taskId": task
+        });
+        (writer, run)
+    }
+
+    #[test]
+    fn restart_bound_chat_writer_replaces_pid_and_attempt_and_allows_park() {
+        let mut store = TaskStore::open(":memory:").unwrap();
+        let (writer, run1) = setup_active_writer(&mut store);
+        let workspace = text(&writer["workspaceId"]).to_owned();
+        let writer_id = text(&writer["writerId"]).to_owned();
+
+        // 1. Initial start_bound_chat_writer via start_chat_writer.
+        store.start_chat_writer(&writer, 1001, 1010, &run1).unwrap();
+        let fence_after_start = store
+            .get("workspace:writer-fence", &workspace)
+            .unwrap()["version"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            store.get("workspace:lease", &workspace).unwrap()["pid"],
+            1001
+        );
+        assert_eq!(
+            store.get("workspace:writer-leases", &workspace).unwrap()["writers"][&writer_id]["pid"],
+            1001
+        );
+        assert_eq!(
+            store.get("delivery:run", "turn_1").unwrap()["attemptId"],
+            "attempt_1"
+        );
+
+        // 2. Non-restart strict checks remain intact.
+        let mut bad_annotate = writer.clone();
+        bad_annotate["pid"] = json!(2002);
+        assert_eq!(
+            store.writer_lease_annotate_pid(&bad_annotate).unwrap_err(),
+            "writer_lease_stale"
+        );
+        let run2 = json!({
+            "turnId": "turn_1",
+            "attemptId": "attempt_2",
+            "receiptId": "rcpt_1",
+            "taskId": "tsk_1"
+        });
+        assert_eq!(
+            store.start_chat_writer(&writer, 2002, 1015, &run2).unwrap_err(),
+            "writer_lease_stale"
+        );
+        assert_eq!(
+            store.start_chat_writer(&writer, 1001, 1015, &run2).unwrap_err(),
+            "run_identity_required"
+        );
+
+        // 3. In-turn restart rejects mismatched lease/generation/session or missing/non-running turn.
+        let mut wrong_lease = writer.clone();
+        wrong_lease["leaseId"] = json!("wrong-lease");
+        assert_eq!(
+            store
+                .restart_bound_chat_writer(&wrong_lease, Some(2002), 1020, &run2)
+                .unwrap_err(),
+            "workspace_lease_stale"
+        );
+        let wrong_turn = json!({
+            "turnId": "turn_missing",
+            "attemptId": "attempt_2",
+            "receiptId": "rcpt_1",
+            "taskId": "tsk_1"
+        });
+        assert_eq!(
+            store
+                .restart_bound_chat_writer(&writer, Some(2002), 1020, &wrong_turn)
+                .unwrap_err(),
+            "run_identity_required"
+        );
+
+        // 4. Valid in-turn restart replaces pid, bumps writerFenceVersion, updates lease pid & delivery:run attemptId.
+        store
+            .restart_bound_chat_writer(&writer, Some(2002), 1020, &run2)
+            .unwrap();
+        let fence_after_restart = store
+            .get("workspace:writer-fence", &workspace)
+            .unwrap()["version"]
+            .as_u64()
+            .unwrap();
+        assert!(fence_after_restart > fence_after_start);
+        assert_eq!(
+            store.get("workspace:lease", &workspace).unwrap()["pid"],
+            2002
+        );
+        assert_eq!(
+            store.get("workspace:writer-leases", &workspace).unwrap()["writers"][&writer_id]["pid"],
+            2002
+        );
+        assert_eq!(
+            store.get("delivery:run", "turn_1").unwrap()["attemptId"],
+            "attempt_2"
+        );
+
+        // 5. park_chat_writer with attempt_1 fails, and with attempt_2 succeeds.
+        let completion_stale = json!({
+            "turnId": "turn_1",
+            "result": {
+                "attemptId": "attempt_1",
+                "outcome": "succeeded",
+                "resultDurable": true,
+                "usageDurable": true,
+                "pendingInput": false
+            },
+            "code": {
+                "repoId": "repo-1",
+                "head": "abc123",
+                "revision": "rev-1",
+                "dirty": false
+            },
+            "error": null,
+            "now": 1030
+        });
+        assert_eq!(
+            store
+                .park_chat_writer(&writer, 1030, &completion_stale)
+                .unwrap_err(),
+            "run_identity_required"
+        );
+        let mut completion_ok = completion_stale;
+        completion_ok["result"]["attemptId"] = json!("attempt_2");
+        store
+            .park_chat_writer(&writer, 1030, &completion_ok)
+            .unwrap();
+        assert_eq!(
+            store.get("workspace:lease", &workspace).unwrap()["state"],
+            "parked"
+        );
+        assert_eq!(
+            store.get("delivery:run", "turn_1").unwrap()["state"],
+            "finalized"
+        );
+        assert_eq!(
+            store.get("task-first:run-result", "turn_1").unwrap()["attemptId"],
+            "attempt_2"
+        );
+
+        // 6. Restarting a finalized (non-running) turn is rejected.
+        assert_eq!(
+            store
+                .restart_bound_chat_writer(&writer, Some(3003), 1040, &run2)
+                .unwrap_err(),
+            "workspace_lease_stale"
+        );
     }
 }

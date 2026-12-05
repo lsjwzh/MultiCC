@@ -263,6 +263,23 @@ while IFS= read -r line; do
         *'"type":"user"'*'"text":"fail"'*)
             printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["fixture upstream timeout"]}'
             ;;
+        *'"type":"user"'*'"text":"session-in-use-test"'*)
+            if [ "$resume" = no ]; then
+                printf 'Error: Session ID 14416f6b-517b-462a-9014-de7a117be276 is already in use.\n' >&2
+                exit 1
+            fi
+            printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"恢复成功"}]}}'
+            printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"恢复成功","usage":{"input_tokens":1}}'
+            ;;
+        *'"type":"user"'*'"text":"failover-400-test"'*)
+            if [ "$ANTHROPIC_MODEL" = "bad-model" ]; then
+                printf '%s\n' '{"type":"assistant","is_api_error_message":true,"error":"invalid_request_error","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: 400 [1211][模型不存在，请检查模型代码。][req-test]"}]}}'
+                printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["API Error: 400 [1211][模型不存在，请检查模型代码。][req-test]"]}'
+            else
+                printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"备用线路成功"}]}}'
+                printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"备用线路成功","usage":{"input_tokens":1}}'
+            fi
+            ;;
         *'"type":"user"'*'"text":"background-resident"'*)
             printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"probe"}'
             printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"调查开始"}]}}'
@@ -2122,10 +2139,18 @@ async fn native_task_shell_claims_new_work_and_fences_parked_resident() {
         r#"{"type":"user_message","taskShell":true,"clientMsgId":"bound-2","text":"second"}"#,
     )
     .await;
-    assert_eq!(
-        until(&mut socket, "task_shell_routed").await["decision"],
-        "queued"
-    );
+    let queued_routed = until(&mut socket, "task_shell_routed").await;
+    assert_eq!(queued_routed["decision"], "queued");
+    // The live socket must immediately receive the updated FIFO `session_queue`
+    // without needing a page refresh / reconnect.
+    let live_queue = until(&mut socket, "session_queue").await;
+    assert_eq!(live_queue["event"], "queued");
+    assert_eq!(live_queue["queued"], Value::Bool(true));
+    assert_eq!(live_queue["queuePosition"], 1);
+    assert_eq!(live_queue["clientMsgId"], queued_routed["receiptId"]);
+    assert_eq!(live_queue["items"].as_array().unwrap().len(), 1);
+    assert_eq!(live_queue["items"][0]["text"], "second");
+    assert_eq!(live_queue["items"][0]["clientMsgId"], queued_routed["receiptId"]);
     drop(socket);
     let mut socket = gateway.connect_with(path, &[]).await;
     assert_eq!(until(&mut socket, "system").await["turnId"], turn);
@@ -2744,4 +2769,685 @@ async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
         String::from_utf8_lossy(&probe.stdout),
         String::from_utf8_lossy(&probe.stderr)
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_session_id_already_in_use_auto_retries_with_resume() {
+    let gateway = Gateway::start_native();
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"session-in-use-1","text":"session-in-use-test"}"#,
+    )
+    .await;
+    until(&mut socket, "task_shell_routed").await;
+    until(&mut socket, "stream_start").await;
+    let res = until(&mut socket, "result").await;
+    assert_ne!(res["is_error"], Value::Bool(true));
+    until(&mut socket, "stream_end").await;
+    until(&mut socket, "session_queue").await;
+
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.state.join("sessions.json")).unwrap())
+            .unwrap();
+    let bound = saved["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bound")
+        .unwrap();
+    assert_eq!(bound["taskState"]["classifyState"], "D");
+    assert_eq!(bound["taskState"]["runState"], "succeeded");
+    assert!(bound["taskState"]["apiError"].is_null());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_auto_provider_failover_recovers_in_turn_and_clears_stale_classify_error() {
+    let mut gateway = Gateway::start_native();
+    mutate_native_records(&gateway, |sessions| {
+        let bound = sessions
+            .iter_mut()
+            .find(|row| row["id"] == "bound")
+            .unwrap();
+        bound["provider"] = Value::from("bad-prov");
+        bound["providerSelection"] = serde_json::json!({
+            "version": 1,
+            "mode": "auto",
+            "protocol": "anthropic",
+            "sticky": true,
+            "maxAttempts": 2,
+            "candidates": [
+                {"providerId": "bad-prov", "cli": "claude", "priority": 1, "enabled": true},
+                {"providerId": "good-prov", "cli": "claude", "priority": 2, "enabled": true}
+            ]
+        });
+        bound["taskState"] = serde_json::json!({
+            "taskId": "tsk_bound",
+            "goal": "同步主分支并验收",
+            "phase": "implementing",
+            "classifyState": "E",
+            "runState": "error",
+            "apiError": {
+                "category": "invalid_request_model",
+                "provider": "claude",
+                "rootCause": "stale error"
+            }
+        });
+    });
+    fs::write(
+        gateway.state.join("providers.json"),
+        serde_json::json!([
+            {
+                "id": "bad-prov",
+                "name": "Bad Provider",
+                "appType": "claude",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "http://127.0.0.1:1/bad",
+                        "ANTHROPIC_AUTH_TOKEN": "sk-bad",
+                        "ANTHROPIC_MODEL": "bad-model"
+                    }
+                }
+            },
+            {
+                "id": "good-prov",
+                "name": "Good Provider",
+                "appType": "claude",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "http://127.0.0.1:1/good",
+                        "ANTHROPIC_AUTH_TOKEN": "sk-good",
+                        "ANTHROPIC_MODEL": "good-model"
+                    }
+                }
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        gateway.state.join("task_board.json"),
+        serde_json::json!({
+            "schemaVersion": 2,
+            "revision": 1,
+            "tasks": {
+                "tsk_bound": {
+                    "id": "tsk_bound",
+                    "dirId": "fixture-dir",
+                    "chatSessionId": "bound",
+                    "title": "同步主分支并验收",
+                    "runState": "error",
+                    "runStateAt": 1700000000000_i64
+                }
+            },
+            "modules": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    gateway.restart_native();
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"failover-1","text":"failover-400-test"}"#,
+    )
+    .await;
+
+    let mut saw_switched = false;
+    let mut saw_good_result = false;
+    let mut saw_cleared_task_state = false;
+    for _ in 0..40 {
+        let raw = match next(&mut socket).await {
+            Message::Text(text) => text,
+            _ => continue,
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "provider_route_event" && frame["routePhase"] == "switched" {
+            assert_eq!(frame["providerId"], "good-prov");
+            assert_eq!(frame["attemptNo"], 2);
+            saw_switched = true;
+        }
+        if frame["type"] == "result" && frame["is_error"] != Value::Bool(true) {
+            assert_eq!(frame["providerId"], "good-prov");
+            saw_good_result = true;
+        }
+        if frame["type"] == "task_state"
+            && frame["classifyState"] == "D"
+            && frame["apiError"].is_null()
+        {
+            saw_cleared_task_state = true;
+        }
+        if frame["type"] == "stream_end" {
+            break;
+        }
+    }
+    assert!(saw_switched, "expected in-turn provider failover switch event");
+    assert!(saw_good_result, "expected succeeded result on backup provider");
+    assert!(
+        saw_cleared_task_state,
+        "expected task_state broadcast clearing classifyState=E to D and apiError=null"
+    );
+
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.state.join("sessions.json")).unwrap())
+            .unwrap();
+    let bound = saved["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bound")
+        .unwrap();
+    assert_eq!(bound["taskState"]["classifyState"], "D");
+    assert_eq!(bound["taskState"]["runState"], "succeeded");
+    assert!(bound["taskState"]["apiError"].is_null());
+
+    let board: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.state.join("task_board.json")).unwrap())
+            .unwrap();
+    assert_eq!(board["tasks"]["tsk_bound"]["runState"], "succeeded");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_classify_error_and_board_error_reconcile_on_read_without_new_turn() {
+    let mut gateway = Gateway::start_native();
+    // 1. Complete one real succeeded turn so orchestration.sqlite records authoritative
+    //    `classifyState: "D"` with a fresh `classifyStateAt` timestamp.
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"reconcile-seed-1","text":"hello"}"#,
+    )
+    .await;
+    until(&mut socket, "result").await;
+    until(&mut socket, "stream_end").await;
+    until(&mut socket, "session_queue").await;
+    drop(socket);
+
+    // 2. Simulate the exact legacy stale state observed in production:
+    //    sessions.json still holds an older `classifyState: "E"` + `apiError`,
+    //    and task_board.json still holds `runState: "error"` + `attention.kind: "error"`,
+    //    even though orchestration.sqlite already recorded a newer succeeded turn.
+    mutate_native_records(&gateway, |sessions| {
+        let bound = sessions
+            .iter_mut()
+            .find(|row| row["id"] == "bound")
+            .unwrap();
+        bound["taskState"] = serde_json::json!({
+            "taskId": "tsk_bound",
+            "goal": "每小时双机Git同步闭环",
+            "phase": "implementing",
+            "classifyState": "E",
+            "classifyUpdatedAt": 1700000000000_i64,
+            "runState": "error",
+            "endedAt": 1700000000000_i64,
+            "apiError": {
+                "category": "network",
+                "provider": "claude",
+                "rootCause": "stale historical api error",
+                "at": 1700000000000_i64
+            }
+        });
+    });
+    fs::write(
+        gateway.state.join("task_board.json"),
+        serde_json::json!({
+            "schemaVersion": 2,
+            "revision": 1,
+            "tasks": {
+                "tsk_bound": {
+                    "id": "tsk_bound",
+                    "dirId": "fixture-dir",
+                    "chatSessionId": "bound",
+                    "ownerShellId": "shell-bound",
+                    "title": "每小时双机Git同步闭环",
+                    "status": "active",
+                    "origin": "session",
+                    "runState": "error",
+                    "runStateAt": 1700000000000_i64,
+                    "attention": {
+                        "kind": "error",
+                        "at": 1700000000001_i64
+                    }
+                }
+            },
+            "modules": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    gateway.restart_native();
+
+    // 3. Without sending any new message, verify WS initial task_state seed reconciles to "D".
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    let seed = until(&mut socket, "task_state").await;
+    assert_eq!(seed["classifyState"], "D");
+    assert_eq!(seed["goal"], "每小时双机Git同步闭环");
+    assert!(seed["apiError"].is_null());
+
+    // 4. Verify Air sync & Air task detail heal stale task_board.json "error" & attention.
+    let (sync_status, sync_body) = native_shell_request(&gateway, "GET", "/api/air/sync", Value::Null);
+    assert_eq!(sync_status, 200, "air sync body: {sync_body}");
+    let air_task = sync_body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "tsk_bound")
+        .expect("tsk_bound in /api/air/sync");
+    assert_eq!(air_task["runState"], "succeeded");
+    assert!(
+        air_task["attention"].is_null(),
+        "stale error attention should clear: {air_task}"
+    );
+
+    let (detail_status, detail_body) =
+        native_shell_request(&gateway, "GET", "/api/air/tasks/tsk_bound", Value::Null);
+    assert_eq!(detail_status, 200, "air detail body: {detail_body}");
+    assert_eq!(detail_body["task"]["runState"], "succeeded");
+
+    // 5. Verify read-only task-shell history endpoint reconciles execution.classify as well.
+    let (hist_status, hist_body) = native_shell_request(
+        &gateway,
+        "GET",
+        "/api/task-shell-tasks/tsk_bound/history",
+        Value::Null,
+    );
+    assert_eq!(hist_status, 200, "history body: {hist_body}");
+    assert_eq!(hist_body["execution"]["classify"]["classifyState"], "D");
+    assert_eq!(hist_body["execution"]["classify"]["state"], "D");
+    assert!(hist_body["execution"]["classify"]["apiError"].is_null());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_routing_emits_admission_progress_auto_route_and_persists_between_user_and_assistant()
+{
+    use axum::{routing::post, Json, Router};
+
+    // Mock Aux HTTP server returning a structured semantic evaluation verdict.
+    let aux_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let aux_origin = format!("http://{}", aux_listener.local_addr().unwrap());
+    let aux_app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            Json(serde_json::json!({
+                "content": [{
+                    "type": "text",
+                    "text": r#"{"tier":"complex","domain":"coding","reason":"涉及并发状态机重构","confidence":0.92}"#
+                }]
+            }))
+        }),
+    );
+    let aux_server = tokio::spawn(async move {
+        let _ = axum::serve(aux_listener, aux_app).await;
+    });
+
+    let mut gateway = Gateway::start_native();
+    mutate_native_records(&gateway, |sessions| {
+        let native = sessions
+            .iter_mut()
+            .find(|row| row["id"] == "native")
+            .unwrap();
+        native["providerSelection"] = serde_json::json!({
+            "version": 1,
+            "mode": "auto",
+            "protocol": "anthropic",
+            "sticky": true,
+            "maxAttempts": 2,
+            "routing": {
+                "provider": "smart",
+                "tiering": "intelligence",
+                "evaluator": "aux",
+                "preference": "balanced"
+            },
+            "candidates": [
+                {"providerId": "smart-haiku", "cli": "claude", "model": "claude-haiku-4-5", "priority": 1, "enabled": true},
+                {"providerId": "smart-opus", "cli": "claude", "model": "claude-opus-4-6", "priority": 2, "enabled": true}
+            ]
+        });
+    });
+    fs::write(
+        gateway.state.join("providers.json"),
+        serde_json::json!([
+            {
+                "id": "aux-judge",
+                "name": "Aux Judge",
+                "appType": "claude",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": aux_origin,
+                        "ANTHROPIC_AUTH_TOKEN": "sk-aux-fixture",
+                        "ANTHROPIC_MODEL": "claude-haiku-aux-judge"
+                    }
+                }
+            },
+            {
+                "id": "smart-haiku",
+                "name": "Haiku Line",
+                "appType": "claude",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "http://127.0.0.1:1/haiku",
+                        "ANTHROPIC_AUTH_TOKEN": "sk-haiku",
+                        "ANTHROPIC_MODEL": "claude-haiku-4-5"
+                    }
+                }
+            },
+            {
+                "id": "smart-opus",
+                "name": "Opus Line",
+                "appType": "claude",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "http://127.0.0.1:1/opus",
+                        "ANTHROPIC_AUTH_TOKEN": "sk-opus",
+                        "ANTHROPIC_MODEL": "claude-opus-4-6"
+                    }
+                }
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        gateway.state.join("aux-config.json"),
+        serde_json::json!({
+            "protocol": "anthropic",
+            "providerId": "aux-judge",
+            "model": "claude-haiku-aux-judge"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    gateway.restart_native();
+
+    let mut socket = gateway.connect_with("/ws/chat?session=native", &[]).await;
+    until(&mut socket, "session_queue").await;
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","clientMsgId":"smart-u1","text":"请帮我重构整个并发路由状态机并分析全部边界条件"}"#,
+    )
+    .await;
+
+    let mut saw_waiting = false;
+    let mut auto_route_frame: Option<Value> = None;
+    let mut turn_id: Option<String> = None;
+    for _ in 0..40 {
+        let raw = match next_data(&mut socket).await {
+            Message::Text(text) => text,
+            _ => continue,
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "message_admission_progress"
+            && frame["stage"] == "auto_provider_routing"
+            && frame["state"] == "waiting"
+        {
+            saw_waiting = true;
+            if let Some(t) = frame["turnId"].as_str() {
+                turn_id = Some(t.to_owned());
+            }
+        }
+        if frame["type"] == "stream_start" {
+            if let Some(t) = frame["turnId"].as_str() {
+                turn_id = Some(t.to_owned());
+            }
+        }
+        if frame["type"] == "provider_auto_route" {
+            auto_route_frame = Some(frame);
+        } else if frame["type"] == "stream_end" {
+            break;
+        }
+    }
+    assert!(
+        saw_waiting,
+        "expected message_admission_progress(stage=auto_provider_routing, state=waiting)"
+    );
+    let turn_id = turn_id.expect("expected turnId from waiting/stream_start");
+    let expected_note_key = format!("auto-route-{turn_id}-1");
+    let live = auto_route_frame.expect("expected live provider_auto_route frame");
+    assert_eq!(live["version"], 1);
+    assert_eq!(live["mode"], "auto");
+    assert_eq!(live["routePhase"], "selected");
+    assert_eq!(live["protocol"], "anthropic");
+    assert_eq!(live["noteClientMsgId"], expected_note_key);
+    assert_eq!(live["model"], "claude-opus-4-6");
+    assert_eq!(live["providerId"], "smart-opus");
+    assert_eq!(live["tier"], "complex");
+    assert_eq!(live["routing"]["source"], "smart");
+    assert_eq!(live["routing"]["evaluatorSource"], "aux");
+    assert_eq!(live["routing"]["evaluatorModel"], "claude-haiku-aux-judge");
+    assert_eq!(live["routing"]["tier"], "complex");
+    assert_eq!(live["routing"]["tierLabel"], "复杂");
+    assert_eq!(live["routing"]["evalReason"], "涉及并发状态机重构");
+    assert_eq!(live["routing"]["cacheLocked"], false);
+    drop(socket);
+
+    // Reconnect and verify chat_history persists the auto_route system note between user & assistant.
+    let mut socket2 = gateway.connect_with("/ws/chat?session=native", &[]).await;
+    let history = until(&mut socket2, "chat_history").await;
+    let messages = history["messages"].as_array().expect("history messages");
+    let user_idx = messages
+        .iter()
+        .position(|m| m["role"] == "user" && m["clientMsgId"] == "smart-u1")
+        .expect("persisted user row");
+    let note_idx = messages
+        .iter()
+        .position(|m| {
+            m["role"] == "system"
+                && m["kind"] == "auto_route"
+                && m["clientMsgId"] == expected_note_key
+        })
+        .expect("persisted auto_route system row");
+    let assistant_idx = messages
+        .iter()
+        .position(|m| m["role"] == "assistant")
+        .expect("persisted assistant row");
+    assert!(
+        user_idx < note_idx && note_idx < assistant_idx,
+        "expected user < auto_route < assistant, got indices ({user_idx}, {note_idx}, {assistant_idx}): {messages:#?}"
+    );
+    let note = &messages[note_idx];
+    assert_eq!(note["turnId"], turn_id);
+    assert!(!note["content"].as_str().unwrap_or("").is_empty());
+    assert_eq!(note["autoRoute"]["routePhase"], "selected");
+    assert_eq!(note["autoRoute"]["providerId"], "smart-opus");
+    assert_eq!(note["autoRoute"]["model"], "claude-opus-4-6");
+    assert_eq!(note["autoRoute"]["routing"]["source"], "smart");
+    assert_eq!(note["autoRoute"]["routing"]["evaluatorSource"], "aux");
+    assert_eq!(
+        note["autoRoute"]["routing"]["evaluatorModel"],
+        "claude-haiku-aux-judge"
+    );
+    assert_eq!(
+        note["autoRoute"]["routing"]["evalReason"],
+        "涉及并发状态机重构"
+    );
+    assert!(note["autoRoute"].get("type").is_none());
+    assert!(note["autoRoute"].get("noteClientMsgId").is_none());
+
+    aux_server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_routing_failover_emits_and_persists_switched_auto_route() {
+    let mut gateway = Gateway::start_native();
+    mutate_native_records(&gateway, |sessions| {
+        let bound = sessions
+            .iter_mut()
+            .find(|row| row["id"] == "bound")
+            .unwrap();
+        bound["providerSelection"] = serde_json::json!({
+            "version": 1,
+            "mode": "auto",
+            "protocol": "anthropic",
+            "sticky": true,
+            "maxAttempts": 2,
+            "routing": {
+                "provider": "smart",
+                "tiering": "intelligence",
+                "evaluator": "local",
+                "preference": "balanced"
+            },
+            "candidates": [
+                {"providerId": "bad-prov", "cli": "claude", "priority": 1, "enabled": true},
+                {"providerId": "good-prov", "cli": "claude", "priority": 2, "enabled": true}
+            ]
+        });
+    });
+    fs::write(
+        gateway.state.join("providers.json"),
+        serde_json::json!([
+            {
+                "id": "bad-prov",
+                "name": "Bad Provider",
+                "appType": "claude",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "http://127.0.0.1:1/bad",
+                        "ANTHROPIC_AUTH_TOKEN": "sk-bad",
+                        "ANTHROPIC_MODEL": "bad-model"
+                    }
+                }
+            },
+            {
+                "id": "good-prov",
+                "name": "Good Provider",
+                "appType": "claude",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "http://127.0.0.1:1/good",
+                        "ANTHROPIC_AUTH_TOKEN": "sk-good",
+                        "ANTHROPIC_MODEL": "good-model"
+                    }
+                }
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    gateway.restart_native();
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"smart-failover-1","text":"failover-400-test"}"#,
+    )
+    .await;
+
+    let mut saw_waiting = false;
+    let mut selected_auto: Option<Value> = None;
+    let mut switched_auto: Option<Value> = None;
+    let mut turn_id: Option<String> = None;
+    for _ in 0..50 {
+        let raw = match next_data(&mut socket).await {
+            Message::Text(text) => text,
+            _ => continue,
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "message_admission_progress"
+            && frame["stage"] == "auto_provider_routing"
+            && frame["state"] == "waiting"
+        {
+            saw_waiting = true;
+            if let Some(t) = frame["turnId"].as_str() {
+                turn_id = Some(t.to_owned());
+            }
+        }
+        if frame["type"] == "stream_start" {
+            if let Some(t) = frame["turnId"].as_str() {
+                turn_id = Some(t.to_owned());
+            }
+        }
+        if frame["type"] == "provider_auto_route" {
+            if frame["routePhase"] == "selected" {
+                selected_auto = Some(frame);
+            } else if frame["routePhase"] == "switched" {
+                switched_auto = Some(frame);
+            }
+        } else if frame["type"] == "stream_end" {
+            break;
+        }
+    }
+    assert!(saw_waiting, "expected admission progress waiting frame");
+    let turn_id = turn_id.expect("expected turnId");
+    let selected = selected_auto.expect("expected selected provider_auto_route frame");
+    assert_eq!(selected["providerId"], "bad-prov");
+    assert_eq!(selected["noteClientMsgId"], format!("auto-route-{turn_id}-1"));
+    assert_eq!(selected["routing"]["source"], "smart");
+    assert_eq!(selected["routing"]["evaluatorSource"], "local");
+    assert!(selected["routing"]["evaluatorModel"].is_null());
+
+    let switched = switched_auto.expect("expected switched provider_auto_route frame");
+    let expected_switch_key = format!("auto-route-{turn_id}-2");
+    assert_eq!(switched["version"], 1);
+    assert_eq!(switched["mode"], "auto");
+    assert_eq!(switched["routePhase"], "switched");
+    assert_eq!(switched["providerId"], "good-prov");
+    assert_eq!(switched["model"], "good-model");
+    assert_eq!(switched["noteClientMsgId"], expected_switch_key);
+    assert_eq!(switched["routing"]["source"], "smart_switch");
+    assert_eq!(switched["routing"]["evaluatorSource"], "failover");
+    assert_eq!(switched["routing"]["prevProviderName"], "Bad Provider");
+    assert!(!switched["routing"]["reasonCode"].as_str().unwrap_or("").is_empty());
+    until(&mut socket, "session_queue").await;
+    drop(socket);
+
+    // Reconnect and verify both selected and switched auto_route rows are persisted before assistant.
+    let mut socket2 = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    let history = until(&mut socket2, "chat_history").await;
+    let messages = history["messages"].as_array().expect("history messages");
+    let user_idx = messages
+        .iter()
+        .position(|m| m["role"] == "user" && m["content"] == "failover-400-test")
+        .expect("persisted user row");
+    let selected_idx = messages
+        .iter()
+        .position(|m| {
+            m["role"] == "system"
+                && m["kind"] == "auto_route"
+                && m["clientMsgId"] == format!("auto-route-{turn_id}-1")
+        })
+        .expect("persisted selected auto_route row");
+    let switched_idx = messages
+        .iter()
+        .position(|m| {
+            m["role"] == "system"
+                && m["kind"] == "auto_route"
+                && m["clientMsgId"] == expected_switch_key
+        })
+        .expect("persisted switched auto_route row");
+    let assistant_idx = messages
+        .iter()
+        .position(|m| m["role"] == "assistant")
+        .expect("persisted assistant row");
+    assert!(
+        user_idx < selected_idx && selected_idx < switched_idx && switched_idx < assistant_idx,
+        "expected user < selected < switched < assistant, got ({user_idx}, {selected_idx}, {switched_idx}, {assistant_idx}): {messages:#?}"
+    );
+    let sw_row = &messages[switched_idx];
+    assert_eq!(sw_row["autoRoute"]["routePhase"], "switched");
+    assert_eq!(sw_row["autoRoute"]["providerId"], "good-prov");
+    assert_eq!(sw_row["autoRoute"]["routing"]["source"], "smart_switch");
+    assert_eq!(sw_row["autoRoute"]["routing"]["evaluatorSource"], "failover");
+    assert_eq!(sw_row["autoRoute"]["routing"]["prevProviderName"], "Bad Provider");
 }

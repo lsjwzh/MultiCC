@@ -93,6 +93,55 @@ pub(super) async fn local_start(
     .await
 }
 
+pub(super) async fn local_restart(
+    app: &App,
+    id: &str,
+    record: &V,
+    turn: &str,
+    attempt: &str,
+    pid: i32,
+) -> Result<(), String> {
+    let group = u32::try_from(pid).map_err(|_| "invalid native writer pid")?;
+    let birth = shell::blocking(move || Ok(writer_group::birth(group))).await?;
+    transition(
+        app,
+        id,
+        record,
+        json!({
+            "action": "startNativeWriter",
+            "turnId": turn,
+            "attemptId": attempt,
+            "transport": "local",
+            "pid": pid,
+            "birth": birth,
+            "retry": true,
+        }),
+    )
+    .await
+}
+
+pub(super) async fn remote_restart(
+    app: &App,
+    id: &str,
+    record: &V,
+    turn: &str,
+    attempt: &str,
+) -> Result<(), String> {
+    transition(
+        app,
+        id,
+        record,
+        json!({
+            "action": "startNativeWriter",
+            "turnId": turn,
+            "attemptId": attempt,
+            "transport": "remote",
+            "retry": true,
+        }),
+    )
+    .await
+}
+
 pub(super) async fn stop_proof(
     app: &App,
     id: &str,

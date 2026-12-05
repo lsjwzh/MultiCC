@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 const {
   createHistoryView, parseSystemInject, parseUnattendedMarker, isUnattendedTrace,
 } = require('../public/chat-history-view');
@@ -1172,6 +1173,77 @@ test('a persisted Auto route note renders through the live formatter and adopts 
   });
   assert.equal(messagesEl.querySelectorAll('.msg.system-msg').length, 1);
   assert.equal(view.findById('n1').textContent, note.textContent);
+});
+
+test('a persisted smart autoRoute note renders via formatAutoRouteNote and adopts the live line by clientMsgId', () => {
+  const ctx = { window: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'public/i18n-catalog.js'), 'utf8'), ctx, {
+    filename: 'public/i18n-catalog.js',
+  });
+  const zh = ctx.window.MULTICC_I18N_CATALOG.zh;
+  const translate = (key, params) => String(zh[key] ?? key)
+    .replace(/\{(\w+)\}/g, (_, name) => (params && name in params ? String(params[name]) : `{${name}}`));
+  const { document, messagesEl, view } = fixture({ translate });
+
+  const smartAutoRoute = {
+    routePhase: 'selected',
+    providerId: 'zhipu',
+    providerName: 'Zhipu GLM',
+    model: 'glm-5.4',
+    tier: 'complex',
+    preferredTier: 'complex',
+    routing: {
+      source: 'smart',
+      evaluatorSource: 'aux',
+      evaluatorModel: 'glm-5.3-flash',
+      tier: 'complex',
+      tierLabel: '复杂任务',
+      evalReason: '排查多文件状态并修改 Rust',
+      latencyMs: 320,
+      cacheLocked: false,
+    },
+  };
+  const expectedText = '🧭 智能判定：复杂任务（排查多文件状态并修改 Rust）· 判定模型 glm-5.3-flash → Zhipu GLM（glm-5.4）';
+
+  const rendered = view.renderMessage({
+    id: 'n-smart-1',
+    role: 'system',
+    kind: 'auto_route',
+    content: 'Auto → Zhipu GLM · glm-5.4',
+    clientMsgId: 'auto-route-smart-1',
+    autoRoute: smartAutoRoute,
+  });
+  assert.equal(rendered.textContent, expectedText);
+  assert.equal(rendered.dataset.clientMsgId, 'auto-route-smart-1');
+  assert.equal(rendered.hidden, undefined);
+
+  // 实时行（只有 clientMsgId，无 persisted msgId）被历史回放认领去重，不重复渲染
+  const live = document.createElement('div');
+  live.className = 'msg system-msg';
+  live.textContent = expectedText;
+  live.dataset.clientMsgId = 'auto-route-smart-1';
+  messagesEl.appendChild(live);
+
+  view.applyPlan({
+    operations: [{
+      kind: 'append',
+      id: 'n-smart-1',
+      message: {
+        id: 'n-smart-1',
+        role: 'system',
+        kind: 'auto_route',
+        clientMsgId: 'auto-route-smart-1',
+        autoRoute: smartAutoRoute,
+      },
+    }],
+    messages: [],
+    hasMore: false,
+    streamingTail: null,
+  });
+
+  assert.equal(messagesEl.querySelectorAll('.msg.system-msg').length, 1);
+  assert.equal(view.findById('n-smart-1').textContent, expectedText);
+  assert.equal(view.findById('n-smart-1').dataset.clientMsgId, 'auto-route-smart-1');
 });
 
 // ── 🔇 system-injected messages (src/session/delivery.js SYSTEM_PREFIX) ──

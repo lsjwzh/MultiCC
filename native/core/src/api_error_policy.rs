@@ -425,6 +425,17 @@ pub fn no_session_regex() -> &'static Regex {
     NO_SESSION_SHARED.get_or_init(|| compile(TEXT_FALLBACK_NO_SESSION_SOURCE, false))
 }
 
+/// Detect CLI output reporting that a session UUID is already locked/in use
+/// (e.g. `Error: Session ID <uuid> is already in use.`). Reuses
+/// [`TEXT_FALLBACK_SESSION_BUSY_SOURCE`] compiled once with JS-compatible
+/// case-insensitive ASCII matching.
+pub fn is_session_id_in_use(text: &str) -> bool {
+    static SESSION_BUSY_SHARED: OnceLock<Regex> = OnceLock::new();
+    let regex =
+        SESSION_BUSY_SHARED.get_or_init(|| compile(TEXT_FALLBACK_SESSION_BUSY_SOURCE, true));
+    regex.is_match(text)
+}
+
 fn compiled(cell: &'static OnceLock<Vec<Regex>>, sources: &[&str], ci: bool) -> &'static [Regex] {
     cell.get_or_init(|| sources.iter().map(|source| compile(source, ci)).collect())
 }
@@ -2808,5 +2819,23 @@ mod tests {
         deps.source = "codex_event".into();
         let error = normalize(&raw, &context, &deps, &no_date);
         assert_eq!(get(&error, "category"), Some(js("invalid_request_model")));
+    }
+
+    #[test]
+    fn is_session_id_in_use_matches_case_insensitively() {
+        assert!(is_session_id_in_use(
+            "Claude Code process exited\nError: Session ID 14416f6b-517b-462a-9014-de7a117be276 is already in use."
+        ));
+        assert!(is_session_id_in_use(
+            "session id abc-123 is already in use"
+        ));
+        assert!(is_session_id_in_use(
+            "SESSION ID 14416F6B-517B-462A-9014-DE7A117BE276 IS ALREADY IN USE"
+        ));
+        assert!(!is_session_id_in_use(""));
+        assert!(!is_session_id_in_use(
+            "No conversation found with session ID 14416f6b-517b-462a-9014-de7a117be276"
+        ));
+        assert!(!is_session_id_in_use("mysession id abc is already in use"));
     }
 }

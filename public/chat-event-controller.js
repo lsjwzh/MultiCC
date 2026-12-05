@@ -114,11 +114,39 @@
   const AUTO_ROUTE_ACTION = Object.freeze({
     strong: 'autoRouteUseStrong', weak: 'autoRouteUseWeak', priority: 'autoRouteUsePriority',
   });
+  const AUTO_ROUTE_SMART_TIER = Object.freeze({
+    simple: 'autoRouteTierSimple',
+    standard: 'autoRouteTierStandard',
+    complex: 'autoRouteTierComplex',
+    frontier: 'autoRouteTierFrontier',
+  });
+  const AUTO_ROUTE_SMART_FALLBACK = Object.freeze({
+    aux_timeout: 'autoRouteFallbackTimeout',
+    aux_unconfigured: 'autoRouteFallbackUnconfigured',
+  });
+
+  function sanitizeAutoRouteText(value, maxLen) {
+    if (typeof value !== 'string') return '';
+    const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!cleaned) return '';
+    const chars = Array.from(cleaned);
+    return chars.length > maxLen ? chars.slice(0, maxLen).join('') : cleaned;
+  }
+
+  function visibleEvaluatorModel(value) {
+    if (typeof value !== 'string') return '';
+    const model = value.trim();
+    if (!model || model === '_default_' || model.length > 128
+        || /[\u0000-\u001f\u007f]/.test(model)) return '';
+    return model;
+  }
 
   function formatAutoRouteNote(event, translate) {
     const tr = typeof translate === 'function' ? translate : (key => key);
     const routing = event && event.routing;
-    if (!routing || event.routePhase !== 'selected' || !event.providerName) return '';
+    const isSelected = event && event.routePhase === 'selected';
+    const isSwitched = event && event.routePhase === 'switched';
+    if (!routing || typeof routing !== 'object' || (!isSelected && !isSwitched) || !event.providerName) return '';
     const tierName = (index, count) => {
       if (!Number.isInteger(index) || !Number.isInteger(count) || count < 2) return '';
       if (count > 3) return tr('autoRouteTierNth', { n: index + 1, count });
@@ -134,18 +162,58 @@
       target += tr('autoRouteTierBusy', { tier: preferred });
     }
     if (routing.source === 'jev') {
+      if (!isSelected) return '';
       if (!preferred) return '';
       const raised = routing.code && routing.code !== 'jev_choice' ? tr('autoRouteRaised') : '';
       const seconds = Number(routing.latencyMs) > 0
         ? tr('autoRouteLatency', { sec: (Number(routing.latencyMs) / 1000).toFixed(1) }) : '';
       return tr('autoRouteDecided', { tier: preferred + raised, target }) + seconds;
     }
-    if (routing.source !== 'fallback') return '';
-    const code = String(routing.code || '');
-    const whyKey = AUTO_ROUTE_WHY[code] || (/^jev_http_\d+$/.test(code) ? 'autoRouteWhyHttp' : 'autoRouteWhyOther');
-    const reason = tr(whyKey, { status: code.slice('jev_http_'.length) });
-    const action = tr(AUTO_ROUTE_ACTION[routing.onUnknown] || AUTO_ROUTE_ACTION.strong);
-    return tr('autoRouteFallback', { reason, action, target });
+    if (routing.source === 'fallback') {
+      if (!isSelected) return '';
+      const code = String(routing.code || '');
+      const whyKey = AUTO_ROUTE_WHY[code] || (/^jev_http_\d+$/.test(code) ? 'autoRouteWhyHttp' : 'autoRouteWhyOther');
+      const reason = tr(whyKey, { status: code.slice('jev_http_'.length) });
+      const action = tr(AUTO_ROUTE_ACTION[routing.onUnknown] || AUTO_ROUTE_ACTION.strong);
+      return tr('autoRouteFallback', { reason, action, target });
+    }
+    if (routing.source === 'smart_switch' || isSwitched) {
+      const evalReason = sanitizeAutoRouteText(routing.evalReason, 60);
+      let reason = evalReason;
+      if (!reason) {
+        const prev = sanitizeAutoRouteText(displayProviderName(routing.prevProviderName), 60);
+        reason = prev ? tr('autoRouteReasonFailoverFrom', { prev }) : tr('autoRouteReasonFailover');
+      }
+      return tr('autoRouteSmartSwitch', { reason, target });
+    }
+    if (routing.source === 'smart_cached') {
+      return tr('autoRouteSmartCached', { target });
+    }
+    if (routing.source === 'smart') {
+      const rawTier = typeof routing.tier === 'string' && routing.tier.trim()
+        ? routing.tier.trim().toLowerCase()
+        : (typeof event.tier === 'string' ? event.tier.trim().toLowerCase() : '');
+      const tierKey = AUTO_ROUTE_SMART_TIER[rawTier];
+      const tier = tierKey
+        ? tr(tierKey)
+        : (sanitizeAutoRouteText(routing.tierLabel, 60) || tr('autoRouteTierStandard'));
+      let reason = sanitizeAutoRouteText(routing.evalReason, 60);
+      if (!reason) {
+        const fallbackCode = typeof routing.fallbackReason === 'string' ? routing.fallbackReason.trim() : '';
+        if (routing.evaluatorSource === 'local_fallback' && fallbackCode) {
+          const detail = tr(AUTO_ROUTE_SMART_FALLBACK[fallbackCode] || 'autoRouteFallbackError');
+          reason = tr('autoRouteReasonLocalFallback', { detail });
+        } else {
+          reason = tr('autoRouteReasonLocal');
+        }
+      }
+      const judge = visibleEvaluatorModel(routing.evaluatorModel);
+      if (judge) {
+        return tr('autoRouteSmartDecidedWithJudge', { tier, reason, judge, target });
+      }
+      return tr('autoRouteSmartDecided', { tier, reason, target });
+    }
+    return '';
   }
 
   function taskAwareCompletionVoice(message, fallback) {
@@ -492,6 +560,10 @@
         state.sessionTokens.input += message.usage.input_tokens || 0;
         state.sessionTokens.output += message.usage.output_tokens || 0;
       }
+      const isFailedResult = message.is_error === true
+        || (Array.isArray(message.errors) ? message.errors.length > 0 : Boolean(message.errors))
+        || (typeof message.subtype === 'string' && message.subtype.startsWith('error'));
+      if (!isFailedResult) liveUi.clearApiError?.();
       host.updateContextBar?.(message.usage, message.modelUsage);
       host.updateUI?.();
       finishTurnProgress('done', 'turnProgressCompleted');
@@ -604,7 +676,8 @@
           // Policy selection is only a reservation. The attempt-owned route
           // event above is the authority that a physical provider actually began;
           // this only narrates the difficulty verdict behind the reservation.
-          if (message.routePhase !== 'selected' || !message.routing) break;
+          if ((message.routePhase !== 'selected' && message.routePhase !== 'switched')
+              || !message.routing || typeof message.routing !== 'object') break;
           const pendingNote = autoRouteNoteEl && autoRouteNoteEl.isConnected ? autoRouteNoteEl : null;
           autoRouteNoteEl = null;
           // Turns nobody asked Jev about (continuations, nudges) stay silent.
@@ -786,10 +859,10 @@
           // reopened page can re-render the bar. A user-stopped turn
           // (cancelledAt) is not an upstream failure — the badge says 已取消
           // and the bar stays hidden.
-          if (Object.prototype.hasOwnProperty.call(message, 'apiError') && liveUi.renderApiError) {
+          if (Object.prototype.hasOwnProperty.call(message, 'apiError')) {
             const apiError = message.apiError;
             if (apiError && !message.cancelledAt) {
-              liveUi.renderApiError(apiError);
+              liveUi.renderApiError?.(apiError);
               // offer() is idempotent (chat-doctor.js), so every broadcast may
               // re-ask; only terminal failures get the doctor, as on the live
               // api_error_policy path below.

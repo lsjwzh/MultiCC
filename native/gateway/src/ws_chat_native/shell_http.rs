@@ -386,6 +386,7 @@ async fn deliver_reserved(
     if receipt["payload"]["intent"] != "cancel" {
         Provider::load(app, &current.stored.record, None).await?;
     }
+    let mut queue_frame = None;
     if receipt["payload"]["intent"] == "cancel" {
         if current.active.as_ref().map(|turn| turn.id.as_str())
             != receipt["payload"]["turnId"].as_str()
@@ -403,14 +404,15 @@ async fn deliver_reserved(
         let execution = id.clone();
         let reserved_receipt = receipt.clone();
         let scheduler = app.orchestration.clone();
-        let notification = shell::blocking(move || {
+        let admitted = shell::blocking(move || {
             shell::admit_receipt(&scheduler, &root, &execution, &record, &reserved_receipt)
         })
         .await?;
-        if !notification.is_null() {
+        if !admitted.notification.is_null() {
             app.native_chat
-                .publish(&id, js::from_serde(&notification), false);
+                .publish(&id, js::from_serde(&admitted.notification), false);
         }
+        queue_frame = admitted.queue_frame;
     }
     // An admitted scheduler entry or delivered cancellation is already
     // visible. A failed receipt write must leave it retryable by receipt id.
@@ -424,6 +426,9 @@ async fn deliver_reserved(
     .await?;
     drop(current);
     drop(lifecycle);
+    if let Some(frame) = queue_frame {
+        app.native_chat.publish(&id, frame, false);
+    }
     shell::wake(app, &id, &session, task_id).await;
     Ok(result["result"].clone())
 }

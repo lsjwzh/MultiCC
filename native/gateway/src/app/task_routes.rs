@@ -36,7 +36,7 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::host_port;
 
-pub(super) mod native;
+pub(crate) mod native;
 
 /// The orphan scanner supplies the repository guard and adds session claims.
 pub(crate) fn task_worktree_paths(

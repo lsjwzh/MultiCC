@@ -28,11 +28,12 @@ impl Route {
         ])
     }
 
-    pub fn new(
+    pub fn new_attempt(
         epoch: &str,
         turn: &str,
         attempt: &str,
         generation: u64,
+        attempt_no: u32,
         record: &V,
         provider: Option<&Provider>,
     ) -> Self {
@@ -83,7 +84,7 @@ impl Route {
             ("decisionId", V::from(turn)),
             ("routeAttemptId", V::from(attempt)),
             ("routeGeneration", V::Number(generation as f64)),
-            ("attemptNo", V::Number(1.0)),
+            ("attemptNo", V::Number(attempt_no.max(1) as f64)),
             ("providerId", V::from(provider_id)),
             ("providerRevision", V::from(revision)),
         ]);

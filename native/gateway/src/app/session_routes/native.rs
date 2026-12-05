@@ -394,7 +394,9 @@ async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<
         if require_idle && (busy || !record["pendingConfiguration"].is_null()) {
             return Err(fail(409, "session configuration is active or pending"));
         }
+        let prev_cli_accounts = record["cliAccounts"].clone();
         apply_preferences(&home, record, &request)?;
+        let cli_accounts_changed = record["cliAccounts"] != prev_cli_accounts;
         if route_mutation {
             let mut draft = record.clone();
             let pending = &record["pendingConfiguration"];
@@ -420,7 +422,16 @@ async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<
                 }
                 record["pendingConfiguration"] = next_pending;
             } else {
+                let config_changed = draft != *record;
                 *record = draft;
+                if config_changed {
+                    if let Some(ts) = record["taskState"].as_object_mut() {
+                        ts.insert("apiError".into(), Value::Null);
+                        if ts.get("runState").and_then(Value::as_str) == Some("error") {
+                            ts.insert("runState".into(), json!("idle"));
+                        }
+                    }
+                }
                 if record["kind"] == "chat" {
                     let cli = text(&record["cli"]).to_owned();
                     if !cli.is_empty() {
@@ -433,6 +444,13 @@ async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<
                             record["cliStates"][&cli] = active;
                         }
                     }
+                }
+            }
+        } else if cli_accounts_changed && !busy {
+            if let Some(ts) = record["taskState"].as_object_mut() {
+                ts.insert("apiError".into(), Value::Null);
+                if ts.get("runState").and_then(Value::as_str) == Some("error") {
+                    ts.insert("runState".into(), json!("idle"));
                 }
             }
         }

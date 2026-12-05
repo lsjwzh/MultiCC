@@ -144,6 +144,13 @@ pub(crate) async fn wake_session(app: &Arc<App>, id: &str) -> Result<(), String>
     if let Some(task) = task {
         super::air_workspace::restore(app, id).await?;
         let session = app.native_chat.session(app, id).await?;
+        let busy = {
+            let state = session.lock().await;
+            state.active.is_some() || state.shell_worker
+        };
+        if busy {
+            super::question_delivery::queue_changed(app, id).await;
+        }
         shell::wake(app, id, &session, task).await;
     }
     Ok(())

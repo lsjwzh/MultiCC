@@ -179,6 +179,8 @@ pub fn analyze_fault(report: &FaultReport) -> FaultAnalysis {
         || code.contains("abort")
         || msg.contains("context length exceeded")
         || msg.contains("maximum context length")
+        || msg.contains("prompt is too long")
+        || msg.contains("context window")
     {
         return FaultAnalysis {
             kind: FaultKind::RequestSide,
@@ -283,8 +285,12 @@ pub fn analyze_fault(report: &FaultReport) -> FaultAnalysis {
     // 6. 模型不支持（404 / unsupported model / model not found）→ 仅隔离该模型
     let model_hint = status == Some(404)
         || (cat == "invalid_request_model" && status != Some(409))
+        || code == "1211"
+        || msg.contains("[1211]")
         || msg.contains("model not found")
         || msg.contains("unsupported model")
+        || msg.contains("unknown model")
+        || msg.contains("invalid model")
         || msg.contains("does not exist")
         || msg.contains("模型不存在");
     if model_hint
@@ -1196,5 +1202,66 @@ mod tests {
                 .state,
             "healthy"
         );
+    }
+
+    #[test]
+    fn http_400_model_unsupported_1211_and_prompt_too_long_are_classified_accurately() {
+        let by_code = analyze_fault(&FaultReport {
+            cli: "claude".to_string(),
+            provider_id: "zhipu".to_string(),
+            model: Some("glm-missing".to_string()),
+            http_status: Some(400),
+            code: Some("1211".to_string()),
+            message: Some("HTTP 400: bad request".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(by_code.kind, FaultKind::ModelUnsupported);
+        assert_eq!(by_code.scope, "model");
+        assert!(by_code.penalize);
+
+        let by_msg = analyze_fault(&FaultReport {
+            cli: "claude".to_string(),
+            provider_id: "zhipu".to_string(),
+            model: Some("glm-missing".to_string()),
+            http_status: Some(400),
+            message: Some("HTTP 400: [1211][模型不存在]".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(by_msg.kind, FaultKind::ModelUnsupported);
+        assert_eq!(by_msg.scope, "model");
+        assert!(by_msg.penalize);
+
+        let unknown_model = analyze_fault(&FaultReport {
+            cli: "claude".to_string(),
+            provider_id: "relay".to_string(),
+            model: Some("claude-unknown".to_string()),
+            http_status: Some(400),
+            message: Some("HTTP 400: Unknown model claude-unknown".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(unknown_model.kind, FaultKind::ModelUnsupported);
+        assert_eq!(unknown_model.scope, "model");
+
+        let prompt_too_long = analyze_fault(&FaultReport {
+            cli: "claude".to_string(),
+            provider_id: "p1".to_string(),
+            model: Some("claude-sonnet-4".to_string()),
+            http_status: Some(400),
+            message: Some("HTTP 400: prompt is too long: 210000 tokens > 200000 maximum".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(prompt_too_long.kind, FaultKind::RequestSide);
+        assert_eq!(prompt_too_long.scope, "none");
+        assert!(!prompt_too_long.penalize);
+
+        let context_window = analyze_fault(&FaultReport {
+            cli: "claude".to_string(),
+            provider_id: "p1".to_string(),
+            http_status: Some(400),
+            message: Some("HTTP 400: exceeds context window".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(context_window.kind, FaultKind::RequestSide);
+        assert!(!context_window.penalize);
     }
 }
