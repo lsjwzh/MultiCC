@@ -490,14 +490,24 @@ impl Host {
         record: &V,
         provider: Option<&provider::Provider>,
     ) -> Result<route::Route, (&'static str, String)> {
+        self.route_attempt(turn, 1, record, provider)
+    }
+
+    fn route_attempt(
+        &self,
+        turn: &str,
+        attempt_no: u32,
+        record: &V,
+        provider: Option<&provider::Provider>,
+    ) -> Result<route::Route, (&'static str, String)> {
         if self.epoch.get().is_none() {
             let _ = self.epoch.set(new_id("rt")?);
         }
         let epoch = self.epoch.get().expect("route epoch installed");
         let generation = self.route_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let attempt = new_id("attempt")?;
-        Ok(route::Route::new(
-            epoch, turn, &attempt, generation, record, provider,
+        Ok(route::Route::new_attempt(
+            epoch, turn, &attempt, generation, attempt_no, record, provider,
         ))
     }
 }
@@ -726,14 +736,21 @@ where
         let record = state.stored.record.clone();
         let captured = shell::blocking(move || {
             let question = question::read(&root, &session_id, &record)?;
+            let orchestration_file = root.join("orchestration.sqlite");
             let queue = multicc_core::orchestration_store::chat_queue_snapshot(
-                &root.join("orchestration.sqlite"),
+                &orchestration_file,
                 &session_id,
             );
-            Ok((question, queue))
+            let schedule_truth = multicc_core::orchestration_store::session_schedule_truth(
+                &orchestration_file,
+                &session_id,
+            )
+            .ok()
+            .flatten();
+            Ok((question, queue, schedule_truth))
         })
         .await;
-        let (question, queue) = match captured {
+        let (question, queue, schedule_truth) = match captured {
             Ok(captured) => captured,
             Err(error) => {
                 drop(state);
@@ -761,6 +778,8 @@ where
             request.archive,
             shell_history,
             shell_route.required,
+            schedule_truth.as_ref(),
+            Some(&question.category),
         )
         .await;
         let mut frames = frames;
@@ -975,12 +994,13 @@ async fn input(
                 }
                 Err(error) => Ok(Err(Rejection::state("task_shell_failed", error))),
             };
-            let frame = match replay {
-                Ok(Ok(Some(frame))) => frame,
-                Ok(Err(error)) => error.frame(client_id),
-                Err(error) => {
-                    Rejection::state("task_shell_failed", error.to_string()).frame(client_id)
-                }
+            let (frame, queue_frame) = match replay {
+                Ok(Ok(Some(frame))) => (frame, None),
+                Ok(Err(error)) => (error.frame(client_id), None),
+                Err(error) => (
+                    Rejection::state("task_shell_failed", error.to_string()).frame(client_id),
+                    None,
+                ),
                 Ok(Ok(None)) => {
                     submit_from_shell(app, id, session, shell_route, &input_message, shared).await
                 }
@@ -993,6 +1013,9 @@ async fn input(
                 };
             host.send(connection, frame);
             if let Some((execution, task)) = queued {
+                if let Some(queue_frame) = queue_frame {
+                    host.publish(&execution, queue_frame, false);
+                }
                 if execution == id {
                     shell::wake(app, id, session, task).await;
                 } else {
@@ -1033,14 +1056,14 @@ async fn submit_from_shell(
     route: ShellRoute<'_>,
     message: &V,
     shared: bool,
-) -> V {
+) -> (V, Option<V>) {
     let Some(shell_id) = route.id.filter(|_| !shared) else {
         return shell::submit(app, addressed, session, route, message, None).await;
     };
     let intent = multicc_core::task_shell::chat::intent(message);
     let (task, target) = match shell::linked_target(app, shell_id, addressed, intent).await {
         Ok(found) => found,
-        Err(error) => return shell::delivery_error(&error),
+        Err(error) => return (shell::delivery_error(&error), None),
     };
     let target_session = if target == addressed {
         Arc::clone(session)
@@ -1048,7 +1071,7 @@ async fn submit_from_shell(
         let _lifecycle = app.native_chat.lock_lifecycle(&target).await;
         match app.native_chat.session(app, &target).await {
             Ok(session) => session,
-            Err(error) => return shell::delivery_error(&error),
+            Err(error) => return (shell::delivery_error(&error), None),
         }
     };
     shell::submit(app, &target, &target_session, route, message, Some(&task)).await
@@ -1426,12 +1449,14 @@ struct RunningTurn {
     attempt_id: String,
     prompt_uuid: String,
     cancelled: oneshot::Receiver<()>,
+    provider: Option<provider::Provider>,
     provider_proxy: Option<provider::Proxy>,
     router_turn: crate::router_tools::Turn,
     relay: Option<provider::CliRelay>,
     record: V,
     cwd: PathBuf,
     claude_contract: Option<String>,
+    role_prompt: Option<String>,
 }
 
 enum TurnRunner {
@@ -1676,7 +1701,21 @@ async fn prepare_turn(
             reference_seed.insert_str(0, &checkpoint.as_str_lossy());
         }
     }
-    let provider = match runner {
+    let smart_waiting = matches!(runner, TurnRunner::Claude(_))
+        && provider::Provider::uses_smart_routing(&app.data_root, &state.stored.record);
+    if smart_waiting {
+        app.native_chat.publish(
+            id,
+            value(json!({
+                "type": "message_admission_progress",
+                "stage": "auto_provider_routing",
+                "state": "waiting",
+                "turnId": turn_id,
+            })),
+            false,
+        );
+    }
+    let provider_res = match runner {
         TurnRunner::Claude(_) => {
             provider::Provider::load(app, &state.stored.record, Some(prompt)).await
         }
@@ -1688,8 +1727,27 @@ async fn prepare_turn(
             provider::Provider::load_vendor(&app.data_root, &app.home_dir, &state.stored.record)
                 .await
         }
-    }
-    .map_err(|error| ("chat_provider_unavailable", error))?;
+    };
+    let provider = match provider_res {
+        Ok(provider) => provider,
+        Err(error) => {
+            if smart_waiting {
+                app.native_chat.publish(
+                    id,
+                    value(json!({
+                        "type": "message_admission_progress",
+                        "stage": "auto_provider_routing",
+                        "state": "failed",
+                        "turnId": turn_id,
+                        "code": "chat_provider_unavailable",
+                        "rootCause": error,
+                    })),
+                    false,
+                );
+            }
+            return Err(("chat_provider_unavailable", error));
+        }
+    };
     let claude_contract = match &runner {
         TurnRunner::Claude(options) => Some(launch::resident_contract(options, provider.as_ref())),
         _ => None,
@@ -1708,6 +1766,7 @@ async fn prepare_turn(
             ));
         }
     }
+    let initial_provider = provider.clone();
     let provider_proxy = match (provider, &mut runner) {
         (Some(provider), TurnRunner::Claude(options)) if relay.is_some() => {
             provider.apply_claude_model(&mut options.launch);
@@ -1723,6 +1782,17 @@ async fn prepare_turn(
                 .await
                 .map_err(|error| ("chat_provider_unavailable", error.to_string()))?,
         ),
+        (None, TurnRunner::Claude(options)) => {
+            let explicit_official =
+                optional_text(&state.stored.record, "provider").as_deref() == Some("claude-official");
+            launch::apply_claude_settings_override(
+                &app.data_root,
+                id,
+                &mut options.launch,
+                explicit_official,
+            );
+            None
+        }
         (Some(provider), TurnRunner::Codex(options)) => {
             let home = codex::managed_home(&app.home_dir, id)
                 .await
@@ -1896,6 +1966,80 @@ async fn prepare_turn(
             .then(|| multicc_core::turn_progress::timeline::Timeline::new(auth_runtime::now_ms())),
         unverified_stop: false,
     });
+    let role_prompt = delivery.and_then(|d| d.role_prompt.clone());
+    // Clear any stale `apiError` / `E` classify state on disk at turn start so
+    // page refreshes or Air task headers reflect the active running turn.
+    let had_stale_error_state = state.stored.record.get("taskState").is_some_and(|t| {
+        js::truthy_opt(t.get("apiError"))
+            || store::text(t, "classifyState") == "E"
+            || store::text(t, "runState") == "error"
+    });
+    if delivery.is_some() || had_stale_error_state {
+        let session_id = id.to_owned();
+        let start_turn_id = turn_id.clone();
+        let task_opt = delivery.map(|d| d.task.clone());
+        let now_start = auth_runtime::now_ms();
+        let _records = host.records.lock().await;
+        let updated = match app.session_records() {
+            Ok(owner) => {
+                let task_for_record = task_opt.clone();
+                shell::blocking(move || {
+                    store::update_record(&owner, &session_id, |record| {
+                        let mut ts = record
+                            .get("taskState")
+                            .filter(|s| matches!(s, V::Object(_)))
+                            .cloned()
+                            .unwrap_or_else(|| V::Object(Vec::new()));
+                        let prev_classify = store::text(&ts, "classifyState");
+                        if let Some(task) = task_for_record {
+                            quota_guard::set(&mut ts, "taskId", V::from(task));
+                        }
+                        quota_guard::set(
+                            &mut ts,
+                            "userInputSignalTurnId",
+                            V::from(start_turn_id),
+                        );
+                        quota_guard::set(&mut ts, "apiError", V::Null);
+                        quota_guard::set(&mut ts, "cancelledAt", V::Null);
+                        quota_guard::set(&mut ts, "cancelReason", V::Null);
+                        quota_guard::set(&mut ts, "classifyState", V::from("P"));
+                        if prev_classify != "P" {
+                            quota_guard::set(
+                                &mut ts,
+                                "classifyUpdatedAt",
+                                V::Number(now_start),
+                            );
+                        }
+                        quota_guard::set(&mut ts, "runState", V::from("running"));
+                        quota_guard::set(&mut ts, "startedAt", V::Number(now_start));
+                        quota_guard::set(record, "taskState", ts);
+                    })
+                })
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        drop(_records);
+        match updated {
+            Ok(record) => {
+                lifecycle::refresh_live(state, record, None).await;
+            }
+            Err(error) => {
+                eprintln!("[multicc-gateway] unable to stamp running taskState ({id}): {error}");
+            }
+        }
+        if let Some(task) = task_opt {
+            let root = app.data_root.clone();
+            if let Err(error) = shell::blocking(move || {
+                let _ = first_tasks::sync_task_board_run_state(&root, &task, "running", now_start)?;
+                Ok(())
+            })
+            .await
+            {
+                eprintln!("[multicc-gateway] unable to sync task_board running state ({id}): {error}");
+            }
+        }
+    }
     host.hub.clear_replay(id);
     let turn = state.active.as_ref().expect("installed turn");
     if turn.task.is_some() || codex || !claude {
@@ -1907,7 +2051,39 @@ async fn prepare_turn(
         turn.attribute(value(json!({"type":"stream_start","turnId":turn_id}))),
         false,
     );
+    if had_stale_error_state || frames::task_state(&state.stored).is_some() {
+        host.publish(
+            id,
+            turn.attribute(frames::task_state_payload(&state.stored)),
+            false,
+        );
+    }
     host.publish(id, turn.attribute(selected), false);
+    if let Some((payload, content)) = initial_provider
+        .as_ref()
+        .and_then(|provider| provider.auto_route_payload("selected", None))
+    {
+        let note_client_msg_id = format!("auto-route-{turn_id}-1");
+        let task_id = delivery.map(|d| d.task.as_str());
+        let (note_row, auto_route_frame) = build_auto_route_artifacts(
+            &turn_id,
+            &note_client_msg_id,
+            task_id,
+            payload,
+            content,
+        );
+        let already_saved = state.stored.messages.iter().rev().any(|row| {
+            optional_text(row, "clientMsgId").as_deref() == Some(note_client_msg_id.as_str())
+        });
+        if !already_saved {
+            if let Err(error) = save_row(&mut state.stored, note_row).await {
+                eprintln!("[multicc-gateway] unable to persist auto_route note ({id}): {error}");
+            }
+        }
+        if let Some(turn) = state.active.as_ref() {
+            host.publish(id, turn.attribute(auto_route_frame), false);
+        }
+    }
     Ok(RunningTurn {
         runner,
         reference_seed,
@@ -1917,12 +2093,14 @@ async fn prepare_turn(
         attempt_id,
         prompt_uuid,
         cancelled,
+        provider: initial_provider,
         provider_proxy,
         router_turn,
         relay,
         record: admission_record,
         cwd: state.stored.cwd.clone(),
         claude_contract,
+        role_prompt,
     })
 }
 
@@ -1955,8 +2133,7 @@ async fn run_turn(
     scheduled: Option<(&shell::Writer, &shell::Delivery)>,
 ) -> TurnEnd {
     let host = &app.native_chat;
-    let turn_id = launched.turn_id.as_str();
-    let attempt_id = launched.attempt_id.as_str();
+    let turn_id = launched.turn_id.clone();
     let mut provider_prompt = if launched.reference_seed.is_empty() {
         std::borrow::Cow::Borrowed(prompt)
     } else {
@@ -1969,7 +2146,8 @@ async fn run_turn(
     }
     let mut parked_resident: Option<ClaudeResident> = None;
     let mut prior_guard: Option<String> = None;
-    let execution = async {
+    let max_failover_attempts = provider::Provider::max_failover_attempts(&launched.record);
+    let execution: Result<chat_turn_host::RunResult, String> = async {
         let remote_progress = if let Some(operation) = scheduled
             .and_then(|(_, delivery)| delivery.origin_dispatch.as_deref())
         {
@@ -1995,92 +2173,649 @@ async fn run_turn(
                 .map_err(str::to_owned)?;
             active.router_lease.as_ref().map(|lease| lease.local_config())
         };
-        let resumed = session.lock().await.resident_claude.is_some();
         let record = &launched.record;
-        let local_start = |pid| async move {
-            turn_runtime::local_start(app, id, record, turn_id, pid).await?;
-            if let Some((writer, delivery)) = scheduled {
-                writer.started(Some(pid), turn_id, attempt_id, delivery, resumed).await?;
-            }
-            Ok(())
-        };
-        let result = if let Some(relay) = launched.relay {
-            let remote_start = async {
-                if let Some((writer, delivery)) = scheduled {
-                    writer.started(None, turn_id, attempt_id, delivery, false).await?;
-                }
-                turn_runtime::transition(app, id, record,
-                    json!({"action":"startNativeWriter","turnId":turn_id,"transport":"remote"}))
-                    .await
-            };
-            use crate::cli_relay_client::{RelayCli, RelayTurn};
-            let (cli, relay_base, token, start) = match (relay, launched.runner) {
-                (provider::CliRelay::Claude(target), TurnRunner::Claude(options)) => {
-                    let effective = launch::relay_options(&options, &provider_prompt);
-                    (RelayCli::Claude, target.relay_base_url, target.relay_auth_token, json!({
-                        "model":effective.model,"effort":effective.effort,"sessionId":effective.session_id,
-                        "resume":effective.resume,"systemPromptAppend":effective.system_prompt_append
-                    }))
-                }
-                (provider::CliRelay::Codex(target), TurnRunner::Codex(options)) => {
-                    let effective = options.relay_options(&provider_prompt);
-                    (RelayCli::Codex, target.relay_base_url, target.relay_auth_token, json!({
-                        "model":effective.model,"effort":effective.effort,"threadId":effective.thread_id
-                    }))
-                }
-                _ => return Err("CLI relay does not match the selected runner".to_owned()),
-            };
-            turn_runtime::run_relay(
-                app, id, session, turn_id, attempt_id,
-                RelayTurn {
-                    cli, base_url: &relay_base, token: &token, cwd: &launched.cwd,
-                    prompt: &provider_prompt, start,
-                },
-                router, launched.cancelled, remote_start,
-            ).await
-        } else {
-            let guard = turn_runtime::local_guard(app, turn_id).await?;
-            let artifact_env = launch::artifact_env(app, id, router.as_ref());
-            match launched.runner {
-                TurnRunner::Claude(mut options) => {
-                    options.writer = Some(guard);
-                    if let Some(router) = &router {
-                        launch::configure_router(&mut options, router)?;
+        let writer_started_once = Arc::new(AtomicBool::new(false));
+        let mut attempted_provider_ids: Vec<String> = Vec::new();
+        let mut attempt_no: u32 = 1;
+        let mut retried_session_resume = false;
+        let mut current_runner = launched.runner;
+        let mut current_relay = launched.relay;
+        let mut current_provider = launched.provider.take();
+        let mut current_proxy = launched.provider_proxy.take();
+        let mut current_contract = launched.claude_contract.clone();
+        let mut current_cancelled = launched.cancelled;
+
+        loop {
+            let attempt_id = launched.attempt_id.clone();
+            let is_claude_runner = matches!(&current_runner, TurnRunner::Claude(_));
+            let is_codex_runner = matches!(&current_runner, TurnRunner::Codex(_));
+            let was_claude_fresh =
+                matches!(&current_runner, TurnRunner::Claude(opts) if !opts.launch.resume);
+            let proxy_fault_flag = current_proxy
+                .as_ref()
+                .map(provider::Proxy::fault_recorded_flag);
+            let resumed = session.lock().await.resident_claude.is_some();
+            let started_flag = Arc::clone(&writer_started_once);
+            let attempt_id_for_local = attempt_id.clone();
+            let turn_id_ref = turn_id.as_str();
+            let local_start = |pid| {
+                let started_flag = Arc::clone(&started_flag);
+                let attempt_id_for_local = attempt_id_for_local.clone();
+                async move {
+                    if started_flag.load(Ordering::Acquire) {
+                        turn_runtime::local_restart(
+                            app,
+                            id,
+                            record,
+                            turn_id_ref,
+                            &attempt_id_for_local,
+                            pid,
+                        )
+                        .await?;
+                        if let Some((writer, delivery)) = scheduled {
+                            writer
+                                .restarted(Some(pid), turn_id_ref, &attempt_id_for_local, delivery)
+                                .await?;
+                        }
+                    } else {
+                        turn_runtime::local_start(app, id, record, turn_id_ref, pid).await?;
+                        if let Some((writer, delivery)) = scheduled {
+                            writer
+                                .started(
+                                    Some(pid),
+                                    turn_id_ref,
+                                    &attempt_id_for_local,
+                                    delivery,
+                                    resumed,
+                                )
+                                .await?;
+                        }
+                        started_flag.store(true, Ordering::Release);
                     }
-                    options.launch.env.extend(artifact_env.into_iter().map(|(key, value)| {
-                        (key.to_owned(), json!(value.to_string_lossy()))
-                    }));
-                    if !resumed { launch::prepare_history(app, &options).await; }
-                    let _tool = question::open(&mut options.launch, app, session, id, turn_id).await?;
-                    let previous = session.lock().await.resident_claude.take();
-                    prior_guard = previous.as_ref().map(|resident| resident.guard_turn.clone());
-                    let (result, resident) = claude_resident::run(
-                        *options, previous, launched.provider_proxy.take(), scheduled.map(|(writer, _)| writer.clone()),
-                        turn_id, launched.claude_contract.clone().unwrap_or_default(), &provider_prompt,
-                        &launched.prompt_uuid, launched.cancelled, router.as_ref(),
-                        |event| observe(host, id, session, turn_id, event), local_start,
-                    ).await;
-                    parked_resident = resident;
-                    result
+                    Ok(())
                 }
-                TurnRunner::Codex(mut options) => {
-                    options.artifact_env = artifact_env;
-                    codex::run_owned(
-                        *options, &provider_prompt, launched.cancelled, router.as_ref(), Some(&guard),
-                        |event| turn_runtime::codex_event(app, id, session, turn_id, event), local_start,
-                    ).await
+            };
+
+            let attempt_result = if let Some(relay) = current_relay.take() {
+                let started_flag = Arc::clone(&writer_started_once);
+                let attempt_id_for_remote = attempt_id.clone();
+                let remote_start = async move {
+                    if started_flag.load(Ordering::Acquire) {
+                        if let Some((writer, delivery)) = scheduled {
+                            writer
+                                .restarted(None, turn_id_ref, &attempt_id_for_remote, delivery)
+                                .await?;
+                        }
+                        turn_runtime::remote_restart(
+                            app,
+                            id,
+                            record,
+                            turn_id_ref,
+                            &attempt_id_for_remote,
+                        )
+                        .await
+                    } else {
+                        if let Some((writer, delivery)) = scheduled {
+                            writer
+                                .started(None, turn_id_ref, &attempt_id_for_remote, delivery, false)
+                                .await?;
+                        }
+                        turn_runtime::transition(
+                            app,
+                            id,
+                            record,
+                            json!({"action":"startNativeWriter","turnId":turn_id_ref,"transport":"remote"}),
+                        )
+                        .await?;
+                        started_flag.store(true, Ordering::Release);
+                        Ok(())
+                    }
+                };
+                use crate::cli_relay_client::{RelayCli, RelayTurn};
+                let (cli, relay_base, token, start) = match (relay, current_runner) {
+                    (provider::CliRelay::Claude(target), TurnRunner::Claude(options)) => {
+                        let effective = launch::relay_options(&options, &provider_prompt);
+                        (RelayCli::Claude, target.relay_base_url, target.relay_auth_token, json!({
+                            "model":effective.model,"effort":effective.effort,"sessionId":effective.session_id,
+                            "resume":effective.resume,"systemPromptAppend":effective.system_prompt_append
+                        }))
+                    }
+                    (provider::CliRelay::Codex(target), TurnRunner::Codex(options)) => {
+                        let effective = options.relay_options(&provider_prompt);
+                        (RelayCli::Codex, target.relay_base_url, target.relay_auth_token, json!({
+                            "model":effective.model,"effort":effective.effort,"threadId":effective.thread_id
+                        }))
+                    }
+                    _ => return Err("CLI relay does not match the selected runner".to_owned()),
+                };
+                turn_runtime::run_relay(
+                    app, id, session, turn_id_ref, &attempt_id,
+                    RelayTurn {
+                        cli, base_url: &relay_base, token: &token, cwd: &launched.cwd,
+                        prompt: &provider_prompt, start,
+                    },
+                    router.clone(), current_cancelled, remote_start,
+                )
+                .await
+            } else {
+                let guard = turn_runtime::local_guard(app, turn_id_ref).await?;
+                let artifact_env = launch::artifact_env(app, id, router.as_ref());
+                match current_runner {
+                    TurnRunner::Claude(mut options) => {
+                        options.writer = Some(guard);
+                        if let Some(router) = &router {
+                            launch::configure_router(&mut options, router)?;
+                        }
+                        options.launch.env.extend(artifact_env.into_iter().map(|(key, value)| {
+                            (key.to_owned(), json!(value.to_string_lossy()))
+                        }));
+                        if !resumed {
+                            launch::prepare_history(app, &options).await;
+                        }
+                        let _tool = question::open(&mut options.launch, app, session, id, turn_id_ref).await?;
+                        let previous = session.lock().await.resident_claude.take();
+                        if prior_guard.is_none() {
+                            prior_guard = previous.as_ref().map(|resident| resident.guard_turn.clone());
+                        }
+                        let (result, resident) = claude_resident::run(
+                            *options,
+                            previous,
+                            current_proxy.take(),
+                            scheduled.map(|(writer, _)| writer.clone()),
+                            turn_id_ref,
+                            current_contract.clone().unwrap_or_default(),
+                            &provider_prompt,
+                            &launched.prompt_uuid,
+                            current_cancelled,
+                            router.as_ref(),
+                            |event| observe(host, id, session, turn_id_ref, event),
+                            local_start,
+                        )
+                        .await;
+                        parked_resident = resident;
+                        result
+                    }
+                    TurnRunner::Codex(mut options) => {
+                        options.artifact_env = artifact_env;
+                        let res = codex::run_owned(
+                            *options,
+                            &provider_prompt,
+                            current_cancelled,
+                            router.as_ref(),
+                            Some(&guard),
+                            |event| turn_runtime::codex_event(app, id, session, turn_id_ref, event),
+                            local_start,
+                        )
+                        .await;
+                        drop(current_proxy.take());
+                        res
+                    }
+                    TurnRunner::Cli(mut options) => {
+                        options.artifact_env = artifact_env;
+                        let res = cli_runner::run_owned(
+                            *options,
+                            &provider_prompt,
+                            current_cancelled,
+                            router.as_ref(),
+                            Some(&guard),
+                            |event| turn_runtime::codex_event(app, id, session, turn_id_ref, event),
+                            local_start,
+                        )
+                        .await;
+                        drop(current_proxy.take());
+                        res
+                    }
                 }
-                TurnRunner::Cli(mut options) => {
-                    options.artifact_env = artifact_env;
-                    cli_runner::run_owned(
-                        *options, &provider_prompt, launched.cancelled, router.as_ref(), Some(&guard),
-                        |event| turn_runtime::codex_event(app, id, session, turn_id, event), local_start,
-                    ).await
-                }
+            };
+            drop(current_proxy.take());
+
+            // Inspect whether this failed attempt can safely recover in-turn.
+            if parked_resident.is_some() || !attempt_result.writer_stopped {
+                break Ok(attempt_result);
             }
-        };
-        Ok(result)
-    }.await;
+            let (is_failure, failure_detail, failure_code) = {
+                let state = session.lock().await;
+                let observed_err = state
+                    .active
+                    .as_ref()
+                    .filter(|a| a.id == turn_id)
+                    .and_then(|a| a.error.clone());
+                match &attempt_result.outcome {
+                    chat_turn_host::Outcome::Result(event)
+                        if chat_turn_host::completed_result(event) && observed_err.is_none() =>
+                    {
+                        (false, String::new(), None)
+                    }
+                    chat_turn_host::Outcome::WaitingForUser
+                    | chat_turn_host::Outcome::Cancelled => (false, String::new(), None),
+                    chat_turn_host::Outcome::Result(event) => {
+                        let detail = observed_err
+                            .or_else(|| {
+                                event["errors"].as_array().map(|errors| {
+                                    errors
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                            })
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| event["result"].as_str().map(ToOwned::to_owned))
+                            .unwrap_or_default();
+                        (
+                            true,
+                            detail,
+                            event["subtype"].as_str().map(ToOwned::to_owned),
+                        )
+                    }
+                    chat_turn_host::Outcome::Failed(error) => (true, error.clone(), None),
+                }
+            };
+            if !is_failure {
+                break Ok(attempt_result);
+            }
+
+            let (fence, cancelled_by_user, active_cli, active_provider_id, active_provider_name, active_model, elapsed_ms) = {
+                let state = session.lock().await;
+                let Some(active) = state.active.as_ref().filter(|a| a.id == turn_id) else {
+                    break Ok(attempt_result);
+                };
+                let fence = if !active.tools.is_empty() {
+                    "tool_intent"
+                } else if !active.content.is_empty() || !active.delta.is_empty() {
+                    "visible_output"
+                } else {
+                    "none"
+                };
+                (
+                    fence,
+                    active.cancel.is_none(),
+                    property(&active.route.scope, "cli"),
+                    store::text(&active.route.scope, "providerId"),
+                    js::js_to_string(&active.route.provider_name).to_string_lossy(),
+                    match &active.route.model {
+                        V::String(s) => {
+                            let t = s.to_string_lossy();
+                            (!t.is_empty()).then_some(t)
+                        }
+                        _ => None,
+                    },
+                    active.start.elapsed().as_millis() as f64,
+                )
+            };
+            if cancelled_by_user || fence != "none" {
+                break Ok(attempt_result);
+            }
+
+            // Recovery A: Claude launched with `--session-id` when the transcript
+            // already exists on disk -> flip `native_started = true` and retry once
+            // with `--resume` on the exact same provider without penalizing route health.
+            if is_claude_runner
+                && was_claude_fresh
+                && !retried_session_resume
+                && multicc_core::api_error_policy::is_session_id_in_use(&failure_detail)
+            {
+                retried_session_resume = true;
+                let (mut next_options, next_relay, next_contract) = {
+                    let mut state = session.lock().await;
+                    state.native_started = true;
+                    let mut options = launch::launch_options(&state);
+                    if let Some(role) = launched.role_prompt.as_ref() {
+                        options.launch.system_prompt_append = Some(role.to_owned());
+                    }
+                    let next_contract = Some(launch::resident_contract(
+                        &options,
+                        current_provider.as_ref(),
+                    ));
+                    let next_relay = current_provider
+                        .as_ref()
+                        .and_then(|p| p.cli_relay(app.public_port()));
+                    let (tx, rx) = oneshot::channel();
+                    if let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) {
+                        active.error = None;
+                        active.observed_roles = usage::ObservedRoles::default();
+                        active.cancel = Some(tx);
+                    }
+                    current_cancelled = rx;
+                    (options, next_relay, next_contract)
+                };
+                let next_proxy = match (current_provider.clone(), &next_relay) {
+                    (Some(provider), Some(_)) => {
+                        provider.apply_claude_model(&mut next_options.launch);
+                        None
+                    }
+                    (Some(provider), None) => match provider.open(&mut next_options.launch, id).await
+                    {
+                        Ok(proxy) => Some(proxy),
+                        Err(_) => break Ok(attempt_result),
+                    },
+                    (None, _) => {
+                        let explicit_official =
+                            optional_text(record, "provider").as_deref() == Some("claude-official");
+                        launch::apply_claude_settings_override(
+                            &app.data_root,
+                            id,
+                            &mut next_options.launch,
+                            explicit_official,
+                        );
+                        None
+                    }
+                };
+                current_runner = TurnRunner::Claude(Box::new(next_options));
+                current_relay = next_relay;
+                current_proxy = next_proxy;
+                current_contract = next_contract;
+                continue;
+            }
+
+            // Recovery B: In-turn same-CLI provider failover when safety gates allow.
+            if !(is_claude_runner || is_codex_runner) || attempt_no >= max_failover_attempts {
+                break Ok(attempt_result);
+            }
+            let safe_msg = api_contract::sanitize(
+                &V::from(failure_detail.as_str()),
+                &JsString::from("chat_provider_error"),
+            );
+            let now = auth_runtime::now_ms();
+            let decision = frames::classify_provider_error(
+                &active_cli,
+                &V::String(safe_msg),
+                failure_code.as_deref(),
+                fence,
+                elapsed_ms,
+                now,
+            );
+            let safety = multicc_core::auto_provider_policy::failover_safety_of(&json!({
+                "decision": js::to_serde(&decision),
+                "attempt": {
+                    "replayFence": fence,
+                    "visibleOutputObserved": false,
+                    "toolIntentObserved": false,
+                    "sideEffectObserved": false,
+                }
+            }));
+            let prev_provider_name = active_provider_name.clone();
+            if !proxy_fault_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                && !active_provider_id.is_empty()
+                && !multicc_core::api_error_policy::is_session_id_in_use(&failure_detail)
+            {
+                let cat = decision
+                    .get("error")
+                    .and_then(|e| optional_text(e, "category"));
+                let http_status = decision
+                    .get("error")
+                    .and_then(|e| e.get("httpStatus"))
+                    .and_then(|v| match v {
+                        V::Number(n) if n.is_finite() && *n > 0.0 => Some(*n as u16),
+                        _ => None,
+                    });
+                multicc_core::route_health::record_failure(
+                    Some(&app.data_root),
+                    &multicc_core::route_health::FaultReport {
+                        cli: if is_codex_runner {
+                            "codex".into()
+                        } else {
+                            "claude".into()
+                        },
+                        provider_id: active_provider_id.clone(),
+                        provider_name: (!active_provider_name.is_empty())
+                            .then_some(active_provider_name),
+                        model: active_model,
+                        http_status,
+                        category: cat,
+                        code: failure_code.clone(),
+                        message: (!failure_detail.is_empty()).then_some(failure_detail.clone()),
+                        ..Default::default()
+                    },
+                    now,
+                );
+            }
+            if safety["ok"] != true {
+                break Ok(attempt_result);
+            }
+            if !active_provider_id.is_empty()
+                && !attempted_provider_ids.iter().any(|p| p == &active_provider_id)
+            {
+                attempted_provider_ids.push(active_provider_id);
+            }
+            let next_provider = match provider::Provider::load_with_attempted(
+                app,
+                record,
+                Some(prompt),
+                &attempted_provider_ids,
+            )
+            .await
+            {
+                Ok(provider) => provider,
+                Err(_) => break Ok(attempt_result),
+            };
+            let next_attempt_no = attempt_no + 1;
+            let next_route = match host.route_attempt(
+                turn_id_ref,
+                next_attempt_no,
+                record,
+                next_provider.as_ref(),
+            ) {
+                Ok(route) => route,
+                Err(_) => break Ok(attempt_result),
+            };
+            let next_attempt_id = store::text(&next_route.scope, "routeAttemptId");
+            let next_relay = next_provider
+                .as_ref()
+                .and_then(|p| p.cli_relay(app.public_port()));
+
+            if is_claude_runner {
+                // Probe disk transcript before launching the failover Claude process:
+                // attempt 1 may have already created `<native_id>.jsonl` before the
+                // upstream API failed, so attempt 2 must use `--resume` if present.
+                let probe_needed = {
+                    let state = session.lock().await;
+                    !state.native_started && !state.stored.native_id.is_empty()
+                };
+                if probe_needed {
+                    let native_id = session.lock().await.stored.native_id.clone();
+                    let exists = tokio::task::spawn_blocking(move || {
+                        multicc_core::missing_resume_recovery::has_native_transcript(&native_id)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if exists {
+                        session.lock().await.native_started = true;
+                    }
+                }
+                let (mut next_options, next_contract) = {
+                    let state = session.lock().await;
+                    let mut options = launch::launch_options(&state);
+                    if let Some(role) = launched.role_prompt.as_ref() {
+                        options.launch.system_prompt_append = Some(role.to_owned());
+                    }
+                    let contract = Some(launch::resident_contract(
+                        &options,
+                        next_provider.as_ref(),
+                    ));
+                    (options, contract)
+                };
+                let next_proxy = match (next_provider.clone(), &next_relay) {
+                    (Some(provider), Some(_)) => {
+                        provider.apply_claude_model(&mut next_options.launch);
+                        None
+                    }
+                    (Some(provider), None) => match provider.open(&mut next_options.launch, id).await
+                    {
+                        Ok(proxy) => Some(proxy),
+                        Err(_) => break Ok(attempt_result),
+                    },
+                    (None, _) => {
+                        let explicit_official =
+                            optional_text(record, "provider").as_deref() == Some("claude-official");
+                        launch::apply_claude_settings_override(
+                            &app.data_root,
+                            id,
+                            &mut next_options.launch,
+                            explicit_official,
+                        );
+                        None
+                    }
+                };
+                current_runner = TurnRunner::Claude(Box::new(next_options));
+                current_proxy = next_proxy;
+                current_contract = next_contract;
+            } else {
+                let mut next_options = {
+                    let state = session.lock().await;
+                    let thread = &state.stored.native_id;
+                    codex::Launch {
+                        app_server: store::is_codex_app(&state.stored.record),
+                        cwd: state.stored.cwd.clone(),
+                        home: app.home_dir.clone(),
+                        thread: (!thread.is_empty()).then(|| thread.clone()),
+                        model: optional_text(&state.stored.record, "model"),
+                        effort: optional_text(&state.stored.record, "effort"),
+                        proxy: None,
+                        artifact_env: Vec::new(),
+                    }
+                };
+                let next_proxy = match (next_provider.clone(), &next_relay) {
+                    (Some(provider), Some(_)) => {
+                        next_options.model = provider.model.clone();
+                        None
+                    }
+                    (Some(provider), None) => {
+                        let Ok(home) = codex::managed_home(&app.home_dir, id).await else {
+                            break Ok(attempt_result);
+                        };
+                        next_options.model = provider.model.clone();
+                        let subagent_model =
+                            provider.subagent.as_deref().map(|sub| sub.model.clone());
+                        let Ok((proxy, endpoint, token)) = provider.start_proxy(id).await else {
+                            break Ok(attempt_result);
+                        };
+                        next_options.proxy = Some(codex::Managed {
+                            home,
+                            endpoint,
+                            token,
+                            subagent_model,
+                        });
+                        Some(proxy)
+                    }
+                    (None, _) => None,
+                };
+                let home = app.home_dir.clone();
+                let effort = next_options.effort.clone();
+                let model = next_options.model.clone();
+                let cli = if next_options.app_server {
+                    "codex-exp"
+                } else {
+                    "codex"
+                };
+                if let Ok(resolved_effort) = shell::blocking(move || {
+                    Ok(launch::codex_effort(
+                        cli,
+                        &home,
+                        effort.as_deref(),
+                        model.as_deref(),
+                    ))
+                })
+                .await
+                {
+                    next_options.effort = resolved_effort;
+                }
+                current_runner = TurnRunner::Codex(Box::new(next_options));
+                current_proxy = next_proxy;
+                current_contract = None;
+            }
+
+            let switch_reason_code = safety["reason"]
+                .as_str()
+                .unwrap_or("provider_failover");
+            let mut switched = next_route.event(id, "switched", "none");
+            quota_guard::set(&mut switched, "reasonCode", V::from(switch_reason_code));
+            let switch_auto_route = if next_attempt_no >= 2 {
+                next_provider.as_ref().and_then(|next_p| {
+                    let next_meta_routing = next_p.smart_route.as_ref().map(|m| &m.routing);
+                    let switch_routing = json!({
+                        "source": "smart_switch",
+                        "evaluatorSource": "failover",
+                        "evaluatorModel": next_meta_routing
+                            .and_then(|r| r.get("evaluatorModel"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        "tier": next_meta_routing
+                            .and_then(|r| r.get("tier"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        "tierLabel": next_meta_routing
+                            .and_then(|r| r.get("tierLabel"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        "evalReason": next_meta_routing
+                            .and_then(|r| r.get("evalReason"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        "fallbackReason": next_meta_routing
+                            .and_then(|r| r.get("fallbackReason"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        "reasonCode": switch_reason_code,
+                        "prevProviderName": (!prev_provider_name.is_empty())
+                            .then_some(prev_provider_name.as_str()),
+                        "latencyMs": next_meta_routing
+                            .and_then(|r| r.get("latencyMs"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        "cacheLocked": false,
+                    });
+                    next_p.auto_route_payload("switched", Some(switch_routing))
+                })
+            } else {
+                None
+            };
+            {
+                let mut state = session.lock().await;
+                let (tx, rx) = oneshot::channel();
+                let mut active_task_id = None;
+                let mut is_active_turn = false;
+                if let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) {
+                    active.route = next_route;
+                    active.error = None;
+                    active.observed_roles = usage::ObservedRoles::default();
+                    active.cancel = Some(tx);
+                    active_task_id = active.task.clone();
+                    is_active_turn = true;
+                    host.publish(id, active.attribute(switched), false);
+                }
+                if is_active_turn {
+                    if let Some((payload, content)) = switch_auto_route {
+                        let note_client_msg_id =
+                            format!("auto-route-{turn_id}-{next_attempt_no}");
+                        let (note_row, auto_route_frame) = build_auto_route_artifacts(
+                            &turn_id,
+                            &note_client_msg_id,
+                            active_task_id.as_deref(),
+                            payload,
+                            content,
+                        );
+                        if let Err(error) = save_row(&mut state.stored, note_row).await {
+                            eprintln!(
+                                "[multicc-gateway] unable to persist switched auto_route note ({id}): {error}"
+                            );
+                        }
+                        if let Some(active) = state.active.as_ref().filter(|a| a.id == turn_id) {
+                            host.publish(id, active.attribute(auto_route_frame), false);
+                        }
+                    }
+                }
+                current_cancelled = rx;
+            }
+            attempt_no = next_attempt_no;
+            launched.attempt_id = next_attempt_id;
+            current_provider = next_provider;
+            current_relay = next_relay;
+        }
+    }
+    .await;
     {
         let mut state = session.lock().await;
         if let Some(active) = state.active.as_mut().filter(|active| active.id == turn_id) {
@@ -2118,7 +2853,7 @@ async fn run_turn(
     }
     if !parked {
         if let Err(error) =
-            turn_runtime::stop_proof(app, id, &launched.record, turn_id, result.writer_stopped)
+            turn_runtime::stop_proof(app, id, &launched.record, &turn_id, result.writer_stopped)
                 .await
         {
             {
@@ -2143,7 +2878,7 @@ async fn run_turn(
     }
     let usage_durable = matches!(&result.outcome, chat_turn_host::Outcome::Result(event) if event["usage"].is_object());
     let (phase, awaiting, text, unattended) =
-        finish(app, id, session, turn_id, result.outcome).await;
+        finish(app, id, session, &turn_id, result.outcome).await;
     let finalized = !session
         .lock()
         .await
@@ -2151,7 +2886,7 @@ async fn run_turn(
         .as_ref()
         .is_some_and(|active| active.id == turn_id);
     if finalized && !parked {
-        turn_runtime::remove_guard(app, turn_id).await;
+        turn_runtime::remove_guard(app, &turn_id).await;
         if let Some(guard) = prior_guard.as_deref().filter(|guard| *guard != turn_id) {
             turn_runtime::remove_guard(app, guard).await;
         }
@@ -2196,7 +2931,7 @@ async fn remember_codex_thread(
             })
         })
         .await?;
-        lifecycle::refresh_live(&mut state, record, None);
+        lifecycle::refresh_live(&mut state, record, None).await;
     }
     state.native_started = true;
     Ok(())
@@ -2241,6 +2976,39 @@ async fn report_unattended(app: &App, id: &str, facts: Value) {
 
 fn new_id(prefix: &str) -> Result<String, (&'static str, String)> {
     random_id::prefixed_id(prefix).map_err(|error| ("internal_error", error.to_string()))
+}
+
+fn build_auto_route_artifacts(
+    turn_id: &str,
+    note_client_msg_id: &str,
+    task_id: Option<&str>,
+    payload: Value,
+    content: String,
+) -> (V, V) {
+    let now = auth_runtime::now_ms();
+    let msg_id = new_id("m").unwrap_or_else(|_| format!("m-{note_client_msg_id}"));
+    let mut row = json!({
+        "id": msg_id,
+        "role": "system",
+        "kind": "auto_route",
+        "content": content,
+        "ts": now,
+        "turnId": turn_id,
+        "clientMsgId": note_client_msg_id,
+        "autoRoute": payload,
+    });
+    if let Some(task) = task_id {
+        row["taskId"] = json!(task);
+    }
+    let mut frame = payload;
+    if let Some(obj) = frame.as_object_mut() {
+        obj.insert("type".into(), json!("provider_auto_route"));
+        obj.insert("version".into(), json!(1));
+        obj.insert("mode".into(), json!("auto"));
+        obj.insert("turnId".into(), json!(turn_id));
+        obj.insert("noteClientMsgId".into(), json!(note_client_msg_id));
+    }
+    (value(row), value(frame))
 }
 
 async fn save_row(stored: &mut Stored, row: V) -> Result<(), String> {
@@ -2366,12 +3134,18 @@ async fn observe(host: &Host, id: &str, session: &Mutex<Session>, turn_id: &str,
                 );
                 return;
             }
+            let mut saw_output = false;
             for block in blocks.iter() {
                 match block["type"].as_str() {
                     Some("text") => {
-                        append_text(&mut turn.content, block["text"].as_str().unwrap_or(""))
+                        let chunk = block["text"].as_str().unwrap_or("");
+                        if !chunk.is_empty() {
+                            saw_output = true;
+                        }
+                        append_text(&mut turn.content, chunk)
                     }
                     Some("tool_use") => {
+                        saw_output = true;
                         let block_id = block["id"].as_str().unwrap_or("");
                         if let Some(existing) = (!block_id.is_empty())
                             .then(|| {
@@ -2402,6 +3176,9 @@ async fn observe(host: &Host, id: &str, session: &Mutex<Session>, turn_id: &str,
                     _ => {}
                 }
             }
+            if saw_output {
+                turn.error = None;
+            }
             turn.delta.clear();
             blocks.retain(|block| block["type"] != "text");
             if !turn.content.is_empty() {
@@ -2410,11 +3187,12 @@ async fn observe(host: &Host, id: &str, session: &Mutex<Session>, turn_id: &str,
             event["message"]["textSnapshot"] = Value::Bool(true);
         }
         Some("stream_event") if event["event"]["delta"]["type"] == "text_delta" => {
+            let delta_text = event["event"]["delta"]["text"].as_str().unwrap_or("");
+            if !delta_text.is_empty() {
+                turn.error = None;
+            }
             let previous = turn.delta.len();
-            append_text(
-                &mut turn.delta,
-                event["event"]["delta"]["text"].as_str().unwrap_or(""),
-            );
+            append_text(&mut turn.delta, delta_text);
             if let Some(progress) = &turn.remote_progress {
                 progress.text_delta(turn_id, &turn.delta[previous..]);
             }
@@ -2454,16 +3232,19 @@ async fn finish(
     } else {
         outcome
     };
-    if store::is_claude(&state.stored.record)
-        && !state.native_started
-        && !matches!(outcome, Outcome::Result(_))
-    {
+    let is_success_result = matches!(
+        &outcome,
+        Outcome::Result(event) if chat_turn_host::completed_result(event) && turn.error.is_none()
+    );
+    if store::is_claude(&state.stored.record) && !state.native_started && !is_success_result {
         let native_id = state.stored.native_id.clone();
-        state.native_started = tokio::task::spawn_blocking(move || {
-            multicc_core::missing_resume_recovery::has_native_transcript(&native_id)
-        })
-        .await
-        .unwrap_or(false);
+        if !native_id.is_empty() {
+            state.native_started = tokio::task::spawn_blocking(move || {
+                multicc_core::missing_resume_recovery::has_native_transcript(&native_id)
+            })
+            .await
+            .unwrap_or(false);
+        }
     }
     let mut content = std::mem::take(&mut turn.content);
     append_text(&mut content, &turn.delta);
@@ -2677,17 +3458,40 @@ async fn finish(
             return ("failed", None, content, None);
         }
     };
-    if let Some(task) = turn.task.as_deref() {
+    let had_api_error = state
+        .stored
+        .record
+        .get("taskState")
+        .is_some_and(|t| js::truthy_opt(t.get("apiError")));
+    if turn.task.is_some() || had_api_error {
         let session_id = id.to_owned();
         let turn_id = turn_id.to_owned();
-        let task = task.to_owned();
+        let task_opt = turn.task.clone();
         let persisted_error = api_error.clone();
         let auto_route = (phase == "succeeded")
             .then(|| provider::remembered_route(&state.stored.record, &turn.route))
             .flatten();
+        let now_end = auth_runtime::now_ms();
+        let classify_state = if awaiting.is_some() || phase == "waiting" {
+            "W"
+        } else if phase == "failed" || phase == "released" {
+            "E"
+        } else {
+            "D"
+        };
+        let run_state = if awaiting.is_some() || phase == "waiting" {
+            "waiting"
+        } else if phase == "failed" {
+            "error"
+        } else if phase == "released" {
+            "idle"
+        } else {
+            "succeeded"
+        };
         let _records = host.records.lock().await;
         let updated = async {
             let owner = app.session_records()?;
+            let task_for_record = task_opt.clone();
             shell::blocking(move || {
                 store::update_record(&owner, &session_id, |record| {
                     let mut state = record
@@ -2695,15 +3499,22 @@ async fn finish(
                         .filter(|state| matches!(state, V::Object(_)))
                         .cloned()
                         .unwrap_or_else(|| V::Object(Vec::new()));
-                    quota_guard::set(&mut state, "taskId", V::from(task));
+                    let prev_classify = store::text(&state, "classifyState");
+                    if let Some(task) = task_for_record {
+                        quota_guard::set(&mut state, "taskId", V::from(task));
+                    }
                     quota_guard::set(&mut state, "userInputSignalTurnId", V::from(turn_id));
                     quota_guard::set(&mut state, "apiError", persisted_error);
+                    quota_guard::set(&mut state, "classifyState", V::from(classify_state));
+                    if prev_classify != classify_state {
+                        quota_guard::set(&mut state, "classifyUpdatedAt", V::Number(now_end));
+                    }
+                    quota_guard::set(&mut state, "phase", V::from("idle"));
+                    quota_guard::set(&mut state, "runState", V::from(run_state));
+                    quota_guard::set(&mut state, "endedAt", V::Number(now_end));
+                    quota_guard::set(&mut state, "lastTurnEndedAt", V::Number(now_end));
                     if phase == "released" {
-                        quota_guard::set(
-                            &mut state,
-                            "cancelledAt",
-                            V::Number(auth_runtime::now_ms()),
-                        );
+                        quota_guard::set(&mut state, "cancelledAt", V::Number(now_end));
                         quota_guard::set(&mut state, "cancelReason", V::from("user_cancelled"));
                     } else {
                         quota_guard::set(&mut state, "cancelledAt", V::Null);
@@ -2720,9 +3531,13 @@ async fn finish(
         .await;
         match updated {
             Ok(record) => {
-                lifecycle::refresh_live(&mut state, record, None);
-                if let Some(frame) = frames::task_state(&state.stored) {
-                    host.publish(id, turn.attribute(frame), false);
+                lifecycle::refresh_live(&mut state, record, None).await;
+                if had_api_error || frames::task_state(&state.stored).is_some() {
+                    host.publish(
+                        id,
+                        turn.attribute(frames::task_state_payload(&state.stored)),
+                        false,
+                    );
                 }
             }
             Err(error) => {
@@ -2732,6 +3547,17 @@ async fn finish(
                     error_frame("chat_task_state_not_durable", &error),
                     false,
                 );
+            }
+        }
+        if let Some(task) = task_opt {
+            let root = app.data_root.clone();
+            if let Err(error) = shell::blocking(move || {
+                let _ = first_tasks::sync_task_board_run_state(&root, &task, run_state, now_end)?;
+                Ok(())
+            })
+            .await
+            {
+                eprintln!("[multicc-gateway] unable to sync task_board finish state ({id}): {error}");
             }
         }
     }

@@ -92,7 +92,73 @@ pub fn run_state_deadline(t: &Value) -> Option<f64> {
         .then_some(stamp + RUN_STATE_FRESH_MS)
 }
 
+fn positive_finite_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite() && *x > 0.0),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite() && *x > 0.0),
+        _ => None,
+    }
+}
+
+pub(crate) fn executor_session(t: &Value) -> String {
+    let sole = board::sole_id(t);
+    if !text(&sole).is_empty() {
+        return text(&sole).to_string();
+    }
+    let ids = board::run_ids(t);
+    if ids.len() == 1 {
+        let id = text(&ids[0]);
+        if !id.is_empty() {
+            return id.to_string();
+        }
+    }
+    if !text(&t["chatSessionId"]).is_empty() {
+        return text(&t["chatSessionId"]).to_string();
+    }
+    if !text(&t["sessionId"]).is_empty() {
+        return text(&t["sessionId"]).to_string();
+    }
+    String::new()
+}
+
+fn normalize_non_error_run_state(v: &Value) -> Option<&'static str> {
+    match text(v) {
+        "running" => Some("running"),
+        "succeeded" | "done" | "completed" => Some("succeeded"),
+        "waiting" => Some("waiting"),
+        "background" => Some("background"),
+        "idle" => Some("idle"),
+        _ => None,
+    }
+}
+
+pub(crate) fn healed_error_run_state(t: &Value, facts: &Value) -> Option<Value> {
+    if text(&t["runState"]) != "error" {
+        return None;
+    }
+    let executor = executor_session(t);
+    if executor.is_empty() {
+        return None;
+    }
+    let fact = &facts[&executor];
+    let next = normalize_non_error_run_state(&fact["runState"])?;
+    let fact_at = positive_finite_f64(&fact["runStateAt"])?;
+    let claimed = board::claimed_at(t);
+    if claimed == 0.0 || fact_at > claimed {
+        Some(json!(next))
+    } else {
+        None
+    }
+}
+
 pub fn run_state(t: &Value, facts: &Value, now: f64) -> Value {
+    if let Some(healed) = healed_error_run_state(t, facts) {
+        return healed;
+    }
     if run_state_deadline(t).is_none_or(|deadline| now <= deadline) {
         return t["runState"].clone();
     }
@@ -234,6 +300,24 @@ pub fn overlay_parts(
     // 旧实现恒写 runState（底稿占位 null，覆盖层写实时值）；键缺失会让
     // 依赖键存在的客户端与缓存签名比对产生分叉，这里恢复恒存在。
     card["runState"] = run_state(task, facts, now);
+    if text(&card["runState"]) != "error" && text(&card["attention"]["kind"]) == "error" {
+        let executor = {
+            let from_task = executor_session(task);
+            if !from_task.is_empty() {
+                from_task
+            } else {
+                text(&card["sessionId"]).to_string()
+            }
+        };
+        if !executor.is_empty() {
+            if let Some(fact_at) = positive_finite_f64(&facts[&executor]["runStateAt"]) {
+                let attention_at = positive_finite_f64(&card["attention"]["at"]).unwrap_or(0.0);
+                if fact_at > attention_at {
+                    card["attention"] = Value::Null;
+                }
+            }
+        }
+    }
     let m = merge;
     card["worktreeChanges"] =
         if !m.is_null() && m["reason"] != "loading" && m["worktreeMissing"] != true {
@@ -264,4 +348,196 @@ pub fn sort(cards: &mut [Value]) {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_run_state_heals_only_when_executor_fact_is_newer_and_non_error() {
+        let task = json!({
+            "id": "t1",
+            "chatSessionId": "s1",
+            "refs": [{"sessionId": "s1"}],
+            "runState": "error",
+            "runStateAt": 1000
+        });
+
+        // Legacy facts without runStateAt: must NOT override.
+        assert_eq!(
+            run_state(&task, &json!({"s1": {"runState": "succeeded"}}), 5000.0),
+            json!("error")
+        );
+
+        // Equal or older runStateAt: must NOT override.
+        assert_eq!(
+            run_state(
+                &task,
+                &json!({"s1": {"runState": "succeeded", "runStateAt": 1000}}),
+                5000.0
+            ),
+            json!("error")
+        );
+
+        // Newer non-error runState (including "done"/"completed" normalization): heals!
+        for (raw, expected) in [
+            ("running", "running"),
+            ("succeeded", "succeeded"),
+            ("done", "succeeded"),
+            ("completed", "succeeded"),
+            ("waiting", "waiting"),
+            ("background", "background"),
+            ("idle", "idle"),
+        ] {
+            assert_eq!(
+                run_state(
+                    &task,
+                    &json!({"s1": {"runState": raw, "runStateAt": 1001}}),
+                    1005.0
+                ),
+                json!(expected),
+                "raw={raw}"
+            );
+        }
+
+        // Newer error or queued does not heal error.
+        assert_eq!(
+            run_state(
+                &task,
+                &json!({"s1": {"runState": "error", "runStateAt": 2000}}),
+                5000.0
+            ),
+            json!("error")
+        );
+        assert_eq!(
+            run_state(
+                &task,
+                &json!({"s1": {"runState": "queued", "runStateAt": 2000}}),
+                5000.0
+            ),
+            json!("error")
+        );
+
+        // Task with claimed_at == 0.0 heals whenever fact has finite positive runStateAt.
+        let unstamped = json!({
+            "id": "t2",
+            "chatSessionId": "s1",
+            "runState": "error"
+        });
+        assert_eq!(
+            run_state(
+                &unstamped,
+                &json!({"s1": {"runState": "succeeded", "runStateAt": 500}}),
+                1000.0
+            ),
+            json!("succeeded")
+        );
+    }
+
+    #[test]
+    fn overlay_parts_clears_stale_error_attention_when_healed_with_newer_fact() {
+        let task = json!({
+            "id": "t1",
+            "chatSessionId": "s1",
+            "refs": [{"sessionId": "s1"}],
+            "runState": "error",
+            "runStateAt": 1000,
+            "attention": {"kind": "error", "at": 1000}
+        });
+        let base_card = base(&json!({"task": task, "record": null, "workspace": null, "lease": null}))["card"].clone();
+        assert_eq!(base_card["attention"], json!({"kind": "error", "at": 1000.0}));
+
+        // Newer succeeded fact heals runState AND clears stale error attention.
+        let healed = overlay_parts(
+            &task,
+            &base_card,
+            &json!({"s1": {"runState": "succeeded", "runStateAt": 1500}}),
+            2000.0,
+            &Value::Null,
+            &Value::Null,
+        );
+        assert_eq!(healed["runState"], json!("succeeded"));
+        assert_eq!(healed["attention"], Value::Null);
+
+        // Without runStateAt, error runState and attention stay intact.
+        let untouched = overlay_parts(
+            &task,
+            &base_card,
+            &json!({"s1": {"runState": "succeeded"}}),
+            2000.0,
+            &Value::Null,
+            &Value::Null,
+        );
+        assert_eq!(untouched["runState"], json!("error"));
+        assert_eq!(untouched["attention"], json!({"kind": "error", "at": 1000.0}));
+
+        // Equal runStateAt == attention.at does not clear error attention (even if task.runState is already succeeded).
+        let mut succeeded_task = task.clone();
+        succeeded_task["runState"] = json!("succeeded");
+        let equal_ts = overlay_parts(
+            &succeeded_task,
+            &base_card,
+            &json!({"s1": {"runState": "succeeded", "runStateAt": 1000}}),
+            2000.0,
+            &Value::Null,
+            &Value::Null,
+        );
+        assert_eq!(equal_ts["runState"], json!("succeeded"));
+        assert_eq!(equal_ts["attention"], json!({"kind": "error", "at": 1000.0}));
+
+        // Missing attention.at defaults to 0.0 and is cleared by any finite positive runStateAt.
+        let mut no_at_card = base_card.clone();
+        no_at_card["attention"] = json!({"kind": "error"});
+        let cleared_no_at = overlay_parts(
+            &succeeded_task,
+            &no_at_card,
+            &json!({"s1": {"runState": "succeeded", "runStateAt": 10}}),
+            2000.0,
+            &Value::Null,
+            &Value::Null,
+        );
+        assert_eq!(cleared_no_at["attention"], Value::Null);
+
+        // Non-error attention (e.g. completed) is NOT cleared even when runStateAt is newer.
+        let mut completed_card = base_card.clone();
+        completed_card["attention"] = json!({"kind": "completed", "at": 1000.0});
+        let kept = overlay_parts(
+            &task,
+            &completed_card,
+            &json!({"s1": {"runState": "succeeded", "runStateAt": 1500}}),
+            2000.0,
+            &Value::Null,
+            &Value::Null,
+        );
+        assert_eq!(kept["runState"], json!("succeeded"));
+        assert_eq!(kept["attention"], json!({"kind": "completed", "at": 1000.0}));
+    }
+
+    #[test]
+    fn executor_session_prefers_worker_session_over_commander_chat_session() {
+        let routed = json!({
+            "id": "t-routed",
+            "chatSessionId": "commander",
+            "routing": {
+                "mode": "commander",
+                "targetSessionId": "worker-1",
+                "workerSessionId": "worker-1"
+            },
+            "runState": "error",
+            "runStateAt": 1000
+        });
+        assert_eq!(executor_session(&routed), "worker-1");
+        assert_eq!(
+            run_state(
+                &routed,
+                &json!({
+                    "commander": {"runState": "error", "runStateAt": 2000},
+                    "worker-1": {"runState": "waiting", "runStateAt": 1500}
+                }),
+                3000.0
+            ),
+            json!("waiting")
+        );
+    }
 }

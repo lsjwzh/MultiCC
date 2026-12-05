@@ -173,6 +173,8 @@ pub struct ExternalVerdict {
     pub selected_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator_model: Option<String>,
 }
 
 pub fn jev_external_verdict(raw: &serde_json::Value, latency_ms: Option<f64>) -> ExternalVerdict {
@@ -776,6 +778,7 @@ pub fn parse_aux_eval_response(
         selected_cli,
         selected_model,
         selected_effort,
+        evaluator_model: None,
     })
 }
 

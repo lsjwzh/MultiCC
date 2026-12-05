@@ -11,9 +11,9 @@ use std::{
 use multicc_core::{
     chat_history_file, chat_ws_control,
     js::{self, JsString, JsValue as V},
-    quota_guard,
+    orchestration_store, quota_guard,
     session_records::{self, MutationError, RecordTables, SessionRecords},
-    ws_admission,
+    task_state_reconcile, ws_admission,
 };
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
@@ -265,22 +265,27 @@ pub(crate) async fn task_state(app: &App, id: &str) -> Result<Value, String> {
             .read(|tables| tables.sessions.get(&JsString::from(id.as_str())).cloned())?
             .ok_or("session not found")?;
         let snapshot = super::question::read(&root, &id, &record)?;
+        let persisted = record.get("taskState").map(js::to_serde);
+        let category_serde = js::to_serde(&snapshot.category);
+        let schedule =
+            orchestration_store::session_schedule_truth(&root.join("orchestration.sqlite"), &id)
+                .ok()
+                .flatten();
+        let reconciled = task_state_reconcile::reconcile_task_state(
+            persisted.as_ref(),
+            schedule.as_ref(),
+            Some(&category_serde),
+            false,
+            None,
+        );
         let mut state = js::to_serde(&session_records::task_state_defaults());
-        if let Some(fields) = record
-            .get("taskState")
-            .map(js::to_serde)
-            .and_then(|s| s.as_object().cloned())
-        {
-            state
-                .as_object_mut()
-                .expect("task state defaults")
-                .extend(fields);
-        }
-        if let Some(fields) = js::to_serde(&snapshot.category).as_object() {
-            state
-                .as_object_mut()
-                .expect("task state defaults")
-                .extend(fields.clone());
+        if let Some(target) = state.as_object_mut() {
+            if let Some(fields) = category_serde.as_object() {
+                target.extend(fields.clone());
+            }
+            if let Some(fields) = reconciled.as_object() {
+                target.extend(fields.clone());
+            }
         }
         state["pendingUserInput"] = js::to_serde(&snapshot.pending);
         Ok(state)
@@ -409,14 +414,26 @@ pub(super) fn available(state: &Session) -> bool {
 }
 
 /// Install the committed snapshot while the caller still holds the live lock.
-pub(super) fn refresh_live(state: &mut Session, record: V, cwd: Option<PathBuf>) {
+pub(super) async fn refresh_live(state: &mut Session, record: V, cwd: Option<PathBuf>) {
     if let Some(cwd) = cwd {
         state.stored.cwd = cwd;
     }
     let native_id = thread(&record);
     if state.stored.native_id != native_id {
+        state.native_started = if !native_id.is_empty()
+            && store::public_chat(&record)
+            && store::is_claude(&record)
+        {
+            let probe_id = native_id.clone();
+            tokio::task::spawn_blocking(move || {
+                multicc_core::missing_resume_recovery::has_native_transcript(&probe_id)
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
         state.stored.native_id = native_id;
-        state.native_started = false;
     }
     state.stored.record = record;
 }
@@ -424,7 +441,7 @@ pub(super) fn refresh_live(state: &mut Session, record: V, cwd: Option<PathBuf>)
 /// The caller holds Host.records and the live session lock, if one exists.
 pub(super) async fn retire_deleted_session(host: &Host, id: &str, state: Option<&mut Session>) {
     if let Some(state) = state {
-        refresh_live(state, V::Null, None);
+        refresh_live(state, V::Null, None).await;
     }
     host.sessions.lock().await.remove(id);
     host.publish(
@@ -556,7 +573,7 @@ async fn change_record_in_tables<T: Send + 'static>(
         })
         .await?;
         if let Some(state) = locked.live.as_mut() {
-            refresh_live(state, updated.clone(), cwd);
+            refresh_live(state, updated.clone(), cwd).await;
         }
         let view = js::to_serde(&updated);
         if restored_workspace
@@ -739,6 +756,16 @@ fn publish_profile_change(host: &Host, id: &str, before: &Value, current: &Value
             false,
         );
     }
+    if before["taskState"]["apiError"] != current["taskState"]["apiError"]
+        && current["taskState"]["apiError"].is_null()
+    {
+        let record_js = js::from_serde(current);
+        host.publish(
+            id,
+            super::frames::task_state_payload_from_record(&record_js),
+            false,
+        );
+    }
     if chat_scope_changed {
         let reason = if task_binding_changed {
             "task_binding_changed"
@@ -806,13 +833,21 @@ pub(super) async fn apply_pending(app: &App, id: &str, state: &mut Session) -> R
                     quota_guard::set(row, "cliSessionId", native_id);
                     quota_guard::set(row, "_streamSessionId", V::Null);
                 }
+                if let Some(V::Object(_)) = row.get("taskState") {
+                    let mut task_state = row.get("taskState").cloned().unwrap_or(V::Null);
+                    quota_guard::set(&mut task_state, "apiError", V::Null);
+                    if store::text(&task_state, "runState") == "error" {
+                        quota_guard::set(&mut task_state, "runState", V::from("idle"));
+                    }
+                    quota_guard::set(row, "taskState", task_state);
+                }
                 quota_guard::set(row, "pendingConfiguration", V::Null);
                 Ok(row.clone())
             },
         )
     })
     .await?;
-    refresh_live(state, updated, None);
+    refresh_live(state, updated, None).await;
     if state.stored.record != old_route {
         let id = store::text(&state.stored.record, "id");
         if old_route.get("pendingCliHandoff") != state.stored.record.get("pendingCliHandoff") {
@@ -831,6 +866,18 @@ pub(super) async fn apply_pending(app: &App, id: &str, state: &mut Session) -> R
             &id,
             json!({"type":"session_configuration_applied","sessionId":id}),
         );
+        let had_api_error = old_route
+            .get("taskState")
+            .is_some_and(|t| js::truthy_opt(t.get("apiError")));
+        let has_api_error = state
+            .stored
+            .record
+            .get("taskState")
+            .is_some_and(|t| js::truthy_opt(t.get("apiError")));
+        if had_api_error && !has_api_error {
+            app.native_chat
+                .publish(&id, super::frames::task_state_payload(&state.stored), false);
+        }
     }
     Ok(())
 }
@@ -919,7 +966,7 @@ pub(super) async fn refresh_chat(app: &App, id: &str, state: &mut Session) -> Re
         retire_deleted_session(&app.native_chat, id, Some(state)).await;
         return Err("session not found".into());
     };
-    refresh_live(state, record, cwd);
+    refresh_live(state, record, cwd).await;
     Ok(())
 }
 
@@ -1598,13 +1645,6 @@ fn task_entry(
         } else {
             board_task["origin"] != "board"
         };
-    let classify = match session_id {
-        Some(sid) => owner
-            .session(&JsString::from(sid))?
-            .and_then(|record| record.get("taskState").map(js::to_serde))
-            .unwrap_or(Value::Null),
-        None => Value::Null,
-    };
     let mut rows = Vec::new();
     if let Some(sid) = session_id {
         if check_id(sid).is_ok() {
@@ -1623,6 +1663,35 @@ fn task_entry(
             }
         }
     }
+    let latest_ts = task_state_reconcile::latest_success_assistant_ts_from_values(&rows);
+    let classify = match session_id {
+        Some(sid) => {
+            let persisted = owner
+                .session(&JsString::from(sid))?
+                .and_then(|record| record.get("taskState").map(js::to_serde));
+            let schedule = orchestration_store::session_schedule_truth(
+                &root.join("orchestration.sqlite"),
+                sid,
+            )
+            .ok()
+            .flatten();
+            let mut reconciled = task_state_reconcile::reconcile_task_state(
+                persisted.as_ref(),
+                schedule.as_ref(),
+                None,
+                false,
+                latest_ts,
+            );
+            if let Some(obj) = reconciled.as_object_mut() {
+                if !obj.contains_key("state") {
+                    let state_val = obj.get("classifyState").cloned().unwrap_or(Value::Null);
+                    obj.insert("state".into(), state_val);
+                }
+            }
+            reconciled
+        }
+        None => Value::Null,
+    };
     Ok(json!({
         "task": task,
         "sessionId": session_id,
@@ -1922,7 +1991,7 @@ pub(crate) async fn patch_task_state(
         })
         .await?;
         if let Some(state) = locked.live.as_mut() {
-            refresh_live(state, updated, None);
+            refresh_live(state, updated, None).await;
         }
         Ok(())
     })
@@ -2015,7 +2084,7 @@ pub(crate) async fn release_agy_account_references(
         let released = committed.len();
         for (id, _, state) in live {
             if let (Some(mut state), Some(row)) = (state, committed.get(id)) {
-                refresh_live(&mut state, row.clone(), None);
+                refresh_live(&mut state, row.clone(), None).await;
                 host.publish(
                     id,
                     value(json!({"type":"session_configuration_applied","sessionId":id})),

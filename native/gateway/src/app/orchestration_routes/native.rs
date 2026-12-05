@@ -748,6 +748,9 @@ async fn queue_action(
         "resume" | "retry" => chat::retry_queue(app, session, body, key).await?,
         _ => unreachable!("already validated action"),
     };
+    if result["ok"] == true {
+        crate::ws_chat_native::question_delivery::queue_changed(app, session).await;
+    }
     scheduler.wake();
     Ok(mutation(result))
 }

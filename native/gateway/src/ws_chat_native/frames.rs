@@ -9,7 +9,8 @@ use multicc_core::{
     cli_capability, cli_switch, event_routes,
     http_gate::encode_uri_component,
     js::{self, JsValue as V},
-    provider_error, quota_guard,
+    orchestration_store::SessionScheduleTruth,
+    provider_error, quota_guard, task_state_reconcile,
 };
 use serde_json::{json, Value};
 
@@ -98,6 +99,8 @@ pub(super) async fn initial_frames(
     archive: bool,
     shell_history: Option<Vec<V>>,
     task_shell: bool,
+    schedule_truth: Option<&SessionScheduleTruth>,
+    work_category: Option<&V>,
 ) -> Vec<String> {
     let stored = &session.stored;
     let record = &stored.record;
@@ -227,7 +230,19 @@ pub(super) async fn initial_frames(
     }))];
     let (page, has_more, scoped, token_usage) = history_page(session, archive, shell_history);
     let fitted = chat_history_frame::fit(&page, has_more, &Default::default());
-    let seed = task_state(stored);
+    let persisted_serde = stored.record.get("taskState").map(js::to_serde);
+    let work_category_serde = work_category.map(js::to_serde);
+    let latest_ts = task_state_reconcile::latest_success_assistant_ts_from_js(&stored.messages);
+    let reconciled = task_state_reconcile::reconcile_task_state(
+        persisted_serde.as_ref(),
+        schedule_truth,
+        work_category_serde.as_ref(),
+        streaming,
+        latest_ts,
+    );
+    let reconciled_js = (!reconciled.is_null()).then(|| js::from_serde(&reconciled));
+    let seed_facts = task_state_facts_for(stored, reconciled_js.as_ref());
+    let seed = chat_task_state_frame::seed(reconciled_js.as_ref(), &seed_facts);
     let facts = chat_connect_replay::Facts {
         replay_messages: fitted.messages.len(),
         // A scoped page currently contains durable rows from multiple
@@ -286,9 +301,11 @@ pub(super) async fn initial_frames(
     frames
 }
 
-pub(super) fn task_state(stored: &super::Stored) -> Option<V> {
-    let task = stored.record.get("taskState");
-    let facts = chat_task_state_frame::Facts {
+fn task_state_facts_for(
+    stored: &super::Stored,
+    task: Option<&V>,
+) -> chat_task_state_frame::Facts {
+    chat_task_state_frame::Facts {
         task_short_code: stored
             .messages
             .iter()
@@ -297,8 +314,33 @@ pub(super) fn task_state(stored: &super::Stored) -> Option<V> {
             .find_map(|row| optional_text(row, "taskShortCode"))
             .unwrap_or_default(),
         ..Default::default()
-    };
+    }
+}
+
+fn task_state_facts(stored: &super::Stored) -> chat_task_state_frame::Facts {
+    task_state_facts_for(stored, stored.record.get("taskState"))
+}
+
+pub(super) fn task_state(stored: &super::Stored) -> Option<V> {
+    let task = stored.record.get("taskState");
+    let facts = task_state_facts(stored);
     chat_task_state_frame::seed(task, &facts)
+}
+
+/// Unconditional live-broadcast `task_state` payload. Unlike `task_state()`
+/// (which gates initial WS connect seeds via `chat_task_state_frame::seed`),
+/// live turn transitions must still publish `apiError: null` even when `goal`
+/// is empty and `phase` is `"idle"`.
+pub(super) fn task_state_payload(stored: &super::Stored) -> V {
+    let task = stored.record.get("taskState");
+    let facts = task_state_facts(stored);
+    chat_task_state_frame::payload(task, &facts)
+}
+
+pub(crate) fn task_state_payload_from_record(record: &V) -> V {
+    let task = record.get("taskState");
+    let facts = chat_task_state_frame::Facts::default();
+    chat_task_state_frame::payload(task, &facts)
 }
 
 pub(super) fn notify(phase: &str, goal: &str) -> V {
@@ -314,6 +356,44 @@ pub(super) fn notify(phase: &str, goal: &str) -> V {
         format!("{label}：{goal}")
     };
     value(json!({"type":"notify","state":state,"message":message}))
+}
+
+pub(super) fn classify_provider_error(
+    cli: &V,
+    safe_message: &V,
+    code: Option<&str>,
+    fence: &str,
+    elapsed_ms: f64,
+    now: f64,
+) -> V {
+    let raw = value(json!({"message":js::to_serde(safe_message),"code":code}));
+    let args =
+        json!({"source":"claude_result","provider":js::to_serde(cli),"error":js::to_serde(&raw)});
+    let failure = provider_error::classify(&args.to_string())
+        .ok()
+        .and_then(|raw| js::json_parse(&raw).ok())
+        .unwrap_or(V::Null);
+    let context = value(json!({
+        "source":"claude_result","provider":js::to_serde(cli),"attempt":1,"maxAttempts":1,
+        "phase":if fence == "none" { "before_first_token" } else { "after_first_token" },
+        "partialOutput":fence == "visible_output","sideEffects":fence == "tool_intent",
+        "turnElapsedMs":elapsed_ms
+    }));
+    api_error_policy::decide(
+        &raw,
+        &context,
+        &api_error_policy::NormalizeDeps {
+            source: "claude_result".into(),
+            provider: js::js_to_string(cli),
+            upstream: V::Null,
+            failure,
+            rejection: V::Null,
+            now,
+            known: false,
+        },
+        &|_| f64::NAN,
+        &mut || 0.0,
+    )
 }
 
 pub(super) fn provider_failure(
@@ -335,36 +415,9 @@ pub(super) fn provider_failure(
         js::js_to_string(&safe).to_string_lossy()
     );
     let now = auth_runtime::now_ms();
-    let raw = value(json!({"message":js::to_serde(&safe),"code":code}));
     let cli = super::property(&turn.route.scope, "cli");
-    let args =
-        json!({"source":"claude_result","provider":js::to_serde(&cli),"error":js::to_serde(&raw)});
-    let failure = provider_error::classify(&args.to_string())
-        .ok()
-        .and_then(|raw| js::json_parse(&raw).ok())
-        .unwrap_or(V::Null);
     let elapsed = turn.start.elapsed().as_millis() as f64;
-    let context = value(json!({
-        "source":"claude_result","provider":js::to_serde(&cli),"attempt":1,"maxAttempts":1,
-        "phase":if fence == "none" { "before_first_token" } else { "after_first_token" },
-        "partialOutput":fence == "visible_output","sideEffects":fence == "tool_intent",
-        "turnElapsedMs":elapsed
-    }));
-    let decision = api_error_policy::decide(
-        &raw,
-        &context,
-        &api_error_policy::NormalizeDeps {
-            source: "claude_result".into(),
-            provider: js::js_to_string(&cli),
-            upstream: V::Null,
-            failure,
-            rejection: V::Null,
-            now,
-            known: false,
-        },
-        &|_| f64::NAN,
-        &mut || 0.0,
-    );
+    let decision = classify_provider_error(&cli, &safe, code, fence, elapsed, now);
     let message = V::String(api_error_policy::retry_notice(&decision));
     let details = decision.get("error").unwrap_or(&V::Null);
     let mut durable = V::object(vec![

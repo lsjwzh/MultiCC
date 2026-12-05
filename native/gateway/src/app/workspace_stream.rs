@@ -17,6 +17,7 @@ use hyper_util::rt::TokioIo;
 use multicc_core::{
     api_contract::WS_API_VERSION,
     docs_memory_routes::files::safe_segment,
+    orchestration_store, task_state_reconcile,
     workspace_sockets::{Heartbeat, HeartbeatTick, Limits, Replay, Scope, RING_CAPACITY},
     ws_admission::{self, Step},
 };
@@ -135,6 +136,11 @@ pub(crate) fn append(
 }
 
 fn snapshot(app: &App, scope: &Scope) -> Result<(Value, broadcast::Receiver<Event>), String> {
+    let schedule_truths = orchestration_store::all_session_schedule_truths(
+        &app.data_root.join("orchestration.sqlite"),
+    )
+    .map(|(_, map)| map)
+    .unwrap_or_default();
     let (dirs, sessions) = app.session_records()?.read(|tables| {
         let convert = multicc_core::js::to_serde;
         (
@@ -164,7 +170,14 @@ fn snapshot(app: &App, scope: &Scope) -> Result<(Value, broadcast::Receiver<Even
             .iter()
             .filter(|row| row["dirId"] == id && row["taskExecutionSlot"] != true)
             .map(|row| {
-                let task = &row["taskState"];
+                let sid = row["id"].as_str();
+                let task = task_state_reconcile::reconcile_task_state(
+                    row.get("taskState"),
+                    sid.and_then(|s| schedule_truths.get(s)),
+                    None,
+                    false,
+                    None,
+                );
                 json!({
                     "id":row["id"], "label":row["label"],
                     "classifyState":task["classifyState"], "goal":task["goal"],

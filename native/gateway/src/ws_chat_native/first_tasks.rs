@@ -51,6 +51,60 @@ pub(crate) fn index(file: &Path, board: &mut Value, task: &Value) -> Result<(), 
     Ok(())
 }
 
+/// Keep `task_board.json`'s `tasks[task_id].runState` / `runStateAt` in sync
+/// with native Rust turn lifecycle transitions so Air headers/cards clear stale
+/// `"error"` states once a subsequent turn runs or succeeds.
+pub(crate) fn sync_task_board_run_state(
+    root: &Path,
+    task_id: &str,
+    next_run_state: &str,
+    now_ms: f64,
+) -> Result<bool, String> {
+    if task_id.is_empty() || next_run_state.is_empty() {
+        return Ok(false);
+    }
+    for _ in 0..5 {
+        let mut board = crate::app::task_routes::native::read_board(root)?;
+        if board.is_null() {
+            return Ok(false);
+        }
+        let Some(card) = board
+            .get_mut("tasks")
+            .and_then(Value::as_object_mut)
+            .and_then(|tasks| tasks.get_mut(task_id))
+            .filter(|card| card.is_object())
+        else {
+            return Ok(false);
+        };
+        let prev = card.get("runState").cloned().unwrap_or(Value::Null);
+        let has_stamp = card
+            .get("runStateAt")
+            .and_then(Value::as_f64)
+            .is_some_and(|n| n.is_finite() && n > 0.0);
+        if prev.as_str() == Some(next_run_state) && has_stamp {
+            return Ok(false);
+        }
+        card["runState"] = json!(next_run_state);
+        card["runStateAt"] = json!(now_ms);
+        let note = multicc_core::task_domain::cards::attention(&json!({
+            "action": "note",
+            "task": card,
+            "previous": prev,
+            "next": next_run_state,
+            "at": now_ms,
+        }));
+        if note["changed"] == true && note["task"].is_object() {
+            *card = note["task"].clone();
+        }
+        match crate::app::task_routes::native::persist(root, &mut board) {
+            Ok(()) => return Ok(true),
+            Err(error) if error == "TASK_BOARD_REVISION_CONFLICT" => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err("TASK_BOARD_REVISION_CONFLICT".into())
+}
+
 pub(super) fn migrate(root: &Path, owner: &SessionRecords) -> Result<Vec<String>, String> {
     let (records, directories) = owner.read(|tables| {
         let records = tables.sessions.values().cloned().collect::<Vec<_>>();

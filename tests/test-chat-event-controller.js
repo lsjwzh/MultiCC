@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 
 const liveUiApi = require('../public/chat-live-ui');
 require('../public/chat-rate-limit'); // registers global.MultiCCChatRateLimit for the rate_limit_event case
@@ -13,9 +14,13 @@ const eventApi = require('../public/chat-event-controller');
 
 const ROOT = path.join(__dirname, '..');
 
-// 目录是断言的中文来源：界面文案走 t()，测试就注入同一份目录，见 zhT。
-const ZH = JSON.parse(fs.readFileSync(path.join(ROOT, 'app/assets/i18n/zh.json'), 'utf8'));
-const EN = JSON.parse(fs.readFileSync(path.join(ROOT, 'app/assets/i18n/en.json'), 'utf8'));
+// 目录是断言的中文来源：界面文案走 t()，测试就注入同一份 Web 目录，见 zhT。
+const I18N_CTX = { window: {} };
+vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'public/i18n-catalog.js'), 'utf8'), I18N_CTX, {
+  filename: 'public/i18n-catalog.js',
+});
+const ZH = I18N_CTX.window.MULTICC_I18N_CATALOG.zh;
+const EN = I18N_CTX.window.MULTICC_I18N_CATALOG.en;
 const dictT = dict => (key, params) => String(dict[key] ?? key)
   .replace(/\{(\w+)\}/g, (_, name) => (params && name in params ? String(params[name]) : `{${name}}`));
 const zhT = dictT(ZH);
@@ -1471,8 +1476,12 @@ test('api_error_policy renders into the api-error bar and clears on the next str
   assert.equal(bar.style.display, '');
   assert.equal(bar.children[0].textContent, 'API claude · rate_limit · HTTP 429 · 上游 429，已排队重试');
   assert.equal(bar.children[1].tagName, 'DETAILS');
+  assert.ok(bar.title.length > 0);
+  bar.appendChild(doc.createElement('button'));
   liveUi.clearApiError();
   assert.equal(bar.style.display, 'none');
+  assert.equal(bar.title, '');
+  assert.equal(bar.children.length, 0);
   liveUi.renderApiError({
     state: 'failed',
     provider: 'claude',
@@ -1515,6 +1524,69 @@ test('task_state replays the persisted apiError envelope so a reopened page re-s
   assert.equal(rendered.length, 1);
   assert.equal(cleared, 2);
   assert.equal(offered.length, 1, 'a cancelled turn never re-offers the doctor');
+});
+
+test('task_state with apiError: null still clears even when liveUi only exposes clearApiError', () => {
+  let cleared = 0;
+  const fixture = controllerFixture();
+  const generation = fixture.controller.beginGeneration();
+  delete fixture.liveUi.renderApiError;
+  fixture.liveUi.clearApiError = () => { cleared += 1; };
+  // Older task_state frames without apiError still must not clear.
+  fixture.controller.handleEvent({ type: 'task_state', goal: 'g', classifyState: 'P' }, generation);
+  assert.equal(cleared, 0);
+  // Explicit apiError: null clears even without renderApiError on liveUi.
+  fixture.controller.handleEvent({ type: 'task_state', goal: 'g', classifyState: 'P', apiError: null }, generation);
+  assert.equal(cleared, 1);
+});
+
+test('successful result clears stale #api-error-bar while failed results preserve it', () => {
+  const { document: doc, ids } = fakeDocument();
+  const bar = new FakeElement('div');
+  ids.set('api-error-bar', bar);
+  const realLiveUi = liveUiApi.createLiveUi({
+    document: doc,
+    messagesEl: new FakeElement('div'),
+    translate: key => key,
+    maybeScrollToBottom() {},
+    debug() {},
+  });
+  const fixture = controllerFixture();
+  fixture.liveUi.renderApiError = realLiveUi.renderApiError;
+  fixture.liveUi.clearApiError = realLiveUi.clearApiError;
+  const generation = fixture.controller.beginGeneration();
+
+  fixture.controller.handleEvent({
+    type: 'api_error_policy',
+    state: 'failed',
+    provider: 'claude',
+    category: 'network',
+    httpStatus: 502,
+    message: 'upstream 502',
+    action: 'fail',
+  }, generation);
+  assert.equal(bar.style.display, '');
+  assert.ok(bar.children.length > 0);
+  assert.ok(bar.title.length > 0);
+
+  // Failed results must not clear the error bar.
+  fixture.controller.handleEvent({ type: 'result', is_error: true }, generation);
+  assert.equal(bar.style.display, '');
+  assert.ok(bar.children.length > 0);
+
+  fixture.controller.handleEvent({ type: 'result', errors: ['upstream failed'] }, generation);
+  assert.equal(bar.style.display, '');
+  assert.ok(bar.children.length > 0);
+
+  fixture.controller.handleEvent({ type: 'result', subtype: 'error_during_execution' }, generation);
+  assert.equal(bar.style.display, '');
+  assert.ok(bar.children.length > 0);
+
+  // A successful result clears and empties the stale bar as a fallback.
+  fixture.controller.handleEvent({ type: 'result', subtype: 'success', is_error: false, errors: [] }, generation);
+  assert.equal(bar.style.display, 'none');
+  assert.equal(bar.title, '');
+  assert.equal(bar.children.length, 0);
 });
 
 test('a cancelled E verdict presents 已取消 on the classify bar instead of API 异常', () => {
@@ -2246,6 +2318,190 @@ test('the live verdict line carries the persisted note key so a replay adopts it
   }, { noteClientMsgId: 'auto-route-turn-10-1' }), generation);
   const keys = fixture.nodes().map(node => node.dataset.clientMsgId);
   assert.deepEqual(keys, ['auto-route-turn-9-1', 'auto-route-turn-10-1']);
+});
+
+test('smart auto-route formats Aux reason, judge model, local fallbacks, cache, and switches', () => {
+  // 1) Aux 判定：含原因 + 判定模型（中英双语）
+  const auxComplex = autoRoute({
+    source: 'smart',
+    evaluatorSource: 'aux',
+    evaluatorModel: 'glm-5.3-flash',
+    tier: 'complex',
+    tierLabel: '复杂任务',
+    evalReason: '排查多文件状态并修改 Rust',
+    latencyMs: 320,
+    cacheLocked: false,
+  }, {
+    providerName: 'Zhipu GLM',
+    model: 'glm-5.4',
+    tier: 'complex',
+    preferredTier: 'complex',
+  });
+  assert.equal(
+    eventApi.formatAutoRouteNote(auxComplex, zhT),
+    '🧭 智能判定：复杂任务（排查多文件状态并修改 Rust）· 判定模型 glm-5.3-flash → Zhipu GLM（glm-5.4）',
+  );
+  assert.equal(
+    eventApi.formatAutoRouteNote(auxComplex, dictT(EN)),
+    '🧭 Smart route: complex task (排查多文件状态并修改 Rust) · Judge glm-5.3-flash → Zhipu GLM (glm-5.4)',
+  );
+
+  // 2) 各 tier 映射（simple/standard/frontier/自定义 tierLabel 回退）与安全清洗（去控制字符 + ≤60 字 + judge 校验）
+  assert.equal(
+    eventApi.formatAutoRouteNote(autoRoute({
+      source: 'smart',
+      evaluatorSource: 'aux',
+      evaluatorModel: 'bad\nmodel',
+      tier: 'frontier',
+      evalReason: '架构\n\t设计\x07' + '字'.repeat(80),
+    }, { providerName: 'OpenRouter', model: 'gpt-5.5', tier: 'frontier' }), zhT),
+    `🧭 智能判定：高难前沿任务（架构 设计 ${'字'.repeat(54)}）→ OpenRouter（gpt-5.5）`,
+    '非法控制字符的判定模型被隐藏，原因清洗控制字符并截断到 60 字以内',
+  );
+  assert.equal(
+    eventApi.formatAutoRouteNote(autoRoute({
+      source: 'smart',
+      evaluatorSource: 'aux',
+      evaluatorModel: 'm'.repeat(129),
+      tier: 'custom_tier',
+      tierLabel: '专项任务',
+      evalReason: '长度超限判定模型不显示',
+    }, { providerName: 'Zhipu GLM', model: null, tier: 'custom_tier' }), zhT),
+    '🧭 智能判定：专项任务（长度超限判定模型不显示）→ Zhipu GLM',
+  );
+
+  // 3) local 与 local_fallback（aux_timeout / aux_unconfigured / 其他错误）
+  assert.equal(
+    eventApi.formatAutoRouteNote(autoRoute({
+      source: 'smart',
+      evaluatorSource: 'local',
+      tier: 'standard',
+    }, { providerName: 'Zhipu GLM', model: 'glm-5.4', tier: 'standard' }), zhT),
+    '🧭 智能判定：标准任务（本地规则）→ Zhipu GLM（glm-5.4）',
+  );
+  assert.equal(
+    eventApi.formatAutoRouteNote(autoRoute({
+      source: 'smart',
+      evaluatorSource: 'local_fallback',
+      tier: 'simple',
+      fallbackReason: 'aux_timeout',
+    }, { providerName: 'DeepSeek', model: 'deepseek-v4-flash', tier: 'simple' }), zhT),
+    '🧭 智能判定：简单任务（本地规则 · Aux 超时）→ DeepSeek（deepseek-v4-flash）',
+  );
+  assert.equal(
+    eventApi.formatAutoRouteNote(autoRoute({
+      source: 'smart',
+      evaluatorSource: 'local_fallback',
+      tier: 'standard',
+      fallbackReason: 'aux_unconfigured',
+    }, { providerName: 'DeepSeek', model: 'deepseek-v4-flash', tier: 'standard' }), dictT(EN)),
+    '🧭 Smart route: standard task (local rules · Aux not configured) → DeepSeek (deepseek-v4-flash)',
+  );
+  assert.equal(
+    eventApi.formatAutoRouteNote(autoRoute({
+      source: 'smart',
+      evaluatorSource: 'local_fallback',
+      tier: 'complex',
+      fallbackReason: 'aux_http_502',
+    }, { providerName: 'Zhipu GLM', model: 'glm-5.4', tier: 'complex' }), zhT),
+    '🧭 智能判定：复杂任务（本地规则 · Aux 不可用）→ Zhipu GLM（glm-5.4）',
+  );
+
+  // 4) smart_cached（保护 Prompt Cache 沿用上次线路）
+  assert.equal(
+    eventApi.formatAutoRouteNote(autoRoute({
+      source: 'smart_cached',
+      evaluatorSource: 'cache',
+      cacheLocked: true,
+    }, { providerName: 'Zhipu GLM', model: 'glm-5.4' }), zhT),
+    '🧭 智能判定：沿用上次线路（保护缓存）→ Zhipu GLM（glm-5.4）',
+  );
+  assert.equal(
+    eventApi.formatAutoRouteNote(autoRoute({
+      source: 'smart_cached',
+      evaluatorSource: 'cache',
+      cacheLocked: true,
+    }, { providerName: 'Zhipu GLM', model: 'glm-5.4' }), dictT(EN)),
+    '🧭 Smart route: reusing cached line (Prompt Cache) → Zhipu GLM (glm-5.4)',
+  );
+
+  // 5) smart_switch（routePhase: switched）
+  assert.equal(
+    eventApi.formatAutoRouteNote(autoRoute({
+      source: 'smart_switch',
+      evaluatorSource: 'failover',
+      reasonCode: 'failover_http_4xx',
+      prevProviderName: 'Bad Provider',
+    }, { routePhase: 'switched', providerName: 'Zhipu GLM', model: 'glm-5.4' }), zhT),
+    '🧭 智能切线：Bad Provider 不可用，自动切换 → Zhipu GLM（glm-5.4）',
+  );
+  assert.equal(
+    eventApi.formatAutoRouteNote(autoRoute({
+      source: 'smart_switch',
+      evaluatorSource: 'failover',
+      evalReason: '原线路触发 429 限流',
+      prevProviderName: 'Bad Provider',
+    }, { routePhase: 'switched', providerName: 'Zhipu GLM', model: 'glm-5.4' }), zhT),
+    '🧭 智能切线：原线路触发 429 限流 → Zhipu GLM（glm-5.4）',
+  );
+  assert.equal(
+    eventApi.formatAutoRouteNote(autoRoute({
+      source: 'smart_switch',
+      evaluatorSource: 'failover',
+    }, { routePhase: 'switched', providerName: 'Zhipu GLM', model: 'glm-5.4' }), dictT(EN)),
+    '🧭 Smart switch: previous line failed, auto-switched → Zhipu GLM (glm-5.4)',
+  );
+});
+
+test('smart verdict rewrites the live judging line in place with noteClientMsgId and handles switched failover', () => {
+  const fixture = noteFixture();
+  const generation = fixture.controller.beginGeneration();
+  fixture.controller.handleEvent({
+    type: 'message_admission_progress', stage: 'auto_provider_routing', state: 'waiting',
+    reason: 'auto_provider_routing_pending', message: '排查 Rust 状态机', clientMsgId: 'c-smart-1',
+  }, generation);
+  assert.deepEqual(fixture.notes(), ['🧭 Jev 正在判断这条消息的难度…']);
+
+  fixture.controller.handleEvent(autoRoute({
+    source: 'smart',
+    evaluatorSource: 'aux',
+    evaluatorModel: 'glm-5.3-flash',
+    tier: 'complex',
+    evalReason: '排查多文件状态并修改 Rust',
+  }, {
+    providerName: 'Zhipu GLM',
+    model: 'glm-5.4',
+    tier: 'complex',
+    preferredTier: 'complex',
+    noteClientMsgId: 'auto-route-turn-smart-1',
+  }), generation);
+
+  assert.deepEqual(fixture.notes(), [
+    '🧭 智能判定：复杂任务（排查多文件状态并修改 Rust）· 判定模型 glm-5.3-flash → Zhipu GLM（glm-5.4）',
+  ]);
+  assert.equal(fixture.nodes()[0].dataset.clientMsgId, 'auto-route-turn-smart-1');
+
+  // 随后发生故障切线（routePhase: 'switched'）：追加切线提示并携带自己的 noteClientMsgId
+  fixture.controller.handleEvent(autoRoute({
+    source: 'smart_switch',
+    evaluatorSource: 'failover',
+    reasonCode: 'failover_http_4xx',
+    prevProviderName: 'Zhipu GLM',
+  }, {
+    routePhase: 'switched',
+    providerName: 'Backup GLM',
+    model: 'glm-5.4-air',
+    noteClientMsgId: 'auto-route-turn-smart-2',
+  }), generation);
+
+  assert.deepEqual(fixture.notes(), [
+    '🧭 智能判定：复杂任务（排查多文件状态并修改 Rust）· 判定模型 glm-5.3-flash → Zhipu GLM（glm-5.4）',
+    '🧭 智能切线：Zhipu GLM 不可用，自动切换 → Backup GLM（glm-5.4-air）',
+  ]);
+  assert.deepEqual(
+    fixture.nodes().map(node => node.dataset.clientMsgId),
+    ['auto-route-turn-smart-1', 'auto-route-turn-smart-2'],
+  );
 });
 
 test('Auto init frames name the line that last answered, not the first candidate', () => {

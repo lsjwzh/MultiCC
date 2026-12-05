@@ -142,15 +142,38 @@ impl TaskStore {
     /// repoint a lease at an unrelated process. Like every writer mutation
     /// this bumps the fence version: a drain racing the annotation must fail.
     pub fn writer_lease_annotate_pid(&mut self, input: &Value) -> Result<Value> {
+        self.writer_lease_set_pid(input, false, false)
+    }
+
+    /// Replace the spawned child's pid on an already-registered active writer
+    /// during an in-turn restart/failover respawn, bumping the fence version.
+    pub fn writer_lease_replace_pid(&mut self, input: &Value) -> Result<Value> {
+        self.writer_lease_set_pid(input, true, false)
+    }
+
+    pub(super) fn writer_lease_clear_pid(&mut self, input: &Value) -> Result<Value> {
+        self.writer_lease_set_pid(input, true, true)
+    }
+
+    fn writer_lease_set_pid(
+        &mut self,
+        input: &Value,
+        allow_replace_pid: bool,
+        clear_pid: bool,
+    ) -> Result<Value> {
         let workspace = text(&input["workspaceId"]).to_owned();
         let writer = text(&input["writerId"]).to_owned();
         let kind = text(&input["writerKind"]);
-        let pid = input["pid"].as_u64().filter(|pid| *pid > 0);
         if !valid_fact_id(&writer) || !["session", "background", "stream"].contains(&kind) {
             return Err("writer_lease_identity_required".into());
         }
-        let Some(pid) = pid else {
-            return Err("writer_lease_identity_required".into());
+        let pid = if clear_pid {
+            None
+        } else {
+            let Some(pid) = input["pid"].as_u64().filter(|pid| *pid > 0) else {
+                return Err("writer_lease_identity_required".into());
+            };
+            Some(pid)
         };
         let result = self.atomic(|store| {
             // Same identity rules as a release: the immutable lease id,
@@ -181,10 +204,16 @@ impl TaskStore {
             if text(&holder["state"]) != "active" {
                 return Err("writer_lease_stale".into());
             }
-            match holder["pid"].as_u64().filter(|prior| *prior > 0) {
-                Some(prior) if prior != pid => return Err("writer_lease_stale".into()),
-                Some(_) => {}
-                None => holder["pid"] = json!(pid),
+            if let Some(pid) = pid {
+                match holder["pid"].as_u64().filter(|prior| *prior > 0) {
+                    Some(prior) if prior != pid && !allow_replace_pid => {
+                        return Err("writer_lease_stale".into());
+                    }
+                    Some(prior) if prior == pid => {}
+                    _ => holder["pid"] = json!(pid),
+                }
+            } else {
+                holder["pid"] = Value::Null;
             }
             let mut fence_input = input.clone();
             fence_input["epoch"] = current["epoch"].clone();

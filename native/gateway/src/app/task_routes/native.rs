@@ -12,6 +12,7 @@ use multicc_core::{
         host::{Dates, Facts, Order},
         normalize, num, planning, repository, text, truth, view,
     },
+    task_state_reconcile,
     task_store::TaskStore,
 };
 use serde_json::{json, Value};
@@ -31,6 +32,37 @@ pub(crate) fn records(app: &App) -> Result<(Vec<Value>, Vec<Value>), String> {
             tables.directories.values().map(js::to_serde).collect(),
         )
     })
+}
+
+pub(crate) fn reconcile_records_with_orchestration(root: &Path, records: &mut [Value]) {
+    let schedule_truths =
+        orchestration_store::all_session_schedule_truths(&root.join("orchestration.sqlite"))
+            .map(|(_, map)| map)
+            .unwrap_or_default();
+    for record in records.iter_mut() {
+        let Some(id) = record["id"].as_str() else {
+            continue;
+        };
+        let reconciled = task_state_reconcile::reconcile_task_state(
+            record.get("taskState"),
+            schedule_truths.get(id),
+            None,
+            false,
+            None,
+        );
+        if !reconciled.is_null() {
+            record["taskState"] = reconciled;
+            let (next_run_state, _) = task_state_reconcile::reconciled_run_state_fact(
+                &record["taskState"],
+                record["runState"].as_str(),
+            );
+            if let Some(next_run_state) = next_run_state {
+                if record["runState"].as_str() != Some(next_run_state.as_str()) {
+                    record["runState"] = Value::String(next_run_state);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) async fn busy_sessions(app: &App) -> Result<HashSet<String>, String> {
@@ -189,7 +221,7 @@ pub(super) fn planning_request(
 ) -> Result<Value, String> {
     let root = &app.data_root;
     let mut state = read_board(root)?;
-    let (records, directories) = records(app)?;
+    let (mut records, directories) = records(app)?;
     let mut body = request["body"]
         .as_object()
         .cloned()
@@ -269,6 +301,7 @@ pub(super) fn planning_request(
         }
     }
     let committed = &outcome["task"];
+    reconcile_records_with_orchestration(root, &mut records);
     let dto = task_dto(&state, committed, &records, facts.host());
     match persist(root, &mut state) {
         Ok(()) => {}
@@ -296,13 +329,21 @@ pub(crate) fn task_dto(
         .iter()
         .filter_map(|r| {
             r["id"].as_str().map(|id| {
-                (
-                    id.to_owned(),
-                    json!({
-                        "hasTurn":board::session_has_turn(r),
-                        "runState":r["runState"],
-                    }),
-                )
+                let (reconciled_state, run_state_at) =
+                    task_state_reconcile::reconciled_run_state_fact(
+                        &r["taskState"],
+                        r["runState"].as_str(),
+                    );
+                let run_state = reconciled_state
+                    .map(Value::String)
+                    .unwrap_or_else(|| r["runState"].clone());
+                let mut fact = serde_json::Map::with_capacity(3);
+                fact.insert("hasTurn".to_owned(), json!(board::session_has_turn(r)));
+                fact.insert("runState".to_owned(), run_state);
+                if let Some(at) = run_state_at {
+                    fact.insert("runStateAt".to_owned(), json!(at));
+                }
+                (id.to_owned(), Value::Object(fact))
             })
         })
         .collect::<serde_json::Map<_, _>>();
@@ -410,7 +451,8 @@ fn busy_queue(
 
 pub(super) fn graph(app: &App, dir: &str) -> Result<Value, String> {
     let board = read_board(&app.data_root)?;
-    let (records, directories) = records(app)?;
+    let (mut records, directories) = records(app)?;
+    reconcile_records_with_orchestration(&app.data_root, &mut records);
     let mut store = store(&app.data_root)?;
     let mut graph = json!({});
     for (key, kind) in [
@@ -550,7 +592,7 @@ pub(super) fn status(app: &App, request: &Value, live: &HashSet<String>) -> Resu
         return Ok(reject(409, "task_archived"));
     }
     let id = text(&task["id"]).to_owned();
-    let (records, _) = records(app)?;
+    let (mut records, _) = records(app)?;
     let mut db = store(root)?;
     if mutation_fenced(&mut db, &task)? {
         return Ok(reject(409, "task_busy"));
@@ -623,6 +665,7 @@ pub(super) fn status(app: &App, request: &Value, live: &HashSet<String>) -> Resu
         }
         state["tasks"][&id] = task;
     }
+    reconcile_records_with_orchestration(root, &mut records);
     let dto = task_dto(&state, &state["tasks"][&id], &records, facts.host());
     if let Err(error) = persist(root, &mut state) {
         if error == "TASK_BOARD_REVISION_CONFLICT" {
@@ -662,7 +705,7 @@ pub(super) fn relocate_board(
     if dir.is_empty() {
         return Ok(reject(400, "dirId required"));
     }
-    let (records, dirs) = records(app)?;
+    let (mut records, dirs) = records(app)?;
     let Some(target) = dirs.iter().find(|d| d["id"] == dir) else {
         return Ok(reject(404, "target directory not found"));
     };
@@ -675,6 +718,7 @@ pub(super) fn relocate_board(
     if !pending.is_null() {
         return Ok(None);
     }
+    reconcile_records_with_orchestration(root, &mut records);
     let facts = board_facts(&state, &Value::Null);
     if board::dir(&state, &task) == dir {
         return Ok(Some(

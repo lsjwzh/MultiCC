@@ -84,6 +84,7 @@ pub(super) struct Version {
     board: BoardVersion,
     store_identity: DatabaseIdentity,
     store_epoch: Value,
+    orchestration_revision: u64,
     pub records: (Vec<Value>, Vec<Value>),
     pub lists: AirLists,
 }
@@ -109,6 +110,10 @@ impl Version {
             &mut resident.db,
             json!({"op":"epoch","kinds":["task","link","shell","link-task","workspace:record","workspace:lease"]}),
         )?;
+        let orchestration_revision = multicc_core::orchestration_store::orchestration_revision(
+            &app.data_root.join("orchestration.sqlite"),
+        )
+        .unwrap_or(0);
         // Both record tables come from one owner read, including staged changes.
         // The owner supplies the snapshot, so no file read can hide those changes.
         let records = shared::records(app)?;
@@ -117,6 +122,7 @@ impl Version {
             board,
             store_identity: resident.identity,
             store_epoch,
+            orchestration_revision,
             records,
             lists,
         }))

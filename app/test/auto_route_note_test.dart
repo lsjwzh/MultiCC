@@ -382,4 +382,306 @@ void main() {
     idle.adoptReplay(replay, messages);
     expect(replay, hasLength(1));
   });
+
+  test('smart route formats Aux reason, judge model, and latency in zh and en', () {
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': '智谱',
+        'model': 'glm-4.6',
+        'routing': {
+          'source': 'smart',
+          'evaluatorSource': 'aux',
+          'evaluatorModel': 'deepseek-chat',
+          'tier': 'frontier',
+          'tierLabel': '高难前沿',
+          'evalReason': '涉及分布式状态机与跨文件重构',
+          'latencyMs': 640,
+        },
+      }),
+      '🧭 智能判定：高难前沿任务（涉及分布式状态机与跨文件重构）· 判定模型 deepseek-chat → 智谱（glm-4.6） · 用时 0.6 秒',
+    );
+    // Without evaluatorModel (or with _default_), falls back to template without judge.
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': '智谱',
+        'model': 'glm-4.6',
+        'routing': {
+          'source': 'smart',
+          'evaluatorSource': 'aux',
+          'evaluatorModel': '_default_',
+          'tier': 'complex',
+          'evalReason': '多模块调试',
+        },
+      }),
+      '🧭 智能判定：复杂任务（多模块调试）→ 智谱（glm-4.6）',
+    );
+    // Control characters are stripped and overly long reason/judge are capped.
+    final longReason = '架构设计\n\r\t\x00${'细节' * 80}';
+    final longJudge = 'openrouter/\x07${'m' * 100}';
+    final sanitized = autoRouteNote({
+      'routePhase': 'selected',
+      'providerName': '智谱',
+      'model': '_default_',
+      'routing': {
+        'source': 'smart',
+        'evaluatorSource': 'aux',
+        'evaluatorModel': longJudge,
+        'tier': 'simple',
+        'evalReason': longReason,
+      },
+    });
+    expect(sanitized, startsWith('🧭 智能判定：简单任务（架构设计 '));
+    expect(sanitized, endsWith('→ 智谱'));
+    expect(RegExp(r'[\u0000-\u001f\u007f]').hasMatch(sanitized), isFalse);
+    expect(sanitized.contains('…'), isTrue);
+    expect(sanitized.length, lessThan(260));
+
+    I18n.switchLang('en');
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': 'Zhipu',
+        'model': 'glm-4.6',
+        'routing': {
+          'source': 'smart',
+          'evaluatorSource': 'aux',
+          'evaluatorModel': 'gpt-4o-mini',
+          'tier': 'frontier',
+          'evalReason': 'multi-file refactor',
+        },
+      }),
+      '🧭 Smart route: frontier task (multi-file refactor) · Judge gpt-4o-mini → Zhipu (glm-4.6)',
+    );
+  });
+
+  test('smart route formats local and local_fallback reasons', () {
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': '智谱',
+        'model': 'glm-4.6',
+        'routing': {
+          'source': 'smart',
+          'evaluatorSource': 'local',
+          'tier': 'standard',
+        },
+      }),
+      '🧭 智能判定：标准任务（本地规则）→ 智谱（glm-4.6）',
+    );
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': '智谱',
+        'model': 'glm-4.6',
+        'routing': {
+          'source': 'smart',
+          'evaluatorSource': 'local_fallback',
+          'evaluatorModel': 'gpt-4o-mini',
+          'tier': 'standard',
+          'fallbackReason': 'aux_timeout',
+        },
+      }),
+      '🧭 智能判定：标准任务（本地规则 · Aux 超时）→ 智谱（glm-4.6）',
+    );
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': '智谱',
+        'model': 'glm-4.6',
+        'routing': {
+          'source': 'smart',
+          'evaluatorSource': 'local_fallback',
+          'tier': 'simple',
+          'fallbackReason': 'aux_unconfigured',
+        },
+      }),
+      '🧭 智能判定：简单任务（本地规则 · 未配置 Aux）→ 智谱（glm-4.6）',
+    );
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': '智谱',
+        'model': 'glm-4.6',
+        'routing': {
+          'source': 'smart',
+          'evaluatorSource': 'local_fallback',
+          'tier': 'complex',
+          'fallbackReason': 'aux_request_failed',
+        },
+      }),
+      '🧭 智能判定：复杂任务（本地规则 · Aux 不可用）→ 智谱（glm-4.6）',
+    );
+
+    I18n.switchLang('en');
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': 'Zhipu',
+        'model': 'glm-4.6',
+        'routing': {
+          'source': 'smart',
+          'evaluatorSource': 'local',
+          'tier': 'standard',
+        },
+      }),
+      '🧭 Smart route: standard task (local rules) → Zhipu (glm-4.6)',
+    );
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': 'Zhipu',
+        'model': 'glm-4.6',
+        'routing': {
+          'source': 'smart',
+          'evaluatorSource': 'local_fallback',
+          'tier': 'standard',
+          'fallbackReason': 'aux_timeout',
+        },
+      }),
+      '🧭 Smart route: standard task (local rules · Aux timed out) → Zhipu (glm-4.6)',
+    );
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': 'Zhipu',
+        'model': 'glm-4.6',
+        'routing': {
+          'source': 'smart',
+          'evaluatorSource': 'local_fallback',
+          'tier': 'standard',
+          'fallbackReason': 'aux_unconfigured',
+        },
+      }),
+      '🧭 Smart route: standard task (local rules · Aux not configured) → Zhipu (glm-4.6)',
+    );
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': 'Zhipu',
+        'model': 'glm-4.6',
+        'routing': {
+          'source': 'smart',
+          'evaluatorSource': 'local_fallback',
+          'tier': 'standard',
+          'fallbackReason': 'aux_request_failed',
+        },
+      }),
+      '🧭 Smart route: standard task (local rules · Aux unavailable) → Zhipu (glm-4.6)',
+    );
+  });
+
+  test('smart_cached reuses the Prompt Cache line in zh and en', () {
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': '智谱',
+        'model': 'glm-4.6',
+        'routing': {'source': 'smart_cached', 'cacheLocked': true},
+      }),
+      '🧭 智能判定：沿用上次线路（保护缓存）→ 智谱（glm-4.6）',
+    );
+    I18n.switchLang('en');
+    expect(
+      autoRouteNote({
+        'routePhase': 'selected',
+        'providerName': 'Zhipu',
+        'model': 'glm-4.6',
+        'routing': {'source': 'smart_cached', 'cacheLocked': true},
+      }),
+      '🧭 Smart route: reusing cached line (Prompt Cache) → Zhipu (glm-4.6)',
+    );
+  });
+
+  test('smart_switch and switched phase format failover notes and settle live', () {
+    expect(
+      autoRouteNote({
+        'routePhase': 'switched',
+        'providerName': '备用线路',
+        'model': 'claude-sonnet-4',
+        'routing': {
+          'source': 'smart_switch',
+          'prevProviderName': '主线路',
+          'reasonCode': 'rate_limit',
+        },
+      }),
+      '🧭 智能切线：主线路 不可用，自动切换 → 备用线路（claude-sonnet-4）',
+    );
+    expect(
+      autoRouteNote({
+        'routePhase': 'switched',
+        'providerName': '备用线路',
+        'model': 'claude-sonnet-4',
+        'routing': {'source': 'smart_switch'},
+      }),
+      '🧭 智能切线：原线路异常自动切换 → 备用线路（claude-sonnet-4）',
+    );
+    // Switched smart turn carrying original routing payload still renders failover.
+    expect(
+      autoRouteNote({
+        'routePhase': 'switched',
+        'providerName': '备用线路',
+        'model': 'claude-sonnet-4',
+        'fromProviderName': '主线路',
+        'routing': {
+          'source': 'smart',
+          'tier': 'complex',
+          'evalReason': '旧的初始判定原因',
+        },
+      }),
+      '🧭 智能切线：主线路 不可用，自动切换 → 备用线路（claude-sonnet-4）',
+    );
+    // Legacy Jev switched events stay silent to preserve original behavior.
+    expect(
+      autoRouteNote({
+        'routePhase': 'switched',
+        'providerName': '智谱',
+        'model': 'glm-4.6',
+        'routing': {'source': 'jev', 'tierIndex': 1, 'tierCount': 2},
+      }),
+      isEmpty,
+    );
+
+    // Live AutoRouteLine settles switched smart_switch events into chat lines.
+    final line = AutoRouteLine();
+    final messages = <ChatMessage>[];
+    expect(
+      line.settle(messages, {
+        'routePhase': 'switched',
+        'providerName': '备用线路',
+        'model': 'claude-sonnet-4',
+        'noteClientMsgId': 'auto-route-sw-1',
+        'routing': {'source': 'smart_switch', 'prevProviderName': '主线路'},
+      }),
+      isTrue,
+    );
+    expect(messages, hasLength(1));
+    expect(messages.single.role, MessageRole.system);
+    expect(messages.single.clientMsgId, 'auto-route-sw-1');
+    expect(
+      messages.single.content,
+      '🧭 智能切线：主线路 不可用，自动切换 → 备用线路（claude-sonnet-4）',
+    );
+
+    I18n.switchLang('en');
+    expect(
+      autoRouteNote({
+        'routePhase': 'switched',
+        'providerName': 'Backup',
+        'model': 'claude-sonnet-4',
+        'routing': {'source': 'smart_switch', 'prevProviderName': 'Primary'},
+      }),
+      '🧭 Smart switch: Primary unavailable, auto-switched → Backup (claude-sonnet-4)',
+    );
+    expect(
+      autoRouteNote({
+        'routePhase': 'switched',
+        'providerName': 'Backup',
+        'model': 'claude-sonnet-4',
+        'routing': {'source': 'smart_switch'},
+      }),
+      '🧭 Smart switch: previous line failed, auto-switched → Backup (claude-sonnet-4)',
+    );
+  });
 }

@@ -182,7 +182,7 @@ pub(crate) async fn im_record(
             if delete {
                 lifecycle::retire_deleted_session(host, &id, locked.live.as_deref_mut()).await;
             } else if let Some(state) = locked.live.as_deref_mut() {
-                lifecycle::refresh_live(state, record.clone(), None);
+                lifecycle::refresh_live(state, record.clone(), None).await;
                 if clear {
                     state.stored.messages.clear();
                     state.stored.hidden.clear();

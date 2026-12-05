@@ -952,7 +952,7 @@ fn replay_fence_closed(request: &Value) -> bool {
         .any(|key| field(attempt, key).truthy())
 }
 
-fn failover_safety_of(request: &Value) -> Value {
+pub fn failover_safety_of(request: &Value) -> Value {
     let refuse = |reason: &str| json!({ "ok": false, "reason": reason });
     let decision = request.get("decision").and_then(Value::as_object);
     let Some(error) = decision

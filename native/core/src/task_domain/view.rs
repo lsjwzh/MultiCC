@@ -65,6 +65,8 @@ pub fn apply(b: &Value, v: &Value, host: Host) -> Value {
             let state = stale(t, &facts[text(&sole_id(t))]["runState"], num(&v["now"]));
             if !state.is_null() {
                 state
+            } else if let Some(healed) = cards::healed_error_run_state(t, facts) {
+                healed
             } else if [
                 "queued",
                 "running",
@@ -168,4 +170,74 @@ pub fn apply(b: &Value, v: &Value, host: Host) -> Value {
 pub fn run(v: &Value) -> Value {
     let facts = Facts::of(v);
     apply(&v["board"], v, facts.host())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_heals_stale_error_run_state_consistently_with_cards() {
+        let board = json!({
+            "schemaVersion": 2,
+            "revision": 3,
+            "modules": {},
+            "taskGroups": {},
+            "tasks": {
+                "t-healed": {
+                    "id": "t-healed",
+                    "title": "Healed",
+                    "status": "active",
+                    "chatSessionId": "s1",
+                    "refs": [{"sessionId": "s1", "ts": 1000}],
+                    "runState": "error",
+                    "runStateAt": 1000,
+                    "createdAt": 900,
+                    "updatedAt": 1000
+                },
+                "t-legacy-no-ts": {
+                    "id": "t-legacy-no-ts",
+                    "title": "Legacy",
+                    "status": "active",
+                    "chatSessionId": "s2",
+                    "refs": [{"sessionId": "s2", "ts": 1000}],
+                    "runState": "error",
+                    "runStateAt": 1000,
+                    "createdAt": 900,
+                    "updatedAt": 1000
+                },
+                "t-older-fact": {
+                    "id": "t-older-fact",
+                    "title": "Older",
+                    "status": "active",
+                    "chatSessionId": "s3",
+                    "refs": [{"sessionId": "s3", "ts": 1000}],
+                    "runState": "error",
+                    "runStateAt": 2000,
+                    "createdAt": 900,
+                    "updatedAt": 2000
+                }
+            }
+        });
+        let out = run(&json!({
+            "board": board,
+            "now": 5000,
+            "facts": {
+                "s1": {"runState": "done", "runStateAt": 1500},
+                "s2": {"runState": "succeeded"},
+                "s3": {"runState": "succeeded", "runStateAt": 1500}
+            }
+        }));
+        let tasks = out["tasks"].as_array().unwrap();
+        let find = |id: &str| {
+            tasks
+                .iter()
+                .find(|t| t["id"] == id)
+                .unwrap()["runState"]
+                .clone()
+        };
+        assert_eq!(find("t-healed"), json!("succeeded"));
+        assert_eq!(find("t-legacy-no-ts"), json!("error"));
+        assert_eq!(find("t-older-fact"), json!("error"));
+    }
 }

@@ -440,14 +440,15 @@ pub(super) async fn execute(
 
 /// 轻量直调 Aux 辅助模型（专为路由任务语义评估等低延迟短输出场景设计）。
 /// 不入后台持久队列，强制遵守 `timeout_ms` 上限与 `max_tokens` 输出上限，超时或未配置立即返回错误码。
-pub(crate) async fn execute_quick(
+/// 返回 `(response_text, resolved_model)`，其中 `resolved_model` 为实际生效的 Aux 模型名。
+pub async fn execute_quick_with_meta(
     root: std::path::PathBuf,
     home: std::path::PathBuf,
     system_prompt: String,
     prompt: String,
     timeout_ms: u64,
     max_tokens: u64,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let clamped_timeout = timeout_ms.clamp(500, 10_000);
     let job = json!({
         "prompt": prompt,
@@ -465,29 +466,48 @@ pub(crate) async fn execute_quick(
         }
         let a = aux_provider(&root, &home, text(&cfg["protocol"]), &provider_id)
             .map_err(|_| "aux_provider_unavailable".to_string())?;
-        let model = cfg["model"].as_str().unwrap_or(&a.model);
+        let model = cfg["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| a.model.trim());
         if model.is_empty() {
             return Err("aux_model_missing".to_string());
         }
+        let resolved_model = Some(model.to_string());
         let wire = a.wire.clone();
         let req = prepare(&home, &a, model, &job).map_err(|_| "aux_prepare_failed".to_string())?;
-        Ok((wire, req))
+        Ok((wire, req, resolved_model))
     })
     .await
     .map_err(|_| "aux_transport_unavailable".to_string())??;
 
-    let (wire, req) = prepared;
+    let (wire, req, resolved_model) = prepared;
     match tokio::time::timeout(
         Duration::from_millis(clamped_timeout + 150),
         send(req, &wire, clamped_timeout),
     )
     .await
     {
-        Ok(Ok(text)) => Ok(text),
+        Ok(Ok(text)) => Ok((text, resolved_model)),
         Ok(Err(err)) if err == "timeout" => Err("aux_timeout".to_string()),
         Ok(Err(_)) => Err("aux_request_failed".to_string()),
         Err(_) => Err("aux_timeout".to_string()),
     }
+}
+
+#[allow(dead_code)]
+pub(crate) async fn execute_quick(
+    root: std::path::PathBuf,
+    home: std::path::PathBuf,
+    system_prompt: String,
+    prompt: String,
+    timeout_ms: u64,
+    max_tokens: u64,
+) -> Result<String, String> {
+    execute_quick_with_meta(root, home, system_prompt, prompt, timeout_ms, max_tokens)
+        .await
+        .map(|(text, _)| text)
 }
 
 #[cfg(test)]

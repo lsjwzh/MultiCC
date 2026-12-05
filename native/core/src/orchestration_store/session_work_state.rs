@@ -968,11 +968,27 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
         json!({"ok":true})
     } else if action == JsValue::string("startNativeWriter") {
         let mut writer = field(&category, "nativeWriter");
-        if field(&writer, "turnId") != field(&request, "turnId")
-            || field(&writer, "transport") != JsValue::string("reserved")
-        {
+        let retry = field(&request, "retry") == JsValue::Bool(true);
+        let existing_transport = field(&writer, "transport");
+        let allowed_existing_transport = if retry {
+            existing_transport == JsValue::string("reserved")
+                || existing_transport == JsValue::string("local")
+                || existing_transport == JsValue::string("remote")
+        } else {
+            existing_transport == JsValue::string("reserved")
+        };
+        if field(&writer, "turnId") != field(&request, "turnId") || !allowed_existing_transport {
             return Ok(json!({"result":{"ok":false,"code":"writer_lease_stale"}}));
         }
+        if retry {
+            if let Some(workspace_writer) = request.get("workspaceWriter") {
+                if nullish(workspace_writer.clone()) != nullish(field(&writer, "workspaceWriter")) {
+                    return Ok(json!({"result":{"ok":false,"code":"writer_lease_stale"}}));
+                }
+            }
+        }
+        let prior_pid = field(&writer, "pid");
+        let prior_birth = field(&writer, "birth");
         let transport = field(&request, "transport");
         if transport == JsValue::string("local") {
             let pid = field(&request, "pid");
@@ -980,10 +996,21 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
             {
                 return Err(err("invalid local native writer pid"));
             }
+            if retry {
+                let resident = field(&category, "residentWriter");
+                if truthy(&resident)
+                    && field(&resident, "pid") == prior_pid
+                    && field(&resident, "birth") == prior_birth
+                {
+                    put(&mut category, "residentWriter", JsValue::Null)?;
+                }
+            }
             put(&mut writer, "pid", pid)?;
             let birth = field(&request, "birth");
             if matches!(&birth, JsValue::String(value) if !value.is_empty()) {
                 put(&mut writer, "birth", birth)?;
+            } else if retry {
+                put(&mut writer, "birth", JsValue::Null)?;
             }
             let resident = field(&category, "residentWriter");
             if truthy(&resident)
@@ -993,8 +1020,26 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
             {
                 return Ok(json!({"result":{"ok":false,"code":"resident_writer_changed"}}));
             }
-        } else if transport != JsValue::string("remote") {
+        } else if transport == JsValue::string("remote") {
+            if retry {
+                let resident = field(&category, "residentWriter");
+                if truthy(&resident)
+                    && field(&resident, "pid") == prior_pid
+                    && field(&resident, "birth") == prior_birth
+                {
+                    put(&mut category, "residentWriter", JsValue::Null)?;
+                }
+                put(&mut writer, "pid", JsValue::Null)?;
+                put(&mut writer, "birth", JsValue::Null)?;
+            }
+        } else {
             return Err(err("invalid native writer transport"));
+        }
+        if retry {
+            let attempt_id = field(&request, "attemptId");
+            if matches!(&attempt_id, JsValue::String(value) if !value.is_empty()) {
+                put(&mut writer, "attemptId", attempt_id)?;
+            }
         }
         put(&mut writer, "transport", transport)?;
         put(&mut category, "nativeWriter", writer)?;
@@ -1488,6 +1533,116 @@ mod tests {
         );
         assert!(
             read(&db, &json!({"sessionId":"s"})).unwrap()["category"]["residentWriter"].is_null()
+        );
+    }
+
+    #[test]
+    fn start_native_writer_retry_replaces_pid_and_attempt_and_clears_matching_resident() {
+        let mut db = Connection::open_in_memory().unwrap();
+        init(&db);
+        read_or_initialize(
+            &mut db,
+            &json!({"sessionId":"s","initial":{
+            "pendingQuestion":null,"activeTurn":null,"category":{}}}),
+        )
+        .unwrap();
+        let apply = |db: &mut Connection, mut command: Value| {
+            command["sessionId"] = json!("s");
+            command["at"] = json!(1);
+            question_transition(db, &json!({"requestJson":command.to_string()})).unwrap()["result"]
+                .clone()
+        };
+        let workspace = json!({"workspaceId":"w","writerId":"writer"});
+        let begin = |turn: &str, attempt: &str, ws: Value| {
+            json!({"action":"beginTurn","turnId":turn,
+            "nativeWriter":{"turnId":turn,"attemptId":attempt,"transport":"reserved","workspaceWriter":ws},
+            "activeTurn":{"_activeTurn":{"turnId":turn},"isStreaming":true}})
+        };
+
+        // Turn 1: park a resident writer with pid 42, birth "birth-1".
+        assert_eq!(
+            apply(&mut db, begin("turn_one", "att_1", workspace.clone()))["ok"],
+            true
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"startNativeWriter","turnId":"turn_one","transport":"local","pid":42,"birth":"birth-1"})
+            )["ok"],
+            true
+        );
+        // Without retry=true, a second startNativeWriter on the same turn is rejected.
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"startNativeWriter","turnId":"turn_one","transport":"local","pid":99,"birth":"birth-2","attemptId":"att_2"})
+            )["code"],
+            "writer_lease_stale"
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"parkNativeWriter","turnId":"turn_one"})
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"finishNative","turnId":"turn_one","succeeded":true})
+            )["ok"],
+            true
+        );
+
+        // Turn 2: resume the parked resident pid 42, then retry in-turn with new pid 99 & attempt att_2b.
+        assert_eq!(
+            apply(&mut db, begin("turn_two", "att_2a", workspace.clone()))["ok"],
+            true
+        );
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"startNativeWriter","turnId":"turn_two","transport":"local","pid":42,"birth":"birth-1"})
+            )["ok"],
+            true
+        );
+        // Mismatched workspaceWriter on retry is rejected.
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"startNativeWriter","turnId":"turn_two","retry":true,"transport":"local","pid":99,"birth":"birth-2","attemptId":"att_2b","workspaceWriter":{"workspaceId":"other","writerId":"writer"}})
+            )["code"],
+            "writer_lease_stale"
+        );
+        // Matching workspaceWriter + retry=true replaces pid/birth/attemptId and clears old residentWriter.
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"startNativeWriter","turnId":"turn_two","retry":true,"transport":"local","pid":99,"birth":"birth-2","attemptId":"att_2b","workspaceWriter":workspace})
+            )["ok"],
+            true
+        );
+        let state = read(&db, &json!({"sessionId":"s"})).unwrap();
+        assert_eq!(state["category"]["nativeWriter"]["pid"], 99);
+        assert_eq!(state["category"]["nativeWriter"]["birth"], "birth-2");
+        assert_eq!(state["category"]["nativeWriter"]["attemptId"], "att_2b");
+        assert_eq!(state["category"]["nativeWriter"]["transport"], "local");
+        assert!(state["category"]["residentWriter"].is_null());
+
+        // Subsequent parkNativeWriter succeeds with the new pid/birth.
+        assert_eq!(
+            apply(
+                &mut db,
+                json!({"action":"parkNativeWriter","turnId":"turn_two"})
+            )["ok"],
+            true
+        );
+        let parked = read(&db, &json!({"sessionId":"s"})).unwrap();
+        assert_eq!(parked["category"]["residentWriter"]["pid"], 99);
+        assert_eq!(parked["category"]["residentWriter"]["birth"], "birth-2");
+        assert_eq!(
+            parked["category"]["residentWriter"]["guardTurnId"],
+            "turn_two"
         );
     }
 

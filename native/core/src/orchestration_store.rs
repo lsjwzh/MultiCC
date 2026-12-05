@@ -37,7 +37,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -71,6 +71,186 @@ pub const TERMINAL_TASK_STATES: [&str; 4] = ["completed", "failed", "interrupted
 /// `TERMINAL_TASK_STATES.has(status)` for a plain status string.
 pub fn is_terminal_task_status(status: &str) -> bool {
     TERMINAL_TASK_STATES.contains(&status)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionScheduleTruth {
+    pub state: Option<String>,
+    pub classify_state: Option<String>,
+    pub classify_state_at: Option<f64>,
+    pub active_started_at: Option<f64>,
+    pub updated_at: Option<f64>,
+    pub has_active: bool,
+}
+
+fn open_read_only(file: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(err)?;
+    db.busy_timeout(Duration::from_millis(4000)).map_err(err)?;
+    Ok(db)
+}
+
+fn read_revision(db: &Connection) -> Result<u64> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value_json FROM orchestration_meta WHERE key = 'revision'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    let Some(raw) = raw else {
+        return Ok(0);
+    };
+    let value: Value = serde_json::from_str(&raw).map_err(corrupt)?;
+    Ok(value
+        .as_u64()
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
+                .map(|n| n as u64)
+        })
+        .unwrap_or(0))
+}
+
+fn js_nonempty_string(value: Option<&crate::js::JsValue>) -> Option<String> {
+    match value? {
+        crate::js::JsValue::String(s) if !s.is_empty() => Some(s.to_string_lossy()),
+        _ => None,
+    }
+}
+
+fn js_positive_f64(value: Option<&crate::js::JsValue>) -> Option<f64> {
+    match value? {
+        crate::js::JsValue::Number(n) if n.is_finite() && *n > 0.0 => Some(*n),
+        crate::js::JsValue::Date(n) if n.is_finite() && *n > 0.0 => Some(*n),
+        crate::js::JsValue::String(s) => {
+            let n = crate::js::string_to_number(s);
+            (n.is_finite() && n > 0.0).then_some(n)
+        }
+        _ => None,
+    }
+}
+
+fn sql_optional_positive_f64(value: rusqlite::types::Value) -> Option<f64> {
+    match value {
+        rusqlite::types::Value::Integer(n) => {
+            let f = n as f64;
+            (f.is_finite() && f > 0.0).then_some(f)
+        }
+        rusqlite::types::Value::Real(f) if f.is_finite() && f > 0.0 => Some(f),
+        rusqlite::types::Value::Text(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f > 0.0),
+        _ => None,
+    }
+}
+
+fn truth_from_schedule(
+    schedule: &crate::js::JsValue,
+    row_state: Option<String>,
+    row_updated_at: Option<f64>,
+) -> Option<SessionScheduleTruth> {
+    if !crate::js::truthy(schedule) {
+        return None;
+    }
+    let state =
+        js_nonempty_string(schedule.get("state")).or_else(|| row_state.filter(|s| !s.is_empty()));
+    let classify_state =
+        js_nonempty_string(Some(&schedule_admit_live::schedule_classify(schedule)));
+    let classify_state_at = js_positive_f64(schedule.get("classifyStateAt"));
+    let active = schedule.get("active");
+    let has_active = crate::js::truthy_opt(active);
+    let active_started_at = active.and_then(|v| js_positive_f64(v.get("startedAt")));
+    let updated_at = js_positive_f64(schedule.get("updatedAt"))
+        .or_else(|| row_updated_at.filter(|n| n.is_finite() && *n > 0.0));
+    Some(SessionScheduleTruth {
+        state,
+        classify_state,
+        classify_state_at,
+        active_started_at,
+        updated_at,
+        has_active,
+    })
+}
+
+/// Fast read-only lookup of `orchestration_meta.revision` for cache validation.
+/// Returns `Ok(0)` without creating the file when `file` does not exist.
+pub fn orchestration_revision(file: &Path) -> Result<u64> {
+    if !file.try_exists().map_err(err)? {
+        return Ok(0);
+    }
+    let db = open_read_only(file)?;
+    read_revision(&db)
+}
+
+/// Read-only lookup of one session's authoritative schedule truth.
+/// Returns `Ok(None)` without creating the file when `file` does not exist.
+pub fn session_schedule_truth(file: &Path, session: &str) -> Result<Option<SessionScheduleTruth>> {
+    if !file.try_exists().map_err(err)? {
+        return Ok(None);
+    }
+    let db = open_read_only(file)?;
+    let row: Option<(String, Option<String>, rusqlite::types::Value)> = db
+        .query_row(
+            "SELECT data_json, state, updated_at FROM orchestration_session_schedules WHERE session_id = ?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(err)?;
+    let Some((raw, row_state, row_updated_at)) = row else {
+        return Ok(None);
+    };
+    let schedule = record::parse(&raw)?;
+    Ok(truth_from_schedule(
+        &schedule,
+        row_state,
+        sql_optional_positive_f64(row_updated_at),
+    ))
+}
+
+/// Read-only snapshot of `orchestration_meta.revision` and all rows in
+/// `orchestration_session_schedules` from one coherent deferred read transaction.
+/// Returns `Ok((0, HashMap::new()))` without creating the file when `file` does not exist.
+pub fn all_session_schedule_truths(
+    file: &Path,
+) -> Result<(u64, HashMap<String, SessionScheduleTruth>)> {
+    if !file.try_exists().map_err(err)? {
+        return Ok((0, HashMap::new()));
+    }
+    let db = open_read_only(file)?;
+    db.execute_batch("BEGIN DEFERRED").map_err(err)?;
+    let revision = read_revision(&db)?;
+    let mut stmt = db
+        .prepare("SELECT session_id, data_json, state, updated_at FROM orchestration_session_schedules")
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, rusqlite::types::Value>(3)?,
+            ))
+        })
+        .map_err(err)?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (session_id, raw, row_state, row_updated_at) = row.map_err(err)?;
+        let schedule = record::parse(&raw)?;
+        if let Some(truth) = truth_from_schedule(
+            &schedule,
+            row_state,
+            sql_optional_positive_f64(row_updated_at),
+        ) {
+            out.insert(session_id, truth);
+        }
+    }
+    Ok((revision, out))
 }
 
 /// Rebuild the queue dock's reconnect frame from one coherent SQLite read.
@@ -1767,4 +1947,184 @@ fn validate_export_target(source: &Path, target: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod schedule_truth_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_temp_path(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "multicc-orch-truth-{}-{}-{}.sqlite",
+            std::process::id(),
+            label,
+            id
+        ))
+    }
+
+    fn cleanup_sqlite(path: &Path) {
+        let _ = fs::remove_file(path);
+        for suffix in ["-wal", "-shm", "-journal", ".maintenance.lock"] {
+            let _ = fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn missing_file_returns_defaults_without_creating_file() {
+        let path = unique_temp_path("missing");
+        cleanup_sqlite(&path);
+        assert!(!path.exists());
+        assert_eq!(orchestration_revision(&path).unwrap(), 0);
+        assert_eq!(session_schedule_truth(&path, "s1").unwrap(), None);
+        let (rev, map) = all_session_schedule_truths(&path).unwrap();
+        assert_eq!(rev, 0);
+        assert!(map.is_empty());
+        assert!(!path.exists(), "read-only queries must never create the DB");
+    }
+
+    #[test]
+    fn reads_revision_and_session_schedule_truths_read_only() {
+        let path = unique_temp_path("populated");
+        cleanup_sqlite(&path);
+        let mut store = Store::open(
+            path.to_str().unwrap(),
+            None,
+            1000,
+            RetentionPolicy::default(),
+        )
+        .unwrap();
+
+        let info = store.request("info", &json!({})).unwrap();
+        let initial_rev = info["state"]["revision"].as_u64().unwrap();
+        assert_eq!(orchestration_revision(&path).unwrap(), initial_rev);
+
+        let next_rev = initial_rev + 7;
+        store
+            .request(
+                "prepare",
+                &json!({
+                    "expectedRevision": initial_rev,
+                    "state": {
+                        "schemaVersion": 3,
+                        "revision": next_rev,
+                        "updatedAt": 5000,
+                        "nextOutboxSequence": 1
+                    },
+                    "changes": [
+                        {
+                            "collection": "sessionSchedules",
+                            "key": "s-running",
+                            "valueJson": json!({
+                                "sessionId": "s-running",
+                                "state": "running",
+                                "classifyState": "P",
+                                "classifyStateAt": 2000,
+                                "updatedAt": 2100,
+                                "active": { "entryId": "e1", "startedAt": 2050 }
+                            }).to_string()
+                        },
+                        {
+                            "collection": "sessionSchedules",
+                            "key": "s-waiting-freeze",
+                            "valueJson": json!({
+                                "sessionId": "s-waiting-freeze",
+                                "state": "frozen",
+                                "freezeReason": "awaiting_user_input",
+                                "classifyState": null,
+                                "classifyStateAt": null,
+                                "updatedAt": 3000,
+                                "active": null
+                            }).to_string()
+                        },
+                        {
+                            "collection": "sessionSchedules",
+                            "key": "s-error-freeze",
+                            "valueJson": json!({
+                                "sessionId": "s-error-freeze",
+                                "state": "frozen",
+                                "freezeReason": "classification_error",
+                                "classifyState": null,
+                                "updatedAt": 3500,
+                                "active": null
+                            }).to_string()
+                        },
+                        {
+                            "collection": "sessionSchedules",
+                            "key": "s-idle-done",
+                            "valueJson": json!({
+                                "sessionId": "s-idle-done",
+                                "state": "idle",
+                                "classifyState": "D",
+                                "classifyStateAt": 4000,
+                                "updatedAt": 4000,
+                                "active": null
+                            }).to_string()
+                        }
+                    ]
+                }),
+            )
+            .unwrap();
+        store.request("commit", &json!({})).unwrap();
+
+        // Also inject a row where data_json omits updatedAt/state to test SQL column fallback.
+        store
+            .conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO orchestration_session_schedules(session_id, data_json, state, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                params!["s-row-fallback", r#"{"sessionId":"s-row-fallback","active":null}"#, "idle", 4200_i64],
+            )
+            .unwrap();
+
+        assert_eq!(orchestration_revision(&path).unwrap(), next_rev);
+        assert_eq!(session_schedule_truth(&path, "missing").unwrap(), None);
+
+        let running = session_schedule_truth(&path, "s-running").unwrap().unwrap();
+        assert_eq!(
+            running,
+            SessionScheduleTruth {
+                state: Some("running".into()),
+                classify_state: Some("P".into()),
+                classify_state_at: Some(2000.0),
+                active_started_at: Some(2050.0),
+                updated_at: Some(2100.0),
+                has_active: true,
+            }
+        );
+
+        let waiting = session_schedule_truth(&path, "s-waiting-freeze")
+            .unwrap()
+            .unwrap();
+        assert_eq!(waiting.state.as_deref(), Some("frozen"));
+        assert_eq!(waiting.classify_state.as_deref(), Some("W"));
+        assert_eq!(waiting.updated_at, Some(3000.0));
+        assert!(!waiting.has_active);
+
+        let err_freeze = session_schedule_truth(&path, "s-error-freeze")
+            .unwrap()
+            .unwrap();
+        assert_eq!(err_freeze.classify_state.as_deref(), Some("E"));
+
+        let fallback = session_schedule_truth(&path, "s-row-fallback")
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.state.as_deref(), Some("idle"));
+        assert_eq!(fallback.classify_state.as_deref(), Some("D"));
+        assert_eq!(fallback.updated_at, Some(4200.0));
+
+        let (rev, all) = all_session_schedule_truths(&path).unwrap();
+        assert_eq!(rev, next_rev);
+        assert_eq!(all.len(), 5);
+        assert_eq!(all.get("s-running"), Some(&running));
+        assert_eq!(
+            all.get("s-idle-done").and_then(|t| t.classify_state.as_deref()),
+            Some("D")
+        );
+
+        let _ = store.request("close", &json!({}));
+        cleanup_sqlite(&path);
+    }
 }
