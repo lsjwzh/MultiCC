@@ -45,7 +45,8 @@ impl Gateway {
         // Keep the gateway log: a start failure is otherwise undiagnosable.
         let log_path = root.join("gateway.log");
         let log = fs::File::create(&log_path).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_multicc-gateway"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_multicc-gateway"));
+        command
             .args(["serve", "--cwd"])
             .arg(&root)
             .arg("--no-node")
@@ -58,9 +59,15 @@ impl Gateway {
             .env("ACCESS_TOKEN", ACCESS)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .expect("start production gateway");
+            .stderr(Stdio::from(log));
+        // Winsock cannot initialise without SystemRoot on Windows, and the
+        // temp directories stay reachable for whatever the gateway spills.
+        for key in ["SystemRoot", "SYSTEMROOT", "windir", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let child = command.spawn().expect("start production gateway");
         let mut gateway = Self {
             root,
             child,
