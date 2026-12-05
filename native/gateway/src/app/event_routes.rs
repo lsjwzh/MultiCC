@@ -54,8 +54,9 @@ use multicc_core::http_gate::query_value;
 use multicc_core::js::serde::truthy;
 use serde_json::{json, Map, Value};
 
+use crate::app::event_engine;
 use crate::app::express::{self, RequestCtx};
-use crate::app::session_admin::{guard_facts, guarded_404, Guarded};
+use crate::app::session_admin::{guard_for_app, guarded_404, Guarded};
 use crate::app::App;
 use crate::host_port;
 
@@ -329,11 +330,18 @@ async fn call(ctx: &RequestCtx, host: u16, payload: Value) -> Result<Value, Resp
 /// missing session, `Some(record)` carries the persisted record the retired
 /// handlers read from the same map.
 async fn guarded(
+    app: &App,
     ctx: &RequestCtx,
     host: u16,
     parts: &[&str],
 ) -> Result<Option<Guarded>, Response<Body>> {
-    let found = guard_facts(host, part(parts, 1), ctx.method.as_str())
+    let raw_id = part(parts, 1);
+    let lookup_id = if app.node_enabled {
+        raw_id.to_string()
+    } else {
+        super::download::decode_uri_component(raw_id).unwrap_or_else(|| raw_id.to_string())
+    };
+    let found = guard_for_app(app, host, &lookup_id, ctx.method.as_str())
         .await
         .map_err(|_| unavailable(ctx))?;
     if found.internal {
@@ -391,8 +399,9 @@ fn threw(ctx: &RequestCtx, detail: &str) -> Response<Body> {
     express::error(ctx, 500, detail)
 }
 
-/// A validated trigger still owes the host-only `cron.validate` check.
+/// A validated trigger still owes the `cron.validate` check.
 async fn resolve_plan(
+    app: &App,
     ctx: &RequestCtx,
     host: u16,
     plan: TriggerPlan,
@@ -400,6 +409,13 @@ async fn resolve_plan(
     match plan {
         TriggerPlan::Ready(trigger) => Ok(trigger),
         TriggerPlan::NeedsCron(trigger, expression) => {
+            if !app.node_enabled {
+                return if event_engine::validate_cron_expression(&expression) {
+                    Ok(trigger)
+                } else {
+                    Err(bad_request(ctx, "invalid cron expression"))
+                };
+            }
             let answer = call(
                 ctx,
                 host,
@@ -419,12 +435,19 @@ async fn resolve_plan(
 
 /// `channelProblem(rule, check)` for the rules that carry a channel action.
 async fn channel_refusal(
+    app: &App,
     ctx: &RequestCtx,
     host: u16,
     rule: &Value,
 ) -> Result<Option<Response<Body>>, Response<Body>> {
     if !has_channel_actions(rule) {
         return Ok(None);
+    }
+    if !app.node_enabled {
+        return Ok(event_engine::check_channels(app, rule)
+            .await
+            .filter(|problem| !problem.is_empty())
+            .map(|problem| bad_request(ctx, &problem)));
     }
     let answer = call(
         ctx,
@@ -439,7 +462,10 @@ async fn channel_refusal(
 }
 
 /// The id/timestamp pair the retired handlers only pulled for a valid rule.
-async fn identity(ctx: &RequestCtx, host: u16) -> Result<Identity, Response<Body>> {
+async fn identity(app: &App, ctx: &RequestCtx, host: u16) -> Result<Identity, Response<Body>> {
+    if !app.node_enabled {
+        return event_engine::generate_identity().map_err(|detail| threw(ctx, &detail));
+    }
     let answer = call(ctx, host, payload("identity", vec![])).await?;
     Ok(identity_of(&answer))
 }
@@ -485,8 +511,14 @@ async fn answer(
         } => match guard_segment {
             None => super::options(ctx, allow),
             Some(index) => {
-                let found = match guard_facts(host, part(&parts, index), ctx.method.as_str()).await
-                {
+                let raw_id = part(&parts, index);
+                let lookup_id = if app.node_enabled {
+                    raw_id.to_string()
+                } else {
+                    super::download::decode_uri_component(raw_id)
+                        .unwrap_or_else(|| raw_id.to_string())
+                };
+                let found = match guard_for_app(app, host, &lookup_id, ctx.method.as_str()).await {
                     Ok(found) => found,
                     Err(_) => return unavailable(ctx),
                 };
@@ -511,24 +543,48 @@ async fn answer(
                 Err(response) => response,
             }
         }
-        Route::TriggersListGet => match call(ctx, host, payload("list-all", vec![])).await {
-            Ok(value) => ok(ctx, single_key("items", value)),
-            Err(response) => response,
-        },
-        Route::RulesGet => match call(ctx, host, payload("rules-list", vec![])).await {
-            Ok(value) => ok(ctx, single_key("rules", value)),
-            Err(response) => response,
-        },
-        Route::RulesPost => rules_post(ctx, body, host).await,
-        Route::RulePut => rule_put(ctx, body, host, part(&parts, 1)).await,
-        Route::RuleDelete => rule_delete(ctx, host, part(&parts, 1)).await,
+        Route::TriggersListGet => {
+            if !app.node_enabled {
+                return match event_engine::list_all(app).await {
+                    Ok(value) => ok(ctx, single_key("items", value)),
+                    Err(error) => threw(ctx, &error),
+                };
+            }
+            match call(ctx, host, payload("list-all", vec![])).await {
+                Ok(value) => ok(ctx, single_key("items", value)),
+                Err(response) => response,
+            }
+        }
+        Route::RulesGet => {
+            if !app.node_enabled {
+                let engine = app.event_engine.clone();
+                let root = app.data_root.clone();
+                return match tokio::task::spawn_blocking(move || engine.rules_list(&root)).await {
+                    Ok(rules) => ok(ctx, single_key("rules", Value::Array(rules))),
+                    Err(error) => threw(ctx, &error.to_string()),
+                };
+            }
+            match call(ctx, host, payload("rules-list", vec![])).await {
+                Ok(value) => ok(ctx, single_key("rules", value)),
+                Err(response) => response,
+            }
+        }
+        Route::RulesPost => rules_post(app, ctx, body, host).await,
+        Route::RulePut => rule_put(app, ctx, body, host, part(&parts, 1)).await,
+        Route::RuleDelete => rule_delete(app, ctx, host, part(&parts, 1)).await,
         Route::EventsTestPost => events_test(app, ctx, body, host).await,
-        Route::SessionTriggersGet => session_triggers_get(ctx, host, &parts).await,
-        Route::SessionTriggersPost => session_triggers_post(ctx, body, host, &parts).await,
-        Route::SessionTriggerPut => session_trigger_put(ctx, body, host, &parts).await,
-        Route::SessionTriggerDelete => session_trigger_delete(ctx, host, &parts).await,
-        Route::SessionTriggerTestPost => session_trigger_test(ctx, host, &parts).await,
+        Route::SessionTriggersGet => session_triggers_get(app, ctx, host, &parts).await,
+        Route::SessionTriggersPost => session_triggers_post(app, ctx, body, host, &parts).await,
+        Route::SessionTriggerPut => session_trigger_put(app, ctx, body, host, &parts).await,
+        Route::SessionTriggerDelete => session_trigger_delete(app, ctx, host, &parts).await,
+        Route::SessionTriggerTestPost => session_trigger_test(app, ctx, host, &parts).await,
         Route::AnnotationLiveGet => {
+            if !app.node_enabled {
+                return match event_engine::annotation_get(app).await {
+                    Ok(value) => ok(ctx, annotation_get_body(&value)),
+                    Err(error) => threw(ctx, &error),
+                };
+            }
             match call(ctx, host, payload("annotation-get", vec![])).await {
                 Ok(value) => ok(ctx, annotation_get_body(&value)),
                 Err(response) => response,
@@ -539,13 +595,17 @@ async fn answer(
             let normalized = annotation_payload(&request);
             // The remote screen's own screenshot is relayed straight to the
             // `multicc-remote` child (the retired `handleAnnotation`), before
-            // the Node host and its webhook configuration see the request. A
-            // miss (any other `src`) keeps the original path to Node, where the
-            // relay config and webhook targets still live.
+            // the webhook configuration sees the request.
             if let Some(annotation) = app.remote_annotation.get() {
                 if let Some(relay) = annotation.try_relay(&normalized).await {
                     return ok(ctx, annotation_relay_body(&relay));
                 }
+            }
+            if !app.node_enabled {
+                return match event_engine::annotation_relay(app, &normalized).await {
+                    Ok(value) => ok(ctx, annotation_relay_body(&value)),
+                    Err(error) => threw(ctx, &error),
+                };
             }
             match call(
                 ctx,
@@ -561,18 +621,36 @@ async fn answer(
     }
 }
 
-async fn rules_post(ctx: &RequestCtx, body: &Value, host: u16) -> Response<Body> {
-    let state = match call(ctx, host, payload("rules-state", vec![])).await {
-        Ok(value) => value,
-        Err(response) => return response,
+async fn rules_post(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) -> Response<Body> {
+    let (count, identity) = if !app.node_enabled {
+        let engine = app.event_engine.clone();
+        let root = app.data_root.clone();
+        let count = match tokio::task::spawn_blocking(move || engine.rules_count(&root)).await {
+            Ok(count) => count,
+            Err(error) => return threw(ctx, &error.to_string()),
+        };
+        if too_many_global(count) {
+            return bad_request(ctx, "too many global rules");
+        }
+        let identity = match event_engine::generate_identity() {
+            Ok(identity) => identity,
+            Err(error) => return threw(ctx, &error),
+        };
+        (count, identity)
+    } else {
+        let state = match call(ctx, host, payload("rules-state", vec![])).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let count = state.get("count").and_then(Value::as_i64).unwrap_or(0);
+        if too_many_global(count) {
+            return bad_request(ctx, "too many global rules");
+        }
+        // The host generates id/createdAt eagerly with the count; both are pure and
+        // the retired handler only consumed them for a rule that passed.
+        (count, identity_of(&state))
     };
-    let count = state.get("count").and_then(Value::as_i64).unwrap_or(0);
-    if too_many_global(count) {
-        return bad_request(ctx, "too many global rules");
-    }
-    // The host generates id/createdAt eagerly with the count; both are pure and
-    // the retired handler only consumed them for a rule that passed.
-    let identity = identity_of(&state);
+    let _ = count;
     let request = request_value(body);
     let rule = match validate_event_rule(
         &request,
@@ -584,11 +662,22 @@ async fn rules_post(ctx: &RequestCtx, body: &Value, host: u16) -> Response<Body>
         Err(RuleError::Invalid(message)) => return bad_request(ctx, &message),
         Err(RuleError::Thrown(detail)) => return threw(ctx, &detail),
     };
-    if let Some(refusal) = match channel_refusal(ctx, host, &rule).await {
+    if let Some(refusal) = match channel_refusal(app, ctx, host, &rule).await {
         Ok(refusal) => refusal,
         Err(response) => return response,
     } {
         return refusal;
+    }
+    if !app.node_enabled {
+        let engine = app.event_engine.clone();
+        let root = app.data_root.clone();
+        let stored = rule.clone();
+        return match tokio::task::spawn_blocking(move || engine.rules_add(&root, stored)).await {
+            Ok(Ok(())) => ok(ctx, rule),
+            Ok(Err(message)) if message == "too many global rules" => bad_request(ctx, &message),
+            Ok(Err(detail)) => threw(ctx, &detail),
+            Err(error) => threw(ctx, &error.to_string()),
+        };
     }
     if let Err(response) = call(
         ctx,
@@ -602,19 +691,36 @@ async fn rules_post(ctx: &RequestCtx, body: &Value, host: u16) -> Response<Body>
     ok(ctx, rule)
 }
 
-async fn rule_put(ctx: &RequestCtx, body: &Value, host: u16, raw_id: &str) -> Response<Body> {
+async fn rule_put(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    body: &Value,
+    host: u16,
+    raw_id: &str,
+) -> Response<Body> {
     let id = match decoded(ctx, raw_id) {
         Ok(id) => id,
         Err(response) => return response,
     };
-    let found = match call(ctx, host, payload("rules-get", vec![("id", json!(id))])).await {
-        Ok(value) => value,
-        Err(response) => return response,
+    let old = if !app.node_enabled {
+        let engine = app.event_engine.clone();
+        let root = app.data_root.clone();
+        let key = id.clone();
+        match tokio::task::spawn_blocking(move || engine.rules_get(&root, &key)).await {
+            Ok(Some(rule)) => rule,
+            Ok(None) => return not_found(ctx, "not found"),
+            Err(error) => return threw(ctx, &error.to_string()),
+        }
+    } else {
+        let found = match call(ctx, host, payload("rules-get", vec![("id", json!(id))])).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        if found.get("found") != Some(&Value::Bool(true)) {
+            return not_found(ctx, "not found");
+        }
+        found.get("rule").cloned().unwrap_or(Value::Null)
     };
-    if found.get("found") != Some(&Value::Bool(true)) {
-        return not_found(ctx, "not found");
-    }
-    let old = found.get("rule").cloned().unwrap_or(Value::Null);
     let request = request_value(body);
     let merged = merge_rule(&old, &request, &id);
     let rule = match validate_event_rule(
@@ -627,13 +733,26 @@ async fn rule_put(ctx: &RequestCtx, body: &Value, host: u16, raw_id: &str) -> Re
         Err(RuleError::Invalid(message)) => return bad_request(ctx, &message),
         Err(RuleError::Thrown(detail)) => return threw(ctx, &detail),
     };
-    if let Some(refusal) = match channel_refusal(ctx, host, &rule).await {
+    if let Some(refusal) = match channel_refusal(app, ctx, host, &rule).await {
         Ok(refusal) => refusal,
         Err(response) => return response,
     } {
         return refusal;
     }
     let rule = carry_stamps(rule, &old);
+    if !app.node_enabled {
+        let engine = app.event_engine.clone();
+        let root = app.data_root.clone();
+        let stored = rule.clone();
+        return match tokio::task::spawn_blocking(move || engine.rules_replace(&root, &id, stored))
+            .await
+        {
+            Ok(Ok(true)) => ok(ctx, rule),
+            Ok(Ok(false)) => not_found(ctx, "not found"),
+            Ok(Err(detail)) => threw(ctx, &detail),
+            Err(error) => threw(ctx, &error.to_string()),
+        };
+    }
     let replaced = match call(
         ctx,
         host,
@@ -653,11 +772,21 @@ async fn rule_put(ctx: &RequestCtx, body: &Value, host: u16, raw_id: &str) -> Re
     ok(ctx, rule)
 }
 
-async fn rule_delete(ctx: &RequestCtx, host: u16, raw_id: &str) -> Response<Body> {
+async fn rule_delete(app: &Arc<App>, ctx: &RequestCtx, host: u16, raw_id: &str) -> Response<Body> {
     let id = match decoded(ctx, raw_id) {
         Ok(id) => id,
         Err(response) => return response,
     };
+    if !app.node_enabled {
+        let engine = app.event_engine.clone();
+        let root = app.data_root.clone();
+        return match tokio::task::spawn_blocking(move || engine.rules_remove(&root, &id)).await {
+            Ok(Ok(true)) => ok(ctx, json!({ "ok": true })),
+            Ok(Ok(false)) => not_found(ctx, "not found"),
+            Ok(Err(detail)) => threw(ctx, &detail),
+            Err(error) => threw(ctx, &error.to_string()),
+        };
+    }
     let removed = match call(ctx, host, payload("rules-remove", vec![("id", json!(id))])).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -693,8 +822,13 @@ async fn events_test(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) 
     ok(ctx, event_test_body(answer.get("eventId")))
 }
 
-async fn session_triggers_get(ctx: &RequestCtx, host: u16, parts: &[&str]) -> Response<Body> {
-    let record = match guarded(ctx, host, parts).await {
+async fn session_triggers_get(
+    app: &App,
+    ctx: &RequestCtx,
+    host: u16,
+    parts: &[&str],
+) -> Response<Body> {
+    let record = match guarded(app, ctx, host, parts).await {
         Ok(Some(record)) => record.record,
         Ok(None) => return not_found(ctx, "session not found"),
         Err(response) => return response,
@@ -707,28 +841,29 @@ async fn session_triggers_get(ctx: &RequestCtx, host: u16, parts: &[&str]) -> Re
 }
 
 async fn session_triggers_post(
+    app: &Arc<App>,
     ctx: &RequestCtx,
     body: &Value,
     host: u16,
     parts: &[&str],
 ) -> Response<Body> {
-    let record = match guarded(ctx, host, parts).await {
+    let record = match guarded(app, ctx, host, parts).await {
         Ok(Some(record)) => record.record,
         Ok(None) => return not_found(ctx, "session not found"),
         Err(response) => return response,
     };
     let session_id = record.get("id").cloned().unwrap_or(Value::Null);
-    let identity = match identity(ctx, host).await {
+    let identity = match identity(app, ctx, host).await {
         Ok(identity) => identity,
         Err(response) => return response,
     };
     let request = request_value(body);
-    let trigger = match resolve_plan(ctx, host, validate_trigger(&request, &identity)).await {
+    let trigger = match resolve_plan(app, ctx, host, validate_trigger(&request, &identity)).await {
         Ok(trigger) => trigger,
         Err(response) => return response,
     };
     if value_or_empty(&trigger, "type") == "event" {
-        if let Some(refusal) = match channel_refusal(ctx, host, &trigger).await {
+        if let Some(refusal) = match channel_refusal(app, ctx, host, &trigger).await {
             Ok(refusal) => refusal,
             Err(response) => return response,
         } {
@@ -736,6 +871,16 @@ async fn session_triggers_post(
         }
     }
     let label = multicc_core::event_routes::trigger_label(&trigger);
+    if !app.node_enabled {
+        let Some(sid) = session_id.as_str().map(str::to_string) else {
+            return not_found(ctx, "session not found");
+        };
+        return match event_engine::session_trigger_add(app, sid, trigger.clone(), label).await {
+            Ok(true) => ok(ctx, trigger),
+            Ok(false) => not_found(ctx, "session not found"),
+            Err(detail) => threw(ctx, &detail),
+        };
+    }
     match call(
         ctx,
         host,
@@ -761,12 +906,13 @@ async fn session_triggers_post(
 }
 
 async fn session_trigger_put(
+    app: &Arc<App>,
     ctx: &RequestCtx,
     body: &Value,
     host: u16,
     parts: &[&str],
 ) -> Response<Body> {
-    let record = match guarded(ctx, host, parts).await {
+    let record = match guarded(app, ctx, host, parts).await {
         Ok(Some(record)) => record.record,
         Ok(None) => return not_found(ctx, "not found"),
         Err(response) => return response,
@@ -781,18 +927,18 @@ async fn session_trigger_put(
     let Some(old) = find_trigger(&record, &tid) else {
         return not_found(ctx, "trigger not found");
     };
-    let identity = match identity(ctx, host).await {
+    let identity = match identity(app, ctx, host).await {
         Ok(identity) => identity,
         Err(response) => return response,
     };
     let request = request_value(body);
     let merged = merge_rule(&old, &request, &tid);
-    let trigger = match resolve_plan(ctx, host, validate_trigger(&merged, &identity)).await {
+    let trigger = match resolve_plan(app, ctx, host, validate_trigger(&merged, &identity)).await {
         Ok(trigger) => trigger,
         Err(response) => return response,
     };
     if value_or_empty(&trigger, "type") == "event" {
-        if let Some(refusal) = match channel_refusal(ctx, host, &trigger).await {
+        if let Some(refusal) = match channel_refusal(app, ctx, host, &trigger).await {
             Ok(refusal) => refusal,
             Err(response) => return response,
         } {
@@ -801,6 +947,16 @@ async fn session_trigger_put(
     }
     let trigger = carry_stamps(trigger, &old);
     let session_id = record.get("id").cloned().unwrap_or(Value::Null);
+    if !app.node_enabled {
+        let Some(sid) = session_id.as_str().map(str::to_string) else {
+            return not_found(ctx, "not found");
+        };
+        return match event_engine::session_trigger_replace(app, sid, tid, trigger.clone()).await {
+            Ok(Ok(())) => ok(ctx, trigger),
+            Ok(Err(message)) => not_found(ctx, message),
+            Err(detail) => threw(ctx, &detail),
+        };
+    }
     let answer = match call(
         ctx,
         host,
@@ -824,8 +980,13 @@ async fn session_trigger_put(
     ok(ctx, trigger)
 }
 
-async fn session_trigger_delete(ctx: &RequestCtx, host: u16, parts: &[&str]) -> Response<Body> {
-    let record = match guarded(ctx, host, parts).await {
+async fn session_trigger_delete(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    host: u16,
+    parts: &[&str],
+) -> Response<Body> {
+    let record = match guarded(app, ctx, host, parts).await {
         Ok(Some(record)) => record.record,
         Ok(None) => return not_found(ctx, "not found"),
         Err(response) => return response,
@@ -838,6 +999,16 @@ async fn session_trigger_delete(ctx: &RequestCtx, host: u16, parts: &[&str]) -> 
         Err(response) => return response,
     };
     let session_id = record.get("id").cloned().unwrap_or(Value::Null);
+    if !app.node_enabled {
+        let Some(sid) = session_id.as_str().map(str::to_string) else {
+            return not_found(ctx, "not found");
+        };
+        return match event_engine::session_trigger_delete(app, sid, tid).await {
+            Ok(Ok(())) => ok(ctx, json!({ "ok": true })),
+            Ok(Err(message)) => not_found(ctx, message),
+            Err(detail) => threw(ctx, &detail),
+        };
+    }
     let answer = match call(
         ctx,
         host,
@@ -857,8 +1028,13 @@ async fn session_trigger_delete(ctx: &RequestCtx, host: u16, parts: &[&str]) -> 
     ok(ctx, json!({ "ok": true }))
 }
 
-async fn session_trigger_test(ctx: &RequestCtx, host: u16, parts: &[&str]) -> Response<Body> {
-    let record = match guarded(ctx, host, parts).await {
+async fn session_trigger_test(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    host: u16,
+    parts: &[&str],
+) -> Response<Body> {
+    let record = match guarded(app, ctx, host, parts).await {
         Ok(Some(record)) => record.record,
         Ok(None) => return not_found(ctx, "not found"),
         Err(response) => return response,
@@ -877,6 +1053,16 @@ async fn session_trigger_test(ctx: &RequestCtx, host: u16, parts: &[&str]) -> Re
         return bad_request(ctx, "use POST /api/events/test for event rules");
     }
     let session_id = record.get("id").cloned().unwrap_or(Value::Null);
+    if !app.node_enabled {
+        let Some(sid) = session_id.as_str().map(str::to_string) else {
+            return not_found(ctx, "not found");
+        };
+        return match event_engine::session_trigger_test(app, sid, forced_trigger(&trigger)).await {
+            Ok(Ok(())) => ok(ctx, json!({ "ok": true })),
+            Ok(Err(message)) => not_found(ctx, message),
+            Err(detail) => threw(ctx, &detail),
+        };
+    }
     if let Err(response) = call(
         ctx,
         host,

@@ -659,3 +659,66 @@ mod tests {
         assert_eq!(failed["errorCategory"], "upstream_5xx");
     }
 }
+
+/// Deliver an event-rule `notify` action through the native web push, webhook
+/// and Bark channels. Returns `true` unless every configured channel failed.
+pub(crate) async fn send_event_notification(
+    app: &std::sync::Arc<super::App>,
+    session_id: &str,
+    kind: &str,
+    message: &str,
+    classify_state: Option<&str>,
+    goal_state: Option<&str>,
+) -> bool {
+    let title = format!("MultiCC #{session_id}");
+    let body: String = message.chars().take(400).collect();
+    let mut payload = json!({
+        "title": title,
+        "body": body,
+        "sessionId": session_id,
+        "type": kind,
+        "locale": "zh",
+        "tag": format!("multicc-{session_id}"),
+        "url": "/manage"
+    });
+    if let Some(letter) = classify_state.filter(|s| !s.is_empty()) {
+        payload["classifyState"] = json!(letter);
+    }
+    if let Some(goal) = goal_state.filter(|s| !s.is_empty()) {
+        payload["goalState"] = json!(goal);
+    }
+    let cfg = app.notifications.snapshot();
+    let web = async {
+        match deliver(app, &payload).await {
+            Ok(_) => true,
+            Err(_) => {
+                eprintln!("[multicc/push] native browser delivery unavailable");
+                false
+            }
+        }
+    };
+    let hook = async {
+        if cfg.webhook.is_empty() {
+            true
+        } else {
+            webhook(app, &cfg.webhook, &payload).await
+        }
+    };
+    let bark_fut = async {
+        match notification_reads::bark_addresses(&app.data_root, &cfg.bark).await {
+            Some(urls) if !urls.is_empty() => {
+                bark(
+                    app,
+                    urls,
+                    payload["title"].as_str().unwrap_or_default(),
+                    payload["body"].as_str().unwrap_or_default(),
+                    "/manage",
+                )
+                .await
+            }
+            _ => true,
+        }
+    };
+    let (web_ok, hook_ok, bark_ok) = tokio::join!(web, hook, bark_fut);
+    web_ok || hook_ok || bark_ok
+}

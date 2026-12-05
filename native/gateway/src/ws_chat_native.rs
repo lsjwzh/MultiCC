@@ -1729,7 +1729,7 @@ enum TurnInput<'a> {
 }
 
 async fn prepare_turn(
-    app: &App,
+    app: &Arc<App>,
     id: &str,
     state: &mut Session,
     prompt: &str,
@@ -3962,7 +3962,16 @@ async fn finish(
         _ => unattended_active && has_assistant_text,
     };
     let d_newly_completed = if durable && phase == "succeeded" {
-        crate::app::standalone_events::completed(app, &record, turn_id).await
+        let lineage_kind = state
+            .stored
+            .messages
+            .iter()
+            .rev()
+            .find(|row| is_role(row, "user") && store::text(row, "turnId") == turn_id)
+            .and_then(|row| optional_text(row, "taskSource"))
+            .filter(|source| source == "trigger");
+        crate::app::standalone_events::completed(app, &record, turn_id, lineage_kind.as_deref())
+            .await
     } else {
         false
     };

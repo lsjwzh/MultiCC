@@ -365,7 +365,7 @@ fn is_known_pattern(pattern: &str) -> bool {
 
 /// `matchesPattern(pattern, type)`. The bridge sends `type` as a string or
 /// null; a non-string type throws only on the `domain.*` path, as in JS.
-fn matches_pattern(pattern: Option<&Value>, kind: Option<&Value>) -> Result<bool, String> {
+pub fn matches_pattern(pattern: Option<&Value>, kind: Option<&Value>) -> Result<bool, String> {
     let Some(pattern) = pattern.and_then(Value::as_str) else {
         return Ok(false);
     };
@@ -388,7 +388,7 @@ fn matches_pattern(pattern: Option<&Value>, kind: Option<&Value>) -> Result<bool
         .is_some_and(|(_, members)| kind.is_some_and(|kind| members.contains(&kind))))
 }
 
-fn matches_any(patterns: Option<&Value>, kind: Option<&Value>) -> Result<bool, String> {
+pub fn matches_any(patterns: Option<&Value>, kind: Option<&Value>) -> Result<bool, String> {
     let Some(Value::Array(patterns)) = patterns else {
         return Ok(false);
     };
@@ -708,7 +708,7 @@ fn includes(list: &Value, needle: Option<&Value>) -> Result<bool, String> {
     }
 }
 
-fn matches_filter(rule: Option<&Value>, event: Option<&Value>) -> Result<bool, String> {
+pub fn matches_filter(rule: Option<&Value>, event: Option<&Value>) -> Result<bool, String> {
     let filter = read(rule, "filter")?.filter(|value| truthy(value));
     if let Some(ids) = prop(filter, "sessionIds").filter(|value| truthy(value)) {
         if !includes(ids, read(event, "sessionId")?)? {
@@ -973,6 +973,19 @@ fn render_injection(
     last.push(&instruction);
     lines.push(last);
     Ok(JsString::join(&lines, &JsString::from_rust_str("\n")))
+}
+
+/// Pure-Rust entry point for rendering an `inject-prompt` message from a JSON
+/// event envelope and optional instruction string.
+pub fn render_injection_value(event: &Value, instruction: Option<&str>) -> Result<String, String> {
+    let event_js = crate::js::serde::from_serde(event);
+    let instruction_js = instruction.map(|text| JsValue::String(JsString::from_rust_str(text)));
+    render_injection(Some(&event_js), instruction_js.as_ref()).map(|out| out.to_string_lossy())
+}
+
+/// Whether `kind` is an event type that carries a latest assistant conclusion.
+pub fn is_conclusion_event(kind: &str) -> bool {
+    CONCLUSION_EVENTS.contains(&kind)
 }
 
 // ── task transitions ────────────────────────────────────────────────────────

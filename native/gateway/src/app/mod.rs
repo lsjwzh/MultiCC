@@ -33,6 +33,7 @@ mod directory_routes;
 pub mod docs_memory_routes;
 pub mod download;
 pub mod employees;
+pub(crate) mod event_engine;
 pub mod event_routes;
 pub mod express;
 pub mod external_workspaces;
@@ -869,6 +870,7 @@ pub struct App {
     /// routes await host round trips that mutate the rule store, session
     /// records and trigger timers, so serialize them.
     pub event_write: tokio::sync::Mutex<()>,
+    pub(crate) event_engine: Arc<event_engine::EventEngine>,
     /// The nine quota & pricing modules ran each write handler to completion
     /// on the event loop; these routes await host round trips that refresh the
     /// price table, open login windows, install arkcli and rewrite the
@@ -1037,6 +1039,7 @@ impl App {
             quota_write: tokio::sync::Mutex::new(()),
             account_write: tokio::sync::Mutex::new(()),
             event_write: tokio::sync::Mutex::new(()),
+            event_engine: Arc::new(event_engine::EventEngine::default()),
             docs_memory_write: tokio::sync::Mutex::new(()),
             directory_write: tokio::sync::Mutex::new(()),
             voice_gateway_write: tokio::sync::Mutex::new(()),
