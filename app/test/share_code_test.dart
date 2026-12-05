@@ -94,14 +94,16 @@ void main() {
   });
 
   group('SSH 借用码', () {
-    test('解析出目标、端口与私钥', () {
-      final result = parseShareCode(_code(sshShareCodePrefix, _sshPayload()));
+    test('解析出目标、端口、hostAccountId 与私钥', () {
+      final result = parseShareCode(
+          _code(sshShareCodePrefix, _sshPayload({'hostAccountId': 'abcdef0123456789'})));
       expect(result.error, isNull);
       final payload = result.payload!;
       expect(payload.kind, 'ssh');
       expect(payload.isSsh, isTrue);
       expect(payload.sshTarget, 'me@192.168.1.20');
       expect(payload.sshPort, 2222);
+      expect(payload.hostAccountId, 'abcdef0123456789');
       expect(payload.fileMode, 'mutagen');
       expect(payload.identityKey, contains('BEGIN OPENSSH PRIVATE KEY'));
       expect(payload.modeLabel, contains('Mutagen'));
@@ -145,6 +147,28 @@ void main() {
           '不是 MultiCC SSH 借用码');
       expect(parseShareCode(_code(relayShareCodePrefix, _sshPayload())).error,
           '不是 MultiCC 跨设备分享码');
+    });
+  });
+
+  group('分享凭据与候选地址', () {
+    test('generateRelayCredential 生成符合后端校验规则的随机凭据', () {
+      final a = generateRelayCredential();
+      final b = generateRelayCredential();
+      expect(a, isNot(equals(b)));
+      expect(a.startsWith('relay_'), isTrue);
+      expect(a.length, inInclusiveRange(8, 128));
+      expect(RegExp(r'^[\x21-\x7e]+$').hasMatch(a), isTrue);
+    });
+
+    test('preferredRelayBaseUrl 按公网 > 局域网 > 本机优先级排序', () {
+      final local = normalizeRelayBaseUrlOption('http://127.0.0.1:8787/', '当前连接地址')!;
+      final lan = normalizeRelayBaseUrlOption('http://192.168.1.10:8787', '局域网')!;
+      final pub = normalizeRelayBaseUrlOption('https://my-host.example.com/', '公网(tailscale)')!;
+      expect(local.scope, 'local');
+      expect(lan.scope, 'lan');
+      expect(pub.scope, 'public');
+      expect(preferredRelayBaseUrl([local, lan])?.url, lan.url);
+      expect(preferredRelayBaseUrl([local, lan, pub])?.url, pub.url);
     });
   });
 }

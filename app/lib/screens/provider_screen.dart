@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import '../widgets/agy_signin_dialog.dart';
 import '../widgets/claude_signin_dialog.dart';
@@ -18,6 +17,7 @@ import '../theme.dart';
 import '../widgets/import_share_code_sheet.dart';
 import '../widgets/provider_option.dart';
 import '../widgets/provider_reassign_dialog.dart';
+import '../widgets/provider_share_dialogs.dart';
 import '../widgets/provider_subscription.dart';
 
 /// 带着选中的连接方式外开 Web 设置页；token 仍按聊天页外开控制台的约定传递。
@@ -312,200 +312,83 @@ class _ProviderScreenState extends State<ProviderScreen> {
 
   /// 账号行只有一个「分享」按钮：先选分享方式，Remote MCP 为默认项。
   Future<void> _chooseAgyShare(AgyAccount account) async {
-    final kind = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('分享「${account.displayName}」'),
-        content: const Text('选择分享方式。两种方式都会生成可撤销、可统计的分享码。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('取消', style: TextStyle(color: AppColors.muted)),
-          ),
-          OutlinedButton(
-            onPressed: () => Navigator.pop(dialogContext, 'ssh'),
-            child: const Text('SSH + 文件同步（Mutagen）'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, 'relay'),
-            child: const Text('通过 Remote MCP 共享（推荐）'),
-          ),
-        ],
-      ),
-    );
+    final kind = await showAgyShareMethodDialog(context, account: account);
     if (kind == null || !mounted) return;
     await _openAgyShareDialog(account, kind);
   }
 
   Future<void> _openAgyShareDialog(AgyAccount account, String kind) async {
     if (kind == 'ssh') {
-      final form = await _askSshShareForm();
-      if (form == null || !mounted) return;
-      setState(() => _agyBusyId = account.id);
-      try {
-        final res = await _agySvc.sshShare(
-          account.id,
-          sshTarget: form['sshTarget'] as String,
-          sshPort: form['sshPort'] as int?,
-          fileMode: form['fileMode'] as String,
-          install: form['install'] as bool,
-        );
-        if (!mounted) return;
-        await _showShareCode('Mutagen（SSH 借用码）', res['code']?.toString() ?? '');
-      } catch (e) {
-        _snack('生成 Mutagen 分享码失败：$e');
-      } finally {
-        if (mounted) setState(() => _agyBusyId = null);
-      }
+      await showAgySshShareDialog(
+        context,
+        manage: _manage,
+        agySvc: _agySvc,
+        account: account,
+      );
       return;
     }
-    final base = await _askRelayBase();
-    if (base == null || !mounted) return;
+    final result = await showAgyRelayShareDialog(
+      context,
+      manage: _manage,
+      agySvc: _agySvc,
+      account: account,
+    );
+    if (result == 'switch_ssh' && mounted) {
+      await showAgySshShareDialog(
+        context,
+        manage: _manage,
+        agySvc: _agySvc,
+        account: account,
+      );
+    }
+  }
+
+  Future<void> _copyAgyRelayImportCode(AgyAccount account) async {
     setState(() => _agyBusyId = account.id);
     try {
-      final res = await _agySvc.relayShare(account.id, publicBaseUrl: base);
+      final res = await _agySvc.getRelayImportCode(account.id);
+      final code = res['code']?.toString() ?? '';
+      if (code.isEmpty) throw Exception('服务端未返回分享码');
       if (!mounted) return;
-      await _showShareCode('Remote MCP（分享码）', res['code']?.toString() ?? '');
+      await showShareCodeResultDialog(
+        context,
+        title: '复制反重力分享码',
+        hint: '这是导入该反重力借道账号时使用的分享码。发给其他设备导入后会共用同一份借道凭据；出借方撤销后全部失效。',
+        code: code,
+      );
     } catch (e) {
-      _snack('生成 Remote MCP 分享码失败：$e');
+      _snack('无法复制分享码：$e');
     } finally {
       if (mounted) setState(() => _agyBusyId = null);
     }
   }
 
-  Future<String?> _askRelayBase() async {
-    final controller = TextEditingController(
-      text: widget.settings.buildHttpUrl('').replaceFirst(RegExp(r'/+$'), ''),
-    );
-    final value = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Remote MCP 分享地址'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('对方将通过这个地址访问本机。请填写对方能连上的地址（例如隧道地址）。',
-                style: TextStyle(color: AppColors.faint, fontSize: 12, height: 1.5)),
-            const SizedBox(height: 8),
-            TextField(
-              controller: controller,
-              autofocus: true,
-              decoration: const InputDecoration(hintText: 'https://…'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, controller.text.trim()),
-            child: const Text('生成'),
-          ),
-        ],
-      ),
-    );
-    final trimmed = value?.trim() ?? '';
-    return trimmed.isEmpty ? null : trimmed;
+  Future<void> _shareProvider(Map<String, dynamic> p) async {
+    await showProviderRelayShareDialog(context, manage: _manage, provider: p);
   }
 
-  Future<Map<String, Object?>?> _askSshShareForm() async {
-    final target = TextEditingController();
-    final port = TextEditingController(text: '22');
-    var fileMode = 'mutagen';
-    var install = true;
-    return showDialog<Map<String, Object?>>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setState) => AlertDialog(
-          title: const Text('Mutagen（SSH 借用码）'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('借用码包含一次性私钥，拿到的人可以以你的用户身份 SSH 登录本机；只发给自己信任的设备。',
-                    style: TextStyle(color: AppColors.warning, fontSize: 12, height: 1.5)),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: target,
-                  autofocus: true,
-                  decoration: const InputDecoration(
-                    labelText: '对方连接使用的 SSH 目标',
-                    hintText: '用户名@地址，例如 me@192.168.1.20',
-                  ),
-                  onChanged: (_) => setState(() {}),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: port,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: '端口'),
-                ),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<String>(
-                  value: fileMode,
-                  decoration: const InputDecoration(labelText: '文件同步方式'),
-                  items: const [
-                    DropdownMenuItem(value: 'mutagen', child: Text('Mutagen 双向同步')),
-                    DropdownMenuItem(value: 'remote_mcp', child: Text('remote_mcp（不落盘）')),
-                  ],
-                  onChanged: (value) => setState(() => fileMode = value ?? 'mutagen'),
-                ),
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  value: install,
-                  onChanged: (value) => setState(() => install = value ?? false),
-                  title: const Text('自动写入 ~/.ssh/authorized_keys（带 restrict）', style: TextStyle(fontSize: 12)),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
-            FilledButton(
-              onPressed: target.text.trim().isEmpty
-                  ? null
-                  : () {
-                      final parsedPort = int.tryParse(port.text.trim());
-                      Navigator.pop(dialogContext, <String, Object?>{
-                        'sshTarget': target.text.trim(),
-                        if (parsedPort != null) 'sshPort': parsedPort,
-                        'fileMode': fileMode,
-                        'install': install,
-                      });
-                    },
-              child: const Text('生成'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _showShareCode(String title, String code) async {
-    if (code.isEmpty) {
-      _snack('分享码为空，请重试');
-      return;
+  Future<void> _copyProviderRelayImportCode(Map<String, dynamic> p) async {
+    final appType = p['appType']?.toString() ?? '';
+    final id = p['id']?.toString() ?? '';
+    if (appType.isEmpty || id.isEmpty) return;
+    try {
+      final res = await _manage.fetchProviderRelayImportCode(appType, id);
+      final code = res['code']?.toString() ?? '';
+      if (code.isEmpty) throw Exception('服务端未返回分享码');
+      if (!mounted) return;
+      await showShareCodeResultDialog(
+        context,
+        title: '复制原始导入信息',
+        hint: '这是导入这条线路时用的分享码。把它发给别人，对方导入后会和你共用同一份凭据与额度。',
+        code: code,
+      );
+    } catch (e) {
+      _snack('无法复制原始导入信息：$e');
     }
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(title),
-        content: SelectableText(code,
-            style: const TextStyle(fontFamily: 'monospace', fontSize: 12)),
-        actions: [
-          TextButton(
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: code));
-              if (mounted) Navigator.pop(dialogContext);
-              _snack('分享码已复制');
-            },
-            child: const Text('复制分享码'),
-          ),
-          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('关闭')),
-        ],
-      ),
-    );
+  }
+
+  Future<void> _openRelayShares() async {
+    await showRelaySharesDialog(context, manage: _manage);
   }
 
   Future<void> _testAgyAccount(AgyAccount account) async {
@@ -969,6 +852,8 @@ class _ProviderScreenState extends State<ProviderScreen> {
                 onEdit: () => _openEditor(provider: p),
                 onDelete: () => _delete(p),
                 onReassign: () => _openReassign(p),
+                onShare: () => _shareProvider(p),
+                onCopyImportCode: () => _copyProviderRelayImportCode(p),
                 onRefresh: _refresh,
               ),
             )),
@@ -1126,15 +1011,32 @@ class _ProviderScreenState extends State<ProviderScreen> {
             ),
           ),
           const SizedBox(height: 8),
-          SizedBox(
-            height: 42,
-            child: OutlinedButton.icon(
-              key: const ValueKey('provider-import-share-code'),
-              onPressed: _importing ? null : _importShareCode,
-              icon: const Icon(Icons.qr_code_2_rounded, size: 18, color: AppColors.accent),
-              label: const Text('从分享码导入', style: TextStyle(color: AppColors.accent)),
-              style: OutlinedButton.styleFrom(side: const BorderSide(color: AppColors.lineStrong)),
-            ),
+          Row(
+            children: [
+              Expanded(
+                child: SizedBox(
+                  height: 42,
+                  child: OutlinedButton.icon(
+                    key: const ValueKey('provider-import-share-code'),
+                    onPressed: _importing ? null : _importShareCode,
+                    icon: const Icon(Icons.qr_code_2_rounded, size: 18, color: AppColors.accent),
+                    label: const Text('从分享码导入', style: TextStyle(color: AppColors.accent)),
+                    style: OutlinedButton.styleFrom(side: const BorderSide(color: AppColors.lineStrong)),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              SizedBox(
+                height: 42,
+                child: OutlinedButton.icon(
+                  key: const ValueKey('provider-relay-shares-btn'),
+                  onPressed: _importing ? null : _openRelayShares,
+                  icon: const Icon(Icons.share_outlined, size: 17, color: AppColors.muted),
+                  label: const Text('共享记录', style: TextStyle(color: AppColors.text)),
+                  style: OutlinedButton.styleFrom(side: const BorderSide(color: AppColors.line)),
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -1295,7 +1197,7 @@ class _ProviderScreenState extends State<ProviderScreen> {
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 8),
               child: Text(
-                '暂无独立或远程共享账号。可将本机登录导入，或点击上方「从分享码导入」添加其他电脑分享的 agy 账号。',
+                '暂无独立或远程共享账号。可将本机登录导入，或点击上方「导入分享码」添加其他电脑分享的 agy 账号。',
                 style: TextStyle(color: AppColors.muted, fontSize: 12, height: 1.45),
               ),
             )
@@ -1349,13 +1251,7 @@ class _ProviderScreenState extends State<ProviderScreen> {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      [
-                        if (account.isRemote)
-                          account.transport == 'ssh' ? '远程 SSH 借用' : '远程借道共享'
-                        else
-                          '本机隔离账号',
-                        account.loggedIn ? (account.email ?? '已登录') : '未登录',
-                      ].join(' · '),
+                      _agyAccountSubtitle(account),
                       style: const TextStyle(color: AppColors.muted, fontSize: 11.5),
                     ),
                     const SizedBox(height: 8),
@@ -1376,18 +1272,32 @@ class _ProviderScreenState extends State<ProviderScreen> {
                               style: TextStyle(color: AppColors.accent, fontSize: 12),
                             ),
                           ),
-                        OutlinedButton(
-                          key: ValueKey('provider-agy-test-${account.id}'),
-                          onPressed: busy ? null : () => _testAgyAccount(account),
-                          style: OutlinedButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            side: const BorderSide(color: AppColors.line),
+                        if (account.isRemote)
+                          OutlinedButton(
+                            key: ValueKey('provider-agy-test-${account.id}'),
+                            onPressed: busy ? null : () => _testAgyAccount(account),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              side: const BorderSide(color: AppColors.line),
+                            ),
+                            child: const Text(
+                              '检测',
+                              style: TextStyle(color: AppColors.text, fontSize: 12),
+                            ),
                           ),
-                          child: const Text(
-                            '检测',
-                            style: TextStyle(color: AppColors.text, fontSize: 12),
+                        if (account.isRelay)
+                          OutlinedButton(
+                            key: ValueKey('provider-agy-copy-code-${account.id}'),
+                            onPressed: busy ? null : () => _copyAgyRelayImportCode(account),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              side: const BorderSide(color: AppColors.line),
+                            ),
+                            child: const Text(
+                              '复制分享码',
+                              style: TextStyle(color: AppColors.text, fontSize: 12),
+                            ),
                           ),
-                        ),
                         if (!account.isRemote && account.loggedIn)
                           OutlinedButton(
                             key: ValueKey('provider-agy-share-${account.id}'),
@@ -1419,6 +1329,21 @@ class _ProviderScreenState extends State<ProviderScreen> {
   }
 }
 
+String _agyAccountSubtitle(AgyAccount account) {
+  final kindText = account.isRemote
+      ? (account.transport == 'ssh' ? '远程 SSH 借用' : '远程借道共享')
+      : '本机隔离账号';
+  final statusText = account.loggedIn
+      ? (account.email ??
+          (account.isRelay
+              ? (Uri.tryParse(account.relayBaseUrl ?? '')?.host.isNotEmpty == true
+                  ? Uri.parse(account.relayBaseUrl!).host
+                  : '已登录')
+              : '已登录'))
+      : '未登录';
+  return '$kindText · $statusText';
+}
+
 String _providerLabel(Map<String, dynamic> p) {
   final bits = <String>[p['name'] as String? ?? ''];
   if (p['isOfficial'] != true && (p['baseUrl'] as String? ?? '').isNotEmpty) {
@@ -1442,6 +1367,8 @@ class _ProviderCard extends StatefulWidget {
   final VoidCallback onEdit;
   final VoidCallback onDelete;
   final VoidCallback onReassign;
+  final VoidCallback onShare;
+  final VoidCallback onCopyImportCode;
   final VoidCallback onRefresh;
   final ManageService manage;
   const _ProviderCard({
@@ -1449,6 +1376,8 @@ class _ProviderCard extends StatefulWidget {
     required this.onEdit,
     required this.onDelete,
     required this.onReassign,
+    required this.onShare,
+    required this.onCopyImportCode,
     required this.onRefresh,
     required this.manage,
   });
@@ -1675,9 +1604,14 @@ class _ProviderCardState extends State<_ProviderCard> {
             ),
           ],
           const Divider(height: 18, color: AppColors.line),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 2,
+              runSpacing: 0,
+              children: [
               TextButton.icon(
                 onPressed: _testing ? null : _speedTest,
                 icon: _testing
@@ -1695,6 +1629,19 @@ class _ProviderCardState extends State<_ProviderCard> {
                 label: Text(t('airProviderReassignAction'),
                     style: const TextStyle(color: AppColors.muted, fontSize: 13)),
               ),
+              TextButton.icon(
+                key: ValueKey('provider-share-${p['id']}'),
+                onPressed: widget.onShare,
+                icon: const Icon(Icons.share_outlined, size: 17, color: AppColors.accent),
+                label: const Text('分享', style: TextStyle(color: AppColors.accent, fontSize: 13)),
+              ),
+              if (relayImport)
+                TextButton.icon(
+                  key: ValueKey('provider-copy-import-${p['id']}'),
+                  onPressed: widget.onCopyImportCode,
+                  icon: const Icon(Icons.copy_rounded, size: 16, color: AppColors.muted),
+                  label: const Text('复制分享码', style: TextStyle(color: AppColors.muted, fontSize: 13)),
+                ),
               if (!official)
                 TextButton.icon(
                   onPressed: widget.onEdit,
@@ -1708,6 +1655,7 @@ class _ProviderCardState extends State<_ProviderCard> {
                   tooltip: '删除',
                 ),
             ],
+            ),
           ),
         ],
       ),

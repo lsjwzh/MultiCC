@@ -107,7 +107,12 @@ void main() {
 
     final relay = await svc.relayShare(accountId, publicBaseUrl: 'https://host');
     expect(relay['code'], 'mcrelay1.x');
-    expect(jsonDecode(bodies['relay']!)['publicBaseUrl'], 'https://host');
+    final relayBody = jsonDecode(bodies['relay']!) as Map<String, dynamic>;
+    expect(relayBody['publicBaseUrl'], 'https://host');
+    expect(relayBody['mode'], 'cli');
+    final relayToken = relayBody['token'] as String? ?? '';
+    expect(relayToken.length, inInclusiveRange(8, 128));
+    expect(RegExp(r'^[\x21-\x7e]+$').hasMatch(relayToken), isTrue);
 
     final ssh = await svc.sshShare(accountId, sshTarget: 'me@10.0.0.5', fileMode: 'mutagen');
     expect(ssh['code'], 'mcssh1.x');

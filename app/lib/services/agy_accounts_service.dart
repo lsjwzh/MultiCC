@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import 'settings_service.dart';
+import 'share_code.dart';
 
 final RegExp _agyAccountIdPattern = RegExp(r'^[a-f0-9]{16}$');
 
@@ -20,6 +21,10 @@ class AgyAccount {
     this.active = false,
     this.transport,
     this.sshTarget,
+    this.relayBaseUrl,
+    this.fileMode,
+    this.hostAccountId,
+    this.hostAccountLabel,
   });
 
   factory AgyAccount.fromJson(Map<String, dynamic> json) {
@@ -37,6 +42,10 @@ class AgyAccount {
       active: json['active'] == true,
       transport: _nonEmpty(remoteMap?['transport']),
       sshTarget: _nonEmpty(remoteMap?['sshTarget']),
+      relayBaseUrl: _nonEmpty(remoteMap?['relayBaseUrl']),
+      fileMode: _nonEmpty(remoteMap?['fileMode']),
+      hostAccountId: _nonEmpty(remoteMap?['hostAccountId']),
+      hostAccountLabel: _nonEmpty(remoteMap?['hostAccountLabel']),
     );
   }
 
@@ -50,8 +59,13 @@ class AgyAccount {
   final bool active;
   final String? transport;
   final String? sshTarget;
+  final String? relayBaseUrl;
+  final String? fileMode;
+  final String? hostAccountId;
+  final String? hostAccountLabel;
 
   bool get isRemote => kind == 'remote';
+  bool get isRelay => isRemote && transport == 'relay';
 
   String get shortId => id.length >= 6 ? id.substring(0, 6) : id;
 
@@ -300,15 +314,34 @@ class AgyAccountsService {
   }
 
   /// 生成 Remote MCP（借道）分享码，返回 `{code, baseUrl, share}`。
+  /// 服务端强制要求 8–128 位无空格 ASCII `token`，默认按网页端同口径自动生成。
   Future<Map<String, dynamic>> relayShare(
     String accountId, {
     required String publicBaseUrl,
     String label = '',
+    String? token,
   }) async {
+    final trimmedToken = (token ?? '').trim();
+    final credential = trimmedToken.isEmpty ? generateRelayCredential() : trimmedToken;
     final res = await _send(
       'POST',
       '/api/agy/accounts/${Uri.encodeComponent(accountId)}/relay-share',
-      body: jsonEncode({'publicBaseUrl': publicBaseUrl, 'label': label}),
+      body: jsonEncode({
+        'publicBaseUrl': publicBaseUrl,
+        'token': credential,
+        'label': label,
+        'mode': 'cli',
+      }),
+    );
+    if (res.statusCode >= 400) throw Exception(_parseError(res));
+    return _jsonMap(res);
+  }
+
+  /// 重新取出导入此反重力借道账号时使用的分享码。
+  Future<Map<String, dynamic>> getRelayImportCode(String accountId) async {
+    final res = await _send(
+      'GET',
+      '/api/agy/accounts/${Uri.encodeComponent(accountId)}/relay-import-code',
     );
     if (res.statusCode >= 400) throw Exception(_parseError(res));
     return _jsonMap(res);
@@ -318,6 +351,19 @@ class AgyAccountsService {
     final res = await _send(
       'GET',
       '/api/agy/accounts/${Uri.encodeComponent(accountId)}/ssh-share/preflight',
+    );
+    if (res.statusCode >= 400) throw Exception(_parseError(res));
+    return _jsonMap(res);
+  }
+
+  /// 撤销一条 SSH 借用记录，并从 Host 的 `~/.ssh/authorized_keys` 移除对应公钥。
+  Future<Map<String, dynamic>> revokeSshShare(
+    String accountId,
+    String shareId,
+  ) async {
+    final res = await _send(
+      'DELETE',
+      '/api/agy/accounts/${Uri.encodeComponent(accountId)}/ssh-shares/${Uri.encodeComponent(shareId)}',
     );
     if (res.statusCode >= 400) throw Exception(_parseError(res));
     return _jsonMap(res);

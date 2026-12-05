@@ -1,10 +1,122 @@
 import 'dart:convert';
+import 'dart:math';
 
 /// 分享码前缀。出借方生成时就把「怎么连」写进前缀，接收方不需要二次猜测：
 /// `mcrelay1.` 是借道线路（反代或远程 CLI），`mcssh1.` 是反重力 agy 的
 /// SSH 借用账号（一次性私钥随码下发）。
 const String relayShareCodePrefix = 'mcrelay1.';
 const String sshShareCodePrefix = 'mcssh1.';
+
+/// 生成单次借道分享专用凭据（与网页端 `manage-provider-relay.js` 的
+/// `_newRelayCredential()` 同口径：`relay_` + 48 位十六进制，54 个无空格 ASCII 字符，
+/// 满足服务端 8–128 位凭据校验）。
+String generateRelayCredential() {
+  final rng = Random.secure();
+  final buf = StringBuffer('relay_');
+  for (var i = 0; i < 24; i++) {
+    buf.write(rng.nextInt(256).toRadixString(16).padLeft(2, '0'));
+  }
+  return buf.toString();
+}
+
+/// 候选外部访问地址条目（对应网页端 `public/base-url-options.js`）。
+class RelayBaseUrlOption {
+  const RelayBaseUrlOption({
+    required this.url,
+    required this.origin,
+    required this.label,
+    required this.scope,
+  });
+
+  final String url;
+  final String origin;
+  final String label;
+
+  /// `'public'`、`'lan'` 或 `'local'`。
+  final String scope;
+
+  String get displayLabel => '$label · $url';
+}
+
+/// 判断地址属于本机、局域网还是公网（与 `public/base-url-options.js` 的 `scopeOf` 同口径）。
+String classifyBaseUrlScope(String raw) {
+  final uri = Uri.tryParse(raw.trim());
+  if (uri == null || !uri.hasAuthority) return 'local';
+  final host = uri.host.replaceAll(RegExp(r'^\[|\]$'), '').toLowerCase();
+  if (host.isEmpty ||
+      host == 'localhost' ||
+      host.endsWith('.localhost') ||
+      host == '::1' ||
+      host == '::' ||
+      host == '0.0.0.0' ||
+      host.startsWith('127.')) {
+    return 'local';
+  }
+  if (host.startsWith('192.168.') ||
+      host.startsWith('10.') ||
+      host.startsWith('169.254.')) {
+    return 'lan';
+  }
+  if (RegExp(r'^172\.(?:1[6-9]|2\d|3[01])\.').hasMatch(host)) return 'lan';
+  if (RegExp(r'^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.').hasMatch(host) ||
+      RegExp(r'^(?:fc|fd)[\da-f]{2}:|^fe[89ab][\da-f]:', caseSensitive: false)
+          .hasMatch(host)) {
+    return 'lan';
+  }
+  if (RegExp(r'\.(?:local|lan|internal|home|localdomain)$').hasMatch(host) ||
+      (!host.contains('.') && !host.contains(':'))) {
+    return 'lan';
+  }
+  return 'public';
+}
+
+/// 规范化候选地址：仅保留不带内嵌账号密码的 http(s) URL。
+RelayBaseUrlOption? normalizeRelayBaseUrlOption(String? raw, String label) {
+  final url = (raw ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+  if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(url)) return null;
+  final parsed = Uri.tryParse(url);
+  if (parsed == null ||
+      (parsed.scheme != 'http' && parsed.scheme != 'https') ||
+      parsed.host.isEmpty ||
+      parsed.userInfo.isNotEmpty) {
+    return null;
+  }
+  final origin = parsed.origin;
+  return RelayBaseUrlOption(
+    url: url,
+    origin: origin,
+    label: label,
+    scope: classifyBaseUrlScope(origin),
+  );
+}
+
+/// 按公网 > 局域网 > 本机顺序选出默认最适合分享的地址。
+RelayBaseUrlOption? preferredRelayBaseUrl(List<RelayBaseUrlOption> options) {
+  const rank = {'public': 0, 'lan': 1, 'local': 2};
+  RelayBaseUrlOption? best;
+  for (final item in options) {
+    if (best == null || (rank[item.scope] ?? 2) < (rank[best.scope] ?? 2)) {
+      best = item;
+    }
+  }
+  return best;
+}
+
+/// 针对选中的分享地址给出外部可达性提示文案。
+String relayAccessHintForUrl(String? rawUrl) {
+  final trimmed = (rawUrl ?? '').trim();
+  if (trimmed.isEmpty) {
+    return '需要从外网连接本机时，请先在外网穿透里配置可访问的外网地址，并确认接收方能打开。';
+  }
+  switch (classifyBaseUrlScope(trimmed)) {
+    case 'local':
+      return '当前地址只有本机能打开。分享给其他设备前，请改选局域网地址或外网穿透地址。';
+    case 'lan':
+      return '当前地址仅适用于同一内网或已连接的专用网络。分享给外网设备前，请改选外网穿透地址。';
+    default:
+      return '对方将通过这个地址连接本机，请确认该地址在接收方网络下可访问。';
+  }
+}
 
 /// 解码后的分享码内容。字段按前缀各有取舍，未使用的保持空。
 class ShareCodePayload {
@@ -20,6 +132,7 @@ class ShareCodePayload {
     this.models = const [],
     this.sshTarget = '',
     this.sshPort,
+    this.hostAccountId,
     this.identityKey = '',
     this.fileMode = 'mutagen',
   });
@@ -44,6 +157,7 @@ class ShareCodePayload {
   // SSH 借用码。
   final String sshTarget;
   final int? sshPort;
+  final String? hostAccountId;
   final String identityKey;
 
   /// `mutagen` 或 `remote_mcp`。
@@ -168,12 +282,14 @@ ShareCodeResult _parseSshShareCode(String text) {
     return const ShareCodeResult.fail('借用码的同步方式无效');
   }
   final port = payload['sshPort'];
+  final rawHostAccountId = '${payload['hostAccountId'] ?? ''}'.trim();
   return ShareCodeResult.ok(ShareCodePayload(
     kind: 'ssh',
     appType: 'agy',
     name: '${payload['name'] ?? ''}',
     sshTarget: sshTarget,
     sshPort: port is int && port > 0 && port <= 65535 ? port : null,
+    hostAccountId: rawHostAccountId.isEmpty ? null : rawHostAccountId,
     identityKey: identityKey,
     fileMode: (declared as String?) ?? 'mutagen',
   ));
