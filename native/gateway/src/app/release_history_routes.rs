@@ -64,6 +64,7 @@ use crate::app::App;
 use crate::host_port;
 
 mod apk;
+mod ios_ota;
 
 /// The host port the Node child serves (`src/routes/release-history-host.js`).
 const HOST_PATH: &str = "/api/__host/release-history";
@@ -398,6 +399,23 @@ pub async fn handle(
         return express::redirect(ctx, location);
     }
 
+    // The OTA infos and the manifest read the published sidecars directly;
+    // nothing in them needs a Node child.
+    if !app.node_enabled && matches!(route, Route::IosOtaInfo | Route::ManifestPlist) {
+        if route == Route::IosOtaInfo {
+            return express::json(ctx, 200, &ios_ota::info(app).await, &[]);
+        }
+        return relay(
+            ctx,
+            ios_ota::manifest(
+                app,
+                ctx.headers.get("x-forwarded-proto"),
+                ctx.headers.get("x-forwarded-host"),
+                ctx.headers.get("host"),
+            )
+            .await,
+        );
+    }
     if !app.node_enabled && matches!(route, Route::ApkInfo | Route::ApkDownload) {
         let info = apk::info(app).await;
         if route == Route::ApkInfo {

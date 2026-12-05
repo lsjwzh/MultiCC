@@ -7,6 +7,7 @@ All notable changes to MultiCC are documented in this file.
 - v2.26.10 was tagged but never published: its desktop release pipeline hung in the Windows one-click installer smoke. The cause was in the launcher, not the installer: on Windows a detached `multicc start` supervisor inherited the caller's output pipe, so a shell that redirected the launcher's output (`multicc.cmd start | Out-Null`, `> install.log`) waited for the pipe to close for as long as the service ran. The launcher now clears the inherit flag on its standard handles before it spawns the supervisor.
 - The release smoke for the Windows installer starts the installer with its output written to a file, is bounded by a step timeout, and dumps the installer transcript, the launcher processes and `standalone.log` when it fails.
 - Everything below under v2.26.10 ships in this release; the Android and iOS apps stay at **2.50.6 (build 210)**.
+- iOS over-the-air install works again without Node: `/ios-ota/manifest.plist` and `/api/ios-ota-info` are answered by the Rust gateway from the published IPA sidecar.
 
 ## v2.26.10 - Pure-Rust no-node milestone, AI smart routing, and Air 4096 task cap (2026-12-05)
 
