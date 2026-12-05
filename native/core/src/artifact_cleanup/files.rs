@@ -145,6 +145,7 @@ pub fn write_publication(
         Err(error) => return Err(error),
     }
     let root = open_root(root)?;
+    #[cfg_attr(windows, allow(unused_mut))] // mutated only by the unix mode() call
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {

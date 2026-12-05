@@ -3,6 +3,7 @@
 //! A failed start commit must mean that the next row did not become visible.
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::OpenOptions;
+#[cfg_attr(windows, allow(unused_imports))] // json! only feeds the unix signal block
 use serde_json::{json, Value};
 use std::{
     io::{self, Read, Seek, SeekFrom},
@@ -72,6 +73,7 @@ pub fn tail(root: &Path, row: &Value) -> Result<String, Error> {
     read().map_err(|error| Error::new(500, format!("log read failed: {error}")))
 }
 
+#[cfg_attr(windows, allow(dead_code))] // the registry poller that reads it is unix-only
 fn managed_pid(row: &Value) -> Option<i32> {
     let pid = i32::try_from(row["pid"].as_u64()?).ok()?;
     (pid > 1).then_some(pid)

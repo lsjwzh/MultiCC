@@ -112,6 +112,7 @@ pub fn unpack(buffer: Vec<u8>, dir: PathBuf) -> Result<(), String> {
         if !matches!(mode & 0o170000, 0 | 0o100000) {
             return Err(format!("{} is not a regular file", entry.name));
         }
+        #[cfg_attr(windows, allow(unused_variables))] // consumed by the unix permission apply
         let mode = if mode == 0 { 0o644 } else { mode & 0o755 };
         let mut target = dir.clone();
         for part in relative.split('/').filter(|c| !c.is_empty() && *c != ".") {

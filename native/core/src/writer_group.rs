@@ -1,11 +1,12 @@
 //! A writer lease remains live while any process in its POSIX group exists.
 use fs2::FileExt;
+#[cfg_attr(windows, allow(unused_imports))] // Duration paces the unix poll loop
+use std::time::Duration;
 use std::{
     fs::{File, OpenOptions},
     io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 pub const POLL_MS: u64 = 250;

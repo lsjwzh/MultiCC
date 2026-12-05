@@ -53,7 +53,7 @@ fn open(size: TerminalSize) -> io::Result<(OwnedFd, OwnedFd)> {
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut window,
+            &raw mut window,
         )
     })?;
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
@@ -66,10 +66,8 @@ fn open(size: TerminalSize) -> io::Result<(OwnedFd, OwnedFd)> {
 
 pub(super) async fn spawn(spec: TerminalSpec) -> io::Result<Process> {
     let (master, slave) = open(spec.size)?;
-    #[allow(deprecated)]
     // tokio deprecated AsyncFd::new in favor of an I/O-safety API; migration is tracked separately
     #[allow(deprecated)]
-    // tokio deprecated AsyncFd::new for an I/O-safety API; migration is tracked separately
     let master = Arc::new(AsyncFd::new(master)?);
     let slave = File::from(slave);
     let mut command = Command::new(spec.program);
