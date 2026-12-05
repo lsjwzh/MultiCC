@@ -289,28 +289,36 @@ impl Launch {
             }
             Protocol::CommandCode => {
                 let bin = crate::cli_bin::resolve_cli_bin("commandcode")?;
-                let default_model = format!(
-                    "deepseek/{}",
-                    std::env::var("DEEPSEEK_FLASH_MODEL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "deepseek-flash".into())
-                );
+                // Never invent a model name. The CLI's own catalog has moved on
+                // before (e.g. `deepseek/deepseek-flash` stopped resolving to the
+                // built-in provider and started matching a user BYOK entry); when
+                // no model is selected the CLI's configured default is the only
+                // honest choice. `DEEPSEEK_FLASH_MODEL` stays as an explicit
+                // opt-in override.
                 let model = self
                     .model
                     .as_deref()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&default_model);
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        std::env::var("DEEPSEEK_FLASH_MODEL")
+                            .ok()
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("deepseek/{s}"))
+                    });
                 let mut cmd = Command::new(bin);
                 cmd.args([
                     "--output-format",
                     "json",
-                    "--model",
-                    model,
                     "--skip-onboarding",
                     "--no-auto-update",
                     "--yolo",
                 ]);
+                if let Some(model) = model.as_deref() {
+                    cmd.args(["--model", model]);
+                }
                 if !self.is_first_turn {
                     if let Some(sid) = self.native_id.as_deref().filter(|s| !s.is_empty()) {
                         cmd.args(["--resume", sid]);
