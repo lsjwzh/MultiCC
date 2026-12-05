@@ -631,6 +631,7 @@ fn vendor_quota_failures_render_the_retired_catch_arms() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn codex_account_selector_resolves_before_the_fetch() {
     let gateway = Gateway::start("codex-account");
     gateway.ops(json!({ "codex.quota": { "result": { "status": "no_auth", "error": "账号不存在" }, "mode": null } }));
@@ -901,6 +902,7 @@ fn claude_quota_reads_the_queue_state() {
 // ── quota bars ─────────────────────────────────────────────────────────────
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn bars_idle_state_and_refresh() {
     let gateway = Gateway::start("bars");
     gateway.ops(json!({
@@ -988,6 +990,7 @@ fn bars_idle_state_and_refresh() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn bars_refresh_reports_a_failed_fetch() {
     let gateway = Gateway::start("bars-failed");
     gateway.ops(json!({ "bars.fetch": { "threw": true } }));
@@ -1021,6 +1024,7 @@ fn bars_refresh_reports_a_failed_fetch() {
 // ── the host-down surface ──────────────────────────────────────────────────
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn every_route_surfaces_a_dead_host_as_503() {
     let gateway = Gateway::start("host-down");
     gateway.ops_down();

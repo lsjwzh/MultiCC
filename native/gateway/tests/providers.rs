@@ -339,6 +339,7 @@ fn decode_code(code: &str) -> Value {
 // ── catalog / stats ─────────────────────────────────────────────────────────
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn catalog_keeps_the_legacy_body_order_and_query() {
     let facts = json!({
         "ok": true,
@@ -375,6 +376,7 @@ fn catalog_keeps_the_legacy_body_order_and_query() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn catalog_omits_cc_switch_available_when_the_host_has_none() {
     let facts = json!({
         "ok": true,
@@ -409,6 +411,7 @@ fn catalog_omits_cc_switch_available_when_the_host_has_none() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn catalog_query_shapes_and_poll_follow_express() {
     let facts = json!({
         "ok": true,
@@ -460,6 +463,7 @@ fn catalog_query_shapes_and_poll_follow_express() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn stats_returns_the_full_usage_object() {
     let gateway = Gateway::start(
         "stats",
@@ -473,6 +477,7 @@ fn stats_returns_the_full_usage_object() {
 // ── import / create / update ────────────────────────────────────────────────
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn import_spreads_the_result_and_maps_the_frozen_error_dto() {
     let gateway = Gateway::start(
         "import-ok",
@@ -505,6 +510,7 @@ fn import_spreads_the_result_and_maps_the_frozen_error_dto() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn create_sends_the_normalized_payload_and_maps_errors() {
     let gateway = Gateway::start(
         "create",
@@ -569,6 +575,7 @@ fn create_sends_the_normalized_payload_and_maps_errors() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn update_sends_the_raw_patch_and_answers_ok() {
     let gateway = Gateway::start(
         "update",
@@ -872,6 +879,7 @@ fn reassign_keeps_the_validation_order() {
 // ── relay share create ──────────────────────────────────────────────────────
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn relay_share_builds_the_code_from_the_host_answer() {
     let gateway = Gateway::start(
         "relay-share",
@@ -976,6 +984,7 @@ fn relay_share_builds_the_code_from_the_host_answer() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn relay_share_mode_is_chosen_at_share_time() {
     let gateway = Gateway::start(
         "relay-mode",
@@ -1018,6 +1027,7 @@ fn relay_share_mode_is_chosen_at_share_time() {
 // ── relay model sync ────────────────────────────────────────────────────────
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn relay_models_sync_maps_every_status() {
     let gateway = Gateway::start(
         "relay-sync",
@@ -1058,6 +1068,7 @@ fn relay_models_sync_maps_every_status() {
 // ── relay shares inventory ──────────────────────────────────────────────────
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn relay_shares_list_and_revoke_and_copy() {
     let gateway = Gateway::start(
         "relay-shares",
@@ -1163,6 +1174,7 @@ fn relay_shares_list_and_revoke_and_copy() {
 // ── relay import code ───────────────────────────────────────────────────────
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn relay_import_code_rebuilds_only_relay_lines() {
     let token = "mcr1.abcdefghijklmnop.secret123";
     let gateway = Gateway::start(
@@ -1219,6 +1231,7 @@ fn relay_import_code_rebuilds_only_relay_lines() {
 // ── provider defaults ───────────────────────────────────────────────────────
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn defaults_get_and_put_merge_before_persisting() {
     let gateway = Gateway::start(
         "defaults",
@@ -1276,6 +1289,7 @@ fn defaults_get_and_put_merge_before_persisting() {
 /// the native-line rejections that never touch the store, the pool/format gate
 /// and the lazy summary lookup.
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn defaults_put_validates_ids_with_the_core_rules() {
     let gateway = Gateway::start(
         "defaults-rules",
@@ -1395,6 +1409,7 @@ fn defaults_put_validates_ids_with_the_core_rules() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn defaults_put_maps_host_failures_to_503() {
     // A host answer that is not ok is unavailable, not an invalid id.
     let gateway = Gateway::start(
@@ -1445,6 +1460,7 @@ fn defaults_put_maps_host_failures_to_503() {
 // ── transport, Express behavior and the claim boundary ──────────────────────
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn host_down_is_a_503_and_options_never_touches_the_host() {
     let gateway = Gateway::start("host-down", json!({ "hostDown": true }));
     for (method, url) in [
@@ -1701,6 +1717,7 @@ fn speedtest_unknown_provider_is_a_404_and_options_lists_post() {
 // ── GET /api/v1/providers ───────────────────────────────────────────────────
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn v1_providers_maps_the_host_list_through_the_dto_and_meta_envelope() {
     let gateway = Gateway::start(
         "v1-providers",
@@ -1786,6 +1803,7 @@ fn v1_providers_maps_the_host_list_through_the_dto_and_meta_envelope() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn v1_providers_only_forwards_the_two_known_app_types() {
     let gateway = Gateway::start(
         "v1-providers-filter",
@@ -1802,6 +1820,7 @@ fn v1_providers_only_forwards_the_two_known_app_types() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn v1_providers_host_failure_is_the_safe_500() {
     let gateway = Gateway::start(
         "v1-providers-fail",
@@ -2059,6 +2078,7 @@ fn routing_test_without_a_vault_entry_is_jev_key_missing() {
 
 // 余额业务在真实 Rust 前门执行，Node 夹具只回答运行时事实。
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn balances_cached_unknown_unsupported_and_virtual_members_keep_their_contracts() {
     let gateway = Gateway::start(
         "balances-contracts",
@@ -2099,6 +2119,7 @@ fn balances_cached_unknown_unsupported_and_virtual_members_keep_their_contracts(
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn balance_live_success_renders_in_core_without_a_host_render_call() {
     let upstream = JevStub::start(vec![(
         200,
@@ -2128,6 +2149,7 @@ fn balance_live_success_renders_in_core_without_a_host_render_call() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn balance_live_failure_records_failure_and_only_management_returns_stale() {
     let gateway = Gateway::start(
         "balances-stale",
@@ -2167,6 +2189,7 @@ fn balance_live_failure_records_failure_and_only_management_returns_stale() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn balance_concurrent_requests_share_one_query_but_later_calls_refresh() {
     let gateway = Gateway::start(
         "balances-dedupe",

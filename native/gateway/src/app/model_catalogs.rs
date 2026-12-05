@@ -213,7 +213,7 @@ fn js_length_nonzero(value: Option<&Value>) -> bool {
 }
 
 /// `GET|HEAD /api/{opencode,qoder,grok,commandcode,codebuddy}/models`.
-pub async fn catalog_native(catalog: Catalog, ctx: &RequestCtx) -> Response<Body> {
+pub async fn catalog(catalog: Catalog, ctx: &RequestCtx, _host_port_num: u16) -> Response<Body> {
     if catalog == Catalog::Agy {
         let refresh = flag(&query_text(ctx, "refresh"));
         let raw_account = query_text(ctx, "accountId");
@@ -262,58 +262,6 @@ pub async fn catalog_native(catalog: Catalog, ctx: &RequestCtx) -> Response<Body
         Ok(answer) => express::json(ctx, 200, &answer, &[]),
         Err(error) => express::json(ctx, 503, &json!({"error":error,"models":[]}), &[]),
     }
-}
-
-/// The `--node` mode keeps the retired host contract: the Node child owns the
-/// CLI probes and answers `HOST_PATH` with the catalog DTO.
-pub async fn catalog(catalog: Catalog, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    if catalog == Catalog::Agy {
-        return catalog_native(catalog, ctx).await;
-    }
-    // opencode's retired handler used `String(...) === '1'`; the others accept
-    // `1` and `true` case-insensitively.
-    let raw = query_text(ctx, "refresh");
-    let refresh = if catalog == Catalog::OpenCode {
-        raw == "1"
-    } else {
-        flag(&raw)
-    };
-    let answer = host(
-        host_port_num,
-        json!({ "op": catalog.slug(), "refresh": refresh }),
-    )
-    .await;
-    let Some(answer) = answer else {
-        return express::json(
-            ctx,
-            503,
-            &json!({ "error": catalog.unavailable(), "models": [] }),
-            &[],
-        );
-    };
-    if answer.get("ok") != Some(&Value::Bool(true)) {
-        return express::json(
-            ctx,
-            503,
-            &json!({ "error": catalog.unavailable(), "models": [] }),
-            &[],
-        );
-    }
-    let models = answer
-        .get("models")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-    let source = answer
-        .get("source")
-        .cloned()
-        .unwrap_or_else(|| Value::String(String::new()));
-    let cached = source.as_str() == Some("cache");
-    express::json(
-        ctx,
-        200,
-        &json!({ "models": models, "source": source, "cached": cached }),
-        &[],
-    )
 }
 
 /// `GET|HEAD /api/providers/:id/models`.
