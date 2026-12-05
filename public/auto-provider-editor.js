@@ -19,7 +19,7 @@
   // cross-CLI, and the session switches lanes when the pool picks a line on
   // another one. Mirrors AUTO_CLIS in src/providers/auto-provider-config.js, so
   // the editor offers exactly the lanes the server accepts.
-  const AUTO_CLIS = Object.freeze(['claude', 'claude-exp', 'codex', 'codex-exp', 'opencode', 'zcode', 'kimi', 'dsh', 'grok', 'qoder', 'codebuddy', 'gemini', 'pi', 'commandcode', 'agy']);
+  const AUTO_CLIS = Object.freeze(['claude', 'claude-exp', 'codex', 'opencode', 'zcode', 'kimi', 'dsh', 'grok', 'qoder', 'codebuddy', 'gemini', 'pi', 'commandcode', 'agy']);
   const AUTO_CLI_SET = new Set(AUTO_CLIS);
   // When a cross-CLI pool leaves the session's current lane:
   //   failover — only when no line on the current CLI is usable (the default),
@@ -210,9 +210,10 @@
   // single-lane pool looks like.
   function normalizeCli(value) {
     const raw = String(value == null ? '' : value).trim();
-    // A retired row may still name the old `claude-exp` lane; it is the same
-    // Claude lane now, so read it as `claude` and never write the old id back.
-    const cli = raw === 'claude-exp' ? 'claude' : raw;
+    // A retired row may still name an alias (`claude-exp`, `codex-exp`); it is
+    // the same lane as the canonical id now, so read it as that and never write
+    // the old id back.
+    const cli = raw === 'claude-exp' ? 'claude' : (raw === 'codex-exp' ? 'codex' : raw);
     return AUTO_CLI_SET.has(cli) ? cli : '';
   }
 
@@ -1920,10 +1921,8 @@ ${P}-more-body{display:grid;justify-items:start;gap:8px;padding:8px 0 2px}
       cliSelect.title = tt('autoEditorCliLabel', '这条线路跑在哪个 CLI');
       // '' first: the session's own lane is the default every pool starts on,
       // and the only value that writes no `cli` field at all.
-      const choices = ['', ...AUTO_CLIS.filter(value => value !== 'codex' && value !== 'claude-exp')];
-      // A saved legacy row keeps its ID, represented by the same family option.
-      const visibleChoices = choices.map(value => lane === 'codex' && value === 'codex-exp' ? lane : value);
-      for (const value of visibleChoices) {
+      const choices = ['', ...AUTO_CLIS.filter(value => value !== 'claude-exp')];
+      for (const value of choices) {
         const option = make('option', '', cliOptionLabel(value));
         option.value = value;
         cliSelect.appendChild(option);

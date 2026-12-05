@@ -11,8 +11,7 @@ This is MultiCC's defining feature, so it is worth being precise about what it d
 | CLI | Value | Provider support | One-click install from the UI |
 |---|---|---|---|
 | Claude Code | `claude` | yes — chat runs the Agent SDK engine (bundled with MultiCC), terminal runs the same `claude` binary | `npm install -g @anthropic-ai/claude-code` |
-| OpenAI Codex | `codex` | yes | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` |
-| Codex Exp (app-server) | `codex-exp` | yes — shares the Codex Responses provider pool | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` |
+| OpenAI Codex | `codex` | yes — chat runs the resident Codex App Server, terminal runs the same `codex` binary | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` |
 | OpenCode | `opencode` | yes | `npm install -g opencode-ai` |
 | ZCode (GLM) | `zcode` | yes | manual — install the ZCode desktop app from <https://zcode.z.ai> (its bundled CLI is what MultiCC drives) |
 | Kimi Code (Moonshot) | `kimi` | yes — OpenAI-format providers only (`KIMI_API_KEY`/`KIMI_BASE_URL` injection) | `npm install -g @moonshot-ai/kimi-code` |
@@ -20,13 +19,15 @@ This is MultiCC's defining feature, so it is worth being precise about what it d
 | WorkBuddy (Tencent) | `codebuddy` | **no** — vendor auth via `codebuddy` TUI `/login` (`~/.codebuddy`) | `npm install -g @tencent-ai/codebuddy-code` |
 | DeepSeek Harness | `dsh` | **no** — DeepSeek-native credentials (`DEEPSEEK_API_KEY` env or the `dsh web` Models page) | `npm install -g @deepseek-ai/dsh` |
 
-Source of truth: `SUPPORTED_CHAT_CLIS` in `src/cli-switch.js`, install specs in `src/cli/switch-runtime.js`.
+Source of truth: `SUPPORTED_CHAT_CLIS` in `native/core/src/cli_switch.rs`; the lane/alias/engine table is `native/core/src/cli_capability.rs` (mirrored by `public/provider-catalog.js` and `app/lib/utils/cli_display.dart`).
 
 **Chat sessions only.** Terminal sessions are pinned to the CLI they were created with; so are system sessions (`aux`, `gateway`), which are switched by their bridge controller instead. `POST /api/sessions/:id/switch-cli` returns `400` for anything that is not a chat session.
 
-`codex-exp` is additionally chat-only at creation time and requires Codex `>=0.154.0`. `claude` is one id for both kinds: chat always runs the bundled `@anthropic-ai/claude-agent-sdk` engine through the native resident lane, and the old `claude-exp` id is only an input alias — it resolves to `claude`, is no longer offered by a picker, and is never written to a new record.
+`codex` is one id for both kinds: chat always runs the resident Codex App Server, terminal runs the `codex` executable. The old `codex exec` chat lane is deleted; the retired `codex-exp` id is only an input alias — it resolves to `codex`, is no longer offered by a picker, and is never written to a new record. `claude` follows the same rule: chat runs the bundled `@anthropic-ai/claude-agent-sdk` engine, terminal runs the `claude` binary, and `claude-exp` is only an input alias.
 
-`codex-exp` is isolated: normal `codex` continues to use `exec --json`. The old `claude -p` chat runner is gone; there is no second Claude chat backend to switch between.
+`claude-exp` / `codex-exp` are the only retired aliases. The old `claude -p` and `codex exec` chat runners are gone; there is no second chat backend to switch between for either family.
+
+Both kinds of `codex` share one Codex Provider / Responses route pool, and a persisted record or config that still spells the lane `codex-exp` is folded to `codex` when it loads.
 
 ---
 

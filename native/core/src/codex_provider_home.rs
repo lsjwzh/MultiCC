@@ -178,7 +178,10 @@ pub fn configured_model(raw: &str) -> Option<String> {
 pub fn reasoning_level(cli: &str, effort: &str, model: Option<&str>) -> Option<String> {
     let level = effort.trim().to_ascii_lowercase();
     let catalog = crate::cli_capability::effort_catalog();
-    let spec = catalog.efforts.get(cli)?;
+    // `codex-exp` is a retired alias of `codex`; the effort table only has the
+    // live id.
+    let canonical = crate::cli_capability::name_of(cli);
+    let spec = catalog.efforts.get(&canonical)?;
     let model_id = model
         .unwrap_or("")
         .split('[')

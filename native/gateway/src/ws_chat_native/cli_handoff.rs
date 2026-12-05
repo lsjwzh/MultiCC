@@ -9,7 +9,13 @@ use multicc_core::{
 use serde_json::{json, Value};
 use std::path::Path;
 
-const LANES: [&str; 4] = ["claude", "claude-exp", "codex", "codex-exp"];
+/// The same canonical table session creation validates against. Listing lanes
+/// here instead is how `agy` (and every other non-Claude/Codex lane) ended up
+/// refused with a four-id error message.
+fn supported_cli(cli: &str) -> bool {
+    cli_switch::SUPPORTED_CHAT_CLIS.contains(&cli)
+}
+
 pub(super) const SOURCE: &str = "native_cli_switch";
 
 pub(crate) async fn switch_cli(
@@ -21,7 +27,8 @@ pub(crate) async fn switch_cli(
     let gate = cli_switch_runtime::plan(
         "manualGate",
         &json!({
-            "exists":!record.is_null(),"session":record,"body":body,"supported":LANES
+            "exists":!record.is_null(),"session":record,"body":body,
+            "supported":cli_switch::SUPPORTED_CHAT_CLIS
         }),
     )?;
     let action = gate["action"].as_str();
@@ -39,9 +46,12 @@ pub(crate) async fn switch_cli(
         .ok_or("invalid CLI switch target")?
         .to_owned();
     let fresh = gate["fresh"] == true;
+    // Probe the lane being switched to, not a fixed `codex`: `init_facts`
+    // only reports availability for the record's own CLI, so probing `codex`
+    // made every other lane look uninstalled.
     let (_, availability) = super::launch::init_facts(
         app,
-        &js::JsValue::object(vec![("cli", js::JsValue::from("codex"))]),
+        &js::JsValue::object(vec![("cli", js::JsValue::from(target.as_str()))]),
         None,
     )
     .await;
@@ -119,12 +129,18 @@ pub(super) fn apply(
     target: &str,
     fresh: bool,
 ) -> Result<(), String> {
-    let source = row["cli"].as_str().unwrap_or("claude").to_owned();
-    if !LANES.contains(&target) || !LANES.contains(&source.as_str()) {
+    // A record may still spell its lane with a retired alias (`codex-exp`); the
+    // handoff works on live ids so alias == live is the same lane, not a switch.
+    let recorded = row["cli"].as_str().unwrap_or("claude").to_owned();
+    let source = multicc_core::cli_capability::name_of(&recorded);
+    if !supported_cli(target) || !supported_cli(&source) {
         return Err("native CLI handoff is unavailable for this lane".into());
     }
     if source == target && !fresh {
         row["pendingConfiguration"] = Value::Null;
+        if recorded != target {
+            row["cli"] = json!(target);
+        }
         return Ok(());
     }
     if chat_history_file::safe_stem(id.encode_utf16()) != id {
@@ -132,9 +148,21 @@ pub(super) fn apply(
     }
     let now = json!(auth_runtime::now_ms());
     let mut states = row["cliStates"].as_object().cloned().unwrap_or_default();
+    // Remembered state saved under an alias belongs to the live lane; the alias
+    // entry is the promoted lane's, so it replaces a retired one-shot entry.
+    for (alias, live) in multicc_core::cli_capability::ALIASES {
+        if let Some(state) = states.shift_remove(*alias) {
+            states.insert((*live).to_owned(), state);
+        }
+    }
     states.insert(
         source.clone(),
-        cli_switch::active_state(row, &now, false, &[])?,
+        cli_switch::active_state(
+            row,
+            &now,
+            multicc_core::cli_capability::is_providerless(&source),
+            &[],
+        )?,
     );
     let existing = states
         .get(target)
@@ -178,7 +206,11 @@ pub(super) fn apply(
     let activation = cli_switch::activate(&json!({
         "now": now, "fresh":fresh, "existing":existing, "defaults":defaults["fields"],
         "probeRan":exists.is_some(), "probeExists":exists, "currentEpoch":row["cliSwitchEpoch"],
-        "residentTarget":true, "kind":row["kind"],
+        // Same facts the retired Node bridge injected: only resident lanes keep
+        // `streaming`, and a vendor-auth lane never carries a provider over.
+        "residentTarget":multicc_core::cli_capability::is_resident(&target),
+        "providerlessTarget":multicc_core::cli_capability::is_providerless(&target),
+        "kind":row["kind"],
     }))?;
     let record = js::from_serde(row);
     let path = chat_history_file::transcript_path(&root.join("chat_history"), id);
@@ -243,12 +275,24 @@ pub(super) fn apply(
     Ok(())
 }
 
+/// The per-lane summary with the vendor-auth lanes marked, as every other
+/// producer of `cliStates` does (a providerless lane never carries a provider).
+fn state_summary(row: &Value) -> Result<Value, String> {
+    let providerless: Vec<String> = multicc_core::event_routes::client_clis()
+        .into_iter()
+        .filter(|cli| multicc_core::cli_capability::is_providerless(cli))
+        .collect();
+    cli_switch::state_summary(&json!({
+        "cliStates":row["cliStates"],"providerlessClis":providerless
+    }))
+}
+
 fn response(row: &Value, mode: &str, availability: &Value, fresh: bool) -> Result<Value, String> {
     let handoff = &row["pendingCliHandoff"];
     cli_switch_runtime::plan(
         "response",
         &json!({
-            "mode":mode,"session":row,"cliStates":cli_switch::state_summary(row)?,
+            "mode":mode,"session":row,"cliStates":state_summary(row)?,
             "cliAvailability":availability,"pendingCliHandoff":cli_switch_runtime::plan("handoffSummary", &json!({"handoff":handoff}))?,
             "fromCli":handoff["fromCli"],"handoffId":handoff["id"],"reusedTarget":handoff["reusedTarget"],
             "fresh":fresh
@@ -263,7 +307,7 @@ pub(super) fn switch_event(row: &Value, fresh: bool) -> Result<Value, String> {
         &json!({
             "session":row,"targetCli":row["cli"],"fromCli":handoff["fromCli"],
             "handoffId":handoff["id"],"reused":handoff["reusedTarget"],"fresh":fresh,
-            "cliStates":cli_switch::state_summary(row)?
+            "cliStates":state_summary(row)?
         }),
     )
 }

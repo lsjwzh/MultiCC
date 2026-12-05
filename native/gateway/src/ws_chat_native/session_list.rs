@@ -237,8 +237,9 @@ pub(crate) fn normalize_provider(record: &mut Value) {
     if !truthy(&record["loginFlow"])
         && (!truthy(&record["provider"]) || record["provider"] == "_default_")
     {
-        if let Some(cli @ ("claude" | "codex")) = record["cli"].as_str() {
-            record["provider"] = json!(format!("{cli}-official"));
+        let live = multicc_core::cli_capability::name_of(record["cli"].as_str().unwrap_or(""));
+        if matches!(live.as_str(), "claude" | "codex") {
+            record["provider"] = json!(format!("{live}-official"));
         }
     }
 }

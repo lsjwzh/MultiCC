@@ -410,7 +410,10 @@ const CLI_META = _providerCatalog.cliMetaMap();
 const PROVIDERLESS_CLIS = _providerCatalog.providerlessClis();
 
 function applyCliUi(cli) {
-  const next = CLI_META[cli] ? cli : 'claude';
+  // Persisted sessions may still carry a retired alias (codex-exp); CLI_META is
+  // keyed by the canonical lane only.
+  const canonical = _providerCatalog.cliCanonical(cli);
+  const next = CLI_META[canonical] ? canonical : 'claude';
   const meta = _providerCatalog.cliMeta(cli);
   currentCli = next; window.MultiCCChatRateLimit?.setCli(next);
   _sessionCli = next;
@@ -1574,7 +1577,7 @@ function showCliSwitchPicker(current, states, availability) {
 cliBtn?.addEventListener('click', async () => {
   if (!_sessionName) return;
   await loadSessionModel();
-  const selectedCli = _pendingConfiguration?.cli || _sessionCli;
+  const selectedCli = _providerCatalog.cliCanonical(_pendingConfiguration?.cli || _sessionCli);
   const picked = await showCliSwitchPicker(selectedCli, _sessionCliStates, _cliAvailability);
   if (!picked || (picked.cli === selectedCli && !picked.fresh)) return;
   cliBtn.disabled = true;
@@ -1699,7 +1702,7 @@ async function loadSessionModel() {
     try { await fn(); } catch (e) { dbg('model', `loadSessionModel ${label} failed: ${e && e.message ? e.message : e}`); }
   };
   _pendingConfiguration = info.pendingConfiguration || null;
-  if (cliBtn) cliBtn.dataset.pending = _pendingConfiguration?.cli !== info.cli && _pendingConfiguration ? '下轮生效' : '';
+  if (cliBtn) cliBtn.dataset.pending = _pendingConfiguration && _providerCatalog.cliCanonical(_pendingConfiguration.cli) !== _providerCatalog.cliCanonical(info.cli) ? '下轮生效' : '';
   _sessionRole = info.rolePrompt || '';
   safe('role-btn', updateRoleBtn);
   _sessionMemory = memoryToText(info.memory);

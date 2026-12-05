@@ -413,7 +413,10 @@ pub fn plan(op: &str, input: &Value) -> Result<Value, String> {
                 } else {
                     let target = cli_capability::name_of(&requested);
                     let fresh = truth(input["body"].get("fresh"));
-                    json!({ "action": if cli(session) == target && !fresh && !truth(session.get("pendingConfiguration")) { "noop" } else { "switch" }, "targetCli": target, "fresh": fresh })
+                    // A record may still spell its lane with a retired alias; it
+                    // is the same lane as the live id, so switching to it is a no-op.
+                    let current = cli_capability::name_of(&cli(session));
+                    json!({ "action": if current == target && !fresh && !truth(session.get("pendingConfiguration")) { "noop" } else { "switch" }, "targetCli": target, "fresh": fresh })
                 }
             }
         }
@@ -486,6 +489,21 @@ mod tests {
         let p = plan("manualGate", &input).unwrap();
         assert_eq!(p["action"], "noop");
         assert_eq!(p["targetCli"], "claude");
+    }
+    #[test]
+    fn a_record_spelled_with_a_retired_alias_is_already_on_the_live_lane() {
+        // `codex-exp` / `claude-exp` stand for `codex` / `claude`: picking the
+        // live id on such a record must not start a handoff that drops its thread.
+        for (alias, live) in [("codex-exp", "codex"), ("claude-exp", "claude")] {
+            let input = json!({ "exists": true, "session": { "kind": "chat", "cli": alias },
+                "body": { "cli": live }, "supported": [live, alias] });
+            let p = plan("manualGate", &input).unwrap();
+            assert_eq!(p["action"], "noop", "{alias} -> {live}");
+            assert_eq!(p["targetCli"], live);
+            let fresh = json!({ "exists": true, "session": { "kind": "chat", "cli": alias },
+                "body": { "cli": live, "fresh": true }, "supported": [live, alias] });
+            assert_eq!(plan("manualGate", &fresh).unwrap()["action"], "switch");
+        }
     }
     #[test]
     fn continuation_preserves_manual_configuration_and_finishes_auto_reservation() {

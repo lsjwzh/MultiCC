@@ -34,7 +34,7 @@ const Map<String, List<String>> kLaneProtocols = <String, List<String>>{
 /// `kimi` 在展示表里但没有 [SessionCli] 枚举值，所以这里用的是车道 id 字符串。
 const List<String> kAutoLanes = <String>[
   'claude',
-  'codex-exp',
+  'codex',
   'opencode',
   'zcode',
   'kimi',

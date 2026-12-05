@@ -208,11 +208,11 @@ void main() {
       host(
         CreateSessionDialog(
           kind: SessionKind.chat,
-          defaultCli: SessionCli.codexExp,
+          defaultCli: SessionCli.codex,
           providers: providers(),
           cliAvailability: const {
             SessionCli.claudeExp: false,
-            SessionCli.codexExp: true,
+            SessionCli.codex: true,
           },
           settings: s,
           basicMode: true,

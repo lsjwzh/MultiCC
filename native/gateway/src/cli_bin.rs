@@ -504,7 +504,7 @@ pub fn terminal_command(options: TerminalOptions<'_>) -> Result<TerminalCommand,
             push_option(&mut args, "--settings", settings);
             push_option(&mut args, "--session-id", sid.map(OsStr::new));
         }
-        "codex" => {
+        "codex" | "codex-exp" => {
             if let Some(level) = normalized
                 .as_deref()
                 .and_then(|level| codex_provider_home::reasoning_level(cli, level, model))
@@ -525,7 +525,6 @@ pub fn terminal_command(options: TerminalOptions<'_>) -> Result<TerminalCommand,
             }
             push_option(&mut args, "resume", sid.map(OsStr::new));
         }
-        "codex-exp" => args.push("--help".into()),
         "agy" => {
             let account = agy_models::account_key(options.agy_account);
             let concrete = normalized.as_deref().and_then(|level| {

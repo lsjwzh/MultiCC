@@ -145,12 +145,12 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
 
   /// 这张弹窗能给哪种会话挑哪条车道，是车道的事实（服务端 cli-capability 的 kinds
   /// 列），不是这里的分支：chat 只给常驻车道（`codex exec` 那个一次性可执行文件归
-  /// 终端），终端反过来只给能真跑起来的原生命令。退役 id（`claude-exp`）仍能解析旧
-  /// 会话，但绝不进选择器。
+  /// 终端），终端反过来只给能真跑起来的原生命令。退役别名（`claude-exp` /
+  /// `codex-exp`）仍能解析旧会话，但绝不进选择器。
   Iterable<SessionCli> get _selectableClis {
     final kind = widget.kind == SessionKind.chat ? 'chat' : 'terminal';
     return SessionCli.values.where(
-      (cli) => cli.name != 'claude-exp' && cliOffersIn(cli.name, kind),
+      (cli) => canonicalCliLane(cli.name) == cli.name && cliOffersIn(cli.name, kind),
     );
   }
 

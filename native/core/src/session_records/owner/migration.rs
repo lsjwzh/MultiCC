@@ -86,6 +86,7 @@ pub(super) fn migrate(
     let mut changed = false;
     for record in sessions.0.values_mut() {
         changed |= normalize_claude(record);
+        changed |= normalize_lane_aliases(record);
     }
     if flat || changed {
         let mut files = Vec::new();
@@ -194,6 +195,93 @@ fn normalize_claude(record: &mut V) -> bool {
     changed
 }
 
+/// The live lane id a retired alias stands for (`claude-exp` -> `claude`,
+/// `codex-exp` -> `codex`). Exact match only, like every persisted lane id.
+fn live_lane(value: &V) -> Option<&'static str> {
+    let V::String(text) = value else {
+        return None;
+    };
+    let text = text.to_string_lossy();
+    cli_capability::ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == text)
+        .map(|(_, live)| *live)
+}
+
+fn fold_lane(value: &mut V) -> bool {
+    match live_lane(value) {
+        Some(live) => {
+            *value = V::from(live);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Remembered per-lane state keyed by an alias moves under the live id. If
+/// both spellings exist the alias entry wins: it was the promoted lane's
+/// state, the live-id entry is the retired one-shot lane's.
+fn fold_state_keys(states: &mut V) -> bool {
+    let V::Object(fields) = states else {
+        return false;
+    };
+    let mut changed = false;
+    for (alias, live) in cli_capability::ALIASES {
+        let Some(index) = fields.iter().position(|(key, _)| key == *alias) else {
+            continue;
+        };
+        let (_, state) = fields.remove(index);
+        put(fields, *live, state);
+        changed = true;
+    }
+    changed
+}
+
+/// Older builds persisted the retired lane ids verbatim. Fold every persisted
+/// lane reference into the live id once, so no later code compares spellings:
+/// the record's own `cli`, its remembered per-lane states, a staged
+/// configuration and the Auto pool candidates. Idempotent.
+fn normalize_lane_aliases(record: &mut V) -> bool {
+    let V::Object(fields) = record else {
+        return false;
+    };
+    let mut changed = false;
+    for (key, value) in fields.iter_mut() {
+        if key == "cli" {
+            changed |= fold_lane(value);
+        } else if key == "cliStates" {
+            changed |= fold_state_keys(value);
+        } else if key == "pendingConfiguration" {
+            if let V::Object(pending) = value {
+                for (name, inner) in pending.iter_mut() {
+                    if name == "cli" {
+                        changed |= fold_lane(inner);
+                    }
+                }
+            }
+        } else if key == "providerSelection" {
+            let V::Object(selection) = value else {
+                continue;
+            };
+            for (name, inner) in selection.iter_mut() {
+                let (true, V::Array(candidates)) = (name == "candidates", inner) else {
+                    continue;
+                };
+                for candidate in candidates {
+                    if let V::Object(candidate) = candidate {
+                        for (name, inner) in candidate.iter_mut() {
+                            if name == "cli" {
+                                changed |= fold_lane(inner);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn claude_lane(value: Option<&V>, include_default: bool) -> bool {
     is_string(value, "claude")
         || is_string(value, "claude-exp")
@@ -215,4 +303,66 @@ fn normalize_workflow(profile: &mut V) -> bool {
     put(fields, "effort", effort.map_or(V::Null, V::from));
     put(fields, "claudeWorkflow", V::Bool(true));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn record(value: serde_json::Value) -> V {
+        js::from_serde(&value)
+    }
+
+    #[test]
+    fn retired_lane_aliases_fold_into_the_live_lane_everywhere_they_are_persisted() {
+        let mut row = record(json!({
+            "id": "s", "kind": "chat", "cli": "codex-exp", "cliSessionId": "thread-1",
+            "cliStates": {
+                "codex": {"cliSessionId": "retired-exec-thread"},
+                "codex-exp": {"cliSessionId": "thread-1"},
+                "claude-exp": {"cliSessionId": "claude-1"},
+                "opencode": {"cliSessionId": "oc-1"},
+            },
+            "pendingConfiguration": {"cli": "claude-exp", "fresh": false},
+            "providerSelection": {"mode": "auto", "candidates": [
+                {"providerId": "a", "cli": "codex-exp"},
+                {"providerId": "b", "cli": "opencode"},
+                {"providerId": "c"},
+            ]},
+        }));
+        assert!(normalize_lane_aliases(&mut row));
+        let out = js::to_serde(&row);
+        assert_eq!(out["cli"], "codex");
+        assert_eq!(out["cliSessionId"], "thread-1");
+        // The alias entry (the promoted lane) wins over the retired lane's.
+        assert_eq!(out["cliStates"]["codex"]["cliSessionId"], "thread-1");
+        assert!(out["cliStates"].get("codex-exp").is_none());
+        assert_eq!(out["cliStates"]["claude"]["cliSessionId"], "claude-1");
+        assert!(out["cliStates"].get("claude-exp").is_none());
+        assert_eq!(out["cliStates"]["opencode"]["cliSessionId"], "oc-1");
+        assert_eq!(out["pendingConfiguration"]["cli"], "claude");
+        assert_eq!(out["providerSelection"]["candidates"][0]["cli"], "codex");
+        assert_eq!(out["providerSelection"]["candidates"][1]["cli"], "opencode");
+        assert!(out["providerSelection"]["candidates"][2]
+            .get("cli")
+            .is_none());
+    }
+
+    #[test]
+    fn lane_alias_folding_is_idempotent_and_leaves_live_records_alone() {
+        let live = json!({
+            "id": "s", "cli": "codex", "cliStates": {"codex": {"cliSessionId": "t"}},
+            "providerSelection": {"candidates": [{"providerId": "a", "cli": "claude"}]},
+        });
+        let mut row = record(live.clone());
+        assert!(!normalize_lane_aliases(&mut row));
+        assert_eq!(js::to_serde(&row), live);
+        let mut aliased = record(json!({"cli": "claude-exp"}));
+        assert!(normalize_lane_aliases(&mut aliased));
+        assert!(!normalize_lane_aliases(&mut aliased));
+        // Case and padding are not aliases: lane ids are exact everywhere else.
+        let mut odd = record(json!({"cli": " CODEX-EXP "}));
+        assert!(!normalize_lane_aliases(&mut odd));
+    }
 }

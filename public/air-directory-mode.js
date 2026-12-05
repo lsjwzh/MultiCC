@@ -301,24 +301,32 @@
 
   // 可选的 CLI：快照里服务端认的那一份（`/api/air` 的 `clis`）。哪条车道能进终端
   // 是车道自己的事实（服务端 cli-capability 的 kinds 列，经共享 CLI 目录下发），
-  // 这里不自己维护一张排除表 —— 常驻车道（claude / codex-exp）是进程内的
-  // SDK / app-server，没有可执行文件能丢进终端，目录里本来就说不支持 terminal；
-  // 目录还没加载时退回旧口径（`-exp` 后缀 = chat 专用适配器，不是给人用的终端）。
+  // 这里不自己维护一张排除表。常驻车道 claude / codex 在 chat 里跑进程内的 Agent SDK /
+  // App Server，在终端里跑同名可执行文件，同一个 id 两边都收；退役别名（claude-exp /
+  // codex-exp）折叠后会换成接替它的车道 id，它们不是终端的 id，服务端会按
+  // chat_only_cli 拒掉，所以折叠结果与原值不同的项一律排除。
+  // 目录还没加载时退回旧口径（`-exp` 后缀 = 别名）。
+  function canonicalCli(cli) {
+    const api = root.MultiCCProviderCatalog;
+    return api?.cliCanonical ? api.cliCanonical(cli) : String(cli || '');
+  }
+
   function terminalClis() {
     const api = root.MultiCCProviderCatalog;
     const offersTerminal = cli =>
       api?.cliOffersIn ? api.cliOffersIn(cli, 'terminal') : !cli.endsWith('-exp');
     return [...new Set((ctx?.data?.clis || [])
       .map(cli => String(cli || ''))
-      .filter(cli => cli && offersTerminal(cli)))];
+      .filter(cli => cli && canonicalCli(cli) === cli && offersTerminal(cli)))];
   }
 
   function recentCli() { return String(ctx?.defaultCli?.() || ''); }
 
   // 默认值 = 这个目录最近用过的那条，但它来自 chat 那颗胶囊（`air.js` 的 quickCli），
-  // 可能是条常驻车道 —— 终端起不来。不在候选里就退回第一条可用的。
+  // 可能是别名（折叠成接替它的车道再比），也可能是终端起不来的车道。不在候选里就退回
+  // 第一条可用的。
   function defaultTerminalCli() {
-    const recent = recentCli();
+    const recent = canonicalCli(recentCli());
     const clis = terminalClis();
     return clis.includes(recent) ? recent : (clis[0] || 'claude');
   }

@@ -169,17 +169,16 @@ void main() {
       expect(cliEngine(SessionCli.claudeExp.name), 'Claude Agent SDK');
       expect(cliEngine(SessionCli.codexExp.name), 'Codex App Server');
 
-      // 显示名同样跟产品走：扶正后的常驻车道 codex-exp 叫 Codex，兜底的 codex exec
-      // （内部 id codex）也叫 Codex，并被标成计划淘汰 —— 选择器靠 [isDeprecatedLane]
-      // 说出那句「兜底线路，计划淘汰 · Codex」。
+      // 显示名同样跟产品走：codex 就是常驻 App Server 车道；旧的一次性
+      // `codex exec` chat 车道已删除，codex-exp 只是输入别名。
       expect(SessionCli.codexExp.displayName, 'Codex');
       expect(SessionCli.codex.displayName, 'Codex');
-      expect(SessionCli.codex.isDeprecatedLane, isTrue);
-      expect(SessionCli.codex.replacedByLane, SessionCli.codexExp);
+      expect(SessionCli.codex.isDeprecatedLane, isFalse);
+      expect(SessionCli.codex.replacedByLane, isNull);
       expect(SessionCli.gemini.isDeprecatedLane, isFalse);
       expect(SessionCli.gemini.replacedByLane, isNull);
       expect(SessionCli.agy.isDeprecatedLane, isFalse);
-      for (final cli in SessionCli.values.where((c) => c != SessionCli.codex)) {
+      for (final cli in SessionCli.values) {
         expect(cli.isDeprecatedLane, isFalse, reason: '${cli.name} is not on the way out');
         expect(cli.replacedByLane, isNull);
       }
@@ -476,8 +475,8 @@ void main() {
       );
 
       // Legacy one-shot lanes stay hidden; id 退役后一个产品只剩一条聊天
-      // 车道，Claude 卡片就是 `claude` 本身。
-      expect(find.byKey(const Key('run-cli-option-codex')), findsNothing);
+      // 车道，Claude 卡片就是 `claude` 本身，Codex 卡片就是 `codex`。
+      expect(find.byKey(const Key('run-cli-option-codex')), findsOneWidget);
       final claudeCard = find.byKey(const Key('run-cli-option-claude'));
       expect(claudeCard, findsOneWidget);
       final claudeRadio = tester.widget<Radio<SessionCli>>(
@@ -486,7 +485,7 @@ void main() {
       expect(claudeRadio.value, SessionCli.claude);
       expect(claudeRadio.groupValue, SessionCli.claude);
       expect(find.byKey(const Key('run-cli-option-claude-exp')), findsNothing);
-      expect(find.byKey(const Key('run-cli-option-codex-exp')), findsOneWidget);
+      expect(find.byKey(const Key('run-cli-option-codex-exp')), findsNothing, reason: '退役别名不进选择器');
 
       // 用不了的车道默认折在「未安装的 N 个」底下，先点开。
       expect(find.byKey(const Key('run-cli-option-zcode')), findsNothing);

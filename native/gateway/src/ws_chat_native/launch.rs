@@ -300,7 +300,12 @@ pub(super) async fn init_facts(
                         .filter(allowed)
                 })
         } else if codex {
-            codex_effort(&cli, &home, effort.as_deref(), model.as_deref())
+            codex_effort(
+                &multicc_core::cli_capability::name_of(&cli),
+                &home,
+                effort.as_deref(),
+                model.as_deref(),
+            )
         } else {
             let allowed = |s: &String| {
                 multicc_core::cli_capability::supports_effort(
@@ -323,8 +328,13 @@ pub(super) async fn init_facts(
             json!({"claude":{"available":available(Path::new(&claude_binary()))}});
         if codex {
             let available = available(Path::new(&super::codex::binary()));
-            availability["codex-exp"] = json!({"available":available});
             availability["codex"] = json!({"available":available});
+            // A record persisted before the `codex-exp` -> `codex` rename still
+            // spells the old id; keep its own key so the client's init lookup
+            // (availability[record.cli]) keeps answering.
+            if cli != "codex" {
+                availability[&cli] = json!({"available":available});
+            }
         } else if !claude {
             let canonical = multicc_core::cli_capability::name_of(&cli);
             let is_avail = if canonical == "agy" {

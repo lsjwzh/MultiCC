@@ -777,8 +777,7 @@ impl CodexRolloutGuard {
         let view = RecordView::new(record);
         let is_codex = match view.cli {
             Some(JsValue::String(value)) => {
-                let text = value.to_string_lossy();
-                text == "codex" || text == "codex-exp"
+                crate::cli_capability::name_of(&value.to_string_lossy()) == "codex"
             }
             _ => false,
         };

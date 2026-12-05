@@ -30,7 +30,6 @@ pub(super) const DEFAULT_PROVIDER_ID: &str = "codex-official";
 pub(super) const DEFAULT_PROVIDER_NAME: &str = "同 Codex 终端";
 
 pub(super) struct Launch {
-    pub app_server: bool,
     pub cwd: PathBuf,
     pub home: PathBuf,
     pub thread: Option<String>,
@@ -131,7 +130,7 @@ impl Launch {
         router: Option<&LocalRouterConfig>,
         writer: Option<&multicc_core::writer_group::ChatWriter>,
     ) -> io::Result<Child> {
-        let mut command = if self.app_server {
+        let mut command = {
             let mut command = Command::new(std::env::current_exe()?);
             command
                 .args([
@@ -146,20 +145,6 @@ impl Launch {
             }
             if let Some(effort) = &self.effort {
                 command.arg("--effort").arg(effort);
-            }
-            command
-        } else {
-            let mut command = Command::new(binary());
-            command.args([
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
-            ]);
-            if let Some(effort) = &self.effort {
-                command
-                    .arg("-c")
-                    .arg(format!("model_reasoning_effort={}", json!(effort)));
             }
             command
         };
@@ -198,7 +183,7 @@ impl Launch {
         if let Some(model) = &self.model {
             command.arg("--model").arg(model);
         }
-        let flag = if self.app_server { "--config" } else { "-c" };
+        let flag = "--config";
         if let Some(proxy) = &self.proxy {
             materialize_subagent_agents(&proxy.home, proxy.subagent_model.as_deref())?;
             for setting in proxy_config_settings(&proxy.endpoint, proxy.subagent_model.is_some()) {
@@ -226,12 +211,6 @@ impl Launch {
                 let inherited = std::env::var(key).unwrap_or_default();
                 command.env(key, format!("localhost,127.0.0.1,::1,{inherited}"));
             }
-        }
-        if !self.app_server {
-            if let Some(thread) = &self.thread {
-                command.arg("resume").arg(thread);
-            }
-            command.arg("-");
         }
         #[cfg(unix)]
         command.process_group(0);
@@ -443,12 +422,7 @@ where
     let input = child.stdin.take().expect("piped stdin");
     let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut stderr = tokio::spawn(stderr_tail(child.stderr.take().expect("piped stderr")));
-    let app_server = launch.app_server;
-    let request = if app_server {
-        json!({"text":prompt}).to_string() + "\n"
-    } else {
-        prompt.to_owned()
-    };
+    let request = json!({"text":prompt}).to_string() + "\n";
     let mut decoder = Decoder::default();
     let mut line = Vec::new();
     let mut resident_input = None;
@@ -456,7 +430,7 @@ where
         let write = async move {
             let mut input = input;
             input.write_all(request.as_bytes()).await?;
-            Ok::<_, io::Error>(app_server.then_some(input))
+            Ok::<_, io::Error>(Some(input))
         };
         tokio::pin!(write);
         let mut sent = false;
@@ -468,7 +442,7 @@ where
                 biased;
                 _ = &mut cancel => break Outcome::Cancelled,
                 _ = &mut startup, if !sent => break Outcome::Failed("Codex app-server startup timed out".into()),
-                result = &mut write, if (decoder.ready || !app_server) && !sent => {
+                result = &mut write, if decoder.ready && !sent => {
                     match result {
                         Ok(input) => { resident_input = input; sent = true; continue; }
                         Err(error) => break Outcome::Failed(format!("Codex bridge stdin failed: {error}")),
@@ -502,11 +476,7 @@ where
             let Ok(frame) = frame else {
                 break Outcome::Failed("Codex bridge returned an invalid event".into());
             };
-            let event = if launch.app_server {
-                decoder.decode(frame)
-            } else {
-                decoder.decode_exec(frame, launch.thread.as_deref())
-            };
+            let event = decoder.decode(frame);
             match event {
                 Ok(Some(event)) => match emit(event).await {
                     Ok(ControlFlow::Continue(())) => (),
@@ -716,99 +686,6 @@ impl Decoder {
         if usage["modelContextWindow"].is_number() {
             self.usage["model_context_window"] = usage["modelContextWindow"].clone();
         }
-    }
-
-    fn decode_exec(
-        &mut self,
-        frame: Value,
-        expected: Option<&str>,
-    ) -> Result<Option<Event>, Outcome> {
-        let item = &frame["item"];
-        let event = match frame["type"].as_str().unwrap_or("") {
-            "thread.started" => {
-                let id = frame["thread_id"]
-                    .as_str()
-                    .filter(|id| valid_thread(id))
-                    .ok_or_else(|| {
-                        Outcome::Failed("Codex exec returned an invalid thread ID".into())
-                    })?;
-                if expected.is_some_and(|expected| expected != id) {
-                    return Err(Outcome::Failed(
-                        "Codex exec opened a different native thread".into(),
-                    ));
-                }
-                self.ready = true;
-                return Ok(Some(Event::Thread(id.into())));
-            }
-            "item.completed" if self.ready && item["type"] == "agent_message" => {
-                text_frame(&item["text"])
-            }
-            "item.started" if self.ready && item["type"] == "command_execution" => {
-                command_frame(item)
-            }
-            "item.completed" if self.ready && item["type"] == "command_execution" => {
-                command_result(item, "aggregated_output", "exit_code")
-            }
-            "item.started" | "item.updated" | "item.completed"
-                if self.ready && item["type"] == "todo_list" =>
-            {
-                let active_next = frame["type"] != "item.completed";
-                let Some(steps) = normalize_plan_steps(&item["items"], active_next) else {
-                    return Ok(None);
-                };
-                let id = item["id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("codex_todo_list");
-                return Ok(Some(Event::Frames(steps_frames(id, steps, None))));
-            }
-            "turn/plan/updated" | "turn.plan.updated" if self.ready => {
-                let source = frame.get("params").unwrap_or(&frame);
-                let Some(steps) = normalize_plan_steps(&source["plan"], false) else {
-                    return Ok(None);
-                };
-                let id = source["turnId"]
-                    .as_str()
-                    .or_else(|| source["turn_id"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|t| format!("codex_plan_{t}"))
-                    .unwrap_or_else(|| "codex_plan".into());
-                return Ok(Some(Event::Frames(steps_frames(
-                    &id,
-                    steps,
-                    source["explanation"].as_str(),
-                ))));
-            }
-            "turn.completed" if self.ready => {
-                let usage = &frame["usage"];
-                let cached = usage["cached_input_tokens"].as_u64().unwrap_or(0);
-                let input = usage["input_tokens"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .saturating_sub(cached);
-                let mut usage = usage.as_object().cloned().unwrap_or_default();
-                usage.insert("input_tokens".into(), json!(input));
-                usage.insert("cache_read_input_tokens".into(), json!(cached));
-                return Err(completion(Value::Object(usage)));
-            }
-            "turn.failed" | "error" => {
-                let message = frame["error"]["message"]
-                    .as_str()
-                    .or_else(|| frame["message"].as_str())
-                    .map(String::from);
-                if frame["type"] == "turn.failed" {
-                    return Err(Outcome::Failed(
-                        message
-                            .or_else(|| self.error.take())
-                            .unwrap_or_else(|| "Codex exec turn failed".into()),
-                    ));
-                }
-                self.error = message;
-                return Ok(None);
-            }
-            _ => return Ok(None),
-        };
-        Ok(Some(Event::Frame(event)))
     }
 }
 
@@ -1039,45 +916,6 @@ mod tests {
         assert_eq!(
             frames[1]["message"]["content"][0]["tool_use_id"],
             "codex_plan_turn_42"
-        );
-    }
-
-    #[test]
-    fn exec_todo_list_translates_active_and_completed_steps() {
-        let mut decoder = Decoder::default();
-        let _ = decoder
-            .decode_exec(json!({"type":"thread.started","thread_id":"th_exec"}), None)
-            .ok()
-            .expect("thread.started ok");
-        let updated = decoder
-            .decode_exec(
-                json!({
-                    "type": "item.updated",
-                    "item": {
-                        "id": "todo_1",
-                        "type": "todo_list",
-                        "items": [
-                            { "text": "读取配置", "completed": true },
-                            { "text": "修复问题", "completed": false },
-                            { "text": "回归验证", "completed": false }
-                        ]
-                    }
-                }),
-                None,
-            )
-            .ok()
-            .expect("item.updated ok")
-            .expect("expected todo_list frames");
-        let Event::Frames(frames) = updated else {
-            panic!("expected Event::Frames");
-        };
-        assert_eq!(
-            frames[0]["message"]["content"][0]["input"]["steps"],
-            json!([
-                { "title": "读取配置", "status": "done" },
-                { "title": "修复问题", "status": "in_progress" },
-                { "title": "回归验证", "status": "pending" }
-            ])
         );
     }
 

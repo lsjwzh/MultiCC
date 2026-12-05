@@ -637,9 +637,7 @@ extension SessionCliX on SessionCli {
   /// Brand colour of the CLI's chip/badge, from that same table.
   Color get color => cliDisplayColor(name);
 
-  /// 兜底车道，计划淘汰：`codex exec`（内部 id 仍是 codex）留着给常驻 app-server
-  /// 车道服务不了的主机/线路用，新会话该用 [SessionCli.codexExp]。id 不会变，所以
-  /// UI 只能靠展示表里的 deprecated 列知道这件事（src/cli/cli-capability.js DISPLAY）。
+  /// 展示表里的 `deprecated` 列（历史产物只剩别名，不会再被选中）。
   bool get isDeprecatedLane => cliDeprecated(name);
 
   /// 淘汰后该换成谁（非淘汰车道为 null），用于那句「该用哪条」的提示。
@@ -728,7 +726,6 @@ const _offlineEfforts = <String, Map>{
     }
   },
   'codex': {"label": "Reasoning Level", "levels": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"], "default": "xhigh"},
-  'codex-exp': {"label": "Reasoning Level", "levels": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"], "default": "xhigh"},
   'opencode': {"label": "Variant", "levels": ["", "minimal", "low", "medium", "high", "max"], "default": ""},
   'pi': {"label": "Thinking Level", "levels": ["", "off", "minimal", "low", "medium", "high", "xhigh"], "default": ""},
   'agy': {

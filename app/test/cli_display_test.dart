@@ -20,10 +20,10 @@ void main() {
 
   test('every SessionCli tier resolves through the shared display table', () {
     for (final cli in SessionCli.values) {
-      if (cli.name == 'claude-exp') {
-        // 退役 id：没有自己的展示行，但解析到接替它的 claude。
+      if (canonicalCliLane(cli.name) != cli.name) {
+        // 退役别名：没有自己的展示行，但解析到接替它的车道。
         expect(kCliDisplays[cli.name], isNull);
-        expect(cli.displayName, 'Claude');
+        expect(cli.displayName, kCliDisplays[canonicalCliLane(cli.name)]!.name);
         continue;
       }
       final entry = kCliDisplays[cli.name];
@@ -55,8 +55,8 @@ void main() {
 
   test('the app names match the server adapter label for the same id', () {
     expect(cliDisplayName('claude'), 'Claude');
-    // 2026-09-26 扶正：两条常驻车道（claude-exp / codex-exp）拿产品名；两条一次性
-    // 车道（claude = `claude -p`、codex = `codex exec`）在终端里照实写家族名。
+    // 2026-12：每个家族只剩一条 id（claude = Agent SDK，codex = App Server），
+    // 退役的 claude-exp / codex-exp 只作为输入别名折叠回家族。
     expect(cliDisplayName('claude-exp'), 'Claude');
     expect(cliDisplayName('codex'), 'Codex');
     expect(cliDisplayName('codex-exp'), 'Codex');
@@ -84,7 +84,7 @@ void main() {
     expect(cliEngine('claude'), 'Claude Agent SDK');
     expect(cliEngine('claude-exp'), 'Claude Agent SDK', reason: '退役 id 折叠到 claude');
     expect(cliEngine('codex-exp'), 'Codex App Server');
-    expect(cliEngine('codex'), 'codex');
+    expect(cliEngine('codex'), 'Codex App Server');
     // ACP 三家的 chat 小字是桥的形态，终端仍是原生命令。
     expect(cliEngine('opencode'), 'opencode acp');
     expect(cliEngine('gemini'), 'gemini acp');
@@ -92,20 +92,21 @@ void main() {
     expect(cliEngine('mystery-cli'), 'mystery-cli');
     expect(cliEngine(null), '');
     expect(kCliDisplays['claude-exp'], isNull, reason: '退役 id 没有自己的行');
-    expect(kCliDisplays['codex-exp']!.engine, 'Codex App Server');
+    expect(kCliDisplays['codex-exp'], isNull, reason: '退役 id 没有自己的行');
+    expect(kCliDisplays['codex']!.engine, 'Codex App Server');
   });
 
-  test('the one-shot codex lane is terminal-only; claude now runs both kinds', () {
-    // `claude -p` 已删除：同一个 `claude` id 的 chat 走常驻 Agent SDK，终端仍跑
-    // `claude` 可执行文件。`codex` 是 `codex exec`：chat 的选择器里没有它。
+  test('one id per family runs both kinds; aliases fold into it', () {
+    // `claude` / `codex` 都是同一 id 两场景：chat 走常驻引擎，终端跑同名可执行
+    // 文件。旧的一次性 chat 车道已删除。
     expect(cliOffersIn('claude', 'chat'), isTrue);
     expect(cliOffersIn('claude', 'terminal'), isTrue);
-    expect(cliOffersIn('codex', 'chat'), isFalse);
+    expect(cliOffersIn('codex', 'chat'), isTrue);
     expect(cliOffersIn('codex', 'terminal'), isTrue);
     expect(cliOffersIn('claude-exp', 'chat'), isTrue, reason: '退役 id 折叠到 claude');
     expect(cliOffersIn('claude-exp', 'terminal'), isTrue);
-    expect(cliOffersIn('codex-exp', 'chat'), isTrue);
-    expect(cliOffersIn('codex-exp', 'terminal'), isFalse);
+    expect(cliOffersIn('codex-exp', 'chat'), isTrue, reason: '退役 id 折叠到 codex');
+    expect(cliOffersIn('codex-exp', 'terminal'), isTrue);
     // 两条车道都给的（如 opencode）与没听说过的 id 一样，两种会话都给。
     expect(cliOffersIn('opencode', 'chat'), isTrue);
     expect(cliOffersIn('opencode', 'terminal'), isTrue);
@@ -117,11 +118,11 @@ void main() {
     expect(kCliDisplays['claude']!.offersIn('terminal'), isTrue);
   });
 
-  test('only the one-shot Codex lane reports a replacement', () {
-    // 与 Web / 服务端同一条事实（src/cli/cli-capability.js DISPLAY 的 deprecated 列），
-    // 由 tests/test-cli-display-parity.js 钉住三端一致。
-    expect(cliDeprecated('codex'), isTrue);
-    expect(cliReplacedBy('codex'), 'codex-exp');
+  test('no live lane reports a replacement', () {
+    // 与 Web / 服务端同一条事实（native/core/src/cli_capability.rs 的 deprecated
+    // 列），由三端一致性测试钉住。旧的一次性 codex 车道已删除。
+    expect(cliDeprecated('codex'), isFalse);
+    expect(cliReplacedBy('codex'), isNull);
     expect(cliDeprecated('codex-exp'), isFalse);
     expect(cliReplacedBy('codex-exp'), isNull);
     expect(cliDeprecated('gemini'), isFalse);

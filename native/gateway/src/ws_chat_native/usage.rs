@@ -5,7 +5,6 @@ use multicc_core::{
     provider_store, quota_guard, state_file,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
@@ -109,42 +108,6 @@ fn codex_snapshot(row: &V, key: &str) -> Option<Value> {
         || object.contains_key("cached_input_tokens")
         || object.contains_key("reasoning_output_tokens"))
     .then_some(usage)
-}
-
-pub(super) fn exec_turn(usage: &Value, rows: &[V], thread: &str) -> (Value, V, V) {
-    if !usage.is_object() || usage.as_object().is_some_and(serde_json::Map::is_empty) {
-        return (usage.clone(), V::Undefined, V::Undefined);
-    }
-    let epoch = format!("{:x}", Sha256::digest(thread));
-    let epoch = &epoch[..24];
-    let previous = rows
-        .iter()
-        .rev()
-        .filter(|row| super::is_role(row, "assistant"))
-        .find_map(|row| {
-            if js::truthy_opt(row.get("usageCumulative")) {
-                let matches_epoch =
-                    super::optional_text(row, "usageEpoch").is_none_or(|value| value == epoch);
-                return matches_epoch
-                    .then(|| codex_snapshot(row, "usageCumulative"))
-                    .flatten();
-            }
-            codex_snapshot(row, "usage")
-        });
-    let current = CodexUsage::read(usage);
-    let (delta, cumulative) = match previous.as_ref().map(CodexUsage::read) {
-        Some(previous) => match current.delta(previous) {
-            Some(delta) if !delta.is_zero() => (delta, current),
-            _ if !current.is_zero() => (current, previous.add(current)),
-            _ => (CodexUsage::default(), previous),
-        },
-        None => (current, current),
-    };
-    (
-        delta.to_usage(usage),
-        super::value(cumulative.to_usage(&Value::Null)),
-        V::from(epoch),
-    )
 }
 
 #[derive(Default)]

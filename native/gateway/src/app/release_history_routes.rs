@@ -356,7 +356,8 @@ pub async fn handle(
             ctx,
             serde_json::json!({}),
             scope,
-            record["cli"] == "codex-exp",
+            multicc_core::cli_capability::name_of(record["cli"].as_str().unwrap_or_default())
+                == "codex",
         )
         .await;
     }

@@ -137,7 +137,7 @@ pub(super) async fn initial_frames(
                 .and_then(|route| route["providerId"].as_str().map(ToOwned::to_owned))
         })
         .or_else(|| optional_text(record, "provider").filter(|id| !codex || id != "_default_"))
-        .or_else(|| (cli == "codex").then(|| super::codex::DEFAULT_PROVIDER_ID.into()));
+        .or_else(|| codex.then(|| super::codex::DEFAULT_PROVIDER_ID.into()));
     let record = record.clone();
     let provider = if codex && active_route.is_none() {
         Provider::load_codex(&app.data_root, &app.home_dir, &record)
