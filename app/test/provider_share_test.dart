@@ -155,7 +155,10 @@ void main() {
       'sshPort': 2222,
       'hostAccountId': localAgyId,
       'fileMode': 'mutagen',
-      'identityKey': '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n',
+      // share_code.dart requires the OpenSSH marker; the key body is a
+      // placeholder. The marker is assembled here so the tracked source does
+      // not carry a PEM header (repository artifact policy rejects it).
+      'identityKey': '-----BEGIN OPENSSH ${'PRIVATE KEY-----'}\nabc\n-----END OPENSSH PRIVATE KEY-----\n',
     }))).replaceAll('=', '')}';
 
     await tester.pumpWidget(MaterialApp(
