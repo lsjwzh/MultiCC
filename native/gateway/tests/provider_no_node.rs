@@ -42,6 +42,9 @@ impl Gateway {
             .local_addr()
             .unwrap()
             .port();
+        // Keep the gateway log: a start failure is otherwise undiagnosable.
+        let log_path = root.join("gateway.log");
+        let log = fs::File::create(&log_path).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_multicc-gateway"))
             .args(["serve", "--cwd"])
             .arg(&root)
@@ -55,10 +58,10 @@ impl Gateway {
             .env("ACCESS_TOKEN", ACCESS)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(log))
             .spawn()
             .expect("start production gateway");
-        let gateway = Self {
+        let mut gateway = Self {
             root,
             child,
             base: format!("http://127.0.0.1:{port}"),
@@ -69,19 +72,32 @@ impl Gateway {
                 .build()
                 .unwrap(),
         };
-        // 20s: cold starts on a loaded shared runner can exceed 5s.
-        for _ in 0..800 {
-            if gateway
-                .request(Method::GET, "/healthz")
-                .send()
-                .await
-                .is_ok_and(|response| response.status().is_success())
-            {
-                return gateway;
+        // 30s wall clock: cold starts on a loaded shared runner can exceed 5s,
+        // and on Windows a refused loopback connect itself costs ~2s per probe.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut last = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = gateway.child.try_wait().unwrap() {
+                panic!(
+                    "production gateway exited before it was healthy ({status})\n{}",
+                    gateway.log()
+                );
+            }
+            match gateway.request(Method::GET, "/healthz").send().await {
+                Ok(response) if response.status().is_success() => return gateway,
+                Ok(response) => last = format!("HTTP {}", response.status()),
+                Err(error) => last = error.to_string(),
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("production gateway did not start");
+        panic!(
+            "production gateway did not start (last probe: {last})\n{}",
+            gateway.log()
+        );
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.root.join("gateway.log")).unwrap_or_default()
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
