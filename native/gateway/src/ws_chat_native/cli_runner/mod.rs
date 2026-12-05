@@ -26,7 +26,14 @@ use multicc_core::{
     cli_capability,
 };
 use serde_json::{json, Value};
-use std::{ffi::OsString, io, ops::ControlFlow, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    ffi::OsString,
+    io,
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant, SystemTime},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
@@ -35,9 +42,49 @@ use tokio::{
 };
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const AGY_IDLE_WINDOW: Duration = Duration::from_secs(1800);
+const AGY_MAX_SILENT: Duration = Duration::from_secs(4 * 3600);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_FRAME: u64 = 4 * 1024 * 1024;
 const TAIL_BYTES: usize = 8192;
+
+fn resolve_agy_home(account: &PreparedAccount, launch_home: &Path) -> PathBuf {
+    if let Some(home) = account.agy_local_home.as_deref() {
+        return home.to_path_buf();
+    }
+    if let Some((_, home)) = account
+        .set
+        .iter()
+        .rev()
+        .find(|(key, value)| key == "HOME" && !value.trim().is_empty())
+    {
+        return PathBuf::from(home);
+    }
+    launch_home.to_path_buf()
+}
+
+/// Checks whether any AGY conversation/subagent under
+/// `<agy_home>/.gemini/antigravity-cli/brain/` updated its transcript log
+/// after `since`. While an AGY parent turn waits on parallel subagents, its
+/// own stdout is silent, so subagent transcript writes serve as liveness proof.
+fn agy_has_recent_brain_activity(agy_home: &Path, since: SystemTime) -> bool {
+    let brain_root = agy_home.join(".gemini/antigravity-cli/brain");
+    let Ok(entries) = std::fs::read_dir(&brain_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let logs = entry.path().join(".system_generated/logs");
+        for name in ["transcript.jsonl", "transcript_full.jsonl"] {
+            let Ok(meta) = std::fs::metadata(logs.join(name)) else {
+                continue;
+            };
+            if meta.modified().is_ok_and(|mtime| mtime > since) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 pub(super) struct Launch {
     pub cli: String,
@@ -556,20 +603,31 @@ where
     let mut line = Vec::new();
     let mut plain_diagnostic = String::new();
     let mut reached_eof = false;
+    let wait_limit = if protocol == Protocol::Agy {
+        AGY_IDLE_WINDOW
+    } else {
+        IDLE_TIMEOUT
+    };
+    let agy_home = (protocol == Protocol::Agy).then(|| resolve_agy_home(&account, &launch.home));
+    let mut silent_since = Instant::now();
+    let mut last_activity_wall = SystemTime::now();
 
     let mut outcome = loop {
         let mut frame = (&mut output).take(MAX_FRAME + 1);
         let next = tokio::select! {
             biased;
             _ = &mut cancel => break Outcome::Cancelled,
-            result = timeout(IDLE_TIMEOUT, frame.read_until(b'\n', &mut line)) => result,
+            result = timeout(wait_limit, frame.read_until(b'\n', &mut line)) => result,
         };
         match next {
             Ok(Ok(0)) => {
                 reached_eof = true;
                 break Outcome::Failed(String::new());
             }
-            Ok(Ok(_)) if line.len() as u64 <= MAX_FRAME => (),
+            Ok(Ok(_)) if line.len() as u64 <= MAX_FRAME => {
+                silent_since = Instant::now();
+                last_activity_wall = SystemTime::now();
+            }
             Ok(Ok(_)) => {
                 break Outcome::Failed(format!(
                     "{} output line exceeded the chat output limit",
@@ -580,10 +638,27 @@ where
                 break Outcome::Failed(format!("{} stdout failed: {error}", launch.cli))
             }
             Err(_) => {
+                if protocol == Protocol::Agy
+                    && silent_since.elapsed() < AGY_MAX_SILENT
+                    && matches!(child.try_wait(), Ok(None))
+                {
+                    if let Some(home) = agy_home.clone() {
+                        let since = last_activity_wall;
+                        let active = tokio::task::spawn_blocking(move || {
+                            agy_has_recent_brain_activity(&home, since)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if active {
+                            last_activity_wall = SystemTime::now();
+                            continue;
+                        }
+                    }
+                }
                 break Outcome::Failed(format!(
                     "{} produced no events before the idle deadline",
                     launch.cli
-                ))
+                ));
             }
         }
         let raw_line = String::from_utf8_lossy(&line);
@@ -853,5 +928,58 @@ mod tests {
             );
         }
         assert!(!super::super::store::supported_cli_name("unsupported-cli"));
+    }
+
+    #[test]
+    fn resolve_agy_home_prefers_local_home_then_env_then_launch() {
+        use super::{resolve_agy_home, PreparedAccount};
+        use std::path::PathBuf;
+
+        let launch_home = PathBuf::from("/tmp/launch-home");
+        let mut account = PreparedAccount::default();
+        assert_eq!(resolve_agy_home(&account, &launch_home), launch_home);
+
+        account
+            .set
+            .push(("HOME".into(), "/tmp/account-env-home".into()));
+        assert_eq!(
+            resolve_agy_home(&account, &launch_home),
+            PathBuf::from("/tmp/account-env-home")
+        );
+
+        account.agy_local_home = Some(PathBuf::from("/tmp/agy-local-home"));
+        assert_eq!(
+            resolve_agy_home(&account, &launch_home),
+            PathBuf::from("/tmp/agy-local-home")
+        );
+    }
+
+    #[test]
+    fn agy_brain_activity_detects_recent_subagent_transcript() {
+        use super::agy_has_recent_brain_activity;
+        use std::time::{Duration, SystemTime};
+
+        let nonce = multicc_core::random_id::random_uuid_v4().expect("nonce");
+        let root = std::env::temp_dir().join(format!("multicc-agy-brain-{nonce}"));
+        std::fs::create_dir_all(&root).expect("create root");
+        let since_before = SystemTime::now() - Duration::from_secs(60);
+        assert!(!agy_has_recent_brain_activity(&root, since_before));
+
+        let logs_dir =
+            root.join(".gemini/antigravity-cli/brain/subagent-conv-1/.system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("create logs dir");
+        let transcript = logs_dir.join("transcript.jsonl");
+        std::fs::write(&transcript, "{\"step\":1}\n").expect("write transcript");
+
+        assert!(agy_has_recent_brain_activity(&root, since_before));
+
+        let future = SystemTime::now() + Duration::from_secs(60);
+        assert!(!agy_has_recent_brain_activity(&root, future));
+
+        let full_transcript = logs_dir.join("transcript_full.jsonl");
+        std::fs::write(&full_transcript, "{\"step\":2}\n").expect("write full transcript");
+        assert!(agy_has_recent_brain_activity(&root, since_before));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
