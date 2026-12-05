@@ -1420,6 +1420,7 @@ impl StandaloneGateway {
                 command.env(key, value);
             }
         }
+        common::configure_gateway_command(&mut command);
         let child = command.spawn().expect("spawn standalone multicc-gateway");
         let mut gateway = Self {
             dir,
@@ -1551,8 +1552,7 @@ impl StandaloneGateway {
 
 impl Drop for StandaloneGateway {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::terminate_gateway_child(&mut self.child);
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

@@ -1148,7 +1148,8 @@ fn standalone_claude_quota_and_bar_refresh_work_without_node() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
-    let mut child = cmd.spawn().expect("spawn standalone multicc-gateway");
+    common::configure_gateway_command(&mut cmd);
+    let _child = common::ChildGuard::new(cmd.spawn().expect("spawn standalone multicc-gateway"));
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
@@ -1210,7 +1211,6 @@ fn standalone_claude_quota_and_bar_refresh_work_without_node() {
     assert_eq!(state_status, 200);
     assert!(bars_state["bars"]["claude"].is_object());
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(_child);
     let _ = fs::remove_dir_all(&dir);
 }

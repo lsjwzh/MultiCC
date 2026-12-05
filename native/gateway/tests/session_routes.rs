@@ -912,7 +912,8 @@ fn standalone_role_workers_and_session_bundle_import_work_without_node() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
-    let mut child = cmd.spawn().expect("spawn standalone multicc-gateway");
+    common::configure_gateway_command(&mut cmd);
+    let _child = common::ChildGuard::new(cmd.spawn().expect("spawn standalone multicc-gateway"));
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
@@ -1034,7 +1035,6 @@ fn standalone_role_workers_and_session_bundle_import_work_without_node() {
         .as_str()
         .is_some_and(|s| !s.is_empty()));
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(_child);
     let _ = fs::remove_dir_all(&dir);
 }

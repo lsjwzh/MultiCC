@@ -1690,7 +1690,8 @@ done
 
             let log = fs::File::create(dir.join("gateway.log")).unwrap();
             let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
-            let child = Command::new(GATEWAY_BIN)
+            let mut command = Command::new(GATEWAY_BIN);
+            command
                 .arg("serve")
                 .arg("--cwd")
                 .arg(&dir)
@@ -1708,9 +1709,9 @@ done
                 .env("GIT_COMMITTER_EMAIL", "test@example.com")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::from(log))
-                .spawn()
-                .expect("spawn standalone gateway");
+                .stderr(Stdio::from(log));
+            common::configure_gateway_command(&mut command);
+            let child = command.spawn().expect("spawn standalone gateway");
 
             let mut gw = Self {
                 dir,
@@ -1828,8 +1829,7 @@ done
 
     impl Drop for StandaloneGateway {
         fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            common::terminate_gateway_child(&mut self.child);
             let _ = fs::remove_dir_all(&self.dir);
         }
     }

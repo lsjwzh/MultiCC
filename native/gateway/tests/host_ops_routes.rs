@@ -1026,7 +1026,8 @@ fn standalone_access_token_task_attribution_and_codex_proxy_trace_work_without_n
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
-    let mut child = cmd.spawn().expect("spawn standalone multicc-gateway");
+    common::configure_gateway_command(&mut cmd);
+    let _child = common::ChildGuard::new(cmd.spawn().expect("spawn standalone multicc-gateway"));
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
@@ -1138,7 +1139,6 @@ fn standalone_access_token_task_attribution_and_codex_proxy_trace_work_without_n
     assert_eq!(token_info.json()["hasToken"], json!(true));
     assert_eq!(token_info.json()["masked"], json!("****n-99"));
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(_child);
     let _ = fs::remove_dir_all(&dir);
 }

@@ -976,7 +976,8 @@ fn standalone_workspaces_overview_and_sweep_work_without_node() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
-    let mut child = cmd.spawn().expect("spawn standalone multicc-gateway");
+    common::configure_gateway_command(&mut cmd);
+    let _child = common::ChildGuard::new(cmd.spawn().expect("spawn standalone multicc-gateway"));
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
@@ -1035,7 +1036,6 @@ fn standalone_workspaces_overview_and_sweep_work_without_node() {
     assert_eq!(orphan_status, 200, "sweep orphans: {swept_orphans}");
     assert!(swept_orphans["orphans"].is_object());
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(_child);
     let _ = fs::remove_dir_all(&dir);
 }

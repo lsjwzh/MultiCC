@@ -560,7 +560,8 @@ fn standalone_subagent_defaults_get_and_sync_work_without_node() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
-    let mut child = cmd.spawn().expect("spawn standalone multicc-gateway");
+    common::configure_gateway_command(&mut cmd);
+    let _child = common::ChildGuard::new(cmd.spawn().expect("spawn standalone multicc-gateway"));
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
@@ -639,7 +640,6 @@ fn standalone_subagent_defaults_get_and_sync_work_without_node() {
         json!({ "providerId": "claude-official", "model": "claude-haiku-4-5" })
     );
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(_child);
     let _ = fs::remove_dir_all(&dir);
 }
