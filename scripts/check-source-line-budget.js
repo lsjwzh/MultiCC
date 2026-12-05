@@ -854,8 +854,10 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // 虚拟员工体系（路线 B）与技能、密钥和设备锁说明，叠加第 43 批合入后的双语词条，
     // 以及已有任务关联/切换虚拟员工的 4 组双语键（airEmpAssignBtn/Note/Save/ViewProfile），
     // 以 scripts/generate-i18n.js 重跑实测值为准。
-    maxLines: 11278,
-    maxBytes: 734451,
+    // 2026-12-05 no-node 里程碑合入后的高水位（原生聊天、cron 结果与 Air 上限文案）：
+    // 按本树实测 11304/736154 登记到这一格。
+    maxLines: 11304,
+    maxBytes: 736154,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });

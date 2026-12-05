@@ -341,7 +341,7 @@ pub(super) async fn init_facts(
         // The run-config panel needs every lane's install state, not just this
         // session's own: it offers switching, and an absent key reads as "not
         // installed" there.
-        let mut availability = availability_for(&cli, &probe);
+        let availability = availability_for(&cli, &probe);
         (effort, availability)
     })
     .await
