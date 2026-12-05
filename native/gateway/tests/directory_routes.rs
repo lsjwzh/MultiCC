@@ -2,6 +2,8 @@
 //! Each process has its own HOME, data files and loopback port. Git fixtures
 //! supply real repositories and use the same isolated identity as the server.
 
+mod common;
+
 use std::{
     fs,
     io::{Read, Write},
@@ -177,6 +179,7 @@ impl Gateway {
             command.env_remove("Path");
             command.env("PATH", self.root.join("empty-path"));
         }
+        common::configure_gateway_command(&mut command);
         self.child = Some(command.spawn().expect("start standalone Rust gateway"));
         let deadline = Instant::now() + Duration::from_secs(20);
         self.port = loop {
@@ -210,8 +213,7 @@ impl Gateway {
 
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            common::terminate_gateway_child(&mut child);
         }
     }
 

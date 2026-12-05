@@ -168,6 +168,7 @@ fn main() {
         // Private database-owner protocol. This mode opens no HTTP listener
         // and exits with its host's stdin; it never launches a Node child.
         Some("orchestration-owner") if args.len() == 1 => {
+            multicc_core::writer_group::close_inherited_guard_fd();
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
             if multicc_core::orchestration_owner::serve(stdin.lock(), stdout.lock(), u64::MAX)
@@ -178,6 +179,7 @@ fn main() {
             }
         }
         Some("serve") => {
+            multicc_core::writer_group::close_inherited_guard_fd();
             if std::env::var_os("MULTICC_GATEWAY_BIN")
                 .filter(|value| !value.is_empty())
                 .is_none()

@@ -19,6 +19,8 @@
 //! cache write, and a second waiter still gets the answer (the `abort` group
 //! of the differential run asserts the same on both implementations).
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -352,7 +354,8 @@ impl Gateway {
                         command.env(key, value);
                     }
                 }
-                command.spawn().expect("spawn multicc-gateway")
+                common::configure_gateway_command(&mut command);
+                common::ChildGuard::new(command.spawn().expect("spawn multicc-gateway"))
             };
             // A full workspace run can starve the child's first second.
             let deadline = Instant::now() + Duration::from_secs(60);
@@ -362,7 +365,12 @@ impl Gateway {
                     ready = true;
                     break;
                 }
-                if child.try_wait().expect("child status").is_some() {
+                if child
+                    .child_mut()
+                    .try_wait()
+                    .expect("child status")
+                    .is_some()
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -372,12 +380,11 @@ impl Gateway {
                     dir,
                     data,
                     port,
-                    child,
+                    child: child.into_inner(),
                 };
             }
             last = fs::read_to_string(dir.join("gateway.log")).unwrap_or_default();
-            let _ = child.kill();
-            let _ = child.wait();
+            drop(child);
             if !last.contains("EADDRINUSE") || attempt == 5 {
                 break;
             }
@@ -453,8 +460,7 @@ impl Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::terminate_gateway_child(&mut self.child);
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

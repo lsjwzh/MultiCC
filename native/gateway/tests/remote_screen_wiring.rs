@@ -165,6 +165,7 @@ impl Gateway {
             command.env(key, value);
         }
 
+        common::configure_gateway_command(&mut command);
         let child = command.spawn().expect("spawn multicc-gateway");
         let mut gateway = Gateway {
             dir,
@@ -178,9 +179,6 @@ impl Gateway {
             // need Node's control channel (`state/ready` is its marker).
             if !gateway.wait_for(&gateway.state.join("ready"), Duration::from_secs(15)) {
                 if gateway.log().contains("cannot bind") {
-                    let _ = gateway.child.kill();
-                    let _ = gateway.child.wait();
-                    let _ = fs::remove_dir_all(&gateway.dir);
                     return None;
                 }
                 panic!(
@@ -278,8 +276,7 @@ impl Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::terminate_gateway_child(&mut self.child);
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

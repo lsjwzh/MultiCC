@@ -1,4 +1,6 @@
 //! Production gateway assertion with a temporary home and synthetic credentials.
+mod common;
+
 use std::{
     fs,
     net::TcpListener,
@@ -67,6 +69,7 @@ impl Gateway {
                 command.env(key, value);
             }
         }
+        common::configure_gateway_command(&mut command);
         let child = command.spawn().expect("start production gateway");
         let mut gateway = Self {
             root,
@@ -120,8 +123,7 @@ impl Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::terminate_gateway_child(&mut self.child);
         let _ = fs::remove_dir_all(&self.root);
     }
 }

@@ -23,6 +23,8 @@
 //! comparison against the frozen Node handlers lives in
 //! docs/rust-migration/differential/event-routes.js.
 
+mod common;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -170,6 +172,7 @@ impl Gateway {
                 command.env(key, value);
             }
         }
+        common::configure_gateway_command(&mut command);
         let child = command.spawn().expect("spawn multicc-gateway");
         let mut gateway = Self {
             dir,
@@ -371,8 +374,7 @@ impl Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::terminate_gateway_child(&mut self.child);
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

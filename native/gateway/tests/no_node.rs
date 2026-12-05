@@ -16,6 +16,8 @@
 //! * SIGINT/SIGTERM (and the stdin lifeline) stop it with exit code 0;
 //! * Rust is the default and conflicting runtime options are rejected.
 
+mod common;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -113,20 +115,26 @@ impl Gateway {
                 command.env(key, value);
             }
         }
+        common::configure_gateway_command(&mut command);
         let child = command.spawn().expect("spawn multicc-gateway --no-node");
+        let mut gateway = Gateway {
+            dir,
+            port: 0,
+            child,
+        };
         let deadline = Instant::now() + Duration::from_secs(20);
-        let port = loop {
-            if let Some(found) = parse_listening(&Self::read_log(&dir)) {
+        gateway.port = loop {
+            if let Some(found) = parse_listening(&gateway.log()) {
                 break found;
             }
             assert!(
                 Instant::now() < deadline,
                 "gateway never logged a listening port\n--- log ---\n{}",
-                Self::read_log(&dir)
+                gateway.log()
             );
             std::thread::sleep(Duration::from_millis(20));
         };
-        Gateway { dir, port, child }
+        gateway
     }
 
     fn read_log(dir: &Path) -> String {
@@ -202,8 +210,7 @@ impl Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::terminate_gateway_child(&mut self.child);
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

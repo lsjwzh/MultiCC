@@ -1,13 +1,14 @@
-//! Shared helpers for the integration tests that spawn the fake
-//! `multicc-remote` (`examples/remote_child_fixture.rs`).
+//! Shared helpers for the `multicc-gateway` integration tests.
 //!
 //! Each test target pulls this in with `mod common;`. It lives in a
 //! subdirectory on purpose: `tests/common/mod.rs` is not itself a test target.
 
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::OnceLock;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+#[allow(dead_code)]
 fn is_fresh_example(bin: &Path, manifest_dir: &Path) -> bool {
     let Ok(bin_mtime) = std::fs::metadata(bin).and_then(|m| m.modified()) else {
         return false;
@@ -37,6 +38,7 @@ fn is_fresh_example(bin: &Path, manifest_dir: &Path) -> bool {
 /// a nested `cargo build` (which otherwise thrashes workspace feature caches
 /// and waits on the target lock). Fall back to building with `--workspace` only
 /// when the example is missing or stale.
+#[allow(dead_code)]
 pub fn fixture() -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -92,4 +94,151 @@ pub fn fixture() -> PathBuf {
         path
     })
     .clone()
+}
+
+/// Default grace period for a test gateway to exit cleanly on `SIGTERM` before
+/// escalating to `SIGKILL`.
+#[allow(dead_code)]
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Isolate a spawned test gateway in its own process group on Unix so
+/// [`terminate_gateway_child`] can tear down both `multicc-gateway` and any
+/// non-detached descendants (`node`, `orchestration-owner`, remote helpers,
+/// etc.) without ever signalling the test runner's own process group.
+#[allow(dead_code)]
+pub fn configure_gateway_command(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+    }
+}
+
+/// Gracefully stop a test gateway spawned with [`configure_gateway_command`],
+/// escalating to `SIGKILL` of both the child and its isolated process group
+/// after `grace`, and always reaping the child so neither `multicc-gateway`
+/// nor descendants such as `orchestration-owner` or `node` can leak as
+/// `PPID=1` orphans.
+#[allow(dead_code)]
+pub fn terminate_gateway_child_with_timeout(child: &mut Child, grace: Duration) {
+    #[cfg(unix)]
+    let pgid = libc::pid_t::try_from(child.id()).ok().filter(|&id| id > 1);
+
+    let still_running = child.try_wait().ok().flatten().is_none();
+    if still_running {
+        #[cfg(unix)]
+        if let Some(target) = pgid {
+            // SAFETY: `target` is the positive PID of the child we spawned and
+            // have not yet reaped. Sending `SIGTERM` to the gateway lets it run
+            // its graceful shutdown (stopping Node, terminals, remote child,
+            // and orchestration-owner cleanly).
+            unsafe {
+                libc::kill(target, libc::SIGTERM);
+            }
+            let deadline = std::time::Instant::now() + grace;
+            while std::time::Instant::now() < deadline && child.try_wait().ok().flatten().is_none()
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = grace;
+
+        if child.try_wait().ok().flatten().is_none() {
+            #[cfg(unix)]
+            if let Some(group) = pgid {
+                // SAFETY: `configure_gateway_command` placed the child in its
+                // own process group (`pgid == pid > 1`), so `-group` targets
+                // only the test gateway and its non-detached descendants.
+                unsafe {
+                    libc::kill(-group, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+        }
+    }
+
+    let _ = child.wait();
+
+    // Even if `multicc-gateway` exited on `SIGTERM` or was killed earlier by a
+    // test body, sweep its isolated process group once more so no descendant
+    // (such as `orchestration-owner` or `node`) can survive with `PPID=1`.
+    #[cfg(unix)]
+    if let Some(group) = pgid {
+        // SAFETY: `group > 1` is the isolated process group created for this
+        // test child; if no member remains, `kill(-group, SIGKILL)` returns
+        // `ESRCH` harmlessly.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+    }
+}
+
+/// Gracefully stop a test gateway using [`DEFAULT_SHUTDOWN_GRACE`].
+#[allow(dead_code)]
+pub fn terminate_gateway_child(child: &mut Child) {
+    terminate_gateway_child_with_timeout(child, DEFAULT_SHUTDOWN_GRACE);
+}
+
+/// Immediately kill a test gateway and its isolated process group (for tests
+/// that deliberately simulate an unclean gateway crash/restart, without
+/// leaking non-detached descendants such as `orchestration-owner`).
+#[allow(dead_code)]
+pub fn kill_gateway_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    let pgid = libc::pid_t::try_from(child.id()).ok().filter(|&id| id > 1);
+
+    if child.try_wait().ok().flatten().is_none() {
+        #[cfg(unix)]
+        if let Some(group) = pgid {
+            // SAFETY: `group > 1` is the isolated process group created for
+            // this test child via `configure_gateway_command`.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    #[cfg(unix)]
+    if let Some(group) = pgid {
+        // SAFETY: final sweep for any non-detached descendant still in the
+        // isolated process group.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+    }
+}
+
+/// RAII guard for a spawned gateway/owner child before it is moved into a
+/// long-lived harness struct (or inside a single-function test), ensuring
+/// panics never leak an unkilled or unreaped child.
+#[allow(dead_code)]
+pub struct ChildGuard(Option<Child>);
+
+#[allow(dead_code)]
+impl ChildGuard {
+    pub fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    pub fn child_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child guard already disarmed")
+    }
+
+    pub fn into_inner(mut self) -> Child {
+        self.0.take().expect("child guard already disarmed")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            terminate_gateway_child(&mut child);
+        }
+    }
 }
