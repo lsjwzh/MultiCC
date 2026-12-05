@@ -604,18 +604,46 @@ jobs:
       # stable directory, configure, boot, query status and stop.
       - name: Smoke the Windows one-click installer
         if: matrix.platform == 'win32'
+        timeout-minutes: 25
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $version = node -p "require('./package.json').version"
           $archive = Join-Path $PWD "dist-standalone/multicc-standalone-$version-win32-x64.zip"
           $target = Join-Path $env:RUNNER_TEMP 'MultiCC-standalone-install'
-          & ./install.ps1 -From $archive -InstallDir $target -NoService -NoOpen
+          $transcript = Join-Path $env:RUNNER_TEMP 'install-smoke.log'
+          # Node starts the installer with exactly one redirected handle, so the
+          # runner's own output pipes never reach the detached launcher, and a
+          # hang ends at the spawn timeout with the installer log on disk.
+          $env:MULTICC_INSTALL_SMOKE_ARCHIVE = $archive
+          $env:MULTICC_INSTALL_SMOKE_DIR = $target
+          $env:MULTICC_INSTALL_SMOKE_LOG = $transcript
+          $env:MULTICC_INSTALL_SMOKE_SHELL = (Get-Process -Id $PID).Path
+          node -e "const fs=require('fs'),cp=require('child_process');const log=fs.openSync(process.env.MULTICC_INSTALL_SMOKE_LOG,'w');const r=cp.spawnSync(process.env.MULTICC_INSTALL_SMOKE_SHELL,['-NoProfile','-ExecutionPolicy','Bypass','-File','install.ps1','-From',process.env.MULTICC_INSTALL_SMOKE_ARCHIVE,'-InstallDir',process.env.MULTICC_INSTALL_SMOKE_DIR,'-NoService','-NoOpen'],{stdio:['ignore',log,log],env:process.env,timeout:15*60*1000});fs.writeSync(log,'\n[smoke] install.ps1 exit '+r.status+' '+(r.error?String(r.error):'')+'\n');process.exit(r.status===0?0:1)"
+          Get-Content $transcript -Tail 40
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed with $LASTEXITCODE" }
           & (Join-Path $target 'multicc.cmd') status --json
           if ($LASTEXITCODE -ne 0) { throw "installed bundle is not running" }
           & (Join-Path $target 'multicc.cmd') stop
           if ($LASTEXITCODE -ne 0) { throw "installed bundle did not stop cleanly" }
+
+      - name: Dump Windows installer smoke evidence
+        if: always() && matrix.platform == 'win32'
+        shell: powershell
+        run: |
+          $transcript = Join-Path $env:RUNNER_TEMP 'install-smoke.log'
+          if (Test-Path $transcript) { Get-Content $transcript -Tail 60 }
+          Get-Process -Name multicc-standalone,multicc-gateway -ErrorAction SilentlyContinue |
+            Select-Object Id,ProcessName,StartTime | Format-Table -AutoSize | Out-String | Write-Host
+          $data = if ($env:APPDATA) { Join-Path $env:APPDATA 'MultiCCStandalone' } else { '' }
+          $launcherLog = if ($data) { Join-Path $data 'logs/standalone.log' } else { '' }
+          if ($launcherLog -and (Test-Path $launcherLog)) {
+            Write-Host "--- $launcherLog"
+            Get-Content $launcherLog -Tail 40
+          }
+          $target = Join-Path $env:RUNNER_TEMP 'MultiCC-standalone-install'
+          $launcher = Join-Path $target 'multicc.cmd'
+          if (Test-Path $launcher) { & $launcher stop 2>&1 | Out-Null }
 
       - name: Upload standalone artifacts
         uses: actions/upload-artifact@v4

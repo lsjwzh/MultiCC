@@ -183,7 +183,43 @@ pub fn open_browser(origin: &str) -> Result<()> {
     Ok(())
 }
 
+/// Windows hands every inheritable handle of this process to a new child
+/// (`Command` leaves `bInheritHandles` on). The detached `__supervise` would
+/// therefore keep the caller's stdout pipe open, and a shell that redirected
+/// our output (`multicc.cmd start | Out-Null`, `> install.log`) then waits for
+/// the pipe to close for as long as the service runs. The standard handles are
+/// the ones this process was given on purpose; drop their inherit flag before
+/// anything detached is spawned. This process keeps using them.
+#[cfg(windows)]
+fn std_handles_stop_inheriting() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        #[link_name = "GetStdHandle"]
+        fn multicc_std_handle(kind: u32) -> *mut std::ffi::c_void;
+        #[link_name = "SetHandleInformation"]
+        fn multicc_set_handle_information(
+            handle: *mut std::ffi::c_void,
+            mask: u32,
+            flags: u32,
+        ) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 0x1;
+    const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = usize::MAX as *mut std::ffi::c_void;
+    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE.
+    for kind in [-10i32, -11, -12] {
+        let handle = unsafe { multicc_std_handle(kind as u32) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        // Console pseudo handles and handles that are already private fail
+        // harmlessly; nothing here changes who owns the handle.
+        let _ = unsafe { multicc_set_handle_information(handle, HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
 pub fn detach(command: &mut Command) {
+    #[cfg(windows)]
+    std_handles_stop_inheriting();
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
