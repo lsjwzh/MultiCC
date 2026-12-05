@@ -335,7 +335,7 @@
     for (const provider of ['natapp', 'cpolar', 'sakurafrp']) {
       const config = configs[provider];
       if (!config || typeof config !== 'object') continue;
-      config.hasAuthtoken = !!config.authtoken;
+      config.hasAuthtoken = config.hasAuthtoken === true || !!config.authtoken;
       delete config.authtoken;
     }
     return settings;

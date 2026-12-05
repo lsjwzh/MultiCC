@@ -334,8 +334,8 @@ pub async fn handle(
         }
     }
 
-    let _serialized = if route.is_write() {
-        Some(app.host_ops_write.lock().await)
+    let serialized = if route.is_write() {
+        Some(app.host_ops_write.clone().lock_owned().await)
     } else {
         None
     };
@@ -365,6 +365,15 @@ pub async fn handle(
             Route::SettingsNotify => {
                 return super::notification_reads::save(app, ctx, request_body).await;
             }
+            Route::SettingsTunnel => {
+                return super::tunnel_settings::save(
+                    app,
+                    ctx,
+                    request_body,
+                    serialized.expect("settings POST holds the host write lock"),
+                )
+                .await;
+            }
             Route::SettingsAccessToken => {
                 if !local {
                     return express::json(
@@ -384,7 +393,15 @@ pub async fn handle(
                     return express::json(ctx, 400, &json!({ "error": "无有效改动" }), &[]);
                 }
                 let token = multicc_core::js::string::js_trim(raw).to_owned();
-                if token.is_empty() && app.allow_remote {
+                if token.is_empty()
+                    && (app.allow_remote
+                        || match super::tunnel_settings::public_enabled(app).await {
+                            Ok(enabled) => enabled,
+                            Err(_) => {
+                                return express::error(ctx, 500, "cannot read tunnel settings")
+                            }
+                        })
+                {
                     return express::json(
                         ctx,
                         400,

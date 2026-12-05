@@ -679,3 +679,89 @@ fn air_create_excludes_historical_tasks_and_auto_archives_stale_active_at_capaci
     let second_body: serde_json::Value = serde_json::from_str(&second.text()).unwrap();
     assert_eq!(second_body["code"], "task_shell_task_limit");
 }
+
+#[test]
+fn tunnel_settings_patch_existing_config_without_a_host_port() {
+    use serde_json::{json, Value};
+    let dir = unique("tunnel-settings");
+    fs::create_dir_all(&dir).unwrap();
+    let token = "local-test-access";
+    fs::write(dir.join(".env"), format!("ACCESS_TOKEN={token}\n")).unwrap();
+    let path = dir.join("tunnel-config.json");
+    fs::write(
+        &path,
+        json!({
+            "tailscale":{"funnel":true,"funnelPort":8443},
+            "sakurafrp":{"enabled":true, "authtoken":"existing-provider-key"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let gateway = Gateway::spawn_in(dir, false);
+    let api = "/api/settings/tunnel";
+    let get = gateway.get_auth(api, token);
+    assert_eq!(get.status, 200, "{}", get.text());
+    assert!(!get.text().contains("existing-provider-key"));
+    let view: Value = serde_json::from_str(&get.text()).unwrap();
+    assert_eq!(view["config"]["sakurafrp"]["hasAuthtoken"], true);
+    assert_eq!(view["config"]["natapp"]["port"], 3000);
+
+    let update = json!({"sakurafrp":{"url":" https://example.test "},"tailscale":{"funnel":false}});
+    let saved = gateway.post_json_auth(api, token, &update);
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    assert!(!saved.text().contains("existing-provider-key"));
+    let durable = fs::read(&path).unwrap();
+    let config: Value = serde_json::from_slice(&durable).unwrap();
+    assert_eq!(config["sakurafrp"]["url"], "https://example.test");
+    assert_eq!(config["sakurafrp"]["authtoken"], "existing-provider-key");
+    assert_eq!(config["tailscale"]["funnel"], true);
+    let clear = r#"{"token":""}"#;
+    let denied = gateway.request(&format!(
+        "POST /api/settings/access-token HTTP/1.1\r\nHost: localhost\r\nX-Access-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{clear}",
+        clear.len()
+    ));
+    assert_eq!(denied.status, 400, "{}", denied.text());
+    let read_back: Value = serde_json::from_str(&gateway.get_auth(api, token).text()).unwrap();
+    assert_eq!(
+        read_back["config"]["sakurafrp"]["url"],
+        "https://example.test"
+    );
+
+    let invalid =
+        gateway.post_json_auth(api, token, &json!({"intervalSec":60,"natapp":{"port":0}}));
+    assert_eq!(invalid.status, 400);
+    assert_eq!(fs::read(&path).unwrap(), durable);
+    fs::write(&path, b"broken").unwrap();
+    assert_eq!(gateway.post_json_auth(api, token, &update).status, 500);
+    assert_eq!(fs::read(path).unwrap(), b"broken");
+}
+
+#[cfg(unix)]
+#[test]
+fn tunnel_panel_reads_standalone_probes_with_no_provider_key() {
+    use serde_json::{json, Value};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique("tunnel-probes");
+    let bin = dir.join("empty-path");
+    fs::create_dir_all(&bin).unwrap();
+    let command = bin.join("tailscale");
+    fs::write(&command, "#!/bin/sh\ncase \"$1\" in\n funnel) echo 'test funnel status';;\n netcheck) echo '  * IPv6: yes'; echo '  * Nearest DERP: test region';;\n *) exit 1;;\nesac\n").unwrap();
+    fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();
+    let token = "local-test-access";
+    fs::write(dir.join(".env"), format!("ACCESS_TOKEN={token}\n")).unwrap();
+    let gateway = Gateway::spawn_in(dir, false);
+    let get = |path| {
+        let response = gateway.get_auth(path, token);
+        assert_eq!(response.status, 200, "{}", response.text());
+        serde_json::from_str::<Value>(&response.text()).unwrap()
+    };
+    assert_eq!(
+        get("/api/tunnel/sakurafrp"),
+        json!({"ok":false, "reason":"no_token"})
+    );
+    assert_eq!(get("/api/tunnel/funnel")["status"], "test funnel status");
+    let ipv6 = get("/api/tunnel/ipv6");
+    assert_eq!(ipv6["tailscale"]["ipv6"], true);
+    assert_eq!(ipv6["tailscale"]["nearestDerp"], "test region");
+}

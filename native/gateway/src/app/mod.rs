@@ -99,6 +99,7 @@ pub mod task_routes;
 pub mod task_shell;
 pub mod token_usage_by_role;
 pub mod token_usage_global;
+mod tunnel_settings;
 pub(crate) mod turn_classify;
 pub mod turn_ledger;
 pub(crate) mod unattended_runtime;
@@ -848,7 +849,7 @@ pub struct App {
     pub share_machine_write: tokio::sync::Mutex<()>,
     /// Serializes the host-and-system operations cluster (restart/update,
     /// `.env` writes, macOS settings, shell jobs).
-    pub host_ops_write: tokio::sync::Mutex<()>,
+    pub host_ops_write: Arc<tokio::sync::Mutex<()>>,
     pub orchestration_write: tokio::sync::Mutex<()>,
     pub(crate) orchestration: orchestration_routes::Scheduler,
     pub cross_machine_hub: Arc<multicc_core::cross_machine_dispatch::CrossMachineHub>,
@@ -1033,7 +1034,7 @@ impl App {
             session_admin_write: tokio::sync::Mutex::new(()),
             session_routes_write: tokio::sync::Mutex::new(()),
             share_machine_write: tokio::sync::Mutex::new(()),
-            host_ops_write: tokio::sync::Mutex::new(()),
+            host_ops_write: Arc::default(),
             orchestration_write: tokio::sync::Mutex::new(()),
             orchestration: Default::default(),
             cross_machine_hub: Arc::new(
@@ -1632,6 +1633,16 @@ pub async fn handle(
         }
         Route::HostReadGet(host_read::Route::Notify) if !app.node_enabled => {
             return notification_reads::settings(&app, &ctx).await;
+        }
+        Route::HostReadGet(
+            route @ (host_read::Route::Funnel
+            | host_read::Route::Ipv6
+            | host_read::Route::Sakurafrp),
+        ) if !app.node_enabled => {
+            return tunnel_settings::read_status(&app, &ctx, route).await;
+        }
+        Route::HostReadGet(host_read::Route::Tunnel) if !app.node_enabled => {
+            return tunnel_settings::settings(&app, &ctx).await;
         }
         Route::HostReadGet(host_read::Route::Power) if !app.node_enabled => {
             let local = http_gate::is_local_request(&peer, &ctx.headers);
