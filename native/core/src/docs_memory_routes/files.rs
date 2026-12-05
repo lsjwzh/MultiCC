@@ -192,6 +192,7 @@ impl FileTarget {
 pub fn ensure_scope(root: &Path, rel: &Path) -> io::Result<PathBuf> {
     let mut root_builder = fs::DirBuilder::new();
     root_builder.recursive(true);
+    #[cfg_attr(windows, allow(unused_mut))] // mutated only by the unix mode() call
     let mut builder = cap_std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

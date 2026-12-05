@@ -151,7 +151,8 @@ fn reject_windows_hardlinks(path: &Path) -> Result<()> {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetFileInformationByHandle(
+        #[link_name = "GetFileInformationByHandle"]
+        fn get_file_information_by_handle(
             file: *mut std::ffi::c_void,
             information: *mut FileInformation,
         ) -> i32;
@@ -163,7 +164,7 @@ fn reject_windows_hardlinks(path: &Path) -> Result<()> {
     // SAFETY: the file handle remains open and the API writes the full output
     // structure on success. A failed call is never read.
     let success =
-        unsafe { GetFileInformationByHandle(file.as_raw_handle(), information.as_mut_ptr()) };
+        unsafe { get_file_information_by_handle(file.as_raw_handle(), information.as_mut_ptr()) };
     if success == 0 {
         return Err(format!(
             "cannot inspect orchestration database links: {}",

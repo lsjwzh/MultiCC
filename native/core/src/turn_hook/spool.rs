@@ -168,6 +168,7 @@ impl Walk {
                 .next_slot
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("spool claim sequence exhausted"))?;
+            #[cfg_attr(windows, allow(unused_mut))] // mutated only by the unix mode() call
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {

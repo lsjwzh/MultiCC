@@ -361,13 +361,16 @@ pub fn remove(path: &Path, recursive: bool) -> Result<()> {
         fs::remove_dir_all(path)
     } else {
         #[cfg(windows)]
-        if {
-            use std::os::windows::fs::MetadataExt;
-            stat.file_type().is_symlink() && stat.file_attributes() & 0x10 != 0
-        } {
-            fs::remove_dir(path)
-        } else {
-            fs::remove_file(path)
+        {
+            let reparse_point_directory = {
+                use std::os::windows::fs::MetadataExt;
+                stat.file_type().is_symlink() && stat.file_attributes() & 0x10 != 0
+            };
+            if reparse_point_directory {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            }
         }
         #[cfg(not(windows))]
         fs::remove_file(path)

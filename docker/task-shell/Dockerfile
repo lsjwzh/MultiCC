@@ -4,6 +4,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY .cargo ./.cargo
 COPY native ./native
+# gateway embeds the offline price seed via include_str! out of src/pricing.
+COPY src ./src
 COPY install.sh install.ps1 ./
 RUN cargo build --locked --release --workspace --manifest-path native/Cargo.toml
 

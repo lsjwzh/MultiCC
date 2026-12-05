@@ -12,7 +12,8 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
 #[link(name = "kernel32")]
 extern "system" {
-    fn DeviceIoControl(
+    #[link_name = "DeviceIoControl"]
+    fn device_io_control(
         handle: *mut c_void,
         control: u32,
         input: *const c_void,
@@ -66,7 +67,7 @@ pub(super) fn create(target: &Path, link: &Path) -> io::Result<()> {
             .open(link)?;
         let mut returned = 0;
         if unsafe {
-            DeviceIoControl(
+            device_io_control(
                 file.as_raw_handle(),
                 FSCTL_SET_REPARSE_POINT,
                 data.as_ptr().cast(),
