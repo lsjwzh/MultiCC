@@ -133,6 +133,8 @@ class _ImportShareCodeSheetState extends State<_ImportShareCodeSheet> {
             'transport': 'ssh',
             'sshTarget': payload.sshTarget,
             if (payload.sshPort != null) 'sshPort': payload.sshPort,
+            if (payload.hostAccountId != null)
+              'hostAccountId': payload.hostAccountId,
             'fileMode': payload.fileMode,
             'identityKey': payload.identityKey,
           },

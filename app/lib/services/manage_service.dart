@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 import '../models/docs_registry_entry.dart';
 import '../models/message.dart';
 import 'settings_service.dart';
+import 'share_code.dart';
 
 /// Version-skew fallback for write endpoints. Since 57bfe99 (2026-07) the
 /// server allows ANY authenticated client to perform these writes; older
@@ -66,7 +67,7 @@ class ManageService {
   }
 
   Never _throw(http.Response res) =>
-      throw Exception(_tryParseError(res.body) ?? 'HTTP ${res.statusCode}');
+      throw Exception(_tryParseError(utf8.decode(res.bodyBytes)) ?? 'HTTP ${res.statusCode}');
 
   /// Writes are open to any authenticated client on current servers; a 403 can
   /// only come from an outdated pre-57bfe99 host. Convert it into a
@@ -306,23 +307,193 @@ class ManageService {
     Map<String, dynamic>? aliasMap,
     bool? cliRelay,
   }) async {
-    final res = await http
-        .post(
-          Uri.parse(_url('/api/providers')),
-          headers: _headers,
-          body: jsonEncode({
-            'appType': appType,
-            'name': name,
-            'baseUrl': baseUrl,
-            'authToken': authToken,
-            'model': model,
-            'models': models,
-            if (aliasMap != null) 'aliasMap': aliasMap,
-            if (cliRelay != null) 'cliRelay': cliRelay,
-          }),
-        )
-        .timeout(const Duration(seconds: 15));
+    final res = await _send(
+      'POST',
+      '/api/providers',
+      body: jsonEncode({
+        'appType': appType,
+        'name': name,
+        'baseUrl': baseUrl,
+        'authToken': authToken,
+        'model': model,
+        'models': models,
+        if (aliasMap != null) 'aliasMap': aliasMap,
+        if (cliRelay != null) 'cliRelay': cliRelay,
+      }),
+      timeout: const Duration(seconds: 15),
+    );
     if (res.statusCode >= 400) _throw(res);
+  }
+
+  /// 生成 Claude / Codex 线路的跨设备借道分享码，返回 `{ok, code, baseUrl, share}`。
+  Future<Map<String, dynamic>> createProviderRelayShare(
+    String appType,
+    String id, {
+    required String publicBaseUrl,
+    String mode = 'proxy',
+    String label = '',
+    String? token,
+  }) async {
+    final trimmedToken = (token ?? '').trim();
+    final credential = trimmedToken.isEmpty ? generateRelayCredential() : trimmedToken;
+    final res = await _send(
+      'POST',
+      '/api/providers/${Uri.encodeComponent(appType)}/${Uri.encodeComponent(id)}/relay-share',
+      body: jsonEncode({
+        'publicBaseUrl': publicBaseUrl,
+        'token': credential,
+        'label': label,
+        'mode': mode == 'cli' ? 'cli' : 'proxy',
+      }),
+      timeout: const Duration(seconds: 15),
+    );
+    if (res.statusCode >= 400) _throwWrite(res);
+    return (jsonDecode(utf8.decode(res.bodyBytes)) as Map)
+        .cast<String, dynamic>();
+  }
+
+  /// 查询跨设备共享记录（可按 `appType` / `providerId` 过滤）。
+  Future<List<Map<String, dynamic>>> listProviderRelayShares({
+    String? appType,
+    String? providerId,
+  }) async {
+    final params = <String, String>{};
+    if (appType != null && appType.isNotEmpty) params['appType'] = appType;
+    if (providerId != null && providerId.isNotEmpty) {
+      params['providerId'] = providerId;
+    }
+    final query = params.isEmpty
+        ? ''
+        : '?${Uri(queryParameters: params).query}';
+    final res = await _send(
+      'GET',
+      '/api/provider-relay-shares$query',
+      timeout: const Duration(seconds: 15),
+    );
+    if (res.statusCode >= 400) _throw(res);
+    final data = (jsonDecode(utf8.decode(res.bodyBytes)) as Map)
+        .cast<String, dynamic>();
+    final raw = data['shares'];
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map((e) => e.cast<String, dynamic>())
+        .toList();
+  }
+
+  /// 撤销一条跨设备共享记录。
+  Future<Map<String, dynamic>> revokeProviderRelayShare(String shareId) async {
+    final res = await _send(
+      'DELETE',
+      '/api/provider-relay-shares/${Uri.encodeComponent(shareId)}',
+      timeout: const Duration(seconds: 15),
+    );
+    if (res.statusCode >= 400) _throwWrite(res);
+    return (jsonDecode(utf8.decode(res.bodyBytes)) as Map)
+        .cast<String, dynamic>();
+  }
+
+  /// 重新取出某条有效跨设备共享记录对应的分享码。
+  Future<Map<String, dynamic>> fetchProviderRelayShareCode(
+    String shareId,
+  ) async {
+    final res = await _send(
+      'GET',
+      '/api/provider-relay-shares/${Uri.encodeComponent(shareId)}/code',
+      timeout: const Duration(seconds: 15),
+    );
+    if (res.statusCode >= 400) _throw(res);
+    return (jsonDecode(utf8.decode(res.bodyBytes)) as Map)
+        .cast<String, dynamic>();
+  }
+
+  /// 取出已导入借道线路的原始分享码。
+  Future<Map<String, dynamic>> fetchProviderRelayImportCode(
+    String appType,
+    String id,
+  ) async {
+    final res = await _send(
+      'GET',
+      '/api/providers/${Uri.encodeComponent(appType)}/${Uri.encodeComponent(id)}/relay-import-code',
+      timeout: const Duration(seconds: 15),
+    );
+    if (res.statusCode >= 400) _throw(res);
+    return (jsonDecode(utf8.decode(res.bodyBytes)) as Map)
+        .cast<String, dynamic>();
+  }
+
+  /// 读取目标服务端基础信息（含局域网地址 `lanUrls`）。
+  Future<Map<String, dynamic>> fetchServerInfo() async {
+    final res = await _send(
+      'GET',
+      '/api/server-info',
+      timeout: const Duration(seconds: 10),
+    );
+    if (res.statusCode >= 400) _throw(res);
+    return (jsonDecode(utf8.decode(res.bodyBytes)) as Map)
+        .cast<String, dynamic>();
+  }
+
+  /// 汇总可用于跨设备借道分享的候选根地址（对齐 `public/base-url-options.js`）：
+  /// 优先外网穿透地址，其次局域网地址，最后当前连接地址；任一接口失败不影响弹窗打开。
+  Future<List<RelayBaseUrlOption>> fetchRelayBaseUrlOptions() async {
+    const tunnels = ['tailscale', 'phddns', 'natapp', 'cpolar', 'sakurafrp'];
+    final seen = <String>{};
+    final list = <RelayBaseUrlOption>[];
+    void push(String? raw, String label) {
+      final option = normalizeRelayBaseUrlOption(raw, label);
+      if (option == null || !seen.add(option.url)) return;
+      list.add(option);
+    }
+
+    if (settings.isMachineScoped) {
+      if (settings.machineOrigin.isNotEmpty) {
+        push(settings.machineOrigin, '当前电脑地址');
+      }
+    } else if (settings.host.isNotEmpty) {
+      push(settings.buildHttpUrl(''), '当前连接地址');
+    }
+
+    final results = await Future.wait<Map<String, dynamic>?>([
+      fetchServerInfo().then<Map<String, dynamic>?>((v) => v, onError: (_) => null),
+      fetchTunnelStatus().then<Map<String, dynamic>?>((v) => v, onError: (_) => null),
+    ]);
+    final info = results[0];
+    if (info != null) {
+      final lanUrls = info['lanUrls'];
+      if (lanUrls is List && lanUrls.isNotEmpty) {
+        for (var i = 0; i < lanUrls.length; i++) {
+          push(
+            lanUrls[i]?.toString(),
+            lanUrls.length > 1 ? '局域网 ${i + 1}' : '局域网',
+          );
+        }
+      } else if (info['lanAvailable'] != false &&
+          info['ip'] != null &&
+          info['ip'].toString().trim().isNotEmpty) {
+        final port = info['port'] ?? 3000;
+        push('http://${info['ip']}:$port', '局域网');
+      }
+    }
+
+    final tunnel = results[1];
+    if (tunnel != null) {
+      final config = tunnel['config'] is Map ? tunnel['config'] as Map : const {};
+      final providers =
+          tunnel['providers'] is Map ? tunnel['providers'] as Map : const {};
+      for (final name in tunnels) {
+        final provider = providers[name];
+        if (provider is Map && provider['publicUrl'] != null) {
+          push(provider['publicUrl']?.toString(), '公网($name)');
+        }
+        final cfg = config[name];
+        if (cfg is Map && cfg['url'] != null) {
+          push(cfg['url']?.toString(), '穿透($name)');
+        }
+      }
+    }
+
+    return list;
   }
 
   /// Add an independent Claude/Codex sign-in account. Both vendors now answer
@@ -927,9 +1098,11 @@ class ManageService {
 
   /// Returns tunnel.getStatus(): `{phddns:{enabled,url,...}, tailscale:{enabled,url,funnel,...}, ...}`.
   Future<Map<String, dynamic>> fetchTunnelStatus() async {
-    final res = await http
-        .get(Uri.parse(_url('/api/settings/tunnel')), headers: _headers)
-        .timeout(const Duration(seconds: 10));
+    final res = await _send(
+      'GET',
+      '/api/settings/tunnel',
+      timeout: const Duration(seconds: 10),
+    );
     if (res.statusCode >= 400) _throw(res);
     return (jsonDecode(utf8.decode(res.bodyBytes)) as Map)
         .cast<String, dynamic>();
