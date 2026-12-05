@@ -89,7 +89,8 @@ impl TaskStore {
             let mut update = writer.clone();
             update["now"] = json!(now);
             update["state"] = json!("parked");
-            update["fields"] = json!({"materializing":false,"reason":"resident_idle","lastParkedTurnId":turn});
+            update["fields"] =
+                json!({"materializing":false,"reason":"resident_idle","lastParkedTurnId":turn});
             store.workspace_transition(&update)?;
             Ok(())
         })
@@ -345,7 +346,12 @@ impl TaskStore {
         self.recover_stopped_chat_writer_with_completion(writer, now, None)
     }
 
-    pub fn recover_stopped_chat_writer_with_completion(&mut self, writer: &Value, now: i64, completion: Option<&Value>) -> Result<()> {
+    pub fn recover_stopped_chat_writer_with_completion(
+        &mut self,
+        writer: &Value,
+        now: i64,
+        completion: Option<&Value>,
+    ) -> Result<()> {
         self.atomic(|store| {
             let workspace = text(&writer["workspaceId"]);
             let mut current = store.get(LEASE, workspace)?;

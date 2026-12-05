@@ -86,6 +86,7 @@ pub mod smart_eval;
 pub mod source_workspaces;
 mod ssh_tunnel;
 mod standalone_catalog;
+pub(crate) mod standalone_events;
 pub mod static_assets_routes;
 pub mod static_web_root;
 pub mod subagent_defaults;
@@ -102,7 +103,6 @@ pub mod uploads;
 pub mod voice_gateway;
 pub mod voice_routes;
 pub mod voice_runtime;
-pub(crate) mod standalone_events;
 pub(crate) mod web_push;
 pub(crate) mod workspace_stream;
 

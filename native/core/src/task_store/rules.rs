@@ -144,9 +144,7 @@ impl TaskStore {
         Ok(self
             .rows("task", true)?
             .iter()
-            .filter(|(_, id, task)| {
-                &task["dirId"] == directory && !excluded.contains(id.as_str())
-            })
+            .filter(|(_, id, task)| &task["dirId"] == directory && !excluded.contains(id.as_str()))
             .count())
     }
 

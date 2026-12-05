@@ -8,8 +8,7 @@ use multicc_core::{
     auth_runtime, code_revision,
     js::{self, JsValue as V},
     orchestration_owner::OwnerClient,
-    orchestration_store,
-    quota_guard, random_id,
+    orchestration_store, quota_guard, random_id,
     session_records::SessionRecords,
     task_shell::chat::{self, Intent},
     task_store::TaskStore,
@@ -487,8 +486,13 @@ fn log_stalled_pump(app: &App, id: &str, reason: &str) {
 pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>, task: String) {
     let _lifecycle = app.native_chat.lock_lifecycle(id).await;
     let mut state = session.lock().await;
-    if app.native_chat.draining.load(std::sync::atomic::Ordering::Acquire)
-        || state.shell_worker || state.active.is_some() || !lifecycle::available(&state)
+    if app
+        .native_chat
+        .draining
+        .load(std::sync::atomic::Ordering::Acquire)
+        || state.shell_worker
+        || state.active.is_some()
+        || !lifecycle::available(&state)
     {
         return;
     }
@@ -519,11 +523,26 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
         let mut deferrals = 0;
         loop {
             let mut state = session.lock().await;
-            if app.native_chat.draining.load(std::sync::atomic::Ordering::Acquire)
+            if app
+                .native_chat
+                .draining
+                .load(std::sync::atomic::Ordering::Acquire)
                 || !lifecycle::available(&state)
             {
                 state.shell_worker = false;
-                log_stalled_pump(&app, &id, if app.native_chat.draining.load(std::sync::atomic::Ordering::Acquire) { "gateway draining" } else { "session lifecycle busy" });
+                log_stalled_pump(
+                    &app,
+                    &id,
+                    if app
+                        .native_chat
+                        .draining
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        "gateway draining"
+                    } else {
+                        "session lifecycle busy"
+                    },
+                );
                 return;
             }
             if let Err(error) = lifecycle::apply_pending(&app, &id, &mut state).await {
@@ -540,7 +559,9 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                 log_stalled_pump(&app, &id, "session not supported by native shell pump");
                 return;
             }
-            if let Err(error) = super::turn_runtime::assert_idle(&app, &id, &state.stored.record).await {
+            if let Err(error) =
+                super::turn_runtime::assert_idle(&app, &id, &state.stored.record).await
+            {
                 state.shell_worker = false;
                 super::turn_runtime::publish_unverified(&app, &id, &error);
                 return;
@@ -563,14 +584,22 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
             if let Err(error) = delivery.bind_receipt(&app, &state.stored.record).await {
                 let released = delivery.release(&error, false).await;
                 let unconfirmed = released.is_err();
-                app.native_chat.publish(&id, error_frame("chat_receipt_failed", &released.err().unwrap_or(error)), false);
+                app.native_chat.publish(
+                    &id,
+                    error_frame("chat_receipt_failed", &released.err().unwrap_or(error)),
+                    false,
+                );
                 if unconfirmed {
                     state.shell_worker = false;
                     return;
                 }
                 continue;
             }
-            if state.resident_claude.as_ref().is_some_and(|resident| resident.writer.is_none()) {
+            if state
+                .resident_claude
+                .as_ref()
+                .is_some_and(|resident| resident.writer.is_none())
+            {
                 if let Err(error) = super::retire_claude_resident(&app, &id, &mut state).await {
                     let _ = delivery.release("writer_stop_unverified", true).await;
                     state.shell_worker = false;
@@ -627,19 +656,30 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                         Some((&writer, &delivery)),
                     )
                     .await;
-                    let writer_result = if end.parked { writer.park(&end).await }
-                        else { writer.stop(end.stopped, Some(&end)).await };
+                    let writer_result = if end.parked {
+                        writer.park(&end).await
+                    } else {
+                        writer.stop(end.stopped, Some(&end)).await
+                    };
                     match writer_result {
                         Ok(()) if end.stopped || end.parked => {
                             let record = session.lock().await.stored.record.clone();
                             match super::turn_runtime::transition(
-                                &app, &id, &record,
+                                &app,
+                                &id,
+                                &record,
                                 json!({"action":"completeNativeWriter","turnId":end.id}),
-                            ).await {
+                            )
+                            .await
+                            {
                                 Ok(()) => {
                                     let completion = delivery.complete(&end).await;
                                     if completion.is_ok() {
-                                        if end.parked { super::schedule_claude_resident_reap(&app, &id, &session, &end.id); }
+                                        if end.parked {
+                                            super::schedule_claude_resident_reap(
+                                                &app, &id, &session, &end.id,
+                                            );
+                                        }
                                         end.report_unattended(&app, &id).await;
                                     }
                                     completion
@@ -653,14 +693,19 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                 }
                 Err((code, detail)) => {
                     if code != "resident_recycle_required" {
-                        app.native_chat.publish(&id, error_frame(code, &detail), false);
+                        app.native_chat
+                            .publish(&id, error_frame(code, &detail), false);
                     }
                     let mut state = session.lock().await;
                     if state.resident_claude.is_some() {
                         let retired = super::retire_claude_resident(&app, &id, &mut state).await;
                         drop(state);
                         match retired {
-                            Ok(()) => delivery.release(code, code == "resident_recycle_required").await,
+                            Ok(()) => {
+                                delivery
+                                    .release(code, code == "resident_recycle_required")
+                                    .await
+                            }
                             Err(error) => Err(error),
                         }
                     } else {
@@ -794,33 +839,51 @@ impl Delivery {
         }
         let root = self.root.clone();
         let owner = app.session_records()?;
-        let (execution, task, entry, prompt) = (self.id.clone(), self.task.clone(), self.entry.clone(), self.prompt.clone());
+        let (execution, task, entry, prompt) = (
+            self.id.clone(),
+            self.task.clone(),
+            self.entry.clone(),
+            self.prompt.clone(),
+        );
         let record = record.clone();
         let (receipt, role) = blocking(move || {
             use sha2::{Digest, Sha256};
             let mut tasks = task_store(&root)?;
             let task = tasks.delivery_record("task", &task)?;
             let shell_id = required(&task, "ownerShellId")?;
-            if task["sessionId"] != execution || task["id"] != store::text(&record,"taskBoundTaskId") {
+            if task["sessionId"] != execution
+                || task["id"] != store::text(&record, "taskBoundTaskId")
+            {
                 return Err("execution_identity_conflict".into());
             }
             let raw = js::from_serde(&json!({
                 "clientMsgId":format!("orchestration_{:x}",Sha256::digest(entry.as_bytes())),
                 "taskId":task["id"],"text":prompt,
             }));
-            let board = multicc_core::task_domain::repository::read_board_snapshot(&root.join("task_board.json"))?;
+            let board = multicc_core::task_domain::repository::read_board_snapshot(
+                &root.join("task_board.json"),
+            )?;
             let directory = read_directory(&owner, &record)?;
-            let prepared = tasks.reserve_scheduler_chat_input(&json!({
-                "shellId":shell_id,"state":{"busy":false},"board":board,
-                "directory":directory,"record":js::to_serde(&record),
-                "delivery":{"taskIdentityLocked":true},"estimatedTokens":0,
-            }), &raw)?;
+            let prepared = tasks.reserve_scheduler_chat_input(
+                &json!({
+                    "shellId":shell_id,"state":{"busy":false},"board":board,
+                    "directory":directory,"record":js::to_serde(&record),
+                    "delivery":{"taskIdentityLocked":true},"estimatedTokens":0,
+                }),
+                &raw,
+            )?;
             let receipt = &prepared["receipt"];
             let receipt_id = required(receipt, "id")?;
             tasks.settle_receipt(&json!({"receiptId":receipt_id,"sessionId":execution}))?;
             let role = tasks.delivery_role_prompt(receipt)?;
-            Ok((receipt_id.to_owned(), role.as_str().filter(|role| !role.is_empty()).map(ToOwned::to_owned)))
-        }).await?;
+            Ok((
+                receipt_id.to_owned(),
+                role.as_str()
+                    .filter(|role| !role.is_empty())
+                    .map(ToOwned::to_owned),
+            ))
+        })
+        .await?;
         self.receipt.clone_from(&receipt);
         self.shell_receipt = Some(receipt);
         self.role_prompt = role;
@@ -838,7 +901,9 @@ impl Delivery {
             let seed = tasks.shell_context_seed(&task, true, "", || {
                 store::session_snapshot(&root, &session, &task, None)
             })?;
-            let Some(receipt_id) = receipt_id else { return Ok(seed) };
+            let Some(receipt_id) = receipt_id else {
+                return Ok(seed);
+            };
             let record = tasks.delivery_record("task", &task)?;
             let mut receipt = tasks.delivery_record("receipt", &receipt_id)?;
             receipt["contextSeedSnapshotIds"] =
@@ -872,14 +937,24 @@ impl Delivery {
     }
 
     async fn release(&self, reason: &str, defer: bool) -> Result<(), String> {
-        let released = self.change("scheduleReleaseChat", json!({"reason":reason,"defer":defer})).await;
+        let released = self
+            .change(
+                "scheduleReleaseChat",
+                json!({"reason":reason,"defer":defer}),
+            )
+            .await;
         match released {
             Err(error) if !defer && error.contains("active_delivery_mismatch") => {
                 // A transcript handoff can succeed before turn setup fails.
                 // The caller has already released the writer without a child.
-                self.complete_outcome("failed", None, json!({
-                    "status":"failed","source":"dispatch_start_failed","error":reason,
-                })).await
+                self.complete_outcome(
+                    "failed",
+                    None,
+                    json!({
+                        "status":"failed","source":"dispatch_start_failed","error":reason,
+                    }),
+                )
+                .await
             }
             result => result.map(|_| ()),
         }
@@ -897,10 +972,16 @@ impl Delivery {
         if end.phase == "waiting" {
             outcome["waitingForUser"] = json!(true);
         }
-        self.complete_outcome(end.phase, end.awaiting.as_deref(), outcome).await
+        self.complete_outcome(end.phase, end.awaiting.as_deref(), outcome)
+            .await
     }
 
-    async fn complete_outcome(&self, phase: &str, awaiting: Option<&str>, outcome: Value) -> Result<(), String> {
+    async fn complete_outcome(
+        &self,
+        phase: &str,
+        awaiting: Option<&str>,
+        outcome: Value,
+    ) -> Result<(), String> {
         let result = response(self.change("scheduleCompleteAtomicExperimental", json!({
             "expectedTaskIdJson":json!(self.task).to_string(),
             "expectedDeliveryId":self.entry,"expectedAttempt":self.attempt,
@@ -930,7 +1011,11 @@ impl Writer {
         state: &mut Session,
         worker: &str,
     ) -> Result<Self, String> {
-        if let Some(writer) = state.resident_claude.as_ref().and_then(|resident| resident.writer.as_ref()) {
+        if let Some(writer) = state
+            .resident_claude
+            .as_ref()
+            .and_then(|resident| resident.writer.as_ref())
+        {
             return Ok(writer.clone());
         }
         let (root, id, entry, worker) = (
@@ -1025,15 +1110,24 @@ impl Writer {
             match pid {
                 Some(pid) if resumed => {
                     let limit = match std::env::var("MULTICC_WORKSPACE_RUN_LIMIT") {
-                        Ok(text) => text.parse::<u64>().map_err(|_| "invalid MULTICC_WORKSPACE_RUN_LIMIT")?,
+                        Ok(text) => text
+                            .parse::<u64>()
+                            .map_err(|_| "invalid MULTICC_WORKSPACE_RUN_LIMIT")?,
                         Err(_) => 64,
                     };
-                    tasks.resume_parked_chat_writer(&facts, pid, now(), &run, &json!({"executionLimit":limit}))
-                },
+                    tasks.resume_parked_chat_writer(
+                        &facts,
+                        pid,
+                        now(),
+                        &run,
+                        &json!({"executionLimit":limit}),
+                    )
+                }
                 Some(pid) => tasks.start_chat_writer(&facts, pid, now(), &run),
                 None => tasks.start_remote_chat_writer(&facts, now(), &run),
             }
-        }).await
+        })
+        .await
     }
 
     pub(super) async fn stop(&self, stopped: bool, end: Option<&TurnEnd>) -> Result<(), String> {

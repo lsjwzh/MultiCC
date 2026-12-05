@@ -22,6 +22,7 @@
 //! `src/routes/host-read-host.js`) carries only what Rust cannot see: the push
 //! runtime Maps and configured URLs, the tunnel clients (they shell out or
 //! probe the network), the macOS power services and the battery probe cache.
+#![allow(clippy::items_after_test_module)] // historical layout: wiring tables follow the test module
 
 use std::sync::OnceLock;
 

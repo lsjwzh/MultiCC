@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc};
 
 use multicc_core::{
     account_subscription as paths, cli_login_identity, js,

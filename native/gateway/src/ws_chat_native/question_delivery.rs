@@ -36,7 +36,9 @@ pub(crate) async fn provider_signal(
     turn: &str,
     mut signal: V,
 ) -> Result<Value, Value> {
-    let native_request = signal.get("nativeRequestId").filter(|value| **value != V::Null)
+    let native_request = signal
+        .get("nativeRequestId")
+        .filter(|value| **value != V::Null)
         .map(multicc_core::js::json_stringify_or_undefined);
     quota_guard::set(&mut signal, "sessionId", V::from(id));
     quota_guard::set(&mut signal, "turnId", V::from(turn));
@@ -46,7 +48,11 @@ pub(crate) async fn provider_signal(
     }
     if let Some(identity) = native_request {
         let digest = format!("{:x}", Sha256::digest(identity.as_bytes()));
-        quota_guard::set(&mut signal, "requestId", V::from(format!("codex_{turn}_{}", &digest[..16])));
+        quota_guard::set(
+            &mut signal,
+            "requestId",
+            V::from(format!("codex_{turn}_{}", &digest[..16])),
+        );
     }
     record(app, id, turn, signal).await
 }

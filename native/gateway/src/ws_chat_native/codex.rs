@@ -277,9 +277,8 @@ fn proxy_config_settings(endpoint: &str, with_subagent: bool) -> Vec<String> {
         settings.push("model_providers.cpr_subagent.name=\"MultiCC Subagent\"".to_owned());
         settings.push(format!("model_providers.cpr_subagent.base_url={sub_url}"));
         settings.push("model_providers.cpr_subagent.wire_api=\"responses\"".to_owned());
-        settings.push(
-            "model_providers.cpr_subagent.env_key=\"MULTICC_CODEX_ROUTE_KEY\"".to_owned(),
-        );
+        settings
+            .push("model_providers.cpr_subagent.env_key=\"MULTICC_CODEX_ROUTE_KEY\"".to_owned());
         settings.push("model_providers.cpr_subagent.requires_openai_auth=false".to_owned());
     }
     settings.push("cli_auth_credentials_store=\"file\"".to_owned());
@@ -355,6 +354,8 @@ async fn stop(child: &mut Child) -> bool {
     stopped && multicc_core::writer_group::stop_owned(pid).await
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(super) async fn run<F, Fut>(
     launch: Launch,
     prompt: &str,
@@ -368,6 +369,8 @@ where
     run_bound(launch, prompt, cancel, None, emit, |_| async { Ok(()) }).await
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(super) async fn run_bound<F, Fut, Started, StartFuture>(
     launch: Launch,
     prompt: &str,
@@ -1109,8 +1112,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         materialize_subagent_agents(&tmp, Some("gpt-sub-mini")).unwrap();
         for role in ["default", "worker", "explorer"] {
-            let content = std::fs::read_to_string(tmp.join("agents").join(format!("{role}.toml")))
-                .unwrap();
+            let content =
+                std::fs::read_to_string(tmp.join("agents").join(format!("{role}.toml"))).unwrap();
             assert!(content.contains("model_provider = \"cpr_subagent\""));
             assert!(content.contains("model = \"gpt-sub-mini\""));
         }

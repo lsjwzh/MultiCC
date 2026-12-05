@@ -67,24 +67,35 @@ fn host_unavailable(ctx: &RequestCtx) -> Response<Body> {
     )
 }
 
-async fn require_grant(app: &App, ctx: &RequestCtx) -> Result<AuthorizedGrant, Box<Response<Body>>> {
-    let credential = ctx.headers.get("x-multicc-machine-grant").unwrap_or("").to_owned();
+async fn require_grant(
+    app: &App,
+    ctx: &RequestCtx,
+) -> Result<AuthorizedGrant, Box<Response<Body>>> {
+    let credential = ctx
+        .headers
+        .get("x-multicc-machine-grant")
+        .unwrap_or("")
+        .to_owned();
     let root = app.data_root.to_string_lossy().into_owned();
     let (method, path) = (ctx.method.to_string(), ctx.original_url.clone());
-    tokio::task::spawn_blocking(move || machines::authorize_grant(&root, &credential, &method, &path))
-        .await.ok().flatten().ok_or_else(|| {
-            Box::new(express::json(
-                ctx,
-                403,
-                &json!({
-                    "ok": false,
-                    "code": "machine_grant_required",
-                    "error": "跨机派发接口仅允许已配对电脑凭有效的 x-multicc-machine-grant 访问",
-                }),
-                &[],
-            ))
-        },
-    )
+    tokio::task::spawn_blocking(move || {
+        machines::authorize_grant(&root, &credential, &method, &path)
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or_else(|| {
+        Box::new(express::json(
+            ctx,
+            403,
+            &json!({
+                "ok": false,
+                "code": "machine_grant_required",
+                "error": "跨机派发接口仅允许已配对电脑凭有效的 x-multicc-machine-grant 访问",
+            }),
+            &[],
+        ))
+    })
 }
 
 async fn read_json_body(ctx: &RequestCtx, body: Body) -> Result<Value, Box<Response<Body>>> {
@@ -222,7 +233,12 @@ pub async fn handle(
         return options(ctx, &allow);
     }
     if app.lan_only && !http_gate::is_private_network_address(peer) {
-        return express::json(ctx, 403, &http_gate::public_peer_rejected_dto(&ctx.ids), &[]);
+        return express::json(
+            ctx,
+            403,
+            &http_gate::public_peer_rejected_dto(&ctx.ids),
+            &[],
+        );
     }
     // Standalone peer RPCs have exactly one admission credential. Compatibility
     // keeps the outer Express gate and its existing denial envelope.
@@ -468,24 +484,39 @@ fn stream_native(app: &Arc<App>, grant: AuthorizedGrant, initial: Vec<Value>) ->
             let Some(app) = app.upgrade() else { break };
             let root = app.data_root.clone();
             let id = grant.id.clone();
-            let active = tokio::task::spawn_blocking(move || machines::grant_active(&root.to_string_lossy(), &id))
-                .await.unwrap_or(false);
+            let active = tokio::task::spawn_blocking(move || {
+                machines::grant_active(&root.to_string_lossy(), &id)
+            })
+            .await
+            .unwrap_or(false);
             if !active {
-                let _ = tx.send(format_sse("revoked", &json!({"code":"machine_grant_revoked"}))).await;
+                let _ = tx
+                    .send(format_sse(
+                        "revoked",
+                        &json!({"code":"machine_grant_revoked"}),
+                    ))
+                    .await;
                 break;
             }
             let rows = match initial.take() {
                 Some(rows) => rows,
-                None => match native::pending(&app,&grant.owner_id).await {
+                None => match native::pending(&app, &grant.owner_id).await {
                     Ok(rows) => rows,
                     Err(_) => break,
                 },
             };
             let mut current = std::collections::HashSet::new();
             for receipt in rows {
-                let key = (receipt["operationId"].as_str().unwrap_or_default().to_owned(),
-                    receipt["settle"].as_u64().unwrap_or_default());
-                if !previous.contains(&key) && tx.send(format_sse("receipt",&receipt)).await.is_err() {
+                let key = (
+                    receipt["operationId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    receipt["settle"].as_u64().unwrap_or_default(),
+                );
+                if !previous.contains(&key)
+                    && tx.send(format_sse("receipt", &receipt)).await.is_err()
+                {
                     return;
                 }
                 current.insert(key);

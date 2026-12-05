@@ -58,6 +58,9 @@ pub struct CommandFailure {
 }
 
 /// Keep Node execFile's 1 MiB limit per stream; stop the child on overflow or timeout.
+// `CommandFailure` mirrors the Node execFile error surface (both 1 MiB streams inline);
+// callers render them whole, so the wide Err stays.
+#[allow(clippy::result_large_err)]
 pub async fn run_command(file: &str, args: &[String], ms: u64) -> Result<String, CommandFailure> {
     use crate::js::JsValue as V;
     use std::{io, process::Stdio, time::Duration};

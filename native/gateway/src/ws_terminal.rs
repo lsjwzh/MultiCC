@@ -31,9 +31,8 @@ pub fn claims(uri: &Uri) -> bool {
     let Some(query) = uri.query() else {
         return false;
     };
-    url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| {
-        (k == "id" && !v.trim().is_empty()) || (k == "_" && !v.trim().is_empty())
-    })
+    url::form_urlencoded::parse(query.as_bytes())
+        .any(|(k, v)| (k == "id" && !v.trim().is_empty()) || (k == "_" && !v.trim().is_empty()))
 }
 
 fn query_param(uri: &Uri, name: &str) -> Option<String> {
@@ -123,7 +122,10 @@ pub async fn handle_ws(
         Err(error) => {
             let (parts, _body) = request.into_parts();
             let ctx = RequestCtx::new(&parts);
-            let status = if error.contains("not found") || error.contains("Not found") || error.contains("404") {
+            let status = if error.contains("not found")
+                || error.contains("Not found")
+                || error.contains("404")
+            {
                 404
             } else if error.contains("not a terminal") || error.contains("400") {
                 400

@@ -282,7 +282,7 @@ impl ResidentClaude {
             result = process.send_user(prompt.to_string()) => result,
         };
         if let Err(error) = sent {
-            let detail = with_stderr(error.to_string(), &process.stderr_tail(), &secrets);
+            let detail = with_stderr(error.to_string(), &process.stderr_tail(), secrets);
             return Outcome::Failed(detail);
         }
         let mut background = BackgroundTasks::default();
@@ -305,7 +305,7 @@ impl ResidentClaude {
                     }
                 },
                 event = timeout(PULSE_TIMEOUT, events.recv()) => match event {
-                    Ok(Some(Event::Message(line))) => match decode_event(&line, &secrets) {
+                    Ok(Some(Event::Message(line))) => match decode_event(&line, secrets) {
                         Ok(event) => {
                             background.observe(&event);
                             if hold.is_held() && hold.observe(&event) { continue; }
@@ -318,13 +318,13 @@ impl ResidentClaude {
                         Err(error) => break Outcome::Failed(format!("invalid Claude event: {error}")),
                     },
                     Ok(Some(Event::Error(error))) => {
-                        break Outcome::Failed(with_stderr(error, &process.stderr_tail(), &secrets));
+                        break Outcome::Failed(with_stderr(error, &process.stderr_tail(), secrets));
                     }
                     Ok(Some(Event::Exit { code, signal, stderr_tail })) => {
                         break Outcome::Failed(with_stderr(
                             format!("Claude process exited before the result (code {code:?}, signal {signal:?})"),
                             &stderr_tail,
-                            &secrets,
+                            secrets,
                         ));
                     }
                     Ok(Some(Event::HookCallback { request_id, .. })) => {

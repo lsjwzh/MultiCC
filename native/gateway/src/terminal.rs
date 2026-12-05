@@ -23,8 +23,7 @@ mod tmux;
 const BACKLOG_BYTES: usize = 512 * 1024;
 const OUTPUT_FRAME: usize = 8192;
 const OUTPUT_DRAIN: Duration = Duration::from_millis(500);
-pub const TMUX_DETACH_MESSAGE: &str =
-    "tmux client disconnected while its session is still running";
+pub const TMUX_DETACH_MESSAGE: &str = "tmux client disconnected while its session is still running";
 
 pub fn is_tmux_detach_exit(exit: &TerminalExit) -> bool {
     exit.error.as_deref() == Some(TMUX_DETACH_MESSAGE)

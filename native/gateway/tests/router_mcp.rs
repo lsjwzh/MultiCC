@@ -267,7 +267,9 @@ async fn stdio_loopback_persists_task_and_dispatch_and_rejects_unauthorized_requ
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router = Arc::new(RouterTools::new(address, Arc::new(StoreOwner(root.0.clone()))).unwrap());
-    let app = Router::new().fallback(internal).with_state((router.clone(), address));
+    let app = Router::new()
+        .fallback(internal)
+        .with_state((router.clone(), address));
     let server = tokio::spawn(async move {
         axum::serve(
             listener,

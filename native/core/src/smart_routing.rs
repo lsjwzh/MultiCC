@@ -358,10 +358,11 @@ pub fn build_aux_candidate_specs(
             }
             let model_str = model_opt.as_deref().unwrap_or("");
             let resolved = intelligence_catalog::resolve_model(model_str);
-            let efforts: Vec<String> = candidate_efforts(c, model_opt.as_deref(), allow_auto_effort)
-                .into_iter()
-                .flatten()
-                .collect();
+            let efforts: Vec<String> =
+                candidate_efforts(c, model_opt.as_deref(), allow_auto_effort)
+                    .into_iter()
+                    .flatten()
+                    .collect();
             model_specs.push(AuxModelSpec {
                 model: model_str.to_string(),
                 base_score: (resolved.profile.base_score * 10.0).round() / 10.0,
@@ -384,10 +385,7 @@ pub fn build_aux_candidate_specs(
             remaining_percent: base_health.effective_remaining_pct.map(|v| v.round()),
             quota_pressure: (base_health.pressure * 100.0).round() / 100.0,
             usable: true,
-            health_note: c
-                .route_health
-                .as_ref()
-                .and_then(|h| h.context_note.clone()),
+            health_note: c.route_health.as_ref().and_then(|h| h.context_note.clone()),
             models: model_specs,
         });
     }
@@ -400,10 +398,7 @@ pub fn aux_catalog_fingerprint(
     preference: Option<SmartPreference>,
 ) -> String {
     let mut parts = Vec::with_capacity(specs.len() + 1);
-    parts.push(format!(
-        "pref={}",
-        preference.unwrap_or_default().as_str()
-    ));
+    parts.push(format!("pref={}", preference.unwrap_or_default().as_str()));
     for s in specs {
         let models = s
             .models
@@ -415,7 +410,10 @@ pub fn aux_catalog_fingerprint(
             .remaining_percent
             .map(|v| format!("{}", (v / 10.0).round() as i64 * 10))
             .unwrap_or_else(|| "u".to_string());
-        parts.push(format!("{}|{}|{}|{}|{}", s.index, s.cli, s.provider_id, rem, models));
+        parts.push(format!(
+            "{}|{}|{}|{}|{}",
+            s.index, s.cli, s.provider_id, rem, models
+        ));
     }
     parts.join(";")
 }
@@ -425,7 +423,9 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
     let has_catalog = !input.candidate_catalog.is_empty();
     let effort_ref = {
         let defaults = &intelligence_catalog::snapshot().defaults;
-        let ordered = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+        let ordered = [
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        ];
         let mut items = Vec::new();
         for level in ordered {
             if let (Some(delta), Some(mult)) = (
@@ -465,7 +465,9 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
         );
     }
     if !effort_ref.is_empty() {
-        system_prompt.push_str(&format!("\n推理强度参考（智能增益/额度消耗倍率）：{effort_ref}"));
+        system_prompt.push_str(&format!(
+            "\n推理强度参考（智能增益/额度消耗倍率）：{effort_ref}"
+        ));
     }
 
     let raw = input.text.trim();
@@ -656,8 +658,10 @@ pub fn parse_aux_eval_response(
         .get("selectedCandidateIndex")
         .or_else(|| obj.get("candidateIndex"))
         .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().trim_start_matches('#').parse::<u64>().ok()))
+            v.as_u64().or_else(|| {
+                v.as_str()
+                    .and_then(|s| s.trim().trim_start_matches('#').parse::<u64>().ok())
+            })
         })
         .map(|n| n as usize);
     let selected_provider_id = obj
@@ -2000,8 +2004,8 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
         .as_ref()
         .filter(|ext| ext.ok && ext.source.as_deref() == Some("aux"))
         .and_then(|ext| {
-            let wants_cand = ext.selected_candidate_index.is_some()
-                || ext.selected_provider_id.is_some();
+            let wants_cand =
+                ext.selected_candidate_index.is_some() || ext.selected_provider_id.is_some();
             let wants_model = ext.selected_model.is_some();
             let wants_effort = ext.selected_effort.is_some();
             if !wants_cand && !wants_model && !wants_effort {
@@ -2049,9 +2053,10 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     .is_some_and(|e| e.eq_ignore_ascii_case(wanted))
             };
             // 1. 精确命中 (线路 + 模型 + effort)
-            if let Some(pos) = scored.iter().position(|(p, _)| {
-                matches_cand(p) && matches_model(p) && matches_effort(p)
-            }) {
+            if let Some(pos) = scored
+                .iter()
+                .position(|(p, _)| matches_cand(p) && matches_model(p) && matches_effort(p))
+            {
                 return Some(pos);
             }
             // 2. 命中 (线路 + 模型)，若 AI 给的 effort 不在该模型支持列表里则取该模型最优 effort
@@ -2616,7 +2621,14 @@ mod tests {
 
     #[test]
     fn aux_prompt_carries_model_and_effort_tables_and_select_best_honors_ai_direct_pick() {
-        let mut c_claude = mk_candidate(0, "claude", "p-claude", "claude-sonnet-4-6", Some(20.0), None);
+        let mut c_claude = mk_candidate(
+            0,
+            "claude",
+            "p-claude",
+            "claude-sonnet-4-6",
+            Some(20.0),
+            None,
+        );
         c_claude.auto_model = true;
         c_claude.model_options = vec![
             "claude-haiku-4-5".to_string(),

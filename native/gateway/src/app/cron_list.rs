@@ -477,6 +477,8 @@ impl<'a> Bindings<'a> {
         t["taskBindingNotifiedFor"] = Value::Null;
     }
 }
+#[allow(clippy::too_many_arguments)]
+// mirror of the retired Node loader signature
 fn load(
     root: &Path,
     package: &Path,

@@ -228,9 +228,10 @@ async fn apply_detach(app: &App, row: &Value, id: &str) -> Result<Value, String>
     if patch.as_object().is_some_and(|fields| fields.is_empty()) {
         return Err("session configuration is still using the provider".into());
     }
-    let result =
-        super::super::session_routes::patch_provider_session(app, session_id, row, &patch, false, true)
-            .await;
+    let result = super::super::session_routes::patch_provider_session(
+        app, session_id, row, &patch, false, true,
+    )
+    .await;
     match (result, fallback) {
         (Err(error), Some(fallback)) if error.starts_with("HTTP:400:") => {
             super::super::session_routes::patch_provider_session(

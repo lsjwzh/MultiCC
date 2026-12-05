@@ -96,13 +96,22 @@ fn is_machine_path(path: &str) -> bool {
 
 fn cross_site_refusal(ctx: &RequestCtx) -> Option<Response<Body>> {
     (is_machine_path(&ctx.path)
-        && ctx.headers.get("sec-fetch-site")
+        && ctx
+            .headers
+            .get("sec-fetch-site")
             .is_some_and(|value| value.eq_ignore_ascii_case("cross-site")))
-        .then(|| express::json(ctx, 403, &json!({
-            "ok": false,
-            "code": "machine_cross_site_denied",
-            "error": "不允许从其他网站访问多电脑接口",
-        }), &[]))
+    .then(|| {
+        express::json(
+            ctx,
+            403,
+            &json!({
+                "ok": false,
+                "code": "machine_cross_site_denied",
+                "error": "不允许从其他网站访问多电脑接口",
+            }),
+            &[],
+        )
+    })
 }
 
 /// `decodeURIComponent` for one parameter; `None` is Express's 400.
@@ -281,8 +290,12 @@ pub async fn handle(
     // exactly these paths public for every method. Everything else keeps the
     // ordinary gate (machine grants, fleet grants, cookie or access token).
     let public = http_entry::public_path(ctx.method.as_str(), &JsString::from(ctx.path.as_str()));
-    let standalone_disconnect = !app.node_enabled && route == Route::MachinesConnectionDelete
-        && ctx.headers.get("x-multicc-machine-grant").is_some_and(|value| !value.is_empty());
+    let standalone_disconnect = !app.node_enabled
+        && route == Route::MachinesConnectionDelete
+        && ctx
+            .headers
+            .get("x-multicc-machine-grant")
+            .is_some_and(|value| !value.is_empty());
     if !public && !standalone_disconnect {
         if let Some(refusal) = app.gate(ctx, peer, snapshot).await {
             return refusal;
@@ -308,8 +321,11 @@ pub async fn handle(
 
     // Inbound registry writes already have a file transaction. They must not
     // wait behind a local outbound request which may be pairing the other way.
-    let local_registry_write = !app.node_enabled && matches!(route,
-        Route::MachinesPair | Route::MachinesConnectionDelete | Route::MachinesGrantRevoke);
+    let local_registry_write = !app.node_enabled
+        && matches!(
+            route,
+            Route::MachinesPair | Route::MachinesConnectionDelete | Route::MachinesGrantRevoke
+        );
     let _serialized = if route.is_write() && !local_registry_write {
         Some(app.share_machine_write.lock().await)
     } else {
@@ -386,8 +402,14 @@ pub async fn handle(
             .await;
         }
         if let Some(operation) = machines_native::operation(route) {
-            return machines_native::handle(app, ctx, operation, &Value::Object(payload), request_body)
-                .await;
+            return machines_native::handle(
+                app,
+                ctx,
+                operation,
+                &Value::Object(payload),
+                request_body,
+            )
+            .await;
         }
     }
     payload.insert("query".into(), query_json(ctx));

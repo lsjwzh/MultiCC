@@ -167,7 +167,11 @@ impl ScanHistory {
             .unwrap_or_else(|| (String::new(), now));
         let job = ScanJobStatus {
             id: id.to_owned(),
-            state: if reason.is_some() { "failed" } else { "completed" },
+            state: if reason.is_some() {
+                "failed"
+            } else {
+                "completed"
+            },
             root: root.clone(),
             scanned_files: files,
             scanned_bytes: bytes,
@@ -281,15 +285,20 @@ pub async fn local_run(
                 files: 0,
                 bytes: 0,
             };
-            let reason = budget.tree_with_progress(scan_root, ".multicc-worktrees", |files, bytes| {
-                app_prog.scan_history.update_progress(&progress_id, files, bytes);
-            });
+            let reason =
+                budget.tree_with_progress(scan_root, ".multicc-worktrees", |files, bytes| {
+                    app_prog
+                        .scan_history
+                        .update_progress(&progress_id, files, bytes);
+                });
             (budget.files, budget.bytes, reason)
         })
         .await;
         match outcome {
             Ok((files, bytes, reason)) => {
-                app_bg.scan_history.finish_job(&job_id, files, bytes, reason);
+                app_bg
+                    .scan_history
+                    .finish_job(&job_id, files, bytes, reason);
             }
             Err(_) => {
                 app_bg
@@ -425,7 +434,7 @@ impl ScanBudget {
                         on_progress(self.files, self.bytes);
                         return Some(reason);
                     }
-                    if self.files % 16 == 0 {
+                    if self.files.is_multiple_of(16) {
                         on_progress(self.files, self.bytes);
                     }
                 }

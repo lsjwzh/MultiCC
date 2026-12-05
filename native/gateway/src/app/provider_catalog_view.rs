@@ -90,6 +90,8 @@ pub(in crate::app) fn project(facts: &Value, cli: &str) -> Value {
     catalog
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(super) fn refresh_ids(catalog: &Value) -> Vec<Value> {
     rows(&catalog["providers"])
         .iter()

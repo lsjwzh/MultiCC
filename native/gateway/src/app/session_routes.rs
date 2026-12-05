@@ -66,12 +66,11 @@ use crate::app::session_admin::guard_public_path;
 use crate::cli_bin::{self, TerminalCommand, TerminalOptions};
 
 mod native;
+use crate::app::App;
+use crate::host_port;
 pub(crate) use native::{
     check_directory_removal, destroy_for_directory, destroy_task_session, retry_directory_cleanup,
 };
-pub(crate) use native::{login_terminal_flow, login_terminal_stop_ids};
-use crate::app::App;
-use crate::host_port;
 
 /// The host port the Node child serves (`src/routes/session-routes-host.js`).
 /// `super::` so the agy account cluster can reuse the same executor port for
@@ -106,6 +105,8 @@ pub(crate) struct TaskSessionBinding<'a> {
     pub(crate) dir_id: &'a str,
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) struct TaskSessionRequest<'a> {
     pub(crate) binding: TaskSessionBinding<'a>,
     pub(crate) title: &'a str,
@@ -116,6 +117,8 @@ pub(crate) struct TaskSessionRequest<'a> {
     pub(crate) assignee_snapshot: Option<&'a Value>,
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) struct TaskSessionAllocation {
     pub(crate) record: Value,
     /// Git head for a resident checkout. Planned workspaces have no baseline yet.
@@ -125,6 +128,8 @@ pub(crate) struct TaskSessionAllocation {
 
 /// Called with a durable TaskStore reservation. Publish task readiness only
 /// after this returns the committed session record.
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) async fn allocate_task_session(
     app: &App,
     request: TaskSessionRequest<'_>,
@@ -133,6 +138,8 @@ pub(crate) async fn allocate_task_session(
     native::allocate_task_session(app, request).await
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) async fn bind_task_session(
     app: &App,
     binding: TaskSessionBinding<'_>,
@@ -143,6 +150,8 @@ pub(crate) async fn bind_task_session(
 
 /// Preserve the session and its history. Clear the task's scheduler/registry
 /// ownership before invoking this operation.
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) async fn unbind_task_session(
     app: &App,
     binding: TaskSessionBinding<'_>,
@@ -164,6 +173,8 @@ pub(crate) async fn open_login_terminal(app: &Arc<App>, cli: &str) -> Result<Val
 
 /// Stop the old terminal and persist its reset. Use restart_terminal when the
 /// replacement must start under the same admission lock.
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) async fn prepare_terminal_restart(app: &App, id: &str) -> Result<Value, String> {
     native::prepare_terminal_workspace(app, id).await?;
     let _directory = app.directory_write.lock().await;
@@ -223,6 +234,8 @@ pub(crate) async fn attach_or_start_terminal(
     .map_err(|error| error.to_string())?
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) async fn restart_terminal<F>(
     app: &Arc<App>,
     id: &str,
@@ -243,6 +256,8 @@ where
 }
 
 /// Run before taking the chat state mutex or admitting a turn.
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) async fn restore_session_workspace(app: &Arc<App>, id: &str) -> Result<Value, String> {
     let (app, id) = (app.clone(), id.to_owned());
     tokio::spawn(async move { native::restore_session_workspace(&app, &id).await })
@@ -252,6 +267,8 @@ pub(crate) async fn restore_session_workspace(app: &Arc<App>, id: &str) -> Resul
 
 /// Commit the workspace prepared by the worktree owner under its restore lease.
 /// The caller holds directory_write from checkout validation through this commit.
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) async fn commit_workspace_recovery(
     app: &App,
     id: &str,
@@ -437,8 +454,7 @@ pub async fn handle(
                 | Route::ForkPost
                 | Route::RelocatePost
                 | Route::SessionDelete
-        )
-    {
+        ) {
         Some(app.directory_write.lock().await)
     } else {
         None
@@ -467,7 +483,8 @@ async fn answer(
     } = route
     {
         if let Some(index) = guard_segment {
-            if let Err(response) = guard_public_path(app, ctx, host, part(&parts, index), false).await
+            if let Err(response) =
+                guard_public_path(app, ctx, host, part(&parts, index), false).await
             {
                 return response;
             }
@@ -499,7 +516,9 @@ async fn answer(
 
     let query = query_json(ctx);
     if !app.node_enabled {
-        if let Some(response) = native::handle(app, route, ctx, id.as_deref().unwrap_or(""), body, &query).await {
+        if let Some(response) =
+            native::handle(app, route, ctx, id.as_deref().unwrap_or(""), body, &query).await
+        {
             return response;
         }
     }

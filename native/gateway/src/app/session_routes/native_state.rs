@@ -19,9 +19,6 @@ use serde_json::{json, Value};
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 use super::{shell, store, value, Host, Session};
-pub(crate) use crate::app::session_routes::{
-    check_directory_removal, destroy_for_directory, retry_directory_cleanup,
-};
 use crate::app::{now_ms, App};
 
 const CHAT_SCOPE_FIELDS: &[&str] = &["dirId", "taskBoundTaskId", "workspaceOwnerSessionId"];
@@ -56,11 +53,11 @@ pub(super) async fn admit_chat(
 ) -> Result<ChatAdmission, String> {
     let records = app.session_records()?;
     let key = JsString::from(id);
-    let record = shell::blocking(move || records.read(|tables| tables.sessions.get(&key).cloned()))
-        .await?;
-    facts.session_internal_slot = record.as_ref().is_some_and(|record| {
-        record.get("taskExecutionSlot") == Some(&V::Bool(true))
-    });
+    let record =
+        shell::blocking(move || records.read(|tables| tables.sessions.get(&key).cloned())).await?;
+    facts.session_internal_slot = record
+        .as_ref()
+        .is_some_and(|record| record.get("taskExecutionSlot") == Some(&V::Bool(true)));
     let steps = ws_admission::plan(facts);
     if !steps.contains(&ws_admission::Step::Accept) {
         return Ok(ChatAdmission::Refused(steps));
@@ -105,7 +102,12 @@ pub(crate) async fn read_directory(app: &App, id: &str) -> Result<Value, String>
     let records = app.session_records()?;
     let id = JsString::from(id);
     shell::blocking(move || {
-        records.read(|tables| tables.directories.get(&id).map_or(Value::Null, js::to_serde))
+        records.read(|tables| {
+            tables
+                .directories
+                .get(&id)
+                .map_or(Value::Null, js::to_serde)
+        })
     })
     .await
 }
@@ -146,7 +148,8 @@ pub(super) async fn load_chat(app: &App, id: &str) -> Result<Arc<Mutex<Session>>
                     let native_started = (store::is_claude(&stored.record)
                         && multicc_core::missing_resume_recovery::has_native_transcript(
                             &stored.native_id,
-                        )) || stored.messages.iter().any(|row| {
+                        ))
+                        || stored.messages.iter().any(|row| {
                             super::is_role(row, "assistant")
                                 && pending_checkpoint.is_none_or(|checkpoint| {
                                     row.get("contextCheckpointId") == Some(checkpoint)
@@ -241,7 +244,10 @@ pub(crate) async fn live(app: &App, id: &str) -> Value {
                 state.active.is_some(),
                 state.shell_worker,
                 state.last_activity,
-                state.resident_claude.as_ref().is_some_and(|resident| resident.lane.alive()),
+                state
+                    .resident_claude
+                    .as_ref()
+                    .is_some_and(|resident| resident.lane.alive()),
             )
         }
         None => (false, false, None, false),
@@ -631,7 +637,8 @@ pub(crate) fn transact_records<T>(
     apply: impl FnOnce(&mut RecordTables) -> Result<T, String>,
 ) -> Result<T, String> {
     let projection = |tables: &RecordTables| {
-        session_ids.iter()
+        session_ids
+            .iter()
             .map(|id| tables.sessions.get(id))
             .chain(directory_ids.iter().map(|id| tables.directories.get(id)))
             .map(|row| row.map(js::json_stringify_or_undefined))
@@ -655,7 +662,9 @@ pub(crate) fn transact_records<T>(
         ) => {
             let unresolved = |detail: &str| format!("SESSION_COMMIT_UNCERTAIN: {error}; {detail}");
             records.recover().map_err(|detail| unresolved(&detail))?;
-            let recovered = records.read(&projection).map_err(|detail| unresolved(&detail))?;
+            let recovered = records
+                .read(projection)
+                .map_err(|detail| unresolved(&detail))?;
             if matches!(&error, MutationError::RecoveryRequired) {
                 // This closure never ran. A caller may re-evaluate against
                 // the newly loaded state, but must discard its previous plan.
@@ -677,7 +686,9 @@ pub(crate) fn transact_records<T>(
             if recovered == previous {
                 Err("SESSION_REVISION_CONFLICT".into())
             } else {
-                Err(unresolved("recovered records differ from the original state"))
+                Err(unresolved(
+                    "recovered records differ from the original state",
+                ))
             }
         }
         Err(error) => Err(error.to_string()),
@@ -686,7 +697,9 @@ pub(crate) fn transact_records<T>(
 
 fn publish_profile_change(host: &Host, id: &str, before: &Value, current: &Value) {
     let task_binding_changed = before["taskBoundTaskId"] != current["taskBoundTaskId"];
-    let chat_scope_changed = CHAT_SCOPE_FIELDS.iter().any(|key| before[*key] != current[*key]);
+    let chat_scope_changed = CHAT_SCOPE_FIELDS
+        .iter()
+        .any(|key| before[*key] != current[*key]);
     if chat_scope_changed
         || before["label"] != current["label"]
         || before["workspaceState"] != current["workspaceState"]
@@ -763,7 +776,8 @@ pub(super) async fn apply_pending(app: &App, id: &str, state: &mut Session) -> R
                 let row = editable(tables, &id)?;
                 let pending = row.get("pendingConfiguration").cloned().unwrap_or(V::Null);
                 if store::text(&pending, "source") == super::cli_handoff::SOURCE {
-                    let target = store::optional_text(&pending, "cli").ok_or("missing staged CLI")?;
+                    let target =
+                        store::optional_text(&pending, "cli").ok_or("missing staged CLI")?;
                     let fresh = pending.get("fresh") == Some(&V::Bool(true));
                     let before = js::to_serde(row);
                     let mut after = before.clone();
@@ -802,9 +816,15 @@ pub(super) async fn apply_pending(app: &App, id: &str, state: &mut Session) -> R
     if state.stored.record != old_route {
         let id = store::text(&state.stored.record, "id");
         if old_route.get("pendingCliHandoff") != state.stored.record.get("pendingCliHandoff") {
-            let fresh = old_route.get("pendingConfiguration")
-                .and_then(|pending| pending.get("fresh")) == Some(&V::Bool(true));
-            publish(app, &id, super::cli_handoff::switch_event(&js::to_serde(&state.stored.record), fresh)?);
+            let fresh = old_route
+                .get("pendingConfiguration")
+                .and_then(|pending| pending.get("fresh"))
+                == Some(&V::Bool(true));
+            publish(
+                app,
+                &id,
+                super::cli_handoff::switch_event(&js::to_serde(&state.stored.record), fresh)?,
+            );
         }
         publish(
             app,
@@ -826,7 +846,8 @@ pub(super) fn removed(state: &Session) -> bool {
 pub(super) fn admitted_scope_is_current(state: &Session, admitted: &V) -> bool {
     available(state)
         && CHAT_SCOPE_FIELDS.iter().all(|key| {
-            state.stored.record.get(key).unwrap_or(&V::Null) == admitted.get(key).unwrap_or(&V::Null)
+            state.stored.record.get(key).unwrap_or(&V::Null)
+                == admitted.get(key).unwrap_or(&V::Null)
         })
 }
 
@@ -978,12 +999,15 @@ pub(crate) async fn pause_for_lifecycle(
             _lifecycle: lifecycle,
         }));
         let busy = state.active.is_some();
-        let pid = state.resident_claude.as_ref().filter(|resident| resident.lane.alive()).map(|resident| resident.lane.pid());
+        let pid = state
+            .resident_claude
+            .as_ref()
+            .filter(|resident| resident.lane.alive())
+            .map(|resident| resident.lane.pid());
         if let Some(cancel) = state.active.as_mut().and_then(super::Active::take_cancel) {
             let _ = cancel.send(());
         }
-        let before =
-            json!({"alive":busy || pid.is_some(),"busy":busy,"queued":queued,"pid":pid,"isStreaming":busy});
+        let before = json!({"alive":busy || pid.is_some(),"busy":busy,"queued":queued,"pid":pid,"isStreaming":busy});
         (pause, before)
     };
     let stop = async {
@@ -1553,7 +1577,11 @@ fn task_entry(
     let session_id = task["sessionId"]
         .as_str()
         .filter(|id| !id.is_empty())
-        .or_else(|| board_task["chatSessionId"].as_str().filter(|id| !id.is_empty()));
+        .or_else(|| {
+            board_task["chatSessionId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+        });
     let owner_shell_id = task["ownerShellId"].as_str().filter(|id| !id.is_empty());
     let owner_shell = match owner_shell_id {
         Some(id) => tasks.delivery_record("shell", id)?,
@@ -1857,7 +1885,9 @@ pub(crate) async fn patch_task_state(
             let key = JsString::from(id.as_str());
             let record = records
                 .read(|tables| {
-                    tables.sessions.get(&key)
+                    tables
+                        .sessions
+                        .get(&key)
                         .filter(|row| row.get("taskExecutionSlot") != Some(&V::Bool(true)))
                         .cloned()
                 })?
@@ -1900,7 +1930,10 @@ pub(crate) async fn patch_task_state(
     .map_err(|error| error.to_string())?
 }
 
-pub(crate) async fn release_agy_account_references(app: &App, account: &str) -> Result<usize, String> {
+pub(crate) async fn release_agy_account_references(
+    app: &App,
+    account: &str,
+) -> Result<usize, String> {
     let account = js::js_trim(account);
     if account.is_empty() {
         return Err("invalid account id".into());

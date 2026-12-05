@@ -409,9 +409,7 @@ pub async fn handle(
         {
             return response;
         }
-        if let Some(response) =
-            developer_tools::handle(app, ctx, route, &app.ops_terminal).await
-        {
+        if let Some(response) = developer_tools::handle(app, ctx, route, &app.ops_terminal).await {
             return response;
         }
         if let Some(response) =

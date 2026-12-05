@@ -393,9 +393,12 @@ fn execute(store: &mut Store, input: &Value, planning: bool) -> Result<Value> {
     let result = public(operation.clone(), idempotent)?;
     if let Some(timer) = input["timerId"].as_str() {
         let target = field(&field(&operation, "spec"), "chatId");
-        if !super::standalone::take_timer(store.conn()?, timer, &target, wall_millis(false) as i64)? {
+        if !super::standalone::take_timer(store.conn()?, timer, &target, wall_millis(false) as i64)?
+        {
             store.end()?;
-            return Ok(json!({"errorKind":"timer_not_due","message":"scheduled message is no longer due"}));
+            return Ok(
+                json!({"errorKind":"timer_not_due","message":"scheduled message is no longer due"}),
+            );
         }
     }
     store.commit_started = Some(Instant::now());

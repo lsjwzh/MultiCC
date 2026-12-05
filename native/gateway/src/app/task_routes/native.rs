@@ -1,8 +1,8 @@
 use super::super::App;
 
 pub(super) mod deletion;
-pub(crate) use deletion::{ensure_task_slot, inactive_capacity_ids};
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+pub(crate) use deletion::{ensure_task_slot, inactive_capacity_ids};
 use multicc_core::{
     js::{self, string::js_trim},
     orchestration_store,
@@ -228,11 +228,11 @@ pub(super) fn planning_request(
         body = defaults;
     }
     let dir_id = js_trim(text(&body["dirId"]));
-    if (creating && !dir_id.is_empty()) || (op == "planning-update" && body.get("dirId").is_some())
+    if ((creating && !dir_id.is_empty())
+        || (op == "planning-update" && body.get("dirId").is_some()))
+        && !directories.iter().any(|dir| dir["id"] == dir_id)
     {
-        if !directories.iter().any(|dir| dir["id"] == dir_id) {
-            return Ok(reject(409, "directory_not_found"));
-        }
+        return Ok(reject(409, "directory_not_found"));
     }
 
     let action = match op {
@@ -443,7 +443,8 @@ pub(super) async fn sync_title(app: &App, task: &Value) -> Result<(), String> {
                     if row.get("taskBoundTaskId").map(js::to_serde).as_ref() != Some(&task_id) {
                         return None;
                     }
-                    row.get("id").map(|id| js::js_to_string(id).to_string_lossy())
+                    row.get("id")
+                        .map(|id| js::js_to_string(id).to_string_lossy())
                 })
                 .collect::<Vec<_>>()
         })

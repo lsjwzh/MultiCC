@@ -10,7 +10,7 @@ use multicc_core::{
     durable_state,
     js::{self, string::js_trim},
     random_id::random_uuid_v4,
-    task_domain::{air, board, cards, js_string, num, objects, text, truth},
+    task_domain::{air, board, cards, js_string, num, text, truth},
     task_read_model::ReadModel,
     task_store::TaskStore,
 };
@@ -331,7 +331,15 @@ fn resource(
         .flatten()
         .find(|l| !l["workspaceId"].is_null() && l["workspaceId"] == workspace["id"])
         .unwrap_or(&Value::Null);
-    card_base(lifecycle, record, dir, access, workspace, lease, provider_name)
+    card_base(
+        lifecycle,
+        record,
+        dir,
+        access,
+        workspace,
+        lease,
+        provider_name,
+    )
 }
 
 fn card_base(
@@ -561,7 +569,8 @@ impl Index {
                 })
                 .unwrap_or_default();
             id_order.sort();
-            let event = self.command(json!({"op":"apply","snapshot":snapshot,"idOrder":id_order}))?;
+            let event =
+                self.command(json!({"op":"apply","snapshot":snapshot,"idOrder":id_order}))?;
             self.version = Some(version);
             self.run_state_deadline = deadline;
             self.checked_at = Some(now);
@@ -635,6 +644,8 @@ pub(crate) async fn socket_sync(
     .await
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) async fn changes(app: &Arc<App>, cursor: String) -> std::result::Result<Value, String> {
     with_index(app, move |app, index| {
         index.refresh(app)?;

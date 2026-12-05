@@ -1,4 +1,6 @@
 //! 官方账号目录与凭据存储；不读取全局 CLI 登录，不持有凭据缓存。
+// Reuses the rich codex_home_fs `Failure` chain (see allow rationale there).
+#![allow(clippy::result_large_err)]
 use crate::{codex_home_fs::*, provider_credentials, provider_store};
 use serde_json::{json, Value};
 use std::{

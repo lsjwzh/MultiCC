@@ -17,7 +17,7 @@ use tokio::fs;
 mod hibernate;
 #[path = "directory_migration.rs"]
 mod migration;
-pub(crate) use migration::{prepare_worktree_migration, PreparedWorktree, WorktreeMigration};
+pub(crate) use migration::{prepare_worktree_migration, WorktreeMigration};
 
 type RepoLock = tokio::sync::Mutex<()>;
 static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<RepoLock>>>> = OnceLock::new();
@@ -511,6 +511,8 @@ async fn claimed_paths(app: &App, tasks: TaskWorktreePaths) -> Result<HashSet<Pa
 }
 
 impl OrphanScanner {
+    #[allow(dead_code)]
+    // kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
     pub(crate) fn report(&self) -> Option<Value> {
         self.report
             .lock()

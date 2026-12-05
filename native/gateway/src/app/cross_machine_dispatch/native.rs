@@ -3,16 +3,14 @@ use std::{sync::Arc, time::Duration};
 
 use multicc_core::{
     cross_machine_dispatch::{owner_matches, CrossMachineEvent, CrossMachineHub},
-    js, machines::AuthorizedGrant,
+    js,
+    machines::AuthorizedGrant,
     orchestration_store::is_terminal_task_status,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{
-    app::App,
-    ws_chat_native::orchestration,
-};
+use crate::{app::App, ws_chat_native::orchestration};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const RECEIPT: &str = include_str!("../../../../core/src/assets/receipt.txt");

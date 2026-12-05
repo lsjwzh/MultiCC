@@ -8,7 +8,10 @@ use std::{ffi::OsString, path::Path};
 
 /// Stable across turns; excludes resume and turn-scoped router/proxy tokens.
 /// The digest, never the underlying values, may be retained by the host.
-pub(super) fn resident_contract(options: &StartInput, provider: Option<&super::provider::Provider>) -> String {
+pub(super) fn resident_contract(
+    options: &StartInput,
+    provider: Option<&super::provider::Provider>,
+) -> String {
     let launch = &options.launch;
     multicc_core::background_hold::spawn_contract(&json!({
         "binary":options.binary,"args":options.binary_args,"cwd":options.cwd,
@@ -121,13 +124,26 @@ pub(super) fn configure_router(
 
 /// Recreate the router MCP subprocess with this turn's capability. The
 /// resident Claude process never receives a new session-wide token.
-pub(super) fn resident_router_servers(options: &StartInput, context: &LocalRouterConfig) -> Result<Value, String> {
-    if !context.is_valid() { return Err("Invalid Claude turn Router MCP context".into()); }
-    let mut servers = options.launch.mcp_servers.clone().unwrap_or_else(|| json!({}));
-    let servers = servers.as_object_mut().ok_or("Invalid Claude MCP server configuration")?;
+pub(super) fn resident_router_servers(
+    options: &StartInput,
+    context: &LocalRouterConfig,
+) -> Result<Value, String> {
+    if !context.is_valid() {
+        return Err("Invalid Claude turn Router MCP context".into());
+    }
+    let mut servers = options
+        .launch
+        .mcp_servers
+        .clone()
+        .unwrap_or_else(|| json!({}));
+    let servers = servers
+        .as_object_mut()
+        .ok_or("Invalid Claude MCP server configuration")?;
     let mut router = RouterMcpSpec::native()?.stdio_config();
     let mut env = Map::new();
-    for (key, value) in context.process_env() { env.insert(key.to_owned(), json!(value)); }
+    for (key, value) in context.process_env() {
+        env.insert(key.to_owned(), json!(value));
+    }
     router["env"] = Value::Object(env);
     servers.insert("multicc_router".into(), router);
     Ok(Value::Object(servers.clone()))

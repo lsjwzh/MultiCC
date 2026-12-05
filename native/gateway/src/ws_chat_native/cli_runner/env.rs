@@ -197,6 +197,8 @@ pub(super) struct PreparedAccount {
     pub agy_local_home: Option<PathBuf>,
 }
 
+#[allow(clippy::derivable_impls)]
+// spelled out to document the defaults; values match the derived ones
 impl Default for PreparedAccount {
     fn default() -> Self {
         Self {
@@ -226,8 +228,7 @@ pub(crate) fn prepare_vendor_provider(
     if !supports_vendor_provider(&lane) {
         return Ok(None);
     }
-    let fixed_id =
-        super::super::optional_text(record, "provider").filter(|id| id != "_default_");
+    let fixed_id = super::super::optional_text(record, "provider").filter(|id| id != "_default_");
     let auto_candidate: Option<(String, Option<String>)> = if fixed_id.is_none() {
         record
             .get("providerSelection")
@@ -301,10 +302,10 @@ pub(crate) fn prepare_vendor_provider(
         for (k, v) in map {
             if let Some(val) = v.as_str() {
                 env.push((k.clone(), val.to_owned()));
-                if k.contains("KEY") || k.contains("TOKEN") || k == "OPENCODE_CONFIG_CONTENT" {
-                    if !val.is_empty() {
-                        redactions.push(val.to_owned());
-                    }
+                if (k.contains("KEY") || k.contains("TOKEN") || k == "OPENCODE_CONFIG_CONTENT")
+                    && !val.is_empty()
+                {
+                    redactions.push(val.to_owned());
                 }
             }
         }
@@ -320,10 +321,11 @@ pub(crate) fn prepare_vendor_provider(
         .unwrap_or(&provider_id)
         .to_owned();
     let base = summary["baseUrl"].as_str().unwrap_or("");
-    let revision = provider_attempt_identity::provider_revision(&JsString::from_rust_str(&format!(
-        "{lane}:vendor:{provider_id}:{base}:{}",
-        model.as_deref().unwrap_or("")
-    )));
+    let revision =
+        provider_attempt_identity::provider_revision(&JsString::from_rust_str(&format!(
+            "{lane}:vendor:{provider_id}:{base}:{}",
+            model.as_deref().unwrap_or("")
+        )));
     Ok(Some(VendorProviderPlan {
         id: provider_id,
         name,
@@ -368,20 +370,21 @@ pub(super) async fn prepare_cli_account(
                         ));
                     }
                     let acct_home_str = acct_home.to_string_lossy().into_owned();
-                    out.agy_account_key = Some(multicc_core::agy_models::account_key(Some(
-                        &acct_home_str,
-                    )));
+                    out.agy_account_key =
+                        Some(multicc_core::agy_models::account_key(Some(&acct_home_str)));
                     out.agy_local_home = Some(acct_home);
                 }
                 Some(ResolvedAgyAccount::Remote { remote, .. }) => {
-                    if let Some(token) = remote.relay_auth_token.as_deref().filter(|s| !s.is_empty())
+                    if let Some(token) =
+                        remote.relay_auth_token.as_deref().filter(|s| !s.is_empty())
                     {
                         out.redactions.push(token.to_owned());
                     }
                     let serialized =
                         serde_json::to_string(&*remote).map_err(|err| err.to_string())?;
                     out.redactions.push(serialized.clone());
-                    out.set.push(("MULTICC_AGY_REMOTE_ACCOUNT_JSON".into(), serialized));
+                    out.set
+                        .push(("MULTICC_AGY_REMOTE_ACCOUNT_JSON".into(), serialized));
                 }
                 None => {
                     out.agy_account_key = Some(multicc_core::agy_models::account_key(None));
@@ -408,8 +411,7 @@ pub(super) async fn prepare_cli_account(
                 let existing = existing_vendor_env
                     .iter()
                     .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
-                    .map(|(_, v)| v.as_str())
-                    .or_else(|| None);
+                    .map(|(_, v)| v.as_str());
                 let merged = merge_opencode_account_config(existing);
                 out.set.push(("OPENCODE_CONFIG_CONTENT".into(), merged));
             }

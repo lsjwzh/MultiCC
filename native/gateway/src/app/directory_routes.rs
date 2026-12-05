@@ -706,7 +706,8 @@ async fn validate_path(
         if let Some(other) = row["path"].as_str() {
             if real_path(Path::new(other)).await.ok().as_ref() == Some(&resolved) {
                 return Err(invalid(format!(
-                    "该路径已被目录 \"{}\" 登记，不允许重复", js_string(&row["name"])
+                    "该路径已被目录 \"{}\" 登记，不允许重复",
+                    js_string(&row["name"])
                 )));
             }
         }

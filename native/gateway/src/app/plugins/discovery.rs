@@ -136,7 +136,7 @@ pub(crate) fn inspect(root: &Path, id: &str, source: &'static str) -> Option<Plu
 pub(crate) fn find(roots: &[(PathBuf, &'static str)], id: &str) -> Option<Plugin> {
     roots
         .iter()
-        .find_map(|(root, source)| inspect(root, id, *source))
+        .find_map(|(root, source)| inspect(root, id, source))
 }
 
 pub(crate) fn scan(roots: &[(PathBuf, &'static str)]) -> (Vec<Plugin>, Vec<String>) {
@@ -151,7 +151,7 @@ pub(crate) fn scan(roots: &[(PathBuf, &'static str)]) -> (Vec<Plugin>, Vec<Strin
             .collect();
         names.sort();
         for id in names {
-            if let Some(plugin) = inspect(root, &id, *source) {
+            if let Some(plugin) = inspect(root, &id, source) {
                 if seen.insert(id.clone()) {
                     plugins.push(plugin);
                 } else {

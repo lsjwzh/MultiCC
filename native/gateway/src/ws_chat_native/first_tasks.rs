@@ -127,7 +127,10 @@ pub(super) fn migrate(root: &Path, owner: &SessionRecords) -> Result<Vec<String>
     }
     // Bind the completed projections in one replacement. Revalidate the live
     // row so retrying adoption cannot overwrite an existing task binding.
-    let ids: Vec<_> = bindings.keys().map(|id| JsString::from(id.as_str())).collect();
+    let ids: Vec<_> = bindings
+        .keys()
+        .map(|id| JsString::from(id.as_str()))
+        .collect();
     lifecycle::transact_sessions(owner, "chat.adopt-first-tasks", &ids, |tables| {
         let mut updated = Vec::new();
         for (session, task) in bindings {

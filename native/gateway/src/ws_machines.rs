@@ -129,7 +129,10 @@ fn admit(metadata: &serde_json::Value, path: &str) -> Option<Admission> {
         url: upstream.get("url")?.as_str()?.to_string(),
         addresses: pinned,
         machine_id: machine_id.to_owned(),
-        grant_id: upstream.get("grantId").and_then(serde_json::Value::as_str).map(str::to_owned),
+        grant_id: upstream
+            .get("grantId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
     })
 }
 
@@ -249,13 +252,18 @@ pub async fn handle_for_peer(
     peer: std::net::IpAddr,
     request: Request<Body>,
 ) -> Response<Body> {
-    if !app.node_enabled && app.lan_only
+    if !app.node_enabled
+        && app.lan_only
         && !multicc_core::http_gate::is_private_network_address(&peer.to_string())
     {
         let (parts, _) = request.into_parts();
         let ctx = crate::app::express::RequestCtx::new(&parts);
-        return crate::app::express::json(&ctx, 403,
-            &multicc_core::http_gate::public_peer_rejected_dto(&ctx.ids), &[]);
+        return crate::app::express::json(
+            &ctx,
+            403,
+            &multicc_core::http_gate::public_peer_rejected_dto(&ctx.ids),
+            &[],
+        );
     }
     handle(app, request).await
 }
@@ -328,7 +336,9 @@ async fn connection_active(app: &App, admission: &Admission) -> bool {
     );
     tokio::task::spawn_blocking(move || {
         multicc_core::machines::peer_connection_active(&root.to_string_lossy(), &id, &grant_id)
-    }).await.unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Use from a native endpoint after its one-use ticket has yielded the grant ID.
@@ -337,7 +347,9 @@ pub async fn wait_for_grant_revocation(root: &std::path::Path, grant_id: &str) {
         let (root, id) = (root.to_owned(), grant_id.to_owned());
         let active = tokio::task::spawn_blocking(move || {
             multicc_core::machines::grant_active(&root.to_string_lossy(), &id)
-        }).await.unwrap_or(false);
+        })
+        .await
+        .unwrap_or(false);
         if !active {
             return;
         }
@@ -371,7 +383,9 @@ where
         return;
     };
     if !connection_active(&app, &admission).await {
-        let _ = writer.send(close_frame(TICKET_INVALID.0, TICKET_INVALID.1)).await;
+        let _ = writer
+            .send(close_frame(TICKET_INVALID.0, TICKET_INVALID.1))
+            .await;
         let _ = writer.close().await;
         return;
     }

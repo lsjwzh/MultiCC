@@ -367,6 +367,8 @@ async fn prepare(
     Ok((listener, redirect, authorize.into(), verifier, state, path))
 }
 
+#[allow(clippy::too_many_arguments)]
+// OAuth flow carries the listener, verifier, state, and vendor context in one call
 async fn run_flow(
     app: Arc<App>,
     vendor: Vendor,

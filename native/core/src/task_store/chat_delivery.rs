@@ -75,7 +75,12 @@ impl TaskStore {
         self.reserve_bound_chat_input(facts, raw, true)
     }
 
-    fn reserve_bound_chat_input(&mut self, facts: &Value, raw: &V, internal_dispatch: bool) -> Result<Value> {
+    fn reserve_bound_chat_input(
+        &mut self,
+        facts: &Value,
+        raw: &V,
+        internal_dispatch: bool,
+    ) -> Result<Value> {
         let payload = chat::normalize_http(raw, internal_dispatch)
             .map_err(|error| fail(error.code, &error.message, 400))?;
         let payload_facts = js::to_serde(&payload);
@@ -309,7 +314,10 @@ impl TaskStore {
         if delivery["supervisorAnswer"] == true {
             receipt["supervisorAnswer"] = Value::Bool(true);
         }
-        if matches!(delivery["systemSource"].as_str(), Some("cron" | "unattended")) {
+        if matches!(
+            delivery["systemSource"].as_str(),
+            Some("cron" | "unattended")
+        ) {
             receipt["systemSource"] = delivery["systemSource"].clone();
         }
         receipt["taskMetadata"] = delivery["taskMetadata"].clone();

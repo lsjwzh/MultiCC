@@ -278,7 +278,8 @@ pub async fn request(
         )
     })?;
     let status = response.status().as_u16();
-    if response.status().is_redirection() && response.status() != reqwest::StatusCode::NOT_MODIFIED {
+    if response.status().is_redirection() && response.status() != reqwest::StatusCode::NOT_MODIFIED
+    {
         return Err(fail(
             502,
             "machine_redirect_rejected",

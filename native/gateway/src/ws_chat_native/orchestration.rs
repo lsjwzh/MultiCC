@@ -93,8 +93,16 @@ pub(crate) async fn create_dispatch_target(
             runtime.insert("cli".into(), value);
         }
         for key in ["model", "provider", "providerSelection", "effort", "agent"] {
-            let inherited = if inherit_runtime { source.get(key) } else { None };
-            if let Some(value) = spec.get(key).cloned().or_else(|| inherited.map(js::to_serde)) {
+            let inherited = if inherit_runtime {
+                source.get(key)
+            } else {
+                None
+            };
+            if let Some(value) = spec
+                .get(key)
+                .cloned()
+                .or_else(|| inherited.map(js::to_serde))
+            {
                 runtime.insert(key.into(), value);
             }
         }
@@ -103,16 +111,12 @@ pub(crate) async fn create_dispatch_target(
             return Err("target_execution_unavailable".into());
         }
         let mut tasks = shell::task_store(&root)?;
-        let (key, task) = tasks.reserve_standalone_task(
-            &directory["id"],
-            &client,
-            title,
-            runtime,
-        )?;
+        let (key, task) =
+            tasks.reserve_standalone_task(&directory["id"], &client, title, runtime)?;
         shell_http::execution(&root, &records, &task)?;
         let execution = task["sessionId"].as_str().ok_or("target_not_found")?;
         let readback = store::records(&records)?;
-        let record = store::lookup(&readback, &execution).ok_or("target_not_found")?;
+        let record = store::lookup(&readback, execution).ok_or("target_not_found")?;
         let path = root.join("task_board.json");
         let mut board = repository::read_board_snapshot(&path)?;
         if board.is_null() {

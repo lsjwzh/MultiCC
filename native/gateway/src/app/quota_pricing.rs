@@ -1,7 +1,7 @@
 //! Pricing routes use the existing models.dev cache and bundled seed.
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };

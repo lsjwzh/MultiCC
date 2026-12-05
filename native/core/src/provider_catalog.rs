@@ -267,6 +267,7 @@ fn list_official(
 
 /// Point lookups keep explicit logged-out accounts and historical official IDs
 /// addressable even when those records are excluded from the picker.
+#[allow(clippy::result_unit_err)] // logged-out point lookups carry no failure detail
 pub fn lookup(data_root: &Path, home: &Path, kind: &str, id: &str) -> Result<Option<Value>, ()> {
     let stored = records(data_root)?;
     for vendor in TYPES
@@ -425,6 +426,7 @@ fn records(data_root: &Path) -> Result<Vec<Value>, ()> {
 }
 
 /// `officialCatalog.list(type)`.
+#[allow(clippy::result_unit_err)] // the host bridges this into a boolean-found verdict
 pub fn list(data_root: &Path, home: &Path, kind: &str) -> Result<Vec<Value>, ()> {
     let mut rows = Vec::new();
     let stored = records(data_root)?;

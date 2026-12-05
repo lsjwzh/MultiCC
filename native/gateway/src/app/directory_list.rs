@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 pub(crate) use super::directory_routes::{
-    ensure_workspace_directory, initialize as initialize_directories, WorkspaceDirectory,
+    ensure_workspace_directory, initialize as initialize_directories,
 };
 
 #[path = "directory_worktrees.rs"]
@@ -26,8 +26,7 @@ mod worktrees;
 pub(super) use worktrees::repo_lock;
 pub(crate) use worktrees::{
     create_worktree, detach_worktree, prepare_worktree_migration, remove_worktree,
-    remove_worktree_report, restore_worktree, validate_worktree, OrphanScanner, PreparedWorktree,
-    TaskWorktreePaths, WorktreeMigration,
+    remove_worktree_report, restore_worktree, validate_worktree, OrphanScanner, WorktreeMigration,
 };
 
 #[derive(Default)]

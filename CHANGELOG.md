@@ -2,6 +2,15 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.26.10 - Pure-Rust no-node milestone, AI smart routing, and Air 4096 task cap (2026-12-05)
+
+- Land the no-node milestone: the Node backend is retired end to end — `server.js`, the legacy Pi adapter, the `native/addon` crate, and obsolete Node backend tests are gone (`cdd2bbcb9`, `2a06dc1c9`), with terminal/PTY/relay/packaging wiring completed in pure Rust and the desktop/standalone suites plus the runtime-write inventory migrated with it (`9c7d5f0e9`).
+- Smart routing: the AI can now pick the model and effort itself, with an exclusion mode and filtering of borrowed CLIs (`4a0066189`), plus prefer-subtasks gets a plain-language hint (`99f30a383`).
+- Native chat hardening: all registered chat CLIs run in pure-Rust native chat and task-shell (`a9a4d0c67`), Claude/Codex subagent provider routing is restored (`2ec826340`), Claude native chat stays resident across turns while unfinished background work is held (`f6e2bd07f`), codex-session FIFO recovers after restart (`008d3b04f`), and mixed-CLI auto pools, session PATCH cli validation, and codex provider dispatch are fixed.
+- Air: the active task cap rises from 1024 to 4096 with auto-archive of tasks inactive for 30 days and capacity auto-eviction plus ghost reclamation (`c580a02c6`, `3bd64eb51`).
+- Performance: eliminate 8.9MB records churn, an O(N^2) JSON object parse, and serial git probes (`8a6dc6791`).
+- Upgrade the Flutter mobile app to **2.50.6 (build 210)** with the agy account sync fix and the raised Air task cap wording; the official APK and the iOS OTA build follow this release.
+
 ## v2.26.9 - Batches 50-54 Rust host migration and Air provider wording (2026-12-03)
 
 - Complete Batches 50 through 54 of the Rust runtime migration, retiring further Node.js host modules behind the native host bridge ports: Aux, memory and task board ports (`514a7a9f1`), task, history and host wiring ports (`1e9eee256`), post-turn, question and session work ports (`e17721219`), host metrics, background task and Air ports (`5dc77ac6d`), and chat, scheduling and monitor ports (`9b75ded08`).
