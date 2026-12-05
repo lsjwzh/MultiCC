@@ -1454,7 +1454,11 @@ pub async fn handle(
         | Route::CodexModelsOptions => return options(&ctx, "GET,HEAD"),
         Route::CodexModelsSyncOptions => return options(&ctx, "POST"),
         Route::ModelCatalogGet(catalog) => {
-            return model_catalogs::catalog(catalog, &ctx, host).await
+            return if app.node_enabled {
+                model_catalogs::catalog(catalog, &ctx, host).await
+            } else {
+                model_catalogs::catalog_native(catalog, &ctx).await
+            }
         }
         Route::ProviderModelsGet => {
             return if app.node_enabled {

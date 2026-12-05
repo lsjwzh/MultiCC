@@ -96,6 +96,26 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
 mod store;
 pub(super) use store::call as facts;
 
+/// The retired Node host contract stays reachable while dispatch switches:
+/// `--node` mode still speaks `/api/__host/provider-balance`.
+pub const HOST_PATH: &str = "/api/__host/provider-balance";
+
+async fn host_call(port: u16, payload: Value) -> Result<Value, String> {
+    crate::host_port::call(port, HOST_PATH, &payload)
+        .await
+        .map_err(|_| "provider balance host unavailable".to_string())
+}
+
+/// Facts/records/virtual-member go to the Node host while `--node` is on and
+/// to the native store otherwise.
+async fn rpc(app: &Arc<App>, port: u16, payload: Value) -> Result<Value, String> {
+    if app.node_enabled && port != 0 {
+        host_call(port, payload).await
+    } else {
+        store::call(app, payload).await
+    }
+}
+
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or("")
 }
@@ -152,9 +172,10 @@ fn stale_fallback(
     Some(result)
 }
 
-async fn cached(app: &Arc<App>, app_type: &str, id: &str) -> Result<Value, String> {
-    facts(
+async fn cached(app: &Arc<App>, port: u16, app_type: &str, id: &str) -> Result<Value, String> {
+    rpc(
         app,
+        port,
         json!({ "op":"cached", "appType":app_type, "id":id, "now":super::now_ms() }),
     )
     .await
@@ -180,6 +201,7 @@ fn flights() -> &'static Flights {
 // 每个实际查询独立任务持有生命周期；HTTP 客户端断开不会留下永不完成的去重项。
 fn query_one(
     app: Arc<App>,
+    port: u16,
     app_type: String,
     id: String,
     allow_cached: bool,
@@ -195,7 +217,7 @@ fn query_one(
                 pending.insert(key.clone(), receiver.clone());
                 tokio::spawn(async move {
                     let _guard = FlightGuard(key);
-                    let result = fetch_one(app, app_type, id, allow_cached)
+                    let result = fetch_one(app, port, app_type, id, allow_cached)
                         .await
                         .unwrap_or(Value::Null);
                     sender.send_replace(Some(result));
@@ -216,18 +238,25 @@ fn query_one(
 
 async fn fetch_one(
     app: Arc<App>,
+    port: u16,
     app_type: String,
     id: String,
     allow_cached: bool,
 ) -> Result<Value, String> {
-    let facts = facts(&app, json!({ "op":"facts", "appType":app_type, "id":id })).await?;
+    let facts = rpc(
+        &app,
+        port,
+        json!({ "op":"facts", "appType":app_type, "id":id }),
+    )
+    .await?;
     if facts["found"] != true {
         return Ok(json!({ "ok":false, "reason":"not_found" }));
     }
     let actual_type = text(&facts["provider"]["appType"]);
     if facts["provider"]["virtual"] == true {
-        let selected = store::call(
+        let selected = rpc(
             &app,
+            port,
             json!({ "op":"virtualMember", "appType":app_type, "id":id }),
         )
         .await?;
@@ -238,6 +267,7 @@ async fn fetch_one(
         }
         let result = query_one(
             app,
+            port,
             text(&selected["member"]["appType"]).to_string(),
             text(&selected["member"]["id"]).to_string(),
             allow_cached,
@@ -265,9 +295,9 @@ async fn fetch_one(
         if let Some(detail) = detail.as_deref().filter(|s| !s.is_empty()) {
             failure["detail"] = json!(detail);
         }
-        let _ = store::call(&app, json!({ "op":"record", "appType":actual_type, "id":id, "result":failure, "now":super::now_ms() })).await;
+        let _ = rpc(&app, port, json!({ "op":"record", "appType":actual_type, "id":id, "result":failure, "now":super::now_ms() })).await;
         if allow_cached {
-            if let Ok(answer) = cached(&app, actual_type, &id).await {
+            if let Ok(answer) = cached(&app, port, actual_type, &id).await {
                 if let Some(fallback) = stale_fallback(
                     &answer["entry"],
                     actual_type,
@@ -290,7 +320,7 @@ async fn fetch_one(
         super::now_ms() as f64,
     ));
     let mut success = json!({ "ok":true, "providerId":id, "appType":actual_type, "strategy":strategy, "dto":dto, "bar":bar, "fetchedAt":fetched_at });
-    if let Ok(recorded) = store::call(&app, json!({ "op":"record", "appType":actual_type, "id":id, "result":success, "now":fetched_at })).await {
+    if let Ok(recorded) = rpc(&app, port, json!({ "op":"record", "appType":actual_type, "id":id, "result":success, "now":fetched_at })).await {
         if !recorded["snapshot"].is_null() { success["snapshot"] = recorded["snapshot"].clone(); }
     }
     // 余额刷新完成后立即同步线路健康上下文（充值恢复后即时解除旧的额度/故障冷却）
@@ -315,8 +345,8 @@ async fn fetch_one(
     Ok(success)
 }
 
-async fn query_all(app: &Arc<App>) -> Result<Value, String> {
-    let answer = facts(app, json!({ "op":"list" })).await?;
+async fn query_all(app: &Arc<App>, port: u16) -> Result<Value, String> {
+    let answer = rpc(app, port, json!({ "op":"list" })).await?;
     let providers = answer["providers"]
         .as_array()
         .ok_or("provider list unavailable")?;
@@ -327,6 +357,7 @@ async fn query_all(app: &Arc<App>) -> Result<Value, String> {
         tasks.spawn(async move {
             let result = query_one(
                 app,
+                port,
                 text(&provider["appType"]).into(),
                 text(&provider["id"]).into(),
                 true,
@@ -348,7 +379,7 @@ async fn query_all(app: &Arc<App>) -> Result<Value, String> {
     Ok(json!({ "ok":true, "results":rows }))
 }
 
-pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx, _port: u16) -> Response<Body> {
+pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx, port: u16) -> Response<Body> {
     match route {
         Route::ResetCardsOptions => return super::options(ctx, "POST"),
         Route::AllOptions | Route::OneOptions => return super::options(ctx, "GET,HEAD"),
@@ -367,7 +398,7 @@ pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx, _port: u16) 
         &[]
     };
     let result = if route == Route::All {
-        query_all(app).await
+        query_all(app, port).await
     } else {
         let p = parts(&ctx.path);
         let (app_type, id) = match route {
@@ -390,7 +421,7 @@ pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx, _port: u16) 
         if !relay
             && matches!(query_param(&ctx.original_url, "cached"), QueryParam::Text(value) if value == "1")
         {
-            cached(app, &app_type, &id).await.map(|answer| {
+            cached(app, port, &app_type, &id).await.map(|answer| {
                 if answer["found"] != true {
                     json!({ "ok":false, "reason":"not_found" })
                 } else if let Some(mut snapshot) = answer["snapshot"].as_object().cloned() {
@@ -401,7 +432,7 @@ pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx, _port: u16) 
                 }
             })
         } else {
-            Ok(query_one(app.clone(), app_type, id, !relay).await)
+            Ok(query_one(app.clone(), port, app_type, id, !relay).await)
         }
     };
     match result {
