@@ -275,6 +275,27 @@ pub(super) fn apply(
     Ok(())
 }
 
+/// Cross-CLI switch driven by an Auto Provider pool (`cliSwitch` enabled).
+/// Preserves the shared `providerSelection` pool and keeps `provider = null`
+/// so the destination lane continues routing from the same pool.
+pub(super) fn apply_auto_switch(
+    root: &Path,
+    home: &Path,
+    id: &str,
+    row: &mut Value,
+    target: &str,
+    target_model: Option<&str>,
+) -> Result<(), String> {
+    let shared_selection = row["providerSelection"].clone();
+    apply(root, home, id, row, target, false)?;
+    row["providerSelection"] = shared_selection;
+    row["provider"] = Value::Null;
+    if let Some(model) = target_model.map(str::trim).filter(|m| !m.is_empty()) {
+        row["model"] = json!(model);
+    }
+    Ok(())
+}
+
 /// The per-lane summary with the vendor-auth lanes marked, as every other
 /// producer of `cliStates` does (a providerless lane never carries a provider).
 fn state_summary(row: &Value) -> Result<Value, String> {

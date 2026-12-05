@@ -400,14 +400,28 @@ impl Gateway {
     }
 
     fn restart_native_with_path(&mut self, path: &str) {
+        self.restart_native_with_env(path, &[]);
+    }
+
+    fn restart_native_with_env(&mut self, path: &str, extra_env: &[(&str, &str)]) {
         self.stop_native();
-        let mut next = Self::launch_native(self.dir.clone(), self.state.clone(), path);
+        let mut next =
+            Self::launch_native_with_env(self.dir.clone(), self.state.clone(), path, extra_env);
         std::mem::swap(self, &mut next);
         // Drop the old process handle without removing the reused state.
         next.dir = PathBuf::new();
     }
 
     fn launch_native(dir: PathBuf, state: PathBuf, path: &str) -> Self {
+        Self::launch_native_with_env(dir, state, path, &[])
+    }
+
+    fn launch_native_with_env(
+        dir: PathBuf,
+        state: PathBuf,
+        path: &str,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let binary = dir.join("claude-fixture");
         let log = fs::File::create(dir.join("gateway.log")).unwrap();
         let executable =
@@ -429,6 +443,9 @@ impl Gateway {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
+        for (k, v) in extra_env {
+            command.env(k, v);
+        }
         common::configure_gateway_command(&mut command);
         let child = command.spawn().expect("start production gateway");
         let mut gateway = Gateway {
@@ -4340,4 +4357,278 @@ async fn native_turn_classify_rewrites_pending_title_assigns_module_syncs_sqlite
     assert_eq!(air_task2["title"], "手工锁定标题");
 
     aux_server.abort();
+}
+
+#[cfg(unix)]
+fn write_fake_opencode_acp_script(fake_bin_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(fake_bin_dir).unwrap();
+    let script = r#"#!/bin/sh
+selected="opencode-go/kimi-k2.5"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/load"'*|*'"method":"session/resume"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_oc_cap_1","models":{"currentModelId":"opencode-go/kimi-k2.5","availableModels":[{"modelId":"opencode-go/kimi-k2.5"},{"modelId":"opencode/big-pickle"}]}}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*)
+      case "$line" in
+        *'"opencode/big-pickle"'*) selected="opencode/big-pickle" ;;
+        *'"opencode-go/kimi-k2.5"'*) selected="opencode-go/kimi-k2.5" ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      if [ "$selected" = "opencode-go/kimi-k2.5" ]; then
+        log_dir="$HOME/.local/share/opencode/log"
+        mkdir -p "$log_dir"
+        ts=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
+        printf 'timestamp=%s level=ERROR run=run_cap_1 session.id=ses_oc_cap_1 message="stream error" error.error="AI_APICallError: Upstream request failed: [prefill_cap_refused] the cell is at capacity; retry shortly (after 5 s)"\n' "$ts" >> "$log_dir/opencode.log"
+        sleep 30
+        exit 0
+      else
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_oc_cap_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"recovered on backup opencode line"}}}}\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#;
+    let path = fake_bin_dir.join("opencode");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_log_watchdog_capacity_error_triggers_same_cli_failover() {
+    let mut gateway = Gateway::start_native();
+    let fake_bin_dir = gateway.state.join("fake-opencode-same-cli-bin");
+    write_fake_opencode_acp_script(&fake_bin_dir);
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
+
+    gateway.stop_native();
+    mutate_native_records(&gateway, |rows| {
+        let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+        bound["cli"] = Value::from("opencode");
+        bound["cliSessionId"] = Value::Null;
+        bound["provider"] = Value::Null;
+        bound["model"] = Value::Null;
+        bound["providerSelection"] = serde_json::json!({
+            "version": 1,
+            "mode": "auto",
+            "maxAttempts": 3,
+            "candidates": [
+                {
+                    "providerId": "opencode-native:opencode-go",
+                    "model": "opencode-go/kimi-k2.5",
+                    "cli": "opencode",
+                    "priority": 1,
+                    "enabled": true
+                },
+                {
+                    "providerId": "opencode-native:opencode",
+                    "model": "opencode/big-pickle",
+                    "cli": "opencode",
+                    "priority": 2,
+                    "enabled": true
+                }
+            ]
+        });
+    });
+    gateway.restart_native_with_env(
+        &path_env,
+        &[
+            ("MULTICC_OPENCODE_LOG_MIN_SILENCE_MS", "200"),
+            ("MULTICC_OPENCODE_LOG_POLL_MS", "100"),
+        ],
+    );
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"oc-cap-same-1","text":"trigger opencode capacity failover"}"#,
+    )
+    .await;
+
+    let mut saw_switched = false;
+    let mut saw_backup_result = false;
+    let mut saw_text = false;
+    for _ in 0..80 {
+        let raw = match next(&mut socket).await {
+            Message::Text(text) => text,
+            _ => continue,
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "provider_route_event" && frame["routePhase"] == "switched" {
+            assert_eq!(frame["cli"], "opencode");
+            assert_eq!(frame["providerId"], "opencode-native:opencode");
+            assert_eq!(frame["attemptNo"], 2);
+            assert_eq!(frame["reasonCode"], "failover_provider_transient");
+            saw_switched = true;
+        }
+        if frame
+            .to_string()
+            .contains("recovered on backup opencode line")
+        {
+            saw_text = true;
+        }
+        if frame["type"] == "result" && frame["is_error"] != Value::Bool(true) {
+            assert_eq!(frame["providerId"], "opencode-native:opencode");
+            saw_backup_result = true;
+        }
+        if frame["type"] == "stream_end" {
+            break;
+        }
+    }
+    assert!(
+        saw_switched,
+        "expected same-CLI OpenCode failover switch event on capacity log stall; gateway log:\n{}",
+        gateway.log()
+    );
+    assert!(
+        saw_backup_result && saw_text,
+        "expected succeeded result on backup OpenCode line; gateway log:\n{}",
+        gateway.log()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_log_watchdog_capacity_error_triggers_cross_cli_failover_to_claude() {
+    let mut gateway = Gateway::start_native();
+    let fake_bin_dir = gateway.state.join("fake-opencode-cross-cli-bin");
+    write_fake_opencode_acp_script(&fake_bin_dir);
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
+
+    gateway.stop_native();
+    mutate_native_records(&gateway, |rows| {
+        let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+        bound["cli"] = Value::from("opencode");
+        bound["cliSessionId"] = Value::Null;
+        bound["provider"] = Value::Null;
+        bound["model"] = Value::Null;
+        bound["providerSelection"] = serde_json::json!({
+            "version": 1,
+            "mode": "auto",
+            "cliSwitch": "failover",
+            "maxAttempts": 3,
+            "candidates": [
+                {
+                    "providerId": "opencode-native:opencode-go",
+                    "model": "opencode-go/kimi-k2.5",
+                    "cli": "opencode",
+                    "priority": 1,
+                    "enabled": true
+                },
+                {
+                    "providerId": "good-prov",
+                    "model": "good-model",
+                    "cli": "claude",
+                    "priority": 2,
+                    "enabled": true
+                }
+            ]
+        });
+    });
+    fs::write(
+        gateway.state.join("providers.json"),
+        serde_json::json!([
+            {
+                "id": "good-prov",
+                "name": "Good Claude Backup",
+                "appType": "claude",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "http://127.0.0.1:1/good",
+                        "ANTHROPIC_AUTH_TOKEN": "sk-good",
+                        "ANTHROPIC_MODEL": "good-model"
+                    }
+                }
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    gateway.restart_native_with_env(
+        &path_env,
+        &[
+            ("MULTICC_OPENCODE_LOG_MIN_SILENCE_MS", "200"),
+            ("MULTICC_OPENCODE_LOG_POLL_MS", "100"),
+        ],
+    );
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"oc-cap-cross-1","text":"trigger opencode cross-cli failover"}"#,
+    )
+    .await;
+
+    let mut saw_cli_switched = false;
+    let mut saw_switched_route = false;
+    let mut saw_claude_result = false;
+    for _ in 0..80 {
+        let raw = match next(&mut socket).await {
+            Message::Text(text) => text,
+            _ => continue,
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "cli_switched" {
+            assert_eq!(frame["cli"], "claude");
+            saw_cli_switched = true;
+        }
+        if frame["type"] == "provider_route_event" && frame["routePhase"] == "switched" {
+            assert_eq!(frame["cli"], "claude");
+            assert_eq!(frame["providerId"], "good-prov");
+            assert_eq!(frame["attemptNo"], 2);
+            assert_eq!(frame["reasonCode"], "failover_provider_transient");
+            saw_switched_route = true;
+        }
+        if frame["type"] == "result" && frame["is_error"] != Value::Bool(true) {
+            assert_eq!(frame["cli"], "claude");
+            assert_eq!(frame["providerId"], "good-prov");
+            saw_claude_result = true;
+        }
+        if frame["type"] == "stream_end" {
+            break;
+        }
+    }
+    assert!(
+        saw_cli_switched,
+        "expected cli_switched frame to claude; gateway log:\n{}",
+        gateway.log()
+    );
+    assert!(
+        saw_switched_route,
+        "expected cross-CLI failover route event to good-prov; gateway log:\n{}",
+        gateway.log()
+    );
+    assert!(
+        saw_claude_result,
+        "expected succeeded result on Claude backup after OpenCode capacity stall; gateway log:\n{}",
+        gateway.log()
+    );
+
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.state.join("sessions.json")).unwrap())
+            .unwrap();
+    let bound = saved["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bound")
+        .unwrap();
+    assert_eq!(bound["cli"], "claude");
+    assert_eq!(bound["providerSelection"]["mode"], "auto");
 }

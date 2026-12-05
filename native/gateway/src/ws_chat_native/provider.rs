@@ -141,10 +141,13 @@ impl Provider {
             .await;
         }
         if !super::store::is_claude(record) {
-            if !attempted.is_empty() {
-                return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
-            }
-            return Self::load_vendor(&app.data_root, &app.home_dir, record).await;
+            return Self::load_vendor_with_attempted(
+                &app.data_root,
+                &app.home_dir,
+                record,
+                attempted,
+            )
+            .await;
         }
         let root = &app.data_root;
         let effective_selection = match selection(record)? {
@@ -309,62 +312,40 @@ impl Provider {
     }
 
     pub async fn load_vendor(root: &Path, home: &Path, record: &V) -> Result<Option<Self>, String> {
+        Self::load_vendor_with_attempted(root, home, record, &[]).await
+    }
+
+    pub async fn load_vendor_with_attempted(
+        root: &Path,
+        home: &Path,
+        record: &V,
+        attempted: &[String],
+    ) -> Result<Option<Self>, String> {
         let cli = super::store::cli(record);
-        // A native vendor line owns its credential through the CLI itself, but
-        // the model the session's auto pool selected still has to reach the CLI.
-        // Without it the runner falls back to its own default, which can resolve
-        // to a different (BYOK) provider inside the CLI.
-        if let Some(provider) = Self::native_line(root, record, &cli) {
-            return Ok(Some(provider));
-        }
-        if !super::cli_runner::env::supports_vendor_provider(&cli) {
-            return Ok(None);
-        }
+        let lane = multicc_core::cli_capability::name_of(&cli);
         let root_owned = root.to_owned();
         let home_owned = home.to_owned();
         let record_owned = record.clone();
-        let plan = tokio::task::spawn_blocking(move || {
-            super::cli_runner::env::prepare_vendor_provider(
+        let attempted_owned = attempted.to_vec();
+        tokio::task::spawn_blocking(move || {
+            Self::load_vendor_sync(
                 &root_owned,
                 &home_owned,
-                &cli,
                 &record_owned,
+                &lane,
+                &attempted_owned,
             )
         })
         .await
-        .map_err(|error| error.to_string())??;
-        Ok(plan.map(|plan| Self {
-            id: plan.id,
-            name: plan.name,
-            model: plan.model,
-            effort: None,
-            claude_workflow: None,
-            revision: plan.revision,
-            provider: Value::Null,
-            env: Value::Null,
-            codex_credential: None,
-            subagent: None,
-            protocol: "vendor",
-            data_root: root.to_path_buf(),
-            vendor_env: plan.env,
-            vendor_redactions: plan.redactions,
-            smart_route: None,
-        }))
+        .map_err(|error| error.to_string())?
     }
 
-    /// Resolve the native vendor line selected for this session.
-    ///
-    /// Native lanes (`<cli>-native:<id>`) never enter the BYOK vendor plan, so
-    /// the auto pool's candidate model used to be dropped and the CLI runner fell
-    /// back to its own default model.
-    fn native_line(root: &Path, record: &V, cli: &str) -> Option<Self> {
-        let (id, model) = Self::native_line_target(record, cli)?;
-        let canonical = multicc_core::cli_capability::name_of(cli);
-        let name = super::store::display_name(&canonical);
+    fn make_native_line(root: &Path, lane: &str, id: String, model: Option<String>) -> Self {
+        let name = super::store::display_name(lane);
         let revision = provider_attempt_identity::provider_revision(&JsString::from_rust_str(
-            &format!("{canonical}:native:{id}:{}", model.as_deref().unwrap_or("")),
+            &format!("{lane}:native:{id}:{}", model.as_deref().unwrap_or("")),
         ));
-        Some(Self {
+        Self {
             id,
             name,
             model,
@@ -380,9 +361,190 @@ impl Provider {
             vendor_env: Vec::new(),
             vendor_redactions: Vec::new(),
             smart_route: None,
-        })
+        }
     }
 
+    fn from_vendor_plan(root: &Path, plan: super::cli_runner::env::VendorProviderPlan) -> Self {
+        Self {
+            id: plan.id,
+            name: plan.name,
+            model: plan.model,
+            effort: None,
+            claude_workflow: None,
+            revision: plan.revision,
+            provider: Value::Null,
+            env: Value::Null,
+            codex_credential: None,
+            subagent: None,
+            protocol: "vendor",
+            data_root: root.to_path_buf(),
+            vendor_env: plan.env,
+            vendor_redactions: plan.redactions,
+            smart_route: None,
+        }
+    }
+
+    fn load_vendor_sync(
+        root: &Path,
+        home: &Path,
+        record: &V,
+        lane: &str,
+        attempted: &[String],
+    ) -> Result<Option<Self>, String> {
+        let is_attempted = |id: &str| attempted.iter().any(|seen| seen == id);
+        let record_model =
+            super::optional_text(record, "model").filter(|model| !model.trim().is_empty());
+        let fixed = super::optional_text(record, "provider")
+            .filter(|id| !id.is_empty() && id != "_default_");
+        if let Some(id) = fixed {
+            if is_attempted(&id) {
+                return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
+            }
+            if multicc_core::provider_registry::NativeProviderLine::parse(&id)
+                .is_some_and(|line| line.cli() == lane)
+            {
+                return Ok(Some(Self::make_native_line(root, lane, id, record_model)));
+            }
+            if !super::cli_runner::env::supports_vendor_provider(lane) {
+                return Ok(None);
+            }
+            return Ok(
+                super::cli_runner::env::prepare_vendor_provider_for_candidate(
+                    root, home, lane, record, &id, None,
+                )?
+                .map(|plan| Self::from_vendor_plan(root, plan)),
+            );
+        }
+
+        let record_json = js::to_serde(record);
+        let Some(selection) = record_json
+            .get("providerSelection")
+            .filter(|sel| sel.get("mode").and_then(Value::as_str) == Some("auto"))
+        else {
+            if !attempted.is_empty() {
+                return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
+            }
+            return Ok(None);
+        };
+
+        let mut lane_candidates: Vec<(f64, usize, String, Option<String>)> = selection
+            .get("candidates")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.get("enabled") != Some(&Value::Bool(false)))
+                    .filter(|(_, row)| {
+                        row.get("cli")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| multicc_core::cli_capability::name_of(c) == lane)
+                    })
+                    .filter_map(|(idx, row)| {
+                        let id = row.get("providerId").and_then(Value::as_str)?.trim();
+                        if id.is_empty() {
+                            return None;
+                        }
+                        let priority = row
+                            .get("priority")
+                            .and_then(Value::as_f64)
+                            .filter(|p| p.is_finite())
+                            .unwrap_or(idx as f64);
+                        let model = row
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty())
+                            .map(ToOwned::to_owned);
+                        Some((priority, idx, id.to_owned(), model))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if lane_candidates.is_empty() {
+            if !attempted.is_empty() {
+                return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
+            }
+            return Ok(None);
+        }
+        lane_candidates.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        let now = auth_runtime::now_ms();
+        let limit_entries = load_limit_entries(root);
+        let mut healthy = Vec::new();
+        let mut cooling = Vec::new();
+        for (_, _, id, model) in lane_candidates {
+            if is_attempted(&id) {
+                continue;
+            }
+            let effective_model = model.clone().or_else(|| record_model.clone());
+            if is_candidate_exhausted(&limit_entries, lane, &id, effective_model.as_deref(), now) {
+                continue;
+            }
+            let health = multicc_core::route_health::evaluate_route(
+                Some(root),
+                lane,
+                &id,
+                effective_model.as_deref(),
+                now,
+            );
+            if health.state == "cooling_down" {
+                cooling.push((id, model));
+            } else {
+                healthy.push((id, model));
+            }
+        }
+
+        let ordered = healthy.into_iter().chain(cooling);
+        let mut last_err: Option<String> = None;
+        for (cand_id, cand_model) in ordered {
+            if multicc_core::provider_registry::NativeProviderLine::parse(&cand_id)
+                .is_some_and(|line| line.cli() == lane)
+            {
+                return Ok(Some(Self::make_native_line(
+                    root,
+                    lane,
+                    cand_id,
+                    cand_model.or(record_model),
+                )));
+            }
+            if multicc_core::provider_catalog::is_official_provider_id(lane, Some(&json!(cand_id)))
+            {
+                return Ok(None);
+            }
+            if !super::cli_runner::env::supports_vendor_provider(lane) {
+                continue;
+            }
+            match super::cli_runner::env::prepare_vendor_provider_for_candidate(
+                root,
+                home,
+                lane,
+                record,
+                &cand_id,
+                cand_model.as_deref(),
+            ) {
+                Ok(Some(plan)) => return Ok(Some(Self::from_vendor_plan(root, plan))),
+                Ok(None) => return Ok(None),
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if !attempted.is_empty() {
+            Err("AUTO_PROVIDER_POOL_EXHAUSTED".into())
+        } else if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[cfg(test)]
     fn native_line_target(record: &V, cli: &str) -> Option<(String, Option<String>)> {
         let lane = multicc_core::cli_capability::name_of(cli);
         let record_model =
@@ -1062,6 +1224,224 @@ pub(super) fn last_route(record: &V) -> Option<Value> {
         "providerName":super::optional_text(last, "providerName"),
         "model":super::optional_text(last, "model")
     }))
+}
+
+fn load_limit_entries(root: &Path) -> V {
+    let limits_file = root.join("provider-limit-cache.db");
+    if limits_file.try_exists().unwrap_or(false) {
+        provider_limit_store::Store::open_existing(&limits_file)
+            .ok()
+            .and_then(|store| store.snapshot().ok())
+            .unwrap_or(V::Null)
+    } else {
+        V::Null
+    }
+}
+
+fn is_candidate_exhausted(
+    entries: &V,
+    lane: &str,
+    provider_id: &str,
+    model: Option<&str>,
+    now: f64,
+) -> bool {
+    let key = format!("{lane}:{provider_id}");
+    let entry = entries.get("entries").and_then(|map| map.get(&key));
+    let Some(entry) = entry else {
+        return false;
+    };
+    let facts = json!({"entry": js::to_serde(entry), "model": model, "now": now});
+    auto_provider_policy::limit_state(&facts.to_string())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|state| state["state"] == "exhausted")
+}
+
+fn cli_switch_enabled(selection: &Value) -> bool {
+    selection
+        .get("cliSwitch")
+        .is_some_and(multicc_core::js::serde::truthy)
+}
+
+#[derive(Clone, Debug)]
+struct PoolCandidate {
+    priority: f64,
+    index: usize,
+    lane: String,
+    provider_id: String,
+    model: Option<String>,
+}
+
+fn enabled_auto_candidates(record: &V, default_lane: &str) -> Option<(Value, Vec<PoolCandidate>)> {
+    if super::optional_text(record, "provider")
+        .filter(|id| !id.is_empty() && id != "_default_")
+        .is_some()
+    {
+        return None;
+    }
+    let raw = js::to_serde(record.get("providerSelection")?);
+    if raw.get("mode").and_then(Value::as_str) != Some("auto") {
+        return None;
+    }
+    let rows = raw.get("candidates")?.as_array()?;
+    let mut out: Vec<PoolCandidate> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.get("enabled") != Some(&Value::Bool(false)))
+        .filter_map(|(index, row)| {
+            let id = row.get("providerId").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let lane_raw = row
+                .get("cli")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_lane);
+            let lane = multicc_core::cli_capability::name_of(lane_raw);
+            let priority = row
+                .get("priority")
+                .and_then(Value::as_f64)
+                .filter(|p| p.is_finite())
+                .unwrap_or(index as f64);
+            let model = row
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(ToOwned::to_owned);
+            Some(PoolCandidate {
+                priority,
+                index,
+                lane,
+                provider_id: id.to_owned(),
+                model,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.priority
+            .partial_cmp(&b.priority)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    Some((raw, out))
+}
+
+/// Pick the next cross-CLI candidate when the active CLI's candidates are
+/// exhausted and `providerSelection.cliSwitch` is enabled.
+pub(super) fn next_cross_cli_candidate(
+    root: &Path,
+    record: &V,
+    attempted_providers: &[String],
+    attempted_clis: &[String],
+) -> Option<(String, String, Option<String>)> {
+    let current_lane = multicc_core::cli_capability::name_of(&super::store::cli(record));
+    let (selection, candidates) = enabled_auto_candidates(record, &current_lane)?;
+    if !cli_switch_enabled(&selection) {
+        return None;
+    }
+    let now = auth_runtime::now_ms();
+    let entries = load_limit_entries(root);
+    let mut healthy = Vec::new();
+    let mut cooling = Vec::new();
+    for cand in candidates {
+        if cand.lane == current_lane
+            || attempted_clis.iter().any(|c| c == &cand.lane)
+            || attempted_providers.iter().any(|p| p == &cand.provider_id)
+            || !multicc_core::cli_switch::SUPPORTED_CHAT_CLIS.contains(&cand.lane.as_str())
+        {
+            continue;
+        }
+        if is_candidate_exhausted(
+            &entries,
+            &cand.lane,
+            &cand.provider_id,
+            cand.model.as_deref(),
+            now,
+        ) {
+            continue;
+        }
+        let health = multicc_core::route_health::evaluate_route(
+            Some(root),
+            &cand.lane,
+            &cand.provider_id,
+            cand.model.as_deref(),
+            now,
+        );
+        if health.state == "cooling_down" {
+            cooling.push(cand);
+        } else {
+            healthy.push(cand);
+        }
+    }
+    healthy
+        .into_iter()
+        .chain(cooling)
+        .next()
+        .map(|cand| (cand.lane, cand.provider_id, cand.model))
+}
+
+/// At turn start, if every enabled candidate on the session's current CLI is
+/// exhausted or cooling down while `cliSwitch` is enabled and another CLI has
+/// a healthy candidate, return that target CLI so `prepare_turn` can hand off
+/// cleanly before launching a doomed attempt.
+pub(super) fn should_preempt_cross_cli(root: &Path, record: &V) -> Option<String> {
+    let current_lane = multicc_core::cli_capability::name_of(&super::store::cli(record));
+    let (selection, candidates) = enabled_auto_candidates(record, &current_lane)?;
+    if !cli_switch_enabled(&selection) {
+        return None;
+    }
+    let now = auth_runtime::now_ms();
+    let entries = load_limit_entries(root);
+    let has_healthy_current = candidates
+        .iter()
+        .filter(|cand| cand.lane == current_lane)
+        .any(|cand| {
+            !is_candidate_exhausted(
+                &entries,
+                &cand.lane,
+                &cand.provider_id,
+                cand.model.as_deref(),
+                now,
+            ) && multicc_core::route_health::evaluate_route(
+                Some(root),
+                &cand.lane,
+                &cand.provider_id,
+                cand.model.as_deref(),
+                now,
+            )
+            .state
+                != "cooling_down"
+        });
+    if has_healthy_current {
+        return None;
+    }
+    candidates
+        .into_iter()
+        .filter(|cand| {
+            cand.lane != current_lane
+                && multicc_core::cli_switch::SUPPORTED_CHAT_CLIS.contains(&cand.lane.as_str())
+        })
+        .find(|cand| {
+            !is_candidate_exhausted(
+                &entries,
+                &cand.lane,
+                &cand.provider_id,
+                cand.model.as_deref(),
+                now,
+            ) && multicc_core::route_health::evaluate_route(
+                Some(root),
+                &cand.lane,
+                &cand.provider_id,
+                cand.model.as_deref(),
+                now,
+            )
+            .state
+                != "cooling_down"
+        })
+        .map(|cand| cand.lane)
 }
 
 fn catalog(root: &Path) -> Result<Vec<Value>, String> {
@@ -2848,6 +3228,155 @@ mod tests {
         assert_eq!(
             exhausted.err().as_deref(),
             Some("AUTO_PROVIDER_POOL_EXHAUSTED")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn load_vendor_with_attempted_fails_over_between_opencode_lines_and_cross_cli() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-opencode-failover-{}",
+            multicc_core::random_id::random_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = js::from_serde(&json!({
+            "id": "task-oc",
+            "cli": "opencode",
+            "model": null,
+            "providerSelection": {
+                "version": 1,
+                "mode": "auto",
+                "cliSwitch": "failover",
+                "maxAttempts": 4,
+                "candidates": [
+                    {
+                        "providerId": "opencode-native:opencode-go",
+                        "model": "opencode-go/kimi-k2.5",
+                        "cli": "opencode",
+                        "priority": 1,
+                        "enabled": true
+                    },
+                    {
+                        "providerId": "opencode-native:opencode",
+                        "model": "opencode/big-pickle",
+                        "cli": "opencode",
+                        "priority": 2,
+                        "enabled": true
+                    },
+                    {
+                        "providerId": "claude-backup",
+                        "model": "sonnet",
+                        "cli": "claude",
+                        "priority": 3,
+                        "enabled": true
+                    }
+                ]
+            }
+        }));
+
+        // Attempt 1 picks priority 1 OpenCode native line.
+        let first = Provider::load_vendor_with_attempted(&dir, &dir, &record, &[])
+            .await
+            .unwrap()
+            .expect("first opencode line");
+        assert_eq!(first.id, "opencode-native:opencode-go");
+        assert_eq!(first.model.as_deref(), Some("opencode-go/kimi-k2.5"));
+
+        // Attempt 2 skips opencode-go and picks opencode-native:opencode.
+        let second = Provider::load_vendor_with_attempted(
+            &dir,
+            &dir,
+            &record,
+            &["opencode-native:opencode-go".to_string()],
+        )
+        .await
+        .unwrap()
+        .expect("second opencode line");
+        assert_eq!(second.id, "opencode-native:opencode");
+        assert_eq!(second.model.as_deref(), Some("opencode/big-pickle"));
+
+        // Once all OpenCode lines are attempted, same-CLI pool returns exhausted...
+        let exhausted = Provider::load_vendor_with_attempted(
+            &dir,
+            &dir,
+            &record,
+            &[
+                "opencode-native:opencode-go".to_string(),
+                "opencode-native:opencode".to_string(),
+            ],
+        )
+        .await;
+        assert_eq!(
+            exhausted.err().as_deref(),
+            Some("AUTO_PROVIDER_POOL_EXHAUSTED")
+        );
+
+        // ...and cross-CLI selector picks claude-backup.
+        let cross = next_cross_cli_candidate(
+            &dir,
+            &record,
+            &[
+                "opencode-native:opencode-go".to_string(),
+                "opencode-native:opencode".to_string(),
+            ],
+            &["opencode".to_string()],
+        );
+        assert_eq!(
+            cross,
+            Some((
+                "claude".to_string(),
+                "claude-backup".to_string(),
+                Some("sonnet".to_string())
+            ))
+        );
+
+        // When cliSwitch is absent/false, cross-CLI failover is disabled.
+        let no_switch = js::from_serde(&json!({
+            "id": "task-oc-no-switch",
+            "cli": "opencode",
+            "providerSelection": {
+                "version": 1,
+                "mode": "auto",
+                "candidates": [
+                    { "providerId": "opencode-native:opencode-go", "cli": "opencode", "priority": 1 },
+                    { "providerId": "claude-backup", "cli": "claude", "priority": 2 }
+                ]
+            }
+        }));
+        assert!(next_cross_cli_candidate(
+            &dir,
+            &no_switch,
+            &["opencode-native:opencode-go".to_string()],
+            &["opencode".to_string()],
+        )
+        .is_none());
+
+        // Turn-start preemption stays on OpenCode while at least one OpenCode line is healthy...
+        assert!(should_preempt_cross_cli(&dir, &record).is_none());
+
+        // ...and preempts to Claude once all OpenCode candidates are in route_health cooldown.
+        let now = auth_runtime::now_ms();
+        for (pid, model) in [
+            ("opencode-native:opencode-go", "opencode-go/kimi-k2.5"),
+            ("opencode-native:opencode", "opencode/big-pickle"),
+        ] {
+            multicc_core::route_health::record_failure(
+                Some(&dir),
+                &multicc_core::route_health::FaultReport {
+                    cli: "opencode".into(),
+                    provider_id: pid.into(),
+                    model: Some(model.into()),
+                    category: Some("provider_transient".into()),
+                    message: Some("[prefill_cap_refused] the cell is at capacity".into()),
+                    ..Default::default()
+                },
+                now,
+            );
+        }
+        assert_eq!(
+            should_preempt_cross_cli(&dir, &record).as_deref(),
+            Some("claude")
         );
 
         let _ = std::fs::remove_dir_all(&dir);
