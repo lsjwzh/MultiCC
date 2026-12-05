@@ -340,7 +340,10 @@ class _RunChipState extends State<RunChip> {
     ChatProvider live,
   ) {
     final count = selection.candidates.where((c) => c.enabled).length;
-    final how = selection.routing != null ? '按难度' : '按顺序';
+    final routing = selection.routing;
+    final isSmart = routing != null &&
+        (routing.provider == 'smart' || routing.tiering == 'intelligence');
+    final how = routing == null ? '按顺序' : (isSmart ? '智能切换' : '按难度');
     // 同 Web 的线路药丸：池子认得出是哪份预设就把预设名摆在「自动」后面。
     final preset = runConfigPresetNameFor(selection);
     final actual = live.activeProviderName;

@@ -1420,5 +1420,92 @@
     return { stop, watchSelected, warmRelay, paintModelStatus };
   }
 
-  return Object.freeze({ BORROWED_ONLY_CLIS, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createModelCatalogSync, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOriginalProviderForCli, poolRows, reasoningValues, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
+  const OFFICIAL_GLOBAL_SMART_PRESET_ID = 'official:global-smart';
+  const OFFICIAL_DEFAULT_REEVAL_MS = 24 * 60 * 60 * 1000;
+
+  function isOfficialPreset(item) {
+    if (!item || typeof item !== 'object') return false;
+    return item.official === true || String(item.id || '').trim() === OFFICIAL_GLOBAL_SMART_PRESET_ID;
+  }
+
+  function officialPresets(tt) {
+    const label = typeof tt === 'function'
+      ? tt('runConfigOfficialGlobalSmart', '全局智能')
+      : '全局智能';
+    return [Object.freeze({
+      id: OFFICIAL_GLOBAL_SMART_PRESET_ID,
+      name: label,
+      official: true,
+      protocol: 'anthropic',
+      pick: 'smart',
+      tiering: 'intelligence',
+      smartPreference: 'balanced',
+      evaluator: 'aux',
+      poolMode: 'exclude',
+      excludedProviders: Object.freeze([]),
+      allowAutoEffort: true,
+      preferMaxQuota: true,
+      reevalIntervalMs: OFFICIAL_DEFAULT_REEVAL_MS,
+      maxAttempts: 2,
+      sticky: true,
+      recent: false,
+      savedAt: 0,
+      candidates: Object.freeze([]),
+    })];
+  }
+
+  function mergeWithOfficialPresets(list, tt) {
+    const builtins = officialPresets(tt);
+    const ids = new Set(builtins.map(item => item.id));
+    const user = (Array.isArray(list) ? list : [])
+      .filter(item => item && !isOfficialPreset(item) && !ids.has(String(item.id || '').trim()));
+    return [...builtins, ...user];
+  }
+
+  function renderPresetBar({ doc, el, option, show, tt, presets, activePresetId, presetSelect, presetDelete, presetChips, missingCount, missingSuffix, onApply, onDelete }) {
+    const labelOf = item => {
+      const base = item.name || tt('runConfigPresetRecent', '最近用过');
+      if (isOfficialPreset(item)) {
+        return tt('runConfigPresetOfficialOption', '{name}（官方）', { name: base });
+      }
+      return base + missingSuffix(missingCount(item));
+    };
+    presetSelect.replaceChildren(option(doc, '', presets.length
+      ? tt('autoEditorPresetPlaceholder', '套用预设…') : tt('autoEditorPresetEmpty', '还没有预设')),
+    ...presets.map(item => option(doc, item.id, labelOf(item))));
+    const active = presets.find(item => item.id === activePresetId) || null;
+    const resolvedActiveId = active ? active.id : '';
+    presetSelect.value = resolvedActiveId;
+    presetSelect.disabled = !presets.length;
+    show(presetDelete, !!active && !isOfficialPreset(active));
+    presetChips.replaceChildren(...presets.map(item => {
+      const official = isOfficialPreset(item);
+      const chip = el(doc, 'span', `rc-preset-chip${official ? ' is-official' : ''}${item.id === resolvedActiveId ? ' is-active' : ''}`);
+      const label = item.name || tt('runConfigPresetRecent', '最近用过');
+      const gone = official ? 0 : missingCount(item);
+      const trigger = el(doc, 'button', 'rc-preset-chip-apply');
+      trigger.type = 'button';
+      if (official) trigger.append(el(doc, 'span', 'rc-preset-badge', tt('runConfigPresetOfficialBadge', '官方')));
+      const text = el(doc, 'span', null, label + missingSuffix(gone));
+      if (gone > 0) {
+        text.classList.add('is-missing');
+        text.title = tt('runConfigPresetMissingHint', '这份预设里有线路的供应商已被删除；套用时会跳过这些线路，只套用其余有效线路。');
+      }
+      trigger.append(text);
+      trigger.onclick = () => onApply(item.id);
+      chip.append(trigger);
+      if (!official) {
+        const remove = el(doc, 'button', 'rc-preset-chip-x', '✕');
+        remove.type = 'button';
+        remove.title = remove.ariaLabel = `${tt('autoEditorPresetDelete', '删除预设')}：${label}`;
+        remove.onclick = () => onDelete(item.id);
+        chip.append(remove);
+      }
+      return chip;
+    }));
+    show(presetChips, presets.length > 0);
+    return resolvedActiveId;
+  }
+
+  return Object.freeze({ BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createModelCatalogSync, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, mergeWithOfficialPresets, officialPresets, poolRows, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
 });

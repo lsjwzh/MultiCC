@@ -508,4 +508,70 @@ void main() {
       isEmpty,
     );
   });
+
+  test('官方预设「全局智能」离线也能认出名字，且保存/删除不把官方预设写回用户列表', () async {
+    final selection = SessionProviderSelection(
+      protocol: 'anthropic',
+      presetId: officialGlobalSmartPresetId,
+      candidates: const [
+        SessionProviderCandidate(
+          providerId: 'a',
+          priority: 1,
+          enabled: true,
+          cli: 'claude',
+        ),
+        SessionProviderCandidate(
+          providerId: 'b',
+          priority: 2,
+          enabled: true,
+          cli: 'codex',
+        ),
+      ],
+      maxAttempts: 2,
+    );
+    expect(runConfigPresetNameFor(selection, const []), officialGlobalSmartPresetName);
+
+    final settings = await mockSettings({
+      runConfigPresetKey: jsonEncode([
+        {
+          'id': officialGlobalSmartPresetId,
+          'name': officialGlobalSmartPresetName,
+          'official': true,
+          'protocol': 'anthropic',
+          'pick': 'smart',
+          'poolMode': 'exclude',
+          'candidates': const <Map<String, dynamic>>[],
+        },
+        presetJson(id: 'u1', name: 'U1'),
+      ]),
+    });
+    late http.Request putRequest;
+    final store = RunConfigPresetStore(
+      settings: settings,
+      httpClient: MockClient((request) async {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        if (request.method == 'PUT') putRequest = request;
+        return jsonResponse(200, {'ok': true, 'presets': body['presets']});
+      }),
+    );
+    await store.save(
+      RunConfigPreset(
+        id: 'u2',
+        name: 'U2',
+        protocol: 'anthropic',
+        rows: [
+          RunPoolRow(lane: 'claude', providerId: 'a'),
+          RunPoolRow(lane: 'claude', providerId: 'b'),
+        ],
+        pickOrder: RunPickOrder.order,
+        tiering: RunTiering.jev,
+        maxAttempts: 2,
+        sticky: true,
+        savedAt: 10,
+      ),
+    );
+    final sent = jsonDecode(putRequest.body) as Map<String, dynamic>;
+    final ids = (sent['presets'] as List).map((item) => item['id']).toList();
+    expect(ids, ['u2', 'u1']);
+  });
 }
