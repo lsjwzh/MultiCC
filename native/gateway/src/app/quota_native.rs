@@ -3,7 +3,9 @@ use std::{collections::HashSet, path::Path, sync::Arc};
 
 use futures_util::{stream, StreamExt};
 use multicc_core::{
-    account_subscription as accounts, durable_state, js, provider_routing, provider_store,
+    account_subscription as accounts, claude_quota, durable_state, js,
+    official_accounts::{self, Vendor},
+    provider_credentials, provider_limit_store, provider_routing, provider_store,
     quota_routes::{self, BarInput, BAR_KINDS},
     usage_limit_poll,
 };
@@ -438,4 +440,220 @@ pub(super) async fn qoder(app: &Arc<App>) -> Value {
             .ok().filter(|reply| reply.status == 200).map(parse);
         json!({"status":"ok","fetchedAt":super::super::now_ms(),"quota":quota,"plan":plan,"source":"saved-cookies"})
     }).await
+}
+
+fn claude_usage_endpoint() -> String {
+    std::env::var("MULTICC_CLAUDE_USAGE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "https://api.anthropic.com/api/oauth/usage".to_owned())
+}
+
+fn parse_claude_oauth_summary(usage: &Value, fetched_at: i64) -> (Vec<Value>, Vec<Value>) {
+    let mut summary = Vec::new();
+    let mut record_rows = Vec::new();
+    for (key, window, limit_window, label) in [
+        ("five_hour", "5h", "5h", "Current session"),
+        ("seven_day", "1wk", "7d", "All models"),
+        ("seven_day_sonnet", "1wk", "7d", "Sonnet"),
+        ("seven_day_opus", "1wk", "7d", "Opus"),
+    ] {
+        let Some(section) = usage.get(key).filter(|v| v.is_object()) else {
+            continue;
+        };
+        let Some(used) = section
+            .get("utilization")
+            .filter(|v| !v.is_null())
+            .map(js::serde::js_to_number)
+            .filter(|n| n.is_finite())
+        else {
+            continue;
+        };
+        let used = used.clamp(0.0, 100.0);
+        let reset_ms = section
+            .get("resets_at")
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis());
+        summary.push(json!({
+            "window": window,
+            "label": label,
+            "usedPercent": used,
+            "resetMs": reset_ms,
+            "observedAtMs": fetched_at,
+        }));
+        if matches!(key, "five_hour" | "seven_day") {
+            record_rows.push(json!({
+                "window": limit_window,
+                "label": label,
+                "usedPercent": used,
+                "resetMs": reset_ms,
+            }));
+        }
+    }
+    (summary, record_rows)
+}
+
+fn read_passive_claude_live(data_root: &Path, now_ms: f64) -> Value {
+    let Ok(store) = provider_limit_store::Store::open_without_legacy(
+        &data_root.join("provider-limit-cache.db"),
+        Some(&data_root.join("provider-limit-cache.json")),
+        now_ms,
+    ) else {
+        return Value::Null;
+    };
+    let active =
+        official_accounts::selected(data_root, Vendor::Claude).unwrap_or_else(|_| "global".into());
+    let provider_id = Vendor::Claude.provider_id(&active);
+    let Ok(snap) = store.snapshot() else {
+        return Value::Null;
+    };
+    let snapshot = js::to_serde(&snap);
+    let entry = snapshot
+        .get("claude")
+        .and_then(|table| {
+            table
+                .get(&provider_id)
+                .or_else(|| table.get("claude-official"))
+        })
+        .cloned()
+        .unwrap_or(Value::Null);
+    if !entry.is_object() {
+        return Value::Null;
+    }
+    let windows = entry["windows"].as_array().cloned().unwrap_or_default();
+    if windows.is_empty() {
+        return Value::Null;
+    }
+    json!({
+        "observedAtMs": entry["observedAtMs"].as_f64().unwrap_or(now_ms),
+        "windows": windows,
+    })
+}
+
+async fn resolve_claude_oauth_token(app: &App) -> (String, Option<String>) {
+    let data = app.data_root.clone();
+    let home = app.home_dir.clone();
+    let active_token = tokio::task::spawn_blocking(move || {
+        let active =
+            official_accounts::selected(&data, Vendor::Claude).unwrap_or_else(|_| "global".into());
+        if active == "global" || !official_accounts::valid_id(&active) {
+            return (active, None);
+        }
+        let file = accounts::claude_account_file(&home, &active);
+        let Ok(raw) = official_accounts::credential(&file, "readJson", None, false, None) else {
+            return (active, None);
+        };
+        let now = super::super::now_ms() as f64;
+        let usable = provider_credentials::run(&json!({
+            "operation": "usable",
+            "stored": provider_credentials::stored(&raw),
+            "now": now,
+            "margin": 0,
+        }));
+        let token = usable.ok().and_then(|v| {
+            v["token"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        (active, token)
+    })
+    .await
+    .unwrap_or_else(|_| ("global".into(), None));
+
+    if let (account_id, Some(token)) = active_token {
+        return (account_id, Some(token));
+    }
+
+    let global = super::super::account_routes::read_global_claude(&app.home_dir).await;
+    let token = global["accessToken"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    ("global".into(), token)
+}
+
+/// Native Claude official OAuth quota fetch + passive header composition + cache write.
+/// Returns `(result, composed_usage, composed_live, now_ms)`.
+pub(super) async fn claude(
+    app: &Arc<App>,
+    session: &str,
+    _force: bool,
+) -> (Value, Value, Value, f64) {
+    let key = format!("claude-quota\0{session}");
+    let task = Arc::clone(app);
+    let result = app
+        .account_subscription
+        .run_with(key, move || async move {
+            let (account_id, token) = resolve_claude_oauth_token(&task).await;
+            let Some(token) = token else {
+                return json!({
+                    "status": "needs_login",
+                    "error": "未找到 Claude OAuth 凭证，请先登录 claude",
+                });
+            };
+            let endpoint = claude_usage_endpoint();
+            let usage = match super::super::account_routes::claude_get(
+                &task, &endpoint, &token, true,
+            )
+            .await
+            {
+                Ok(usage) => usage,
+                Err(Some(401 | 403)) => {
+                    return json!({
+                        "status": "needs_login",
+                        "error": "Claude 登录凭证已失效，请重新登录 claude",
+                    });
+                }
+                Err(Some(status)) => {
+                    return unavailable(&format!("Claude usage API returned HTTP {status}"));
+                }
+                Err(None) => {
+                    return unavailable("Claude usage request failed");
+                }
+            };
+            let fetched_at = super::super::now_ms();
+            let (summary, record_rows) = parse_claude_oauth_summary(&usage, fetched_at);
+            if !record_rows.is_empty() {
+                let data = task.data_root.clone();
+                let acct = account_id.clone();
+                let at = fetched_at as f64;
+                let _ = tokio::task::spawn_blocking(move || {
+                    super::super::account_routes::record_windows(
+                        &data,
+                        Vendor::Claude,
+                        &acct,
+                        record_rows,
+                        at,
+                    )
+                })
+                .await;
+            }
+            json!({
+                "status": "ok",
+                "fetchedAt": fetched_at,
+                "source": "oauth",
+                "summary": summary,
+            })
+        })
+        .await;
+    let now_ms = super::super::now_ms() as f64;
+    let root = app.data_root.clone();
+    let live = tokio::task::spawn_blocking(move || read_passive_claude_live(&root, now_ms))
+        .await
+        .unwrap_or(Value::Null);
+    let composed = claude_quota::run(&json!({
+        "op": "compose",
+        "usage": result,
+        "live": live,
+        "nowMs": now_ms,
+    }));
+    let composed_usage = composed
+        .get("usage")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| result.clone());
+    let composed_live = composed.get("live").cloned().unwrap_or(Value::Null);
+    (result, composed_usage, composed_live, now_ms)
 }

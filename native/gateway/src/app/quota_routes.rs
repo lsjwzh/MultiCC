@@ -633,6 +633,7 @@ async fn answer(
             express::json(ctx, status, &body, &[])
         }
 
+        Route::ClaudeQuotaGet if !app.node_enabled => claude_native_quota(app, ctx).await,
         Route::ClaudeQuotaGet => claude_quota(ctx, host).await,
         Route::BarsIdleGet => express::json(ctx, 200, &idle_bars(), &[]),
         Route::BarsStateGet => {
@@ -913,6 +914,34 @@ async fn claude_state(
     })
 }
 
+/// Standalone Rust `GET /api/claude/quota`: fetches OAuth usage + composes passive
+/// headers + records bar cache without requiring Node.
+async fn claude_native_quota(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
+    let session = string_only(q_json(ctx, "session").as_ref());
+    let force = match q_json(ctx, "force") {
+        Some(Value::String(text)) => text == "1" || text == "true",
+        _ => false,
+    };
+    let (result, composed_usage, composed_live, now_ms) =
+        native::claude(app, &session, force).await;
+    let bar = claude_bar(Some(&composed_usage), Some(&composed_live), now_ms);
+    let input = BarInput {
+        kind: "claude".into(),
+        session,
+        base_url: String::new(),
+        host: String::new(),
+        force,
+    };
+    let _ = native::commit_bar(app, &input, &result, &bar, true).await;
+    let status = status_value(Some(&result), "idle");
+    express::json(
+        ctx,
+        claude_http(&status),
+        &claude_body(Some(&result), status, bar),
+        &[],
+    )
+}
+
 /// `GET /api/claude/quota`: this route reads only `?session=` / `?force=`
 /// (never the body, and never `text()`-sanitized) — see the retired handler.
 async fn claude_quota(ctx: &RequestCtx, host: u16) -> Response<Body> {
@@ -1022,6 +1051,16 @@ async fn refresh_bar(
             .cloned()
             .unwrap_or_else(|| fixed("unavailable", "codex quota refresh failed"));
         let bar = render_bar("codex", Some(&result), &json!({}));
+        return Ok(Refresh::Ok {
+            result,
+            bar,
+            missing: false,
+        });
+    }
+    if input.kind == "claude" && !app.node_enabled {
+        let (result, composed_usage, composed_live, now_ms) =
+            native::claude(app, &input.session, input.force).await;
+        let bar = claude_bar(Some(&composed_usage), Some(&composed_live), now_ms);
         return Ok(Refresh::Ok {
             result,
             bar,

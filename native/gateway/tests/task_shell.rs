@@ -881,3 +881,160 @@ fn routes_outside_the_cluster_are_left_to_node() {
         "unclaimed paths never reach the host port"
     );
 }
+
+#[test]
+fn standalone_task_shell_index_fork_and_delete_work_without_node() {
+    let dir = unique("standalone-shell");
+    let data = dir.join("data");
+    let home = dir.join("home");
+    let repo = dir.join("repo");
+    for path in [&dir, &data, &home, &repo] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let run_git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("git command");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-b", "main"]);
+    fs::write(repo.join("README.md"), "shell test\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "init"]);
+
+    let port = free_port();
+    let log = fs::File::create(dir.join("gateway.log")).unwrap();
+    let mut cmd = Command::new(GATEWAY_BIN);
+    cmd.arg("serve")
+        .arg("--cwd")
+        .arg(&dir)
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+        )
+        .env("PORT", port.to_string())
+        .env("ACCESS_TOKEN", TOKEN)
+        .env("HOME", &home)
+        .env("TMPDIR", &home)
+        .env("MULTICC_DATA_DIR", &data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    let mut child = cmd.spawn().expect("spawn standalone multicc-gateway");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let request = |method: &str, path: &str, body: Option<&Value>| -> (u16, Value) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect gateway");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let bytes = body.map(|v| v.to_string()).unwrap_or_default();
+        let mut raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Access-Token: {TOKEN}\r\nConnection: close\r\n"
+        );
+        if body.is_some() {
+            raw.push_str("Content-Type: application/json\r\n");
+            raw.push_str(&format!("Content-Length: {}\r\n", bytes.len()));
+        }
+        raw.push_str("\r\n");
+        raw.push_str(&bytes);
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body_text) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed: Value = serde_json::from_str(body_text).unwrap_or_else(|e| {
+            panic!("expected JSON ({e}), status={status}, body={body_text:?}");
+        });
+        (status, parsed)
+    };
+
+    let (dir_status, dir_body) = request(
+        "POST",
+        "/api/directories",
+        Some(&json!({ "path": repo.to_string_lossy() })),
+    );
+    assert_eq!(dir_status, 200, "dir create: {dir_body}");
+    let dir_id = dir_body["id"].as_str().unwrap().to_owned();
+
+    let (sess_status, sess_body) = request(
+        "POST",
+        &format!("/api/directories/{dir_id}/sessions"),
+        Some(&json!({ "kind": "chat", "cli": "claude", "label": "Shell Base" })),
+    );
+    assert_eq!(sess_status, 200, "session create: {sess_body}");
+    let session_id = sess_body["id"].as_str().unwrap().to_owned();
+
+    let (open_status, opened) = request(
+        "POST",
+        "/api/task-shells",
+        Some(&json!({ "sessionId": session_id })),
+    );
+    assert_eq!(open_status, 200, "shell open: {opened}");
+    let shell_id = opened["shell"]["id"]
+        .as_str()
+        .or_else(|| opened["id"].as_str())
+        .expect("shell id")
+        .to_owned();
+    let task_id = opened["shell"]["currentTaskId"]
+        .as_str()
+        .or_else(|| opened["shell"]["defaultTaskId"].as_str())
+        .or_else(|| sess_body["taskId"].as_str())
+        .expect("task id")
+        .to_owned();
+
+    // 1. GET /api/task-shells/:shellId/task-index
+    let (idx_status, idx_body) = request(
+        "GET",
+        &format!("/api/task-shells/{shell_id}/task-index?includeEmpty=1"),
+        None,
+    );
+    assert_eq!(idx_status, 200, "task-index: {idx_body}");
+    assert_eq!(idx_body["shellId"], json!(shell_id));
+    assert!(idx_body["tasks"].is_array());
+
+    // 2. POST /api/task-shell-tasks/:taskId/fork
+    let (fork_status, forked) = request(
+        "POST",
+        &format!("/api/task-shell-tasks/{task_id}/fork"),
+        Some(&json!({ "title": "Forked Branch" })),
+    );
+    assert_eq!(fork_status, 200, "fork: {forked}");
+    assert_eq!(forked["ok"], json!(true));
+    assert_eq!(forked["forkedFromTaskId"], json!(task_id));
+    assert_eq!(forked["task"]["title"], json!("Forked Branch"));
+
+    // 3. DELETE /api/task-shells/:shellId
+    let (del_status, deleted) = request("DELETE", &format!("/api/task-shells/{shell_id}"), None);
+    assert_eq!(del_status, 200, "delete shell: {deleted}");
+    assert_eq!(deleted["ok"], json!(true));
+    assert_eq!(deleted["removed"], json!(true));
+
+    let (gone_status, _) = request("GET", &format!("/api/task-shells/{shell_id}"), None);
+    assert_eq!(gone_status, 404);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}

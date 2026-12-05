@@ -419,7 +419,7 @@ fn valid_url(value: &str) -> bool {
                 .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host()))
 }
 
-fn persist(file: &Path, entries: &[(&str, &str)]) -> io::Result<()> {
+pub(super) fn persist_env(file: &Path, entries: &[(&str, &str)]) -> io::Result<()> {
     // VAPID provisioning writes this file under the same cross-process lock.
     let _guard = provider_store::lock(file).map_err(io::Error::other)?;
     let current = match std::fs::read_to_string(file) {
@@ -476,7 +476,7 @@ pub(super) async fn save(app: &Arc<App>, ctx: &RequestCtx, body: Value) -> Respo
             *target = value.to_owned();
         }
         if !entries.is_empty() {
-            persist(&dotenv::config_path(&app.package_root), &entries)?;
+            persist_env(&dotenv::config_path(&app.package_root), &entries)?;
             *app.notifications.current.write().unwrap() = next;
         }
         Ok(true)

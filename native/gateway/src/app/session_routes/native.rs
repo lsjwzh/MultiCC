@@ -58,6 +58,17 @@ pub(super) async fn handle(
         Route::LivenessGet => liveness(app, id).await,
         Route::NoteCreatePost | Route::NotesListGet => notes(app, id, route, body).await,
         Route::ForkPost => fork(app, id, body).await,
+        Route::RoleWorkersPut => Err(refusal(
+            410,
+            json!({
+                "ok": false,
+                "code": "role_sessions_retired",
+                "error": "Roles are task attachments. Create a task, then attach its roles.",
+                "url": "/air",
+            }),
+        )),
+        Route::BundleExportGet => export_bundle(app, id, query).await,
+        Route::ImportPost => import_bundle(app, body).await,
         _ => return None,
     };
     let (status, value) = match result {
@@ -292,8 +303,20 @@ fn apply_profile(root: &Path, record: &mut Value, body: &Value) -> Result<(), St
                 .as_str()
                 .filter(|m| create_rules::valid_model(m))
                 .ok_or_else(|| fail(400, multicc_core::session_subagent::ERR_MODEL_REQUIRED))?;
-            record["subagent"] = json!({"providerId":id,"model":model,
-                "source":if body["subagentInherited"] == true { "inherited" } else { "explicit" }});
+            let same_route =
+                record["subagent"]["providerId"] == id && record["subagent"]["model"] == model;
+            let prev_inherited = record["subagent"]["inherited"] == true
+                || record["subagent"]["source"] == "inherited";
+            let inherited = multicc_core::session_subagent::should_mark_inherited(
+                same_route,
+                prev_inherited,
+                body["subagentInherited"] == true,
+            );
+            record["subagent"] = if inherited {
+                json!({"providerId":id,"model":model,"inherited":true,"source":"inherited"})
+            } else {
+                json!({"providerId":id,"model":model,"source":"explicit"})
+            };
         }
     }
     Ok(())
@@ -3079,4 +3102,347 @@ async fn fork(app: &App, id: &str, body: &Value) -> Result<Value, String> {
     Ok(
         json!({"ok":true,"id":record["id"],"session":record,"url":format!("/?id={}",text(&record["id"]))}),
     )
+}
+
+fn safe_bundle_memory_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && name.to_ascii_lowercase().ends_with(".md")
+}
+
+fn read_session_memory_files(folder: &Path) -> Map<String, Value> {
+    let mut files = Map::new();
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return files;
+    };
+    let mut total_bytes = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !safe_bundle_memory_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 256 * 1024 {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            total_bytes = total_bytes.saturating_add(text.len());
+            if total_bytes > 2 * 1024 * 1024 {
+                break;
+            }
+            files.insert(name, Value::String(text));
+        }
+    }
+    files
+}
+
+async fn export_bundle(app: &App, id: &str, query: &Value) -> Result<Value, String> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    owner::check_id(id)?;
+    let session = owner::read_record(app, id).await?;
+    if session.is_null() {
+        return Err(fail(404, "session not found"));
+    }
+    if matches!(session["type"].as_str(), Some("aux" | "gateway")) {
+        return Err(fail(400, "system session cannot be bundled"));
+    }
+    let passphrase = query["passphrase"].as_str().unwrap_or("");
+    if passphrase.chars().count() < 6 {
+        return Err(fail(
+            400,
+            "passphrase required (≥6 chars) — use ?passphrase=...",
+        ));
+    }
+    let include_context = query["context"].as_str() != Some("0");
+    let messages: Vec<Value> = if include_context {
+        owner::read_history(app, id)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(js::to_serde)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mem_dir = memory_root(app)
+        .join(text(&session["dirId"]))
+        .join("sessions")
+        .join(id);
+    let passphrase_owned = passphrase.to_owned();
+    let session_id_owned = id.to_owned();
+    let meta = json!({
+        "id": session["id"],
+        "dirId": session["dirId"],
+        "label": session["label"],
+        "cli": session["cli"],
+        "kind": session["kind"],
+        "model": session["model"],
+        "effort": session["effort"],
+        "agent": session["agent"],
+        "rolePrompt": session["rolePrompt"],
+        "claudeWorkflow": session["claudeWorkflow"],
+        "preferSubtasks": session["preferSubtasks"],
+        "branch": session["branch"],
+        "createdAt": session["createdAt"],
+    });
+    blocking(move || {
+        let memory_files = if include_context {
+            read_session_memory_files(&mem_dir)
+        } else {
+            Map::new()
+        };
+        let bundle_payload = json!({
+            "version": 1,
+            "exportedAt": iso_timestamp_now(),
+            "meta": meta,
+            "messages": messages,
+            "memoryFiles": memory_files,
+        });
+        let plaintext = serde_json::to_vec(&bundle_payload).map_err(|e| e.to_string())?;
+        let rng = SystemRandom::new();
+        let mut salt = [0u8; 16];
+        let mut iv = [0u8; 12];
+        rng.fill(&mut salt)
+            .map_err(|_| "bundle salt entropy unavailable".to_owned())?;
+        rng.fill(&mut iv)
+            .map_err(|_| "bundle IV entropy unavailable".to_owned())?;
+        let sealed =
+            multicc_core::session_bundle::seal(passphrase_owned.as_bytes(), &salt, iv, plaintext)
+                .map_err(|e| e.to_owned())?;
+        if sealed.len() < 16 {
+            return Err("bundle encryption output truncated".to_owned());
+        }
+        let split = sealed.len() - 16;
+        let ct = &sealed[..split];
+        let tag = &sealed[split..];
+        Ok(json!({
+            "version": 1,
+            "format": "multicc-session-bundle",
+            "alg": "aes-256-gcm",
+            "kdf": "pbkdf2-sha256",
+            "sessionId": session_id_owned,
+            "salt": B64.encode(salt),
+            "iv": B64.encode(iv),
+            "ct": B64.encode(ct),
+            "tag": B64.encode(tag),
+        }))
+    })
+    .await
+}
+
+async fn import_bundle(app: &App, body: &Value) -> Result<Value, String> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+
+    let salt_b64 = body["salt"].as_str().unwrap_or("");
+    let iv_b64 = body["iv"].as_str().unwrap_or("");
+    let ct_b64 = body["ct"].as_str().unwrap_or("");
+    let tag_b64 = body["tag"].as_str().unwrap_or("");
+    if salt_b64.is_empty() || iv_b64.is_empty() || ct_b64.is_empty() || tag_b64.is_empty() {
+        return Err(fail(400, "missing bundle fields (salt/iv/ct/tag)"));
+    }
+    let passphrase = body["passphrase"].as_str().unwrap_or("");
+    if passphrase.is_empty() {
+        return Err(fail(400, "passphrase required"));
+    }
+    let salt = B64
+        .decode(salt_b64)
+        .map_err(|_| fail(400, "invalid bundle salt"))?;
+    let iv_vec = B64
+        .decode(iv_b64)
+        .map_err(|_| fail(400, "invalid bundle iv"))?;
+    let ct = B64
+        .decode(ct_b64)
+        .map_err(|_| fail(400, "invalid bundle ct"))?;
+    let tag_vec = B64
+        .decode(tag_b64)
+        .map_err(|_| fail(400, "invalid bundle tag"))?;
+    let iv: [u8; 12] = iv_vec
+        .try_into()
+        .map_err(|_| fail(400, "invalid bundle iv length"))?;
+    let tag: [u8; 16] = tag_vec
+        .try_into()
+        .map_err(|_| fail(400, "invalid bundle tag length"))?;
+
+    let passphrase_owned = passphrase.to_owned();
+    let payload: Value = blocking(move || {
+        let plain =
+            multicc_core::session_bundle::open(passphrase_owned.as_bytes(), &salt, iv, ct, tag)
+                .map_err(|_| fail(400, "decrypt failed: wrong passphrase or corrupted bundle"))?;
+        serde_json::from_slice::<Value>(&plain)
+            .map_err(|_| fail(400, "invalid decrypted bundle payload"))
+    })
+    .await?;
+
+    let meta = payload.get("meta").cloned().unwrap_or_else(|| json!({}));
+    let target_session_id = body["targetSessionId"]
+        .as_str()
+        .map(js::js_trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let env_only = body["envOnly"] == true
+        || body["envOnly"] == 1
+        || body["envOnly"].as_str() == Some("1")
+        || body["envOnly"].as_str() == Some("true");
+    let label_override = body["label"]
+        .as_str()
+        .map(js::js_trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let target_provider = body
+        .get("targetProviderId")
+        .and_then(Value::as_str)
+        .map(js::js_trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let (mode, target_record): (&str, Option<Value>) = if env_only {
+        ("envOnly", None)
+    } else if let Some(target_id) = target_session_id {
+        owner::check_id(&target_id)?;
+        let existing = owner::read_record(app, &target_id).await?;
+        if existing.is_null() {
+            return Err(fail(404, "session not found"));
+        }
+        if matches!(existing["type"].as_str(), Some("aux" | "gateway")) {
+            return Err(fail(400, "system session cannot receive an import"));
+        }
+        ("merge", Some(existing))
+    } else {
+        let dir_id = body["dirId"]
+            .as_str()
+            .map(js::js_trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| fail(400, "dirId is required when creating an imported session"))?;
+        let records = app.session_records()?;
+        let dir_key = JsString::from(dir_id);
+        let dir_exists = blocking(move || Ok(records.directory(&dir_key)?.is_some())).await?;
+        if !dir_exists {
+            return Err(fail(404, "target directory not found"));
+        }
+        let label = label_override.unwrap_or_else(|| {
+            meta["label"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|l| format!("{l} · imported"))
+                .unwrap_or_else(|| "imported".to_owned())
+        });
+        let mut create_input = json!({
+            "cli": meta["cli"].as_str().filter(|s| !s.is_empty()).unwrap_or("claude"),
+            "kind": "chat",
+            "label": label,
+        });
+        for key in [
+            "model",
+            "effort",
+            "agent",
+            "rolePrompt",
+            "claudeWorkflow",
+            "preferSubtasks",
+        ] {
+            if let Some(val) = meta.get(key).filter(|v| !v.is_null()) {
+                create_input[key] = val.clone();
+            }
+        }
+        if let Some(provider) = target_provider {
+            create_input["provider"] = json!(provider);
+        }
+        let (record, _) = create_record(app, dir_id, create_input, true, None).await?;
+        ("create", Some(record))
+    };
+
+    let mut messages_restored = 0usize;
+    let mut memory_files_restored = 0usize;
+    let session_id = target_record
+        .as_ref()
+        .and_then(|r| r["id"].as_str().map(str::to_owned));
+
+    if let Some(record) = target_record.as_ref() {
+        let sid = text(&record["id"]).to_owned();
+        let dir_id = text(&record["dirId"]).to_owned();
+        let raw_messages = payload["messages"].as_array().cloned().unwrap_or_default();
+        let raw_memory = payload["memoryFiles"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let root = app.data_root.clone();
+        let mem_base = memory_root(app);
+        let (msg_count, mem_count) = blocking(move || -> Result<(usize, usize), String> {
+            let mut restored_msgs = 0usize;
+            if !raw_messages.is_empty() {
+                let history_root = root.join("chat_history");
+                let transcript = chat_history_file::transcript_path(&history_root, &sid);
+                let mut rows: Vec<V> = if transcript.is_file() {
+                    let existing_bytes = std::fs::read(&transcript).unwrap_or_default();
+                    let text_raw = String::from_utf8_lossy(&existing_bytes);
+                    text_raw
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .map(|v| js::from_serde(&v))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                for msg in raw_messages {
+                    if msg.is_object() {
+                        rows.push(js::from_serde(&msg));
+                        restored_msgs += 1;
+                    }
+                }
+                if restored_msgs > 0 {
+                    let (encoded, _) = chat_history_file::encode_rows(&rows);
+                    multicc_core::state_file::write_bytes_atomic(
+                        &transcript,
+                        &encoded,
+                        0o600,
+                        0o700,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            let mut restored_mem = 0usize;
+            if !raw_memory.is_empty() && !dir_id.is_empty() {
+                let target_dir = mem_base.join(&dir_id).join("sessions").join(&sid);
+                std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+                for (name, content) in raw_memory {
+                    if !safe_bundle_memory_name(&name) {
+                        continue;
+                    }
+                    let Some(text_content) = content.as_str() else {
+                        continue;
+                    };
+                    multicc_core::state_file::write_text_atomic(
+                        &target_dir.join(&name),
+                        text_content,
+                        0o600,
+                        0o700,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    restored_mem += 1;
+                }
+            }
+            Ok((restored_msgs, restored_mem))
+        })
+        .await?;
+        messages_restored = msg_count;
+        memory_files_restored = mem_count;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "mode": mode,
+        "sessionId": session_id,
+        "messagesRestored": messages_restored,
+        "memoryFilesRestored": memory_files_restored,
+        "gitRestored": false,
+    }))
 }

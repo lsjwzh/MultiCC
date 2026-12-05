@@ -1117,3 +1117,97 @@ fn conditionals_gzip_and_head() {
     assert_eq!(gateway.host_calls().last().unwrap()["limit"], json!(50));
     assert_no_generic_500(&large);
 }
+
+#[test]
+fn standalone_claude_quota_and_bar_refresh_work_without_node() {
+    let dir = unique("standalone-claude");
+    let data = dir.join("data");
+    let home = dir.join("home");
+    let empty_path = dir.join("empty-path");
+    for path in [&dir, &data, &home, &empty_path] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let log = fs::File::create(dir.join("gateway.log")).unwrap();
+    let mut cmd = Command::new(GATEWAY_BIN);
+    cmd.arg("serve")
+        .arg("--cwd")
+        .arg(&dir)
+        .env_clear()
+        .env("PATH", &empty_path)
+        .env("PORT", port.to_string())
+        .env("ACCESS_TOKEN", TOKEN)
+        .env("HOME", &home)
+        .env("TMPDIR", &home)
+        .env("MULTICC_DATA_DIR", &data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    let mut child = cmd.spawn().expect("spawn standalone multicc-gateway");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let request = |method: &str, path: &str, body: Option<&Value>| -> (u16, Value) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect gateway");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let bytes = body.map(|v| v.to_string()).unwrap_or_default();
+        let mut raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Access-Token: {TOKEN}\r\nConnection: close\r\n"
+        );
+        if body.is_some() {
+            raw.push_str("Content-Type: application/json\r\n");
+            raw.push_str(&format!("Content-Length: {}\r\n", bytes.len()));
+        }
+        raw.push_str("\r\n");
+        raw.push_str(&bytes);
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body_text) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed: Value = serde_json::from_str(body_text).unwrap_or_else(|e| {
+            panic!("expected JSON ({e}), status={status}, body={body_text:?}");
+        });
+        (status, parsed)
+    };
+
+    // Without credentials in isolated HOME, GET /api/claude/quota returns 200 needs_login (never 503).
+    let (status, quota) = request("GET", "/api/claude/quota", None);
+    assert_eq!(status, 200, "claude quota: {quota}");
+    assert_ne!(quota["code"], json!("rust_backend_unavailable"));
+    assert!(quota["bar"].is_object());
+
+    // POST /api/quota/bars/refresh { kind: "claude" } also succeeds without 503 and populates cache.
+    let (refresh_status, refreshed) = request(
+        "POST",
+        "/api/quota/bars/refresh",
+        Some(&json!({ "kind": "claude" })),
+    );
+    assert_eq!(refresh_status, 200, "claude refresh: {refreshed}");
+    assert_ne!(refreshed["code"], json!("rust_backend_unavailable"));
+    assert!(refreshed["bar"].is_object());
+
+    let (state_status, bars_state) = request("GET", "/api/quota/bars/state", None);
+    assert_eq!(state_status, 200);
+    assert!(bars_state["bars"]["claude"].is_object());
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}

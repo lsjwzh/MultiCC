@@ -597,7 +597,7 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
         }
 
         let _ = super::air_routes::native::refresh_after_write(&app).await;
-        super::standalone_events::emit_task_state_changes(
+        let emitted = super::standalone_events::emit_task_state_changes(
             &app,
             &session_id,
             committed.dir_id.as_deref(),
@@ -605,6 +605,9 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
             Some(&committed.next_task_state),
         )
         .await;
+        if emitted.iter().any(|kind| kind == "task.achieved") {
+            super::memory_auto::enqueue_employee_distill(Arc::clone(&app), session_id.clone());
+        }
         app.native_chat.publish(
             &session_id,
             frames::task_state_payload_from_record(&committed.updated_record),

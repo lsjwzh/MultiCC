@@ -365,6 +365,99 @@ pub async fn handle(
             Route::SettingsNotify => {
                 return super::notification_reads::save(app, ctx, request_body).await;
             }
+            Route::SettingsAccessToken => {
+                if !local {
+                    return express::json(
+                        ctx,
+                        403,
+                        &json!({ "error": "访问密码仅可在本机 (localhost) 打开本页时修改" }),
+                        &[],
+                    );
+                }
+                let Some(raw) = request_body.get("token").and_then(Value::as_str) else {
+                    return express::json(ctx, 400, &json!({ "error": "无有效改动" }), &[]);
+                };
+                if raw.contains("****")
+                    || raw.contains(['\r', '\n', '\0'])
+                    || multicc_core::js::string::utf16_len(raw) > 4096
+                {
+                    return express::json(ctx, 400, &json!({ "error": "无有效改动" }), &[]);
+                }
+                let token = multicc_core::js::string::js_trim(raw).to_owned();
+                if token.is_empty() && app.allow_remote {
+                    return express::json(
+                        ctx,
+                        400,
+                        &json!({ "error": "当前已允许远程/公网访问，请先关闭外网入口再清空 ACCESS_TOKEN" }),
+                        &[],
+                    );
+                }
+                if let Err(reason) =
+                    multicc_core::auth_runtime::AuthRuntime::validate_secret(&token)
+                {
+                    return express::json(ctx, 400, &json!({ "error": reason }), &[]);
+                }
+                let env_path = multicc_core::dotenv::config_path(&app.package_root);
+                let previous = snapshot.secret.clone();
+                let next_token = token.clone();
+                let persisted = tokio::task::spawn_blocking(move || {
+                    super::notification_reads::persist_env(
+                        &env_path,
+                        &[("ACCESS_TOKEN", &next_token)],
+                    )
+                })
+                .await;
+                if !matches!(persisted, Ok(Ok(()))) {
+                    return express::error(ctx, 500, "access token persistence failed");
+                }
+                if let Err(reason) = app.auth.set_local_secret(token.clone()) {
+                    let rollback_path = multicc_core::dotenv::config_path(&app.package_root);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        super::notification_reads::persist_env(
+                            &rollback_path,
+                            &[("ACCESS_TOKEN", &previous)],
+                        )
+                    })
+                    .await;
+                    return express::error(ctx, 500, reason);
+                }
+                return express::json(
+                    ctx,
+                    200,
+                    &json!({ "ok": true, "hasToken": !token.is_empty() }),
+                    &[],
+                );
+            }
+            Route::SettingsTaskAttribution => {
+                if !local {
+                    return express::json(
+                        ctx,
+                        403,
+                        &json!({
+                            "error": "任务归因模式仅可在本机 (localhost) 修改",
+                            "code": "local_only",
+                        }),
+                        &[],
+                    );
+                }
+                let raw = request_body.get("mode").and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Null => None,
+                    other => Some(multicc_core::js::serde::js_string(other)),
+                });
+                let root = app.data_root.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    super::task_routes::write_attribution_mode(&root, raw.as_deref())
+                })
+                .await;
+                return match outcome {
+                    Ok(Ok(mode)) => {
+                        express::json(ctx, 200, &json!({ "ok": true, "mode": mode }), &[])
+                    }
+                    Ok(Err((status, body))) => express::json(ctx, status, &body, &[]),
+                    Err(_) => express::error(ctx, 500, "task attribution persistence failed"),
+                };
+            }
             Route::UpdateStatus => return super::update_status::read(app, ctx).await,
             Route::Update => {
                 return super::update_start::start(

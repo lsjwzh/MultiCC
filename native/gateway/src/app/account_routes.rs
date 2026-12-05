@@ -41,6 +41,8 @@ mod refresh;
 
 pub use key_accounts::read_cli_key;
 pub(super) use oauth::LoginFlows;
+pub(crate) use official::record_windows;
+pub(crate) use refresh::claude_get;
 pub(super) use refresh::{read_global_claude, RefreshState};
 
 type Reply = (u16, Value);

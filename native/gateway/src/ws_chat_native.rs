@@ -1951,6 +1951,25 @@ async fn prepare_turn(
     if !is_system_session && state.stored.record.get("autoCommit") == Some(&V::Bool(true)) {
         reference_seed.push_str(multicc_core::message_composer::AUTO_ON);
     }
+    if let Some(dir_id) = optional_text(&state.stored.record, "dirId") {
+        let mem_root = crate::app::memory_auto::resolve_memory_root(app);
+        let prompt_owned = prompt.to_owned();
+        if let Ok(Some(curated)) = tokio::task::spawn_blocking(move || {
+            crate::app::memory_auto::retrieve_curated_memory_prompt(
+                &mem_root,
+                &dir_id,
+                &prompt_owned,
+            )
+        })
+        .await
+        {
+            if !reference_seed.is_empty() && !reference_seed.ends_with('\n') {
+                reference_seed.push('\n');
+            }
+            reference_seed.push_str(&curated);
+            reference_seed.push_str("\n\n");
+        }
+    }
     let smart_waiting = matches!(runner, TurnRunner::Claude(_))
         && provider::Provider::uses_smart_routing(&app.data_root, &state.stored.record);
     if smart_waiting {
@@ -2284,7 +2303,7 @@ async fn prepare_turn(
                     .map(js::to_serde)
                     .unwrap_or(Value::Null);
                 lifecycle::refresh_live(state, record, None).await;
-                crate::app::standalone_events::emit_task_state_changes(
+                let _ = crate::app::standalone_events::emit_task_state_changes(
                     app,
                     id,
                     dir_id.as_deref(),
@@ -3841,7 +3860,7 @@ async fn finish(
                         false,
                     );
                 }
-                crate::app::standalone_events::emit_task_state_changes(
+                let emitted = crate::app::standalone_events::emit_task_state_changes(
                     app,
                     id,
                     dir_id.as_deref(),
@@ -3849,6 +3868,12 @@ async fn finish(
                     Some(&next_task_state),
                 )
                 .await;
+                if emitted.iter().any(|kind| kind == "task.achieved") {
+                    crate::app::memory_auto::enqueue_employee_distill(
+                        Arc::clone(app),
+                        id.to_owned(),
+                    );
+                }
             }
             Err(error) => {
                 durable = false;

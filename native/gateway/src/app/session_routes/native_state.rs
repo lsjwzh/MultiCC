@@ -1375,6 +1375,7 @@ pub(crate) async fn shell_read(app: &App, request: Value) -> Result<Value, Strin
                         "sessionIds":sessions,"taskShortCode":task_short_code(&root, current)?})),
                     "shell-artifacts-scope" => Ok(json!({"taskId":current})),
                     "shell-history" => shell_history(&root, tasks, sessions, target, &request),
+                    "task-index" => shell_task_index(&root, &shell, sessions, &request),
                     "detail" => task_detail(&root, tasks, &shell, source, &request),
                     _ => Err("invalid shell read".into()),
                 }
@@ -1520,6 +1521,82 @@ fn shell_history(
         output["hasNewer"] = json!(!messages[start..].is_empty());
     }
     Ok(output)
+}
+
+fn shell_task_index(
+    root: &Path,
+    shell: &Value,
+    sessions: Vec<String>,
+    request: &Value,
+) -> Result<Value, String> {
+    let mut tasks = shell::task_store(root)?;
+    let shell_id = shell["id"].as_str().unwrap_or_default();
+    let target = shell["currentTaskId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| shell["defaultTaskId"].as_str().filter(|s| !s.is_empty()));
+    let include_empty = request["includeEmpty"] == true;
+    let session_set: std::collections::HashSet<&str> =
+        sessions.iter().map(String::as_str).collect();
+    let history_root = root.join("chat_history");
+    let mut counts: std::collections::HashMap<String, (usize, Option<Value>)> =
+        std::collections::HashMap::new();
+    for sid in &sessions {
+        if check_id(sid).is_err() {
+            continue;
+        }
+        let path = chat_history_file::transcript_path(&history_root, sid);
+        if let Ok(rows) = store::read_messages(&path, sid) {
+            let last_ts = rows
+                .last()
+                .and_then(|row| row.get("ts").or_else(|| row.get("timestamp")))
+                .map(js::to_serde);
+            counts.insert(sid.clone(), (rows.len(), last_ts));
+        }
+    }
+    let raw_tasks = tasks
+        .run(&json!({ "op": "list", "kind": "task" }).to_string())
+        .unwrap_or_else(|_| "[]".into());
+    let all_tasks: Vec<Value> = serde_json::from_str(&raw_tasks).unwrap_or_default();
+    let mut entries = Vec::new();
+    for task in all_tasks {
+        let Some(tid) = task["id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let sid = task["sessionId"].as_str().unwrap_or_default();
+        let owned = task["ownerShellId"].as_str() == Some(shell_id)
+            || (!sid.is_empty() && session_set.contains(sid));
+        if !owned {
+            continue;
+        }
+        let (message_count, last_at) = counts.get(sid).cloned().unwrap_or((0, None));
+        let is_target = target == Some(tid);
+        if !include_empty && message_count == 0 && !is_target {
+            continue;
+        }
+        let ready = task["ready"].as_bool().unwrap_or(true);
+        let short_code = task_short_code(root, Some(tid)).unwrap_or_default();
+        entries.push(json!({
+            "taskId": tid,
+            "title": task["title"],
+            "status": task["status"],
+            "sessionId": sid,
+            "shortCode": short_code,
+            "isTarget": is_target,
+            "messageCount": message_count,
+            "lastMessageAt": last_at,
+            "capabilities": {
+                "canDetach": ready,
+                "canSelectTarget": ready,
+            },
+        }));
+    }
+    Ok(json!({
+        "shellId": shell_id,
+        "cursorVersion": shell["cursorVersion"].as_i64().unwrap_or(0),
+        "targetTaskId": target,
+        "tasks": entries,
+    }))
 }
 
 fn task_detail(

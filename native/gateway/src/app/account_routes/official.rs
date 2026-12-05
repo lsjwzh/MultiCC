@@ -387,7 +387,7 @@ fn record_usage(data: &Path, id: &str, usage: &Value, at: f64) -> Result<(), Str
     record_windows(data, Vendor::Claude, id, windows, at)
 }
 
-pub(super) fn record_windows(
+pub(crate) fn record_windows(
     data: &Path,
     vendor: Vendor,
     id: &str,

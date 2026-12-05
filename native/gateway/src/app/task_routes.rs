@@ -38,6 +38,53 @@ use crate::host_port;
 
 pub(crate) mod native;
 
+pub(crate) const ATTRIBUTION_FILE: &str = "task-attribution.json";
+
+pub(crate) fn read_attribution_mode(data_root: &std::path::Path) -> &'static str {
+    use multicc_core::task_routing::{normalize_mode, DEFAULT_MODE};
+    let file = data_root.join(ATTRIBUTION_FILE);
+    if let Ok(bytes) = std::fs::read(&file) {
+        if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(mode) = normalize_mode(doc.get("mode").and_then(Value::as_str)) {
+                return mode;
+            }
+        }
+    }
+    let env_setting = std::env::var("MULTICC_TASK_ATTRIBUTION_MODE").ok();
+    normalize_mode(env_setting.as_deref()).unwrap_or(DEFAULT_MODE)
+}
+
+pub(crate) fn write_attribution_mode(
+    data_root: &std::path::Path,
+    raw_mode: Option<&str>,
+) -> Result<&'static str, (u16, Value)> {
+    use multicc_core::task_routing::normalize_mode;
+    let Some(mode) = normalize_mode(raw_mode) else {
+        return Err((
+            400,
+            json!({
+                "error": "invalid attribution mode (expected auto|suggest|shadow|off)",
+                "code": "invalid_task_attribution_mode",
+            }),
+        ));
+    };
+    let file = data_root.join(ATTRIBUTION_FILE);
+    let payload = json!({
+        "mode": mode,
+        "updatedAt": super::now_ms(),
+    });
+    multicc_core::state_file::write_json_atomic(&file, &payload).map_err(|_| {
+        (
+            500,
+            json!({
+                "error": "failed to persist task attribution mode",
+                "code": "task_attribution_failed",
+            }),
+        )
+    })?;
+    Ok(mode)
+}
+
 /// The orphan scanner supplies the repository guard and adds session claims.
 pub(crate) fn task_worktree_paths(
     app: &App,
@@ -935,9 +982,10 @@ async fn answer(
         }
         Route::AttributionGet => {
             if !app.node_enabled {
-                use multicc_core::task_routing::{normalize_mode, DEFAULT_MODE};
-                let setting = std::env::var("MULTICC_TASK_ATTRIBUTION_MODE").ok();
-                let mode = normalize_mode(setting.as_deref()).unwrap_or(DEFAULT_MODE);
+                let root = app.data_root.clone();
+                let mode = tokio::task::spawn_blocking(move || read_attribution_mode(&root))
+                    .await
+                    .unwrap_or(multicc_core::task_routing::DEFAULT_MODE);
                 return express::json(ctx, 200, &attribution_body(&json!(mode)), &[]);
             }
             let value = match call(ctx, host, payload("attribution-mode", vec![])).await {

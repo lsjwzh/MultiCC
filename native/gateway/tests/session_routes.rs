@@ -861,3 +861,178 @@ fn a_thrown_handler_relays_the_safe_error_envelope() {
     assert_eq!(body["code"], json!("task_bound_session"));
     assert_eq!(body["requestId"], json!("session-req-1"));
 }
+
+#[test]
+fn standalone_role_workers_and_session_bundle_import_work_without_node() {
+    let dir = unique("standalone-bundle");
+    let data = dir.join("data");
+    let home = dir.join("home");
+    let repo = dir.join("repo");
+    for path in [&dir, &data, &home, &repo] {
+        fs::create_dir_all(path).unwrap();
+    }
+    // Initialize a minimal git repo for directory registration.
+    let run_git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("git command");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-b", "main"]);
+    fs::write(repo.join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "init"]);
+
+    let port = free_port();
+    let log = fs::File::create(dir.join("gateway.log")).unwrap();
+    let mut cmd = Command::new(GATEWAY_BIN);
+    cmd.arg("serve")
+        .arg("--cwd")
+        .arg(&dir)
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+        )
+        .env("PORT", port.to_string())
+        .env("ACCESS_TOKEN", TOKEN)
+        .env("HOME", &home)
+        .env("TMPDIR", &home)
+        .env("MULTICC_DATA_DIR", &data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    let mut child = cmd.spawn().expect("spawn standalone multicc-gateway");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let request = |method: &str, path: &str, body: Option<&Value>| -> (u16, Value) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect gateway");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let bytes = body.map(|v| v.to_string()).unwrap_or_default();
+        let mut raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Access-Token: {TOKEN}\r\nConnection: close\r\n"
+        );
+        if body.is_some() {
+            raw.push_str("Content-Type: application/json\r\n");
+            raw.push_str(&format!("Content-Length: {}\r\n", bytes.len()));
+        }
+        raw.push_str("\r\n");
+        raw.push_str(&bytes);
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body_text) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed: Value = serde_json::from_str(body_text).unwrap_or_else(|e| {
+            panic!("expected JSON ({e}), status={status}, body={body_text:?}");
+        });
+        (status, parsed)
+    };
+
+    // 1. PUT /api/directories/:id/role-workers/:presetId returns 410 (not 503).
+    let (rw_status, rw_body) = request(
+        "PUT",
+        "/api/directories/d1/role-workers/preset-1",
+        Some(&json!({})),
+    );
+    assert_eq!(rw_status, 410, "role-workers: {rw_body}");
+    assert_eq!(rw_body["code"], json!("role_sessions_retired"));
+
+    // 2. Register directory and create a chat session.
+    let (dir_status, dir_body) = request(
+        "POST",
+        "/api/directories",
+        Some(&json!({ "path": repo.to_string_lossy() })),
+    );
+    assert_eq!(dir_status, 200, "dir create: {dir_body}");
+    let dir_id = dir_body["id"].as_str().expect("dir id").to_owned();
+
+    let (sess_status, sess_body) = request(
+        "POST",
+        &format!("/api/directories/{dir_id}/sessions"),
+        Some(&json!({ "kind": "chat", "cli": "claude", "label": "Bundle Source" })),
+    );
+    assert_eq!(sess_status, 200, "session create: {sess_body}");
+    let session_id = sess_body["id"].as_str().expect("session id").to_owned();
+
+    // 3. Export bundle: short passphrase rejected (400), valid passphrase encrypted (200).
+    let (short_status, _) = request(
+        "GET",
+        &format!("/api/sessions/{session_id}/bundle?passphrase=123"),
+        None,
+    );
+    assert_eq!(short_status, 400);
+
+    let (exp_status, bundle) = request(
+        "GET",
+        &format!("/api/sessions/{session_id}/bundle?passphrase=super-secret-pass"),
+        None,
+    );
+    assert_eq!(exp_status, 200, "bundle export: {bundle}");
+    assert_eq!(bundle["format"], json!("multicc-session-bundle"));
+    assert!(bundle["salt"].is_string());
+    assert!(bundle["iv"].is_string());
+    assert!(bundle["ct"].is_string());
+    assert!(bundle["tag"].is_string());
+
+    // 4. Import bundle with wrong passphrase fails with 400.
+    let (wrong_status, _) = request(
+        "POST",
+        "/api/sessions/import",
+        Some(&json!({
+            "salt": bundle["salt"],
+            "iv": bundle["iv"],
+            "ct": bundle["ct"],
+            "tag": bundle["tag"],
+            "passphrase": "wrong-password",
+            "dirId": dir_id,
+        })),
+    );
+    assert_eq!(wrong_status, 400);
+
+    // 5. Import bundle with correct passphrase creates imported session (200).
+    let (imp_status, imported) = request(
+        "POST",
+        "/api/sessions/import",
+        Some(&json!({
+            "salt": bundle["salt"],
+            "iv": bundle["iv"],
+            "ct": bundle["ct"],
+            "tag": bundle["tag"],
+            "passphrase": "super-secret-pass",
+            "dirId": dir_id,
+        })),
+    );
+    assert_eq!(imp_status, 200, "bundle import: {imported}");
+    assert_eq!(imported["ok"], json!(true));
+    assert_eq!(imported["mode"], json!("create"));
+    assert!(imported["sessionId"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}

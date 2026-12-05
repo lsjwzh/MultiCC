@@ -29,7 +29,7 @@ struct Client {
 }
 
 struct LocalOwner {
-    runtime: Option<Arc<Mutex<AuthRuntime>>>,
+    runtime: Mutex<Option<Arc<Mutex<AuthRuntime>>>>,
     vault: Option<Arc<FileVault>>,
 }
 impl Client {
@@ -89,7 +89,7 @@ impl Bridge {
         AuthRuntime::validate_secret(&secret)?;
         self.local
             .set(LocalOwner {
-                runtime: Some(Arc::new(Mutex::new(AuthRuntime::new(secret)))),
+                runtime: Mutex::new(Some(Arc::new(Mutex::new(AuthRuntime::new(secret))))),
                 vault: None,
             })
             .map_err(|_| "local authentication runtime is already installed")
@@ -113,7 +113,7 @@ impl Bridge {
         let has_authentication = runtime.is_some();
         self.local
             .set(LocalOwner {
-                runtime,
+                runtime: Mutex::new(runtime),
                 vault: Some(Arc::new(FileVault::new(data_root))),
             })
             .map_err(|_| "local authentication and vault owners are already installed")?;
@@ -121,7 +121,12 @@ impl Bridge {
     }
 
     pub fn local_runtime(&self) -> Option<Arc<Mutex<AuthRuntime>>> {
-        self.local.get()?.runtime.clone()
+        self.local
+            .get()?
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn with_local_runtime<T>(&self, call: impl FnOnce(&mut AuthRuntime) -> T) -> Option<T> {
@@ -130,14 +135,38 @@ impl Bridge {
         Some(call(&mut runtime))
     }
 
+    /// Update or clear the standalone gateway's access token in place.
+    /// Increments the runtime revision so existing WS tickets cannot cross
+    /// a rotation boundary.
+    pub fn set_local_secret(&self, secret: String) -> Result<(), &'static str> {
+        AuthRuntime::validate_secret(&secret)?;
+        let Some(owner) = self.local.get() else {
+            return Err("local authentication runtime is not installed");
+        };
+        let mut slot = owner.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(runtime) = slot.as_ref() {
+            runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_secret(secret)?;
+        } else if !secret.is_empty() {
+            *slot = Some(Arc::new(Mutex::new(AuthRuntime::new(secret))));
+        }
+        Ok(())
+    }
+
     pub fn local_vault(&self) -> Option<Arc<FileVault>> {
         self.local.get()?.vault.clone()
     }
     /// Whether this process holds the authentication runtime itself.
     pub fn has_local(&self) -> bool {
-        self.local
-            .get()
-            .is_some_and(|owner| owner.runtime.is_some())
+        self.local.get().is_some_and(|owner| {
+            owner
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        })
     }
     /// Constant-time verification of the active Node child's loopback capability.
     pub fn verify_capability(&self, candidate: &str) -> bool {

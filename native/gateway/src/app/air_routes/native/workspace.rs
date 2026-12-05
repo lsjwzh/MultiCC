@@ -561,3 +561,129 @@ pub(super) async fn recover_pending(app: &Arc<App>, fences: &Value) -> Result<Ve
     }
     Ok(outcomes)
 }
+
+pub(crate) async fn overview(app: &App) -> std::result::Result<Value, String> {
+    let (sessions, directories) = snapshot(app).await.map_err(|error| error.message)?;
+    let idle_ms = env_number("MULTICC_SESSION_HIBERNATE_IDLE_MS", 6 * 60 * 60 * 1000)
+        .unwrap_or(6 * 60 * 60 * 1000);
+    let batch_size = env_number("MULTICC_SESSION_HIBERNATE_BATCH_SIZE", 16)
+        .unwrap_or(16)
+        .clamp(1, 64);
+
+    let mut buckets: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    let mut dir_order: Vec<String> = Vec::with_capacity(directories.len());
+    for dir in &directories {
+        let Some(id) = dir["id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        dir_order.push(id.to_owned());
+        buckets.insert(
+            id.to_owned(),
+            json!({
+                "id": id,
+                "path": dir["path"],
+                "awake": 0u64,
+                "hibernated": 0u64,
+                "transitioning": 0u64,
+                "planned": 0u64,
+                "total": 0u64,
+            }),
+        );
+    }
+
+    let mut total_awake = 0u64;
+    let mut total_hibernated = 0u64;
+    let mut audit: Vec<Value> = Vec::new();
+    for record in &sessions {
+        if record["kind"] == "chat" {
+            if let Some(dir_id) = record["dirId"].as_str() {
+                if let Some(bucket) = buckets.get_mut(dir_id) {
+                    let state = record["workspaceState"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("awake");
+                    let key = match state {
+                        "awake" => {
+                            total_awake += 1;
+                            "awake"
+                        }
+                        "hibernated" => {
+                            total_hibernated += 1;
+                            "hibernated"
+                        }
+                        "planned" => "planned",
+                        _ => "transitioning",
+                    };
+                    for field in ["total", key] {
+                        let next = bucket[field].as_u64().unwrap_or(0) + 1;
+                        bucket[field] = json!(next);
+                    }
+                }
+            }
+        }
+        let removed = &record["hibernateRemovedIgnored"];
+        if truth(&removed["at"]) && removed["entries"].is_array() {
+            audit.push(json!({
+                "sessionId": record["id"],
+                "title": if record["title"].is_null() { Value::Null } else { record["title"].clone() },
+                "at": removed["at"],
+                "entries": removed["entries"],
+            }));
+        }
+    }
+    audit.sort_by(|a, b| {
+        let left = a["at"].as_str().unwrap_or("");
+        let right = b["at"].as_str().unwrap_or("");
+        right.cmp(left)
+    });
+    audit.truncate(20);
+
+    let dirs: Vec<Value> = dir_order
+        .into_iter()
+        .filter_map(|id| buckets.remove(&id))
+        .filter(|bucket| bucket["total"].as_u64().unwrap_or(0) > 0)
+        .collect();
+
+    Ok(json!({
+        "status": {
+            "enabled": true,
+            "idleMs": idle_ms,
+            "batchSize": batch_size,
+        },
+        "totals": {
+            "awake": total_awake,
+            "hibernated": total_hibernated,
+        },
+        "directories": dirs,
+        "removedIgnoredAudit": audit,
+        "orphans": Value::Null,
+    }))
+}
+
+pub(crate) async fn sweep(
+    app: &Arc<App>,
+    include_orphans: bool,
+) -> std::result::Result<Value, String> {
+    let reclaimed = reclaim(app, &json!({}))
+        .await
+        .map_err(|error| error.message)?;
+    let sweep = reclaimed.get("result").cloned().unwrap_or_else(|| {
+        json!({
+            "ok": true,
+            "considered": 0,
+            "hibernated": 0,
+            "skipped": 0,
+            "failed": 0,
+        })
+    });
+    let orphans = if include_orphans {
+        json!({ "scanned": 0, "orphans": [] })
+    } else {
+        Value::Null
+    };
+    Ok(json!({
+        "ok": true,
+        "sweep": sweep,
+        "orphans": orphans,
+    }))
+}

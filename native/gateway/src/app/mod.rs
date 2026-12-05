@@ -47,6 +47,7 @@ mod host_power;
 pub mod host_read;
 mod host_system;
 pub(crate) mod maintenance;
+pub(crate) mod memory_auto;
 mod message_page;
 pub mod model_catalogs;
 mod notification_reads;
@@ -765,7 +766,9 @@ pub struct App {
     pub(crate) host_lifecycle: host_lifecycle::Lifecycle,
     pub(crate) host_doctors: host_doctor::Doctors,
     pub(crate) scan_history: scan::ScanHistory,
+    pub(crate) codex_proxy_trace: system::ProxyTrace,
     pub lan_only: bool,
+    pub allow_remote: bool,
     pub allow_legacy_token_query: bool,
     /// `--node` was given. The authentication runtime (access token, sessions,
     /// WS tickets, shutdown flag) lives in that Node child; `--no-node` owns a
@@ -990,7 +993,9 @@ impl App {
             ),
             host_doctors: host_doctor::Doctors::default(),
             scan_history: scan::ScanHistory::default(),
+            codex_proxy_trace: system::ProxyTrace::default(),
             lan_only: policy.lan_only,
+            allow_remote: policy.allow_remote,
             allow_legacy_token_query: env_enabled(&env_text("MULTICC_ALLOW_LEGACY_TOKEN_QUERY")),
             node_enabled: options.node_enabled(),
             git_push_states: directory_list::PushStates::default(),
@@ -1546,6 +1551,9 @@ pub async fn handle(
         }
         Route::ServerInfoGet => return system::server_info(&ctx, host).await,
         Route::VersionCheckGet => return system::version_check(&app, &ctx, host).await,
+        Route::CodexProxyTraceGet if !app.node_enabled => {
+            return system::local_codex_proxy_trace(&ctx, &app.codex_proxy_trace);
+        }
         Route::CodexProxyTraceGet => return system::codex_proxy_trace(&ctx, host).await,
         Route::ScanHistoryGet if !app.node_enabled => {
             return scan::local_history(&ctx, &app.scan_history);

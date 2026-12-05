@@ -532,3 +532,112 @@ fn response_cap_is_two_hundred_sessions() {
     assert_eq!(value["sessions"].as_array().unwrap().len(), 200);
     assert_eq!(value["truncated"], json!(true));
 }
+
+#[test]
+fn standalone_subagent_defaults_get_and_sync_work_without_node() {
+    let dir = unique("standalone");
+    let data = dir.join("data");
+    let home = dir.join("home");
+    let empty_path = dir.join("empty-path");
+    for path in [&dir, &data, &home, &empty_path] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let port = free_port();
+    let log = fs::File::create(dir.join("gateway.log")).unwrap();
+    let mut cmd = Command::new(GATEWAY_BIN);
+    cmd.arg("serve")
+        .arg("--cwd")
+        .arg(&dir)
+        .env_clear()
+        .env("PATH", &empty_path)
+        .env("PORT", port.to_string())
+        .env("ACCESS_TOKEN", TOKEN)
+        .env("HOME", &home)
+        .env("TMPDIR", &home)
+        .env("MULTICC_DATA_DIR", &data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    let mut child = cmd.spawn().expect("spawn standalone multicc-gateway");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let request = |method: &str, path: &str, body: Option<&Value>| -> Response {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect gateway");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let bytes = body.map(|v| v.to_string()).unwrap_or_default();
+        let mut raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Access-Token: {TOKEN}\r\nConnection: close\r\n"
+        );
+        if body.is_some() {
+            raw.push_str("Content-Type: application/json\r\n");
+            raw.push_str(&format!("Content-Length: {}\r\n", bytes.len()));
+        }
+        raw.push_str("\r\n");
+        raw.push_str(&bytes);
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let headers = lines
+            .filter_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            })
+            .collect();
+        Response {
+            status,
+            headers,
+            body: body.to_owned(),
+        }
+    };
+
+    let initial = request("GET", "/api/subagent-defaults", None);
+    assert_eq!(initial.status, 200, "body: {}", initial.body);
+    assert_eq!(
+        initial.json(),
+        json!({ "ok": true, "defaults": { "claude": null, "codex": null } })
+    );
+
+    let synced = request(
+        "POST",
+        "/api/subagent-defaults/sync",
+        Some(&json!({
+            "cli": "claude",
+            "subagent": { "providerId": "claude-official", "model": "claude-haiku-4-5" }
+        })),
+    );
+    assert_eq!(synced.status, 200, "sync body: {}", synced.body);
+    let body = synced.json();
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(body["family"], json!("claude"));
+    assert_eq!(
+        body["defaults"]["claude"],
+        json!({ "providerId": "claude-official", "model": "claude-haiku-4-5" })
+    );
+
+    let after = request("GET", "/api/subagent-defaults", None);
+    assert_eq!(after.status, 200);
+    assert_eq!(
+        after.json()["defaults"]["claude"],
+        json!({ "providerId": "claude-official", "model": "claude-haiku-4-5" })
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}

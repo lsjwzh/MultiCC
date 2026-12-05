@@ -515,15 +515,17 @@ async fn call(
             Some("shell-message" | "receipt-retry" | "task-message") => {
                 Some(crate::ws_chat_native::shell_delivery(backend.app, payload.clone()).await)
             }
-            Some("open" | "view" | "context" | "select-target" | "links" | "tasks-resolve") => {
-                Some(crate::ws_chat_native::shell_registry(backend.app, payload.clone()).await)
-            }
+            Some(
+                "open" | "view" | "context" | "select-target" | "links" | "tasks-resolve"
+                | "remove-shell" | "fork",
+            ) => Some(crate::ws_chat_native::shell_registry(backend.app, payload.clone()).await),
             Some(
                 "chat"
                 | "detail"
                 | "shell-history"
                 | "shell-artifacts-scope"
                 | "task-entry"
+                | "task-index"
                 | "artifacts"
                 | "relations-list"
                 | "relations-create"

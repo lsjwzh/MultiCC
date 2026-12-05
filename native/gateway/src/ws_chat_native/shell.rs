@@ -145,6 +145,180 @@ pub(super) fn registry(
                 .map_or(Value::Null, js::to_serde);
             tasks.shell_view(shell_id, &source)
         }
+        Some("remove-shell") => {
+            tasks.shell_record(shell_id)?;
+            if let Ok(raw_links) = tasks.run(&json!({"op":"list","kind":"link"}).to_string()) {
+                if let Ok(links) = serde_json::from_str::<Value>(&raw_links) {
+                    for row in links.as_array().into_iter().flatten() {
+                        if row["shellId"].as_str() == Some(shell_id) {
+                            if let Some(link_id) = row["id"].as_str() {
+                                let _ = tasks.run(
+                                    &json!({"op":"remove","kind":"link","id":link_id}).to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            tasks.run(&json!({"op":"remove","kind":"shell","id":shell_id}).to_string())?;
+            Ok(json!({ "ok": true, "removed": true, "shellId": shell_id }))
+        }
+        Some("fork") => {
+            let task_id = request["taskId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("task_not_found")?;
+            let source_task = tasks.delivery_record("task", task_id)?;
+            if source_task.is_null() {
+                return Err("task_not_found".into());
+            }
+            let body = request.get("body").cloned().unwrap_or_else(|| json!({}));
+            let dir_id = source_task["dirId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("source_directory_missing")?
+                .to_owned();
+            let source_session_id = source_task["sessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let source_record = source_session_id
+                .as_deref()
+                .and_then(|id| store::lookup(&all, id))
+                .map(js::to_serde)
+                .unwrap_or_else(|| json!({}));
+            let uuid = random_id::random_uuid_v4().map_err(|e| e.to_string())?;
+            let suffix: String = uuid.chars().filter(|c| *c != '-').take(12).collect();
+            let new_task_id = format!("tsk_{suffix}");
+            let new_session_id = format!("task-{suffix}");
+            let new_shell_id = format!("shl_{suffix}");
+            let title = body["title"]
+                .as_str()
+                .or_else(|| body["label"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let base = source_task["title"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("新任务");
+                    format!("{base} · 分支")
+                });
+            let directory = owner
+                .directory(&js::JsString::from(dir_id.as_str()))?
+                .map(|d| js::to_serde(&d))
+                .ok_or("directory_not_found")?;
+            let dir_path = directory["path"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("directory_path_missing")?;
+            let worktree_path = Path::new(dir_path)
+                .join(multicc_core::docs_memory_routes::WORKTREE_SUBDIR)
+                .join(&new_session_id);
+            let branch = format!("multicc/{new_session_id}");
+            let created_iso = multicc_core::session_records::iso_timestamp_now();
+            let cli = body["cli"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| source_record["cli"].as_str())
+                .unwrap_or("claude");
+            let mut new_record = json!({
+                "id": new_session_id,
+                "dirId": dir_id,
+                "kind": "chat",
+                "cli": cli,
+                "label": title,
+                "model": body.get("model").filter(|v| !v.is_null()).unwrap_or(&source_record["model"]),
+                "effort": body.get("effort").filter(|v| !v.is_null()).unwrap_or(&source_record["effort"]),
+                "provider": body.get("provider").filter(|v| !v.is_null()).unwrap_or(&source_record["provider"]),
+                "providerSelection": source_record["providerSelection"],
+                "agent": source_record["agent"],
+                "rolePrompt": source_record["rolePrompt"],
+                "claudeWorkflow": source_record["claudeWorkflow"],
+                "preferSubtasks": source_record["preferSubtasks"],
+                "autoContinue": true,
+                "autoCommit": true,
+                "taskBoundTaskId": new_task_id,
+                "forkedFromSessionId": source_session_id,
+                "forkedFromTaskId": task_id,
+                "workspaceState": "planned",
+                "worktreePath": worktree_path.to_string_lossy(),
+                "branch": branch,
+                "createdAt": created_iso,
+                "lastWorkAt": created_iso,
+            });
+            if let Some(obj) = new_record.as_object_mut() {
+                obj.retain(|_, v| !v.is_null());
+            }
+            let session_for_store = new_record.clone();
+            let sid_key = new_session_id.clone();
+            lifecycle::transact_session(owner, "task-shell.fork", &sid_key, |tables| {
+                tables.sessions.insert(js::from_serde(&session_for_store))?;
+                Ok(())
+            })?;
+            if let Some(src_sid) = source_session_id.as_deref() {
+                let history_root = root.join("chat_history");
+                let src_path =
+                    multicc_core::chat_history_file::transcript_path(&history_root, src_sid);
+                if let Ok(rows) = store::read_messages(&src_path, src_sid) {
+                    if !rows.is_empty() {
+                        let (encoded, _) = multicc_core::chat_history_file::encode_rows(&rows);
+                        let dst_path = multicc_core::chat_history_file::transcript_path(
+                            &history_root,
+                            &new_session_id,
+                        );
+                        let _ = multicc_core::state_file::write_bytes_atomic(
+                            &dst_path, &encoded, 0o600, 0o700,
+                        );
+                    }
+                }
+            }
+            let now_ts = now();
+            let new_task = json!({
+                "id": new_task_id,
+                "dirId": dir_id,
+                "title": title,
+                "status": "open",
+                "sessionId": new_session_id,
+                "ownerShellId": new_shell_id,
+                "taskFirst": true,
+                "ready": true,
+                "forkedFromTaskId": task_id,
+                "createdAt": now_ts,
+                "updatedAt": now_ts,
+            });
+            let new_shell = json!({
+                "id": new_shell_id,
+                "dirId": dir_id,
+                "sourceSessionId": new_session_id,
+                "defaultTaskId": new_task_id,
+                "currentTaskId": new_task_id,
+                "cursorVersion": 1,
+                "createdAt": now_ts,
+                "updatedAt": now_ts,
+            });
+            let link_id = format!("{new_shell_id}:{new_task_id}");
+            tasks.run(
+                &json!({"op":"set","kind":"task","id":new_task_id,"body":new_task.to_string()})
+                    .to_string(),
+            )?;
+            tasks.run(
+                &json!({"op":"set","kind":"shell","id":new_shell_id,"body":new_shell.to_string()})
+                    .to_string(),
+            )?;
+            tasks.run(
+                &json!({"op":"set","kind":"link","id":link_id,"body":json!({"shellId":new_shell_id,"taskId":new_task_id}).to_string()})
+                    .to_string(),
+            )?;
+            Ok(json!({
+                "ok": true,
+                "task": new_task,
+                "shell": new_shell,
+                "session": new_record,
+                "forkedFromTaskId": task_id,
+            }))
+        }
         _ => Err("invalid task-shell registry operation".into()),
     }
 }

@@ -390,6 +390,19 @@ pub async fn handle(
         }
     }
     if !app.node_enabled {
+        if route == Route::WorkspacesOverview {
+            return match super::air_routes::native::workspace::overview(app).await {
+                Ok(value) => express::json(ctx, 200, &value, &[]),
+                Err(error) => express::json(ctx, 500, &json!({ "error": error }), &[]),
+            };
+        }
+        if route == Route::WorkspacesSweep {
+            let include_orphans = query_string(&query_value(&ctx.original_url, "orphans")) == "1";
+            return match super::air_routes::native::workspace::sweep(app, include_orphans).await {
+                Ok(value) => express::json(ctx, 200, &value, &[]),
+                Err(error) => express::json(ctx, 500, &json!({ "ok": false, "error": error }), &[]),
+            };
+        }
         if super::share_entry::claims(route) {
             return super::share_entry::handle(
                 app,

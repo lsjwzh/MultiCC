@@ -138,10 +138,10 @@ pub(crate) async fn emit_task_state_changes(
     dir_id: Option<&str>,
     prev: Option<&Value>,
     next: Option<&Value>,
-) {
+) -> Vec<String> {
     let derived = multicc_core::events::derive_task_events(prev, next);
     let Some(items) = derived.as_array().filter(|items| !items.is_empty()) else {
-        return;
+        return Vec::new();
     };
     let items = items.clone();
     let root = app.data_root.clone();
@@ -195,18 +195,18 @@ pub(crate) async fn emit_task_state_changes(
     })
     .await;
     drop(_guard);
-
     let Ok(events) = recorded else {
-        return;
+        return Vec::new();
     };
     if events.is_empty() {
-        return;
+        return Vec::new();
     }
 
     for (_, _, event) in &events {
         event_engine::dispatch_event(app, event.clone());
     }
 
+    let kinds: Vec<String> = events.iter().map(|(kind, _, _)| kind.clone()).collect();
     if let Some(dir) = dir_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -232,6 +232,7 @@ pub(crate) async fn emit_task_state_changes(
         })
         .await;
     }
+    kinds
 }
 
 fn record(

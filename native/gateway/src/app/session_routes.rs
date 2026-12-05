@@ -450,6 +450,7 @@ pub async fn handle(
         && matches!(
             route,
             Route::DirectorySessionCreatePost
+                | Route::ImportPost
                 | Route::VendorLoginPost
                 | Route::ForkPost
                 | Route::RelocatePost

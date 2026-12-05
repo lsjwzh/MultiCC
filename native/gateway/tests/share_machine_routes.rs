@@ -948,3 +948,92 @@ fn unclaimed_sessions_and_share_like_paths_are_forwarded_untouched() {
     }
     assert!(gateway.calls().is_empty());
 }
+
+#[test]
+fn standalone_workspaces_overview_and_sweep_work_without_node() {
+    let dir = unique("standalone-workspaces");
+    let data = dir.join("data");
+    let home = dir.join("home");
+    let empty_path = dir.join("empty-path");
+    for path in [&dir, &data, &home, &empty_path] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let port = free_port();
+    let log = fs::File::create(dir.join("gateway.log")).unwrap();
+    let mut cmd = Command::new(GATEWAY_BIN);
+    cmd.arg("serve")
+        .arg("--cwd")
+        .arg(&dir)
+        .env_clear()
+        .env("PATH", &empty_path)
+        .env("PORT", port.to_string())
+        .env("ACCESS_TOKEN", TOKEN)
+        .env("HOME", &home)
+        .env("TMPDIR", &home)
+        .env("MULTICC_DATA_DIR", &data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    let mut child = cmd.spawn().expect("spawn standalone multicc-gateway");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let request = |method: &str, path: &str, body: Option<&Value>| -> (u16, Value) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect gateway");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let bytes = body.map(|v| v.to_string()).unwrap_or_default();
+        let mut raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Access-Token: {TOKEN}\r\nConnection: close\r\n"
+        );
+        if body.is_some() {
+            raw.push_str("Content-Type: application/json\r\n");
+            raw.push_str(&format!("Content-Length: {}\r\n", bytes.len()));
+        }
+        raw.push_str("\r\n");
+        raw.push_str(&bytes);
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body_text) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed: Value = serde_json::from_str(body_text).unwrap_or_else(|e| {
+            panic!("expected JSON ({e}), status={status}, body={body_text:?}");
+        });
+        (status, parsed)
+    };
+
+    let (status, overview) = request("GET", "/api/workspaces/overview", None);
+    assert_eq!(status, 200, "overview: {overview}");
+    assert_eq!(overview["totals"]["awake"], json!(0));
+    assert_eq!(overview["totals"]["hibernated"], json!(0));
+    assert!(overview["directories"].is_array());
+    assert!(overview["removedIgnoredAudit"].is_array());
+
+    let (sweep_status, swept) = request("POST", "/api/workspaces/sweep", Some(&json!({})));
+    assert_eq!(sweep_status, 200, "sweep: {swept}");
+    assert_eq!(swept["ok"], json!(true));
+    assert_eq!(swept["sweep"]["ok"], json!(true));
+    assert_eq!(swept["orphans"], Value::Null);
+
+    let (orphan_status, swept_orphans) =
+        request("POST", "/api/workspaces/sweep?orphans=1", Some(&json!({})));
+    assert_eq!(orphan_status, 200, "sweep orphans: {swept_orphans}");
+    assert!(swept_orphans["orphans"].is_object());
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}

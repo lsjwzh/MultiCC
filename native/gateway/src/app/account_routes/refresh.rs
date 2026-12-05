@@ -110,7 +110,7 @@ async fn read_cli(file: &Path, service: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-pub(super) async fn claude_get(
+pub(crate) async fn claude_get(
     app: &App,
     endpoint: &str,
     token: &str,

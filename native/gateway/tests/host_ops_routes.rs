@@ -997,3 +997,146 @@ fn a_bare_handler_reply_has_no_body_and_no_content_type() {
     assert_eq!(response.header("content-type"), None);
     assert_eq!(response.header("content-length"), Some("0"));
 }
+
+#[test]
+fn standalone_access_token_task_attribution_and_codex_proxy_trace_work_without_node() {
+    let dir = unique("standalone-settings");
+    let data = dir.join("data");
+    let home = dir.join("home");
+    let empty_path = dir.join("empty-path");
+    for path in [&dir, &data, &home, &empty_path] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let port = free_port();
+    let log_path = dir.join("gateway.log");
+    let log = fs::File::create(&log_path).unwrap();
+    let mut cmd = Command::new(GATEWAY_BIN);
+    cmd.arg("serve")
+        .arg("--cwd")
+        .arg(&dir)
+        .env_clear()
+        .env("PATH", &empty_path)
+        .env("PORT", port.to_string())
+        .env("ACCESS_TOKEN", TOKEN)
+        .env("HOME", &home)
+        .env("TMPDIR", &home)
+        .env("MULTICC_DATA_DIR", &data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    let mut child = cmd.spawn().expect("spawn standalone multicc-gateway");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let request = |method: &str, path: &str, token: &str, body: Option<&Value>| -> Response {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect gateway");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let bytes = body.map(|v| v.to_string()).unwrap_or_default();
+        let mut raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Access-Token: {token}\r\nConnection: close\r\n"
+        );
+        if body.is_some() {
+            raw.push_str("Content-Type: application/json\r\n");
+            raw.push_str(&format!("Content-Length: {}\r\n", bytes.len()));
+        }
+        raw.push_str("\r\n");
+        raw.push_str(&bytes);
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let headers = lines
+            .filter_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            })
+            .collect();
+        Response {
+            status,
+            headers,
+            body: body.to_owned(),
+        }
+    };
+
+    // 1. GET /api/debug/codex-proxy-trace (no 503!)
+    let trace = request("GET", "/api/debug/codex-proxy-trace?limit=10", TOKEN, None);
+    assert_eq!(trace.status, 200, "trace body: {}", trace.body);
+    assert!(trace.json()["entries"].is_array());
+
+    // 2. GET & POST /api/settings/task-attribution
+    let initial_attr = request("GET", "/api/settings/task-attribution", TOKEN, None);
+    assert_eq!(initial_attr.status, 200);
+    assert_eq!(initial_attr.json()["mode"], json!("suggest"));
+
+    let bad_attr = request(
+        "POST",
+        "/api/settings/task-attribution",
+        TOKEN,
+        Some(&json!({ "mode": "bogus" })),
+    );
+    assert_eq!(bad_attr.status, 400);
+
+    let set_attr = request(
+        "POST",
+        "/api/settings/task-attribution",
+        TOKEN,
+        Some(&json!({ "mode": "auto" })),
+    );
+    assert_eq!(set_attr.status, 200, "attr body: {}", set_attr.body);
+    assert_eq!(set_attr.json()["ok"], json!(true));
+    assert_eq!(set_attr.json()["mode"], json!("auto"));
+    assert!(data.join("task-attribution.json").is_file());
+
+    let updated_attr = request("GET", "/api/settings/task-attribution", TOKEN, None);
+    assert_eq!(updated_attr.status, 200);
+    assert_eq!(updated_attr.json()["mode"], json!("auto"));
+
+    // 3. POST /api/settings/access-token + verify rotation in app.auth & .env
+    let masked_bad = request(
+        "POST",
+        "/api/settings/access-token",
+        TOKEN,
+        Some(&json!({ "token": "****en-1" })),
+    );
+    assert_eq!(masked_bad.status, 400);
+
+    let rotate = request(
+        "POST",
+        "/api/settings/access-token",
+        TOKEN,
+        Some(&json!({ "token": "rotated-token-99" })),
+    );
+    assert_eq!(rotate.status, 200, "rotate body: {}", rotate.body);
+    assert_eq!(rotate.json(), json!({ "ok": true, "hasToken": true }));
+
+    let env_text = fs::read_to_string(dir.join(".env")).unwrap();
+    assert!(env_text.contains("ACCESS_TOKEN=rotated-token-99"));
+
+    let token_info = request(
+        "GET",
+        "/api/settings/access-token",
+        "rotated-token-99",
+        None,
+    );
+    assert_eq!(token_info.status, 200);
+    assert_eq!(token_info.json()["hasToken"], json!(true));
+    assert_eq!(token_info.json()["masked"], json!("****n-99"));
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
