@@ -317,6 +317,17 @@ fn a_no_node_front_door_serves_rust_routes_and_fails_node_routes_closed() {
     assert!(!log.contains("cannot start"));
 }
 
+/// Load tolerance for "the refusal was immediate": 2s on Unix; the Windows
+/// runner answers these in 2-2.8s under the parallel suite, still below the
+/// 3s control-stream timeout every check here disproves.
+fn refusal_limit() -> Duration {
+    if cfg!(windows) {
+        Duration::from_millis(2_900)
+    } else {
+        Duration::from_secs(2)
+    }
+}
+
 /// The machines bridge is terminated by the front door, but redeeming its
 /// one-use ticket still needs an authentication owner. With neither a Node
 /// child nor a local token the refusal must stay the immediate HTTP 503, not
@@ -332,7 +343,7 @@ fn the_machines_ws_bridge_fails_closed_without_an_authentication_owner() {
     );
     assert_node_absent(&upgrade, "machines websocket upgrade");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < refusal_limit(),
         "the refusal must not wait for a control-wire timeout: {:?}",
         started.elapsed()
     );
@@ -365,7 +376,7 @@ fn a_claimed_route_that_needs_the_node_auth_runtime_fails_closed_at_once() {
         // Same load tolerance as the host-port refusal below: 2s still proves
         // the refusal did not wait for the 3s control-stream timeout, while a
         // parallel full-suite run can starve this process past 1s.
-        elapsed < Duration::from_secs(2),
+        elapsed < refusal_limit(),
         "the auth-runtime refusal took {elapsed:?}; it must not wait for the 3s control-stream timeout"
     );
 }
@@ -385,7 +396,7 @@ fn a_host_port_route_fails_at_once_instead_of_waiting_for_the_budget() {
         response.text()
     );
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < refusal_limit(),
         "host-port call took {elapsed:?}; it must not wait for the 60s budget"
     );
 }

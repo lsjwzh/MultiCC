@@ -10,8 +10,8 @@ destination="${1:?usage: setup-linux-cpu-emulator.sh ABSOLUTE_DESTINATION}"
 [[ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]] || {
   echo 'CPU emulator setup requires Linux x64' >&2; exit 1;
 }
-package_url='https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/qemu-user_8.2.2+ds-0ubuntu1.18_amd64.deb'
-package_sha256='9655f3e7e50af597e1b845822c47af9231f9f1bcb8c99e586db9da775d70c041'
+package_url='https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/qemu-user_8.2.2+ds-0ubuntu1.20_amd64.deb'
+package_sha256='f55e603fcebde493eab0b54acd1103df038e99399761e5ae1d9fa8f03c0db9ff'
 package_dir="$(mktemp -d)"
 trap 'rm -rf "$package_dir"' EXIT
 mkdir -p "$destination"
@@ -24,7 +24,7 @@ version="$("$destination/qemu-x86_64" --version)"
 [[ "$version" = 'qemu-x86_64 version 8.2.2'* ]] || {
   echo "unexpected emulator version: $version" >&2; exit 1;
 }
-printf '{"kind":"ubuntu-deb","version":"1:8.2.2+ds-0ubuntu1.18","url":"%s","sha256":"%s"}\n' \
+printf '{"kind":"ubuntu-deb","version":"1:8.2.2+ds-0ubuntu1.20","url":"%s","sha256":"%s"}\n' \
   "$package_url" "$package_sha256" > "$destination/qemu-x86_64.source.json"
 printf '%s\n' "$version"
 sha256sum "$destination/qemu-x86_64"

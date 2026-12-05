@@ -55,6 +55,29 @@ struct Gateway {
     port: u16,
 }
 
+#[cfg(windows)]
+fn plain_path(path: PathBuf) -> PathBuf {
+    // `canonicalize` answers `\\?\C:\...`; Git rejects verbatim paths.
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(disk) => {
+                let mut plain = PathBuf::from(format!("{}:\\", disk as char));
+                plain.extend(components);
+                plain
+            }
+            _ => path,
+        },
+        _ => path,
+    }
+}
+
+#[cfg(not(windows))]
+fn plain_path(path: PathBuf) -> PathBuf {
+    path
+}
+
 fn path_text(path: &Path) -> &str {
     path.to_str().expect("UTF-8 fixture path")
 }
@@ -76,7 +99,7 @@ impl Gateway {
             std::process::id()
         ));
         fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
+        let root = plain_path(root.canonicalize().unwrap());
         let home = root.join("home");
         let data = root.join("data");
         for directory in [&home, &data, &root.join("empty-path")] {
@@ -149,6 +172,9 @@ impl Gateway {
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log));
         if empty_path {
+            // Windows env keys are case-insensitive: drop the inherited `Path`
+            // so the override really hides Git.
+            command.env_remove("Path");
             command.env("PATH", self.root.join("empty-path"));
         }
         self.child = Some(command.spawn().expect("start standalone Rust gateway"));
