@@ -1588,3 +1588,477 @@ fn a_slow_host_answers_504_timeout_instead_of_unavailable() {
     assert_eq!(read.status, 504, "{}", read.body);
     assert_eq!(read.json()["code"], json!("session_git_timeout"));
 }
+
+#[cfg(unix)]
+mod standalone_auto_commit {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{client::IntoClientRequest, Message},
+    };
+
+    const FAKE_CLAUDE: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+        *'"subtype":"initialize"'*|*'"subtype":"interrupt"'*)
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
+            ;;
+        *'"subtype":"mcp_set_servers"'*)
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"added":[],"removed":[],"errors":{}}}}\n' "$id"
+            ;;
+        *'"type":"user"'*)
+            printf '%s\n' "$line" >> "$HOME/received-prompts.jsonl"
+            case "$line" in
+                *'write-auto-file'*)
+                    printf 'auto committed content\n' > auto_file.txt
+                    ;;
+                *'write-blocked-file'*)
+                    printf 'blocked worktree content\n' > work.txt
+                    ;;
+                *'write-noauto-file'*)
+                    printf 'uncommitted worktree content\n' > dirty_work.txt
+                    ;;
+            esac
+            printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}'
+            printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0,"usage":{}}'
+            ;;
+    esac
+done
+"#;
+
+    fn git_ok(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    struct StandaloneGateway {
+        dir: PathBuf,
+        state: PathBuf,
+        repo: PathBuf,
+        port: u16,
+        child: Child,
+    }
+
+    impl StandaloneGateway {
+        fn start(tag: &str) -> Self {
+            let dir = unique(tag);
+            let state = dir.join("state");
+            let repo = dir.join("repo");
+            fs::create_dir_all(&state).unwrap();
+            fs::create_dir_all(&repo).unwrap();
+            git_ok(&repo, &["init", "-b", "main"]);
+            fs::write(repo.join("README.md"), "init\n").unwrap();
+            git_ok(&repo, &["add", "README.md"]);
+            git_ok(&repo, &["commit", "-m", "initial"]);
+            let repo = repo.canonicalize().unwrap();
+
+            fs::write(
+                state.join("directories.json"),
+                json!([{"id": "dir-1", "path": repo, "baseBranch": "main"}]).to_string(),
+            )
+            .unwrap();
+            fs::write(state.join("sessions.json"), "[]").unwrap();
+
+            let binary = dir.join("claude-fixture");
+            fs::write(&binary, FAKE_CLAUDE).unwrap();
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let log = fs::File::create(dir.join("gateway.log")).unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+            let child = Command::new(GATEWAY_BIN)
+                .arg("serve")
+                .arg("--cwd")
+                .arg(&dir)
+                .arg("--no-node")
+                .arg("--ephemeral-loopback")
+                .env_clear()
+                .env("ACCESS_TOKEN", TOKEN)
+                .env("PATH", path_env)
+                .env("HOME", &state)
+                .env("MULTICC_DATA_DIR", &state)
+                .env("MULTICC_CLAUDE_BIN", &binary)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(log))
+                .spawn()
+                .expect("spawn standalone gateway");
+
+            let mut gw = Self {
+                dir,
+                state,
+                repo,
+                port: 0,
+                child,
+            };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let log_text = fs::read_to_string(gw.dir.join("gateway.log")).unwrap_or_default();
+                if let Some(port) = log_text.lines().find_map(|line| {
+                    line.split("listening on 127.0.0.1:")
+                        .nth(1)?
+                        .split_whitespace()
+                        .next()?
+                        .parse()
+                        .ok()
+                }) {
+                    gw.port = port;
+                    break;
+                }
+                assert!(
+                    gw.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                    "{log_text}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            loop {
+                if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", gw.port)) {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    if stream
+                        .write_all(
+                            b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        )
+                        .is_ok()
+                    {
+                        let mut reply = Vec::new();
+                        let _ = stream.read_to_end(&mut reply);
+                        if reply.starts_with(b"HTTP/1.1 200") {
+                            break;
+                        }
+                    }
+                }
+                assert!(
+                    gw.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                    "{}",
+                    fs::read_to_string(gw.dir.join("gateway.log")).unwrap_or_default()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            gw
+        }
+
+        fn send_json(&self, method: &str, path: &str, body: &Value) -> Value {
+            let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let payload = body.to_string();
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            let (_, body) = text.split_once("\r\n\r\n").expect("HTTP response");
+            serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid JSON: {e}: {text}"))
+        }
+
+        fn create_chat_session(&self, auto_commit: bool) -> String {
+            let created = self.send_json(
+                "POST",
+                "/api/directories/dir-1/sessions",
+                &json!({
+                    "kind": "chat",
+                    "cli": "claude",
+                    "autoCommit": auto_commit,
+                    "useWorktree": true,
+                }),
+            );
+            let id = created["id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("expected session id: {created}"))
+                .to_owned();
+            if !auto_commit {
+                let patched = self.send_json(
+                    "PATCH",
+                    &format!("/api/sessions/{id}"),
+                    &json!({ "autoCommit": false }),
+                );
+                assert_eq!(patched["autoCommit"], json!(false), "{patched}");
+            }
+            id
+        }
+
+        fn get_json(&self, path: &str) -> Value {
+            let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            let (_, body) = text.split_once("\r\n\r\n").expect("HTTP response");
+            serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid JSON: {e}: {text}"))
+        }
+    }
+
+    impl Drop for StandaloneGateway {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn read_ws_json(
+        gw: &StandaloneGateway,
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        seen: &mut Vec<Value>,
+    ) -> Value {
+        loop {
+            let msg = match tokio::time::timeout(Duration::from_secs(15), socket.next()).await {
+                Ok(Some(Ok(msg))) => msg,
+                other => {
+                    let log = fs::read_to_string(gw.dir.join("gateway.log")).unwrap_or_default();
+                    panic!("ws frame failed: {other:?}\nseen={seen:#?}\nlog:\n{log}");
+                }
+            };
+            if let Message::Text(text) = msg {
+                let value: Value = serde_json::from_str(&text).expect("json frame");
+                seen.push(value.clone());
+                return value;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_auto_commit_commits_merges_and_invalidates_merge_state() {
+        let gw = StandaloneGateway::start("auto-commit-ok");
+        let sid = gw.create_chat_session(true);
+        let req = format!("ws://127.0.0.1:{}/ws/chat?session={sid}", gw.port)
+            .into_client_request()
+            .unwrap();
+        let (mut socket, _) = connect_async(req).await.expect("ws connect");
+
+        let mut seen = Vec::new();
+        // Drain initial init frame.
+        loop {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "system" && frame["subtype"] == "init" {
+                break;
+            }
+        }
+
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "user_message",
+                    "taskShell": true,
+                    "text": "write-auto-file",
+                    "clientMsgId": "ac-1",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut saw_stream_end = false;
+        let mut saw_merge_status = false;
+        let mut auto_commit_msg = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && (!saw_stream_end || auto_commit_msg.is_none()) {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "stream_end" {
+                saw_stream_end = true;
+            } else if frame["type"] == "merge_status" {
+                saw_merge_status = true;
+            } else if frame["type"] == "system" && frame["subtype"] == "auto_commit" {
+                auto_commit_msg = frame["message"].as_str().map(str::to_owned);
+            }
+        }
+
+        assert!(saw_stream_end, "expected stream_end");
+        assert!(saw_merge_status, "expected merge_status broadcast");
+        let msg = auto_commit_msg.expect("expected auto_commit system frame");
+        assert!(
+            msg.contains("自动提交完成") && msg.contains("含本次自动提交"),
+            "unexpected auto_commit message: {msg}"
+        );
+
+        // Verify the AutoCommit status hint was delivered to the CLI on turn start.
+        let received = fs::read_to_string(gw.state.join("received-prompts.jsonl")).unwrap();
+        assert!(
+            received.contains("[AutoCommit status as of this message]"),
+            "expected AUTO_ON context hint in prompt: {received}"
+        );
+
+        // Verify base repo received the merged file cleanly.
+        assert_eq!(
+            fs::read_to_string(gw.repo.join("auto_file.txt")).unwrap(),
+            "auto committed content\n"
+        );
+        assert!(git_ok(&gw.repo, &["status", "--porcelain"]).is_empty());
+
+        // Verify merge-status reflects the invalidated/clean post-merge state.
+        let status = gw.get_json(&format!("/api/sessions/{sid}/merge-status?refresh=1"));
+        assert_eq!(status["mergeReady"], json!(false), "{status}");
+        assert_eq!(status["dirty"], json!(false), "{status}");
+        assert_eq!(status["ahead"], json!(0), "{status}");
+    }
+
+    #[tokio::test]
+    async fn standalone_auto_commit_blocks_safely_when_base_is_dirty() {
+        let gw = StandaloneGateway::start("auto-commit-blocked");
+        let sid = gw.create_chat_session(true);
+        // Dirty the base repo working tree before the turn finishes.
+        fs::write(gw.repo.join("dirty-base.txt"), "do not overwrite\n").unwrap();
+
+        let req = format!("ws://127.0.0.1:{}/ws/chat?session={sid}", gw.port)
+            .into_client_request()
+            .unwrap();
+        let (mut socket, _) = connect_async(req).await.expect("ws connect");
+        let mut seen = Vec::new();
+        loop {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "system" && frame["subtype"] == "init" {
+                break;
+            }
+        }
+
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "user_message",
+                    "taskShell": true,
+                    "text": "write-blocked-file",
+                    "clientMsgId": "ac-2",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut auto_commit_msg = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && auto_commit_msg.is_none() {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "system" && frame["subtype"] == "auto_commit" {
+                auto_commit_msg = frame["message"].as_str().map(str::to_owned);
+            }
+        }
+
+        let msg = auto_commit_msg.expect("expected blocked auto_commit system frame");
+        assert!(
+            msg.contains("自动提交未合并") && msg.contains("dirty-base.txt"),
+            "unexpected blocked message: {msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(gw.repo.join("dirty-base.txt")).unwrap(),
+            "do not overwrite\n"
+        );
+        assert!(
+            !gw.repo.join("work.txt").exists(),
+            "base repo must not be mutated while dirty"
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_turn_without_auto_commit_invalidates_merge_status_cache() {
+        let gw = StandaloneGateway::start("auto-commit-off");
+        let sid = gw.create_chat_session(false);
+
+        // Prime the merge-status cache (poll until the background probe settles).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let cached = gw.get_json(&format!("/api/sessions/{sid}/merge-status"));
+            if cached["loading"] != true {
+                assert_eq!(cached["dirty"], json!(false));
+                assert_eq!(cached["mergeReady"], json!(false));
+                break;
+            }
+            assert!(Instant::now() < deadline, "cache probe never settled");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        let req = format!("ws://127.0.0.1:{}/ws/chat?session={sid}", gw.port)
+            .into_client_request()
+            .unwrap();
+        let (mut socket, _) = connect_async(req).await.expect("ws connect");
+        let mut seen = Vec::new();
+        loop {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "system" && frame["subtype"] == "init" {
+                break;
+            }
+        }
+
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "user_message",
+                    "taskShell": true,
+                    "text": "write-noauto-file",
+                    "clientMsgId": "ac-3",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        loop {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "stream_end" {
+                break;
+            }
+        }
+
+        // AUTO_ON hint must NOT have been injected when autoCommit == false.
+        let received = fs::read_to_string(gw.state.join("received-prompts.jsonl")).unwrap();
+        assert!(
+            !received.contains("[AutoCommit status as of this message]"),
+            "unexpected AUTO_ON hint when autoCommit is false: {received}"
+        );
+        // Base repo must NOT have received the file.
+        assert!(!gw.repo.join("dirty_work.txt").exists());
+
+        // Without ?refresh=1, the invalidated cache must re-probe and report dirty == true!
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut refreshed = Value::Null;
+        while Instant::now() < deadline {
+            refreshed = gw.get_json(&format!("/api/sessions/{sid}/merge-status"));
+            if refreshed["dirty"] == true && refreshed["mergeReady"] == true {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(refreshed["dirty"], json!(true), "{refreshed}");
+        assert_eq!(refreshed["mergeReady"], json!(true), "{refreshed}");
+    }
+}

@@ -33,6 +33,7 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::host_port;
 
+pub(crate) mod auto_commit;
 mod native;
 
 #[derive(Clone, Copy)]

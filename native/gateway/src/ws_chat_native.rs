@@ -277,6 +277,24 @@ impl Host {
         active
     }
 
+    pub(crate) async fn active_session_ids(&self) -> std::collections::HashSet<String> {
+        let cells: Vec<(String, Arc<Mutex<Session>>)> = self
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, cell)| cell.get().cloned().map(|s| (id.clone(), s)))
+            .collect();
+        let mut active = std::collections::HashSet::new();
+        for (id, session) in cells {
+            let state = session.lock().await;
+            if state.active.is_some() || state.shell_worker {
+                active.insert(id);
+            }
+        }
+        active
+    }
+
     pub(crate) async fn drain(&self, app: &App) -> bool {
         self.draining.store(true, Ordering::Release);
         let mut had_unverified = false;
@@ -1926,6 +1944,13 @@ async fn prepare_turn(
             reference_seed.insert_str(0, &checkpoint.as_str_lossy());
         }
     }
+    let is_system_session = matches!(
+        store::text(&state.stored.record, "type").as_str(),
+        "aux" | "gateway"
+    );
+    if !is_system_session && state.stored.record.get("autoCommit") == Some(&V::Bool(true)) {
+        reference_seed.push_str(multicc_core::message_composer::AUTO_ON);
+    }
     let smart_waiting = matches!(runner, TurnRunner::Claude(_))
         && provider::Provider::uses_smart_routing(&app.data_root, &state.stored.record);
     if smart_waiting {
@@ -2195,10 +2220,6 @@ async fn prepare_turn(
     // Clear any stale `apiError` / `E` classify state or previous turn's `goalState`
     // on disk at turn start so page refreshes, chat bars, and Air task headers
     // reflect the active running turn.
-    let is_system_session = matches!(
-        store::text(&state.stored.record, "type").as_str(),
-        "aux" | "gateway"
-    );
     let had_stale_error_state = state.stored.record.get("taskState").is_some_and(|t| {
         js::truthy_opt(t.get("apiError"))
             || store::text(t, "classifyState") == "E"
@@ -3147,6 +3168,10 @@ async fn run_turn(
         if let Some(guard) = prior_guard.as_deref().filter(|guard| *guard != turn_id) {
             turn_runtime::remove_guard(app, guard).await;
         }
+    }
+    if finalized && phase == "succeeded" && awaiting.is_none() {
+        app.session_merge.invalidate(id);
+        crate::app::session_git::auto_commit::spawn_after_turn(Arc::clone(app), id.to_owned());
     }
     let end = TurnEnd {
         id: launched.turn_id,

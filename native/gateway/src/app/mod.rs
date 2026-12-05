@@ -45,6 +45,7 @@ pub mod host_ops_routes;
 mod host_power;
 pub mod host_read;
 mod host_system;
+pub(crate) mod maintenance;
 mod message_page;
 pub mod model_catalogs;
 mod notification_reads;
@@ -818,6 +819,7 @@ pub struct App {
     /// the event loop; these routes await host round trips that mutate the
     /// classify state machine, so serialize them.
     pub(crate) session_merge: Arc<session_merge::Cache>,
+    pub(crate) inflight_auto_commit: Mutex<std::collections::HashSet<String>>,
     pub(crate) channels: resident_channels::Registry,
     pub(crate) aux_jobs: std::sync::OnceLock<Arc<aux_runtime::Runtime>>,
     pub(crate) inflight_classify:
@@ -1011,6 +1013,7 @@ impl App {
             session_git_write: tokio::sync::Mutex::new(()),
             task_shell_write: tokio::sync::Mutex::new(()),
             session_merge: Default::default(),
+            inflight_auto_commit: Default::default(),
             channels: Default::default(),
             aux_jobs: Default::default(),
             inflight_classify: Default::default(),

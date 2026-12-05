@@ -334,6 +334,8 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             app.clone(),
         ))
     });
+    let maintenance_workers =
+        (!options.node_enabled()).then(|| crate::app::maintenance::start(Arc::clone(&app)));
     // One supervisor for the front door's own `multicc-remote` child. The HTTP
     // forwarder, the WS bridge and the annotation relay all share this `Arc`:
     // the process contract has exactly one owner of the child's stdin lifeline,
@@ -574,6 +576,9 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     if let Some(worker) = archive_worker {
         worker.abort();
         let _ = worker.await;
+    }
+    if let Some(workers) = maintenance_workers {
+        workers.stop().await;
     }
     if let Some(worker) = channel_worker {
         worker.stop().await;

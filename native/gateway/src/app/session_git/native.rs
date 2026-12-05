@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{fs, io::AsyncReadExt};
 
-async fn snapshot(
+pub(super) async fn snapshot(
     app: &App,
     sid: Option<&str>,
     did: Option<&str>,
@@ -49,7 +49,7 @@ async fn snapshot(
     .ok()
 }
 
-async fn exists(value: &Value, name: &str) -> bool {
+pub(super) async fn exists(value: &Value, name: &str) -> bool {
     match field(value, name).filter(|path| !path.is_empty()) {
         Some(path) => fs::metadata(path).await.is_ok_and(|m| m.is_dir()),
         None => false,
@@ -77,7 +77,7 @@ async fn task(app: &App, id: &str) -> Result<(Value, Value), String> {
     Ok((row, dir))
 }
 
-async fn base(dir: &Value) -> String {
+pub(super) async fn base(dir: &Value) -> String {
     if let Some(base) = non_empty_field(dir, "baseBranch") {
         return base;
     }

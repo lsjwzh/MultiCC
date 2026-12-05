@@ -55,7 +55,9 @@ pub(crate) async fn create_worktree(
     materialize(repo, id, base_branch, false).await
 }
 
-/// Restore a hibernated checkout only if the saved branch is still present.
+/// Restore a hibernated checkout only if the saved branch is still present,
+/// then run best-effort wake-sync onto `base_branch` while holding the
+/// repository lease.
 pub(crate) async fn restore_worktree(
     repo: &Path,
     id: &str,
@@ -137,11 +139,30 @@ async fn materialize(
             .await
             .map_err(|err| format!("WORKTREE_BRANCH_MISSING: {err}"))?;
     }
+    let base_branch_name = (!base_branch.is_empty()).then(|| base_branch.to_owned());
     // The worker owns the permit, including if the requesting future is cancelled.
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let path = repo.join(WORKTREE_SUBDIR).join(&id);
-        worktree_sync::materialize_planned(&top, &path, &format!("multicc/{id}"), &base)?;
+        let branch = format!("multicc/{id}");
+        worktree_sync::materialize_planned(&top, &path, &branch, &base)?;
+        if require_existing {
+            match worktree_sync::synchronize(&top, &path, &branch, base_branch_name.as_deref()) {
+                Ok(sync) if sync.code == Some("wake_sync_recovery_required") => {
+                    return Err("wake_sync_recovery_required".into());
+                }
+                Ok(sync) if !sync.ok => {
+                    eprintln!(
+                        "[multicc] wake_sync skipped for {branch}: {} ({:?})",
+                        sync.action, sync.code
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("[multicc] wake_sync failed for {branch}: {err}");
+                }
+            }
+        }
         Ok(path)
     })
     .await
@@ -641,5 +662,120 @@ impl OrphanScanner {
         });
         *self.report.lock().unwrap_or_else(|err| err.into_inner()) = Some(report.clone());
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn git_sync(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn init_repo(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-wake-sync-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git_sync(&dir, &["init", "-b", "main"]);
+        std::fs::write(dir.join("base.txt"), "v1\n").unwrap();
+        git_sync(&dir, &["add", "base.txt"]);
+        git_sync(&dir, &["commit", "-m", "initial"]);
+        dir.canonicalize().unwrap()
+    }
+
+    #[tokio::test]
+    async fn restore_worktree_fast_forwards_and_rebases_cleanly_onto_base() {
+        let repo = init_repo("rebase");
+        let wt = create_worktree(&repo, "s1", "main").await.unwrap();
+        // Make a clean commit on the worktree branch.
+        std::fs::write(wt.join("feature.txt"), "feat\n").unwrap();
+        git_sync(&wt, &["add", "feature.txt"]);
+        git_sync(&wt, &["commit", "-m", "worktree commit"]);
+
+        // Hibernate (detach) the worktree while keeping its branch.
+        detach_worktree(&repo, &wt, "multicc/s1").await.unwrap();
+        assert!(!wt.exists());
+
+        // Advance `main` with a non-conflicting commit.
+        std::fs::write(repo.join("base.txt"), "v2\n").unwrap();
+        git_sync(&repo, &["add", "base.txt"]);
+        git_sync(&repo, &["commit", "-m", "base advance"]);
+        let base_head = git_sync(&repo, &["rev-parse", "HEAD"]);
+
+        // Wake the worktree: materialize + wake-sync should rebase cleanly onto `main`.
+        let restored = restore_worktree(&repo, "s1", "main").await.unwrap();
+        assert_eq!(restored, wt);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("base.txt")).unwrap(),
+            "v2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join("feature.txt")).unwrap(),
+            "feat\n"
+        );
+        // `main` must now be an ancestor of the restored worktree HEAD.
+        git_sync(&wt, &["merge-base", "--is-ancestor", &base_head, "HEAD"]);
+        assert!(git_sync(&wt, &["status", "--porcelain"]).is_empty());
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn restore_worktree_falls_back_non_destructively_on_conflict() {
+        let repo = init_repo("conflict");
+        let wt = create_worktree(&repo, "s2", "main").await.unwrap();
+        // Modify the same file on the worktree branch.
+        std::fs::write(wt.join("base.txt"), "worktree-change\n").unwrap();
+        git_sync(&wt, &["add", "base.txt"]);
+        git_sync(&wt, &["commit", "-m", "worktree edit"]);
+        let wt_head_before = git_sync(&wt, &["rev-parse", "HEAD"]);
+
+        detach_worktree(&repo, &wt, "multicc/s2").await.unwrap();
+
+        // Conflicting edit on `main`.
+        std::fs::write(repo.join("base.txt"), "main-change\n").unwrap();
+        git_sync(&repo, &["add", "base.txt"]);
+        git_sync(&repo, &["commit", "-m", "main edit"]);
+
+        // Restore must succeed non-destructively, preserving the original worktree commit cleanly.
+        let restored = restore_worktree(&repo, "s2", "main").await.unwrap();
+        assert_eq!(restored, wt);
+        assert_eq!(git_sync(&wt, &["rev-parse", "HEAD"]), wt_head_before);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("base.txt")).unwrap(),
+            "worktree-change\n"
+        );
+        assert!(git_sync(&wt, &["status", "--porcelain"]).is_empty());
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }
