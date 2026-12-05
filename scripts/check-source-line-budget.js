@@ -856,8 +856,10 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // 以 scripts/generate-i18n.js 重跑实测值为准。
     // 2026-12-05 no-node 里程碑合入后的高水位（原生聊天、cron 结果与 Air 上限文案）：
     // 按本树实测 11304/736154 登记到这一格。
-    maxLines: 11304,
-    maxBytes: 736154,
+    // +5 双语键（runConfigOfficialGlobalSmart / runConfigPresetOfficial*）：官方预设「全局智能」文案，
+    // 重跑 scripts/generate-i18n.js 实测 11314/737006。
+    maxLines: 11314,
+    maxBytes: 737006,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });

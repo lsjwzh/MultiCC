@@ -936,3 +936,47 @@ test('智能切换仅采集主 CLI 配原始 provider，不引入 zcode/kimi 等
   assert.equal(controls.isOriginalProviderForCli(codexLine, 'zcode'), false);
   assert.equal(controls.isOriginalProviderForCli(codexLine, 'codex-exp'), true);
 });
+
+test('官方预设「全局智能」预置智能切换与排除模式，胶囊识别且不误匹配普通池子', () => {
+  const builtins = run.officialPresets();
+  assert.equal(builtins.length, 1);
+  const official = builtins[0];
+  assert.equal(official.id, run.OFFICIAL_GLOBAL_SMART_PRESET_ID);
+  assert.equal(official.official, true);
+  assert.equal(official.pick, run.PICK_SMART);
+  assert.equal(official.tiering, run.INTELLIGENCE_TIERING);
+  assert.equal(official.poolMode, run.POOL_MODE_EXCLUDE);
+  assert.deepEqual([...official.excludedProviders], []);
+  assert.equal(run.isOfficialPreset(official), true);
+
+  const built = run.buildAutoSelection({
+    pick: run.PICK_SMART,
+    poolMode: run.POOL_MODE_EXCLUDE,
+    excludedProviders: ['claude:skip-1'],
+    rows: [
+      { providerId: 'a', cli: 'claude' },
+      { providerId: 'b', cli: 'codex' },
+    ],
+  });
+  assert.equal(built.ok, true);
+  const provenance = run.presetProvenance(built.value, builtins, official.id);
+  assert.equal(provenance, official.id);
+
+  // 未带 presetId 时不会误匹配到官方预设
+  const plainPill = run.pillModel({ next: { providerSelection: built.value } });
+  assert.equal(plainPill.text, '⚡ 自动 · 智能切换 · 2 条');
+
+  // 带上官方 presetId 时胶囊显示「全局智能」
+  const officialPill = run.pillModel({
+    next: { providerSelection: { ...built.value, presetId: official.id } },
+  });
+  assert.equal(officialPill.text, '⚡ 自动 · 全局智能 · 智能切换 · 2 条');
+});
+
+test('设置页（air-provider.js）不再包含独立的全局自动 Provider 设置卡片', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.join(__dirname, '../public/air-provider.js'), 'utf8');
+  assert.equal(src.includes('air-global-auto-card'), false);
+  assert.equal(src.includes('/api/global-auto-provider'), false);
+});

@@ -22,6 +22,41 @@ const MAX_NAMED: usize = 20;
 const MAX_RECENT: usize = 5;
 const PROTOCOLS: [&str; 2] = ["anthropic", "openai_responses"];
 const TIERS: [&str; 6] = ["t1", "t2", "t3", "t4", "t5", "t6"];
+pub const OFFICIAL_GLOBAL_SMART_ID: &str = "official:global-smart";
+pub const OFFICIAL_GLOBAL_SMART_NAME: &str = "全局智能";
+const DEFAULT_REEVAL_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Built-in official preset: pre-selects smart routing + exclusion mode
+/// (all primary original providers included by default; users can exclude any).
+pub fn official_global_smart_preset() -> Value {
+    json!({
+        "id": OFFICIAL_GLOBAL_SMART_ID,
+        "name": OFFICIAL_GLOBAL_SMART_NAME,
+        "official": true,
+        "protocol": "anthropic",
+        "pick": "smart",
+        "tiering": "intelligence",
+        "smartPreference": "balanced",
+        "evaluator": "aux",
+        "poolMode": "exclude",
+        "allowAutoEffort": true,
+        "preferMaxQuota": true,
+        "reevalIntervalMs": DEFAULT_REEVAL_INTERVAL_MS,
+        "maxAttempts": MIN_CANDIDATES,
+        "sticky": true,
+        "recent": false,
+        "savedAt": 0,
+        "candidates": [],
+    })
+}
+
+pub fn is_official_preset(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    obj.get("official").and_then(Value::as_bool) == Some(true)
+        || trimmed(obj.get("id")).as_deref() == Some(OFFICIAL_GLOBAL_SMART_ID)
+}
 
 fn invalid(reason: &str) -> String {
     format!("{INVALID}: {reason}")
@@ -204,6 +239,7 @@ impl Candidate {
 struct Preset {
     id: String,
     name: String,
+    official: bool,
     protocol: String,
     pick: String,
     tiering: String,
@@ -230,8 +266,25 @@ impl Preset {
         let name = trimmed(object.get("name")).filter(|text| char_len(text) <= MAX_NAME)?;
         let protocol =
             trimmed(object.get("protocol")).filter(|text| PROTOCOLS.contains(&text.as_str()))?;
+        let pool_mode = match object
+            .get("poolMode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            Some("exclude") => Some("exclude".to_owned()),
+            Some("include") => Some("include".to_owned()),
+            _ => None,
+        };
+        let saved_at = saved_at(object.get("savedAt"));
+        let id = trimmed(object.get("id"))
+            .filter(|text| char_len(text) <= MAX_ID)
+            .unwrap_or_else(|| format!("p{:x}{index}", saved_at));
+        let official = object.get("official").and_then(Value::as_bool) == Some(true)
+            || id == OFFICIAL_GLOBAL_SMART_ID;
+        let dynamic_exclude = official || pool_mode.as_deref() == Some("exclude");
         let raw_candidates = object.get("candidates").and_then(Value::as_array)?;
-        if raw_candidates.len() < MIN_CANDIDATES || raw_candidates.len() > MAX_CANDIDATES {
+        let min_candidates = if dynamic_exclude { 0 } else { MIN_CANDIDATES };
+        if raw_candidates.len() < min_candidates || raw_candidates.len() > MAX_CANDIDATES {
             return None;
         }
         let mut candidates = Vec::with_capacity(raw_candidates.len());
@@ -279,15 +332,6 @@ impl Preset {
             Some("jev") => "jev".to_owned(),
             _ => "aux".to_owned(),
         };
-        let pool_mode = match object
-            .get("poolMode")
-            .and_then(Value::as_str)
-            .map(str::trim)
-        {
-            Some("exclude") => Some("exclude".to_owned()),
-            Some("include") => Some("include".to_owned()),
-            _ => None,
-        };
         let mut excluded_providers = Vec::new();
         if let Some(items) = object.get("excludedProviders").and_then(Value::as_array) {
             let mut seen = HashSet::new();
@@ -317,7 +361,7 @@ impl Preset {
         // A preset's attempt budget is its candidate count: the runtime keeps
         // switching until every enabled line has failed, so a stored 2..4 (or
         // any other legacy value) is ignored instead of being preserved.
-        let max_attempts = candidates.len() as i64;
+        let max_attempts = (candidates.len() as i64).max(MIN_CANDIDATES as i64);
         let sticky = object
             .get("sticky")
             .and_then(Value::as_bool)
@@ -326,10 +370,6 @@ impl Preset {
             .get("recent")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let saved_at = saved_at(object.get("savedAt"));
-        let id = trimmed(object.get("id"))
-            .filter(|text| char_len(text) <= MAX_ID)
-            .unwrap_or_else(|| format!("p{:x}{index}", saved_at));
         let subagent = object
             .get("subagent")
             .and_then(Value::as_object)
@@ -350,6 +390,7 @@ impl Preset {
         Some(Preset {
             id,
             name,
+            official,
             protocol,
             pick,
             tiering,
@@ -373,6 +414,9 @@ impl Preset {
         let mut object = Map::new();
         object.insert("id".into(), Value::String(self.id.clone()));
         object.insert("name".into(), Value::String(self.name.clone()));
+        if self.official {
+            object.insert("official".into(), Value::Bool(true));
+        }
         object.insert("protocol".into(), Value::String(self.protocol.clone()));
         object.insert("pick".into(), Value::String(self.pick.clone()));
         object.insert("tiering".into(), Value::String(self.tiering.clone()));
@@ -466,13 +510,17 @@ fn dedupe(entries: Vec<Preset>) -> Vec<Preset> {
     out
 }
 
-// Dedupe, cap named at 20 and recent at 5 (input order), then named before recent.
+// Dedupe, keep official presets first (outside the 20 user-named cap), cap user
+// named at 20 and recent at 5 (input order), then official -> named -> recent.
 fn finalize(entries: Vec<Preset>) -> Vec<Preset> {
     let entries = dedupe(entries);
+    let mut official = Vec::new();
     let mut named = Vec::new();
     let mut recent = Vec::new();
     for preset in entries {
-        if preset.recent {
+        if preset.official {
+            official.push(preset);
+        } else if preset.recent {
             if recent.len() < MAX_RECENT {
                 recent.push(preset);
             }
@@ -480,8 +528,9 @@ fn finalize(entries: Vec<Preset>) -> Vec<Preset> {
             named.push(preset);
         }
     }
-    named.extend(recent);
-    named
+    official.extend(named);
+    official.extend(recent);
+    official
 }
 
 fn output(entries: &[Preset]) -> String {
@@ -892,5 +941,39 @@ mod tests {
             json!({ "providerId": "sp", "model": "sm" })
         );
         assert!(out["presets"][1].get("subagent").is_none());
+    }
+
+    #[test]
+    fn official_and_exclude_mode_presets_allow_empty_candidates_and_sit_outside_user_cap() {
+        let mut list = vec![official_global_smart_preset()];
+        for index in 0..20 {
+            list.push(entry(&format!("u{index}"), &format!("U{index}"), index));
+        }
+        let out = norm(json!({ "presets": list }));
+        let presets = out["presets"].as_array().unwrap();
+        // Official preset + 20 user named presets = 21 total; official is first.
+        assert_eq!(presets.len(), 21);
+        assert_eq!(presets[0]["id"], OFFICIAL_GLOBAL_SMART_ID);
+        assert_eq!(presets[0]["official"], true);
+        assert_eq!(presets[0]["pick"], "smart");
+        assert_eq!(presets[0]["poolMode"], "exclude");
+        assert_eq!(presets[0]["candidates"], json!([]));
+        assert_eq!(presets[0]["maxAttempts"], 2);
+
+        // User exclude-mode preset with empty candidates + excludedProviders is valid.
+        let excl = norm(json!({ "presets": [{
+            "id": "my-smart",
+            "name": "我的智能",
+            "protocol": "anthropic",
+            "pick": "smart",
+            "poolMode": "exclude",
+            "excludedProviders": ["claude:slow-1"],
+            "candidates": [],
+        }]}));
+        assert_eq!(excl["presets"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            excl["presets"][0]["excludedProviders"],
+            json!(["claude:slow-1"])
+        );
     }
 }

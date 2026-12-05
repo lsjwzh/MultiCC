@@ -922,7 +922,7 @@ fn run_config_presets_are_answered_by_the_front_door_alone() {
         &api("GET", "/api/run-config/presets", &[LOCAL], ""),
     );
     assert_eq!(empty.status, 200, "{}\n{}", empty.text(), gateway.log());
-    assert_eq!(empty.text(), r#"{"ok":true,"presets":[]}"#);
+    assert_eq!(preset_ids(&empty), ["official:global-smart"]);
     assert_eq!(
         empty.header("content-type"),
         Some("application/json; charset=utf-8")
@@ -938,13 +938,14 @@ fn run_config_presets_are_answered_by_the_front_door_alone() {
         &api("PUT", "/api/run-config/presets", &[LOCAL, JSON_TYPE], &body),
     );
     assert_eq!(put.status, 200, "{}", put.text());
-    assert_eq!(preset_ids(&put), ["one"]);
+    assert_eq!(preset_ids(&put), ["official:global-smart", "one"]);
     let file = gateway.dir.join("run-config-presets.json");
     let written = fs::read_to_string(&file).unwrap();
     assert!(
         written.starts_with("{\n  \"version\": 1,\n  \"presets\": [\n    {\n"),
         "{written}"
     );
+    assert!(!written.contains("official:global-smart"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -958,7 +959,7 @@ fn run_config_presets_are_answered_by_the_front_door_alone() {
         &mut client,
         &api("GET", "/api/run-config/presets/", &[LOCAL], ""),
     );
-    assert_eq!(preset_ids(&listed), ["one"]);
+    assert_eq!(preset_ids(&listed), ["official:global-smart", "one"]);
     let etag = listed.header("etag").unwrap().to_string();
     let cached = request(
         &mut client,
@@ -982,7 +983,7 @@ fn run_config_presets_are_answered_by_the_front_door_alone() {
         ),
     );
     assert_eq!(merged.status, 200, "{}", merged.text());
-    assert_eq!(preset_ids(&merged), ["two", "one"]);
+    assert_eq!(preset_ids(&merged), ["official:global-smart", "two", "one"]);
 
     let options = request(
         &mut client,

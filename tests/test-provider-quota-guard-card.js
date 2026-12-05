@@ -23,7 +23,7 @@ test('the card saves through the settings endpoint and never to a second one', (
 });
 
 test('the card sits below the provider cards and above 更多连接方式', () => {
-  const append = SOURCE.indexOf('page.append(intro, defaults, toolbar, cards, quotaGuardCard(), advanced)');
+  const append = SOURCE.indexOf('page.append(intro, defaults, toolbar, cards, agySection, quotaGuardCard(), advanced)');
   assert.ok(append > 0, 'the card is part of the shell in that order');
   const card = SOURCE.indexOf("panel.id = 'air-quota-guard-card'");
   assert.ok(card > 0 && card < append);

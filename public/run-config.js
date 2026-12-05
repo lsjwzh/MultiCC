@@ -222,7 +222,10 @@
 
   const controlApi = (typeof module === 'object' && module.exports
     ? require('./run-config-controls') : scope().MultiCCRunConfigControls);
-  const { BORROWED_ONLY_CLIS, isOriginalProviderForCli, samePool, poolIsSubset } = controlApi;
+  const {
+    BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, isOfficialPreset,
+    isOriginalProviderForCli, mergeWithOfficialPresets, officialPresets, samePool, poolIsSubset,
+  } = controlApi;
   const { syncSummary, clearSummary } = controlApi.createSubagentSummaries({ tt, clean, subagentFamilyLabel });
 
   // 首次引导只记「看过了」这一个事实；存储被禁（Safari 私密窗口等）时读不到
@@ -599,7 +602,8 @@
       if (!storage) return [];
       const raw = JSON.parse(storage.getItem(PRESET_KEY) || '[]');
       return (Array.isArray(raw) ? raw : [])
-        .filter(item => item && Array.isArray(item.candidates) && item.candidates.length >= 2);
+        .filter(item => item && !isOfficialPreset(item) && Array.isArray(item.candidates)
+          && (item.candidates.length >= 2 || item.poolMode === POOL_MODE_EXCLUDE));
     } catch (_) { return []; }
   }
 
@@ -628,9 +632,10 @@
 
   function pillPresets() {
     const local = readPresetStore();
-    if (!sharedPresets) return local;
-    const ids = new Set(sharedPresets.map(item => clean(item && item.id)).filter(Boolean));
-    return [...sharedPresets, ...local.filter(item => !ids.has(clean(item.id)))];
+    if (!sharedPresets) return mergeWithOfficialPresets(local, tt);
+    const remote = sharedPresets.filter(item => item && !isOfficialPreset(item));
+    const ids = new Set(remote.map(item => clean(item && item.id)).filter(Boolean));
+    return mergeWithOfficialPresets([...remote, ...local.filter(item => !ids.has(clean(item.id)))], tt);
   }
 
   // 认出一份预设：presetId 最可靠（预设后来改名或加减线路也还指着它）；老记录
@@ -2044,6 +2049,7 @@
     // 触发加载（同 refreshPicker 的规矩），加载由 warmPresetCatalogs 在打开面板
     // 和预设同步回来之后做。
     function presetMissingCount(item) {
+      if (isOfficialPreset(item) || item?.poolMode === POOL_MODE_EXCLUDE) return 0;
       return missingProviderLines(item && item.candidates, catalogs).length;
     }
 
@@ -2054,32 +2060,12 @@
     }
 
     function renderPresets() {
-      const presets = readPresets();
-      presetSelect.replaceChildren(option(doc, '', presets.length
-        ? tt('autoEditorPresetPlaceholder', '套用预设…') : tt('autoEditorPresetEmpty', '还没有预设')),
-      ...presets.map(item => option(doc, item.id,
-        (item.name || tt('runConfigPresetRecent', '最近用过')) + presetMissingSuffix(presetMissingCount(item)))));
-      if (!presets.some(item => item.id === activePresetId)) activePresetId = '';
-      presetSelect.value = activePresetId;
-      presetSelect.disabled = !presets.length;
-      show(presetDelete, !!activePresetId);
-      presetChips.replaceChildren(...presets.map(item => {
-        const chip = el(doc, 'span', 'rc-preset-chip');
-        const label = item.name || tt('runConfigPresetRecent', '最近用过');
-        const gone = presetMissingCount(item);
-        const remove = el(doc, 'button', 'rc-preset-chip-x', '✕');
-        remove.type = 'button';
-        remove.title = remove.ariaLabel = `${tt('autoEditorPresetDelete', '删除预设')}：${label}`;
-        remove.onclick = () => deletePreset(item.id);
-        const text = el(doc, 'span', null, label + presetMissingSuffix(gone));
-        if (gone > 0) {
-          text.classList.add('is-missing');
-          text.title = tt('runConfigPresetMissingHint', '这份预设里有线路的供应商已被删除；套用会被拦下，先移除这些线路再存一次。');
-        }
-        chip.append(text, remove);
-        return chip;
-      }));
-      show(presetChips, presets.length > 0);
+      activePresetId = controls.renderPresetBar({
+        doc, el, option, show, tt, presets: readPresets(), activePresetId,
+        presetSelect, presetDelete, presetChips,
+        missingCount: presetMissingCount, missingSuffix: presetMissingSuffix,
+        onApply: id => applyPreset(id), onDelete: id => deletePreset(id),
+      });
     }
 
     // 预设里涉及的车道目录：打开面板 / 预设同步回来之后各补一次，补到就重画
@@ -2104,8 +2090,10 @@
     }
 
     function deletePreset(id) {
-      if (!id || !scope().confirm(tt('runConfigPresetDeleteConfirm', '只删除本机预设，不会修改当前线路池。确定删除吗？'))) return;
-      if (!writePresets(readPresets().filter(item => item.id !== id))) {
+      const target = readPresets().find(item => item.id === id);
+      if (!id || isOfficialPreset(target)) return;
+      if (!scope().confirm(tt('runConfigPresetDeleteConfirm', '只删除本机预设，不会修改当前线路池。确定删除吗？'))) return;
+      if (!writePresets(readPresetStore().filter(item => item.id !== id))) {
         presetStatus.textContent = tt('runConfigPresetStoreFailed', '预设未能保存到本机，请重试。'); return;
       }
       pushPresets();
@@ -2115,7 +2103,7 @@
     }
 
     function readPresets() {
-      return readPresetStore();
+      return mergeWithOfficialPresets(readPresetStore(), tt);
     }
 
     // 保存时把「这套池子来自哪份预设」写进 providerSelection.presetId：之后预设
@@ -2128,7 +2116,8 @@
       try {
         const storage = scope() && scope().localStorage;
         if (!storage) return false;
-        storage.setItem(PRESET_KEY, JSON.stringify(list));
+        const userOnly = (Array.isArray(list) ? list : []).filter(item => item && !isOfficialPreset(item));
+        storage.setItem(PRESET_KEY, JSON.stringify(userOnly));
         // An in-flight read must not restore an older name after an edit.
         presetCatalogVersion++;
         sharedPresets = null;
@@ -2143,7 +2132,7 @@
     let presetSyncSeq = 0;
     function syncPresets() {
       const seq = ++presetSyncSeq;
-      request('/api/run-config/presets/merge', { presets: readPresets() }).then((result) => {
+      request('/api/run-config/presets/merge', { presets: readPresetStore() }).then((result) => {
         if (closed || seq !== presetSyncSeq) return;
         const remote = Array.isArray(result && result.presets) ? result.presets : null;
         if (!remote || !writePresets(remote)) return;
@@ -2155,7 +2144,7 @@
 
     function pushPresets() {
       ++presetSyncSeq;
-      request('/api/run-config/presets', { presets: readPresets() }, 'PUT').then(
+      request('/api/run-config/presets', { presets: readPresetStore() }, 'PUT').then(
         () => { /* 服务端已归一化；本地缓存保持原样 */ },
         () => { /* 同步失败只是这台设备暂时不同步，不打断保存 */ },
       );
@@ -2213,7 +2202,12 @@
       } finally { savingPreset = false; }
       const name = presetName.value.trim();
       if (!name) { presetStatus.textContent = tt('runConfigPresetNameRequired', '请先填写预设名称。'); presetName.focus(); return; }
-      const current = readPresets();
+      if (officialPresets(tt).some(item => clean(item.name).toLowerCase() === name.toLowerCase())) {
+        presetStatus.textContent = tt('runConfigPresetOfficialNoOverwrite', '官方预设不可覆盖，请换一个名称保存。');
+        presetName.focus();
+        return;
+      }
+      const current = readPresetStore();
       const existing = current.find(item => clean(item.name).toLowerCase() === name.toLowerCase());
       if (existing && !scope().confirm(tt('runConfigPresetOverwrite', '同名预设已存在。覆盖后无法恢复旧组合，确定覆盖吗？'))) return;
       const protocol = draftRows.map(row => protocolOf(rowLine(row))).find(Boolean) || 'anthropic';
@@ -2403,68 +2397,78 @@
     async function applyPreset(id) {
       const preset = readPresets().find(item => item.id === id);
       if (!preset) return;
-      if (!scope().confirm(tt('runConfigPresetReplaceDraft', '套用预设会替换当前未保存的线路池草稿；当前会话不会立即改变。确定套用吗？'))) {
+      const official = isOfficialPreset(preset);
+      const isExcludePreset = official || preset.poolMode === POOL_MODE_EXCLUDE;
+      if (activePresetId && activePresetId !== id
+        && !scope().confirm(tt('runConfigPresetReplaceDraft', '套用预设会替换当前未保存的线路池草稿；当前会话不会立即改变。确定套用吗？'))) {
         presetSelect.value = activePresetId;
         return;
       }
-      const nextRows = (preset.candidates || []).map(candidate => ({
-        providerId: String(candidate.providerId || ''),
-        cli: candidate.cli || (nativeLineCli(candidate.providerId) || currentCli),
-        model: candidate.model || '', ...controlApi.reasoningValues(candidate), customModel: '', autoModel: candidate.autoModel === true,
-        tier: candidate.tier === 't2' ? 'medium' : candidate.tier === 't3' ? 'complex' : 'simple',
-        name: '', enabled: true,
-      }));
-      const available = new Set(availableClis().filter(item => item.ok).map(item => item.cli));
-      // 失效线路只跳过、不连累整份预设：车道没装、目录取不到、供应商已删、原生
-      // 线路查不到、线路和 CLI 不兼容的行各自剔掉，其余有效线路照常套用，并在
-      // 状态里一次列出跳过了哪些。只有一条有效线路都不剩才不套用。
       const gone = [];
-      const seenGone = new Set();
-      const skipRows = new Set();
-      const addGone = (row, label) => {
-        skipRows.add(row);
-        const key = `${row.cli}\n${row.providerId || ''}`;
-        if (seenGone.has(key)) return;
-        seenGone.add(key);
-        gone.push({ providerId: row.providerId, cli: row.cli, label });
-      };
-      const shortId = id => String(id || '').slice(0, 8);
-      const wantedClis = new Set();
-      for (const row of nextRows) {
-        if (!available.has(canonicalChoiceCli(row.cli))) addGone(row, `${row.cli}（CLI）`);
-        else if (!isNativeLine(row.providerId)) wantedClis.add(row.cli);
-      }
-      const unreadable = new Set();
-      await Promise.all([...wantedClis].map(cli => loadCatalog(cli).catch(() => { unreadable.add(cli); })));
-      if (closed) return;
-      const missing = new Map(missingProviderLines(nextRows, catalogs)
-        .map(entry => [`${entry.cli}\n${entry.providerId}`, entry.label]));
-      for (const row of nextRows) {
-        if (skipRows.has(row)) continue;
-        if (isNativeLine(row.providerId)) {
-          if (!nativeLineAvailable(row.providerId)) addGone(row, `${nativeLabelOf(row.providerId)}（${row.cli}）`);
-          continue;
+      let kept = [];
+      if (!isExcludePreset) {
+        const nextRows = (preset.candidates || []).map(candidate => ({
+          providerId: String(candidate.providerId || ''),
+          cli: candidate.cli || (nativeLineCli(candidate.providerId) || currentCli),
+          model: candidate.model || '', ...controlApi.reasoningValues(candidate), customModel: '', autoModel: candidate.autoModel === true,
+          tier: candidate.tier === 't2' ? 'medium' : candidate.tier === 't3' ? 'complex' : 'simple',
+          name: '', enabled: true,
+        }));
+        const available = new Set(availableClis().filter(item => item.ok).map(item => item.cli));
+        const seenGone = new Set();
+        const skipRows = new Set();
+        const addGone = (row, label) => {
+          skipRows.add(row);
+          const key = `${row.cli}\n${row.providerId || ''}`;
+          if (seenGone.has(key)) return;
+          seenGone.add(key);
+          gone.push({ providerId: row.providerId, cli: row.cli, label });
+        };
+        const shortId = itemId => String(itemId || '').slice(0, 8);
+        const wantedClis = new Set();
+        for (const row of nextRows) {
+          if (!available.has(canonicalChoiceCli(row.cli))) addGone(row, `${row.cli}（CLI）`);
+          else if (!isNativeLine(row.providerId)) wantedClis.add(row.cli);
         }
-        // 目录取不到 = 不知道这条线路还在不在，也就没法校验和运行，先跳过。
-        if (unreadable.has(row.cli)) { addGone(row, `${shortId(row.providerId)}（${row.cli}）`); continue; }
-        const deleted = missing.get(`${row.cli}\n${row.providerId}`);
-        if (deleted) { addGone(row, deleted); continue; }
-        if (rowIssue(row, rowLine(row), cliLabel)) addGone(row, `${shortId(row.providerId)}（${row.cli}）`);
+        const unreadable = new Set();
+        await Promise.all([...wantedClis].map(cli => loadCatalog(cli).catch(() => { unreadable.add(cli); })));
+        if (closed) return;
+        const missing = new Map(missingProviderLines(nextRows, catalogs)
+          .map(entry => [`${entry.cli}\n${entry.providerId}`, entry.label]));
+        for (const row of nextRows) {
+          if (skipRows.has(row)) continue;
+          if (isNativeLine(row.providerId)) {
+            if (!nativeLineAvailable(row.providerId)) addGone(row, `${nativeLabelOf(row.providerId)}（${row.cli}）`);
+            continue;
+          }
+          if (unreadable.has(row.cli)) { addGone(row, `${shortId(row.providerId)}（${row.cli}）`); continue; }
+          const deleted = missing.get(`${row.cli}\n${row.providerId}`);
+          if (deleted) { addGone(row, deleted); continue; }
+          if (rowIssue(row, rowLine(row), cliLabel)) addGone(row, `${shortId(row.providerId)}（${row.cli}）`);
+        }
+        kept = nextRows.filter(row => !skipRows.has(row));
+        if (!kept.length) {
+          presetStatus.textContent = tt('runConfigPresetLinesUnavailable',
+            '预设里的这些线路已不可用：{lines}。未套用。', { lines: missingLinesText(gone) });
+          presetSelect.value = activePresetId;
+          return;
+        }
+        rows = kept;
       }
-      const kept = nextRows.filter(row => !skipRows.has(row));
-      if (!kept.length) {
-        presetStatus.textContent = tt('runConfigPresetLinesUnavailable',
-          '预设里的这些线路已不可用：{lines}。未套用。', { lines: missingLinesText(gone) });
-        presetSelect.value = activePresetId;
-        return;
-      }
-      rows = kept;
-      if (preset.pick === PICK_ORDER || preset.pick === PICK_SMART || preset.pick === PICK_DIFFICULTY) {
-        // 老的「按难度 + 按价格」预设自动平滑升级为智能切换
-        pick = (preset.pick === PICK_DIFFICULTY && preset.tiering !== DEFAULT_TIERING) ? PICK_SMART : preset.pick;
-      }
-      if (preset.tiering === INTELLIGENCE_TIERING || preset.tiering === DEFAULT_TIERING || preset.tiering === PRICE_TIERING) {
-        tiering = preset.tiering === PRICE_TIERING ? INTELLIGENCE_TIERING : preset.tiering;
+      if (isExcludePreset) {
+        pick = PICK_SMART;
+        tiering = INTELLIGENCE_TIERING;
+        smartPoolMode = POOL_MODE_EXCLUDE;
+        smartExcluded = new Set(Array.isArray(preset.excludedProviders) ? preset.excludedProviders : []);
+      } else {
+        if (preset.pick === PICK_ORDER || preset.pick === PICK_SMART || preset.pick === PICK_DIFFICULTY) {
+          pick = (preset.pick === PICK_DIFFICULTY && preset.tiering !== DEFAULT_TIERING) ? PICK_SMART : preset.pick;
+        }
+        if (preset.tiering === INTELLIGENCE_TIERING || preset.tiering === DEFAULT_TIERING || preset.tiering === PRICE_TIERING) {
+          tiering = preset.tiering === PRICE_TIERING ? INTELLIGENCE_TIERING : preset.tiering;
+        }
+        smartPoolMode = POOL_MODE_INCLUDE;
+        smartExcluded = new Set();
       }
       if (SMART_PREFERENCES.includes(preset.smartPreference)) smartPreference = preset.smartPreference;
       evaluator = SMART_EVALUATORS.includes(preset.evaluator) ? preset.evaluator : DEFAULT_EVALUATOR;
@@ -2473,23 +2477,11 @@
       if (preset.reevalIntervalMs != null && Number.isFinite(Number(preset.reevalIntervalMs))) {
         reevalIntervalMs = Math.max(0, Math.trunc(Number(preset.reevalIntervalMs)));
       }
-      if (preset.poolMode === POOL_MODE_EXCLUDE) {
-        smartPoolMode = POOL_MODE_EXCLUDE;
-        smartExcluded = new Set(Array.isArray(preset.excludedProviders) ? preset.excludedProviders : []);
-      } else {
-        smartPoolMode = POOL_MODE_INCLUDE;
-        smartExcluded = new Set();
-      }
       if (preset.maxAttempts) maxAttempts = Number(preset.maxAttempts);
       if (preset.sticky != null) sticky = preset.sticky !== false;
-      // 预设里的子任务设置。有这一段就是这套池子的显式选择；没有（老预设）
-      // 不能退化成「随主」——预设只描述线路池，套用它不该顺手废掉任务的子任务
-      // 线路（尤其是家族全局默认那份）。保留草稿现有的线路；草稿本来就没有时
-      // 按住这一族的全局默认补上，并保持「跟随全局」的标记。
       const presetSubagent = preset.subagent && preset.subagent.model ? preset.subagent : null;
       if (presetSubagent) {
         subagentSeed = presetSubagent;
-        // 套用预设是用户明确的一次选择：之后切 CLI 别再拿家族默认盖掉它。
         subagentTouched = true;
         subagentSeedAuto = false;
       } else if (!subagentSeed) {
@@ -2502,10 +2494,12 @@
       renderAuto();
       renderSub(true);
       renderFooter();
-      presetStatus.textContent = gone.length
-        ? tt('runConfigPresetAppliedSkipped', '已套用 {count} 条有效线路，跳过已失效的：{lines}。检查后点击底部“保存”。',
-          { count: kept.length, lines: missingLinesText(gone) })
-        : tt('runConfigPresetAppliedDraft', '已套用草稿；检查线路后点击底部“保存”。');
+      presetStatus.textContent = official
+        ? tt('runConfigPresetOfficialApplied', '已套用官方预设「全局智能」；默认全部原始线路参与，可按需排除后点击底部“保存”。')
+        : gone.length
+          ? tt('runConfigPresetAppliedSkipped', '已套用 {count} 条有效线路，跳过已失效的：{lines}。检查后点击底部“保存”。',
+            { count: kept.length, lines: missingLinesText(gone) })
+          : tt('runConfigPresetAppliedDraft', '已套用草稿；检查线路后点击底部“保存”。');
     }
 
     // ── 页脚 / 忙闲 / 子任务 ────────────────────────────────────────────────
@@ -2922,6 +2916,7 @@
       }
       preferMaxQuota = config.providerSelection.preferMaxQuota !== false;
       rows = initialRows();
+      activePresetId = clean(config.providerSelection.presetId);
       maxAttempts = Number(config.providerSelection.maxAttempts) || MIN_ATTEMPTS;
       sticky = config.providerSelection.sticky !== false;
     }
@@ -2943,6 +2938,7 @@
     MODE_AUTO,
     MODE_FIXED,
     NATIVE_PREFIX,
+    OFFICIAL_GLOBAL_SMART_PRESET_ID,
     PICK_DIFFICULTY,
     PICK_ORDER,
     PICK_SMART,
@@ -2962,12 +2958,14 @@
     cliLineVerdict,
     guideSeen,
     isNativeLine,
+    isOfficialPreset,
     lineShape,
     markGuideSeen,
     missingProviderLines,
     nativeLineId,
     nativeLineValue,
     normalizeSubagentRoute,
+    officialPresets,
     openCodeRouteName,
     open,
     pillModel,

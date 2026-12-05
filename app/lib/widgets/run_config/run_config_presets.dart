@@ -17,6 +17,23 @@ import '../../utils/cli_display.dart';
 import 'run_config_wire.dart';
 
 const runConfigPresetKey = 'multicc.autoProvider.presets.v1';
+const officialGlobalSmartPresetId = 'official:global-smart';
+const officialGlobalSmartPresetName = '全局智能';
+
+bool isOfficialRunConfigPreset(Map<dynamic, dynamic> raw) =>
+    raw['official'] == true ||
+    (raw['id'] ?? '').toString().trim() == officialGlobalSmartPresetId;
+
+const Map<String, dynamic> _officialGlobalSmartPresetRaw = {
+  'id': officialGlobalSmartPresetId,
+  'name': officialGlobalSmartPresetName,
+  'official': true,
+  'protocol': 'anthropic',
+  'pick': 'smart',
+  'tiering': 'intelligence',
+  'poolMode': 'exclude',
+  'candidates': <Map<String, dynamic>>[],
+};
 
 /// 跨端共享的具名预设表（进程内缓存，原始 JSON）。会话 / 新任务的 Auto 池子
 /// 只存线路池本身（外加可选的 `presetId`），药丸和 chip 要把它认回预设名 ——
@@ -145,13 +162,16 @@ Map<String, dynamic>? matchRunConfigPreset(
           item['candidates'] is List)
         item,
   ];
-  if (named.isEmpty) return null;
   final presetId = selection.presetId?.trim() ?? '';
   if (presetId.isNotEmpty) {
     for (final item in named) {
       if ((item['id'] ?? '').toString().trim() == presetId) return item;
     }
+    if (presetId == officialGlobalSmartPresetId) {
+      return _officialGlobalSmartPresetRaw;
+    }
   }
+  if (named.isEmpty) return null;
   final pool = _selectionPoolRows(selection);
   if (pool.isEmpty) return null;
   for (final item in named) {
@@ -616,13 +636,15 @@ class RunConfigPresetStore {
   Future<List<RunConfigPreset>> load() async => _parse(await _loadRaw());
 
   Future<List<RunConfigPreset>> save(RunConfigPreset preset) async {
-    // 用原始数组做增删：保留下来的条目原样回到盘上（recent / 未知字段不丢）。
+    // 用原始数组做增删：保留下来的条目原样回到盘上（recent / 未知字段不丢），
+    // 并过滤服务端带回来的只读官方预设，避免挤占用户 20 条上限。
     final previous = await _loadRaw();
     final name = preset.name.toLowerCase();
     final nextRaw = [
       preset.toJson(),
       for (final item in previous)
-        if ((item['id'] ?? '').toString() != preset.id &&
+        if (!isOfficialRunConfigPreset(item) &&
+            (item['id'] ?? '').toString() != preset.id &&
             (item['name'] ?? '').toString().toLowerCase() != name)
           item,
     ].take(20).toList();
@@ -636,9 +658,14 @@ class RunConfigPresetStore {
   }
 
   Future<List<RunConfigPreset>> delete(String id) async {
+    if (id.trim() == officialGlobalSmartPresetId) {
+      return _parse(await _loadRaw());
+    }
     final nextRaw = [
       for (final item in await _loadRaw())
-        if ((item['id'] ?? '').toString() != id) item,
+        if (!isOfficialRunConfigPreset(item) &&
+            (item['id'] ?? '').toString() != id)
+          item,
     ];
     final next = _parse(nextRaw);
     if (!await _writeRaw(nextRaw)) {

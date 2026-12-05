@@ -75,21 +75,52 @@ fn invalid(error: String) -> (u16, Value) {
     (400, json!({ "error": message, "code": "invalid_presets" }))
 }
 
+fn strip_official(presets: Value) -> Value {
+    let Value::Array(list) = presets else {
+        return json!([]);
+    };
+    Value::Array(
+        list.into_iter()
+            .filter(|item| !run_config_presets::is_official_preset(item))
+            .collect(),
+    )
+}
+
+fn with_official(user_presets: Value) -> Value {
+    let mut out = vec![run_config_presets::official_global_smart_preset()];
+    if let Value::Array(list) = user_presets {
+        for item in list {
+            if !run_config_presets::is_official_preset(&item) {
+                out.push(item);
+            }
+        }
+    }
+    Value::Array(out)
+}
+
 fn persist_and_answer(file: &Path, presets: Value) -> (u16, Value) {
-    if state_file::write_json_atomic(file, &json!({ "version": 1, "presets": presets })).is_err() {
+    let user_only = strip_official(presets);
+    if state_file::write_json_atomic(file, &json!({ "version": 1, "presets": user_only })).is_err()
+    {
         return (
             500,
             json!({ "error": "预设保存失败", "code": "preset_store_write_failed" }),
         );
     }
-    (200, json!({ "ok": true, "presets": presets }))
+    (
+        200,
+        json!({ "ok": true, "presets": with_official(user_only) }),
+    )
 }
 
 /// `GET /api/run-config/presets`.
 pub fn get(data_root: &Path) -> (u16, Value) {
     let input = js_json_stringify(&json!({ "presets": read_stored(&data_root.join(FILE_NAME)) }));
     match run_config_presets::normalize(&input) {
-        Ok(output) => (200, json!({ "ok": true, "presets": presets_of(&output) })),
+        Ok(output) => (
+            200,
+            json!({ "ok": true, "presets": with_official(presets_of(&output)) }),
+        ),
         Err(_) => unavailable(),
     }
 }
@@ -100,7 +131,12 @@ pub fn put(data_root: &Path, body: &Value) -> (u16, Value) {
         Ok(list) => list,
         Err(error) => return (400, json!({ "error": error, "code": "invalid_presets" })),
     };
-    let input = js_json_stringify(&json!({ "presets": list }));
+    let user_only: Vec<Value> = list
+        .iter()
+        .filter(|item| !run_config_presets::is_official_preset(item))
+        .cloned()
+        .collect();
+    let input = js_json_stringify(&json!({ "presets": user_only }));
     match run_config_presets::normalize(&input) {
         Ok(output) => persist_and_answer(&data_root.join(FILE_NAME), presets_of(&output)),
         Err(error) => invalid(error),
@@ -113,8 +149,13 @@ pub fn merge(data_root: &Path, body: &Value) -> (u16, Value) {
         Ok(list) => list,
         Err(error) => return (400, json!({ "error": error, "code": "invalid_presets" })),
     };
+    let user_only: Vec<Value> = list
+        .iter()
+        .filter(|item| !run_config_presets::is_official_preset(item))
+        .cloned()
+        .collect();
     let file = data_root.join(FILE_NAME);
-    let input = js_json_stringify(&json!({ "stored": read_stored(&file), "incoming": list }));
+    let input = js_json_stringify(&json!({ "stored": read_stored(&file), "incoming": user_only }));
     match run_config_presets::merge(&input) {
         Ok(output) => persist_and_answer(&file, presets_of(&output)),
         Err(error) => invalid(error),
@@ -146,21 +187,27 @@ mod tests {
     }
 
     #[test]
-    fn missing_and_corrupt_files_read_as_empty() {
+    fn missing_and_corrupt_files_return_only_official_presets() {
         let dir = temp("empty");
-        assert_eq!(get(&dir), (200, json!({"ok": true, "presets": []})));
+        let official = run_config_presets::official_global_smart_preset();
+        assert_eq!(get(&dir), (200, json!({"ok": true, "presets": [official]})));
         std::fs::write(dir.join(FILE_NAME), "\u{feff}{\"presets\":[1]}").unwrap();
-        assert_eq!(get(&dir).1["presets"], json!([]));
+        assert_eq!(get(&dir).1["presets"], json!([official]));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn put_then_merge_persist_the_kernel_output() {
         let dir = temp("put");
-        let (status, body) = put(&dir, &json!({ "presets": [preset("one", 1)] }));
+        let (status, body) = put(
+            &dir,
+            &json!({ "presets": [run_config_presets::official_global_smart_preset(), preset("one", 1)] }),
+        );
         assert_eq!(status, 200, "{body}");
         let written = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
         assert!(written.starts_with("{\n  \"version\": 1,\n  \"presets\": [\n"));
+        // Disk stores only user presets; API always prepends the official preset.
+        assert!(!written.contains(run_config_presets::OFFICIAL_GLOBAL_SMART_ID));
         assert_eq!(get(&dir).1["presets"], body["presets"]);
         let (status, merged) = merge(&dir, &json!({ "presets": [preset("two", 2)] }));
         assert_eq!(status, 200);
@@ -170,7 +217,10 @@ mod tests {
             .iter()
             .map(|p| p["id"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(ids, ["two", "one"]);
+        assert_eq!(
+            ids,
+            [run_config_presets::OFFICIAL_GLOBAL_SMART_ID, "two", "one"]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
