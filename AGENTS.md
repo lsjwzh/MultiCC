@@ -28,3 +28,9 @@
 - Rust 通过现有原生模块接口或明确的进程协议接入；耗时计算和文件扫描应异步执行，避免阻塞 Node.js 主线程。
 - 此原则不要求立即重写所有存量后端，也不授权直接切换尚未验证的生产逻辑。迁移须验证行为兼容和数据正确性；涉及性能收益时，应与同等优化的 Node.js 基线比较。
 - 本原则约束后端产品逻辑；前端 JavaScript、Flutter 客户端及必要的测试、构建工具不因此被要求改用 Rust。测试和构建脚本不得成为绕过原则放置后端业务逻辑的入口。
+
+## macOS 后台重启与部署脚本
+
+- 严禁使用 `launchctl submit` 提交任何一次性重启、升级、部署或自检脚本。macOS 的 `launchctl submit` 默认将作业作为常驻 `KeepAlive` 守护进程拉起，脚本退出后会被 `launchd` 每隔约 10 秒无限重新执行，导致 `com.multicc.server` 陷入重启死循环。
+- 需要脱离当前会话后台执行一次性重启（例如 `./multicc restart`）时，优先使用 Python `subprocess.Popen(..., start_new_session=True, stdin=DEVNULL, stdout=log, stderr=STDOUT, close_fds=True)` 或 `nohup ... </dev/null >log 2>&1 &`。
+- 若确需通过 `launchd` 脱离进程树，必须显式写入包含 `<key>KeepAlive</key><false/>` 和 `<key>RunAtLoad</key><true/>` 的临时 plist 并用 `launchctl bootstrap` 加载，同时在脚本的 `finally` 中调用 `launchctl bootout` 清理该临时任务及 plist。
