@@ -298,7 +298,8 @@ async fn dispatch(
         if upstream.node_absent() && !app.auth.has_local() {
             return forward(upstream, request, None).await;
         }
-        return crate::ws_machines::handle_for_peer(app, upstream.addresses().0.ip(), request).await;
+        return crate::ws_machines::handle_for_peer(app, upstream.addresses().0.ip(), request)
+            .await;
     }
     // 反重力（agy）借道分享码 WebSocket 入口：`/agy-proxy/<16hex>/turn`。
     // 升级前先走 provider_relay::admission 校验 mcr1 分享凭据与撤销状态，拒绝则直接返回 HTTP 401/403。
@@ -363,7 +364,12 @@ async fn dispatch(
             app.node_bin.as_deref(),
         );
         return crate::ws_codex_relay::handle_ws(
-            &app, peer, host_port, public_port, router_mcp, request,
+            &app,
+            peer,
+            host_port,
+            public_port,
+            router_mcp,
+            request,
         )
         .await;
     }
@@ -492,9 +498,7 @@ async fn dispatch(
         return crate::app::handle(app, route, request, upstream.state.client, host, upstream)
             .await;
     }
-    if !app.node_enabled
-        && crate::app::provider_relay::claims_inference(request.uri().path())
-    {
+    if !app.node_enabled && crate::app::provider_relay::claims_inference(request.uri().path()) {
         let (peer, _) = upstream.addresses();
         return crate::app::provider_relay::handle_inference(app, request, peer).await;
     }
@@ -522,7 +526,9 @@ async fn dispatch(
         && crate::app::artifacts::is_read(request.method(), request.uri(), request.headers())
     {
         let host = upstream.state.port.load(Ordering::SeqCst);
-        request.extensions_mut().insert(crate::app::artifacts::Resolved::Denied);
+        request
+            .extensions_mut()
+            .insert(crate::app::artifacts::Resolved::Denied);
         return crate::app::handle(
             app,
             crate::app::Route::Artifacts,

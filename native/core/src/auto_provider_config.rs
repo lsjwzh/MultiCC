@@ -2857,10 +2857,9 @@ mod tests {
             }
         });
         let req = json!({ "facts": facts.clone(), "input": smart_input });
-        let out: Value = serde_json::from_str(
-            &normalize_stored_provider_selection(&req.to_string()).unwrap(),
-        )
-        .unwrap();
+        let out: Value =
+            serde_json::from_str(&normalize_stored_provider_selection(&req.to_string()).unwrap())
+                .unwrap();
         assert_eq!(out["candidates"].as_array().unwrap().len(), 15);
         assert_eq!(out["routing"]["poolMode"], "exclude");
         assert_eq!(

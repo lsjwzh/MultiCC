@@ -90,11 +90,7 @@ async fn authorize_http(app: &App, ctx: &RequestCtx, peer: SocketAddr) -> Option
     app.gate(ctx, &peer.ip().to_string(), &snapshot).await
 }
 
-pub async fn handle_stt(
-    app: Arc<App>,
-    request: Request<Body>,
-    peer: SocketAddr,
-) -> Response<Body> {
+pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr) -> Response<Body> {
     let (parts, body) = request.into_parts();
     let ctx = RequestCtx::new(&parts);
 
@@ -219,7 +215,9 @@ fn is_loopback_url(raw: &str) -> bool {
     url::Url::parse(raw)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|host| host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]")
+        .is_some_and(|host| {
+            host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+        })
 }
 
 fn query_ticket(request: &Request<Body>) -> Option<String> {
@@ -339,11 +337,7 @@ where
     }
 }
 
-async fn run_stream_turn<S>(
-    client_ws: &mut WebSocketStream<S>,
-    provider: &str,
-    lang: &str,
-) -> bool
+async fn run_stream_turn<S>(client_ws: &mut WebSocketStream<S>, provider: &str, lang: &str) -> bool
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {

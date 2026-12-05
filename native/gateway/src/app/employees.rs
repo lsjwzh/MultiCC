@@ -660,7 +660,9 @@ pub async fn handle(
             },
             || async {
                 if let Err(error) = super::air_routes::native::refresh_after_write(app).await {
-                    eprintln!("[multicc-gateway] could not refresh Air after employee write: {error}");
+                    eprintln!(
+                        "[multicc-gateway] could not refresh Air after employee write: {error}"
+                    );
                 }
             },
         )

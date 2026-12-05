@@ -64,7 +64,10 @@ pub fn authorize_grant(
         || credential.len() != 52
         || !network::api_path(path)
         || !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD")
-        || (path.split('?').next().is_some_and(|path| path.eq_ignore_ascii_case("/api/machines/connection"))
+        || (path
+            .split('?')
+            .next()
+            .is_some_and(|path| path.eq_ignore_ascii_case("/api/machines/connection"))
             && method != "DELETE")
     {
         return None;
@@ -168,7 +171,11 @@ fn local(root: &str, operation: &str, input: &Value) -> Result<Value, Error> {
         "pair" => {
             let expected = text(input, "targetMachineId");
             if !expected.is_empty() && expected != locked.registry.id {
-                return Err(fail(409, "machine_identity_changed", "此地址对应另一台电脑，请核对地址或将其单独添加"));
+                return Err(fail(
+                    409,
+                    "machine_identity_changed",
+                    "此地址对应另一台电脑，请核对地址或将其单独添加",
+                ));
             }
             let owner = text(input, "ownerId");
             if !store::valid_id(owner) || owner == locked.registry.id {
@@ -235,9 +242,19 @@ async fn add(root: &str, input: &Value) -> Result<Value, Error> {
     let (owner_id, owner_name, peers) = registry_io(root, |root| {
         let locked = Locked::open(root)?;
         locked.ensure_persisted()?;
-        let ids = locked.registry.peers.iter().map(|peer| peer.id.clone()).collect::<Vec<_>>();
-        Ok((locked.registry.id.clone(), locked.registry.name.clone(), ids))
-    }).await?;
+        let ids = locked
+            .registry
+            .peers
+            .iter()
+            .map(|peer| peer.id.clone())
+            .collect::<Vec<_>>();
+        Ok((
+            locked.registry.id.clone(),
+            locked.registry.name.clone(),
+            ids,
+        ))
+    })
+    .await?;
     let expected_id = text(input, "expectedId");
     let target_id = if !expected_id.is_empty() || peers.len() >= 32 {
         let response = network::request(
@@ -259,7 +276,11 @@ async fn add(root: &str, input: &Value) -> Result<Value, Error> {
             ));
         }
         if peers.len() >= 32 && !peers.iter().any(|existing| existing == id) {
-            return Err(fail(409, "machine_limit", "最多连接三十二台电脑，请先移除不再使用的连接"));
+            return Err(fail(
+                409,
+                "machine_limit",
+                "最多连接三十二台电脑，请先移除不再使用的连接",
+            ));
         }
         id.to_owned()
     } else {
@@ -270,7 +291,12 @@ async fn add(root: &str, input: &Value) -> Result<Value, Error> {
         "/api/machines/pair",
         "POST",
         ("x-access-token", token),
-        Some(serde_json::to_vec(&json!({ "ownerId": owner_id, "name": owner_name, "targetMachineId": target_id })).unwrap()),
+        Some(
+            serde_json::to_vec(
+                &json!({ "ownerId": owner_id, "name": owner_name, "targetMachineId": target_id }),
+            )
+            .unwrap(),
+        ),
         &json!({ "headers": { "content-type": "application/json" } }),
     )
     .await?;
@@ -278,7 +304,11 @@ async fn add(root: &str, input: &Value) -> Result<Value, Error> {
     let id = text(&paired["machine"], "id");
     let secret = text(&paired, "grant");
     if !target_id.is_empty() && id != target_id {
-        return Err(fail(409, "machine_identity_changed", "此地址对应另一台电脑，请核对地址或将其单独添加"));
+        return Err(fail(
+            409,
+            "machine_identity_changed",
+            "此地址对应另一台电脑，请核对地址或将其单独添加",
+        ));
     }
     if !store::valid_id(id) || id == owner_id || !secret.starts_with("mcg_") || secret.len() != 52 {
         return Err(fail(
@@ -291,34 +321,35 @@ async fn add(root: &str, input: &Value) -> Result<Value, Error> {
     let grant = text(&paired, "grant").to_owned();
     let grant_id = text(&paired, "grantId").to_owned();
     registry_io(root, move |root| {
-    let mut locked = Locked::open(root)?;
-    if locked.registry.peers.len() >= 32 && !locked.registry.peers.iter().any(|p| p.id == id) {
-        return Err(fail(
-            409,
-            "machine_limit",
-            "最多连接三十二台电脑，请先移除不再使用的连接",
-        ));
-    }
-    let added_at = locked
-        .registry
-        .peers
-        .iter()
-        .find(|p| p.id == id)
-        .map(|p| p.added_at.clone())
-        .unwrap_or_else(store::now);
-    let next = Peer {
-        id,
-        name,
-        origin,
-        grant,
-        grant_id,
-        added_at,
-    };
-    locked.registry.peers.retain(|p| p.id != next.id);
-    locked.registry.peers.push(next.clone());
-    locked.save()?;
-    Ok(result(peer_dto(&next)))
-    }).await
+        let mut locked = Locked::open(root)?;
+        if locked.registry.peers.len() >= 32 && !locked.registry.peers.iter().any(|p| p.id == id) {
+            return Err(fail(
+                409,
+                "machine_limit",
+                "最多连接三十二台电脑，请先移除不再使用的连接",
+            ));
+        }
+        let added_at = locked
+            .registry
+            .peers
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.added_at.clone())
+            .unwrap_or_else(store::now);
+        let next = Peer {
+            id,
+            name,
+            origin,
+            grant,
+            grant_id,
+            added_at,
+        };
+        locked.registry.peers.retain(|p| p.id != next.id);
+        locked.registry.peers.push(next.clone());
+        locked.save()?;
+        Ok(result(peer_dto(&next)))
+    })
+    .await
 }
 
 pub const PROXY_BODY_LIMIT: usize = network::BODY_LIMIT;
@@ -434,9 +465,13 @@ async fn remove(root: &str, input: &Value) -> Result<Value, Error> {
     });
     registry_io(root, move |root| {
         let mut locked = Locked::open(root)?;
-        locked.registry.peers.retain(|p| p.id != peer.id || p.grant != peer.grant);
+        locked
+            .registry
+            .peers
+            .retain(|p| p.id != peer.id || p.grant != peer.grant);
         locked.save()
-    }).await?;
+    })
+    .await?;
     Ok(result(json!({ "ok": true, "remoteRevoked": revoked })))
 }
 

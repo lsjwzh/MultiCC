@@ -232,14 +232,21 @@ impl Backend<'_> {
     }
 }
 
-async fn call(ctx: &RequestCtx, host: Backend<'_>, payload: Value) -> Result<Value, Response<Body>> {
+async fn call(
+    ctx: &RequestCtx,
+    host: Backend<'_>,
+    payload: Value,
+) -> Result<Value, Response<Body>> {
     if host.native() {
         if let Some(result) = native_call(host.app, &payload).await {
             return result.map_err(|error| {
                 if error == "session is still active" {
                     return error_json(ctx, 409, &error);
                 }
-                eprintln!("[multicc-gateway] session admin {} failed: {error}", payload["op"]);
+                eprintln!(
+                    "[multicc-gateway] session admin {} failed: {error}",
+                    payload["op"]
+                );
                 error_json(ctx, 500, "session state operation failed")
             });
         }
@@ -256,8 +263,14 @@ async fn native_call(app: &App, payload: &Value) -> Option<Result<Value, String>
     let operation = payload["op"].as_str().unwrap_or_default();
     Some(match operation {
         "records" => owner::read_records(app).await.map(|records| {
-            Value::Array(records.as_array().into_iter().flatten()
-                .map(|row| json!([row["id"], row])).collect())
+            Value::Array(
+                records
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|row| json!([row["id"], row]))
+                    .collect(),
+            )
         }),
         "directory" => owner::read_directory(app, id).await,
         "record" => owner::read_record(app, id).await,
@@ -273,8 +286,11 @@ async fn native_call(app: &App, payload: &Value) -> Option<Result<Value, String>
         }),
         "detail-dto" => owner::runtime_facts(app, &payload["record"]).await,
         "list-dto" | "dir-dto" | "v1-dto" | "workspace-dto" => batch_facts(app, payload).await,
-        "dispatch-state" | "set-goal-achieved" => owner::patch_task_state(app, id, operation, payload)
-            .await.map(|()| Value::Null),
+        "dispatch-state" | "set-goal-achieved" => {
+            owner::patch_task_state(app, id, operation, payload)
+                .await
+                .map(|()| Value::Null)
+        }
         _ => return None,
     })
 }
@@ -412,20 +428,29 @@ pub(crate) struct Guarded {
 /// `publicSessionAccessGuard` before any business logic — and before OPTIONS,
 /// exactly like the `app.use` mount it replaces. The host logs the denial.
 async fn guard(ctx: &RequestCtx, host: Backend<'_>, id: &str) -> Result<Guarded, Response<Body>> {
-    guard_for_app(host.app, host.port, id, ctx.method.as_str()).await.map_err(|_| {
-        if host.native() {
-            error_json(ctx, 500, "session records unavailable")
-        } else {
-            unavailable(ctx)
-        }
-    })
+    guard_for_app(host.app, host.port, id, ctx.method.as_str())
+        .await
+        .map_err(|_| {
+            if host.native() {
+                error_json(ctx, 500, "session records unavailable")
+            } else {
+                unavailable(ctx)
+            }
+        })
 }
 
-pub(crate) async fn guard_for_app(app: &App, host: u16, id: &str, method: &str) -> Result<Guarded, ()> {
+pub(crate) async fn guard_for_app(
+    app: &App,
+    host: u16,
+    id: &str,
+    method: &str,
+) -> Result<Guarded, ()> {
     if app.node_enabled {
         return guard_facts(host, id, method).await;
     }
-    let record = crate::ws_chat_native::lifecycle::read_record(app, id).await.map_err(|_| ())?;
+    let record = crate::ws_chat_native::lifecycle::read_record(app, id)
+        .await
+        .map_err(|_| ())?;
     Ok(Guarded {
         internal: record.get("taskExecutionSlot") == Some(&Value::Bool(true)),
         task_state_writable: true,
@@ -1246,7 +1271,11 @@ async fn debug_cases(ctx: &RequestCtx, host: Backend<'_>) -> Response<Body> {
 }
 
 /// `viewChatHistory(id)`; a throwing loader is Node's 500, not a 503.
-async fn read_history(ctx: &RequestCtx, host: Backend<'_>, id: &str) -> Result<Value, Response<Body>> {
+async fn read_history(
+    ctx: &RequestCtx,
+    host: Backend<'_>,
+    id: &str,
+) -> Result<Value, Response<Body>> {
     let answer = call(ctx, host, payload("history", vec![("id", json!(id))])).await?;
     if matches!(answer.get("failed"), Some(Value::Bool(true))) {
         return Err(express::error(ctx, 500, "chat history unavailable"));

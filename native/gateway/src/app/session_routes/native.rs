@@ -1404,7 +1404,10 @@ fn ensure_deletable_record(record: &Value, force: bool, scope: &DeleteScope) -> 
         if record["dirId"].as_str() != Some(id.as_str())
             || (!created_at.is_null() && &record["createdAt"] != created_at)
         {
-            return Err(fail(409, "session no longer belongs to this directory cascade"));
+            return Err(fail(
+                409,
+                "session no longer belongs to this directory cascade",
+            ));
         }
     } else if record.get("taskExecutionSlot") == Some(&Value::Bool(true)) {
         return Err("session not found".into());
@@ -1429,7 +1432,10 @@ fn ensure_deletable_record(record: &Value, force: bool, scope: &DeleteScope) -> 
 
 /// Call with session_routes_write held across the stop and subsequent mutation.
 async fn stop_terminal(app: &App, id: &str) -> Result<(), String> {
-    let running = matches!(app.terminals.status(id), Some(TerminalStatus::Running { .. }));
+    let running = matches!(
+        app.terminals.status(id),
+        Some(TerminalStatus::Running { .. })
+    );
     let exit = app.terminals.stop(id).await.map_err(|error| {
         eprintln!("[multicc-gateway] could not stop terminal {id}: {error}");
         fail(500, "failed to stop terminal session")
@@ -1479,7 +1485,10 @@ async fn delete(app: &App, id: &str, force: bool, scope: DeleteScope) -> Result<
                 return Err("SESSION_REVISION_CONFLICT".into());
             }
             let dir_id = JsString::from(text(&record["dirId"]));
-            let directory = tables.directories.get(&dir_id).map_or(Value::Null, js::to_serde);
+            let directory = tables
+                .directories
+                .get(&dir_id)
+                .map_or(Value::Null, js::to_serde);
             let rows: Vec<_> = tables.sessions.values().cloned().collect();
             let checkout = worktree_disposal(&directory, record, &rows, force)?;
             if directory_cascade {
@@ -1542,10 +1551,13 @@ fn cleanup_session_history(root: &Path, session: &str) -> Result<(), String> {
 
 fn cleanup_pending(id: &str, error: &str, backup: Option<&Value>) -> String {
     eprintln!("[multicc-gateway] deleted session {id}: cleanup failed: {error}");
-    refusal(409, json!({
-        "ok":false,"sessionRemoved":true,"code":"session_cleanup_pending","backup":backup,
-        "error":"session deleted, resource cleanup pending"
-    }))
+    refusal(
+        409,
+        json!({
+            "ok":false,"sessionRemoved":true,"code":"session_cleanup_pending","backup":backup,
+            "error":"session deleted, resource cleanup pending"
+        }),
+    )
 }
 
 fn directory_cleanup_plans(row: &V) -> Result<Map<String, Value>, String> {
@@ -1560,7 +1572,10 @@ fn directory_cleanup_plans(row: &V) -> Result<Map<String, Value>, String> {
 
 fn directory_cleanup_reserves_id(tables: &RecordTables, id: &str) -> bool {
     tables.directories.values().any(|directory| {
-        directory.get(DIRECTORY_CLEANUP).and_then(|plans| plans.get(id)).is_some()
+        directory
+            .get(DIRECTORY_CLEANUP)
+            .and_then(|plans| plans.get(id))
+            .is_some()
     })
 }
 
@@ -1570,13 +1585,20 @@ fn save_directory_cleanup(
     session: &str,
     plan: &Value,
 ) -> Result<(), String> {
-    let directory = tables.directories.get_mut(dir_id).ok_or("directory not found")?;
+    let directory = tables
+        .directories
+        .get_mut(dir_id)
+        .ok_or("directory not found")?;
     let mut plans = directory_cleanup_plans(directory)?;
     if plans.contains_key(session) {
         return Err("directory session cleanup is already pending".into());
     }
     plans.insert(session.into(), plan.clone());
-    quota_guard::set(directory, DIRECTORY_CLEANUP, js::from_serde(&Value::Object(plans)));
+    quota_guard::set(
+        directory,
+        DIRECTORY_CLEANUP,
+        js::from_serde(&Value::Object(plans)),
+    );
     Ok(())
 }
 
@@ -1591,13 +1613,21 @@ async fn finish_directory_cleanup(
     let invalid = || cleanup_pending(id, "invalid saved directory cleanup plan", None);
     let checkout = plan.get("checkout").ok_or_else(invalid)?;
     let force = plan["force"].as_bool().ok_or_else(invalid)?;
-    let (reader, read_dir, read_id, expected) = (records.clone(), dir_id.clone(), id.to_owned(), plan.clone());
+    let (reader, read_dir, read_id, expected) =
+        (records.clone(), dir_id.clone(), id.to_owned(), plan.clone());
     blocking(move || {
         reader.read(|tables| {
-            if tables.sessions.get(&JsString::from(read_id.as_str())).is_some() {
+            if tables
+                .sessions
+                .get(&JsString::from(read_id.as_str()))
+                .is_some()
+            {
                 return Err("session id was reused".into());
             }
-            let directory = tables.directories.get(&read_dir).ok_or("directory not found")?;
+            let directory = tables
+                .directories
+                .get(&read_dir)
+                .ok_or("directory not found")?;
             if directory_cleanup_plans(directory)?.get(&read_id) != Some(&expected) {
                 return Err("directory cleanup plan changed concurrently".into());
             }
@@ -1611,7 +1641,8 @@ async fn finish_directory_cleanup(
         None
     } else {
         let input = |name: &str| {
-            checkout[name].as_str()
+            checkout[name]
+                .as_str()
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| cleanup_pending(id, "invalid saved worktree cleanup plan", None))
         };
@@ -1637,7 +1668,10 @@ async fn finish_directory_cleanup(
             &[],
             std::slice::from_ref(&dir_id),
             |tables| {
-                let directory = tables.directories.get_mut(&dir_id).ok_or("directory not found")?;
+                let directory = tables
+                    .directories
+                    .get_mut(&dir_id)
+                    .ok_or("directory not found")?;
                 let mut plans = directory_cleanup_plans(directory)?;
                 if plans.get(&session) != Some(&plan) {
                     return Err("directory cleanup plan changed concurrently".into());
@@ -1672,7 +1706,10 @@ pub(crate) async fn retry_directory_cleanup(app: &App, dir_id: &str) -> Result<(
         let reader = records.clone();
         let plans = blocking(move || {
             let read = |tables: &RecordTables| {
-                let dir = tables.directories.get(&read_key).ok_or("directory not found")?;
+                let dir = tables
+                    .directories
+                    .get(&read_key)
+                    .ok_or("directory not found")?;
                 directory_cleanup_plans(dir)
             };
             match reader.read(read) {
@@ -1715,7 +1752,9 @@ fn directory_cascade_error(error: String) -> Value {
                 "error":"session is still active"}),
             _ if error.starts_with("SESSION_COMMIT_UNCERTAIN") => json!({"ok":false,
                 "code":"session_commit_uncertain","error":"Could not confirm the session commit"}),
-            _ => json!({"ok":false,"error":"session removal failed","code":"session_remove_failed"}),
+            _ => {
+                json!({"ok":false,"error":"session removal failed","code":"session_remove_failed"})
+            }
         })
 }
 
@@ -1724,8 +1763,9 @@ const _: for<'a> fn(
     &'a App,
     &'a Value,
     bool,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Value>> + Send + 'a>> =
-    |app, session, force| Box::pin(destroy_for_directory(app, session, force));
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(), Value>> + Send + 'a>,
+> = |app, session, force| Box::pin(destroy_for_directory(app, session, force));
 
 /// The directory router holds directory_write while this callback stops
 /// execution and removes the record and workspace under the session write gate.
@@ -1738,12 +1778,22 @@ pub(crate) async fn destroy_for_directory(
         .as_str()
         .filter(|id| owner::check_id(id).is_ok())
         .ok_or_else(|| json!({"ok":false,"error":"invalid session record"}))?;
-    let dir_id = record["dirId"].as_str().filter(|id| !id.is_empty())
+    let dir_id = record["dirId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
         .ok_or_else(|| json!({"ok":false,"error":"invalid session directory"}))?;
     let _write = app.session_routes_write.lock().await;
-    match delete(app, id, force, DeleteScope::Directory {
-        id: dir_id.into(), created_at: record["createdAt"].clone()
-    }).await {
+    match delete(
+        app,
+        id,
+        force,
+        DeleteScope::Directory {
+            id: dir_id.into(),
+            created_at: record["createdAt"].clone(),
+        },
+    )
+    .await
+    {
         Ok(_) => Ok(()),
         Err(error) if is_not_found(&error) => match owner::read_record(app, id).await {
             Ok(row) if row.is_null() => retry_directory_cleanup(app, dir_id).await,
@@ -1773,16 +1823,28 @@ fn login_terminal_matches(row: &V, cli: &str, flow: &str) -> bool {
         && row.get("taskExecutionSlot") != Some(&V::Bool(true))
 }
 
-fn login_terminal_ids(tables: &RecordTables, cli: &str, flow: &str) -> Result<Vec<JsString>, String> {
+fn login_terminal_ids(
+    tables: &RecordTables,
+    cli: &str,
+    flow: &str,
+) -> Result<Vec<JsString>, String> {
     let canonical = JsString::from(flow);
-    if tables.sessions.get(&canonical).is_some_and(|row| !login_terminal_matches(row, cli, flow)) {
+    if tables
+        .sessions
+        .get(&canonical)
+        .is_some_and(|row| !login_terminal_matches(row, cli, flow))
+    {
         return Err(fail(409, "login terminal id is occupied"));
     }
     if directory_cleanup_reserves_id(tables, flow) {
         return Err(fail(409, "session resource cleanup is still pending"));
     }
     let mut ids = vec![canonical.clone()];
-    for row in tables.sessions.values().filter(|row| login_terminal_matches(row, cli, flow)) {
+    for row in tables
+        .sessions
+        .values()
+        .filter(|row| login_terminal_matches(row, cli, flow))
+    {
         if js::truthy_opt(row.get("worktreePath")) {
             return Err(fail(409, "login terminal still owns a worktree"));
         }
@@ -1801,7 +1863,9 @@ fn login_terminal_ids(tables: &RecordTables, cli: &str, flow: &str) -> Result<Ve
 }
 
 fn default_login_directory(tables: &RecordTables, cli: &str) -> Result<JsString, String> {
-    let selected = tables.directories.values()
+    let selected = tables
+        .directories
+        .values()
         .find(|row| js::truthy_opt(row.get("path")))
         .or_else(|| {
             if cli == "commandcode" {
@@ -1824,7 +1888,10 @@ fn login_directory(
     let Some(dir_id) = dir_id else {
         return default_login_directory(tables, cli);
     };
-    tables.directories.get(dir_id).ok_or("directory not found")?;
+    tables
+        .directories
+        .get(dir_id)
+        .ok_or("directory not found")?;
     Ok(dir_id.clone())
 }
 
@@ -1940,10 +2007,12 @@ async fn terminal_restart_record(app: &App, id: &str) -> Result<Value, String> {
     if record["kind"] != "terminal" {
         return Err(fail(400, "restart only applies to terminal sessions"));
     }
-    if !record["loginFlow"].is_string() && matches!(
-        record["workspaceState"].as_str(),
-        Some("hibernated" | "hibernating" | "thawing")
-    ) {
+    if !record["loginFlow"].is_string()
+        && matches!(
+            record["workspaceState"].as_str(),
+            Some("hibernated" | "hibernating" | "thawing")
+        )
+    {
         return Err("workspace restoration required".into());
     }
     Ok(record)
@@ -1959,10 +2028,13 @@ fn terminal_restart_spec(record: &Value) -> Result<TerminalSpec, String> {
             || !record["providerSelection"].is_null()
             || js::serde::truthy(&record["cliAccounts"][cli]))
     {
-        return Err(refusal(409, json!({
-            "code":"terminal_account_route_unavailable",
-            "error":"The configured terminal provider or account needs a resolved launch environment",
-        })));
+        return Err(refusal(
+            409,
+            json!({
+                "code":"terminal_account_route_unavailable",
+                "error":"The configured terminal provider or account needs a resolved launch environment",
+            }),
+        ));
     }
     let command = super::terminal_command_for_session(record, TerminalOptions::default())?;
     let mut env = Vec::new();
@@ -2311,12 +2383,8 @@ async fn launch_managed_terminal(
                         let lease = crate::app::turn_ledger::CodexLease {
                             epoch,
                             cwd: cwd_canon,
-                            managed_root: managed_root
-                                .canonicalize()
-                                .unwrap_or(managed_root),
-                            managed_home: managed_home
-                                .canonicalize()
-                                .unwrap_or(managed_home),
+                            managed_root: managed_root.canonicalize().unwrap_or(managed_root),
+                            managed_home: managed_home.canonicalize().unwrap_or(managed_home),
                         };
                         let _ = crate::app::turn_ledger::save_codex_lease(&root, &sid, &lease);
                     } else {
@@ -2455,7 +2523,8 @@ struct RecoveryTarget {
 
 async fn recovery_target(app: &App, id: &str, record: &Value) -> Result<RecoveryTarget, String> {
     owner::check_id(id)?;
-    if record["id"] != id || record["loginFlow"].is_string() || record["taskExecutionSlot"] == true {
+    if record["id"] != id || record["loginFlow"].is_string() || record["taskExecutionSlot"] == true
+    {
         return Err("workspace_identity_conflict".into());
     }
     let directory = owner::read_directory(app, text(&record["dirId"])).await?;
@@ -2489,9 +2558,9 @@ async fn recovery_target(app: &App, id: &str, record: &Value) -> Result<Recovery
         .join(owner_id);
     for row in std::iter::once(record).chain(shared_owner.iter().map(|(_, row)| row)) {
         if row["branch"].as_str().is_some_and(|value| value != branch)
-            || row["worktreePath"].as_str().is_some_and(|value| {
-                Path::new(value) != path && Path::new(value) != legacy_path
-            })
+            || row["worktreePath"]
+                .as_str()
+                .is_some_and(|value| Path::new(value) != path && Path::new(value) != legacy_path)
         {
             return Err("workspace_identity_conflict".into());
         }
@@ -2541,7 +2610,10 @@ pub(super) async fn restore_session_workspace(app: &App, id: &str) -> Result<Val
     let _write = app.session_routes_write.lock().await;
     let (pause, _) = owner::pause_and_wait(app, id, owner::PausePolicy::Restore).await?;
     if !same_workspace_record(&owner::read_record(app, id).await?, &expected)
-        || matches!(app.terminals.status(id), Some(TerminalStatus::Running { .. }))
+        || matches!(
+            app.terminals.status(id),
+            Some(TerminalStatus::Running { .. })
+        )
     {
         return Err("SESSION_REVISION_CONFLICT".into());
     }
@@ -2604,13 +2676,16 @@ async fn persist_workspace_recovery(
             || ["path", "baseBranch"]
                 .iter()
                 .any(|key| directory[*key] != target.directory[*key])
-            || target.shared_owner.as_ref().is_some_and(|(owner_id, expected)| {
-                let current = tables
-                    .sessions
-                    .get(&JsString::from(owner_id.as_str()))
-                    .map(js::to_serde);
-                !current.is_some_and(|current| same_workspace_record(&current, expected))
-            })
+            || target
+                .shared_owner
+                .as_ref()
+                .is_some_and(|(owner_id, expected)| {
+                    let current = tables
+                        .sessions
+                        .get(&JsString::from(owner_id.as_str()))
+                        .map(js::to_serde);
+                    !current.is_some_and(|current| same_workspace_record(&current, expected))
+                })
         {
             return Err("SESSION_REVISION_CONFLICT".into());
         }
@@ -2657,7 +2732,10 @@ async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Valu
     }
     let terminal = current["kind"] == "terminal";
     let terminal_active = terminal
-        && matches!(app.terminals.status(id), Some(TerminalStatus::Running { .. }));
+        && matches!(
+            app.terminals.status(id),
+            Some(TerminalStatus::Running { .. })
+        );
     let live = owner::live(app, id).await;
     if !force && (live["exists"] == true || terminal_active) {
         return Err(refusal(

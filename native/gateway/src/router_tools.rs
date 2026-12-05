@@ -116,7 +116,11 @@ impl Owner for AppOwner {
         let callback_origin = self.callback_origin.clone();
         Box::pin(async move {
             let app = self.app.upgrade().ok_or_else(|| {
-                Error::new(StatusCode::CONFLICT, "gateway_stopping", "Gateway is stopping")
+                Error::new(
+                    StatusCode::CONFLICT,
+                    "gateway_stopping",
+                    "Gateway is stopping",
+                )
             })?;
             if matches!(&call, Call::ListSecrets) {
                 return list_secret_metadata(&app, &turn).await;
@@ -137,11 +141,13 @@ impl Owner for AppOwner {
             }
             orchestration_routes::dispatch(&app, turn, call, progress)
                 .await
-                .unwrap_or_else(|| Err(Error::new(
-                    StatusCode::CONFLICT,
-                    "tool_unavailable",
-                    "This tool has no active owner in this gateway",
-                )))
+                .unwrap_or_else(|| {
+                    Err(Error::new(
+                        StatusCode::CONFLICT,
+                        "tool_unavailable",
+                        "This tool has no active owner in this gateway",
+                    ))
+                })
         })
     }
 }
@@ -149,11 +155,13 @@ impl Owner for AppOwner {
 async fn list_secret_metadata(app: &App, turn: &Arc<Turn>) -> Result<Value, Error> {
     use multicc_core::vault_store::AuditContext;
 
-    let unavailable = || Error::new(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "vault_unavailable",
-        "Cannot read secret metadata",
-    );
+    let unavailable = || {
+        Error::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "vault_unavailable",
+            "Cannot read secret metadata",
+        )
+    };
     let vault = app.auth.local_vault().ok_or_else(unavailable)?;
     let turn = Arc::clone(turn);
     let entries = tokio::task::spawn_blocking(move || {

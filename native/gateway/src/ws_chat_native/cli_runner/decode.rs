@@ -3,9 +3,7 @@
 //! and `chat_turn_host::Outcome` frames consumed by `ws_chat_native`.
 use super::super::codex::Event;
 use multicc_core::{
-    agy_stream::AgyStreamDecoder,
-    chat_turn_host::Outcome,
-    zcode_app_server::is_zcode_session_id,
+    agy_stream::AgyStreamDecoder, chat_turn_host::Outcome, zcode_app_server::is_zcode_session_id,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -94,7 +92,10 @@ impl Decoder {
             return completion_outcome(self.usage.take(), self.cost.take());
         }
         let mut msg = match exit_code {
-            Some(code) => format!("{} exited with code {code} before completing the turn", self.cli),
+            Some(code) => format!(
+                "{} exited with code {code} before completing the turn",
+                self.cli
+            ),
             None => format!("{} exited before completing the turn", self.cli),
         };
         let trimmed = diagnostic.trim();
@@ -153,7 +154,10 @@ impl Decoder {
                 "tool_start" => {
                     self.saw_output = true;
                     let id = tool_id(&item["id"], &mut self.sequence);
-                    let name = item["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("tool");
+                    let name = item["name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("tool");
                     let input = if item["input"].is_object() {
                         item["input"].clone()
                     } else {
@@ -172,7 +176,10 @@ impl Decoder {
                 "tool_update" => {
                     self.saw_output = true;
                     let id = tool_id(&item["id"], &mut self.sequence);
-                    let name = item["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("tool");
+                    let name = item["name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("tool");
                     let input = if item["input"].is_object() {
                         item["input"].clone()
                     } else {
@@ -239,7 +246,9 @@ impl Decoder {
                     "agent_message_chunk" => {
                         let text = acp_content_text(&update["content"]);
                         if !text.is_empty() {
-                            items.push(json!({"type": "assistant_text", "text": text, "delta": true}));
+                            items.push(
+                                json!({"type": "assistant_text", "text": text, "delta": true}),
+                            );
                         }
                     }
                     "agent_thought_chunk" => {
@@ -272,14 +281,13 @@ impl Decoder {
                         } else {
                             json!({})
                         };
-                        let done = matches!(update["status"].as_str(), Some("completed" | "failed"));
+                        let done =
+                            matches!(update["status"].as_str(), Some("completed" | "failed"));
                         let key = format!("{sid}:{id}");
                         let content = acp_tool_output(update);
                         if !done {
-                            self.acp_tools.insert(
-                                key,
-                                json!({"name": name, "input": input}),
-                            );
+                            self.acp_tools
+                                .insert(key, json!({"name": name, "input": input}));
                         }
                         items.push(json!({
                             "type": "tool_update",
@@ -294,7 +302,11 @@ impl Decoder {
                     "tool_call_update" => {
                         let id = update["toolCallId"].as_str().unwrap_or("").to_owned();
                         let key = format!("{sid}:{id}");
-                        let prev = self.acp_tools.get(&key).cloned().unwrap_or_else(|| json!({}));
+                        let prev = self
+                            .acp_tools
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
                         let name = update["kind"]
                             .as_str()
                             .filter(|s| !s.is_empty() && *s != "other")
@@ -309,11 +321,13 @@ impl Decoder {
                         } else {
                             json!({})
                         };
-                        let done = matches!(update["status"].as_str(), Some("completed" | "failed"));
+                        let done =
+                            matches!(update["status"].as_str(), Some("completed" | "failed"));
                         if done {
                             self.acp_tools.remove(&key);
                         } else {
-                            self.acp_tools.insert(key, json!({"name": name, "input": input}));
+                            self.acp_tools
+                                .insert(key, json!({"name": name, "input": input}));
                         }
                         items.push(json!({
                             "type": "tool_update",
@@ -363,7 +377,10 @@ impl Decoder {
         let mut items = Vec::new();
         let kind = frame["type"].as_str().unwrap_or("");
         if kind != "error" {
-            if let Some(sid) = frame["sessionID"].as_str().filter(|s| is_zcode_session_id(s)) {
+            if let Some(sid) = frame["sessionID"]
+                .as_str()
+                .filter(|s| is_zcode_session_id(s))
+            {
                 items.push(json!({"type": "session_started", "sessionId": sid}));
             }
         }
@@ -521,7 +538,8 @@ impl Decoder {
                     for part in parts {
                         match part["type"].as_str() {
                             Some("text") => {
-                                if let Some(text) = part["text"].as_str().filter(|s| !s.is_empty()) {
+                                if let Some(text) = part["text"].as_str().filter(|s| !s.is_empty())
+                                {
                                     items.push(json!({"type": "assistant_text", "text": text, "delta": false}));
                                 }
                             }
@@ -619,7 +637,10 @@ impl Decoder {
 
     fn decode_command_code(&mut self, frame: Value) -> Result<Vec<Event>, Outcome> {
         let mut items = Vec::new();
-        let e = frame.get("event").filter(|v| v.is_object()).unwrap_or(&frame);
+        let e = frame
+            .get("event")
+            .filter(|v| v.is_object())
+            .unwrap_or(&frame);
         let kind = e["type"].as_str().unwrap_or("");
         match kind {
             "run_start" => {
@@ -717,7 +738,9 @@ impl Decoder {
                 match update["type"].as_str().unwrap_or("") {
                     "text_delta" => {
                         if let Some(delta) = update["delta"].as_str().filter(|s| !s.is_empty()) {
-                            items.push(json!({"type": "assistant_text", "text": delta, "delta": true}));
+                            items.push(
+                                json!({"type": "assistant_text", "text": delta, "delta": true}),
+                            );
                         }
                     }
                     "thinking_delta" | "thinking_end" => {
@@ -784,7 +807,9 @@ impl Decoder {
                 let mut cost = 0.0_f64;
                 for msg in &assistants {
                     let u = &msg["usage"];
-                    for (i, key) in ["input", "output", "cacheRead", "cacheWrite"].iter().enumerate()
+                    for (i, key) in ["input", "output", "cacheRead", "cacheWrite"]
+                        .iter()
+                        .enumerate()
                     {
                         sums[i] = sums[i].saturating_add(u[*key].as_u64().unwrap_or(0));
                     }
@@ -874,7 +899,8 @@ fn completion_outcome(mut usage: Value, cost: Option<f64>) -> Outcome {
             obj.insert("total_tokens".into(), json!(total));
         }
     }
-    let mut result = json!({"type": "result", "subtype": "success", "is_error": false, "usage": usage});
+    let mut result =
+        json!({"type": "result", "subtype": "success", "is_error": false, "usage": usage});
     if let Some(cost) = cost {
         result["total_cost_usd"] = json!(cost);
     }
@@ -948,7 +974,10 @@ fn acp_tool_output(update: &Value) -> String {
 }
 
 fn normalize_acp_usage(source: &Value) -> Option<Value> {
-    let u = source.get("usage").filter(|v| v.is_object()).unwrap_or(source);
+    let u = source
+        .get("usage")
+        .filter(|v| v.is_object())
+        .unwrap_or(source);
     let input = u["inputTokens"]
         .as_u64()
         .or_else(|| u["input_tokens"].as_u64())
@@ -977,7 +1006,10 @@ fn normalize_acp_usage(source: &Value) -> Option<Value> {
 }
 
 fn zcode_usage(part: Option<&Map<String, Value>>) -> Value {
-    let Some(tokens) = part.and_then(|p| p.get("tokens")).and_then(Value::as_object) else {
+    let Some(tokens) = part
+        .and_then(|p| p.get("tokens"))
+        .and_then(Value::as_object)
+    else {
         return json!({});
     };
     let cache = tokens.get("cache").and_then(Value::as_object);
@@ -991,7 +1023,10 @@ fn zcode_usage(part: Option<&Map<String, Value>>) -> Value {
 
 fn extract_result_stream_error(frame: &Value, is_qoder: bool) -> Option<String> {
     if is_qoder {
-        if let Some(msg) = frame["error_message"].as_str().filter(|s| !s.trim().is_empty()) {
+        if let Some(msg) = frame["error_message"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
             return Some(msg.to_owned());
         }
     } else if let Some(info) = frame["errors_info"]
@@ -1004,6 +1039,9 @@ fn extract_result_stream_error(frame: &Value, is_qoder: bool) -> Option<String> 
     }
     frame["errors"]
         .as_array()
-        .and_then(|arr| arr.iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty())))
+        .and_then(|arr| {
+            arr.iter()
+                .find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))
+        })
         .map(ToOwned::to_owned)
 }

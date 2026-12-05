@@ -66,12 +66,12 @@ use crate::app::session_admin::guard_public_path;
 use crate::cli_bin::{self, TerminalCommand, TerminalOptions};
 
 mod native;
+use crate::app::App;
+use crate::host_port;
 pub(crate) use native::{
     check_directory_removal, destroy_for_directory, destroy_task_session, retry_directory_cleanup,
 };
 pub(crate) use native::{login_terminal_flow, login_terminal_stop_ids};
-use crate::app::App;
-use crate::host_port;
 
 /// The host port the Node child serves (`src/routes/session-routes-host.js`).
 /// `super::` so the agy account cluster can reuse the same executor port for
@@ -437,8 +437,7 @@ pub async fn handle(
                 | Route::ForkPost
                 | Route::RelocatePost
                 | Route::SessionDelete
-        )
-    {
+        ) {
         Some(app.directory_write.lock().await)
     } else {
         None
@@ -467,7 +466,8 @@ async fn answer(
     } = route
     {
         if let Some(index) = guard_segment {
-            if let Err(response) = guard_public_path(app, ctx, host, part(&parts, index), false).await
+            if let Err(response) =
+                guard_public_path(app, ctx, host, part(&parts, index), false).await
             {
                 return response;
             }
@@ -499,7 +499,9 @@ async fn answer(
 
     let query = query_json(ctx);
     if !app.node_enabled {
-        if let Some(response) = native::handle(app, route, ctx, id.as_deref().unwrap_or(""), body, &query).await {
+        if let Some(response) =
+            native::handle(app, route, ctx, id.as_deref().unwrap_or(""), body, &query).await
+        {
             return response;
         }
     }

@@ -512,34 +512,29 @@ async fn delete_paused(app: &Arc<App>, request: Value) -> Result<Value, String> 
         let expected = record.clone();
         let ids = plan.ids.clone();
         let root = app.data_root.clone();
-        session_routes::destroy_task_session(
-            app,
-            sid,
-            pause,
-            move |latest, tables| {
-                let current = read_board(&root)?;
-                let remaining = objects(&current["tasks"])
-                    .filter(|task| !ids.contains(&task["id"]))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let path = &latest["worktreePath"];
-                if !same_session(latest, &expected)
-                    || remaining.iter().any(|task| {
-                        linked(task, latest) || (truth(path) && task["worktreePath"] == *path)
-                    })
-                    || tables.sessions.values().map(js::to_serde).any(|row| {
-                        row["id"] != latest["id"]
-                            && !ids.contains(&row["taskBoundTaskId"])
-                            && (row["workspaceOwnerSessionId"] == latest["id"]
-                                || (truth(path) && row["worktreePath"] == *path))
-                    })
-                    || history_cites(&root, latest, &remaining, &ids)?
-                {
-                    return Err("TASK_HISTORY_REFERENCED".into());
-                }
-                Ok(())
-            },
-        )
+        session_routes::destroy_task_session(app, sid, pause, move |latest, tables| {
+            let current = read_board(&root)?;
+            let remaining = objects(&current["tasks"])
+                .filter(|task| !ids.contains(&task["id"]))
+                .cloned()
+                .collect::<Vec<_>>();
+            let path = &latest["worktreePath"];
+            if !same_session(latest, &expected)
+                || remaining.iter().any(|task| {
+                    linked(task, latest) || (truth(path) && task["worktreePath"] == *path)
+                })
+                || tables.sessions.values().map(js::to_serde).any(|row| {
+                    row["id"] != latest["id"]
+                        && !ids.contains(&row["taskBoundTaskId"])
+                        && (row["workspaceOwnerSessionId"] == latest["id"]
+                            || (truth(path) && row["worktreePath"] == *path))
+                })
+                || history_cites(&root, latest, &remaining, &ids)?
+            {
+                return Err("TASK_HISTORY_REFERENCED".into());
+            }
+            Ok(())
+        })
         .await?;
     }
     let root = app.data_root.clone();
@@ -628,10 +623,7 @@ pub(in crate::app::task_routes) fn preview(
         };
         if live.contains(sid)
             || !truth(&run)
-            || matches!(
-                text(&run),
-                "queued" | "running" | "waiting" | "background"
-            )
+            || matches!(text(&run), "queued" | "running" | "waiting" | "background")
         {
             continue;
         }
@@ -753,10 +745,7 @@ fn reclaim_deleted_ghosts(app: &App, dir: &str) -> Result<bool, String> {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let session_ids: HashSet<&str> = records
-        .iter()
-        .filter_map(|r| r["id"].as_str())
-        .collect();
+    let session_ids: HashSet<&str> = records.iter().filter_map(|r| r["id"].as_str()).collect();
     let bound_tasks: HashSet<&str> = records
         .iter()
         .filter_map(|r| r["taskBoundTaskId"].as_str())
@@ -863,9 +852,11 @@ pub(crate) async fn ensure_task_slot(app: &Arc<App>, dir: &str) -> Result<bool, 
     }
     let root = app.data_root.clone();
     let dir_owned = dir.to_owned();
-    Ok(!tokio::task::spawn_blocking(move || at_capacity(&root, &dir_owned))
-        .await
-        .map_err(|e| e.to_string())??)
+    Ok(
+        !tokio::task::spawn_blocking(move || at_capacity(&root, &dir_owned))
+            .await
+            .map_err(|e| e.to_string())??,
+    )
 }
 
 fn stamp(value: &Value) -> f64 {

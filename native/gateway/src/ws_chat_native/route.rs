@@ -45,7 +45,11 @@ impl Route {
                     super::codex::DEFAULT_PROVIDER_NAME.to_owned(),
                 )
             } else if super::store::is_claude(record) {
-                ("anthropic", "claude-official".to_owned(), "Claude".to_owned())
+                (
+                    "anthropic",
+                    "claude-official".to_owned(),
+                    "Claude".to_owned(),
+                )
             } else {
                 let canonical = multicc_core::cli_capability::name_of(&cli);
                 let protocol = multicc_core::cli_capability::capability_of(&canonical).protocol;

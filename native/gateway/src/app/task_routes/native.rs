@@ -1,8 +1,8 @@
 use super::super::App;
 
 pub(super) mod deletion;
-pub(crate) use deletion::{ensure_task_slot, inactive_capacity_ids};
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+pub(crate) use deletion::{ensure_task_slot, inactive_capacity_ids};
 use multicc_core::{
     js::{self, string::js_trim},
     orchestration_store,
@@ -443,7 +443,8 @@ pub(super) async fn sync_title(app: &App, task: &Value) -> Result<(), String> {
                     if row.get("taskBoundTaskId").map(js::to_serde).as_ref() != Some(&task_id) {
                         return None;
                     }
-                    row.get("id").map(|id| js::js_to_string(id).to_string_lossy())
+                    row.get("id")
+                        .map(|id| js::js_to_string(id).to_string_lossy())
                 })
                 .collect::<Vec<_>>()
         })

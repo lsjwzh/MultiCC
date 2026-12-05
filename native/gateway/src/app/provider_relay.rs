@@ -79,7 +79,12 @@ pub async fn admission_native(
             return Err(Box::new(express::json(
                 ctx,
                 503,
-                &http_gate::error_dto("SERVER_SHUTTING_DOWN", "server is shutting down", &[], &ctx.ids),
+                &http_gate::error_dto(
+                    "SERVER_SHUTTING_DOWN",
+                    "server is shutting down",
+                    &[],
+                    &ctx.ids,
+                ),
                 &[("Retry-After", "1")],
             )));
         }
@@ -179,8 +184,11 @@ pub(crate) async fn provider_name(
     tokio::task::spawn_blocking(move || {
         let summary = super::providers::records::summary(&app, kind, &id)?;
         Ok(summary.map(|record| {
-            record["name"].as_str().filter(|name| !name.trim().is_empty())
-                .unwrap_or(&id).to_owned()
+            record["name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&id)
+                .to_owned()
         }))
     })
     .await
@@ -697,12 +705,7 @@ pub async fn handle_inference(
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(mut guard) = history_app.provider_limit_history.lock() {
                 super::provider_limit_history::record(
-                    &data_root,
-                    "claude",
-                    &pid,
-                    &summary,
-                    now,
-                    &mut guard,
+                    &data_root, "claude", &pid, &summary, now, &mut guard,
                 );
             }
         })

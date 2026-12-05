@@ -107,7 +107,10 @@ async fn machine_ticket_grant(app: &App, ctx: &RequestCtx, credential: &str) -> 
     let route = ctx.original_url.clone();
     tokio::task::spawn_blocking(move || {
         multicc_core::machines::authorize(&root.to_string_lossy(), &credential, "POST", &route)
-    }).await.ok().flatten()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn machine_ticket_denied(ctx: &RequestCtx) -> Response<Body> {
@@ -132,8 +135,12 @@ pub async fn handle(
     }
     let public = matches!(route, Route::Page | Route::Login | Route::Logout)
         || matches!(ctx.path.as_str(), "/login" | "/logout");
-    let machine_credential = ctx.headers.get("x-multicc-machine-grant").filter(|v| !v.is_empty());
-    let machine_ticket = !app.node_enabled && matches!(route, Route::Ticket) && machine_credential.is_some();
+    let machine_credential = ctx
+        .headers
+        .get("x-multicc-machine-grant")
+        .filter(|v| !v.is_empty());
+    let machine_ticket =
+        !app.node_enabled && matches!(route, Route::Ticket) && machine_credential.is_some();
     let standalone_grant_id = if machine_ticket {
         match machine_ticket_grant(app, ctx, machine_credential.unwrap_or_default()).await {
             Some(id) => Some(id),

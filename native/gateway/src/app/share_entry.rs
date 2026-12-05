@@ -1,5 +1,8 @@
 //! The standalone HTTP and socket admission paths share the durable share records.
-use super::{express::{self, RequestCtx}, App};
+use super::{
+    express::{self, RequestCtx},
+    App,
+};
 use axum::{body::Body, http::Response};
 use multicc_core::{
     auth_runtime, chat_history_file, http_gate,
@@ -9,8 +12,9 @@ use multicc_core::{
         string::{js_trim, utf16_len},
         JsString, JsValue,
     },
-    message_page, session_share,
+    message_page,
     session_records::SessionRecords,
+    session_share,
     share_machine_routes::Route,
 };
 use serde_json::{json, Value};
@@ -50,7 +54,11 @@ pub(super) async fn guard(app: &App, id: &str) -> Result<bool, ()> {
     let records = app.session_records().map_err(|_| ())?;
     let id = JsString::from(id);
     tokio::task::spawn_blocking(move || {
-        Ok(records.session(&id).map_err(|_| ())?.as_ref().is_some_and(internal))
+        Ok(records
+            .session(&id)
+            .map_err(|_| ())?
+            .as_ref()
+            .is_some_and(internal))
     })
     .await
     .map_err(|_| ())?
@@ -393,7 +401,9 @@ fn entry(
         });
     }
     let id = record["sessionId"].as_str().ok_or(())?;
-    let Some(session) = records.session(&JsString::from(id)).map_err(|_| ())?
+    let Some(session) = records
+        .session(&JsString::from(id))
+        .map_err(|_| ())?
         .filter(|session| !internal(session))
     else {
         return Ok(failure(404, "session no longer exists"));
@@ -442,7 +452,16 @@ pub(super) async fn handle(
     };
     let root = app.data_root.clone();
     match tokio::task::spawn_blocking(move || {
-        entry(&root, &records, route, &params, &cookie, &request_base, &body, &query)
+        entry(
+            &root,
+            &records,
+            route,
+            &params,
+            &cookie,
+            &request_base,
+            &body,
+            &query,
+        )
     })
     .await
     {

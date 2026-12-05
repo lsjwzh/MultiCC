@@ -8,8 +8,8 @@ pub(crate) mod background_delivery;
 mod native;
 mod scheduler;
 
-pub(crate) use native::{dispatch, handles as handles_dispatch};
 pub(crate) use native::admission as admit_operation;
+pub(crate) use native::{dispatch, handles as handles_dispatch};
 pub(crate) use scheduler::{initialize, start, Scheduler};
 
 use std::sync::Arc;
@@ -398,8 +398,9 @@ pub async fn handle(
             };
             match crate::ws_chat_native::question_access(app, &id).await {
                 Ok(Some(true)) => return guarded_404(ctx, is_v1(&parts)),
-                Ok(None) if native::owns(route) || background_delivery::owns(route) =>
-                    return express::json(ctx, 404, &json!({"error":"session_not_found"}), &[]),
+                Ok(None) if native::owns(route) || background_delivery::owns(route) => {
+                    return express::json(ctx, 404, &json!({"error":"session_not_found"}), &[])
+                }
                 Ok(_) => session_id = Some(id),
                 Err(_) => return host_failed(ctx),
             }
@@ -444,7 +445,12 @@ pub async fn handle(
                 };
                 if matches!(route, Route::UnattendedGet | Route::UnattendedPost) {
                     return super::unattended_runtime::handle(
-                        app, &records, ctx, route, id, &request_body,
+                        app,
+                        &records,
+                        ctx,
+                        route,
+                        id,
+                        &request_body,
                     )
                     .await;
                 }

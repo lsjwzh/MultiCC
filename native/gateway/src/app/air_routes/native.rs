@@ -331,7 +331,15 @@ fn resource(
         .flatten()
         .find(|l| !l["workspaceId"].is_null() && l["workspaceId"] == workspace["id"])
         .unwrap_or(&Value::Null);
-    card_base(lifecycle, record, dir, access, workspace, lease, provider_name)
+    card_base(
+        lifecycle,
+        record,
+        dir,
+        access,
+        workspace,
+        lease,
+        provider_name,
+    )
 }
 
 fn card_base(
@@ -561,7 +569,8 @@ impl Index {
                 })
                 .unwrap_or_default();
             id_order.sort();
-            let event = self.command(json!({"op":"apply","snapshot":snapshot,"idOrder":id_order}))?;
+            let event =
+                self.command(json!({"op":"apply","snapshot":snapshot,"idOrder":id_order}))?;
             self.version = Some(version);
             self.run_state_deadline = deadline;
             self.checked_at = Some(now);

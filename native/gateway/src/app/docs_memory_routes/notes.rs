@@ -8,8 +8,7 @@ use multicc_core::{
 };
 use serde_json::{json, Value};
 use std::{
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::UNIX_EPOCH,

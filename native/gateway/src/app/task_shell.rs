@@ -512,14 +512,25 @@ async fn call(
 ) -> Result<Value, Response<Body>> {
     if !backend.app.node_enabled {
         let result = match payload["op"].as_str() {
-            Some("shell-message" | "receipt-retry" | "task-message") =>
-                Some(crate::ws_chat_native::shell_delivery(backend.app, payload.clone()).await),
-            Some("open" | "view" | "context" | "select-target" | "links" | "tasks-resolve") =>
-                Some(crate::ws_chat_native::shell_registry(backend.app, payload.clone()).await),
-            Some("chat" | "detail" | "shell-history" | "shell-artifacts-scope"
-                | "task-entry" | "artifacts"
-                | "relations-list" | "relations-create" | "relations-remove") =>
-                Some(crate::ws_chat_native::lifecycle::shell_read(backend.app, payload.clone()).await),
+            Some("shell-message" | "receipt-retry" | "task-message") => {
+                Some(crate::ws_chat_native::shell_delivery(backend.app, payload.clone()).await)
+            }
+            Some("open" | "view" | "context" | "select-target" | "links" | "tasks-resolve") => {
+                Some(crate::ws_chat_native::shell_registry(backend.app, payload.clone()).await)
+            }
+            Some(
+                "chat"
+                | "detail"
+                | "shell-history"
+                | "shell-artifacts-scope"
+                | "task-entry"
+                | "artifacts"
+                | "relations-list"
+                | "relations-create"
+                | "relations-remove",
+            ) => Some(
+                crate::ws_chat_native::lifecycle::shell_read(backend.app, payload.clone()).await,
+            ),
             _ => None,
         };
         if let Some(result) = result {
@@ -528,10 +539,12 @@ async fn call(
                     .strip_prefix("TASK_RULE:")
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                     .unwrap_or_else(|| match error.as_str() {
-                        "shell_not_found" | "task_not_found" =>
-                            json!({"code":error,"message":error,"status":404}),
-                        "Execution is outside this shell" =>
-                            json!({"code":"task_not_linked","message":error,"status":403}),
+                        "shell_not_found" | "task_not_found" => {
+                            json!({"code":error,"message":error,"status":404})
+                        }
+                        "Execution is outside this shell" => {
+                            json!({"code":"task_not_linked","message":error,"status":403})
+                        }
                         _ => json!({"code":"task_shell_failed","message":error,"status":500}),
                     });
                 let (status, body) = error_body(&error_facts(&json!({"error":answer})));

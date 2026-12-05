@@ -168,7 +168,12 @@ pub(crate) async fn handle_native(
                 &multicc_core::js::JsValue::from(error.as_str()),
                 &multicc_core::js::JsString::from("CLI_SWITCH_FAILED"),
             );
-            express::json(ctx, 500, &json!({"error":safe.to_string_lossy(),"code":"CLI_SWITCH_FAILED"}), &[])
+            express::json(
+                ctx,
+                500,
+                &json!({"error":safe.to_string_lossy(),"code":"CLI_SWITCH_FAILED"}),
+                &[],
+            )
         }
     }
 }

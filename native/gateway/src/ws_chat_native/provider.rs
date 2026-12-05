@@ -337,12 +337,8 @@ impl Provider {
             })
             .filter_map(|row| {
                 let id = row["providerId"].as_str()?.trim();
-                (!id.is_empty()).then(|| {
-                    (
-                        id.to_owned(),
-                        row["model"].as_str().map(ToOwned::to_owned),
-                    )
-                })
+                (!id.is_empty())
+                    .then(|| (id.to_owned(), row["model"].as_str().map(ToOwned::to_owned)))
             })
             .collect();
         if fixed_id.is_none() && auto_candidates.is_empty() {
@@ -359,9 +355,7 @@ impl Provider {
                 Err(err)
                     if err == "provider_not_found"
                         && (fixed_id.as_deref() == Some("codex-official")
-                            || auto_candidates
-                                .iter()
-                                .any(|(id, _)| id == "codex-official")) =>
+                            || auto_candidates.iter().any(|(id, _)| id == "codex-official")) =>
                 {
                     return Ok(None);
                 }
@@ -408,7 +402,8 @@ impl Provider {
         .await
         .map_err(|error| error.to_string())??;
         if let Some(provider) = loaded.as_mut() {
-            provider.subagent = Self::load_codex_subagent(&root_for_sub, &home_for_sub, record).await;
+            provider.subagent =
+                Self::load_codex_subagent(&root_for_sub, &home_for_sub, record).await;
         }
         Ok(loaded)
     }
@@ -690,7 +685,13 @@ fn resolve_claude_subagent_model(env: &Value, model: &str) -> String {
         _ => None,
     };
     key.and_then(|k| env[k].as_str().filter(|s| !s.trim().is_empty()))
-        .or_else(|| key.and_then(|_| env["ANTHROPIC_MODEL"].as_str().filter(|s| !s.trim().is_empty())))
+        .or_else(|| {
+            key.and_then(|_| {
+                env["ANTHROPIC_MODEL"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+            })
+        })
         .unwrap_or(model)
         .to_owned()
 }
@@ -754,7 +755,9 @@ struct ProviderNameCache {
     names: std::sync::Arc<std::collections::HashMap<String, String>>,
 }
 
-pub(crate) fn provider_names(root: &Path) -> std::sync::Arc<std::collections::HashMap<String, String>> {
+pub(crate) fn provider_names(
+    root: &Path,
+) -> std::sync::Arc<std::collections::HashMap<String, String>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<ProviderNameCache>>> =
         std::sync::OnceLock::new();
     let file = root.join("providers.json");
@@ -872,7 +875,11 @@ pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
 fn collect_provider_models(provider: &Provider) -> Vec<String> {
     let mut models = Vec::new();
     for key in MODEL_KEYS {
-        if let Some(v) = provider.env[key].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+        if let Some(v) = provider.env[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
             let owned = v.to_string();
             if !models.contains(&owned) {
                 models.push(owned);
@@ -975,9 +982,8 @@ async fn prepare_smart_verdict(
     let timeout_ms = routing["auxTimeoutMs"]
         .as_u64()
         .unwrap_or(multicc_core::smart_routing::DEFAULT_AUX_EVAL_TIMEOUT_MS);
-    let preference = multicc_core::smart_routing::SmartPreference::parse(
-        routing["preference"].as_str(),
-    );
+    let preference =
+        multicc_core::smart_routing::SmartPreference::parse(routing["preference"].as_str());
     let allow_auto_effort = routing["allowAutoEffort"] != false;
     let root_for_health = root.to_path_buf();
     let selection_for_aux = selection.clone();
@@ -1024,10 +1030,7 @@ async fn prepare_smart_verdict(
                         continue;
                     };
                     let key = format!("claude:{id}");
-                    let entry = snap_json
-                        .get("entries")
-                        .and_then(|m| m.get(&key))
-                        .cloned();
+                    let entry = snap_json.get("entries").and_then(|m| m.get(&key)).cloned();
                     let route_health_sig = multicc_core::route_health::evaluate_route(
                         Some(&root_for_health),
                         "claude",
@@ -1517,7 +1520,9 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
                     cli: state.provider.protocol.to_string(),
                     provider_id: selected_provider_id.clone(),
                     provider_name: Some(selected_provider_name.clone()),
-                    model: (!model.is_empty()).then(|| model.clone()).or_else(|| state.provider.model.clone()),
+                    model: (!model.is_empty())
+                        .then(|| model.clone())
+                        .or_else(|| state.provider.model.clone()),
                     message: Some(error.clone()),
                     ..Default::default()
                 },
@@ -1538,7 +1543,9 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
                 cli: state.provider.protocol.to_string(),
                 provider_id: selected_provider_id.clone(),
                 provider_name: Some(selected_provider_name.clone()),
-                model: (!model.is_empty()).then(|| model.clone()).or_else(|| state.provider.model.clone()),
+                model: (!model.is_empty())
+                    .then(|| model.clone())
+                    .or_else(|| state.provider.model.clone()),
                 http_status: Some(status.as_u16()),
                 message: Some(format!("HTTP {}", status.as_u16())),
                 ..Default::default()
@@ -1550,7 +1557,9 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
             Some(&state.provider.data_root),
             state.provider.protocol,
             &selected_provider_id,
-            (!model.is_empty()).then_some(model.as_str()).or(state.provider.model.as_deref()),
+            (!model.is_empty())
+                .then_some(model.as_str())
+                .or(state.provider.model.as_deref()),
             auth_runtime::now_ms(),
         );
     }
@@ -1874,8 +1883,14 @@ mod tests {
             launch.env["CLAUDE_CODE_SUBAGENT_MODEL"],
             json!("cpr:claude-sub:glm-sub-opus")
         );
-        let base_url = launch.env["ANTHROPIC_BASE_URL"].as_str().unwrap().to_owned();
-        let token = launch.env["ANTHROPIC_AUTH_TOKEN"].as_str().unwrap().to_owned();
+        let base_url = launch.env["ANTHROPIC_BASE_URL"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let token = launch.env["ANTHROPIC_AUTH_TOKEN"]
+            .as_str()
+            .unwrap()
+            .to_owned();
 
         let r1 = client
             .post(format!("{base_url}/v1/messages"))

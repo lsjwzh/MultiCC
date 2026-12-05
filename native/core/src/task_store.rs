@@ -314,7 +314,9 @@ impl TaskStore {
         let prefix_hi = format!("{shell_id};");
         let mut link_stmt = self
             .db()?
-            .prepare_cached("SELECT body FROM shell_records WHERE kind='link' AND id >= ?1 AND id < ?2")
+            .prepare_cached(
+                "SELECT body FROM shell_records WHERE kind='link' AND id >= ?1 AND id < ?2",
+            )
             .map_err(err)?;
         let linked: HashSet<String> = link_stmt
             .query_map([&prefix_lo, &prefix_hi], |row| row.get::<_, String>(0))

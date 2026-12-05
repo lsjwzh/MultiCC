@@ -7,8 +7,8 @@
 //! `zcode-bridge`, or by spawning the CLI executable in structured JSON stream
 //! mode), with full writer-group fencing, cancellation, account isolation, and
 //! vendor provider routing.
-pub(crate) mod env;
 mod decode;
+pub(crate) mod env;
 
 use self::{
     decode::{Decoder, Protocol},
@@ -26,14 +26,7 @@ use multicc_core::{
     cli_capability,
 };
 use serde_json::{json, Value};
-use std::{
-    ffi::OsString,
-    io,
-    ops::ControlFlow,
-    path::PathBuf,
-    process::Stdio,
-    time::Duration,
-};
+use std::{ffi::OsString, io, ops::ControlFlow, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
@@ -108,7 +101,9 @@ impl Launch {
                 }
                 let exe = std::env::current_exe().map_err(|err| err.to_string())?;
                 let mut cmd = Command::new(exe);
-                cmd.arg("agy-stream-bridge").arg(&agy_bin).args(&bridge_args);
+                cmd.arg("agy-stream-bridge")
+                    .arg(&agy_bin)
+                    .args(&bridge_args);
                 stdin_payload = Some(json!({"text": prompt}).to_string() + "\n");
                 cmd
             }
@@ -686,8 +681,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::decode::{Decoder, Protocol};
     use super::super::codex::Event;
+    use super::decode::{Decoder, Protocol};
     use multicc_core::chat_turn_host::Outcome;
     use serde_json::json;
 
@@ -768,7 +763,9 @@ mod tests {
         let evs = ok_events(z.decode_frame(
             json!({"type":"text","sessionID":"sess_1234567890","part":{"text":"ok"}}),
         ));
-        assert!(evs.iter().any(|e| matches!(e, Event::Thread(id) if id == "sess_1234567890")));
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, Event::Thread(id) if id == "sess_1234567890")));
         assert!(matches!(
             z.decode_frame(json!({"type":"step_finish","part":{"reason":"stop"}})),
             Err(Outcome::Result(_))
@@ -776,9 +773,8 @@ mod tests {
 
         // qoder
         let mut q = Decoder::new("qoder", Protocol::Qoder);
-        let init = ok_events(
-            q.decode_frame(json!({"type":"system","subtype":"init","session_id":"q-1"})),
-        );
+        let init =
+            ok_events(q.decode_frame(json!({"type":"system","subtype":"init","session_id":"q-1"})));
         assert!(matches!(init.first(), Some(Event::Thread(id)) if id == "q-1"));
         assert!(matches!(
             q.decode_frame(json!({"type":"result","subtype":"success","is_error":false,"result":"done"})),
@@ -787,9 +783,9 @@ mod tests {
 
         // kimi
         let mut k = Decoder::new("kimi", Protocol::Kimi);
-        let meta = ok_events(k.decode_frame(
-            json!({"role":"meta","type":"session.resume_hint","session_id":"k-1"}),
-        ));
+        let meta = ok_events(
+            k.decode_frame(json!({"role":"meta","type":"session.resume_hint","session_id":"k-1"})),
+        );
         assert!(matches!(meta.first(), Some(Event::Thread(id)) if id == "k-1"));
         let msg = ok_events(k.decode_frame(json!({"role":"assistant","content":"answer"})));
         assert_eq!(msg.len(), 1);
@@ -806,9 +802,8 @@ mod tests {
 
         // commandcode
         let mut cc = Decoder::new("commandcode", Protocol::CommandCode);
-        let rs = ok_events(
-            cc.decode_frame(json!({"event":{"type":"run_start","sessionId":"cc-1"}})),
-        );
+        let rs =
+            ok_events(cc.decode_frame(json!({"event":{"type":"run_start","sessionId":"cc-1"}})));
         assert!(matches!(rs.first(), Some(Event::Thread(id)) if id == "cc-1"));
         assert!(matches!(
             cc.decode_frame(json!({"type":"result","subtype":"success","stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":3}})),

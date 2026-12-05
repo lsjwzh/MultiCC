@@ -522,7 +522,10 @@ mod tests {
         let handle = thread::spawn(move || read_board_snapshot(&reader_file));
         thread::sleep(Duration::from_millis(40));
         drop(writer);
-        let board = handle.join().unwrap().expect("reader should succeed after writer drops");
+        let board = handle
+            .join()
+            .unwrap()
+            .expect("reader should succeed after writer drops");
         assert_eq!(board["revision"], json!(1));
         let _ = fs::remove_dir_all(&dir);
     }

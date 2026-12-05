@@ -230,17 +230,13 @@ pub async fn handle_ws(
 
     let (parts, body) = request.into_parts();
     let ctx = RequestCtx::new(&parts);
-    let headers = match provider_relay::admission_for_app(
-        app,
-        &ctx,
-        &peer.ip().to_string(),
-        host_port_num,
-    )
-    .await
-    {
-        Ok(headers) => headers,
-        Err(refusal) => return *refusal,
-    };
+    let headers =
+        match provider_relay::admission_for_app(app, &ctx, &peer.ip().to_string(), host_port_num)
+            .await
+        {
+            Ok(headers) => headers,
+            Err(refusal) => return *refusal,
+        };
     let lookup = if app.node_enabled {
         lookup_host_claude_provider(host_port_num, &provider_id).await
     } else {

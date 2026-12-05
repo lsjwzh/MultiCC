@@ -298,7 +298,8 @@ pub(super) async fn deliver(
             let root = app.data_root.clone();
             let owner = app.session_records()?;
             let delivery = json!({"taskIdentityLocked":locked,"systemSource":source});
-            shell::blocking(move || reserve(&root, &owner, &shell_id, &raw, facts, delivery)).await?
+            shell::blocking(move || reserve(&root, &owner, &shell_id, &raw, facts, delivery))
+                .await?
         }
     };
     let receipt = reserved["receipt"].clone();

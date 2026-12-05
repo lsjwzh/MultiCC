@@ -158,7 +158,10 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         }
     }
     if let Err(error) = crate::app::external_workspaces::initialize(&app).await {
-        log(&format!("cannot initialize external workspaces: {}", error.code));
+        log(&format!(
+            "cannot initialize external workspaces: {}",
+            error.code
+        ));
         return 1;
     }
     let orchestration_worker = if !options.node_enabled() {
@@ -168,7 +171,11 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             return 1;
         }
         let (package, home) = (app.package_root.clone(), app.home_dir.clone());
-        match tokio::task::spawn_blocking(move || multicc_core::skills::install_bundled(&package, &home)).await {
+        match tokio::task::spawn_blocking(move || {
+            multicc_core::skills::install_bundled(&package, &home)
+        })
+        .await
+        {
             Ok(Ok(report)) => {
                 for (name, result) in report {
                     match result {
@@ -202,7 +209,10 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             log(&format!("cannot initialize default directory: {error}"));
         }
         if let Err(error) = crate::app::source_workspaces::initialize(&app).await {
-            log(&format!("cannot initialize source workspaces: {}", error.code));
+            log(&format!(
+                "cannot initialize source workspaces: {}",
+                error.code
+            ));
             return 1;
         }
         let jobs_root = root.clone();
@@ -284,7 +294,9 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         let records = match app.session_records() {
             Ok(records) => records,
             Err(error) => {
-                log(&format!("cannot access session records for scheduled work: {error}"));
+                log(&format!(
+                    "cannot access session records for scheduled work: {error}"
+                ));
                 return 1;
             }
         };
@@ -292,7 +304,10 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             log(&format!("cannot recover unattended work: {error}"));
             return 1;
         }
-        Some(tokio::spawn(crate::app::cron_runtime::run(app.clone(), records)))
+        Some(tokio::spawn(crate::app::cron_runtime::run(
+            app.clone(),
+            records,
+        )))
     };
     let account_worker =
         (!options.node_enabled()).then(|| crate::app::account_routes::start_refresh(&app));
@@ -300,8 +315,11 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         Arc::new(crate::app::directory_list::OrphanScanner::default())
             .start(app.clone(), crate::app::task_routes::task_worktree_paths)
     });
-    let docs_probe_worker = (!app.node_enabled)
-        .then(|| tokio::spawn(crate::app::docs_memory_routes::run_service_probes(app.clone())));
+    let docs_probe_worker = (!app.node_enabled).then(|| {
+        tokio::spawn(crate::app::docs_memory_routes::run_service_probes(
+            app.clone(),
+        ))
+    });
     let channel_worker = if options.node_enabled() {
         None
     } else {

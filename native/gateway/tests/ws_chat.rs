@@ -13,11 +13,7 @@ use serde_json::Value;
 use tokio::net::TcpStream as TokioTcp;
 use tokio_tungstenite::{
     connect_async,
-    tungstenite::{
-        client::IntoClientRequest,
-        error::Error as WsError,
-        Message,
-    },
+    tungstenite::{client::IntoClientRequest, error::Error as WsError, Message},
     MaybeTlsStream, WebSocketStream,
 };
 
@@ -35,12 +31,16 @@ struct Gateway {
 impl Drop for Gateway {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
-            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM); }
+            unsafe {
+                libc::kill(self.child.id() as i32, libc::SIGTERM);
+            }
             let until = Instant::now() + Duration::from_secs(8);
             while Instant::now() < until && self.child.try_wait().ok().flatten().is_none() {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            if self.child.try_wait().ok().flatten().is_none() { let _ = self.child.kill(); }
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+            }
         }
         let _ = self.child.wait();
         let _ = fs::remove_dir_all(&self.dir);
@@ -783,61 +783,124 @@ async fn task_shell_reuses_claude_process_for_consecutive_turns() {
         fn drop(&mut self) {
             for (pid, birth) in &self.0 {
                 if multicc_core::writer_group::birth(*pid).as_deref() == Some(birth.as_str()) {
-                    unsafe { libc::kill(-(*pid as i32), libc::SIGKILL); }
+                    unsafe {
+                        libc::kill(-(*pid as i32), libc::SIGKILL);
+                    }
                 }
             }
         }
     }
     let mut gateway = Gateway::start_native();
     let mut cleanup = Cleanup(Vec::new());
-    let mut socket = gateway.connect_with("/ws/chat?session=bound&shell=shell-bound", &[]).await;
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
     until(&mut socket, "session_queue").await;
     for text in ["background-resident", "resident-second"] {
         let started = Instant::now();
-        let (status, receipt) = native_shell_request(&gateway, "POST", "/api/task-shells/shell-bound/messages",
-            serde_json::json!({"clientMsgId":text,"text":text}));
+        let (status, receipt) = native_shell_request(
+            &gateway,
+            "POST",
+            "/api/task-shells/shell-bound/messages",
+            serde_json::json!({"clientMsgId":text,"text":text}),
+        );
         assert_eq!(status, 200, "{receipt}; {}", gateway.log());
         until(&mut socket, "stream_start").await;
         until(&mut socket, "stream_end").await;
         let pids = fs::read_to_string(gateway.state.join("claude-pids")).unwrap();
-        if let Some(pid) = pids.lines().last().and_then(|line| line.parse::<u32>().ok()) {
+        if let Some(pid) = pids
+            .lines()
+            .last()
+            .and_then(|line| line.parse::<u32>().ok())
+        {
             if let Some(birth) = multicc_core::writer_group::birth(pid) {
-                if !cleanup.0.iter().any(|(old, _)| *old == pid) { cleanup.0.push((pid, birth)); }
+                if !cleanup.0.iter().any(|(old, _)| *old == pid) {
+                    cleanup.0.push((pid, birth));
+                }
             }
         }
         if text == "background-resident" {
-            assert!(started.elapsed() >= Duration::from_millis(800), "turn ended before its background task");
-            let history = fs::read_to_string(gateway.state.join("chat_history/bound.json")).unwrap();
-            assert!(history.contains("调查完成"), "background wake result not saved: {history}");
+            assert!(
+                started.elapsed() >= Duration::from_millis(800),
+                "turn ended before its background task"
+            );
+            let history =
+                fs::read_to_string(gateway.state.join("chat_history/bound.json")).unwrap();
+            assert!(
+                history.contains("调查完成"),
+                "background wake result not saved: {history}"
+            );
         }
     }
     let pids = fs::read_to_string(gateway.state.join("claude-pids")).unwrap();
-    assert_eq!(pids.lines().count(), 1, "process restarted; log: {}", gateway.log());
+    assert_eq!(
+        pids.lines().count(),
+        1,
+        "process restarted; log: {}",
+        gateway.log()
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let file = gateway.state.join("orchestration.sqlite");
         let parked = multicc_core::orchestration_store::Store::open(
-            file.to_str().unwrap(), None, 100, multicc_core::orchestration_retention::RetentionPolicy::default(),
-        ).ok().and_then(|mut db| db.request("sessionWorkState", &serde_json::json!({"action":"read","sessionId":"bound"})).ok())
-            .is_some_and(|snapshot| snapshot["category"]["residentWriter"].is_object() && snapshot["category"]["nativeWriter"].is_null());
-        if parked { break; }
-        assert!(Instant::now() < deadline, "resident did not park: {}", gateway.log());
+            file.to_str().unwrap(),
+            None,
+            100,
+            multicc_core::orchestration_retention::RetentionPolicy::default(),
+        )
+        .ok()
+        .and_then(|mut db| {
+            db.request(
+                "sessionWorkState",
+                &serde_json::json!({"action":"read","sessionId":"bound"}),
+            )
+            .ok()
+        })
+        .is_some_and(|snapshot| {
+            snapshot["category"]["residentWriter"].is_object()
+                && snapshot["category"]["nativeWriter"].is_null()
+        });
+        if parked {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "resident did not park: {}",
+            gateway.log()
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     drop(socket);
     gateway.restart_native();
-    let mut socket = gateway.connect_with("/ws/chat?session=bound&shell=shell-bound", &[]).await;
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
     until(&mut socket, "session_queue").await;
-    let (status, receipt) = native_shell_request(&gateway, "POST", "/api/task-shells/shell-bound/messages",
-        serde_json::json!({"clientMsgId":"resident-after-restart","text":"resident-after-restart"}));
+    let (status, receipt) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/task-shells/shell-bound/messages",
+        serde_json::json!({"clientMsgId":"resident-after-restart","text":"resident-after-restart"}),
+    );
     assert_eq!(status, 200, "{receipt}; {}", gateway.log());
     until(&mut socket, "stream_start").await;
     until(&mut socket, "stream_end").await;
     let pids = fs::read_to_string(gateway.state.join("claude-pids")).unwrap();
-    if let Some(pid) = pids.lines().last().and_then(|line| line.parse::<u32>().ok()) {
-        if let Some(birth) = multicc_core::writer_group::birth(pid) { cleanup.0.push((pid, birth)); }
+    if let Some(pid) = pids
+        .lines()
+        .last()
+        .and_then(|line| line.parse::<u32>().ok())
+    {
+        if let Some(birth) = multicc_core::writer_group::birth(pid) {
+            cleanup.0.push((pid, birth));
+        }
     }
-    assert_eq!(pids.lines().count(), 2, "restart should recover and start a new process: {}", gateway.log());
+    assert_eq!(
+        pids.lines().count(),
+        2,
+        "restart should recover and start a new process: {}",
+        gateway.log()
+    );
 }
 
 #[cfg(unix)]
@@ -1197,7 +1260,10 @@ async fn native_turn(socket: &mut Ws, prompt: &str, expected: &str) {
         native_frame(socket, "provider_route_event").await["routePhase"],
         "succeeded"
     );
-    assert_eq!(native_frame(socket, "stream_end").await["turnId"], start["turnId"]);
+    assert_eq!(
+        native_frame(socket, "stream_end").await["turnId"],
+        start["turnId"]
+    );
 }
 
 #[cfg(unix)]
@@ -1254,7 +1320,14 @@ async fn production_no_node_chat_runs_replays_and_cancels_real_provider_processe
         "{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"kept\"}]}}\n"
     );
     native_turn(&mut socket, "second", "沿用上下文").await;
-    assert_eq!(fs::read_to_string(gateway.state.join("claude-pids")).unwrap().lines().count(), 1, "direct chat must reuse the resident process");
+    assert_eq!(
+        fs::read_to_string(gateway.state.join("claude-pids"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "direct chat must reuse the resident process"
+    );
     drop(socket);
     let mut socket = gateway.connect_with(path, &[]).await;
     native_frame(&mut socket, "system").await;
@@ -1304,7 +1377,10 @@ async fn production_no_node_chat_runs_replays_and_cancels_real_provider_processe
         native_frame(&mut socket, "provider_route_event").await["routePhase"],
         "released"
     );
-    assert_eq!(native_frame(&mut socket, "stream_end").await["turnId"], start["turnId"]);
+    assert_eq!(
+        native_frame(&mut socket, "stream_end").await["turnId"],
+        start["turnId"]
+    );
     assert_eq!(
         fs::read_to_string(gateway.state.join("interrupted")).unwrap(),
         "cancelled\n"
@@ -1321,7 +1397,10 @@ async fn production_no_node_chat_runs_replays_and_cancels_real_provider_processe
         native_frame(&mut socket, "provider_route_event").await["routePhase"],
         "failed"
     );
-    assert_eq!(native_frame(&mut socket, "stream_end").await["turnId"], failed_start["turnId"]);
+    assert_eq!(
+        native_frame(&mut socket, "stream_end").await["turnId"],
+        failed_start["turnId"]
+    );
     let mut replay = gateway.connect_with(path, &[]).await;
     assert_eq!(
         native_frame(&mut replay, "system").await["is_streaming"],
@@ -1939,7 +2018,11 @@ async fn native_question_dismisses_through_http_and_replays_settlement() {
 async fn native_replay_imports_the_legacy_question_before_accepting_input() {
     let mut gateway = Gateway::start_native();
     gateway.stop_native();
-    for file in ["orchestration.sqlite", "orchestration.sqlite-wal", "orchestration.sqlite-shm"] {
+    for file in [
+        "orchestration.sqlite",
+        "orchestration.sqlite-wal",
+        "orchestration.sqlite-shm",
+    ] {
         if let Err(error) = fs::remove_file(gateway.state.join(file)) {
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         }
@@ -2083,7 +2166,10 @@ async fn native_task_shell_claims_new_work_and_fences_parked_resident() {
         gateway.state.join("task-shells.sqlite").to_str().unwrap(),
     )
     .unwrap();
-    assert!(tasks.writer_lease_assert_empty(&serde_json::json!({"workspaceId":"ws_bound"})).unwrap_err().contains("workspace_writer_active"));
+    assert!(tasks
+        .writer_lease_assert_empty(&serde_json::json!({"workspaceId":"ws_bound"}))
+        .unwrap_err()
+        .contains("workspace_writer_active"));
     let lease = tasks
         .run(r#"{"op":"get","kind":"workspace:lease","id":"ws_bound"}"#)
         .unwrap();
@@ -2375,9 +2461,7 @@ async fn agy_cli_accounts_patch_and_default_switch_notify_chat_ws_and_init() {
 
     // Put user session `bound` on `agy` with no pinned account initially.
     mutate_native_records(&gateway, |rows| {
-        rows.iter_mut()
-            .find(|row| row["id"] == "bound")
-            .unwrap()["cli"] = Value::from("agy");
+        rows.iter_mut().find(|row| row["id"] == "bound").unwrap()["cli"] = Value::from("agy");
     });
     gateway.restart_native_with_path("/usr/bin:/bin");
 
@@ -2461,7 +2545,10 @@ async fn native_task_shell_executes_agy_and_persists_conversation_id() {
         "/api/task-shells/shell-bound/messages",
         serde_json::json!({"clientMsgId":"agy-shell-1","text":"ping agy"}),
     );
-    assert_eq!(status, 200, "agy task-shell delivery should succeed: {accepted}");
+    assert_eq!(
+        status, 200,
+        "agy task-shell delivery should succeed: {accepted}"
+    );
 
     let mut saw_text = false;
     let mut saw_result = false;
@@ -2487,8 +2574,14 @@ async fn native_task_shell_executes_agy_and_persists_conversation_id() {
             _ => {}
         }
     }
-    assert!(saw_text, "expected agy text delta over websocket; seen={seen:#?}");
-    assert!(saw_result, "expected result frame over websocket; seen={seen:#?}");
+    assert!(
+        saw_text,
+        "expected agy text delta over websocket; seen={seen:#?}"
+    );
+    assert!(
+        saw_result,
+        "expected result frame over websocket; seen={seen:#?}"
+    );
 
     // Verify native conversation_id was persisted back to sessions.json.
     let saved = std::fs::read_to_string(gateway.state.join("sessions.json")).unwrap();
@@ -2559,7 +2652,8 @@ async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
             bound["cli"] = Value::from(*cli);
             bound["cliSessionId"] = Value::Null;
             // Also verify sessions carrying `subagent` are not rejected.
-            bound["subagent"] = serde_json::json!({"providerId": "p1", "model": "opus", "inherited": true});
+            bound["subagent"] =
+                serde_json::json!({"providerId": "p1", "model": "opus", "inherited": true});
         });
         gateway.restart_native_with_path(&path_env);
 
@@ -2574,7 +2668,10 @@ async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
             "/api/task-shells/shell-bound/messages",
             serde_json::json!({"clientMsgId": format!("multi-cli-{idx}"), "text": format!("ping {cli}")}),
         );
-        assert_eq!(status, 200, "{cli} task-shell delivery should succeed: {accepted}");
+        assert_eq!(
+            status, 200,
+            "{cli} task-shell delivery should succeed: {accepted}"
+        );
 
         let mut saw_result = false;
         loop {
@@ -2605,7 +2702,10 @@ async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
     // Verify `pi` received the materialized zero-dependency router extension and
     // that the extension can initialize + list tools from `multicc-gateway router-mcp`.
     let pi_argv = std::fs::read_to_string(gateway.state.join("pi-argv.log")).unwrap();
-    assert!(pi_argv.contains("--extension"), "pi argv missing --extension: {pi_argv}");
+    assert!(
+        pi_argv.contains("--extension"),
+        "pi argv missing --extension: {pi_argv}"
+    );
     assert!(
         pi_argv.contains("pi-router-extension.mjs"),
         "pi argv missing extension path: {pi_argv}"
@@ -2619,7 +2719,10 @@ async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
         .join(".multicc")
         .join("runtime")
         .join("pi-router-extension.mjs");
-    assert!(ext_path.is_file(), "pi-router-extension.mjs should be materialized");
+    assert!(
+        ext_path.is_file(),
+        "pi-router-extension.mjs should be materialized"
+    );
     let probe = std::process::Command::new("node")
         .args([
             "--input-type=module",

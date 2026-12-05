@@ -190,7 +190,8 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
         .transpose()?
         .unwrap_or_else(|| initial_schedule(session, at as f64));
     if input["standalone"] != true
-        && (!is(&field(&schedule, "state"), "idle") || truthy(&field(&schedule, "active"))) {
+        && (!is(&field(&schedule, "state"), "idle") || truthy(&field(&schedule, "active")))
+    {
         return Ok(Value::Null);
     }
     let mut snapshot = session_work_state::snapshot_in_write_transaction(&tx, session)?;
@@ -245,13 +246,16 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
     let mut payload = field(&item, "payload");
     let typ = field(&payload, "type");
     let options = field(&payload, "options");
-    let shell = is(&typ, "session.work") && is(&field(&payload, "source"), "task-shell")
+    let shell = is(&typ, "session.work")
+        && is(&field(&payload, "source"), "task-shell")
         && field(&options, "nativeShellWork") == V::Bool(true);
     let dispatch = is(&typ, "dispatch.request");
-    let manual = is(&typ, "session.work") && is(&field(&payload, "source"), "manual-resolution")
+    let manual = is(&typ, "session.work")
+        && is(&field(&payload, "source"), "manual-resolution")
         && field(&options, "nativeStandalone") == V::Bool(true);
     let wait = WAIT_TYPES.iter().any(|kind| is(&typ, kind));
-    let explicit_text = matches!(payload.get("deliveryText"), Some(V::String(text)) if !text.is_empty());
+    let explicit_text =
+        matches!(payload.get("deliveryText"), Some(V::String(text)) if !text.is_empty());
     if wait && !explicit_text {
         // Render the claimed copy for the worker. The stored payload and its
         // hash still describe the original outbox entry.
@@ -266,24 +270,35 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
                 .iter()
                 .any(|kind| is(&typ, kind)));
     if !(shell || (input["standalone"] == true && (dispatch || callback || manual)))
-        || (!callback && !is(&task_id(&item), task)) {
+        || (!callback && !is(&task_id(&item), task))
+    {
         return Ok(Value::Null);
     }
     if dispatch {
         let op_id = crate::js::to_serde(&field(&payload, "operationId"));
-        let Some(op_id) = op_id.as_str() else { return Ok(Value::Null) };
+        let Some(op_id) = op_id.as_str() else {
+            return Ok(Value::Null);
+        };
         let operation = super::standalone::row(&tx, "operations", op_id)?;
         let spec = field(&operation, "spec");
-        if operation == V::Null || field(&operation, "requestOutboxId") != selected
+        if operation == V::Null
+            || field(&operation, "requestOutboxId") != selected
             || !is(&field(&operation, "status"), "admitted")
-            || !is(&field(&spec, "chatId"), session) || !is(&field(&spec, "taskId"), task) {
+            || !is(&field(&spec, "chatId"), session)
+            || !is(&field(&spec, "taskId"), task)
+        {
             return Ok(Value::Null);
         }
     }
     if callback {
-        put(&mut item, "turnLineage", V::object(vec![
-            ("taskId", V::string(task)), ("workKind", V::string("callback"))
-        ]))?;
+        put(
+            &mut item,
+            "turnLineage",
+            V::object(vec![
+                ("taskId", V::string(task)),
+                ("workKind", V::string("callback")),
+            ]),
+        )?;
     }
     let V::String(id) = selected else {
         return Err(err("invalid selected outbox entry"));
@@ -410,9 +425,15 @@ pub(super) fn release_chat(store: &mut Store, input: &Value) -> Result<Value> {
         &record::encode(&schedule)?,
     )?;
     if !defer && input["standalone"] == true {
-        super::standalone::finish_delivery(&tx, session, entry, &json!({
-            "status":"failed","error":input["reason"],"source":"dispatch_start_failed",
-        }), at)?;
+        super::standalone::finish_delivery(
+            &tx,
+            session,
+            entry,
+            &json!({
+                "status":"failed","error":input["reason"],"source":"dispatch_start_failed",
+            }),
+            at,
+        )?;
     }
     advance_revision(&tx, &json!(at))?;
     tx.commit().map_err(err)?;
@@ -513,11 +534,14 @@ pub(super) fn handoff(store: &mut Store, input: &Value) -> Result<Value> {
         || field(&field(&payload, "options"), "nativeShellWork") == V::Bool(true);
     if dispatch {
         let op_id = crate::js::to_serde(&field(&payload, "operationId"));
-        let Some(op_id) = op_id.as_str() else { return reject("dispatch_execution_mismatch") };
+        let Some(op_id) = op_id.as_str() else {
+            return reject("dispatch_execution_mismatch");
+        };
         let mut op = super::standalone::row(&tx, "operations", op_id)?;
         if !is(&field(&op, "status"), "admitted")
             || !is(&field(&op, "requestOutboxId"), entry)
-            || !is(&field(&field(&op, "spec"), "chatId"), session) {
+            || !is(&field(&field(&op, "spec"), "chatId"), session)
+        {
             return reject("dispatch_execution_mismatch");
         }
         put(&mut op, "status", V::string("running"))?;
