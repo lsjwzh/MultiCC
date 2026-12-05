@@ -324,36 +324,49 @@ pub(super) async fn init_facts(
                         .filter(allowed)
                 })
         };
-        let mut availability =
-            json!({"claude":{"available":available(Path::new(&claude_binary()))}});
-        if codex {
-            let available = available(Path::new(&super::codex::binary()));
-            availability["codex"] = json!({"available":available});
-            // A record persisted before the `codex-exp` -> `codex` rename still
-            // spells the old id; keep its own key so the client's init lookup
-            // (availability[record.cli]) keeps answering.
-            if cli != "codex" {
-                availability[&cli] = json!({"available":available});
-            }
-        } else if !claude {
-            let canonical = multicc_core::cli_capability::name_of(&cli);
-            let is_avail = if canonical == "agy" {
+        let probe = |canonical: &str| -> bool {
+            if canonical == "claude" {
+                available(Path::new(&claude_binary()))
+            } else if canonical == "codex" {
+                available(Path::new(&super::codex::binary()))
+            } else if canonical == "agy" {
                 available(Path::new(&crate::cli_bin::resolve_agy_bin_string()))
                     || multicc_core::agy_accounts::has_remote_account(&home)
             } else {
-                crate::cli_bin::resolve_cli_bin(&canonical)
+                crate::cli_bin::resolve_cli_bin(canonical)
                     .map(|bin| crate::cli_bin::is_resolved_runnable(&bin))
                     .unwrap_or(false)
-            };
-            availability[&cli] = json!({"available": is_avail});
-            if canonical != cli {
-                availability[&canonical] = json!({"available": is_avail});
             }
-        }
+        };
+        // The run-config panel needs every lane's install state, not just this
+        // session's own: it offers switching, and an absent key reads as "not
+        // installed" there.
+        let mut availability = availability_for(&cli, &probe);
         (effort, availability)
     })
     .await
     .unwrap_or_default()
+}
+
+/// Install state for every chat lane, keyed by lane id (aliases included).
+fn availability_table(probe: &dyn Fn(&str) -> bool) -> Map<String, Value> {
+    let mut table = Map::new();
+    for lane in multicc_core::cli_switch::SUPPORTED_CHAT_CLIS {
+        let canonical = multicc_core::cli_capability::name_of(lane);
+        table.insert(lane.to_string(), json!({"available": probe(&canonical)}));
+    }
+    table
+}
+
+/// `availability_table` plus a key for a lane id the table does not know, so a
+/// record persisted under an unlisted spelling still gets its own answer.
+fn availability_for(cli: &str, probe: &dyn Fn(&str) -> bool) -> Value {
+    let mut table = availability_table(probe);
+    if !table.contains_key(cli) {
+        let canonical = multicc_core::cli_capability::name_of(cli);
+        table.insert(cli.to_string(), json!({"available": probe(&canonical)}));
+    }
+    Value::Object(table)
 }
 
 pub(super) fn codex_effort(
@@ -380,4 +393,38 @@ pub(super) fn codex_effort(
 
 fn available(path: &Path) -> bool {
     crate::cli_bin::is_resolved_runnable(path.as_os_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn availability_covers_every_chat_lane() {
+        let table = availability_for("claude", &|canonical| canonical == "claude");
+        for lane in multicc_core::cli_switch::SUPPORTED_CHAT_CLIS {
+            assert!(
+                table[lane]["available"].is_boolean(),
+                "lane {lane} is missing from the availability table"
+            );
+        }
+        assert_eq!(table["claude"]["available"], json!(true));
+        assert_eq!(table["codex"]["available"], json!(false));
+        assert_eq!(table["opencode"]["available"], json!(false));
+    }
+
+    #[test]
+    fn retired_spelling_shares_the_live_lane_state() {
+        let table = availability_for("claude", &|canonical| canonical == "codex");
+        assert_eq!(table["codex"]["available"], json!(true));
+        assert_eq!(table["codex-exp"]["available"], table["codex"]["available"]);
+        assert_eq!(table["claude-exp"]["available"], json!(false));
+    }
+
+    #[test]
+    fn unlisted_lane_still_answers_for_its_own_record() {
+        let table = availability_for("acme", &|canonical| canonical == "acme");
+        assert_eq!(table["acme"]["available"], json!(true));
+        assert!(table["claude"]["available"].is_boolean());
+    }
 }
