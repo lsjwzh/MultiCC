@@ -147,7 +147,9 @@ jobs:
 
       # Rust 前门集成测试放在原生 addon 构建之后，兼容宿主夹具可直接加载本轮产物。
       - name: 测试 Rust 前门
-        timeout-minutes: 15
+        # 60 integration suites spawn real gateway processes; the Windows runner
+        # needs over 15 minutes for them.
+        timeout-minutes: 45
         shell: bash
         env:
           MULTICC_RUST_PREBUILT_DIR: ${{ runner.temp }}/multicc-rust-prebuilt
