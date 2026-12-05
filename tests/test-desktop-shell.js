@@ -1111,8 +1111,13 @@ test('desktop-release workflow: three native runners, publishes before Android, 
   assert.match(wf, /multicc-standalone-\$\{VERSION\}-linux-arm64\.tar\.gz/);
   assert.match(wf, /multicc-standalone-\$\{VERSION\}-win32-x64\.zip/);
   assert.match(wf, /Smoke the Windows one-click installer/);
-  assert.match(wf, /\.\/install\.ps1 -From \$archive/,
-    'the Windows runner must execute the same native installer users receive');
+  // Either straight from PowerShell, or through the Node starter that keeps the
+  // runner's output pipes away from the detached launcher.
+  assert.match(
+    wf,
+    /\.\/install\.ps1 -From \$archive|'-File','install\.ps1','-From',process\.env\.MULTICC_INSTALL_SMOKE_ARCHIVE/,
+    'the Windows runner must execute the same native installer users receive'
+  );
 });
 
 test('desktop icon is a square PNG of at least 512px', () => {
