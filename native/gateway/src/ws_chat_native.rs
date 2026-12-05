@@ -209,6 +209,13 @@ struct ShellRoute<'a> {
     id: Option<&'a str>,
 }
 
+struct UnverifiedRecovery {
+    outcome: chat_turn_host::Outcome,
+    prior_guard: Option<String>,
+    attempt_id: String,
+    shell: Option<(shell::Writer, shell::Delivery)>,
+}
+
 struct Active {
     id: String,
     task: Option<String>,
@@ -227,6 +234,7 @@ struct Active {
     error: Option<String>,
     timeline: Option<multicc_core::turn_progress::timeline::Timeline>,
     unverified_stop: bool,
+    unverified_recovery: Option<UnverifiedRecovery>,
 }
 
 impl Active {
@@ -961,7 +969,9 @@ async fn input(
     match command {
         Command::Ignore | Command::Typing => {}
         Command::Cancel => {
-            cancel_active(session).await;
+            if !cancel_active(session).await {
+                reconcile_unverified_stop(app, id, session).await;
+            }
         }
         Command::ClearHistory => history::clear(app, id, None, connection, &message).await,
         Command::ClearShellHistory => {
@@ -1032,7 +1042,9 @@ async fn input(
         Command::Message => {
             let prompt = prompt.expect("message command requires a prompt");
             if chat_ws_control::is_legacy_cancel(&prompt) {
-                cancel_active(session).await;
+                if !cancel_active(session).await {
+                    reconcile_unverified_stop(app, id, session).await;
+                }
             } else if let Err((code, message)) = admit(
                 app,
                 id,
@@ -1275,6 +1287,211 @@ async fn cancel_active(session: &Mutex<Session>) -> bool {
         .is_some_and(|cancel| cancel.send(()).is_ok())
 }
 
+struct ReconcileOutcome {
+    cleared: bool,
+    wake_task: Option<String>,
+}
+
+/// Caller must already hold `app.native_chat.lock_lifecycle(id)` and must NOT
+/// hold `session.lock()`. Never weakens writer fencing: only clears
+/// `unverified_stop` once PID/birth and flock checks prove the writer exited.
+async fn reconcile_unverified_stop_locked(
+    app: &Arc<App>,
+    id: &str,
+    session: &Mutex<Session>,
+) -> ReconcileOutcome {
+    let (turn_id, record) = {
+        let state = session.lock().await;
+        if state.shell_worker {
+            return ReconcileOutcome {
+                cleared: false,
+                wake_task: None,
+            };
+        }
+        let Some(active) = state
+            .active
+            .as_ref()
+            .filter(|active| active.unverified_stop)
+        else {
+            return ReconcileOutcome {
+                cleared: false,
+                wake_task: None,
+            };
+        };
+        (active.id.clone(), state.stored.record.clone())
+    };
+    if turn_runtime::verify_unverified_writer_stopped(app, id, &record, &turn_id)
+        .await
+        .is_err()
+    {
+        return ReconcileOutcome {
+            cleared: false,
+            wake_task: None,
+        };
+    }
+    let recovery = {
+        let mut state = session.lock().await;
+        let Some(active) = state
+            .active
+            .as_mut()
+            .filter(|active| active.id == turn_id && active.unverified_stop)
+        else {
+            return ReconcileOutcome {
+                cleared: false,
+                wake_task: None,
+            };
+        };
+        active
+            .unverified_recovery
+            .take()
+            .unwrap_or_else(|| UnverifiedRecovery {
+                outcome: chat_turn_host::Outcome::Failed("writer_stop_unverified".into()),
+                prior_guard: None,
+                attempt_id: String::new(),
+                shell: None,
+            })
+    };
+    let usage_durable = matches!(
+        &recovery.outcome,
+        chat_turn_host::Outcome::Result(event) if event["usage"].is_object()
+    );
+    let (phase, awaiting, text, unattended) =
+        finish(app, id, session, &turn_id, recovery.outcome.clone()).await;
+    let finalized = !session
+        .lock()
+        .await
+        .active
+        .as_ref()
+        .is_some_and(|active| active.id == turn_id);
+    if !finalized {
+        let mut state = session.lock().await;
+        if let Some(active) = state.active.as_mut().filter(|active| active.id == turn_id) {
+            active.unverified_stop = true;
+            active.unverified_recovery = Some(recovery);
+        }
+        return ReconcileOutcome {
+            cleared: false,
+            wake_task: None,
+        };
+    }
+    turn_runtime::remove_guard(app, &turn_id).await;
+    if let Some(guard) = recovery
+        .prior_guard
+        .as_deref()
+        .filter(|guard| *guard != turn_id)
+    {
+        turn_runtime::remove_guard(app, guard).await;
+    }
+    let end = TurnEnd {
+        id: turn_id,
+        attempt: recovery.attempt_id,
+        phase,
+        awaiting,
+        text,
+        stopped: true,
+        parked: false,
+        usage_durable: usage_durable && phase == "succeeded",
+        unattended,
+    };
+    if let Some((writer, delivery)) = recovery.shell {
+        let mut completed = false;
+        match writer.stop(true, Some(&end)).await {
+            Ok(()) => {
+                let fresh_record = session.lock().await.stored.record.clone();
+                match turn_runtime::transition(
+                    app,
+                    id,
+                    &fresh_record,
+                    json!({"action":"completeNativeWriter","turnId":end.id}),
+                )
+                .await
+                {
+                    Ok(()) => match delivery.complete(&end).await {
+                        Ok(()) => {
+                            end.report_unattended(app, id).await;
+                            shell::publish_queue_snapshot(app, id).await;
+                            completed = true;
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[multicc-gateway] unverified stop delivery complete failed ({id}): {error}"
+                            );
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!(
+                            "[multicc-gateway] unverified stop writer complete failed ({id}): {error}"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "[multicc-gateway] unverified stop workspace release failed ({id}): {error}"
+                );
+            }
+        }
+        ReconcileOutcome {
+            cleared: true,
+            wake_task: completed.then_some(delivery.task),
+        }
+    } else {
+        end.report_unattended(app, id).await;
+        ReconcileOutcome {
+            cleared: true,
+            wake_task: None,
+        }
+    }
+}
+
+async fn reconcile_unverified_stop(
+    app: &Arc<App>,
+    id: &str,
+    session: &Arc<Mutex<Session>>,
+) -> bool {
+    let outcome = {
+        let _lifecycle = app.native_chat.lock_lifecycle(id).await;
+        reconcile_unverified_stop_locked(app, id, session).await
+    };
+    if let Some(task) = outcome.wake_task {
+        shell::wake(app, id, session, task).await;
+    }
+    outcome.cleared
+}
+
+fn spawn_unverified_reconciler(
+    app: Arc<App>,
+    id: String,
+    session: Arc<Mutex<Session>>,
+    turn_id: String,
+) {
+    tokio::spawn(async move {
+        const BACKOFF_SECS: [u64; 7] = [1, 2, 3, 5, 10, 15, 30];
+        let mut step = 0usize;
+        loop {
+            let delay = Duration::from_secs(BACKOFF_SECS[step.min(BACKOFF_SECS.len() - 1)]);
+            step = step.saturating_add(1);
+            tokio::time::sleep(delay).await;
+            if app.native_chat.draining.load(Ordering::Acquire) {
+                return;
+            }
+            let still_target = {
+                let state = session.lock().await;
+                state
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.id == turn_id && active.unverified_stop)
+            };
+            if !still_target {
+                return;
+            }
+            if reconcile_unverified_stop(&app, &id, &session).await {
+                return;
+            }
+        }
+    });
+}
+
 async fn admit(
     app: &Arc<App>,
     id: &str,
@@ -1369,6 +1586,15 @@ async fn admit(
     } else {
         None
     };
+    if state
+        .active
+        .as_ref()
+        .is_some_and(|turn| turn.unverified_stop)
+    {
+        drop(state);
+        let _ = reconcile_unverified_stop_locked(app, id, session).await;
+        state = session.lock().await;
+    }
     if state.active.is_some() || state.shell_worker {
         return Err((
             "session_busy",
@@ -1960,6 +2186,7 @@ async fn prepare_turn(
         timeline: (!claude)
             .then(|| multicc_core::turn_progress::timeline::Timeline::new(auth_runtime::now_ms())),
         unverified_stop: false,
+        unverified_recovery: None,
     });
     let role_prompt = delivery.and_then(|d| d.role_prompt.clone());
     // Cancel any in-flight Aux turn classifier from the previous turn so a stale
@@ -2870,13 +3097,29 @@ async fn run_turn(
             turn_runtime::stop_proof(app, id, &launched.record, &turn_id, result.writer_stopped)
                 .await
         {
+            let spawned_for_direct = scheduled.is_none();
             {
                 let mut state = session.lock().await;
                 if let Some(active) = state.active.as_mut().filter(|active| active.id == turn_id) {
                     active.unverified_stop = true;
+                    active.unverified_recovery = Some(UnverifiedRecovery {
+                        outcome: result.outcome,
+                        prior_guard: prior_guard.clone(),
+                        attempt_id: launched.attempt_id.clone(),
+                        shell: scheduled
+                            .map(|(writer, delivery)| (writer.clone(), delivery.clone())),
+                    });
                 }
             }
             turn_runtime::publish_unverified(app, id, &error);
+            if spawned_for_direct {
+                spawn_unverified_reconciler(
+                    Arc::clone(app),
+                    id.to_owned(),
+                    Arc::clone(session),
+                    turn_id.clone(),
+                );
+            }
             return TurnEnd {
                 id: launched.turn_id,
                 attempt: launched.attempt_id,

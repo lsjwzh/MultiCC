@@ -75,6 +75,7 @@ impl BackgroundTasks {
     }
 }
 
+#[derive(Clone)]
 pub enum Outcome {
     Result(Value),
     WaitingForUser,

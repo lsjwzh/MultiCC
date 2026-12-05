@@ -3753,3 +3753,218 @@ async fn native_turn_end_and_manual_reclassify_resolve_interact_and_achieved_goa
 
     aux_server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unverified_stop_preserves_fencing_then_self_heals_after_descendant_releases_guard() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
+    // Custom codex fixture: on "leak-guard", spawn a detached process in a new
+    // session (setsid) that inherits the non-CLOEXEC ChatWriter flock FD for 4.5s
+    // (> 3s STOP_PROOF_GRACE), then exit so the session enters unverified_stop
+    // and must keep fencing until the descendant exits, then self-heal.
+    let fixture = NATIVE_CODEX.replace(
+        r#"*'"text":"fail"'*)"#,
+        r#"*'"text":"leak-guard"'*)
+                    /usr/bin/python3 -c 'import os, time
+r, w = os.pipe()
+if os.fork() == 0:
+    os.close(r)
+    os.setsid()
+    os.write(w, b"1")
+    os.close(w)
+    time.sleep(4.5)
+    os._exit(0)
+os.close(w)
+os.read(r, 1)
+os.close(r)' </dev/null >/dev/null 2>&1
+                    printf '%s\n' '{"method":"turn/completed","params":{"threadId":"codex-fixture-thread","turn":{"id":"turn-fixture","status":"failed","error":{"message":"fixture leaked guard descendant"}}}}'
+                    continue ;;
+                *'"text":"fail"'*)"#,
+    );
+    let binary = gateway.dir.join("codex-fixture");
+    fs::write(&binary, fixture).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    add_native_record(
+        &gateway,
+        serde_json::json!({
+            "id": "codex-unverified-heal",
+            "kind": "chat",
+            "type": "gateway",
+            "cwd": gateway.dir.join("work"),
+            "cli": "codex"
+        }),
+    );
+    gateway.restart_native();
+
+    let path = "/ws/chat?session=codex-unverified-heal";
+    let mut socket = gateway.connect_with(path, &[]).await;
+    for frame in [
+        "system",
+        "background_tasks",
+        "unattended_state",
+        "session_queue",
+    ] {
+        native_frame(&mut socket, frame).await;
+    }
+
+    // 1. Trigger a turn whose detached descendant outlives the 3s stop_proof grace.
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","text":"leak-guard"}"#,
+    )
+    .await;
+    let err = until(&mut socket, "error").await;
+    assert_eq!(
+        err["code"], "writer_stop_unverified",
+        "expected writer_stop_unverified while detached descendant holds guard: {err}"
+    );
+
+    // 2. While the detached descendant STILL holds the flock, a new message
+    // MUST be refused with session_busy (fencing invariant preserved).
+    send_text(&mut socket, r#"{"type":"user_message","text":"too-early"}"#).await;
+    let busy = until(&mut socket, "error").await;
+    assert_eq!(
+        busy["code"], "session_busy",
+        "expected session_busy while guard is still held: {busy}"
+    );
+
+    // 3. Wait for the detached descendant to exit (~1.5s remaining) and for the
+    // background reconciler to prove exit, emit the preserved provider error,
+    // and emit stream_end without restarting the gateway.
+    let healed_err = until(&mut socket, "error").await;
+    assert_eq!(
+        healed_err["code"], "chat_provider_error",
+        "expected preserved turn error when reconciler finalizes turn: {healed_err}"
+    );
+    let end = until(&mut socket, "stream_end").await;
+    assert_eq!(end["type"], "stream_end");
+
+    // 4. Verify sessions.json is no longer stuck in running and a new turn succeeds.
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.state.join("sessions.json")).unwrap())
+            .unwrap();
+    let rec = saved["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "codex-unverified-heal")
+        .unwrap();
+    assert_ne!(
+        rec["taskState"]["runState"], "running",
+        "session should not remain running after self-heal: {rec}"
+    );
+
+    native_codex_turn(
+        &mut socket,
+        "after-heal",
+        "沿用上下文",
+        "codex-official",
+        "_default_",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_shell_unverified_stop_self_heals_and_drains_queued_followup() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
+    let fixture = NATIVE_CODEX.replace(
+        r#"*'"text":"fail"'*)"#,
+        r#"*'leak-guard'*)
+                    /usr/bin/python3 -c 'import os, time
+r, w = os.pipe()
+if os.fork() == 0:
+    os.close(r)
+    os.setsid()
+    os.write(w, b"1")
+    os.close(w)
+    time.sleep(4.5)
+    os._exit(0)
+os.close(w)
+os.read(r, 1)
+os.close(r)' </dev/null >/dev/null 2>&1
+                    printf '%s\n' '{"method":"turn/completed","params":{"threadId":"codex-fixture-thread","turn":{"id":"turn-fixture","status":"failed","error":{"message":"fixture shell leaked guard descendant"}}}}'
+                    continue ;;
+                *'"text":"fail"'*)"#,
+    );
+    let binary = gateway.dir.join("codex-fixture");
+    fs::write(&binary, fixture).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    mutate_native_records(&gateway, |sessions| {
+        let bound = sessions
+            .iter_mut()
+            .find(|row| row["id"] == "bound")
+            .unwrap();
+        bound["cli"] = Value::from("codex");
+    });
+    gateway.restart_native();
+
+    let path = "/ws/chat?session=bound&shell=shell-bound";
+    let mut socket = gateway.connect_with(path, &[]).await;
+    until(&mut socket, "session_queue").await;
+
+    // 1. Trigger a task-shell turn whose detached descendant outlives the 3s grace.
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"shell-leak-1","text":"leak-guard"}"#,
+    )
+    .await;
+    let routed = until(&mut socket, "task_shell_routed").await;
+    assert_eq!(routed["decision"], "continue");
+
+    let unverified = until(&mut socket, "error").await;
+    assert_eq!(
+        unverified["code"], "writer_stop_unverified",
+        "expected writer_stop_unverified: {unverified}"
+    );
+    let completion_err = until(&mut socket, "error").await;
+    assert_eq!(
+        completion_err["code"], "chat_completion_failed",
+        "expected chat_completion_failed: {completion_err}"
+    );
+
+    // 2. While the descendant still holds the flock, insert a follow-up message
+    // via task shell; it should queue cleanly instead of deadlocking forever.
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"shell-leak-2","text":"after-shell-heal"}"#,
+    )
+    .await;
+    let queued = until(&mut socket, "task_shell_routed").await;
+    assert_eq!(queued["decision"], "queued");
+
+    // 3. Once the detached descendant exits, the reconciler must finalize the
+    // first turn (emitting stream_end), release the workspace lease, complete
+    // the first delivery, and automatically wake the shell worker to run the
+    // queued follow-up turn.
+    until(&mut socket, "stream_end").await;
+
+    let mut saw_followup_result = false;
+    let mut seen_types = Vec::new();
+    for _ in 0..40 {
+        let frame: Value =
+            match tokio::time::timeout(Duration::from_secs(15), next(&mut socket)).await {
+                Ok(Message::Text(raw)) => serde_json::from_str(&raw).unwrap(),
+                Ok(_) => continue,
+                Err(_) => break,
+            };
+        seen_types.push(frame["type"].as_str().unwrap_or("?").to_owned());
+        if frame["type"] == "assistant"
+            && frame["message"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("沿用上下文"))
+        {
+            saw_followup_result = true;
+        }
+        if saw_followup_result && frame["type"] == "stream_end" {
+            break;
+        }
+    }
+    assert!(
+        saw_followup_result,
+        "expected queued follow-up turn to drain and complete after self-heal; seen={seen_types:?}\nlog:\n{}",
+        gateway.log()
+    );
+}

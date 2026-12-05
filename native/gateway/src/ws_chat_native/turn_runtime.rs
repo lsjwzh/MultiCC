@@ -17,8 +17,15 @@ use multicc_core::{
     writer_group::{self, ChatWriter},
 };
 use serde_json::{json, Value};
-use std::{ops::ControlFlow, path::Path};
+use std::{
+    ops::ControlFlow,
+    path::Path,
+    time::{Duration, Instant},
+};
 use tokio::sync::{oneshot, Mutex};
+
+const STOP_PROOF_GRACE: Duration = Duration::from_secs(3);
+const STOP_PROOF_POLL: Duration = Duration::from_millis(100);
 
 pub(super) fn reservation(turn: &str, attempt: &str, workspace: Option<&Value>) -> Value {
     json!({
@@ -149,13 +156,39 @@ pub(super) async fn stop_proof(
     turn: &str,
     stopped: bool,
 ) -> Result<(), String> {
+    stop_proof_with_grace(app, id, record, turn, stopped, STOP_PROOF_GRACE).await
+}
+
+async fn wait_for_writer_release(path: &Path, grace: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + grace;
+    loop {
+        let probe = path.to_path_buf();
+        let held =
+            shell::blocking(move || ChatWriter::held(&probe).map_err(|error| error.to_string()))
+                .await?;
+        if !held {
+            return Ok(true);
+        }
+        if grace.is_zero() || Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(STOP_PROOF_POLL).await;
+    }
+}
+
+async fn stop_proof_with_grace(
+    app: &App,
+    id: &str,
+    record: &V,
+    turn: &str,
+    stopped: bool,
+    grace: Duration,
+) -> Result<(), String> {
     if !stopped {
         return Err("writer_stop_unverified".into());
     }
     let path = ChatWriter::path(&app.data_root, turn).map_err(|error| error.to_string())?;
-    let held =
-        shell::blocking(move || ChatWriter::held(&path).map_err(|error| error.to_string())).await?;
-    if held {
+    if !wait_for_writer_release(&path, grace).await? {
         return Err("writer_stop_unverified".into());
     }
     transition(
@@ -165,6 +198,79 @@ pub(super) async fn stop_proof(
         json!({"action":"confirmNativeWriterExit","turnId":turn}),
     )
     .await
+}
+
+async fn ensure_writer_process_stopped(writer: &V) -> Result<(), String> {
+    let transport = store::text(writer, "transport");
+    match transport.as_str() {
+        "reserved" | "stopped" => Ok(()),
+        "local" | "parked" => {
+            #[cfg(not(unix))]
+            return Err("local writer exit could not be verified after restart".into());
+            #[cfg(unix)]
+            {
+                let pid = writer
+                    .get("pid")
+                    .and_then(|pid| match pid {
+                        V::Number(pid)
+                            if *pid >= 2.0 && pid.fract() == 0.0 && *pid <= i32::MAX as f64 =>
+                        {
+                            Some(*pid as u32)
+                        }
+                        _ => None,
+                    })
+                    .ok_or("missing local writer pid")?;
+                if writer_group::alive(pid) {
+                    let expected = store::optional_text(writer, "birth")
+                        .ok_or("missing writer birth identity")?;
+                    let observed = shell::blocking(move || Ok(writer_group::birth(pid))).await?;
+                    if observed.as_deref() != Some(expected.as_str())
+                        || !writer_group::stop_owned(pid).await
+                    {
+                        return Err("orphan process group exit could not be verified".into());
+                    }
+                }
+                Ok(())
+            }
+        }
+        "remote" => Err("remote writer exit was not confirmed".into()),
+        _ => Err("invalid native writer state".into()),
+    }
+}
+
+/// Re-verifies an in-memory `unverified_stop` turn against the same PID,
+/// process-birth, and flock invariants used during startup recovery.
+/// Returns `Ok(())` only once the writer is proven stopped and
+/// `confirmNativeWriterExit` has succeeded (or `nativeWriter` is already clear
+/// and the guard flock is not held).
+pub(super) async fn verify_unverified_writer_stopped(
+    app: &App,
+    id: &str,
+    record: &V,
+    turn: &str,
+) -> Result<(), String> {
+    let (root, session, rec) = (app.data_root.clone(), id.to_owned(), record.clone());
+    let writer = shell::blocking(move || {
+        let snapshot = question::read(&root, &session, &rec)?;
+        Ok(pending_writer(&snapshot.category).cloned())
+    })
+    .await?;
+    if let Some(writer) = writer {
+        if store::optional_text(&writer, "turnId").as_deref() != Some(turn) {
+            return Err("writer_lease_stale".into());
+        }
+        ensure_writer_process_stopped(&writer).await?;
+        stop_proof_with_grace(app, id, record, turn, true, Duration::ZERO).await
+    } else {
+        let path = ChatWriter::path(&app.data_root, turn).map_err(|error| error.to_string())?;
+        let held =
+            shell::blocking(move || ChatWriter::held(&path).map_err(|error| error.to_string()))
+                .await?;
+        if held {
+            return Err("writer_stop_unverified".into());
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn remove_guard(app: &App, turn: &str) {
@@ -216,40 +322,7 @@ async fn recover_writer(
 ) -> Result<Option<Value>, String> {
     let turn = store::optional_text(writer, "turnId").ok_or("invalid recovery turn")?;
     let path = ChatWriter::path(&app.data_root, &turn).map_err(|error| error.to_string())?;
-    let transport = store::text(writer, "transport");
-    match transport.as_str() {
-        "reserved" | "stopped" => {}
-        "local" | "parked" => {
-            #[cfg(not(unix))]
-            return Err("local writer exit could not be verified after restart".into());
-            #[cfg(unix)]
-            {
-                let pid = writer
-                    .get("pid")
-                    .and_then(|pid| match pid {
-                        V::Number(pid)
-                            if *pid >= 2.0 && pid.fract() == 0.0 && *pid <= i32::MAX as f64 =>
-                        {
-                            Some(*pid as u32)
-                        }
-                        _ => None,
-                    })
-                    .ok_or("missing local writer pid")?;
-                if writer_group::alive(pid) {
-                    let expected = store::optional_text(writer, "birth")
-                        .ok_or("missing writer birth identity")?;
-                    let observed = shell::blocking(move || Ok(writer_group::birth(pid))).await?;
-                    if observed.as_deref() != Some(expected.as_str())
-                        || !writer_group::stop_owned(pid).await
-                    {
-                        return Err("orphan process group exit could not be verified".into());
-                    }
-                }
-            }
-        }
-        "remote" => return Err("remote writer exit was not confirmed".into()),
-        _ => return Err("invalid native writer state".into()),
-    }
+    ensure_writer_process_stopped(writer).await?;
     stop_proof(app, id, record, &turn, true).await?;
     let (root, execution, turn_id, workspace) = (
         app.data_root.clone(),
@@ -626,4 +699,42 @@ pub(super) async fn run_relay(
 pub(super) fn publish_unverified(app: &App, id: &str, error: &str) {
     app.native_chat
         .publish(id, error_frame("writer_stop_unverified", error), false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_for_writer_release_respects_fencing_and_grace_window() {
+        let nonce = multicc_core::random_id::random_uuid_v4().expect("nonce");
+        let root = std::env::temp_dir().join(format!("multicc-writer-grace-{nonce}"));
+        std::fs::create_dir_all(&root).expect("create root");
+        let path = ChatWriter::path(&root, "turn_grace_test").expect("writer path");
+
+        // Unlocked guard passes immediately even with zero grace.
+        assert!(wait_for_writer_release(&path, Duration::ZERO)
+            .await
+            .expect("unlocked check"));
+
+        // While held, zero grace and short grace both refuse release (fencing preserved).
+        let guard = ChatWriter::acquire(&path).expect("acquire guard");
+        assert!(!wait_for_writer_release(&path, Duration::ZERO)
+            .await
+            .expect("zero grace check"));
+        assert!(!wait_for_writer_release(&path, Duration::from_millis(150))
+            .await
+            .expect("short grace check"));
+
+        // Dropping the guard asynchronously during the grace window succeeds.
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(guard);
+        });
+        assert!(wait_for_writer_release(&path, Duration::from_secs(2))
+            .await
+            .expect("grace release check"));
+        releaser.await.expect("releaser join");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

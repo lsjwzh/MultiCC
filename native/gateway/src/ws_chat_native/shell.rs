@@ -293,6 +293,15 @@ pub(super) async fn submit(
     if let Err(error) = lifecycle::refresh_chat(app, id, &mut state).await {
         return (error_frame("session_state_unavailable", &error), None);
     }
+    if state
+        .active
+        .as_ref()
+        .is_some_and(|turn| turn.unverified_stop)
+    {
+        drop(state);
+        let _ = super::reconcile_unverified_stop_locked(app, id, session).await;
+        state = session.lock().await;
+    }
     let owner = match app.session_records() {
         Ok(owner) => owner,
         Err(error) => return (error_frame("session_state_unavailable", &error), None),
@@ -542,6 +551,20 @@ fn log_stalled_pump(app: &App, id: &str, reason: &str) {
 pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>, task: String) {
     let _lifecycle = app.native_chat.lock_lifecycle(id).await;
     let mut state = session.lock().await;
+    if !app
+        .native_chat
+        .draining
+        .load(std::sync::atomic::Ordering::Acquire)
+        && !state.shell_worker
+        && state
+            .active
+            .as_ref()
+            .is_some_and(|turn| turn.unverified_stop)
+    {
+        drop(state);
+        let _ = super::reconcile_unverified_stop_locked(app, id, session).await;
+        state = session.lock().await;
+    }
     if app
         .native_chat
         .draining
@@ -774,23 +797,28 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                 }
             };
             if let Err(error) = completion {
-                session.lock().await.shell_worker = false;
+                let unverified_turn = {
+                    let mut state = session.lock().await;
+                    state.shell_worker = false;
+                    state
+                        .active
+                        .as_ref()
+                        .filter(|active| active.unverified_stop)
+                        .map(|active| active.id.clone())
+                };
                 app.native_chat
                     .publish(&id, error_frame("chat_completion_failed", &error), false);
+                if let Some(turn_id) = unverified_turn {
+                    super::spawn_unverified_reconciler(
+                        Arc::clone(&app),
+                        id.clone(),
+                        Arc::clone(&session),
+                        turn_id,
+                    );
+                }
                 return;
             }
-            let root = app.data_root.clone();
-            let execution = id.clone();
-            if let Ok(queue) = blocking(move || {
-                orchestration_store::chat_queue_snapshot(
-                    &root.join("orchestration.sqlite"),
-                    &execution,
-                )
-            })
-            .await
-            {
-                app.native_chat.publish(&id, queue, false);
-            }
+            publish_queue_snapshot(&app, &id).await;
         }
     });
 }
@@ -866,6 +894,7 @@ async fn claim(
     .await
 }
 
+#[derive(Clone)]
 pub(super) struct Delivery {
     root: PathBuf,
     scheduler: Scheduler,
@@ -1016,7 +1045,7 @@ impl Delivery {
         }
     }
 
-    async fn complete(&self, end: &TurnEnd) -> Result<(), String> {
+    pub(super) async fn complete(&self, end: &TurnEnd) -> Result<(), String> {
         let status = match end.phase {
             "succeeded" | "waiting" => "completed",
             "released" => "cancelled",
@@ -1249,6 +1278,18 @@ impl Writer {
             }
             task_store(&root)?.park_chat_writer(&facts, now(), &completion)
         }).await
+    }
+}
+
+pub(super) async fn publish_queue_snapshot(app: &App, id: &str) {
+    let root = app.data_root.clone();
+    let execution = id.to_owned();
+    if let Ok(queue) = blocking(move || {
+        orchestration_store::chat_queue_snapshot(&root.join("orchestration.sqlite"), &execution)
+    })
+    .await
+    {
+        app.native_chat.publish(id, queue, false);
     }
 }
 
