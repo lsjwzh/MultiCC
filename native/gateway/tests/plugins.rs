@@ -1292,15 +1292,12 @@ fn no_node_channels_recheck_reads_native_session_states() {
     }
     fs::write(
         data.join("sessions.json"),
-        json!({
-            "version": 2,
-            "data": [
-                {"id": "s-err", "kind": "chat", "label": "E", "taskState": {"classifyState": "E"}},
-                {"id": "s-wait", "kind": "chat", "label": "W", "taskState": {"classifyState": "W"}},
-                {"id": "s-done", "kind": "chat", "label": "D", "taskState": {"classifyState": "D"}},
-                {"id": "s-bg", "kind": "chat", "label": "B", "taskState": {"classifyState": "B"}}
-            ]
-        })
+        json!([
+            {"id": "s-err", "kind": "chat", "label": "E", "taskState": {"classifyState": "E"}},
+            {"id": "s-wait", "kind": "chat", "label": "W", "taskState": {"classifyState": "W"}},
+            {"id": "s-done", "kind": "chat", "label": "D", "taskState": {"classifyState": "D"}},
+            {"id": "s-bg", "kind": "chat", "label": "B", "taskState": {"classifyState": "B"}}
+        ])
         .to_string(),
     )
     .unwrap();
@@ -1317,6 +1314,7 @@ fn no_node_channels_recheck_reads_native_session_states() {
             "PATH",
             std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
         )
+        .env("HOST", "127.0.0.1")
         .env("PORT", port.to_string())
         .env("ACCESS_TOKEN", TOKEN)
         .env("HOME", &home)
@@ -1344,15 +1342,32 @@ fn no_node_channels_recheck_reads_native_session_states() {
         child,
     };
     let deadline = Instant::now() + Duration::from_secs(15);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+    let mut ready = false;
+    while Instant::now() < deadline {
         if let Ok(Some(status)) = gateway.child.try_wait() {
             panic!("standalone gateway exited ({status})\n{}", gateway.log());
         }
-        if Instant::now() >= deadline {
-            panic!("standalone gateway never bound\n{}", gateway.log());
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            if stream
+                .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .is_ok()
+            {
+                let mut reply = Vec::new();
+                let _ = stream.read_to_end(&mut reply);
+                if reply.starts_with(b"HTTP/1.1 200") {
+                    ready = true;
+                    break;
+                }
+            }
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(25));
     }
+    assert!(
+        ready,
+        "standalone gateway never became ready\n{}",
+        gateway.log()
+    );
 
     // Remote client is refused with 403.
     let remote = gateway.post_json(

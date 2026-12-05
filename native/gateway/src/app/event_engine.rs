@@ -686,6 +686,7 @@ fn is_terminal_event(kind: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_run_entry(
     rule_id: &str,
     event_id: Option<&str>,

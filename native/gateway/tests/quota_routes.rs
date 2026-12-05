@@ -1187,19 +1187,20 @@ fn standalone_claude_quota_and_bar_refresh_work_without_node() {
         (status, parsed)
     };
 
-    // Without credentials in isolated HOME, GET /api/claude/quota returns 200 needs_login (never 503).
+    // Without credentials in isolated HOME, GET /api/claude/quota returns 401 needs_login (never 503).
     let (status, quota) = request("GET", "/api/claude/quota", None);
-    assert_eq!(status, 200, "claude quota: {quota}");
+    assert_eq!(status, 401, "claude quota: {quota}");
+    assert_eq!(quota["status"], json!("needs_login"));
     assert_ne!(quota["code"], json!("rust_backend_unavailable"));
     assert!(quota["bar"].is_object());
 
-    // POST /api/quota/bars/refresh { kind: "claude" } also succeeds without 503 and populates cache.
+    // POST /api/quota/bars/refresh { kind: "claude" } also answers without 503 and populates cache.
     let (refresh_status, refreshed) = request(
         "POST",
         "/api/quota/bars/refresh",
         Some(&json!({ "kind": "claude" })),
     );
-    assert_eq!(refresh_status, 200, "claude refresh: {refreshed}");
+    assert_eq!(refresh_status, 401, "claude refresh: {refreshed}");
     assert_ne!(refreshed["code"], json!("rust_backend_unavailable"));
     assert!(refreshed["bar"].is_object());
 

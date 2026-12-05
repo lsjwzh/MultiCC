@@ -1555,12 +1555,11 @@ impl Drop for StandaloneGateway {
     }
 }
 
+type CapturedHttpRequest = (String, Vec<(String, String)>, String);
+
 fn spawn_mock_http_server(
     response_body: &'static str,
-) -> (
-    u16,
-    std::sync::mpsc::Receiver<(String, Vec<(String, String)>, String)>,
-) {
+) -> (u16, std::sync::mpsc::Receiver<CapturedHttpRequest>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = std::sync::mpsc::channel();

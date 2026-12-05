@@ -117,8 +117,8 @@ fn project_native_session(raw: &Value) -> Value {
 
 fn provider_rows(root: &Path) -> Result<Vec<Value>, String> {
     let file = root.join("providers.json");
-    let raw = provider_store::read(&file)?.unwrap_or_default();
-    provider_store::records(&Some(raw))
+    let raw = provider_store::read(&file)?;
+    provider_store::records(&raw)
 }
 
 fn codex_row_official(id: &str, row: Option<&Value>) -> bool {

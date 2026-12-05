@@ -292,7 +292,12 @@ pub(crate) fn retrieve_curated_memory_prompt(
         return None;
     }
 
-    let rules = Rules(vec![String::new(), String::new(), String::new()]);
+    let rules = Rules(
+        curated_memory::rules::LEGACY
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
     let mut diags = Vec::new();
     let rows = inventory(
         root,

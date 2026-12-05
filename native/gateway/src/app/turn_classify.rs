@@ -478,7 +478,7 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
     }
 
     if let Some(committed) = outcome {
-        let effective_task_id = task_id.or(committed.task_id.clone());
+        let effective_task_id = task_id.clone().or(committed.task_id.clone());
         let mut board_classify_trigger = None;
 
         if !committed.goal.is_empty() {

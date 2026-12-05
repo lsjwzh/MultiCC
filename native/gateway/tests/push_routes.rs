@@ -1071,8 +1071,8 @@ fn no_node_fcm_crud_and_honest_unconfigured_test() {
 fn no_node_channel_subscriptions_crud_and_resident_deliver_rpc() {
     use std::os::unix::fs::PermissionsExt;
 
-    let gateway = Gateway::start_no_node("no-node-channels", |dir, data| {
-        let plugin_dir = dir.join("plugins/mock-chan");
+    let gateway = Gateway::start_no_node("no-node-channels", |_dir, data| {
+        let plugin_dir = data.join("plugins/mock-chan");
         fs::create_dir_all(&plugin_dir).unwrap();
         let bin = plugin_dir.join("mock-chan");
         let log_file = data.join("mock-chan-deliver.jsonl");
@@ -1105,7 +1105,8 @@ done
                 "id": "mock-chan",
                 "name": "Mock Channel",
                 "version": "0.1.0",
-                "engine": { "resident": true, "binary": "mock-chan" },
+                "commands": [{ "name": "ping", "description": "Ping mock channel" }],
+                "engine": { "type": "command", "resident": true, "binary": "mock-chan" },
                 "channel": { "label": "Mock" }
             })
             .to_string(),

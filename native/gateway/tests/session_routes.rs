@@ -964,7 +964,7 @@ fn standalone_role_workers_and_session_bundle_import_work_without_node() {
     let (dir_status, dir_body) = request(
         "POST",
         "/api/directories",
-        Some(&json!({ "path": repo.to_string_lossy() })),
+        Some(&json!({ "name": "Demo", "path": repo.to_string_lossy() })),
     );
     assert_eq!(dir_status, 200, "dir create: {dir_body}");
     let dir_id = dir_body["id"].as_str().expect("dir id").to_owned();
