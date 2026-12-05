@@ -516,7 +516,10 @@ pub(super) async fn sync_title(app: &App, task: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) async fn mark_achieved(app: &App, task_id: &str) -> Result<Value, String> {
+pub(super) async fn mark_achieved(
+    app: &std::sync::Arc<App>,
+    task_id: &str,
+) -> Result<Value, String> {
     use crate::ws_chat_native::lifecycle;
     use multicc_core::task_routes::{mark_achieved_ok, mark_achieved_refusal, MarkFacts};
     let mut facts = MarkFacts::default();

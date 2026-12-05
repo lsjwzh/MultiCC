@@ -1023,7 +1023,7 @@ fn manual_at(state: Option<&Value>) -> f64 {
 /// Ordered `{ type, data }` events from one taskState transition. The classify
 /// letter is the only state source; goalState is the D sub-state, which may
 /// arrive with D (classify), after D (refine) or by hand (manual).
-fn derive_task_events(prev: Option<&Value>, next: Option<&Value>) -> Value {
+pub fn derive_task_events(prev: Option<&Value>, next: Option<&Value>) -> Value {
     let mut events = Vec::new();
     if !truthy_opt(next) {
         return Value::Array(events);

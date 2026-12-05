@@ -306,6 +306,11 @@ while IFS= read -r line; do
                 *) printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["provider fixture response did not match"]}' ;;
             esac
             ;;
+        *'"type":"user"'*'classify-long-reply'*)
+            turns=$((turns + 1))
+            printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"已查明会话状态判定缺失根因并准备好恢复纯 Rust 分类器，是否需要我立即开始实现？"}]}}'
+            printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0,"usage":{}}'
+            ;;
         *'"type":"user"'*)
             turns=$((turns + 1))
             if [ "$resume" = yes ] || [ "$turns" -gt 1 ]; then reply='沿用上下文'; else reply='首次回复'; fi
@@ -3513,4 +3518,238 @@ async fn smart_routing_failover_emits_and_persists_switched_auto_route() {
         sw_row["autoRoute"]["routing"]["prevProviderName"],
         "Bad Provider"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_turn_end_and_manual_reclassify_resolve_interact_and_achieved_goal_states() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    // Mock Aux HTTP server:
+    //   1st call (turn-end): returns `interact`
+    //   2nd call (manual reclassify ?force=true): returns `achieved`
+    let aux_calls = Arc::new(AtomicUsize::new(0));
+    let aux_calls_handler = aux_calls.clone();
+    let aux_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let aux_origin = format!("http://{}", aux_listener.local_addr().unwrap());
+    let aux_app = Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let calls = aux_calls_handler.clone();
+            async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let text = if n == 0 {
+                    r#"{"goal":"恢复会话需要交互判定","phase":"verifying","goalState":"interact"}"#
+                } else {
+                    r#"{"goal":"恢复会话需要交互判定","phase":"done","goalState":"achieved"}"#
+                };
+                Json(serde_json::json!({
+                    "content": [{ "type": "text", "text": text }]
+                }))
+            }
+        }),
+    );
+    let aux_server = tokio::spawn(async move {
+        let _ = axum::serve(aux_listener, aux_app).await;
+    });
+
+    let mut gateway = Gateway::start_native();
+    fs::write(
+        gateway.state.join("providers.json"),
+        serde_json::json!([
+            {
+                "id": "aux-classifier",
+                "name": "Aux Classifier",
+                "appType": "claude",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": aux_origin,
+                        "ANTHROPIC_AUTH_TOKEN": "sk-aux-classify",
+                        "ANTHROPIC_MODEL": "claude-haiku-aux-classify"
+                    }
+                }
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        gateway.state.join("aux-config.json"),
+        serde_json::json!({
+            "protocol": "anthropic",
+            "providerId": "aux-classifier",
+            "model": "claude-haiku-aux-classify"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        gateway.state.join("task_board.json"),
+        serde_json::json!({
+            "schemaVersion": 2,
+            "revision": 1,
+            "tasks": {
+                "tsk_bound": {
+                    "id": "tsk_bound",
+                    "dirId": "fixture-dir",
+                    "chatSessionId": "bound",
+                    "ownerShellId": "shell-bound",
+                    "title": "初始任务标题",
+                    "status": "active",
+                    "origin": "session",
+                    "runState": "idle"
+                }
+            },
+            "modules": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    gateway.restart_native();
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+
+    // 1. Complete a turn and wait for async Aux classification to broadcast `goalState: "interact"`.
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"classify-turn-1","text":"classify-long-reply 请帮我排查为什么现在的会话判定没有区分需要交互和达成目标"}"#,
+    )
+    .await;
+    let mut saw_interact = false;
+    for _ in 0..50 {
+        let frame: Value =
+            match tokio::time::timeout(std::time::Duration::from_secs(10), next(&mut socket)).await
+            {
+                Ok(Message::Text(raw)) => serde_json::from_str(&raw).unwrap(),
+                Ok(_) => continue,
+                Err(_) => break,
+            };
+        if frame["type"] == "task_state"
+            && frame["classifyState"] == "D"
+            && frame["goalState"] == "interact"
+        {
+            assert_eq!(frame["goal"], "恢复会话需要交互判定");
+            assert_eq!(frame["phase"], "verifying");
+            saw_interact = true;
+            break;
+        }
+    }
+    assert!(
+        saw_interact,
+        "expected async task_state broadcast with goalState=interact after turn end"
+    );
+
+    // Verify persisted session taskState, Air sync, aux-runs, and derived events.
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.state.join("sessions.json")).unwrap())
+            .unwrap();
+    let bound = saved["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bound")
+        .unwrap();
+    assert_eq!(bound["taskState"]["classifyState"], "D");
+    assert_eq!(bound["taskState"]["goal"], "恢复会话需要交互判定");
+    assert_eq!(bound["taskState"]["phase"], "verifying");
+    assert_eq!(bound["taskState"]["goalState"], "interact");
+    assert!(bound["taskState"]["auxRunId"].is_string());
+
+    let (air_status, air_body) =
+        native_shell_request(&gateway, "GET", "/api/air/sync", Value::Null);
+    assert_eq!(air_status, 200, "air sync: {air_body}");
+    let air_task = air_body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "tsk_bound")
+        .expect("tsk_bound in /api/air/sync");
+    assert_eq!(air_task["goalState"], "interact");
+
+    let (runs_status, runs_body) =
+        native_shell_request(&gateway, "GET", "/api/sessions/bound/aux-runs", Value::Null);
+    assert_eq!(runs_status, 200, "aux-runs: {runs_body}");
+    let run = runs_body["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "intent_classify")
+        .expect("intent_classify run recorded in aux-runs");
+    assert_eq!(run["model"], "claude-haiku-aux-classify");
+    assert_eq!(run["parsed"]["goalState"], "interact");
+
+    let (ev_status, ev_body) =
+        native_shell_request(&gateway, "GET", "/api/events/recent?limit=30", Value::Null);
+    assert_eq!(ev_status, 200, "events: {ev_body}");
+    let events = ev_body["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "task.needs_interaction" && e["sessionId"] == "bound"),
+        "expected task.needs_interaction event: {events:#?}"
+    );
+
+    // 2. Trigger manual reclassify (?force=true) in pure-Rust mode and verify transition to `achieved`.
+    let (re_status, re_body) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/sessions/bound/reclassify?force=true",
+        Value::Null,
+    );
+    assert_eq!(re_status, 200, "manual reclassify: {re_body}");
+    assert_eq!(re_body["ok"], true);
+
+    let mut saw_achieved = false;
+    for _ in 0..30 {
+        let frame: Value =
+            match tokio::time::timeout(std::time::Duration::from_secs(10), next(&mut socket)).await
+            {
+                Ok(Message::Text(raw)) => serde_json::from_str(&raw).unwrap(),
+                Ok(_) => continue,
+                Err(_) => break,
+            };
+        if frame["type"] == "task_state"
+            && frame["classifyState"] == "D"
+            && frame["goalState"] == "achieved"
+        {
+            assert_eq!(frame["phase"], "done");
+            saw_achieved = true;
+            break;
+        }
+    }
+    assert!(
+        saw_achieved,
+        "expected async task_state broadcast with goalState=achieved after manual reclassify"
+    );
+
+    let (ev2_status, ev2_body) =
+        native_shell_request(&gateway, "GET", "/api/events/recent?limit=30", Value::Null);
+    assert_eq!(ev2_status, 200);
+    let events2 = ev2_body["events"].as_array().unwrap();
+    assert!(
+        events2
+            .iter()
+            .any(|e| e["type"] == "task.achieved" && e["sessionId"] == "bound"),
+        "expected task.achieved event: {events2:#?}"
+    );
+
+    let (air2_status, air2_body) =
+        native_shell_request(&gateway, "GET", "/api/air/sync", Value::Null);
+    assert_eq!(air2_status, 200, "air sync 2: {air2_body}");
+    let air_task2 = air2_body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "tsk_bound")
+        .expect("tsk_bound in /api/air/sync after achieved");
+    assert_eq!(air_task2["goalState"], "achieved");
+
+    aux_server.abort();
 }

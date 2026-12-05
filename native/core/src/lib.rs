@@ -188,6 +188,7 @@ pub mod task_store;
 pub mod terminal_target;
 pub mod token_estimate;
 pub mod transcript_prune;
+pub mod turn_classify;
 pub mod turn_end_evidence;
 pub mod turn_event_replay;
 pub mod turn_hook;

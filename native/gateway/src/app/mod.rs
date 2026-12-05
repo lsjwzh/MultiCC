@@ -95,6 +95,7 @@ pub mod task_routes;
 pub mod task_shell;
 pub mod token_usage_by_role;
 pub mod token_usage_global;
+pub(crate) mod turn_classify;
 pub mod turn_ledger;
 pub(crate) mod unattended_runtime;
 mod update_start;
@@ -818,6 +819,8 @@ pub struct App {
     pub(crate) session_merge: Arc<session_merge::Cache>,
     pub(crate) channels: resident_channels::Registry,
     pub(crate) aux_jobs: std::sync::OnceLock<Arc<aux_runtime::Runtime>>,
+    pub(crate) inflight_classify:
+        tokio::sync::Mutex<std::collections::HashMap<String, turn_classify::InflightEntry>>,
     pub(crate) cron_execution: cron_runtime::ExecutionLocks,
     pub(crate) cron_lock: tokio::sync::Mutex<()>,
     pub session_admin_write: tokio::sync::Mutex<()>,
@@ -1008,6 +1011,7 @@ impl App {
             session_merge: Default::default(),
             channels: Default::default(),
             aux_jobs: Default::default(),
+            inflight_classify: Default::default(),
             cron_execution: Default::default(),
             cron_lock: Default::default(),
             session_admin_write: tokio::sync::Mutex::new(()),

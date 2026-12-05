@@ -98,7 +98,7 @@ impl Runtime {
         .await
         .map_err(|e| e.to_string())?
     }
-    pub(super) async fn submit(
+    pub(crate) async fn submit(
         self: &Arc<Self>,
         body: &Value,
         interactive: bool,
@@ -107,7 +107,7 @@ impl Runtime {
         self.wait(&id).await
     }
 
-    pub(super) async fn enqueue(
+    pub(crate) async fn enqueue(
         self: &Arc<Self>,
         body: &Value,
         interactive: bool,
@@ -162,7 +162,7 @@ impl Runtime {
         Ok(id)
     }
 
-    pub(super) async fn wait(self: &Arc<Self>, id: &str) -> Result<Value, String> {
+    pub(crate) async fn wait(self: &Arc<Self>, id: &str) -> Result<Value, String> {
         let mut changes = self.changes.subscribe();
         loop {
             let key = id.to_owned();
@@ -175,7 +175,7 @@ impl Runtime {
                 .map_err(|_| "server is shutting down")?;
         }
     }
-    pub(super) async fn cancel(self: &Arc<Self>, id: &str) -> Result<(), String> {
+    pub(crate) async fn cancel(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let key = id.to_owned();
         let runtime = self.clone();
         self.with_db(move |db| {

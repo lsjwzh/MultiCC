@@ -9,7 +9,7 @@ mod cli_runner;
 mod codex;
 pub(crate) use cli_handoff::switch_cli;
 pub(crate) mod first_tasks;
-mod frames;
+pub(crate) mod frames;
 pub(crate) mod history;
 mod im;
 mod launch;
@@ -1962,18 +1962,38 @@ async fn prepare_turn(
         unverified_stop: false,
     });
     let role_prompt = delivery.and_then(|d| d.role_prompt.clone());
-    // Clear any stale `apiError` / `E` classify state on disk at turn start so
-    // page refreshes or Air task headers reflect the active running turn.
+    // Cancel any in-flight Aux turn classifier from the previous turn so a stale
+    // verdict can never race with or overwrite the new running turn.
+    crate::app::turn_classify::cancel_for_session(app, id).await;
+    // Clear any stale `apiError` / `E` classify state or previous turn's `goalState`
+    // on disk at turn start so page refreshes, chat bars, and Air task headers
+    // reflect the active running turn.
+    let is_system_session = matches!(
+        store::text(&state.stored.record, "type").as_str(),
+        "aux" | "gateway"
+    );
     let had_stale_error_state = state.stored.record.get("taskState").is_some_and(|t| {
         js::truthy_opt(t.get("apiError"))
             || store::text(t, "classifyState") == "E"
             || store::text(t, "runState") == "error"
     });
-    if delivery.is_some() || had_stale_error_state {
+    let had_prior_goal_state = state
+        .stored
+        .record
+        .get("taskState")
+        .is_some_and(|t| js::truthy_opt(t.get("goalState")));
+    if !is_system_session || delivery.is_some() || had_stale_error_state || had_prior_goal_state {
         let session_id = id.to_owned();
         let start_turn_id = turn_id.clone();
         let task_opt = delivery.map(|d| d.task.clone());
         let now_start = auth_runtime::now_ms();
+        let prev_task_state = state
+            .stored
+            .record
+            .get("taskState")
+            .map(js::to_serde)
+            .unwrap_or(Value::Null);
+        let dir_id = optional_text(&state.stored.record, "dirId");
         let _records = host.records.lock().await;
         let updated = match app.session_records() {
             Ok(owner) => {
@@ -1993,6 +2013,8 @@ async fn prepare_turn(
                         quota_guard::set(&mut ts, "apiError", V::Null);
                         quota_guard::set(&mut ts, "cancelledAt", V::Null);
                         quota_guard::set(&mut ts, "cancelReason", V::Null);
+                        quota_guard::set(&mut ts, "goalState", V::Null);
+                        quota_guard::set(&mut ts, "goalStateManualAt", V::Null);
                         quota_guard::set(&mut ts, "classifyState", V::from("P"));
                         if prev_classify != "P" {
                             quota_guard::set(&mut ts, "classifyUpdatedAt", V::Number(now_start));
@@ -2009,7 +2031,19 @@ async fn prepare_turn(
         drop(_records);
         match updated {
             Ok(record) => {
+                let next_task_state = record
+                    .get("taskState")
+                    .map(js::to_serde)
+                    .unwrap_or(Value::Null);
                 lifecycle::refresh_live(state, record, None).await;
+                crate::app::standalone_events::emit_task_state_changes(
+                    app,
+                    id,
+                    dir_id.as_deref(),
+                    Some(&prev_task_state),
+                    Some(&next_task_state),
+                )
+                .await;
             }
             Err(error) => {
                 eprintln!("[multicc-gateway] unable to stamp running taskState ({id}): {error}");
@@ -2040,7 +2074,8 @@ async fn prepare_turn(
         turn.attribute(value(json!({"type":"stream_start","turnId":turn_id}))),
         false,
     );
-    if had_stale_error_state || frames::task_state(&state.stored).is_some() {
+    if had_stale_error_state || had_prior_goal_state || frames::task_state(&state.stored).is_some()
+    {
         host.publish(
             id,
             turn.attribute(frames::task_state_payload(&state.stored)),
@@ -3432,12 +3467,23 @@ async fn finish(
             return ("failed", None, content, None);
         }
     };
+    let is_system_session = matches!(
+        store::text(&state.stored.record, "type").as_str(),
+        "aux" | "gateway"
+    );
     let had_api_error = state
         .stored
         .record
         .get("taskState")
         .is_some_and(|t| js::truthy_opt(t.get("apiError")));
-    if turn.task.is_some() || had_api_error {
+    let prior_goal_empty = state
+        .stored
+        .record
+        .get("taskState")
+        .and_then(|t| optional_text(t, "goal"))
+        .is_none_or(|g| g.trim().is_empty());
+    let mut final_classify_state: Option<&'static str> = None;
+    if !is_system_session || turn.task.is_some() || had_api_error {
         let session_id = id.to_owned();
         let turn_id = turn_id.to_owned();
         let task_opt = turn.task.clone();
@@ -3453,6 +3499,7 @@ async fn finish(
         } else {
             "D"
         };
+        final_classify_state = Some(classify_state);
         let run_state = if awaiting.is_some() || phase == "waiting" {
             "waiting"
         } else if phase == "failed" {
@@ -3462,6 +3509,13 @@ async fn finish(
         } else {
             "succeeded"
         };
+        let prev_task_state = state
+            .stored
+            .record
+            .get("taskState")
+            .map(js::to_serde)
+            .unwrap_or(Value::Null);
+        let dir_id = optional_text(&state.stored.record, "dirId");
         let _records = host.records.lock().await;
         let updated = async {
             let owner = app.session_records()?;
@@ -3483,6 +3537,7 @@ async fn finish(
                     if prev_classify != classify_state {
                         quota_guard::set(&mut state, "classifyUpdatedAt", V::Number(now_end));
                     }
+                    quota_guard::set(&mut state, "goalState", V::Null);
                     quota_guard::set(&mut state, "phase", V::from("idle"));
                     quota_guard::set(&mut state, "runState", V::from(run_state));
                     quota_guard::set(&mut state, "endedAt", V::Number(now_end));
@@ -3503,8 +3558,13 @@ async fn finish(
             .await
         }
         .await;
+        drop(_records);
         match updated {
             Ok(record) => {
+                let next_task_state = record
+                    .get("taskState")
+                    .map(js::to_serde)
+                    .unwrap_or(Value::Null);
                 lifecycle::refresh_live(&mut state, record, None).await;
                 if had_api_error || frames::task_state(&state.stored).is_some() {
                     host.publish(
@@ -3513,6 +3573,14 @@ async fn finish(
                         false,
                     );
                 }
+                crate::app::standalone_events::emit_task_state_changes(
+                    app,
+                    id,
+                    dir_id.as_deref(),
+                    Some(&prev_task_state),
+                    Some(&next_task_state),
+                )
+                .await;
             }
             Err(error) => {
                 durable = false;
@@ -3536,6 +3604,41 @@ async fn finish(
                 );
             }
         }
+        let _ = crate::app::air_routes::native::refresh_after_write(app).await;
+    }
+    // Kick off asynchronous Aux goal/phase/goalState classification on settled
+    // chat turns (`D`, or `W` when no goal has been extracted yet).
+    if durable
+        && !is_system_session
+        && store::text(&state.stored.record, "kind") == "chat"
+        && matches!(
+            final_classify_state,
+            Some("D") | Some("W") if final_classify_state == Some("D") || prior_goal_empty
+        )
+    {
+        let msgs: Vec<Value> = state
+            .stored
+            .messages
+            .iter()
+            .rev()
+            .take(8)
+            .map(js::to_serde)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let anchor_message_id = multicc_core::turn_classify::latest_anchor_message_id(&msgs);
+        crate::app::turn_classify::spawn_turn_classify(
+            app.clone(),
+            crate::app::turn_classify::TurnClassifyTrigger {
+                session_id: id.to_owned(),
+                turn_id: Some(turn_id.to_owned()),
+                task_id: turn.task.clone(),
+                anchor_message_id,
+                latest_reply: (!content.trim().is_empty()).then(|| content.clone()),
+                source: "turn-end",
+            },
+        );
     }
     let route_phase = if phase == "waiting" {
         "released"

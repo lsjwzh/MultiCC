@@ -181,7 +181,7 @@ fn snapshot(app: &App, scope: &Scope) -> Result<(Value, broadcast::Receiver<Even
                 json!({
                     "id":row["id"], "label":row["label"],
                     "classifyState":task["classifyState"], "goal":task["goal"],
-                    "phase":task["phase"],
+                    "phase":task["phase"], "goalState":task["goalState"],
                 })
             })
             .collect();

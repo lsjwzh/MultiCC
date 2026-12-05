@@ -93,6 +93,48 @@ fn js_text(v: &Value) -> String {
     }
 }
 
+/// Normalize a phase word to its canonical English key (`planning` / `implementing`
+/// / `verifying` / `wrapping` / `done`), accepting both English (any case) and
+/// Chinese labels.
+pub fn canonical_phase(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    PHASE_TABLE
+        .iter()
+        .find(|(k, v)| *k == lower || *v == trimmed)
+        .map(|(k, _)| *k)
+}
+
+/// Sanitize a model-produced goal string using the same prefix-strip, 60 UTF-16
+/// truncation, and garbage filter as `parse_classify_result`.
+pub fn clean_goal(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '-' || c == '—') {
+        return String::new();
+    }
+    let goal = utf16_truncate(&re_goal_prefix().replace(trimmed, ""), 60)
+        .trim()
+        .to_string();
+    if goal.is_empty() || goal.chars().all(|c| c == '-' || c == '—') {
+        return String::new();
+    }
+    let len = utf16_len(&goal);
+    if !(2..=80).contains(&len) {
+        return String::new();
+    }
+    let lower = goal.to_lowercase();
+    if re_goal_garbage().is_match(&lower)
+        || (re_word_error().is_match(&lower) && len < 12)
+        || re_goal_noise_prefix().is_match(&goal)
+    {
+        return String::new();
+    }
+    goal
+}
+
 /// Normalize a phase word to the canonical English key. Layer 3 is the pinned
 /// quirk: a case-insensitive KEY hit returns the Chinese LABEL (the old JS
 /// `PHASE_LABELS[phaseRaw.toLowerCase()]` returned the map's value).
@@ -248,6 +290,34 @@ fn goal_state_for(result: &Value) -> Value {
         json!("achieved")
     } else {
         json!("interact")
+    }
+}
+
+/// Rust-native wrapper around `resolveGoalState`: returns `"achieved"`,
+/// `"interact"`, or `None`. Only `"D"` can carry a `goalState`; an explicit
+/// recognized model value wins over the `phase` fallback.
+pub fn resolve_goal_state_for(
+    state: &str,
+    model_value: Option<&str>,
+    goal: &str,
+    phase: Option<&str>,
+) -> Option<&'static str> {
+    if state != "D" {
+        return None;
+    }
+    match model_value.map(str::trim) {
+        Some("achieved") => return Some("achieved"),
+        Some("interact") => return Some("interact"),
+        _ => {}
+    }
+    let goal = goal.trim();
+    if goal.is_empty() || goal == "—" || goal == "-" {
+        return None;
+    }
+    if phase.map(str::trim) == Some("done") {
+        Some("achieved")
+    } else {
+        Some("interact")
     }
 }
 

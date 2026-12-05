@@ -223,6 +223,7 @@ pub(crate) fn unavailable(ctx: &RequestCtx) -> Response<Body> {
 #[derive(Clone, Copy)]
 struct Backend<'a> {
     app: &'a App,
+    arc: Option<&'a Arc<App>>,
     port: u16,
 }
 
@@ -238,7 +239,7 @@ async fn call(
     payload: Value,
 ) -> Result<Value, Response<Body>> {
     if host.native() {
-        if let Some(result) = native_call(host.app, &payload).await {
+        if let Some(result) = native_call(host.app, host.arc, &payload).await {
             return result.map_err(|error| {
                 if error == "session is still active" {
                     return error_json(ctx, 409, &error);
@@ -256,7 +257,11 @@ async fn call(
         .map_err(|_| unavailable(ctx))
 }
 
-async fn native_call(app: &App, payload: &Value) -> Option<Result<Value, String>> {
+async fn native_call(
+    app: &App,
+    arc: Option<&Arc<App>>,
+    payload: &Value,
+) -> Option<Result<Value, String>> {
     use crate::ws_chat_native::lifecycle as owner;
 
     let id = payload["id"].as_str().unwrap_or_default();
@@ -287,9 +292,32 @@ async fn native_call(app: &App, payload: &Value) -> Option<Result<Value, String>
         "detail-dto" => owner::runtime_facts(app, &payload["record"]).await,
         "list-dto" | "dir-dto" | "v1-dto" | "workspace-dto" => batch_facts(app, payload).await,
         "dispatch-state" | "set-goal-achieved" => {
-            owner::patch_task_state(app, id, operation, payload)
+            let app_arc = arc?;
+            owner::patch_task_state(app_arc, id, operation, payload)
                 .await
                 .map(|()| Value::Null)
+        }
+        "enqueue" | "run-classify" => {
+            let app_arc = arc?;
+            let reply = payload
+                .get("reply")
+                .or_else(|| payload.get("text"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            super::turn_classify::spawn_turn_classify(
+                app_arc.clone(),
+                super::turn_classify::TurnClassifyTrigger {
+                    session_id: id.to_owned(),
+                    turn_id: None,
+                    task_id: None,
+                    anchor_message_id: None,
+                    latest_reply: reply,
+                    source: "manual",
+                },
+            );
+            Ok(Value::Null)
         }
         _ => return None,
     })
@@ -467,7 +495,16 @@ pub(crate) async fn guard_public_path(
     v1: bool,
 ) -> Result<String, Response<Body>> {
     let id = decoded(ctx, raw_id)?;
-    let found = guard(ctx, Backend { app, port: host }, &id).await?;
+    let found = guard(
+        ctx,
+        Backend {
+            app,
+            arc: None,
+            port: host,
+        },
+        &id,
+    )
+    .await?;
     if found.internal {
         return Err(guarded_404(ctx, v1));
     }
@@ -543,7 +580,17 @@ pub async fn handle(
     } else {
         None
     };
-    answer(ctx, route, body, Backend { app, port: host }).await
+    answer(
+        ctx,
+        route,
+        body,
+        Backend {
+            app,
+            arc: Some(app),
+            port: host,
+        },
+    )
+    .await
 }
 
 async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>) -> Response<Body> {

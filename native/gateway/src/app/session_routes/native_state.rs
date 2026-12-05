@@ -1927,19 +1927,19 @@ fn task_artifacts(
 }
 
 pub(crate) async fn patch_task_state(
-    app: &App,
+    app: &Arc<App>,
     id: &str,
     action: &str,
     request: &Value,
 ) -> Result<(), String> {
     let host = app.native_chat.clone();
     let scheduler = app.orchestration.clone();
-    let id = id.to_owned();
+    let sid = id.to_owned();
     let records = app.session_records()?;
     let mut patch = json!({});
     stamp_task_state(&mut patch, action, request);
-    tokio::spawn(async move {
-        let mut locked = lock_session(&host, &id).await;
+    let committed = tokio::spawn(async move {
+        let mut locked = lock_session(&host, &sid).await;
         check_pause(locked.live.as_deref(), None)?;
         if locked
             .live
@@ -1948,8 +1948,9 @@ pub(crate) async fn patch_task_state(
         {
             return Err("session is still active".into());
         }
-        let updated = shell::blocking(move || {
-            let key = JsString::from(id.as_str());
+        let sid_inner = sid.clone();
+        let (prev_task_state, updated) = shell::blocking(move || {
+            let key = JsString::from(sid_inner.as_str());
             let record = records
                 .read(|tables| {
                     tables
@@ -1959,6 +1960,10 @@ pub(crate) async fn patch_task_state(
                         .cloned()
                 })?
                 .ok_or("session not found")?;
+            let prev_task_state = record
+                .get("taskState")
+                .map(js::to_serde)
+                .unwrap_or(Value::Null);
             let mut category = patch.clone();
             category
                 .as_object_mut()
@@ -1966,14 +1971,14 @@ pub(crate) async fn patch_task_state(
                 .retain(|key, _| matches!(key.as_str(), "classifyState" | "goalState" | "endedAt"));
             let result = super::question::transition(
                 &scheduler,
-                &id,
+                &sid_inner,
                 &record,
                 value(json!({"action":"patchFacts","categoryPatch":category})),
             )?;
             if result.result["ok"] != true {
                 return Err("session work state update refused".into());
             }
-            update_fields(&records, &id, |record| {
+            let updated = update_fields(&records, &sid_inner, |record| {
                 let mut task_state = record
                     .get("taskState")
                     .cloned()
@@ -1985,16 +1990,274 @@ pub(crate) async fn patch_task_state(
                     }
                 }
                 quota_guard::set(record, "taskState", task_state);
-            })
+            })?;
+            Ok((prev_task_state, updated))
         })
         .await?;
         if let Some(state) = locked.live.as_mut() {
-            refresh_live(state, updated, None).await;
+            refresh_live(state, updated.clone(), None).await;
         }
-        Ok(())
+        let next_task_state = updated
+            .get("taskState")
+            .map(js::to_serde)
+            .unwrap_or(Value::Null);
+        let dir_id = super::optional_text(&updated, "dirId");
+        Ok::<_, String>((prev_task_state, next_task_state, updated, dir_id))
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())??;
+    let (prev_task_state, next_task_state, updated, dir_id) = committed;
+    let _ = crate::app::air_routes::native::refresh_after_write(app).await;
+    crate::app::standalone_events::emit_task_state_changes(
+        app,
+        id,
+        dir_id.as_deref(),
+        Some(&prev_task_state),
+        Some(&next_task_state),
+    )
+    .await;
+    app.native_chat.publish(
+        id,
+        super::frames::task_state_payload_from_record(&updated),
+        false,
+    );
+    Ok(())
+}
+
+/// Commit an asynchronous turn-end or manual `intent_classify` verdict under
+/// the canonical `lock_session` lock discipline, checking all race/staleness
+/// and manual-override guards before writing to `session_records` and
+/// `orchestration.sqlite`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_turn_classify_verdict(
+    app: &App,
+    id: &str,
+    job_id: &str,
+    triggered_at: f64,
+    expected_turn_id: Option<&str>,
+    expected_anchor_id: Option<&str>,
+    verdict: multicc_core::turn_classify::TurnClassifyVerdict,
+) -> Result<Option<crate::app::turn_classify::CommitOutcome>, String> {
+    let host = app.native_chat.clone();
+    let scheduler = app.orchestration.clone();
+    let records = app.session_records()?;
+    let sid = id.to_owned();
+    let job_id = job_id.to_owned();
+    let expected_turn_id = expected_turn_id.map(str::to_owned);
+    let expected_anchor_id = expected_anchor_id.map(str::to_owned);
+
+    let mut locked = lock_session(&host, &sid).await;
+    if locked.live.as_deref().is_some_and(removed) {
+        return Ok(None);
+    }
+    if locked
+        .live
+        .as_ref()
+        .is_some_and(|s| s.active.is_some() || s.shell_worker)
+    {
+        return Ok(None);
+    }
+    // If a live session is loaded and we froze an anchor message ID, verify
+    // no newer non-system message has been appended while Aux was running.
+    if let (Some(expected_anchor), Some(live)) =
+        (expected_anchor_id.as_deref(), locked.live.as_ref())
+    {
+        let msgs: Vec<Value> = live.stored.messages.iter().map(js::to_serde).collect();
+        if let Some(current_anchor) = multicc_core::turn_classify::latest_anchor_message_id(&msgs) {
+            if current_anchor != expected_anchor {
+                return Ok(None);
+            }
+        }
+    }
+
+    let now = now_ms() as f64;
+    let sid_inner = sid.clone();
+    let commit = shell::blocking(move || {
+        let key = JsString::from(sid_inner.as_str());
+        let record = records
+            .read(|tables| {
+                tables
+                    .sessions
+                    .get(&key)
+                    .filter(|row| row.get("taskExecutionSlot") != Some(&V::Bool(true)))
+                    .cloned()
+            })?
+            .ok_or_else(|| "session not found".to_owned())?;
+
+        let prev_task_state = record
+            .get("taskState")
+            .map(js::to_serde)
+            .unwrap_or_else(|| json!({}));
+
+        let cur_classify = prev_task_state["classifyState"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if cur_classify == "P" {
+            return Ok(None);
+        }
+        if cur_classify == "E"
+            && prev_task_state
+                .get("cancelledAt")
+                .and_then(Value::as_f64)
+                .is_some_and(|n| n > 0.0)
+        {
+            return Ok(None);
+        }
+        if let Some(expected_turn) = expected_turn_id.as_deref() {
+            if let Some(current_turn) = prev_task_state["userInputSignalTurnId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                if current_turn != expected_turn {
+                    return Ok(None);
+                }
+            }
+        }
+
+        // Preserve explicit user "Mark Achieved" stamped on this turn/task.
+        let started_at = prev_task_state
+            .get("startedAt")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let manual_at = prev_task_state
+            .get("goalStateManualAt")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let manual_fence = if started_at > 0.0 {
+            started_at
+        } else {
+            triggered_at
+        };
+        let manual_achieved = prev_task_state["goalState"].as_str() == Some("achieved")
+            && manual_at > 0.0
+            && manual_at >= manual_fence;
+
+        let final_goal = if !verdict.goal.is_empty() {
+            verdict.goal.clone()
+        } else {
+            prev_task_state["goal"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_owned()
+        };
+        let final_phase = verdict.phase.clone();
+        let resolved_goal_state = if manual_achieved {
+            Some("achieved".to_owned())
+        } else {
+            multicc_core::classify_vocab::resolve_goal_state_for(
+                if cur_classify.is_empty() {
+                    "D"
+                } else {
+                    cur_classify.as_str()
+                },
+                verdict.model_goal_state.as_deref(),
+                &final_goal,
+                final_phase.as_deref(),
+            )
+            .map(str::to_owned)
+        };
+
+        let effective_classify = if cur_classify.is_empty() {
+            "D".to_owned()
+        } else {
+            cur_classify
+        };
+
+        let category = json!({
+            "classifyState": effective_classify,
+            "goalState": resolved_goal_state,
+        });
+        let transition = super::question::transition(
+            &scheduler,
+            &sid_inner,
+            &record,
+            value(json!({"action":"patchFacts","categoryPatch":category})),
+        )?;
+        if transition.result["ok"] != true {
+            return Err("session work state update refused".into());
+        }
+
+        let cutoff = now - 604_800_000.0; // 7-day rolling window
+        let history_entry = js::from_serde(&json!({
+            "at": now,
+            "goal": final_goal,
+            "taskId": prev_task_state["taskId"],
+            "phase": final_phase,
+            "state": effective_classify,
+            "goalState": resolved_goal_state,
+            "error": effective_classify == "E",
+            "evidence": "aux_intent_classify",
+        }));
+
+        let updated = update_fields(&records, &sid_inner, |record| {
+            let mut ts = record
+                .get("taskState")
+                .cloned()
+                .filter(|state| matches!(state, V::Object(_)))
+                .unwrap_or_else(session_records::task_state_defaults);
+
+            if !final_goal.is_empty() {
+                quota_guard::set(&mut ts, "goal", V::from(final_goal.clone()));
+            }
+            if let Some(phase) = final_phase.clone() {
+                quota_guard::set(&mut ts, "phase", V::from(phase));
+            }
+            quota_guard::set(
+                &mut ts,
+                "classifyState",
+                V::from(effective_classify.clone()),
+            );
+            quota_guard::set(
+                &mut ts,
+                "goalState",
+                resolved_goal_state.clone().map(V::from).unwrap_or(V::Null),
+            );
+            quota_guard::set(&mut ts, "auxRunId", V::from(job_id.clone()));
+            quota_guard::set(&mut ts, "classifyUpdatedAt", V::Number(now));
+
+            let mut kept: Vec<V> = ts
+                .get("classifyHistory")
+                .and_then(|value| match value {
+                    V::Array(items) => Some(items.as_slice()),
+                    _ => None,
+                })
+                .unwrap_or(&[])
+                .iter()
+                .filter(|item| {
+                    let at = item.get("at").and_then(|v| match v {
+                        V::Number(n) => Some(*n),
+                        _ => None,
+                    });
+                    session_records::keep_history_entry(at, cutoff)
+                })
+                .cloned()
+                .collect();
+            kept.push(history_entry.clone());
+            quota_guard::set(&mut ts, "classifyHistory", V::Array(kept));
+            quota_guard::set(record, "taskState", ts);
+        })?;
+
+        let next_task_state = updated
+            .get("taskState")
+            .map(js::to_serde)
+            .unwrap_or(Value::Null);
+        let dir_id = super::optional_text(&updated, "dirId");
+        Ok(Some(crate::app::turn_classify::CommitOutcome {
+            prev_task_state,
+            next_task_state,
+            updated_record: updated,
+            dir_id,
+        }))
+    })
+    .await?;
+
+    if let (Some(outcome), Some(state)) = (&commit, locked.live.as_mut()) {
+        refresh_live(state, outcome.updated_record.clone(), None).await;
+    }
+    Ok(commit)
 }
 
 pub(crate) async fn release_agy_account_references(

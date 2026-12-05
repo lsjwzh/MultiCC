@@ -315,6 +315,10 @@ impl Queue {
                     .and_then(|reply| serde_json::from_str::<Value>(&reply).ok())
                     .map(|reply| reply["verdict"].clone())
                     .unwrap_or_default()
+            } else if ok && job["type"] == "intent_classify" {
+                crate::turn_classify::parse_output(&answer, "D", None)
+                    .map(|verdict| verdict.to_json())
+                    .unwrap_or(Value::Null)
             } else {
                 Value::Null
             };

@@ -423,6 +423,7 @@ pub(super) async fn execute(
             if model.is_empty() {
                 return Err("Aux Provider 没有可用模型".into());
             }
+            meta["model"] = json!(model);
             prepare(&home, &a, model, &job)
         });
         (meta, req)
