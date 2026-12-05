@@ -722,11 +722,13 @@
 
   // 旧会话与安装信息仍可能带兼容别名；选择器只展示接替它的车道。
   function canonicalChoiceCli(cli) {
-    return cli === 'claude-exp' ? 'claude' : cli;
+    if (cli === 'claude-exp') return 'claude';
+    if (cli === 'codex-exp') return 'codex';
+    return cli;
   }
 
   function chatChoiceCli(cli) {
-    return cli === 'codex' ? 'codex-exp' : canonicalChoiceCli(cli);
+    return canonicalChoiceCli(cli);
   }
 
   let requestOverride = null; // 远程目标时 open() 换成走机器代理的请求函数
@@ -896,7 +898,7 @@
 
     function modelState(cli, list) {
       const catalog = catalogs.get(cli);
-      const sameLine = cli === config.cli;
+      const sameLine = canonicalChoiceCli(cli) === canonicalChoiceCli(config.cli);
       return {
         cli,
         providers: list || providersOf(cli),
@@ -1374,7 +1376,7 @@
         if (!item.ok) small.classList.add('rc-reason');
         copy.append(el(doc, 'strong', null, cliLabel(item.cli)), small);
         button.append(mark(doc, item.cli), copy);
-        button.onclick = () => { if (item.ok && item.cli !== currentCli && !loading) selectCli(item.cli); };
+        button.onclick = () => { if (item.ok && item.cli !== canonicalChoiceCli(currentCli) && !loading) selectCli(item.cli); };
         return button;
       }));
     }
@@ -2569,7 +2571,7 @@
           return;
         }
         const base = `/api/sessions/${encodeURIComponent(entry.sessionId)}`;
-        if (currentCli !== config.cli) await request(`${base}/switch-cli`, { cli: currentCli });
+        if (canonicalChoiceCli(currentCli) !== canonicalChoiceCli(config.cli)) await request(`${base}/switch-cli`, { cli: currentCli });
         // Provider and model form one choice. Splitting them lets a turn start
         // between saves, or lets an old model overwrite the new route's default.
         await request(base, {
@@ -2609,7 +2611,7 @@
       }
       const base = `/api/sessions/${encodeURIComponent(entry.sessionId)}`;
       // 保存前按首条线路切换 CLI；弹窗中的选择尚未保存。
-      if (primary.cli !== config.cli) {
+      if (canonicalChoiceCli(primary.cli) !== canonicalChoiceCli(config.cli)) {
         await request(`${base}/switch-cli`, { cli: primary.cli });
       }
       await request(base, { provider: primary.providerId, providerSelection: selection, model: primary.model || null, ...preferences.fields(false), subagent,

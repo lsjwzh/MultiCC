@@ -268,7 +268,7 @@ pub async fn handle_ping(
         &json!({
             "ok": true,
             "transport": "cli-relay",
-            "cli": "codex-exp",
+            "cli": "codex",
             "providerId": provider_id,
             "providerName": provider_name,
             "cliAvailable": codex_ok,
@@ -460,7 +460,7 @@ pub async fn serve_codex_relay_session<S>(
     };
     let model = clean_opt("model");
     let effort = clean_opt("effort").and_then(|level| {
-        multicc_core::codex_provider_home::reasoning_level("codex-exp", &level, model.as_deref())
+        multicc_core::codex_provider_home::reasoning_level("codex", &level, model.as_deref())
     });
     let thread_id_req = clean_opt("threadId");
     let prompt = start_val

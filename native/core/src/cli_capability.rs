@@ -22,26 +22,25 @@
 //!   differently (label, engine line, mark, whether pickers offer it, whether its
 //!   engine ships inside MultiCC, whether it is on its way out).
 //!
-//!   2026-09-26：两条常驻车道扶正为产品名，两条一次性车道退出 chat，终端大字照实写
-//!   命令所属的产品。
+//!   两条常驻车道是产品名本身（`claude`、`codex`）；一次性的 `claude -p` 与
+//!   `codex exec` chat 车道已删除，终端大字照实写命令所属的产品。
 //!
 //!   ```text
 //!   家族     场景      车道        大字      小字
 //!   claude   chat      claude      Claude    Claude Agent SDK  （bundled）
 //!            terminal  claude      Claude    claude
-//!   codex    chat      codex-exp   Codex     Codex App Server
-//!            chat      codex       Codex     codex exec        （offered: false）
+//!   codex    chat      codex       Codex     Codex App Server
 //!            terminal  codex       Codex     codex
 //!   opencode chat      opencode    OpenCode  opencode acp
 //!            terminal  opencode    OpenCode  opencode
 //!   ```
 //!
-//!   Claude's chat lane is the resident Agent SDK; the old `claude -p` one-shot
-//!   chat lane was deleted, so the terminal keeps the `claude` executable and
-//!   chat speaks the same id. `codex` is still `codex exec` and only lost its
-//!   chat seat; codex-exp is the resident app-server lane. claude-exp no longer
-//!   exists as a lane — it is an accepted **alias** of `claude` ([`ALIASES`]), so
-//!   persisted sessions keep resolving while no picker offers it again.
+//!   Claude's chat lane is the resident Agent SDK and Codex's is the resident
+//!   `codex app-server`; the old `claude -p` and `codex exec` one-shot chat
+//!   lanes were deleted, so each terminal keeps its own executable and chat
+//!   speaks the same id. claude-exp and codex-exp no longer exist as lanes —
+//!   they are accepted **aliases** of `claude` / `codex` ([`ALIASES`]), so
+//!   persisted sessions keep resolving while no picker offers them again.
 //!   ACP families write ` acp` on their chat lane: the same executable is driven
 //!   by the ACP bridge in chat and runs itself in a terminal.
 //!
@@ -90,11 +89,9 @@ pub const CAPABILITIES: &[(&str, Capability)] = &[
     // keeps its child, so a session is stopped as soon as no turn runs — not
     // when the process goes. `claude-exp` is only an alias of this row.
     ("claude", cap("claude-stream-sdk", "resident", "turn")),
-    ("codex", cap("codex-exec-json", "per-turn", "process")),
-    // `codex app-server --listen stdio://` is long-lived and the bridge holds it
-    // across turns (`--resident`). The thread survives a reap, so cancel and
-    // recycle re-attach rather than losing the conversation.
-    ("codex-exp", cap("codex-app-server", "resident", "process")),
+    // Codex chat is the resident `codex app-server` lane now; the old `codex
+    // exec` chat lane was deleted. Terminal still runs the `codex` executable.
+    ("codex", cap("codex-app-server", "resident", "process")),
     // `zcode.cjs app-server` keeps its native session and run_in_background
     // work alive across turns; cancel stops the child, the session resumes by id.
     ("zcode", cap("zcode-app-server", "resident", "process")),
@@ -186,7 +183,6 @@ pub enum ProtocolFamily {
 const PROTOCOL_FAMILIES: &[(&str, ProtocolFamily)] = &[
     ("claude", ProtocolFamily::Anthropic),
     ("codex", ProtocolFamily::OpenAi),
-    ("codex-exp", ProtocolFamily::OpenAi),
     ("opencode", ProtocolFamily::Acp),
     ("gemini", ProtocolFamily::Acp),
     ("grok", ProtocolFamily::Acp),
@@ -313,30 +309,21 @@ pub const CLIS: &[Family] = &[
         lanes: Some(&[
             (
                 "chat",
-                &[
-                    Lane {
-                        id: "codex-exp",
-                        mark: Some("X"),
-                        engine: Some("Codex App Server"),
-                        ..LANE
-                    },
-                    // 计划淘汰只写在 chat 这条：chat 那半条路已经交给 codex-exp；终端上它
-                    // 仍是本来的 codex 命令。
-                    Lane {
-                        id: "codex",
-                        engine: Some("codex exec"),
-                        offered: false,
-                        deprecated: true,
-                        replaced_by: Some("codex-exp"),
-                        ..LANE
-                    },
-                ],
+                // One id for both kinds: chat runs the resident App Server,
+                // terminal runs the `codex` executable. The old `codex exec`
+                // chat lane is gone; `codex-exp` is only an input alias.
+                &[Lane {
+                    id: "codex",
+                    mark: Some("X"),
+                    engine: Some("Codex App Server"),
+                    ..LANE
+                }],
             ),
             (
                 "terminal",
                 &[Lane {
                     id: "codex",
-                    mark: Some("E"),
+                    mark: Some("X"),
                     engine: Some("codex"),
                     ..LANE
                 }],
@@ -534,10 +521,12 @@ pub const CLIS: &[Family] = &[
 ];
 
 /// Retired lane ids that still resolve to a live one. `claude-exp` was the
-/// internal id of the Agent SDK chat lane; that lane is now simply `claude`.
-/// Persisted sessions, provider pools and queued items still spell the old id,
-/// so every lookup accepts it — but the catalogue never offers it again.
-pub const ALIASES: &[(&str, &str)] = &[("claude-exp", "claude")];
+/// internal id of the Agent SDK chat lane (now simply `claude`); `codex-exp`
+/// was the App Server chat lane (now `codex`, after the old `codex exec` chat
+/// lane was deleted). Persisted sessions, provider pools and queued items still
+/// spell the old ids, so every lookup accepts them — but the catalogue never
+/// offers them again.
+pub const ALIASES: &[(&str, &str)] = &[("claude-exp", "claude"), ("codex-exp", "codex")];
 
 fn alias_of(key: &str) -> String {
     ALIASES.iter().find(|(alias, _)| *alias == key).map_or_else(
@@ -1030,6 +1019,7 @@ mod tests {
         for cli in [
             "claude",
             "claude-exp",
+            "codex",
             "codex-exp",
             "zcode",
             "agy",
@@ -1038,7 +1028,7 @@ mod tests {
             assert!(is_resident(cli), "{cli}");
             assert_eq!(transport_of(cli), "claude-stream");
         }
-        for cli in ["codex", "opencode", "dsh", "", "not-a-cli"] {
+        for cli in ["opencode", "dsh", "", "not-a-cli"] {
             assert!(!is_resident(cli), "{cli}");
             assert_eq!(transport_of(cli), "cli-process");
         }
@@ -1075,6 +1065,24 @@ mod tests {
     }
 
     #[test]
+    fn retired_codex_exp_is_an_alias_of_codex() {
+        // The old App Server lane id still resolves everywhere, but the
+        // catalogue only declares `codex` (chat = App Server, terminal = the
+        // `codex` executable; the old `codex exec` chat lane is deleted).
+        assert_eq!(name_of(" CODEX-EXP "), "codex");
+        assert_eq!(capability_of("codex-exp"), capability_of("codex"));
+        assert_eq!(
+            family_of("codex-exp").map(|family| family.id),
+            Some("codex")
+        );
+        let value = snapshot();
+        assert!(value["display"].get("codex-exp").is_none());
+        assert_eq!(value["aliases"]["codex-exp"], "codex");
+        assert_eq!(value["display"]["codex"]["engine"], "Codex App Server");
+        assert_eq!(value["display"]["codex"]["shortMark"], "X");
+    }
+
+    #[test]
     fn trimming_matches_ecmascript_not_unicode_white_space() {
         // Mirrors `String.prototype.trim`: these fold to the live lane.
         assert_eq!(name_of("\u{FEFF}CLAUDE-EXP\u{FEFF}"), "claude");
@@ -1094,8 +1102,10 @@ mod tests {
         assert_eq!(display["claude"]["engine"], "Claude Agent SDK");
         assert_eq!(display["claude"]["shortMark"], "C");
         assert!(display["claude"].get("kinds").is_none());
-        assert_eq!(display["codex"]["shortMark"], "E");
-        assert_eq!(display["codex"]["replacedBy"], "codex-exp");
+        assert_eq!(display["codex"]["shortMark"], "X");
+        assert_eq!(display["codex"]["engine"], "Codex App Server");
+        assert!(display["codex"].get("replacedBy").is_none());
+        assert!(display["codex"].get("kinds").is_none());
         assert_eq!(display["opencode"]["engine"], "opencode acp");
         assert!(display["opencode"].get("kinds").is_none());
         assert_eq!(display["qoder"]["shortMark"], "Q");
@@ -1129,7 +1139,7 @@ mod tests {
             json!(["low", "medium", "high", "xhigh", "max"])
         );
         assert_eq!(value["efforts"]["claude"]["default"], "medium");
-        assert_eq!(value["efforts"]["codex-exp"]["default"], "xhigh");
+        assert_eq!(value["efforts"]["codex"]["default"], "xhigh");
         assert_eq!(
             value["efforts"]["agy"]["levels"],
             json!(["", "low", "medium", "high", "xhigh", "max"])

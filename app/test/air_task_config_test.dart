@@ -316,7 +316,7 @@ void main() {
           body: AirQuickComposer(
             settings: settings,
             httpClient: _providerClient(<String>[], const []),
-            clis: const ['claude-exp', 'codex-exp'],
+            clis: const ['claude-exp', 'codex'],
             busy: false,
             onSubmit:
                 ({
@@ -345,7 +345,7 @@ void main() {
     );
     await tester.tap(aiPill);
     await tester.pumpAndSettle();
-    final codex = find.byKey(const ValueKey('run-cli-option-codex-exp'));
+    final codex = find.byKey(const ValueKey('run-cli-option-codex'));
     await tester.ensureVisible(codex);
     await tester.tap(codex);
     await tester.pumpAndSettle();
@@ -362,9 +362,9 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('air-quick-submit')));
     await tester.pumpAndSettle();
-    expect(submittedCli, 'codex-exp');
+    expect(submittedCli, 'codex');
     expect(submittedRuntime!.cli, submittedCli);
-    expect(submittedRuntime!.toCreateBody()['cli'], 'codex-exp');
+    expect(submittedRuntime!.toCreateBody()['cli'], 'codex');
     expect(tester.takeException(), isNull);
   });
 

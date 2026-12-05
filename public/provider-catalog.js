@@ -166,12 +166,11 @@
       colour: '#20a66a',
       update: { package: '@openai/codex', command: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh' },
       lanes: {
-        chat: [
-          { id: 'codex-exp', mark: 'X', engine: 'Codex App Server' },
-          // 计划淘汰只写在 chat 这条目上：终端里它仍是本来的 codex 命令。
-          { id: 'codex', engine: 'codex exec', offered: false, deprecated: true, replacedBy: 'codex-exp' },
-        ],
-        terminal: [{ id: 'codex', mark: 'E', engine: 'codex' }],
+        // One id for both kinds: chat runs the resident App Server, terminal
+        // runs the `codex` executable. The old `codex exec` chat lane is gone;
+        // `codex-exp` is only an input alias.
+        chat: [{ id: 'codex', mark: 'X', engine: 'Codex App Server' }],
+        terminal: [{ id: 'codex', mark: 'X', engine: 'codex' }],
       },
     },
     // ACP：同一个可执行文件，chat 里由 acp.js 桥驱动（小字写出这层），终端里就是它自己。
@@ -250,10 +249,10 @@
   const CLI_DEFAULT_COLOUR = '#8b949e';
   const CLI_DEFAULT_KINDS = ['chat', 'terminal'];
 
-  // Retired ids resolve to the lane that replaced them (claude-exp -> claude).
-  // Persisted sessions keep displaying as Claude; the catalogue never offers
-  // the alias again.
-  const CLI_ALIASES = { 'claude-exp': 'claude' };
+  // Retired ids resolve to the lane that replaced them (claude-exp -> claude,
+  // codex-exp -> codex). Persisted sessions keep displaying as their family;
+  // the catalogue never offers an alias again.
+  const CLI_ALIASES = { 'claude-exp': 'claude', 'codex-exp': 'codex' };
   const cliKey = cli => {
     const key = String(cli == null ? '' : cli).trim().toLowerCase();
     return CLI_ALIASES[key] || key;
@@ -322,7 +321,6 @@
       }
     },
     'codex': {"label": "Reasoning Level", "levels": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"], "default": "xhigh"},
-    'codex-exp': {"label": "Reasoning Level", "levels": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"], "default": "xhigh"},
     'opencode': {"label": "Variant", "levels": ["", "minimal", "low", "medium", "high", "max"], "default": ""},
     'pi': {"label": "Thinking Level", "levels": ["", "off", "minimal", "low", "medium", "high", "xhigh"], "default": ""},
     'agy': {
@@ -543,8 +541,8 @@
   function cliShortMark(cli) {
     // Product badges do not distinguish current and legacy execution engines.
     const id = cliKey(cli);
-    if (id === 'claude' || id === 'claude-exp') return 'C';
-    if (id === 'codex' || id === 'codex-exp') return 'X';
+    if (id === 'claude') return 'C';
+    if (id === 'codex') return 'X';
     const entry = cliEntry(cli);
     if (entry) return entry.shortMark;
     // An unknown id still gets its own letter; an empty one has none to give,
@@ -1433,6 +1431,8 @@
     cliProviderless,
     cliDeprecated,
     cliReplacedBy,
+    // Trim, lowercase and fold a retired alias to its lane (codex-exp -> codex).
+    cliCanonical: cliKey,
     cliFamilyOf,
     cliFamilyName,
     cliLanesOf,

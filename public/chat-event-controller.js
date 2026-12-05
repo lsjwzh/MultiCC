@@ -252,6 +252,14 @@
     // gets the key back, which is what the unit tests assert against.
     const tr = (key, params) => (typeof host.translate === 'function' ? host.translate(key, params) : key);
 
+    // host.cliMeta is keyed by canonical lane id only; a persisted record can
+    // still name a retired alias (codex-exp), so fold it before the lookup.
+    const canonicalCli = id => {
+      const api = global && global.MultiCCProviderCatalog;
+      return api && api.cliCanonical ? api.cliCanonical(id) : id;
+    };
+    const cliLabel = id => host.cliMeta?.[canonicalCli(id)]?.label || id;
+
     function resetProviderRouteGate() {
       providerRouteProtocolVersion = 0;
       activeProviderRoute = null;
@@ -701,7 +709,7 @@
               ['history_clear_keep', 'manual_native_context_rotate', 'auto_native_context_rotate'].includes(message.reason)
                 ? 'cliHandoffAppliedCheckpoint'
                 : 'cliHandoffAppliedTransfer',
-              { from: message.fromCli, to: message.toCli },
+              { from: canonicalCli(message.fromCli), to: canonicalCli(message.toCli) },
             ));
           } else if (message.subtype === 'agent_notes' && Array.isArray(message.notes)) host.addAgentNotes?.(message.notes);
           else if (message.message) {
@@ -733,8 +741,8 @@
           // Same keys the App renders (chat_provider.dart) — one wording, two
           // clients. The lane labels themselves are catalog data, not text.
           host.addSystemMsg?.('⇄ ' + tr('cliSwitched', {
-            from: host.cliMeta?.[message.fromCli]?.label || message.fromCli,
-            to: host.cliMeta?.[message.cli]?.label || message.cli,
+            from: cliLabel(message.fromCli),
+            to: cliLabel(message.cli),
             resumed: message.reusedTarget ? tr('cliSessionResumedSuffix') : '',
           }));
           // 继承的子 agent 路由随切换被改（清除 / 换成目标家族默认 / 从无到有）：

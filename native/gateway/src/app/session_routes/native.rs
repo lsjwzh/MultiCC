@@ -663,6 +663,10 @@ async fn create_record(
         if kind == "terminal" && create_rules::chat_only_cli(cli) {
             return Err(fail(400, &format!("{cli} only supports chat sessions")));
         }
+        // A retired alias (`codex-exp`, `claude-exp`) is accepted as input but a
+        // record only ever stores the live lane id.
+        let live_cli = cli_capability::name_of(cli);
+        let cli = live_cli.as_str();
         if !input["experimentalMode"].is_null() {
             return Err(fail(400, "experimental session mode requires the native terminal-mirror owner"));
         }
@@ -1162,6 +1166,8 @@ pub(super) async fn allocate_task_session(
             if !cli_switch::SUPPORTED_CHAT_CLIS.contains(&cli) {
                 return Err(task_rule("invalid_configuration", 400, "Unsupported CLI", None));
             }
+            let live_cli = cli_capability::name_of(cli);
+            let cli = live_cli.as_str();
             let (_, path, branch, _) = checkout(&dir, &identity.session_id)?;
             let shared = match workspace_owner.as_deref() {
                 Some(owner_id) => {

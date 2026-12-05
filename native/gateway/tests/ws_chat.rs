@@ -1441,20 +1441,6 @@ async fn production_no_node_chat_runs_replays_and_cancels_real_provider_processe
 const NATIVE_CODEX: &str = r#"#!/bin/sh
 [ -z "${ACCESS_TOKEN:-}" ] || exit 91
 printf '%s\n' "$$" > "$HOME/codex-fixture.pid"
-if [ "$1" = exec ]; then
-    resume=no
-    for arg in "$@"; do [ "$arg" = resume ] && resume=yes; done
-    IFS= read -r prompt
-    printf '%s\n' '{"type":"thread.started","thread_id":"codex-fixture-exec"}'
-    if [ "$resume" = yes ]; then
-        reply='标准续轮'; input=16; cache=6; output=4
-    else
-        reply='标准首轮'; input=8; cache=3; output=2
-    fi
-    printf '{"type":"item.completed","item":{"id":"reply","type":"agent_message","text":"%s"}}\n' "$reply"
-    printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens":%s,"output_tokens":%s}}\n' "$input" "$cache" "$output"
-    exit 0
-fi
 [ "$1 $2 $3" = 'app-server --listen stdio://' ] || exit 90
 endpoint=
 for arg in "$@"; do
@@ -1590,10 +1576,12 @@ async fn native_codex_chat_persists_the_thread_reconnects_and_cancels_without_no
     let path = "/ws/chat?session=codex-native";
     let mut socket = gateway.connect_with(path, &[]).await;
     let init = native_frame(&mut socket, "system").await;
-    assert_eq!(init["cli"], "codex-exp");
-    assert_eq!(init["cliAvailability"]["codex-exp"]["available"], true);
-    assert_eq!(init["providerId"], Value::Null);
-    assert_eq!(init["providerName"], Value::Null);
+    // The record is written with the retired alias on purpose: loading it must
+    // fold the lane to `codex`, and every derived frame must speak the live id.
+    assert_eq!(init["cli"], "codex");
+    assert_eq!(init["cliAvailability"]["codex"]["available"], true);
+    assert_eq!(init["providerId"], "codex-official");
+    assert_eq!(init["providerName"], "同 Codex 终端");
     assert_eq!(init["effectiveEffort"], "xhigh");
     for frame in ["background_tasks", "unattended_state", "session_queue"] {
         native_frame(&mut socket, frame).await;
@@ -1774,7 +1762,7 @@ async fn native_codex_chat_persists_the_thread_reconnects_and_cancels_without_no
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn native_codex_exec_and_fixed_provider_run_through_real_websocket() {
+async fn native_codex_managed_provider_routes_through_real_websocket() {
     use axum::{http::HeaderMap, routing::post, Router};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::{
@@ -1809,16 +1797,14 @@ async fn native_codex_exec_and_fixed_provider_run_through_real_websocket() {
     let binary = gateway.dir.join("codex-fixture");
     fs::write(&binary, NATIVE_CODEX).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    let row = |id: &str, cli: &str, provider: Value| {
-        serde_json::json!({
-            "id":id,"kind":"chat","type":"gateway","cwd":gateway.dir.join("work"),"cli":cli,"provider":provider
-        })
-    };
-    add_native_record(&gateway, row("codex-exec", "codex", Value::Null));
-    add_native_record(&gateway, row("codex-legacy", "codex", Value::Null));
+    // `codex` is the App Server chat lane; the old `codex exec` chat records no
+    // longer have an engine to run (the lane was deleted).
     add_native_record(
         &gateway,
-        row("codex-fixed", "codex-exp", Value::from("provider-fixture")),
+        serde_json::json!({
+            "id":"codex-fixed","kind":"chat","type":"gateway",
+            "cwd":gateway.dir.join("work"),"cli":"codex","provider":"provider-fixture"
+        }),
     );
     fs::write(gateway.state.join("providers.json"), serde_json::json!([{
         "id":"provider-fixture","appType":"codex","name":"托管线路","settingsConfig":{
@@ -1827,67 +1813,6 @@ async fn native_codex_exec_and_fixed_provider_run_through_real_websocket() {
         }
     }]).to_string()).unwrap();
     gateway.restart_native();
-
-    let mut socket = gateway
-        .connect_with("/ws/chat?session=codex-exec", &[])
-        .await;
-    let init = native_frame(&mut socket, "system").await;
-    assert_eq!(init["cli"], "codex");
-    assert_eq!(init["providerId"], "codex-official");
-    let empty = native_frame(&mut socket, "chat_history").await;
-    assert_eq!(empty["tokenUsage"]["turnCount"], 0);
-    for frame in ["background_tasks", "unattended_state", "session_queue"] {
-        native_frame(&mut socket, frame).await;
-    }
-    native_codex_turn(
-        &mut socket,
-        "first",
-        "标准首轮",
-        "codex-official",
-        "_default_",
-    )
-    .await;
-    native_codex_turn(
-        &mut socket,
-        "second",
-        "标准续轮",
-        "codex-official",
-        "_default_",
-    )
-    .await;
-    let mut reopened = gateway
-        .connect_with("/ws/chat?session=codex-exec", &[])
-        .await;
-    let init = native_frame(&mut reopened, "system").await;
-    assert_eq!(init["providerTokenWindows"]["all"]["turnCount"], 2);
-    let history = native_frame(&mut reopened, "chat_history").await;
-    assert_eq!(history["tokenUsage"]["turnCount"], 2);
-    assert_eq!(history["tokenUsage"]["inputTokens"], 16);
-    assert_eq!(history["messages"][3]["usage"]["total_tokens"], 10);
-    assert!(history["messages"][3].get("usageCumulative").is_none());
-    let saved = multicc_core::chat_history_file::read_transcript(
-        &gateway.state.join("chat_history/codex-exec.json"),
-    )
-    .unwrap();
-    assert_eq!(
-        multicc_core::js::to_serde(&saved[3])["usageCumulative"]["total_tokens"],
-        20
-    );
-
-    fs::write(
-        gateway.state.join("chat_history/codex-legacy.json"),
-        serde_json::json!([
-            {"role":"assistant","content":"旧首轮","usage":{"input_tokens":8,"cached_input_tokens":3,"output_tokens":2}},
-            {"role":"assistant","content":"旧续轮","usage":{"input_tokens":16,"cached_input_tokens":6,"output_tokens":4}},
-        ]).to_string(),
-    ).unwrap();
-    let mut legacy = gateway
-        .connect_with("/ws/chat?session=codex-legacy", &[])
-        .await;
-    native_frame(&mut legacy, "system").await;
-    let history = native_frame(&mut legacy, "chat_history").await;
-    assert_eq!(history["tokenUsage"]["inputTokens"], 16);
-    assert_eq!(history["messages"][1]["usage"]["total_tokens"], 10);
 
     let mut routed = gateway
         .connect_with("/ws/chat?session=codex-fixed", &[])
@@ -2525,6 +2450,76 @@ async fn agy_cli_accounts_patch_and_default_switch_notify_chat_ws_and_init() {
     let init2 = native_frame(&mut socket2, "system").await;
     assert_eq!(init2["cli"], "agy");
     assert_eq!(init2["cliAccounts"]["agy"], borrowed_id);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_switch_cli_accepts_agy_and_lists_every_canonical_lane() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
+    add_native_record(
+        &gateway,
+        serde_json::json!({"id":"switchy","kind":"chat","cli":"claude"}),
+    );
+    let fake_bin_dir = gateway.state.join("fake-agy-switch-bin");
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+    let fake_agy = fake_bin_dir.join("agy");
+    std::fs::write(&fake_agy, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    gateway.restart_native_with_path(&format!("{}:/usr/bin:/bin", fake_bin_dir.display()));
+
+    // The refusal message is the canonical lane table, byte for byte. A
+    // hand-written subset (the 12-03 regression kept four ids) fails here.
+    let (status, rejected) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/sessions/switchy/switch-cli",
+        serde_json::json!({"cli":"not-a-lane"}),
+    );
+    assert_eq!(status, 400, "{rejected}");
+    assert_eq!(
+        rejected["error"],
+        format!(
+            "cli must be one of: {}",
+            multicc_core::cli_switch::SUPPORTED_CHAT_CLIS.join(", ")
+        )
+    );
+
+    let (status, switched) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/sessions/switchy/switch-cli",
+        serde_json::json!({"cli":"agy"}),
+    );
+    assert_eq!(status, 200, "{switched}");
+    assert_eq!(switched["cli"], "agy");
+    assert_eq!(switched["changed"], true);
+    assert_eq!(switched["cliAvailability"]["agy"]["available"], true);
+
+    // Switching back exercises `apply`'s source-lane guard and the
+    // providerless snapshot for the lane being left.
+    let (status, back) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/sessions/switchy/switch-cli",
+        serde_json::json!({"cli":"claude"}),
+    );
+    assert_eq!(status, 200, "{back}");
+    assert_eq!(back["cli"], "claude");
+
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.state.join("sessions.json")).unwrap())
+            .unwrap();
+    let row = saved["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "switchy")
+        .unwrap();
+    assert_eq!(row["cli"], "claude");
+    assert!(row["cliStates"]["agy"].is_object());
 }
 
 #[cfg(unix)]

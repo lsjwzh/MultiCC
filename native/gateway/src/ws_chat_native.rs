@@ -1604,7 +1604,6 @@ async fn prepare_turn(
             ));
         }
         let options = codex::Launch {
-            app_server: store::is_codex_app(&state.stored.record),
             cwd: state.stored.cwd.clone(),
             home: app.home_dir.clone(),
             thread: (!thread.is_empty()).then(|| thread.clone()),
@@ -1825,11 +1824,7 @@ async fn prepare_turn(
         let home = app.home_dir.clone();
         let effort = options.effort.clone();
         let model = options.model.clone();
-        let cli = if options.app_server {
-            "codex-exp"
-        } else {
-            "codex"
-        };
+        let cli = "codex";
         options.effort = shell::blocking(move || {
             Ok(launch::codex_effort(
                 cli,
@@ -2667,7 +2662,6 @@ async fn run_turn(
                     let state = session.lock().await;
                     let thread = &state.stored.native_id;
                     codex::Launch {
-                        app_server: store::is_codex_app(&state.stored.record),
                         cwd: state.stored.cwd.clone(),
                         home: app.home_dir.clone(),
                         thread: (!thread.is_empty()).then(|| thread.clone()),
@@ -2705,11 +2699,7 @@ async fn run_turn(
                 let home = app.home_dir.clone();
                 let effort = next_options.effort.clone();
                 let model = next_options.model.clone();
-                let cli = if next_options.app_server {
-                    "codex-exp"
-                } else {
-                    "codex"
-                };
+                let cli = "codex";
                 if let Ok(resolved_effort) = shell::blocking(move || {
                     Ok(launch::codex_effort(
                         cli,
@@ -3270,12 +3260,7 @@ async fn finish(
                 .and_then(Value::as_f64)
                 .map_or(if codex { V::Null } else { V::Undefined }, V::Number);
             let raw_usage = event.get("usage").cloned().unwrap_or_else(|| json!({}));
-            let (event_usage, cumulative, epoch) =
-                if codex && !store::is_codex_app(&state.stored.record) {
-                    usage::exec_turn(&raw_usage, &state.stored.messages, &state.stored.native_id)
-                } else {
-                    (raw_usage, V::Undefined, V::Undefined)
-                };
+            let (event_usage, cumulative, epoch) = (raw_usage, V::Undefined, V::Undefined);
             let usage = js::from_serde(&event_usage);
             let has_agent_tool = turn
                 .tools

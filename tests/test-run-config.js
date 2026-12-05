@@ -27,7 +27,7 @@ function withCatalog(fn) {
   global.window = {
     MultiCCProviderCatalog: {
       cliDisplayName: cli => ({ codex: 'Codex', 'codex-exp': 'Codex', opencode: 'OpenCode', codebuddy: 'WorkBuddy', zcode: 'ZCode' }[cli] || cli),
-      cliShortMark: cli => ({ codex: 'E', 'codex-exp': 'X', opencode: 'O', codebuddy: 'W', zcode: 'Z' }[cli] || cli.slice(0, 1).toUpperCase()),
+      cliShortMark: cli => ({ codex: 'X', 'codex-exp': 'X', opencode: 'O', codebuddy: 'W', zcode: 'Z' }[cli] || cli.slice(0, 1).toUpperCase()),
       nativeRouteLabel: cli => (cli === 'codebuddy' ? 'WorkBuddy' : ''),
     },
     // 原生线路名表在 chat-ai-config.js（OPENCODE_NATIVE_NAMES），这里给同一份。
@@ -360,7 +360,7 @@ test('pillModel（固定一条）：CLI · 线路 · 模型，跑线路名不重
       currentModel: 'gpt-5.5',
     });
     assert.equal(model.tone, 'fixed');
-    assert.equal(model.mark, 'E');
+    assert.equal(model.mark, 'X');
     assert.equal(model.text, 'Codex · Lab Responses · gpt-5.5');
     assert.equal(run.pillText(model), 'Codex · Lab Responses · gpt-5.5');
 

@@ -442,12 +442,14 @@ pub fn is_claude(record: &V) -> bool {
     multicc_core::cli_capability::name_of(&cli(record)) == "claude"
 }
 
-pub fn is_codex_app(record: &V) -> bool {
-    record.get("cli") == Some(&V::from("codex-exp"))
+pub fn is_codex(record: &V) -> bool {
+    multicc_core::cli_capability::name_of(&cli(record)) == "codex"
 }
 
-pub fn is_codex(record: &V) -> bool {
-    is_codex_app(record) || record.get("cli") == Some(&V::from("codex"))
+/// Every Codex chat turn now runs the resident App Server; the old `codex
+/// exec` chat lane was deleted (`codex-exp` is an input alias of `codex`).
+pub fn is_codex_app(record: &V) -> bool {
+    is_codex(record)
 }
 
 pub fn supported_cli_name(cli: &str) -> bool {
@@ -455,7 +457,6 @@ pub fn supported_cli_name(cli: &str) -> bool {
         multicc_core::cli_capability::name_of(cli).as_str(),
         "claude"
             | "codex"
-            | "codex-exp"
             | "agy"
             | "opencode"
             | "gemini"

@@ -81,6 +81,7 @@ fn saved_at(value: Option<&Value>) -> i64 {
 fn canonical_lane(cli: &str) -> String {
     match cli {
         "claude-exp" => "claude".to_owned(),
+        "codex-exp" => "codex".to_owned(),
         _ => cli.to_owned(),
     }
 }
@@ -689,7 +690,7 @@ mod tests {
         assert_eq!(list[0]["cli"], "claude");
         // Lane ids are case-sensitive everywhere else; only the exact retired id folds.
         assert_eq!(list[1]["cli"], "CLAUDE-EXP");
-        assert_eq!(list[2]["cli"], "codex-exp");
+        assert_eq!(list[2]["cli"], "codex");
     }
 
     // b) priority 重排 + cli/model/tier/flag 归一化。

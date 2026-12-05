@@ -249,7 +249,7 @@ fn copy_checked(source: &Path, destination: &Path, replace: bool) -> Result<(), 
 
 pub fn prepare(input: &Input) -> Result<Prepared, String> {
     let mut result = Prepared {
-        probe_handled: matches!(input.cli.as_str(), "codex" | "codex-exp"),
+        probe_handled: crate::cli_capability::name_of(&input.cli) == "codex",
         native_session_exists: None,
         synchronized: false,
     };
@@ -383,7 +383,7 @@ mod tests {
         }
         fn input(&self) -> Input {
             Input {
-                cli: "codex-exp".into(),
+                cli: "codex".into(),
                 logical_session_id: "task-1".into(),
                 home_dir: self.0.clone(),
                 native_session_id: Some("thread-1".into()),

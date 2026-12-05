@@ -1594,9 +1594,20 @@
       });
     }
 
-    function showCliSwitchPicker(current, states, availability, cliMeta, hooks) {
+    function showCliSwitchPicker(currentCli, states, availability, cliMeta, hooks) {
       const hk = hooks || {};
       const hasHooks = !!(hk.fetchSpecs && hk.installCli && hk.pollInstall);
+      // cliMeta is keyed by canonical lane id, but a persisted session can still
+      // carry a retired alias (codex-exp) as its current lane or in cliStates.
+      const laneCatalog = providerCatalog();
+      const canonicalCli = id => (laneCatalog && laneCatalog.cliCanonical ? laneCatalog.cliCanonical(id) : id);
+      const current = canonicalCli(currentCli);
+      const stateOf = cli => {
+        if (!states) return undefined;
+        if (states[cli]) return states[cli];
+        const alias = Object.keys(states).find(key => canonicalCli(key) === cli);
+        return alias ? states[alias] : undefined;
+      };
       return new Promise(resolve => {
         // 本地可用性快照: 安装完成后就地更新, 既刷新 option 文案也放行确认切换
         const availLocal = Object.assign({}, availability || {});
@@ -1642,7 +1653,7 @@
           // 只提供当前 chat 线路；旧会话在下方仍按产品名显示当前 CLI。
           const kinds = (meta && meta.kinds) || ['chat', 'terminal'];
           if (kinds.indexOf('chat') === -1) continue;
-          const sessionState = states && states[value];
+          const sessionState = stateOf(value);
           const installed = availLocal[value]?.available !== false;
           const option = doc.createElement('option');
           option.value = value;
@@ -1652,9 +1663,9 @@
           optionMap[value] = option;
           select.appendChild(option);
         }
-        // Retired ids are never offered again, but a persisted session may still
-        // carry one: preselect the lane that replaced it (claude-exp -> claude).
-        select.value = current === 'codex' ? 'codex-exp' : (current === 'claude-exp' ? 'claude' : current);
+        // Retired ids are never offered again; `current` is already folded to
+        // the lane that replaced it.
+        select.value = current;
         const targetInfo = doc.createElement('div');
         targetInfo.style.cssText = 'min-height:34px;font-size:12px;color:var(--chat-muted);line-height:1.5;margin-bottom:8px;';
         const resetRow = doc.createElement('label');
@@ -1691,7 +1702,7 @@
           const option = optionMap[cli];
           if (!option) return;
           const meta = cliMeta?.[cli];
-          const sessionState = states && states[cli];
+          const sessionState = stateOf(cli);
           const installed = isInstalled(cli);
           option.textContent = `${cliLabelText(cli, meta)}${cli === current ? '（当前）' : ''}${installed ? (sessionState?.hasNativeSession ? ' · 继续上次对话' : ' · 开始新对话') : ' · 未安装'}`;
         };
@@ -1773,7 +1784,7 @@
             return;
           }
           if (isInstalled(cli)) {
-            const sessionState = states && states[cli];
+            const sessionState = stateOf(cli);
             targetInfo.textContent = sessionState?.hasNativeSession
               ? `将继续 ${label} 上次的对话，并带上切换后新增的内容。`
               : `将打开新的 ${label} 对话，并带上当前任务信息。`;

@@ -519,10 +519,12 @@ mod tests {
         let clis = client_clis();
         assert_eq!(clis.first().map(String::as_str), Some("claude"));
         assert!(
-            !clis.iter().any(|cli| cli == "claude-exp"),
+            !clis
+                .iter()
+                .any(|cli| cli == "claude-exp" || cli == "codex-exp"),
             "aliases are filtered"
         );
-        assert_eq!(clis.len(), 14);
+        assert_eq!(clis.len(), 13);
     }
 
     #[test]

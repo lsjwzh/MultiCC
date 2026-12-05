@@ -170,11 +170,10 @@ class CliLaneView {
 /// 2026-09-26：两条常驻车道扶正为产品名，两条一次性车道退出 chat；大字照实写
 /// claude / codex（终端里那行大字就是命令名，不再另起 "Claude Code"）。
 ///
-///   家族      场景       车道        大字       小字
+/// 家族      场景       车道        大字       小字
 ///   claude    chat      claude      Claude     Claude Agent SDK  （bundled）
 ///             terminal  claude      Claude     claude
-///   codex     chat      codex-exp   Codex      Codex App Server
-///             chat      codex       Codex      codex exec        （offered: false）
+///   codex     chat      codex       Codex      Codex App Server
 ///             terminal  codex       Codex      codex
 ///   opencode  chat      opencode    OpenCode   opencode acp
 ///             terminal  opencode    OpenCode   opencode
@@ -184,8 +183,8 @@ class CliLaneView {
 ///             terminal  grok        Grok       grok
 ///
 /// `claude` 的 chat 车道是常驻 Agent SDK；终端那份 `claude` 才是 `claude -p` 的
-/// 可执行文件。`codex` 是 `codex exec`：chat 里已经没有它的位置，但终端真的要把
-/// 这两个可执行文件跑起来，所以只退出 chat、留在终端。
+/// 可执行文件。`codex` 同理：chat 跑常驻 App Server，终端跑 `codex` 可执行文件；
+/// 旧的 `codex exec` chat 车道已删除，`codex-exp` 只剩输入别名。
 ///
 /// ACP 三家的 chat 小字是 `<id> acp` —— 那是 MultiCC 起的 acp-bridge 形态，终端里
 /// 却是原生命令 `<id>`，所以这行小字必须逐场景写，不能靠 id 回落。角标跟着名字走
@@ -204,12 +203,14 @@ const Map<String, CliFamily> kCliFamilies = <String, CliFamily>{
   'codex': CliFamily('Codex', AppColors.codex,
       update: CliUpdate(package: '@openai/codex', command: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'),
       lanes: <String, List<CliLane>>{
+        // One id for both kinds: chat runs the resident App Server, terminal
+        // runs the `codex` executable. The old `codex exec` chat lane is gone;
+        // `codex-exp` is only an input alias.
         'chat': <CliLane>[
-          CliLane('codex-exp', mark: 'X', engine: 'Codex App Server'),
-          CliLane('codex', engine: 'codex exec', offered: false, deprecated: true, replacedBy: 'codex-exp'),
+          CliLane('codex', mark: 'X', engine: 'Codex App Server'),
         ],
         'terminal': <CliLane>[
-          CliLane('codex', mark: 'E', engine: 'codex'),
+          CliLane('codex', mark: 'X', engine: 'codex'),
         ],
       }),
   'opencode': CliFamily('OpenCode', AppColors.opencode, mark: 'O',
@@ -263,9 +264,9 @@ const Map<String, CliFamily> kCliFamilies = <String, CliFamily>{
 /// 这个 CLI 目录认识哪两种场景。
 const List<String> kCliKinds = <String>['chat', 'terminal'];
 
-/// 退役 id 折叠到接替它的车道（claude-exp -> claude）：旧会话继续按 Claude
-/// 显示，但选择器不会再提供它。
-const Map<String, String> _cliAliases = <String, String>{'claude-exp': 'claude'};
+/// 退役 id 折叠到接替它的车道（claude-exp -> claude, codex-exp -> codex）：
+/// 旧会话继续按家族显示，但选择器不会再提供别名。
+const Map<String, String> _cliAliases = <String, String>{'claude-exp': 'claude', 'codex-exp': 'codex'};
 
 String _key(String? id) {
   final key = (id ?? '').trim().toLowerCase();

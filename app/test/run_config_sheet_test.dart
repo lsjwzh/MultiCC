@@ -144,7 +144,7 @@ void main() {
         effort: 'medium',
         cliAvailability: {
           SessionCli.claude: true,
-          SessionCli.codexExp: true,
+          SessionCli.codex: true,
         },
       ),
       out,
@@ -185,13 +185,12 @@ void main() {
     expect(find.byKey(const Key('run-order-order')), findsNothing);
     expect(find.byKey(const Key('run-cli-option-claude')), findsOneWidget);
     // 用不了的车道折在「未安装的 N 个」底下，点开才铺出来。
-    expect(find.byKey(const Key('run-cli-option-codex-exp')), findsNothing);
+    expect(find.byKey(const Key('run-cli-option-codex')), findsNothing);
     expect(find.byKey(const Key('run-cli-unavailable-toggle')), findsOneWidget);
     await tester.tap(find.byKey(const Key('run-cli-unavailable-toggle')));
     await tester.pumpAndSettle();
-    // chat 里 codex 给的是常驻那条（codex-exp），一次性车道退出 chat 了。
-    expect(find.byKey(const Key('run-cli-option-codex-exp')), findsOneWidget);
-    expect(find.byKey(const Key('run-cli-option-codex')), findsNothing);
+    // chat 里 codex 就是常驻 App Server 那条。
+    expect(find.byKey(const Key('run-cli-option-codex')), findsOneWidget);
 
     // 模型下拉：线路自带的候选 + 「自定义…」。面板比测试窗口高，先滚到它。
     final modelPicker = find.byType(DropdownButtonFormField<String>).at(1);
@@ -969,7 +968,7 @@ void main() {
         provider: 'relay',
         model: '',
         effort: 'medium',
-        cliAvailability: {SessionCli.claude: true, SessionCli.codexExp: true},
+        cliAvailability: {SessionCli.claude: true, SessionCli.codex: true},
         providerSelection: SessionProviderSelection(
           protocol: 'openai_responses',
           candidates: [
@@ -1000,13 +999,13 @@ void main() {
     await tester.tap(find.text('Codex').first);
     await tester.pumpAndSettle();
     expect(
-      find.byKey(const Key('run-pool-row-codex-exp:relay')),
+      find.byKey(const Key('run-pool-row-codex:relay')),
       findsOneWidget,
     );
 
     await _save(tester);
-    expect(out.value?.providerSelection?.candidates.first.cli, 'codex-exp');
-    expect(out.value?.switchToCli, 'codex-exp', reason: '池子第一条换了车道');
+    expect(out.value?.providerSelection?.candidates.first.cli, 'codex');
+    expect(out.value?.switchToCli, 'codex', reason: '池子第一条换了车道');
   });
 
   testWidgets('遗留的无效行：黄标 + 原因，但不进候选也不算有效行', (tester) async {
@@ -1113,7 +1112,7 @@ void main() {
         httpClient: client,
         cliAvailability: {
           SessionCli.claude: true,
-          SessionCli.codexExp: true,
+          SessionCli.codex: true,
           SessionCli.opencode: true,
         },
         providerSelection: const SessionProviderSelection(
@@ -1168,11 +1167,11 @@ void main() {
     await tester.enterText(find.byKey(const Key('run-add-line-search')), '线路');
     await tester.pumpAndSettle();
     await tester.tap(
-      find.byKey(const Key('run-add-line-codex-exp-codex-exp-line')),
+      find.byKey(const Key('run-add-line-codex-codex-line')),
     );
     await tester.pumpAndSettle();
     expect(
-      find.byKey(const Key('run-pool-row-codex-exp:codex-exp-line')),
+      find.byKey(const Key('run-pool-row-codex:codex-line')),
       findsOneWidget,
     );
   });
@@ -1199,7 +1198,7 @@ void main() {
         effort: 'medium',
         settings: s,
         httpClient: client,
-        cliAvailability: {SessionCli.claude: true, SessionCli.codexExp: true},
+        cliAvailability: {SessionCli.claude: true, SessionCli.codex: true},
         providerSelection: pool,
       ),
       out,
@@ -2095,20 +2094,20 @@ void main() {
 
     // 只有会话现在这条能用：其余全折在「▸ 未安装的 N 个」底下。
     expect(find.byKey(const Key('run-cli-option-claude')), findsOneWidget);
-    expect(find.byKey(const Key('run-cli-option-codex-exp')), findsNothing);
+    expect(find.byKey(const Key('run-cli-option-codex')), findsNothing);
     expect(find.byKey(const Key('run-cli-option-opencode')), findsNothing);
     expect(find.textContaining('未安装的'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('run-cli-unavailable-toggle')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('run-cli-option-codex-exp')), findsOneWidget);
+    expect(find.byKey(const Key('run-cli-option-codex')), findsOneWidget);
     expect(find.byKey(const Key('run-cli-option-opencode')), findsOneWidget);
     expect(find.textContaining('未安装的'), findsOneWidget, reason: '计数行还在，只是换成 ▾');
 
     // 再点一次收回去。
     await tester.tap(find.byKey(const Key('run-cli-unavailable-toggle')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('run-cli-option-codex-exp')), findsNothing);
+    expect(find.byKey(const Key('run-cli-option-codex')), findsNothing);
   });
 
   testWidgets('行首车道菜单每个产品只提供一条现代车道', (tester) async {
@@ -2132,8 +2131,8 @@ void main() {
         .widgetList<PopupMenuItem<String>>(find.byType(PopupMenuItem<String>))
         .map((item) => item.value)
         .toList();
-    expect(items, containsAll(['claude', 'codex-exp']));
-    expect(items, isNot(contains('codex')));
+    expect(items, containsAll(['claude', 'codex']));
+    expect(items, isNot(contains('codex-exp')));
     expect(find.text('Codex'), findsOneWidget);
     expect(find.text('Kimi Code'), findsOneWidget);
     expect(find.text('OpenCode'), findsOneWidget);
@@ -2804,7 +2803,7 @@ void main() {
         settings: s,
         httpClient: laneSwitchClient(),
         cliAvailability: const {
-          SessionCli.codexExp: true,
+          SessionCli.codex: true,
           SessionCli.claude: true,
         },
       ),
@@ -2845,7 +2844,7 @@ void main() {
         httpClient: laneSwitchClient(),
         draft: true,
         cliAvailability: const {
-          SessionCli.codexExp: true,
+          SessionCli.codex: true,
           SessionCli.claude: true,
         },
       ),
