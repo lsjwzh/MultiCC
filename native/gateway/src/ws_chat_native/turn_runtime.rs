@@ -257,14 +257,18 @@ async fn recover_writer(
 /// done before recovering a pending turn, including a reserved turn that may
 /// not yet have recorded the resident PID.
 async fn stop_orphan_resident(app: &App, resident: &V) -> Result<(), String> {
+    // pid/expected/path feed the unix kill path below; windows bails out first.
+    #[cfg_attr(windows, allow(unused_variables))]
     let pid = match resident.get("pid") {
         Some(V::Number(n)) if *n >= 2.0 && n.fract() == 0.0 && *n <= i32::MAX as f64 => *n as u32,
         _ => return Err("missing resident writer pid".into()),
     };
+    #[cfg_attr(windows, allow(unused_variables))]
     let expected =
         store::optional_text(resident, "birth").ok_or("missing resident writer birth")?;
     let guard =
         store::optional_text(resident, "guardTurnId").ok_or("missing resident writer guard")?;
+    #[cfg_attr(windows, allow(unused_variables))]
     let path = ChatWriter::path(&app.data_root, &guard).map_err(|error| error.to_string())?;
     #[cfg(not(unix))]
     return Err("resident writer exit could not be verified after restart".into());

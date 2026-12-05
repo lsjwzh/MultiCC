@@ -268,6 +268,7 @@ async fn backup(
             .await
             .map_err(|err| err.to_string())?;
         if metadata.is_symlink() {
+            #[cfg_attr(windows, allow(unused_variables))] // re-linking a symlink is unix-only
             let target = fs::read_link(&src).await.map_err(|err| err.to_string())?;
             #[cfg(unix)]
             fs::symlink(target, dst)

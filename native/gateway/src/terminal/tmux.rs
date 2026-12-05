@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
-use super::{TerminalBackend, TerminalSize, TerminalSpec};
+#[cfg_attr(windows, allow(unused_imports))] // the tmux backend itself is unix-only
+use super::TerminalBackend;
+use super::{TerminalSize, TerminalSpec};
 
 #[derive(Clone)]
 pub(super) struct Target {

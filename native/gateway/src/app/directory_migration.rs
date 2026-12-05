@@ -286,6 +286,7 @@ async fn transfer(
     } else {
         let operation = random_id::prefixed_id("migration").map_err(|err| err.to_string())?;
         let dir = common.join(operation);
+        #[cfg_attr(windows, allow(unused_mut))] // mutated only by the unix mode() call
         let mut options = fs::DirBuilder::new();
         #[cfg(unix)]
         options.mode(0o700);

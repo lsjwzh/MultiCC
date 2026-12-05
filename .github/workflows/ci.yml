@@ -31,7 +31,9 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Build Rust SQLite
-        run: node scripts/build-rust-kernels.js
+        # --distribution also stages multicc-standalone/multicc-writer: the
+        # migrated installer suite drives the real standalone CLI.
+        run: node scripts/build-rust-kernels.js --distribution
         env:
           MULTICC_RUST_PREBUILT_DIR: ${{ runner.temp }}/multicc-rust-prebuilt
           CARGO_TARGET_DIR: ${{ github.workspace }}/native/target
