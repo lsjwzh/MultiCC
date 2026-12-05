@@ -53,6 +53,26 @@ fn public(op: &V) -> Value {
     value
 }
 
+/// Sessions with due work the scheduler can actually claim.
+///
+/// A pending row parked behind the session's still-open user question
+/// (`blockedByUserInput` equal to the unresolved pending request id) is skipped
+/// by `select`, so waking its session only re-runs a claim that cannot succeed.
+/// That used to happen every second for as long as the question stayed open.
+/// Once the question is resolved or replaced the row is no longer excluded.
+const READY_SESSIONS_SQL: &str = "SELECT DISTINCT o.session_id FROM orchestration_outbox o
+    WHERE o.state='pending' AND o.available_at<=?1 AND o.session_id IS NOT NULL
+    AND json_extract(o.data_json,'$.payload.type') IN
+        ('dispatch.request','dispatch.result','session.work','wait.result','wait.callback','wait.resolved','detached.result','task.interrupted')
+    AND NOT EXISTS (
+        SELECT 1 FROM orchestration_session_work_state w
+        WHERE w.session_id=o.session_id
+        AND json_extract(o.data_json,'$.blockedByUserInput') IS NOT NULL
+        AND json_valid(w.pending_question_json)
+        AND json_extract(w.pending_question_json,'$.requestId')=json_extract(o.data_json,'$.blockedByUserInput')
+        AND COALESCE(json_extract(w.pending_question_json,'$.resolved'),0)<>1)
+    ORDER BY o.session_id";
+
 fn query_ids<P: rusqlite::Params>(db: &Connection, sql: &str, args: P) -> Result<Vec<String>> {
     let mut query = db.prepare(sql).map_err(err)?;
     let ids = query
@@ -872,11 +892,11 @@ pub(super) fn command(store: &mut Store, action: &str, input: &Value) -> Result<
         }
 
         "schedulerReadySessions" => {
-            return Ok(json!(query_ids(store.conn()?, "SELECT DISTINCT session_id FROM orchestration_outbox
-                WHERE state='pending' AND available_at<=?1 AND session_id IS NOT NULL
-                AND json_extract(data_json,'$.payload.type') IN
-                    ('dispatch.request','dispatch.result','session.work','wait.result','wait.callback','wait.resolved','detached.result','task.interrupted')
-                ORDER BY session_id", [input["at"].as_i64().ok_or("clock required")?])?));
+            return Ok(json!(query_ids(
+                store.conn()?,
+                READY_SESSIONS_SQL,
+                [input["at"].as_i64().ok_or("clock required")?]
+            )?));
         }
         _ => {}
     }
@@ -897,4 +917,74 @@ pub(super) fn command(store: &mut Store, action: &str, input: &Value) -> Result<
     };
     tx.commit().map_err(err)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outbox(db: &Connection, id: &str, session: &str, state: &str, available_at: i64, extra: &str) {
+        let body = format!(
+            r#"{{"id":"{id}","sessionId":"{session}","payload":{{"type":"session.work"}}{extra}}}"#
+        );
+        db.execute(
+            "INSERT INTO orchestration_outbox (id, session_id, state, available_at, data_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, session, state, available_at, body],
+        )
+        .unwrap();
+    }
+
+    fn pending(db: &Connection, session: &str, question: &str) {
+        db.execute(
+            "INSERT INTO orchestration_session_work_state (session_id, pending_question_json)
+             VALUES (?1, ?2)",
+            params![session, question],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ready_sessions_skip_only_rows_parked_behind_the_open_question() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE orchestration_outbox (id TEXT PRIMARY KEY, session_id TEXT, state TEXT,
+                available_at INTEGER, data_json TEXT NOT NULL);
+             CREATE TABLE orchestration_session_work_state (session_id TEXT PRIMARY KEY,
+                pending_question_json TEXT NOT NULL);",
+        )
+        .unwrap();
+        let blocked = r#","blockedByUserInput":"q1""#;
+
+        // Parked behind the question that is still open: nothing to claim.
+        outbox(&db, "a", "open-question", "pending", 0, blocked);
+        pending(&db, "open-question", r#"{"requestId":"q1","resolved":false}"#);
+        // The question has been resolved, so the row is claimable again.
+        outbox(&db, "b", "resolved", "pending", 0, blocked);
+        pending(&db, "resolved", r#"{"requestId":"q1","resolved":true}"#);
+        // The row was parked behind an earlier question; a new one is open.
+        outbox(&db, "c", "replaced", "pending", 0, blocked);
+        pending(&db, "replaced", r#"{"requestId":"q2","resolved":false}"#);
+        // No pending question at all.
+        outbox(&db, "d", "none", "pending", 0, blocked);
+        pending(&db, "none", "null");
+        // No work-state row, or one that is not valid JSON, never hides work.
+        outbox(&db, "e", "no-state", "pending", 0, blocked);
+        outbox(&db, "f", "garbled", "pending", 0, blocked);
+        pending(&db, "garbled", "{not json");
+        // An unblocked row keeps its session ready next to a blocked one.
+        outbox(&db, "g", "mixed", "pending", 0, blocked);
+        outbox(&db, "h", "mixed", "pending", 0, "");
+        pending(&db, "mixed", r#"{"requestId":"q1","resolved":false}"#);
+        // Plain due work, and the rows that were never ready.
+        outbox(&db, "i", "plain", "pending", 0, "");
+        outbox(&db, "j", "later", "pending", 99, "");
+        outbox(&db, "k", "leased", "leased", 0, "");
+
+        let ready = query_ids(&db, READY_SESSIONS_SQL, [10]).unwrap();
+        assert_eq!(
+            ready,
+            ["garbled", "mixed", "no-state", "none", "plain", "replaced", "resolved"]
+        );
+    }
 }
