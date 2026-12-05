@@ -1158,12 +1158,7 @@ fn load_transcript_message_timestamps(
         let Ok(stamp) = serde_json::from_str::<TranscriptMsgStamp>(trimmed) else {
             continue;
         };
-        let Some(id) = stamp
-            .id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(id) = stamp.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
         if !needed_ids.contains(id) {
@@ -1323,9 +1318,7 @@ pub(crate) fn start_periodic_scan(app: Arc<App>) -> tokio::task::JoinHandle<()> 
             }
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
-                eprintln!(
-                    "[multicc-gateway] turn_classify: ref timestamp repair skipped: {error}"
-                );
+                eprintln!("[multicc-gateway] turn_classify: ref timestamp repair skipped: {error}");
             }
             Err(error) => {
                 eprintln!(
@@ -1485,7 +1478,10 @@ mod tests {
         )
         .unwrap();
         let task = &board["tasks"]["tsk_old"];
-        assert_eq!(task["status"], "done", "background rescan must not reopen done task");
+        assert_eq!(
+            task["status"], "done",
+            "background rescan must not reopen done task"
+        );
         assert_eq!(
             task["updatedAt"].as_f64().unwrap(),
             sept_ts,
@@ -1573,11 +1569,34 @@ mod tests {
             &std::fs::read_to_string(dir.path().join("task_board.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(board["tasks"]["tsk_polluted"]["refs"][0]["ts"].as_f64().unwrap(), sept_ts);
-        assert_eq!(board["tasks"]["tsk_polluted"]["updatedAt"].as_f64().unwrap(), sept_ts);
-        assert_eq!(board["tasks"]["tsk_active"]["refs"][0]["ts"].as_f64().unwrap(), sept_ts);
-        assert_eq!(board["tasks"]["tsk_active"]["refs"][1]["ts"].as_f64().unwrap(), dec_legit);
-        assert_eq!(board["tasks"]["tsk_active"]["updatedAt"].as_f64().unwrap(), dec_legit);
+        assert_eq!(
+            board["tasks"]["tsk_polluted"]["refs"][0]["ts"]
+                .as_f64()
+                .unwrap(),
+            sept_ts
+        );
+        assert_eq!(
+            board["tasks"]["tsk_polluted"]["updatedAt"]
+                .as_f64()
+                .unwrap(),
+            sept_ts
+        );
+        assert_eq!(
+            board["tasks"]["tsk_active"]["refs"][0]["ts"]
+                .as_f64()
+                .unwrap(),
+            sept_ts
+        );
+        assert_eq!(
+            board["tasks"]["tsk_active"]["refs"][1]["ts"]
+                .as_f64()
+                .unwrap(),
+            dec_legit
+        );
+        assert_eq!(
+            board["tasks"]["tsk_active"]["updatedAt"].as_f64().unwrap(),
+            dec_legit
+        );
 
         // Second pass must be a no-op (idempotent).
         let (tasks2, refs2) = repair_polluted_ref_timestamps(dir.path()).unwrap();
