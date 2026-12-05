@@ -225,11 +225,7 @@ fn prepare_classification(
     Err("TASK_BOARD_REVISION_CONFLICT".into())
 }
 
-fn record_classification_failure(
-    root: &std::path::Path,
-    task_id: &str,
-    error_code: &str,
-) {
+fn record_classification_failure(root: &std::path::Path, task_id: &str, error_code: &str) {
     let clean_err = normalize::error(&json!(error_code));
     for _ in 0..5 {
         let Ok(mut board_val) = task_native::read_board(root) else {
