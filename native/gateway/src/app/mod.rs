@@ -828,6 +828,8 @@ pub struct App {
     pub(crate) aux_jobs: std::sync::OnceLock<Arc<aux_runtime::Runtime>>,
     pub(crate) inflight_classify:
         tokio::sync::Mutex<std::collections::HashMap<String, turn_classify::InflightEntry>>,
+    pub(crate) scan_classify_cooldown:
+        Mutex<std::collections::HashMap<String, turn_classify::ScanCooldownEntry>>,
     pub(crate) inflight_board_classify: tokio::sync::Mutex<std::collections::HashSet<String>>,
     pub(crate) cron_execution: cron_runtime::ExecutionLocks,
     pub(crate) cron_lock: tokio::sync::Mutex<()>,
@@ -1024,6 +1026,7 @@ impl App {
             channels: Default::default(),
             aux_jobs: Default::default(),
             inflight_classify: Default::default(),
+            scan_classify_cooldown: Default::default(),
             inflight_board_classify: Default::default(),
             cron_execution: Default::default(),
             cron_lock: Default::default(),

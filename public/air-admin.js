@@ -341,10 +341,10 @@
     // 本地过滤按标题（和目录名）匹配：它仍是即时反馈，也是全文检索不可用时的退路。
     const matched = !needle ? rows
       : rows.filter(task => `${task.title || ''} ${directoryName(task.dirId)}`.toLowerCase().includes(needle));
-    // 等我处理 / 待办默认「最早的消息时间在前」：放得最久的那条先处理。
+    // 等我处理 / 待办默认「最早的消息时间在前」：放得最久的那条先处理；其余按最近消息时间倒序。
     return status === 'needs' || status === 'todo'
       ? matched.sort((a, b) => todoAt(a) - todoAt(b) || String(a.id || '').localeCompare(String(b.id || '')))
-      : matched.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+      : matched.sort((a, b) => todoAt(b) - todoAt(a) || Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
   }
 
   /**
@@ -414,7 +414,8 @@
     // 命中时，这一行就是「为什么它被搜出来」的唯一解释。
     const snippet = window.MultiCCTaskSearch?.snippetNode?.(options.snippet);
     if (snippet) copy.append(snippet);
-    body.append(copy, make('time', task.updatedAt ? new Date(task.updatedAt).toLocaleString(getLocale(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''));
+    const shownAt = todoAt(task);
+    body.append(copy, make('time', shownAt ? new Date(shownAt).toLocaleString(getLocale(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''));
     row.append(body);
     // 行尾只有一颗动词按钮：忽略 / 取消忽略、标记 / 取消待办、标记达成随状态换。
     const todo = root.MultiCCAirTaskTodo?.rowButton(task);
