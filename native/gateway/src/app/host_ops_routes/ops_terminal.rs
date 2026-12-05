@@ -728,7 +728,7 @@ pub(super) fn find_in_path(name: &str) -> Option<PathBuf> {
     let name = format!("{name}.exe");
     std::env::split_paths(&path)
         .map(|dir| {
-            let candidate = dir.join(std::path::Path::new(name));
+            let candidate = dir.join(std::path::Path::new(&name));
             if candidate.is_absolute() {
                 Ok(candidate)
             } else {

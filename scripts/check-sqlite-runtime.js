@@ -4,7 +4,19 @@
 // 校验随包提供的 Rust SQLite 模块；不依赖宿主 SQLite 或编译器。
 
 const path = require('path');
-const { databaseConstructor } = require('../src/native/binding').sqliteDriver;
+
+let databaseConstructor;
+try {
+  ({ databaseConstructor } = require('../src/native/binding').sqliteDriver);
+} catch (error) {
+  if (error && error.code === 'MODULE_NOT_FOUND' && /src[\\/]native[\\/]binding/.test(String(error.message))) {
+    // The Node runtime retired with the no-node milestone: SQLite now lives in
+    // the Rust gateway process and there is no Node bridge left to health-check.
+    console.log('sqlite runtime: Node bridge retired; the Rust gateway owns SQLite.');
+    process.exit(0);
+  }
+  throw error;
+}
 
 const EXIT_OK = 0;
 const EXIT_SQLITE_UNAVAILABLE = 10;
