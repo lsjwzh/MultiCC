@@ -19,7 +19,7 @@ pub mod auth;
 pub mod auto_provider_routing;
 mod aux_goal;
 pub(crate) mod aux_runtime;
-mod aux_transport;
+pub(crate) mod aux_transport;
 pub mod claude_models;
 pub mod cli_switch;
 mod cron_calendar;
@@ -1446,6 +1446,9 @@ pub async fn handle(
         }
         Route::Plugins(plugins::Route::Channels) if !app.node_enabled => {
             return resident_channels::list(&app, &ctx).await
+        }
+        Route::Plugins(plugins::Route::Recheck) if !app.node_enabled => {
+            return plugins::recheck_native(&app, &ctx, &body, &peer).await
         }
         Route::Plugins(plugins::Route::Management(op)) => {
             return plugins::handle_management(&app, op, &ctx, &body, &peer).await;

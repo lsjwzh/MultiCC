@@ -342,19 +342,82 @@ pub(crate) fn task_state_payload_from_record(record: &V) -> V {
     chat_task_state_frame::payload(task, &facts)
 }
 
+pub(super) fn task_short_code(stored: &super::Stored) -> String {
+    task_state_facts(stored).task_short_code
+}
+
+pub(crate) fn notify_json(
+    phase: &str,
+    goal: &str,
+    classify_state: Option<&str>,
+    goal_state: Option<&str>,
+    short_code: &str,
+    custom_message: Option<&str>,
+) -> Value {
+    let (state, default_classify, label) = match phase {
+        "succeeded" => ("succeeded", "D", "执行成功"),
+        "released" | "cancelled" => ("cancelled", "E", "已取消"),
+        "failed" | "error" => ("error", "E", "API 异常，未自动重试"),
+        "waiting" => ("waiting", "W", "等待交互"),
+        "background" => ("waiting", "B", "后台等待"),
+        _ => ("running", "P", "处理中"),
+    };
+    let classify = classify_state
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_classify);
+    let trimmed_goal = goal.trim();
+    let trimmed_code = short_code.trim();
+    let message = match custom_message.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => explicit.to_owned(),
+        None if trimmed_goal.is_empty() => label.to_owned(),
+        None if state == "error" => format!("出现异常：{trimmed_goal}"),
+        None => format!("{label}：{trimmed_goal}"),
+    };
+    let mut frame = json!({
+        "type": "notify",
+        "state": state,
+        "classifyState": classify,
+        "message": message,
+        "taskShortCode": trimmed_code,
+        "taskGoal": trimmed_goal,
+    });
+    if classify == "D" {
+        let normalized_goal_state = goal_state
+            .map(str::trim)
+            .filter(|s| matches!(*s, "achieved" | "interact"));
+        frame["goalState"] = normalized_goal_state
+            .map(|s| json!(s))
+            .unwrap_or(Value::Null);
+        frame["voiceMessage"] = json!(multicc_core::push_routes::format_completion_voice(
+            trimmed_code,
+            trimmed_goal,
+        ));
+    }
+    frame
+}
+
 pub(super) fn notify(phase: &str, goal: &str) -> V {
-    let (state, label) = match phase {
-        "succeeded" => ("succeeded", "执行成功"),
-        "released" => ("cancelled", "已取消"),
-        "waiting" => ("waiting", "等待交互"),
-        _ => ("running", "处理中"),
-    };
-    let message = if goal.is_empty() {
-        label.to_owned()
-    } else {
-        format!("{label}：{goal}")
-    };
-    value(json!({"type":"notify","state":state,"message":message}))
+    value(notify_json(phase, goal, None, None, "", None))
+}
+
+pub(crate) fn notify_frame(
+    phase: &str,
+    goal: &str,
+    classify_state: Option<&str>,
+    goal_state: Option<&str>,
+    short_code: &str,
+    custom_message: Option<&str>,
+) -> (V, Value) {
+    let raw = notify_json(
+        phase,
+        goal,
+        classify_state,
+        goal_state,
+        short_code,
+        custom_message,
+    );
+    (value(raw.clone()), raw)
 }
 
 pub(super) fn classify_provider_error(
@@ -494,4 +557,48 @@ pub(super) fn require_shell_route(session_id: &str) -> V {
             )),
         ),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notify_json_includes_rich_fields_and_preserves_legacy_keys() {
+        let d_achieved = notify_json(
+            "succeeded",
+            "修复推送通知",
+            Some("D"),
+            Some("achieved"),
+            "AB12",
+            None,
+        );
+        assert_eq!(d_achieved["type"], "notify");
+        assert_eq!(d_achieved["state"], "succeeded");
+        assert_eq!(d_achieved["classifyState"], "D");
+        assert_eq!(d_achieved["goalState"], "achieved");
+        assert_eq!(d_achieved["taskShortCode"], "AB12");
+        assert_eq!(d_achieved["taskGoal"], "修复推送通知");
+        assert_eq!(d_achieved["message"], "执行成功：修复推送通知");
+        assert_eq!(
+            d_achieved["voiceMessage"],
+            "任务 AB12，修复推送通知，本轮执行成功"
+        );
+
+        let w = notify_json("waiting", "确认方案", Some("W"), None, "CD34", None);
+        assert_eq!(w["state"], "waiting");
+        assert_eq!(w["classifyState"], "W");
+        assert!(w.get("goalState").is_none());
+        assert!(w.get("voiceMessage").is_none());
+
+        let e = notify_json("failed", "", Some("E"), None, "", Some("上游 503"));
+        assert_eq!(e["state"], "error");
+        assert_eq!(e["classifyState"], "E");
+        assert_eq!(e["message"], "上游 503");
+
+        let cancelled = notify_json("released", "构建", None, None, "", None);
+        assert_eq!(cancelled["state"], "cancelled");
+        assert_eq!(cancelled["classifyState"], "E");
+        assert_eq!(cancelled["message"], "已取消：构建");
+    }
 }

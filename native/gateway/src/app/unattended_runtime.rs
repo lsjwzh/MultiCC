@@ -193,6 +193,155 @@ fn notify(app: &App, id: &str, next: &Value) {
     );
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnattendedTerminalOutcome {
+    pub phase: &'static str,
+    pub classify_state: &'static str,
+    pub goal_state: Option<&'static str>,
+    pub stamp_achieved: bool,
+    pub message: String,
+}
+
+/// Map an unattended transition leaving `"active"` (`achieved` / `needs_human`
+/// / `stalled` / `exhausted` / `error`) into the `notify` frame + push spec,
+/// matching retired `unattended_host/effects.rs::apply`.
+pub(crate) fn unattended_terminal_outcome(
+    action: Option<&str>,
+    next_state: &Value,
+    explicit_message: Option<&str>,
+) -> Option<UnattendedTerminalOutcome> {
+    let kind = action
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !matches!(
+                    *s,
+                    "none" | "inject" | "evaluate" | "fault_continue" | "fault_wait"
+                )
+        })
+        .or_else(|| next_state["status"].as_str().map(str::trim))?;
+    let (phase, classify_state, goal_state, stamp_achieved, fallback) = match kind {
+        "achieved" => ("succeeded", "D", Some("achieved"), true, "目标已达成"),
+        "needs_human" => ("waiting", "W", None, false, "需要人工介入"),
+        "stalled" => ("waiting", "W", None, false, "无人值守已停滞，需要人工介入"),
+        "exhausted" => ("failed", "E", None, false, "已达到最长值守时间"),
+        "error" => ("failed", "E", None, false, "无人值守异常停止"),
+        _ => return None,
+    };
+    let last = &next_state["lastVerdict"];
+    let message = explicit_message
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            last["humanReason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            last["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(fallback)
+        .to_owned();
+    Some(UnattendedTerminalOutcome {
+        phase,
+        classify_state,
+        goal_state,
+        stamp_achieved,
+        message,
+    })
+}
+
+async fn apply_terminal_effects(
+    app: &Arc<App>,
+    session_id: &str,
+    action: Option<&str>,
+    explicit_message: Option<&str>,
+    next_state: &Value,
+) {
+    let Some(outcome) = unattended_terminal_outcome(action, next_state, explicit_message) else {
+        return;
+    };
+    if outcome.stamp_achieved {
+        if let Err(error) = crate::ws_chat_native::lifecycle::patch_task_state(
+            app,
+            session_id,
+            "set-goal-achieved",
+            &Value::Null,
+        )
+        .await
+        {
+            eprintln!(
+                "[multicc-gateway] unattended goalState=achieved patch skipped ({session_id}): {error}"
+            );
+        }
+    }
+    let record = crate::ws_chat_native::lifecycle::read_record(app, session_id)
+        .await
+        .ok()
+        .unwrap_or(Value::Null);
+    let dir_id = record["dirId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let label = record["label"].as_str().unwrap_or("");
+    let task_goal = record["taskState"]["goal"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            next_state["goal"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    let task_id = record["taskState"]["taskId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let root = app.data_root.clone();
+    let short_code = tokio::task::spawn_blocking(move || {
+        crate::ws_chat_native::lifecycle::task_short_code(&root, task_id.as_deref())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    let (notify_js, notify_json) = crate::ws_chat_native::frames::notify_frame(
+        outcome.phase,
+        task_goal,
+        Some(outcome.classify_state),
+        outcome.goal_state,
+        &short_code,
+        Some(&outcome.message),
+    );
+    app.native_chat.publish(session_id, notify_js, false);
+    super::workspace_stream::mirror_notify(app, dir_id.as_deref(), session_id, &notify_json).await;
+    let dedup_id = format!(
+        "unattended:{}:{}",
+        next_state["status"].as_str().unwrap_or(outcome.phase),
+        next_state["updatedAt"].as_i64().unwrap_or(0)
+    );
+    super::web_push::turn_notification_with(
+        app,
+        &super::web_push::TurnNotificationSpec {
+            session_id,
+            label,
+            classify_state: outcome.classify_state,
+            goal_state: outcome.goal_state,
+            body: Some(&outcome.message),
+            turn_id: Some(&dedup_id),
+            error_category: None,
+            bypass_cooldown: true,
+        },
+    );
+}
+
 async fn blocking<T: Send + 'static>(
     action: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -296,7 +445,7 @@ pub(crate) async fn chat_state(
 
 /// Call after the turn's output and result are durable and its session mutex is released.
 pub(crate) async fn turn_ended(
-    app: &App,
+    app: &Arc<App>,
     records: &Arc<SessionRecords>,
     session: &str,
     mut facts: Value,
@@ -340,13 +489,20 @@ pub(crate) async fn turn_ended(
                 work.clone()
             };
             let cancelled = if work != pending && work["kind"] == "evaluate" { work["id"].clone() } else { Value::Null };
+            let action = decision["action"].as_str().map(str::to_owned);
+            let message = decision["message"].as_str().map(str::to_owned);
             save(record, next, &pending);
-            Ok(Some((next.clone(), cancelled)))
+            Ok(Some((next.clone(), cancelled, action, message)))
         })
     }).await?;
-    if let Some((next, cancel)) = changed {
+    drop(_session);
+    if let Some((next, cancel, action, message)) = changed {
         notify(app, session, &next);
         cancel_aux(app, &cancel).await;
+        if next["status"] != "active" {
+            apply_terminal_effects(app, session, action.as_deref(), message.as_deref(), &next)
+                .await;
+        }
     }
     Ok(())
 }
@@ -588,14 +744,25 @@ async fn evaluate(
     } else {
         Value::Null
     };
-    replace(
+    let committed = replace(
         app,
         records,
         id,
         (evaluating, claimed_work),
-        (next, pending),
+        (next.clone(), pending),
     )
     .await?;
+    drop(_session);
+    if committed && !blocked {
+        apply_terminal_effects(
+            app,
+            id,
+            decision["action"].as_str(),
+            decision["message"].as_str(),
+            &next,
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -620,10 +787,21 @@ async fn advance(app: &Arc<App>, records: &Arc<SessionRecords>, id: &str) -> Res
         next["retryAt"] = Value::Null;
         next["retryCategory"] = Value::Null;
         next["pausedBy"] = Value::Null;
+        let reason = format!("{} 已达到最长值守时间", rules::UNATTENDED_TAG);
         next["lastVerdict"] = json!({"verdict":"needs_human","reason":"已达到最长值守时间",
-            "nextInstruction":"","humanReason":format!("{} 已达到最长值守时间", rules::UNATTENDED_TAG),"at":at});
-        if replace(app, records, id, (state, work.clone()), (next, Value::Null)).await? {
+            "nextInstruction":"","humanReason":reason,"at":at});
+        let committed = replace(
+            app,
+            records,
+            id,
+            (state, work.clone()),
+            (next.clone(), Value::Null),
+        )
+        .await?;
+        drop(_session);
+        if committed {
             cancel_aux(app, &work["id"]).await;
+            apply_terminal_effects(app, id, Some("exhausted"), Some(&reason), &next).await;
         }
     } else if work["kind"] == "evaluate" {
         evaluate(app, records, id, state, work).await?;
@@ -752,7 +930,12 @@ pub(crate) async fn recover(app: &Arc<App>, records: &Arc<SessionRecords>) -> Re
         }
         if next != state || pending != work {
             let _session = lock(app, &id).await;
-            replace(app, records, &id, (state, work), (next, pending)).await?;
+            let committed =
+                replace(app, records, &id, (state, work), (next.clone(), pending)).await?;
+            drop(_session);
+            if committed && next["status"] != "active" {
+                apply_terminal_effects(app, &id, None, None, &next).await;
+            }
         }
     }
     Ok(())
@@ -773,4 +956,75 @@ pub(crate) async fn sweep(app: Arc<App>, records: Arc<SessionRecords>) -> Result
         })
         .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unattended_terminal_outcome_maps_completion_and_fallback_states() {
+        let achieved = unattended_terminal_outcome(
+            Some("achieved"),
+            &json!({"status": "achieved", "lastVerdict": {"reason": "所有测试通过"}}),
+            None,
+        )
+        .expect("achieved outcome");
+        assert_eq!(achieved.phase, "succeeded");
+        assert_eq!(achieved.classify_state, "D");
+        assert_eq!(achieved.goal_state, Some("achieved"));
+        assert!(achieved.stamp_achieved);
+        assert_eq!(achieved.message, "所有测试通过");
+
+        let needs_human = unattended_terminal_outcome(
+            Some("needs_human"),
+            &json!({"status": "needs_human", "lastVerdict": {"humanReason": "需要输入密钥"}}),
+            None,
+        )
+        .expect("needs_human outcome");
+        assert_eq!(needs_human.phase, "waiting");
+        assert_eq!(needs_human.classify_state, "W");
+        assert_eq!(needs_human.goal_state, None);
+        assert!(!needs_human.stamp_achieved);
+        assert_eq!(needs_human.message, "需要输入密钥");
+
+        let stalled = unattended_terminal_outcome(
+            Some("stalled"),
+            &json!({"status": "needs_human", "lastVerdict": {}}),
+            Some("连续停滞"),
+        )
+        .expect("stalled outcome");
+        assert_eq!(stalled.phase, "waiting");
+        assert_eq!(stalled.classify_state, "W");
+        assert_eq!(stalled.message, "连续停滞");
+
+        let exhausted = unattended_terminal_outcome(
+            Some("exhausted"),
+            &json!({"status": "exhausted", "lastVerdict": {}}),
+            None,
+        )
+        .expect("exhausted outcome");
+        assert_eq!(exhausted.phase, "failed");
+        assert_eq!(exhausted.classify_state, "E");
+        assert_eq!(exhausted.message, "已达到最长值守时间");
+
+        let error = unattended_terminal_outcome(
+            Some("error"),
+            &json!({"status": "error", "lastVerdict": {"reason": "aux failed"}}),
+            None,
+        )
+        .expect("error outcome");
+        assert_eq!(error.phase, "failed");
+        assert_eq!(error.classify_state, "E");
+        assert_eq!(error.message, "aux failed");
+
+        assert!(
+            unattended_terminal_outcome(Some("inject"), &json!({"status": "active"}), None,)
+                .is_none()
+        );
+        assert!(
+            unattended_terminal_outcome(Some("pause"), &json!({"status": "stopped"}), None,)
+                .is_none()
+        );
+    }
 }

@@ -211,6 +211,118 @@ fn decoded(ctx: &RequestCtx, raw: &str) -> Result<String, Response<Body>> {
 
 // ── POST /api/channels/recheck ─────────────────────────────────────────────
 
+fn recheck_category_letters(category: &str) -> Option<&'static [&'static str]> {
+    match category {
+        "error" => Some(&["E"]),
+        "question" => Some(&["W", "D"]),
+        "background" => Some(&["B"]),
+        _ => None,
+    }
+}
+
+async fn recheck_still_active_native(app: &super::App, items: &[Item]) -> Vec<bool> {
+    let root = app.data_root.clone();
+    let records = app.session_records().ok();
+    let sids: Vec<String> = items
+        .iter()
+        .map(|item| item.session_id.to_string_lossy())
+        .collect();
+    let mut streaming_flags = Vec::with_capacity(sids.len());
+    for sid in &sids {
+        let is_streaming = if sid.is_empty() {
+            false
+        } else {
+            crate::ws_chat_native::lifecycle::live(app, sid).await["streaming"] == true
+        };
+        streaming_flags.push(is_streaming);
+    }
+    let snapshot: std::collections::HashMap<String, Option<String>> =
+        tokio::task::spawn_blocking(move || {
+            let mut out = std::collections::HashMap::new();
+            let Some(records) = records else {
+                return out;
+            };
+            let truths = multicc_core::orchestration_store::all_session_schedule_truths(
+                &root.join("orchestration.sqlite"),
+            )
+            .map(|(_, map)| map)
+            .unwrap_or_default();
+            let _ = records.read(|tables| {
+                for (sid, streaming) in sids.iter().zip(streaming_flags.iter()) {
+                    if sid.is_empty() || out.contains_key(sid) {
+                        continue;
+                    }
+                    let key = multicc_core::js::JsString::from(sid.as_str());
+                    let Some(row) = tables.sessions.get(&key).filter(|row| {
+                        row.get("taskExecutionSlot") != Some(&multicc_core::js::JsValue::Bool(true))
+                    }) else {
+                        out.insert(sid.clone(), None);
+                        continue;
+                    };
+                    let row_json = multicc_core::js::to_serde(row);
+                    let reconciled = multicc_core::task_state_reconcile::reconcile_task_state(
+                        row_json.get("taskState"),
+                        truths.get(sid),
+                        None,
+                        *streaming,
+                        None,
+                    );
+                    let letter = reconciled["classifyState"]
+                        .as_str()
+                        .or_else(|| row_json["taskState"]["classifyState"].as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    out.insert(sid.clone(), Some(letter));
+                }
+            });
+            out
+        })
+        .await
+        .unwrap_or_default();
+
+    items
+        .iter()
+        .map(|item| {
+            let category = item.category.to_string_lossy();
+            let Some(letters) = recheck_category_letters(&category) else {
+                return true;
+            };
+            let sid = item.session_id.to_string_lossy();
+            if sid.is_empty() {
+                return true;
+            }
+            match snapshot.get(&sid) {
+                Some(Some(letter)) => letters.contains(&letter.as_str()),
+                _ => false,
+            }
+        })
+        .collect()
+}
+
+pub(crate) async fn recheck_native(
+    app: &super::App,
+    ctx: &RequestCtx,
+    body: &Value,
+    peer: &str,
+) -> Response<Body> {
+    if !http_gate::is_local_request(peer, &ctx.headers) {
+        return error_json(ctx, 403, plugin_routes::ERR_LOCAL_ONLY);
+    }
+    let items = plugin_routes::normalize_recheck_items(body);
+    let active = if items.is_empty() {
+        Vec::new()
+    } else {
+        recheck_still_active_native(app, &items).await
+    };
+    express::send(
+        ctx,
+        200,
+        "application/json; charset=utf-8",
+        plugin_routes::recheck_response(&items, &active).into_bytes(),
+        &[("Cache-Control", plugin_routes::RECHECK_CACHE_CONTROL)],
+    )
+}
+
 async fn recheck(ctx: &RequestCtx, body: &Value, peer: &str, host: u16) -> Response<Body> {
     // `isLocalRequest(req)`: the real client address, not the Host header.
     if !http_gate::is_local_request(peer, &ctx.headers) {

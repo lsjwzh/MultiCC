@@ -135,6 +135,33 @@ pub(crate) fn append(
     Ok(())
 }
 
+/// Mirror a settled session `notify` frame into the directory's workspace event
+/// journal and live `/ws/workspace` + `/ws/meta` subscribers when `dir_id` is
+/// present.
+pub(crate) async fn mirror_notify(
+    app: &App,
+    dir_id: Option<&str>,
+    session_id: &str,
+    notice: &Value,
+) {
+    let Some(dir) = dir_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let mut row = notice.clone();
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert("sessionId".into(), json!(session_id));
+        obj.entry("ts".to_owned())
+            .or_insert_with(|| json!(super::now_ms()));
+    }
+    let owner = app.workspace_stream.clone();
+    let root = app.data_root.clone();
+    let _ = tokio::task::spawn_blocking(move || append(&owner, &root, &dir, row)).await;
+}
+
 fn snapshot(app: &App, scope: &Scope) -> Result<(Value, broadcast::Receiver<Event>), String> {
     let schedule_truths = orchestration_store::all_session_schedule_truths(
         &app.data_root.join("orchestration.sqlite"),

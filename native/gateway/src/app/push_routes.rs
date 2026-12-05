@@ -366,16 +366,24 @@ pub async fn handle(
     body: &Value,
     host: u16,
 ) -> Response<Body> {
-    if !app.node_enabled && route == Route::BarkList {
-        return super::notification_reads::bark_list(app, ctx).await;
-    }
-    if !app.node_enabled
-        && matches!(
-            route,
-            Route::NotifyPost | Route::TestPost | Route::TestBarkPost | Route::TestWebhookPost
-        )
-    {
-        return super::web_push::action(app, ctx, route, body).await;
+    if !app.node_enabled {
+        match route {
+            Route::BarkList => return super::notification_reads::bark_list(app, ctx).await,
+            Route::ChannelGet => {
+                return super::web_push::native_channels::channel_get(app, ctx).await
+            }
+            Route::FcmGet => return super::web_push::native_channels::fcm_status(app, ctx).await,
+            Route::TestChannel => {
+                return super::web_push::native_channels::test_channel(app, ctx, body).await
+            }
+            Route::FcmTest => {
+                return super::web_push::native_channels::fcm_test(app, ctx, body).await
+            }
+            Route::NotifyPost | Route::TestPost | Route::TestBarkPost | Route::TestWebhookPost => {
+                return super::web_push::action(app, ctx, route, body).await;
+            }
+            _ => {}
+        }
     }
     let write =
         ctx.method == Method::POST || ctx.method == Method::PUT || ctx.method == Method::DELETE;
@@ -384,13 +392,36 @@ pub async fn handle(
     } else {
         None
     };
-    if !app.node_enabled
-        && matches!(
-            route,
-            Route::SubscribePost | Route::SubscribeDelete | Route::ValidatePost
-        )
-    {
-        return super::web_push::subscription(&app.data_root, ctx, route, body).await;
+    if !app.node_enabled {
+        match route {
+            Route::SubscribePost | Route::SubscribeDelete | Route::ValidatePost => {
+                return super::web_push::subscription(&app.data_root, ctx, route, body).await;
+            }
+            Route::BarkAction => {
+                return super::notification_reads::bark_action(app, ctx, body).await;
+            }
+            Route::ChannelReplace => {
+                return super::web_push::native_channels::channel_replace(app, ctx, body).await;
+            }
+            Route::ChannelUpsert => {
+                return super::web_push::native_channels::channel_upsert(app, ctx, body).await;
+            }
+            Route::ChannelRemove => {
+                let parts = segments(&ctx.path).unwrap_or_default();
+                let id = match decoded(ctx, part(&parts, 2)) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                return super::web_push::native_channels::channel_remove(app, ctx, &id).await;
+            }
+            Route::FcmRegister => {
+                return super::web_push::native_channels::fcm_register(app, ctx, body).await;
+            }
+            Route::FcmRemove => {
+                return super::web_push::native_channels::fcm_remove(app, ctx, body).await;
+            }
+            _ => {}
+        }
     }
     answer(ctx, route, body, host).await
 }

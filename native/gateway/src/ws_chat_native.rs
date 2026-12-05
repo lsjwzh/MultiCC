@@ -3208,7 +3208,7 @@ struct TurnEnd {
 }
 
 impl TurnEnd {
-    async fn report_unattended(&self, app: &App, id: &str) {
+    async fn report_unattended(&self, app: &Arc<App>, id: &str) {
         let Some(facts) = self
             .unattended
             .clone()
@@ -3220,7 +3220,7 @@ impl TurnEnd {
     }
 }
 
-async fn report_unattended(app: &App, id: &str, facts: Value) {
+async fn report_unattended(app: &Arc<App>, id: &str, facts: Value) {
     let result = async {
         let records = app.session_records()?;
         crate::app::unattended_runtime::turn_ended(app, &records, id, facts).await
@@ -3849,16 +3849,114 @@ async fn finish(
         }
         let _ = crate::app::air_routes::native::refresh_after_write(app).await;
     }
+    let route_phase = if phase == "waiting" {
+        "released"
+    } else {
+        phase
+    };
+    let mut route_event = turn.route.event(id, route_phase, fence);
+    quota_guard::set(
+        &mut route_event,
+        "errorCategory",
+        api_error.get("category").cloned().unwrap_or(V::Null),
+    );
+    let reason = if phase == "waiting" {
+        "user_input_required"
+    } else {
+        "finalize"
+    };
+    quota_guard::set(&mut route_event, "reasonCode", V::from(reason));
+    host.publish(id, turn.attribute(route_event), false);
+
+    let effective_phase = if awaiting.is_some() && phase == "succeeded" {
+        "waiting"
+    } else {
+        phase
+    };
+    let effective_classify = match effective_phase {
+        "waiting" => "W",
+        "failed" | "released" => "E",
+        _ => "D",
+    };
+    let goal = state
+        .stored
+        .record
+        .get("taskState")
+        .and_then(|task| optional_text(task, "goal"))
+        .unwrap_or_default();
+    let dir_id = optional_text(&state.stored.record, "dirId");
+    let mut short_code = frames::task_short_code(&state.stored);
+    if short_code.is_empty() {
+        let task_for_code = turn.task.clone().or_else(|| {
+            state
+                .stored
+                .record
+                .get("taskState")
+                .and_then(|task| optional_text(task, "taskId"))
+        });
+        if task_for_code.is_some() {
+            let root = app.data_root.clone();
+            short_code = shell::blocking(move || {
+                lifecycle::task_short_code(&root, task_for_code.as_deref())
+            })
+            .await
+            .unwrap_or_default();
+        }
+    }
+    let error_notice = (effective_phase == "failed").then(|| {
+        optional_text(&api_error, "userAction")
+            .or_else(|| optional_text(&api_error, "rootCause"))
+            .or_else(|| optional_text(&api_error, "reason"))
+            .unwrap_or_else(|| "API 异常，未自动重试".to_owned())
+    });
+    let should_emit_notify =
+        (!is_system_session || turn.task.is_some()) || (codex && phase != "failed");
+    if should_emit_notify {
+        let (notify_js, notify_json) = frames::notify_frame(
+            effective_phase,
+            &goal,
+            Some(effective_classify),
+            None,
+            &short_code,
+            error_notice.as_deref(),
+        );
+        host.publish(id, turn.attribute(notify_js), false);
+        crate::app::workspace_stream::mirror_notify(app, dir_id.as_deref(), id, &notify_json).await;
+    }
+
+    let mut record = js::to_serde(&state.stored.record);
+    record["id"] = json!(id);
+    let unattended_active = record["unattended"]["status"] == "active";
+    let has_assistant_text = !js::js_trim(&content).is_empty()
+        || state.stored.messages.iter().any(|row| {
+            is_role(row, "assistant") && !js::js_trim(&store::text(row, "content")).is_empty()
+        });
+    let held = match effective_phase {
+        "failed" => unattended_active,
+        "waiting" => unattended_active && (awaiting.is_some() || has_assistant_text),
+        _ => unattended_active && has_assistant_text,
+    };
+    let d_newly_completed = if durable && phase == "succeeded" {
+        crate::app::standalone_events::completed(app, &record, turn_id).await
+    } else {
+        false
+    };
     // Kick off asynchronous Aux goal/phase/goalState classification on settled
     // chat turns (`D`, or `W` when no goal has been extracted yet).
-    if durable
+    let will_spawn_classify = durable
         && !is_system_session
         && store::text(&state.stored.record, "kind") == "chat"
         && matches!(
             final_classify_state,
             Some("D") | Some("W") if final_classify_state == Some("D") || prior_goal_empty
-        )
-    {
+        );
+    let label = record["label"].as_str().unwrap_or("");
+    let should_push_d = durable && effective_classify == "D" && d_newly_completed && !held;
+    let defer_d_push = should_push_d
+        && will_spawn_classify
+        && app.aux_jobs.get().is_some()
+        && crate::app::aux_transport::status_summary(&app.data_root)["configured"] == true;
+    if will_spawn_classify {
         let msgs: Vec<Value> = state
             .stored
             .messages
@@ -3880,58 +3978,61 @@ async fn finish(
                 anchor_message_id,
                 latest_reply: (!content.trim().is_empty()).then(|| content.clone()),
                 source: "turn-end",
+                push_deferral: defer_d_push.then(|| crate::app::turn_classify::TurnPushDeferral {
+                    label: label.to_owned(),
+                    fallback_goal: goal.clone(),
+                }),
             },
         );
     }
-    let route_phase = if phase == "waiting" {
-        "released"
-    } else {
-        phase
-    };
-    let mut route_event = turn.route.event(id, route_phase, fence);
-    quota_guard::set(
-        &mut route_event,
-        "errorCategory",
-        api_error.get("category").cloned().unwrap_or(V::Null),
-    );
-    let reason = if phase == "waiting" {
-        "user_input_required"
-    } else {
-        "finalize"
-    };
-    quota_guard::set(&mut route_event, "reasonCode", V::from(reason));
-    host.publish(id, turn.attribute(route_event), false);
-    if (turn.task.is_some() || codex) && phase != "failed" {
-        let goal = state
-            .stored
-            .record
-            .get("taskState")
-            .and_then(|task| optional_text(task, "goal"));
-        host.publish(
-            id,
-            turn.attribute(frames::notify(
-                if awaiting.is_some() && phase == "succeeded" {
-                    "waiting"
-                } else {
-                    phase
-                },
-                goal.as_deref().unwrap_or(""),
-            )),
-            false,
+    if should_push_d && !defer_d_push {
+        crate::app::web_push::turn_notification_with(
+            app,
+            &crate::app::web_push::TurnNotificationSpec {
+                session_id: id,
+                label,
+                classify_state: "D",
+                goal_state: None,
+                body: (!goal.trim().is_empty()).then_some(goal.as_str()),
+                turn_id: Some(turn_id),
+                error_category: None,
+                bypass_cooldown: false,
+            },
         );
-    }
-    if durable && phase == "succeeded" {
-        let mut record = js::to_serde(&state.stored.record);
-        record["id"] = json!(id);
-        let held = record["unattended"]["status"] == "active"
-            && (!js::js_trim(&content).is_empty()
-                || state.stored.messages.iter().any(|row| {
-                    is_role(row, "assistant")
-                        && !js::js_trim(&store::text(row, "content")).is_empty()
-                }));
-        if crate::app::standalone_events::completed(app, &record, turn_id).await && !held {
-            crate::app::web_push::turn_notification(app, &record, awaiting.is_some());
-        }
+    } else if durable
+        && effective_classify == "W"
+        && (!is_system_session || turn.task.is_some())
+        && !held
+        && (phase != "succeeded" || d_newly_completed)
+    {
+        crate::app::web_push::turn_notification_with(
+            app,
+            &crate::app::web_push::TurnNotificationSpec {
+                session_id: id,
+                label,
+                classify_state: "W",
+                goal_state: None,
+                body: (!goal.trim().is_empty()).then_some(goal.as_str()),
+                turn_id: Some(turn_id),
+                error_category: None,
+                bypass_cooldown: false,
+            },
+        );
+    } else if durable && phase == "failed" && (!is_system_session || turn.task.is_some()) && !held {
+        let err_cat = optional_text(&api_error, "category");
+        crate::app::web_push::turn_notification_with(
+            app,
+            &crate::app::web_push::TurnNotificationSpec {
+                session_id: id,
+                label,
+                classify_state: "E",
+                goal_state: None,
+                body: error_notice.as_deref(),
+                turn_id: Some(turn_id),
+                error_category: err_cat.as_deref(),
+                bypass_cooldown: false,
+            },
+        );
     }
     host.hub.clear_replay(id);
     host.publish(

@@ -197,13 +197,15 @@ pub(super) async fn broadcast(app: &App, payload: &Value) -> io::Result<Counts> 
         .as_str()
         .filter(|_| payload["locale"] == "zh")
     {
-        Some("waiting" | "succeeded") => {
+        Some("waiting" | "succeeded" | "error") => {
             let mut translated = payload.clone();
-            let label = if payload["type"] == "waiting" {
-                "Action Required"
-            } else {
-                "Execution succeeded"
-            };
+            let spec = payload["classifyState"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| payload["type"].as_str().unwrap_or("succeeded"));
+            let goal_state = payload["goalState"].as_str();
+            let label =
+                multicc_core::push_routes::notification_title_phrase(spec, "en", goal_state);
             translated["locale"] = json!("en");
             translated["title"] = json!(format!(
                 "MultiCC #{}: {label}",

@@ -13,6 +13,7 @@ use express::RequestCtx;
 
 mod business;
 mod delivery;
+pub(crate) mod native_channels;
 
 const PUBLIC: &str = "VAPID_PUBLIC_KEY";
 const PRIVATE: &str = "VAPID_PRIVATE_KEY";
@@ -164,6 +165,10 @@ fn update(file: &Path, route: Route, body: Value) -> io::Result<Value> {
     Ok(dto::ok_body())
 }
 
+pub(super) fn subscription_count(file: &Path) -> usize {
+    subscriptions(file).map(|rows| rows.len()).unwrap_or(0)
+}
+
 pub async fn subscription(
     root: &Path,
     ctx: &RequestCtx,
@@ -221,6 +226,7 @@ struct DeliveryHealth {
     failed: usize,
     last: Option<(i64, String)>,
     cooldown: HashMap<String, i64>,
+    notified_turns: HashMap<String, i64>,
     webhook: Option<(i64, bool)>,
     bark: Option<(i64, bool)>,
 }
@@ -268,6 +274,40 @@ async fn webhook(app: &super::App, url: &str, payload: &Value) -> bool {
         .is_ok_and(|reply| (200..300).contains(&reply.status));
     app.push_delivery.health.lock().unwrap().webhook = Some((time, success));
     success
+}
+
+pub(super) async fn bark_single(
+    app: &super::App,
+    mut url: url::Url,
+    title: &str,
+    body: &str,
+    link: &str,
+) -> Result<(), &'static str> {
+    {
+        let Ok(mut path) = url.path_segments_mut() else {
+            return Err("invalid_bark_address");
+        };
+        path.pop_if_empty().push(title).push(body);
+    }
+    url.query_pairs_mut()
+        .append_pair("group", "multicc")
+        .append_pair("url", link);
+    let mut request = crate::outbound::Request::get(url, std::time::Duration::from_secs(8));
+    request.max_body = Some(64 * 1024);
+    let time = super::now_ms();
+    let result = match app.outbound.send(request).await {
+        Ok(reply)
+            if (200..300).contains(&reply.status)
+                && serde_json::from_slice::<Value>(&reply.body)
+                    .is_ok_and(|body| body["code"] == 200) =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err("bark_rejected"),
+        Err(_) => Err("network_error"),
+    };
+    app.push_delivery.health.lock().unwrap().bark = Some((time, result.is_ok()));
+    result
 }
 
 async fn bark(
@@ -355,39 +395,119 @@ pub(super) async fn action(
     express::json(ctx, status, &value, &[])
 }
 
-/// Only called for a durable native outcome. The runner owns execution
-/// deferrals and hands us the final user-visible outcome after release.
-pub(crate) fn turn_notification(app: &std::sync::Arc<super::App>, record: &Value, waiting: bool) {
-    let Some(session) = record["id"].as_str() else {
-        return;
+#[derive(Debug, Clone)]
+pub(crate) struct TurnNotificationSpec<'a> {
+    pub session_id: &'a str,
+    pub label: &'a str,
+    pub classify_state: &'a str,
+    pub goal_state: Option<&'a str>,
+    pub body: Option<&'a str>,
+    pub turn_id: Option<&'a str>,
+    pub error_category: Option<&'a str>,
+    pub bypass_cooldown: bool,
+}
+
+fn push_type_for_classify(classify_state: &str) -> &'static str {
+    match classify_state.trim().to_ascii_uppercase().as_str() {
+        "E" => "error",
+        "W" | "B" | "C" => "waiting",
+        _ => "succeeded",
+    }
+}
+
+/// Build the canonical turn notification payload for Web Push, Webhook, and Bark.
+pub(crate) fn build_turn_payload(spec: &TurnNotificationSpec<'_>) -> Value {
+    let classify = match spec.classify_state.trim().to_ascii_uppercase().as_str() {
+        "E" => "E",
+        "W" | "C" => "W",
+        "B" => "B",
+        _ => "D",
     };
-    let kind = if waiting { "waiting" } else { "succeeded" };
+    let kind = push_type_for_classify(classify);
+    let goal_state = if classify == "D" {
+        spec.goal_state
+            .map(str::trim)
+            .filter(|s| matches!(*s, "achieved" | "interact"))
+    } else {
+        None
+    };
+    let title_phrase = dto::notification_title_phrase(classify, "zh", goal_state);
+    let raw_body = spec
+        .body
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let l = spec.label.trim();
+            (!l.is_empty()).then_some(l)
+        })
+        .unwrap_or(spec.session_id);
+    let summary: String = raw_body.chars().take(160).collect();
+    let mut payload = json!({
+        "title": format!("MultiCC #{}: {title_phrase}", spec.session_id),
+        "body": summary,
+        "sessionId": spec.session_id,
+        "type": kind,
+        "classifyState": classify,
+        "goalState": goal_state,
+        "locale": "zh",
+        "tag": format!("multicc-{}", spec.session_id),
+        "url": "/manage",
+    });
+    if let Some(cat) = spec.error_category.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["errorCategory"] = json!(cat);
+    }
+    payload
+}
+
+/// Check whether `turn_id` for `session_id` has already fired a push.
+pub(crate) fn has_notified_turn(app: &super::App, session_id: &str, turn_id: &str) -> bool {
+    let key = format!("{session_id}:{turn_id}");
+    app.push_delivery
+        .health
+        .lock()
+        .unwrap()
+        .notified_turns
+        .contains_key(&key)
+}
+
+/// Dispatch a turn / unattended notification across Web Push, Webhook, Bark, and
+/// matching plugin channel subscriptions. Enforces turn-level deduplication
+/// (`session_id:turn_id`) and optional per-session 8s cooldown. Returns `true`
+/// if notification delivery was scheduled.
+pub(crate) fn turn_notification_with(
+    app: &std::sync::Arc<super::App>,
+    spec: &TurnNotificationSpec<'_>,
+) -> bool {
+    let session = spec.session_id.trim();
+    if session.is_empty() {
+        return false;
+    }
     let time = super::now_ms();
     {
         let mut state = app.push_delivery.health.lock().unwrap();
         state
+            .notified_turns
+            .retain(|_, sent| time.saturating_sub(*sent) < 600_000);
+        if let Some(turn_id) = spec.turn_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let key = format!("{session}:{turn_id}");
+            if state.notified_turns.contains_key(&key) {
+                return false;
+            }
+            state.notified_turns.insert(key, time);
+        }
+        state
             .cooldown
             .retain(|_, sent| time.saturating_sub(*sent) < 8000);
-        if state.cooldown.contains_key(session) {
-            return;
+        if !spec.bypass_cooldown && state.cooldown.contains_key(session) {
+            return false;
         }
         state.cooldown.insert(session.into(), time);
     }
-    let label = record["label"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .unwrap_or(session);
-    let summary: String = label.chars().take(160).collect();
-    let vocab = multicc_core::classify_vocab::catalog_value();
-    let letter = if waiting { "W" } else { "D" };
-    let title = vocab["classifyDisplay"][letter]["pushTitle"]
-        .as_str()
-        .unwrap_or(kind);
-    let payload = json!({
-        "title":format!("MultiCC #{session}: {title}"), "body":summary,
-        "sessionId":session,"type":kind,"locale":"zh","tag":format!("multicc-{session}"),
-        "url":"/manage"
-    });
+    let payload = build_turn_payload(spec);
+    let session_owned = session.to_owned();
+    let kind_owned = payload["type"].as_str().unwrap_or("succeeded").to_owned();
+    let classify_owned = payload["classifyState"].as_str().map(str::to_owned);
+    let summary_owned = payload["body"].as_str().unwrap_or_default().to_owned();
     let app = app.clone();
     tokio::spawn(async move {
         let cfg = app.notifications.snapshot();
@@ -416,6 +536,126 @@ pub(crate) fn turn_notification(app: &std::sync::Arc<super::App>, record: &Value
                 }
             }
         };
-        tokio::join!(web, webhook, bark);
+        let channels = native_channels::dispatch_channels(
+            &app,
+            &session_owned,
+            &kind_owned,
+            classify_owned.as_deref(),
+            &summary_owned,
+        );
+        tokio::join!(web, webhook, bark, channels);
     });
+    true
+}
+
+/// Only called for a durable native outcome. The runner owns execution
+/// deferrals and hands us the final user-visible outcome after release.
+#[allow(dead_code)]
+pub(crate) fn turn_notification(app: &std::sync::Arc<super::App>, record: &Value, waiting: bool) {
+    let Some(session) = record["id"].as_str() else {
+        return;
+    };
+    let label = record["label"].as_str().unwrap_or("");
+    let goal = record["taskState"]["goal"].as_str();
+    let goal_state = record["taskState"]["goalState"].as_str();
+    let classify_state = if waiting { "W" } else { "D" };
+    turn_notification_with(
+        app,
+        &TurnNotificationSpec {
+            session_id: session,
+            label,
+            classify_state,
+            goal_state,
+            body: goal.filter(|g| !g.trim().is_empty()),
+            turn_id: None,
+            error_category: None,
+            bypass_cooldown: false,
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_turn_payload_handles_d_goal_states_w_b_and_e() {
+        let achieved = build_turn_payload(&TurnNotificationSpec {
+            session_id: "s1",
+            label: "Fix login",
+            classify_state: "D",
+            goal_state: Some("achieved"),
+            body: Some("修复登录页"),
+            turn_id: Some("t1"),
+            error_category: None,
+            bypass_cooldown: false,
+        });
+        assert_eq!(achieved["type"], "succeeded");
+        assert_eq!(achieved["classifyState"], "D");
+        assert_eq!(achieved["goalState"], "achieved");
+        assert_eq!(achieved["title"], "MultiCC #s1: 达成目标");
+        assert_eq!(achieved["body"], "修复登录页");
+
+        let interact = build_turn_payload(&TurnNotificationSpec {
+            session_id: "s1",
+            label: "Fix login",
+            classify_state: "D",
+            goal_state: Some("interact"),
+            body: None,
+            turn_id: Some("t2"),
+            error_category: None,
+            bypass_cooldown: false,
+        });
+        assert_eq!(interact["type"], "succeeded");
+        assert_eq!(interact["classifyState"], "D");
+        assert_eq!(interact["goalState"], "interact");
+        assert_eq!(interact["title"], "MultiCC #s1: 需要交互");
+        assert_eq!(interact["body"], "Fix login");
+
+        let plain_d = build_turn_payload(&TurnNotificationSpec {
+            session_id: "s1",
+            label: "Fix login",
+            classify_state: "D",
+            goal_state: None,
+            body: None,
+            turn_id: None,
+            error_category: None,
+            bypass_cooldown: false,
+        });
+        assert_eq!(plain_d["type"], "succeeded");
+        assert_eq!(plain_d["classifyState"], "D");
+        assert_eq!(plain_d["goalState"], Value::Null);
+        assert_eq!(plain_d["title"], "MultiCC #s1: 执行成功");
+
+        let waiting = build_turn_payload(&TurnNotificationSpec {
+            session_id: "s2",
+            label: "Need choice",
+            classify_state: "W",
+            goal_state: Some("achieved"),
+            body: Some("请选择方案"),
+            turn_id: None,
+            error_category: None,
+            bypass_cooldown: false,
+        });
+        assert_eq!(waiting["type"], "waiting");
+        assert_eq!(waiting["classifyState"], "W");
+        assert_eq!(waiting["goalState"], Value::Null);
+        assert_eq!(waiting["title"], "MultiCC #s2: 等待操作");
+
+        let failed = build_turn_payload(&TurnNotificationSpec {
+            session_id: "s3",
+            label: "Build",
+            classify_state: "E",
+            goal_state: None,
+            body: Some("API 异常"),
+            turn_id: None,
+            error_category: Some("upstream_5xx"),
+            bypass_cooldown: false,
+        });
+        assert_eq!(failed["type"], "error");
+        assert_eq!(failed["classifyState"], "E");
+        assert_eq!(failed["goalState"], Value::Null);
+        assert_eq!(failed["title"], "MultiCC #s3: 出现异常");
+        assert_eq!(failed["errorCategory"], "upstream_5xx");
+    }
 }

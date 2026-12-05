@@ -36,10 +36,17 @@ const SCAN_INTERVAL_SECS: u64 = 60;
 const SCAN_MAX_QUEUE: u64 = 20;
 const SCAN_RETHROTTLE_MS: f64 = 120_000.0;
 const SCAN_MAX_PER_TICK: usize = 5;
+const PUSH_FALLBACK_TIMEOUT_SECS: u64 = 12;
 
 #[derive(Debug, Clone)]
 pub(crate) struct InflightEntry {
     pub job_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TurnPushDeferral {
+    pub label: String,
+    pub fallback_goal: String,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +57,7 @@ pub(crate) struct TurnClassifyTrigger {
     pub anchor_message_id: Option<String>,
     pub latest_reply: Option<String>,
     pub source: &'static str,
+    pub push_deferral: Option<TurnPushDeferral>,
 }
 
 #[derive(Debug)]
@@ -269,14 +277,42 @@ fn sync_task_board_after_classify(
     Err("TASK_BOARD_REVISION_CONFLICT".into())
 }
 
+fn fire_fallback_push(
+    app: &Arc<App>,
+    session_id: &str,
+    turn_id: Option<&str>,
+    deferral: &TurnPushDeferral,
+) {
+    let body = deferral.fallback_goal.trim();
+    super::web_push::turn_notification_with(
+        app,
+        &super::web_push::TurnNotificationSpec {
+            session_id,
+            label: &deferral.label,
+            classify_state: "D",
+            goal_state: None,
+            body: (!body.is_empty()).then_some(body),
+            turn_id,
+            error_category: None,
+            bypass_cooldown: false,
+        },
+    );
+}
+
 /// Run one turn classification against `app.aux_jobs` and commit the verdict
 /// if the session has not moved on in the meantime.
 pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigger) {
+    let session_id = trigger.session_id.clone();
     let Some(aux) = app.aux_jobs.get().cloned() else {
+        if let Some(deferral) = trigger.push_deferral.as_ref() {
+            fire_fallback_push(&app, &session_id, trigger.turn_id.as_deref(), deferral);
+        }
         return;
     };
-    let session_id = trigger.session_id.clone();
     let Ok(record) = lifecycle::read_record(&app, &session_id).await else {
+        if let Some(deferral) = trigger.push_deferral.as_ref() {
+            fire_fallback_push(&app, &session_id, trigger.turn_id.as_deref(), deferral);
+        }
         return;
     };
     if record.is_null() || is_system_session(&record) {
@@ -302,6 +338,9 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
     let Some(conversation_prompt) =
         build_conversation_prompt(&history_rows, trigger.latest_reply.as_deref())
     else {
+        if let Some(deferral) = trigger.push_deferral.as_ref() {
+            fire_fallback_push(&app, &session_id, trigger.turn_id.as_deref(), deferral);
+        }
         return;
     };
     let history_ctx = extract_history_context(&history_rows);
@@ -333,6 +372,9 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
                 .map(str::to_owned)
         });
     let Ok(job_id) = random_uuid_v4() else {
+        if let Some(deferral) = trigger.push_deferral.as_ref() {
+            fire_fallback_push(&app, &session_id, trigger.turn_id.as_deref(), deferral);
+        }
         return;
     };
     let triggered_at = now_ms() as f64;
@@ -349,6 +391,31 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
     };
     if let Some(prev) = previous {
         let _ = aux.cancel(&prev.job_id).await;
+    }
+
+    if let (Some(deferral), Some(turn_id)) =
+        (trigger.push_deferral.as_ref(), trigger.turn_id.as_deref())
+    {
+        let timer_app = app.clone();
+        let timer_sid = session_id.clone();
+        let timer_tid = turn_id.to_owned();
+        let timer_job = job_id.clone();
+        let timer_def = deferral.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(PUSH_FALLBACK_TIMEOUT_SECS)).await;
+            if super::web_push::has_notified_turn(&timer_app, &timer_sid, &timer_tid) {
+                return;
+            }
+            let still_current = {
+                let inflight = timer_app.inflight_classify.lock().await;
+                inflight
+                    .get(&timer_sid)
+                    .is_some_and(|entry| entry.job_id == timer_job)
+            };
+            if still_current {
+                fire_fallback_push(&timer_app, &timer_sid, Some(&timer_tid), &timer_def);
+            }
+        });
     }
 
     let job = json!({
@@ -547,6 +614,72 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
         if let Some(bc_trigger) = board_classify_trigger {
             task_board_classify::spawn_classify(app.clone(), bc_trigger);
         }
+
+        if committed.next_task_state["classifyState"] == "D" {
+            let goal = committed.next_task_state["goal"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let goal_state = committed.next_task_state["goalState"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| matches!(*s, "achieved" | "interact"))
+                .map(str::to_owned);
+            let resolved_task_id = committed.next_task_state["taskId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(task_id);
+            let root = app.data_root.clone();
+            let short_code = tokio::task::spawn_blocking(move || {
+                lifecycle::task_short_code(&root, resolved_task_id.as_deref()).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let (notify_js, notify_json) = frames::notify_frame(
+                "succeeded",
+                &goal,
+                Some("D"),
+                goal_state.as_deref(),
+                &short_code,
+                None,
+            );
+            app.native_chat.publish(&session_id, notify_js, false);
+            super::workspace_stream::mirror_notify(
+                &app,
+                committed.dir_id.as_deref(),
+                &session_id,
+                &notify_json,
+            )
+            .await;
+            if let Some(deferral) = trigger.push_deferral.as_ref() {
+                let body_text = if !goal.is_empty() {
+                    Some(goal.as_str())
+                } else {
+                    let fb = deferral.fallback_goal.trim();
+                    (!fb.is_empty()).then_some(fb)
+                };
+                super::web_push::turn_notification_with(
+                    &app,
+                    &super::web_push::TurnNotificationSpec {
+                        session_id: &session_id,
+                        label: &deferral.label,
+                        classify_state: "D",
+                        goal_state: goal_state.as_deref(),
+                        body: body_text,
+                        turn_id: trigger.turn_id.as_deref(),
+                        error_category: None,
+                        bypass_cooldown: false,
+                    },
+                );
+            }
+        } else if let Some(deferral) = trigger.push_deferral.as_ref() {
+            fire_fallback_push(&app, &session_id, trigger.turn_id.as_deref(), deferral);
+        }
+    } else if let Some(deferral) = trigger.push_deferral.as_ref() {
+        fire_fallback_push(&app, &session_id, trigger.turn_id.as_deref(), deferral);
     }
 }
 
@@ -809,6 +942,7 @@ pub(crate) async fn run_periodic_scan_once(app: &Arc<App>) -> usize {
                 anchor_message_id: None,
                 latest_reply: Some(latest_reply),
                 source: "scan",
+                push_deferral: None,
             },
         );
         enqueued += 1;

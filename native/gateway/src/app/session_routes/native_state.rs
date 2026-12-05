@@ -1390,7 +1390,7 @@ struct ShortCodeCache {
     by_task_id: std::collections::HashMap<String, String>,
 }
 
-fn task_short_code(root: &Path, task: Option<&str>) -> Result<String, String> {
+pub(crate) fn task_short_code(root: &Path, task: Option<&str>) -> Result<String, String> {
     let Some(task) = task else {
         return Ok(String::new());
     };

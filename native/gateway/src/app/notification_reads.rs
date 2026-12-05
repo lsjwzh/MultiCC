@@ -41,13 +41,14 @@ impl Config {
     }
 }
 
-fn canonical_bark_url(raw: &str) -> Option<Url> {
-    let mut url = Url::parse(raw).ok()?;
+pub(super) fn normalize_bark_url(raw: &str) -> Option<Url> {
+    let trimmed = js_trim(raw);
+    let mut url = Url::parse(trimmed).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
         || utf16_len(raw) > 2048
-        || raw
+        || trimmed
             .chars()
             .any(|c| c == '•' || c == '\u{feff}' || c.is_whitespace())
     {
@@ -69,7 +70,11 @@ fn canonical_bark_url(raw: &str) -> Option<Url> {
     url.set_path(&path);
     url.set_query(None);
     url.set_fragment(None);
-    (url.as_str() == raw).then_some(url)
+    Some(url)
+}
+
+fn canonical_bark_url(raw: &str) -> Option<Url> {
+    normalize_bark_url(raw).filter(|url| url.as_str().trim_end_matches('/') == raw)
 }
 
 fn public_devices(state: &Value, legacy_url: &str) -> Option<Vec<Value>> {
@@ -167,6 +172,223 @@ pub async fn bark_list(app: &App, ctx: &RequestCtx) -> Response<Body> {
             &[],
         ),
         None => express::json(ctx, 503, &json!({"error":"bark_storage_unavailable"}), &[]),
+    }
+}
+
+fn read_bark_state_sync(file: &Path) -> Option<Value> {
+    match std::fs::read(file) {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Some(json!({"version":1,"devices":[],"legacy":{}}))
+        }
+        Err(_) => None,
+    }
+}
+
+fn validate_device_name(value: Option<&Value>) -> Result<String, (u16, &'static str)> {
+    let Some(raw) = value.and_then(Value::as_str) else {
+        return Err((400, "invalid_device_name"));
+    };
+    let trimmed = js_trim(raw);
+    if trimmed.is_empty() || utf16_len(trimmed) > 60 {
+        return Err((400, "invalid_device_name"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn mutate_bark_devices(
+    root: &Path,
+    legacy_url: &str,
+    body: &Value,
+) -> Result<(u16, Value), (u16, &'static str)> {
+    let file = root.join("bark-devices.json");
+    let _lock = provider_store::lock(&file).map_err(|_| (503, "bark_storage_unavailable"))?;
+    let mut state = read_bark_state_sync(&file).ok_or((503, "bark_storage_unavailable"))?;
+    let current_rows =
+        public_devices(&state, legacy_url).ok_or((503, "bark_storage_unavailable"))?;
+    let action = body["action"].as_str().unwrap_or_default();
+    match action {
+        "add" => {
+            let raw_url = body["url"].as_str().ok_or((400, "invalid_bark_address"))?;
+            let normalized = normalize_bark_url(raw_url).ok_or((400, "invalid_bark_address"))?;
+            let canonical = normalized.as_str().trim_end_matches('/').to_owned();
+            let name = validate_device_name(body.get("name"))?;
+            let duplicate_legacy = !legacy_url.is_empty()
+                && !truthy(&state["legacy"]["removed"])
+                && normalize_bark_url(legacy_url)
+                    .is_some_and(|u| u.as_str().trim_end_matches('/') == canonical);
+            let duplicate_device = state["devices"].as_array().is_some_and(|items| {
+                items.iter().any(|d| {
+                    d["url"]
+                        .as_str()
+                        .and_then(normalize_bark_url)
+                        .is_some_and(|u| u.as_str().trim_end_matches('/') == canonical)
+                })
+            });
+            if duplicate_legacy || duplicate_device {
+                return Err((409, "device_already_added"));
+            }
+            if current_rows.len() >= 20 {
+                return Err((400, "device_limit_reached"));
+            }
+            let id = multicc_core::random_id::random_uuid_v4()
+                .map_err(|_| (503, "bark_storage_unavailable"))?;
+            state["devices"]
+                .as_array_mut()
+                .ok_or((503, "bark_storage_unavailable"))?
+                .push(json!({"id": id, "name": name, "url": canonical, "enabled": true}));
+            state_file::write_json_atomic(&file, &state)
+                .map_err(|_| (503, "bark_storage_unavailable"))?;
+            let updated =
+                public_devices(&state, legacy_url).ok_or((503, "bark_storage_unavailable"))?;
+            Ok((200, json!({"ok": true, "id": id, "devices": updated})))
+        }
+        "update" => {
+            let id = body["id"].as_str().ok_or((404, "device_not_found"))?;
+            if !current_rows.iter().any(|row| row["id"] == id) {
+                return Err((404, "device_not_found"));
+            }
+            let obj = body.as_object();
+            let next_name = if obj.is_some_and(|m| m.contains_key("name")) {
+                Some(validate_device_name(body.get("name"))?)
+            } else {
+                None
+            };
+            let next_enabled = if obj.is_some_and(|m| m.contains_key("enabled")) {
+                Some(body["enabled"].as_bool().ok_or((400, "invalid_enabled"))?)
+            } else {
+                None
+            };
+            if id == "legacy" {
+                if !state["legacy"].is_object() {
+                    state["legacy"] = json!({});
+                }
+                if let Some(name) = next_name {
+                    state["legacy"]["name"] = json!(name);
+                }
+                if let Some(enabled) = next_enabled {
+                    state["legacy"]["enabled"] = json!(enabled);
+                }
+            } else if let Some(device) = state["devices"]
+                .as_array_mut()
+                .and_then(|items| items.iter_mut().find(|d| d["id"] == id))
+            {
+                if let Some(name) = next_name {
+                    device["name"] = json!(name);
+                }
+                if let Some(enabled) = next_enabled {
+                    device["enabled"] = json!(enabled);
+                }
+            }
+            state_file::write_json_atomic(&file, &state)
+                .map_err(|_| (503, "bark_storage_unavailable"))?;
+            let updated =
+                public_devices(&state, legacy_url).ok_or((503, "bark_storage_unavailable"))?;
+            Ok((200, json!({"ok": true, "devices": updated})))
+        }
+        "remove" => {
+            let id = body["id"].as_str().ok_or((404, "device_not_found"))?;
+            if !current_rows.iter().any(|row| row["id"] == id) {
+                return Err((404, "device_not_found"));
+            }
+            if id == "legacy" {
+                if !state["legacy"].is_object() {
+                    state["legacy"] = json!({});
+                }
+                state["legacy"]["removed"] = json!(true);
+            } else if let Some(items) = state["devices"].as_array_mut() {
+                items.retain(|d| d["id"] != id);
+            }
+            state_file::write_json_atomic(&file, &state)
+                .map_err(|_| (503, "bark_storage_unavailable"))?;
+            let updated =
+                public_devices(&state, legacy_url).ok_or((503, "bark_storage_unavailable"))?;
+            Ok((200, json!({"ok": true, "devices": updated})))
+        }
+        _ => Err((400, "invalid_action")),
+    }
+}
+
+pub async fn bark_action(app: &App, ctx: &RequestCtx, body: &Value) -> Response<Body> {
+    if multicc_core::push_routes::invalid_bark_action(body) {
+        return express::json(
+            ctx,
+            400,
+            &multicc_core::push_routes::invalid_action_body(),
+            &[],
+        );
+    }
+    let legacy_url = app.notifications.snapshot().bark;
+    if body["action"] == "test" {
+        let Some(id) = body["id"].as_str().filter(|s| !s.is_empty()) else {
+            return express::json(ctx, 404, &json!({"error":"device_not_found"}), &[]);
+        };
+        let Some(state) = bark_state(&app.data_root).await else {
+            return express::json(ctx, 503, &json!({"error":"bark_storage_unavailable"}), &[]);
+        };
+        let Some(rows) = public_devices(&state, &legacy_url) else {
+            return express::json(ctx, 503, &json!({"error":"bark_storage_unavailable"}), &[]);
+        };
+        if !rows.iter().any(|row| row["id"] == id) {
+            return express::json(ctx, 404, &json!({"error":"device_not_found"}), &[]);
+        }
+        let raw_url = if id == "legacy" {
+            Some(legacy_url.as_str())
+        } else {
+            state["devices"]
+                .as_array()
+                .and_then(|items| items.iter().find(|d| d["id"] == id))
+                .and_then(|d| d["url"].as_str())
+        };
+        let Some(url) = raw_url.and_then(normalize_bark_url) else {
+            return express::json(
+                ctx,
+                502,
+                &json!({
+                    "ok": false,
+                    "accepted": 0,
+                    "results": [{"id": id, "ok": false, "error": "invalid_bark_address"}],
+                    "error": "bark_test_failed",
+                }),
+                &[],
+            );
+        };
+        let result = super::web_push::bark_single(
+            app,
+            url,
+            "MultiCC 测试提醒",
+            "收到这条通知，说明这台手机可以接收 MultiCC 提醒。",
+            "",
+        )
+        .await;
+        return match result {
+            Ok(()) => express::json(
+                ctx,
+                200,
+                &json!({"ok": true, "accepted": 1, "results": [{"id": id, "ok": true}]}),
+                &[],
+            ),
+            Err(err) => express::json(
+                ctx,
+                502,
+                &json!({
+                    "ok": false,
+                    "accepted": 0,
+                    "results": [{"id": id, "ok": false, "error": err}],
+                    "error": "bark_test_failed",
+                }),
+                &[],
+            ),
+        };
+    }
+    let root = app.data_root.clone();
+    let payload = body.clone();
+    match tokio::task::spawn_blocking(move || mutate_bark_devices(&root, &legacy_url, &payload))
+        .await
+    {
+        Ok(Ok((status, value))) => express::json(ctx, status, &value, &[]),
+        Ok(Err((status, code))) => express::json(ctx, status, &json!({"error": code}), &[]),
+        Err(_) => express::json(ctx, 500, &json!({"error":"push request failed"}), &[]),
     }
 }
 

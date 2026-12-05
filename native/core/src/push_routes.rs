@@ -38,6 +38,135 @@ pub const CATEGORIES: [&str; 4] = ["done", "question", "background", "error"];
 /// `registry.DEFAULT_CATEGORIES`.
 pub const DEFAULT_CATEGORIES: [&str; 2] = ["error", "question"];
 
+/// `registry.PLUGIN_ID`: `^[a-z0-9][a-z0-9-]{0,63}$`.
+pub fn valid_channel_plugin_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// `registry.TARGET_ID`: `^[A-Za-z0-9._:-]{1,64}$`.
+pub fn valid_channel_target_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+
+/// Map a push outcome `(push_type, classify_state)` to a plugin channel category.
+pub fn category_of_push(push_type: &str, classify_state: Option<&str>) -> Option<&'static str> {
+    match push_type {
+        "succeeded" => Some("done"),
+        "error" => Some("error"),
+        "waiting" => {
+            if matches!(classify_state, Some("B")) {
+                Some("background")
+            } else {
+                Some("question")
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Canonical copy key for a classify letter (`D`/`W`/`B`/`E`/`P`/`C`) or push
+/// type (`succeeded`/`waiting`/`waiting_background`/`error`/`running`).
+pub fn copy_key_for(spec: &str) -> &'static str {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return "succeeded";
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "d" | "succeeded" | "completed" => "succeeded",
+        "w" | "waiting" | "c" => "waiting",
+        "b" | "waiting_background" => "waiting_background",
+        "e" | "error" => "error",
+        "p" | "running" | "processing" => "running",
+        _ if trimmed.chars().count() == 1 => "waiting",
+        _ => "succeeded",
+    }
+}
+
+/// Announcement phrase that follows `MultiCC #<session>: ` for a classify
+/// letter or push type, respecting `locale` (`"en"` vs `"zh"`) and `goal_state`
+/// (`"achieved"` / `"interact"`) for `D`/`succeeded`.
+pub fn notification_title_phrase(
+    spec: &str,
+    locale: &str,
+    goal_state: Option<&str>,
+) -> &'static str {
+    let key = copy_key_for(spec);
+    let en = locale.eq_ignore_ascii_case("en");
+    if key == "succeeded" {
+        if let Some(goal) = goal_state.map(str::trim) {
+            if goal.eq_ignore_ascii_case("achieved") {
+                return if en { "Goal achieved" } else { "达成目标" };
+            }
+            if goal.eq_ignore_ascii_case("interact") {
+                return if en { "Needs input" } else { "需要交互" };
+            }
+        }
+    }
+    match (key, en) {
+        ("succeeded", false) => "执行成功",
+        ("succeeded", true) => "Execution succeeded",
+        ("waiting", false) => "等待操作",
+        ("waiting", true) => "Action Required",
+        ("waiting_background", false) => "后台等待",
+        ("waiting_background", true) => "Waiting in background",
+        ("error", false) => "出现异常",
+        ("error", true) => "Error",
+        ("running", false) => "处理中",
+        ("running", true) => "Processing",
+        (_, false) => "执行成功",
+        (_, true) => "Execution succeeded",
+    }
+}
+
+/// Format completion voice announcement matching retired `classify_machine::voice`.
+pub fn format_completion_voice(short_code: &str, goal: &str) -> String {
+    let code = short_code.trim();
+    let goal = goal.trim();
+    let mut out = String::new();
+    if !code.is_empty() {
+        out.push_str("任务 ");
+        out.push_str(code);
+        out.push('，');
+    }
+    if !goal.is_empty() {
+        out.push_str(goal);
+        out.push('，');
+    }
+    out.push_str("本轮执行成功");
+    out
+}
+
+/// Project display name extracted from a session `cwd` (strips
+/// `/.multicc-worktrees/...` and returns the trailing directory segment).
+pub fn project_name_from_cwd(cwd: &str) -> String {
+    let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let root = trimmed
+        .split("/.multicc-worktrees/")
+        .next()
+        .unwrap_or(trimmed);
+    let root = root
+        .split("\\.multicc-worktrees\\")
+        .next()
+        .unwrap_or(root)
+        .trim_end_matches(['/', '\\']);
+    root.rsplit(['/', '\\']).next().unwrap_or("").to_owned()
+}
+
 /// `fcm-devices.js` `MAX_SUBSCRIPTIONS`-style device id: `^[a-zA-Z0-9_-]{16,128}$`.
 pub fn valid_fcm_id(value: &Value) -> bool {
     let Some(text) = value.as_str() else {
@@ -402,5 +531,72 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, vec!["devices"]);
+    }
+
+    #[test]
+    fn notification_title_phrase_covers_goal_states_and_letters() {
+        assert_eq!(
+            notification_title_phrase("D", "zh", Some("achieved")),
+            "达成目标"
+        );
+        assert_eq!(
+            notification_title_phrase("D", "en", Some("achieved")),
+            "Goal achieved"
+        );
+        assert_eq!(
+            notification_title_phrase("D", "zh", Some("interact")),
+            "需要交互"
+        );
+        assert_eq!(
+            notification_title_phrase("D", "en", Some("interact")),
+            "Needs input"
+        );
+        assert_eq!(notification_title_phrase("D", "zh", None), "执行成功");
+        assert_eq!(
+            notification_title_phrase("D", "en", None),
+            "Execution succeeded"
+        );
+        assert_eq!(
+            notification_title_phrase("W", "zh", Some("achieved")),
+            "等待操作"
+        );
+        assert_eq!(
+            notification_title_phrase("W", "en", Some("achieved")),
+            "Action Required"
+        );
+        assert_eq!(notification_title_phrase("B", "zh", None), "后台等待");
+        assert_eq!(
+            notification_title_phrase("B", "en", None),
+            "Waiting in background"
+        );
+        assert_eq!(notification_title_phrase("E", "zh", None), "出现异常");
+        assert_eq!(notification_title_phrase("E", "en", None), "Error");
+    }
+
+    #[test]
+    fn voice_and_project_and_category_helpers_match_retired_rules() {
+        assert_eq!(
+            format_completion_voice("AB12", "修复构建"),
+            "任务 AB12，修复构建，本轮执行成功"
+        );
+        assert_eq!(
+            format_completion_voice("", "修复构建"),
+            "修复构建，本轮执行成功"
+        );
+        assert_eq!(format_completion_voice("", ""), "本轮执行成功");
+        assert_eq!(category_of_push("succeeded", Some("D")), Some("done"));
+        assert_eq!(category_of_push("error", Some("E")), Some("error"));
+        assert_eq!(category_of_push("waiting", Some("W")), Some("question"));
+        assert_eq!(category_of_push("waiting", Some("B")), Some("background"));
+        assert_eq!(category_of_push("other", None), None);
+        assert_eq!(
+            project_name_from_cwd("/Users/a/repo/.multicc-worktrees/task-1/"),
+            "repo"
+        );
+        assert_eq!(project_name_from_cwd("/Users/a/repo"), "repo");
+        assert!(valid_channel_plugin_id("wechat-bot"));
+        assert!(!valid_channel_plugin_id("WeChat"));
+        assert!(valid_channel_target_id("user_1:chat-a.b"));
+        assert!(!valid_channel_target_id("bad target"));
     }
 }

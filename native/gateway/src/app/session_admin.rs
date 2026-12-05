@@ -315,6 +315,7 @@ async fn native_call(
                     anchor_message_id: None,
                     latest_reply: reply,
                     source: "manual",
+                    push_deferral: None,
                 },
             );
             Ok(Value::Null)

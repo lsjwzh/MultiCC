@@ -1280,3 +1280,113 @@ fn the_ui_directory_itself_is_never_served() {
     let response = gateway.get("/plugins/demo/", &local());
     assert_error(&response, 400, "非法路径");
 }
+
+#[test]
+fn no_node_channels_recheck_reads_native_session_states() {
+    let dir = unique("no-node-recheck");
+    let data = dir.join("data");
+    let home = dir.join("home");
+    let state = dir.join("state");
+    for path in [&dir, &data, &home, &state] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(
+        data.join("sessions.json"),
+        json!({
+            "version": 2,
+            "data": [
+                {"id": "s-err", "kind": "chat", "label": "E", "taskState": {"classifyState": "E"}},
+                {"id": "s-wait", "kind": "chat", "label": "W", "taskState": {"classifyState": "W"}},
+                {"id": "s-done", "kind": "chat", "label": "D", "taskState": {"classifyState": "D"}},
+                {"id": "s-bg", "kind": "chat", "label": "B", "taskState": {"classifyState": "B"}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let port = free_port();
+    let log = fs::File::create(dir.join("gateway.log")).unwrap();
+    let mut command = Command::new(GATEWAY_BIN);
+    command
+        .arg("serve")
+        .arg("--no-node")
+        .arg("--cwd")
+        .arg(&dir)
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
+        )
+        .env("PORT", port.to_string())
+        .env("ACCESS_TOKEN", TOKEN)
+        .env("HOME", &home)
+        .env("MULTICC_DATA_DIR", &data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    for key in [
+        "TMPDIR",
+        "SystemRoot",
+        "SYSTEMROOT",
+        "windir",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let child = command.spawn().expect("spawn standalone multicc-gateway");
+    let mut gateway = Gateway {
+        dir,
+        state,
+        port,
+        child,
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        if let Ok(Some(status)) = gateway.child.try_wait() {
+            panic!("standalone gateway exited ({status})\n{}", gateway.log());
+        }
+        if Instant::now() >= deadline {
+            panic!("standalone gateway never bound\n{}", gateway.log());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Remote client is refused with 403.
+    let remote = gateway.post_json(
+        "/api/channels/recheck",
+        &external(),
+        &json!({"items": [{"sessionId": "s-err", "category": "error"}]}).to_string(),
+    );
+    assert_eq!(remote.status, 403, "{}", remote.body());
+
+    // Local client checks native session states without Node.
+    let reply = gateway.post_json(
+        "/api/channels/recheck",
+        &local(),
+        &json!({
+            "items": [
+                {"sessionId": "s-err", "category": "error"},
+                {"sessionId": "s-done", "category": "error"},
+                {"sessionId": "s-wait", "category": "question"},
+                {"sessionId": "s-done", "category": "question"},
+                {"sessionId": "s-bg", "category": "background"},
+                {"sessionId": "s-err", "category": "done"},
+                {"sessionId": "s-missing", "category": "error"}
+            ]
+        })
+        .to_string(),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body());
+    let items = reply.json()["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 7);
+    assert_eq!(items[0]["active"], true);
+    assert_eq!(items[1]["active"], false);
+    assert_eq!(items[2]["active"], true);
+    assert_eq!(items[3]["active"], true);
+    assert_eq!(items[4]["active"], true);
+    assert_eq!(items[5]["active"], true);
+    assert_eq!(items[6]["active"], false);
+}
