@@ -243,7 +243,7 @@ fn windows_version(path: &Path, _metadata: &fs::Metadata) -> Result<Version> {
     }
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetFileInformationByHandle(handle: *mut c_void, info: *mut Info) -> i32;
+        fn GetFileInformationByHandle(handle: *mut c_void, info: *mut c_void) -> i32;
         fn GetFileInformationByHandleEx(
             handle: *mut c_void,
             class: i32,
@@ -259,7 +259,10 @@ fn windows_version(path: &Path, _metadata: &fs::Metadata) -> Result<Version> {
         .map_err(|e| io_error(e, "lstat", path))?;
     let mut info = Info::default();
     let mut basic = Basic::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+    if unsafe {
+        GetFileInformationByHandle(file.as_raw_handle(), &mut info as *mut Info as *mut c_void)
+    } == 0
+    {
         return Err(io_error(io::Error::last_os_error(), "lstat", path));
     }
     if unsafe {
@@ -430,9 +433,9 @@ pub fn junction(source: &Path, destination: &Path) -> Result<()> {
         fn DeviceIoControl(
             handle: *mut std::ffi::c_void,
             code: u32,
-            input: *const u8,
+            input: *const std::ffi::c_void,
             input_len: u32,
-            output: *mut u8,
+            output: *mut std::ffi::c_void,
             output_len: u32,
             returned: *mut u32,
             overlapped: *mut std::ffi::c_void,
@@ -479,7 +482,7 @@ pub fn junction(source: &Path, destination: &Path) -> Result<()> {
             DeviceIoControl(
                 file.as_raw_handle(),
                 0x000900a4,
-                buffer.as_ptr(),
+                buffer.as_ptr().cast(),
                 buffer.len() as u32,
                 std::ptr::null_mut(),
                 0,

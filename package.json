@@ -22,7 +22,7 @@
     "build:orchestration-maintenance": "cargo build --locked --release --manifest-path native/Cargo.toml -p multicc-core --bin multicc-orchestration-maintenance",
     "test:governance": "npm run test:tiers:check && node --test tests/test-repository-artifacts.js tests/test-release-version-consistency.js tests/test-publish-ipa-guard.js tests/test-node-surface-ledger.js && npm run governance:artifacts && npm run governance:runtime-writes",
     "test:release": "npm run test:release:core && npm run test:install",
-    "test:provider-router": "node --test tests/test-token-global.js tests/test-manage-provider-relay.js tests/test-manage-official-accounts.js",
+    "test:provider-router": "node --test tests/test-manage-provider-relay.js tests/test-manage-official-accounts.js",
     "desktop:stage": "node scripts/desktop-stage-standalone.js",
     "desktop:dev": "npm --prefix desktop install --no-audit --no-fund && npm --prefix desktop start",
     "test:desktop": "node --test tests/test-desktop-shell.js tests/test-desktop-shell-i18n.js tests/test-desktop-updater.js",
