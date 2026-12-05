@@ -226,7 +226,9 @@ pub fn all_session_schedule_truths(
     db.execute_batch("BEGIN DEFERRED").map_err(err)?;
     let revision = read_revision(&db)?;
     let mut stmt = db
-        .prepare("SELECT session_id, data_json, state, updated_at FROM orchestration_session_schedules")
+        .prepare(
+            "SELECT session_id, data_json, state, updated_at FROM orchestration_session_schedules",
+        )
         .map_err(err)?;
     let rows = stmt
         .query_map([], |row| {
@@ -2120,7 +2122,8 @@ mod schedule_truth_tests {
         assert_eq!(all.len(), 5);
         assert_eq!(all.get("s-running"), Some(&running));
         assert_eq!(
-            all.get("s-idle-done").and_then(|t| t.classify_state.as_deref()),
+            all.get("s-idle-done")
+                .and_then(|t| t.classify_state.as_deref()),
             Some("D")
         );
 

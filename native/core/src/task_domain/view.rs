@@ -229,13 +229,7 @@ mod tests {
             }
         }));
         let tasks = out["tasks"].as_array().unwrap();
-        let find = |id: &str| {
-            tasks
-                .iter()
-                .find(|t| t["id"] == id)
-                .unwrap()["runState"]
-                .clone()
-        };
+        let find = |id: &str| tasks.iter().find(|t| t["id"] == id).unwrap()["runState"].clone();
         assert_eq!(find("t-healed"), json!("succeeded"));
         assert_eq!(find("t-legacy-no-ts"), json!("error"));
         assert_eq!(find("t-older-fact"), json!("error"));

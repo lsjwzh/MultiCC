@@ -18,7 +18,8 @@ fn valid_classify_letter_str(s: &str) -> Option<&'static str> {
 }
 
 fn valid_classify_letter(v: Option<&Value>) -> Option<&'static str> {
-    v.and_then(Value::as_str).and_then(valid_classify_letter_str)
+    v.and_then(Value::as_str)
+        .and_then(valid_classify_letter_str)
 }
 
 fn letter_to_run_state(letter: &str) -> &'static str {
@@ -91,11 +92,7 @@ fn is_meaningful_work_category_field(key: &str, value: &Value) -> bool {
     true
 }
 
-fn apply_classify_override(
-    state: &mut Map<String, Value>,
-    letter: &'static str,
-    at: f64,
-) {
+fn apply_classify_override(state: &mut Map<String, Value>, letter: &'static str, at: f64) {
     state.insert("classifyState".into(), Value::String(letter.into()));
     if at > 0.0 {
         state.insert("classifyUpdatedAt".into(), json!(at));
@@ -163,7 +160,10 @@ pub fn reconcile_task_state(
                 continue;
             }
             if !is_meaningful_work_category_field(key, value) {
-                if key == "phase" && value.as_str() == Some("idle") && is_empty_or_null(state.get(key)) {
+                if key == "phase"
+                    && value.as_str() == Some("idle")
+                    && is_empty_or_null(state.get(key))
+                {
                     state.insert(key.clone(), value.clone());
                 }
                 continue;
@@ -254,9 +254,11 @@ pub fn reconcile_task_state(
     if still_error {
         let error_at = persisted_at
             .max(finite_positive_f64(state.get("classifyUpdatedAt")).unwrap_or(0.0))
-            .max(finite_positive_f64(state.get("apiError").and_then(|v| v.get("at"))).unwrap_or(0.0));
-        if let Some(ts) = latest_success_assistant_ts
-            .filter(|ts| ts.is_finite() && *ts > 0.0 && *ts > error_at)
+            .max(
+                finite_positive_f64(state.get("apiError").and_then(|v| v.get("at"))).unwrap_or(0.0),
+            );
+        if let Some(ts) =
+            latest_success_assistant_ts.filter(|ts| ts.is_finite() && *ts > 0.0 && *ts > error_at)
         {
             state.insert("classifyState".into(), Value::String("D".into()));
             state.insert("runState".into(), Value::String("succeeded".into()));
@@ -279,9 +281,7 @@ pub fn reconciled_run_state_fact(
         .get("runState")
         .and_then(Value::as_str)
         .and_then(normalize_run_state_str)
-        .or_else(|| {
-            valid_classify_letter(task_state.get("classifyState")).map(letter_to_run_state)
-        })
+        .or_else(|| valid_classify_letter(task_state.get("classifyState")).map(letter_to_run_state))
         .or_else(|| record_run_state.and_then(normalize_run_state_str))
         .map(str::to_string);
 
@@ -336,8 +336,8 @@ pub fn latest_success_assistant_ts_from_values(messages: &[Value]) -> Option<f64
         if !has_nonempty_content_value(msg.get("content")) {
             continue;
         }
-        if let Some(ts) = finite_positive_f64(msg.get("ts"))
-            .or_else(|| finite_positive_f64(msg.get("timestamp")))
+        if let Some(ts) =
+            finite_positive_f64(msg.get("ts")).or_else(|| finite_positive_f64(msg.get("timestamp")))
         {
             return Some(ts);
         }
@@ -417,12 +417,16 @@ mod tests {
 
     #[test]
     fn empty_session_returns_null_without_fabricating_task_state() {
-        assert_eq!(reconcile_task_state(None, None, None, false, None), Value::Null);
+        assert_eq!(
+            reconcile_task_state(None, None, None, false, None),
+            Value::Null
+        );
         assert_eq!(
             reconcile_task_state(Some(&Value::Null), None, None, false, Some(1000.0)),
             Value::Null
         );
-        let placeholder_wc = json!({"goal": "", "taskId": null, "phase": "idle", "classifyState": null});
+        let placeholder_wc =
+            json!({"goal": "", "taskId": null, "phase": "idle", "classifyState": null});
         assert_eq!(
             reconcile_task_state(None, None, Some(&placeholder_wc), false, None),
             Value::Null
@@ -469,7 +473,14 @@ mod tests {
             "endedAt": 1050,
             "lastTurnEndedAt": 1050
         });
-        let sched = schedule(Some("idle"), Some("D"), Some(2000.0), None, Some(2000.0), false);
+        let sched = schedule(
+            Some("idle"),
+            Some("D"),
+            Some(2000.0),
+            None,
+            Some(2000.0),
+            false,
+        );
         let out = reconcile_task_state(Some(&persisted), Some(&sched), None, false, None);
         assert_eq!(out["goal"], "Fix tests");
         assert_eq!(out["taskId"], "t-1");
@@ -491,7 +502,14 @@ mod tests {
             "classifyUpdatedAt": 1000,
             "apiError": {"code": "upstream", "at": 1000}
         });
-        let sched = schedule(Some("frozen"), Some("W"), Some(1000.0), None, Some(1000.0), false);
+        let sched = schedule(
+            Some("frozen"),
+            Some("W"),
+            Some(1000.0),
+            None,
+            Some(1000.0),
+            false,
+        );
         let out = reconcile_task_state(Some(&persisted), Some(&sched), None, false, None);
         assert_eq!(out["classifyState"], "W");
         assert_eq!(out["runState"], "waiting");
@@ -507,7 +525,14 @@ mod tests {
             "runState": "waiting",
             "classifyUpdatedAt": 3000
         });
-        let sched = schedule(Some("idle"), Some("D"), Some(2000.0), None, Some(2000.0), false);
+        let sched = schedule(
+            Some("idle"),
+            Some("D"),
+            Some(2000.0),
+            None,
+            Some(2000.0),
+            false,
+        );
         let out = reconcile_task_state(Some(&persisted), Some(&sched), None, false, None);
         assert_eq!(out["classifyState"], "W");
         assert_eq!(out["runState"], "waiting");
@@ -582,7 +607,14 @@ mod tests {
             "classifyState": "D",
             "classifyUpdatedAt": 1000
         });
-        let sched = schedule(Some("frozen"), Some("E"), Some(3000.0), None, Some(3000.0), false);
+        let sched = schedule(
+            Some("frozen"),
+            Some("E"),
+            Some(3000.0),
+            None,
+            Some(3000.0),
+            false,
+        );
         let out = reconcile_task_state(Some(&persisted), Some(&sched), None, false, Some(2000.0));
         assert_eq!(out["classifyState"], "E");
         assert_eq!(out["runState"], "error");
@@ -629,7 +661,10 @@ mod tests {
             json!({"role": "assistant", "content": [{"type": "text", "text": "   "}], "ts": 900}),
             json!({"role": "user", "content": "next", "ts": 1000}),
         ];
-        assert_eq!(latest_success_assistant_ts_from_values(&values), Some(300.0));
+        assert_eq!(
+            latest_success_assistant_ts_from_values(&values),
+            Some(300.0)
+        );
 
         let js_values: Vec<JsValue> = values.iter().map(crate::js::from_serde).collect();
         assert_eq!(latest_success_assistant_ts_from_js(&js_values), Some(300.0));
@@ -653,7 +688,14 @@ mod tests {
     #[test]
     fn missing_persisted_classify_state_is_filled_by_schedule_or_work_category() {
         let persisted = json!({"goal": "Investigate", "classifyState": null, "endedAt": 2000});
-        let sched = schedule(Some("frozen"), Some("B"), Some(1500.0), None, Some(1500.0), false);
+        let sched = schedule(
+            Some("frozen"),
+            Some("B"),
+            Some(1500.0),
+            None,
+            Some(1500.0),
+            false,
+        );
         let out = reconcile_task_state(Some(&persisted), Some(&sched), None, false, None);
         assert_eq!(out["goal"], "Investigate");
         assert_eq!(out["classifyState"], "B");

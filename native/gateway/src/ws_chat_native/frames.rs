@@ -91,6 +91,8 @@ pub(super) fn history_page(
     (page, has_more, scoped, token_usage)
 }
 
+// The opening burst carries every stream handle the chat frame needs in one hop.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn initial_frames(
     app: &App,
     id: &str,
@@ -301,10 +303,7 @@ pub(super) async fn initial_frames(
     frames
 }
 
-fn task_state_facts_for(
-    stored: &super::Stored,
-    task: Option<&V>,
-) -> chat_task_state_frame::Facts {
+fn task_state_facts_for(stored: &super::Stored, task: Option<&V>) -> chat_task_state_frame::Facts {
     chat_task_state_frame::Facts {
         task_short_code: stored
             .messages

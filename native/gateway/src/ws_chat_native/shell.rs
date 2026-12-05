@@ -486,10 +486,7 @@ fn admitted_queue_frame(admitted: &Value, receipt: &Value) -> Option<V> {
         return None;
     }
     let schedule = admitted.get("schedule")?.as_object()?;
-    let items = schedule
-        .get("queued")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let items = schedule.get("queued").cloned().unwrap_or_else(|| json!([]));
     let position = admitted["position"].as_u64().filter(|p| *p > 0);
     let entry_id = admitted["entry"]["id"].as_str().map(ToOwned::to_owned);
     let client_msg_id = receipt["id"].as_str().map(ToOwned::to_owned);

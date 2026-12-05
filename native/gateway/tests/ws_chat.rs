@@ -2075,7 +2075,10 @@ async fn native_task_shell_claims_new_work_and_fences_parked_resident() {
     assert_eq!(live_queue["clientMsgId"], queued_routed["receiptId"]);
     assert_eq!(live_queue["items"].as_array().unwrap().len(), 1);
     assert_eq!(live_queue["items"][0]["text"], "second");
-    assert_eq!(live_queue["items"][0]["clientMsgId"], queued_routed["receiptId"]);
+    assert_eq!(
+        live_queue["items"][0]["clientMsgId"],
+        queued_routed["receiptId"]
+    );
     drop(socket);
     let mut socket = gateway.connect_with(path, &[]).await;
     assert_eq!(until(&mut socket, "system").await["turnId"], turn);
@@ -2971,8 +2974,14 @@ async fn claude_auto_provider_failover_recovers_in_turn_and_clears_stale_classif
             break;
         }
     }
-    assert!(saw_switched, "expected in-turn provider failover switch event");
-    assert!(saw_good_result, "expected succeeded result on backup provider");
+    assert!(
+        saw_switched,
+        "expected in-turn provider failover switch event"
+    );
+    assert!(
+        saw_good_result,
+        "expected succeeded result on backup provider"
+    );
     assert!(
         saw_cleared_task_state,
         "expected task_state broadcast clearing classifyState=E to D and apiError=null"
@@ -3081,7 +3090,8 @@ async fn stale_classify_error_and_board_error_reconcile_on_read_without_new_turn
     assert!(seed["apiError"].is_null());
 
     // 4. Verify Air sync & Air task detail heal stale task_board.json "error" & attention.
-    let (sync_status, sync_body) = native_shell_request(&gateway, "GET", "/api/air/sync", Value::Null);
+    let (sync_status, sync_body) =
+        native_shell_request(&gateway, "GET", "/api/air/sync", Value::Null);
     assert_eq!(sync_status, 200, "air sync body: {sync_body}");
     let air_task = sync_body["tasks"]
         .as_array()
@@ -3431,7 +3441,10 @@ async fn smart_routing_failover_emits_and_persists_switched_auto_route() {
     let turn_id = turn_id.expect("expected turnId");
     let selected = selected_auto.expect("expected selected provider_auto_route frame");
     assert_eq!(selected["providerId"], "bad-prov");
-    assert_eq!(selected["noteClientMsgId"], format!("auto-route-{turn_id}-1"));
+    assert_eq!(
+        selected["noteClientMsgId"],
+        format!("auto-route-{turn_id}-1")
+    );
     assert_eq!(selected["routing"]["source"], "smart");
     assert_eq!(selected["routing"]["evaluatorSource"], "local");
     assert!(selected["routing"]["evaluatorModel"].is_null());
@@ -3447,7 +3460,10 @@ async fn smart_routing_failover_emits_and_persists_switched_auto_route() {
     assert_eq!(switched["routing"]["source"], "smart_switch");
     assert_eq!(switched["routing"]["evaluatorSource"], "failover");
     assert_eq!(switched["routing"]["prevProviderName"], "Bad Provider");
-    assert!(!switched["routing"]["reasonCode"].as_str().unwrap_or("").is_empty());
+    assert!(!switched["routing"]["reasonCode"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty());
     until(&mut socket, "session_queue").await;
     drop(socket);
 
@@ -3489,6 +3505,12 @@ async fn smart_routing_failover_emits_and_persists_switched_auto_route() {
     assert_eq!(sw_row["autoRoute"]["routePhase"], "switched");
     assert_eq!(sw_row["autoRoute"]["providerId"], "good-prov");
     assert_eq!(sw_row["autoRoute"]["routing"]["source"], "smart_switch");
-    assert_eq!(sw_row["autoRoute"]["routing"]["evaluatorSource"], "failover");
-    assert_eq!(sw_row["autoRoute"]["routing"]["prevProviderName"], "Bad Provider");
+    assert_eq!(
+        sw_row["autoRoute"]["routing"]["evaluatorSource"],
+        "failover"
+    );
+    assert_eq!(
+        sw_row["autoRoute"]["routing"]["prevProviderName"],
+        "Bad Provider"
+    );
 }

@@ -132,8 +132,13 @@ impl Provider {
         attempted: &[String],
     ) -> Result<Option<Self>, String> {
         if super::store::is_codex(record) {
-            return Self::load_codex_with_attempted(&app.data_root, &app.home_dir, record, attempted)
-                .await;
+            return Self::load_codex_with_attempted(
+                &app.data_root,
+                &app.home_dir,
+                record,
+                attempted,
+            )
+            .await;
         }
         if !super::store::is_claude(record) {
             if !attempted.is_empty() {
@@ -943,9 +948,7 @@ fn format_auto_route_fallback(payload: &Value) -> String {
         .as_str()
         .filter(|s| !s.is_empty())
         .or_else(|| routing["tier"].as_str().filter(|s| !s.is_empty()));
-    let eval_model = routing["evaluatorModel"]
-        .as_str()
-        .filter(|s| !s.is_empty());
+    let eval_model = routing["evaluatorModel"].as_str().filter(|s| !s.is_empty());
     let eval_reason = routing["evalReason"].as_str().filter(|s| !s.is_empty());
     let mut head = String::from("🧭 智能路由");
     if let Some(m) = eval_model {
@@ -2097,11 +2100,7 @@ impl ProviderBody {
     }
 }
 
-fn copy_sanitized_headers(
-    headers: &Value,
-    secrets: &Secrets,
-    dest: &mut axum::http::HeaderMap,
-) {
+fn copy_sanitized_headers(headers: &Value, secrets: &Secrets, dest: &mut axum::http::HeaderMap) {
     if let Some(headers) = headers.as_object() {
         for (name, value) in headers
             .iter()
@@ -2121,9 +2120,7 @@ fn extract_error_snippet(raw: &[u8], secrets: &Secrets) -> (Option<String>, Opti
     }
     let parsed = serde_json::from_slice::<Value>(raw).ok();
     let code = parsed.as_ref().and_then(|value| {
-        let field = value
-            .pointer("/error/code")
-            .or_else(|| value.get("code"))?;
+        let field = value.pointer("/error/code").or_else(|| value.get("code"))?;
         match field {
             Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
             Value::Number(n) => Some(n.to_string()),
@@ -2149,10 +2146,7 @@ fn extract_error_snippet(raw: &[u8], secrets: &Secrets) -> (Option<String>, Opti
         })
         .map(|text| {
             let parts = redact_fragments(vec![JsString::from_rust_str(&text)], secrets);
-            let redacted = parts
-                .first()
-                .map(JsString::to_string_lossy)
-                .unwrap_or(text);
+            let redacted = parts.first().map(JsString::to_string_lossy).unwrap_or(text);
             let mut truncated: String = redacted.chars().take(512).collect();
             if redacted.chars().count() > 512 {
                 truncated.push_str("...");
@@ -2627,10 +2621,7 @@ mod tests {
             "cli": "claude",
             "provider": "deepseek-flash"
         }));
-        let provider = Provider::load_fixed(&dir, &record)
-            .await
-            .unwrap()
-            .unwrap();
+        let provider = Provider::load_fixed(&dir, &record).await.unwrap().unwrap();
         let mut launch = LaunchInput::default();
         launch.env.insert(
             "ANTHROPIC_DEFAULT_HAIKU_MODEL".into(),
@@ -2712,10 +2703,7 @@ mod tests {
             "cli": "claude",
             "provider": "zhipu-glm"
         }));
-        let provider = Provider::load_fixed(&dir, &record)
-            .await
-            .unwrap()
-            .unwrap();
+        let provider = Provider::load_fixed(&dir, &record).await.unwrap().unwrap();
         let mut launch = LaunchInput::default();
         let proxy = provider.open(&mut launch, "sess-400").await.unwrap();
         let fault_flag = proxy.fault_recorded_flag();
@@ -2839,7 +2827,14 @@ mod tests {
         assert_eq!(first.id, "prov-a");
 
         // Second attempt excludes prov-a -> switches to prov-b despite 24h sticky cache
-        let second = choose(&dir, &record, &normalized_sel, None, &["prov-a".to_string()]).unwrap();
+        let second = choose(
+            &dir,
+            &record,
+            &normalized_sel,
+            None,
+            &["prov-a".to_string()],
+        )
+        .unwrap();
         assert_eq!(second.id, "prov-b");
 
         // Exhausted pool returns AUTO_PROVIDER_POOL_EXHAUSTED
@@ -2850,7 +2845,10 @@ mod tests {
             None,
             &["prov-a".to_string(), "prov-b".to_string()],
         );
-        assert_eq!(exhausted.err().as_deref(), Some("AUTO_PROVIDER_POOL_EXHAUSTED"));
+        assert_eq!(
+            exhausted.err().as_deref(),
+            Some("AUTO_PROVIDER_POOL_EXHAUSTED")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

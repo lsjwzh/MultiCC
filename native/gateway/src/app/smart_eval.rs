@@ -135,18 +135,20 @@ pub async fn evaluate_for_smart(
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     match reply {
-        Ok((raw, resolved_model)) => match smart_routing::parse_aux_eval_response(&raw, Some(elapsed_ms)) {
-            Ok(mut verdict) => {
-                verdict.evaluator_model = resolved_model;
-                put_cached(key, now_ms, verdict.clone());
-                Some(verdict)
+        Ok((raw, resolved_model)) => {
+            match smart_routing::parse_aux_eval_response(&raw, Some(elapsed_ms)) {
+                Ok(mut verdict) => {
+                    verdict.evaluator_model = resolved_model;
+                    put_cached(key, now_ms, verdict.clone());
+                    Some(verdict)
+                }
+                Err(code) => {
+                    let mut verdict = smart_routing::aux_fallback_verdict(code, Some(elapsed_ms));
+                    verdict.evaluator_model = resolved_model;
+                    Some(verdict)
+                }
             }
-            Err(code) => {
-                let mut verdict = smart_routing::aux_fallback_verdict(code, Some(elapsed_ms));
-                verdict.evaluator_model = resolved_model;
-                Some(verdict)
-            }
-        },
+        }
         Err(code) => Some(smart_routing::aux_fallback_verdict(code, Some(elapsed_ms))),
     }
 }

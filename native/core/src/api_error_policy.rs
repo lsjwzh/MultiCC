@@ -2826,9 +2826,7 @@ mod tests {
         assert!(is_session_id_in_use(
             "Claude Code process exited\nError: Session ID 14416f6b-517b-462a-9014-de7a117be276 is already in use."
         ));
-        assert!(is_session_id_in_use(
-            "session id abc-123 is already in use"
-        ));
+        assert!(is_session_id_in_use("session id abc-123 is already in use"));
         assert!(is_session_id_in_use(
             "SESSION ID 14416F6B-517B-462A-9014-DE7A117BE276 IS ALREADY IN USE"
         ));
