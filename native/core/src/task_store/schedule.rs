@@ -156,7 +156,8 @@ mod tests {
             "id":"tsk_1","title":"Hourly","status":"active","sessionId":"sess_1",
             "runState":"error","runStateAt":2000
         }}});
-        let record = json!({"id":"sess_1","taskState":{"apiError":{"rootCause":"upstream refused"}}});
+        let record =
+            json!({"id":"sess_1","taskState":{"apiError":{"rootCause":"upstream refused"}}});
         let summary = store.schedule_summary("tsk_1", &board, &[record]).unwrap();
         assert_eq!(summary["runState"], "error");
         assert_eq!(summary["runStateAt"], 2000);

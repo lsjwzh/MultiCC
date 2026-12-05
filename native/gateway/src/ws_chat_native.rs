@@ -1782,8 +1782,8 @@ async fn prepare_turn(
                 .map_err(|error| ("chat_provider_unavailable", error.to_string()))?,
         ),
         (None, TurnRunner::Claude(options)) => {
-            let explicit_official =
-                optional_text(&state.stored.record, "provider").as_deref() == Some("claude-official");
+            let explicit_official = optional_text(&state.stored.record, "provider").as_deref()
+                == Some("claude-official");
             launch::apply_claude_settings_override(
                 &app.data_root,
                 id,
@@ -1989,21 +1989,13 @@ async fn prepare_turn(
                         if let Some(task) = task_for_record {
                             quota_guard::set(&mut ts, "taskId", V::from(task));
                         }
-                        quota_guard::set(
-                            &mut ts,
-                            "userInputSignalTurnId",
-                            V::from(start_turn_id),
-                        );
+                        quota_guard::set(&mut ts, "userInputSignalTurnId", V::from(start_turn_id));
                         quota_guard::set(&mut ts, "apiError", V::Null);
                         quota_guard::set(&mut ts, "cancelledAt", V::Null);
                         quota_guard::set(&mut ts, "cancelReason", V::Null);
                         quota_guard::set(&mut ts, "classifyState", V::from("P"));
                         if prev_classify != "P" {
-                            quota_guard::set(
-                                &mut ts,
-                                "classifyUpdatedAt",
-                                V::Number(now_start),
-                            );
+                            quota_guard::set(&mut ts, "classifyUpdatedAt", V::Number(now_start));
                         }
                         quota_guard::set(&mut ts, "runState", V::from("running"));
                         quota_guard::set(&mut ts, "startedAt", V::Number(now_start));
@@ -2031,7 +2023,9 @@ async fn prepare_turn(
             })
             .await
             {
-                eprintln!("[multicc-gateway] unable to sync task_board running state ({id}): {error}");
+                eprintln!(
+                    "[multicc-gateway] unable to sync task_board running state ({id}): {error}"
+                );
             }
         }
     }
@@ -2060,13 +2054,8 @@ async fn prepare_turn(
     {
         let note_client_msg_id = format!("auto-route-{turn_id}-1");
         let task_id = delivery.map(|d| d.task.as_str());
-        let (note_row, auto_route_frame) = build_auto_route_artifacts(
-            &turn_id,
-            &note_client_msg_id,
-            task_id,
-            payload,
-            content,
-        );
+        let (note_row, auto_route_frame) =
+            build_auto_route_artifacts(&turn_id, &note_client_msg_id, task_id, payload, content);
         let already_saved = state.stored.messages.iter().rev().any(|row| {
             optional_text(row, "clientMsgId").as_deref() == Some(note_client_msg_id.as_str())
         });
@@ -3542,7 +3531,9 @@ async fn finish(
             })
             .await
             {
-                eprintln!("[multicc-gateway] unable to sync task_board finish state ({id}): {error}");
+                eprintln!(
+                    "[multicc-gateway] unable to sync task_board finish state ({id}): {error}"
+                );
             }
         }
     }

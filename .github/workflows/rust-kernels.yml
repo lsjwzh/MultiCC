@@ -146,8 +146,10 @@ jobs:
           node --test tests/test-plugin-binaries.js
 
       # Rust 前门集成测试放在原生 addon 构建之后，兼容宿主夹具可直接加载本轮产物。
+      # 60 integration suites spawn real gateway processes; the Windows runner
+      # needs over 15 minutes for them.
       - name: 测试 Rust 前门
-        timeout-minutes: 15
+        timeout-minutes: 45
         shell: bash
         env:
           MULTICC_RUST_PREBUILT_DIR: ${{ runner.temp }}/multicc-rust-prebuilt
@@ -163,9 +165,10 @@ jobs:
           ulimit -c 0
           bash scripts/setup-linux-cpu-emulator.sh "$RUNNER_TEMP/multicc-qemu"
           native="$RUNNER_TEMP/multicc-rust-prebuilt/linux-x64"
+          # The Node addon retired with the no-node milestone: only the Rust
+          # companions run under the emulated CPUs now.
           node scripts/check-linux-cpu-compat.js --qemu "$RUNNER_TEMP/multicc-qemu/qemu-x86_64" \
-            --node "$(command -v node)" \
-            --addon "$native/multicc_core.node" --companions "$native" \
+            --no-addon --companions "$native" \
             --report "$RUNNER_TEMP/cpu-compat-current.json"
 
       - name: 用官方 v2.20.2 包复现无 AVX2 崩溃

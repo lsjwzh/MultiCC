@@ -69,7 +69,8 @@ impl Gateway {
                 .build()
                 .unwrap(),
         };
-        for _ in 0..200 {
+        // 20s: cold starts on a loaded shared runner can exceed 5s.
+        for _ in 0..800 {
             if gateway
                 .request(Method::GET, "/healthz")
                 .send()

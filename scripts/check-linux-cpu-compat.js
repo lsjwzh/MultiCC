@@ -16,11 +16,13 @@ function options(argv) {
     const key = argv[i];
     if (key === '--expect-sigill') result.expectSigill = true;
     else if (key === '--distribution') result.distribution = true;
+    else if (key === '--no-addon') result.noAddon = true;
     else if (['--node', '--addon', '--companions', '--report', '--qemu'].includes(key) && argv[i + 1]) {
       result[key.slice(2)] = path.resolve(argv[++i]);
     } else throw new Error(`未知参数或缺少参数值：${key}`);
   }
-  const required = result.distribution ? ['companions', 'report', 'qemu'] : ['node', 'addon', 'report', 'qemu'];
+  const required = result.distribution || result.noAddon
+    ? ['companions', 'report', 'qemu'] : ['node', 'addon', 'report', 'qemu'];
   for (const key of required) assert.ok(result[key], `缺少 --${key}`);
   return result;
 }
@@ -51,7 +53,7 @@ function main(argv) {
       emulatorSource: fs.existsSync(`${opts.qemu}.source.json`)
         ? JSON.parse(fs.readFileSync(`${opts.qemu}.source.json`, 'utf8')) : null,
     };
-    if (!opts.distribution) {
+    if (!opts.distribution && !opts.noAddon) {
       report.nodeSha256 = createHash('sha256').update(fs.readFileSync(opts.node)).digest('hex');
       report.addonSha256 = createHash('sha256').update(fs.readFileSync(opts.addon)).digest('hex');
     }
@@ -87,7 +89,7 @@ function main(argv) {
       if (cpu === 'IvyBridge') assert.equal(row.features.f16c, true);
       row.negativeControl = emulate(probe, ['--avx2-negative-control']);
       assert.ok(sigill(row.negativeControl), `${cpu} 未拒绝 AVX2 指令，模拟器不足以验证兼容性`);
-      if (!opts.distribution) {
+      if (!opts.distribution && !opts.noAddon) {
         row.node = emulate(opts.node, ['-e', 'console.log(process.version)']);
         passed(row.node, `${cpu} Node 启动`);
         row.addon = emulate(opts.node, [path.join(__dirname, 'fixtures/linux-cpu-addon-smoke.js'), opts.addon]);

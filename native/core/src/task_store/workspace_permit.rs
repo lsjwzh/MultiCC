@@ -671,9 +671,7 @@ mod tests {
 
         // 1. Initial start_bound_chat_writer via start_chat_writer.
         store.start_chat_writer(&writer, 1001, 1010, &run1).unwrap();
-        let fence_after_start = store
-            .get("workspace:writer-fence", &workspace)
-            .unwrap()["version"]
+        let fence_after_start = store.get("workspace:writer-fence", &workspace).unwrap()["version"]
             .as_u64()
             .unwrap();
         assert_eq!(
@@ -703,11 +701,15 @@ mod tests {
             "taskId": "tsk_1"
         });
         assert_eq!(
-            store.start_chat_writer(&writer, 2002, 1015, &run2).unwrap_err(),
+            store
+                .start_chat_writer(&writer, 2002, 1015, &run2)
+                .unwrap_err(),
             "writer_lease_stale"
         );
         assert_eq!(
-            store.start_chat_writer(&writer, 1001, 1015, &run2).unwrap_err(),
+            store
+                .start_chat_writer(&writer, 1001, 1015, &run2)
+                .unwrap_err(),
             "run_identity_required"
         );
 
@@ -737,9 +739,8 @@ mod tests {
         store
             .restart_bound_chat_writer(&writer, Some(2002), 1020, &run2)
             .unwrap();
-        let fence_after_restart = store
-            .get("workspace:writer-fence", &workspace)
-            .unwrap()["version"]
+        let fence_after_restart = store.get("workspace:writer-fence", &workspace).unwrap()
+            ["version"]
             .as_u64()
             .unwrap();
         assert!(fence_after_restart > fence_after_start);

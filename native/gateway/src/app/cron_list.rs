@@ -891,7 +891,10 @@ mod tests {
     #[test]
     fn the_stored_status_stands_when_the_failure_is_not_this_fires() {
         // The error belongs to an earlier turn than the fire.
-        let stale = render(&rule("agent", 2_000, "ok"), &task("error", 1_000, Some("old")));
+        let stale = render(
+            &rule("agent", 2_000, "ok"),
+            &task("error", 1_000, Some("old")),
+        );
         assert_eq!(stale["lastStatus"], "ok");
         assert_eq!(stale["lastError"], "");
         assert_eq!(stale["recentRuns"][0]["status"], "ok");
@@ -903,9 +906,15 @@ mod tests {
         let unknown = render(&rule("agent", 1_000, "ok"), &json!({"runtime":{}}));
         assert_eq!(unknown["lastStatus"], "ok");
         // A script reports its own exit code, and an error receipt is kept as is.
-        let script = render(&rule("script", 1_000, "ok"), &task("error", 2_000, Some("x")));
+        let script = render(
+            &rule("script", 1_000, "ok"),
+            &task("error", 2_000, Some("x")),
+        );
         assert_eq!(script["lastStatus"], "ok");
-        let receipt = render(&rule("agent", 1_000, "error"), &task("error", 2_000, Some("x")));
+        let receipt = render(
+            &rule("agent", 1_000, "error"),
+            &task("error", 2_000, Some("x")),
+        );
         assert_eq!(receipt["lastError"], "");
     }
 }

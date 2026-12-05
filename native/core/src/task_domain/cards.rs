@@ -445,8 +445,13 @@ mod tests {
             "runStateAt": 1000,
             "attention": {"kind": "error", "at": 1000}
         });
-        let base_card = base(&json!({"task": task, "record": null, "workspace": null, "lease": null}))["card"].clone();
-        assert_eq!(base_card["attention"], json!({"kind": "error", "at": 1000.0}));
+        let base_card =
+            base(&json!({"task": task, "record": null, "workspace": null, "lease": null}))["card"]
+                .clone();
+        assert_eq!(
+            base_card["attention"],
+            json!({"kind": "error", "at": 1000.0})
+        );
 
         // Newer succeeded fact heals runState AND clears stale error attention.
         let healed = overlay_parts(
@@ -470,7 +475,10 @@ mod tests {
             &Value::Null,
         );
         assert_eq!(untouched["runState"], json!("error"));
-        assert_eq!(untouched["attention"], json!({"kind": "error", "at": 1000.0}));
+        assert_eq!(
+            untouched["attention"],
+            json!({"kind": "error", "at": 1000.0})
+        );
 
         // Equal runStateAt == attention.at does not clear error attention (even if task.runState is already succeeded).
         let mut succeeded_task = task.clone();
@@ -484,7 +492,10 @@ mod tests {
             &Value::Null,
         );
         assert_eq!(equal_ts["runState"], json!("succeeded"));
-        assert_eq!(equal_ts["attention"], json!({"kind": "error", "at": 1000.0}));
+        assert_eq!(
+            equal_ts["attention"],
+            json!({"kind": "error", "at": 1000.0})
+        );
 
         // Missing attention.at defaults to 0.0 and is cleared by any finite positive runStateAt.
         let mut no_at_card = base_card.clone();
@@ -511,7 +522,10 @@ mod tests {
             &Value::Null,
         );
         assert_eq!(kept["runState"], json!("succeeded"));
-        assert_eq!(kept["attention"], json!({"kind": "completed", "at": 1000.0}));
+        assert_eq!(
+            kept["attention"],
+            json!({"kind": "completed", "at": 1000.0})
+        );
     }
 
     #[test]

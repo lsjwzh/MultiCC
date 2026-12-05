@@ -420,19 +420,17 @@ pub(super) async fn refresh_live(state: &mut Session, record: V, cwd: Option<Pat
     }
     let native_id = thread(&record);
     if state.stored.native_id != native_id {
-        state.native_started = if !native_id.is_empty()
-            && store::public_chat(&record)
-            && store::is_claude(&record)
-        {
-            let probe_id = native_id.clone();
-            tokio::task::spawn_blocking(move || {
-                multicc_core::missing_resume_recovery::has_native_transcript(&probe_id)
-            })
-            .await
-            .unwrap_or(false)
-        } else {
-            false
-        };
+        state.native_started =
+            if !native_id.is_empty() && store::public_chat(&record) && store::is_claude(&record) {
+                let probe_id = native_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    multicc_core::missing_resume_recovery::has_native_transcript(&probe_id)
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
         state.stored.native_id = native_id;
     }
     state.stored.record = record;

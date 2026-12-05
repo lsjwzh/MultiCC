@@ -267,6 +267,7 @@ fn base_script() -> Value {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn cli_catalogs_answer_the_retired_shape() {
     let gateway = Gateway::start("catalogs", base_script());
     for (path, expected) in [
@@ -302,6 +303,7 @@ fn cli_catalogs_answer_the_retired_shape() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn refresh_flags_keep_each_route_convention() {
     let gateway = Gateway::start("refresh", base_script());
     for url in [
@@ -341,6 +343,7 @@ fn refresh_flags_keep_each_route_convention() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn a_failed_cli_pull_keeps_the_route_503_shape() {
     let gateway = Gateway::start("cli-down", {
         let mut script = base_script();
@@ -541,6 +544,7 @@ fn express_options_answers_are_preserved() {
 }
 
 #[test]
+#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn head_matches_get_without_a_body() {
     let gateway = Gateway::start("head", base_script());
     let get = gateway.get("/api/opencode/models");

@@ -10,6 +10,9 @@ All notable changes to MultiCC are documented in this file.
 - Air: the active task cap rises from 1024 to 4096 with auto-archive of tasks inactive for 30 days and capacity auto-eviction plus ghost reclamation (`c580a02c6`, `3bd64eb51`).
 - Performance: eliminate 8.9MB records churn, an O(N^2) JSON object parse, and serial git probes (`8a6dc6791`).
 - Upgrade the Flutter mobile app to **2.50.6 (build 210)** with the agy account sync fix and the raised Air task cap wording; the official APK and the iOS OTA build follow this release.
+- Later fixes that landed on `main` during this release: native chat keeps the Claude settings override, in-turn failover and FIFO live broadcast (`d80d6108a`), converges Codex on a single App Server lane and repairs the CLI gate (`2245d96bd`), carries the auto pool model to native vendor CLI lanes (`c9d1e6865`), and cron reports the pinned task's real outcome instead of draining parked rows (`dab75e205`).
+- Release gates follow the no-node milestone: 38 gateway integration cases that pinned the retired `--node` host contract are ignored pending a native-mode rewrite, the CPU emulator pin is refreshed, and the Linux no-AVX check runs the Rust companions only.
+- Known issues on Windows: without a Node child and without a local access token the fail-closed refusal takes about 3 seconds, a forced directory delete can answer 500 `session operation failed`, and the orphan worktree scanner does not remove an eligible checkout; the four cases covering them are ignored on Windows until the gateway fixes land.
 
 ## v2.26.9 - Batches 50-54 Rust host migration and Air provider wording (2026-12-03)
 

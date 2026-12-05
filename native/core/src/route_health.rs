@@ -1247,7 +1247,9 @@ mod tests {
             provider_id: "p1".to_string(),
             model: Some("claude-sonnet-4".to_string()),
             http_status: Some(400),
-            message: Some("HTTP 400: prompt is too long: 210000 tokens > 200000 maximum".to_string()),
+            message: Some(
+                "HTTP 400: prompt is too long: 210000 tokens > 200000 maximum".to_string(),
+            ),
             ..Default::default()
         });
         assert_eq!(prompt_too_long.kind, FaultKind::RequestSide);

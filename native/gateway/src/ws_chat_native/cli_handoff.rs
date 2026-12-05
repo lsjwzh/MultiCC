@@ -208,8 +208,8 @@ pub(super) fn apply(
         "probeRan":exists.is_some(), "probeExists":exists, "currentEpoch":row["cliSwitchEpoch"],
         // Same facts the retired Node bridge injected: only resident lanes keep
         // `streaming`, and a vendor-auth lane never carries a provider over.
-        "residentTarget":multicc_core::cli_capability::is_resident(&target),
-        "providerlessTarget":multicc_core::cli_capability::is_providerless(&target),
+        "residentTarget":multicc_core::cli_capability::is_resident(target),
+        "providerlessTarget":multicc_core::cli_capability::is_providerless(target),
         "kind":row["kind"],
     }))?;
     let record = js::from_serde(row);

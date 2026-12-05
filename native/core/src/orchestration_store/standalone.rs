@@ -923,7 +923,14 @@ pub(super) fn command(store: &mut Store, action: &str, input: &Value) -> Result<
 mod tests {
     use super::*;
 
-    fn outbox(db: &Connection, id: &str, session: &str, state: &str, available_at: i64, extra: &str) {
+    fn outbox(
+        db: &Connection,
+        id: &str,
+        session: &str,
+        state: &str,
+        available_at: i64,
+        extra: &str,
+    ) {
         let body = format!(
             r#"{{"id":"{id}","sessionId":"{session}","payload":{{"type":"session.work"}}{extra}}}"#
         );
@@ -958,7 +965,11 @@ mod tests {
 
         // Parked behind the question that is still open: nothing to claim.
         outbox(&db, "a", "open-question", "pending", 0, blocked);
-        pending(&db, "open-question", r#"{"requestId":"q1","resolved":false}"#);
+        pending(
+            &db,
+            "open-question",
+            r#"{"requestId":"q1","resolved":false}"#,
+        );
         // The question has been resolved, so the row is claimable again.
         outbox(&db, "b", "resolved", "pending", 0, blocked);
         pending(&db, "resolved", r#"{"requestId":"q1","resolved":true}"#);

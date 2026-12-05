@@ -51,7 +51,11 @@ fn git_error(error: String) -> Failure {
             "Git 提交身份配置无效，请设置 user.name 和 user.email。",
             "fix-git-identity",
         )
-    } else if lower.contains("无法运行 git") && lower.contains("no such file") {
+    } else if lower.contains("无法运行 git")
+        && (lower.contains("no such file")
+            || lower.contains("program not found")
+            || lower.contains("os error 2"))
+    {
         ("找不到 Git 命令。", "fix-git-missing")
     } else {
         ("无法将目录初始化为 git 仓库:", "open-ops-terminal")

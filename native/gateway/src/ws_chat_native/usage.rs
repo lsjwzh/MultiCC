@@ -53,6 +53,8 @@ impl CodexUsage {
         }
     }
 
+    // Kept for the usage rollup wiring that lands with the next native-chat batch.
+    #[allow(dead_code)]
     fn is_zero(self) -> bool {
         self.fresh == 0
             && self.cached == 0
@@ -61,6 +63,7 @@ impl CodexUsage {
             && self.reasoning == 0
     }
 
+    #[allow(dead_code)]
     fn add(self, other: Self) -> Self {
         Self {
             fresh: sum(self.fresh, other.fresh),
