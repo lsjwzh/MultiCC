@@ -10,7 +10,7 @@
 //! bound `session.label`, syncs `session.summary` / `workspace_stream`,
 //! triggers best-effort `task_board_classify`, invalidates Air, broadcasts
 //! `task_state` WS frames, and emits derived `task.*` events.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::DateTime;
@@ -19,7 +19,7 @@ use multicc_core::{
     random_id::random_uuid_v4,
     session_admin as admin_rules,
     session_delivery::SYSTEM_PREFIX,
-    task_domain::{board, classification, clean},
+    task_domain::{board, classification, clean, num},
     turn_classify::{
         build_conversation_prompt, build_system_prompt, latest_anchor_message_id, parse_output,
         TurnClassifyVerdict,
@@ -35,12 +35,36 @@ const SCAN_BOOT_DELAY_SECS: u64 = 6;
 const SCAN_INTERVAL_SECS: u64 = 60;
 const SCAN_MAX_QUEUE: u64 = 20;
 const SCAN_RETHROTTLE_MS: f64 = 120_000.0;
+const SCAN_MAX_AGE_MS: f64 = 7.0 * 86_400_000.0;
 const SCAN_MAX_PER_TICK: usize = 5;
 const PUSH_FALLBACK_TIMEOUT_SECS: u64 = 12;
+const REF_TS_POLLUTION_DRIFT_MS: f64 = 600_000.0;
+const UPDATED_AT_MATCH_WINDOW_MS: f64 = 300_000.0;
 
 #[derive(Debug, Clone)]
 pub(crate) struct InflightEntry {
     pub job_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ScanCooldownEntry {
+    pub last_attempt_ms: f64,
+    pub failures: u32,
+}
+
+impl ScanCooldownEntry {
+    fn cooldown_ms(self) -> f64 {
+        match self.failures {
+            0 => SCAN_RETHROTTLE_MS,
+            1 => 10.0 * 60_000.0,
+            2 => 60.0 * 60_000.0,
+            _ => 24.0 * 3_600_000.0,
+        }
+    }
+
+    fn is_cooling_down(self, now_ms: f64) -> bool {
+        self.last_attempt_ms > 0.0 && (now_ms - self.last_attempt_ms) < self.cooldown_ms()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,8 +149,45 @@ struct HistoryContext {
     first_user_text: Option<String>,
     latest_user_id: Option<String>,
     latest_user_text: Option<String>,
+    latest_user_ts: Option<f64>,
     latest_assistant_id: Option<String>,
     latest_assistant_text: Option<String>,
+    latest_assistant_ts: Option<f64>,
+    latest_message_ts: Option<f64>,
+}
+
+impl HistoryContext {
+    fn effective_message_ts(&self) -> Option<f64> {
+        match (self.latest_assistant_ts, self.latest_user_ts) {
+            (Some(a), Some(u)) => Some(a.max(u)),
+            (Some(a), None) => Some(a),
+            (None, Some(u)) => Some(u),
+            (None, None) => self.latest_message_ts,
+        }
+        .filter(|n| n.is_finite() && *n > 0.0)
+    }
+}
+
+fn message_timestamp_ms(msg: &Value) -> Option<f64> {
+    for key in ["ts", "timestamp", "createdAt"] {
+        let ts = parse_timestamp_ms(&msg[key]);
+        if ts > 0.0 {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+fn record_activity_timestamp_ms(record: &Value) -> Option<f64> {
+    let ts = record.get("taskState").unwrap_or(&Value::Null);
+    [
+        parse_timestamp_ms(&ts["lastTurnEndedAt"]),
+        parse_timestamp_ms(&ts["endedAt"]),
+        parse_timestamp_ms(&record["lastWorkAt"]),
+        parse_timestamp_ms(&record["lastActivity"]),
+    ]
+    .into_iter()
+    .find(|n| *n > 0.0)
 }
 
 fn extract_history_context(history_rows: &[Value]) -> HistoryContext {
@@ -148,6 +209,10 @@ fn extract_history_context(history_rows: &[Value]) -> HistoryContext {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             ctx.latest_user_text = Some(trimmed.to_owned());
+            if let Some(ts) = message_timestamp_ms(msg) {
+                ctx.latest_user_ts = Some(ts);
+                ctx.latest_message_ts = Some(ctx.latest_message_ts.map_or(ts, |prev| prev.max(ts)));
+            }
         } else if role == "assistant"
             && msg["_interim"] != true
             && msg["error"] != true
@@ -164,6 +229,10 @@ fn extract_history_context(history_rows: &[Value]) -> HistoryContext {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             ctx.latest_assistant_text = Some(trimmed.to_owned());
+            if let Some(ts) = message_timestamp_ms(msg) {
+                ctx.latest_assistant_ts = Some(ts);
+                ctx.latest_message_ts = Some(ctx.latest_message_ts.map_or(ts, |prev| prev.max(ts)));
+            }
         }
     }
     ctx
@@ -185,6 +254,8 @@ fn sync_task_board_after_classify(
     dir_id: Option<&str>,
     goal: &str,
     committed_at: f64,
+    activity_ts: Option<f64>,
+    preserve_activity: bool,
     first_user_text: Option<&str>,
     user_msg_id: Option<&str>,
     assistant_msg_id: Option<&str>,
@@ -225,15 +296,6 @@ fn sync_task_board_after_classify(
         let needs_module_classify =
             classification::task_needs_module_classification(&board_val, &resolved);
 
-        let ref_obj = json!({
-            "sessionId": session_id,
-            "dirId": dir_id,
-            "userMsgId": user_msg_id,
-            "assistantMsgId": assistant_msg_id,
-            "ts": committed_at,
-            "excerpt": clean(&json!(goal), 200),
-        });
-
         let Some(task_mut) = board_val
             .get_mut("tasks")
             .and_then(Value::as_object_mut)
@@ -243,15 +305,69 @@ fn sync_task_board_after_classify(
             return Ok(None);
         };
 
-        let mut changed = board::add_ref(task_mut, &ref_obj, &json!(committed_at), Some(200));
+        let prev_updated_at = task_mut["updatedAt"].clone();
+        let prev_status = task_mut["status"].clone();
+        let prev_workflow_stage = task_mut["workflowStage"].clone();
+        let existing_max_ref_ts = task_mut["refs"]
+            .as_array()
+            .map(|refs| refs.iter().map(|r| num(&r["ts"])).fold(0.0_f64, f64::max))
+            .unwrap_or(0.0);
+        // Never stamp wall-clock `now` onto historical message refs: use the
+        // actual message timestamp when available, and on background/manual
+        // reclassification fall back to the task's existing activity timestamp.
+        let resolved_ref_ts = activity_ts
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .unwrap_or_else(|| {
+                if !preserve_activity {
+                    committed_at
+                } else if existing_max_ref_ts > 0.0 {
+                    existing_max_ref_ts
+                } else if num(&prev_updated_at) > 0.0 {
+                    num(&prev_updated_at)
+                } else {
+                    num(&task_mut["createdAt"])
+                }
+            });
+
+        let ref_obj = json!({
+            "sessionId": session_id,
+            "dirId": dir_id,
+            "userMsgId": user_msg_id,
+            "assistantMsgId": assistant_msg_id,
+            "ts": resolved_ref_ts,
+            "excerpt": clean(&json!(goal), 200),
+        });
+
+        let mut changed = board::add_ref(task_mut, &ref_obj, &json!(resolved_ref_ts), Some(200));
         let rewritten_title = if should_rewrite {
             task_mut["title"] = json!(clean_goal);
-            task_mut["updatedAt"] = json!(committed_at);
+            if !preserve_activity {
+                let target_updated = num(&prev_updated_at).max(resolved_ref_ts);
+                if target_updated > 0.0 {
+                    task_mut["updatedAt"] = json!(target_updated);
+                }
+            }
             changed = true;
             Some((prev_title.clone(), clean_goal.clone()))
         } else {
             None
         };
+        if preserve_activity {
+            // Background scan / manual reclassify is not a new conversation
+            // turn: preserve existing updatedAt and do not reopen done tasks.
+            if num(&prev_updated_at) > 0.0 {
+                task_mut["updatedAt"] = prev_updated_at;
+            }
+            if prev_status == "done" {
+                task_mut["status"] = prev_status;
+                task_mut["workflowStage"] = prev_workflow_stage;
+            }
+        } else {
+            let target_updated = num(&prev_updated_at).max(resolved_ref_ts);
+            if target_updated > 0.0 {
+                task_mut["updatedAt"] = json!(target_updated);
+            }
+        }
         let current_title = task_mut["title"]
             .as_str()
             .map(str::trim)
@@ -344,6 +460,10 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
         return;
     };
     let history_ctx = extract_history_context(&history_rows);
+    let record_activity_ts = record_activity_timestamp_ms(&record);
+    let activity_ts = history_ctx.effective_message_ts().or(record_activity_ts);
+    let is_scan = trigger.source == "scan";
+    let preserve_activity = trigger.source != "turn-end";
     let prior_goal = task_state["goal"]
         .as_str()
         .map(str::trim)
@@ -477,6 +597,18 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
         }
     }
 
+    if is_scan {
+        if let Ok(mut guard) = app.scan_classify_cooldown.lock() {
+            if outcome.is_some() {
+                guard.remove(&session_id);
+            } else {
+                let entry = guard.entry(session_id.clone()).or_default();
+                entry.last_attempt_ms = now_ms() as f64;
+                entry.failures = entry.failures.saturating_add(1);
+            }
+        }
+    }
+
     if let Some(committed) = outcome {
         let effective_task_id = task_id.clone().or(committed.task_id.clone());
         let mut board_classify_trigger = None;
@@ -500,6 +632,8 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
                         dir_owned.as_deref(),
                         &goal_owned,
                         committed_at,
+                        activity_ts,
+                        preserve_activity,
                         first_user_owned.as_deref(),
                         user_msg_owned.as_deref(),
                         assistant_msg_owned.as_deref(),
@@ -557,7 +691,8 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
                                         .unwrap_or_default(),
                                     user_msg_id: history_ctx.latest_user_id.clone(),
                                     assistant_msg_id: history_ctx.latest_assistant_id.clone(),
-                                    ts: committed.committed_at,
+                                    ts: activity_ts.unwrap_or(0.0),
+                                    preserve_activity,
                                 });
                         }
                     }
@@ -573,40 +708,44 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
                 }
             }
 
-            if let Some(dir) = committed.dir_id.clone() {
-                let workspace = app.workspace_stream.clone();
-                let root = app.data_root.clone();
-                let sid = session_id.clone();
-                let summary = committed.goal.clone();
-                let ts = committed.committed_at;
-                let _ = tokio::task::spawn_blocking(move || {
-                    super::workspace_stream::append(
-                        &workspace,
-                        &root,
-                        &dir,
-                        json!({
-                            "type": "summary",
-                            "sessionId": sid,
-                            "summary": summary,
-                            "ts": ts,
-                        }),
-                    )
-                })
-                .await;
+            if !is_scan {
+                if let Some(dir) = committed.dir_id.clone() {
+                    let workspace = app.workspace_stream.clone();
+                    let root = app.data_root.clone();
+                    let sid = session_id.clone();
+                    let summary = committed.goal.clone();
+                    let ts = activity_ts.unwrap_or(committed.committed_at);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        super::workspace_stream::append(
+                            &workspace,
+                            &root,
+                            &dir,
+                            json!({
+                                "type": "summary",
+                                "sessionId": sid,
+                                "summary": summary,
+                                "ts": ts,
+                            }),
+                        )
+                    })
+                    .await;
+                }
             }
         }
 
         let _ = super::air_routes::native::refresh_after_write(&app).await;
-        let emitted = super::standalone_events::emit_task_state_changes(
-            &app,
-            &session_id,
-            committed.dir_id.as_deref(),
-            Some(&committed.prev_task_state),
-            Some(&committed.next_task_state),
-        )
-        .await;
-        if emitted.iter().any(|kind| kind == "task.achieved") {
-            super::memory_auto::enqueue_employee_distill(Arc::clone(&app), session_id.clone());
+        if !is_scan {
+            let emitted = super::standalone_events::emit_task_state_changes(
+                &app,
+                &session_id,
+                committed.dir_id.as_deref(),
+                Some(&committed.prev_task_state),
+                Some(&committed.next_task_state),
+            )
+            .await;
+            if emitted.iter().any(|kind| kind == "task.achieved") {
+                super::memory_auto::enqueue_employee_distill(Arc::clone(&app), session_id.clone());
+            }
         }
         app.native_chat.publish(
             &session_id,
@@ -618,7 +757,7 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
             task_board_classify::spawn_classify(app.clone(), bc_trigger);
         }
 
-        if committed.next_task_state["classifyState"] == "D" {
+        if !is_scan && committed.next_task_state["classifyState"] == "D" {
             let goal = committed.next_task_state["goal"]
                 .as_str()
                 .unwrap_or("")
@@ -784,6 +923,7 @@ fn last_classify_timestamp(task_state: &Value) -> f64 {
 fn select_scan_candidates(
     records: &[Value],
     inflight: &HashSet<String>,
+    cooldowns: &HashMap<String, ScanCooldownEntry>,
     now_ms: f64,
 ) -> Vec<ScanCandidate> {
     let mut candidates = Vec::new();
@@ -809,6 +949,12 @@ fn select_scan_candidates(
             continue;
         };
         if inflight.contains(sid) {
+            continue;
+        }
+        if cooldowns
+            .get(sid)
+            .is_some_and(|entry| entry.is_cooling_down(now_ms))
+        {
             continue;
         }
         let ts = record.get("taskState").unwrap_or(&Value::Null);
@@ -838,12 +984,19 @@ fn select_scan_candidates(
             continue;
         }
 
+        let activity_ts = record_activity_timestamp_ms(record)
+            .or_else(|| {
+                let created = parse_timestamp_ms(&record["createdAt"]);
+                (created > 0.0).then_some(created)
+            })
+            .unwrap_or(0.0);
+        if activity_ts > 0.0 && (now_ms - activity_ts) > SCAN_MAX_AGE_MS {
+            continue;
+        }
+
         let reference_ts = [
-            parse_timestamp_ms(&ts["lastTurnEndedAt"]),
-            parse_timestamp_ms(&ts["endedAt"]),
+            activity_ts,
             parse_timestamp_ms(&ts["lastSummaryAt"]),
-            parse_timestamp_ms(&record["lastActivity"]),
-            parse_timestamp_ms(&record["lastWorkAt"]),
             last_classified,
         ]
         .into_iter()
@@ -909,7 +1062,13 @@ pub(crate) async fn run_periodic_scan_once(app: &Arc<App>) -> usize {
         let guard = app.inflight_classify.lock().await;
         guard.keys().cloned().collect()
     };
-    let candidates = select_scan_candidates(&records, &inflight, now_ms() as f64);
+    let cooldowns: HashMap<String, ScanCooldownEntry> = app
+        .scan_classify_cooldown
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let scan_now = now_ms() as f64;
+    let candidates = select_scan_candidates(&records, &inflight, &cooldowns, scan_now);
 
     let mut enqueued = 0usize;
     for candidate in candidates {
@@ -936,6 +1095,12 @@ pub(crate) async fn run_periodic_scan_once(app: &Arc<App>) -> usize {
         if latest_reply.trim().is_empty() {
             continue;
         }
+        if let Ok(mut guard) = app.scan_classify_cooldown.lock() {
+            guard
+                .entry(candidate.session_id.clone())
+                .or_default()
+                .last_attempt_ms = scan_now;
+        }
         spawn_turn_classify(
             app.clone(),
             TurnClassifyTrigger {
@@ -953,10 +1118,221 @@ pub(crate) async fn run_periodic_scan_once(app: &Arc<App>) -> usize {
     enqueued
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TranscriptMsgStamp {
+    id: Option<String>,
+    ts: Option<Value>,
+    timestamp: Option<Value>,
+    created_at: Option<Value>,
+}
+
+fn load_transcript_message_timestamps(
+    history_dir: &std::path::Path,
+    session_id: &str,
+    needed_ids: &HashSet<String>,
+) -> HashMap<String, f64> {
+    let mut found = HashMap::new();
+    if needed_ids.is_empty()
+        || multicc_core::chat_history_file::safe_stem(session_id.encode_utf16()) != session_id
+    {
+        return found;
+    }
+    let path = multicc_core::chat_history_file::transcript_path(history_dir, session_id);
+    let Ok(file) = std::fs::File::open(path) else {
+        return found;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match std::io::BufRead::read_line(&mut reader, &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(stamp) = serde_json::from_str::<TranscriptMsgStamp>(trimmed) else {
+            continue;
+        };
+        let Some(id) = stamp
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !needed_ids.contains(id) {
+            continue;
+        }
+        let ts = [stamp.ts, stamp.timestamp, stamp.created_at]
+            .into_iter()
+            .flatten()
+            .map(|v| parse_timestamp_ms(&v))
+            .find(|n| *n > 0.0)
+            .unwrap_or(0.0);
+        if ts > 0.0 {
+            found.insert(id.to_owned(), ts);
+            if found.len() >= needed_ids.len() {
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// Repair historical `task_board.json` refs whose `ts` was stamped with
+/// wall-clock `now` by retroactive classification (more than 10 minutes ahead
+/// of the referenced message's actual transcript timestamp), and restore
+/// `task.updatedAt` when it matches the polluted ref timestamp.
+///
+/// Idempotent and revision-safe; returns `(repaired_tasks, repaired_refs)`.
+pub(crate) fn repair_polluted_ref_timestamps(
+    root: &std::path::Path,
+) -> Result<(usize, usize), String> {
+    let history_dir = root.join("chat_history");
+    if !history_dir.is_dir() {
+        return Ok((0, 0));
+    }
+    let mut msg_ts_cache: HashMap<String, HashMap<String, f64>> = HashMap::new();
+    let mut loaded_sessions: HashSet<String> = HashSet::new();
+
+    for _ in 0..5 {
+        let mut board_val = task_native::read_board(root)?;
+        let Some(tasks) = board_val.get_mut("tasks").and_then(Value::as_object_mut) else {
+            return Ok((0, 0));
+        };
+
+        // First pass: collect needed message IDs per session not yet scanned.
+        let mut needed_by_session: HashMap<String, HashSet<String>> = HashMap::new();
+        for task in tasks.values() {
+            let Some(refs) = task.get("refs").and_then(Value::as_array) else {
+                continue;
+            };
+            for r in refs {
+                let Some(sid) = r["sessionId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if loaded_sessions.contains(sid) || num(&r["ts"]) <= 0.0 {
+                    continue;
+                }
+                for key in ["assistantMsgId", "userMsgId"] {
+                    if let Some(mid) = r[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        needed_by_session
+                            .entry(sid.to_owned())
+                            .or_default()
+                            .insert(mid.to_owned());
+                    }
+                }
+            }
+        }
+        for (sid, needed) in needed_by_session {
+            let loaded = load_transcript_message_timestamps(&history_dir, &sid, &needed);
+            loaded_sessions.insert(sid.clone());
+            msg_ts_cache.entry(sid).or_default().extend(loaded);
+        }
+
+        // Second pass: repair refs that drift > 10 minutes past their transcript message ts.
+        let mut repaired_tasks = 0usize;
+        let mut repaired_refs = 0usize;
+        for task in tasks.values_mut() {
+            let Some(refs) = task.get_mut("refs").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let mut task_repaired = false;
+            let mut max_polluted_ts = 0.0_f64;
+            let mut new_max_ref_ts = 0.0_f64;
+            for r in refs.iter_mut() {
+                let rts = num(&r["ts"]);
+                let mut eff = rts;
+                if rts > 0.0 {
+                    if let Some(sid) = r["sessionId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(ts_map) = msg_ts_cache.get(sid) {
+                            let mut actual_ts = 0.0_f64;
+                            for key in ["assistantMsgId", "userMsgId"] {
+                                if let Some(mid) =
+                                    r[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    if let Some(&mts) = ts_map.get(mid) {
+                                        actual_ts = actual_ts.max(mts);
+                                    }
+                                }
+                            }
+                            if actual_ts > 0.0 && (rts - actual_ts) > REF_TS_POLLUTION_DRIFT_MS {
+                                r["ts"] = json!(actual_ts);
+                                task_repaired = true;
+                                repaired_refs += 1;
+                                max_polluted_ts = max_polluted_ts.max(rts);
+                                eff = actual_ts;
+                            }
+                        }
+                    }
+                }
+                new_max_ref_ts = new_max_ref_ts.max(eff);
+            }
+            if task_repaired {
+                repaired_tasks += 1;
+                let upd = num(&task["updatedAt"]);
+                let floor = new_max_ref_ts.max(num(&task["createdAt"]));
+                if floor > 0.0
+                    && upd > floor
+                    && (upd - max_polluted_ts).abs() <= UPDATED_AT_MATCH_WINDOW_MS
+                {
+                    task["updatedAt"] = json!(floor);
+                }
+            }
+        }
+
+        if repaired_tasks == 0 {
+            return Ok((0, 0));
+        }
+
+        match task_native::persist(root, &mut board_val) {
+            Ok(()) => return Ok((repaired_tasks, repaired_refs)),
+            Err(error) if error == "TASK_BOARD_REVISION_CONFLICT" => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err("TASK_BOARD_REVISION_CONFLICT".into())
+}
+
 /// Start the periodic `scanAndReclassify` background worker in `--no-node` mode:
-/// waits 6s after boot, then ticks every 60s.
+/// repairs any polluted historical ref timestamps on boot, then waits 6s and
+/// ticks every 60s.
 pub(crate) fn start_periodic_scan(app: Arc<App>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let root = app.data_root.clone();
+        match tokio::task::spawn_blocking(move || repair_polluted_ref_timestamps(&root)).await {
+            Ok(Ok((tasks, refs))) if tasks > 0 => {
+                eprintln!(
+                    "[multicc-gateway] turn_classify: repaired {refs} polluted ref timestamp(s) across {tasks} task(s)"
+                );
+                let _ = super::air_routes::native::refresh_after_write(&app).await;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                eprintln!(
+                    "[multicc-gateway] turn_classify: ref timestamp repair skipped: {error}"
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "[multicc-gateway] turn_classify: ref timestamp repair join error: {error}"
+                );
+            }
+        }
         tokio::time::sleep(std::time::Duration::from_secs(SCAN_BOOT_DELAY_SECS)).await;
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(SCAN_INTERVAL_SECS));
@@ -998,7 +1374,8 @@ mod tests {
             json!({"id": "inflight-1", "kind": "chat", "taskState": {"classifyState": "D", "goal": ""}}),
         ];
         let inflight = HashSet::from(["inflight-1".to_owned()]);
-        let picked = select_scan_candidates(&records, &inflight, now);
+        let cooldowns = HashMap::new();
+        let picked = select_scan_candidates(&records, &inflight, &cooldowns, now);
         let ids: Vec<&str> = picked.iter().map(|c| c.session_id.as_str()).collect();
         assert_eq!(
             ids,
@@ -1006,5 +1383,204 @@ mod tests {
         );
         assert_eq!(picked[0].task_id.as_deref(), Some("tsk_b"));
         assert_eq!(picked[2].task_id.as_deref(), Some("tsk_a"));
+    }
+
+    #[test]
+    fn select_scan_candidates_skips_stale_and_cooling_down_sessions() {
+        let now = 1_796_480_000_000.0;
+        let sept = now - 65.0 * 86_400_000.0;
+        let records = vec![
+            // Ancient September session missing goalState must not be scanned
+            json!({"id": "old-sept", "kind": "chat", "taskState": {"classifyState": "D", "goal": "老任务", "goalState": null, "lastTurnEndedAt": sept}}),
+            // Recent session in failure cooldown must be skipped
+            json!({"id": "cooling", "kind": "chat", "taskState": {"classifyState": "D", "goal": "", "endedAt": now - 60_000.0}}),
+            // Recent eligible session is picked
+            json!({"id": "fresh", "kind": "chat", "taskState": {"classifyState": "D", "goal": "", "endedAt": now - 120_000.0}}),
+        ];
+        let inflight = HashSet::new();
+        let cooldowns = HashMap::from([(
+            "cooling".to_owned(),
+            ScanCooldownEntry {
+                last_attempt_ms: now - 300_000.0, // 5 min ago, failure=1 => 10 min cooldown
+                failures: 1,
+            },
+        )]);
+        let picked = select_scan_candidates(&records, &inflight, &cooldowns, now);
+        let ids: Vec<&str> = picked.iter().map(|c| c.session_id.as_str()).collect();
+        assert_eq!(ids, vec!["fresh"]);
+    }
+
+    struct TestDir(std::path::PathBuf);
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "multicc-turn-classify-{label}-{}",
+                random_uuid_v4().unwrap()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sync_task_board_after_classify_preserves_historical_timestamps_and_done_status() {
+        let dir = TestDir::new("sync");
+        let sept_ts = 1_790_614_071_924.0;
+        let dec_now = 1_796_481_341_882.0;
+        std::fs::write(
+            dir.path().join("task_board.json"),
+            json!({
+                "schemaVersion": 2,
+                "revision": 1,
+                "tasks": {
+                    "tsk_old": {
+                        "id": "tsk_old",
+                        "title": "历史任务",
+                        "status": "done",
+                        "createdAt": sept_ts - 60_000.0,
+                        "updatedAt": sept_ts,
+                        "refs": [{
+                            "sessionId": "task-old",
+                            "dirId": "d1",
+                            "userMsgId": "u1",
+                            "assistantMsgId": "a1",
+                            "ts": sept_ts,
+                            "excerpt": ""
+                        }]
+                    }
+                },
+                "modules": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let res = sync_task_board_after_classify(
+            dir.path(),
+            "tsk_old",
+            "task-old",
+            Some("d1"),
+            "历史任务摘要",
+            dec_now,
+            Some(sept_ts),
+            true,
+            None,
+            Some("u1"),
+            Some("a1"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.resolved_id, "tsk_old");
+
+        let board: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("task_board.json")).unwrap(),
+        )
+        .unwrap();
+        let task = &board["tasks"]["tsk_old"];
+        assert_eq!(task["status"], "done", "background rescan must not reopen done task");
+        assert_eq!(
+            task["updatedAt"].as_f64().unwrap(),
+            sept_ts,
+            "background rescan must not bump updatedAt to now"
+        );
+        assert_eq!(
+            task["refs"][0]["ts"].as_f64().unwrap(),
+            sept_ts,
+            "background rescan must not overwrite ref.ts with now"
+        );
+        assert_eq!(task["refs"][0]["excerpt"], "历史任务摘要");
+    }
+
+    #[test]
+    fn repair_polluted_ref_timestamps_restores_polluted_tasks_and_keeps_legitimate_updates() {
+        let dir = TestDir::new("repair");
+        let history_dir = dir.path().join("chat_history");
+        std::fs::create_dir_all(&history_dir).unwrap();
+
+        let sept_ts = 1_790_614_071_924.0;
+        let dec_polluted = 1_796_481_341_882.0;
+        let dec_legit = 1_796_483_000_000.0;
+
+        std::fs::write(
+            history_dir.join("task-old.json"),
+            format!(
+                "{}\n{}\n",
+                json!({"id": "u1", "role": "user", "ts": sept_ts - 10_000.0, "content": "hi"}),
+                json!({"id": "a1", "role": "assistant", "ts": sept_ts, "content": "hello"})
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            history_dir.join("task-active.json"),
+            format!(
+                "{}\n{}\n",
+                json!({"id": "a_old", "role": "assistant", "ts": sept_ts, "content": "old"}),
+                json!({"id": "a_new", "role": "assistant", "ts": dec_legit, "content": "new"})
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.path().join("task_board.json"),
+            json!({
+                "schemaVersion": 2,
+                "revision": 3,
+                "tasks": {
+                    "tsk_polluted": {
+                        "id": "tsk_polluted",
+                        "title": "被污染的九月任务",
+                        "status": "active",
+                        "createdAt": sept_ts - 60_000.0,
+                        "updatedAt": dec_polluted,
+                        "refs": [{
+                            "sessionId": "task-old",
+                            "userMsgId": "u1",
+                            "assistantMsgId": "a1",
+                            "ts": dec_polluted,
+                            "excerpt": "摘要"
+                        }]
+                    },
+                    "tsk_active": {
+                        "id": "tsk_active",
+                        "title": "后来又有新消息的任务",
+                        "status": "active",
+                        "createdAt": sept_ts - 60_000.0,
+                        "updatedAt": dec_legit,
+                        "refs": [
+                            {"sessionId": "task-active", "assistantMsgId": "a_old", "ts": dec_polluted, "excerpt": ""},
+                            {"sessionId": "task-active", "assistantMsgId": "a_new", "ts": dec_legit, "excerpt": ""}
+                        ]
+                    }
+                },
+                "modules": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (tasks, refs) = repair_polluted_ref_timestamps(dir.path()).unwrap();
+        assert_eq!((tasks, refs), (2, 2));
+
+        let board: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("task_board.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(board["tasks"]["tsk_polluted"]["refs"][0]["ts"].as_f64().unwrap(), sept_ts);
+        assert_eq!(board["tasks"]["tsk_polluted"]["updatedAt"].as_f64().unwrap(), sept_ts);
+        assert_eq!(board["tasks"]["tsk_active"]["refs"][0]["ts"].as_f64().unwrap(), sept_ts);
+        assert_eq!(board["tasks"]["tsk_active"]["refs"][1]["ts"].as_f64().unwrap(), dec_legit);
+        assert_eq!(board["tasks"]["tsk_active"]["updatedAt"].as_f64().unwrap(), dec_legit);
+
+        // Second pass must be a no-op (idempotent).
+        let (tasks2, refs2) = repair_polluted_ref_timestamps(dir.path()).unwrap();
+        assert_eq!((tasks2, refs2), (0, 0));
     }
 }

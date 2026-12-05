@@ -34,6 +34,7 @@ pub(crate) struct BoardClassifyTrigger {
     pub user_msg_id: Option<String>,
     pub assistant_msg_id: Option<String>,
     pub ts: f64,
+    pub preserve_activity: bool,
 }
 
 /// Spawn a non-blocking best-effort module/title classification job for a task.
@@ -204,7 +205,9 @@ fn prepare_classification(
         assignment.insert("lastAttemptAt".into(), json!(now));
         assignment.insert("lastError".into(), json!(""));
         task["moduleAssignment"] = Value::Object(assignment);
-        task["updatedAt"] = json!(now);
+        if num(&task["updatedAt"]) <= 0.0 {
+            task["updatedAt"] = json!(if trigger.ts > 0.0 { trigger.ts } else { now });
+        }
 
         match task_native::persist(root, &mut board_val) {
             Ok(()) => {
@@ -226,7 +229,6 @@ fn record_classification_failure(
     root: &std::path::Path,
     task_id: &str,
     error_code: &str,
-    now: f64,
 ) {
     let clean_err = normalize::error(&json!(error_code));
     for _ in 0..5 {
@@ -249,7 +251,6 @@ fn record_classification_failure(
         };
         assignment.insert("running".into(), json!(false));
         assignment.insert("lastError".into(), clean_err.clone());
-        task["updatedAt"] = json!(now);
         match task_native::persist(root, &mut board_val) {
             Ok(()) => return,
             Err(error) if error == "TASK_BOARD_REVISION_CONFLICT" => continue,
@@ -269,6 +270,8 @@ fn apply_classification_result(
     task_id: &str,
     entry: &Value,
     ref_obj: &Value,
+    message_ts: f64,
+    preserve_activity: bool,
     now: f64,
 ) -> Result<Result<AppliedBoardClassify, String>, String> {
     for _ in 0..5 {
@@ -286,13 +289,35 @@ fn apply_classification_result(
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let was_manual = current["titleSource"] == "manual";
+        let prev_updated_at = current["updatedAt"].clone();
+        let prev_status = current["status"].clone();
+        let prev_workflow_stage = current["workflowStage"].clone();
+        let existing_max_ref_ts = current["refs"]
+            .as_array()
+            .map(|refs| refs.iter().map(|r| num(&r["ts"])).fold(0.0_f64, f64::max))
+            .unwrap_or(0.0);
+        let resolved_ref_ts = if message_ts.is_finite() && message_ts > 0.0 {
+            message_ts
+        } else if existing_max_ref_ts > 0.0 {
+            existing_max_ref_ts
+        } else if num(&prev_updated_at) > 0.0 {
+            num(&prev_updated_at)
+        } else if num(&current["createdAt"]) > 0.0 {
+            num(&current["createdAt"])
+        } else {
+            now
+        };
+        let mut effective_ref = ref_obj.clone();
+        if effective_ref.is_object() {
+            effective_ref["ts"] = json!(resolved_ref_ts);
+        }
 
         let nonce = random_uuid_v4().map_err(|err| err.to_string())?;
         let mut cursor = 0usize;
         let input = json!({
             "taskId": task_id,
             "entry": entry,
-            "ref": ref_obj,
+            "ref": effective_ref,
             "now": now,
             "newIds": [nonce],
             "options": { "allowIdentityMerge": false },
@@ -304,6 +329,29 @@ fn apply_classification_result(
                 .unwrap_or("invalid_classification")
                 .to_owned();
             return Ok(Err(code));
+        }
+        if let Some(task_mut) = board_val
+            .get_mut("tasks")
+            .and_then(Value::as_object_mut)
+            .and_then(|tasks| tasks.get_mut(task_id))
+            .filter(|task| task.is_object())
+        {
+            if preserve_activity {
+                if num(&prev_updated_at) > 0.0 {
+                    task_mut["updatedAt"] = prev_updated_at;
+                } else {
+                    task_mut["updatedAt"] = json!(resolved_ref_ts);
+                }
+                if prev_status == "done" {
+                    task_mut["status"] = prev_status;
+                    task_mut["workflowStage"] = prev_workflow_stage;
+                }
+            } else {
+                let target_updated = num(&prev_updated_at).max(resolved_ref_ts);
+                if target_updated > 0.0 {
+                    task_mut["updatedAt"] = json!(target_updated);
+                }
+            }
         }
         let next_title = clean(&board_val["tasks"][task_id]["title"], 40);
         let title_changed = !was_manual
@@ -406,7 +454,7 @@ async fn run_board_classify_inner(
             let root = app.data_root.clone();
             let tid = prepared.resolved_task_id.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                record_classification_failure(&root, &tid, "classification_failed", finished_at);
+                record_classification_failure(&root, &tid, "classification_failed");
             })
             .await;
             return Ok(());
@@ -424,7 +472,7 @@ async fn run_board_classify_inner(
         let root = app.data_root.clone();
         let tid = prepared.resolved_task_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            record_classification_failure(&root, &tid, "empty_classification", finished_at);
+            record_classification_failure(&root, &tid, "empty_classification");
         })
         .await;
         return Ok(());
@@ -435,14 +483,24 @@ async fn run_board_classify_inner(
         "dirId": prepared.dir_id,
         "userMsgId": trigger.user_msg_id,
         "assistantMsgId": trigger.assistant_msg_id,
-        "ts": if trigger.ts > 0.0 { trigger.ts } else { finished_at },
+        "ts": trigger.ts,
         "excerpt": clean(&json!(prepared.user_text), 140),
     });
 
     let root = app.data_root.clone();
     let tid = prepared.resolved_task_id.clone();
+    let message_ts = trigger.ts;
+    let preserve_activity = trigger.preserve_activity;
     let applied = tokio::task::spawn_blocking(move || {
-        apply_classification_result(&root, &tid, &entry, &ref_obj, finished_at)
+        apply_classification_result(
+            &root,
+            &tid,
+            &entry,
+            &ref_obj,
+            message_ts,
+            preserve_activity,
+            finished_at,
+        )
     })
     .await
     .map_err(|err| err.to_string())??;
@@ -471,7 +529,7 @@ async fn run_board_classify_inner(
             let root = app.data_root.clone();
             let tid = prepared.resolved_task_id.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                record_classification_failure(&root, &tid, &code, finished_at);
+                record_classification_failure(&root, &tid, &code);
             })
             .await;
         }
