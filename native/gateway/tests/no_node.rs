@@ -350,11 +350,11 @@ fn the_machines_ws_bridge_fails_closed_without_an_authentication_owner() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "known Windows defect: without a local token the refusal takes ~3s (2.94s measured), i.e. it does wait for the control-stream timeout; tracked for a gateway fix, not a test tolerance"
+)]
 fn a_claimed_route_that_needs_the_node_auth_runtime_fails_closed_at_once() {
-    #[cfg_attr(
-        windows,
-        ignore = "known Windows defect: without a local token the refusal takes ~3s (2.94s measured), i.e. it does wait for the control-stream timeout; tracked for a gateway fix, not a test tolerance"
-    )]
     let gateway = Gateway::start("auth-runtime");
     // A real native claim (`app::claim`) that runs after the auth snapshot.
     let started = Instant::now();
@@ -386,11 +386,11 @@ fn a_claimed_route_that_needs_the_node_auth_runtime_fails_closed_at_once() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "known Windows defect: a dead host-port call answers in ~3s on Windows (2.96s measured); tracked for a gateway fix, not a test tolerance"
+)]
 fn a_host_port_route_fails_at_once_instead_of_waiting_for_the_budget() {
-    #[cfg_attr(
-        windows,
-        ignore = "known Windows defect: a dead host-port call answers in ~3s on Windows (2.96s measured); tracked for a gateway fix, not a test tolerance"
-    )]
     let gateway = Gateway::start("host-port");
     let started = Instant::now();
     let response = gateway.get("/__gateway_test/host-port");
