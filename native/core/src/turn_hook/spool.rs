@@ -83,11 +83,13 @@ impl Claim {
     fn acknowledge(self) {
         // Only the private copy can be removed. A producer is free to replace
         // the public filename at any point, including after this version check.
-        if self.owned && self.version.is_some() && version(&self.path) == self.version {
-            if fs::remove_file(&self.path).is_ok() {
-                if let Some(slot) = self.path.parent() {
-                    let _ = fs::remove_dir(slot);
-                }
+        if self.owned
+            && self.version.is_some()
+            && version(&self.path) == self.version
+            && fs::remove_file(&self.path).is_ok()
+        {
+            if let Some(slot) = self.path.parent() {
+                let _ = fs::remove_dir(slot);
             }
         }
     }

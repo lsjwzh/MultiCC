@@ -80,6 +80,8 @@ pub fn options_share(path: &str) -> Option<String> {
 }
 
 /// `decodeURIComponent` for one parameter; `None` is Express's 400.
+#[allow(clippy::result_large_err)]
+// the Err is the Express-style 400 response value; axum Response is wide but owned
 fn decoded(ctx: &RequestCtx, raw: &str) -> Result<String, Response<Body>> {
     super::download::decode_uri_component(raw)
         .ok_or_else(|| express::error(ctx, 400, "Failed to decode param"))
@@ -117,6 +119,8 @@ fn host_failed(ctx: &RequestCtx) -> Response<Body> {
 /// JSON `null`, exactly as Express left `req.body`). The host answers
 /// `{ ok: true, value }`; `value` is the `{ status, body }` (or `{ threw, … }`)
 /// the retired handler produced.
+#[allow(clippy::result_large_err)]
+// the Err is the Express-style error response value
 async fn call(ctx: &RequestCtx, host: u16, payload: Value) -> Result<Value, Response<Body>> {
     match host_port::call(host, HOST_PATH, &payload).await {
         Ok(answer) if answer.get("ok") == Some(&Value::Bool(true)) => {

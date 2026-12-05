@@ -25,6 +25,8 @@ use super::{blocking, oauth, App};
 const MINUTE: i64 = 60_000;
 
 #[derive(Default)]
+// watch channels keyed by vendor+id keep the pending-fanout shape explicit
+#[allow(clippy::type_complexity)]
 pub(crate) struct RefreshState {
     rows: Mutex<HashMap<(Vendor, String), Value>>,
     credential_writes: Mutex<HashMap<(Vendor, String), Weak<AsyncMutex<()>>>>,

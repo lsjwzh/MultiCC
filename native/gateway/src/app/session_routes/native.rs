@@ -1059,6 +1059,8 @@ impl TaskIdentity {
     }
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(super) async fn allocate_task_session(
     app: &App,
     request: TaskSessionRequest<'_>,
@@ -1185,6 +1187,8 @@ pub(super) async fn allocate_task_session(
     .await.map_err(task_session_error)
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 fn task_workspace_baseline(dir: &Value, record: &Value) -> Result<Option<Value>, String> {
     if !matches!(record["workspaceState"].as_str(), None | Some("awake")) {
         return Ok(None);
@@ -1759,6 +1763,8 @@ fn directory_cascade_error(error: String) -> Value {
 }
 
 // Check the boxed Send contract of the directory router at integration time.
+#[allow(clippy::type_complexity)]
+// the boxed Send contract is asserted verbatim on purpose
 const _: for<'a> fn(
     &'a App,
     &'a Value,
@@ -1812,6 +1818,8 @@ fn login_terminal_spec(cli: &str) -> Result<(&'static str, &'static str), String
     })
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) fn login_terminal_flow(cli: &str) -> Result<&'static str, String> {
     login_terminal_spec(cli).map(|(flow, _)| flow)
 }
@@ -1897,6 +1905,8 @@ fn login_directory(
 
 /// Read under the PTY flow admission lock before asking the terminal owner to
 /// stop the old panes. The canonical ID also covers a pane left by a restart.
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) async fn login_terminal_stop_ids(app: &App, cli: &str) -> Result<Vec<String>, String> {
     let flow = login_terminal_flow(cli)?;
     let cli = cli.to_owned();
@@ -2111,11 +2121,15 @@ async fn reset_terminal(app: &App, id: &str, record: Value) -> Result<Value, Str
     .await
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(super) async fn prepare_terminal_restart(app: &App, id: &str) -> Result<Value, String> {
     let record = terminal_restart_record(app, id).await?;
     reset_terminal(app, id, record).await
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(super) async fn restart_terminal<F>(
     app: &App,
     id: &str,
@@ -2349,10 +2363,12 @@ async fn launch_managed_terminal(
         })
         .await?;
 
-        let mut opts = TerminalOptions::default();
-        opts.executable = Some(prepared.executable.as_os_str());
-        opts.claude_settings = prepared.claude_settings.as_deref().map(Path::as_os_str);
-        opts.codex_configs = &prepared.codex_configs;
+        let opts = TerminalOptions {
+            executable: Some(prepared.executable.as_os_str()),
+            claude_settings: prepared.claude_settings.as_deref().map(Path::as_os_str),
+            codex_configs: &prepared.codex_configs,
+            ..Default::default()
+        };
         let command = super::terminal_command_for_session(record, opts)?;
 
         env.extend(prepared.env);
@@ -2633,6 +2649,8 @@ pub(super) async fn restore_session_workspace(app: &App, id: &str) -> Result<Val
     persist_workspace_recovery(app, id, expected, restored, target, &pause).await
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(super) async fn commit_workspace_recovery(
     app: &App,
     id: &str,

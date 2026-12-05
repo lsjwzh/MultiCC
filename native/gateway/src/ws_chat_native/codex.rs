@@ -354,6 +354,8 @@ async fn stop(child: &mut Child) -> bool {
     stopped && multicc_core::writer_group::stop_owned(pid).await
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(super) async fn run<F, Fut>(
     launch: Launch,
     prompt: &str,
@@ -367,6 +369,8 @@ where
     run_bound(launch, prompt, cancel, None, emit, |_| async { Ok(()) }).await
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(super) async fn run_bound<F, Fut, Started, StartFuture>(
     launch: Launch,
     prompt: &str,

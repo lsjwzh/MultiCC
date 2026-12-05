@@ -134,7 +134,7 @@ async fn send(app: &App, key: &Vapid, row: &Value, payload: &[u8]) -> ResultKind
     let local_http = url.scheme() == "http"
         && url
             .host_str()
-            .is_some_and(|host| multicc_core::outbound_proxy::is_loopback(host));
+            .is_some_and(multicc_core::outbound_proxy::is_loopback);
     if (url.scheme() != "https" && !local_http)
         || !url.username().is_empty()
         || url.password().is_some()
@@ -242,13 +242,13 @@ pub(super) async fn broadcast(app: &App, payload: &Value) -> io::Result<Counts> 
     counts.failure_count = counts.subscriber_count - counts.delivery_count;
     counts.stale_count = stale.len();
     counts.remaining_subscriber_count = counts.subscriber_count - counts.stale_count;
-    if !stale.is_empty() {
-        if !matches!(
+    if !stale.is_empty()
+        && !matches!(
             tokio::task::spawn_blocking(move || prune(&file, &stale)).await,
             Ok(Ok(()))
-        ) {
-            counts.remaining_subscriber_count = counts.subscriber_count;
-        }
+        )
+    {
+        counts.remaining_subscriber_count = counts.subscriber_count;
     }
     Ok(counts)
 }

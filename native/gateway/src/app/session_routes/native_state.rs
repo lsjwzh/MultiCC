@@ -19,9 +19,6 @@ use serde_json::{json, Value};
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 use super::{shell, store, value, Host, Session};
-pub(crate) use crate::app::session_routes::{
-    check_directory_removal, destroy_for_directory, retry_directory_cleanup,
-};
 use crate::app::{now_ms, App};
 
 const CHAT_SCOPE_FIELDS: &[&str] = &["dirId", "taskBoundTaskId", "workspaceOwnerSessionId"];
@@ -666,7 +663,7 @@ pub(crate) fn transact_records<T>(
             let unresolved = |detail: &str| format!("SESSION_COMMIT_UNCERTAIN: {error}; {detail}");
             records.recover().map_err(|detail| unresolved(&detail))?;
             let recovered = records
-                .read(&projection)
+                .read(projection)
                 .map_err(|detail| unresolved(&detail))?;
             if matches!(&error, MutationError::RecoveryRequired) {
                 // This closure never ran. A caller may re-evaluate against

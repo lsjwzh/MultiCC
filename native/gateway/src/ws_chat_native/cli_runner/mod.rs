@@ -193,7 +193,7 @@ impl Launch {
                 cmd.arg(prompt);
                 if std::env::var_os("ZCODE_ENGINE").is_none_or(|v| v.is_empty()) {
                     if let Ok(resolved) = crate::cli_bin::resolve_cli_bin("zcode") {
-                        if resolved != OsString::from("zcode") {
+                        if resolved != "zcode" {
                             cmd.env("ZCODE_ENGINE", resolved);
                         }
                     }

@@ -500,7 +500,7 @@ async fn observe(app: &App, op: &Value, launch_pending: bool) -> Result<(Value, 
             )
             .await?;
     }
-    let (result, text) = process::result(op, &state).map_or((Value::Null, String::new()), |v| v);
+    let (result, text) = process::result(op, &state).unwrap_or((Value::Null, String::new()));
     let current = command(
         &app.orchestration,
         "backgroundDetachedSettle",

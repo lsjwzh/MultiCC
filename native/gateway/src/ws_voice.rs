@@ -526,17 +526,16 @@ where
                                     .await;
                                 let _ = upstream_ws.close(None).await;
                                 return true;
-                            } else if !piece.is_empty() {
-                                if client_ws
+                            } else if !piece.is_empty()
+                                && client_ws
                                     .send(Message::Text(
                                         json!({"type": "partial", "text": accumulated}).to_string().into(),
                                     ))
                                     .await
                                     .is_err()
-                                {
-                                    let _ = upstream_ws.close(None).await;
-                                    return false;
-                                }
+                            {
+                                let _ = upstream_ws.close(None).await;
+                                return false;
                             }
                         }
                     }

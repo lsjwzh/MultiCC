@@ -128,6 +128,8 @@ impl Power {
         PathBuf::from(file)
     }
 
+    // CommandFailure keeps both 1 MiB streams inline for diagnostics
+    #[allow(clippy::result_large_err)]
     pub(super) async fn exec(
         &self,
         file: &str,
@@ -139,6 +141,7 @@ impl Power {
         macos_power::run_command(&path.to_string_lossy(), &args, timeout).await
     }
 
+    #[allow(clippy::result_large_err)] // CommandFailure keeps both 1 MiB streams inline
     async fn observed(&self) -> Result<bool, macos_power::CommandFailure> {
         self.exec("/usr/bin/pmset", &["-g"], 5000)
             .await
@@ -524,6 +527,8 @@ impl Power {
         json!({"ok":false,"errors":errors})
     }
 
+    // CommandFailure keeps both 1 MiB streams inline for diagnostics
+    #[allow(clippy::result_large_err)]
     async fn tick(&self) {
         let (battery, observed) = tokio::join!(
             self.exec("/usr/bin/pmset", &["-g", "batt"], 5000),

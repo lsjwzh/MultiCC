@@ -9,7 +9,7 @@ mod native;
 mod scheduler;
 
 pub(crate) use native::admission as admit_operation;
-pub(crate) use native::{dispatch, handles as handles_dispatch};
+pub(crate) use native::dispatch;
 pub(crate) use scheduler::{initialize, start, Scheduler};
 
 use std::sync::Arc;

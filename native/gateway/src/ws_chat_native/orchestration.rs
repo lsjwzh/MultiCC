@@ -116,7 +116,7 @@ pub(crate) async fn create_dispatch_target(
         shell_http::execution(&root, &records, &task)?;
         let execution = task["sessionId"].as_str().ok_or("target_not_found")?;
         let readback = store::records(&records)?;
-        let record = store::lookup(&readback, &execution).ok_or("target_not_found")?;
+        let record = store::lookup(&readback, execution).ok_or("target_not_found")?;
         let path = root.join("task_board.json");
         let mut board = repository::read_board_snapshot(&path)?;
         if board.is_null() {

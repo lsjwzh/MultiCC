@@ -197,6 +197,8 @@ pub(super) struct PreparedAccount {
     pub agy_local_home: Option<PathBuf>,
 }
 
+#[allow(clippy::derivable_impls)]
+// spelled out to document the defaults; values match the derived ones
 impl Default for PreparedAccount {
     fn default() -> Self {
         Self {
@@ -300,10 +302,10 @@ pub(crate) fn prepare_vendor_provider(
         for (k, v) in map {
             if let Some(val) = v.as_str() {
                 env.push((k.clone(), val.to_owned()));
-                if k.contains("KEY") || k.contains("TOKEN") || k == "OPENCODE_CONFIG_CONTENT" {
-                    if !val.is_empty() {
-                        redactions.push(val.to_owned());
-                    }
+                if (k.contains("KEY") || k.contains("TOKEN") || k == "OPENCODE_CONFIG_CONTENT")
+                    && !val.is_empty()
+                {
+                    redactions.push(val.to_owned());
                 }
             }
         }
@@ -409,8 +411,7 @@ pub(super) async fn prepare_cli_account(
                 let existing = existing_vendor_env
                     .iter()
                     .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
-                    .map(|(_, v)| v.as_str())
-                    .or_else(|| None);
+                    .map(|(_, v)| v.as_str());
                 let merged = merge_opencode_account_config(existing);
                 out.set.push(("OPENCODE_CONFIG_CONTENT".into(), merged));
             }

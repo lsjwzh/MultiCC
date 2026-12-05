@@ -228,11 +228,11 @@ pub(super) fn planning_request(
         body = defaults;
     }
     let dir_id = js_trim(text(&body["dirId"]));
-    if (creating && !dir_id.is_empty()) || (op == "planning-update" && body.get("dirId").is_some())
+    if ((creating && !dir_id.is_empty())
+        || (op == "planning-update" && body.get("dirId").is_some()))
+        && !directories.iter().any(|dir| dir["id"] == dir_id)
     {
-        if !directories.iter().any(|dir| dir["id"] == dir_id) {
-            return Ok(reject(409, "directory_not_found"));
-        }
+        return Ok(reject(409, "directory_not_found"));
     }
 
     let action = match op {

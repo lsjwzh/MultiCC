@@ -434,7 +434,7 @@ impl ScanBudget {
                         on_progress(self.files, self.bytes);
                         return Some(reason);
                     }
-                    if self.files % 16 == 0 {
+                    if self.files.is_multiple_of(16) {
                         on_progress(self.files, self.bytes);
                     }
                 }

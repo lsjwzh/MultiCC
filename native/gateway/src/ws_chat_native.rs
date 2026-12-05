@@ -102,6 +102,8 @@ struct Session {
 
 struct ClaudeResident {
     lane: chat_turn_host::ResidentClaude,
+    #[allow(dead_code)]
+    // kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
     proxy: Option<provider::Proxy>,
     writer: Option<shell::Writer>,
     guard_turn: String,
@@ -367,10 +369,14 @@ impl Host {
         runtime
     }
 
+    #[allow(dead_code)]
+    // kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
     pub(crate) async fn busy(&self, id: &str) -> bool {
         self.runtime(id).await.busy()
     }
 
+    #[allow(dead_code)]
+    // kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
     pub(crate) async fn cancel(&self, id: &str) -> bool {
         match self.loaded(id).await {
             Some(session) => cancel_active(&session).await,
@@ -1835,7 +1841,6 @@ async fn prepare_turn(
         return Err(("stale_control", question.result.to_string()));
     }
     let host = &app.native_chat;
-    let mut reference_seed = reference_seed;
     let root = app.data_root.clone();
     let workspace = app.workspace_stream.clone();
     let record = js::to_serde(&state.stored.record);

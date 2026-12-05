@@ -423,6 +423,8 @@ pub(crate) async fn dispatch(
     })
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) fn handles(call: &Call) -> bool {
     match call {
         Call::Dispatch(request) => request.machine_id.is_none(),

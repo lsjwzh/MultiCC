@@ -1,4 +1,7 @@
 //! Codex home 文件操作的同步契约；异步调用方可在工作线程复用。
+// `Failure` carries syscall, path, and a boxed cause chain so the host can render
+// the full context; boxing it wholesale would erase that for a lint threshold.
+#![allow(clippy::result_large_err)]
 use serde_json::{json, Value};
 use std::{
     fs, io,

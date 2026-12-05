@@ -296,6 +296,8 @@ fn page(root: &Path, id: &str, query: &Value) -> Result<Value, ()> {
     Ok(reply(status, result))
 }
 
+#[allow(clippy::too_many_arguments)]
+// entry point threads every route dependency explicitly
 fn entry(
     root: &Path,
     records: &SessionRecords,

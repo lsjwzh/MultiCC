@@ -17,7 +17,7 @@ use multicc_core::{
     writer_group::{self, ChatWriter},
 };
 use serde_json::{json, Value};
-use std::{ops::ControlFlow, path::Path, sync::Arc};
+use std::{ops::ControlFlow, path::Path};
 use tokio::sync::{oneshot, Mutex};
 
 pub(super) fn reservation(turn: &str, attempt: &str, workspace: Option<&Value>) -> Value {
@@ -499,6 +499,8 @@ impl RelayOutput {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+// relay wiring passes the full session context in one hop
 pub(super) async fn run_relay(
     app: &App,
     id: &str,

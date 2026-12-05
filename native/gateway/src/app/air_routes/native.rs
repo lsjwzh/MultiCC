@@ -10,7 +10,7 @@ use multicc_core::{
     durable_state,
     js::{self, string::js_trim},
     random_id::random_uuid_v4,
-    task_domain::{air, board, cards, js_string, num, objects, text, truth},
+    task_domain::{air, board, cards, js_string, num, text, truth},
     task_read_model::ReadModel,
     task_store::TaskStore,
 };
@@ -644,6 +644,8 @@ pub(crate) async fn socket_sync(
     .await
 }
 
+#[allow(dead_code)]
+// kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
 pub(crate) async fn changes(app: &Arc<App>, cursor: String) -> std::result::Result<Value, String> {
     with_index(app, move |app, index| {
         index.refresh(app)?;

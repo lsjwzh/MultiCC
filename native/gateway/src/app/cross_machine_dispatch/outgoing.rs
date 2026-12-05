@@ -386,10 +386,11 @@ async fn reconcile(app: &App, op: &Value) {
         send_cancel(app, op, &op["crossMachineCancel"]).await;
         return;
     }
-    if op["spec"]["remoteRequest"].is_object() && op["crossMachineAdmitted"] != true {
-        if send_admission(app, op).await.0 != 200 {
-            return;
-        }
+    if op["spec"]["remoteRequest"].is_object()
+        && op["crossMachineAdmitted"] != true
+        && send_admission(app, op).await.0 != 200
+    {
+        return;
     }
     refresh(app, op).await;
 }
