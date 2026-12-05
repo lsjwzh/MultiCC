@@ -100,12 +100,27 @@ pub(super) async fn managed_home(home: &Path, session: &str) -> Result<PathBuf, 
                     .map_err(|error| error.to_string())?;
             }
         }
-        for file in ["auth.json", "config.toml"] {
-            match fs::symlink_metadata(home.join(file)) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Ok(_) => return Err("codex_session_home_contains_provider_configuration".into()),
-                Err(error) => return Err(error.to_string()),
+        match fs::symlink_metadata(home.join("auth.json")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Ok(_) => return Err("codex_session_home_contains_provider_configuration".into()),
+            Err(error) => return Err(error.to_string()),
+        }
+        // Codex persists project trust into CODEX_HOME/config.toml on its own;
+        // that is session state, not provider configuration. Only a config that
+        // would fight our `-c` routing (or a non-file/unparseable one) blocks a
+        // resume.
+        let config = home.join("config.toml");
+        match fs::symlink_metadata(&config) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Ok(metadata) if metadata.file_type().is_file() => {
+                match multicc_core::codex_session_config::config_state(&config) {
+                    multicc_core::codex_session_config::ConfigState::Missing
+                    | multicc_core::codex_session_config::ConfigState::ProviderFree => (),
+                    _ => return Err("codex_session_home_contains_provider_configuration".into()),
+                }
             }
+            Ok(_) => return Err("codex_session_home_contains_provider_configuration".into()),
+            Err(error) => return Err(error.to_string()),
         }
         Ok(home)
     })
@@ -870,6 +885,33 @@ fn steps_frames(id: &str, steps: Vec<Value>, explanation: Option<&str>) -> Vec<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn managed_home_allows_project_trust_and_rejects_provider_configuration() {
+        let root = std::env::temp_dir()
+            .join(multicc_core::random_id::prefixed_id("codex-managed-home-test").unwrap());
+        let home = managed_home(&root, "session").await.unwrap();
+        let trust = "[projects.\"/work\"]\ntrust_level = \"trusted\"\n";
+        fs::write(home.join("config.toml"), trust).unwrap();
+        assert_eq!(managed_home(&root, "session").await.unwrap(), home);
+        assert_eq!(fs::read_to_string(home.join("config.toml")).unwrap(), trust);
+
+        // Other session-local CLI state (e.g. the user's tui flag) is harmless.
+        fs::write(
+            home.join("config.toml"),
+            format!("{trust}[tui]\nscreen_reader_detection_done = true\n"),
+        )
+        .unwrap();
+        assert_eq!(managed_home(&root, "session").await.unwrap(), home);
+
+        let error = "codex_session_home_contains_provider_configuration";
+        fs::write(home.join("config.toml"), "model_provider = 'custom'\n").unwrap();
+        assert_eq!(managed_home(&root, "session").await.unwrap_err(), error);
+        fs::remove_file(home.join("config.toml")).unwrap();
+        fs::write(home.join("auth.json"), "{}").unwrap();
+        assert_eq!(managed_home(&root, "session").await.unwrap_err(), error);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn app_server_plan_update_translates_to_update_steps_frames() {
