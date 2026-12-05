@@ -236,6 +236,7 @@ impl Drop for TempDirGuard {
 }
 
 async fn run_inner(argv: &[String]) -> Result<(), String> {
+    multicc_core::writer_group::cloak_inherited_guard_fd();
     let parsed = parse_args(argv)?;
     let settings: Value = if let Some(ref settings_path) = parsed.settings {
         let raw = tokio::fs::read_to_string(settings_path)
@@ -254,7 +255,9 @@ async fn run_inner(argv: &[String]) -> Result<(), String> {
         .into_owned();
     let mut env_map = Map::new();
     for (k, v) in std::env::vars() {
-        env_map.insert(k, Value::String(v));
+        if k != multicc_core::writer_group::WRITER_GUARD_FD_ENV {
+            env_map.insert(k, Value::String(v));
+        }
     }
 
     let binary = find_bundled_claude_binary(parsed.package_root.as_deref())

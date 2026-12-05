@@ -196,6 +196,7 @@ pub fn spawn(options: SpawnOptions) -> std::io::Result<(Client, mpsc::UnboundedR
     let mut child = Command::new(&options.binary)
         .args(&options.args)
         .current_dir(&options.cwd)
+        .env_remove(crate::writer_group::WRITER_GUARD_FD_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

@@ -133,6 +133,7 @@ async fn signal() {
 }
 
 pub async fn serve(args: &[String]) -> i32 {
+    multicc_core::writer_group::cloak_inherited_guard_fd();
     let options = match acp_bridge::parse_args(args) {
         Ok(value) => value,
         Err(error) => {
@@ -150,6 +151,10 @@ pub async fn serve(args: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let environment = V::Object(
         std::env::vars_os()
+            .filter(|(k, _)| {
+                k.as_os_str()
+                    != std::ffi::OsStr::new(multicc_core::writer_group::WRITER_GUARD_FD_ENV)
+            })
             .map(|(k, v)| {
                 (
                     k.to_string_lossy().as_ref().into(),

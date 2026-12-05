@@ -1,6 +1,8 @@
 //! Chat WebSocket integration through the standalone Rust gateway and local CLI fixtures.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -30,19 +32,7 @@ struct Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            unsafe {
-                libc::kill(self.child.id() as i32, libc::SIGTERM);
-            }
-            let until = Instant::now() + Duration::from_secs(8);
-            while Instant::now() < until && self.child.try_wait().ok().flatten().is_none() {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if self.child.try_wait().ok().flatten().is_none() {
-                let _ = self.child.kill();
-            }
-        }
-        let _ = self.child.wait();
+        common::terminate_gateway_child_with_timeout(&mut self.child, Duration::from_secs(8));
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -402,10 +392,7 @@ impl Gateway {
     }
 
     fn stop_native(&mut self) {
-        if self.child.try_wait().unwrap().is_none() {
-            self.child.kill().unwrap();
-            self.child.wait().unwrap();
-        }
+        common::kill_gateway_process_group(&mut self.child);
     }
 
     fn restart_native(&mut self) {
@@ -425,7 +412,8 @@ impl Gateway {
         let log = fs::File::create(dir.join("gateway.log")).unwrap();
         let executable =
             std::env::var_os("MULTICC_WS_CHAT_PROOF_GATEWAY").unwrap_or_else(|| GATEWAY_BIN.into());
-        let child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .arg("serve")
             .arg("--cwd")
             .arg(&dir)
@@ -440,9 +428,9 @@ impl Gateway {
             .env("CODEX_BIN", dir.join("codex-fixture"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .expect("start production gateway");
+            .stderr(Stdio::from(log));
+        common::configure_gateway_command(&mut command);
+        let child = command.spawn().expect("start production gateway");
         let mut gateway = Gateway {
             dir,
             state,
@@ -1172,8 +1160,7 @@ async fn native_http_new_task_materializes_and_injects_verified_reference() {
 async fn native_restart_drains_durable_pending_work_without_a_connected_client() {
     use multicc_core::{orchestration_retention::RetentionPolicy, orchestration_store::Store};
     let mut gateway = Gateway::start_native();
-    gateway.child.kill().unwrap();
-    gateway.child.wait().unwrap();
+    gateway.stop_native();
     let file = gateway.state.join("orchestration.sqlite");
     let mut queue = Store::open(
         file.to_str().unwrap(),

@@ -25,7 +25,7 @@ struct Launch {
 
 impl Launch {
     fn command(&self) -> io::Result<Command> {
-        if self.remote || self.egress {
+        let mut cmd = if self.remote || self.egress {
             let mut cmd = Command::new(std::env::current_exe()?);
             if self.remote {
                 cmd.arg("agy-remote-bridge")
@@ -35,10 +35,12 @@ impl Launch {
                 cmd.args(["agy-egress-exec", "--bin", &self.bin]);
             }
             cmd.arg("--");
-            Ok(cmd)
+            cmd
         } else {
-            Ok(Command::new(&self.bin))
-        }
+            Command::new(&self.bin)
+        };
+        cmd.env_remove(multicc_core::writer_group::WRITER_GUARD_FD_ENV);
+        Ok(cmd)
     }
 
     async fn supports_stream(&self) -> bool {
@@ -47,6 +49,7 @@ impl Launch {
         }
         // 帮助不登录，也不提交 prompt。探测失败时还没有执行用户操作。
         let probe = Command::new(&self.bin)
+            .env_remove(multicc_core::writer_group::WRITER_GUARD_FD_ENV)
             .args([
                 "--input-format",
                 "stream-json",
@@ -300,6 +303,10 @@ pub async fn serve(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // `agy-stream-guard` has inherited the flock descriptor to cover reaping
+    // if this bridge dies; cloak it before spawning `agy` so detached
+    // user/tool processes cannot hold the turn lock after the bridge exits.
+    multicc_core::writer_group::cloak_inherited_guard_fd();
     let launch = Launch {
         bin: bin.clone(),
         args: resident::base_args(args),

@@ -1,3 +1,5 @@
+mod common;
+
 use multicc_core::orchestration_owner::{OwnerClient, OWNER_PROTOCOL_VERSION};
 use multicc_core::sqlite::Database;
 use serde_json::{json, Value};
@@ -1402,14 +1404,15 @@ fn owner_rolls_back_when_parent_pipe_closes_mid_transaction() {
     }
     let fixture = Fixture::new();
     let file = fixture.file();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_multicc-gateway"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_multicc-gateway"));
+    command
         .arg("orchestration-owner")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = child.stdout.take().unwrap();
+        .stdout(Stdio::piped());
+    common::configure_gateway_command(&mut command);
+    let mut child = common::ChildGuard::new(command.spawn().unwrap());
+    let mut input = child.child_mut().stdin.take().unwrap();
+    let mut output = child.child_mut().stdout.take().unwrap();
     exchange(
         &mut input,
         &mut output,
@@ -1428,7 +1431,7 @@ fn owner_rolls_back_when_parent_pipe_closes_mid_transaction() {
         }}),
     );
     drop(input);
-    assert!(child.wait().unwrap().success());
+    assert!(child.into_inner().wait().unwrap().success());
     let mut reopened = owner(&file);
     assert_eq!(
         reopened

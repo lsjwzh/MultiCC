@@ -87,6 +87,7 @@ fn model_mismatch_message(wanted: Option<&str>) -> Option<String> {
 }
 
 fn apply_zcode_env_tokio(cmd: &mut TokioCommand, engine: &str) {
+    cmd.env_remove(multicc_core::writer_group::WRITER_GUARD_FD_ENV);
     let has = std::env::var_os("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE").is_some_and(|v| !v.is_empty());
     if !has {
         if let Some(cfg) = zcode_builtin_provider_config(engine) {
@@ -1524,6 +1525,7 @@ async fn run_resident(
 }
 
 pub async fn serve(args: &[String]) -> i32 {
+    multicc_core::writer_group::cloak_inherited_guard_fd();
     let engine = std::env::var("ZCODE_ENGINE")
         .ok()
         .filter(|s| !s.is_empty())
@@ -1559,7 +1561,10 @@ pub async fn serve(args: &[String]) -> i32 {
         }
         let (binary, args) = crate::zcode_terminal::engine_command(&engine);
         let mut cmd = TokioCommand::new(binary);
-        cmd.args(args).arg("--version").kill_on_drop(true);
+        cmd.env_remove(multicc_core::writer_group::WRITER_GUARD_FD_ENV)
+            .args(args)
+            .arg("--version")
+            .kill_on_drop(true);
         return match cmd.output().await {
             Ok(out) => {
                 let _ = std::io::stdout().write_all(&out.stdout);
