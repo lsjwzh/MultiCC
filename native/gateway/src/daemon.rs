@@ -288,6 +288,8 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         .aux_jobs
         .get()
         .map(|rt| tokio::spawn(rt.clone().run(app.clone())));
+    let classify_scan_worker = (!options.node_enabled())
+        .then(|| crate::app::turn_classify::start_periodic_scan(app.clone()));
     let cron_worker = if options.node_enabled() {
         None
     } else {
@@ -526,6 +528,10 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         let _ = worker.await;
     }
     app.host_doctors.shutdown().await;
+    if let Some(worker) = classify_scan_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
     if let Some(worker) = aux_worker {
         worker.abort();
         let _ = worker.await;

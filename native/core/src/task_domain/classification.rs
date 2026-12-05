@@ -600,3 +600,295 @@ pub fn run(v: &Value) -> Value {
     out["board"] = if read { Value::Null } else { b };
     out
 }
+
+pub const PENDING_TASK_TITLES: &[&str] = &["新任务", "待命名任务"];
+
+pub fn is_placeholder_title(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty()
+        || PENDING_TASK_TITLES.contains(&trimmed)
+        || trimmed.chars().all(|c| c == '-' || c == '—')
+}
+
+fn matches_raw_prompt_draft(current: &str, raw_user_prompt: Option<&str>) -> bool {
+    let Some(raw) = raw_user_prompt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let derived = normalize::title(&json!(raw));
+    let first_line = raw
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let first_line_40 = clean(&json!(first_line), 40);
+    let first_line_120 = clean(&json!(first_line), 120);
+    current == derived
+        || (!first_line_40.is_empty() && current == first_line_40)
+        || (!first_line_120.is_empty() && current == first_line_120)
+        || (current.encode_utf16().count() >= 20 && first_line.starts_with(current))
+}
+
+/// Returns `true` when `task` in `board` may have its `title` automatically
+/// rewritten to `candidate_goal`.
+///
+/// Manual titles (`titleSource == "manual"`) are never overwritten.
+pub fn should_rewrite_task_title(
+    board: &Value,
+    task: &Value,
+    candidate_goal: &str,
+    raw_user_prompt: Option<&str>,
+) -> bool {
+    if !task.is_object() || task["titleSource"] == "manual" {
+        return false;
+    }
+    let next = clean(&json!(candidate_goal), 40);
+    if is_placeholder_title(&next) {
+        return false;
+    }
+    let current = clean(&task["title"], usize::MAX);
+    if current == next {
+        return false;
+    }
+    if is_placeholder_title(&current) {
+        return true;
+    }
+    if let Some(id) = task["id"].as_str().filter(|s| !s.is_empty()) {
+        if current == id {
+            return true;
+        }
+    }
+    if task["moduleAssignment"].is_object() {
+        return true;
+    }
+    if let Some(module_id) = task["moduleId"].as_str().filter(|s| !s.is_empty()) {
+        if board["modules"][module_id]["source"] == "classify" {
+            return true;
+        }
+    }
+    matches_raw_prompt_draft(&current, raw_user_prompt)
+}
+
+/// Returns `true` when `task` has no assigned non-provisional module yet and
+/// is eligible for best-effort `applyTaskClassification`.
+pub fn task_needs_module_classification(board: &Value, task: &Value) -> bool {
+    if !task.is_object() || task["status"] == "archived" || truth(&task["deleting"]) {
+        return false;
+    }
+    if task["moduleAssignment"].is_object() {
+        return true;
+    }
+    let module_id = clean(&task["moduleId"], usize::MAX);
+    if module_id.is_empty() {
+        return true;
+    }
+    let module = &board["modules"][&module_id];
+    module.is_null() || module["source"] == "classify"
+}
+
+/// Returns `true` when a task-bound session's `label` should be synced to
+/// `new_title` after an automatic title rewrite.
+pub fn should_rewrite_session_label(
+    record: &Value,
+    task_id: &str,
+    new_title: &str,
+    prev_title: Option<&str>,
+    raw_user_prompt: Option<&str>,
+) -> bool {
+    if !record.is_object() || record["taskBoundTaskId"].as_str() != Some(task_id) {
+        return false;
+    }
+    if record["labelSource"] == "manual" {
+        return false;
+    }
+    let next = clean(&json!(new_title), 40);
+    if is_placeholder_title(&next) {
+        return false;
+    }
+    let current = clean(&record["label"], usize::MAX);
+    if current == next {
+        return false;
+    }
+    if is_placeholder_title(&current) || current == task_id {
+        return true;
+    }
+    if prev_title
+        .map(str::trim)
+        .is_some_and(|prev| !prev.is_empty() && current == prev)
+    {
+        return true;
+    }
+    matches_raw_prompt_draft(&current, raw_user_prompt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_placeholder_and_draft_titles_but_protects_manual_titles() {
+        let board = json!({
+            "modules": {
+                "mod-provisional": { "id": "mod-provisional", "name": "待归类", "source": "classify" },
+                "mod-ai": { "id": "mod-ai", "name": "服务端", "source": "ai" }
+            }
+        });
+
+        let pending_unnamed = json!({ "id": "tsk_1", "title": "待命名任务", "moduleId": "mod-ai" });
+        assert!(should_rewrite_task_title(
+            &board,
+            &pending_unnamed,
+            "重构订单导出接口",
+            None
+        ));
+
+        let pending_new = json!({ "id": "tsk_2", "title": "新任务", "moduleId": "mod-ai" });
+        assert!(should_rewrite_task_title(
+            &board,
+            &pending_new,
+            "重构订单导出接口",
+            None
+        ));
+
+        let empty_title = json!({ "id": "tsk_3", "title": "", "moduleId": "mod-ai" });
+        assert!(should_rewrite_task_title(
+            &board,
+            &empty_title,
+            "重构订单导出接口",
+            None
+        ));
+
+        let manual = json!({
+            "id": "tsk_4",
+            "title": "待命名任务",
+            "titleSource": "manual",
+            "moduleAssignment": { "running": false }
+        });
+        assert!(!should_rewrite_task_title(
+            &board,
+            &manual,
+            "重构订单导出接口",
+            Some("待命名任务")
+        ));
+
+        let manual_named = json!({
+            "id": "tsk_5",
+            "title": "用户手工命名",
+            "titleSource": "manual",
+            "moduleId": "mod-provisional"
+        });
+        assert!(!should_rewrite_task_title(
+            &board,
+            &manual_named,
+            "重构订单导出接口",
+            None
+        ));
+
+        let raw_prompt = "请帮我排查为什么订单导出接口在数据超过十万条时会超时并修复";
+        let draft_title = clean(&json!(raw_prompt), 40);
+        let draft_task = json!({ "id": "tsk_6", "title": draft_title, "moduleId": "mod-ai" });
+        assert!(should_rewrite_task_title(
+            &board,
+            &draft_task,
+            "修复大数据量订单导出超时",
+            Some(raw_prompt)
+        ));
+
+        let curated = json!({ "id": "tsk_7", "title": "已有明确标题", "moduleId": "mod-ai" });
+        assert!(!should_rewrite_task_title(
+            &board,
+            &curated,
+            "重构订单导出接口",
+            Some("请帮忙检查下导出逻辑")
+        ));
+
+        let provisional = json!({
+            "id": "tsk_8",
+            "title": "临时草稿标题",
+            "moduleId": "mod-provisional"
+        });
+        assert!(should_rewrite_task_title(
+            &board,
+            &provisional,
+            "重构订单导出接口",
+            None
+        ));
+
+        assert!(!should_rewrite_task_title(
+            &board,
+            &pending_unnamed,
+            "待命名任务",
+            None
+        ));
+    }
+
+    #[test]
+    fn task_needs_module_classification_checks_missing_and_provisional_modules() {
+        let board = json!({
+            "modules": {
+                "mod-provisional": { "id": "mod-provisional", "name": "待归类", "source": "classify" },
+                "mod-ai": { "id": "mod-ai", "name": "服务端", "source": "ai" }
+            }
+        });
+        assert!(task_needs_module_classification(
+            &board,
+            &json!({"id": "t1", "status": "active", "moduleId": null})
+        ));
+        assert!(task_needs_module_classification(
+            &board,
+            &json!({"id": "t2", "status": "active", "moduleId": "mod-provisional"})
+        ));
+        assert!(task_needs_module_classification(
+            &board,
+            &json!({"id": "t3", "status": "active", "moduleId": "mod-ai", "moduleAssignment": {"running": false}})
+        ));
+        assert!(!task_needs_module_classification(
+            &board,
+            &json!({"id": "t4", "status": "active", "moduleId": "mod-ai"})
+        ));
+        assert!(!task_needs_module_classification(
+            &board,
+            &json!({"id": "t5", "status": "archived", "moduleId": null})
+        ));
+    }
+
+    #[test]
+    fn session_label_rewrite_respects_custom_labels_and_updates_matching_or_placeholder() {
+        let bound_placeholder =
+            json!({ "id": "s1", "taskBoundTaskId": "tsk_1", "label": "待命名任务" });
+        assert!(should_rewrite_session_label(
+            &bound_placeholder,
+            "tsk_1",
+            "重构订单导出接口",
+            Some("待命名任务"),
+            None
+        ));
+
+        let bound_prior = json!({ "id": "s1", "taskBoundTaskId": "tsk_1", "label": "旧草稿标题" });
+        assert!(should_rewrite_session_label(
+            &bound_prior,
+            "tsk_1",
+            "重构订单导出接口",
+            Some("旧草稿标题"),
+            None
+        ));
+
+        let bound_custom =
+            json!({ "id": "s1", "taskBoundTaskId": "tsk_1", "label": "我的专属标签" });
+        assert!(!should_rewrite_session_label(
+            &bound_custom,
+            "tsk_1",
+            "重构订单导出接口",
+            Some("待命名任务"),
+            None
+        ));
+
+        let unbound = json!({ "id": "s2", "label": "待命名任务" });
+        assert!(!should_rewrite_session_label(
+            &unbound,
+            "tsk_1",
+            "重构订单导出接口",
+            Some("待命名任务"),
+            None
+        ));
+    }
+}

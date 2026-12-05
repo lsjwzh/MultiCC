@@ -310,8 +310,10 @@ pub(super) fn planning_request(
         }
         Err(reason) => return Err(reason),
     }
+    let title_changed =
+        renaming || (op == "planning-update" && committed["title"] != task["title"]);
     Ok(
-        json!({"task":dto,"revision":state["revision"],"renamed":renaming.then(|| committed.clone())}),
+        json!({"task":dto,"revision":state["revision"],"renamed":title_changed.then(|| committed.clone())}),
     )
 }
 
@@ -472,17 +474,58 @@ pub(super) fn graph(app: &App, dir: &str) -> Result<Value, String> {
     ))
 }
 
-pub(super) async fn sync_title(app: &App, task: &Value) -> Result<(), String> {
+pub(crate) async fn sync_title(app: &App, task: &Value) -> Result<(), String> {
+    let task_id = text(&task["id"]).trim().to_owned();
+    let title = text(&task["title"]).trim().to_owned();
+    if task_id.is_empty() || title.is_empty() {
+        return Ok(());
+    }
+    sync_title_inner(app, &task_id, &title, true, None, None).await
+}
+
+pub(crate) async fn sync_auto_title(
+    app: &App,
+    task_id: &str,
+    new_title: &str,
+    prev_title: Option<&str>,
+    raw_user_prompt: Option<&str>,
+) -> Result<(), String> {
+    let task_id = task_id.trim();
+    let new_title = new_title.trim();
+    if task_id.is_empty() || new_title.is_empty() {
+        return Ok(());
+    }
+    sync_title_inner(app, task_id, new_title, false, prev_title, raw_user_prompt).await
+}
+
+async fn sync_title_inner(
+    app: &App,
+    task_id: &str,
+    title: &str,
+    force_session_label: bool,
+    prev_title: Option<&str>,
+    raw_user_prompt: Option<&str>,
+) -> Result<(), String> {
     use crate::ws_chat_native::lifecycle;
+
+    let sqlite_path = store_file(&app.data_root);
+    let tid_sqlite = task_id.to_owned();
+    let title_sqlite = title.to_owned();
+    tokio::task::spawn_blocking(move || {
+        TaskStore::sync_task_title_in_file(&sqlite_path, &tid_sqlite, &title_sqlite)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+
     let owner = app.session_records()?;
-    let task_id = task["id"].clone();
+    let task_id_val = json!(task_id);
     let sessions = tokio::task::spawn_blocking(move || {
         owner.read(|tables| {
             tables
                 .sessions
                 .values()
                 .filter_map(|row| {
-                    if row.get("taskBoundTaskId").map(js::to_serde).as_ref() != Some(&task_id) {
+                    if row.get("taskBoundTaskId").map(js::to_serde).as_ref() != Some(&task_id_val) {
                         return None;
                     }
                     row.get("id")
@@ -493,24 +536,56 @@ pub(super) async fn sync_title(app: &App, task: &Value) -> Result<(), String> {
     })
     .await
     .map_err(|err| err.to_string())??;
+
     for session in sessions {
-        let title = task["title"].clone();
-        let task_id = task["id"].clone();
+        let next_title = title.to_owned();
+        let tid = task_id.to_owned();
+        let prev = prev_title.map(str::to_owned);
+        let raw_prompt = raw_user_prompt.map(str::to_owned);
+        let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let changed_flag = changed.clone();
         let updated = lifecycle::change_record(app, &session, move |record, _| {
-            if record["taskBoundTaskId"] == task_id {
-                record["label"] = title;
+            if record["taskBoundTaskId"].as_str() != Some(tid.as_str()) {
+                return Ok(());
+            }
+            let allow = if force_session_label {
+                record["label"].as_str() != Some(next_title.as_str())
+            } else {
+                multicc_core::task_domain::classification::should_rewrite_session_label(
+                    record,
+                    &tid,
+                    &next_title,
+                    prev.as_deref(),
+                    raw_prompt.as_deref(),
+                )
+            };
+            if allow {
+                record["label"] = json!(next_title);
+                changed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             Ok(())
         })
         .await?;
-        if updated["taskBoundTaskId"] == task["id"] {
-            lifecycle::publish(
-                app,
-                &session,
-                json!({
-                    "type":"session_updated","sessionId":session,"label":task["title"],
-                }),
-            );
+        if changed.load(std::sync::atomic::Ordering::SeqCst) {
+            let event = json!({
+                "type": "session_updated",
+                "sessionId": session,
+                "label": title,
+            });
+            lifecycle::publish(app, &session, event.clone());
+            if let Some(dir) = updated["dirId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            {
+                let workspace = app.workspace_stream.clone();
+                let root = app.data_root.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    super::super::workspace_stream::append(&workspace, &root, &dir, event)
+                })
+                .await;
+            }
         }
     }
     Ok(())

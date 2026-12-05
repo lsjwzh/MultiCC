@@ -319,6 +319,8 @@ impl Queue {
                 crate::turn_classify::parse_output(&answer, "D", None)
                     .map(|verdict| verdict.to_json())
                     .unwrap_or(Value::Null)
+            } else if ok && job["type"] == "task_tag" {
+                crate::task_domain::classification::parse(&json!(answer), false)
             } else {
                 Value::Null
             };

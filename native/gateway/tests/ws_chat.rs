@@ -3968,3 +3968,389 @@ os.close(r)' </dev/null >/dev/null 2>&1
         gateway.log()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_turn_classify_rewrites_pending_title_assigns_module_syncs_sqlite_and_protects_manual_title(
+) {
+    use axum::{routing::post, Json, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let intent_calls = Arc::new(AtomicUsize::new(0));
+    let tag_calls = Arc::new(AtomicUsize::new(0));
+    let intent_calls_h = intent_calls.clone();
+    let tag_calls_h = tag_calls.clone();
+    let aux_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let aux_origin = format!("http://{}", aux_listener.local_addr().unwrap());
+    let aux_app = Router::new().route(
+        "/v1/messages",
+        post(move |Json(payload): Json<Value>| {
+            let intent_calls = intent_calls_h.clone();
+            let tag_calls = tag_calls_h.clone();
+            async move {
+                let system = payload["system"].as_str().unwrap_or("");
+                let text = if system.contains("任务归档器") {
+                    tag_calls.fetch_add(1, Ordering::SeqCst);
+                    r#"{"tasks":[{"id":"tsk_bound","title":"重构订单导出接口","module":"服务端","areas":["native/gateway/src/app"]}]}"#
+                } else {
+                    let n = intent_calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        r#"{"goal":"重构订单导出接口","phase":"done","goalState":"achieved"}"#
+                    } else {
+                        r#"{"goal":"试图覆盖的新目标","phase":"done","goalState":"achieved"}"#
+                    }
+                };
+                Json(serde_json::json!({
+                    "content": [{ "type": "text", "text": text }]
+                }))
+            }
+        }),
+    );
+    let aux_server = tokio::spawn(async move {
+        let _ = axum::serve(aux_listener, aux_app).await;
+    });
+
+    let mut gateway = Gateway::start_native();
+    mutate_native_records(&gateway, |sessions| {
+        let bound = sessions
+            .iter_mut()
+            .find(|row| row["id"] == "bound")
+            .unwrap();
+        bound["label"] = Value::from("待命名任务");
+    });
+    {
+        let ledger = gateway.state.join("task-shells.sqlite");
+        let mut tasks =
+            multicc_core::task_store::TaskStore::open(ledger.to_str().unwrap()).unwrap();
+        tasks.update_task_title("tsk_bound", "待命名任务").unwrap();
+    }
+    fs::write(
+        gateway.state.join("directories.json"),
+        serde_json::json!([
+            {
+                "id": "fixture-dir",
+                "name": "fixture-dir",
+                "path": gateway.dir.join("work")
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        gateway.state.join("providers.json"),
+        serde_json::json!([
+            {
+                "id": "aux-classifier",
+                "name": "Aux Classifier",
+                "appType": "claude",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": aux_origin,
+                        "ANTHROPIC_AUTH_TOKEN": "sk-aux-classify",
+                        "ANTHROPIC_MODEL": "claude-haiku-aux-classify"
+                    }
+                }
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        gateway.state.join("aux-config.json"),
+        serde_json::json!({
+            "protocol": "anthropic",
+            "providerId": "aux-classifier",
+            "model": "claude-haiku-aux-classify"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        gateway.state.join("task_board.json"),
+        serde_json::json!({
+            "schemaVersion": 2,
+            "revision": 1,
+            "tasks": {
+                "tsk_bound": {
+                    "id": "tsk_bound",
+                    "dirId": "fixture-dir",
+                    "chatSessionId": "bound",
+                    "ownerShellId": "shell-bound",
+                    "title": "待命名任务",
+                    "status": "active",
+                    "origin": "session",
+                    "runState": "idle"
+                }
+            },
+            "modules": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    gateway.restart_native();
+
+    let mut ws_workspace = gateway
+        .connect_with("/ws/workspace?dirId=fixture-dir", &[])
+        .await;
+    let ws_snap = match next_data(&mut ws_workspace).await {
+        Message::Text(raw) => serde_json::from_str::<Value>(&raw).unwrap(),
+        other => panic!("expected workspace snapshot, got {other:?}"),
+    };
+    assert_eq!(ws_snap["type"], "snapshot", "workspace snap: {ws_snap}");
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+
+    // 1. Complete a turn on a task titled "待命名任务".
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"title-rewrite-1","text":"classify-long-reply 请帮我重构订单导出接口并补充流式导出测试"}"#,
+    )
+    .await;
+
+    let mut saw_session_updated = false;
+    let mut saw_task_state = false;
+    for _ in 0..60 {
+        let frame: Value =
+            match tokio::time::timeout(std::time::Duration::from_secs(10), next(&mut socket)).await
+            {
+                Ok(Message::Text(raw)) => serde_json::from_str(&raw).unwrap(),
+                Ok(_) => continue,
+                Err(_) => break,
+            };
+        if frame["type"] == "session_updated"
+            && frame["sessionId"] == "bound"
+            && frame["label"] == "重构订单导出接口"
+        {
+            saw_session_updated = true;
+        }
+        if frame["type"] == "task_state"
+            && frame["classifyState"] == "D"
+            && frame["goalState"] == "achieved"
+            && frame["goal"] == "重构订单导出接口"
+        {
+            saw_task_state = true;
+            break;
+        }
+    }
+    assert!(
+        saw_session_updated,
+        "expected session_updated WS frame with rewritten label"
+    );
+    assert!(
+        saw_task_state,
+        "expected task_state WS frame with classified goal"
+    );
+
+    // Verify workspace_stream received `{type:"summary", sessionId, summary, ts}`.
+    let mut saw_ws_summary = false;
+    for _ in 0..20 {
+        match tokio::time::timeout(Duration::from_secs(3), next_data(&mut ws_workspace)).await {
+            Ok(Message::Text(raw)) => {
+                let frame: Value = serde_json::from_str(&raw).unwrap();
+                if frame["type"] == "event"
+                    && frame["event"]["type"] == "summary"
+                    && frame["event"]["sessionId"] == "bound"
+                    && frame["event"]["summary"] == "重构订单导出接口"
+                    && frame["event"]["ts"].as_f64().is_some_and(|n| n > 0.0)
+                {
+                    saw_ws_summary = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        saw_ws_summary,
+        "expected workspace_stream summary event after turn_classify commit"
+    );
+
+    // Verify sessions.json summary, lastSummary, lastSummaryAt, and label.
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.state.join("sessions.json")).unwrap())
+            .unwrap();
+    let bound = saved["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bound")
+        .unwrap();
+    assert_eq!(bound["label"], "重构订单导出接口");
+    assert_eq!(bound["summary"], "重构订单导出接口");
+    assert_eq!(bound["taskState"]["lastSummary"], "重构订单导出接口");
+    assert!(bound["taskState"]["lastSummaryAt"]
+        .as_f64()
+        .is_some_and(|n| n > 0.0));
+
+    // Verify task-shells.sqlite title sync.
+    {
+        let ledger = gateway.state.join("task-shells.sqlite");
+        let mut tasks =
+            multicc_core::task_store::TaskStore::open(ledger.to_str().unwrap()).unwrap();
+        let row: Value = serde_json::from_str(
+            &tasks
+                .run(r#"{"op":"get","kind":"task","id":"tsk_bound"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(row["title"], "重构订单导出接口");
+    }
+
+    // Verify Air sync reflects the new title immediately.
+    let (air_status, air_body) =
+        native_shell_request(&gateway, "GET", "/api/air/sync", Value::Null);
+    assert_eq!(air_status, 200, "air sync: {air_body}");
+    let air_task = air_body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "tsk_bound")
+        .expect("tsk_bound in /api/air/sync");
+    assert_eq!(air_task["title"], "重构订单导出接口");
+    assert_eq!(air_task["goalState"], "achieved");
+
+    // Wait for best-effort task_board_classify (`task_tag`) to assign moduleId & areas.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut board = Value::Null;
+    while Instant::now() < deadline {
+        board = serde_json::from_str(
+            &fs::read_to_string(gateway.state.join("task_board.json")).unwrap(),
+        )
+        .unwrap();
+        if board["tasks"]["tsk_bound"]["moduleId"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty())
+            && board["tasks"]["tsk_bound"]["moduleAssignment"].is_null()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(board["tasks"]["tsk_bound"]["title"], "重构订单导出接口");
+    let mod_id = board["tasks"]["tsk_bound"]["moduleId"]
+        .as_str()
+        .expect("moduleId assigned by task_board_classify");
+    assert_eq!(board["modules"][mod_id]["name"], "服务端");
+    assert_eq!(board["modules"][mod_id]["source"], "ai");
+    assert!(
+        board["tasks"]["tsk_bound"]["areas"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "native/gateway/src/app")),
+        "expected areas populated: {}",
+        board["tasks"]["tsk_bound"]
+    );
+    assert!(
+        board["tasks"]["tsk_bound"]["refs"]
+            .as_array()
+            .is_some_and(|refs| refs.iter().any(|r| r["sessionId"] == "bound")),
+        "expected refs recorded: {}",
+        board["tasks"]["tsk_bound"]
+    );
+    assert!(
+        tag_calls.load(Ordering::SeqCst) >= 1,
+        "expected task_tag Aux job to run"
+    );
+
+    // 2. Manually rename task -> sets titleSource: "manual" and syncs task-shells.sqlite + session.label + Air.
+    let (ren_status, ren_body) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/task-board/tasks/tsk_bound/title",
+        serde_json::json!({ "title": "手工锁定标题" }),
+    );
+    assert_eq!(ren_status, 200, "manual rename: {ren_body}");
+    {
+        let ledger = gateway.state.join("task-shells.sqlite");
+        let mut tasks =
+            multicc_core::task_store::TaskStore::open(ledger.to_str().unwrap()).unwrap();
+        let row: Value = serde_json::from_str(
+            &tasks
+                .run(r#"{"op":"get","kind":"task","id":"tsk_bound"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            row["title"], "手工锁定标题",
+            "manual rename must sync task-shells.sqlite"
+        );
+    }
+
+    // 3. Reclassify with a different Aux goal -> manual title must NOT be overwritten.
+    let (re_status, re_body) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/sessions/bound/reclassify?force=true",
+        Value::Null,
+    );
+    assert_eq!(re_status, 200, "reclassify: {re_body}");
+
+    let mut saw_second_goal = false;
+    for _ in 0..40 {
+        let frame: Value =
+            match tokio::time::timeout(std::time::Duration::from_secs(10), next(&mut socket)).await
+            {
+                Ok(Message::Text(raw)) => serde_json::from_str(&raw).unwrap(),
+                Ok(_) => continue,
+                Err(_) => break,
+            };
+        if frame["type"] == "task_state" && frame["goal"] == "试图覆盖的新目标" {
+            saw_second_goal = true;
+            break;
+        }
+    }
+    assert!(
+        saw_second_goal,
+        "expected task_state broadcast for second classify"
+    );
+
+    let board_after: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.state.join("task_board.json")).unwrap())
+            .unwrap();
+    assert_eq!(board_after["tasks"]["tsk_bound"]["title"], "手工锁定标题");
+    assert_eq!(board_after["tasks"]["tsk_bound"]["titleSource"], "manual");
+
+    {
+        let ledger = gateway.state.join("task-shells.sqlite");
+        let mut tasks =
+            multicc_core::task_store::TaskStore::open(ledger.to_str().unwrap()).unwrap();
+        let row: Value = serde_json::from_str(
+            &tasks
+                .run(r#"{"op":"get","kind":"task","id":"tsk_bound"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(row["title"], "手工锁定标题");
+    }
+
+    let saved_after: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.state.join("sessions.json")).unwrap())
+            .unwrap();
+    let bound_after = saved_after["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bound")
+        .unwrap();
+    assert_eq!(bound_after["label"], "手工锁定标题");
+    assert_eq!(bound_after["summary"], "试图覆盖的新目标");
+    assert_eq!(bound_after["taskState"]["lastSummary"], "试图覆盖的新目标");
+
+    let (air2_status, air2_body) =
+        native_shell_request(&gateway, "GET", "/api/air/sync", Value::Null);
+    assert_eq!(air2_status, 200, "air sync 2: {air2_body}");
+    let air_task2 = air2_body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "tsk_bound")
+        .expect("tsk_bound in /api/air/sync after manual protect");
+    assert_eq!(air_task2["title"], "手工锁定标题");
+
+    aux_server.abort();
+}

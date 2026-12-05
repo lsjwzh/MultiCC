@@ -91,6 +91,7 @@ pub mod static_assets_routes;
 pub mod static_web_root;
 pub mod subagent_defaults;
 pub mod system;
+pub(crate) mod task_board_classify;
 pub mod task_routes;
 pub mod task_shell;
 pub mod token_usage_by_role;
@@ -821,6 +822,7 @@ pub struct App {
     pub(crate) aux_jobs: std::sync::OnceLock<Arc<aux_runtime::Runtime>>,
     pub(crate) inflight_classify:
         tokio::sync::Mutex<std::collections::HashMap<String, turn_classify::InflightEntry>>,
+    pub(crate) inflight_board_classify: tokio::sync::Mutex<std::collections::HashSet<String>>,
     pub(crate) cron_execution: cron_runtime::ExecutionLocks,
     pub(crate) cron_lock: tokio::sync::Mutex<()>,
     pub session_admin_write: tokio::sync::Mutex<()>,
@@ -1012,6 +1014,7 @@ impl App {
             channels: Default::default(),
             aux_jobs: Default::default(),
             inflight_classify: Default::default(),
+            inflight_board_classify: Default::default(),
             cron_execution: Default::default(),
             cron_lock: Default::default(),
             session_admin_write: tokio::sync::Mutex::new(()),

@@ -2201,6 +2201,9 @@ pub(crate) async fn apply_turn_classify_verdict(
 
             if !final_goal.is_empty() {
                 quota_guard::set(&mut ts, "goal", V::from(final_goal.clone()));
+                quota_guard::set(&mut ts, "lastSummary", V::from(final_goal.clone()));
+                quota_guard::set(&mut ts, "lastSummaryAt", V::Number(now));
+                quota_guard::set(record, "summary", V::from(final_goal.clone()));
             }
             if let Some(phase) = final_phase.clone() {
                 quota_guard::set(&mut ts, "phase", V::from(phase));
@@ -2245,11 +2248,21 @@ pub(crate) async fn apply_turn_classify_verdict(
             .map(js::to_serde)
             .unwrap_or(Value::Null);
         let dir_id = super::optional_text(&updated, "dirId");
+        let task_id = super::optional_text(&updated, "taskBoundTaskId").or_else(|| {
+            next_task_state["taskId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
         Ok(Some(crate::app::turn_classify::CommitOutcome {
             prev_task_state,
             next_task_state,
             updated_record: updated,
             dir_id,
+            task_id,
+            goal: final_goal,
+            committed_at: now,
         }))
     })
     .await?;

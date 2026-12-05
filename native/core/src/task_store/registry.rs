@@ -655,6 +655,49 @@ impl TaskStore {
         shell["receipts"] = json!(projected_receipts);
         Ok(shell)
     }
+
+    /// Update `title` on an existing `task` record in `task-shells.sqlite`.
+    /// Returns `Ok(true)` when the row existed and its title changed.
+    pub fn update_task_title(&mut self, task_id: &str, title: &str) -> Result<bool> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Ok(false);
+        }
+        let next_title = trim_title(&json!(title));
+        if next_title.is_empty() {
+            return Ok(false);
+        }
+        self.atomic(|store| {
+            let mut task = store.get("task", task_id)?;
+            if task.is_null() {
+                return Ok(false);
+            }
+            if task["title"].as_str() == Some(next_title.as_str()) {
+                return Ok(false);
+            }
+            task["title"] = json!(next_title);
+            task["updatedAt"] = json!(now());
+            store.set("task", task_id, &task.to_string())?;
+            Ok(true)
+        })
+    }
+
+    /// Best-effort title sync into a persisted `task-shells.sqlite` file.
+    /// Does not create the database file if none exists yet.
+    pub fn sync_task_title_in_file(
+        file: &std::path::Path,
+        task_id: &str,
+        title: &str,
+    ) -> Result<bool> {
+        if task_id.trim().is_empty() || title.trim().is_empty() {
+            return Ok(false);
+        }
+        if !file.try_exists().map_err(super::err)? {
+            return Ok(false);
+        }
+        let mut store = Self::open(file.to_str().ok_or("invalid task store path")?)?;
+        store.update_task_title(task_id, title)
+    }
 }
 
 #[cfg(test)]
@@ -789,5 +832,51 @@ mod resolve_tests {
             }))
             .unwrap_err();
         assert!(deleted.contains("task_deleted"));
+    }
+
+    #[test]
+    fn update_task_title_syncs_shell_store_row_and_skips_missing_or_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-task-title-sync-{}",
+            crate::random_id::random_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("task-shells.sqlite");
+
+        // Non-existent db file is a no-op and does not create the file.
+        assert!(!TaskStore::sync_task_title_in_file(&db_file, "tsk_1", "新标题").unwrap());
+        assert!(!db_file.exists());
+
+        let mut store = TaskStore::open(db_file.to_str().unwrap()).unwrap();
+        store
+            .put(
+                "task",
+                "tsk_1",
+                &json!({
+                    "id": "tsk_1",
+                    "dirId": "dir-1",
+                    "sessionId": "sess-1",
+                    "title": "待命名任务",
+                    "ownerShellId": "sh_1",
+                    "taskFirst": true,
+                    "ready": true
+                }),
+            )
+            .unwrap();
+        drop(store);
+
+        assert!(TaskStore::sync_task_title_in_file(&db_file, "tsk_1", "重构订单导出接口").unwrap());
+        // Repeating the same title is idempotent and returns false.
+        assert!(
+            !TaskStore::sync_task_title_in_file(&db_file, "tsk_1", "重构订单导出接口").unwrap()
+        );
+        // Missing task ID returns false without error.
+        assert!(!TaskStore::sync_task_title_in_file(&db_file, "tsk_missing", "任意标题").unwrap());
+
+        let reopened = TaskStore::open(db_file.to_str().unwrap()).unwrap();
+        let row = reopened.get("task", "tsk_1").unwrap();
+        assert_eq!(row["title"], "重构订单导出接口");
+        assert!(row["updatedAt"].as_u64().is_some_and(|n| n > 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
