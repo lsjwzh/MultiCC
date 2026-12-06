@@ -1234,8 +1234,7 @@ async fn persist_session_memory_entries(
     }
     let fresh_for_edit = fresh.clone();
     let cursor_for_edit = review_cursor.clone();
-    let merged_out: Arc<StdMutex<Option<(Vec<MemoryEntry>, usize)>>> =
-        Arc::new(StdMutex::new(None));
+    let merged_out = Arc::new(StdMutex::new(None));
     let merged_capture = Arc::clone(&merged_out);
 
     let updated = lifecycle::change_record(app, session_id, move |row, _| {
