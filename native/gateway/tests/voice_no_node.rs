@@ -21,8 +21,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 const GATEWAY_BIN: &str = env!("CARGO_BIN_EXE_multicc-gateway");
+#[cfg(unix)]
 const TOKEN: &str = "voice-no-node-token-1";
 
+#[cfg(unix)]
 fn unique(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -34,17 +36,20 @@ fn unique(tag: &str) -> PathBuf {
     ))
 }
 
+#[cfg(unix)]
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
 }
 
+#[cfg(unix)]
 struct GatewayGuard {
     child: Child,
     port: u16,
     dir: PathBuf,
 }
 
+#[cfg(unix)]
 impl Drop for GatewayGuard {
     fn drop(&mut self) {
         common::terminate_gateway_child(&mut self.child);
@@ -52,6 +57,7 @@ impl Drop for GatewayGuard {
     }
 }
 
+#[cfg(unix)]
 fn spawn_no_node(dir: &Path, voice_runtime_dir: &Path, asr_dir: &Path) -> GatewayGuard {
     fs::create_dir_all(dir.join("public")).unwrap();
     fs::create_dir_all(dir.join("src/voice/frontend-prompt")).unwrap();
@@ -96,6 +102,7 @@ fn spawn_no_node(dir: &Path, voice_runtime_dir: &Path, asr_dir: &Path) -> Gatewa
     }
 }
 
+#[cfg(unix)]
 fn http_json(port: u16, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
@@ -130,6 +137,7 @@ fn http_json(port: u16, method: &str, path: &str, body: Option<&Value>) -> (u16,
     (status, parsed)
 }
 
+#[cfg(unix)]
 fn http_raw(port: u16, raw_req: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
@@ -149,6 +157,7 @@ fn http_raw(port: u16, raw_req: &str) -> (u16, String) {
     (status, body_str.to_string())
 }
 
+#[cfg(unix)]
 fn current_platform_key_and_sha() -> (&'static str, &'static str) {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => (
