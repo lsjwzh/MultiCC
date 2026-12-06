@@ -18,6 +18,9 @@
 # the user could edit it, installing this would hand them a root shell.
 set -eu
 
+# The standalone LaunchAgent's PATH can omit /usr/sbin, which contains chown.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
 LABEL=com.multicc.powerd
 SRC="$(cd "$(dirname "$0")" && pwd)/multicc-powerd.sh"
 

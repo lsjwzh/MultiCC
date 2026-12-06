@@ -36,10 +36,47 @@ pub fn battery(output: &str) -> (Option<&'static str>, Option<f64>) {
     (source, percent)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerInstallStep {
+    Helper,
+    Intent,
+    Pmset,
+}
+
+impl PowerInstallStep {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Helper => "multicc-powerd-failed:helper",
+            Self::Intent => "multicc-powerd-failed:intent",
+            Self::Pmset => "multicc-powerd-failed:pmset",
+        }
+    }
+
+    pub fn from_stderr(stderr: &str) -> Option<Self> {
+        [Self::Helper, Self::Intent, Self::Pmset]
+            .into_iter()
+            .find(|step| stderr.contains(step.marker()))
+    }
+}
+
 pub fn install_command(enabled: bool, installer: &str, user: &str) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let (word, value) = if enabled { ("on", 1) } else { ("off", 0) };
-    format!("/bin/sh {} install {} && /usr/bin/printf '%s\\n' '{word}' > '/Library/Application Support/multicc/power-intent' && /usr/bin/pmset -a disablesleep {value}", quote(installer), quote(user))
+    let steps = [
+        (PowerInstallStep::Helper, format!("/bin/sh {} install {}", quote(installer), quote(user))),
+        (PowerInstallStep::Intent, format!("/usr/bin/printf '%s\\n' '{word}' > '/Library/Application Support/multicc/power-intent'")),
+        (PowerInstallStep::Pmset, format!("/usr/bin/pmset -a disablesleep {value}")),
+    ];
+    steps
+        .into_iter()
+        .map(|(step, command)| {
+            format!(
+                "{command} || {{ /usr/bin/printf '%s\\n' '{}' >&2; exit 1; }}",
+                step.marker()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 pub fn authorization_script(command: &str) -> String {
@@ -145,6 +182,22 @@ pub async fn run_command(file: &str, args: &[String], ms: u64) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn power_installer_reports_the_failing_stage_before_writing_intent() {
+        let command = install_command(true, "/dev/null/missing installer's script", "user");
+        let failure = run_command("/bin/sh", &["-c".to_owned(), command], 2000)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            PowerInstallStep::from_stderr(&failure.stderr),
+            Some(PowerInstallStep::Helper)
+        );
+        assert!(!failure.stderr.contains(PowerInstallStep::Intent.marker()));
+        assert!(!failure.stderr.contains(PowerInstallStep::Pmset.marker()));
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn command_status_timeout_and_stream_limit() {

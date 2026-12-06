@@ -337,26 +337,41 @@ impl Power {
             .fixture
             .as_ref()
             .map_or_else(|| PathBuf::from(PLIST), |p| p.join("powerd.plist"));
-        let own = tokio::task::spawn_blocking(move || {
-            if !can_write_intent(&plist, &intent) {
-                return Ok(false);
-            }
+        let check_path = intent.clone();
+        let writable = tokio::task::spawn_blocking(move || can_write_intent(&plist, &check_path))
+            .await
+            .map_err(|_| Failure::Internal)?;
+        // A failed bootstrap can leave a readable plist and a writable intent.
+        let installed = writable
+            && (self.fixture.is_some()
+                || self
+                    .exec(
+                        "/bin/launchctl",
+                        &["print", "system/com.multicc.powerd"],
+                        5000,
+                    )
+                    .await
+                    .is_ok());
+        if installed {
             // launchd owns the directory and watches the existing intent inode.
-            std::fs::write(intent, if enabled { "on\n" } else { "off\n" })?;
-            Ok::<_, io::Error>(true)
-        })
-        .await
-        .map_err(|_| Failure::Internal)?
-        .map_err(|_| Failure::Internal)?;
-        if !own {
+            tokio::fs::write(intent, if enabled { "on\n" } else { "off\n" })
+                .await
+                .map_err(|_| Failure::Internal)?;
+        } else {
             if self.fixture.is_some() {
                 return Err(Failure::domain(
                     "power_component_missing",
                     "电源组件缺失，请更新 MultiCC 后重试。",
                 ));
             }
-            let installer = self.package.join("scripts/install-powerd.sh");
-            if !tokio::fs::try_exists(&installer).await.unwrap_or(false) {
+            let scripts = self.package.join("scripts");
+            let installer = scripts.join("install-powerd.sh");
+            let helper = scripts.join("multicc-powerd.sh");
+            let (installer_exists, helper_exists) = tokio::join!(
+                tokio::fs::try_exists(&installer),
+                tokio::fs::try_exists(&helper)
+            );
+            if !installer_exists.unwrap_or(false) || !helper_exists.unwrap_or(false) {
                 return Err(Failure::domain(
                     "power_component_missing",
                     "电源组件缺失，请更新 MultiCC 后重试。",
@@ -369,26 +384,22 @@ impl Power {
                 .exec("/usr/bin/osascript", &["-e", &script], 120000)
                 .await
             {
-                let detail = format!("{} {}", error.message, error.stderr);
-                return Err(
-                    if detail.contains("(-128)")
-                        || detail.to_ascii_lowercase().contains("user canceled")
-                    {
-                        Failure::domain("power_authorization_cancelled", "已取消授权，设置未完成。")
-                    } else {
-                        Failure::domain(
-                            "power_authorization_failed",
-                            "未能完成系统授权，请在这台 Mac 上重试。",
-                        )
-                    },
-                );
+                let (code, message) = lid_install_error(&error.stderr);
+                if code != "power_authorization_cancelled" {
+                    let detail = error.stderr.trim().chars().take(600).collect::<String>();
+                    eprintln!(
+                        "[macos-power] {code}: status={:?} stderr={detail:?}",
+                        error.code
+                    );
+                }
+                return Err(Failure::domain(code, message));
             }
         }
-        if own && !enabled {
+        if installed && !enabled {
             return Ok(());
         }
         let deadline = Instant::now()
-            + if own {
+            + if installed {
                 Duration::from_secs(18)
             } else {
                 Duration::ZERO
@@ -622,6 +633,61 @@ enum Keychain<'a> {
     Find,
     Set(&'a str),
     Clear,
+}
+
+fn lid_install_error(stderr: &str) -> (&'static str, &'static str) {
+    use macos_power::PowerInstallStep;
+
+    match PowerInstallStep::from_stderr(stderr) {
+        Some(PowerInstallStep::Helper) => (
+            "power_helper_install_failed",
+            "已取得管理员授权，但未能安装或启动关盖运行助手。请查看这台 Mac 的 MultiCC 日志。",
+        ),
+        Some(PowerInstallStep::Intent) => (
+            "power_intent_write_failed",
+            "关盖运行助手已安装，但未能保存电源设置。请查看这台 Mac 的 MultiCC 日志。",
+        ),
+        Some(PowerInstallStep::Pmset) => (
+            "power_pmset_failed",
+            "设置已保存，但 macOS 的电源命令执行失败。请刷新状态确认是否生效。",
+        ),
+        None if stderr.contains("(-128)")
+            || stderr.to_ascii_lowercase().contains("user canceled") =>
+        {
+            ("power_authorization_cancelled", "已取消授权，设置未完成。")
+        }
+        None => (
+            "power_authorization_failed",
+            "未能完成系统授权。请在这台 Mac 的桌面上用管理员账户确认 macOS 授权弹窗。",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::lid_install_error;
+
+    #[test]
+    fn distinguishes_authorization_from_privileged_command_failure() {
+        for (stderr, code) in [
+            ("User canceled. (-128)", "power_authorization_cancelled"),
+            (
+                "authorization denied (-60005)",
+                "power_authorization_failed",
+            ),
+            (
+                "launchctl bootstrap failed\nmulticc-powerd-failed:helper (1)",
+                "power_helper_install_failed",
+            ),
+            (
+                "multicc-powerd-failed:intent (1)",
+                "power_intent_write_failed",
+            ),
+            ("multicc-powerd-failed:pmset (1)", "power_pmset_failed"),
+        ] {
+            assert_eq!(lid_install_error(stderr).0, code);
+        }
+    }
 }
 
 enum Failure {

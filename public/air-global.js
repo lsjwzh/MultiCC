@@ -29,6 +29,9 @@
       styleNode.textContent = `
         .air-global-hint { padding: 13px 15px; text-align: left; line-height: 1.6; }
         .air-global-card { display: grid; gap: 11px; }
+        .air-global-local-setup { display: grid; gap: 5px; padding: 11px 13px; border: 1px solid var(--hairline);
+          border-radius: 8px; background: #eef5ff; color: #274561; font-size: 12px; line-height: 1.5; }
+        .air-global-local-setup code { font: 12px var(--mono, monospace); overflow-wrap: anywhere; user-select: all; }
         /* 风险告知是这一页唯一一段长正文，也是唯一必须被读完的一段：
            字号压到跟注释同级、行距放到 1.65，但颜色不能淡到看不见。 */
         .air-global-risk { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.65; white-space: pre-line; }
@@ -74,6 +77,13 @@
     panel.hidden = true;
     const { head, note } = card('MACOS', t('airGlobalPowerTitle'), t('airGlobalPowerPlatform'));
     note.id = 'air-global-power-platform';
+    const localSetup = make('aside', null, 'air-global-local-setup');
+    localSetup.id = 'air-global-local-setup';
+    localSetup.hidden = true;
+    localSetup.tabIndex = -1;
+    const localAddress = make('code');
+    localAddress.id = 'air-global-local-address';
+    localSetup.append(make('strong', t('airGlobalUnlockLocalTitle')), localAddress);
 
     const toggle = make('input');
     toggle.type = 'checkbox';
@@ -172,6 +182,7 @@
 
     panel.append(
       head,
+      localSetup,
       label,
       make('p', t('airGlobalPowerDesc'), 'air-global-desc'),
       foot,
@@ -294,6 +305,19 @@
       || powerState?.unlockPassword?.canEdit === false;
   }
 
+  function paintLocalSetup(visible) {
+    el('air-global-local-setup').hidden = !visible;
+    const address = el('air-global-local-address');
+    if (!visible || address.textContent) return;
+    address.textContent = t('airGlobalUnlockLocalDefault');
+    void context.api('/api/server-info').then(info => {
+      const port = info?.port;
+      if (Number.isInteger(port) && port > 0 && port <= 65535) {
+        address.textContent = `http://127.0.0.1:${port}/air?view=global`;
+      }
+    }).catch(() => {});
+  }
+
   function paintUnlock(value) {
     const toggle = el('air-global-unlock-toggle');
     const required = !!powerState?.enabled;
@@ -302,11 +326,12 @@
     const block = el('air-global-unlock-block');
     toggle.checked = !!value?.enabled;
     toggle.disabled = powerBusy || !available || required;
+    paintLocalSetup(value?.available === true && value.canEdit === false);
     const status = el('air-global-unlock-status');
     if (!pendingPowerAction || !local) {
       let message = 'airGlobalUnlockOff';
       if (value?.error) message = 'airGlobalUnlockUnreadable';
-      else if (available && !value.set) message = local ? 'airGlobalUnlockNotStored' : 'airGlobalUnlockLocal';
+      else if (available && !value.set) message = 'airGlobalUnlockNotStored';
       else if (required) message = 'airGlobalUnlockIncluded';
       else if (value?.enabled) message = 'airGlobalUnlockSaved';
       status.className = 'air-global-status' + (value?.error ? ' err' : value?.enabled ? ' ok' : '');
@@ -322,7 +347,7 @@
 
   function requestPassword(action) {
     if (powerState?.unlockPassword?.canEdit !== true) {
-      el('air-global-unlock-status').textContent = t('airGlobalUnlockLocal');
+      el('air-global-local-setup').focus();
       return;
     }
     pendingPowerAction = action;
