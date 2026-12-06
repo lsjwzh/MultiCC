@@ -97,6 +97,7 @@ function createBackendSupervisor(rawDeps) {
     args = [],
     buildEnv,            // ({ port, attempt }) => env object for the child
     readRestartPort = () => null,
+    resolveHost = null,  // optional () => connect host for local health/window URLs
     fetchImpl = fetch,
     logsDir,
     runtimeInfoFile,
@@ -129,6 +130,14 @@ function createBackendSupervisor(rawDeps) {
   let workspaceProgress = null;
 
   fs.mkdirSync(logsDir, { recursive: true });
+
+  function currentHost() {
+    if (typeof resolveHost === 'function') {
+      const next = resolveHost();
+      if (next) return next;
+    }
+    return opts.host;
+  }
 
   function appendRing(chunk) {
     const text = String(chunk);
@@ -346,8 +355,8 @@ function createBackendSupervisor(rawDeps) {
         const requested = readRestartPort();
         if (Number.isInteger(requested) && requested >= 1 && requested <= 65535) {
           port = requested;
-          origin = `http://${opts.host}:${port}`;
         }
+        origin = `http://${currentHost()}:${port}`;
       }
       spawnChild({ respawn: true });
     }, backoff);
@@ -359,7 +368,7 @@ function createBackendSupervisor(rawDeps) {
       throw new Error(`[supervisor] cannot start from state ${state}`);
     }
     port = chosenPort;
-    origin = `http://${opts.host}:${port}`;
+    origin = `http://${currentHost()}:${port}`;
     stopRequested = false;
     failure = null;
     attempts = 0;

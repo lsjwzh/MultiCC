@@ -463,7 +463,7 @@ keeps the full output and offers a force retry.
 **Clients & reach**
 - **Human handoff** — remote desktop controls, screenshot annotations, and a reply in the task to let the agent continue; host support and permissions apply
 - Zero-build web UI + installable **PWA**
-- Native **desktop app** (Electron) for macOS / Windows / Linux — backend included, loopback-only, no terminal needed
+- Native **desktop app** (Electron) for macOS / Windows / Linux — backend included, no terminal needed
 - Native **Flutter app** for Android and iOS
 - **IM bridges**: WeChat, Feishu, Telegram, Discord, Slack
 - **Session sharing** via password-protected snapshot links; share links open the chat page directly

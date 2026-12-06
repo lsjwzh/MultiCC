@@ -9,7 +9,7 @@ const net = require('net');
 const DEFAULT_PORT = Number.parseInt(process.env.MULTICC_DESKTOP_PORT || '3000', 10) || 3000;
 const LOOPBACK_HOST = '127.0.0.1';
 
-function probePort(port, host = LOOPBACK_HOST) {
+function probeSingleHost(port, host) {
   return new Promise(resolve => {
     const probe = net.createServer();
     probe.unref();
@@ -17,6 +17,19 @@ function probePort(port, host = LOOPBACK_HOST) {
     probe.once('listening', () => probe.close(() => resolve(true)));
     probe.listen(port, host);
   });
+}
+
+async function probePort(port, host = LOOPBACK_HOST) {
+  const trimmed = String(host || LOOPBACK_HOST).trim();
+  if (trimmed === '0.0.0.0') {
+    // On macOS/BSD SO_REUSEADDR lets 0.0.0.0 bind even while another process
+    // holds 127.0.0.1:<port>; probe loopback too so local clients are never shadowed.
+    return (await probeSingleHost(port, LOOPBACK_HOST)) && (await probeSingleHost(port, '0.0.0.0'));
+  }
+  if (trimmed === '::') {
+    return (await probeSingleHost(port, '::1')) && (await probeSingleHost(port, '::'));
+  }
+  return probeSingleHost(port, trimmed);
 }
 
 // Walk upward from startPort and return the first free loopback port. A user

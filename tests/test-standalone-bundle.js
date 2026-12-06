@@ -250,7 +250,11 @@ test('native multicc-standalone CLI supervises a fixture gateway, respects pinne
   fs.mkdirSync(path.dirname(gatewayPath), { recursive: true });
   fs.copyFileSync(cli, cliPath);
   fs.chmodSync(cliPath, 0o755);
-  fs.writeFileSync(gatewayPath, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FIXTURE)} "$@"\n`);
+  const hostCapture = path.join(scratch, 'child-host.txt');
+  fs.writeFileSync(
+    gatewayPath,
+    `#!/bin/sh\nprintf '%s' "\${HOST-<unset>}" > ${JSON.stringify(hostCapture)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FIXTURE)} "$@"\n`,
+  );
   fs.chmodSync(gatewayPath, 0o755);
   fs.writeFileSync(path.join(resources, 'app-server', 'multicc-release.json'), '{"version":"9.9.9"}\n');
   bundleScript.writeManifest({
@@ -259,6 +263,8 @@ test('native multicc-standalone CLI supervises a fixture gateway, respects pinne
   });
 
   const env = { ...process.env, MULTICC_STANDALONE_HOME: home };
+  delete env.HOST;
+  delete env.MULTICC_HOST;
   const runCli = args => spawnSync(cliPath, args, { encoding: 'utf8', env });
   t.after(() => {
     runCli(['stop']);
@@ -268,10 +274,16 @@ test('native multicc-standalone CLI supervises a fixture gateway, respects pinne
   const port = await reservePort();
   assert.equal(runCli(['config', 'set', 'PORT', String(port)]).status, 0);
   assert.equal(runCli(['config', 'set', 'PORT_PINNED', '1']).status, 0);
+  assert.equal(runCli(['config', 'set', 'ACCESS_TOKEN', 'secret123']).status, 0);
   assert.equal(runCli(['config', 'get', 'PORT']).stdout.trim(), String(port));
 
   const started = runCli(['start', '--no-open']);
   assert.equal(started.status, 0, `${started.stdout}\n${started.stderr}`);
+  assert.equal(
+    fs.readFileSync(hostCapture, 'utf8'),
+    '<unset>',
+    'standalone supervisor must not force HOST=127.0.0.1 over network_policy',
+  );
   const status = JSON.parse(runCli(['status', '--json']).stdout);
   assert.equal(status.running, true);
   assert.equal(status.url, `http://127.0.0.1:${port}`);
