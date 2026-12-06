@@ -60,16 +60,17 @@ fn version_like(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// `^[a-z0-9][a-z0-9.-]{1,127}$` (case-insensitive)
+/// `^[a-z0-9][a-z0-9.-]{1,127}$` with the `/i` flag: bundle identifiers such
+/// as `com.multicc.multiccApp` carry uppercase letters.
 fn bundle_like(value: &str) -> bool {
     (2..=128).contains(&value.len())
         && value
             .as_bytes()
             .first()
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            .is_some_and(|b| b.is_ascii_alphanumeric())
         && value
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
 }
 
 struct Local {
@@ -407,6 +408,9 @@ mod tests {
         );
         assert!(xml.contains("<string>a&amp;b&lt;c&gt;&quot;&apos;</string>"));
         assert!(!version_like("-leading") && !version_like(""));
-        assert!(bundle_like("com.multicc") && !bundle_like("a") && !bundle_like("Upper"));
+        assert!(bundle_like("com.multicc") && !bundle_like("a"));
+        // The real bundle id is mixed case; the retired check was case-insensitive.
+        assert!(bundle_like("com.multicc.multiccApp"));
+        assert!(!bundle_like("com multicc") && !bundle_like("com/multicc"));
     }
 }
