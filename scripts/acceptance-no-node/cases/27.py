@@ -161,7 +161,7 @@ def _seed_skill_install(ctx, launcher):
     candidates = []
     for source in sorted(root.iterdir()):
         marker = source / ".skill-version"
-        if (source.name == "multicc-browser" or source.name.startswith(".") or source.is_symlink()
+        if (source.name.startswith(".") or source.is_symlink()
                 or not marker.is_file() or not (source / "SKILL.md").is_file()):
             continue
         raw = marker.read_bytes().strip()
@@ -171,6 +171,7 @@ def _seed_skill_install(ctx, launcher):
             if len(candidates) == 2:
                 break
     ctx.require(bool(candidates), "归档至少有一项带整数版本且可建立旧版本副本的内置技能")
+    ctx.require((root / "multicc-browser" / "bin" / "mbrowser").is_file(), "归档内置 skills/multicc-browser/bin/mbrowser")
     source, version = candidates[0]
     shared = ctx.home / ".agents" / "skills"
     shared.mkdir(parents=True, exist_ok=True)
@@ -186,13 +187,13 @@ def _seed_skill_install(ctx, launcher):
         local.mkdir()
     else:
         local = Path(mkdtemp(prefix="acceptance-27-user-", dir=shared))
-    browser = shared / "multicc-browser"
-    browser.mkdir()
-    (browser / ".skill-version").write_bytes(b"1\n")
-    for folder in (local, browser):
+    user_versioned = shared / "acceptance-27-user-versioned"
+    user_versioned.mkdir()
+    (user_versioned / ".skill-version").write_bytes(b"1\n")
+    for folder in (local, user_versioned):
         (folder / "SKILL.md").write_text(f"---\nname: {folder.name}\n---\n27 user skill\n", encoding="utf-8")
         (folder / "user-notes.txt").write_text(f"27 user files in {folder.name}\n", encoding="utf-8")
-    return installed, version, _skill_contents(source), {folder: _skill_contents(folder) for folder in (local, browser)}
+    return installed, version, _skill_contents(source), {folder: _skill_contents(folder) for folder in (local, user_versioned)}
 
 
 def _audit_skill_install(ctx, fixture, attempt, previous):

@@ -5,7 +5,7 @@ description: 当用户需要 browser-use、网页交互或登录时，用 MultiC
 
 # MultiCC 浏览器操控（mbrowser）
 
-`mbrowser` 是 MultiCC 自带的零依赖 Node 程序，随 MultiCC 安装并放到 PATH 的 Node 22 运行时一起就位。它有三种浏览器来源，**默认是第一种**：
+`mbrowser` 是 MultiCC 自带的原生 Rust 浏览器执行器（由 `multicc-gateway mbrowser` 提供，无需 Node.js）。它有三种浏览器来源，**默认是第一种**：
 
 | profile | 是什么 | 怎么连 |
 |---|---|---|
@@ -141,7 +141,7 @@ $MB open https://example.com -p shop
 
 ## 备选执行层（只在用户明确点名时）
 
-默认不要用这些；用户明确要求，或本机确实没有可用浏览器/Node 时，才读对应文档：
+默认不要用这些；用户明确要求，或本机确实没有可用浏览器/网关时，才读对应文档：
 
 - **Browser Harness（Python）**：见 [本地 Browser Use 适配](references/browser-use-local.md)。它与 mbrowser **共用同一批专用 profile 目录**，同一个 profile 不要被两者同时打开。
 - **BrowserAct**：`which browser-act` 命中只说明 CLI 在 PATH 上。先加载 `browser-act` 技能；不要用 `chrome-direct` 直连主浏览器——那会绕过网关、每条连接弹一次授权。

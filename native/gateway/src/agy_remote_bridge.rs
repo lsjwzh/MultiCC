@@ -22,10 +22,10 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use multicc_core::agy_remote::{
-    build_remote_agy_exec_command, build_remote_bootstrap_script,
-    build_remote_host_mcp_bootstrap_script, mutagen_session_name, parse_remote_target,
-    posix_shell_quote, remote_workspace_rel_or_abs, resolve_mutagen_ignores, RemoteAgyTarget,
-    RemoteExecSpec, DEFAULT_REMOTE_AGY_BIN, FILE_MODE_MUTAGEN, REMOTE_COMMON_PATH_EXPORT,
+    build_remote_agy_exec_command, build_remote_bootstrap_script, mutagen_session_name,
+    parse_remote_target, posix_shell_quote, remote_workspace_rel_or_abs, resolve_mutagen_ignores,
+    RemoteAgyTarget, RemoteExecSpec, DEFAULT_REMOTE_AGY_BIN, FILE_MODE_MUTAGEN,
+    REMOTE_COMMON_PATH_EXPORT,
 };
 use multicc_core::mutagen_runtime::{
     executable_name, has_complete_managed_install, managed_mutagen_agents, managed_mutagen_bin,
@@ -210,18 +210,21 @@ async fn bootstrap_remote_workspace(
     target: &RemoteAgyTarget,
     remote_ws_rel_or_abs: &str,
 ) -> Result<String, String> {
-    let bootstrap = if target.host_account_id.is_some() {
-        build_remote_host_mcp_bootstrap_script()
-    } else {
-        build_remote_bootstrap_script(target.remote_home.as_deref())
-    };
     let ws_expr = if remote_ws_rel_or_abs.starts_with('/') {
         posix_shell_quote(remote_ws_rel_or_abs)
     } else {
         format!("\"$HOME/\"{}", posix_shell_quote(remote_ws_rel_or_abs))
     };
-    let full_script =
-        format!("{bootstrap}\nmkdir -p {ws_expr}\ncd {ws_expr}\nprintf '{REMOTE_WS_MARKER}%s\\n' \"$(pwd)\"\n");
+    let full_script = if target.host_account_id.is_some() {
+        format!(
+            "set -e\nmkdir -p {ws_expr}\ncd {ws_expr}\nprintf '{REMOTE_WS_MARKER}%s\\n' \"$(pwd)\"\n"
+        )
+    } else {
+        let bootstrap = build_remote_bootstrap_script(target.remote_home.as_deref());
+        format!(
+            "{bootstrap}\nmkdir -p {ws_expr}\ncd {ws_expr}\nprintf '{REMOTE_WS_MARKER}%s\\n' \"$(pwd)\"\n"
+        )
+    };
 
     let (code, stdout, stderr) =
         run_ssh_script(target, &full_script, Duration::from_secs(30)).await?;
@@ -235,7 +238,11 @@ async fn bootstrap_remote_workspace(
         return Err(format!(
             "远端 VPS 引导失败（exit {code}）: {}",
             if detail.is_empty() {
-                "请确认已配置免密 SSH 且远端已安装 Node.js"
+                if target.host_account_id.is_some() {
+                    "请确认已配置免密 SSH 且远端工作区目录可写"
+                } else {
+                    "请确认已配置免密 SSH 且远端已安装 Node.js"
+                }
             } else {
                 detail
             }
@@ -779,12 +786,24 @@ pub async fn probe_remote_target(target: &RemoteAgyTarget) -> Value {
 HOST_RUNTIME_OK=0
 HOST_ACCOUNT_OK=0
 HOST_KEYCHAIN_LOCKED=0
+GW_BIN=""
+ENV_FILE="$ORIG_HOME/.multicc/host-runtime.env"
 MANIFEST="$ORIG_HOME/.multicc/host-runtime.json"
-if [ -f "$MANIFEST" ] && [ "$HAS_NODE" = "1" ]; then
-  GW_BIN="$(node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(j.gatewayBin||""));' "$MANIFEST" 2>/dev/null || true)"
-  if [ -n "$GW_BIN" ] && [ -x "$GW_BIN" ]; then
-    HOST_RUNTIME_OK=1
+if [ -f "$ENV_FILE" ]; then
+  . "$ENV_FILE" 2>/dev/null || true
+  GW_BIN="${{MULTICC_HOST_GATEWAY_BIN:-}}"
+fi
+if [ -z "$GW_BIN" ] && [ -f "$MANIFEST" ]; then
+  if command -v jq >/dev/null 2>&1; then
+    GW_BIN="$(jq -r '.gatewayBin // ""' "$MANIFEST" 2>/dev/null || true)"
+  elif command -v python3 >/dev/null 2>&1; then
+    GW_BIN="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); sys.stdout.write(str(d.get("gatewayBin") or ""))' "$MANIFEST" 2>/dev/null || true)"
+  elif [ "$HAS_NODE" = "1" ]; then
+    GW_BIN="$(node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(j.gatewayBin||""));' "$MANIFEST" 2>/dev/null || true)"
   fi
+fi
+if [ -n "$GW_BIN" ] && [ -x "$GW_BIN" ]; then
+  HOST_RUNTIME_OK=1
 fi
 ACCT_HOME="$ORIG_HOME/.multicc/official-accounts/agy/"{host_id_q}".home"
 if [ -d "$ACCT_HOME" ]; then
@@ -860,13 +879,18 @@ printf 'HAS_AGY=%s\nAGY_VER=%s\nHAS_NODE=%s\nNODE_VER=%s\n' "$HAS_AGY" "$AGY_VER
                 }
             }
             let auth_ok = !host_keychain_locked;
-            let ok =
-                has_agy && has_node && mutagen_ok && host_runtime_ok && host_account_ok && auth_ok;
+            let node_required = !has_host_account;
+            let ok = has_agy
+                && (!node_required || has_node)
+                && mutagen_ok
+                && host_runtime_ok
+                && host_account_ok
+                && auth_ok;
             let mut issues = Vec::new();
             if !has_agy {
                 issues.push(format!("远端未找到 `{agy_bin}` 命令"));
             }
-            if !has_node {
+            if node_required && !has_node {
                 issues.push("远端未找到 `node`（Host-Exec MCP 桥接需要 Node.js）".to_string());
             }
             if !mutagen_ok {
@@ -877,7 +901,7 @@ printf 'HAS_AGY=%s\nAGY_VER=%s\nHAS_NODE=%s\nNODE_VER=%s\n' "$HAS_AGY" "$AGY_VER
             }
             if has_host_account && !host_runtime_ok {
                 issues.push(
-                    "未检测到远端 Host 的 MultiCC 运行时（~/.multicc/host-runtime.json 或 multicc-gateway 不可用），请确认 Host 电脑已启动 MultiCC"
+                    "未检测到远端 Host 的 MultiCC 运行时（~/.multicc/host-runtime.env / host-runtime.json 或 multicc-gateway 不可用），请确认 Host 电脑已启动 MultiCC"
                         .to_string(),
                 );
             }
@@ -1473,5 +1497,60 @@ mod tests {
         assert!(res["error"]
             .as_str()
             .is_some_and(|e| e.contains("宿主登录钥匙串") && e.contains("网页授权登录")));
+    }
+
+    #[tokio::test]
+    async fn probe_remote_target_host_mode_succeeds_without_node() {
+        let _guard = crate::egress_runtime::TEST_ENV_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!(
+            "multicc-probe-no-node-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let captured_script = root.join("probe-script.sh");
+        let fake_ssh = root.join("fake-ssh");
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\ncat > {}\nprintf 'HAS_AGY=1\\nAGY_VER=1.5.20\\nHAS_NODE=0\\nNODE_VER=\\nHOST_RUNTIME_OK=1\\nHOST_ACCOUNT_OK=1\\nHOST_KEYCHAIN_LOCKED=0\\n'\n",
+                posix_shell_quote(&captured_script.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_ssh = std::env::var_os("MULTICC_SSH_BIN");
+        std::env::set_var("MULTICC_SSH_BIN", &fake_ssh);
+        let target = parse_remote_target(&json!({
+            "transport": "ssh",
+            "sshTarget": "pan@example.test",
+            "sshPort": 28295,
+            "fileMode": "remote_mcp",
+            "hostAccountId": "b06e5a5d56ee047a",
+        }))
+        .unwrap();
+        let res = probe_remote_target(&target).await;
+        if let Some(prev) = prev_ssh {
+            std::env::set_var("MULTICC_SSH_BIN", prev);
+        } else {
+            std::env::remove_var("MULTICC_SSH_BIN");
+        }
+        let script = std::fs::read_to_string(&captured_script).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(script.contains("host-runtime.env"));
+        assert!(script.contains("command -v jq"));
+        assert!(script.contains("command -v python3"));
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["sshOk"], json!(true));
+        assert_eq!(res["agyOk"], json!(true));
+        assert_eq!(res["nodeOk"], json!(false));
+        assert_eq!(res["hostRuntimeOk"], json!(true));
+        assert_eq!(res["hostAccountOk"], json!(true));
+        assert_eq!(res["authOk"], json!(true));
+        assert_eq!(res["error"], Value::Null);
     }
 }

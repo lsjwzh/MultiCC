@@ -1,6 +1,5 @@
-//! 落盘位置。Node 侧 native/addon/src/cdpd.rs 逐条镜像这些规则，tests/test-cdpd.js 用
-//! `multicc-cdpd paths` 校验两边一致 —— 两边说的不是同一个地址时，用户看到的是
-//! 「连不上」而不是「没启动」，很难查。
+//! 落盘位置。调用方统一通过本模块（或 `multicc-cdpd paths`）解析地址，确保守护进程、
+//! 服务端与命令行脚本始终指向同一个 socket / 命名管道路径。
 //!
 //! 刻意**不**跟随 XDG_RUNTIME_DIR 之类按登录方式变化的变量：服务端由 launchd /
 //! systemd 拉起、脚本从终端或 cron 跑，它们的环境不一样，地址却必须一样。

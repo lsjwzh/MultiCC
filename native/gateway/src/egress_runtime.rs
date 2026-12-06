@@ -20,6 +20,7 @@ use multicc_core::state_file;
 
 const PLUGIN_TIMEOUT: Duration = Duration::from_secs(20);
 const HOST_RUNTIME_REL_PATH: &str = ".multicc/host-runtime.json";
+const HOST_RUNTIME_ENV_REL_PATH: &str = ".multicc/host-runtime.env";
 /// agy 隔离账号会把子进程 `HOME` 改到 `<id>.home`；出口插件的身份清单却存在
 /// 真实用户 `$HOME` 下。调用方（addon）通过这个变量把真实 HOME 带进来，解析
 /// 出口时只还原插件子进程的 `HOME`，agy 自身仍保持隔离 HOME。
@@ -62,7 +63,8 @@ fn candidate_plugin_roots(extra: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// 将本机（Host）`multicc-gateway` 与 `plugins` 目录路径写入 `~/.multicc/host-runtime.json`
-/// （零密钥，权限 `0600`），供远端 Client 经 SSH 调用 `agy-host-exec` 时准确定位 Host 运行时。
+/// 与零依赖 shell 可读的 `~/.multicc/host-runtime.env`（零密钥，权限 `0600`），供远端
+/// Client 经 SSH 调用 `agy-host-exec` 时准确定位 Host 运行时。
 pub fn publish_host_runtime_manifest(home: &Path) {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -74,14 +76,24 @@ pub fn publish_host_runtime_manifest(home: &Path) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    let exe_str = exe.to_string_lossy().into_owned();
+    let plugins_str = plugins_dir.map(|d| d.to_string_lossy().into_owned());
     let payload = json!({
         "schema": 1,
-        "gatewayBin": exe.to_string_lossy(),
-        "pluginsDir": plugins_dir.map(|d| d.to_string_lossy().into_owned()),
+        "gatewayBin": exe_str,
+        "pluginsDir": plugins_str,
         "updatedAt": updated_at,
     });
     let manifest_path = home.join(HOST_RUNTIME_REL_PATH);
     let _ = state_file::write_json_atomic(&manifest_path, &payload);
+
+    let env_text = format!(
+        "MULTICC_HOST_GATEWAY_BIN={}\nMULTICC_HOST_PLUGINS_DIR={}\n",
+        multicc_core::agy_remote::posix_shell_quote(&exe_str),
+        multicc_core::agy_remote::posix_shell_quote(plugins_str.as_deref().unwrap_or("")),
+    );
+    let env_path = home.join(HOST_RUNTIME_ENV_REL_PATH);
+    let _ = state_file::write_text_atomic(&env_path, &env_text, 0o600, 0o700);
 }
 
 pub fn publish_host_runtime_manifest_default() {
@@ -300,27 +312,10 @@ pub async fn serve_local_egress_exec(args: &[String]) -> i32 {
     }
 }
 
-fn find_node_executable() -> String {
-    if let Ok(explicit) = std::env::var("MULTICC_NODE_BIN") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
-            if candidate.is_file() {
-                return candidate.to_string_lossy().into_owned();
-            }
-        }
-    }
-    "node".to_string()
-}
-
 /// 幂等确保 Host 账号隔离的 `<account_home>/.gemini/config/mcp_config.json` 中已注册
-/// 无密钥的 `multicc_host_exec` stdio MCP 条目（保留用户其它 MCP 服务器配置）。
-fn ensure_host_exec_mcp_config(account_home: &Path, script_path: &str) -> Result<(), String> {
+/// 纯 Rust 无密钥的 `multicc_host_exec` stdio MCP 条目（保留用户其它 MCP 服务器配置）。
+fn ensure_host_exec_mcp_config(account_home: &Path) -> Result<(), String> {
+    let mcp_bin = crate::cli_relay_bridge::resolve_host_exec_mcp_bin()?;
     let cfg_path = account_home
         .join(".gemini")
         .join("config")
@@ -342,8 +337,8 @@ fn ensure_host_exec_mcp_config(account_home: &Path, script_path: &str) -> Result
     };
 
     let desired = json!({
-        "command": find_node_executable(),
-        "args": [script_path],
+        "command": mcp_bin,
+        "args": ["host-exec-mcp"],
     });
     let servers = root
         .as_object_mut()
@@ -362,11 +357,11 @@ fn ensure_host_exec_mcp_config(account_home: &Path, script_path: &str) -> Result
     Ok(())
 }
 
-/// 入口：`multicc-gateway agy-host-exec --account-id <16hex> [--plugins-dir <dir>] [--host-exec-mcp <script>] --bin <agy_cmd> -- <agy_args...>`
+/// 入口：`multicc-gateway agy-host-exec --account-id <16hex> [--plugins-dir <dir>] [--host-exec-mcp <native|script>] --bin <agy_cmd> -- <agy_args...>`
 ///
 /// 标准 Host/Client 分离模式的 Host 侧执行器（运行在 VPS 上）：
 /// 1. 严格按 `--account-id` 查找 Host 本地的 `agy` 账号与独立 `.home`（fail-closed）；
-/// 2. 可选幂等注册无密钥 `multicc_host_exec` MCP（凭据仍仅走当前 SSH 会话的 `MULTICC_HOST_EXEC_*` 环境变量）；
+/// 2. 可选幂等注册无密钥纯 Rust `multicc_host_exec` MCP（凭据仍仅走当前 SSH 会话的 `MULTICC_HOST_EXEC_*` 环境变量；兼容传入 `"native"` 或旧脚本路径参数）；
 /// 3. 若该 Host 账号绑定了 `chrome-proxy-launcher` 专用出口，在 Host 本地实时解析代理并注入
 ///    `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY=127.0.0.1,localhost,::1`（fail-closed，零绕路）；
 /// 4. 以 Host 账号的 `HOME` 执行 `agy`。
@@ -459,8 +454,8 @@ pub async fn serve_host_exec(args: &[String]) -> i32 {
         return 1;
     }
 
-    if let Some(script_path) = host_exec_mcp.as_deref() {
-        if let Err(err) = ensure_host_exec_mcp_config(&account_home, script_path) {
+    if host_exec_mcp.is_some() {
+        if let Err(err) = ensure_host_exec_mcp_config(&account_home) {
             emit_agy_error(&err);
             return 1;
         }
@@ -611,6 +606,114 @@ esac
         std::env::remove_var(EGRESS_PLUGIN_HOME_ENV);
 
         std::env::remove_var("MULTICC_PLUGINS_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn publish_host_runtime_manifest_writes_json_and_shell_env() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!(
+            "multicc-host-runtime-env-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let plugins_dir = root.join("dir with 'quote' and space");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        let prev_plugins = std::env::var_os("MULTICC_PLUGINS_DIR");
+        std::env::set_var("MULTICC_PLUGINS_DIR", &plugins_dir);
+
+        publish_host_runtime_manifest(&root);
+
+        if let Some(prev) = prev_plugins {
+            std::env::set_var("MULTICC_PLUGINS_DIR", prev);
+        } else {
+            std::env::remove_var("MULTICC_PLUGINS_DIR");
+        }
+
+        let json_path = root.join(HOST_RUNTIME_REL_PATH);
+        let env_path = root.join(HOST_RUNTIME_ENV_REL_PATH);
+        assert!(json_path.is_file());
+        assert!(env_path.is_file());
+        assert_eq!(
+            std::fs::metadata(&env_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        let expected_gw = parsed["gatewayBin"].as_str().unwrap().to_string();
+        let expected_plugins = plugins_dir.to_string_lossy().into_owned();
+        assert_eq!(parsed["pluginsDir"].as_str(), Some(expected_plugins.as_str()));
+
+        let out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                ". \"$1\" && printf 'GW=%s\\nPLUGINS=%s\\n' \"$MULTICC_HOST_GATEWAY_BIN\" \"$MULTICC_HOST_PLUGINS_DIR\"",
+                "--",
+                env_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout,
+            format!("GW={expected_gw}\nPLUGINS={expected_plugins}\n")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ensure_host_exec_mcp_config_registers_native_rust_subcommand() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!(
+            "multicc-host-exec-mcp-cfg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg_dir = root.join(".gemini").join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("mcp_config.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "mcpServers": {
+                    "custom": { "command": "/usr/local/bin/custom", "args": ["--flag"] },
+                    "multicc_host_exec": { "command": "node", "args": ["/old/host-exec-mcp.cjs"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let prev_bin = std::env::var_os("MULTICC_HOST_EXEC_MCP_BIN");
+        std::env::set_var("MULTICC_HOST_EXEC_MCP_BIN", "/opt/multicc/multicc-gateway");
+        ensure_host_exec_mcp_config(&root).unwrap();
+        if let Some(prev) = prev_bin {
+            std::env::set_var("MULTICC_HOST_EXEC_MCP_BIN", prev);
+        } else {
+            std::env::remove_var("MULTICC_HOST_EXEC_MCP_BIN");
+        }
+
+        let updated: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            updated["mcpServers"]["multicc_host_exec"],
+            json!({
+                "command": "/opt/multicc/multicc-gateway",
+                "args": ["host-exec-mcp"]
+            })
+        );
+        assert_eq!(
+            updated["mcpServers"]["custom"],
+            json!({ "command": "/usr/local/bin/custom", "args": ["--flag"] })
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -41,12 +41,12 @@ def fake_app(root, name, version, minimum):
     return app, executable
 
 
-NODE_OK = {"path": "/bin/node", "version": "26.8.1", "ok": True, "minMajor": 22}
-NODE_OLD = {"path": "/bin/node", "version": "20.11.0", "ok": False, "minMajor": 22}
+GATEWAY_OK = {"path": "/bin/multicc-gateway", "version": "multicc-gateway 15 0.1.0", "ok": True}
+GATEWAY_MISSING = {"path": None, "version": None, "ok": False}
 TOOLS_NONE = {"browserHarness": {"path": None, "version": None}, "python311Plus": None,
-              "node": NODE_OLD, "uv": None, "browserAct": None, "openclaw": None}
+              "gateway": GATEWAY_MISSING, "uv": None, "browserAct": None, "openclaw": None}
 TOOLS_ALL = {"browserHarness": {"path": "/bin/browser-harness", "version": "0.1.13"},
-             "python311Plus": "/bin/python3.12", "node": NODE_OK, "uv": "/bin/uv",
+             "python311Plus": "/bin/python3.12", "gateway": GATEWAY_OK, "uv": "/bin/uv",
              "browserAct": "/bin/browser-act", "openclaw": "/bin/openclaw"}
 AGENT_READY = {"installed": True, "running": True, "accessibility": True, "screenRecording": True}
 BROWSER = {"app": "/A/Chromium.app", "executable": "/A/Chromium.app/Contents/MacOS/Chromium",
@@ -103,12 +103,12 @@ class BrowserProbeTests(unittest.TestCase):
                 self.assertEqual(Path(first["next"].split(" ")[0]),
                                  SCRIPTS.parent / "bin/mbrowser")
 
-    def test_mbrowser_needs_node_22_and_a_compatible_browser(self):
-        old_node = with_tools(TOOLS_ALL, node=NODE_OLD)
-        routes = probe.plan_routes("current", [BROWSER], old_node, AGENT_READY, 9331)
+    def test_mbrowser_needs_gateway_and_a_compatible_browser(self):
+        no_gw = with_tools(TOOLS_ALL, gateway=GATEWAY_MISSING)
+        routes = probe.plan_routes("current", [BROWSER], no_gw, AGENT_READY, 9331)
         self.assertEqual(routes[0]["id"], "multicc")
         self.assertEqual(routes[0]["status"], "needs-setup")
-        self.assertIn("node 20.11.0", routes[0]["why"])
+        self.assertIn("multicc-gateway not found", routes[0]["why"])
         self.assertIsNone(choice_of(routes), "no third-party route may become the default")
 
         no_browser = probe.plan_routes("legacy", [], TOOLS_ALL, AGENT_READY, 9331)
@@ -191,30 +191,29 @@ class BrowserProbeTests(unittest.TestCase):
              patch.object(probe, "which_any", return_value=None):
             self.assertIsNone(probe.python_interpreter())
 
-    def test_node_probe_reads_env_then_path_and_requires_major_22(self):
-        env = {"MULTICC_NODE": "/opt/multicc/node/bin/node"}
-        with patch.dict(os.environ, env), \
-             patch.object(probe, "run_quiet", return_value="v22.13.1"), \
-             patch.object(probe.shutil, "which", return_value="/usr/local/bin/node"):
-            entry = probe.probe_node()
+    def test_gateway_probe_reads_env_then_path(self):
+        env = {"MULTICC_GATEWAY_BIN": "/opt/multicc/bin/multicc-gateway"}
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(probe, "run_quiet", return_value="multicc-gateway 15 0.1.0"), \
+             patch.object(probe.shutil, "which", return_value="/usr/local/bin/multicc-gateway"):
+            entry = probe.probe_gateway()
         self.assertTrue(entry["ok"])
-        self.assertEqual(entry["path"], "/opt/multicc/node/bin/node")
-        self.assertEqual(entry["version"], "22.13.1")
+        self.assertEqual(entry["path"], "/opt/multicc/bin/multicc-gateway")
+        self.assertIn("multicc-gateway", entry["version"])
 
         def versions(argv, timeout=8):
-            return "v18.0.0" if argv[0] == env["MULTICC_NODE"] else "v26.8.1"
+            return "bad-output" if argv[0] == env["MULTICC_GATEWAY_BIN"] else "multicc-gateway 15 0.1.0"
 
-        with patch.dict(os.environ, env), \
+        with patch.dict(os.environ, env, clear=False), \
              patch.object(probe, "run_quiet", side_effect=versions), \
-             patch.object(probe.shutil, "which", return_value="/usr/local/bin/node"):
-            fallback = probe.probe_node()
-        self.assertTrue(fallback["ok"], "an old MULTICC_NODE must not hide a newer node on PATH")
-        self.assertEqual(fallback["path"], "/usr/local/bin/node")
+             patch.object(probe.shutil, "which", return_value="/usr/local/bin/multicc-gateway"):
+            fallback = probe.probe_gateway()
+        self.assertTrue(fallback["ok"])
 
-        with patch.dict(os.environ, {"MULTICC_NODE": ""}), \
+        with patch.dict(os.environ, {"MULTICC_GATEWAY_BIN": "", "MULTICC_RUST_ADDON": ""}, clear=False), \
              patch.object(probe, "run_quiet", return_value=None), \
              patch.object(probe.shutil, "which", return_value=None):
-            missing = probe.probe_node()
+            missing = probe.probe_gateway()
         self.assertFalse(missing["ok"])
         self.assertIsNone(missing["path"])
 

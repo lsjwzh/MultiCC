@@ -1,6 +1,6 @@
 # Browser Harness 本地专用浏览器（可选备选，Python）
 
-> **这不是默认路线。** MultiCC 默认用自带的 `mbrowser`（见 [SKILL.md](../SKILL.md) 与 [mbrowser 命令参考](mbrowser.md)），它不需要 Python。本文档只在**用户明确点名 Browser Harness / Browser Use**、或本机缺 Node 22 时使用。
+> **这不是默认路线。** MultiCC 默认用自带的原生 Rust `mbrowser`（见 [SKILL.md](../SKILL.md) 与 [mbrowser 命令参考](mbrowser.md)），它不需要 Python 或 Node.js。本文档只在**用户明确点名 Browser Harness / Browser Use** 时使用。
 >
 > **两者共用同一批专用 Profile 目录**：`~/Library/Application Support/MultiCC/browser-use/<name>`。同一个 Profile **不要被 mbrowser 和 Harness 同时打开**（Chrome 会拒绝或损坏同一 user-data-dir 的锁）；切换前先停掉另一边的浏览器进程。Harness 的 Profile 也不要用 `--port` 之外的端口约定去猜 mbrowser 的端口——mbrowser 的端口是 `--remote-debugging-port=0` 由系统分配的。
 

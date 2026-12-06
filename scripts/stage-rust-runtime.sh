@@ -16,6 +16,7 @@ for bin in multicc-gateway multicc-writer restart-supervisor multicc-cdpd multic
 done
 mkdir "$dest/skills"
 cp -R skills/multicc-artifact "$dest/skills/"
+cp -R skills/multicc-browser "$dest/skills/"
 cp -R public "$dest/public"
 # noVNC uses browser ESM. Its upstream npm manifest is only for development.
 rm -f "$dest/public/vendor/novnc/package.json"

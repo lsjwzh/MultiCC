@@ -9,9 +9,9 @@ Windows 首版已具备构建与验证入口；真实桌面验收仍须按下文
 这份文档是**给下一个平台实现看的契约**：照它实现，服务端、Web 前端、Flutter App、
 标注→动作链路、坐标换算一个字都不用改——它们只认下面这些 op 和 reason，不认平台名。
 
-配套阅读：`docs/remote-screen-process.md`（Node ⇄ `multicc-remote` 进程契约）、
+配套阅读：`docs/remote-screen-process.md`（`multicc-gateway` ⇄ `multicc-remote` 进程契约）、
 `native/remote/`（画像与能力矩阵、唤屏、RFB/H.264 串流桥；业务都在这里）、
-`src/remote-screen.js`（Node 转发层：只管惰性启动、看护和鉴权后原样转发）。
+`native/gateway/src/remote_child.rs` 与 `native/gateway/src/ws_remote_screen.rs`（Rust 前门：只管惰性启动、看护和鉴权后转发）。
 
 ---
 
@@ -117,8 +117,7 @@ Windows 首版已具备构建与验证入口；真实桌面验收仍须按下文
 `mods` 只接受 `"shift"` / `"ctrl"` / `"alt"` / `"cmd"`：去重、固定按这个顺序、
 未知项丢掉、非数组当空。对 `click` / `move` / `scroll` / `drag` 是「夹住这一次操作」
 的真实按下+松开（像 chord）；对 `pointer` 是按下时按下、松开时松开（见 §6.3）；
-对 `press` 直接并进 chord 的 flags。服务端白名单见 `native/remote/`（Node 与 Rust
-必须逐字节等价）。
+对 `press` 直接并进 chord 的 flags。服务端白名单见 `native/remote/`。
 
 #### `snap` 的可选字段
 
@@ -187,7 +186,7 @@ design*）。「一个动作一个进程、一个进程一条连接」的脚本�
 **不记帧内容**——里面有 cookie；1MB 轮转）、`endpoint.json`（WebSocket 入口，0600）。
 `MULTICC_CDP_DIR` 改目录，`MULTICC_CDP_SOCK` 单独改 socket / 管道名。刻意不跟随
 `XDG_RUNTIME_DIR`：launchd/systemd 拉起的服务端和终端里的脚本环境不同，地址却必须相同。
-`native/addon/src/cdpd.rs` 与 `native/cdpd/src/paths.rs` 逐条镜像，`multicc-cdpd paths` 可对照。
+路径规则实现在 `native/cdpd/src/paths.rs`，`multicc-cdpd paths` 可直接查看当前生效路径。
 
 #### 核心不变量：调用方断开 ≡ 它自己的 WebSocket 断开
 
@@ -277,22 +276,16 @@ multicc-cdpd shutdown [--force]
 
 #### 生命周期与服务端接入
 
-- 不是服务端的子进程（服务端重启不该让用户再点一次允许）。服务端启动时
-  `native/addon/src/cdpd.rs` 的 `ensure()` detached 拉起；之后每个进程第一次用网关前再 `ensure()`
-  一次，因为网关**无上游且无连接满 1 小时会自己退出**（`MULTICC_CDP_IDLE_EXIT_SECS`，
-  0 = 不退出）——有上游时永不退出。
+- 不是服务端的子进程（服务端重启不该让用户再点一次允许）。首次调用 `multicc-cdpd cdp` /
+  `multicc-cdpd endpoint` 时会按需 detached 拉起常驻守护进程；网关**无上游且无连接满 1 小时会自己退出**
+  （`MULTICC_CDP_IDLE_EXIT_SECS`，0 = 不退出）——有上游时永不退出。
 - 「在跑」的判据是 ping 得通，不是 socket 文件存在（被 SIGKILL 后文件会留下；
   2026-10-28 重启后网关没起来就是这个）。并发拉起由单实例锁兜底，多出来的自己退出。
 - 守护进程 cwd 是自己的目录（不钉住会被删的 worktree），环境只带 HOME/PATH 等必需项和
   `MULTICC_CDP_*`（不把服务端的 API key 带进常驻进程）。
 - 版本：`--version` 打印 `multicc-cdpd <协议> <crate 版本>`。协议不同 → 强制换掉（会多
   弹一次窗，日志里说明）；同协议、crate 版本更新 → 空闲时才换，有已授权上游就保留旧的。
-- 服务端 `src/chrome-cdp.js` 只把**默认 profile 目录里 `DevToolsActivePort` 发现的**
-  浏览器送进网关（`src/cdp-relay.js`，`ws` 形状的 socket）；`--remote-debugging-port`
-  启动的直连。`MULTICC_CDP_GATEWAY=1` 全部走网关、`=0` 全部直连；
-  `MULTICC_CDP_AUTOSTART=0` 只用已在跑的网关。网关在等审批时 relay 会发 `pending`
-  事件，chrome-cdp 据此把连接超时放宽到 60s。
-- 二进制查找：`MULTICC_CDP_BIN` → 原生模块同目录（`native/prebuilt/<platform>-<arch>/`），
+- 二进制查找：`MULTICC_CDP_BIN` → prebuilt 目录（`native/prebuilt/<platform>-<arch>/`），
   由 `scripts/build-rust-kernels.js` 构建投放，源码模式下 `scripts/ensure-source-rust.js` 补编。
 
 ## 5. 护栏——不是可选项
@@ -338,7 +331,7 @@ multicc-cdpd shutdown [--force]
 ### 6.1 H.264 串流（可选，优先于 RFB）
 
 第三个 socket 推硬件编码的 H.264，`multicc-remote` 按帧转发到 `/ws/remote-screen?mode=h264`
-（Node 只做鉴权后的字节搬运，见 `docs/remote-screen-process.md`），
+（`multicc-gateway` 做鉴权后的字节搬运，见 `docs/remote-screen-process.md`），
 浏览器用 WebCodecs 解码（`public/chat-remote-screen-h264.js`）。同一套帧格式以后也走
 WebRTC DataChannel（P2P）；打洞失败时就走这条 WS——中继只用现有外网通道。
 
@@ -365,8 +358,7 @@ WebRTC DataChannel（P2P）；打洞失败时就走这条 WS——中继只用�
 
 ### 6.2 P2P 直连（服务端可选，与 Agent 无关）
 
-`/ws/remote-screen?mode=h264` 同时是 WebRTC 的信令通道（`native/remote/src/p2p.rs`；
-迁移前是 Node + werift）：
+`/ws/remote-screen?mode=h264` 同时是 WebRTC 的信令通道（`native/remote/src/p2p.rs`）：
 服务端发 `{t:'rtc-hello', iceServers}`，浏览器建 DataChannel 并 `rtc-offer`，双方 trickle
 `rtc-ice`；通道打开后服务端先发 `{t:'rtc-active', on:true}` 再把帧改走直连（并要一个关键帧），
 直连断开发 `on:false` 退回这条 WS。浏览器在直连期间丢弃 WS 上残余的帧，输入也改走直连。
@@ -375,7 +367,7 @@ WebRTC DataChannel（P2P）；打洞失败时就走这条 WS——中继只用�
 - 只用 STUN 探测公网地址，**从不使用 TURN/第三方中继**；打不通就一直走这条 WS——中继只用
   现有外网通道。`MULTICC_REMOTE_STUN`：逗号分隔的 `stun:`/`stuns:` 地址，默认小米 + Google
   STUN；设为空串 = 只在局域网直连。`MULTICC_REMOTE_P2P=0` 完全关闭直连。
-- 依赖 `werift`（纯 JS）；未安装时自动只走中继，不报错。
+- 由 `native/remote/src/p2p.rs`（纯 Rust WebRTC DataChannel）实现；建连失败或关闭时自动只走 WS 中继，不报错。
 - 浏览器直连失败按 5s / 15s / 60s 退避重试；画面全程由中继兜底，不黑屏。
 
 ### 6.3 指针掩码与按住修饰键（RFB / H.264 / HTTP `pointer` 共用）
@@ -555,7 +547,7 @@ macOS 那套做法**不可能**。没有全局截图、没有全局注入，唯�
 
 ## 8. 服务端如何判断「这台机器能做什么」
 
-`native/remote/src/host.rs` 的画像表是唯一出处（Node 只把它转发出来），`GET /api/remote-screen/capabilities`
+`native/remote/src/host.rs` 的画像表是唯一出处（`multicc-gateway` 直接转发），`GET /api/remote-screen/capabilities`
 把它原样吐给前端。`supported: false` 时三条路由（frame/input/snapshot）与唤屏路由都干净地回
 `503 / 409 platform-unsupported`，**不会去连一个不存在的 socket**；前端据此不显示 🖥。
 

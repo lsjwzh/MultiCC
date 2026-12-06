@@ -3,11 +3,11 @@
 
 Runs on the system python3 of macOS 11 (3.8) so it can be used before any
 setup. It never launches a browser, never touches a profile and never
-downloads anything; it only reads app bundles, PATH, `node -v` and the MultiCC
+downloads anything; it only reads app bundles, PATH, `multicc-gateway --version` and the MultiCC
 Agent status, then prints a tier plus ordered routes.
 
 The default route on every tier is MultiCC's own executor, `mbrowser`
-(<skill_dir>/bin/mbrowser): it ships with the Node runtime MultiCC installs.
+(<skill_dir>/bin/mbrowser): it runs natively inside `multicc-gateway` (Rust, no Node.js).
 BrowserAct, OpenClaw and Browser Harness stay listed as opt-in alternatives —
 `which` finding their CLI is not proof they can drive a browser here, so none
 of them is ever reported as `available` or picked as the default `choice`.
@@ -34,7 +34,6 @@ LOCAL_BROWSER_USE = SKILL_DIR / "scripts" / "local_browser_use.py"
 AGENT_BIN = Path(os.environ.get("MULTICC_AGENT_BIN", str(Path.home() / ".multicc/bin/multicc-agent")))
 HARNESS_VENV_BIN = Path.home() / ".local/share/multicc-browser-use-venv/bin/browser-harness"
 FIRST_DEDICATED_PORT = 9331
-MIN_NODE_MAJOR = 22
 HARNESS_MIN_PYTHON = (3, 11)
 
 # Last major that still ships for each legacy macOS; Edge/Brave follow the
@@ -142,22 +141,33 @@ def which_any(*names):
     return None
 
 
-def probe_node():
-    """Locate the Node runtime that runs `mbrowser` (needs major >= 22).
+def probe_gateway():
+    """Locate the native `multicc-gateway` binary that powers `mbrowser`."""
+    report = {"path": None, "version": None, "ok": False}
+    root = SKILL_DIR.parent.parent
+    candidates = []
+    if os.environ.get("MULTICC_GATEWAY_BIN"):
+        candidates.append(os.environ["MULTICC_GATEWAY_BIN"])
+    if os.environ.get("MULTICC_RUST_ADDON"):
+        candidates.append(str(Path(os.environ["MULTICC_RUST_ADDON"]).parent / "multicc-gateway"))
+    cargo_target = Path(os.environ.get("CARGO_TARGET_DIR") or str(root / "native/target"))
+    for directory in (root / "bin", cargo_target / "release", cargo_target / "debug"):
+        candidates.append(str(directory / "multicc-gateway"))
+    which_gw = shutil.which("multicc-gateway")
+    if which_gw:
+        candidates.append(which_gw)
 
-    MULTICC_NODE wins over PATH because MultiCC pins the runtime it ships and
-    puts on PATH. `node -v` is read-only, like the other probes here.
-    """
-    report = {"path": None, "version": None, "ok": False, "minMajor": MIN_NODE_MAJOR}
-    for candidate in (os.environ.get("MULTICC_NODE"), shutil.which("node")):
-        if not candidate:
+    seen = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
             continue
-        version = run_quiet([candidate, "-v"])
+        seen.add(candidate)
+        version = run_quiet([candidate, "--version"])
         if version is None:
             continue
-        entry = {"path": candidate, "version": version.lstrip("v") or None,
-                 "ok": version_tuple(version.lstrip("v")) >= (MIN_NODE_MAJOR,)}
-        if entry["ok"]:
+        ok = version.startswith("multicc-gateway ")
+        entry = {"path": candidate, "version": version or None, "ok": ok}
+        if ok:
             return entry
         if report["path"] is None:
             report.update(entry)
@@ -182,7 +192,7 @@ def probe_tools():
         "browserHarness": {"path": harness,
                            "version": run_quiet([harness, "--version"]) if harness else None},
         "python311Plus": python,
-        "node": probe_node(),
+        "gateway": probe_gateway(),
         "uv": which_any("uv"),
         "browserAct": which_any("browser-act"),
         "openclaw": which_any("openclaw"),
@@ -236,19 +246,19 @@ def plan_routes(tier, browsers, tools, agent, port):
     browser = compatible[0] if compatible else None
     harness_bin = tools["browserHarness"]["path"]
     python_bin = tools.get("python311Plus")
-    node = tools.get("node") or {}
+    gateway = tools.get("gateway") or {}
 
-    if node.get("ok") and browser:
+    if gateway.get("ok") and browser:
         why = (f"MultiCC mbrowser on a dedicated persistent profile "
-               f"({Path(browser['app']).name} {browser['version']}, node {node['version']})")
+               f"({Path(browser['app']).name} {browser['version']}, native Rust gateway)")
         if tier == "legacy":
             why += "; legacy engine with no further security updates, keep real accounts off it unless the user accepts the risk"
         mbrowser = route("multicc", "available", why, f"{MBROWSER_BIN} doctor", label="MultiCC mbrowser")
-    elif not node.get("ok"):
-        found = f"found node {node['version']}" if node.get("path") else "node not found"
+    elif not gateway.get("ok"):
+        found = f"found {gateway['path']}" if gateway.get("path") else "multicc-gateway not found"
         mbrowser = route("multicc", "needs-setup",
-                         f"{found}; mbrowser needs Node >= {MIN_NODE_MAJOR} (MultiCC ships and pins it)",
-                         "restart MultiCC so it installs/updates its Node runtime, or set MULTICC_NODE to a Node >= 22",
+                         f"{found}; mbrowser runs via the native multicc-gateway binary",
+                         "build or install multicc-gateway, or set MULTICC_GATEWAY_BIN to it",
                          label="MultiCC mbrowser")
     else:
         mbrowser = route("multicc", "needs-setup",
@@ -362,9 +372,9 @@ def render(report):
                      f"min={browser['minimumMacOS'] or '-'}{detail}")
     if not report["browsers"]:
         lines.append("  no Chromium-family app found")
-    node = (report.get("tools") or {}).get("node") or {}
-    lines.append(f"  node: {node.get('path') or 'not found'} "
-                 f"{node.get('version') or '-'} (needs >= {node.get('minMajor', MIN_NODE_MAJOR)})")
+    gateway = (report.get("tools") or {}).get("gateway") or {}
+    lines.append(f"  gateway: {gateway.get('path') or 'not found'} "
+                 f"{gateway.get('version') or '-'}")
     lines.append("routes:")
     for item in report["routes"]:
         flags = " [foreground, needs consent]" if item["foreground"] else ""

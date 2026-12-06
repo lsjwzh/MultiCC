@@ -13,6 +13,7 @@ fn usage() {
   multicc-gateway serve --cwd <dir> [--no-node] [--stdin-lifeline] [--ephemeral-loopback]
   multicc-gateway router-mcp
   multicc-gateway artifact <page|file|list|rm> [args...]
+  multicc-gateway mbrowser <command> [args...]
   multicc-gateway --version
 
 Pure-Rust MultiCC server. Reads .env from --cwd (or MULTICC_ENV_FILE) and binds
@@ -163,6 +164,21 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("artifact") {
         std::process::exit(artifact_cli::run(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some(multicc_mbrowser::CLI_COMMAND) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        std::process::exit(runtime.block_on(multicc_mbrowser::run_cli(&args[1..])));
+    }
+    if args.first().map(String::as_str) == Some(multicc_mbrowser::DAEMON_COMMAND) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        std::process::exit(runtime.block_on(multicc_mbrowser::run_daemon(&args[1..])));
     }
     if args.iter().any(|arg| arg == "--version") {
         println!("{}", multicc_gateway::version_line());

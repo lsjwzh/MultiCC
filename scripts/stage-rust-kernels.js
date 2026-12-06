@@ -4,10 +4,10 @@ const path = require('node:path');
 const { hasRemoteCrate, hasCdpdCrate, hasGatewayCrate, remoteBinaryName, cdpdBinaryName,
   gatewayBinaryName, restartBinaryName, workspaceMembers, verify } = require('./build-rust-kernels');
 
-// 和原生模块同目录的可执行件。服务端只在模块旁边找它们（远控见
-// docs/remote-screen-process.md §1，网关见 native/addon/src/cdpd.rs binaryPath），所以打包必须
-// 一起搬：少一个就是「🖥 屏幕」或浏览器网关在用户机器上悄悄消失，而不是在打包时
-// 报错。v2.12.0 的安装包就是这样只带了远控、漏了 multicc-cdpd。
+// 随 prebuilt 目录一起投放的 Rust 可执行件（远控见 docs/remote-screen-process.md §1，
+// CDP 网关为 native/cdpd），所以打包必须一起搬：少一个就是「🖥 屏幕」或浏览器网关
+// 在用户机器上悄悄消失，而不是在打包时报错。v2.12.0 的安装包就是这样只带了远控、
+// 漏了 multicc-cdpd。
 const COMPANIONS = [
   { label: '远控二进制', crate: 'native/remote', inWorkspace: hasRemoteCrate, binaryName: remoteBinaryName,
     missing: '打包缺少远控二进制' },
