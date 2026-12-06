@@ -17,7 +17,6 @@ const { spawn } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const MBROWSER = path.join(ROOT, 'skills', 'multicc-browser', 'bin', 'mbrowser');
-const I = require(path.join(ROOT, 'skills', 'multicc-browser', 'lib', 'isolation'));
 
 let sqlite = null;
 try { sqlite = require('node:sqlite'); } catch (_) { /* skipped below */ }
@@ -115,7 +114,7 @@ function createFakeMultiCC() {
 
 function run(args, env) {
   return new Promise(resolve => {
-    const child = spawn(process.execPath, [MBROWSER, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(MBROWSER, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
@@ -123,65 +122,6 @@ function run(args, env) {
     child.on('close', status => resolve({ status, stdout, stderr }));
   });
 }
-
-test('names, sites and refs are parsed the way routing needs', () => {
-  assert.equal(I.siteOf('.seller.shop.example'), 'shop.example');
-  assert.equal(I.siteOf('www.amazon.co.uk'), 'amazon.co.uk');
-  assert.equal(I.siteOf('127.0.0.1'), '127.0.0.1');
-  assert.equal(I.hostOf('https://Seller.Shop.example/x?y=1'), 'seller.shop.example');
-  assert.equal(I.hostOf('shop.example'), 'shop.example');
-  assert.equal(I.hostOf('file:///etc/passwd'), null);
-  assert.deepEqual(I.parseIsoRef('iso:shop'), { pluginId: null, profileId: 'shop' });
-  assert.deepEqual(I.parseIsoRef('iso:iso-plugin/shop'), { pluginId: 'iso-plugin', profileId: 'shop' });
-  assert.throws(() => I.parseIsoRef('iso:../x'), error => error.code === 'usage');
-  assert.throws(() => I.parseIsoRef('iso:a/b/c'), error => error.code === 'usage');
-  assert.match(I.daemonName({ pluginId: PLUGIN, profileId: 'shop' }), /^iso-[0-9a-f]{16}$/);
-  assert.notEqual(I.daemonName({ pluginId: PLUGIN, profileId: 'shop' }),
-    I.daemonName({ pluginId: 'another-plugin', profileId: 'shop' }));
-  assert.match(I.daemonName({ pluginId: PLUGIN, profileId: 'x'.repeat(100) }), /^iso-[0-9a-f]{16}$/);
-  assert.equal(I.isIsolationPlugin({ commands: ['list', 'launch', 'browser-read'] }), true);
-  assert.equal(I.isIsolationPlugin({ commands: ['list', 'launch'] }), false);
-});
-
-test('an environment is driven fully only when its own running process holds a live DevTools port', async t => {
-  const dir = fs.mkdtempSync(path.join(TEMP, 'control-'));
-  const server = net.createServer(socket => socket.destroy());
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
-  assert.deepEqual(await I.controlOf({ running: false }, dir), { control: 'stopped' });
-  const browserControl = { protocol: 'multicc-browser-control-v1', wsUrl: 'pipe:///tmp/private.sock' };
-  assert.deepEqual(await I.controlOf({ running: true, browserControl }, dir),
-    { control: 'agent', wsUrl: browserControl.wsUrl }, 'private Agent transport takes priority over stale ports');
-  assert.deepEqual(await I.controlOf({ running: false, browserControl }, dir), { control: 'stopped' });
-  assert.deepEqual(await I.controlOf({ running: true, pid: process.pid }, dir), { control: 'read' }, 'pipe-only instance');
-  fs.writeFileSync(path.join(dir, 'DevToolsActivePort'), `${server.address().port}\n/devtools/browser/abc\n`);
-  fs.symlinkSync(`host-${process.pid}`, path.join(dir, 'SingletonLock'));
-  const full = await I.controlOf({ running: true, pid: process.pid }, dir);
-  assert.equal(full.control, 'cdp');
-  assert.equal(full.wsUrl, `ws://127.0.0.1:${server.address().port}/devtools/browser/abc`);
-  assert.equal((await I.controlOf({ running: true, pid: 1 }, dir)).control, 'read', 'a port held by some other process is not this instance');
-});
-
-test('routing: one environment that visited the site wins, several are a question, none falls back', () => {
-  const envs = [
-    { ref: 'iso:a', account: 'a', control: 'read', sites: [{ site: 'shop.example', visits: 4, cookies: 3 }, { site: 'ads.example', visits: 0, cookies: 9 }] },
-    { ref: 'iso:b', account: 'b', control: 'cdp', sites: [{ site: 'both.example', visits: 1, cookies: 1 }, { site: 'ads.example', visits: 0, cookies: 2 }] },
-    { ref: 'iso:c', account: 'c', control: 'stopped', sites: [{ site: 'both.example', visits: 7, cookies: 1 }] },
-    // No readable history: cookies are all there is to go on.
-    { ref: 'iso:d', account: 'd', control: 'read', sites: [{ site: 'legacy.example', visits: 0, cookies: 2 }] },
-  ];
-  const single = I.route('https://seller.shop.example/x', envs);
-  assert.equal(single.kind, 'isolation');
-  assert.equal(single.choice, 'iso:a');
-  assert.equal(I.route('ads.example', envs).kind, 'fallback', 'embedded ad cookies are not a visit');
-  const both = I.route('both.example', envs);
-  assert.equal(both.kind, 'ambiguous');
-  assert.equal(both.choice, null);
-  assert.deepEqual(both.candidates.map(c => c.ref), ['iso:c', 'iso:b']);
-  assert.equal(I.route('legacy.example', envs).choice, 'iso:d');
-  assert.equal(I.route('nowhere.example', envs, { fallback: 'main' }).choice, 'main');
-  assert.throws(() => I.route('data:text/plain,x', envs), error => error.code === 'usage');
-});
 
 test('envs, route and the read-only bridge through the CLI', { skip: !sqlite && 'node:sqlite unavailable' }, async t => {
   seedProfile('shop', {

@@ -8,9 +8,9 @@ python3 skills/multicc-browser/scripts/browser_probe.py --json   # 全量报告
 python3 skills/multicc-browser/scripts/browser_probe.py --browser '/路径/Chromium.app'  # 额外检查指定浏览器
 ```
 
-它只用标准库，macOS 11 自带的 `python3`（3.8）即可运行；不启动浏览器、不读 Profile、不下载任何东西（只读 `node -v`、`lipo`、app 内的 `Info.plist`）。退出码 0 表示有可直接选用的**后台**路线，2 表示没有（此时按各路线的 `next` 说明缺什么后停止）。`agent-desktop` 永远不计入 `choice`。
+它只用标准库，macOS 11 自带的 `python3`（3.8）即可运行；不启动浏览器、不读 Profile、不下载任何东西（只读 `multicc-gateway --version`、`lipo`、app 内的 `Info.plist`）。退出码 0 表示有可直接选用的**后台**路线，2 表示没有（此时按各路线的 `next` 说明缺什么后停止）。`agent-desktop` 永远不计入 `choice`。
 
-**所有档位的默认路线都是 MultiCC 自带的 `mbrowser`**（`<skill_dir>/bin/mbrowser`，跑在 MultiCC 安装的 Node 22 上）：探测只有在「有 Node ≥22」且「有能在本机运行的 Chromium-family 浏览器」时才会把它标成 `available` 并作为 `choice`。BrowserAct / OpenClaw / Browser Harness 一律是**用户明确点名才用**的备选，探测不会把它们标成 `available`——`which browser-act` 命中只说明 CLI 在 PATH 上。
+**所有档位的默认路线都是 MultiCC 自带的 `mbrowser`**（`<skill_dir>/bin/mbrowser`，由原生 Rust `multicc-gateway` 驱动，无需 Node.js）：探测只有在「有 `multicc-gateway`」且「有能在本机运行的 Chromium-family 浏览器」时才会把它标成 `available` 并作为 `choice`。BrowserAct / OpenClaw / Browser Harness 一律是**用户明确点名才用**的备选，探测不会把它们标成 `available`——`which browser-act` 命中只说明 CLI 在 PATH 上。
 
 ## 档位
 

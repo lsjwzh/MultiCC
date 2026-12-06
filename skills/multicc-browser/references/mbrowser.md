@@ -1,6 +1,6 @@
 # mbrowser 命令参考
 
-`mbrowser` 是 MultiCC 自带的浏览器执行层：零依赖 Node 程序，跑在 MultiCC 安装并放到 PATH 的 Node 22 运行时上（macOS 11+ 可用）。默认 profile `main` 是用户的日常 Chrome，经 MultiCC 的 CDP 网关操作；需要隔离时它也能自己启一台专用 Chrome。不需要 Python、不需要第三方 CLI。
+`mbrowser` 是 MultiCC 自带的原生 Rust 浏览器执行层（通过 `multicc-gateway mbrowser` 运行，无需 Node.js 或 Python，macOS 11+ / Linux / Windows 可用）。默认 profile `main` 是用户的日常 Chrome，经 MultiCC 的 CDP 网关操作；需要隔离时它也能自己启一台专用 Chrome。不需要 Python、不需要第三方 CLI。
 
 入口：`<skill_dir>/bin/mbrowser`（`<skill_dir>` 通常是 `~/.agents/skills/multicc-browser`）。本文用 `MB=<skill_dir>/bin/mbrowser` 简写。
 
@@ -10,7 +10,7 @@
   - 它的远程调试是 `chrome://inspect/#remote-debugging` 里的开关（Chrome 136 起默认 profile 只能这样开），Chrome 把它记在 `Local State` 的 `devtools.remote_debugging.user-enabled`，重启后仍生效。
   - 主浏览器没在运行时，mbrowser 用主 profile **在后台**启动它（macOS `open -g -a "Google Chrome"`，Linux/Windows 直接起 `chrome`，都不带任何参数），等它打开调试端口后经网关连接。正在运行却没开调试时报 `main_not_debuggable`，绝不重启用户的浏览器。
   - mbrowser 永远不关闭、不重启、不激活主浏览器：`stop main` 只停守护进程，`set-mode`/`--headed`/`--headless` 对 main 一律拒绝；主浏览器被用户关掉后，守护进程不会自己把它重新打开，等下一条命令才会（后台）启动。
-  - 网关二进制按这个顺序找：`$MULTICC_CDP_BIN` → `$MULTICC_RUST_ADDON` 同目录（MultiCC 会话都继承这个变量）→ `PATH`；网关已在运行时直接走它的 socket，不需要二进制。
+  - 网关二进制按这个顺序找：`$MULTICC_CDP_BIN` → `$MULTICC_GATEWAY_BIN` / 当前可执行文件同目录 → `$MULTICC_RUST_ADDON` 同目录 → `PATH`；网关已在运行时直接走它的 socket，不需要二进制。
 - **每个 profile 一个常驻守护进程**：detached 后台进程，CLI 退出、MultiCC 重启都不影响它；它负责启动并持有专用 Chrome、保持唯一一条 CDP WebSocket、维护元素引用表、Chrome 死掉自动拉起。
 - **Chrome 是 detached 启动的**，所以守护进程重启/升级后会**重新接管**同一台 Chrome，标签不丢。
 - 专用 profile 的 Chrome 用**独立 `--user-data-dir`** + loopback `--remote-debugging-port=0`（真实端口从 profile 目录的 `DevToolsActivePort` 读取）。独立数据目录不会弹 “Allow remote debugging?” 对话框。
@@ -28,7 +28,7 @@
 | `-p, --profile NAME` | 目标 profile，默认取 `MBROWSER_PROFILE`，再默认 `main`（用户的日常 Chrome）。名字规则 `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`；`main` 是保留名 |
 | `--json` | 机器可读输出，便于脚本解析（字段以实际输出为准） |
 | `--tab TARGET` | 对这一条命令指定要操作的自己的标签（`TARGET` 见下） |
-| `-h, --help` / `--version` | 打印用法 / 版本（`VERSION` 是 `lib/*.js` 内容的 sha1，守护进程据此判断要不要自升级） |
+| `-h, --help` / `--version` | 打印用法 / 版本（`VERSION` 是 `native/mbrowser/src/*.rs` 内容的 sha1，守护进程据此判断要不要自升级） |
 
 未知的 `--flag` 是用法错误（退出码 2），不会被静默忽略——打错一个字母不会被当成合法开关继续跑。
 
@@ -36,7 +36,7 @@
 
 | 命令 | 说明 |
 |---|---|
-| `doctor` | 只读体检：OS 版本/档位、架构、Node 版本、主浏览器状态（是否运行、远程调试是否打开）、CDP 网关状态、找到的浏览器及其与该系统最低版本和架构的匹配、最终选用的可执行文件、正在运行的 profile |
+| `doctor` | 只读体检：OS 版本/档位、架构、运行时版本、主浏览器状态（是否运行、远程调试是否打开）、CDP 网关状态、找到的浏览器及其与该系统最低版本和架构的匹配、最终选用的可执行文件、正在运行的 profile |
 | `profiles` | 列出 profile（`main` 永远排第一） |
 | `envs [DOMAIN_OR_URL]` | 列出 MultiCC 浏览器隔离插件里的全部隔离环境：`iso:<id>`、账号（插件身份名）、备注、所属插件、出口、可控程度（完全可控/只读/未运行）、用过的站点（历史访问次数）；带域名时只列用过它的环境 |
 | `route URL_OR_DOMAIN` | 给出该站点该用哪个环境：唯一命中的隔离环境 / 多个候选（须问用户）/ 没有命中则 `main` |
@@ -127,13 +127,13 @@ page: Sign in — https://example.com/login
 
 | 变量 | 作用 |
 |---|---|
-| `MULTICC_NODE` | 指定跑 mbrowser 的 Node（须 ≥22）；正常情况不用设，MultiCC 会把自己的 Node 放到 PATH |
+| `MULTICC_GATEWAY_BIN` | 指定 `multicc-gateway` 可执行文件路径（MultiCC 会话内自动带上） |
 | `MBROWSER_PROFILE` | 默认 profile 名（等价于 `-p`，可以是 `iso:<id>`；不设时用本会话的路由结果，再默认 `main`） |
 | `MULTICC_BASE_URL` | MultiCC 服务端地址，用来查隔离插件（MultiCC 会话自动带上） |
 | `MBROWSER_ISO_DATA_ROOT` | 隔离插件数据根目录（默认 `~/.multicc/plugins-data`；测试用） |
 | `MBROWSER_MAIN_USER_DATA_DIR` | 主浏览器的 user-data-dir（默认 Google Chrome 的标准位置；测试用） |
 | `MBROWSER_MAIN_CHROME` | 主浏览器没运行时用来启动它的 `.app`/可执行文件 |
-| `MULTICC_CDP_BIN` | `multicc-cdpd` 网关二进制（默认在 `$MULTICC_RUST_ADDON` 同目录或 `PATH` 里找） |
+| `MULTICC_CDP_BIN` | `multicc-cdpd` 网关二进制（默认在 `$MULTICC_GATEWAY_BIN` 同目录或 `PATH` 里找） |
 | `MULTICC_CDP_DIR` / `MULTICC_CDP_SOCK` | 网关目录 / socket（与 MultiCC 服务端一致，一般不用设） |
 | `MULTICC_DATA_DIR` | 状态根目录，默认 `~/.multicc`；守护进程/套接字/日志都在 `<DIR>/browser/` 下 |
 | `MULTICC_SESSION_ID` | 会话标签归属；MultiCC 会话内自动带上（缺省时算 `cli`） |

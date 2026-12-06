@@ -25,7 +25,7 @@ const { WebSocketServer } = require('ws');
 
 const ROOT = path.resolve(__dirname, '..');
 const MBROWSER = path.join(ROOT, 'skills', 'multicc-browser', 'bin', 'mbrowser');
-const DAEMON = path.join(ROOT, 'skills', 'multicc-browser', 'lib', 'daemon.js');
+const crypto = require('node:crypto');
 
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), 'mbrowser-daemon-'));
 // The paths helper reads the environment lazily, but every child we spawn must
@@ -48,7 +48,18 @@ delete process.env.MULTICC_RUST_ADDON;
 process.env.MULTICC_BASE_URL = 'http://127.0.0.1:9';
 process.env.MBROWSER_ISO_DATA_ROOT = path.join(TEMP, 'plugins-data');
 
-const P = require(path.join(ROOT, 'skills', 'multicc-browser', 'lib', 'paths'));
+const P = {
+  runDir() { return path.join(process.env.MULTICC_DATA_DIR, 'browser', 'run'); },
+  statePath(name) { return path.join(this.runDir(), `${name}.json`); },
+  logPath(name) { return path.join(this.runDir(), `${name}.log`); },
+  socketPath(name) {
+    const full = path.join(this.runDir(), `${name}.sock`);
+    if (Buffer.byteLength(full) <= 100) return full;
+    const digest = crypto.createHash('sha1').update(full).digest('hex').slice(0, 16);
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+    return path.join(os.tmpdir(), `mbrowser-${uid}`, `${digest}.sock`);
+  },
+};
 
 const ENV = { ...process.env, LC_ALL: 'C', LANG: 'C' };
 const PROFILE = 'fake';
@@ -302,7 +313,7 @@ async function createFakeChrome() {
 
 function run(args) {
   return new Promise(resolve => {
-    const child = spawn(process.execPath, [MBROWSER, ...args], { env: ENV, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(MBROWSER, args, { env: ENV, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
@@ -337,7 +348,7 @@ function leftoverProcesses() {
   return output.split('\n')
     .map(line => line.trim())
     .filter(line => line && (line.includes(TEMP)
-      || line.includes(`${DAEMON} ${PROFILE}`)));
+      || line.includes(`mbrowser-daemon ${PROFILE}`)));
 }
 
 async function waitForGone(pids, timeoutMs = 8000) {

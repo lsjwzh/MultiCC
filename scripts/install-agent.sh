@@ -9,10 +9,11 @@
 #   install-agent.sh uninstall
 #   install-agent.sh status
 #
-# MultiCC runs "install" by itself at startup (src/macos-agent-provision.js)
-# whenever the agent is missing or its source changed, so installing or
-# updating MultiCC installs or updates the agent. "uninstall" turns that off
-# (marker file auto-install-disabled); a manual "install" turns it back on.
+# MultiCC runs "install" via its Rust gateway (native/gateway/src/app/host_system.rs
+# & host_ops_routes/agent_install.rs) whenever the agent is missing or its source
+# changed, so installing or updating MultiCC installs or updates the agent.
+# "uninstall" turns that off (marker file auto-install-disabled); a manual
+# "install" turns it back on.
 #
 # Binary: the release package ships a prebuilt universal one
 # (macos-agent/prebuilt/, with the SHA-256 of the source it was built from);
@@ -43,8 +44,8 @@
 #
 # Every install writes ~/.multicc/agent/install.json (build, source hash, and
 # which MultiCC copy installed it). Several copies on one Mac share this Agent;
-# src/macos-agent-provision.js uses the record so that none of them replaces a
-# newer build or another copy's same-build Agent.
+# native/gateway/src/app/host_system.rs uses the record so that none of them
+# replaces a newer build or another copy's same-build Agent.
 set -eu
 
 LABEL=com.multicc.agent

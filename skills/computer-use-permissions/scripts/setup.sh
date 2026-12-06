@@ -1,5 +1,5 @@
 #!/bin/bash
-# multicc-computer-use 的 legacy 链（cliclick / _cu_scroll / node）权限设置：弹出辅助功能设置页 + Finder 高亮待授权二进制
+# multicc-computer-use 的 legacy 链（cliclick / _cu_scroll）权限设置：弹出辅助功能设置页 + Finder 高亮待授权二进制
 # 已装 MultiCC Agent 且授权的机器不需要本脚本（只需给 MultiCC Agent 一个 App 授权）。
 # 用法: bash <skill_dir>/scripts/setup.sh
 set -u
@@ -38,22 +38,17 @@ if [ ! -x "$BIN_DIR/_cu_scroll" ]; then
 fi
 [ -x "$BIN_DIR/_cu_scroll" ] && echo "[ok] _cu_scroll: $BIN_DIR/_cu_scroll" || echo "[失败] _cu_scroll 未能就位"
 
-# 3) node 路径
-NODE_BIN=$(command -v node || echo "$BIN_DIR/node")
-echo "[info] node: $NODE_BIN"
-
 # 待授权清单
 ITEMS=("$BIN_DIR/cliclick" "$BIN_DIR/_cu_scroll")
 
-# 4) 弹出辅助功能设置页（macOS 13+ 叫「系统设置 → 隐私与安全性」，11/12 叫「系统偏好设置 → 安全性与隐私 → 隐私」）
+# 3) 弹出辅助功能设置页（macOS 13+ 叫「系统设置 → 隐私与安全性」，11/12 叫「系统偏好设置 → 安全性与隐私 → 隐私」）
 open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 sleep 1
 
-# 5) Finder 高亮各二进制（方便拖拽进列表）
+# 4) Finder 高亮各二进制（方便拖拽进列表）
 for it in "${ITEMS[@]}"; do
   [ -e "$it" ] && open -R "$it"
 done
-[ -e "$NODE_BIN" ] && open -R "$NODE_BIN"
 
 cat <<EOF
 
@@ -61,7 +56,6 @@ cat <<EOF
 待添加到「辅助功能」的项目（如果列表里已有且开关为开，跳过即可）:
   $BIN_DIR/cliclick
   $BIN_DIR/_cu_scroll
-  node 的完整路径（见上方 [info] 行）
 
 操作步骤:
   1. 设置页点列表下方的「+」（需要 Touch ID / 密码验证；macOS 11/12 先点左下角锁解锁）

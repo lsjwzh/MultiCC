@@ -7,8 +7,6 @@
 //
 // Layout (packaged):
 //   <resourcesPath>/app-server/   Rust backend executable and web assets (read-only)
-//   <resourcesPath>/runtime/      optional runtime for Node-based session CLIs
-//   <resourcesPath>/launcher/     standalone launcher + CLI (same as a package)
 //   <userData>/data/              MULTICC_DATA_DIR — all server state
 //   <userData>/data/memories      MULTICC_MEMORY_ROOT
 //   <userData>/multicc.env        MULTICC_ENV_FILE — writable .env copy
@@ -57,15 +55,6 @@ function resolveListenerHosts({ baseEnv = {}, dotenv = {} } = {}) {
   const allowRemote = remoteSetting ? envEnabled(remoteSetting) : autoLan;
   const bindHost = configuredHost || (allowRemote ? '0.0.0.0' : DESKTOP_LOOPBACK_HOST);
   return { bindHost, connectHost: connectHostForBindHost(bindHost) };
-}
-
-// Where a staged standalone tree keeps its runtime — the same layout
-// scripts/standalone-bundle.js writes and the launcher resolves, including
-// Windows' missing bin/ level.
-function runtimeNodeIn(resourcesPath, platform = process.platform) {
-  return platform === 'win32'
-    ? path.join(resourcesPath, 'runtime', 'node.exe')
-    : path.join(resourcesPath, 'runtime', 'bin', 'node');
 }
 
 function resolveDesktopEnv({
@@ -133,10 +122,9 @@ function gatewayLaunch({
   return { command, args: ['serve', '--cwd', serverDir, '--stdin-lifeline'] };
 }
 
-// Same tolerant KEY=VALUE parsing as src/host-env.js readEnvFile: one assignment
-// per line, comments and blanks ignored, no interpolation. Self-contained here
-// so desktop/lib never requires into the server package (which moves to
-// extraResources when packaged).
+// Tolerant KEY=VALUE parsing matching the Rust gateway's env-file loader: one
+// assignment per line, comments and blanks ignored, no interpolation.
+// Self-contained here so desktop/lib stays independent of packaged server files.
 function parseEnvFile(content) {
   const vars = {};
   String(content || '').split('\n').forEach(line => {
@@ -164,7 +152,7 @@ function readRestartPort(dataRoot) {
 // Build the backend environment from the shell environment and optional dotenv
 // defaults. Apply the selected listener and per-user paths last. `desktopShell`
 // lets the backend hand bundle updates back to Electron.
-function buildChildEnv({ port, desktopEnv, baseEnv = {}, dotenv = {}, runtimeNode, desktopShell = false }) {
+function buildChildEnv({ port, desktopEnv, baseEnv = {}, dotenv = {}, desktopShell = false }) {
   if (!Number.isInteger(port) || port <= 0) throw new TypeError('[desktop-env] port is required');
   if (!desktopEnv || !desktopEnv.dataRoot) throw new TypeError('[desktop-env] desktopEnv is required');
   const env = { ...baseEnv };
@@ -273,7 +261,6 @@ module.exports = {
   readRestartPort,
   ensureWritableDirs,
   prependPathEntry,
-  runtimeNodeIn,
   isAppTranslocated,
   translocationGuidance,
   dequarantine,

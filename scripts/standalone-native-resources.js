@@ -87,11 +87,9 @@ function nativeResources({ repoRoot, resourcesDir, platform, arch, logger = cons
   }
   const skills = path.join(repoRoot, 'skills');
   for (const entry of fs.readdirSync(skills, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.name === 'multicc-browser') continue;
+    if (!entry.isDirectory()) continue;
     fs.cpSync(path.join(skills, entry.name), path.join(out, 'skills', entry.name), { recursive: true });
   }
-  // multicc-browser currently contains a separate JavaScript browser daemon.
-  // Its existing user installation is left in place during a package upgrade.
   fs.copyFileSync(path.join(repoRoot, 'src/windows-standalone-update.ps1'),
     path.join(out, 'scripts/windows-standalone-update.ps1'));
   const version = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')).version;

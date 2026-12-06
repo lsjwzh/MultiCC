@@ -88,7 +88,7 @@ test('isolated launches register with Agent and allow full background CDP, with 
   res.setHeader('Content-Type','application/json');res.end(JSON.stringify(result));
  });});await listen(api);
  const mbEnv={...env,MULTICC_BASE_URL:`http://127.0.0.1:${api.address().port}`,MULTICC_DATA_DIR:path.join(home,'state'),MBROWSER_PROFILES_DIR:path.join(home,'mb-profiles'),MBROWSER_ISO_DATA_ROOT:path.join(home,'.multicc/plugins-data'),MULTICC_SESSION_ID:'control-fixture'};
- const mb=args=>new Promise((resolve,reject)=>execFile(process.execPath,[mbrowser,...args],{env:mbEnv,timeout:15000},(error,out,err)=>error?reject(new Error(err||error.message)):resolve(out)));
+ const mb=args=>new Promise((resolve,reject)=>execFile(mbrowser,args,{env:mbEnv,timeout:15000},(error,out,err)=>error?reject(new Error(err||error.message)):resolve(out)));
  const profiles=[];const clients=[];
  t.after(async()=>{
   for(const id of profiles)await mb(['stop','iso:'+id]).catch(()=>{});

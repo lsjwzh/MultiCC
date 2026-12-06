@@ -7,7 +7,7 @@
 #           safety rails: Esc stop, one session at a time, locked-screen and
 #           protected-app refusals.
 #   legacy  screencapture + cliclick + _cu_scroll: works only if the CALLING
-#           process chain (terminal / node / cliclick) has been granted.
+#           process chain (terminal / cliclick) has been granted.
 #
 # Usage:
 #   mcu.sh backend                         print "agent" or "legacy: <reason>"

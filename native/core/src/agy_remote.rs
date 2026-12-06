@@ -523,31 +523,7 @@ fi
     )
 }
 
-/// 仅在远端登录用户 `$HOME/.multicc-remote/bin/host-exec-mcp.cjs` 幂等部署无密钥 MCP 脚本
-/// （用于标准 Host/Client 分离模式：由 Host 侧 `multicc-gateway agy-host-exec` 负责把该脚本
-/// 注册进对应 Host 账号隔离的 `<account_home>/.gemini/config/mcp_config.json`）。
-pub fn build_remote_host_mcp_bootstrap_script() -> String {
-    let script_b64 = base64::engine::general_purpose::STANDARD
-        .encode(crate::host_exec::render_remote_mcp_script().as_bytes());
-    format!(
-        r#"{path_export}set -e
-mkdir -p "$HOME/.multicc-remote/bin"
-SCRIPT="$HOME/.multicc-remote/bin/host-exec-mcp.cjs"
-printf '%s' {b64} | base64 -d > "$SCRIPT.tmp"
-chmod 700 "$SCRIPT.tmp"
-mv -f "$SCRIPT.tmp" "$SCRIPT"
-NODE_BIN="$(command -v node || true)"
-if [ -z "$NODE_BIN" ]; then
-  echo "MULTICC_REMOTE_BOOTSTRAP_ERROR: node is required on the remote VPS for multicc_host_exec MCP" >&2
-  exit 12
-fi
-"#,
-        path_export = REMOTE_COMMON_PATH_EXPORT,
-        b64 = posix_shell_quote(&script_b64),
-    )
-}
-
-/// 构造在远端 VPS 上幂等部署 `host-exec-mcp.cjs` 并注册进 `$HOME/.gemini/config/mcp_config.json` 的 shell 脚本。
+/// 构造在远端 VPS 上幂等部署 `host-exec-mcp.cjs` 并注册进 `$HOME/.gemini/config/mcp_config.json` 的 shell 脚本（仅用于裸 SSH VPS，非 Host/Client 分离模式）。
 pub fn build_remote_bootstrap_script(remote_home: Option<&str>) -> String {
     let script_b64 = base64::engine::general_purpose::STANDARD
         .encode(crate::host_exec::render_remote_mcp_script().as_bytes());
@@ -677,7 +653,8 @@ pub fn build_remote_agy_exec_command(spec: &RemoteExecSpec<'_>) -> String {
         .filter(|s| !s.is_empty())
     {
         // 标准 Host/Client 分离模式：由 VPS（Host）侧 MultiCC 的 `agy-host-exec` 读取
-        // Host 账号 HOME 与 Host 绑定的 `chrome-proxy-launcher` 出口（零绕路、多机同 IP、fail-closed）。
+        // Host 账号 HOME 与 Host 绑定的 `chrome-proxy-launcher` 出口（零绕路、多机同 IP、fail-closed），
+        // 并通过纯 Rust `multicc-gateway host-exec-mcp` 提供 MCP，零 Node.js 强依赖。
         let host_id_q = posix_shell_quote(host_account_id);
         let agy_q = posix_shell_quote(spec.remote_agy_bin);
         let env_joined = env_parts.join(" ");
@@ -688,19 +665,40 @@ ORIG_HOME="$HOME"
 HOST_GW="${{MULTICC_HOST_GATEWAY_BIN:-}}"
 HOST_PLUGINS="${{MULTICC_HOST_PLUGINS_DIR:-}}"
 if [ -z "$HOST_GW" ]; then
+  ENV_FILE="$ORIG_HOME/.multicc/host-runtime.env"
   MANIFEST="$ORIG_HOME/.multicc/host-runtime.json"
-  if [ ! -f "$MANIFEST" ]; then
-    echo "未检测到 VPS（Host）上的 MultiCC 运行时信息（~/.multicc/host-runtime.json），请先在 VPS 上启动 MultiCC" >&2
-    exit 14
+  if [ -f "$ENV_FILE" ]; then
+    . "$ENV_FILE" 2>/dev/null || true
+    HOST_GW="${{MULTICC_HOST_GATEWAY_BIN:-}}"
+    if [ -z "$HOST_PLUGINS" ]; then
+      HOST_PLUGINS="${{MULTICC_HOST_PLUGINS_DIR:-}}"
+    fi
   fi
-  NODE_BIN="$(command -v node || true)"
-  if [ -z "$NODE_BIN" ]; then
-    echo "VPS 缺少 node，无法读取 MultiCC Host 运行时信息" >&2
-    exit 14
+  if [ -z "$HOST_GW" ] && [ -f "$MANIFEST" ]; then
+    if command -v jq >/dev/null 2>&1; then
+      HOST_GW="$(jq -r '.gatewayBin // ""' "$MANIFEST" 2>/dev/null || true)"
+      if [ -z "$HOST_PLUGINS" ]; then
+        HOST_PLUGINS="$(jq -r '.pluginsDir // ""' "$MANIFEST" 2>/dev/null || true)"
+      fi
+    elif command -v python3 >/dev/null 2>&1; then
+      HOST_GW="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); sys.stdout.write(str(d.get("gatewayBin") or ""))' "$MANIFEST" 2>/dev/null || true)"
+      if [ -z "$HOST_PLUGINS" ]; then
+        HOST_PLUGINS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); sys.stdout.write(str(d.get("pluginsDir") or ""))' "$MANIFEST" 2>/dev/null || true)"
+      fi
+    elif command -v node >/dev/null 2>&1; then
+      HOST_GW="$(node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(j.gatewayBin||""));' "$MANIFEST" 2>/dev/null || true)"
+      if [ -z "$HOST_PLUGINS" ]; then
+        HOST_PLUGINS="$(node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(j.pluginsDir||""));' "$MANIFEST" 2>/dev/null || true)"
+      fi
+    fi
   fi
-  HOST_GW="$("$NODE_BIN" -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(j.gatewayBin||""));' "$MANIFEST")"
-  if [ -z "$HOST_PLUGINS" ]; then
-    HOST_PLUGINS="$("$NODE_BIN" -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(j.pluginsDir||""));' "$MANIFEST")"
+  if [ -z "$HOST_GW" ]; then
+    if [ ! -f "$ENV_FILE" ] && [ ! -f "$MANIFEST" ]; then
+      echo "未检测到 VPS（Host）上的 MultiCC 运行时信息（~/.multicc/host-runtime.env / host-runtime.json），请先在 VPS 上启动 MultiCC" >&2
+    else
+      echo "无法解析 VPS（Host）上的 MultiCC 运行时信息，请重启 VPS 上的 MultiCC 以生成 ~/.multicc/host-runtime.env" >&2
+    fi
+    exit 14
   fi
 fi
 if [ -z "$HOST_GW" ] || [ ! -x "$HOST_GW" ]; then
@@ -709,9 +707,9 @@ if [ -z "$HOST_GW" ] || [ ! -x "$HOST_GW" ]; then
 fi
 mkdir -p {ws} && cd {ws}
 if [ -n "$HOST_PLUGINS" ]; then
-  exec env {env_joined} "$HOST_GW" agy-host-exec --account-id {host_id_q} --plugins-dir "$HOST_PLUGINS" --host-exec-mcp "$ORIG_HOME/.multicc-remote/bin/host-exec-mcp.cjs" --bin {agy_q} -- {args_joined}
+  exec env {env_joined} "$HOST_GW" agy-host-exec --account-id {host_id_q} --plugins-dir "$HOST_PLUGINS" --host-exec-mcp native --bin {agy_q} -- {args_joined}
 else
-  exec env {env_joined} "$HOST_GW" agy-host-exec --account-id {host_id_q} --host-exec-mcp "$ORIG_HOME/.multicc-remote/bin/host-exec-mcp.cjs" --bin {agy_q} -- {args_joined}
+  exec env {env_joined} "$HOST_GW" agy-host-exec --account-id {host_id_q} --host-exec-mcp native --bin {agy_q} -- {args_joined}
 fi"#,
             path_export = REMOTE_COMMON_PATH_EXPORT,
             ws = ws_expr,
@@ -737,8 +735,9 @@ fi"#,
 /// `agy -p /usage --output-format json` 用量探测）的 POSIX shell 脚本。
 ///
 /// 优先使用 `host_account_id` 委托 Host 的 `multicc-gateway agy-host-exec`（自动挂载
-/// 账号隔离 `.home` 与专用出口代理）；若 Host 未写 `host-runtime.json` 则回退到隔离
-/// `.home` 目录或 `remote_home` / 默认 `$HOME`。
+/// 账号隔离 `.home` 与专用出口代理）；优先读取 `host-runtime.env`，不存在时依次回退
+/// `jq`/`python3`/`node` 解析 `host-runtime.json`；若仍不可用则回退到隔离 `.home` 目录
+/// 或 `remote_home` / 默认 `$HOME`。
 pub fn build_remote_agy_command_script(
     remote_agy_bin: &str,
     remote_home: Option<&str>,
@@ -757,12 +756,32 @@ pub fn build_remote_agy_command_script(
             r#"{path_export}ORIG_HOME="$HOME"
 HOST_GW="${{MULTICC_HOST_GATEWAY_BIN:-}}"
 HOST_PLUGINS="${{MULTICC_HOST_PLUGINS_DIR:-}}"
-if [ -z "$HOST_GW" ] && [ -f "$ORIG_HOME/.multicc/host-runtime.json" ]; then
-  NODE_BIN="$(command -v node || true)"
-  if [ -n "$NODE_BIN" ]; then
-    HOST_GW="$("$NODE_BIN" -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(j.gatewayBin||""));' "$ORIG_HOME/.multicc/host-runtime.json" 2>/dev/null || true)"
+if [ -z "$HOST_GW" ]; then
+  ENV_FILE="$ORIG_HOME/.multicc/host-runtime.env"
+  MANIFEST="$ORIG_HOME/.multicc/host-runtime.json"
+  if [ -f "$ENV_FILE" ]; then
+    . "$ENV_FILE" 2>/dev/null || true
+    HOST_GW="${{MULTICC_HOST_GATEWAY_BIN:-}}"
     if [ -z "$HOST_PLUGINS" ]; then
-      HOST_PLUGINS="$("$NODE_BIN" -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(j.pluginsDir||""));' "$ORIG_HOME/.multicc/host-runtime.json" 2>/dev/null || true)"
+      HOST_PLUGINS="${{MULTICC_HOST_PLUGINS_DIR:-}}"
+    fi
+  fi
+  if [ -z "$HOST_GW" ] && [ -f "$MANIFEST" ]; then
+    if command -v jq >/dev/null 2>&1; then
+      HOST_GW="$(jq -r '.gatewayBin // ""' "$MANIFEST" 2>/dev/null || true)"
+      if [ -z "$HOST_PLUGINS" ]; then
+        HOST_PLUGINS="$(jq -r '.pluginsDir // ""' "$MANIFEST" 2>/dev/null || true)"
+      fi
+    elif command -v python3 >/dev/null 2>&1; then
+      HOST_GW="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); sys.stdout.write(str(d.get("gatewayBin") or ""))' "$MANIFEST" 2>/dev/null || true)"
+      if [ -z "$HOST_PLUGINS" ]; then
+        HOST_PLUGINS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); sys.stdout.write(str(d.get("pluginsDir") or ""))' "$MANIFEST" 2>/dev/null || true)"
+      fi
+    elif command -v node >/dev/null 2>&1; then
+      HOST_GW="$(node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(j.gatewayBin||""));' "$MANIFEST" 2>/dev/null || true)"
+      if [ -z "$HOST_PLUGINS" ]; then
+        HOST_PLUGINS="$(node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(j.pluginsDir||""));' "$MANIFEST" 2>/dev/null || true)"
+      fi
     fi
   fi
 fi
@@ -873,10 +892,45 @@ mod tests {
             agy_args: &["-p".into()],
             prompt: "hello host",
         });
+        assert!(host_cmd.contains("host-runtime.env"));
         assert!(host_cmd.contains("host-runtime.json"));
+        assert!(host_cmd.contains("command -v jq"));
+        assert!(host_cmd.contains("command -v python3"));
         assert!(host_cmd.contains("agy-host-exec --account-id '0123456789abcdef'"));
-        assert!(host_cmd.contains("--host-exec-mcp"));
+        assert!(host_cmd.contains("--host-exec-mcp native"));
+        assert!(!host_cmd.contains("host-exec-mcp.cjs"));
+        assert!(!host_cmd.contains("NODE_BIN"));
         assert!(!host_cmd.contains("HTTPS_PROXY="));
+
+        // 裸 SSH VPS（无 host_account_id）仍然保留原有隔离 HOME 与直接执行 agy 行为
+        assert!(cmd.contains("export HOME='/home/ubuntu/.agy-acct-1'"));
+        assert!(cmd.contains("exec env "));
+        assert!(!cmd.contains("agy-host-exec"));
+        assert!(!cmd.contains("host-runtime.env"));
+
+        let host_probe_cmd = build_remote_agy_command_script(
+            "agy",
+            None,
+            Some("0123456789abcdef"),
+            &["-p", "/usage", "--output-format", "json"],
+        );
+        assert!(host_probe_cmd.contains("host-runtime.env"));
+        assert!(host_probe_cmd.contains("host-runtime.json"));
+        assert!(host_probe_cmd.contains("command -v jq"));
+        assert!(host_probe_cmd.contains("command -v python3"));
+        assert!(host_probe_cmd.contains("agy-host-exec --account-id '0123456789abcdef'"));
+        assert!(!host_probe_cmd.contains("host-exec-mcp.cjs"));
+        assert!(!host_probe_cmd.contains("NODE_BIN"));
+
+        let bare_probe_cmd = build_remote_agy_command_script(
+            "agy",
+            Some("/home/ubuntu/.agy-acct-1"),
+            None,
+            &["-p", "/usage", "--output-format", "json"],
+        );
+        assert!(bare_probe_cmd.contains("export HOME='/home/ubuntu/.agy-acct-1'"));
+        assert!(bare_probe_cmd.contains("exec 'agy' '-p' '/usage' '--output-format' 'json'"));
+        assert!(!bare_probe_cmd.contains("host-runtime.env"));
     }
 
     #[test]

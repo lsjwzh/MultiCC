@@ -12,6 +12,7 @@ COPY package.json .
 COPY public/ public/
 COPY plugins/ plugins/
 COPY skills/multicc-artifact/ skills/multicc-artifact/
+COPY skills/multicc-browser/ skills/multicc-browser/
 COPY scripts/stage-rust-runtime.sh scripts/
 RUN sh scripts/stage-rust-runtime.sh /runtime
 
