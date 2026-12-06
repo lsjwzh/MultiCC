@@ -11,15 +11,33 @@
 //! mismatch between the recorded `file_bytes` / `file_mtime` and the actual
 //! file invalidates the whole session's rows; the next writer rebuilds them.
 
-use crate::chat_history_file::scan_jsonl_projected_offsets;
+use crate::chat_history_file::{
+    safe_stem, scan_jsonl_projected_offsets, transcript_path, visit_jsonl_tail_reverse_projected,
+    visit_transcript,
+};
 use crate::js::{json_project_object, JsValue};
 use crate::message_page::IndexedMeta;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 pub const INDEX_FILE: &str = "index.sqlite";
+
+static MUTATION_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic in-process counter bumped whenever any transcript or its index is
+/// mutated through Rust helpers, allowing read models to invalidate caches
+/// immediately without waiting for directory mtime granularity.
+pub fn mutation_generation() -> u64 {
+    MUTATION_GENERATION.load(Ordering::Acquire)
+}
+
+pub fn note_mutation() {
+    MUTATION_GENERATION.fetch_add(1, Ordering::Release);
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowMeta {
@@ -212,7 +230,9 @@ fn write_session(
     )
     .map_err(|error| error.to_string())?;
     record_revision(&tx, file, session, (file_bytes, mtime)).map_err(|error| error.to_string())?;
-    tx.commit().map_err(|error| error.to_string())
+    tx.commit().map_err(|error| error.to_string())?;
+    note_mutation();
+    Ok(())
 }
 
 /// Replaces every row for one session after a full snapshot rewrite.
@@ -224,14 +244,18 @@ pub fn replace_session(
     rows: &[RowMeta],
 ) -> Result<(), String> {
     let db = open(root)?;
-    write_session(
+    let res = write_session(
         &db,
         &crate::chat_history_file::transcript_path(root, session),
         session,
         file_bytes,
         mtime,
         rows,
-    )
+    );
+    if res.is_ok() {
+        note_mutation();
+    }
+    res
 }
 
 /// Appends a tail after `keep_from`, dropping the rows it replaced. When the
@@ -280,7 +304,9 @@ pub fn append_session(
     )
     .map_err(|error| error.to_string())?;
     record_revision(&tx, file, session, (file_bytes, mtime)).map_err(|error| error.to_string())?;
-    tx.commit().map_err(|error| error.to_string())
+    tx.commit().map_err(|error| error.to_string())?;
+    note_mutation();
+    Ok(())
 }
 
 /// Logical serialized sizes ordered oldest to newest, or `None` when the
@@ -484,7 +510,11 @@ pub fn same_revision(before: &Metadata, after: &Metadata) -> bool {
 /// left unindexed (readers keep their existing array path).
 pub fn rebuild(root: &Path, session: &str, file: &Path) -> Result<(), String> {
     let db = open(root)?;
-    rebuild_with(&db, session, file)
+    let res = rebuild_with(&db, session, file);
+    if res.is_ok() {
+        note_mutation();
+    }
+    res
 }
 
 fn rebuild_with(db: &Connection, session: &str, file: &Path) -> Result<(), String> {
@@ -525,6 +555,7 @@ pub fn remove_session(root: &Path, session: &str) {
         let _ = db.execute("DELETE FROM entries WHERE session_id=?1", [session]);
         let _ = db.execute("DELETE FROM sessions WHERE session_id=?1", [session]);
     }
+    note_mutation();
 }
 
 pub fn rename_session(root: &Path, from: &str, to: &str) {
@@ -540,6 +571,151 @@ pub fn rename_session(root: &Path, from: &str, to: &str) {
             params![from, to],
         );
     }
+    note_mutation();
+}
+
+/// Extracts a positive millisecond timestamp from any persisted transcript row,
+/// regardless of role (`user`, `assistant`, `system`, `tool`, `error`, etc.).
+pub fn row_timestamp_ms(value: &JsValue) -> Option<f64> {
+    for key in ["ts", "timestamp", "createdAt"] {
+        match value.get(key) {
+            Some(JsValue::Number(n)) if n.is_finite() && *n > 0.0 => return Some(*n),
+            Some(JsValue::String(raw)) => {
+                let text = raw.to_string_lossy();
+                let trimmed = text.trim();
+                if let Ok(n) = trimmed.parse::<f64>() {
+                    if n.is_finite() && n > 0.0 {
+                        return Some(n);
+                    }
+                }
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+                    let ms = dt.timestamp_millis() as f64;
+                    if ms.is_finite() && ms > 0.0 {
+                        return Some(ms);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn query_last_ts_if_fresh(
+    db: &Connection,
+    session: &str,
+    file_bytes: u64,
+    mtime: i64,
+) -> Option<Option<f64>> {
+    let stored: Option<(i64, i64, i64)> = db
+        .query_row(
+            "SELECT file_bytes,file_mtime,rows FROM sessions WHERE session_id=?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .ok()?;
+    let (stored_bytes, stored_mtime, stored_rows) = stored?;
+    if stored_bytes != file_bytes as i64 || stored_mtime != mtime {
+        return None;
+    }
+    if stored_rows <= 0 {
+        return Some(None);
+    }
+    let last: Option<f64> = db
+        .query_row(
+            "SELECT ts FROM entries WHERE session_id=?1 AND ts IS NOT NULL ORDER BY seq DESC LIMIT 1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()?;
+    match last {
+        Some(ts) if ts.is_finite() && ts > 0.0 => Some(Some(ts)),
+        // Rows exist in the ledger without projected `ts` (e.g. `rows_from_ends`
+        // or rows using `timestamp`/`createdAt`), so fall back to transcript scan.
+        _ => None,
+    }
+}
+
+fn scan_last_message_ts(path: &Path) -> Option<f64> {
+    let mut found = None;
+    let tail_ok =
+        visit_jsonl_tail_reverse_projected(path, &["ts", "timestamp", "createdAt"], |row| {
+            if let Some(ts) = row_timestamp_ms(&row) {
+                found = Some(ts);
+                return false;
+            }
+            true
+        });
+    if matches!(tail_ok, Ok(true)) {
+        return found;
+    }
+    let mut last = None;
+    if visit_transcript(path, |row| {
+        if let Some(ts) = row_timestamp_ms(&row) {
+            last = Some(ts);
+        }
+    })
+    .is_ok()
+    {
+        return last;
+    }
+    None
+}
+
+/// Stamp-validated in-memory cache for resolving the last persisted message
+/// timestamp of chat transcripts without re-reading unchanged files.
+#[derive(Default)]
+pub struct LastMessageTsCache {
+    entries: HashMap<String, ((u64, i64), Option<f64>)>,
+}
+
+impl LastMessageTsCache {
+    pub fn last_message_ts(
+        &mut self,
+        history_root: &Path,
+        session_id: &str,
+        db: &mut Option<Option<Connection>>,
+    ) -> Option<f64> {
+        if session_id.is_empty() || safe_stem(session_id.encode_utf16()) != session_id {
+            return None;
+        }
+        let path = transcript_path(history_root, session_id);
+        let Some(current_stamp) = path_stamp(&path) else {
+            self.entries.remove(session_id);
+            return None;
+        };
+        if current_stamp.0 == 0 {
+            self.entries.insert(session_id.to_owned(), (current_stamp, None));
+            return None;
+        }
+        if let Some((cached_stamp, cached_ts)) = self.entries.get(session_id) {
+            if *cached_stamp == current_stamp {
+                return *cached_ts;
+            }
+        }
+        let conn = db.get_or_insert_with(|| open_existing(history_root));
+        let resolved = conn
+            .as_ref()
+            .and_then(|c| query_last_ts_if_fresh(c, session_id, current_stamp.0, current_stamp.1))
+            .unwrap_or_else(|| scan_last_message_ts(&path));
+        self.entries
+            .insert(session_id.to_owned(), (current_stamp, resolved));
+        resolved
+    }
+
+    pub fn retain_sessions(&mut self, keep: &std::collections::HashSet<String>) {
+        self.entries.retain(|sid, _| keep.contains(sid));
+    }
+}
+
+/// One-shot lookup of the last persisted message timestamp across all roles
+/// for a single session transcript.
+pub fn last_message_ts(history_root: &Path, session_id: &str) -> Option<f64> {
+    let mut cache = LastMessageTsCache::default();
+    let mut db = None;
+    cache.last_message_ts(history_root, session_id, &mut db)
 }
 
 /// Projects `ts`/`role` from one parsed row without retaining its body.
@@ -766,6 +942,60 @@ mod tests {
                 .len(),
             3
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn last_message_ts_uses_latest_persisted_row_across_all_roles_and_fallbacks() {
+        let root = temp_root("last-ts");
+        let file = root.join("s1.json");
+        let rows_text = concat!(
+            "{\"role\":\"user\",\"content\":\"hi\",\"ts\":1700000001000}\n",
+            "{\"role\":\"assistant\",\"content\":\"err\",\"error\":true,\"ts\":1700000002500}\n",
+            "{\"role\":\"system\",\"kind\":\"auto_route\",\"ts\":1700000003800}\n"
+        );
+        fs::write(&file, rows_text).unwrap();
+        let (file_bytes, mtime) = path_stamp(&file).unwrap();
+        let ends: Vec<u64> = rows_text
+            .match_indices('\n')
+            .map(|(i, _)| (i + 1) as u64)
+            .collect();
+        replace_session(
+            &root,
+            "s1",
+            file_bytes,
+            mtime,
+            &rows_from_encoded(rows_text.as_bytes(), &ends, 0),
+        )
+        .unwrap();
+
+        let mut cache = LastMessageTsCache::default();
+        let mut db = None;
+        assert_eq!(
+            cache.last_message_ts(&root, "s1", &mut db),
+            Some(1700000003800.0)
+        );
+
+        // Append an unindexed trailing row and a row without `ts` to test
+        // stamp invalidation + reverse tail fallback.
+        let updated = format!(
+            "{rows_text}{{\"role\":\"tool\",\"timestamp\":1700000004900}}\n{{\"role\":\"system\",\"content\":\"no-ts\"}}\n"
+        );
+        fs::write(&file, &updated).unwrap();
+        assert_eq!(
+            cache.last_message_ts(&root, "s1", &mut db),
+            Some(1700000004900.0)
+        );
+
+        // Legacy JSON array fallback.
+        let legacy = root.join("legacy.json");
+        fs::write(
+            &legacy,
+            "[{\"role\":\"user\",\"ts\":1700000010000},{\"role\":\"assistant\",\"ts\":1700000020000}]",
+        )
+        .unwrap();
+        assert_eq!(last_message_ts(&root, "legacy"), Some(1700000020000.0));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

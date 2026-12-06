@@ -19,6 +19,36 @@ fn resolved(base: &Path, value: &str) -> PathBuf {
     out
 }
 
+pub(super) const DEFAULT_TITLE_ICON: &str = "⏰";
+
+fn truncate_utf16(raw: &str, max: usize) -> String {
+    if max == usize::MAX {
+        return raw.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in raw.chars() {
+        let len = ch.len_utf16();
+        if used + len > max {
+            break;
+        }
+        out.push(ch);
+        used += len;
+    }
+    out
+}
+
+/// Ensures newly created scheduled task titles default to starting with an
+/// alarm clock icon (`⏰ `) for easy identification across schedule views and
+/// Air task lists, without duplicating an existing leading `⏰`.
+pub(super) fn with_default_title_icon(name: &str) -> String {
+    let trimmed = js_trim(name);
+    if trimmed.is_empty() || trimmed.starts_with(DEFAULT_TITLE_ICON) {
+        return truncate_utf16(trimmed, 80);
+    }
+    truncate_utf16(&format!("{DEFAULT_TITLE_ICON} {trimmed}"), 80)
+}
+
 pub(super) fn definition(body: &Value, dirs: &[Value], cwd: &Path) -> Result<Value, &'static str> {
     let mut t = json!({"kind":if body["kind"]=="script" {"script"} else {"agent"},
         "enabled":body.get("enabled").is_none_or(truthy)});

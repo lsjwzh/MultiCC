@@ -235,18 +235,23 @@ pub fn base(v: &Value) -> Value {
         }),
     );
     let resource = json!({"id":or(&workspace["id"],&Value::Null),"residency":residency,"lease":or(&lease["state"],&json!("idle")),"capacityReason":null,"reason":or(&lease["reason"],&Value::Null),"pins":or(&workspace["pins"],&json!([])),"path":or(&workspace["path"],&or(&r["worktreePath"],&Value::Null)),"branch":or(&workspace["branch"],&or(&r["branch"],&Value::Null))});
-    let refs = array(&t["refs"]);
-    let last = refs.iter().map(|v| num(&v["ts"])).fold(0.0, f64::max);
-    // 旧链是数字回退 Number(createdAt) || Number(updatedAt)：先数值化再选，
-    // 不能用真值 or()（ISO 字符串 createdAt 真值为真、数值为 0 会吞掉 updatedAt）。
-    let last = if last != 0.0 {
-        last
+    let persisted = num(&v["lastMessageAt"]);
+    let last = if persisted > 0.0 {
+        persisted
     } else {
-        let created = num(&t["createdAt"]);
-        if created != 0.0 {
-            created
+        let refs = array(&t["refs"]);
+        let last = refs.iter().map(|v| num(&v["ts"])).fold(0.0, f64::max);
+        // 旧链是数字回退 Number(createdAt) || Number(updatedAt)：先数值化再选，
+        // 不能用真值 or()（ISO 字符串 createdAt 真值为真、数值为 0 会吞掉 updatedAt）。
+        if last != 0.0 {
+            last
         } else {
-            num(&t["updatedAt"])
+            let created = num(&t["createdAt"]);
+            if created != 0.0 {
+                created
+            } else {
+                num(&t["updatedAt"])
+            }
         }
     };
     let mut card = json!({"id":t["id"],"title":t["title"],"status":t["status"],"recordType":or(&t["recordType"],&Value::Null),"workflowStage":or(&t["workflowStage"],&Value::Null),"lastMessageAt":last,"sessionId":session});
@@ -616,5 +621,42 @@ mod tests {
             run_state(&unstamped, &json!({"s1": {"runState": "error"}}), 2000.0),
             json!("error")
         );
+    }
+
+    #[test]
+    fn base_prefers_persisted_last_message_at_and_falls_back_cleanly() {
+        let task = json!({
+            "id": "tsk_1",
+            "title": "Test",
+            "status": "active",
+            "chatSessionId": "s1",
+            "createdAt": 1000,
+            "updatedAt": 1200,
+            "refs": [{"sessionId": "s1", "ts": 1500}]
+        });
+        let with_persisted = base(&json!({
+            "task": task,
+            "record": {},
+            "dirId": "d1",
+            "lastMessageAt": 2500
+        }));
+        assert_eq!(with_persisted["card"]["lastMessageAt"], json!(2500.0));
+
+        // Persisted transcript timestamp also overrides stale/polluted refs[].ts.
+        let overrides_polluted = base(&json!({
+            "task": task,
+            "record": {},
+            "dirId": "d1",
+            "lastMessageAt": 1400
+        }));
+        assert_eq!(overrides_polluted["card"]["lastMessageAt"], json!(1400.0));
+
+        // Without persisted messages, fall back to refs[].ts -> createdAt -> updatedAt.
+        let fallback_ref = base(&json!({
+            "task": task,
+            "record": {},
+            "dirId": "d1"
+        }));
+        assert_eq!(fallback_ref["card"]["lastMessageAt"], json!(1500.0));
     }
 }

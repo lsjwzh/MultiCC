@@ -7,6 +7,7 @@ mod relocation;
 mod sources;
 pub(crate) mod workspace;
 use multicc_core::{
+    chat_history_index_db::LastMessageTsCache,
     durable_state,
     js::{self, string::js_trim},
     random_id::random_uuid_v4,
@@ -27,6 +28,7 @@ pub(crate) struct Index {
     checked_at: Option<i64>,
     version: Option<sources::Version>,
     task_store: Option<sources::ResidentStore>,
+    transcript_ts_cache: LastMessageTsCache,
     run_state_deadline: Option<f64>,
     issue: Option<Value>,
     publication: Option<watch::Sender<()>>,
@@ -69,6 +71,7 @@ struct Inputs {
     records: Map<String, Value>,
     directories: Vec<Value>,
     provider_names: Arc<std::collections::HashMap<String, String>>,
+    history_root: std::path::PathBuf,
 }
 
 impl Inputs {
@@ -108,6 +111,7 @@ impl Inputs {
             records,
             directories,
             provider_names: crate::ws_chat_native::provider::provider_names(root),
+            history_root: root.join("chat_history"),
         })
     }
 
@@ -355,9 +359,37 @@ fn resource(
         workspace,
         lease,
         provider_name,
+        None,
     )
 }
 
+fn collect_task_sessions(task: &Value, entry: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push = |value: &Value| {
+        if let Some(id) = value.as_str() {
+            if !id.is_empty() && !ids.iter().any(|seen| seen == id) {
+                ids.push(id.to_owned());
+            }
+        }
+    };
+    push(&task["chatSessionId"]);
+    push(&task["sessionId"]);
+    push(&task["routing"]["workerSessionId"]);
+    push(&entry["sessionId"]);
+    if let Some(history) = entry["historySessionIds"].as_array() {
+        for sid in history {
+            push(sid);
+        }
+    }
+    if let Some(refs) = task["refs"].as_array() {
+        for r in refs {
+            push(&r["sessionId"]);
+        }
+    }
+    ids
+}
+
+#[allow(clippy::too_many_arguments)]
 fn card_base(
     lifecycle: &Value,
     record: &Value,
@@ -366,16 +398,22 @@ fn card_base(
     workspace: &Value,
     lease: &Value,
     provider_name: Value,
+    persisted_last_message_at: Option<f64>,
 ) -> Value {
-    cards::base(&json!({
+    let mut payload = json!({
         "task":lifecycle,"record":record,"dirId":dir,"access":access,
         "workspace":workspace,"lease":lease,
         "providerName":provider_name,
-    }))["card"]
-        .clone()
+    });
+    if let Some(at) = persisted_last_message_at.filter(|ts| ts.is_finite() && *ts > 0.0) {
+        payload["lastMessageAt"] = json!(at);
+    }
+    cards::base(&payload)["card"].clone()
 }
 
 fn project(
+    history_root: &Path,
+    ts_cache: &mut LastMessageTsCache,
     store: &mut TaskStore,
     inputs: &Inputs,
     lists: &sources::AirLists,
@@ -419,6 +457,8 @@ fn project(
         store.air_access(&json!({"records":access_records,"taskFirst":true,"items":items}))?;
     let accesses: Value =
         multicc_core::json_lenient::from_str(&accesses).map_err(|err| err.to_string())?;
+    let mut index_db = None;
+    let mut seen_sessions = HashSet::new();
     for (i, (task, entry)) in candidates.iter().enumerate() {
         let id = text(&task["id"]);
         let record = inputs.record(session_id(task));
@@ -434,6 +474,13 @@ fn project(
                 .and_then(|index| admission[kind].get(index as usize))
                 .unwrap_or(&Value::Null)
         };
+        let mut persisted_last: f64 = 0.0;
+        for sid in collect_task_sessions(task, entry) {
+            if let Some(ts) = ts_cache.last_message_ts(history_root, &sid, &mut index_db) {
+                persisted_last = persisted_last.max(ts);
+            }
+            seen_sessions.insert(sid);
+        }
         let mut card = card_base(
             task,
             record,
@@ -442,6 +489,7 @@ fn project(
             lookup("workspaces", &resource[0]),
             lookup("leases", &resource[1]),
             inputs.provider_name(record),
+            (persisted_last > 0.0).then_some(persisted_last),
         );
         if !card["updatedAt"].is_number() {
             card["updatedAt"] = millis(&card["updatedAt"]);
@@ -457,6 +505,7 @@ fn project(
         }
         tasks.push(card);
     }
+    ts_cache.retain_sessions(&seen_sessions);
     cards::sort(&mut tasks);
     let terminals = inputs.records.values()
         .filter(|r| r["kind"] == "terminal" && !matches!(text(&r["type"]), "aux" | "gateway"))
@@ -568,7 +617,15 @@ impl Index {
                 directories.clone(),
                 &mut store.db,
             )?;
-            let (snapshot, deadline) = project(&mut store.db, &inputs, &version.lists, now as f64)?;
+            let history_root = app.data_root.join("chat_history");
+            let (snapshot, deadline) = project(
+                &history_root,
+                &mut self.transcript_ts_cache,
+                &mut store.db,
+                &inputs,
+                &version.lists,
+                now as f64,
+            )?;
             if sources::Version::capture(app, store)?.as_ref() != Some(&version) {
                 continue;
             }
@@ -1389,12 +1446,30 @@ fn detail(store: &mut TaskStore, inputs: &Inputs, q: &Value) -> Result<Value> {
     );
     let sessions = board::unique(sessions);
     let snapshots = entry["snapshotIds"].as_array().cloned().unwrap_or_default();
-    let task_dto = shared::task_dto(
+    let mut task_dto = shared::task_dto(
         &inputs.board,
         &task,
         &inputs.records.values().cloned().collect::<Vec<_>>(),
         multicc_core::task_domain::host::Facts::default().host(),
     );
+    let history_root = inputs.history_root.as_path();
+    let mut detail_cache = LastMessageTsCache::default();
+    let mut detail_db = None;
+    let mut persisted_last: f64 = 0.0;
+    for session_val in &sessions {
+        if let Some(session_str) = session_val.as_str() {
+            if let Some(ts) = detail_cache.last_message_ts(history_root, session_str, &mut detail_db)
+            {
+                persisted_last = persisted_last.max(ts);
+            }
+        }
+    }
+    if persisted_last > 0.0 {
+        task_dto["lastMessageAt"] = json!(persisted_last);
+        if persisted_last > num(&task_dto["lastTs"]) {
+            task_dto["lastTs"] = json!(persisted_last);
+        }
+    }
     let admission = admission(store)?;
     let card = resource(
         &entry,
@@ -1469,5 +1544,113 @@ pub(crate) fn chat_session(app: &App, id: &str) -> std::result::Result<Value, St
             "reply":{"status":failure.status,"body":{"error":failure.code}},
         })),
         Err(failure) => Err(failure.code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn air_projection_uses_last_persisted_message_ts_across_all_roles_and_reorders() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-air-last-msg-ts-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let history_root = dir.join("chat_history");
+        std::fs::create_dir_all(&history_root).unwrap();
+
+        let board = json!({
+            "version": 1,
+            "revision": 1,
+            "modules": {
+                "mod_1": {"id": "mod_1", "name": "待归类", "source": "classify", "dirId": "dir_1"}
+            },
+            "tasks": {
+                "tsk_a": {
+                    "id": "tsk_a",
+                    "moduleId": "mod_1",
+                    "title": "Task A",
+                    "status": "active",
+                    "chatSessionId": "sess_a",
+                    "createdAt": 1000,
+                    "updatedAt": 1000,
+                    "refs": [{"sessionId": "sess_a", "dirId": "dir_1", "ts": 1000}]
+                },
+                "tsk_b": {
+                    "id": "tsk_b",
+                    "moduleId": "mod_1",
+                    "title": "Task B",
+                    "status": "active",
+                    "chatSessionId": "sess_b",
+                    "createdAt": 2000,
+                    "updatedAt": 2000,
+                    "refs": [{"sessionId": "sess_b", "dirId": "dir_1", "ts": 2000}]
+                }
+            }
+        });
+        let sessions = vec![
+            json!({"id": "sess_a", "dirId": "dir_1", "kind": "chat", "cli": "claude"}),
+            json!({"id": "sess_b", "dirId": "dir_1", "kind": "chat", "cli": "claude"}),
+        ];
+        let directories = vec![json!({"id": "dir_1", "name": "repo", "path": dir.to_string_lossy()})];
+
+        // Seed sess_a with user + assistant(error) + system message ending at 3500,
+        // while task_board refs[].ts is still 1000 (no Aux classification).
+        std::fs::write(
+            history_root.join("sess_a.json"),
+            concat!(
+                "{\"role\":\"user\",\"content\":\"hello\",\"ts\":1500}\n",
+                "{\"role\":\"assistant\",\"content\":\"failed\",\"error\":true,\"ts\":2800}\n",
+                "{\"role\":\"system\",\"kind\":\"auto_route\",\"ts\":3500}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            history_root.join("sess_b.json"),
+            "{\"role\":\"user\",\"content\":\"hi\",\"ts\":2500}\n",
+        )
+        .unwrap();
+
+        let mut store = shared::store(&dir).unwrap();
+        let inputs = Inputs::from_snapshot(&dir, board, sessions.clone(), directories, &mut store)
+            .unwrap();
+        let lists = sources::AirLists {
+            pins: vec![],
+            todos: vec![],
+            ignores: vec![],
+        };
+        let mut ts_cache = LastMessageTsCache::default();
+        let (snap1, _) = project(&history_root, &mut ts_cache, &mut store, &inputs, &lists, 4000.0)
+            .unwrap();
+        let tasks1 = snap1["tasks"].as_array().unwrap();
+        assert_eq!(tasks1[0]["id"], "tsk_a");
+        assert_eq!(tasks1[0]["lastMessageAt"], json!(3500.0));
+        assert_eq!(tasks1[1]["id"], "tsk_b");
+        assert_eq!(tasks1[1]["lastMessageAt"], json!(2500.0));
+
+        // Append a new persisted message to sess_b without touching task_board.json.
+        let before = sources::HistoryVersion::capture(&dir, &sessions);
+        std::fs::write(
+            history_root.join("sess_b.json"),
+            concat!(
+                "{\"role\":\"user\",\"content\":\"hi\",\"ts\":2500}\n",
+                "{\"role\":\"assistant\",\"content\":\"done\",\"ts\":4200}\n"
+            ),
+        )
+        .unwrap();
+        let after = sources::HistoryVersion::capture(&dir, &sessions);
+        assert_ne!(before, after, "transcript mutation must invalidate Air Version");
+
+        let (snap2, _) = project(&history_root, &mut ts_cache, &mut store, &inputs, &lists, 5000.0)
+            .unwrap();
+        let tasks2 = snap2["tasks"].as_array().unwrap();
+        assert_eq!(tasks2[0]["id"], "tsk_b");
+        assert_eq!(tasks2[0]["lastMessageAt"], json!(4200.0));
+        assert_eq!(tasks2[1]["id"], "tsk_a");
+        assert_eq!(tasks2[1]["lastMessageAt"], json!(3500.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

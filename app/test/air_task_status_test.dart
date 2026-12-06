@@ -73,6 +73,28 @@ void main() {
     expect(find.textContaining('默认线路'), findsNothing);
   });
 
+  testWidgets('任务行未显式传 timeAt 时默认展示 lastMessageAt，缺失再回退 updatedAt', (tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final recentMessageAt = now - const Duration(minutes: 2).inMilliseconds;
+    final staleUpdatedAt = now - const Duration(days: 5).inMilliseconds;
+    final withMessage = _task(
+      id: 't-msg',
+      updatedAt: staleUpdatedAt,
+      lastMessageAt: recentMessageAt,
+    );
+    final withoutMessage = _task(
+      id: 't-fallback',
+      updatedAt: staleUpdatedAt,
+      lastMessageAt: 0,
+    );
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Column(children: [
+      AirTaskTile(task: withMessage, showTime: true, onTap: () {}),
+      AirTaskTile(task: withoutMessage, showTime: true, onTap: () {}),
+    ]))));
+    expect(find.text(airTaskTime(recentMessageAt)), findsOneWidget);
+    expect(find.text(airTaskTime(staleUpdatedAt)), findsOneWidget);
+  });
+
   group('一条任务算什么', () {
     test('生命周期最优先：归档和完成不因为这一轮在跑就被改写成执行中', () {
       expect(

@@ -2212,6 +2212,10 @@ async fn prepare_turn(
         save_row(&mut state.stored, user.clone())
             .await
             .map_err(|message| ("message_not_durable", message))?;
+        let app_refresh = app.clone();
+        tokio::spawn(async move {
+            let _ = crate::app::air_routes::native::refresh_after_write(&app_refresh).await;
+        });
     }
     if let Some(delivery) = delivery {
         delivery
@@ -2426,6 +2430,11 @@ async fn prepare_turn(
         if !already_saved {
             if let Err(error) = save_row(&mut state.stored, note_row).await {
                 eprintln!("[multicc-gateway] unable to persist auto_route note ({id}): {error}");
+            } else {
+                let app_refresh = app.clone();
+                tokio::spawn(async move {
+                    let _ = crate::app::air_routes::native::refresh_after_write(&app_refresh).await;
+                });
             }
         }
         if let Some(turn) = state.active.as_ref() {
@@ -3270,6 +3279,14 @@ async fn run_turn(
                             eprintln!(
                                 "[multicc-gateway] unable to persist switched auto_route note ({id}): {error}"
                             );
+                        } else {
+                            let app_refresh = app.clone();
+                            tokio::spawn(async move {
+                                let _ = crate::app::air_routes::native::refresh_after_write(
+                                    &app_refresh,
+                                )
+                                .await;
+                            });
                         }
                         if let Some(active) = state.active.as_ref().filter(|a| a.id == turn_id) {
                             host.publish(id, active.attribute(auto_route_frame), false);

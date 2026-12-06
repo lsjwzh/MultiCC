@@ -1296,6 +1296,7 @@ async fn separation_decide(app: &Arc<App>, payload: &Value) -> Result<Value, Str
                 0o700,
             )
             .map_err(|e| e.to_string())?;
+            multicc_core::chat_history_index_db::note_mutation();
         }
         if !landed_ids.is_empty() {
             let vis_path = chat_history_file::visibility_path(&history_root, &sid_sep);

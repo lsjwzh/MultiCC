@@ -81,14 +81,19 @@
     return new Intl.DateTimeFormat(locale(), { hour: '2-digit', minute: '2-digit', hour12: false }).format(date);
   }
 
+  function stripLeadingAlarm(name) {
+    return String(name || '').replace(/^⏰\uFE0F?\s*/, '');
+  }
+
   function chip(entry) {
     const button = node('button', null, `cron-cal-chip ${entry.dense ? 'dense' : ''}`);
     button.type = 'button';
     button.title = entry.name;
+    const displayName = stripLeadingAlarm(entry.name) || entry.name;
     const label = entry.dense
-      ? t('cronCalDense', { name: entry.name })
-      : `${timeLabel(entry.times[0])} ${entry.name}`;
-    button.append(node('span', entry.dense ? '⏱' : '🕘', 'cron-cal-chip-icon'), node('span', label, 'cron-cal-chip-text'));
+      ? t('cronCalDense', { name: displayName })
+      : `${timeLabel(entry.times[0])} ${displayName}`;
+    button.append(node('span', entry.dense ? '⏱' : '⏰', 'cron-cal-chip-icon'), node('span', label, 'cron-cal-chip-text'));
     button.onclick = () => (root.MultiCCAirSchedules?.open ? root.MultiCCAirSchedules.open(entry.id) : undefined);
     return button;
   }

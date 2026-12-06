@@ -1,6 +1,9 @@
 use super::{read_list, shared, App, Result};
-use multicc_core::task_domain::repository::{self, SnapshotStamp};
-use multicc_core::task_store::TaskStore;
+use multicc_core::{
+    chat_history_file, chat_history_index_db,
+    task_domain::repository::{self, SnapshotStamp},
+    task_store::TaskStore,
+};
 use serde_json::{json, Value};
 use std::{fs, io::ErrorKind, path::Path};
 
@@ -79,12 +82,63 @@ enum BoardVersion {
     Snapshot(Value),
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) struct HistoryVersion {
+    generation: u64,
+    dir: Option<(u64, i64)>,
+    index: Option<(u64, i64)>,
+    wal: Option<(u64, i64)>,
+    transcripts: Vec<(String, Option<(u64, i64)>)>,
+}
+
+impl HistoryVersion {
+    pub(super) fn capture(root: &Path, sessions: &[Value]) -> Self {
+        let history_root = root.join("chat_history");
+        let generation = chat_history_index_db::mutation_generation();
+        let dir = chat_history_index_db::path_stamp(&history_root);
+        let index = chat_history_index_db::path_stamp(&chat_history_index_db::index_path(
+            &history_root,
+        ));
+        let wal = chat_history_index_db::path_stamp(&history_root.join("index.sqlite-wal"));
+        let mut session_ids: Vec<String> = sessions
+            .iter()
+            .filter(|record| {
+                record["kind"].as_str() == Some("chat")
+                    && !matches!(record["type"].as_str(), Some("aux" | "gateway"))
+            })
+            .filter_map(|record| record["id"].as_str())
+            .filter(|id| !id.is_empty() && chat_history_file::safe_stem(id.encode_utf16()) == *id)
+            .map(str::to_owned)
+            .collect();
+        session_ids.sort();
+        session_ids.dedup();
+        let transcripts = session_ids
+            .into_iter()
+            .map(|id| {
+                let stamp = chat_history_index_db::path_stamp(&chat_history_file::transcript_path(
+                    &history_root,
+                    &id,
+                ));
+                (id, stamp)
+            })
+            .collect();
+        Self {
+            generation,
+            dir,
+            index,
+            wal,
+            transcripts,
+        }
+    }
+}
+
 #[derive(PartialEq)]
 pub(super) struct Version {
     board: BoardVersion,
     store_identity: DatabaseIdentity,
     store_epoch: Value,
     orchestration_revision: u64,
+    history: HistoryVersion,
     pub records: (Vec<Value>, Vec<Value>),
     pub lists: AirLists,
 }
@@ -117,12 +171,14 @@ impl Version {
         // Both record tables come from one owner read, including staged changes.
         // The owner supplies the snapshot, so no file read can hide those changes.
         let records = shared::records(app)?;
+        let history = HistoryVersion::capture(&app.data_root, &records.0);
         let lists = AirLists::load(&app.data_root)?;
         Ok(Some(Self {
             board,
             store_identity: resident.identity,
             store_epoch,
             orchestration_revision,
+            history,
             records,
             lists,
         }))

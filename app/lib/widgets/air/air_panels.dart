@@ -394,7 +394,10 @@ class AirTaskTile extends StatelessWidget {
         'WT${(task.resource['branch']?.toString() ?? '').isNotEmpty ? ' · ${task.resource['branch']}' : ''}',
       if (task.readOnly) '只读记录',
     ].join(' · ');
-    final time = showTime ? airTaskTime(timeAt ?? task.updatedAt) : '';
+    final defaultTimeAt = task.lastMessageAt > 0
+        ? task.lastMessageAt
+        : task.updatedAt;
+    final time = showTime ? airTaskTime(timeAt ?? defaultTimeAt) : '';
     return Material(
       color: AppColors.panel,
       borderRadius: BorderRadius.circular(AppColors.radiusCard),
