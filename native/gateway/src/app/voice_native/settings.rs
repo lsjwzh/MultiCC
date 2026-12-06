@@ -17,6 +17,7 @@ use multicc_core::voice_words;
 use serde_json::{json, Map, Value};
 
 use super::asr_installer::AsrInstaller;
+use super::local_asr::LocalAsrEngine;
 
 const MAX_VOICE_EXAMPLES: usize = 100;
 
@@ -100,21 +101,41 @@ impl VoiceSettingsStore {
         }
     }
 
-    fn streaming_status(&self, asr_installer: &AsrInstaller) -> Value {
+    fn streaming_status(&self, asr_installer: &AsrInstaller, local_asr: &LocalAsrEngine) -> Value {
+        let local_status = local_asr.status_json(self, asr_installer);
+        let local_ready = local_status
+            .get("ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let openai_ready = self.effective_env("OPENAI_REALTIME_API_KEY").is_some();
         let volcano_ready = self.effective_env("VOLC_ASR_APP_ID").is_some()
             && self.effective_env("VOLC_ASR_ACCESS_TOKEN").is_some();
         let funasr_url = self.effective_env("FUNASR_WS_URL").unwrap_or_default();
         let funasr_ready = !funasr_url.is_empty();
-        let download = asr_installer.status();
-        let models_present = asr_installer.models_present();
+        let whisper_ready = self.effective_env("WHISPER_API_KEY").is_some()
+            || self.effective_env("OPENROUTER_API_KEY").is_some();
+        let configured = self
+            .effective_env("ASR_PROVIDER")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "auto".to_string());
+        let resolved_default = if configured != "auto" && !configured.is_empty() {
+            configured.as_str()
+        } else if local_ready {
+            "local"
+        } else if openai_ready {
+            "openai"
+        } else if volcano_ready {
+            "volcano"
+        } else if funasr_ready {
+            "funasr"
+        } else if whisper_ready {
+            "whisper"
+        } else {
+            "none"
+        };
         json!({
-            "local": {
-                "ready": false,
-                "modelsPresent": models_present,
-                "reason": "纯 Rust 网关暂未内置本地离线推理，请使用 Qwen 实时语音或云端 ASR",
-                "download": download,
-            },
+            "default": resolved_default,
+            "local": local_status,
             "openai": {
                 "ready": openai_ready,
             },
@@ -123,6 +144,9 @@ impl VoiceSettingsStore {
             },
             "funasr": {
                 "ready": funasr_ready,
+            },
+            "whisper": {
+                "ready": whisper_ready,
             },
         })
     }
@@ -147,13 +171,18 @@ impl VoiceSettingsStore {
         })
     }
 
-    pub fn readiness_facts(&self, asr_installer: &AsrInstaller) -> Value {
-        let streaming = self.streaming_status(asr_installer);
+    pub fn readiness_facts(
+        &self,
+        asr_installer: &AsrInstaller,
+        local_asr: &LocalAsrEngine,
+    ) -> Value {
+        let local_available = local_asr.is_available(self, asr_installer);
+        let streaming = self.streaming_status(asr_installer, local_asr);
         let download = asr_installer.status();
         let whisper_key = self.effective_env("WHISPER_API_KEY").unwrap_or_default();
         let openrouter_key = self.effective_env("OPENROUTER_API_KEY").unwrap_or_default();
         json!({
-            "localAvailable": false,
+            "localAvailable": local_available,
             "cloudKeys": {
                 "whisper": !whisper_key.is_empty(),
                 "openrouter": !openrouter_key.is_empty(),
@@ -163,7 +192,12 @@ impl VoiceSettingsStore {
         })
     }
 
-    pub fn settings_facts(&self, asr_installer: &AsrInstaller, qwen_runtime: Value) -> Value {
+    pub fn settings_facts(
+        &self,
+        asr_installer: &AsrInstaller,
+        local_asr: &LocalAsrEngine,
+        qwen_runtime: Value,
+    ) -> Value {
         let file_map = self.read_dotenv_map();
         let overlay = self
             .overlay
@@ -192,7 +226,7 @@ impl VoiceSettingsStore {
             }
         }
 
-        let asr_status = self.streaming_status(asr_installer);
+        let asr_status = self.streaming_status(asr_installer, local_asr);
         let tts_status = self.tts_status();
         json!({
             "env": env_obj,

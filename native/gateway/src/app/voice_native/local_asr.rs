@@ -1,0 +1,1207 @@
+//! Pure-Rust in-process local offline ASR engine (SenseVoice via `sherpa-onnx` C API).
+//!
+//! Dynamically loads `libsherpa-onnx-c-api.{dylib,so}` at runtime via `dlopen`
+//! (no compile-time linking dependency, no Node.js runtime) and maintains a single
+//! process-wide `SherpaOnnxOfflineRecognizer` instance behind a `Mutex` to avoid
+//! duplicating ONNX Runtime's ~450 MB memory arena.
+//!
+//! Supported audio inputs:
+//! - Raw 16-bit little-endian mono PCM (`WS /ws/voice`)
+//! - Uncompressed PCM16 WAV parsed directly in Rust (`POST /api/voice/stt`)
+//! - Compressed audio (`webm`/`m4a`/`ogg`/`mp3`/`aac`) decoded via `ffmpeg` (`POST /api/voice/stt`)
+
+use std::ffi::{CStr, CString};
+use std::io::Write;
+use std::os::raw::{c_char, c_void};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use serde_json::{json, Value};
+
+use super::asr_installer::AsrInstaller;
+use super::settings::VoiceSettingsStore;
+
+pub const SENSE_VOICE_DIR_NAME: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17";
+pub const SENSE_VOICE_MODEL_FILE: &str = "model.int8.onnx";
+pub const SENSE_VOICE_TOKENS_FILE: &str = "tokens.txt";
+pub const LOCAL_ASR_SAMPLE_RATE: u32 = 16_000;
+const MODEL_DISPLAY_NAME: &str = "sense-voice-small-int8";
+
+// ── sherpa-onnx C API v1.13.4 exact ABI structs ─────────────────────────────
+//
+// Matched verbatim against `sherpa-onnx/c-api/c-api.h` (git 14280725 / v1.13.4).
+// All structs are zero-initialized via `std::mem::zeroed()` before setting the
+// SenseVoice fields so unused model configs remain null/zero.
+
+#[repr(C)]
+struct SherpaOnnxFeatureConfig {
+    sample_rate: i32,
+    feature_dim: i32,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineTransducerModelConfig {
+    encoder: *const c_char,
+    decoder: *const c_char,
+    joiner: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineParaformerModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineNemoEncDecCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineWhisperModelConfig {
+    encoder: *const c_char,
+    decoder: *const c_char,
+    language: *const c_char,
+    task: *const c_char,
+    tail_paddings: i32,
+    enable_token_timestamps: i32,
+    enable_segment_timestamps: i32,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineTdnnModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineSenseVoiceModelConfig {
+    model: *const c_char,
+    language: *const c_char,
+    use_itn: i32,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineMoonshineModelConfig {
+    preprocessor: *const c_char,
+    encoder: *const c_char,
+    uncached_decoder: *const c_char,
+    cached_decoder: *const c_char,
+    merged_decoder: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineFireRedAsrModelConfig {
+    encoder: *const c_char,
+    decoder: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineDolphinModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineZipformerCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineCanaryModelConfig {
+    encoder: *const c_char,
+    decoder: *const c_char,
+    src_lang: *const c_char,
+    tgt_lang: *const c_char,
+    use_pnc: i32,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineWenetCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineOmnilingualAsrCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineMedAsrCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineFunASRNanoModelConfig {
+    encoder_adaptor: *const c_char,
+    llm: *const c_char,
+    embedding: *const c_char,
+    tokenizer: *const c_char,
+    system_prompt: *const c_char,
+    user_prompt: *const c_char,
+    max_new_tokens: i32,
+    temperature: f32,
+    top_p: f32,
+    seed: i32,
+    language: *const c_char,
+    itn: i32,
+    hotwords: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineFireRedAsrCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineQwen3ASRModelConfig {
+    conv_frontend: *const c_char,
+    encoder: *const c_char,
+    decoder: *const c_char,
+    tokenizer: *const c_char,
+    max_total_len: i32,
+    max_new_tokens: i32,
+    temperature: f32,
+    top_p: f32,
+    seed: i32,
+    hotwords: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineCohereTranscribeModelConfig {
+    encoder: *const c_char,
+    decoder: *const c_char,
+    language: *const c_char,
+    use_punct: i32,
+    use_itn: i32,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineModelConfig {
+    transducer: SherpaOnnxOfflineTransducerModelConfig,
+    paraformer: SherpaOnnxOfflineParaformerModelConfig,
+    nemo_ctc: SherpaOnnxOfflineNemoEncDecCtcModelConfig,
+    whisper: SherpaOnnxOfflineWhisperModelConfig,
+    tdnn: SherpaOnnxOfflineTdnnModelConfig,
+    tokens: *const c_char,
+    num_threads: i32,
+    debug: i32,
+    provider: *const c_char,
+    model_type: *const c_char,
+    modeling_unit: *const c_char,
+    bpe_vocab: *const c_char,
+    telespeech_ctc: *const c_char,
+    sense_voice: SherpaOnnxOfflineSenseVoiceModelConfig,
+    moonshine: SherpaOnnxOfflineMoonshineModelConfig,
+    fire_red_asr: SherpaOnnxOfflineFireRedAsrModelConfig,
+    dolphin: SherpaOnnxOfflineDolphinModelConfig,
+    zipformer_ctc: SherpaOnnxOfflineZipformerCtcModelConfig,
+    canary: SherpaOnnxOfflineCanaryModelConfig,
+    wenet_ctc: SherpaOnnxOfflineWenetCtcModelConfig,
+    omnilingual: SherpaOnnxOfflineOmnilingualAsrCtcModelConfig,
+    medasr: SherpaOnnxOfflineMedAsrCtcModelConfig,
+    funasr_nano: SherpaOnnxOfflineFunASRNanoModelConfig,
+    fire_red_asr_ctc: SherpaOnnxOfflineFireRedAsrCtcModelConfig,
+    qwen3_asr: SherpaOnnxOfflineQwen3ASRModelConfig,
+    cohere_transcribe: SherpaOnnxOfflineCohereTranscribeModelConfig,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineLMConfig {
+    model: *const c_char,
+    scale: f32,
+}
+
+#[repr(C)]
+struct SherpaOnnxHomophoneReplacerConfig {
+    dict_dir: *const c_char,
+    lexicon: *const c_char,
+    rule_fsts: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineRecognizerConfig {
+    feat_config: SherpaOnnxFeatureConfig,
+    model_config: SherpaOnnxOfflineModelConfig,
+    lm_config: SherpaOnnxOfflineLMConfig,
+    decoding_method: *const c_char,
+    max_active_paths: i32,
+    hotwords_file: *const c_char,
+    hotwords_score: f32,
+    rule_fsts: *const c_char,
+    rule_fars: *const c_char,
+    blank_penalty: f32,
+    hr: SherpaOnnxHomophoneReplacerConfig,
+}
+
+type FnCreateOfflineRecognizer =
+    unsafe extern "C" fn(*const SherpaOnnxOfflineRecognizerConfig) -> *const c_void;
+type FnDestroyOfflineRecognizer = unsafe extern "C" fn(*const c_void);
+type FnCreateOfflineStream = unsafe extern "C" fn(*const c_void) -> *const c_void;
+type FnDestroyOfflineStream = unsafe extern "C" fn(*const c_void);
+type FnAcceptWaveformOffline = unsafe extern "C" fn(*const c_void, i32, *const f32, i32);
+type FnDecodeOfflineStream = unsafe extern "C" fn(*const c_void, *const c_void);
+type FnGetOfflineStreamResultAsJson = unsafe extern "C" fn(*const c_void) -> *const c_char;
+type FnDestroyOfflineStreamResultJson = unsafe extern "C" fn(*const c_char);
+type FnGetVersionStr = unsafe extern "C" fn() -> *const c_char;
+
+struct SherpaApi {
+    _ort_handle: *mut c_void,
+    _sherpa_handle: *mut c_void,
+    lib_path: PathBuf,
+    version: Option<String>,
+    create_offline_recognizer: FnCreateOfflineRecognizer,
+    destroy_offline_recognizer: FnDestroyOfflineRecognizer,
+    create_offline_stream: FnCreateOfflineStream,
+    destroy_offline_stream: FnDestroyOfflineStream,
+    accept_waveform_offline: FnAcceptWaveformOffline,
+    decode_offline_stream: FnDecodeOfflineStream,
+    get_offline_stream_result_as_json: FnGetOfflineStreamResultAsJson,
+    destroy_offline_stream_result_json: FnDestroyOfflineStreamResultJson,
+}
+
+// Handles and C function pointers remain valid for the lifetime of the process
+// and all mutable recognizer calls are serialized by `LocalAsrEngine::recognizer`.
+unsafe impl Send for SherpaApi {}
+unsafe impl Sync for SherpaApi {}
+
+struct LoadedRecognizer {
+    ptr: *const c_void,
+    destroy: FnDestroyOfflineRecognizer,
+    model_path: PathBuf,
+    tokens_path: PathBuf,
+    language: String,
+    num_threads: i32,
+    load_ms: u64,
+}
+
+unsafe impl Send for LoadedRecognizer {}
+
+impl Drop for LoadedRecognizer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.destroy)(self.ptr) };
+        }
+    }
+}
+
+struct StreamGuard {
+    ptr: *const c_void,
+    destroy: FnDestroyOfflineStream,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.destroy)(self.ptr) };
+        }
+    }
+}
+
+struct ResultJsonGuard {
+    ptr: *const c_char,
+    destroy: FnDestroyOfflineStreamResultJson,
+}
+
+impl Drop for ResultJsonGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.destroy)(self.ptr) };
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalTranscribeResult {
+    pub text: String,
+    pub infer_ms: u64,
+    pub decode_ms: u64,
+    pub total_ms: u64,
+    pub audio_sec: f64,
+}
+
+pub struct LocalAsrEngine {
+    package_root: PathBuf,
+    home_dir: PathBuf,
+    api: OnceLock<Result<SherpaApi, String>>,
+    recognizer: Mutex<Option<LoadedRecognizer>>,
+    last_error: Mutex<Option<String>>,
+}
+
+impl LocalAsrEngine {
+    pub fn new(package_root: &Path, home_dir: &Path) -> Self {
+        Self {
+            package_root: package_root.to_path_buf(),
+            home_dir: home_dir.to_path_buf(),
+            api: OnceLock::new(),
+            recognizer: Mutex::new(None),
+            last_error: Mutex::new(None),
+        }
+    }
+
+    /// Resolve the effective ASR model directory (honoring `ASR_LOCAL_MODEL_DIR`
+    /// and `MULTICC_ASR_MODEL_DIR`, defaulting to `asr_installer.root()`).
+    pub fn model_dir(
+        &self,
+        settings: &VoiceSettingsStore,
+        asr_installer: &AsrInstaller,
+    ) -> PathBuf {
+        settings
+            .effective_env("ASR_LOCAL_MODEL_DIR")
+            .or_else(|| settings.effective_env("MULTICC_ASR_MODEL_DIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| asr_installer.root().to_path_buf())
+    }
+
+    pub fn sense_voice_paths(&self, model_dir: &Path) -> (PathBuf, PathBuf) {
+        let dir = model_dir.join(SENSE_VOICE_DIR_NAME);
+        (
+            dir.join(SENSE_VOICE_MODEL_FILE),
+            dir.join(SENSE_VOICE_TOKENS_FILE),
+        )
+    }
+
+    pub fn models_present(&self, model_dir: &Path) -> bool {
+        let (model_path, tokens_path) = self.sense_voice_paths(model_dir);
+        is_nonempty_file(&model_path) && is_nonempty_file(&tokens_path)
+    }
+
+    fn is_disabled(&self, settings: &VoiceSettingsStore) -> bool {
+        settings
+            .effective_env("ASR_LOCAL")
+            .map(|v| {
+                let low = v.trim().to_ascii_lowercase();
+                matches!(low.as_str(), "off" | "0" | "false" | "no" | "disabled")
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn find_library_path(&self) -> Option<PathBuf> {
+        let lib_name = sherpa_lib_filename()?;
+        for dir in self.candidate_lib_dirs() {
+            let candidate = dir.join(lib_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn candidate_lib_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Ok(explicit) = std::env::var("MULTICC_SHERPA_LIB_DIR") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                dirs.push(PathBuf::from(trimmed));
+            }
+        }
+        let pkg_subdir = platform_sherpa_package_name();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let pkg_canon =
+            std::fs::canonicalize(&self.package_root).unwrap_or_else(|_| self.package_root.clone());
+        let mut cur: Option<&Path> = Some(&pkg_canon);
+        for _ in 0..6 {
+            if let Some(path) = cur {
+                roots.push(path.to_path_buf());
+                cur = path.parent();
+            } else {
+                break;
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let exe_canon = std::fs::canonicalize(&exe).unwrap_or(exe);
+            if let Some(exe_dir) = exe_canon.parent() {
+                dirs.push(exe_dir.to_path_buf());
+                dirs.push(exe_dir.join("lib"));
+                dirs.push(exe_dir.join("../lib"));
+                dirs.push(exe_dir.join("../Resources/lib"));
+                let mut ecur: Option<&Path> = Some(exe_dir);
+                for _ in 0..8 {
+                    if let Some(path) = ecur {
+                        roots.push(path.to_path_buf());
+                        ecur = path.parent();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(pkg_name) = pkg_subdir {
+            for root in roots {
+                let candidate = root.join("node_modules").join(pkg_name);
+                if !dirs.contains(&candidate) {
+                    dirs.push(candidate);
+                }
+            }
+        }
+        dirs.push(
+            self.home_dir
+                .join(".multicc")
+                .join("asr-models")
+                .join("lib"),
+        );
+        dirs.push(self.home_dir.join(".multicc").join("asr-models"));
+        dirs.push(PathBuf::from("/opt/homebrew/lib"));
+        dirs.push(PathBuf::from("/usr/local/lib"));
+        dirs
+    }
+
+    pub fn is_available(
+        &self,
+        settings: &VoiceSettingsStore,
+        asr_installer: &AsrInstaller,
+    ) -> bool {
+        if self.is_disabled(settings) {
+            return false;
+        }
+        let model_dir = self.model_dir(settings, asr_installer);
+        if !self.models_present(&model_dir) {
+            return false;
+        }
+        if let Some(loaded) = self.api.get() {
+            return loaded.is_ok();
+        }
+        self.find_library_path().is_some()
+    }
+
+    pub fn status_json(
+        &self,
+        settings: &VoiceSettingsStore,
+        asr_installer: &AsrInstaller,
+    ) -> Value {
+        let model_dir = self.model_dir(settings, asr_installer);
+        let models_present = self.models_present(&model_dir);
+        let disabled = self.is_disabled(settings);
+        let lib_path = self.find_library_path();
+        let download = asr_installer.status();
+
+        let (loaded, load_ms) = self
+            .recognizer
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|r| (true, Some(r.load_ms))))
+            .unwrap_or((false, None));
+
+        let api_error = self
+            .api
+            .get()
+            .and_then(|res| res.as_ref().err().cloned())
+            .or_else(|| self.last_error.lock().ok().and_then(|guard| guard.clone()));
+
+        let api_version = self
+            .api
+            .get()
+            .and_then(|res| res.as_ref().ok())
+            .and_then(|api| api.version.clone());
+
+        let ready = !disabled && models_present && lib_path.is_some() && api_error.is_none();
+
+        let reason: Option<String> = if disabled {
+            Some("本地离线 ASR 已通过 ASR_LOCAL=off 禁用".to_string())
+        } else if !models_present {
+            Some("离线识别模型未下载（点击一键下载即可启用本地离线识别）".to_string())
+        } else if lib_path.is_none() {
+            Some("未找到 sherpa-onnx 原生动态库（libsherpa-onnx-c-api）".to_string())
+        } else {
+            api_error
+        };
+
+        let mut obj = json!({
+            "ready": ready,
+            "loaded": loaded,
+            "model": MODEL_DISPLAY_NAME,
+            "sampleRate": LOCAL_ASR_SAMPLE_RATE,
+            "modelsPresent": models_present,
+            "modelDir": model_dir.to_string_lossy(),
+            "libraryFound": lib_path.is_some(),
+            "download": download,
+        });
+        if let Some(ms) = load_ms {
+            obj["loadMs"] = json!(ms);
+        }
+        if let Some(ver) = api_version {
+            obj["sherpaVersion"] = json!(ver);
+        }
+        if let Some(msg) = reason {
+            obj["reason"] = json!(msg);
+        }
+        obj
+    }
+
+    fn get_or_load_api(&self) -> Result<&SherpaApi, String> {
+        let res = self
+            .api
+            .get_or_init(|| load_sherpa_api(&self.candidate_lib_dirs()));
+        match res {
+            Ok(api) => Ok(api),
+            Err(err) => Err(err.clone()),
+        }
+    }
+
+    fn record_error(&self, err: Option<String>) {
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = err;
+        }
+    }
+
+    /// Transcribe raw 16-bit signed little-endian mono PCM audio synchronously.
+    /// Call from `tokio::task::spawn_blocking` on async runtimes.
+    pub fn transcribe_pcm16_blocking(
+        &self,
+        pcm16: &[u8],
+        sample_rate: u32,
+        settings: &VoiceSettingsStore,
+        asr_installer: &AsrInstaller,
+    ) -> Result<LocalTranscribeResult, String> {
+        let t0 = Instant::now();
+        if self.is_disabled(settings) {
+            return Err("本地离线 ASR 已禁用（ASR_LOCAL=off）".to_string());
+        }
+        let model_dir = self.model_dir(settings, asr_installer);
+        let (model_path, tokens_path) = self.sense_voice_paths(&model_dir);
+        if !is_nonempty_file(&model_path) || !is_nonempty_file(&tokens_path) {
+            return Err(format!(
+                "本地 SenseVoice 模型文件不完整（目录: {}）",
+                model_dir.display()
+            ));
+        }
+
+        let language = settings
+            .effective_env("ASR_LOCAL_LANGUAGE")
+            .unwrap_or_else(|| "auto".to_string());
+        let num_threads = settings
+            .effective_env("ASR_LOCAL_THREADS")
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|n| (1..=16).contains(n))
+            .unwrap_or(2);
+
+        self.transcribe_pcm16_with_paths(
+            pcm16,
+            sample_rate,
+            &model_path,
+            &tokens_path,
+            &language,
+            num_threads,
+            t0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transcribe_pcm16_with_paths(
+        &self,
+        pcm16: &[u8],
+        sample_rate: u32,
+        model_path: &Path,
+        tokens_path: &Path,
+        language: &str,
+        num_threads: i32,
+        t0: Instant,
+    ) -> Result<LocalTranscribeResult, String> {
+        let rate = if sample_rate == 0 {
+            LOCAL_ASR_SAMPLE_RATE
+        } else {
+            sample_rate
+        };
+        let samples = pcm16_le_to_f32(pcm16);
+        let audio_sec = samples.len() as f64 / rate as f64;
+        if samples.is_empty() {
+            return Ok(LocalTranscribeResult {
+                text: String::new(),
+                infer_ms: 0,
+                decode_ms: 0,
+                total_ms: t0.elapsed().as_millis() as u64,
+                audio_sec: 0.0,
+            });
+        }
+
+        let api = match self.get_or_load_api() {
+            Ok(api) => api,
+            Err(err) => {
+                self.record_error(Some(err.clone()));
+                return Err(err);
+            }
+        };
+
+        let mut guard = self
+            .recognizer
+            .lock()
+            .map_err(|_| "本地 ASR 锁状态异常".to_string())?;
+
+        let needs_create = match guard.as_ref() {
+            Some(rec) => {
+                rec.model_path != model_path
+                    || rec.tokens_path != tokens_path
+                    || rec.language != language
+                    || rec.num_threads != num_threads
+            }
+            None => true,
+        };
+
+        if needs_create {
+            *guard = None;
+            let load_start = Instant::now();
+            let ptr =
+                create_sense_voice_recognizer(api, model_path, tokens_path, language, num_threads)?;
+            let load_ms = load_start.elapsed().as_millis() as u64;
+            eprintln!(
+                "[multicc/local-asr] SenseVoice loaded in {load_ms}ms (lib={}, lang={language}, threads={num_threads})",
+                api.lib_path.display()
+            );
+            *guard = Some(LoadedRecognizer {
+                ptr,
+                destroy: api.destroy_offline_recognizer,
+                model_path: model_path.to_path_buf(),
+                tokens_path: tokens_path.to_path_buf(),
+                language: language.to_string(),
+                num_threads,
+                load_ms,
+            });
+            self.record_error(None);
+        }
+
+        let rec = guard
+            .as_ref()
+            .ok_or_else(|| "本地 ASR 实例未初始化".to_string())?;
+
+        let infer_start = Instant::now();
+        let stream_ptr = unsafe { (api.create_offline_stream)(rec.ptr) };
+        if stream_ptr.is_null() {
+            return Err("SherpaOnnxCreateOfflineStream 返回空指针".to_string());
+        }
+        let stream = StreamGuard {
+            ptr: stream_ptr,
+            destroy: api.destroy_offline_stream,
+        };
+
+        unsafe {
+            (api.accept_waveform_offline)(
+                stream.ptr,
+                rate as i32,
+                samples.as_ptr(),
+                samples.len() as i32,
+            );
+            (api.decode_offline_stream)(rec.ptr, stream.ptr);
+        }
+
+        let json_ptr = unsafe { (api.get_offline_stream_result_as_json)(stream.ptr) };
+        if json_ptr.is_null() {
+            return Err("SherpaOnnxGetOfflineStreamResultAsJson 返回空指针".to_string());
+        }
+        let json_guard = ResultJsonGuard {
+            ptr: json_ptr,
+            destroy: api.destroy_offline_stream_result_json,
+        };
+
+        let raw_json = unsafe { CStr::from_ptr(json_guard.ptr) }
+            .to_string_lossy()
+            .into_owned();
+        drop(json_guard);
+        drop(stream);
+
+        let infer_ms = infer_start.elapsed().as_millis() as u64;
+        let text = serde_json::from_str::<Value>(&raw_json)
+            .ok()
+            .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+
+        Ok(LocalTranscribeResult {
+            text,
+            infer_ms,
+            decode_ms: 0,
+            total_ms: t0.elapsed().as_millis() as u64,
+            audio_sec,
+        })
+    }
+
+    /// Transcribe an uploaded audio file (WAV directly in Rust, or compressed
+    /// webm/m4a/ogg/mp3 via `ffmpeg`) synchronously.
+    pub fn transcribe_audio_bytes_blocking(
+        &self,
+        audio_bytes: &[u8],
+        settings: &VoiceSettingsStore,
+        asr_installer: &AsrInstaller,
+    ) -> Result<LocalTranscribeResult, String> {
+        let t0 = Instant::now();
+        let decode_start = Instant::now();
+        let (pcm16, sample_rate) = if audio_bytes.len() >= 12
+            && &audio_bytes[0..4] == b"RIFF"
+            && &audio_bytes[8..12] == b"WAVE"
+        {
+            match parse_wav_pcm16(audio_bytes) {
+                Ok(parsed) => parsed,
+                Err(_) => (decode_via_ffmpeg(audio_bytes)?, LOCAL_ASR_SAMPLE_RATE),
+            }
+        } else {
+            (decode_via_ffmpeg(audio_bytes)?, LOCAL_ASR_SAMPLE_RATE)
+        };
+        let decode_ms = decode_start.elapsed().as_millis() as u64;
+
+        let mut res =
+            self.transcribe_pcm16_blocking(&pcm16, sample_rate, settings, asr_installer)?;
+        res.decode_ms = decode_ms;
+        res.total_ms = t0.elapsed().as_millis() as u64;
+        Ok(res)
+    }
+}
+
+fn create_sense_voice_recognizer(
+    api: &SherpaApi,
+    model_path: &Path,
+    tokens_path: &Path,
+    language: &str,
+    num_threads: i32,
+) -> Result<*const c_void, String> {
+    let c_model = path_to_cstring(model_path)?;
+    let c_tokens = path_to_cstring(tokens_path)?;
+    let c_lang = CString::new(language).map_err(|e| format!("无效语言参数: {e}"))?;
+    let c_provider = CString::new("cpu").unwrap();
+    let c_decoding = CString::new("greedy_search").unwrap();
+    let c_empty = CString::new("").unwrap();
+
+    let mut cfg: SherpaOnnxOfflineRecognizerConfig = unsafe { std::mem::zeroed() };
+    cfg.feat_config.sample_rate = LOCAL_ASR_SAMPLE_RATE as i32;
+    cfg.feat_config.feature_dim = 80;
+
+    cfg.model_config.tokens = c_tokens.as_ptr();
+    cfg.model_config.num_threads = num_threads;
+    cfg.model_config.debug = 0;
+    cfg.model_config.provider = c_provider.as_ptr();
+    cfg.model_config.model_type = c_empty.as_ptr();
+    cfg.model_config.modeling_unit = c_empty.as_ptr();
+    cfg.model_config.bpe_vocab = c_empty.as_ptr();
+    cfg.model_config.telespeech_ctc = c_empty.as_ptr();
+
+    cfg.model_config.sense_voice.model = c_model.as_ptr();
+    cfg.model_config.sense_voice.language = c_lang.as_ptr();
+    cfg.model_config.sense_voice.use_itn = 1;
+
+    cfg.decoding_method = c_decoding.as_ptr();
+    cfg.max_active_paths = 4;
+
+    let ptr = unsafe { (api.create_offline_recognizer)(&cfg) };
+    if ptr.is_null() {
+        return Err(format!(
+            "SherpaOnnxCreateOfflineRecognizer 初始化失败（model={}）",
+            model_path.display()
+        ));
+    }
+    Ok(ptr)
+}
+
+fn path_to_cstring(path: &Path) -> Result<CString, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("路径包含非 UTF-8 字符: {}", path.display()))?;
+    CString::new(text).map_err(|e| format!("路径包含 NUL 字节: {e}"))
+}
+
+fn is_nonempty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn pcm16_le_to_f32(pcm16: &[u8]) -> Vec<f32> {
+    let (chunks, _) = pcm16.as_chunks::<2>();
+    let mut out = Vec::with_capacity(chunks.len());
+    for pair in chunks {
+        let sample = i16::from_le_bytes([pair[0], pair[1]]);
+        out.push(f32::from(sample) / 32768.0);
+    }
+    out
+}
+
+/// Parse an uncompressed 16-bit PCM WAV file into mono 16-bit little-endian PCM
+/// bytes plus its sample rate (sherpa-onnx resamples any sample rate internally).
+pub fn parse_wav_pcm16(bytes: &[u8]) -> Result<(Vec<u8>, u32), String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("不是有效的 WAV 文件".to_string());
+    }
+    let mut offset = 12usize;
+    let mut audio_format: Option<u16> = None;
+    let mut channels: Option<u16> = None;
+    let mut sample_rate: Option<u32> = None;
+    let mut bits_per_sample: Option<u16> = None;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while offset + 8 <= bytes.len() {
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let payload_start = offset + 8;
+        let payload_end = payload_start.saturating_add(chunk_size).min(bytes.len());
+        if chunk_id == b"fmt " && payload_end >= payload_start + 16 {
+            let fmt = &bytes[payload_start..payload_end];
+            audio_format = Some(u16::from_le_bytes([fmt[0], fmt[1]]));
+            channels = Some(u16::from_le_bytes([fmt[2], fmt[3]]));
+            sample_rate = Some(u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]));
+            bits_per_sample = Some(u16::from_le_bytes([fmt[14], fmt[15]]));
+        } else if chunk_id == b"data" {
+            data_slice = Some(&bytes[payload_start..payload_end]);
+            break;
+        }
+        // Chunks are word-aligned (padded to even byte boundary).
+        let padded = chunk_size + (chunk_size & 1);
+        offset = payload_start.saturating_add(padded);
+    }
+
+    let fmt = audio_format.ok_or_else(|| "WAV 缺少 fmt 块".to_string())?;
+    let ch = channels.unwrap_or(1);
+    let rate = sample_rate.unwrap_or(LOCAL_ASR_SAMPLE_RATE);
+    let bits = bits_per_sample.unwrap_or(16);
+    if fmt != 1 || bits != 16 || ch == 0 {
+        return Err(format!(
+            "不支持的 WAV 编码（format={fmt}, channels={ch}, bits={bits}）"
+        ));
+    }
+    let raw = data_slice.ok_or_else(|| "WAV 缺少 data 块".to_string())?;
+    if ch == 1 {
+        let aligned_len = raw.len() & !1;
+        return Ok((raw[..aligned_len].to_vec(), rate));
+    }
+
+    let frame_bytes = (ch as usize) * 2;
+    let frames = raw.len() / frame_bytes;
+    let mut mono = Vec::with_capacity(frames * 2);
+    for frame in raw.chunks_exact(frame_bytes) {
+        let mut acc: i32 = 0;
+        for sample_pair in frame.as_chunks::<2>().0 {
+            acc += i16::from_le_bytes([sample_pair[0], sample_pair[1]]) as i32;
+        }
+        let avg = (acc / (ch as i32)).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        mono.extend_from_slice(&avg.to_le_bytes());
+    }
+    Ok((mono, rate))
+}
+
+fn find_ffmpeg() -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let bin = dir.join(if cfg!(windows) {
+                "ffmpeg.exe"
+            } else {
+                "ffmpeg"
+            });
+            if bin.is_file() {
+                return Some(bin);
+            }
+        }
+    }
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let bin = Path::new(dir).join("ffmpeg");
+        if bin.is_file() {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+fn decode_via_ffmpeg(audio_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let ffmpeg = find_ffmpeg()
+        .ok_or_else(|| "未找到 ffmpeg，无法将压缩音频解码为本地离线识别所需的 PCM16".to_string())?;
+    let mut child = Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-f",
+            "s16le",
+            "-acodec",
+            "pcm_s16le",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 ffmpeg 失败: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        // Ignore broken-pipe if ffmpeg finishes early on malformed input.
+        let _ = stdin.write_all(audio_bytes);
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("等待 ffmpeg 解码失败: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(format!("ffmpeg 解码音频失败: {stderr}"));
+    }
+    Ok(output.stdout)
+}
+
+fn sherpa_lib_filename() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        Some("libsherpa-onnx-c-api.dylib")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some("libsherpa-onnx-c-api.so")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn ort_lib_filename() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        Some("libonnxruntime.dylib")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some("libonnxruntime.so")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn platform_sherpa_package_name() -> Option<&'static str> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some("sherpa-onnx-darwin-arm64")
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Some("sherpa-onnx-darwin-x64")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some("sherpa-onnx-linux-x64")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Some("sherpa-onnx-linux-arm64")
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn last_dlerror() -> String {
+    let ptr = unsafe { libc::dlerror() };
+    if ptr.is_null() {
+        "unknown dlopen error".to_string()
+    } else {
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+#[cfg(unix)]
+unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, String> {
+    let cname = CString::new(name).map_err(|e| format!("符号名无效 ({name}): {e}"))?;
+    let sym = libc::dlsym(handle, cname.as_ptr());
+    if sym.is_null() {
+        return Err(format!("缺少符号 {name}: {}", last_dlerror()));
+    }
+    Ok(std::mem::transmute_copy(&sym))
+}
+
+#[cfg(unix)]
+fn load_sherpa_api(candidate_dirs: &[PathBuf]) -> Result<SherpaApi, String> {
+    let lib_name =
+        sherpa_lib_filename().ok_or_else(|| "当前平台暂不支持动态加载 sherpa-onnx".to_string())?;
+    let mut last_err = String::new();
+
+    // Try concrete files in candidate directories first, then bare library name via system loader.
+    let mut candidates: Vec<(Option<PathBuf>, PathBuf)> = Vec::new();
+    for dir in candidate_dirs {
+        let lib_path = dir.join(lib_name);
+        if lib_path.is_file() {
+            let ort_path = ort_lib_filename()
+                .map(|n| dir.join(n))
+                .filter(|p| p.is_file());
+            candidates.push((ort_path, lib_path));
+        }
+    }
+    candidates.push((None, PathBuf::from(lib_name)));
+
+    for (ort_path, lib_path) in candidates {
+        let mut ort_handle = std::ptr::null_mut();
+        if let Some(ort) = ort_path {
+            if let Ok(c_ort) = path_to_cstring(&ort) {
+                ort_handle =
+                    unsafe { libc::dlopen(c_ort.as_ptr(), libc::RTLD_LAZY | libc::RTLD_GLOBAL) };
+            }
+        }
+        let c_lib = match path_to_cstring(&lib_path) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let handle = unsafe { libc::dlopen(c_lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            last_err = format!("dlopen({}) 失败: {}", lib_path.display(), last_dlerror());
+            continue;
+        }
+
+        let loaded = unsafe {
+            (|| -> Result<SherpaApi, String> {
+                let create_offline_recognizer: FnCreateOfflineRecognizer =
+                    load_sym(handle, "SherpaOnnxCreateOfflineRecognizer")?;
+                let destroy_offline_recognizer: FnDestroyOfflineRecognizer =
+                    load_sym(handle, "SherpaOnnxDestroyOfflineRecognizer")?;
+                let create_offline_stream: FnCreateOfflineStream =
+                    load_sym(handle, "SherpaOnnxCreateOfflineStream")?;
+                let destroy_offline_stream: FnDestroyOfflineStream =
+                    load_sym(handle, "SherpaOnnxDestroyOfflineStream")?;
+                let accept_waveform_offline: FnAcceptWaveformOffline =
+                    load_sym(handle, "SherpaOnnxAcceptWaveformOffline")?;
+                let decode_offline_stream: FnDecodeOfflineStream =
+                    load_sym(handle, "SherpaOnnxDecodeOfflineStream")?;
+                let get_offline_stream_result_as_json: FnGetOfflineStreamResultAsJson =
+                    load_sym(handle, "SherpaOnnxGetOfflineStreamResultAsJson")?;
+                let destroy_offline_stream_result_json: FnDestroyOfflineStreamResultJson =
+                    load_sym(handle, "SherpaOnnxDestroyOfflineStreamResultJson")?;
+
+                let version = load_sym::<FnGetVersionStr>(handle, "SherpaOnnxGetVersionStr")
+                    .ok()
+                    .and_then(|f| {
+                        let ptr = f();
+                        (!ptr.is_null()).then(|| CStr::from_ptr(ptr).to_string_lossy().into_owned())
+                    });
+
+                Ok(SherpaApi {
+                    _ort_handle: ort_handle,
+                    _sherpa_handle: handle,
+                    lib_path: lib_path.clone(),
+                    version,
+                    create_offline_recognizer,
+                    destroy_offline_recognizer,
+                    create_offline_stream,
+                    destroy_offline_stream,
+                    accept_waveform_offline,
+                    decode_offline_stream,
+                    get_offline_stream_result_as_json,
+                    destroy_offline_stream_result_json,
+                })
+            })()
+        };
+
+        match loaded {
+            Ok(api) => return Ok(api),
+            Err(err) => {
+                unsafe {
+                    libc::dlclose(handle);
+                }
+                last_err = format!("加载 {} 符号失败: {err}", lib_path.display());
+            }
+        }
+    }
+
+    Err(if last_err.is_empty() {
+        "未找到 sherpa-onnx 原生动态库".to_string()
+    } else {
+        last_err
+    })
+}
+
+#[cfg(not(unix))]
+fn load_sherpa_api(_candidate_dirs: &[PathBuf]) -> Result<SherpaApi, String> {
+    Err("当前平台暂不支持纯 Rust 本地离线 sherpa-onnx 加载".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_wav(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+        let mut data = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            data.extend_from_slice(&s.to_le_bytes());
+        }
+        let data_len = data.len() as u32;
+        let byte_rate = sample_rate * (channels as u32) * 2;
+        let block_align = channels * 2;
+        let mut wav = Vec::with_capacity(44 + data.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&data);
+        wav
+    }
+
+    #[test]
+    fn wav_parser_decodes_mono_and_stereo_pcm16() {
+        let mono_wav = make_wav(16_000, 1, &[100, -200, 300, -400]);
+        let (pcm, rate) = parse_wav_pcm16(&mono_wav).expect("mono wav parses");
+        assert_eq!(rate, 16_000);
+        assert_eq!(pcm.len(), 8);
+
+        let stereo_wav = make_wav(48_000, 2, &[1000, 3000, -1000, -3000]);
+        let (pcm, rate) = parse_wav_pcm16(&stereo_wav).expect("stereo wav parses");
+        assert_eq!(rate, 48_000);
+        assert_eq!(pcm.len(), 4);
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 2000);
+        assert_eq!(i16::from_le_bytes([pcm[2], pcm[3]]), -2000);
+    }
+
+    #[test]
+    fn sense_voice_loads_and_decodes_when_installed() {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let pkg = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let engine = LocalAsrEngine::new(&pkg, &home);
+        let model_dir = home.join(".multicc").join("asr-models");
+        if !engine.models_present(&model_dir) || engine.find_library_path().is_none() {
+            // Skip cleanly on CI machines without local SenseVoice models / dylib.
+            return;
+        }
+        let (model_path, tokens_path) = engine.sense_voice_paths(&model_dir);
+        // 0.5s of quiet PCM16 audio @ 16kHz
+        let silence = vec![0u8; 16_000];
+        let res = engine
+            .transcribe_pcm16_with_paths(
+                &silence,
+                16_000,
+                &model_path,
+                &tokens_path,
+                "auto",
+                2,
+                Instant::now(),
+            )
+            .expect("SenseVoice decodes silence cleanly");
+        assert!(res.audio_sec > 0.49 && res.audio_sec < 0.51);
+    }
+}

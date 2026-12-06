@@ -8,6 +8,7 @@
 
 pub mod asr_installer;
 pub mod gateway_service;
+pub mod local_asr;
 pub mod proxy;
 pub mod qwen_installer;
 pub mod settings;
@@ -21,6 +22,7 @@ use serde_json::{json, Map, Value};
 
 use self::asr_installer::AsrInstaller;
 use self::gateway_service::LaunchRegistry;
+use self::local_asr::LocalAsrEngine;
 use self::qwen_installer::QwenAudioInstaller;
 use self::settings::VoiceSettingsStore;
 use self::supervisor::QwenAudioSupervisor;
@@ -28,6 +30,7 @@ use self::supervisor::QwenAudioSupervisor;
 pub struct VoiceNativeRuntime {
     pub settings: Arc<VoiceSettingsStore>,
     pub asr_installer: Arc<AsrInstaller>,
+    pub local_asr: Arc<LocalAsrEngine>,
     pub qwen_installer: Arc<QwenAudioInstaller>,
     pub supervisor: Arc<QwenAudioSupervisor>,
     pub launches: Arc<LaunchRegistry>,
@@ -38,6 +41,7 @@ impl VoiceNativeRuntime {
     pub fn new(package_root: &Path, data_root: &Path, home_dir: &Path, public_port: u16) -> Self {
         let settings = Arc::new(VoiceSettingsStore::new(package_root, data_root));
         let asr_installer = Arc::new(AsrInstaller::new(home_dir));
+        let local_asr = Arc::new(LocalAsrEngine::new(package_root, home_dir));
         let qwen_installer = Arc::new(QwenAudioInstaller::new(home_dir));
         let router_cwd = qwen_installer.runtime_root().join("voice-router");
         let supervisor = Arc::new(QwenAudioSupervisor::new(
@@ -49,6 +53,7 @@ impl VoiceNativeRuntime {
         Self {
             settings,
             asr_installer,
+            local_asr,
             qwen_installer,
             supervisor,
             launches: Arc::new(LaunchRegistry::new()),
@@ -73,12 +78,16 @@ impl VoiceNativeRuntime {
     }
 
     pub fn settings_facts(&self) -> Value {
-        self.settings
-            .settings_facts(&self.asr_installer, self.qwen_installer.status())
+        self.settings.settings_facts(
+            &self.asr_installer,
+            &self.local_asr,
+            self.qwen_installer.status(),
+        )
     }
 
     pub fn readiness_facts(&self) -> Value {
-        self.settings.readiness_facts(&self.asr_installer)
+        self.settings
+            .readiness_facts(&self.asr_installer, &self.local_asr)
     }
 
     pub async fn apply_settings(
