@@ -11,7 +11,7 @@ use multicc_core::{
     chat_history_file, cli_capability, cli_switch,
     docs_memory_routes::WORKTREE_SUBDIR,
     js::{self, JsString, JsValue as V},
-    quota_guard, random_id, session_create_record as create_rules,
+    provider_catalog, quota_guard, random_id, session_create_record as create_rules,
     session_pending_configuration::CONFIG_FIELDS,
     session_records::{iso_timestamp_now, RecordTables, SessionRecords},
     task_domain::text,
@@ -168,9 +168,21 @@ fn provider_rows(root: &Path) -> Result<Vec<Value>, String> {
     Ok(Vec::new())
 }
 
-fn provider_exists(rows: &[Value], raw_cli: &str, id: &str) -> bool {
+fn provider_exists(root: &Path, home: &Path, raw_cli: &str, id: &str) -> Result<bool, String> {
     let cli = create_rules::provider_family(raw_cli);
-    id == format!("{cli}-official")
+    // Named Codex accounts are resolved from the same directory as the picker.
+    if id != "codex-official"
+        && provider_catalog::is_official_provider_id("codex", Some(&json!(id)))
+    {
+        if cli != "codex" {
+            return Ok(false);
+        }
+        return provider_catalog::lookup(root, home, cli, id)
+            .map(|account| account.is_some())
+            .map_err(|_| "provider lookup failed".into());
+    }
+    let rows = provider_rows(root)?;
+    Ok(id == format!("{cli}-official")
         || id == format!("{cli}-native:default")
         || (create_rules::is_vendor_native_line(id) && id.starts_with(&format!("{cli}-native:")))
         || rows.iter().any(|row| {
@@ -180,10 +192,10 @@ fn provider_exists(rows: &[Value], raw_cli: &str, id: &str) -> bool {
                     || row["compatibleClis"]
                         .as_array()
                         .is_some_and(|clis| clis.iter().any(|c| c == raw_cli || c == cli)))
-        })
+        }))
 }
 
-fn apply_profile(root: &Path, record: &mut Value, body: &Value) -> Result<(), String> {
+fn apply_profile(root: &Path, home: &Path, record: &mut Value, body: &Value) -> Result<(), String> {
     let cli = record["cli"].as_str().unwrap_or("claude").to_owned();
     for key in ["claudeWorkflow", "preferSubtasks"] {
         if let Some(value) = body.get(key) {
@@ -244,9 +256,8 @@ fn apply_profile(root: &Path, record: &mut Value, body: &Value) -> Result<(), St
     }
     if body.get("provider").is_some() {
         let mut provider = trimmed(body, "provider")?;
-        if provider.as_str().is_some_and(|id| id != "_default_") {
-            let rows = provider_rows(root)?;
-            if !provider_exists(&rows, &cli, provider.as_str().unwrap_or_default()) {
+        if let Some(id) = provider.as_str().filter(|id| *id != "_default_") {
+            if !provider_exists(root, home, &cli, id)? {
                 return Err(fail(400, "invalid provider"));
             }
         }
@@ -296,8 +307,7 @@ fn apply_profile(root: &Path, record: &mut Value, body: &Value) -> Result<(), St
                 .as_str()
                 .filter(|p| !p.is_empty())
                 .ok_or_else(|| fail(400, multicc_core::session_subagent::ERR_INVALID_PROVIDER))?;
-            let rows = provider_rows(root)?;
-            if !provider_exists(&rows, &cli, id) {
+            if !provider_exists(root, home, &cli, id)? {
                 return Err(fail(
                     400,
                     multicc_core::session_subagent::ERR_INVALID_PROVIDER,
@@ -436,7 +446,7 @@ async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<
                     .expect("session")
                     .extend(profile.clone());
             }
-            apply_profile(&root, &mut draft, &request)?;
+            apply_profile(&root, &home, &mut draft, &request)?;
             if busy || !pending.is_null() {
                 let profile = CONFIG_FIELDS
                     .into_iter()
@@ -525,10 +535,10 @@ pub(super) async fn patch_provider_session(
             map.extend(profile.clone());
         }
     }
-    let root = app.data_root.clone();
+    let (root, home) = (app.data_root.clone(), app.home_dir.clone());
     let request = body.clone();
     let mut preview = tokio::task::spawn_blocking(move || {
-        apply_profile(&root, &mut draft, &request)?;
+        apply_profile(&root, &home, &mut draft, &request)?;
         Ok::<Value, String>(draft)
     })
     .await
@@ -645,7 +655,7 @@ fn initialize_configuration(
     record: &mut Value,
     input: &Value,
 ) -> Result<(), String> {
-    apply_profile(root, record, input)?;
+    apply_profile(root, home, record, input)?;
     apply_preferences(home, record, input)?;
     record["autoCommit"] = json!(create_rules::auto_commit(input["autoCommit"] == false));
     crate::ws_chat_native::session_list::normalize_provider(record);
