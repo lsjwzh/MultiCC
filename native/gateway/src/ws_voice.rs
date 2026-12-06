@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::app::express::{self, RequestCtx};
+use crate::app::voice_native::local_asr::{trim_pcm16_silence, trim_pcm16_silence_with_stats};
 use crate::app::App;
 use crate::ws_chat;
 use crate::ws_machines::{close_frame, Io};
@@ -862,9 +863,38 @@ where
                 };
                 match parsed.get("type").and_then(Value::as_str) {
                     Some("ping") => {
-                        let _ = client_ws
+                        if client_ws
                             .send(Message::Text(json!({"type": "pong"}).to_string().into()))
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Some("warmup") => {
+                        let available = app.voice_native.local_asr.is_available(
+                            &app.voice_native.settings,
+                            &app.voice_native.asr_installer,
+                        );
+                        if available {
+                            let local_asr = Arc::clone(&app.voice_native.local_asr);
+                            let settings = Arc::clone(&app.voice_native.settings);
+                            let installer = Arc::clone(&app.voice_native.asr_installer);
+                            tokio::task::spawn_blocking(move || {
+                                local_asr.warmup_blocking(&settings, &installer);
+                            });
+                        }
+                        if client_ws
+                            .send(Message::Text(
+                                json!({"type": "warmed", "ready": available})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
                     Some("start") => {
                         let requested = parsed
@@ -890,7 +920,7 @@ where
                             }
                         };
                         let keep_going = match provider {
-                            AsrProvider::Local => run_local_turn(&app, &mut client_ws).await,
+                            AsrProvider::Local => run_local_turn(&app, &mut client_ws, &lang).await,
                             AsrProvider::OpenAi => {
                                 run_openai_turn(&app, &mut client_ws, &lang).await
                             }
@@ -911,8 +941,13 @@ where
                     _ => {}
                 }
             }
+            Message::Binary(_) => {
+                // Ignore harmless trailing audio frames arriving between turns.
+            }
             Message::Ping(payload) => {
-                let _ = client_ws.send(Message::Pong(payload)).await;
+                if client_ws.send(Message::Pong(payload)).await.is_err() {
+                    return;
+                }
             }
             Message::Close(_) => {
                 let _ = client_ws.close(None).await;
@@ -1812,10 +1847,11 @@ async fn transcribe_pcm_whisper(
     prompt: Option<String>,
     pcm: Vec<u8>,
 ) -> Result<String, String> {
-    if pcm.len() < 3200 || !pcm16_has_speech(&pcm) {
+    let trimmed = trim_pcm16_silence(&pcm, WHISPER_WS_SAMPLE_RATE);
+    if trimmed.is_empty() {
         return Ok(String::new());
     }
-    let wav = pcm16_to_wav(WHISPER_WS_SAMPLE_RATE, &pcm);
+    let wav = pcm16_to_wav(WHISPER_WS_SAMPLE_RATE, trimmed);
     let (content_type, body) =
         build_wav_multipart(&wav, &model, language.as_deref(), prompt.as_deref());
     let resp = client
@@ -2022,36 +2058,39 @@ where
                                             Err(_) => {}
                                         }
                                     }
-                                    if !last_text.is_empty() {
-                                        let _ = client_ws
+                                    if !last_text.is_empty()
+                                        && client_ws
                                             .send(Message::Text(
                                                 json!({"type": "final", "text": last_text})
                                                     .to_string()
                                                     .into(),
                                             ))
-                                            .await;
+                                            .await
+                                            .is_err()
+                                    {
+                                        return false;
                                     }
-                                    let _ = client_ws
+                                    return client_ws
                                         .send(Message::Text(
                                             json!({"type": "done", "text": last_text})
                                                 .to_string()
                                                 .into(),
                                         ))
-                                        .await;
-                                    return true;
+                                        .await
+                                        .is_ok();
                                 }
                                 Some("cancel") => {
                                     if let Some((_, _, handle)) = inflight.take() {
                                         handle.abort();
                                     }
-                                    let _ = client_ws
+                                    return client_ws
                                         .send(Message::Text(
                                             json!({"type": "done", "text": "", "cancelled": true})
                                                 .to_string()
                                                 .into(),
                                         ))
-                                        .await;
-                                    return true;
+                                        .await
+                                        .is_ok();
                                 }
                                 Some("ping") => {
                                     let _ = client_ws
@@ -2084,7 +2123,73 @@ const LOCAL_WS_SAMPLE_RATE: u32 = 16_000;
 const LOCAL_WS_PARTIAL_INTERVAL_MS: u64 = 700;
 const LOCAL_WS_MIN_NEW_BYTES: usize = 9_600; // 0.3s @ 16kHz 16-bit mono
 const LOCAL_WS_PAUSE_MS: u64 = 450;
+const LOCAL_WS_PREROLL_BYTES: usize = 3_200; // 100ms @ 16kHz 16-bit mono
 const LOCAL_WS_MAX_SEGMENT_BYTES: usize = 28 * 32_000; // 28s safety cap (< SenseVoice 30s window)
+const SHORT_FOREIGN_HALLUCINATION_MAX_VOICED_MS: u64 = 350;
+
+fn is_kana_or_hangul(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3040}'..='\u{30FF}' // Hiragana & Katakana
+            | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
+            | '\u{FF65}'..='\u{FF9F}' // Halfwidth Katakana
+            | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
+            | '\u{1100}'..='\u{11FF}' // Hangul Jamo
+            | '\u{3130}'..='\u{318F}' // Hangul Compatibility Jamo
+    )
+}
+
+fn is_hallucination_ignorable_punct(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '。' | '，'
+                | '！'
+                | '？'
+                | '、'
+                | '；'
+                | '：'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '…'
+                | '—'
+                | '·'
+                | '～'
+        )
+}
+
+/// Strip isolated short Japanese kana / Korean Hangul phantom hallucinations
+/// (e.g. `いよ。`, `あ。`, `아.`) produced by SenseVoice `language="auto"` on
+/// brief trailing breaths (< 350ms voiced audio) when the client requested `zh`.
+/// Leaves Chinese, English, longer utterances, and non-`zh` clients untouched.
+fn filter_short_foreign_hallucination(text: &str, voiced_ms: u64, client_lang: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || voiced_ms >= SHORT_FOREIGN_HALLUCINATION_MAX_VOICED_MS {
+        return trimmed.to_owned();
+    }
+    let lang = client_lang.trim().to_ascii_lowercase();
+    let is_zh = lang == "zh" || lang.starts_with("zh-") || lang.starts_with("zh_");
+    if !is_zh {
+        return trimmed.to_owned();
+    }
+    let core: Vec<char> = trimmed
+        .chars()
+        .filter(|c| !is_hallucination_ignorable_punct(*c))
+        .collect();
+    if !core.is_empty() && core.len() <= 3 && core.iter().all(|c| is_kana_or_hangul(*c)) {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
 
 fn join_transcript_segments(base: &str, addition: &str) -> String {
     let left = base.trim();
@@ -2110,27 +2215,43 @@ fn join_transcript_segments(base: &str, addition: &str) -> String {
     }
 }
 
-async fn transcribe_pcm_local(app: &App, pcm: Vec<u8>) -> Result<String, String> {
-    if pcm.len() < 3200 || !pcm16_has_speech(&pcm) {
-        return Ok(String::new());
+fn spawn_local_transcribe_task(
+    app: &App,
+    pcm: &[u8],
+    client_lang: &str,
+) -> Option<tokio::task::JoinHandle<Result<String, String>>> {
+    let (trimmed, voiced_ms) = trim_pcm16_silence_with_stats(pcm, LOCAL_WS_SAMPLE_RATE);
+    if trimmed.is_empty() {
+        return None;
     }
+    let owned = trimmed.to_vec();
+    let lang = client_lang.to_owned();
     let local_asr = Arc::clone(&app.voice_native.local_asr);
     let settings = Arc::clone(&app.voice_native.settings);
     let installer = Arc::clone(&app.voice_native.asr_installer);
-    tokio::task::spawn_blocking(move || {
+    Some(tokio::task::spawn_blocking(move || {
         local_asr
-            .transcribe_pcm16_blocking(&pcm, LOCAL_WS_SAMPLE_RATE, &settings, &installer)
-            .map(|r| r.text)
-    })
-    .await
-    .map_err(|e| format!("本地 ASR 线程异常: {e}"))?
+            .transcribe_pcm16_blocking(&owned, LOCAL_WS_SAMPLE_RATE, &settings, &installer)
+            .map(|r| filter_short_foreign_hallucination(&r.text, voiced_ms, &lang))
+    }))
+}
+
+async fn transcribe_pcm_local(
+    app: &App,
+    pcm: Vec<u8>,
+    client_lang: &str,
+) -> Result<String, String> {
+    let Some(task) = spawn_local_transcribe_task(app, &pcm, client_lang) else {
+        return Ok(String::new());
+    };
+    task.await.map_err(|e| format!("本地 ASR 线程异常: {e}"))?
 }
 
 /// In-process local offline SenseVoice ASR over WebSocket:
 /// streams 16kHz PCM16, emits ~700ms live `partial` updates while speaking,
 /// commits segments on 450ms silence pauses (`final`), and flushes immediately
 /// on `stop` (~50-100ms latency, zero network hop).
-async fn run_local_turn<S>(app: &App, client_ws: &mut WebSocketStream<S>) -> bool
+async fn run_local_turn<S>(app: &App, client_ws: &mut WebSocketStream<S>, lang: &str) -> bool
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -2160,6 +2281,7 @@ where
     }
 
     let mut pending_byte: Option<u8> = None;
+    let mut preroll_buf: Vec<u8> = Vec::new();
     let mut segment_buf: Vec<u8> = Vec::new();
     let mut segment_has_speech = false;
     let mut last_partial_len: usize = 0;
@@ -2183,9 +2305,9 @@ where
                         match handle.await {
                             Ok(Ok(text)) => {
                                 if is_commit {
+                                    current_partial.clear();
                                     if !text.is_empty() {
                                         committed_text = join_transcript_segments(&committed_text, &text);
-                                        current_partial.clear();
                                         if client_ws
                                             .send(Message::Text(
                                                 json!({"type": "final", "text": committed_text})
@@ -2240,49 +2362,25 @@ where
                     if pause_commit || force_commit {
                         let snap = std::mem::take(&mut segment_buf);
                         let snap_len = snap.len();
+                        preroll_buf.clear();
                         segment_has_speech = false;
                         speech_since_pause = false;
                         silent_ms = 0;
                         last_partial_len = 0;
                         last_dispatch_at = tokio::time::Instant::now();
-                        let local_asr = Arc::clone(&app.voice_native.local_asr);
-                        let settings = Arc::clone(&app.voice_native.settings);
-                        let installer = Arc::clone(&app.voice_native.asr_installer);
-                        let task = tokio::task::spawn_blocking(move || {
-                            if snap.len() < 3200 || !pcm16_has_speech(&snap) {
-                                return Ok(String::new());
-                            }
-                            local_asr
-                                .transcribe_pcm16_blocking(
-                                    &snap,
-                                    LOCAL_WS_SAMPLE_RATE,
-                                    &settings,
-                                    &installer,
-                                )
-                                .map(|r| r.text)
-                        });
-                        inflight = Some((snap_len, true, task));
+                        if let Some(task) = spawn_local_transcribe_task(app, &snap, lang) {
+                            inflight = Some((snap_len, true, task));
+                        } else {
+                            current_partial.clear();
+                        }
                     } else if periodic_partial {
-                        let snap = segment_buf.clone();
-                        let snap_len = snap.len();
+                        let snap_len = segment_buf.len();
                         last_dispatch_at = tokio::time::Instant::now();
-                        let local_asr = Arc::clone(&app.voice_native.local_asr);
-                        let settings = Arc::clone(&app.voice_native.settings);
-                        let installer = Arc::clone(&app.voice_native.asr_installer);
-                        let task = tokio::task::spawn_blocking(move || {
-                            if snap.len() < 3200 || !pcm16_has_speech(&snap) {
-                                return Ok(String::new());
-                            }
-                            local_asr
-                                .transcribe_pcm16_blocking(
-                                    &snap,
-                                    LOCAL_WS_SAMPLE_RATE,
-                                    &settings,
-                                    &installer,
-                                )
-                                .map(|r| r.text)
-                        });
-                        inflight = Some((snap_len, false, task));
+                        if let Some(task) = spawn_local_transcribe_task(app, &segment_buf, lang) {
+                            inflight = Some((snap_len, false, task));
+                        } else {
+                            last_partial_len = snap_len;
+                        }
                     }
                 }
             }
@@ -2294,11 +2392,21 @@ where
                             let chunk_ms = (aligned.len() as u64) * 1000
                                 / ((LOCAL_WS_SAMPLE_RATE as u64) * 2);
                             if pcm16_has_speech(&aligned) {
+                                if !segment_has_speech {
+                                    segment_buf.extend_from_slice(&preroll_buf);
+                                    preroll_buf.clear();
+                                }
                                 segment_has_speech = true;
                                 speech_since_pause = true;
                                 silent_ms = 0;
                             } else if segment_has_speech {
                                 silent_ms = silent_ms.saturating_add(chunk_ms.max(20));
+                            } else {
+                                preroll_buf.extend_from_slice(&aligned);
+                                if preroll_buf.len() > LOCAL_WS_PREROLL_BYTES {
+                                    let excess = (preroll_buf.len() - LOCAL_WS_PREROLL_BYTES) & !1;
+                                    preroll_buf.drain(..excess);
+                                }
                             }
                             if segment_has_speech
                                 && segment_buf.len().saturating_add(aligned.len())
@@ -2315,6 +2423,7 @@ where
                                     // Await inflight commit so we don't lose an earlier pause segment.
                                     if let Some((snap_len, is_commit, handle)) = inflight.take() {
                                         if is_commit {
+                                            current_partial.clear();
                                             if let Ok(Ok(t)) = handle.await {
                                                 if !t.is_empty() {
                                                     committed_text =
@@ -2337,7 +2446,7 @@ where
                                         && segment_buf.len() > last_partial_len
                                         && segment_buf.len() >= 3200
                                     {
-                                        match transcribe_pcm_local(app, segment_buf).await {
+                                        match transcribe_pcm_local(app, segment_buf, lang).await {
                                             Ok(t) => {
                                                 if !t.is_empty() {
                                                     committed_text =
@@ -2366,50 +2475,64 @@ where
                                         current_partial.clear();
                                     }
 
-                                    if !committed_text.is_empty() {
-                                        let _ = client_ws
+                                    if !committed_text.is_empty()
+                                        && client_ws
                                             .send(Message::Text(
                                                 json!({"type": "final", "text": committed_text})
                                                     .to_string()
                                                     .into(),
                                             ))
-                                            .await;
+                                            .await
+                                            .is_err()
+                                    {
+                                        return false;
                                     }
-                                    let _ = client_ws
+                                    return client_ws
                                         .send(Message::Text(
                                             json!({"type": "done", "text": committed_text})
                                                 .to_string()
                                                 .into(),
                                         ))
-                                        .await;
-                                    return true;
+                                        .await
+                                        .is_ok();
                                 }
                                 Some("cancel") => {
                                     if let Some((_, _, handle)) = inflight.take() {
                                         handle.abort();
                                     }
-                                    let _ = client_ws
+                                    return client_ws
                                         .send(Message::Text(
                                             json!({"type": "done", "text": "", "cancelled": true})
                                                 .to_string()
                                                 .into(),
                                         ))
-                                        .await;
-                                    return true;
+                                        .await
+                                        .is_ok();
                                 }
                                 Some("ping") => {
-                                    let _ = client_ws
+                                    let send_res = client_ws
                                         .send(Message::Text(
                                             json!({"type": "pong"}).to_string().into(),
                                         ))
                                         .await;
+                                    if send_res.is_err() {
+                                        if let Some((_, _, handle)) = inflight.take() {
+                                            handle.abort();
+                                        }
+                                        return false;
+                                    }
                                 }
                                 _ => {}
                             }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = client_ws.send(Message::Pong(payload)).await;
+                        if client_ws.send(Message::Pong(payload)).await.is_err() {
+                            if let Some((_, _, handle)) = inflight.take() {
+                                handle.abort();
+                            }
+                            return false;
+                        }
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
                         if let Some((_, _, handle)) = inflight.take() {
@@ -2538,5 +2661,45 @@ mod tests {
         let again_text = String::from_utf8(again).unwrap();
         assert_eq!(again_text.matches("name=\"model\"").count(), 1);
         assert_eq!(again_text.matches("name=\"language\"").count(), 1);
+    }
+
+    #[test]
+    fn filter_short_foreign_hallucination_only_strips_short_kana_hangul_for_zh() {
+        // Bogus short kana/hangul under 350ms for zh clients -> stripped.
+        assert_eq!(filter_short_foreign_hallucination("いよ。", 220, "zh"), "");
+        assert_eq!(filter_short_foreign_hallucination("あ。", 300, "zh-CN"), "");
+        assert_eq!(
+            filter_short_foreign_hallucination("아.", 200, "zh_Hans"),
+            ""
+        );
+
+        // Legitimate Chinese and English short utterances -> preserved.
+        assert_eq!(filter_short_foreign_hallucination("好", 200, "zh"), "好");
+        assert_eq!(filter_short_foreign_hallucination("ok", 200, "zh"), "ok");
+        assert_eq!(
+            filter_short_foreign_hallucination("是的。", 220, "zh"),
+            "是的。"
+        );
+
+        // Non-zh clients (e.g. Japanese / Korean / auto) -> preserved.
+        assert_eq!(
+            filter_short_foreign_hallucination("いよ。", 220, "ja"),
+            "いよ。"
+        );
+        assert_eq!(filter_short_foreign_hallucination("아.", 200, "ko"), "아.");
+        assert_eq!(
+            filter_short_foreign_hallucination("いよ。", 220, "auto"),
+            "いよ。"
+        );
+
+        // Longer voiced duration (>= 350ms) or longer kana phrase (> 3 chars) -> preserved.
+        assert_eq!(
+            filter_short_foreign_hallucination("いよ。", 350, "zh"),
+            "いよ。"
+        );
+        assert_eq!(
+            filter_short_foreign_hallucination("こんにちは", 250, "zh"),
+            "こんにちは"
+        );
     }
 }

@@ -101,8 +101,17 @@ class WsTicketClient {
 
   WsTicketClient({
     WsTicketPost? post,
+    http.Client? httpClient,
     this.timeout = const Duration(seconds: 15),
-  }) : _post = post ?? _postTicket;
+  }) : _post =
+           post ??
+           (httpClient != null
+               ? ((
+                   Uri endpoint, {
+                   required Map<String, String> headers,
+                   required String body,
+                 }) => httpClient.post(endpoint, headers: headers, body: body))
+               : _postTicket);
 
   Future<Uri> authorize({
     required Uri socketUri,
