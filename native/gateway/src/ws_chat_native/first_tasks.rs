@@ -12,8 +12,26 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, path::Path};
 
 pub(crate) fn index(file: &Path, board: &mut Value, task: &Value) -> Result<(), String> {
+    index_inner(file, board, task, false)
+}
+
+pub(crate) fn index_manual_title(
+    file: &Path,
+    board: &mut Value,
+    task: &Value,
+) -> Result<(), String> {
+    index_inner(file, board, task, true)
+}
+
+fn index_inner(
+    file: &Path,
+    board: &mut Value,
+    task: &Value,
+    manual_title: bool,
+) -> Result<(), String> {
     let id = text(&task["id"]);
     let card = &board["tasks"][id];
+    let mut created = false;
     if card.is_null() {
         let nonce = random_id::random_uuid_v4().map_err(|err| err.to_string())?;
         let input = json!({"taskId":id,"dirId":task["dirId"],"sessionId":task["sessionId"],
@@ -22,12 +40,16 @@ pub(crate) fn index(file: &Path, board: &mut Value, task: &Value) -> Result<(), 
         if added["id"] != id {
             return Err("task_index_failed".into());
         }
+        created = true;
     }
     let card = &mut board["tasks"][id];
     let session_origin = truth(&task["ownerShellId"])
         && !truth(&task["forkedFromTaskId"])
         && !truth(&card["routing"]);
-    let changed = card.get("chatSessionId") != task.get("sessionId")
+    let set_manual_title = manual_title && card["titleSource"] != "manual";
+    let changed = created
+        || set_manual_title
+        || card.get("chatSessionId") != task.get("sessionId")
         || card.get("ownerShellId") != task.get("ownerShellId")
         || card.get("forkedFromTaskId") != Some(&task["forkedFromTaskId"])
         || (session_origin && card["origin"] != "session");
@@ -41,6 +63,9 @@ pub(crate) fn index(file: &Path, board: &mut Value, task: &Value) -> Result<(), 
     card["forkedFromTaskId"] = task["forkedFromTaskId"].clone();
     if session_origin {
         card["origin"] = json!("session");
+    }
+    if set_manual_title {
+        card["titleSource"] = json!("manual");
     }
     let revision = board["revision"].as_f64().unwrap_or(0.0);
     if !(0.0..9_007_199_254_740_991.0).contains(&revision) || revision.fract() != 0.0 {

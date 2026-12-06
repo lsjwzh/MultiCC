@@ -1549,9 +1549,10 @@ fn shell_task_index(
         let path = chat_history_file::transcript_path(&history_root, sid);
         if let Ok(rows) = store::read_messages(&path, sid) {
             let last_ts = rows
-                .last()
-                .and_then(|row| row.get("ts").or_else(|| row.get("timestamp")))
-                .map(js::to_serde);
+                .iter()
+                .rev()
+                .find_map(multicc_core::chat_history_index_db::row_timestamp_ms)
+                .map(|ts| json!(ts));
             counts.insert(sid.clone(), (rows.len(), last_ts));
         }
     }

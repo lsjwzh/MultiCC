@@ -502,7 +502,7 @@ impl<'a> Bindings<'a> {
             self.records.push(r.clone());
             r
         };
-        crate::ws_chat_native::first_tasks::index(
+        crate::ws_chat_native::first_tasks::index_manual_title(
             &self.root.join("task_board.json"),
             &mut self.board,
             &task,
@@ -674,6 +674,9 @@ fn load(
             Ok(task) => task,
             Err(error) => return Ok((400, js::from_serde(&json!({"error":error})))),
         };
+        if let Some(name) = task["name"].as_str() {
+            task["name"] = super::cron_create::with_default_title_icon(name).into();
+        }
         let dir = dirs.iter().find(|dir| dir["id"] == task["dirId"]);
         let mut summary = Value::Null;
         // A failed bind or final write leaves a private reservation. Retrying
@@ -791,6 +794,7 @@ pub(crate) async fn handle(
             Err(_) => express::error(ctx, 500, "schedule storage unavailable"),
         };
     }
+    let app_after = app.clone();
     let app = app.clone();
     let owner = owner.clone();
     let delete = ctx.method == "DELETE";
@@ -823,13 +827,20 @@ pub(crate) async fn handle(
     })
     .await;
     match result {
-        Ok(Ok(Ok((status, body)))) => express::send(
-            ctx,
-            status,
-            "application/json; charset=utf-8",
-            body.into_bytes(),
-            &[],
-        ),
+        Ok(Ok(Ok((status, body)))) => {
+            if status == 200 && matches!(read, Read::Create | Read::Rebind) {
+                tokio::spawn(async move {
+                    let _ = super::air_routes::native::refresh_after_write(&app_after).await;
+                });
+            }
+            express::send(
+                ctx,
+                status,
+                "application/json; charset=utf-8",
+                body.into_bytes(),
+                &[],
+            )
+        }
         _ => express::error(ctx, 500, "schedule read unavailable"),
     }
 }
@@ -916,5 +927,115 @@ mod tests {
             &task("error", 2_000, Some("x")),
         );
         assert_eq!(receipt["lastError"], "");
+    }
+
+    #[test]
+    fn default_alarm_icon_applies_on_create_without_duplication_and_respects_modify() {
+        assert_eq!(
+            super::super::cron_create::with_default_title_icon("每日早报"),
+            "⏰ 每日早报"
+        );
+        assert_eq!(
+            super::super::cron_create::with_default_title_icon("⏰ 每日早报"),
+            "⏰ 每日早报"
+        );
+        assert_eq!(
+            super::super::cron_create::with_default_title_icon("  ⏰巡检  "),
+            "⏰巡检"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-cron-alarm-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let root = dir.join("data");
+        let work = dir.join("work");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let owner = SessionRecords::open(&root).unwrap();
+        owner
+            .mutate("seed-dir", |tables| {
+                tables.directories.insert(js::from_serde(&json!({
+                    "id": "dir_1",
+                    "name": "repo",
+                    "path": work.to_string_lossy(),
+                })))?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Create an agent schedule -> auto-prefixes `⏰ ` and binds fixed task with manual titleSource.
+        let (status, created) = load(
+            &root,
+            &dir,
+            &home,
+            &owner,
+            Read::Create,
+            "",
+            &json!({
+                "name": "每日汇总",
+                "dirId": "dir_1",
+                "cli": "claude",
+                "prompt": "汇报昨日数据",
+                "cron": "0 9 * * *",
+                "enabled": true
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        let created = js::to_serde(&created);
+        assert_eq!(created["name"], "⏰ 每日汇总");
+        assert_eq!(created["taskTitle"], "⏰ 每日汇总");
+        let task_id = created["taskId"].as_str().unwrap();
+        let board: Value =
+            serde_json::from_slice(&std::fs::read(root.join("task_board.json")).unwrap()).unwrap();
+        assert_eq!(board["tasks"][task_id]["title"], "⏰ 每日汇总");
+        assert_eq!(board["tasks"][task_id]["titleSource"], "manual");
+
+        // Creating a script schedule whose title already starts with `⏰` does not duplicate it.
+        let (status_script, created_script) = load(
+            &root,
+            &dir,
+            &home,
+            &owner,
+            Read::Create,
+            "",
+            &json!({
+                "kind": "script",
+                "name": "⏰ 健康检查",
+                "dirId": "dir_1",
+                "command": "echo ok",
+                "cron": "*/10 * * * *",
+                "enabled": true
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(status_script, 200);
+        let created_script = js::to_serde(&created_script);
+        assert_eq!(created_script["name"], "⏰ 健康检查");
+
+        // Modifying the schedule respects explicit user title edits (can remove `⏰`).
+        let cron_id = created["id"].as_str().unwrap();
+        let (status_mod, modified) = load(
+            &root,
+            &dir,
+            &home,
+            &owner,
+            Read::Modify,
+            cron_id,
+            &json!({"name": "纯文本标题"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(status_mod, 200);
+        assert_eq!(js::to_serde(&modified)["name"], "纯文本标题");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

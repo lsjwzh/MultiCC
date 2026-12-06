@@ -268,9 +268,13 @@ pub(super) fn registry(
                             &history_root,
                             &new_session_id,
                         );
-                        let _ = multicc_core::state_file::write_bytes_atomic(
+                        if multicc_core::state_file::write_bytes_atomic(
                             &dst_path, &encoded, 0o600, 0o700,
-                        );
+                        )
+                        .is_ok()
+                        {
+                            multicc_core::chat_history_index_db::note_mutation();
+                        }
                     }
                 }
             }

@@ -409,6 +409,7 @@ pub fn write_history(path: &Path, messages: &mut Vec<V>) -> Result<(), state_fil
             }
             let _ = index_db::replace_session(root, &session, file_bytes, mtime, &rows);
         }
+        index_db::note_mutation();
     }
     if let Ok(mut cache) = gateway_transcript_cache().lock() {
         cache.invalidate(path);
