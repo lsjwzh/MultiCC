@@ -2,6 +2,13 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.26.12 - Native voice and host services without Node, iOS OTA install fix (2026-12-06)
+
+- Fix the iOS over-the-air install: the Rust gateway dropped the real bundle identifier (`com.multicc.multiccApp`) because its check only accepted lowercase letters, so the install page answered `installable: false` and the manifest was a 404. The check is case-insensitive again, as the retired implementation was (`9493df72f`).
+- Voice runs without a Node child: the gateway service, the ASR and Qwen installers, the supervisor and the voice proxy are native, with `voice_no_node` coverage (`c64fb3a91`).
+- More host services are native: CLI tools, host operations, the iOS UDID flow, maintenance, plugins, provider relay, quota, session zip bundles, skill sync, the advanced task shell, tunnel settings, LAN discovery, text-to-speech and router tools (`fd52eb7cf`).
+- The Android and iOS apps stay at **2.50.6 (build 210)**; this release has no `app/` changes.
+
 ## v2.26.11 - Windows launcher fix, v2.26.10 reissued (2026-12-05)
 
 - v2.26.10 was tagged but never published: its desktop release pipeline hung in the Windows one-click installer smoke. The cause was in the launcher, not the installer: on Windows a detached `multicc start` supervisor inherited the caller's output pipe, so a shell that redirected the launcher's output (`multicc.cmd start | Out-Null`, `> install.log`) waited for the pipe to close for as long as the service ran. The launcher now clears the inherit flag on its standard handles before it spawns the supervisor.
