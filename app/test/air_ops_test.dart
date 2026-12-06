@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:multicc_app/i18n.dart';
 import 'package:multicc_app/services/air_ops_service.dart';
 import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/widgets/air/air_ops.dart';
@@ -1428,6 +1429,28 @@ void main() {
   // 里也有一行。状态机只有三种：不知道（读不到）/ 这台主机没这个能力 / 有——界面
   // 只在最后一种情况下摆那一行，所以这三件事必须分得开。
   group('关盖运行（macOS 电源）', () {
+    test('首次开启两项功能时提示在目标 Mac 打开本机设置', () async {
+      await I18n.init('zh');
+      final settings = await _settings();
+      final client = MockClient((request) async => request.method == 'POST'
+          ? _json({'code': 'unlock_setup_required', 'error': '保存登录密码'}, 409)
+          : _json({
+              'available': true,
+              'enabled': false,
+              'unlockPassword': {'available': true, 'enabled': false},
+            }));
+      final store = AirOpsStore(settings: settings, httpClient: client);
+      addTearDown(store.dispose);
+      addTearDown(client.close);
+      await store.loadLidSleep();
+      await store.toggleLidSleep();
+      expect(store.lidSleepOn, isFalse);
+      expect(store.receipt, contains('http://127.0.0.1:3000/air?view=global'));
+      await store.toggleAutoUnlock();
+      expect(store.autoUnlockOn, isFalse);
+      expect(store.receipt, contains('http://127.0.0.1:3000/air?view=global'));
+    });
+
     test('自动解锁快捷设置与关盖运行共用状态，禁止睡眠观测不冒充开关', () async {
       final settings = await _settings();
       bool enabled = false;

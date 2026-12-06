@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import '../i18n.dart';
 import 'settings_service.dart';
 
 /// 主机运维的读写口（Web `public/air-ops.js` 那一块）。
@@ -336,7 +337,10 @@ class AirOpsService {
     // 失败是「设置没生效」，不是「开关现在是关的」。这里必须抛：返回一个看起来
     // 正常的状态，界面就会把一次失败画成一次成功的切换。
     if (response.statusCode >= 400) {
-      throw Exception(data['error'] ?? 'HTTP ${response.statusCode}');
+      final message = data['code'] == 'unlock_setup_required'
+          ? t('airGlobalUnlockLocal')
+          : data['error'] ?? 'HTTP ${response.statusCode}';
+      throw Exception(message);
     }
     return status;
   }
