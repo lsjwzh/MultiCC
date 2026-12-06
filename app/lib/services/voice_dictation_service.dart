@@ -123,7 +123,7 @@ class VoiceDictationService extends ChangeNotifier {
     VoiceMicOpener? micOpener,
     http.Client? httpClient,
     this.refineDebounce = const Duration(milliseconds: 250),
-    this.finalGrace = const Duration(milliseconds: 800),
+    this.finalGrace = const Duration(milliseconds: 2500),
     this.refineGrace = const Duration(seconds: 3),
     this.pollInterval = const Duration(milliseconds: 80),
     this.autoRefine = false,

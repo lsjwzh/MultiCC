@@ -234,11 +234,7 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
         );
     }
 
-    let mut client_builder = reqwest::Client::builder().timeout(STT_TIMEOUT);
-    if is_loopback_url(&endpoint) {
-        client_builder = client_builder.no_proxy();
-    }
-    let client = match client_builder.build() {
+    let client = match build_whisper_http_client(&app, &endpoint).await {
         Ok(client) => client,
         Err(error) => {
             return express::json(
@@ -317,6 +313,25 @@ fn is_loopback_url(raw: &str) -> bool {
         })
 }
 
+async fn build_whisper_http_client(app: &App, endpoint: &str) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(STT_TIMEOUT)
+        .user_agent("multicc-gateway/1.0");
+    if is_loopback_url(endpoint) {
+        builder = builder.no_proxy();
+    } else if let Ok(parsed) = url::Url::parse(endpoint) {
+        if let Ok(proxy_raw) = app.outbound.proxy_for_url(&parsed).await {
+            let trimmed = proxy_raw.trim();
+            if !trimmed.is_empty() {
+                if let Ok(proxy) = reqwest::Proxy::all(trimmed) {
+                    builder = builder.proxy(proxy);
+                }
+            }
+        }
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 fn query_ticket(request: &Request<Body>) -> Option<String> {
     let query = request.uri().query()?;
     url::form_urlencoded::parse(query.as_bytes())
@@ -387,12 +402,14 @@ enum AsrProvider {
     OpenAi,
     Volcano,
     FunAsr,
+    Whisper,
 }
 
 fn select_auto_provider(
     has_openai: bool,
     has_volcano: bool,
     has_funasr: bool,
+    has_whisper: bool,
 ) -> Option<AsrProvider> {
     if has_openai {
         Some(AsrProvider::OpenAi)
@@ -400,6 +417,8 @@ fn select_auto_provider(
         Some(AsrProvider::Volcano)
     } else if has_funasr {
         Some(AsrProvider::FunAsr)
+    } else if has_whisper {
+        Some(AsrProvider::Whisper)
     } else {
         None
     }
@@ -412,24 +431,27 @@ fn resolve_asr_provider(
     match requested.trim().to_ascii_lowercase().as_str() {
         "local" => Err((
             "local_asr_unavailable",
-            "纯 Rust 网关暂未内置本地离线 ASR，请配置云端识别（OpenAI Realtime / 火山引擎 / FunASR）或使用 Qwen 实时语音",
+            "纯 Rust 网关暂未内置本地离线 ASR，请配置云端识别（Whisper / OpenAI Realtime / 火山引擎 / FunASR）或使用 Qwen 实时语音",
         )),
         "openai" => Ok(AsrProvider::OpenAi),
         "volcano" => Ok(AsrProvider::Volcano),
         "funasr" => Ok(AsrProvider::FunAsr),
+        "whisper" => Ok(AsrProvider::Whisper),
         "" | "auto" => {
             let has_openai = config_non_empty(app, &["OPENAI_REALTIME_API_KEY"]).is_some();
             let has_volcano = config_non_empty(app, &["VOLC_ASR_APP_ID"]).is_some()
                 && config_non_empty(app, &["VOLC_ASR_ACCESS_TOKEN"]).is_some();
             let has_funasr = config_non_empty(app, &["FUNASR_WS_URL", "ASR_WS_URL"]).is_some();
-            select_auto_provider(has_openai, has_volcano, has_funasr).ok_or((
+            let has_whisper =
+                config_non_empty(app, &["WHISPER_API_KEY", "OPENROUTER_API_KEY"]).is_some();
+            select_auto_provider(has_openai, has_volcano, has_funasr, has_whisper).ok_or((
                 "voice_not_ready",
-                "语音识别未就绪：本地模型未安装，也没有配置云端识别（请配置 OpenAI Realtime / 火山引擎 / FunASR 或使用 Qwen 实时语音）",
+                "语音识别未就绪：本地模型未安装，也没有配置云端识别（请配置 Whisper / OpenAI Realtime / 火山引擎 / FunASR 或使用 Qwen 实时语音）",
             ))
         }
         _ => Err((
             "asr_provider_unsupported",
-            "不支持的语音识别提供方，可选：auto / openai / volcano / funasr",
+            "不支持的语音识别提供方，可选：auto / whisper / openai / volcano / funasr",
         )),
     }
 }
@@ -722,6 +744,9 @@ where
                             }
                             AsrProvider::FunAsr => {
                                 run_funasr_turn(&app, &mut client_ws, &lang).await
+                            }
+                            AsrProvider::Whisper => {
+                                run_whisper_turn(&app, &mut client_ws, &lang).await
                             }
                         };
                         if !keep_going {
@@ -1531,25 +1556,413 @@ where
     }
 }
 
+const WHISPER_WS_SAMPLE_RATE: u32 = 16_000;
+const WHISPER_WS_MAX_PCM_BYTES: usize = 10 * 1024 * 1024;
+const WHISPER_WS_PARTIAL_INTERVAL_MS: u64 = 1500;
+const WHISPER_WS_MIN_NEW_BYTES: usize = 12_800; // 0.4s @ 16kHz 16-bit mono
+const WHISPER_WS_PAUSE_MS: u64 = 450;
+
+fn pcm16_to_wav(sample_rate: u32, pcm: &[u8]) -> Vec<u8> {
+    let data_len = pcm.len() as u32;
+    let byte_rate = sample_rate * 2;
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(pcm);
+    wav
+}
+
+fn pcm16_has_speech(pcm: &[u8]) -> bool {
+    if pcm.len() < 2 {
+        return false;
+    }
+    let mut sum_sq: u64 = 0;
+    let mut peak: i32 = 0;
+    let mut count: u64 = 0;
+    for pair in pcm.as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes([pair[0], pair[1]]) as i32;
+        let abs = sample.abs();
+        if abs > peak {
+            peak = abs;
+        }
+        sum_sq = sum_sq.saturating_add((abs as u64) * (abs as u64));
+        count += 1;
+    }
+    if count == 0 {
+        return false;
+    }
+    let rms = ((sum_sq / count) as f64).sqrt();
+    peak >= 350 || rms >= 120.0
+}
+
+fn build_wav_multipart(
+    wav: &[u8],
+    model: &str,
+    language: Option<&str>,
+    prompt: Option<&str>,
+) -> (String, Vec<u8>) {
+    let boundary = "----MultiCCVoiceWhisperBoundary7f9a";
+    let mut body = Vec::with_capacity(wav.len() + 512);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
+        )
+        .as_bytes(),
+    );
+    if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    if let Some(prompt_text) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n{prompt_text}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+async fn transcribe_pcm_whisper(
+    client: reqwest::Client,
+    endpoint: String,
+    api_key: String,
+    model: String,
+    language: Option<String>,
+    prompt: Option<String>,
+    pcm: Vec<u8>,
+) -> Result<String, String> {
+    if pcm.len() < 3200 || !pcm16_has_speech(&pcm) {
+        return Ok(String::new());
+    }
+    let wav = pcm16_to_wav(WHISPER_WS_SAMPLE_RATE, &pcm);
+    let (content_type, body) =
+        build_wav_multipart(&wav, &model, language.as_deref(), prompt.as_deref());
+    let resp = client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Content-Type", content_type)
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("语音识别上游不可达: {e}"))?;
+    let status = resp.status();
+    let text_body = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取语音识别结果失败: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "语音识别上游返回 HTTP {}: {}",
+            status.as_u16(),
+            text_body
+        ));
+    }
+    let transcript = serde_json::from_str::<Value>(&text_body)
+        .ok()
+        .and_then(|val| val.get("text").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or(text_body);
+    Ok(transcript.trim().to_owned())
+}
+
+/// Whisper-over-WS: buffers 16kHz PCM16, runs live partial transcription while
+/// speaking + silence-pause finalization + final transcription on `stop`.
+async fn run_whisper_turn<S>(app: &App, client_ws: &mut WebSocketStream<S>, lang: &str) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let Some(api_key) = config_non_empty(app, &["WHISPER_API_KEY", "OPENROUTER_API_KEY"]) else {
+        return send_ws_error(
+            client_ws,
+            "voice_not_ready",
+            "语音识别未就绪（缺少 WHISPER_API_KEY）",
+        )
+        .await;
+    };
+    let base_url = config_non_empty(app, &["WHISPER_BASE_URL"])
+        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
+    let endpoint = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
+    let model = config_non_empty(app, &["WHISPER_MODEL"]).unwrap_or_else(|| "whisper-1".to_owned());
+    let language = config_non_empty(app, &["WHISPER_LANGUAGE"]).or_else(|| {
+        let trimmed = lang.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
+    let prompt = config_non_empty(app, &["WHISPER_PROMPT"]);
+
+    let client = match build_whisper_http_client(app, &endpoint).await {
+        Ok(c) => c,
+        Err(err) => {
+            return send_ws_error(
+                client_ws,
+                "voice_client_error",
+                &format!("创建语音识别客户端失败: {err}"),
+            )
+            .await;
+        }
+    };
+
+    if client_ws
+        .send(Message::Text(
+            json!({"type": "ready", "provider": "whisper", "sampleRate": WHISPER_WS_SAMPLE_RATE})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+
+    let mut pending_byte: Option<u8> = None;
+    let mut pcm_buf: Vec<u8> = Vec::new();
+    let mut has_speech = false;
+    let mut last_transcribed_len: usize = 0;
+    let mut last_text = String::new();
+    let mut silent_ms: u64 = 0;
+    let mut speech_since_last_pause = false;
+
+    type WhisperTask = (usize, bool, tokio::task::JoinHandle<Result<String, String>>);
+    let mut inflight: Option<WhisperTask> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_dispatch_at = tokio::time::Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                // Poll completed background transcription task if any.
+                if let Some((snap_len, is_pause_final, ref handle)) = inflight {
+                    if handle.is_finished() {
+                        let (_, _, handle) = inflight.take().unwrap();
+                        if let Ok(Ok(text)) = handle.await {
+                            last_transcribed_len = snap_len;
+                            if !text.is_empty() {
+                                last_text = text.clone();
+                                let kind = if is_pause_final { "final" } else { "partial" };
+                                if client_ws
+                                    .send(Message::Text(
+                                        json!({"type": kind, "text": text}).to_string().into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Launch periodic partial or silence-pause final transcription.
+                if inflight.is_none() && has_speech && pcm_buf.len() > last_transcribed_len {
+                    let new_bytes = pcm_buf.len() - last_transcribed_len;
+                    let pause_ready = speech_since_last_pause && silent_ms >= WHISPER_WS_PAUSE_MS;
+                    let periodic_ready = new_bytes >= WHISPER_WS_MIN_NEW_BYTES
+                        && last_dispatch_at.elapsed() >= Duration::from_millis(WHISPER_WS_PARTIAL_INTERVAL_MS);
+                    if pause_ready || periodic_ready {
+                        if pause_ready {
+                            speech_since_last_pause = false;
+                        }
+                        last_dispatch_at = tokio::time::Instant::now();
+                        let snap = pcm_buf.clone();
+                        let snap_len = snap.len();
+                        let task = tokio::spawn(transcribe_pcm_whisper(
+                            client.clone(),
+                            endpoint.clone(),
+                            api_key.clone(),
+                            model.clone(),
+                            language.clone(),
+                            prompt.clone(),
+                            snap,
+                        ));
+                        inflight = Some((snap_len, pause_ready, task));
+                    }
+                }
+            }
+            frame = client_ws.next() => {
+                match frame {
+                    Some(Ok(Message::Binary(raw))) => {
+                        let aligned = align_pcm16(&mut pending_byte, &raw);
+                        if !aligned.is_empty() {
+                            let chunk_ms = (aligned.len() as u64) * 1000 / ((WHISPER_WS_SAMPLE_RATE as u64) * 2);
+                            if pcm16_has_speech(&aligned) {
+                                has_speech = true;
+                                speech_since_last_pause = true;
+                                silent_ms = 0;
+                            } else if has_speech {
+                                silent_ms = silent_ms.saturating_add(chunk_ms.max(20));
+                            }
+                            if pcm_buf.len().saturating_add(aligned.len()) <= WHISPER_WS_MAX_PCM_BYTES {
+                                pcm_buf.extend_from_slice(&aligned);
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                            match parsed.get("type").and_then(Value::as_str) {
+                                Some("stop") => {
+                                    // Wait briefly if an inflight request already covers all audio.
+                                    if let Some((snap_len, _, handle)) = inflight.take() {
+                                        if snap_len == pcm_buf.len() {
+                                            if let Ok(Ok(t)) = handle.await {
+                                                last_transcribed_len = snap_len;
+                                                if !t.is_empty() {
+                                                    last_text = t;
+                                                }
+                                            }
+                                        } else {
+                                            handle.abort();
+                                        }
+                                    }
+                                    if has_speech && pcm_buf.len() > last_transcribed_len {
+                                        match transcribe_pcm_whisper(
+                                            client.clone(),
+                                            endpoint.clone(),
+                                            api_key.clone(),
+                                            model.clone(),
+                                            language.clone(),
+                                            prompt.clone(),
+                                            pcm_buf,
+                                        )
+                                        .await
+                                        {
+                                            Ok(t) => {
+                                                if !t.is_empty() {
+                                                    last_text = t;
+                                                }
+                                            }
+                                            Err(err) if last_text.is_empty() => {
+                                                return send_ws_error(
+                                                    client_ws,
+                                                    "whisper_upstream_error",
+                                                    &err,
+                                                )
+                                                .await;
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                    if !last_text.is_empty() {
+                                        let _ = client_ws
+                                            .send(Message::Text(
+                                                json!({"type": "final", "text": last_text})
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await;
+                                    }
+                                    let _ = client_ws
+                                        .send(Message::Text(
+                                            json!({"type": "done", "text": last_text})
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                    return true;
+                                }
+                                Some("cancel") => {
+                                    if let Some((_, _, handle)) = inflight.take() {
+                                        handle.abort();
+                                    }
+                                    let _ = client_ws
+                                        .send(Message::Text(
+                                            json!({"type": "done", "text": "", "cancelled": true})
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                    return true;
+                                }
+                                Some("ping") => {
+                                    let _ = client_ws
+                                        .send(Message::Text(
+                                            json!({"type": "pong"}).to_string().into(),
+                                        ))
+                                        .await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = client_ws.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        if let Some((_, _, handle)) = inflight.take() {
+                            handle.abort();
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn auto_provider_selection_prefers_openai_then_volcano_then_funasr() {
+    fn auto_provider_selection_prefers_openai_then_volcano_then_funasr_then_whisper() {
         assert_eq!(
-            select_auto_provider(true, true, true),
+            select_auto_provider(true, true, true, true),
             Some(AsrProvider::OpenAi)
         );
         assert_eq!(
-            select_auto_provider(false, true, true),
+            select_auto_provider(false, true, true, true),
             Some(AsrProvider::Volcano)
         );
         assert_eq!(
-            select_auto_provider(false, false, true),
+            select_auto_provider(false, false, true, true),
             Some(AsrProvider::FunAsr)
         );
-        assert_eq!(select_auto_provider(false, false, false), None);
+        assert_eq!(
+            select_auto_provider(false, false, false, true),
+            Some(AsrProvider::Whisper)
+        );
+        assert_eq!(select_auto_provider(false, false, false, false), None);
+    }
+
+    #[test]
+    fn pcm16_wav_and_speech_detection_work() {
+        let silence = vec![0u8; 3200];
+        assert!(!pcm16_has_speech(&silence));
+        let mut tone = Vec::with_capacity(3200);
+        for _ in 0..1600 {
+            tone.extend_from_slice(&1200i16.to_le_bytes());
+        }
+        assert!(pcm16_has_speech(&tone));
+        let wav = pcm16_to_wav(16_000, &tone);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + tone.len());
     }
 
     #[test]
