@@ -459,7 +459,6 @@ pub fn supported_cli_name(cli: &str) -> bool {
             | "codex"
             | "agy"
             | "opencode"
-            | "gemini"
             | "grok"
             | "zcode"
             | "qoder"

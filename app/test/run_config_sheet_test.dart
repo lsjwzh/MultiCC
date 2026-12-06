@@ -110,14 +110,14 @@ void main() {
     return SettingsService.getInstance();
   }
 
-  testWidgets('Gemini 与 Antigravity 并列可选，切到 Antigravity 显示独立账号选择器', (tester) async {
+  testWidgets('Grok 与 Antigravity 并列可选，切到 Antigravity 显示独立账号选择器', (tester) async {
     final out = _Captured();
     await _open(tester, const RunConfigSheet(
-      cli: SessionCli.gemini,
+      cli: SessionCli.grok,
       providers: [], provider: '', model: '', effort: '',
       cliAvailability: {SessionCli.agy: true},
     ), out);
-    expect(find.byKey(const Key('run-cli-option-gemini')), findsOneWidget);
+    expect(find.byKey(const Key('run-cli-option-grok')), findsOneWidget);
     final agy = find.byKey(const Key('run-cli-option-agy'));
     expect(agy, findsOneWidget);
     await tester.tap(agy);
@@ -810,19 +810,19 @@ void main() {
         provider: '',
         model: '',
         effort: 'medium',
-        // 池子排第一的那行是 gemini —— 它不在子任务 CLI 表里（只有 claude / codex 两家）。
+        // 池子排第一的那行是 grok —— 它不在子任务 CLI 表里（只有 claude / codex 两家）。
         providerSelection: SessionProviderSelection(
           protocol: 'anthropic',
           candidates: [
             SessionProviderCandidate(
-              providerId: 'gem-line',
+              providerId: 'grok-line',
               priority: 1,
-              cli: 'gemini',
+              cli: 'grok',
             ),
             SessionProviderCandidate(
               providerId: 'other-line',
               priority: 2,
-              cli: 'gemini',
+              cli: 'grok',
             ),
           ],
           maxAttempts: 2,
@@ -833,7 +833,7 @@ void main() {
     );
 
     expect(
-      find.byKey(const Key('run-pool-row-gemini:gem-line')),
+      find.byKey(const Key('run-pool-row-grok:grok-line')),
       findsOneWidget,
     );
     expect(find.byKey(const ValueKey('run-advanced-toggle')), findsNothing);

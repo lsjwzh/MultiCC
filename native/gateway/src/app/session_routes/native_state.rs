@@ -2350,14 +2350,16 @@ pub(crate) async fn apply_turn_classify_verdict(
     Ok(commit)
 }
 
-pub(crate) async fn release_agy_account_references(
+pub(crate) async fn release_cli_account_references(
     app: &App,
+    cli: &str,
     account: &str,
 ) -> Result<usize, String> {
     let account = js::js_trim(account);
     if account.is_empty() {
         return Err("invalid account id".into());
     }
+    let cli_owned = cli.to_owned();
     let host = app.native_chat.clone();
     let records = app.session_records()?;
     let account = V::from(account);
@@ -2367,8 +2369,12 @@ pub(crate) async fn release_agy_account_references(
         // acquiring it and retry if an affected chat connected meanwhile.
         let affected = {
             let records = records.clone();
+            let cli_key = cli_owned.clone();
             let account = account.clone();
-            shell::blocking(move || records.read(|tables| agy_sessions(tables, &account))).await?
+            shell::blocking(move || {
+                records.read(|tables| cli_account_sessions(tables, &cli_key, &account))
+            })
+            .await?
         };
         let (live, _records) = loop {
             let mut live = Vec::new();
@@ -2401,13 +2407,15 @@ pub(crate) async fn release_agy_account_references(
             check_pause(state.as_deref(), None)?;
         }
         let targets = affected.clone();
+        let cli_key = cli_owned.clone();
+        let op_name = format!("http.{cli_owned}-account-delete");
         let committed = shell::blocking(move || {
             let keys: Vec<_> = targets
                 .iter()
                 .map(|id| JsString::from(id.as_str()))
                 .collect();
-            transact_sessions(&records, "http.agy-account-delete", &keys, |tables| {
-                if agy_sessions(tables, &account) != targets {
+            transact_sessions(&records, &op_name, &keys, |tables| {
+                if cli_account_sessions(tables, &cli_key, &account) != targets {
                     return Err("SESSION_REVISION_CONFLICT".into());
                 }
                 let mut changes = std::collections::HashMap::new();
@@ -2417,7 +2425,7 @@ pub(crate) async fn release_agy_account_references(
                         .get_mut(&JsString::from(id.as_str()))
                         .ok_or("session not found")?;
                     if let Some(V::Object(mut accounts)) = row.get("cliAccounts").cloned() {
-                        accounts.retain(|(cli, _)| cli != "agy");
+                        accounts.retain(|(lane, _)| lane != cli_key.as_str());
                         if accounts.is_empty() {
                             if let V::Object(fields) = row {
                                 fields.retain(|(key, _)| key != "cliAccounts");
@@ -2449,11 +2457,11 @@ pub(crate) async fn release_agy_account_references(
     .map_err(|error| error.to_string())?
 }
 
-fn agy_sessions(tables: &RecordTables, account: &V) -> Vec<String> {
+fn cli_account_sessions(tables: &RecordTables, cli: &str, account: &V) -> Vec<String> {
     let mut ids: Vec<_> = tables
         .sessions
         .values()
-        .filter(|row| row.get("cliAccounts").and_then(|cli| cli.get("agy")) == Some(account))
+        .filter(|row| row.get("cliAccounts").and_then(|map| map.get(cli)) == Some(account))
         .map(|row| store::text(row, "id"))
         .collect();
     ids.sort_unstable();

@@ -25,7 +25,7 @@ impl Protocol {
     pub(super) fn of(cli: &str) -> Option<Self> {
         match multicc_core::cli_capability::name_of(cli).as_str() {
             "agy" => Some(Self::Agy),
-            "opencode" | "gemini" | "grok" => Some(Self::Acp),
+            "opencode" | "grok" => Some(Self::Acp),
             "zcode" => Some(Self::Zcode),
             "qoder" => Some(Self::Qoder),
             "codebuddy" => Some(Self::Codebuddy),

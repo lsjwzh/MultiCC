@@ -524,7 +524,7 @@ mod tests {
                 .any(|cli| cli == "claude-exp" || cli == "codex-exp"),
             "aliases are filtered"
         );
-        assert_eq!(clis.len(), 13);
+        assert_eq!(clis.len(), 12);
     }
 
     #[test]

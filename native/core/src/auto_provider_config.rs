@@ -84,7 +84,7 @@ const MAX_ROUTING_TIMEOUT_MS: i64 = 10_000;
 /// 智能切换默认重评间隔：24 小时（主要依据 Prompt Cache 保留周期，任务中默认锁定缓存，超期再重新智能判定）。
 pub const DEFAULT_SMART_REEVAL_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_SMART_REEVAL_INTERVAL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-const AUTO_CLIS: [&str; 15] = [
+const AUTO_CLIS: [&str; 14] = [
     "claude",
     "claude-exp",
     "codex",
@@ -96,7 +96,6 @@ const AUTO_CLIS: [&str; 15] = [
     "grok",
     "qoder",
     "codebuddy",
-    "gemini",
     "agy",
     "pi",
     "commandcode",
@@ -2305,7 +2304,7 @@ mod tests {
             "nativeOpenCodeIdPattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
             "nativeOpenCodeIdIgnoreCase": true,
             "nativeVendorSuffix": "-native:",
-            "vendorNativeClis": ["qoder", "codebuddy", "gemini", "agy", "pi", "commandcode", "dsh", "grok"],
+            "vendorNativeClis": ["qoder", "codebuddy", "agy", "pi", "commandcode", "dsh", "grok"],
             "nativeVendorIdPattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
             "nativeVendorIdIgnoreCase": true,
             "nativeVendorModelPattern": "^[A-Za-z0-9][A-Za-z0-9._:\\/-]{0,118}[A-Za-z0-9._/-]$",

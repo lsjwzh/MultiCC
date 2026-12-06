@@ -1,5 +1,5 @@
 //! Native chat runner for all non-Claude/Codex CLIs:
-//! `agy`, `opencode`, `gemini`, `grok`, `zcode`, `qoder`, `codebuddy`,
+//! `agy`, `opencode`, `grok`, `zcode`, `qoder`, `codebuddy`,
 //! `kimi`, `dsh`, `commandcode`, and `pi`.
 //!
 //! Each CLI is driven directly from `multicc-gateway` (either via its native
@@ -168,12 +168,6 @@ impl Launch {
                 match self.cli.as_str() {
                     "opencode" => {
                         cmd.args(["--native-usage", "opencode", "--agent-arg", "acp"]);
-                    }
-                    "gemini" => {
-                        cmd.args(["--agent-arg", "--experimental-acp", "--agent-arg", "--yolo"]);
-                        if let Some(model) = self.model.as_deref().filter(|s| !s.is_empty()) {
-                            cmd.args(["--agent-arg", "-m", "--agent-arg", model]);
-                        }
                     }
                     "grok" => {
                         cmd.args([
@@ -1004,7 +998,6 @@ mod tests {
             "codex-exp",
             "agy",
             "opencode",
-            "gemini",
             "grok",
             "zcode",
             "qoder",

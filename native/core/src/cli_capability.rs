@@ -96,9 +96,8 @@ pub const CAPABILITIES: &[(&str, Capability)] = &[
     // work alive across turns; cancel stops the child, the session resumes by id.
     ("zcode", cap("zcode-app-server", "resident", "process")),
     // ACP is a per-turn local agent protocol: the bridge spawns the agent for
-    // the turn and exits with it. opencode, gemini and grok share it.
+    // the turn and exits with it. opencode and grok share it.
     ("opencode", cap("acp", "per-turn", "process")),
-    ("gemini", cap("acp", "per-turn", "process")),
     ("pi", cap("pi-json", "per-turn", "process")),
     (
         "commandcode",
@@ -184,7 +183,6 @@ const PROTOCOL_FAMILIES: &[(&str, ProtocolFamily)] = &[
     ("claude", ProtocolFamily::Anthropic),
     ("codex", ProtocolFamily::OpenAi),
     ("opencode", ProtocolFamily::Acp),
-    ("gemini", ProtocolFamily::Acp),
     ("grok", ProtocolFamily::Acp),
     ("agy", ProtocolFamily::Unknown),
     ("commandcode", ProtocolFamily::Unknown),
@@ -412,25 +410,6 @@ pub const CLIS: &[Family] = &[
         // 不再 providerless；自有账号登录仍保留为默认选项。
         update: npm("@deepseek-ai/dsh", "npm install -g @deepseek-ai/dsh"),
         ..FAMILY
-    },
-    Family {
-        id: "gemini",
-        name: "Gemini",
-        colour: Some("#4285f4"),
-        mark: Some("G"),
-        providerless: true,
-        update: npm("@google/gemini-cli", "npm install -g @google/gemini-cli"),
-        lanes: Some(&[
-            (
-                "chat",
-                &[Lane {
-                    id: "gemini",
-                    engine: Some("gemini acp"),
-                    ..LANE
-                }],
-            ),
-            ("terminal", &[Lane { id: "gemini", ..LANE }]),
-        ]),
     },
     Family {
         id: "pi",
@@ -1120,7 +1099,7 @@ mod tests {
             family_of("codex-exp").map(|family| family.id),
             Some("codex")
         );
-        assert!(is_providerless("gemini"));
+        assert!(is_providerless("pi"));
         assert!(!is_providerless("dsh"));
         // Catalogue order is picker order.
         let keys: Vec<&String> = value["clis"].as_object().unwrap().keys().collect();
@@ -1147,7 +1126,7 @@ mod tests {
         );
         // Lanes without a strength knob are absent, so a picker draws nothing
         // instead of a ladder the CLI would reject.
-        for cli in ["zcode", "kimi", "dsh", "gemini", "grok", "commandcode"] {
+        for cli in ["zcode", "kimi", "dsh", "grok", "commandcode"] {
             assert!(value["efforts"].get(cli).is_none(), "{cli}");
             assert!(effort_of(cli).is_none(), "{cli}");
         }

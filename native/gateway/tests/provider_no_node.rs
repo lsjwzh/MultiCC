@@ -443,3 +443,164 @@ async fn no_node_session_routes_and_subagent_defaults_accept_named_claude_accoun
         .unwrap();
     assert_eq!(bad_sync.status(), reqwest::StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn no_node_multi_account_clis_codebuddy_key_accounts_vendor_byok_and_gemini_removed() {
+    let gateway = Gateway::start(|root| {
+        let repo = root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::write(
+            root.join("data/directories.json"),
+            json!([{"id":"fixture","name":"Fixture","path":repo,"baseBranch":"main"}]).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("data/providers.json"),
+            json!({
+                "providers": [{
+                    "id": "prov-anth",
+                    "appType": "claude",
+                    "name": "Anthropic BYOK",
+                    "settingsConfig": {
+                        "env": {
+                            "ANTHROPIC_BASE_URL": "https://byok.example.invalid/anthropic",
+                            "ANTHROPIC_AUTH_TOKEN": "sk-byok-secret-1234",
+                            "ANTHROPIC_MODEL": "claude-sonnet-4-5"
+                        }
+                    }
+                }],
+                "version": 77
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("data/sessions.json"),
+            json!([
+                {"id":"cc-sess","kind":"chat","cli":"commandcode"},
+                {"id":"oc-sess","kind":"chat","cli":"opencode"},
+                {"id":"dsh-sess","kind":"chat","cli":"dsh"},
+                {"id":"cb-sess","kind":"chat","cli":"codebuddy","cliSessionId":"old-cb-thread"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    // 1) commandcode & opencode key accounts can be created, bound to sessions, and cleanly deleted.
+    for (cli, sid) in [("commandcode", "cc-sess"), ("opencode", "oc-sess")] {
+        let created = gateway
+            .admin(Method::POST, &format!("/api/cli-accounts/{cli}"))
+            .json(&json!({"label": format!("{cli}-acct"), "apiKey": "sk-cli-key-12345678"}))
+            .send()
+            .await
+            .unwrap();
+        let acct_id = json_body(created, 201).await["account"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let patched = gateway
+            .admin(Method::PATCH, &format!("/api/sessions/{sid}"))
+            .json(&json!({"cliAccounts": { cli: acct_id }}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json_body(patched, 200).await["cliAccounts"][cli], acct_id);
+
+        let deleted = gateway
+            .admin(Method::DELETE, &format!("/api/cli-accounts/{cli}/{acct_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json_body(deleted, 200).await["releasedSessions"], 1);
+    }
+
+    // 2) Cross-pool BYOK & opencode-native:* are accepted on vendor CLIs.
+    let dsh_patch = gateway
+        .admin(Method::PATCH, "/api/sessions/dsh-sess")
+        .json(&json!({"provider": "prov-anth"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_body(dsh_patch, 200).await["provider"], "prov-anth");
+
+    let oc_native = gateway
+        .admin(Method::PATCH, "/api/sessions/oc-sess")
+        .json(&json!({"provider": "opencode-native:opencode-go"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_body(oc_native, 200).await["provider"],
+        "opencode-native:opencode-go"
+    );
+
+    // 3) WorkBuddy (codebuddy) multi-account: OAuth + API Key + isolated login terminal + delete release.
+    let cb_oauth = gateway
+        .admin(Method::POST, "/api/codebuddy/accounts")
+        .json(&json!({"label": "工作号"}))
+        .send()
+        .await
+        .unwrap();
+    let cb_oauth_body = json_body(cb_oauth, 201).await;
+    let cb_oauth_id = cb_oauth_body["account"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(cb_oauth_body["account"]["authType"], "oauth");
+
+    let cb_key = gateway
+        .admin(Method::POST, "/api/codebuddy/accounts")
+        .json(&json!({"label": "企业号", "apiKey": "cb-enterprise-key-9999"}))
+        .send()
+        .await
+        .unwrap();
+    let cb_key_body = json_body(cb_key, 201).await;
+    let cb_key_id = cb_key_body["account"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(cb_key_body["account"]["authType"], "api_key");
+    assert_eq!(cb_key_body["account"]["keyHint"], "…9999");
+    assert!(cb_key_body["account"].get("apiKey").is_none());
+
+    // Binding codebuddy account clears old cliSessionId to prevent cross-account transcript collision.
+    let cb_patch = gateway
+        .admin(Method::PATCH, "/api/sessions/cb-sess")
+        .json(&json!({"cliAccounts": {"codebuddy": cb_oauth_id}}))
+        .send()
+        .await
+        .unwrap();
+    let cb_patched = json_body(cb_patch, 200).await;
+    assert_eq!(cb_patched["cliAccounts"]["codebuddy"], cb_oauth_id);
+    assert!(cb_patched["cliSessionId"].is_null());
+
+    // Opening isolated login terminal for the OAuth account succeeds.
+    let cb_login = gateway
+        .admin(
+            Method::POST,
+            &format!("/api/codebuddy/accounts/{cb_oauth_id}/login"),
+        )
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_body(cb_login, 200).await["sessionId"], "codebuddy-login");
+
+    // Deleting the bound codebuddy account releases the session reference cleanly.
+    let cb_del = gateway
+        .admin(
+            Method::DELETE,
+            &format!("/api/codebuddy/accounts/{cb_oauth_id}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_body(cb_del, 200).await["releasedSessions"], 1);
+    assert_ne!(cb_oauth_id, cb_key_id);
+
+    // 4) Removed gemini CLI is rejected on session creation.
+    let gemini_create = gateway
+        .admin(Method::POST, "/api/directories/fixture/sessions")
+        .json(&json!({"kind": "chat", "cli": "gemini"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gemini_create.status(), reqwest::StatusCode::BAD_REQUEST);
+}

@@ -188,7 +188,20 @@ impl Probe {
                 &[id, &jsonl],
             ),
             "commandcode" => projects(io, roots(&[".commandcode/projects"]), &[&jsonl]),
-            "codebuddy" => projects(io, roots(&[".codebuddy/projects"]), &[&jsonl]),
+            "codebuddy" => {
+                let mut dirs = roots(&[".codebuddy/projects"]);
+                let isolated = crate::codebuddy_accounts::accounts_root(&self.home);
+                for child in children(io, isolated)? {
+                    if child
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".config"))
+                    {
+                        dirs.push(child.join("projects"));
+                    }
+                }
+                projects(io, dirs, &[&jsonl])
+            }
             "dsh" => projects(io, roots(&[".dsh/sessions"]), &[id]),
             _ => Ok(None),
         }

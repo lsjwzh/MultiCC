@@ -42,11 +42,11 @@
   // 厂商原生线路：CLI 自己管账号和模型目录，MultiCC provider 表里没有条目。
   // OpenCode 会有多条（Zen / Go / auth login），Command Code 只有一条。
   const VENDOR_NATIVE_SUFFIX = '-native:';
-  const VENDOR_NATIVE_CLIS = Object.freeze(['qoder', 'codebuddy', 'gemini', 'pi', 'commandcode', 'dsh', 'grok', 'agy']);
+  const VENDOR_NATIVE_CLIS = Object.freeze(['qoder', 'codebuddy', 'pi', 'commandcode', 'dsh', 'grok', 'agy']);
   const VENDOR_NATIVE_SET = new Set(VENDOR_NATIVE_CLIS);
   // Lanes that have no managed provider pool at all: their only line is the
   // vendor catalog. dsh/grok are managed-capable and therefore absent here.
-  const VENDOR_ONLY_CLIS = new Set(['qoder', 'codebuddy', 'gemini', 'pi', 'commandcode', 'agy']);
+  const VENDOR_ONLY_CLIS = new Set(['qoder', 'codebuddy', 'pi', 'commandcode', 'agy']);
   // 一条线路能不能被某条车道跑，只由两件事决定：协议对不对得上，以及那条车道要不要
   // 凭据。这张表是车道属性（权威表在服务端 src/cli/cli-capability.js）在这里的投影。
   // 'both' = 两种协议都能跑（opencode 自己配、zcode 直连上游）。
@@ -62,7 +62,7 @@
     // （见 cliLineVerdict 的 VENDOR_ONLY_CLIS 分支）。
     qoder: 'both',
     codebuddy: 'both',
-    gemini: 'both', agy: 'both',
+    agy: 'both',
     pi: 'both',
     commandcode: 'both',
     dsh: 'anthropic',

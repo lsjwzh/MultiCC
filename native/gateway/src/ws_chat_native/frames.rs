@@ -433,7 +433,6 @@ fn error_source_for_cli(cli: &V) -> &'static str {
         "kimi" => "kimi_event",
         "codebuddy" => "codebuddy_result",
         "dsh" => "dsh_event",
-        "gemini" => "gemini_event",
         "grok" => "grok_event",
         "agy" => "agy_event",
         "commandcode" => "commandcode_event",

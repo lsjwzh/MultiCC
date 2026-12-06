@@ -174,8 +174,8 @@ pub fn browse_entries(dirents: &[Value], order: &[usize], prefix: &str) -> Vec<V
     out
 }
 
-/// The 26 per-`(cli, kind)` counters, in the order `listAnnotated` declares.
-pub const COUNT_CLIS: [&str; 13] = [
+/// The 24 per-`(cli, kind)` counters, in the order `listAnnotated` declares.
+pub const COUNT_CLIS: [&str; 12] = [
     "claude",
     "codex",
     "opencode",
@@ -184,7 +184,6 @@ pub const COUNT_CLIS: [&str; 13] = [
     "kimi",
     "codebuddy",
     "dsh",
-    "gemini",
     "grok",
     "agy",
     "commandcode",
@@ -549,10 +548,10 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(keys.len(), 26);
+        assert_eq!(keys.len(), 24);
         assert_eq!(keys[0], "claude_terminal");
         assert_eq!(keys[1], "claude_chat");
-        assert_eq!(keys[25], "pi_chat");
+        assert_eq!(keys[23], "pi_chat");
     }
 
     #[test]

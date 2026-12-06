@@ -231,19 +231,40 @@ pub(crate) fn prepare_vendor_provider_for_candidate(
         return Ok(None);
     }
     if provider_catalog::is_official_provider_id(&lane, Some(&json!(provider_id)))
+        || provider_catalog::is_official_provider_id("claude", Some(&json!(provider_id)))
+        || provider_catalog::is_official_provider_id("codex", Some(&json!(provider_id)))
         || provider_registry::NativeProviderLine::parse(provider_id).is_some()
     {
         return Ok(None);
     }
-    let catalog = provider_catalog_snapshot::read(data_root, home).map_err(|err| err.to_owned())?;
-    let Some(row) = catalog
-        .providers
+    let rows = provider_catalog::list(data_root, home, "")
+        .map_err(|()| "provider_lookup_failed".to_owned())?;
+    let Some(row) = rows
         .iter()
         .find(|row| row["id"].as_str() == Some(provider_id))
     else {
         return Err("provider_not_found".into());
     };
     let summary = provider_catalog_snapshot::summarize(home, row).map_err(|err| err.to_owned())?;
+    let facts = provider_registry::ProviderCliFacts {
+        app_type: row["appType"].as_str().map(str::to_owned),
+        virtual_truthy: row["virtual"].is_object() || summary["isVirtual"] == true,
+        api_format: summary["apiFormat"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned),
+        protocol: summary["protocol"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned),
+        base_url_truthy: summary["baseUrl"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        has_token_truthy: summary["hasToken"] == true,
+    };
+    if !provider_registry::provider_supports_cli(Some(&facts), Some(&lane)) {
+        return Err("provider_protocol_unavailable".into());
+    }
     let mut record_json = js::to_serde(record);
     if let Some(model) = auto_model.map(str::trim).filter(|s| !s.is_empty()) {
         record_json["model"] = json!(model);
@@ -267,6 +288,22 @@ pub(crate) fn prepare_vendor_provider_for_candidate(
                     && !val.is_empty()
                 {
                     redactions.push(val.to_owned());
+                    if k == "OPENCODE_CONFIG_CONTENT" {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(val) {
+                            if let Some(providers) = parsed["provider"].as_object() {
+                                for entry in providers.values() {
+                                    for secret_key in ["apiKey", "authToken"] {
+                                        if let Some(secret) = entry["options"][secret_key]
+                                            .as_str()
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            redactions.push(secret.to_owned());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -357,6 +394,24 @@ pub(super) async fn prepare_cli_account(
                     out.agy_account_key = Some(multicc_core::agy_models::account_key(None));
                     out.agy_local_home = Some(home.to_path_buf());
                 }
+            }
+        }
+        "codebuddy" => {
+            let home_owned = home.to_path_buf();
+            let account_owned = account_id.map(ToOwned::to_owned);
+            let resolved = tokio::task::spawn_blocking(move || {
+                multicc_core::codebuddy_accounts::resolve_account(
+                    &home_owned,
+                    account_owned.as_deref(),
+                )
+            })
+            .await
+            .map_err(|err| err.to_string())??;
+            if let Some(resolved) = resolved {
+                let env = multicc_core::codebuddy_accounts::account_env(&resolved);
+                out.set.extend(env.set);
+                out.unset.extend(env.unset);
+                out.redactions.extend(env.redactions);
             }
         }
         "opencode" | "commandcode" => {
@@ -499,4 +554,136 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn vendor_provider_plan_preserves_raw_credentials_for_all_vendor_clis() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-vendor-plan-{}",
+            multicc_core::random_id::random_uuid_v4().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let providers = json!({
+            "providers": [
+                {
+                    "id": "prov-anth",
+                    "appType": "claude",
+                    "name": "Anthropic BYOK",
+                    "settingsConfig": {
+                        "env": {
+                            "ANTHROPIC_BASE_URL": "https://byok.example.invalid/anthropic",
+                            "ANTHROPIC_AUTH_TOKEN": "sk-anth-secret-1234",
+                            "ANTHROPIC_MODEL": "claude-sonnet-4-5"
+                        }
+                    }
+                },
+                {
+                    "id": "prov-oai",
+                    "appType": "codex",
+                    "name": "OpenAI BYOK",
+                    "settingsConfig": {
+                        "auth": { "OPENAI_API_KEY": "sk-oai-secret-5678" },
+                        "proxyTarget": {
+                            "baseUrl": "https://oai.example.invalid/v1",
+                            "originalBaseUrl": "https://oai.example.invalid/v1",
+                            "apiKey": "sk-oai-secret-5678"
+                        },
+                        "config": "model = \"gpt-6.2-sol\"\nbase_url = \"https://oai.example.invalid/v1\"\n"
+                    }
+                }
+            ]
+        });
+        fs::write(dir.join("providers.json"), providers.to_string()).unwrap();
+
+        let rec_dsh = js::from_serde(&json!({"id": "s-dsh", "cli": "dsh", "provider": "prov-anth"}));
+        let dsh = prepare_vendor_provider_for_candidate(&dir, &dir, "dsh", &rec_dsh, "prov-anth", None)
+            .unwrap()
+            .expect("dsh plan");
+        assert!(dsh.env.iter().any(|(k, v)| k == "DEEPSEEK_API_KEY" && v == "sk-anth-secret-1234"));
+        assert!(dsh.redactions.iter().any(|s| s == "sk-anth-secret-1234"));
+
+        let rec_kimi = js::from_serde(&json!({"id": "s-kimi", "cli": "kimi", "provider": "prov-oai"}));
+        let kimi = prepare_vendor_provider_for_candidate(&dir, &dir, "kimi", &rec_kimi, "prov-oai", None)
+            .unwrap()
+            .expect("kimi plan");
+        assert!(kimi.env.iter().any(|(k, v)| k == "KIMI_API_KEY" && v == "sk-oai-secret-5678"));
+
+        let rec_grok = js::from_serde(&json!({"id": "s-grok", "cli": "grok", "provider": "prov-anth"}));
+        let grok = prepare_vendor_provider_for_candidate(&dir, &dir, "grok", &rec_grok, "prov-anth", None)
+            .unwrap()
+            .expect("grok plan");
+        assert!(grok.env.iter().any(|(k, v)| k == "MULTICC_GROK_API_KEY" && v == "sk-anth-secret-1234"));
+
+        let rec_oc = js::from_serde(&json!({"id": "s-oc", "cli": "opencode", "provider": "prov-anth"}));
+        let oc = prepare_vendor_provider_for_candidate(&dir, &dir, "opencode", &rec_oc, "prov-anth", None)
+            .unwrap()
+            .expect("opencode plan");
+        let oc_cfg = oc
+            .env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.as_str())
+            .expect("OPENCODE_CONFIG_CONTENT must be populated");
+        assert!(oc_cfg.contains("byok.example.invalid"));
+        assert!(oc_cfg.contains("sk-anth-secret-1234"));
+        assert!(oc.redactions.iter().any(|s| s == "sk-anth-secret-1234"));
+
+        let rec_zc = js::from_serde(&json!({"id": "s-zc", "cli": "zcode", "provider": "prov-anth"}));
+        let zc = prepare_vendor_provider_for_candidate(&dir, &dir, "zcode", &rec_zc, "prov-anth", None)
+            .unwrap()
+            .expect("zcode plan");
+        let zc_home = zc
+            .env
+            .iter()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| v.as_str())
+            .expect("zcode isolated HOME");
+        let zc_cfg = fs::read_to_string(Path::new(zc_home).join(".zcode/cli/config.json")).unwrap();
+        assert!(zc_cfg.contains("sk-anth-secret-1234"));
+        assert!(zc_cfg.contains("byok.example.invalid"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prepare_cli_account_isolates_codebuddy_oauth_and_api_key() {
+        let home = std::env::temp_dir().join(format!(
+            "multicc-cb-env-{}",
+            multicc_core::random_id::random_uuid_v4().unwrap()
+        ));
+        fs::create_dir_all(&home).unwrap();
+        let oauth = multicc_core::codebuddy_accounts::create_oauth_account(&home, "工作号").unwrap();
+        let oauth_id = oauth["id"].as_str().unwrap();
+        let key_acct = multicc_core::codebuddy_accounts::create_api_key_account(
+            &home,
+            "企业 Key",
+            "cb-token-isolated-1234",
+        )
+        .unwrap();
+        let key_id = key_acct["id"].as_str().unwrap();
+
+        let p_oauth = prepare_cli_account(&home, "codebuddy", Some(oauth_id), &[])
+            .await
+            .unwrap();
+        assert!(p_oauth
+            .set
+            .iter()
+            .any(|(k, v)| k == "CODEBUDDY_CONFIG_DIR" && v.contains(oauth_id)));
+        assert!(p_oauth.unset.iter().any(|k| k == "CODEBUDDY_API_KEY"));
+
+        let p_key = prepare_cli_account(&home, "codebuddy", Some(key_id), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            p_key.set,
+            vec![("CODEBUDDY_API_KEY".into(), "cb-token-isolated-1234".into())]
+        );
+        assert_eq!(p_key.redactions, vec!["cb-token-isolated-1234".to_owned()]);
+
+        let _ = fs::remove_dir_all(&home);
+    }
 }

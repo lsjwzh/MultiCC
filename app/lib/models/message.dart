@@ -541,7 +541,6 @@ enum SessionCli {
   qoder,
   codebuddy,
   dsh,
-  gemini,
   grok,
   agy,
   commandcode,
@@ -571,8 +570,6 @@ SessionCli? tryParseCli(String? s) {
       return SessionCli.codebuddy;
     case 'dsh':
       return SessionCli.dsh;
-    case 'gemini':
-      return SessionCli.gemini;
     case 'commandcode':
       return SessionCli.commandcode;
     case 'pi':
@@ -603,7 +600,6 @@ extension SessionCliX on SessionCli {
     SessionCli.qoder => 'qoder',
     SessionCli.codebuddy => 'codebuddy',
     SessionCli.dsh => 'dsh',
-    SessionCli.gemini => 'gemini',
     SessionCli.grok => 'grok',
     SessionCli.agy => 'agy',
     SessionCli.commandcode => 'commandcode',
@@ -819,15 +815,6 @@ const kDshModelOptions = <MapEntry<String, String>>[
   MapEntry('deepseek-v4-pro', 'deepseek-v4-pro'),
 ];
 
-/// Gemini CLI model suggestions. The CLI accepts any model id its account can
-/// reach, so this is a shortcut list, not a whitelist; mirrors
-/// GEMINI_MODEL_OPTIONS in public/chat-ai-config.js.
-const kGeminiModelOptions = <MapEntry<String, String>>[
-  MapEntry('', '默认（跟随 Gemini 配置）'),
-  MapEntry('gemini-2.5-pro', 'gemini-2.5-pro'),
-  MapEntry('gemini-2.5-flash', 'gemini-2.5-flash'),
-];
-
 /// Grok Build offline fallback; the live list is `grok models`
 /// (GrokModelsService, GET /api/grok/models). Mirrors GROK_MODEL_OPTIONS in
 /// public/chat-ai-config.js.
@@ -872,11 +859,6 @@ String modelShortNameForCli(SessionCli cli, String? model) {
   }
   if (cli == SessionCli.dsh) {
     for (final option in kDshModelOptions) {
-      if (option.key == (model ?? '')) return option.value;
-    }
-  }
-  if (cli == SessionCli.gemini) {
-    for (final option in kGeminiModelOptions) {
       if (option.key == (model ?? '')) return option.value;
     }
   }

@@ -34,7 +34,6 @@ class AppColors {
   static const qoder = Color(0xFFc25e1e); // Qoder CN brand (orange)
   static const codebuddy = Color(0xFF2a5fd8); // WorkBuddy brand (Tencent blue)
   static const dsh = Color(0xFF2b44d6); // DeepSeek Harness brand (blue)
-  static const gemini = Color(0xFF4285f4); // Gemini brand (Google blue)
   static const commandcode = Color(0xFFa599e9);
   static const pi = Color(0xFF8b5cf6);
   static const agy = Color(0xFF6d5dfc);

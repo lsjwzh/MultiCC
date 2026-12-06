@@ -71,9 +71,6 @@
   ]);
   const CODEBUDDY_MODEL_OPTIONS = Object.freeze(['', ...CODEBUDDY_TIER_OPTIONS, ...CODEBUDDY_FALLBACK_MODELS]);
   const DSH_MODEL_OPTIONS = Object.freeze(['', 'deepseek-v4-flash', 'deepseek-v4-pro']);
-  // Gemini CLI / Grok Build model ids are free text; these are the current
-  // headline ids as suggestions only (the picker always offers 自定义/__custom__).
-  const GEMINI_MODEL_OPTIONS = Object.freeze(['', 'gemini-2.5-pro', 'gemini-2.5-flash']);
   // Offline fallback only: the live list comes from /api/grok/models.
   const GROK_MODEL_OPTIONS = Object.freeze(['', 'grok-4.6', 'grok-4.5']);
   // Offline fallback only: the live list comes from /api/commandcode/models.
@@ -385,7 +382,6 @@
         ...concrete.filter(model => !CODEBUDDY_TIER_OPTIONS.includes(model)), '__custom__'];
     }
     if (state && state.cli === 'dsh') return [...DSH_MODEL_OPTIONS, '__custom__'];
-    if (state && state.cli === 'gemini') return [...GEMINI_MODEL_OPTIONS, '__custom__'];
     if (state && state.cli === 'commandcode') {
       // Live `commandcode --list-models` catalog (1-hour cache, grouped by the
       // vendor's own sections — see modelChoiceGroup); static list until it lands.
@@ -479,7 +475,7 @@
   // Auto Provider editor shows one synthetic line per lane (`<cli>-native:<cli>`)
   // and stores the vendor model id as the wire model. Mirrors
   // src/providers/native-vendor.js. OpenCode keeps its multi-provider form.
-  const VENDOR_NATIVE_CLIS = Object.freeze(['qoder', 'codebuddy', 'gemini', 'pi', 'commandcode', 'dsh', 'grok', 'agy']);
+  const VENDOR_NATIVE_CLIS = Object.freeze(['qoder', 'codebuddy', 'pi', 'commandcode', 'dsh', 'grok', 'agy']);
   const VENDOR_NATIVE_SET = new Set(VENDOR_NATIVE_CLIS);
   function vendorNativeName(cli) {
     const catalog = (root && root.MultiCCProviderCatalog)
@@ -521,7 +517,6 @@
       }
     } catch (_) { /* a cold cache is not a failure */ }
     if (cli === 'dsh') return DSH_MODEL_OPTIONS.filter(Boolean);
-    if (cli === 'gemini') return GEMINI_MODEL_OPTIONS.filter(Boolean);
     return [];
   }
   function vendorNativeProvidersFor(cli) {
@@ -963,7 +958,6 @@
         return localized(state, 'aiConfigDefaultFollowAgy', '默认（跟随 Antigravity 配置）');
       }
       if (state && state.cli === 'pi') return localized(state, 'aiConfigDefaultFollowPi', '默认（跟随 Pi 配置）');
-      if (state && state.cli === 'gemini') return localized(state, 'aiConfigDefaultFollowGemini', '默认（跟随 Gemini 配置）');
       if (state && state.cli === 'commandcode') return '默认（DeepSeek Flash）';
       if (state && state.cli === 'grok') return localized(state, 'aiConfigDefaultFollowGrok', '默认（跟随 Grok 配置）');
       if (state && state.cli === 'zcode') return localized(state, 'aiConfigDefaultFollowZcode', '默认（跟随 ZCode 设置）');
@@ -982,7 +976,7 @@
         'deep-model': localized(state, 'aiConfigTierDeep', 'deep（深度档）'),
       })[value] || (value === '__custom__' ? translate(state, 'custom') : value);
     }
-    if (state && (state.cli === 'dsh' || state.cli === 'gemini' || state.cli === 'grok')) {
+    if (state && (state.cli === 'dsh' || state.cli === 'grok')) {
       return value === '__custom__' ? translate(state, 'custom') : value;
     }
     if (state && state.cli === 'qoder') {
@@ -1247,7 +1241,6 @@
     QODER_MODEL_OPTIONS,
     CODEBUDDY_MODEL_OPTIONS,
     DSH_MODEL_OPTIONS,
-    GEMINI_MODEL_OPTIONS,
     GROK_MODEL_OPTIONS,
     defaultEffort,
     effortOptions,

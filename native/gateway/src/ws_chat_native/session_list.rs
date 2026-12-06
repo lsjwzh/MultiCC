@@ -225,7 +225,7 @@ fn model(
                     .unwrap_or_else(|| "claude-sonnet-4-5".into())
             ),
             reported_model: record["reportedModel"].as_str().map(String::from),
-            global_provider_cli: matches!(cli, "opencode" | "zcode" | "kimi"),
+            global_provider_cli: matches!(cli, "opencode" | "zcode" | "kimi" | "grok"),
             models: models.to_vec(),
             ..Default::default()
         },
@@ -511,11 +511,11 @@ const SELECTION_FACTS: &str = r#"{
   "vendorNativeClis": [
     "qoder",
     "codebuddy",
-    "gemini",
     "pi",
     "commandcode",
     "dsh",
-    "grok"
+    "grok",
+    "agy"
   ],
   "nativeVendorIdPattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
   "nativeVendorIdIgnoreCase": true,

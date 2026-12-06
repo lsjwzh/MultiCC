@@ -92,7 +92,6 @@ pub fn is_vendor_native_line(provider_id: &str) -> bool {
     [
         "qoder",
         "codebuddy",
-        "gemini",
         "pi",
         "commandcode",
         "dsh",
@@ -149,7 +148,6 @@ mod tests {
         for vendor in [
             "qoder",
             "codebuddy",
-            "gemini",
             "pi",
             "commandcode",
             "dsh",

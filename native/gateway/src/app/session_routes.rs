@@ -288,8 +288,25 @@ pub(crate) async fn release_agy_account(app: &App, id: &str) -> Result<(), Strin
 
 /// The legacy release route also reports how many session records changed.
 pub(crate) async fn release_agy_account_references(app: &App, id: &str) -> Result<usize, String> {
+    release_cli_account_references(app, "agy", id).await
+}
+
+pub(crate) async fn release_cli_account_references(
+    app: &App,
+    cli: &str,
+    id: &str,
+) -> Result<usize, String> {
     let _write = app.session_routes_write.lock().await;
-    crate::ws_chat_native::lifecycle::release_agy_account_references(app, id).await
+    crate::ws_chat_native::lifecycle::release_cli_account_references(app, cli, id).await
+}
+
+pub(crate) async fn open_codebuddy_login_terminal(
+    app: &App,
+    label: &str,
+    login_env: Option<Value>,
+) -> Result<Value, String> {
+    let _write = app.session_routes_write.lock().await;
+    native::open_codebuddy_login_terminal(app, label, login_env).await
 }
 
 /// 调用方（`provider_sessions::{delete, reassign}`）已经持有 `app.session_routes_write` 锁，

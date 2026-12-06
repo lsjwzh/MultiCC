@@ -202,7 +202,6 @@ pub const SUPPORTED_CLIS: &[&str] = &[
     "kimi",
     "codebuddy",
     "dsh",
-    "gemini",
     "grok",
     "agy",
     "commandcode",

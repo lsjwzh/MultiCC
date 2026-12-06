@@ -344,7 +344,9 @@ impl Provider {
     }
 
     fn make_native_line(root: &Path, lane: &str, id: String, model: Option<String>) -> Self {
-        let name = super::store::display_name(lane);
+        let name = multicc_core::provider_registry::NativeProviderLine::parse(&id)
+            .map(|line| line.name().to_owned())
+            .unwrap_or_else(|| super::store::display_name(lane));
         let revision = provider_attempt_identity::provider_revision(&JsString::from_rust_str(
             &format!("{lane}:native:{id}:{}", model.as_deref().unwrap_or("")),
         ));
@@ -403,38 +405,38 @@ impl Provider {
         let is_attempted = |id: &str| attempted.iter().any(|seen| seen == id);
         let record_model =
             super::optional_text(record, "model").filter(|model| !model.trim().is_empty());
+        let record_json = js::to_serde(record);
+        let selection = record_json
+            .get("providerSelection")
+            .filter(|sel| sel.get("mode").and_then(Value::as_str) == Some("auto"));
         let fixed = super::optional_text(record, "provider")
             .filter(|id| !id.is_empty() && id != "_default_");
-        if let Some(id) = fixed {
-            if is_attempted(&id) {
-                return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
+        if selection.is_none() {
+            if let Some(id) = fixed {
+                if is_attempted(&id) {
+                    return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
+                }
+                if multicc_core::provider_registry::NativeProviderLine::parse(&id)
+                    .is_some_and(|line| line.cli() == lane)
+                {
+                    return Ok(Some(Self::make_native_line(root, lane, id, record_model)));
+                }
+                if !super::cli_runner::env::supports_vendor_provider(lane) {
+                    return Ok(None);
+                }
+                return Ok(
+                    super::cli_runner::env::prepare_vendor_provider_for_candidate(
+                        root, home, lane, record, &id, None,
+                    )?
+                    .map(|plan| Self::from_vendor_plan(root, plan)),
+                );
             }
-            if multicc_core::provider_registry::NativeProviderLine::parse(&id)
-                .is_some_and(|line| line.cli() == lane)
-            {
-                return Ok(Some(Self::make_native_line(root, lane, id, record_model)));
-            }
-            if !super::cli_runner::env::supports_vendor_provider(lane) {
-                return Ok(None);
-            }
-            return Ok(
-                super::cli_runner::env::prepare_vendor_provider_for_candidate(
-                    root, home, lane, record, &id, None,
-                )?
-                .map(|plan| Self::from_vendor_plan(root, plan)),
-            );
-        }
-
-        let record_json = js::to_serde(record);
-        let Some(selection) = record_json
-            .get("providerSelection")
-            .filter(|sel| sel.get("mode").and_then(Value::as_str) == Some("auto"))
-        else {
             if !attempted.is_empty() {
                 return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
             }
             return Ok(None);
-        };
+        }
+        let selection = selection.expect("checked Some above");
 
         let mut lane_candidates: Vec<(f64, usize, String, Option<String>)> = selection
             .get("candidates")
@@ -1432,12 +1434,6 @@ struct PoolCandidate {
 }
 
 fn enabled_auto_candidates(record: &V, default_lane: &str) -> Option<(Value, Vec<PoolCandidate>)> {
-    if super::optional_text(record, "provider")
-        .filter(|id| !id.is_empty() && id != "_default_")
-        .is_some()
-    {
-        return None;
-    }
     let raw = js::to_serde(record.get("providerSelection")?);
     if raw.get("mode").and_then(Value::as_str) != Some("auto") {
         return None;
@@ -1863,6 +1859,9 @@ pub(crate) fn resolve_provider_name(root: &Path, id: &str) -> Option<String> {
 pub(crate) fn resolve_provider_name_in(root: &Path, home: &Path, id: &str) -> Option<String> {
     if id.is_empty() || id == "_default_" {
         return None;
+    }
+    if let Some(line) = multicc_core::provider_registry::NativeProviderLine::parse(id) {
+        return Some(line.name().to_owned());
     }
     if provider_catalog::is_official_provider_id("claude", Some(&json!(id)))
         || provider_catalog::is_official_provider_id("codex", Some(&json!(id)))

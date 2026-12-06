@@ -39,9 +39,6 @@ List<String> runModelChoices(
   if (cli == SessionCli.dsh) {
     return kDshModelOptions.map((option) => option.key).toList();
   }
-  if (cli == SessionCli.gemini) {
-    return kGeminiModelOptions.map((option) => option.key).toList();
-  }
   if (cli == SessionCli.commandcode) {
     return CommandCodeModelsService.options().map((option) => option.key).toList();
   }

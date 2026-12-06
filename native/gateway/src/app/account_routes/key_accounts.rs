@@ -4,9 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use multicc_core::{
-    account_subscription::official_root, codex_home_fs, durable_state, js, provider_store,
-};
+use multicc_core::{account_subscription::official_root, codex_home_fs, js, provider_store};
 use serde_json::{json, Value};
 
 use super::{blocking, error, App, Reply, Route};
@@ -189,48 +187,7 @@ pub(super) async fn handle(
     }
 }
 
-/// Serialize CLI account reference updates with standalone session writes.
+/// Serialize CLI account reference updates through `SessionRecords` and refresh live WS sessions.
 async fn release_references(app: &App, cli: &str, id: &str) -> Result<usize, String> {
-    let _writer = app.native_chat.records.lock().await;
-    let root = app.data_root.clone();
-    let cli = cli.to_owned();
-    let id = id.to_owned();
-    blocking(move || {
-        let file = root.join("sessions.json");
-        let Some(value) = durable_state::load_or_recover(&file)? else {
-            return Ok(0);
-        };
-        let js::JsValue::Array(mut records) = value else {
-            return Err("sessions.json payload is not an array".into());
-        };
-        let mut changed = 0;
-        for row in &mut records {
-            let js::JsValue::Object(properties) = row else {
-                continue;
-            };
-            let Some((map_index, (_, js::JsValue::Object(accounts)))) = properties
-                .iter_mut()
-                .enumerate()
-                .find(|(_, (name, _))| name == "cliAccounts")
-            else {
-                continue;
-            };
-            let before = accounts.len();
-            accounts.retain(|(lane, account)| {
-                !(lane == cli.as_str() && account == &js::JsValue::from(id.as_str()))
-            });
-            if accounts.len() == before {
-                continue;
-            }
-            changed += 1;
-            if accounts.is_empty() {
-                properties.remove(map_index);
-            }
-        }
-        if changed > 0 {
-            durable_state::save(&file, "sessions", &js::JsValue::Array(records))?;
-        }
-        Ok(changed)
-    })
-    .await
+    crate::app::session_routes::release_cli_account_references(app, cli, id).await
 }
