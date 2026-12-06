@@ -336,7 +336,26 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     });
     let maintenance_workers =
         (!options.node_enabled()).then(|| crate::app::maintenance::start(Arc::clone(&app)));
+    let extra_maintenance_workers = (!options.node_enabled() && !options.ephemeral_loopback)
+        .then(|| crate::app::maintenance_extra::start_extra_workers(Arc::clone(&app)));
+    let tunnel_monitor_worker =
+        (!options.node_enabled() && !options.ephemeral_loopback).then(|| {
+            tokio::spawn(crate::app::tunnel_settings::run_monitor_loop(Arc::clone(
+                &app,
+            )))
+        });
+    let skill_sync_worker = (!options.node_enabled() && !options.ephemeral_loopback).then(|| {
+        tokio::spawn(crate::app::skill_sync_native::run_periodic_loop(
+            Arc::clone(&app),
+        ))
+    });
+    let lan_discovery_handle = if !options.node_enabled() && !options.ephemeral_loopback {
+        crate::lan_discovery::start_with_host(Arc::clone(&app), &policy.host, port).await
+    } else {
+        None
+    };
     if !options.node_enabled() && !options.ephemeral_loopback {
+        crate::app::cli_tools_native::start_update_watch(Arc::clone(&app), app.cli_tools.clone());
         if let Ok(records) = app.session_records() {
             let voice_native = Arc::clone(&app.voice_native);
             tokio::spawn(async move {
@@ -588,6 +607,23 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     }
     if let Some(workers) = maintenance_workers {
         workers.stop().await;
+    }
+    if let Some(workers) = extra_maintenance_workers {
+        for worker in workers {
+            worker.abort();
+            let _ = worker.await;
+        }
+    }
+    if let Some(worker) = tunnel_monitor_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    if let Some(worker) = skill_sync_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    if let Some(handle) = lan_discovery_handle {
+        handle.stop().await;
     }
     if let Some(worker) = channel_worker {
         worker.stop().await;

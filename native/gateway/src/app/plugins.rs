@@ -90,6 +90,10 @@ pub enum Route {
     Channels,
     /// Express's automatic OPTIONS for the registered read pair.
     ChannelsOptions,
+    /// `GET|HEAD /api/channels/targets` (standalone mode)
+    ChannelTargets,
+    /// Express's automatic OPTIONS for `/api/channels/targets` (standalone mode).
+    ChannelTargetsOptions,
     /// `GET|HEAD /plugins/:id/*`
     File,
     /// Express's automatic OPTIONS for the registered read pair.
@@ -125,6 +129,14 @@ fn recheck_path(path: &str) -> bool {
 fn channels_path(path: &str) -> bool {
     segments(path)
         .is_some_and(|parts| parts.len() == 1 && parts[0].eq_ignore_ascii_case("channels"))
+}
+
+fn channel_targets_path(path: &str) -> bool {
+    segments(path).is_some_and(|parts| {
+        parts.len() == 2
+            && parts[0].eq_ignore_ascii_case("channels")
+            && parts[1].eq_ignore_ascii_case("targets")
+    })
 }
 
 /// `strip_prefix` with Express's case-insensitive literal matching.
@@ -173,7 +185,294 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
 }
 
 pub(crate) fn claim_standalone(method: &Method, path: &str) -> Option<super::Route> {
+    if channel_targets_path(path) {
+        return match method.as_str() {
+            "GET" | "HEAD" => Some(super::Route::Plugins(Route::ChannelTargets)),
+            "OPTIONS" => Some(super::Route::Plugins(Route::ChannelTargetsOptions)),
+            _ => None,
+        };
+    }
     management::claim(method, path).map(|op| super::Route::Plugins(Route::Management(op)))
+}
+
+const BUILTIN_IM_CHANNELS: [(&str, &str, &str); 5] = [
+    ("feishu", "飞书", "Feishu"),
+    ("wechat", "微信", "WeChat"),
+    ("telegram", "Telegram", "Telegram"),
+    ("discord", "Discord", "Discord"),
+    ("slack", "Slack", "Slack"),
+];
+
+fn im_configured(platform: &str, cfg: &Value) -> bool {
+    let field = |key: &str| cfg[key].as_str().map(str::trim).unwrap_or("");
+    match platform {
+        "feishu" => !field("appId").is_empty() && !field("appSecret").is_empty(),
+        "slack" => !field("botToken").is_empty() && !field("appToken").is_empty(),
+        _ => !field("botToken").is_empty(),
+    }
+}
+
+fn read_json_file(path: &Path) -> Option<Value> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn collect_im_channel_entries(
+    data_root: &Path,
+    package_root: &Path,
+    existing_ids: &std::collections::HashSet<String>,
+) -> Vec<Value> {
+    let bridges_dir = data_root.join("bridges");
+    let legacy_dir = package_root.join("plugins").join("bridges");
+    let mut channels = Vec::new();
+
+    for (id, label, label_en) in BUILTIN_IM_CHANNELS {
+        if existing_ids.contains(id) {
+            continue;
+        }
+        let filename = format!("{id}-config.json");
+        let cfg = read_json_file(&bridges_dir.join(&filename))
+            .or_else(|| read_json_file(&legacy_dir.join(&filename)))
+            .unwrap_or_else(|| json!({}));
+        let configured = im_configured(id, &cfg);
+        let mut seen = std::collections::HashSet::new();
+        let mut targets = Vec::new();
+
+        let mut push_target = |tid: &str, name: String, status: &str, kind: &str| {
+            let trimmed = tid.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+                return;
+            }
+            targets.push(json!({
+                "id": trimmed,
+                "name": name,
+                "status": status,
+                "kind": kind,
+                "channel": id,
+                "plugin": id,
+            }));
+        };
+
+        if let Some(conv) = cfg["allowedConversation"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            push_target(
+                conv,
+                format!("{label} 默认会话 ({conv})"),
+                "active",
+                "conversation",
+            );
+        }
+        if let Some(sender) = cfg["allowedSender"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            push_target(
+                sender,
+                format!("{label} 绑定用户 ({sender})"),
+                "active",
+                "user",
+            );
+        }
+        if let Some(list) = cfg["targets"].as_array() {
+            for item in list {
+                if let Some(tid) = item.as_str() {
+                    push_target(tid, format!("{label} ({tid})"), "active", "target");
+                } else if let Some(tid) = item["id"].as_str() {
+                    let tname = item["name"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{label} ({tid})"));
+                    let tstatus = item["status"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("active");
+                    push_target(tid, tname, tstatus, "target");
+                }
+            }
+        }
+
+        // Also scan recent inbox files (`<id>-inbox-*.json`) for observed conversation/DM targets.
+        let inbox_prefix = format!("{id}-inbox-");
+        if let Ok(entries) = std::fs::read_dir(&bridges_dir) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let Some(fname) = file_name.to_str() else {
+                    continue;
+                };
+                if !fname.starts_with(&inbox_prefix) || !fname.ends_with(".json") {
+                    continue;
+                }
+                let Some(inbox) = read_json_file(&entry.path()) else {
+                    continue;
+                };
+                for pending in inbox["pending"].as_array().into_iter().flatten() {
+                    if let Some(tid) = pending["event"]["target"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        push_target(tid, format!("{label} 最近会话 ({tid})"), "active", "recent");
+                    }
+                    if let Some(sender) = pending["event"]["sender"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        push_target(
+                            sender,
+                            format!("{label} 最近用户 ({sender})"),
+                            "active",
+                            "recent",
+                        );
+                    }
+                }
+            }
+        }
+
+        if !configured && targets.is_empty() {
+            continue;
+        }
+        channels.push(json!({
+            "plugin": id,
+            "id": id,
+            "name": label,
+            "label": label,
+            "labelEn": label_en,
+            "ready": configured,
+            "configured": configured,
+            "targets": targets,
+            "error": Value::Null,
+        }));
+    }
+
+    channels
+}
+
+/// `GET|HEAD /api/channels/targets` in standalone `--no-node` mode.
+/// Aggregates installed resident channel plugins and configured built-in IM channels.
+pub(crate) async fn targets_native(
+    app: &std::sync::Arc<super::App>,
+    ctx: &RequestCtx,
+) -> Response<Body> {
+    let roots = discovery::roots(app);
+    let resident_plugins = tokio::task::spawn_blocking(move || {
+        discovery::scan(&roots)
+            .0
+            .into_iter()
+            .filter(|plugin| {
+                plugin.manifest["engine"]["resident"] == true
+                    && multicc_core::js::serde::truthy(&plugin.manifest["channel"])
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut channels = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for plugin in resident_plugins {
+        let dto = plugin.dto();
+        let id = plugin.id.clone();
+        seen_ids.insert(id.clone());
+        let row = app.channels.row(&id);
+        let ready = row["ready"] == true;
+        let name = dto["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id)
+            .to_owned();
+        let label = dto["channel"]["label"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&name)
+            .to_owned();
+        let label_en = dto["channel"]["labelEn"]
+            .as_str()
+            .or_else(|| dto["nameEn"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&label)
+            .to_owned();
+
+        let (plugin_targets, error_msg) = if ready {
+            match app
+                .channels
+                .request(&id, json!({}), "targets", std::time::Duration::from_secs(4))
+                .await
+            {
+                Ok(reply) if reply["ok"] == true => {
+                    let list = reply["data"]["targets"]
+                        .as_array()
+                        .or_else(|| reply["targets"].as_array())
+                        .or_else(|| reply["data"].as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    (list, Value::Null)
+                }
+                Ok(reply) => {
+                    let err = reply["error"]
+                        .as_str()
+                        .unwrap_or("targets unavailable")
+                        .to_owned();
+                    (Vec::new(), Value::String(err))
+                }
+                Err((_, msg)) => (Vec::new(), Value::String(msg.to_owned())),
+            }
+        } else {
+            (Vec::new(), Value::String("channel plugin not ready".into()))
+        };
+
+        channels.push(json!({
+            "plugin": id,
+            "id": id,
+            "name": name,
+            "label": label,
+            "labelEn": label_en,
+            "ready": ready,
+            "targets": plugin_targets,
+            "error": error_msg,
+        }));
+    }
+
+    let data_root = app.data_root.clone();
+    let package_root = app.package_root.clone();
+    let builtin_channels = tokio::task::spawn_blocking(move || {
+        collect_im_channel_entries(&data_root, &package_root, &seen_ids)
+    })
+    .await
+    .unwrap_or_default();
+    channels.extend(builtin_channels);
+
+    let mut flat_targets = Vec::new();
+    for channel in &channels {
+        let plugin_id = channel["plugin"].as_str().unwrap_or("");
+        for target in channel["targets"].as_array().into_iter().flatten() {
+            let mut item = target.clone();
+            if let Some(obj) = item.as_object_mut() {
+                obj.entry("plugin".to_owned())
+                    .or_insert_with(|| Value::String(plugin_id.to_owned()));
+                obj.entry("channel".to_owned())
+                    .or_insert_with(|| Value::String(plugin_id.to_owned()));
+            }
+            flat_targets.push(item);
+        }
+    }
+
+    express::json(
+        ctx,
+        200,
+        &json!({
+            "ok": true,
+            "targets": flat_targets,
+            "channels": channels,
+        }),
+        &[("Cache-Control", plugin_routes::CHANNELS_CACHE_CONTROL)],
+    )
 }
 
 pub(crate) async fn handle_management(
@@ -695,6 +994,10 @@ pub async fn handle(
         Route::RecheckOptions => super::options(ctx, "POST"),
         Route::Channels => channels(ctx, host).await,
         Route::ChannelsOptions => super::options(ctx, "GET,HEAD"),
+        Route::ChannelTargetsOptions => super::options(ctx, "GET,HEAD"),
+        Route::ChannelTargets => {
+            express::error(ctx, 500, "channel targets route reached the legacy handler")
+        }
         // The file routes are answered by `handle_file` before the global gate;
         // reaching here would be a dispatch bug, not a request.
         Route::File | Route::FileOptions => {
@@ -887,5 +1190,27 @@ mod tests {
         // The channels pair runs behind `App::gate` like recheck.
         assert!(!is_file_route(Route::Channels));
         assert!(!is_file_route(Route::ChannelsOptions));
+        assert!(!is_file_route(Route::ChannelTargets));
+        assert!(!is_file_route(Route::ChannelTargetsOptions));
+    }
+
+    #[test]
+    fn standalone_claims_channel_targets() {
+        assert_eq!(
+            claim_standalone(&Method::GET, "/api/channels/targets"),
+            Some(super::super::Route::Plugins(Route::ChannelTargets))
+        );
+        assert_eq!(
+            claim_standalone(&Method::HEAD, "/api/Channels/Targets/"),
+            Some(super::super::Route::Plugins(Route::ChannelTargets))
+        );
+        assert_eq!(
+            claim_standalone(&Method::OPTIONS, "/api/channels/targets"),
+            Some(super::super::Route::Plugins(Route::ChannelTargetsOptions))
+        );
+        assert_eq!(
+            claim_standalone(&Method::POST, "/api/channels/targets"),
+            None
+        );
     }
 }

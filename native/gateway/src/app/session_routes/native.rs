@@ -45,7 +45,7 @@ pub(super) async fn handle(
         Route::DirectorySessionCreatePost => create(app, id, body).await,
         Route::SessionPatch => patch(app, id, body, false).await,
         Route::SessionDelete => delete(app, id, force, DeleteScope::Public).await,
-        Route::RelocatePost if body["carry"] != true => relocate(app, id, body, force).await,
+        Route::RelocatePost => relocate(app, id, body, force).await,
         Route::VendorLoginPost => vendor_terminal(app, id).await,
         Route::RestartPost => super::restart_managed_terminal(app, id).await,
         Route::RestartSpawnPost => owner::restart_chat(app, id).await.map_err(|error| {
@@ -71,7 +71,12 @@ pub(super) async fn handle(
         Route::ImportPost => import_bundle(app, body).await,
         _ => return None,
     };
-    let (status, value) = match result {
+    let (status, value) = error_to_response(route, result);
+    Some(express::json(ctx, status, &value, &[]))
+}
+
+pub(super) fn error_to_response(route: Route, result: Result<Value, String>) -> (u16, Value) {
+    match result {
         Ok(value) => (200, value),
         Err(error) => {
             let raw = error.strip_prefix("HTTP:").and_then(|e| e.split_once(':'));
@@ -95,8 +100,7 @@ pub(super) async fn handle(
                 }
             }
         }
-    };
-    Some(express::json(ctx, status, &value, &[]))
+    }
 }
 
 pub(super) fn fail(status: u16, message: &str) -> String {
@@ -835,6 +839,20 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     git_with_index(repo, args, None)
 }
 
+fn git_raw(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(out.stdout)
+}
+
 fn git_with_index(repo: &Path, args: &[&str], index: Option<&OsStr>) -> Result<String, String> {
     let mut command = Command::new("git");
     command
@@ -939,6 +957,16 @@ fn worktree_disposal(
     rows: &[V],
     force: bool,
 ) -> Result<Option<(PathBuf, PathBuf, String)>, String> {
+    worktree_disposal_with_carry(dir, record, rows, force, false)
+}
+
+fn worktree_disposal_with_carry(
+    dir: &Value,
+    record: &Value,
+    rows: &[V],
+    force: bool,
+    allow_dirty: bool,
+) -> Result<Option<(PathBuf, PathBuf, String)>, String> {
     if rows
         .iter()
         .any(|row| js::to_serde(row)["workspaceOwnerSessionId"] == record["id"])
@@ -984,7 +1012,7 @@ fn worktree_disposal(
         {
             return Err(fail(409, "workspace_identity_conflict"));
         }
-        if !force && !git(&path, &["status", "--porcelain"])?.is_empty() {
+        if !force && !allow_dirty && !git(&path, &["status", "--porcelain"])?.is_empty() {
             return Err(refusal(
                 409,
                 json!({"ok":false,"blocked":true,"reasons":["dirty"]}),
@@ -2768,7 +2796,252 @@ async fn persist_workspace_recovery(
     .await
 }
 
+fn safe_carry_relative(relative: &str) -> bool {
+    if relative.is_empty() || relative.contains('\0') || relative.contains('\\') {
+        return false;
+    }
+    let bytes = relative.as_bytes();
+    if bytes[0] == b'/' || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return false;
+    }
+    relative
+        .split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn contained_carry_destination(root: &Path, relative: &str) -> std::io::Result<PathBuf> {
+    if !safe_carry_relative(relative) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid carry path",
+        ));
+    }
+    let target = root.join(relative);
+    let mut ancestor = target.parent();
+    while let Some(path) = ancestor {
+        if path == root {
+            return Ok(target);
+        }
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("carry path crosses a symbolic link: {}", path.display()),
+            ));
+        }
+        ancestor = path.parent();
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "invalid carry destination",
+    ))
+}
+
+#[cfg(unix)]
+fn copy_carry_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+}
+
+#[cfg(windows)]
+fn copy_carry_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    let link = std::fs::read_link(from)?;
+    if from.is_dir() {
+        std::os::windows::fs::symlink_dir(link, to)
+    } else {
+        std::os::windows::fs::symlink_file(link, to)
+    }
+}
+
+fn copy_carry_entry(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let meta = std::fs::symlink_metadata(from)?;
+    if let Ok(dest) = std::fs::symlink_metadata(to) {
+        if !(meta.is_dir() && dest.is_dir()) {
+            if meta.is_file()
+                && dest.is_file()
+                && meta.len() == dest.len()
+                && std::fs::read(from)? == std::fs::read(to)?
+            {
+                return Ok(());
+            }
+            if meta.is_symlink()
+                && dest.is_symlink()
+                && std::fs::read_link(from)? == std::fs::read_link(to)?
+            {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("carry destination already exists: {}", to.display()),
+            ));
+        }
+    }
+    if meta.is_symlink() {
+        return copy_carry_link(from, to);
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_carry_entry(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        std::fs::set_permissions(to, meta.permissions())?;
+    } else if meta.is_file() {
+        let mut dest = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        let mut source = std::fs::File::open(from)?;
+        std::io::copy(&mut source, &mut dest)?;
+        std::fs::set_permissions(to, meta.permissions())?;
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported untracked file type",
+        ));
+    }
+    Ok(())
+}
+
+struct CarryPatchFile(PathBuf);
+
+impl CarryPatchFile {
+    fn new(data: &[u8]) -> std::io::Result<Self> {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("multicc-carry-{}-{id}.patch", std::process::id()));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut file) => {
+                    let tmp = Self(path);
+                    file.write_all(data)?;
+                    return Ok(tmp);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for CarryPatchFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct CarryPayload {
+    source_worktree: PathBuf,
+    patch: Vec<u8>,
+    untracked: Vec<String>,
+}
+
+impl CarryPayload {
+    fn has_content(&self) -> bool {
+        !self.patch.iter().all(|byte| byte.is_ascii_whitespace()) || !self.untracked.is_empty()
+    }
+}
+
+fn collect_carry_payload(source_worktree: &Path) -> Result<CarryPayload, String> {
+    let patch = git_raw(
+        source_worktree,
+        &["diff", "--binary", "--full-index", "HEAD"],
+    )?;
+    let listing = git_raw(
+        source_worktree,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    let untracked: Vec<String> = listing
+        .split(|byte| *byte == 0)
+        .filter(|slice| !slice.is_empty())
+        .filter_map(|slice| std::str::from_utf8(slice).ok())
+        .filter(|name| safe_carry_relative(name))
+        .map(str::to_owned)
+        .collect();
+    Ok(CarryPayload {
+        source_worktree: source_worktree.to_owned(),
+        patch,
+        untracked,
+    })
+}
+
+fn apply_carry_payload(target_worktree: &Path, payload: &CarryPayload) -> Result<Value, String> {
+    if !payload.patch.iter().all(|byte| byte.is_ascii_whitespace()) {
+        let tmp = CarryPatchFile::new(&payload.patch).map_err(|error| {
+            refusal(
+                409,
+                json!({
+                    "ok": false,
+                    "blocked": true,
+                    "code": "carry_apply_failed",
+                    "reasons": ["carry_apply_failed"],
+                    "error": format!("failed to stage carry patch: {error}"),
+                }),
+            )
+        })?;
+        let tmp_str = tmp.0.to_string_lossy().into_owned();
+        if let Err(err) = git(target_worktree, &["apply", "--whitespace=nowarn", &tmp_str]) {
+            return Err(refusal(
+                409,
+                json!({
+                    "ok": false,
+                    "blocked": true,
+                    "code": "carry_apply_failed",
+                    "reasons": ["carry_apply_failed"],
+                    "error": format!("carry patch does not apply to the target repository: {err}"),
+                }),
+            ));
+        }
+    }
+    for name in &payload.untracked {
+        let from = payload.source_worktree.join(name);
+        let to = contained_carry_destination(target_worktree, name).map_err(|error| {
+            refusal(
+                409,
+                json!({
+                    "ok": false,
+                    "blocked": true,
+                    "code": "carry_apply_failed",
+                    "reasons": ["carry_apply_failed"],
+                    "error": format!("carry untracked path rejected ({name}): {error}"),
+                }),
+            )
+        })?;
+        copy_carry_entry(&from, &to).map_err(|error| {
+            refusal(
+                409,
+                json!({
+                    "ok": false,
+                    "blocked": true,
+                    "code": "carry_apply_failed",
+                    "reasons": ["carry_apply_failed"],
+                    "error": format!("carry untracked file failed ({name}): {error}"),
+                }),
+            )
+        })?;
+    }
+    Ok(json!({
+        "ok": true,
+        "files": payload.untracked.len(),
+        "appliedFiles": payload.untracked,
+        "patchBytes": payload.patch.len(),
+    }))
+}
+
 async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Value, String> {
+    let carry = body["carry"] == true;
     let target = trimmed(body, "dirId")?;
     let target = target
         .as_str()
@@ -2832,15 +3105,26 @@ async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Valu
     let session_id = id.to_owned();
     let source_dir = owner::read_directory(app, text(&current["dirId"])).await?;
     let table = app.session_records()?;
-    let (record, cwd) = {
+    let (record, cwd, carried_report) = {
         let old = current.clone();
         let dir = directory.clone();
-        let (target_repo, expected, branch, old_tree) = blocking(move || {
+        let (target_repo, expected, branch, old_tree, carry_payload) = blocking(move || {
             let rows =
                 table.read(|tables| tables.sessions.values().cloned().collect::<Vec<_>>())?;
-            let old_tree = worktree_disposal(&source_dir, &old, &rows, force)?;
+            let old_tree = worktree_disposal_with_carry(&source_dir, &old, &rows, force, carry)?;
+            let carry_payload = if carry {
+                match old_tree.as_ref() {
+                    Some((_, src_path, _)) if src_path.is_dir() => {
+                        let payload = collect_carry_payload(src_path)?;
+                        payload.has_content().then_some(payload)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let (repo, path, branch, _) = checkout(&dir, &session_id)?;
-            Ok((repo, path, branch, old_tree))
+            Ok((repo, path, branch, old_tree, carry_payload))
         })
         .await?;
         let cwd = directory_list::create_worktree(&target_repo, id, text(&directory["baseBranch"]))
@@ -2848,6 +3132,24 @@ async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Valu
         if cwd != expected {
             return Err("workspace_identity_conflict".into());
         }
+        let carried_report = if let Some(payload) = carry_payload {
+            let apply_cwd = cwd.clone();
+            let rollback_repo = target_repo.clone();
+            let rollback_cwd = cwd.clone();
+            let rollback_branch = branch.clone();
+            match blocking(move || apply_carry_payload(&apply_cwd, &payload)).await {
+                Ok(report) => report,
+                Err(error) => {
+                    let _ = blocking(move || {
+                        remove_checkout(&rollback_repo, &rollback_cwd, &rollback_branch, true)
+                    })
+                    .await;
+                    return Err(error);
+                }
+            }
+        } else {
+            Value::Null
+        };
         if terminal {
             stop_terminal(app, id).await?;
         }
@@ -2858,7 +3160,8 @@ async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Valu
         let retired_to_save = retired.clone();
         let edit_cwd = cwd.clone();
         let dir_id = directory["id"].clone();
-        let updated = owner::change_paused(app, id, &pause, move |row, busy| {
+        let edit_branch = branch.clone();
+        let updated = match owner::change_paused(app, id, &pause, move |row, busy| {
             if busy {
                 return Err("session is still active".into());
             }
@@ -2867,7 +3170,7 @@ async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Valu
             }
             row["worktreePath"] = json!(edit_cwd);
             row["workspaceState"] = json!("awake");
-            row["branch"] = json!(branch);
+            row["branch"] = json!(edit_branch);
             row["dirId"] = dir_id;
             row["workspaceBaseCommit"] = Value::Null;
             row["workspaceId"] = Value::Null;
@@ -2880,13 +3183,27 @@ async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Valu
                 .remove("_streamSessionId");
             Ok(())
         })
-        .await?;
+        .await
+        {
+            Ok(updated) => updated,
+            Err(error) => {
+                let rollback_repo = target_repo.clone();
+                let rollback_cwd = cwd.clone();
+                let rollback_branch = branch.clone();
+                let _ = blocking(move || {
+                    remove_checkout(&rollback_repo, &rollback_cwd, &rollback_branch, true)
+                })
+                .await;
+                return Err(error);
+            }
+        };
         if let Some((repo, path, branch)) = old_tree {
+            let remove_force = force || carry;
             let cleanup = blocking(move || {
                 if force {
                     backup_worktree(&repo, &path, &branch)?;
                 }
-                remove_checkout(&repo, &path, &branch, force)
+                remove_checkout(&repo, &path, &branch, remove_force)
             })
             .await;
             if let Err(error) = cleanup {
@@ -2912,14 +3229,14 @@ async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Valu
             })
             .await?;
         }
-        (updated, cwd)
+        (updated, cwd, carried_report)
     };
     if let Some(spec) = terminal_spec {
         start_terminal_at(app, id, spec, &cwd).await?;
     }
     Ok(
         json!({"ok":true,"dirId":record["dirId"],"cwd":cwd,"worktreePath":record["worktreePath"],
-        "branch":record["branch"],"forced":force,"carried":null}),
+        "branch":record["branch"],"forced":force,"carried":carried_report}),
     )
 }
 
@@ -3143,7 +3460,21 @@ fn read_session_memory_files(folder: &Path) -> Map<String, Value> {
     files
 }
 
-async fn export_bundle(app: &App, id: &str, query: &Value) -> Result<Value, String> {
+pub(super) struct ExportedBundle {
+    pub(super) envelope: Value,
+    pub(super) exported_at: String,
+    pub(super) cli: String,
+    pub(super) message_count: usize,
+    pub(super) memory_file_count: usize,
+    pub(super) worktree_path: Option<PathBuf>,
+    pub(super) base_branch: Option<String>,
+}
+
+pub(super) async fn export_bundle_full(
+    app: &App,
+    id: &str,
+    query: &Value,
+) -> Result<ExportedBundle, String> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use ring::rand::{SecureRandom, SystemRandom};
 
@@ -3173,12 +3504,29 @@ async fn export_bundle(app: &App, id: &str, query: &Value) -> Result<Value, Stri
     } else {
         Vec::new()
     };
-    let mem_dir = memory_root(app)
-        .join(text(&session["dirId"]))
-        .join("sessions")
-        .join(id);
+    let message_count = messages.len();
+    let dir_id = text(&session["dirId"]).to_owned();
+    let directory = if dir_id.is_empty() {
+        Value::Null
+    } else {
+        owner::read_directory(app, &dir_id)
+            .await
+            .unwrap_or(Value::Null)
+    };
+    let mem_dir = memory_root(app).join(&dir_id).join("sessions").join(id);
     let passphrase_owned = passphrase.to_owned();
     let session_id_owned = id.to_owned();
+    let cli = session["cli"].as_str().unwrap_or("claude").to_owned();
+    let worktree_path = session["worktreePath"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let base_branch = directory["baseBranch"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let exported_at = iso_timestamp_now();
+    let exported_at_inner = exported_at.clone();
     let meta = json!({
         "id": session["id"],
         "dirId": session["dirId"],
@@ -3194,15 +3542,16 @@ async fn export_bundle(app: &App, id: &str, query: &Value) -> Result<Value, Stri
         "branch": session["branch"],
         "createdAt": session["createdAt"],
     });
-    blocking(move || {
+    let (envelope, memory_file_count) = blocking(move || {
         let memory_files = if include_context {
             read_session_memory_files(&mem_dir)
         } else {
             Map::new()
         };
+        let memory_file_count = memory_files.len();
         let bundle_payload = json!({
             "version": 1,
-            "exportedAt": iso_timestamp_now(),
+            "exportedAt": exported_at_inner,
             "meta": meta,
             "messages": messages,
             "memoryFiles": memory_files,
@@ -3224,7 +3573,7 @@ async fn export_bundle(app: &App, id: &str, query: &Value) -> Result<Value, Stri
         let split = sealed.len() - 16;
         let ct = &sealed[..split];
         let tag = &sealed[split..];
-        Ok(json!({
+        let envelope = json!({
             "version": 1,
             "format": "multicc-session-bundle",
             "alg": "aes-256-gcm",
@@ -3234,12 +3583,28 @@ async fn export_bundle(app: &App, id: &str, query: &Value) -> Result<Value, Stri
             "iv": B64.encode(iv),
             "ct": B64.encode(ct),
             "tag": B64.encode(tag),
-        }))
+        });
+        Ok((envelope, memory_file_count))
     })
-    .await
+    .await?;
+    Ok(ExportedBundle {
+        envelope,
+        exported_at,
+        cli,
+        message_count,
+        memory_file_count,
+        worktree_path,
+        base_branch,
+    })
 }
 
-async fn import_bundle(app: &App, body: &Value) -> Result<Value, String> {
+async fn export_bundle(app: &App, id: &str, query: &Value) -> Result<Value, String> {
+    export_bundle_full(app, id, query)
+        .await
+        .map(|bundle| bundle.envelope)
+}
+
+pub(super) async fn import_bundle(app: &App, body: &Value) -> Result<Value, String> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 
     let salt_b64 = body["salt"].as_str().unwrap_or("");
@@ -3282,7 +3647,11 @@ async fn import_bundle(app: &App, body: &Value) -> Result<Value, String> {
     })
     .await?;
 
-    let meta = payload.get("meta").cloned().unwrap_or_else(|| json!({}));
+    let meta = payload
+        .get("meta")
+        .or_else(|| payload.get("sessionMeta"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let target_session_id = body["targetSessionId"]
         .as_str()
         .map(js::js_trim)
@@ -3305,7 +3674,7 @@ async fn import_bundle(app: &App, body: &Value) -> Result<Value, String> {
         .map(str::to_owned);
 
     let (mode, target_record): (&str, Option<Value>) = if env_only {
-        ("envOnly", None)
+        ("env", None)
     } else if let Some(target_id) = target_session_id {
         owner::check_id(&target_id)?;
         let existing = owner::read_record(app, &target_id).await?;
@@ -3360,7 +3729,7 @@ async fn import_bundle(app: &App, body: &Value) -> Result<Value, String> {
     };
 
     let mut messages_restored = 0usize;
-    let mut memory_files_restored = 0usize;
+    let mut written_memory_files: Vec<String> = Vec::new();
     let session_id = target_record
         .as_ref()
         .and_then(|r| r["id"].as_str().map(str::to_owned));
@@ -3368,81 +3737,136 @@ async fn import_bundle(app: &App, body: &Value) -> Result<Value, String> {
     if let Some(record) = target_record.as_ref() {
         let sid = text(&record["id"]).to_owned();
         let dir_id = text(&record["dirId"]).to_owned();
-        let raw_messages = payload["messages"].as_array().cloned().unwrap_or_default();
-        let raw_memory = payload["memoryFiles"]
+        let raw_messages = payload
+            .get("messages")
+            .and_then(Value::as_array)
+            .or_else(|| {
+                payload
+                    .get("context")
+                    .and_then(|c| c.get("messages"))
+                    .and_then(Value::as_array)
+            })
+            .cloned()
+            .unwrap_or_default();
+        let mut raw_memory = payload["memoryFiles"]
             .as_object()
             .cloned()
             .unwrap_or_default();
+        if raw_memory.is_empty() {
+            if let Some(scope_files) = payload
+                .get("memoryScopes")
+                .and_then(|s| s.get("session"))
+                .and_then(|s| s.get("files"))
+                .and_then(Value::as_array)
+            {
+                for item in scope_files {
+                    if let (Some(name), Some(content)) = (
+                        item.get("name").and_then(Value::as_str),
+                        item.get("content").and_then(Value::as_str),
+                    ) {
+                        raw_memory.insert(name.to_owned(), Value::String(content.to_owned()));
+                    }
+                }
+            }
+        }
         let root = app.data_root.clone();
         let mem_base = memory_root(app);
-        let (msg_count, mem_count) = blocking(move || -> Result<(usize, usize), String> {
-            let mut restored_msgs = 0usize;
-            if !raw_messages.is_empty() {
-                let history_root = root.join("chat_history");
-                let transcript = chat_history_file::transcript_path(&history_root, &sid);
-                let mut rows: Vec<V> = if transcript.is_file() {
-                    let existing_bytes = std::fs::read(&transcript).unwrap_or_default();
-                    let text_raw = String::from_utf8_lossy(&existing_bytes);
-                    text_raw
-                        .lines()
-                        .filter(|line| !line.trim().is_empty())
-                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                        .map(|v| js::from_serde(&v))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                for msg in raw_messages {
-                    if msg.is_object() {
-                        rows.push(js::from_serde(&msg));
-                        restored_msgs += 1;
-                    }
-                }
-                if restored_msgs > 0 {
-                    let (encoded, _) = chat_history_file::encode_rows(&rows);
-                    multicc_core::state_file::write_bytes_atomic(
-                        &transcript,
-                        &encoded,
-                        0o600,
-                        0o700,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            }
-            let mut restored_mem = 0usize;
-            if !raw_memory.is_empty() && !dir_id.is_empty() {
-                let target_dir = mem_base.join(&dir_id).join("sessions").join(&sid);
-                std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
-                for (name, content) in raw_memory {
-                    if !safe_bundle_memory_name(&name) {
-                        continue;
-                    }
-                    let Some(text_content) = content.as_str() else {
-                        continue;
+        let (msg_count, written_files) =
+            blocking(move || -> Result<(usize, Vec<String>), String> {
+                let mut restored_msgs = 0usize;
+                if !raw_messages.is_empty() {
+                    let history_root = root.join("chat_history");
+                    let transcript = chat_history_file::transcript_path(&history_root, &sid);
+                    let mut rows: Vec<V> = if transcript.is_file() {
+                        let existing_bytes = std::fs::read(&transcript).unwrap_or_default();
+                        let text_raw = String::from_utf8_lossy(&existing_bytes);
+                        text_raw
+                            .lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                            .map(|v| js::from_serde(&v))
+                            .collect()
+                    } else {
+                        Vec::new()
                     };
-                    multicc_core::state_file::write_text_atomic(
-                        &target_dir.join(&name),
-                        text_content,
-                        0o600,
-                        0o700,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    restored_mem += 1;
+                    for msg in raw_messages {
+                        if msg.is_object() {
+                            rows.push(js::from_serde(&msg));
+                            restored_msgs += 1;
+                        }
+                    }
+                    if restored_msgs > 0 {
+                        let (encoded, _) = chat_history_file::encode_rows(&rows);
+                        multicc_core::state_file::write_bytes_atomic(
+                            &transcript,
+                            &encoded,
+                            0o600,
+                            0o700,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
                 }
-            }
-            Ok((restored_msgs, restored_mem))
-        })
-        .await?;
+                let mut written = Vec::new();
+                if !raw_memory.is_empty() && !dir_id.is_empty() {
+                    let target_dir = mem_base.join(&dir_id).join("sessions").join(&sid);
+                    std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+                    for (name, content) in raw_memory {
+                        if !safe_bundle_memory_name(&name) {
+                            continue;
+                        }
+                        let Some(text_content) = content.as_str() else {
+                            continue;
+                        };
+                        multicc_core::state_file::write_text_atomic(
+                            &target_dir.join(&name),
+                            text_content,
+                            0o600,
+                            0o700,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        written.push(name);
+                    }
+                }
+                Ok((restored_msgs, written))
+            })
+            .await?;
         messages_restored = msg_count;
-        memory_files_restored = mem_count;
+        written_memory_files = written_files;
     }
 
-    Ok(json!({
+    let memory_files_restored = written_memory_files.len();
+    let memory_scopes = if written_memory_files.is_empty() {
+        json!({})
+    } else {
+        json!({
+            "session": {
+                "written": written_memory_files,
+                "skipped": [],
+            }
+        })
+    };
+    let mut response = json!({
         "ok": true,
         "mode": mode,
         "sessionId": session_id,
         "messagesRestored": messages_restored,
         "memoryFilesRestored": memory_files_restored,
         "gitRestored": false,
-    }))
+        "restored": {
+            "messages": messages_restored,
+            "memoryFiles": memory_files_restored,
+            "memoryScopes": memory_scopes,
+            "skills": [],
+            "assets": { "restored": 0 },
+            "gitRestored": false,
+            "gitNote": null,
+        },
+    });
+    if let Some(mut session) = target_record {
+        if let Some(map) = session.as_object_mut() {
+            map.remove("creationRequestHash");
+        }
+        response["session"] = session;
+    }
+    Ok(response)
 }

@@ -1,5 +1,10 @@
 //! Disk-backed quota bar projection and direct Codex usage observation.
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+};
 
 use futures_util::{stream, StreamExt};
 use multicc_core::{
@@ -656,4 +661,285 @@ pub(super) async fn claude(
         .unwrap_or_else(|| result.clone());
     let composed_live = composed.get("live").cloned().unwrap_or(Value::Null);
     (result, composed_usage, composed_live, now_ms)
+}
+
+const ALIYUN_CONSOLE_URL: &str = "https://bailian.console.aliyun.com/";
+const ALIYUN_CACHE_TTL_MS: f64 = 86_400_000.0;
+
+fn login_url_for_kind(kind: &str) -> String {
+    match kind {
+        "opencode" => std::env::var("OPENCODE_QUOTA_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "https://opencode.ai/auth".to_owned()),
+        "qoder" => "https://qoder.com.cn/account/usage".to_owned(),
+        "kimi" => "https://www.kimi.com/membership/subscription?tab=quota".to_owned(),
+        "claude" => std::env::var("CLAUDE_QUOTA_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "https://claude.ai/settings/usage".to_owned()),
+        _ => ALIYUN_CONSOLE_URL.to_owned(),
+    }
+}
+
+fn has_aliyun_provider_or_env(data_root: &Path) -> bool {
+    if std::env::var("DASHSCOPE_API_KEY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    let Ok(Some(raw)) = provider_store::read(&data_root.join("providers.json")) else {
+        return false;
+    };
+    let Ok(records) = provider_store::records(&Some(raw)) else {
+        return false;
+    };
+    records.iter().any(|row| {
+        let base = row["baseUrl"]
+            .as_str()
+            .or_else(|| row["url"].as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let name = row["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        base.contains("aliyuncs.com")
+            || base.contains("aliyun.com")
+            || name.contains("aliyun")
+            || name.contains("bailian")
+            || name.contains("dashscope")
+            || name.contains("阿里")
+            || name.contains("百炼")
+    })
+}
+
+fn read_aliyun_cached(data_root: &Path, now_ms: f64) -> Option<Value> {
+    let saved = provider_store::read(&data_root.join("aliyun-quota-cache.json"))
+        .ok()
+        .flatten()?;
+    if !saved.is_object() || saved["status"] != "ok" {
+        return None;
+    }
+    let fetched_at = js::serde::js_to_number(&saved["fetchedAt"]);
+    if !fetched_at.is_finite() || fetched_at <= 0.0 || now_ms - fetched_at > ALIYUN_CACHE_TTL_MS {
+        return None;
+    }
+    let mut out = saved;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("ok".into(), Value::Bool(true));
+        obj.insert("cached".into(), Value::Bool(true));
+    }
+    Some(out)
+}
+
+fn has_aliyun_cookies(data_root: &Path, now_ms: f64) -> bool {
+    let Ok(Some(saved)) = provider_store::read(&data_root.join("aliyun-cookies.json")) else {
+        return false;
+    };
+    if !saved["cookies"].is_array() || !js::serde::truthy(&saved["savedAt"]) {
+        return false;
+    }
+    if now_ms - js::serde::js_to_number(&saved["savedAt"]) >= 604_800_000.0 {
+        return false;
+    }
+    saved["cookies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|cookie| {
+            let domain = cookie["domain"]
+                .as_str()
+                .unwrap_or("")
+                .trim_start_matches('.');
+            domain == "aliyun.com" || domain.ends_with(".aliyun.com")
+        })
+}
+
+/// Native Aliyun DashScope / Coding Plan quota lookup for `--no-node` mode.
+/// Reads fresh local cache if present; otherwise inspects local credentials/cookies
+/// and returns a graceful `needs_login` payload rather than 503.
+pub(super) async fn aliyun(app: &Arc<App>) -> Value {
+    let task = Arc::clone(app);
+    app.account_subscription
+        .run_with("aliyun-quota".into(), move || async move {
+            let root = task.data_root.clone();
+            let now = super::super::now_ms();
+            let now_f64 = now as f64;
+            let (cached, configured, cookies_present) = tokio::task::spawn_blocking(move || {
+                (
+                    read_aliyun_cached(&root, now_f64),
+                    has_aliyun_provider_or_env(&root),
+                    has_aliyun_cookies(&root, now_f64),
+                )
+            })
+            .await
+            .unwrap_or((None, false, false));
+
+            if let Some(cached_value) = cached {
+                return cached_value;
+            }
+
+            json!({
+                "ok": true,
+                "status": "needs_login",
+                "needsLogin": true,
+                "configured": configured,
+                "hasCookies": cookies_present,
+                "fetchedAt": now,
+                "loginUrl": ALIYUN_CONSOLE_URL,
+                "error": "需要登录阿里云百炼控制台后查询余量，点余量徽标可打开登录窗口",
+            })
+        })
+        .await
+}
+
+fn find_chrome_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("MULTICC_CHROME_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if crate::cli_bin::is_runnable_file(&path) {
+                return Some(path);
+            }
+            return None;
+        }
+    }
+    let candidates: Vec<PathBuf> = if cfg!(target_os = "macos") {
+        [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
+    } else if cfg!(windows) {
+        let mut out = Vec::new();
+        for base in [
+            std::env::var("PROGRAMFILES").unwrap_or_else(|_| r"C:\Program Files".to_owned()),
+            std::env::var("PROGRAMFILES(X86)")
+                .unwrap_or_else(|_| r"C:\Program Files (x86)".to_owned()),
+            std::env::var("LOCALAPPDATA").unwrap_or_default(),
+        ] {
+            if !base.is_empty() {
+                out.push(
+                    PathBuf::from(base)
+                        .join("Google")
+                        .join("Chrome")
+                        .join("Application")
+                        .join("chrome.exe"),
+                );
+            }
+        }
+        out
+    } else {
+        [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/snap/bin/chromium",
+            "/usr/bin/microsoft-edge",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
+    };
+    candidates
+        .into_iter()
+        .find(|candidate| crate::cli_bin::is_runnable_file(candidate))
+}
+
+fn spawn_system_browser(url: &str) -> Result<Option<u32>, std::io::Error> {
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = tokio::process::Command::new("/usr/bin/open");
+        c.arg(url);
+        c
+    } else if cfg!(windows) {
+        let mut c = tokio::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(pid)
+}
+
+/// Native quota login launcher for `opencode` / `qoder` / `kimi` / `claude` / `aliyun`.
+/// Opens a visible Chrome window on the managed quota profile (falling back to the
+/// system browser or an actionable manual login URL payload when headless).
+pub(super) async fn open_login(app: &Arc<App>, kind: &str) -> (u16, Value) {
+    let url = login_url_for_kind(kind);
+    let profile_dir = app.data_root.join("quota-browser-profile");
+    let profile_for_create = profile_dir.clone();
+    let chrome = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::create_dir_all(&profile_for_create);
+        find_chrome_binary()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(binary) = chrome {
+        let mut cmd = tokio::process::Command::new(binary);
+        cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
+            .arg("--remote-debugging-port=0")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            let pid = child.id();
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "message": quota_routes::login_message(kind),
+                    "loginUrl": url,
+                    "mode": "managed_chrome",
+                    "pid": pid,
+                }),
+            );
+        }
+    }
+
+    if let Ok(pid) = spawn_system_browser(&url) {
+        return (
+            200,
+            json!({
+                "ok": true,
+                "message": quota_routes::login_message(kind),
+                "loginUrl": url,
+                "mode": "system_browser",
+                "pid": pid,
+            }),
+        );
+    }
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "opened": false,
+            "manual": true,
+            "loginUrl": url,
+            "message": format!("未检测到本地浏览器，请手动在浏览器打开 {url} 完成登录后再查询余量"),
+        }),
+    )
 }

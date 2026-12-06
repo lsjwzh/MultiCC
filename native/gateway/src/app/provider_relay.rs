@@ -425,60 +425,250 @@ fn source_catalog(facts: &Value, app_type: &str, id: &str, now: i64) -> (u16, Va
 }
 
 const MAX_INFERENCE_BODY_BYTES: usize = 32 * 1024 * 1024;
-const INFERENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const INFERENCE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const INFERENCE_HEADERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// 解析无 Node 推理代理路径：`/claude-proxy/<providerId>/(aux|remote)/<tail...>`。
-/// `/remote/models`、`/remote/quota`、`/remote/cli-turn` 由其它路由接管，不在此处认领。
-fn parse_inference_path(path: &str) -> Option<(&str, bool, &str)> {
-    let rest = path.strip_prefix("/claude-proxy/")?;
-    let (raw_id, after_id) = rest.split_once('/')?;
-    if raw_id.is_empty() {
-        return None;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InferenceLane {
+    ClaudeAux,
+    ClaudeRemote,
+    ClaudeCliRelay,
+    Codex,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct InferenceRoute<'a> {
+    lane: InferenceLane,
+    raw_id: &'a str,
+    tail: &'a str,
+}
+
+/// 解析无 Node 推理代理路径：
+/// - `/claude-proxy/<providerId>/(aux|remote|cli-relay)/<tail...>`
+///   (`/remote/models`、`/remote/quota`、`/remote/cli-turn`、`/remote/cli-ping` 由其它路由接管)
+/// - `/codex-proxy/<providerId>/<tail...>`
+///   (`/models`、`/quota`、`/cli-ping`、`/cli-turn` 由其它路由接管)
+fn parse_inference_path(path: &str) -> Option<InferenceRoute<'_>> {
+    let trimmed = path.strip_prefix('/')?;
+    let (prefix, rest) = trimmed.split_once('/')?;
+    if prefix.eq_ignore_ascii_case("claude-proxy") {
+        let (raw_id, after_id) = rest.split_once('/')?;
+        if raw_id.is_empty() {
+            return None;
+        }
+        let (segment, tail) = match after_id.split_once('/') {
+            Some((seg, tail)) => (seg, tail),
+            None => (after_id, ""),
+        };
+        let lane = if segment.eq_ignore_ascii_case("remote") {
+            InferenceLane::ClaudeRemote
+        } else if segment.eq_ignore_ascii_case("aux") {
+            InferenceLane::ClaudeAux
+        } else if segment.eq_ignore_ascii_case("cli-relay") {
+            InferenceLane::ClaudeCliRelay
+        } else {
+            return None;
+        };
+        let tail_clean = tail.trim_end_matches('/');
+        if lane == InferenceLane::ClaudeRemote
+            && (tail_clean.eq_ignore_ascii_case("models")
+                || tail_clean.eq_ignore_ascii_case("quota")
+                || tail_clean.eq_ignore_ascii_case("cli-turn")
+                || tail_clean.eq_ignore_ascii_case("cli-ping"))
+        {
+            return None;
+        }
+        return Some(InferenceRoute { lane, raw_id, tail });
     }
-    let (segment, tail) = match after_id.split_once('/') {
-        Some((seg, tail)) => (seg, tail),
-        None => (after_id, ""),
-    };
-    let is_remote = if segment.eq_ignore_ascii_case("remote") {
-        true
-    } else if segment.eq_ignore_ascii_case("aux") {
-        false
-    } else {
-        return None;
-    };
-    let tail_clean = tail.trim_end_matches('/');
-    if is_remote
-        && (tail_clean.eq_ignore_ascii_case("models")
+    if prefix.eq_ignore_ascii_case("codex-proxy") {
+        let (raw_id, tail) = rest.split_once('/')?;
+        if raw_id.is_empty() {
+            return None;
+        }
+        let tail_clean = tail.trim_end_matches('/');
+        if tail_clean.is_empty()
+            || tail_clean.eq_ignore_ascii_case("models")
             || tail_clean.eq_ignore_ascii_case("quota")
-            || tail_clean.eq_ignore_ascii_case("cli-turn"))
-    {
-        return None;
+            || tail_clean.eq_ignore_ascii_case("cli-ping")
+            || tail_clean.eq_ignore_ascii_case("cli-turn")
+        {
+            return None;
+        }
+        return Some(InferenceRoute {
+            lane: InferenceLane::Codex,
+            raw_id,
+            tail,
+        });
     }
-    Some((raw_id, is_remote, tail))
+    None
 }
 
 pub fn claims_inference(path: &str) -> bool {
     parse_inference_path(path).is_some()
 }
 
-fn provider_upstream_config(record: &Value) -> (Option<String>, Option<String>) {
-    let env = record
-        .get("settingsConfig")
-        .and_then(|s| s.get("env"))
-        .and_then(Value::as_object);
-    let pick_str = |v: Option<&Value>| {
-        v.and_then(Value::as_str)
+fn settings_config_object(record: &Value) -> Value {
+    match record.get("settingsConfig") {
+        Some(Value::String(raw)) => serde_json::from_str(raw).unwrap_or_else(|_| json!({})),
+        Some(Value::Object(_)) => record["settingsConfig"].clone(),
+        _ => json!({}),
+    }
+}
+
+fn pick_non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn claude_custom_upstream_config(
+    record: &Value,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let cfg = settings_config_object(record);
+    let env = cfg.get("env").and_then(Value::as_object);
+    let base_url = pick_non_empty_str(env.and_then(|e| e.get("ANTHROPIC_BASE_URL")))
+        .or_else(|| pick_non_empty_str(record.get("baseUrl")));
+    let auth_token = pick_non_empty_str(env.and_then(|e| e.get("ANTHROPIC_AUTH_TOKEN")))
+        .or_else(|| pick_non_empty_str(record.get("authToken")));
+    let api_key = pick_non_empty_str(env.and_then(|e| e.get("ANTHROPIC_API_KEY")))
+        .or_else(|| pick_non_empty_str(record.get("apiKey")));
+    (base_url, auth_token, api_key)
+}
+
+fn unquote_toml_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                }
+                '"' => return Some(out),
+                other => out.push(other),
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        return Some(rest[..end].to_owned());
+    }
+    let bare = trimmed.split('#').next().unwrap_or("").trim();
+    (!bare.is_empty()).then(|| bare.to_owned())
+}
+
+fn extract_toml_codex_base_url(toml_str: &str) -> Option<String> {
+    let mut selected_provider: Option<String> = None;
+    let mut current_section: Option<String> = None;
+    let mut root_base_url: Option<String> = None;
+    let mut provider_urls: Vec<(String, String)> = Vec::new();
+
+    for raw_line in toml_str.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(section_inner) = line
+            .strip_prefix('[')
+            .and_then(|s| s.split('#').next())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    let base_url = pick_str(env.and_then(|e| e.get("ANTHROPIC_BASE_URL")))
-        .or_else(|| pick_str(record.get("baseUrl")));
-    let token = pick_str(env.and_then(|e| e.get("ANTHROPIC_AUTH_TOKEN")))
-        .or_else(|| pick_str(env.and_then(|e| e.get("ANTHROPIC_API_KEY"))))
-        .or_else(|| pick_str(record.get("authToken")))
-        .or_else(|| pick_str(record.get("apiKey")));
-    (base_url, token)
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            let section = section_inner.trim();
+            if let Some(rest) = section.strip_prefix("model_providers.") {
+                let name = rest.trim().trim_matches('"').trim_matches('\'');
+                current_section = Some(name.to_owned());
+            } else {
+                current_section = Some(String::new());
+            }
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let Some(val) = unquote_toml_string(v) else {
+            continue;
+        };
+        if val.is_empty() {
+            continue;
+        }
+        match current_section.as_deref() {
+            None => {
+                if key == "model_provider" {
+                    selected_provider = Some(val);
+                } else if key == "base_url" {
+                    root_base_url = Some(val);
+                }
+            }
+            Some(section_name) if !section_name.is_empty() && key == "base_url" => {
+                provider_urls.push((section_name.to_owned(), val));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(selected) = selected_provider.as_deref() {
+        if let Some((_, url)) = provider_urls.iter().find(|(name, _)| name == selected) {
+            return Some(url.clone());
+        }
+    }
+    provider_urls
+        .into_iter()
+        .next()
+        .map(|(_, url)| url)
+        .or(root_base_url)
+}
+
+fn codex_custom_upstream_config(record: &Value) -> (Option<String>, Option<String>) {
+    let cfg = settings_config_object(record);
+    let target = cfg.get("proxyTarget");
+    let auth = cfg.get("auth");
+    let env = cfg.get("env");
+
+    let base_url = pick_non_empty_str(target.and_then(|t| t.get("baseUrl")))
+        .or_else(|| {
+            cfg.get("config")
+                .and_then(Value::as_str)
+                .and_then(extract_toml_codex_base_url)
+        })
+        .or_else(|| pick_non_empty_str(record.get("baseUrl")))
+        .or_else(|| pick_non_empty_str(env.and_then(|e| e.get("OPENAI_BASE_URL"))));
+
+    let api_key = pick_non_empty_str(target.and_then(|t| t.get("apiKey")))
+        .or_else(|| pick_non_empty_str(auth.and_then(|a| a.get("OPENAI_API_KEY"))))
+        .or_else(|| {
+            pick_non_empty_str(
+                auth.and_then(|a| a.get("tokens"))
+                    .and_then(|t| t.get("access_token")),
+            )
+        })
+        .or_else(|| pick_non_empty_str(record.get("apiKey")))
+        .or_else(|| pick_non_empty_str(record.get("authToken")))
+        .or_else(|| pick_non_empty_str(env.and_then(|e| e.get("OPENAI_API_KEY"))));
+
+    (base_url, api_key)
+}
+
+fn normalize_codex_tail(tail: &str) -> &str {
+    let trimmed = tail.trim_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() == 3
+        && !parts[0].eq_ignore_ascii_case("v1")
+        && parts[2].eq_ignore_ascii_case("responses")
+    {
+        "responses"
+    } else {
+        tail
+    }
 }
 
 fn build_upstream_url(base_url: &str, tail: &str, query: Option<&str>) -> String {
@@ -502,6 +692,29 @@ fn build_upstream_url(base_url: &str, tail: &str, query: Option<&str>) -> String
     url
 }
 
+fn build_codex_upstream_url(
+    base_url: &str,
+    tail: &str,
+    query: Option<&str>,
+    is_chatgpt_backend: bool,
+) -> String {
+    let base = base_url.trim_end_matches('/');
+    let mut tail_clean = tail.trim_start_matches('/');
+    if is_chatgpt_backend && (tail_clean == "v1" || tail_clean.starts_with("v1/")) {
+        tail_clean = tail_clean
+            .strip_prefix("v1/")
+            .or_else(|| tail_clean.strip_prefix("v1"))
+            .unwrap_or(tail_clean);
+    }
+    if base.ends_with("/responses")
+        && (tail_clean.eq_ignore_ascii_case("responses")
+            || tail_clean.eq_ignore_ascii_case("v1/responses"))
+    {
+        tail_clean = "";
+    }
+    build_upstream_url(base, tail_clean, query)
+}
+
 fn is_loopback_target(raw: &str) -> bool {
     url::Url::parse(raw)
         .ok()
@@ -511,10 +724,353 @@ fn is_loopback_target(raw: &str) -> bool {
         })
 }
 
-/// 无 Node 模式下的 `/claude-proxy/<providerId>/(aux|remote)/*` 推理代理转发：
-/// - `remote` 走 scoped relay 分享鉴权（`admission_for_app`）
-/// - `aux` 走常规本地鉴权（`app.gate`）
-/// - 上游返回的 `anthropic-ratelimit-*` 响应头同步写入 `provider-quota-history.db`
+fn is_loopback_proxy_cycle(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    let loopback = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|host| {
+            host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+        });
+    if !loopback {
+        return false;
+    }
+    let lower_path = parsed.path().to_ascii_lowercase();
+    lower_path == "/codex-proxy"
+        || lower_path.starts_with("/codex-proxy/")
+        || lower_path == "/claude-proxy"
+        || lower_path.starts_with("/claude-proxy/")
+}
+
+fn is_anthropic_host(raw: &str) -> bool {
+    url::Url::parse(raw)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "anthropic.com" || host.ends_with(".anthropic.com"))
+}
+
+fn merge_anthropic_beta(existing: Option<&str>, required: &str) -> String {
+    let mut betas: Vec<&str> = existing
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !betas.iter().any(|b| b.eq_ignore_ascii_case(required)) {
+        betas.push(required);
+    }
+    betas.join(",")
+}
+
+fn official_account_id_from_provider(
+    kind: &str,
+    provider_id: &str,
+    record: Option<&Value>,
+) -> Option<String> {
+    if let Some(rec) = record {
+        let cfg = settings_config_object(rec);
+        if let Some(id) = cfg["officialAccount"]["id"]
+            .as_str()
+            .filter(|id| multicc_core::official_accounts::valid_id(id))
+        {
+            return Some(id.to_owned());
+        }
+    }
+    for prefix in [format!("{kind}-official-"), format!("{kind}-acct-")] {
+        if let Some(rest) = provider_id.strip_prefix(&prefix) {
+            if multicc_core::official_accounts::valid_id(rest) {
+                return Some(rest.to_owned());
+            }
+        }
+    }
+    None
+}
+
+async fn read_claude_account_token(home: &std::path::Path, account_id: &str) -> Option<String> {
+    let home = home.to_path_buf();
+    let account_id = account_id.to_owned();
+    let now_ms = super::now_ms();
+    tokio::task::spawn_blocking(move || {
+        let file = multicc_core::account_subscription::claude_account_file(&home, &account_id);
+        let data =
+            multicc_core::official_accounts::credential(&file, "readJson", None, false, None)
+                .ok()?;
+        let stored = multicc_core::provider_credentials::stored(&data);
+        let usable = multicc_core::provider_credentials::run(&json!({
+            "operation": "usable",
+            "stored": stored,
+            "now": now_ms as f64,
+            "margin": 0,
+        }))
+        .ok()?;
+        usable["token"].as_str().map(str::to_owned)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn resolve_claude_official_token(
+    app: &std::sync::Arc<App>,
+    provider_id: &str,
+    record: Option<&Value>,
+) -> Result<String, (u16, Value)> {
+    use multicc_core::official_accounts::Vendor;
+
+    if let Some(acct_id) = official_account_id_from_provider("claude", provider_id, record) {
+        if let Some(token) = read_claude_account_token(&app.home_dir, &acct_id).await {
+            return Ok(token);
+        }
+        let _ = super::account_routes::refresh_account(app, Vendor::Claude, &acct_id, true).await;
+        if let Some(token) = read_claude_account_token(&app.home_dir, &acct_id).await {
+            return Ok(token);
+        }
+        return Err((
+            401,
+            json!({
+                "error": "Claude 官方账号凭证不可用或已过期，请重新登录",
+                "code": "CLAUDE_OFFICIAL_AUTH_MISSING",
+            }),
+        ));
+    }
+
+    let data_root = app.data_root.clone();
+    let selected = tokio::task::spawn_blocking(move || {
+        multicc_core::official_accounts::selected(&data_root, Vendor::Claude).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(acct_id) = selected
+        .as_deref()
+        .filter(|id| *id != "global" && multicc_core::official_accounts::valid_id(id))
+    {
+        if let Some(token) = read_claude_account_token(&app.home_dir, acct_id).await {
+            return Ok(token);
+        }
+        let _ = super::account_routes::refresh_account(app, Vendor::Claude, acct_id, true).await;
+        if let Some(token) = read_claude_account_token(&app.home_dir, acct_id).await {
+            return Ok(token);
+        }
+    }
+
+    let cli = super::account_routes::read_global_claude(&app.home_dir).await;
+    if let Some(token) =
+        multicc_core::account_subscription::global_claude_token(&cli, super::now_ms())
+    {
+        return Ok(token);
+    }
+    let _ = super::account_routes::refresh_account(app, Vendor::Claude, "", true).await;
+    let cli = super::account_routes::read_global_claude(&app.home_dir).await;
+    if let Some(token) =
+        multicc_core::account_subscription::global_claude_token(&cli, super::now_ms())
+    {
+        return Ok(token);
+    }
+    if let Ok(env_token) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
+        let trimmed = env_token.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    Err((
+        401,
+        json!({
+            "error": "Claude 官方账号凭证不可用或已过期，请先完成登录",
+            "code": "CLAUDE_OFFICIAL_AUTH_MISSING",
+        }),
+    ))
+}
+
+enum CodexOfficialAuth {
+    ChatGpt {
+        access_token: String,
+        account_id: String,
+    },
+    ApiKey {
+        api_key: String,
+    },
+}
+
+fn parse_codex_auth_value(auth: &Value, now_ms: i64) -> Result<CodexOfficialAuth, &'static str> {
+    let cred = multicc_core::provider_credentials::codex_credential(auth, now_ms as f64);
+    if cred["ok"] == true {
+        let access_token = cred["accessToken"].as_str().unwrap_or_default().to_owned();
+        let account_id = cred["accountId"].as_str().unwrap_or_default().to_owned();
+        if !access_token.is_empty() && !account_id.is_empty() {
+            return Ok(CodexOfficialAuth::ChatGpt {
+                access_token,
+                account_id,
+            });
+        }
+    }
+    let reason = cred["reason"].as_str().unwrap_or("credential_unreadable");
+    if reason == "access_token_expired" {
+        return Err("access_token_expired");
+    }
+    if reason == "account_id_missing" {
+        if let Some(access) = auth["tokens"]["access_token"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let claims = multicc_core::provider_credentials::jwt(access);
+            if let Some(acct) = claims["https://api.openai.com/auth"]["chatgpt_account_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let expired = claims["exp"]
+                    .as_f64()
+                    .is_some_and(|exp| exp != 0.0 && exp * 1000.0 <= now_ms as f64);
+                if expired {
+                    return Err("access_token_expired");
+                }
+                return Ok(CodexOfficialAuth::ChatGpt {
+                    access_token: access.to_owned(),
+                    account_id: acct.to_owned(),
+                });
+            }
+        }
+    }
+    if let Some(api_key) = auth["OPENAI_API_KEY"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(CodexOfficialAuth::ApiKey {
+            api_key: api_key.to_owned(),
+        });
+    }
+    Err("credential_missing")
+}
+
+async fn read_codex_auth_json(home: &std::path::Path, account_id: &str) -> Value {
+    let file = multicc_core::account_subscription::codex_auth_file(home, account_id);
+    tokio::task::spawn_blocking(move || {
+        multicc_core::official_accounts::credential(&file, "readJson", None, false, None)
+            .unwrap_or(Value::Null)
+    })
+    .await
+    .unwrap_or(Value::Null)
+}
+
+async fn resolve_codex_official_auth(
+    app: &std::sync::Arc<App>,
+    provider_id: &str,
+    record: Option<&Value>,
+) -> Result<(CodexOfficialAuth, String), (u16, Value)> {
+    use multicc_core::official_accounts::Vendor;
+
+    let acct_id =
+        if let Some(explicit) = official_account_id_from_provider("codex", provider_id, record) {
+            explicit
+        } else {
+            let data_root = app.data_root.clone();
+            let selected = tokio::task::spawn_blocking(move || {
+                multicc_core::official_accounts::selected(&data_root, Vendor::Codex).ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            selected
+                .filter(|id| id != "global" && multicc_core::official_accounts::valid_id(id))
+                .unwrap_or_default()
+        };
+
+    let auth = read_codex_auth_json(&app.home_dir, &acct_id).await;
+    match parse_codex_auth_value(&auth, super::now_ms()) {
+        Ok(resolved) => return Ok((resolved, acct_id)),
+        Err("access_token_expired") => {
+            let _ =
+                super::account_routes::refresh_account(app, Vendor::Codex, &acct_id, true).await;
+            let refreshed = read_codex_auth_json(&app.home_dir, &acct_id).await;
+            if let Ok(resolved) = parse_codex_auth_value(&refreshed, super::now_ms()) {
+                return Ok((resolved, acct_id));
+            }
+        }
+        Err(_) => {}
+    }
+
+    if acct_id.is_empty() {
+        if let Ok(env_key) = std::env::var("OPENAI_API_KEY") {
+            let trimmed = env_key.trim();
+            if !trimmed.is_empty() {
+                return Ok((
+                    CodexOfficialAuth::ApiKey {
+                        api_key: trimmed.to_owned(),
+                    },
+                    acct_id,
+                ));
+            }
+        }
+    }
+
+    Err((
+        401,
+        json!({
+            "error": "Codex 官方账号凭证不可用或已过期，请先完成登录",
+            "code": "CODEX_OFFICIAL_AUTH_MISSING",
+        }),
+    ))
+}
+
+async fn resolve_provider_egress_proxy(record: &Value) -> Result<Option<String>, String> {
+    let binding = multicc_core::egress_plugin::parse_egress_binding(record.get("egressBinding"))?;
+    match binding {
+        Some(binding) => crate::egress_runtime::resolve_egress_proxy_url(&binding)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn lookup_provider_or_alias(
+    app: &std::sync::Arc<App>,
+    kind: &'static str,
+    provider_id: &str,
+) -> Result<Option<Value>, String> {
+    let lookup_app = app.clone();
+    let pid = provider_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        if let Some(found) = super::providers::records::lookup(&lookup_app, kind, &pid)? {
+            return Ok(Some(found));
+        }
+        let acct_prefix = format!("{kind}-acct-");
+        if let Some(acct_id) = pid.strip_prefix(&acct_prefix) {
+            let canonical = format!("{kind}-official-{acct_id}");
+            if let Some(found) = super::providers::records::lookup(&lookup_app, kind, &canonical)? {
+                return Ok(Some(found));
+            }
+            if multicc_core::official_accounts::valid_id(acct_id) {
+                let root = multicc_core::account_subscription::official_root(&lookup_app.home_dir);
+                let vendor = if kind == "codex" {
+                    multicc_core::official_accounts::Vendor::Codex
+                } else {
+                    multicc_core::official_accounts::Vendor::Claude
+                };
+                if vendor.exists(&root, acct_id) {
+                    return Ok(Some(json!({
+                        "id": pid,
+                        "appType": kind,
+                        "builtinOfficial": true,
+                        "settingsConfig": { "officialAccount": { "id": acct_id } }
+                    })));
+                }
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// 无 Node 模式下的协议推理代理转发：
+/// - `/claude-proxy/<providerId>/(aux|remote|cli-relay)/*`（含 Claude 官方 OAuth 账号中转）
+/// - `/codex-proxy/<providerId>/*`（含自定义供应商与 Codex 官方 ChatGPT OAuth 账号中转）
+/// - 流式回传上游 SSE 响应，不截断长流；同步提取 Claude `anthropic-ratelimit-*` 响应头
 pub async fn handle_inference(
     app: std::sync::Arc<App>,
     request: axum::http::Request<Body>,
@@ -524,17 +1080,19 @@ pub async fn handle_inference(
 
     let (parts, body) = request.into_parts();
     let ctx = RequestCtx::new(&parts);
-    let Some((raw_id, is_remote, tail)) = parse_inference_path(&ctx.path) else {
+    let Some(route) = parse_inference_path(&ctx.path) else {
         return express::error(&ctx, 404, "not found");
     };
-    let tail_owned = tail.to_owned();
+    let lane = route.lane;
+    let tail_owned = route.tail.to_owned();
     let query_owned = parts.uri.query().map(str::to_owned);
-    let Some(provider_id) = super::download::decode_uri_component(raw_id) else {
+    let Some(provider_id) = super::download::decode_uri_component(route.raw_id) else {
         return express::error(&ctx, 400, "Failed to decode param");
     };
 
     let peer_str = peer.ip().to_string();
-    let extra_headers = if is_remote {
+    let uses_relay_admission = matches!(lane, InferenceLane::ClaudeRemote | InferenceLane::Codex);
+    let extra_headers = if uses_relay_admission {
         match admission_for_app(&app, &ctx, &peer_str, 0).await {
             Ok(headers) => headers,
             Err(refusal) => return *refusal,
@@ -566,15 +1124,14 @@ pub async fn handle_inference(
         Vec::new()
     };
 
-    let lookup_app = app.clone();
-    let lookup_id = provider_id.clone();
-    let record = match tokio::task::spawn_blocking(move || {
-        super::providers::records::lookup(&lookup_app, "claude", &lookup_id)
-    })
-    .await
-    {
-        Ok(Ok(Some(row))) => row,
-        Ok(Ok(None)) => {
+    let kind = if lane == InferenceLane::Codex {
+        "codex"
+    } else {
+        "claude"
+    };
+    let record = match lookup_provider_or_alias(&app, kind, &provider_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
             return express::json(
                 &ctx,
                 404,
@@ -582,7 +1139,7 @@ pub async fn handle_inference(
                 NO_STORE,
             );
         }
-        _ => {
+        Err(_) => {
             return express::json(
                 &ctx,
                 500,
@@ -592,17 +1149,6 @@ pub async fn handle_inference(
         }
     };
 
-    let (base_url, token) = provider_upstream_config(&record);
-    let Some(base_url) = base_url else {
-        return express::json(
-            &ctx,
-            502,
-            &json!({"error": "provider baseUrl not configured", "code": "PROVIDER_BASE_URL_MISSING"}),
-            NO_STORE,
-        );
-    };
-
-    let target_url = build_upstream_url(&base_url, &tail_owned, query_owned.as_deref());
     let collected = match http_body_util::Limited::new(body, MAX_INFERENCE_BODY_BYTES)
         .collect()
         .await
@@ -618,25 +1164,8 @@ pub async fn handle_inference(
         }
     };
 
-    let mut client_builder = reqwest::Client::builder().timeout(INFERENCE_TIMEOUT);
-    if is_loopback_target(&target_url) {
-        client_builder = client_builder.no_proxy();
-    }
-    let client = match client_builder.build() {
-        Ok(c) => c,
-        Err(error) => {
-            return express::json(
-                &ctx,
-                502,
-                &json!({"error": format!("proxy client error: {error}"), "code": "PROXY_CLIENT_ERROR"}),
-                NO_STORE,
-            );
-        }
-    };
-
-    let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
-        .unwrap_or(reqwest::Method::POST);
-    let mut req_builder = client.request(method, &target_url);
+    let mut forward_headers: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     for (name, value) in parts.headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
         if matches!(
@@ -654,27 +1183,216 @@ pub async fn handle_inference(
                 | "te"
                 | "trailer"
                 | "upgrade"
+                | "accept-encoding"
         ) {
             continue;
         }
         if let Ok(val) = value.to_str() {
-            req_builder = req_builder.header(name.as_str(), val);
+            forward_headers.insert(lower, val.to_owned());
         }
     }
-    if let Some(auth_token) = token {
-        req_builder = req_builder.header("Authorization", format!("Bearer {auth_token}"));
-    }
-    if !collected.is_empty() {
-        req_builder = req_builder.body(collected);
+
+    let mut outgoing_body = collected.to_vec();
+    let target_url = if lane == InferenceLane::Codex {
+        let cfg = settings_config_object(&record);
+        let is_official_id = provider_id == "codex-official"
+            || provider_id.starts_with("codex-official-")
+            || provider_id.starts_with("codex-acct-");
+        let is_official = is_official_id
+            || record["builtinOfficial"] == true
+            || multicc_cpr::codex_official::is_official(&record, &cfg);
+        let api_tail = normalize_codex_tail(&tail_owned);
+
+        if is_official {
+            let (auth, _acct_id) =
+                match resolve_codex_official_auth(&app, &provider_id, Some(&record)).await {
+                    Ok(pair) => pair,
+                    Err((status, body)) => return express::json(&ctx, status, &body, NO_STORE),
+                };
+            match auth {
+                CodexOfficialAuth::ChatGpt {
+                    access_token,
+                    account_id,
+                } => {
+                    let base = std::env::var("CODEX_OFFICIAL_BASE_URL")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "https://chatgpt.com/backend-api/codex".to_owned());
+                    multicc_cpr::codex_official::headers(
+                        &mut forward_headers,
+                        &access_token,
+                        &account_id,
+                    );
+                    if !outgoing_body.is_empty() {
+                        if let Ok(mut parsed_body) = serde_json::from_slice::<Value>(&outgoing_body)
+                        {
+                            if parsed_body.is_object() {
+                                multicc_cpr::codex_official::body(&mut parsed_body);
+                                if let Ok(encoded) = serde_json::to_vec(&parsed_body) {
+                                    outgoing_body = encoded;
+                                }
+                            }
+                        }
+                    }
+                    build_codex_upstream_url(&base, api_tail, query_owned.as_deref(), true)
+                }
+                CodexOfficialAuth::ApiKey { api_key } => {
+                    let base = std::env::var("OPENAI_BASE_URL")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
+                    forward_headers.insert("authorization".into(), format!("Bearer {api_key}"));
+                    build_codex_upstream_url(&base, api_tail, query_owned.as_deref(), false)
+                }
+            }
+        } else {
+            let (base_url, api_key) = codex_custom_upstream_config(&record);
+            let Some(base_url) = base_url else {
+                return express::json(
+                    &ctx,
+                    502,
+                    &json!({
+                        "error": "codex provider baseUrl not configured",
+                        "code": "PROVIDER_BASE_URL_MISSING",
+                    }),
+                    NO_STORE,
+                );
+            };
+            if let Some(key) = api_key {
+                forward_headers.insert("authorization".into(), format!("Bearer {key}"));
+            }
+            build_codex_upstream_url(&base_url, api_tail, query_owned.as_deref(), false)
+        }
+    } else {
+        let (base_url, auth_token, api_key) = claude_custom_upstream_config(&record);
+        let is_official_id = provider_id == "claude-official"
+            || provider_id.starts_with("claude-official-")
+            || provider_id.starts_with("claude-acct-");
+        let use_official_oauth =
+            base_url.is_none() || (is_official_id && auth_token.is_none() && api_key.is_none());
+
+        if use_official_oauth {
+            let oauth_token =
+                match resolve_claude_official_token(&app, &provider_id, Some(&record)).await {
+                    Ok(token) => token,
+                    Err((status, body)) => return express::json(&ctx, status, &body, NO_STORE),
+                };
+            let official_base = std::env::var("CLAUDE_OFFICIAL_BASE_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "https://api.anthropic.com".to_owned());
+            forward_headers.remove("x-api-key");
+            forward_headers.insert("authorization".into(), format!("Bearer {oauth_token}"));
+            let merged_beta = merge_anthropic_beta(
+                forward_headers.get("anthropic-beta").map(String::as_str),
+                "oauth-2025-04-20",
+            );
+            forward_headers.insert("anthropic-beta".into(), merged_beta);
+            build_upstream_url(&official_base, &tail_owned, query_owned.as_deref())
+        } else {
+            let base_url = base_url.expect("checked Some above");
+            let url = build_upstream_url(&base_url, &tail_owned, query_owned.as_deref());
+            if let Some(token) = auth_token.as_deref() {
+                forward_headers.insert("authorization".into(), format!("Bearer {token}"));
+            }
+            if let Some(key) = api_key.as_deref() {
+                forward_headers.insert("x-api-key".into(), key.to_owned());
+                if auth_token.is_none() && !is_anthropic_host(&url) {
+                    forward_headers.insert("authorization".into(), format!("Bearer {key}"));
+                }
+            }
+            url
+        }
+    };
+
+    if is_loopback_proxy_cycle(&target_url) {
+        return express::json(
+            &ctx,
+            502,
+            &json!({
+                "error": "provider upstream points back to local proxy",
+                "code": "PROXY_LOOP_DETECTED",
+            }),
+            NO_STORE,
+        );
     }
 
-    let upstream = match req_builder.send().await {
-        Ok(resp) => resp,
+    let egress_proxy = match resolve_provider_egress_proxy(&record).await {
+        Ok(proxy) => proxy,
         Err(error) => {
             return express::json(
                 &ctx,
                 502,
+                &json!({
+                    "error": format!("provider egress proxy unavailable: {error}"),
+                    "code": "EGRESS_PROXY_UNAVAILABLE",
+                }),
+                NO_STORE,
+            );
+        }
+    };
+
+    let mut client_builder = reqwest::Client::builder().connect_timeout(INFERENCE_CONNECT_TIMEOUT);
+    if is_loopback_target(&target_url) {
+        client_builder = client_builder.no_proxy();
+    } else if let Some(proxy_url) = egress_proxy.as_deref() {
+        match reqwest::Proxy::all(proxy_url) {
+            Ok(proxy) => {
+                client_builder = client_builder.proxy(proxy);
+            }
+            Err(error) => {
+                return express::json(
+                    &ctx,
+                    502,
+                    &json!({
+                        "error": format!("invalid egress proxy url: {error}"),
+                        "code": "EGRESS_PROXY_INVALID",
+                    }),
+                    NO_STORE,
+                );
+            }
+        }
+    }
+    let client = match client_builder.build() {
+        Ok(c) => c,
+        Err(error) => {
+            return express::json(
+                &ctx,
+                502,
+                &json!({"error": format!("proxy client error: {error}"), "code": "PROXY_CLIENT_ERROR"}),
+                NO_STORE,
+            );
+        }
+    };
+
+    let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
+        .unwrap_or(reqwest::Method::POST);
+    let mut req_builder = client.request(method, &target_url);
+    for (name, val) in &forward_headers {
+        req_builder = req_builder.header(name.as_str(), val.as_str());
+    }
+    if !outgoing_body.is_empty() {
+        req_builder = req_builder.body(outgoing_body);
+    }
+
+    let upstream = match tokio::time::timeout(INFERENCE_HEADERS_TIMEOUT, req_builder.send()).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(error)) => {
+            return express::json(
+                &ctx,
+                502,
                 &json!({"error": format!("upstream request failed: {error}"), "code": "UPSTREAM_UNREACHABLE"}),
+                NO_STORE,
+            );
+        }
+        Err(_) => {
+            return express::json(
+                &ctx,
+                504,
+                &json!({"error": "upstream response headers timed out", "code": "UPSTREAM_TIMEOUT"}),
                 NO_STORE,
             );
         }
@@ -697,32 +1415,21 @@ pub async fn handle_inference(
         }
     }
 
-    if let Some(summary) = multicc_core::claude_quota::extract(&header_map) {
-        let now = super::now_ms();
-        let data_root = app.data_root.clone();
-        let history_app = app.clone();
-        let pid = provider_id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(mut guard) = history_app.provider_limit_history.lock() {
-                super::provider_limit_history::record(
-                    &data_root, "claude", &pid, &summary, now, &mut guard,
-                );
-            }
-        })
-        .await;
-    }
-
-    let resp_bytes = match upstream.bytes().await {
-        Ok(b) => b,
-        Err(error) => {
-            return express::json(
-                &ctx,
-                502,
-                &json!({"error": format!("upstream read failed: {error}"), "code": "UPSTREAM_READ_ERROR"}),
-                NO_STORE,
-            );
+    if lane != InferenceLane::Codex {
+        if let Some(summary) = multicc_core::claude_quota::extract(&header_map) {
+            let now = super::now_ms();
+            let data_root = app.data_root.clone();
+            let history_app = app.clone();
+            let pid = provider_id.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Ok(mut guard) = history_app.provider_limit_history.lock() {
+                    super::provider_limit_history::record(
+                        &data_root, "claude", &pid, &summary, now, &mut guard,
+                    );
+                }
+            });
         }
-    };
+    }
 
     let mut builder = Response::builder().status(status);
     for (name, val) in response_headers {
@@ -734,7 +1441,7 @@ pub async fn handle_inference(
         }
     }
     let mut response = builder
-        .body(Body::from(resp_bytes))
+        .body(Body::from_stream(upstream.bytes_stream()))
         .unwrap_or_else(|_| express::error(&ctx, 502, "failed to build proxy response"));
     append_headers(&mut response, &extra_headers);
     response
@@ -852,6 +1559,126 @@ mod tests {
         assert_eq!(
             normalize_models((0..120).map(|i| format!("model-{i}"))).len(),
             100
+        );
+    }
+
+    #[test]
+    fn inference_path_claims_cli_relay_and_codex_without_stealing_control_routes() {
+        assert_eq!(
+            parse_inference_path("/claude-proxy/claude-official/cli-relay/v1/messages"),
+            Some(InferenceRoute {
+                lane: InferenceLane::ClaudeCliRelay,
+                raw_id: "claude-official",
+                tail: "v1/messages",
+            })
+        );
+        assert_eq!(
+            parse_inference_path("/claude-proxy/p1/aux/v1/messages"),
+            Some(InferenceRoute {
+                lane: InferenceLane::ClaudeAux,
+                raw_id: "p1",
+                tail: "v1/messages",
+            })
+        );
+        assert_eq!(
+            parse_inference_path("/claude-proxy/p1/remote/v1/messages"),
+            Some(InferenceRoute {
+                lane: InferenceLane::ClaudeRemote,
+                raw_id: "p1",
+                tail: "v1/messages",
+            })
+        );
+        assert_eq!(
+            parse_inference_path("/codex-proxy/codex-official/responses"),
+            Some(InferenceRoute {
+                lane: InferenceLane::Codex,
+                raw_id: "codex-official",
+                tail: "responses",
+            })
+        );
+        assert_eq!(
+            parse_inference_path("/codex-proxy/codex-acct-0123456789abcdef/v1/responses"),
+            Some(InferenceRoute {
+                lane: InferenceLane::Codex,
+                raw_id: "codex-acct-0123456789abcdef",
+                tail: "v1/responses",
+            })
+        );
+        assert_eq!(
+            parse_inference_path("/codex-proxy/custom/chat/completions"),
+            Some(InferenceRoute {
+                lane: InferenceLane::Codex,
+                raw_id: "custom",
+                tail: "chat/completions",
+            })
+        );
+
+        for excluded in [
+            "/claude-proxy/p1/remote/models",
+            "/claude-proxy/p1/remote/quota",
+            "/claude-proxy/p1/remote/cli-turn",
+            "/claude-proxy/p1/remote/cli-ping",
+            "/codex-proxy/p1/models",
+            "/codex-proxy/p1/models/",
+            "/codex-proxy/p1/quota",
+            "/codex-proxy/p1/cli-ping",
+            "/codex-proxy/p1/cli-turn",
+            "/codex-proxy/p1/",
+            "/codex-proxy//responses",
+        ] {
+            assert!(
+                !claims_inference(excluded),
+                "path must not be claimed as inference: {excluded}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_toml_and_url_helpers_resolve_cleanly() {
+        let toml = r#"
+model_provider = "custom"
+
+[model_providers.other]
+base_url = "https://other.example/v1"
+
+[model_providers.custom]
+name = "Custom"
+base_url = "https://api.example.com/v1" # trailing comment
+"#;
+        assert_eq!(
+            extract_toml_codex_base_url(toml).as_deref(),
+            Some("https://api.example.com/v1")
+        );
+        assert_eq!(
+            build_codex_upstream_url(
+                "https://chatgpt.com/backend-api/codex",
+                "v1/responses",
+                None,
+                true
+            ),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(
+            build_codex_upstream_url(
+                "https://relay.example/v1/responses",
+                "responses",
+                Some("x=1"),
+                false
+            ),
+            "https://relay.example/v1/responses?x=1"
+        );
+        assert_eq!(
+            merge_anthropic_beta(Some("interleaved-thinking-2025-05-14"), "oauth-2025-04-20"),
+            "interleaved-thinking-2025-05-14,oauth-2025-04-20"
+        );
+        assert_eq!(
+            merge_anthropic_beta(Some("oauth-2025-04-20"), "oauth-2025-04-20"),
+            "oauth-2025-04-20"
+        );
+        assert_eq!(
+            official_account_id_from_provider("codex", "codex-acct-0123456789abcdef", None)
+                .as_deref(),
+            Some("0123456789abcdef")
         );
     }
 }

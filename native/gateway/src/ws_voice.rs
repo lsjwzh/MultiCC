@@ -1,6 +1,6 @@
 //! 无 Node 模式下的语音识别入口：
 //! - `POST /api/voice/stt`：multipart 音频转发至 Whisper 兼容转写接口
-//! - `WS /ws/voice`：双向桥接前端语音流与上游 FunASR WebSocket 服务
+//! - `WS /ws/voice`：双向桥接前端语音流与上游 ASR 服务（支持 OpenAI Realtime / Volcano BigASR / FunASR）
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -8,11 +8,16 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, Response, StatusCode};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use multicc_core::auth_runtime::Request as AuthRequest;
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -20,12 +25,18 @@ use tokio_tungstenite::WebSocketStream;
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 use crate::ws_chat;
-use crate::ws_machines::close_frame;
+use crate::ws_machines::{close_frame, Io};
 
 const MAX_STT_BODY_BYTES: usize = 25 * 1024 * 1024;
 const STT_TIMEOUT: Duration = Duration::from_secs(60);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_FINAL_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOUD_STOP_FINAL_TIMEOUT: Duration = Duration::from_millis(2000);
+const DEFAULT_OPENAI_REALTIME_URL: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
+const DEFAULT_OPENAI_REALTIME_MODEL: &str = "gpt-4o-transcribe";
+const DEFAULT_OPENAI_SAMPLE_RATE: u32 = 24000;
+const DEFAULT_VOLC_ASR_URL: &str = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel";
+const DEFAULT_VOLC_RESOURCE_ID: &str = "volc.bigasr.sauc.duration";
 
 pub fn claims_stt(method: &Method, path: &str) -> bool {
     if method != Method::POST {
@@ -371,6 +382,293 @@ pub async fn handle_ws(
         .expect("voice websocket upgrade")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AsrProvider {
+    OpenAi,
+    Volcano,
+    FunAsr,
+}
+
+fn select_auto_provider(
+    has_openai: bool,
+    has_volcano: bool,
+    has_funasr: bool,
+) -> Option<AsrProvider> {
+    if has_openai {
+        Some(AsrProvider::OpenAi)
+    } else if has_volcano {
+        Some(AsrProvider::Volcano)
+    } else if has_funasr {
+        Some(AsrProvider::FunAsr)
+    } else {
+        None
+    }
+}
+
+fn resolve_asr_provider(
+    app: &App,
+    requested: &str,
+) -> Result<AsrProvider, (&'static str, &'static str)> {
+    match requested.trim().to_ascii_lowercase().as_str() {
+        "local" => Err((
+            "local_asr_unavailable",
+            "纯 Rust 网关暂未内置本地离线 ASR，请配置云端识别（OpenAI Realtime / 火山引擎 / FunASR）或使用 Qwen 实时语音",
+        )),
+        "openai" => Ok(AsrProvider::OpenAi),
+        "volcano" => Ok(AsrProvider::Volcano),
+        "funasr" => Ok(AsrProvider::FunAsr),
+        "" | "auto" => {
+            let has_openai = config_non_empty(app, &["OPENAI_REALTIME_API_KEY"]).is_some();
+            let has_volcano = config_non_empty(app, &["VOLC_ASR_APP_ID"]).is_some()
+                && config_non_empty(app, &["VOLC_ASR_ACCESS_TOKEN"]).is_some();
+            let has_funasr = config_non_empty(app, &["FUNASR_WS_URL", "ASR_WS_URL"]).is_some();
+            select_auto_provider(has_openai, has_volcano, has_funasr).ok_or((
+                "voice_not_ready",
+                "语音识别未就绪：本地模型未安装，也没有配置云端识别（请配置 OpenAI Realtime / 火山引擎 / FunASR 或使用 Qwen 实时语音）",
+            ))
+        }
+        _ => Err((
+            "asr_provider_unsupported",
+            "不支持的语音识别提供方，可选：auto / openai / volcano / funasr",
+        )),
+    }
+}
+
+fn align_pcm16(pending: &mut Option<u8>, chunk: &[u8]) -> Vec<u8> {
+    let mut combined = Vec::with_capacity(chunk.len() + usize::from(pending.is_some()));
+    if let Some(byte) = pending.take() {
+        combined.push(byte);
+    }
+    combined.extend_from_slice(chunk);
+    if combined.len() & 1 == 1 {
+        *pending = combined.pop();
+    }
+    combined
+}
+
+fn env_proxy_for_url(target_url: &str) -> Option<String> {
+    if is_loopback_url(target_url) {
+        return None;
+    }
+    let parsed = url::Url::parse(target_url).ok()?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if let Ok(no_proxy) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
+        for entry in no_proxy.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = entry.trim_start_matches('.').to_ascii_lowercase();
+            if entry == "*" || host == clean || host.ends_with(&format!(".{clean}")) {
+                return None;
+            }
+        }
+    }
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+async fn open_tcp_possibly_proxied(
+    host: &str,
+    port: u16,
+    target_url: &str,
+) -> Result<TcpStream, String> {
+    if let Some(proxy_raw) = env_proxy_for_url(target_url) {
+        if let Ok(proxy_url) = url::Url::parse(&proxy_raw) {
+            if matches!(proxy_url.scheme(), "http" | "https") {
+                if let Some(proxy_host) = proxy_url.host_str() {
+                    let proxy_port = proxy_url.port_or_known_default().unwrap_or(8080);
+                    let mut stream = tokio::time::timeout(
+                        UPSTREAM_CONNECT_TIMEOUT,
+                        TcpStream::connect((proxy_host.trim_matches(['[', ']']), proxy_port)),
+                    )
+                    .await
+                    .map_err(|_| format!("代理连接超时 ({proxy_host}:{proxy_port})"))?
+                    .map_err(|e| format!("代理连接失败 ({proxy_host}:{proxy_port}): {e}"))?;
+
+                    let authority = format!("{host}:{port}");
+                    let mut connect_req = format!(
+                        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
+                    );
+                    if !proxy_url.username().is_empty() {
+                        let creds = format!(
+                            "{}:{}",
+                            proxy_url.username(),
+                            proxy_url.password().unwrap_or("")
+                        );
+                        connect_req.push_str(&format!(
+                            "Proxy-Authorization: Basic {}\r\n",
+                            STANDARD.encode(creds.as_bytes())
+                        ));
+                    }
+                    connect_req.push_str("\r\n");
+                    stream
+                        .write_all(connect_req.as_bytes())
+                        .await
+                        .map_err(|e| format!("代理 CONNECT 写入失败: {e}"))?;
+
+                    let mut buf = Vec::with_capacity(512);
+                    let mut byte = [0u8; 1];
+                    while !buf.ends_with(b"\r\n\r\n") && buf.len() < 8192 {
+                        let n =
+                            tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, stream.read(&mut byte))
+                                .await
+                                .map_err(|_| "代理 CONNECT 响应超时".to_owned())?
+                                .map_err(|e| format!("代理 CONNECT 读取失败: {e}"))?;
+                        if n == 0 {
+                            return Err("代理在 CONNECT 握手期间关闭连接".to_owned());
+                        }
+                        buf.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&buf);
+                    let status = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|code| code.parse::<u16>().ok())
+                        .unwrap_or(0);
+                    if status != 200 {
+                        return Err(format!("代理 CONNECT 被拒绝（HTTP {status}）"));
+                    }
+                    return Ok(stream);
+                }
+            }
+        }
+    }
+
+    tokio::time::timeout(
+        UPSTREAM_CONNECT_TIMEOUT,
+        TcpStream::connect((host.trim_matches(['[', ']']), port)),
+    )
+    .await
+    .map_err(|_| format!("连接超时 ({host}:{port})"))?
+    .map_err(|e| format!("连接失败 ({host}:{port}): {e}"))
+}
+
+async fn dial_upstream_ws(
+    url_str: &str,
+    headers: &[(&str, &str)],
+) -> Result<WebSocketStream<Box<dyn Io>>, (&'static str, String)> {
+    let parsed = url::Url::parse(url_str).map_err(|e| {
+        (
+            "asr_invalid_url",
+            format!("语音上游地址无效 ({url_str}): {e}"),
+        )
+    })?;
+    let tls = match parsed.scheme() {
+        "wss" => true,
+        "ws" => false,
+        other => {
+            return Err(("asr_invalid_url", format!("不支持的语音上游协议: {other}")));
+        }
+    };
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| {
+            (
+                "asr_invalid_url",
+                format!("语音上游地址缺少主机名 ({url_str})"),
+            )
+        })?
+        .to_owned();
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if tls { 443 } else { 80 });
+
+    let tcp = open_tcp_possibly_proxied(&host, port, url_str)
+        .await
+        .map_err(|msg| {
+            let code = if msg.contains("超时") {
+                "asr_upstream_timeout"
+            } else {
+                "asr_upstream_unreachable"
+            };
+            (code, format!("语音上游连接失败 ({url_str}): {msg}"))
+        })?;
+    let _ = tcp.set_nodelay(true);
+
+    let io: Box<dyn Io> = if tls {
+        let tls_stream = tokio::time::timeout(
+            UPSTREAM_CONNECT_TIMEOUT,
+            crate::ws_tls::connect(tcp, host.trim_matches(['[', ']'])),
+        )
+        .await
+        .map_err(|_| {
+            (
+                "asr_upstream_timeout",
+                format!("语音上游 TLS 握手超时 ({url_str})"),
+            )
+        })?
+        .map_err(|reason| {
+            (
+                "asr_upstream_unreachable",
+                format!("语音上游 TLS 握手失败 ({url_str}): {reason}"),
+            )
+        })?;
+        Box::new(tls_stream)
+    } else {
+        Box::new(tcp)
+    };
+
+    let mut req = parsed.as_str().into_client_request().map_err(|e| {
+        (
+            "asr_invalid_url",
+            format!("构造语音上游 WebSocket 请求失败: {e}"),
+        )
+    })?;
+    for (name, value) in headers {
+        let hn = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| ("asr_invalid_header", format!("无效请求头 {name}: {e}")))?;
+        let hv = HeaderValue::from_str(value)
+            .map_err(|e| ("asr_invalid_header", format!("无效请求头值 {name}: {e}")))?;
+        req.headers_mut().insert(hn, hv);
+    }
+
+    let (ws, _) = tokio::time::timeout(
+        UPSTREAM_CONNECT_TIMEOUT,
+        tokio_tungstenite::client_async_with_config(req, io, Some(ws_chat::config())),
+    )
+    .await
+    .map_err(|_| {
+        (
+            "asr_upstream_timeout",
+            format!("语音上游握手超时 ({url_str})"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            "asr_upstream_unreachable",
+            format!("语音上游握手失败 ({url_str}): {e}"),
+        )
+    })?;
+
+    Ok(ws)
+}
+
+async fn send_ws_error<S>(client_ws: &mut WebSocketStream<S>, code: &str, msg: &str) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    client_ws
+        .send(Message::Text(
+            json!({"type": "error", "code": code, "message": msg, "error": msg})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .is_ok()
+}
+
 async fn serve_voice_session<S>(app: Arc<App>, mut client_ws: WebSocketStream<S>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -393,18 +691,40 @@ where
                             .await;
                     }
                     Some("start") => {
-                        let provider = parsed
+                        let requested = parsed
                             .get("provider")
                             .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
                             .map(str::to_owned)
                             .or_else(|| config_non_empty(&app, &["ASR_PROVIDER"]))
-                            .unwrap_or_else(|| "funasr".to_owned());
+                            .unwrap_or_else(|| "auto".to_owned());
                         let lang = parsed
                             .get("lang")
                             .and_then(Value::as_str)
                             .unwrap_or("zh")
                             .to_owned();
-                        if !run_stream_turn(&app, &mut client_ws, &provider, &lang).await {
+                        let provider = match resolve_asr_provider(&app, &requested) {
+                            Ok(p) => p,
+                            Err((code, msg)) => {
+                                if !send_ws_error(&mut client_ws, code, msg).await {
+                                    return;
+                                }
+                                continue;
+                            }
+                        };
+                        let keep_going = match provider {
+                            AsrProvider::OpenAi => {
+                                run_openai_turn(&app, &mut client_ws, &lang).await
+                            }
+                            AsrProvider::Volcano => {
+                                run_volcano_turn(&app, &mut client_ws, &lang).await
+                            }
+                            AsrProvider::FunAsr => {
+                                run_funasr_turn(&app, &mut client_ws, &lang).await
+                            }
+                        };
+                        if !keep_going {
                             return;
                         }
                     }
@@ -423,12 +743,582 @@ where
     }
 }
 
-async fn run_stream_turn<S>(
-    app: &App,
-    client_ws: &mut WebSocketStream<S>,
-    provider: &str,
-    lang: &str,
-) -> bool
+async fn run_openai_turn<S>(app: &App, client_ws: &mut WebSocketStream<S>, lang: &str) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let Some(api_key) = config_non_empty(app, &["OPENAI_REALTIME_API_KEY"]) else {
+        return send_ws_error(
+            client_ws,
+            "openai_realtime_not_configured",
+            "OPENAI_REALTIME_API_KEY 未配置",
+        )
+        .await;
+    };
+    let ws_url = config_non_empty(app, &["OPENAI_REALTIME_URL"])
+        .unwrap_or_else(|| DEFAULT_OPENAI_REALTIME_URL.to_owned());
+    let model = config_non_empty(app, &["OPENAI_REALTIME_MODEL"])
+        .unwrap_or_else(|| DEFAULT_OPENAI_REALTIME_MODEL.to_owned());
+    let sample_rate = config_non_empty(app, &["OPENAI_REALTIME_SAMPLE_RATE"])
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|r| *r >= 8000 && *r <= 48000)
+        .unwrap_or(DEFAULT_OPENAI_SAMPLE_RATE);
+
+    let auth_header = format!("Bearer {api_key}");
+    let mut upstream_ws = match dial_upstream_ws(
+        &ws_url,
+        &[
+            ("Authorization", auth_header.as_str()),
+            ("OpenAI-Beta", "realtime=v1"),
+        ],
+    )
+    .await
+    {
+        Ok(ws) => ws,
+        Err((code, msg)) => return send_ws_error(client_ws, code, &msg).await,
+    };
+
+    let mut transcription = json!({ "model": model });
+    let lang_trimmed = lang.trim();
+    if !lang_trimmed.is_empty() && !lang_trimmed.eq_ignore_ascii_case("auto") {
+        transcription["language"] = json!(lang_trimmed);
+    }
+    let update_type = if ws_url.contains("intent=transcription") {
+        "transcription_session.update"
+    } else {
+        "session.update"
+    };
+    let session_update = json!({
+        "type": update_type,
+        "session": {
+            "input_audio_format": "pcm16",
+            "input_audio_transcription": transcription,
+            "turn_detection": { "type": "server_vad", "silence_duration_ms": 500 },
+        },
+    });
+    if upstream_ws
+        .send(Message::Text(session_update.to_string().into()))
+        .await
+        .is_err()
+    {
+        return send_ws_error(
+            client_ws,
+            "asr_init_failed",
+            "OpenAI Realtime 会话初始化失败",
+        )
+        .await;
+    }
+
+    if client_ws
+        .send(Message::Text(
+            json!({"type": "ready", "provider": "openai", "sampleRate": sample_rate})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .is_err()
+    {
+        let _ = upstream_ws.close(None).await;
+        return false;
+    }
+
+    let mut stopping = false;
+    let mut stop_deadline: Option<tokio::time::Instant> = None;
+    let mut aggregate = String::new();
+    let mut partial = String::new();
+    let mut pending_byte: Option<u8> = None;
+
+    loop {
+        let timeout_fut = async {
+            if let Some(deadline) = stop_deadline {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        tokio::select! {
+            _ = timeout_fut => {
+                let final_text = if partial.is_empty() {
+                    aggregate
+                } else {
+                    format!("{aggregate}{partial}")
+                };
+                let _ = client_ws
+                    .send(Message::Text(
+                        json!({"type": "done", "text": final_text}).to_string().into(),
+                    ))
+                    .await;
+                let _ = upstream_ws.close(None).await;
+                return true;
+            }
+            client_frame = client_ws.next() => {
+                match client_frame {
+                    Some(Ok(Message::Binary(pcm))) => {
+                        if !stopping {
+                            let aligned = align_pcm16(&mut pending_byte, &pcm);
+                            if !aligned.is_empty() {
+                                let b64 = multicc_core::voice_asr::base64(&aligned);
+                                let append = json!({
+                                    "type": "input_audio_buffer.append",
+                                    "audio": b64,
+                                });
+                                if upstream_ws
+                                    .send(Message::Text(append.to_string().into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = send_ws_error(client_ws, "asr_write_failed", "语音上游写入失败").await;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                            match parsed.get("type").and_then(Value::as_str) {
+                                Some("stop") => {
+                                    if !stopping {
+                                        stopping = true;
+                                        pending_byte = None;
+                                        stop_deadline = Some(tokio::time::Instant::now() + CLOUD_STOP_FINAL_TIMEOUT);
+                                        let _ = upstream_ws
+                                            .send(Message::Text(
+                                                json!({"type": "input_audio_buffer.commit"})
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                                Some("cancel") => {
+                                    let _ = upstream_ws.close(None).await;
+                                    let _ = client_ws
+                                        .send(Message::Text(
+                                            json!({"type": "done", "text": "", "cancelled": true})
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                    return true;
+                                }
+                                Some("ping") => {
+                                    let _ = client_ws
+                                        .send(Message::Text(json!({"type": "pong"}).to_string().into()))
+                                        .await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if client_ws.send(Message::Pong(payload)).await.is_err() {
+                            let _ = upstream_ws.close(None).await;
+                            return false;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        let _ = upstream_ws.close(None).await;
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            upstream_frame = upstream_ws.next() => {
+                match upstream_frame {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                            match parsed.get("type").and_then(Value::as_str) {
+                                Some("conversation.item.input_audio_transcription.delta") => {
+                                    if let Some(delta) = parsed.get("delta").and_then(Value::as_str) {
+                                        if !delta.is_empty() {
+                                            partial.push_str(delta);
+                                            let full = format!("{aggregate}{partial}");
+                                            if client_ws
+                                                .send(Message::Text(
+                                                    json!({"type": "partial", "text": full})
+                                                        .to_string()
+                                                        .into(),
+                                                ))
+                                                .await
+                                                .is_err()
+                                            {
+                                                let _ = upstream_ws.close(None).await;
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                }
+                                Some("conversation.item.input_audio_transcription.completed") => {
+                                    if let Some(transcript) =
+                                        parsed.get("transcript").and_then(Value::as_str)
+                                    {
+                                        if !transcript.is_empty() {
+                                            aggregate.push_str(transcript);
+                                            partial.clear();
+                                            if client_ws
+                                                .send(Message::Text(
+                                                    json!({"type": "final", "text": aggregate})
+                                                        .to_string()
+                                                        .into(),
+                                                ))
+                                                .await
+                                                .is_err()
+                                            {
+                                                let _ = upstream_ws.close(None).await;
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                    if stopping {
+                                        let _ = client_ws
+                                            .send(Message::Text(
+                                                json!({"type": "done", "text": aggregate})
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await;
+                                        let _ = upstream_ws.close(None).await;
+                                        return true;
+                                    }
+                                }
+                                Some("error") => {
+                                    let msg = parsed
+                                        .get("error")
+                                        .and_then(|e| e.get("message"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("OpenAI realtime error");
+                                    let _ = send_ws_error(client_ws, "openai_realtime_error", msg).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = upstream_ws.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        let final_text = if partial.is_empty() {
+                            aggregate
+                        } else {
+                            format!("{aggregate}{partial}")
+                        };
+                        let _ = client_ws
+                            .send(Message::Text(
+                                json!({"type": "done", "text": final_text}).to_string().into(),
+                            ))
+                            .await;
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn run_volcano_turn<S>(app: &App, client_ws: &mut WebSocketStream<S>, lang: &str) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let Some(app_id) = config_non_empty(app, &["VOLC_ASR_APP_ID"]) else {
+        return send_ws_error(
+            client_ws,
+            "volcano_asr_not_configured",
+            "火山 VOLC_ASR_APP_ID 未配置",
+        )
+        .await;
+    };
+    let Some(access_token) = config_non_empty(app, &["VOLC_ASR_ACCESS_TOKEN"]) else {
+        return send_ws_error(
+            client_ws,
+            "volcano_asr_not_configured",
+            "火山 VOLC_ASR_ACCESS_TOKEN 未配置",
+        )
+        .await;
+    };
+    let ws_url =
+        config_non_empty(app, &["VOLC_ASR_URL"]).unwrap_or_else(|| DEFAULT_VOLC_ASR_URL.to_owned());
+    let resource_id = config_non_empty(app, &["VOLC_ASR_RESOURCE_ID"])
+        .unwrap_or_else(|| DEFAULT_VOLC_RESOURCE_ID.to_owned());
+    let connect_id = format!("mc_{}", crate::app::now_ms());
+
+    let mut upstream_ws = match dial_upstream_ws(
+        &ws_url,
+        &[
+            ("X-Api-App-Key", app_id.as_str()),
+            ("X-Api-Access-Key", access_token.as_str()),
+            ("X-Api-Resource-Id", resource_id.as_str()),
+            ("X-Api-Connect-Id", connect_id.as_str()),
+        ],
+    )
+    .await
+    {
+        Ok(ws) => ws,
+        Err((code, msg)) => return send_ws_error(client_ws, code, &msg).await,
+    };
+
+    let mut req_obj = json!({
+        "model_name": "bigmodel",
+        "enable_itn": true,
+        "enable_punc": true,
+        "result_type": "single",
+    });
+    let lang_trimmed = lang.trim();
+    if !lang_trimmed.is_empty() && !lang_trimmed.eq_ignore_ascii_case("auto") {
+        req_obj["language"] = json!(lang_trimmed);
+    }
+    let init_cfg = json!({
+        "user": { "uid": "multicc" },
+        "audio": { "format": "pcm", "rate": 16000, "bits": 16, "channel": 1 },
+        "request": req_obj,
+    });
+
+    let mut seq: i32 = 1;
+    let init_frame = match multicc_core::voice_asr::frame(
+        0x1,
+        0x1,
+        true,
+        Some(seq),
+        init_cfg.to_string().as_bytes(),
+    ) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return send_ws_error(client_ws, "asr_init_failed", "火山引擎初始化帧编码失败").await;
+        }
+    };
+    seq += 1;
+
+    if upstream_ws
+        .send(Message::Binary(init_frame.into()))
+        .await
+        .is_err()
+    {
+        return send_ws_error(client_ws, "asr_init_failed", "火山引擎语音上游初始化失败").await;
+    }
+
+    if client_ws
+        .send(Message::Text(
+            json!({"type": "ready", "provider": "volcano", "sampleRate": 16000})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .is_err()
+    {
+        let _ = upstream_ws.close(None).await;
+        return false;
+    }
+
+    let mut stopping = false;
+    let mut stop_deadline: Option<tokio::time::Instant> = None;
+    let mut aggregate = String::new();
+    let mut partial = String::new();
+    let mut pending_byte: Option<u8> = None;
+
+    loop {
+        let timeout_fut = async {
+            if let Some(deadline) = stop_deadline {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        tokio::select! {
+            _ = timeout_fut => {
+                let final_text = if partial.is_empty() {
+                    aggregate
+                } else {
+                    format!("{aggregate}{partial}")
+                };
+                let _ = client_ws
+                    .send(Message::Text(
+                        json!({"type": "done", "text": final_text}).to_string().into(),
+                    ))
+                    .await;
+                let _ = upstream_ws.close(None).await;
+                return true;
+            }
+            client_frame = client_ws.next() => {
+                match client_frame {
+                    Some(Ok(Message::Binary(pcm))) => {
+                        if !stopping {
+                            let aligned = align_pcm16(&mut pending_byte, &pcm);
+                            if !aligned.is_empty() {
+                                if let Ok(encoded) = multicc_core::voice_asr::frame(
+                                    0x2,
+                                    0x1,
+                                    false,
+                                    Some(seq),
+                                    &aligned,
+                                ) {
+                                    seq += 1;
+                                    if upstream_ws
+                                        .send(Message::Binary(encoded.into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        let _ = send_ws_error(client_ws, "asr_write_failed", "语音上游写入失败").await;
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                            match parsed.get("type").and_then(Value::as_str) {
+                                Some("stop") => {
+                                    if !stopping {
+                                        stopping = true;
+                                        pending_byte = None;
+                                        stop_deadline = Some(tokio::time::Instant::now() + CLOUD_STOP_FINAL_TIMEOUT);
+                                        if let Ok(last_frame) = multicc_core::voice_asr::frame(
+                                            0x2,
+                                            0x3,
+                                            false,
+                                            Some(-seq),
+                                            &[],
+                                        ) {
+                                            seq += 1;
+                                            let _ = upstream_ws
+                                                .send(Message::Binary(last_frame.into()))
+                                                .await;
+                                        }
+                                    }
+                                }
+                                Some("cancel") => {
+                                    let _ = upstream_ws.close(None).await;
+                                    let _ = client_ws
+                                        .send(Message::Text(
+                                            json!({"type": "done", "text": "", "cancelled": true})
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                    return true;
+                                }
+                                Some("ping") => {
+                                    let _ = client_ws
+                                        .send(Message::Text(json!({"type": "pong"}).to_string().into()))
+                                        .await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if client_ws.send(Message::Pong(payload)).await.is_err() {
+                            let _ = upstream_ws.close(None).await;
+                            return false;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        let _ = upstream_ws.close(None).await;
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            upstream_frame = upstream_ws.next() => {
+                match upstream_frame {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        let Some((kind, resp_seq, payload)) =
+                            multicc_core::voice_asr::response(&bytes)
+                        else {
+                            continue;
+                        };
+                        let Ok(parsed) = serde_json::from_slice::<Value>(&payload) else {
+                            continue;
+                        };
+                        if kind == 0x0f {
+                            let msg = parsed
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .or_else(|| parsed.get("message").and_then(Value::as_str))
+                                .unwrap_or("volcano asr error");
+                            let _ = send_ws_error(client_ws, "volcano_asr_error", msg).await;
+                            continue;
+                        }
+                        let result = &parsed["result"];
+                        let text = result.get("text").and_then(Value::as_str).unwrap_or_default();
+                        let definite = result
+                            .get("definite")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !text.is_empty() {
+                            if definite || resp_seq < 0 {
+                                aggregate.push_str(text);
+                                partial.clear();
+                                if client_ws
+                                    .send(Message::Text(
+                                        json!({"type": "final", "text": aggregate})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = upstream_ws.close(None).await;
+                                    return false;
+                                }
+                            } else {
+                                partial = text.to_owned();
+                                let full = format!("{aggregate}{partial}");
+                                if client_ws
+                                    .send(Message::Text(
+                                        json!({"type": "partial", "text": full})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = upstream_ws.close(None).await;
+                                    return false;
+                                }
+                            }
+                        }
+                        if resp_seq < 0 && stopping {
+                            let final_text = if partial.is_empty() {
+                                aggregate
+                            } else {
+                                format!("{aggregate}{partial}")
+                            };
+                            let _ = client_ws
+                                .send(Message::Text(
+                                    json!({"type": "done", "text": final_text}).to_string().into(),
+                                ))
+                                .await;
+                            let _ = upstream_ws.close(None).await;
+                            return true;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = upstream_ws.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        let final_text = if partial.is_empty() {
+                            aggregate
+                        } else {
+                            format!("{aggregate}{partial}")
+                        };
+                        let _ = client_ws
+                            .send(Message::Text(
+                                json!({"type": "done", "text": final_text}).to_string().into(),
+                            ))
+                            .await;
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn run_funasr_turn<S>(app: &App, client_ws: &mut WebSocketStream<S>, lang: &str) -> bool
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -436,36 +1326,9 @@ where
         .unwrap_or_else(|| "ws://127.0.0.1:10095".to_owned());
     let mode = config_non_empty(app, &["FUNASR_MODE"]).unwrap_or_else(|| "2pass".to_owned());
 
-    let connected = tokio::time::timeout(
-        UPSTREAM_CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async(&ws_url),
-    )
-    .await;
-
-    let (mut upstream_ws, _) = match connected {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(error)) => {
-            let msg = format!("语音上游连接失败 ({ws_url}): {error}");
-            let _ = client_ws
-                .send(Message::Text(
-                    json!({"type": "error", "code": "asr_upstream_unreachable", "message": msg, "error": msg})
-                        .to_string()
-                        .into(),
-                ))
-                .await;
-            return true;
-        }
-        Err(_) => {
-            let msg = format!("语音上游连接超时 ({ws_url})");
-            let _ = client_ws
-                .send(Message::Text(
-                    json!({"type": "error", "code": "asr_upstream_timeout", "message": msg, "error": msg})
-                        .to_string()
-                        .into(),
-                ))
-                .await;
-            return true;
-        }
+    let mut upstream_ws = match dial_upstream_ws(&ws_url, &[]).await {
+        Ok(ws) => ws,
+        Err((code, msg)) => return send_ws_error(client_ws, code, &msg).await,
     };
 
     // 发送标准 FunASR 启动控制帧
@@ -483,32 +1346,26 @@ where
         .await
         .is_err()
     {
-        let msg = "语音上游初始化失败";
-        let _ = client_ws
-            .send(Message::Text(
-                json!({"type": "error", "code": "asr_init_failed", "message": msg, "error": msg})
-                    .to_string()
-                    .into(),
-            ))
-            .await;
-        return true;
+        return send_ws_error(client_ws, "asr_init_failed", "语音上游初始化失败").await;
     }
 
     if client_ws
         .send(Message::Text(
-            json!({"type": "ready", "provider": provider, "sampleRate": 16000})
+            json!({"type": "ready", "provider": "funasr", "sampleRate": 16000})
                 .to_string()
                 .into(),
         ))
         .await
         .is_err()
     {
+        let _ = upstream_ws.close(None).await;
         return false;
     }
 
     let mut stopping = false;
     let mut stop_deadline: Option<tokio::time::Instant> = None;
     let mut accumulated = String::new();
+    let mut pending_byte: Option<u8> = None;
 
     loop {
         let timeout_fut = async {
@@ -532,16 +1389,14 @@ where
             client_frame = client_ws.next() => {
                 match client_frame {
                     Some(Ok(Message::Binary(pcm))) => {
-                        if !stopping && upstream_ws.send(Message::Binary(pcm)).await.is_err() {
-                            let msg = "语音上游写入失败";
-                            let _ = client_ws
-                                .send(Message::Text(
-                                    json!({"type": "error", "code": "asr_write_failed", "message": msg, "error": msg})
-                                        .to_string()
-                                        .into(),
-                                ))
-                                .await;
-                            return true;
+                        if !stopping {
+                            let aligned = align_pcm16(&mut pending_byte, &pcm);
+                            if !aligned.is_empty()
+                                && upstream_ws.send(Message::Binary(aligned.into())).await.is_err()
+                            {
+                                let _ = send_ws_error(client_ws, "asr_write_failed", "语音上游写入失败").await;
+                                return true;
+                            }
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
@@ -550,6 +1405,7 @@ where
                                 Some("stop") => {
                                     if !stopping {
                                         stopping = true;
+                                        pending_byte = None;
                                         stop_deadline = Some(tokio::time::Instant::now() + STOP_FINAL_TIMEOUT);
                                         let _ = upstream_ws
                                             .send(Message::Text(
@@ -622,16 +1478,22 @@ where
                                     .await;
                                 let _ = upstream_ws.close(None).await;
                                 return true;
-                            } else if !piece.is_empty()
-                                && client_ws
+                            } else if !piece.is_empty() {
+                                let msg_type = if mode.contains("offline") {
+                                    "final"
+                                } else {
+                                    "partial"
+                                };
+                                if client_ws
                                     .send(Message::Text(
-                                        json!({"type": "partial", "text": accumulated}).to_string().into(),
+                                        json!({"type": msg_type, "text": accumulated}).to_string().into(),
                                     ))
                                     .await
                                     .is_err()
-                            {
-                                let _ = upstream_ws.close(None).await;
-                                return false;
+                                {
+                                    let _ = upstream_ws.close(None).await;
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -672,6 +1534,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_provider_selection_prefers_openai_then_volcano_then_funasr() {
+        assert_eq!(
+            select_auto_provider(true, true, true),
+            Some(AsrProvider::OpenAi)
+        );
+        assert_eq!(
+            select_auto_provider(false, true, true),
+            Some(AsrProvider::Volcano)
+        );
+        assert_eq!(
+            select_auto_provider(false, false, true),
+            Some(AsrProvider::FunAsr)
+        );
+        assert_eq!(select_auto_provider(false, false, false), None);
+    }
+
+    #[test]
+    fn align_pcm16_handles_odd_byte_boundaries() {
+        let mut pending = None;
+        assert_eq!(align_pcm16(&mut pending, &[1, 2, 3]), vec![1, 2]);
+        assert_eq!(pending, Some(3));
+        assert_eq!(align_pcm16(&mut pending, &[4, 5, 6]), vec![3, 4, 5, 6]);
+        assert_eq!(pending, None);
+    }
 
     #[test]
     fn enrich_whisper_multipart_injects_missing_fields_without_duplicating() {

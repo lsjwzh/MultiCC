@@ -374,6 +374,101 @@ pub async fn handle(
                 )
                 .await;
             }
+            Route::TunnelRestart => {
+                let raw = parts.get(2).copied().unwrap_or("");
+                let provider = match decoded(ctx, raw) {
+                    Ok(provider) => provider,
+                    Err(response) => return response,
+                };
+                return match super::tunnel_settings::restart_provider(app, &provider).await {
+                    Ok(result) => express::json(ctx, 200, &result, &[]),
+                    Err((status, message)) => {
+                        let error_code = if message == "unknown provider" {
+                            "unknown provider"
+                        } else {
+                            "tunnel_restart_failed"
+                        };
+                        express::json(
+                            ctx,
+                            status,
+                            &json!({
+                                "ok": false,
+                                "error": error_code,
+                                "message": message,
+                            }),
+                            &[],
+                        )
+                    }
+                };
+            }
+            Route::TunnelSakurafrpPublicUrl => {
+                if !local {
+                    return express::json(ctx, 403, &json!({ "error": "仅可在本机修改" }), &[]);
+                }
+                return match super::tunnel_settings::set_sakurafrp_public_url(app, &request_body)
+                    .await
+                {
+                    Ok(result) => express::json(ctx, 200, &result, &[]),
+                    Err((status, detail)) => {
+                        let known_reason = matches!(
+                            detail.as_str(),
+                            "no_token"
+                                | "no_tunnel"
+                                | "bound_domain_required"
+                                | "underivable"
+                                | "api_error"
+                        );
+                        let reason = if known_reason {
+                            detail.as_str()
+                        } else {
+                            "invalid_url"
+                        };
+                        express::json(
+                            ctx,
+                            status,
+                            &json!({
+                                "ok": false,
+                                "reason": reason,
+                                "error": detail,
+                                "message": detail,
+                            }),
+                            &[],
+                        )
+                    }
+                };
+            }
+            Route::TunnelFunnel => {
+                return match super::tunnel_settings::toggle_funnel(app, &request_body).await {
+                    Ok(result) => express::json(ctx, 200, &result, &[]),
+                    Err((status, message)) => express::json(
+                        ctx,
+                        status,
+                        &json!({
+                            "ok": false,
+                            "error": message,
+                            "message": message,
+                        }),
+                        &[],
+                    ),
+                };
+            }
+            Route::SkillSyncStatus => {
+                return express::json(ctx, 200, &super::skill_sync_native::status(app).await, &[]);
+            }
+            Route::SkillSyncRun => {
+                return match super::skill_sync_native::run(app, &request_body).await {
+                    Ok(result) => {
+                        express::json(ctx, 200, &json!({ "ok": true, "result": result }), &[])
+                    }
+                    Err(err) if err == "SKILL_SYNC_RUNNING" => express::json(
+                        ctx,
+                        409,
+                        &json!({ "ok": false, "error": "sync already running" }),
+                        &[],
+                    ),
+                    Err(err) => express::json(ctx, 500, &json!({ "ok": false, "error": err }), &[]),
+                };
+            }
             Route::SettingsAccessToken => {
                 if !local {
                     return express::json(

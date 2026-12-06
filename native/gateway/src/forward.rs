@@ -411,6 +411,14 @@ async fn dispatch(
     }
     if !app.node_enabled
         && app.auth.has_local()
+        && crate::ws_tts::claims_ws(request.uri().path())
+        && is_websocket_upgrade(request.headers())
+    {
+        let (peer, _) = upstream.addresses();
+        return crate::ws_tts::handle_ws(app, peer, request).await;
+    }
+    if !app.node_enabled
+        && app.auth.has_local()
         && crate::ws_voice::claims_stt(request.method(), request.uri().path())
     {
         let (peer, _) = upstream.addresses();
@@ -500,10 +508,31 @@ async fn dispatch(
                 crate::app::plugins::claim_standalone(request.method(), request.uri().path())
             }
         })
+        .or_else(|| {
+            if app.node_enabled {
+                None
+            } else {
+                crate::app::cli_tools_native::claim(request.method(), request.uri().path())
+                    .map(crate::app::Route::CliTools)
+            }
+        })
     {
         let host = upstream.state.port.load(Ordering::SeqCst);
         return crate::app::handle(app, route, request, upstream.state.client, host, upstream)
             .await;
+    }
+    if !app.node_enabled {
+        if let Some(route) =
+            crate::app::session_routes::claim_standalone(request.method(), request.uri().path())
+        {
+            return crate::app::session_routes::handle_standalone_request(
+                app,
+                route,
+                request,
+                upstream.state.client,
+            )
+            .await;
+        }
     }
     if !app.node_enabled && crate::app::provider_relay::claims_inference(request.uri().path()) {
         let (peer, _) = upstream.addresses();

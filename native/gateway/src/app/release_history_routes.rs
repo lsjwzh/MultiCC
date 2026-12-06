@@ -416,6 +416,32 @@ pub async fn handle(
             .await,
         );
     }
+    if !app.node_enabled
+        && matches!(
+            route,
+            Route::UdidProfile | Route::UdidCallback | Route::UdidResult
+        )
+    {
+        let answer = match route {
+            Route::UdidProfile => super::ios_udid_native::profile(ctx).await,
+            Route::UdidCallback => {
+                let token = match decoded(ctx, parts.get(3).copied().unwrap_or("")) {
+                    Ok(token) => token,
+                    Err(response) => return response,
+                };
+                super::ios_udid_native::callback(&token, raw_body.as_ref()).await
+            }
+            Route::UdidResult => {
+                let token = match decoded(ctx, parts.get(3).copied().unwrap_or("")) {
+                    Ok(token) => token,
+                    Err(response) => return response,
+                };
+                super::ios_udid_native::result(&token, ctx).await
+            }
+            _ => unreachable!("UDID route"),
+        };
+        return relay(ctx, answer);
+    }
     if !app.node_enabled && matches!(route, Route::ApkInfo | Route::ApkDownload) {
         let info = apk::info(app).await;
         if route == Route::ApkInfo {

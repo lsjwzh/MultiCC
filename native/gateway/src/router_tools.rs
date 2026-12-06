@@ -3,6 +3,8 @@
 
 #[path = "router_tools/arguments.rs"]
 mod arguments;
+#[path = "router_tools/native_missing.rs"]
+mod native_missing;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -137,6 +139,9 @@ impl Owner for AppOwner {
             if let Some(result) =
                 crate::app::cross_machine_dispatch::router(&app, &turn, &call, &progress).await
             {
+                return result;
+            }
+            if let Some(result) = native_missing::handle(&app, &turn, &call).await {
                 return result;
             }
             orchestration_routes::dispatch(&app, turn, call, progress)
