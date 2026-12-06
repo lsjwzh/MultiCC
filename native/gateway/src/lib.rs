@@ -44,6 +44,7 @@ pub mod router_tools;
 pub mod standalone_update;
 pub mod task_eval_rules_update;
 pub mod terminal;
+pub mod voice_acp_agent;
 pub mod ws_agy_relay;
 pub mod ws_chat;
 pub mod ws_chat_hub;

@@ -307,10 +307,17 @@ async fn refine(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) -> Re
 async fn feedback(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) -> Response<Body> {
     let _serialized = app.voice_routes.lock().await;
     if rules::feedback_applies(body) {
-        match call(host, &rules::feedback_payload(body)).await {
-            Answer::Value(_) => {}
-            Answer::Thrown(error) => return send_thrown(ctx, &error),
-            Answer::Unavailable => return unavailable(ctx),
+        if !app.node_enabled {
+            let payload = rules::feedback_payload(body);
+            if let Err(err) = app.voice_native.settings.record_feedback(&payload) {
+                return send_thrown(ctx, &rules::JsError::internal(err.to_string()));
+            }
+        } else {
+            match call(host, &rules::feedback_payload(body)).await {
+                Answer::Value(_) => {}
+                Answer::Thrown(error) => return send_thrown(ctx, &error),
+                Answer::Unavailable => return unavailable(ctx),
+            }
         }
     }
     express::json(ctx, 200, &json!({ "ok": true }), &[])
@@ -401,7 +408,14 @@ async fn progress_summary(
 
 // ── vocab ──────────────────────────────────────────────────────────────────
 
-async fn vocab(ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn vocab(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Response<Body> {
+    if !app.node_enabled {
+        let answer = app.voice_native.settings.vocab_get();
+        return match rules::vocab_body(&answer) {
+            Some(value) => express::json(ctx, 200, &value, &[]),
+            None => unavailable(ctx),
+        };
+    }
     match call(host, &json!({ "op": "vocabGet" })).await {
         Answer::Value(answer) => match rules::vocab_body(&answer) {
             Some(value) => express::json(ctx, 200, &value, &[]),
@@ -424,6 +438,15 @@ async fn vocab_delete(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Response<B
         None => return express::error(ctx, 400, "Failed to decode param"),
     };
     let target = rules::vocab_delete_target(&decoded);
+    if !app.node_enabled {
+        return match app.voice_native.settings.vocab_delete(&target) {
+            Ok(answer) => match rules::vocab_delete_body(&answer) {
+                Some(value) => express::json(ctx, 200, &value, &[]),
+                None => unavailable(ctx),
+            },
+            Err(err) => send_thrown(ctx, &rules::JsError::internal(err.to_string())),
+        };
+    }
     let payload = json!({ "op": "vocabDelete", "target": target });
     match call(host, &payload).await {
         Answer::Value(answer) => match rules::vocab_delete_body(&answer) {
@@ -437,7 +460,14 @@ async fn vocab_delete(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Response<B
 
 // ── readiness ──────────────────────────────────────────────────────────────
 
-async fn readiness(ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn readiness(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Response<Body> {
+    if !app.node_enabled {
+        let answer = app.voice_native.readiness_facts();
+        return match rules::readiness_body(&answer) {
+            Some(value) => express::json(ctx, 200, &value, &[]),
+            None => unavailable(ctx),
+        };
+    }
     match call(host, &json!({ "op": "readinessFacts" })).await {
         Answer::Value(answer) => match rules::readiness_body(&answer) {
             Some(value) => express::json(ctx, 200, &value, &[]),
@@ -450,7 +480,14 @@ async fn readiness(ctx: &RequestCtx, host: u16) -> Response<Body> {
 
 // ── hotwords ───────────────────────────────────────────────────────────────
 
-async fn hotwords(ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn hotwords(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Response<Body> {
+    if !app.node_enabled {
+        let answer = app.voice_native.settings.hotwords_get();
+        return match rules::hotwords_body(&answer) {
+            Some(value) => express::json(ctx, 200, &value, &[]),
+            None => unavailable(ctx),
+        };
+    }
     match call(host, &json!({ "op": "hotwords" })).await {
         Answer::Value(answer) => match rules::hotwords_body(&answer) {
             Some(value) => express::json(ctx, 200, &value, &[]),
@@ -468,6 +505,21 @@ async fn hotwords_reject(
     host: u16,
 ) -> Response<Body> {
     let _serialized = app.voice_routes.lock().await;
+    if !app.node_enabled {
+        let term = body.get("term").and_then(Value::as_str);
+        let alias = body.get("alias").and_then(Value::as_str);
+        let answer = match app.voice_native.settings.hotwords_reject(term, alias) {
+            Ok(answer) => answer,
+            Err(err) => return send_thrown(ctx, &rules::JsError::internal(err.to_string())),
+        };
+        return match rules::hotwords_reject_result(&answer) {
+            Some((present, accepted)) if present && accepted => {
+                express::json(ctx, 200, &json!({ "ok": true }), &[])
+            }
+            Some(_) => express::json(ctx, 400, &rules::hotwords_reject_denied(), &[]),
+            None => unavailable(ctx),
+        };
+    }
     let answer = match call(host, &rules::hotwords_reject_payload(body)).await {
         Answer::Value(answer) => answer,
         Answer::Thrown(error) => return send_thrown(ctx, &error),
@@ -484,7 +536,14 @@ async fn hotwords_reject(
 
 // ── settings ───────────────────────────────────────────────────────────────
 
-async fn settings_get(ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn settings_get(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Response<Body> {
+    if !app.node_enabled {
+        let answer = app.voice_native.settings_facts();
+        return match rules::settings_dto(&answer) {
+            Some(value) => express::json(ctx, 200, &value, &[]),
+            None => unavailable(ctx),
+        };
+    }
     let payload = rules::settings_facts_payload();
     match call(host, &payload).await {
         Answer::Value(answer) => match rules::settings_dto(&answer) {
@@ -500,6 +559,13 @@ async fn asr_model(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) ->
     let _serialized = app.voice_routes.lock().await;
     let action = rules::asr_action(body);
     if action == "cancel" {
+        if !app.node_enabled {
+            let answer = app.voice_native.cancel_asr_download();
+            return match rules::asr_cancel_body(&answer) {
+                Some(value) => express::json(ctx, 200, &value, &[]),
+                None => unavailable(ctx),
+            };
+        }
         return match call(host, &json!({ "op": "asrModelCancel" })).await {
             Answer::Value(answer) => match rules::asr_cancel_body(&answer) {
                 Some(value) => express::json(ctx, 200, &value, &[]),
@@ -516,6 +582,14 @@ async fn asr_model(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) ->
             &json!({ "error": format!("未知操作: {action}") }),
             &[],
         );
+    }
+    if !app.node_enabled {
+        let client = reqwest::Client::new();
+        let answer = app.voice_native.start_asr_download(client);
+        return match rules::asr_status_body(&answer) {
+            Some(value) => express::json(ctx, 200, &value, &[]),
+            None => unavailable(ctx),
+        };
     }
     match call(host, &json!({ "op": "asrModelStart" })).await {
         Answer::Value(answer) => match rules::asr_status_body(&answer) {
@@ -539,6 +613,17 @@ async fn settings_post(
         Ok(updates) => updates,
         Err(error) => return send_thrown(ctx, &error),
     };
+    if !app.node_enabled {
+        let records = app.session_records().ok();
+        return match app
+            .voice_native
+            .apply_settings(&updates, records.as_deref())
+            .await
+        {
+            Ok(()) => express::json(ctx, 200, &json!({ "ok": true }), &[]),
+            Err(err) => send_thrown(ctx, &rules::JsError::internal(err)),
+        };
+    }
     match call(host, &rules::settings_apply_payload(updates)).await {
         Answer::Value(_) => express::json(ctx, 200, &json!({ "ok": true }), &[]),
         Answer::Thrown(error) => send_thrown(ctx, &error),
@@ -599,12 +684,12 @@ pub async fn handle(
         Route::Feedback => feedback(app, ctx, body, host).await,
         Route::Confirm => confirm(app, ctx, body, host).await,
         Route::ProgressSummary => progress_summary(app, ctx, body, host).await,
-        Route::Vocab => vocab(ctx, host).await,
-        Route::Readiness => readiness(ctx, host).await,
-        Route::Hotwords => hotwords(ctx, host).await,
+        Route::Vocab => vocab(app, ctx, host).await,
+        Route::Readiness => readiness(app, ctx, host).await,
+        Route::Hotwords => hotwords(app, ctx, host).await,
         Route::HotwordsReject => hotwords_reject(app, ctx, body, host).await,
         Route::VocabDelete => vocab_delete(app, ctx, host).await,
-        Route::SettingsGet => settings_get(ctx, host).await,
+        Route::SettingsGet => settings_get(app, ctx, host).await,
         Route::AsrModel => asr_model(app, ctx, body, host).await,
         Route::SettingsPost => settings_post(app, ctx, body, host).await,
         Route::TestSse => test_sse(ctx),

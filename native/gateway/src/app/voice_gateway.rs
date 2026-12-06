@@ -197,7 +197,28 @@ fn send_thrown(ctx: &RequestCtx, versioned: bool, thrown: &Value) -> Response<Bo
 }
 
 /// `GET|HEAD /api[/v1]/voice-gateways`.
-async fn list(ctx: &RequestCtx, versioned: bool, host: u16) -> Response<Body> {
+async fn list(app: &Arc<App>, ctx: &RequestCtx, versioned: bool, host: u16) -> Response<Body> {
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        let (gateways, launch) = app.voice_native.fleet_list(&records);
+        let mut items = Vec::with_capacity(gateways.len());
+        for gateway in gateways {
+            if versioned {
+                items.push(gateway);
+            } else {
+                match rules::with_launch(&gateway, &launch) {
+                    Some(value) => items.push(value),
+                    None => return unavailable(ctx),
+                }
+            }
+        }
+        let mut payload = Map::new();
+        payload.insert("ok".into(), Value::Bool(true));
+        payload.insert("gateways".into(), Value::Array(items));
+        return send_success(ctx, versioned, 200, payload, NO_STORE);
+    }
     let answer = match host_port::call(host, HOST_PATH, &json!({ "op": "list" })).await {
         Ok(value) => value,
         Err(_) => return unavailable(ctx),
@@ -232,7 +253,35 @@ async fn list(ctx: &RequestCtx, versioned: bool, host: u16) -> Response<Body> {
 }
 
 /// `GET|HEAD /api[/v1]/directories/:id/voice-gateway`.
-async fn inspect(ctx: &RequestCtx, versioned: bool, id: &str, host: u16) -> Response<Body> {
+async fn inspect(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    versioned: bool,
+    id: &str,
+    host: u16,
+) -> Response<Body> {
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        return match app.voice_native.fleet_inspect(&records, id) {
+            Ok((gateway, launch)) => {
+                let gateway = if versioned {
+                    gateway
+                } else {
+                    match rules::with_launch(&gateway, &launch) {
+                        Some(value) => value,
+                        None => return unavailable(ctx),
+                    }
+                };
+                let mut payload = Map::new();
+                payload.insert("ok".into(), Value::Bool(true));
+                payload.insert("gateway".into(), gateway);
+                send_success(ctx, versioned, 200, payload, NO_STORE)
+            }
+            Err((code, gateway_ids)) => send_failure(ctx, versioned, &code, gateway_ids.as_ref()),
+        };
+    }
     let answer = match host_port::call(host, HOST_PATH, &json!({ "op": "inspect", "id": id })).await
     {
         Ok(value) => value,
@@ -286,6 +335,35 @@ async fn ensure(
     let options = rules::put_options(body);
     let auto_install = rules::auto_install_flag(body);
     let _serialized = app.voice_gateway_write.lock().await;
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        return match app.voice_native.fleet_ensure(&records, id, &options) {
+            Ok((created, gateway, launch)) => {
+                let gateway = if versioned {
+                    gateway
+                } else {
+                    match rules::with_launch(&gateway, &launch) {
+                        Some(value) => value,
+                        None => return unavailable(ctx),
+                    }
+                };
+                let mut payload = Map::new();
+                payload.insert("ok".into(), Value::Bool(true));
+                payload.insert("created".into(), Value::Bool(created));
+                payload.insert("gateway".into(), gateway);
+                send_success(
+                    ctx,
+                    versioned,
+                    if created { 201 } else { 200 },
+                    payload,
+                    NO_STORE,
+                )
+            }
+            Err((code, gateway_ids)) => send_failure(ctx, versioned, &code, gateway_ids.as_ref()),
+        };
+    }
     let answer = match host_port::call(
         host,
         HOST_PATH,
@@ -352,6 +430,21 @@ async fn remove(
     host: u16,
 ) -> Response<Body> {
     let _serialized = app.voice_gateway_write.lock().await;
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        return match app.voice_native.fleet_remove(&records, id) {
+            Ok((gw_id, dir_id)) => {
+                let mut payload = Map::new();
+                payload.insert("ok".into(), Value::Bool(true));
+                payload.insert("id".into(), Value::String(gw_id));
+                payload.insert("directoryId".into(), Value::String(dir_id));
+                send_success(ctx, versioned, 200, payload, &[])
+            }
+            Err((code, gateway_ids)) => send_failure(ctx, versioned, &code, gateway_ids.as_ref()),
+        };
+    }
     let answer = match host_port::call(host, HOST_PATH, &json!({ "op": "remove", "id": id })).await
     {
         Ok(value) => value,
@@ -390,7 +483,7 @@ pub async fn handle(
         return super::options(ctx, allow);
     }
     if let Route::List { versioned } = route {
-        return list(ctx, versioned, host).await;
+        return list(app, ctx, versioned, host).await;
     }
     let Some(raw) = raw_id(&ctx.path) else {
         return express::error(ctx, 400, "Failed to decode param");
@@ -402,7 +495,7 @@ pub async fn handle(
         None => return express::error(ctx, 400, "Failed to decode param"),
     };
     match route {
-        Route::Inspect { versioned } => inspect(ctx, versioned, &id, host).await,
+        Route::Inspect { versioned } => inspect(app, ctx, versioned, &id, host).await,
         Route::Ensure { versioned } => ensure(app, ctx, versioned, &id, body, host).await,
         Route::Remove { versioned } => remove(app, ctx, versioned, &id, host).await,
         Route::List { .. } | Route::Options(_) => unreachable!("answered above"),
