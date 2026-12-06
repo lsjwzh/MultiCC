@@ -139,7 +139,7 @@
     function page(key, options, notify = onChange) {
       const q = { limit: 20, ...options, dayStart: dayStart() };
       const signature = JSON.stringify(q), cached = pages.get(key);
-      const { page: _page, ...filter } = q;
+      const { page: _page, limit: _limit, ...filter } = q;
       const filterSignature = JSON.stringify(filter);
       const sameFilter = cached?.filterSignature === filterSignature;
       if (!closed && !paused && (!cached || cached.signature !== signature || number(cached.cursor) < number(cursor))
@@ -167,7 +167,9 @@
         });
         pending.set(key, promise);
       }
+      const staleOnResize = sameFilter && cached?.tasks?.length && Number(q.page || 1) === Number(cached.page || 1);
       return cached?.signature === signature ? { ...cached, tasks: cached.tasks.map(t => pool.get(t.id)).filter(Boolean) }
+        : staleOnResize ? { ...cached, tasks: cached.tasks.map(t => pool.get(t.id)).filter(Boolean), loading: false }
         : { tasks: [], total: sameFilter ? cached.total : 0, pages: sameFilter ? cached.pages : 1,
           page: Number(q.page) || 1, loading: true };
     }
