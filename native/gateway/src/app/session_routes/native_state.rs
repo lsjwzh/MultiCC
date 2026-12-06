@@ -837,6 +837,9 @@ pub(super) async fn apply_pending(app: &App, id: &str, state: &mut Session) -> R
                     if store::text(&task_state, "runState") == "error" {
                         quota_guard::set(&mut task_state, "runState", V::from("idle"));
                     }
+                    if store::text(&task_state, "classifyState") == "E" {
+                        quota_guard::set(&mut task_state, "classifyState", V::Null);
+                    }
                     quota_guard::set(row, "taskState", task_state);
                 }
                 quota_guard::set(row, "pendingConfiguration", V::Null);
@@ -864,15 +867,13 @@ pub(super) async fn apply_pending(app: &App, id: &str, state: &mut Session) -> R
             &id,
             json!({"type":"session_configuration_applied","sessionId":id}),
         );
-        let had_api_error = old_route
-            .get("taskState")
-            .is_some_and(|t| js::truthy_opt(t.get("apiError")));
-        let has_api_error = state
-            .stored
-            .record
-            .get("taskState")
-            .is_some_and(|t| js::truthy_opt(t.get("apiError")));
-        if had_api_error && !has_api_error {
+        let had_error_state = old_route.get("taskState").is_some_and(|t| {
+            js::truthy_opt(t.get("apiError")) || store::text(t, "classifyState") == "E"
+        });
+        let has_error_state = state.stored.record.get("taskState").is_some_and(|t| {
+            js::truthy_opt(t.get("apiError")) || store::text(t, "classifyState") == "E"
+        });
+        if had_error_state && !has_error_state {
             app.native_chat
                 .publish(&id, super::frames::task_state_payload(&state.stored), false);
         }

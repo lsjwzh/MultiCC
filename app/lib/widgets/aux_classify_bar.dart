@@ -156,11 +156,13 @@ class AuxClassifyBar extends StatelessWidget {
     // D 的三个子状态词（达成目标 / 需要交互 / 无子状态退回原词），与 web 的
     // renderAuxClassify、Air 任务行共用 status_presentation 的 succeededSubLabel。
     final subLabel = succeededSubLabel(status, goalState);
-    // ✅ 没有子状态时说「执行成功」（同任务卡 airStatusWord），不退回阶段词。
+    // ✅ 没有子状态时说「执行成功」（同任务卡 airStatusWord）；✖ 时说「API 异常」，不退回「空闲」。
     final phaseLabel = subLabel.isNotEmpty
         ? subLabel
         : status == CanonicalStatus.succeeded
         ? airStatusWord(status)
+        : status == CanonicalStatus.error
+        ? t('classifyApiError')
         : _phaseLabel(phase);
     // 目标还没判出来时这一行只剩实时读数，不画图标/目标/空药丸，也不把整条
     // 让给一枚说不出所以然的「规划中」。

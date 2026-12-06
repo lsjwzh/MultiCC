@@ -241,5 +241,20 @@ void main() {
       expect(find.text('🔴 疑似卡住 · 1m 5s'), findsOneWidget);
       expect(find.byIcon(Icons.auto_awesome_outlined), findsNothing);
     });
+
+    testWidgets('E 状态且 phase=idle 时显示 API 异常而不是空闲', (tester) async {
+      await tester.pumpWidget(
+        _host(
+          const AuxClassifyBar(
+            goal: '排查 Node 残留',
+            phase: 'idle',
+            classifyState: 'E',
+          ),
+        ),
+      );
+
+      expect(find.textContaining('API 异常'), findsOneWidget);
+      expect(find.textContaining('空闲'), findsNothing);
+    });
   });
 }

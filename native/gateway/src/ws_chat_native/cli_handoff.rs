@@ -271,6 +271,9 @@ pub(super) fn apply(
         if ts.get("runState").and_then(Value::as_str) == Some("error") {
             ts.insert("runState".into(), json!("idle"));
         }
+        if ts.get("classifyState").and_then(Value::as_str) == Some("E") {
+            ts.insert("classifyState".into(), Value::Null);
+        }
     }
     Ok(())
 }

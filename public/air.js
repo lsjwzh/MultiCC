@@ -1897,7 +1897,8 @@
   function taskStateSegments(value) {
     const unstartedPlan = value.task?.recordType === 'planned' && !value.messages?.length
       && !value.execution?.busy && !value.execution?.pending;
-    const executionStatus = value.execution?.pending ? 'waiting' : value.execution?.status || (value.execution?.busy ? 'running' : 'idle');
+    const executionStatus = value.execution?.pending ? 'waiting'
+      : value.execution?.status || value.task?.runState || (value.execution?.busy ? 'running' : 'idle');
     // 「本轮 …」的词与任务卡同源（succeededSubLabel）：✅ 细分成达成目标 / 需要交互。
     const execution = unstartedPlan ? t('airStatePlanNotStarted')
       : window.MultiCCStatusPresentation?.succeededSubLabel?.(executionStatus, value.execution?.goalState ?? value.task?.goalState, t)
@@ -2163,7 +2164,7 @@
     const integration = attribution.integration;
     const capacity = value.resource?.capacityReason;
     const pending = value.execution?.pending;
-    const executionStatus = value.execution?.status || (value.execution?.busy ? 'running' : 'idle');
+    const executionStatus = value.execution?.status || value.task?.runState || (value.execution?.busy ? 'running' : 'idle');
     const running = value.execution?.busy || ['starting', 'running', 'queued'].includes(executionStatus);
     const failed = ['error', 'failed', 'cancelled'].includes(executionStatus);
     const unstartedPlan = value.task?.recordType === 'planned' && !value.messages?.length && !run;
@@ -2588,7 +2589,7 @@
       entry = result;
       $('task-title').textContent = entry.task.title;
       applyTaskTitleEditing(entry.task);
-      $('task-state').textContent = taskStateText(entry);
+      renderStateSummary($('task-state'), taskStateSegments(entry));
       renderDelivery(entry);
       renderDetails(entry);
       syncFrame();

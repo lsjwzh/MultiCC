@@ -277,13 +277,21 @@ pub fn reconciled_run_state_fact(
     task_state: &Value,
     record_run_state: Option<&str>,
 ) -> (Option<String>, Option<f64>) {
-    let run_state = task_state
+    let classify_letter = valid_classify_letter(task_state.get("classifyState"));
+    let cancelled = task_state
+        .get("cancelledAt")
+        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+    let explicit_run_state = task_state
         .get("runState")
         .and_then(Value::as_str)
-        .and_then(normalize_run_state_str)
-        .or_else(|| valid_classify_letter(task_state.get("classifyState")).map(letter_to_run_state))
-        .or_else(|| record_run_state.and_then(normalize_run_state_str))
-        .map(str::to_string);
+        .and_then(normalize_run_state_str);
+    let run_state = match (explicit_run_state, classify_letter) {
+        (Some("idle"), Some("E")) if !cancelled => Some("error"),
+        (Some(state), _) => Some(state),
+        (None, Some(letter)) => Some(letter_to_run_state(letter)),
+        (None, None) => record_run_state.and_then(normalize_run_state_str),
+    }
+    .map(str::to_string);
 
     let run_state_at = [
         finite_positive_f64(task_state.get("classifyUpdatedAt")),
@@ -644,6 +652,22 @@ mod tests {
         assert_eq!(
             reconciled_run_state_fact(&json!({}), Some("")),
             (None, None)
+        );
+        // Uncancelled classifyState "E" with stale/watchdog runState "idle" must report "error".
+        assert_eq!(
+            reconciled_run_state_fact(
+                &json!({"runState": "idle", "classifyState": "E", "cancelledAt": null, "endedAt": 500}),
+                Some("idle")
+            ),
+            (Some("error".into()), Some(500.0))
+        );
+        // Cancelled classifyState "E" keeps "idle".
+        assert_eq!(
+            reconciled_run_state_fact(
+                &json!({"runState": "idle", "classifyState": "E", "cancelledAt": 450, "endedAt": 500}),
+                Some("idle")
+            ),
+            (Some("idle".into()), Some(500.0))
         );
     }
 

@@ -516,16 +516,8 @@ fn reset_processing_fields(record: &mut Value, now: i64) -> bool {
         record["processing"] = json!(false);
         changed = true;
     }
-    if record.get("runState").and_then(Value::as_str) == Some("running") {
-        record["runState"] = json!("idle");
-        record["runStateAt"] = json!(now);
-        changed = true;
-    }
+    let mut became_error = false;
     if let Some(task) = record.get_mut("taskState").and_then(Value::as_object_mut) {
-        if task.get("runState").and_then(Value::as_str) == Some("running") {
-            task.insert("runState".to_owned(), json!("idle"));
-            changed = true;
-        }
         let cancelled = task
             .get("cancelledAt")
             .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
@@ -534,8 +526,28 @@ fn reset_processing_fields(record: &mut Value, now: i64) -> bool {
             task.insert("phase".to_owned(), json!("idle"));
             task.insert("endedAt".to_owned(), json!(now));
             task.insert("classifyUpdatedAt".to_owned(), json!(now));
+            became_error = true;
             changed = true;
         }
+        let next_run_state = if became_error { "error" } else { "idle" };
+        if task.get("runState").and_then(Value::as_str) == Some("running")
+            || (became_error && task.get("runState").and_then(Value::as_str) != Some("error"))
+        {
+            task.insert("runState".to_owned(), json!(next_run_state));
+            changed = true;
+        }
+    }
+    let top_run_state = if became_error { "error" } else { "idle" };
+    if record.get("runState").and_then(Value::as_str) == Some("running")
+        || (became_error
+            && record
+                .get("runState")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s != "error"))
+    {
+        record["runState"] = json!(top_run_state);
+        record["runStateAt"] = json!(now);
+        changed = true;
     }
     changed
 }
@@ -634,6 +646,32 @@ async fn sweep_zombie_processing_sessions(
                 any_reset = true;
 
                 let updated_js = js::from_serde(&updated);
+                let task_id = updated["taskState"]["taskId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        updated["taskBoundTaskId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_owned);
+                let next_run_state = updated["taskState"]["runState"]
+                    .as_str()
+                    .or_else(|| updated["runState"].as_str())
+                    .unwrap_or("idle")
+                    .to_owned();
+                if let Some(task_id) = task_id {
+                    let root = app.data_root.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::ws_chat_native::first_tasks::sync_task_board_run_state(
+                            &root,
+                            &task_id,
+                            &next_run_state,
+                            reset_at as f64,
+                        );
+                    })
+                    .await;
+                }
                 app.native_chat.publish(
                     id,
                     frames::task_state_payload_from_record(&updated_js),
@@ -1128,10 +1166,27 @@ mod tests {
         assert!(reset_processing_fields(&mut record, 1_700_000_600_000));
         assert!(!is_record_marked_processing(&record));
         assert_eq!(record["processing"], false);
-        assert_eq!(record["runState"], "idle");
-        assert_eq!(record["taskState"]["runState"], "idle");
+        assert_eq!(record["runState"], "error");
+        assert_eq!(record["taskState"]["runState"], "error");
         assert_eq!(record["taskState"]["classifyState"], "E");
         assert_eq!(record["taskState"]["phase"], "idle");
+
+        // Cancelled sessions settle back to idle instead of error.
+        let mut cancelled = json!({
+            "id": "s2",
+            "processing": true,
+            "runState": "running",
+            "taskState": {
+                "classifyState": "P",
+                "runState": "running",
+                "phase": "implementing",
+                "cancelledAt": 1_700_000_500_000i64
+            }
+        });
+        assert!(reset_processing_fields(&mut cancelled, 1_700_000_600_000));
+        assert_eq!(cancelled["runState"], "idle");
+        assert_eq!(cancelled["taskState"]["runState"], "idle");
+        assert_eq!(cancelled["taskState"]["classifyState"], "P");
     }
 
     #[test]
