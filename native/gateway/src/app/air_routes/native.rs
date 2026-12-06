@@ -74,13 +74,16 @@ struct Inputs {
 impl Inputs {
     fn load(app: &App, store: &mut TaskStore) -> Result<Self> {
         let (sessions, directories) = shared::records(app)?;
-        Self::from_snapshot(
+        let mut inputs = Self::from_snapshot(
             &app.data_root,
             shared::read_board(&app.data_root)?,
             sessions,
             directories,
             store,
-        )
+        )?;
+        inputs.provider_names =
+            crate::ws_chat_native::provider::provider_names_with_home(&app.data_root, &app.home_dir);
+        Ok(inputs)
     }
 
     fn from_snapshot(

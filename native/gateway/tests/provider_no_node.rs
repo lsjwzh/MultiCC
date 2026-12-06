@@ -314,3 +314,132 @@ async fn no_node_session_routes_accept_named_codex_account() {
         json!([])
     );
 }
+
+#[tokio::test]
+async fn no_node_session_routes_and_subagent_defaults_accept_named_claude_account() {
+    const CLAUDE_ACCOUNT: &str = "c36444b021720d0c";
+    const CODEX_ACCOUNT: &str = "0123456789abcdef";
+    let gateway = Gateway::start(|root| {
+        let claude_dir = root.join("home/.multicc/official-accounts/claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join(format!("{CLAUDE_ACCOUNT}.json")),
+            r#"{"label":"work","access_token":"fixture-claude-oauth"}"#,
+        )
+        .unwrap();
+        let codex = root
+            .join("home/.multicc/official-accounts/codex")
+            .join(CODEX_ACCOUNT);
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(codex.join("account.json"), r#"{"label":"main"}"#).unwrap();
+        fs::write(
+            codex.join("auth.json"),
+            r#"{"tokens":{"access_token":"fixture-codex-oauth","account_id":"fixture-acct"}}"#,
+        )
+        .unwrap();
+        let repo = root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::write(
+            root.join("data/directories.json"),
+            json!([{"id":"fixture","name":"Fixture","path":repo,"baseBranch":"main"}]).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("data/sessions.json"),
+            json!([
+                {"id":"claude-session","kind":"chat","cli":"claude","provider":"claude-official"},
+                {"id":"codex-session","kind":"chat","cli":"codex","provider":"codex-official"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    let claude_provider = format!("claude-official-{CLAUDE_ACCOUNT}");
+    let codex_provider = format!("codex-official-{CODEX_ACCOUNT}");
+
+    let catalog = gateway
+        .admin(Method::GET, "/api/providers?cli=claude&poll=1")
+        .send()
+        .await
+        .unwrap();
+    assert!(json_body(catalog, 200).await["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == claude_provider));
+
+    let saved = gateway
+        .admin(Method::PATCH, "/api/sessions/claude-session")
+        .json(&json!({"provider":claude_provider,"model":"sonnet"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_body(saved, 200).await["provider"], claude_provider);
+
+    for (path, invalid) in [
+        (
+            "/api/sessions/claude-session",
+            "claude-official-0000000000000000",
+        ),
+        ("/api/sessions/codex-session", claude_provider.as_str()),
+    ] {
+        let rejected = gateway
+            .admin(Method::PATCH, path)
+            .json(&json!({"provider":invalid}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json_body(rejected, 400).await["error"], "invalid provider");
+    }
+
+    let created = gateway
+        .admin(Method::POST, "/api/directories/fixture/sessions")
+        .json(&json!({"kind":"chat","cli":"claude","provider":claude_provider,"model":"sonnet"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_body(created, 200).await["provider"], claude_provider);
+
+    // Subagent defaults sync should also accept named Claude and Codex official accounts.
+    let synced_claude = gateway
+        .admin(Method::POST, "/api/subagent-defaults/sync")
+        .json(&json!({
+            "cli": "claude",
+            "subagent": { "providerId": claude_provider, "model": "haiku" },
+            "dryRun": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_body(synced_claude, 200).await["ok"], true);
+
+    // Named Codex official account is recognized as valid+official (rejected as provider_not_proxyable, not invalid_provider).
+    let synced_codex = gateway
+        .admin(Method::POST, "/api/subagent-defaults/sync")
+        .json(&json!({
+            "cli": "codex",
+            "subagent": { "providerId": codex_provider, "model": "gpt-6.2-sol" },
+            "dryRun": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_body(synced_codex, 400).await["code"],
+        "provider_not_proxyable"
+    );
+
+    let bad_sync = gateway
+        .admin(Method::POST, "/api/subagent-defaults/sync")
+        .json(&json!({
+            "cli": "claude",
+            "subagent": { "providerId": "claude-official-0000000000000000", "model": "haiku" },
+            "dryRun": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sync.status(), reqwest::StatusCode::BAD_REQUEST);
+}

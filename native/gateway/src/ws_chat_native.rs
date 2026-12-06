@@ -2051,8 +2051,7 @@ async fn prepare_turn(
             provider::Provider::load(app, &state.stored.record, Some(prompt)).await
         }
         TurnRunner::Codex(_) => {
-            provider::Provider::load_codex(&app.data_root, &app.home_dir, &state.stored.record)
-                .await
+            provider::Provider::load(app, &state.stored.record, None).await
         }
         TurnRunner::Cli(_) => {
             provider::Provider::load_vendor(&app.data_root, &app.home_dir, &state.stored.record)
@@ -2114,8 +2113,9 @@ async fn prepare_turn(
                 .map_err(|error| ("chat_provider_unavailable", error.to_string()))?,
         ),
         (None, TurnRunner::Claude(options)) => {
-            let explicit_official = optional_text(&state.stored.record, "provider").as_deref()
-                == Some("claude-official");
+            let explicit_official = optional_text(&state.stored.record, "provider")
+                .as_deref()
+                .is_some_and(|pid| provider::is_legacy_claude_official(&app.data_root, pid));
             launch::apply_claude_settings_override(
                 &app.data_root,
                 id,
