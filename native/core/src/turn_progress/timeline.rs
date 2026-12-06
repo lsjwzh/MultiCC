@@ -295,6 +295,109 @@ impl Timeline {
         }
     }
 
+    /// Zero-clone `serde_json::Value` equivalent of [`Self::observe_claude`],
+    /// avoiding full-tree `JsValue` (UTF-16) conversion on every streaming frame.
+    pub fn observe_claude_json(&mut self, evt: &serde_json::Value, t: f64) {
+        if evt.get("parent_tool_use_id").is_some_and(json_truthy) {
+            return;
+        }
+        let type_name = evt.get("type").and_then(serde_json::Value::as_str);
+        if type_name == Some("stream_event") {
+            self.partial = true;
+            let event = evt.get("event").filter(|v| json_truthy(v));
+            let event_type = event
+                .and_then(|v| v.get("type"))
+                .and_then(serde_json::Value::as_str);
+            if event_type == Some("content_block_start") {
+                let block_type = event
+                    .and_then(|v| v.get("content_block"))
+                    .filter(|v| json_truthy(v))
+                    .and_then(|block| block.get("type"))
+                    .and_then(serde_json::Value::as_str);
+                let kind = if matches!(block_type, Some("thinking" | "redacted_thinking")) {
+                    Kind::Thinking
+                } else {
+                    Kind::Output
+                };
+                self.block = Some(kind);
+                self.mark(kind, t);
+            } else if event_type == Some("content_block_delta") {
+                let delta_type = event
+                    .and_then(|v| v.get("delta"))
+                    .filter(|v| json_truthy(v))
+                    .and_then(|delta| delta.get("type"))
+                    .and_then(serde_json::Value::as_str);
+                let kind = match delta_type {
+                    Some("thinking_delta" | "signature_delta") => Kind::Thinking,
+                    Some("text_delta" | "input_json_delta") => Kind::Output,
+                    _ => self.block.unwrap_or(Kind::Output),
+                };
+                self.mark(kind, t);
+            } else if event_type == Some("content_block_stop") && self.block.is_some() {
+                if self.open.is_empty() {
+                    self.mark(self.block.unwrap_or(Kind::Output), t);
+                }
+                self.block = None;
+            }
+            return;
+        }
+        let blocks = evt
+            .get("message")
+            .filter(|v| json_truthy(v))
+            .and_then(|message| message.get("content"))
+            .and_then(serde_json::Value::as_array);
+        let Some(blocks) = blocks else {
+            return;
+        };
+        if type_name == Some("assistant") {
+            for block in blocks {
+                if !json_truthy(block) {
+                    continue;
+                }
+                if block.get("type").and_then(serde_json::Value::as_str) == Some("tool_use") {
+                    let id = block.get("id").map(crate::js::from_serde);
+                    self.tool_start(id.as_ref(), t);
+                }
+            }
+        } else if type_name == Some("user") {
+            for block in blocks {
+                if !json_truthy(block) {
+                    continue;
+                }
+                if block.get("type").and_then(serde_json::Value::as_str) == Some("tool_result") {
+                    let id = block.get("tool_use_id").map(crate::js::from_serde);
+                    self.tool_end(id.as_ref(), t);
+                }
+            }
+        }
+    }
+
+    /// Zero-clone equivalent of feeding normalized `assistant_text` / `thinking`
+    /// blocks from a Claude `assistant` event into [`Self::observe_adapter`].
+    pub fn observe_claude_assistant_blocks(&mut self, evt: &serde_json::Value, t: f64) {
+        if evt.get("type").and_then(serde_json::Value::as_str) != Some("assistant") {
+            return;
+        }
+        let Some(blocks) = evt
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            return;
+        };
+        for block in blocks {
+            match block.get("type").and_then(serde_json::Value::as_str) {
+                Some("text") => {
+                    if block.get("text").is_some_and(json_truthy) {
+                        self.mark(Kind::Output, t);
+                    }
+                }
+                Some("thinking") => self.mark(Kind::Thinking, t),
+                _ => {}
+            }
+        }
+    }
+
     /// `evt.id || 'call_' + String(callsLength)`. The addon resolves
     /// `(cs.currentToolCalls || []).length` as a raw JS value so the template
     /// literal stringification matches.
@@ -499,6 +602,16 @@ impl Timelines {
 impl Default for Timelines {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn json_truthy(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
     }
 }
 
@@ -791,5 +904,78 @@ mod tests {
         let mut broken = Timelines::new();
         broken.start(&session(), f64::NAN);
         assert!(broken.snapshot(&session(), 0.0).is_none());
+    }
+
+    #[test]
+    fn observe_claude_json_matches_observe_claude_for_all_frame_kinds() {
+        let frames = [
+            (
+                110.0,
+                serde_json::json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}),
+            ),
+            (
+                120.0,
+                serde_json::json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"..."}}}),
+            ),
+            (
+                130.0,
+                serde_json::json!({"type":"stream_event","event":{"type":"content_block_stop"}}),
+            ),
+            (
+                135.0,
+                serde_json::json!({"type":"stream_event","parent_tool_use_id":"sub1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"ignored"}}}),
+            ),
+            (
+                140.0,
+                serde_json::json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}),
+            ),
+            (
+                150.0,
+                serde_json::json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}}),
+            ),
+            (
+                160.0,
+                serde_json::json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"hi"},{"type":"tool_use","id":"t1"}]}}),
+            ),
+            (
+                180.0,
+                serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}),
+            ),
+            (
+                190.0,
+                serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":""},{"type":"text","text":"done"}]}}),
+            ),
+        ];
+
+        let mut via_js = Timeline::new(100.0);
+        let mut via_json = Timeline::new(100.0);
+        for (t, frame) in &frames {
+            if frame["type"] == "assistant" {
+                for block in frame["message"]["content"].as_array().into_iter().flatten() {
+                    let normalized = match block["type"].as_str() {
+                        Some("text") => {
+                            serde_json::json!({"type":"assistant_text","text":block["text"]})
+                        }
+                        Some("thinking") => serde_json::json!({"type":"thinking"}),
+                        _ => continue,
+                    };
+                    via_js.observe_adapter(
+                        &crate::js::from_serde(&normalized),
+                        &JsValue::Undefined,
+                        false,
+                        *t,
+                    );
+                }
+            }
+            via_js.observe_claude(&crate::js::from_serde(frame), *t);
+
+            via_json.observe_claude_assistant_blocks(frame, *t);
+            via_json.observe_claude_json(frame, *t);
+        }
+
+        let snap_js = via_js.snapshot(200.0).unwrap();
+        let snap_json = via_json.snapshot(200.0).unwrap();
+        assert_eq!(snap_js.origin, snap_json.origin);
+        assert_eq!(snap_js.spans, snap_json.spans);
     }
 }

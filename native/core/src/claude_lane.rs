@@ -493,79 +493,104 @@ fn as_str(value: Option<&Value>) -> Option<&str> {
 /// Classify one CLI output line. A line that is not JSON is a fatal protocol
 /// error (the SDK's reader also terminates on it).
 pub fn classify_line(line: &str) -> Result<Classified, String> {
+    classify_line_parsed(line).map(|(classified, _)| classified)
+}
+
+/// Like [`classify_line`], but also returns the parsed `serde_json::Value` for
+/// [`Classified::Stream`] frames so native consumers do not have to re-parse
+/// every streaming delta line from scratch.
+pub(crate) fn classify_line_parsed(line: &str) -> Result<(Classified, Option<Value>), String> {
     if line.trim().is_empty() {
-        return Ok(Classified::Blank);
+        return Ok((Classified::Blank, None));
     }
     let value: Value = crate::json_lenient::from_str(line)
         .map_err(|error| format!("Claude Code emitted invalid JSON: {error}"))?;
     let Value::Object(object) = &value else {
-        return Ok(Classified::Stream(line.to_string()));
+        return Ok((Classified::Stream(line.to_string()), Some(value)));
     };
     let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "control_response" => {
             let Some(Value::Object(response)) = object.get("response") else {
-                return Ok(Classified::Swallowed);
+                return Ok((Classified::Swallowed, None));
             };
             let Some(request_id) = as_str(response.get("request_id")) else {
-                return Ok(Classified::Swallowed);
+                return Ok((Classified::Swallowed, None));
             };
             let subtype = as_str(response.get("subtype")).unwrap_or("");
-            Ok(Classified::ControlResponse(ControlResponse {
-                request_id: request_id.to_string(),
-                success: subtype == "success",
-                payload: response
-                    .get("response")
-                    .cloned()
-                    .unwrap_or_else(|| json!({})),
-                error: as_str(response.get("error")).map(str::to_string),
-                error_code: as_str(response.get("error_code")).map(str::to_string),
-            }))
+            Ok((
+                Classified::ControlResponse(ControlResponse {
+                    request_id: request_id.to_string(),
+                    success: subtype == "success",
+                    payload: response
+                        .get("response")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                    error: as_str(response.get("error")).map(str::to_string),
+                    error_code: as_str(response.get("error_code")).map(str::to_string),
+                }),
+                None,
+            ))
         }
         "control_request" => {
             let Some(request_id) = as_str(object.get("request_id")) else {
-                return Ok(Classified::Swallowed);
+                return Ok((Classified::Swallowed, None));
             };
             let Some(Value::Object(request)) = object.get("request") else {
-                return Ok(Classified::UnknownControlRequest {
-                    request_id: request_id.to_string(),
-                    subtype: String::new(),
-                });
+                return Ok((
+                    Classified::UnknownControlRequest {
+                        request_id: request_id.to_string(),
+                        subtype: String::new(),
+                    },
+                    None,
+                ));
             };
             let subtype = as_str(request.get("subtype")).unwrap_or("");
             if subtype == "hook_callback" {
-                Ok(Classified::HookCallback(HookCallback {
-                    request_id: request_id.to_string(),
-                    callback_id: as_str(request.get("callback_id"))
-                        .unwrap_or_default()
-                        .to_string(),
-                    input: request.get("input").cloned().unwrap_or_else(|| json!({})),
-                }))
+                Ok((
+                    Classified::HookCallback(HookCallback {
+                        request_id: request_id.to_string(),
+                        callback_id: as_str(request.get("callback_id"))
+                            .unwrap_or_default()
+                            .to_string(),
+                        input: request.get("input").cloned().unwrap_or_else(|| json!({})),
+                    }),
+                    None,
+                ))
             } else {
-                Ok(Classified::UnknownControlRequest {
-                    request_id: request_id.to_string(),
-                    subtype: subtype.to_string(),
-                })
+                Ok((
+                    Classified::UnknownControlRequest {
+                        request_id: request_id.to_string(),
+                        subtype: subtype.to_string(),
+                    },
+                    None,
+                ))
             }
         }
-        "control_cancel_request" => Ok(Classified::ControlCancel {
-            request_id: as_str(object.get("request_id"))
-                .unwrap_or_default()
-                .to_string(),
-        }),
-        "keep_alive" => Ok(Classified::KeepAlive {
-            startup_mark: as_str(object.get("startup_mark"))
-                .filter(|mark| mark.len() <= 64)
-                .map(str::to_string),
-        }),
-        "transcript_mirror" => Ok(Classified::Swallowed),
+        "control_cancel_request" => Ok((
+            Classified::ControlCancel {
+                request_id: as_str(object.get("request_id"))
+                    .unwrap_or_default()
+                    .to_string(),
+            },
+            None,
+        )),
+        "keep_alive" => Ok((
+            Classified::KeepAlive {
+                startup_mark: as_str(object.get("startup_mark"))
+                    .filter(|mark| mark.len() <= 64)
+                    .map(str::to_string),
+            },
+            None,
+        )),
+        "transcript_mirror" => Ok((Classified::Swallowed, None)),
         "system"
             if object.get("subtype").and_then(Value::as_str) == Some("session_state_changed")
                 && object.get("sdk_host_only").and_then(Value::as_bool) == Some(true) =>
         {
-            Ok(Classified::Swallowed)
+            Ok((Classified::Swallowed, None))
         }
-        _ => Ok(Classified::Stream(line.to_string())),
+        _ => Ok((Classified::Stream(line.to_string()), Some(value))),
     }
 }
 

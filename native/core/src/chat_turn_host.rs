@@ -6,17 +6,17 @@ use std::future::Future;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, Instant};
 
 use crate::background_hold::{Hold, DEFAULT_MAX_MS, QUIET_MS};
-use crate::claude_process::{ClaudeProcess, Event, StartInput};
+use crate::claude_process::{ChannelEvent, ClaudeProcess, StartInput};
 use crate::exact_secret::{normalize_secrets, redact_fragments, Secrets};
 use crate::js::JsString;
 
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const PULSE_TIMEOUT: Duration = Duration::from_secs(600);
-const MAX_PENDING_EVENTS: usize = 128;
+const MAX_PENDING_EVENTS: usize = 1024;
 
 /// Live tasks reported by this process. Old notification replays do not start
 /// work; only an explicit start (or async tool receipt) can add an owner.
@@ -93,8 +93,7 @@ pub struct RunResult {
 /// for the full process lifetime. A cancelled/failed lane must be closed.
 pub struct ResidentClaude {
     process: ClaudeProcess,
-    events: mpsc::Receiver<Event>,
-    saturated: watch::Receiver<bool>,
+    events: mpsc::Receiver<ChannelEvent>,
     secrets: Secrets,
     secret_values: Vec<JsString>,
     session_id: String,
@@ -128,13 +127,7 @@ impl ResidentClaude {
         })
         .collect();
         let secrets = normalize_secrets(secret_values.iter().cloned());
-        let (send, mut events) = mpsc::channel(MAX_PENDING_EVENTS);
-        let (overflow, saturated) = watch::channel(false);
-        let process = ClaudeProcess::new(move |event| {
-            if let Err(mpsc::error::TrySendError::Full(_)) = send.try_send(event) {
-                overflow.send_replace(true);
-            }
-        });
+        let (process, mut events) = ClaudeProcess::with_channel(MAX_PENDING_EVENTS);
         if let Err(error) = process.start_native_bound(options, started).await {
             let detail = with_stderr(error.to_string(), &process.stderr_tail(), &secrets);
             stop(&process, &mut events, false).await;
@@ -148,7 +141,6 @@ impl ResidentClaude {
         Ok(Self {
             process,
             events,
-            saturated,
             secrets,
             secret_values,
             session_id,
@@ -171,7 +163,14 @@ impl ResidentClaude {
         if !self.reusable() {
             return Err("Claude resident process must be recycled".into());
         }
-        if self.process.set_model(model).await.is_err() {
+        let result = {
+            let fut = self.process.set_model(model);
+            let process = &self.process;
+            let events = &mut self.events;
+            let secrets = &self.secrets;
+            drain_control_inner(process, events, secrets, fut).await
+        };
+        if result.is_err() {
             self.reusable = false;
             return Err("Claude model update failed; process must be recycled".into());
         }
@@ -227,7 +226,14 @@ impl ResidentClaude {
             }
             self.secrets = normalize_secrets(self.secret_values.iter().cloned());
         }
-        if self.process.set_mcp_servers(servers).await.is_err() {
+        let result = {
+            let fut = self.process.set_mcp_servers(servers);
+            let process = &self.process;
+            let events = &mut self.events;
+            let secrets = &self.secrets;
+            drain_control_inner(process, events, secrets, fut).await
+        };
+        if result.is_err() {
             self.reusable = false;
             return Err("Claude MCP server update failed; process must be recycled".into());
         }
@@ -273,7 +279,6 @@ impl ResidentClaude {
         "parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":text}]}});
         let process = &self.process;
         let events = &mut self.events;
-        let saturated = &mut self.saturated;
         let secrets = &self.secrets;
         let sent = tokio::select! {
             biased;
@@ -294,7 +299,6 @@ impl ResidentClaude {
             tokio::select! {
                 biased;
                 _ = &mut cancel => break Outcome::Cancelled,
-                _ = saturated.changed() => break Outcome::Failed("Claude process output exceeded the turn event queue".into()),
                 _ = tick.tick(), if hold.is_held() => {
                     if let Some(mut release) = hold.tick(started_at.elapsed().as_millis() as f64, background.active()) {
                         // The accounting path consumes `usage`; the hold sums
@@ -306,7 +310,7 @@ impl ResidentClaude {
                     }
                 },
                 event = timeout(PULSE_TIMEOUT, events.recv()) => match event {
-                    Ok(Some(Event::Message(line))) => match decode_event(&line, secrets) {
+                    Ok(Some(ChannelEvent::Message { raw, parsed })) => match decode_event(&raw, parsed, secrets) {
                         Ok(event) => {
                             background.observe(&event);
                             if hold.is_held() && hold.observe(&event) { continue; }
@@ -314,26 +318,30 @@ impl ResidentClaude {
                                 if hold.start(&event, true, background.active()) { continue; }
                                 break result_outcome(event);
                             }
-                            emit(event).await;
+                            tokio::select! {
+                                biased;
+                                _ = &mut cancel => break Outcome::Cancelled,
+                                _ = emit(event) => {}
+                            }
                         },
                         Err(error) => break Outcome::Failed(format!("invalid Claude event: {error}")),
                     },
-                    Ok(Some(Event::Error(error))) => {
+                    Ok(Some(ChannelEvent::Error(error))) => {
                         break Outcome::Failed(with_stderr(error, &process.stderr_tail(), secrets));
                     }
-                    Ok(Some(Event::Exit { code, signal, stderr_tail })) => {
+                    Ok(Some(ChannelEvent::Exit { code, signal, stderr_tail })) => {
                         break Outcome::Failed(with_stderr(
                             format!("Claude process exited before the result (code {code:?}, signal {signal:?})"),
                             &stderr_tail,
                             secrets,
                         ));
                     }
-                    Ok(Some(Event::HookCallback { request_id, .. })) => {
+                    Ok(Some(ChannelEvent::HookCallback { request_id, .. })) => {
                         // This host did not register a hook and cannot answer a
                         // provider-controlled callback as though it had run.
                         let _ = process.respond_control_error(request_id, "hook is not registered".into());
                     }
-                    Ok(Some(Event::ControlCancel { .. })) => {}
+                    Ok(Some(ChannelEvent::ControlCancel { .. })) => {}
                     Ok(None) => break Outcome::Failed("Claude process event stream closed".into()),
                     Err(_) => break Outcome::Failed("Claude process produced no events before the idle deadline".into()),
                 }
@@ -406,9 +414,8 @@ pub fn completed_result(event: &Value) -> bool {
         && (event.get("terminal_reason").is_none() || event["terminal_reason"] == "completed")
 }
 
-fn decode_event(line: &str, secrets: &Secrets) -> Result<Value, String> {
-    let safe = crate::provider_scrub_json::scrub_json(line, secrets)?;
-    let mut event = serde_json::from_str::<Value>(&safe).map_err(|error| error.to_string())?;
+fn decode_event(line: &str, parsed: Value, secrets: &Secrets) -> Result<Value, String> {
+    let mut event = crate::provider_scrub_json::scrub_json_to_value(line, Some(parsed), secrets)?;
     // The shared semantic scrubber handles assistant/user text but does not
     // visit the CLI's terminal result field, which is also user-visible.
     if event["type"] == "result" {
@@ -422,11 +429,63 @@ fn decode_event(line: &str, secrets: &Secrets) -> Result<Value, String> {
     Ok(event)
 }
 
-async fn stop(process: &ClaudeProcess, events: &mut mpsc::Receiver<Event>, interrupt: bool) {
-    // Await the interrupt acknowledgement while draining output. Closing the
+/// Drive a control request while concurrently draining stale idle-period events
+/// from the backpressured channel so `reader_loop` can always reach and deliver
+/// the `control_response`.
+async fn drain_control_inner<Fut>(
+    process: &ClaudeProcess,
+    events: &mut mpsc::Receiver<ChannelEvent>,
+    secrets: &Secrets,
+    fut: Fut,
+) -> Result<(), String>
+where
+    Fut: Future<Output = Result<(), crate::claude_process::LaneError>>,
+{
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut fut => return res.map_err(|err| err.to_string()),
+            event = events.recv() => match event {
+                Some(ChannelEvent::HookCallback { request_id, .. }) => {
+                    let _ = process.respond_control_error(request_id, "hook is not registered".into());
+                }
+                Some(ChannelEvent::Message { .. } | ChannelEvent::ControlCancel { .. }) => {}
+                Some(ChannelEvent::Error(error)) => {
+                    return Err(with_stderr(error, &process.stderr_tail(), secrets));
+                }
+                Some(ChannelEvent::Exit { code, signal, stderr_tail }) => {
+                    return Err(with_stderr(
+                        format!("Claude process exited while idle (code {code:?}, signal {signal:?})"),
+                        &stderr_tail,
+                        secrets,
+                    ));
+                }
+                None => return Err("Claude process event stream closed".into()),
+            }
+        }
+    }
+}
+
+async fn stop(process: &ClaudeProcess, events: &mut mpsc::Receiver<ChannelEvent>, interrupt: bool) {
+    // Await the interrupt acknowledgement while draining output so a full
+    // backpressured event queue cannot block the control response. Closing the
     // input afterwards gives the CLI time to flush its native transcript.
     if interrupt && process.alive() {
-        let _ = timeout(Duration::from_secs(2), process.interrupt()).await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let intr = process.interrupt();
+        tokio::pin!(intr);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut intr => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+                ev = events.recv() => match ev {
+                    Some(ChannelEvent::Exit { .. }) | None => return,
+                    Some(_) => {}
+                }
+            }
+        }
     }
     process.close_input();
     if wait_for_exit(process, events).await {
@@ -436,14 +495,14 @@ async fn stop(process: &ClaudeProcess, events: &mut mpsc::Receiver<Event>, inter
     let _ = wait_for_exit(process, events).await;
 }
 
-async fn wait_for_exit(process: &ClaudeProcess, events: &mut mpsc::Receiver<Event>) -> bool {
+async fn wait_for_exit(process: &ClaudeProcess, events: &mut mpsc::Receiver<ChannelEvent>) -> bool {
     let deadline = Instant::now() + STOP_GRACE;
     loop {
         if !process.alive() {
             return true;
         }
         match tokio::time::timeout_at(deadline, events.recv()).await {
-            Ok(Some(Event::Exit { .. })) => return true,
+            Ok(Some(ChannelEvent::Exit { .. })) => return true,
             Ok(Some(_)) => {}
             _ => return !process.alive(),
         }
@@ -668,5 +727,149 @@ mod tests {
             .unwrap();
         assert!(matches!(result.outcome, Outcome::Cancelled));
         assert!(result.writer_stopped);
+    }
+
+    #[tokio::test]
+    async fn slow_consumer_survives_large_stream_burst_via_backpressure() {
+        let mut options = fake_options();
+        options
+            .launch
+            .env
+            .insert("FAKE_CLAUDE_SCENARIO".into(), json!("burst-stream"));
+        options
+            .launch
+            .env
+            .insert("FAKE_CLAUDE_BURST_COUNT".into(), json!("1500"));
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_cb = count.clone();
+        let result = timeout(
+            Duration::from_secs(20),
+            run(
+                options,
+                "burst",
+                "u-burst",
+                cancel_rx,
+                move |event| {
+                    let count_cb = count_cb.clone();
+                    async move {
+                        if event["type"] == "stream_event" {
+                            let seen =
+                                count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            // Simulate a slow older-CPU consumer that pauses periodically.
+                            if seen.is_multiple_of(150) {
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                            }
+                        }
+                    }
+                },
+                |_| async { Ok(()) },
+            ),
+        )
+        .await
+        .expect("burst turn timed out");
+        match result.outcome {
+            Outcome::Result(event) => assert_eq!(event["result"], "burst:1500"),
+            Outcome::Failed(err) => panic!("unexpected failure under burst: {err}"),
+            _ => panic!("expected completed result"),
+        }
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1500);
+        assert!(result.writer_stopped);
+    }
+
+    #[tokio::test]
+    async fn cancel_under_backpressure_does_not_deadlock() {
+        let mut options = fake_options();
+        options
+            .launch
+            .env
+            .insert("FAKE_CLAUDE_SCENARIO".into(), json!("burst-then-hang"));
+        options
+            .launch
+            .env
+            .insert("FAKE_CLAUDE_BURST_COUNT".into(), json!("1500"));
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (first_tx, first_rx) = oneshot::channel();
+        let first_tx = Arc::new(Mutex::new(Some(first_tx)));
+        let task = tokio::spawn(run(
+            options,
+            "hang-burst",
+            "u-hang",
+            cancel_rx,
+            move |_| {
+                let first_tx = first_tx.clone();
+                async move {
+                    if let Some(tx) = first_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    // Stall consumer so the backpressured channel fills completely.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            },
+            |_| async { Ok(()) },
+        ));
+        timeout(Duration::from_secs(10), first_rx)
+            .await
+            .expect("first event")
+            .expect("signal");
+        // Give the child a brief window to fill the 1024-event channel.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cancel_tx.send(()).expect("cancel sent");
+        let result = timeout(Duration::from_secs(10), task)
+            .await
+            .expect("cancel under backpressure must not deadlock")
+            .unwrap();
+        assert!(matches!(result.outcome, Outcome::Cancelled));
+        assert!(result.writer_stopped);
+    }
+
+    #[tokio::test]
+    async fn idle_burst_between_turns_does_not_block_control_or_next_turn() {
+        let mut options = fake_options();
+        options.launch.env.insert(
+            "FAKE_CLAUDE_SCENARIO".into(),
+            json!("idle-burst-between-turns"),
+        );
+        options
+            .launch
+            .env
+            .insert("FAKE_CLAUDE_BURST_COUNT".into(), json!("1500"));
+        let mut lane = match ResidentClaude::start(options, |_| async { Ok(()) }).await {
+            Ok(lane) => lane,
+            Err(_) => panic!("resident start failed"),
+        };
+        let (_tx1, rx1) = oneshot::channel();
+        let first = timeout(
+            Duration::from_secs(10),
+            lane.turn("first", "u1", rx1, |_| async {}),
+        )
+        .await
+        .expect("first turn timeout");
+        assert!(matches!(first, Outcome::Result(e) if e["result"] == "echo:first"));
+        // Let the child flood stdout while the resident lane is parked idle.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        timeout(
+            Duration::from_secs(10),
+            lane.set_model(Some("model-2".into())),
+        )
+        .await
+        .expect("set_model must not deadlock on full idle queue")
+        .expect("set_model ok");
+        timeout(
+            Duration::from_secs(10),
+            lane.set_mcp_servers(json!({"router":{"command":"r"}})),
+        )
+        .await
+        .expect("set_mcp_servers must not deadlock on full idle queue")
+        .expect("set_mcp_servers ok");
+        let (_tx2, rx2) = oneshot::channel();
+        let second = timeout(
+            Duration::from_secs(10),
+            lane.turn("second", "u2", rx2, |_| async {}),
+        )
+        .await
+        .expect("second turn timeout");
+        assert!(matches!(second, Outcome::Result(e) if e["result"] == "echo:second"));
+        assert!(lane.close(false).await);
     }
 }

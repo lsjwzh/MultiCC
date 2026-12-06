@@ -9,6 +9,7 @@ use crate::{
     },
     provider_scrub::{scrub_semantic_structure, ScrubValue},
 };
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 #[derive(Clone)]
@@ -214,20 +215,79 @@ impl ScrubValue for Value<'_> {
             .map(|(key, id)| (key, self.at(id)))
             .collect())
     }
+    fn identity(self) -> Option<usize> {
+        Some(self.id)
+    }
+}
+
+/// Necessary byte-level precondition for [`crate::redaction::redact_route_capability`]
+/// to modify any decoded string or object key in a JSON document.
+/// In RFC 8259 JSON, only `\uXXXX` escapes can synthesize ASCII letters/digits/dots/hyphens
+/// (`pr1.`, `proxy-route`); all other escapes produce quotes, slashes, or control characters.
+fn may_contain_route_anchor(text: &str) -> bool {
+    text.contains("pr1.") || text.contains("proxy-route") || text.contains("\\u")
+}
+
+fn needs_semantic_scrub(ty: Option<&str>, secrets: &Secrets) -> bool {
+    !secrets.is_empty()
+        && matches!(
+            ty,
+            Some("assistant" | "user" | "tool_start" | "tool_update" | "tool_result")
+        )
+}
+
+fn scrub_json_cow<'a>(text: &'a str, secrets: &Secrets) -> Result<Cow<'a, str>, String> {
+    if !may_contain_route_anchor(text) {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
+            let ty = parsed.get("type").and_then(serde_json::Value::as_str);
+            if !needs_semantic_scrub(ty, secrets) {
+                return Ok(Cow::Borrowed(text));
+            }
+        }
+    }
+    let value = json_parse(text).map_err(|error| error.to_string())?;
+    let arena = Arena::default();
+    let original = arena.import(value);
+    let safe = scrub_semantic_structure(original, secrets)?;
+    if safe.equals(original)? {
+        return Ok(Cow::Borrowed(text));
+    }
+    json_encode_wire(&safe.export())
+        .map(Cow::Owned)
+        .ok_or_else(|| "wire JSON became undefined".into())
 }
 
 /// Input is original wire JSON, never JSON.stringify of a live host object.
 /// Preserve the original bytes on a no-op, and JS numeric/UTF-16 semantics
 /// when a string edit requires re-encoding.
 pub fn scrub_json(text: &str, secrets: &Secrets) -> Result<String, String> {
-    let value = json_parse(text).map_err(|error| error.to_string())?;
-    let arena = Arena::default();
-    let original = arena.import(value);
-    let safe = scrub_semantic_structure(original, secrets)?;
-    if safe.equals(original)? {
-        return Ok(text.to_string());
+    scrub_json_cow(text, secrets).map(Cow::into_owned)
+}
+
+/// Scrub wire JSON and return a `serde_json::Value`, reusing a pre-parsed value
+/// when the event does not require semantic/route rewriting (the 95%+ hot path
+/// for `stream_event` deltas and clean messages).
+pub fn scrub_json_to_value(
+    text: &str,
+    parsed: Option<serde_json::Value>,
+    secrets: &Secrets,
+) -> Result<serde_json::Value, String> {
+    let parsed = match parsed {
+        Some(value) => Some(value),
+        None => serde_json::from_str::<serde_json::Value>(text).ok(),
+    };
+    if let Some(value) = parsed {
+        let ty = value.get("type").and_then(serde_json::Value::as_str);
+        if !needs_semantic_scrub(ty, secrets) && !may_contain_route_anchor(text) {
+            return Ok(value);
+        }
+        return match scrub_json_cow(text, secrets)? {
+            Cow::Borrowed(_) => Ok(value),
+            Cow::Owned(safe) => serde_json::from_str(&safe).map_err(|error| error.to_string()),
+        };
     }
-    json_encode_wire(&safe.export()).ok_or_else(|| "wire JSON became undefined".into())
+    let safe = scrub_json(text, secrets)?;
+    serde_json::from_str(&safe).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -284,5 +344,46 @@ mod tests {
         let source = " {\"type\":\"assistant\", \"message\":{\"content\":\"hello\"}, \"n\":1.0 }\n";
         assert_eq!(scrub_json(source, &Secrets::default()).unwrap(), source);
         assert!(scrub_json("{", &Secrets::default()).is_err());
+    }
+
+    #[test]
+    fn scrub_json_to_value_fast_path_and_slow_path_preserve_redaction() {
+        let secrets = normalize_secrets(["super-secret".into()]);
+
+        // Hot-path stream_event without route anchor skips full arena traversal.
+        let delta = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}}"#;
+        let parsed: serde_json::Value = serde_json::from_str(delta).unwrap();
+        let out = scrub_json_to_value(delta, Some(parsed.clone()), &secrets).unwrap();
+        assert_eq!(out, parsed);
+
+        // Route capability escaped via \u0070 must still trigger slow-path redaction.
+        let escaped_route =
+            r#"{"type":"stream_event","event":{"delta":{"text":"\u0070r1.abc123.def456"}}}"#;
+        let out = scrub_json_to_value(escaped_route, None, &secrets).unwrap();
+        assert_eq!(out["event"]["delta"]["text"], "[REDACTED_PROVIDER_ROUTE]");
+
+        // Split secret across assistant blocks is still redacted.
+        let assistant = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"super-"},{"type":"text","text":"secret"}]}}"#;
+        let out = scrub_json_to_value(assistant, None, &secrets).unwrap();
+        assert!(!out.to_string().contains("super-"));
+        assert!(!out.to_string().contains("secret"));
+
+        // Large object array (2000 nodes) stays linear O(K) instead of O(K^2).
+        let items: Vec<serde_json::Value> = (0..2000)
+            .map(|i| serde_json::json!({"id": i, "text": format!("item-{i}")}))
+            .collect();
+        let large = serde_json::json!({
+            "type": "tool_result",
+            "content": items,
+        })
+        .to_string();
+        let started = std::time::Instant::now();
+        let out = scrub_json_to_value(&large, None, &secrets).unwrap();
+        assert_eq!(out["content"].as_array().unwrap().len(), 2000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "large payload scrub took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

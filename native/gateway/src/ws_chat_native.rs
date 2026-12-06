@@ -3590,17 +3590,8 @@ async fn observe(host: &Host, id: &str, session: &Mutex<Session>, turn_id: &str,
     };
     if let Some(timeline) = &mut turn.timeline {
         let now = auth_runtime::now_ms();
-        if event["type"] == "assistant" {
-            for block in event["message"]["content"].as_array().into_iter().flatten() {
-                let normalized = match block["type"].as_str() {
-                    Some("text") => json!({"type":"assistant_text","text":block["text"]}),
-                    Some("thinking") => json!({"type":"thinking"}),
-                    _ => continue,
-                };
-                timeline.observe_adapter(&value(normalized), &V::Undefined, false, now);
-            }
-        }
-        timeline.observe_claude(&value(event.clone()), now);
+        timeline.observe_claude_assistant_blocks(&event, now);
+        timeline.observe_claude_json(&event, now);
     }
     match event["type"].as_str() {
         Some("system") if event["subtype"] == "init" => return,
