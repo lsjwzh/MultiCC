@@ -14,7 +14,7 @@ const childProcess = require('child_process');
 
 const { DEFAULT_PORT, selectPort } = require('./lib/port-chooser');
 const {
-  resolveDesktopEnv, buildChildEnv, readEnvValues, ensureWritableDirs, gatewayLaunch,
+  resolveDesktopEnv, buildChildEnv, readEnvValues, resolveListenerHosts, ensureWritableDirs, gatewayLaunch,
 } = require('./lib/desktop-env');
 const { createBackendSupervisor } = require('./lib/backend-supervisor');
 const { reclaimOrphan } = require('./lib/orphan-reclaim');
@@ -241,15 +241,22 @@ async function startBackend() {
       : configuredValid && /^(1|true|yes|on)$/i.test(String(dotenv.PORT_PINNED || '').trim())
         ? configuredPort
         : null;
+    const { bindHost, connectHost } = resolveListenerHosts({ baseEnv: process.env, dotenv });
     const port = await selectPort({
       pinnedPort,
       startPort: configuredValid ? configuredPort : DEFAULT_PORT,
+      host: bindHost,
     });
-    logLine(`starting backend on 127.0.0.1:${port}${pinnedPort !== null ? ' (pinned)' : ''} (${launch.command})`);
+    logLine(`starting backend on ${bindHost}:${port}${pinnedPort !== null ? ' (pinned)' : ''} (${launch.command})`);
     supervisor = createBackendSupervisor({
       spawn: childProcess.spawn,
       command: launch.command,
       args: launch.args,
+      host: connectHost,
+      resolveHost: () => resolveListenerHosts({
+        baseEnv: process.env,
+        dotenv: readEnvValues(desktopEnv.envFile),
+      }).connectHost,
       buildEnv: ({ port: childPort }) => buildChildEnv({
         port: childPort,
         desktopEnv,

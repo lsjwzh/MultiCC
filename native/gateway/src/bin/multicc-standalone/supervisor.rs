@@ -1,10 +1,14 @@
 use super::{read_optional, Args, Layout, Result};
-use multicc_core::{dotenv, restart_process::ProcessObserver};
-use serde_json::{json, Value};
+use multicc_core::{
+    dotenv,
+    network_policy::resolve_network_policy,
+    restart_process::ProcessObserver,
+};
+use serde_json::{json, Map, Value};
 use std::{
     fs::{self, File, OpenOptions},
     io,
-    net::{Ipv4Addr, TcpListener},
+    net::{Ipv4Addr, Ipv6Addr, TcpListener},
     path::Path,
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -119,8 +123,8 @@ fn client() -> reqwest::Client {
         .expect("local HTTP client")
 }
 
-async fn ready(http: &reqwest::Client, port: u16, pid: u32) -> bool {
-    http.get(format!("http://127.0.0.1:{port}/readyz"))
+async fn ready(http: &reqwest::Client, origin: &str, pid: u32) -> bool {
+    http.get(format!("{origin}/readyz"))
         .send()
         .await
         .is_ok_and(|res| {
@@ -134,7 +138,66 @@ async fn ready(http: &reqwest::Client, port: u16, pid: u32) -> bool {
         })
 }
 
-fn listener_port(layout: &Layout, requested: Option<u16>) -> Result<u16> {
+fn resolve_bind_host_from<I>(process_env: I, config: &str) -> String
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut env = Map::new();
+    for (key, value) in process_env {
+        env.insert(key, Value::String(value));
+    }
+    for (key, value) in config.lines().filter_map(dotenv::parse_line) {
+        let absent_or_empty = env
+            .get(key)
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty);
+        if absent_or_empty {
+            env.insert(key.to_owned(), Value::String(value.to_owned()));
+        }
+    }
+    resolve_network_policy(&env)
+        .map(|policy| policy.host)
+        .unwrap_or_else(|_| "127.0.0.1".to_owned())
+}
+
+fn resolved_bind_host(layout: &Layout) -> String {
+    let config = read_optional(&layout.config()).unwrap_or_default();
+    resolve_bind_host_from(std::env::vars(), &config)
+}
+
+fn connect_origin(bind_host: &str, port: u16) -> String {
+    let trimmed = bind_host.trim();
+    if trimmed.is_empty()
+        || trimmed == "0.0.0.0"
+        || trimmed == "127.0.0.1"
+        || trimmed.eq_ignore_ascii_case("localhost")
+    {
+        format!("http://127.0.0.1:{port}")
+    } else if trimmed == "::" || trimmed == "::1" {
+        format!("http://[::1]:{port}")
+    } else if trimmed.contains(':') {
+        format!("http://[{}]:{port}", trimmed.trim_matches(['[', ']']))
+    } else {
+        format!("http://{trimmed}:{port}")
+    }
+}
+
+fn port_available(bind_host: &str, port: u16) -> bool {
+    let trimmed = bind_host.trim();
+    if trimmed == "0.0.0.0" {
+        // On macOS/BSD SO_REUSEADDR lets 0.0.0.0 bind even while another process
+        // holds 127.0.0.1:<port>; probe loopback too so local clients are never shadowed.
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+            && TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+    } else if trimmed == "::" {
+        TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok()
+            && TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).is_ok()
+    } else {
+        TcpListener::bind((trimmed, port)).is_ok()
+    }
+}
+
+fn listener_port(layout: &Layout, requested: Option<u16>, bind_host: &str) -> Result<u16> {
     let config = read_optional(&layout.config())?;
     let read = |key| {
         config
@@ -158,7 +221,7 @@ fn listener_port(layout: &Layout, requested: Option<u16>) -> Result<u16> {
         first.saturating_add(99)
     };
     (first..=last)
-        .find(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok())
+        .find(|port| port_available(bind_host, *port))
         .ok_or_else(|| format!("no available MultiCC port in {first}–{last}").into())
 }
 
@@ -283,7 +346,8 @@ async fn supervise(layout: &Layout, args: &Args, http: &reqwest::Client) -> Resu
     let data = layout.user_data.join("data");
     let logs = layout.logs();
     fs::create_dir_all(data.join("memories"))?;
-    let mut port = listener_port(layout, args.port)?;
+    let initial_bind_host = resolved_bind_host(layout);
+    let mut port = listener_port(layout, args.port, &initial_bind_host)?;
     let mut signal = std::pin::pin!(signal());
     let mut tick = time::interval(TICK);
     let mut crashes = 0;
@@ -296,6 +360,7 @@ async fn supervise(layout: &Layout, args: &Args, http: &reqwest::Client) -> Resu
         if stopping() {
             return Ok(0);
         }
+        let bind_host = resolved_bind_host(layout);
         let log = log_file(&logs)?;
         let binary = layout.gateway();
         let mut command = Command::new(&binary);
@@ -303,7 +368,6 @@ async fn supervise(layout: &Layout, args: &Args, http: &reqwest::Client) -> Resu
             .args(["serve", "--cwd"])
             .arg(layout.server())
             .args(["--no-node", "--stdin-lifeline"])
-            .env("HOST", "127.0.0.1")
             .env("PORT", port.to_string())
             .env("MULTICC_RESTART_EXACT_PORT", "1")
             .env("MULTICC_DATA_DIR", &data)
@@ -334,7 +398,7 @@ async fn supervise(layout: &Layout, args: &Args, http: &reqwest::Client) -> Resu
             .map_err(|e| format!("{}: {e}", binary.display()))?;
         let pid = child.id().ok_or("gateway exited without a process id")?;
         let mut lifeline = child.stdin.take();
-        let origin = format!("http://127.0.0.1:{port}");
+        let origin = connect_origin(&bind_host, port);
         let state =
             json!({"pid": pid, "launcherPid": launcher_pid, "port": port, "origin": origin});
         write_state(
@@ -349,7 +413,7 @@ async fn supervise(layout: &Layout, args: &Args, http: &reqwest::Client) -> Resu
                 status = child.wait() => break Some(status?),
                 _ = tick.tick() => {
                     if stopping() { break None; }
-                    if !listening && ready(http, port, pid).await {
+                    if !listening && ready(http, &origin, pid).await {
                         listening = true;
                         println!("MultiCC is running at {origin}");
                         if !opened && !args.no_open && !args.foreground {
@@ -402,12 +466,15 @@ async fn drain(child: &mut tokio::process::Child) -> Result<u8> {
     }
 }
 
-fn origin_port(info: &Value) -> Option<u16> {
-    info["origin"]
-        .as_str()?
-        .strip_prefix("http://127.0.0.1:")?
-        .parse()
-        .ok()
+fn origin_url(info: &Value) -> Option<String> {
+    let raw = info["origin"].as_str()?;
+    let url = reqwest::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    let port = url.port_or_known_default()?;
+    Some(format!("{}://{host}:{port}", url.scheme()))
 }
 
 async fn running(layout: &Layout, http: &reqwest::Client) -> Value {
@@ -416,9 +483,9 @@ async fn running(layout: &Layout, http: &reqwest::Client) -> Value {
     let owner = pid_file(&layout.user_data).filter(|pid| alive(*pid));
     let mut healthy = false;
     let mut url = None;
-    if let Some((pid, port)) = pid.zip(origin_port(&info)).filter(|(pid, _)| alive(*pid)) {
-        healthy = ready(http, port, pid).await;
-        url = Some(format!("http://127.0.0.1:{port}"));
+    if let Some((pid, origin)) = pid.zip(origin_url(&info)).filter(|(pid, _)| alive(*pid)) {
+        healthy = ready(http, &origin, pid).await;
+        url = Some(origin);
     }
     json!({"running": healthy, "starting": !healthy && (owner.is_some() || url.is_some()),
         "migrating": false, "pid": pid.filter(|_| url.is_some()), "launcherPid": owner,
@@ -559,4 +626,77 @@ pub async fn start(layout: &Layout, args: &Args) -> Result<u8> {
     // Let the child close its pipe and reap the gateway before returning.
     stop(layout).await?;
     Err(format!("startup timed out; see {}", layout.logs().display()).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_host_follows_network_policy_rules() {
+        assert_eq!(resolve_bind_host_from(Vec::new(), ""), "127.0.0.1");
+        assert_eq!(
+            resolve_bind_host_from(Vec::new(), "ACCESS_TOKEN=secret123\n"),
+            "0.0.0.0"
+        );
+        assert_eq!(
+            resolve_bind_host_from(
+                Vec::new(),
+                "ACCESS_TOKEN=secret123\nMULTICC_ALLOW_REMOTE=0\n"
+            ),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            resolve_bind_host_from(
+                Vec::new(),
+                "HOST=192.168.3.127\nMULTICC_ALLOW_REMOTE=1\nACCESS_TOKEN=secret123\n"
+            ),
+            "192.168.3.127"
+        );
+        assert_eq!(
+            resolve_bind_host_from(
+                vec![("HOST".into(), "127.0.0.1".into())],
+                "ACCESS_TOKEN=secret123\n"
+            ),
+            "127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn connect_origin_and_origin_url_handle_wildcard_and_specific_hosts() {
+        assert_eq!(connect_origin("0.0.0.0", 3000), "http://127.0.0.1:3000");
+        assert_eq!(connect_origin("127.0.0.1", 3000), "http://127.0.0.1:3000");
+        assert_eq!(connect_origin("localhost", 3000), "http://127.0.0.1:3000");
+        assert_eq!(connect_origin("::", 3000), "http://[::1]:3000");
+        assert_eq!(connect_origin("::1", 3000), "http://[::1]:3000");
+        assert_eq!(
+            connect_origin("192.168.3.127", 3000),
+            "http://192.168.3.127:3000"
+        );
+        assert_eq!(
+            origin_url(&json!({"origin": "http://127.0.0.1:3000"})).as_deref(),
+            Some("http://127.0.0.1:3000")
+        );
+        assert_eq!(
+            origin_url(&json!({"origin": "http://192.168.3.127:3000"})).as_deref(),
+            Some("http://192.168.3.127:3000")
+        );
+        assert_eq!(
+            origin_url(&json!({"origin": "http://[::1]:3000"})).as_deref(),
+            Some("http://[::1]:3000")
+        );
+        assert_eq!(
+            origin_url(&json!({"origin": "http://127.0.0.1:80"})).as_deref(),
+            Some("http://127.0.0.1:80")
+        );
+        assert_eq!(origin_url(&json!({"origin": "ftp://127.0.0.1:21"})), None);
+    }
+
+    #[test]
+    fn wildcard_port_probe_detects_loopback_listener() {
+        let blocker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = blocker.local_addr().unwrap().port();
+        assert!(!port_available("0.0.0.0", port));
+        drop(blocker);
+    }
 }

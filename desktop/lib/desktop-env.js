@@ -21,10 +21,43 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const DEV_DATA_DIRNAME = '.desktop-dev-data';
-// The desktop shell is local-only by construction: the window talks to a
-// loopback server. Pinning HOST (loopback) keeps the packaged app from ever
-// widening the network surface, whatever a copied-in .env says.
+// Default local host used when the server binds loopback or a wildcard address.
+// Network bind policy itself is resolved by the Rust gateway (network_policy.rs),
+// matching source/server mode: loopback without ACCESS_TOKEN, automatic IPv4 LAN
+// when ACCESS_TOKEN is configured (unless opted out), or explicit HOST/ALLOW_REMOTE.
 const DESKTOP_LOOPBACK_HOST = '127.0.0.1';
+
+function envEnabled(value) {
+  return /^(1|true|yes|on)$/i.test(String(value || '').trim());
+}
+
+function connectHostForBindHost(bindHost) {
+  const trimmed = String(bindHost || '').trim();
+  if (!trimmed || trimmed === '0.0.0.0' || trimmed === '127.0.0.1' || trimmed.toLowerCase() === 'localhost') {
+    return DESKTOP_LOOPBACK_HOST;
+  }
+  if (trimmed === '::' || trimmed === '::1') return '[::1]';
+  if (trimmed.includes(':')) return `[${trimmed.replace(/^\[|\]$/g, '')}]`;
+  return trimmed;
+}
+
+// Mirror native/core/src/network_policy.rs so the desktop shell probes the same
+// bind host the gateway will bind and loads a reachable local origin.
+function resolveListenerHosts({ baseEnv = {}, dotenv = {} } = {}) {
+  const merged = { ...baseEnv };
+  for (const [key, value] of Object.entries(dotenv || {})) {
+    if (merged[key] === undefined || merged[key] === '') merged[key] = value;
+  }
+  const configuredHost = [merged.HOST, merged.MULTICC_HOST]
+    .map(value => String(value || '').trim())
+    .find(Boolean) || '';
+  const accessToken = String(merged.ACCESS_TOKEN || '');
+  const remoteSetting = String(merged.MULTICC_ALLOW_REMOTE || '').trim();
+  const autoLan = !configuredHost && !remoteSetting && accessToken.trim().length >= 6;
+  const allowRemote = remoteSetting ? envEnabled(remoteSetting) : autoLan;
+  const bindHost = configuredHost || (allowRemote ? '0.0.0.0' : DESKTOP_LOOPBACK_HOST);
+  return { bindHost, connectHost: connectHostForBindHost(bindHost) };
+}
 
 // Where a staged standalone tree keeps its runtime — the same layout
 // scripts/standalone-bundle.js writes and the launcher resolves, including
@@ -139,7 +172,6 @@ function buildChildEnv({ port, desktopEnv, baseEnv = {}, dotenv = {}, runtimeNod
     if (env[key] === undefined || env[key] === '') env[key] = value;
   }
   env.PORT = String(port);
-  env.HOST = DESKTOP_LOOPBACK_HOST;
   env.MULTICC_DATA_DIR = desktopEnv.dataRoot;
   if (desktopEnv.mode === 'packaged') {
     // Child tools should resolve executables from this installation.
@@ -230,6 +262,8 @@ module.exports = {
   APP_TRANSLOCATION_RE,
   DEV_DATA_DIRNAME,
   DESKTOP_LOOPBACK_HOST,
+  connectHostForBindHost,
+  resolveListenerHosts,
   resolveDesktopEnv,
   gatewayBinary,
   gatewayLaunch,

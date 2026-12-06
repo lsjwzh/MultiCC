@@ -95,6 +95,8 @@ test('port-chooser skips a bound port and finds the next free one', async () => 
   await new Promise(resolve => blocker.listen(0, '127.0.0.1', resolve));
   const busy = blocker.address().port;
   assert.equal(await probePort(busy, '127.0.0.1'), false);
+  assert.equal(await probePort(busy, '0.0.0.0'), false,
+    'wildcard probe must also treat a loopback-bound port as busy');
   const free = await findFreePort(busy);
   assert.notEqual(free, busy);
   assert.equal(await probePort(free, '127.0.0.1'), true);
@@ -313,8 +315,9 @@ test('buildChildEnv: dotenv fills gaps, desktop knobs always win, pure-Rust env 
     dotenv: { SOME_KEY: 'from-dotenv', EMPTY_KEY: 'filled', ACCESS_TOKEN: 'abc' },
   });
   assert.equal(env.PORT, '3457');
-  // Loopback bind is pinned — a copied-in .env cannot widen the surface.
-  assert.equal(env.HOST, '127.0.0.1');
+  // HOST is not forced to loopback: the gateway applies the same network_policy
+  // rules as source mode using process env and MULTICC_ENV_FILE.
+  assert.equal(env.HOST, '0.0.0.0');
   assert.equal(env.MULTICC_DATA_DIR, layout.dataRoot);
   assert.equal(env.MULTICC_MEMORY_ROOT, layout.memoryRoot);
   assert.equal(env.MULTICC_ENV_FILE, layout.envFile);
@@ -353,7 +356,26 @@ test('buildChildEnv: dotenv fills gaps, desktop knobs always win, pure-Rust env 
   const devEnv = desktopEnv.buildChildEnv({ port: 1, desktopEnv: dev, desktopShell: true,
     baseEnv: { PATH: '/bin', ELECTRON_RUN_AS_NODE: '1' } });
   assert.equal(devEnv.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(devEnv.HOST, undefined, 'absent HOST stays unset so gateway resolves policy from multicc.env');
   assert.equal(devEnv.PATH, '/bin');
+
+  assert.deepEqual(desktopEnv.resolveListenerHosts({}), { bindHost: '127.0.0.1', connectHost: '127.0.0.1' });
+  assert.deepEqual(
+    desktopEnv.resolveListenerHosts({ dotenv: { ACCESS_TOKEN: 'secret123' } }),
+    { bindHost: '0.0.0.0', connectHost: '127.0.0.1' },
+  );
+  assert.deepEqual(
+    desktopEnv.resolveListenerHosts({ dotenv: { ACCESS_TOKEN: 'secret123', MULTICC_ALLOW_REMOTE: '0' } }),
+    { bindHost: '127.0.0.1', connectHost: '127.0.0.1' },
+  );
+  assert.deepEqual(
+    desktopEnv.resolveListenerHosts({ dotenv: { HOST: '192.168.3.127', MULTICC_ALLOW_REMOTE: '1', ACCESS_TOKEN: 'secret123' } }),
+    { bindHost: '192.168.3.127', connectHost: '192.168.3.127' },
+  );
+  assert.deepEqual(
+    desktopEnv.resolveListenerHosts({ baseEnv: { HOST: '::', MULTICC_ALLOW_REMOTE: '1' } }),
+    { bindHost: '::', connectHost: '[::1]' },
+  );
 
   // Windows spells it Path, and a second PATH key would be a coin flip.
   const winEnv = desktopEnv.prependPathEntry({ Path: 'C:\\bin' }, 'C:\\runtime');

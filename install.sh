@@ -1885,7 +1885,7 @@ if [ -n "$ACCESS_TOKEN" ] && [ -t 1 ]; then
 else
   echo "  ${C_BOLD}Access Token:${C_RESET}  ${C_YELLOW}stored in the data directory${C_RESET} — see 'multicc config get ACCESS_TOKEN'"
 fi
-echo "  LAN access and Tailscale Funnel are configured in /manage; nothing is exposed by default."
+echo "  With ACCESS_TOKEN set, IPv4 LAN access is enabled automatically (set HOST=127.0.0.1 or MULTICC_ALLOW_REMOTE=0 for loopback-only); configure Tailscale Funnel in /manage for public access."
 echo ""
 echo "  ${C_BOLD}Everyday commands${C_RESET} (run them from $INSTALL_DIR):"
 echo "    $CMD_NAME start      # start in the background and open the browser"
