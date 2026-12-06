@@ -8,7 +8,10 @@ use std::{
     future::Future,
     path::{Component, Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
     time::Duration,
 };
 use tokio::fs;
@@ -169,17 +172,27 @@ async fn materialize(
     .map_err(|err| err.to_string())?
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 struct Registration {
     path: PathBuf,
     branch: Option<String>,
     head: Option<String>,
 }
 
-async fn registrations(repo: &Path) -> Result<Vec<Registration>, String> {
-    let raw = git_output(repo, &["worktree", "list", "--porcelain", "-z"]).await?;
+// `git worktree list --porcelain -z` requires Git >= 2.36. Older Git binaries
+// (e.g. macOS 11 system Git 2.28) reject `-z` with a localized "unknown switch"
+// error; once detected, skip `-z` for subsequent calls in this process.
+static WORKTREE_LIST_Z_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+fn parse_registrations(raw: &[u8], nul_delimited: bool) -> Vec<Registration> {
     let mut rows = Vec::<Registration>::new();
-    for field in raw.split(|byte| *byte == 0) {
+    let delimiter = if nul_delimited { 0 } else { b'\n' };
+    for field in raw.split(|byte| *byte == delimiter) {
+        let field = if nul_delimited {
+            field
+        } else {
+            field.strip_suffix(b"\r").unwrap_or(field)
+        };
         if let Some(path) = field.strip_prefix(b"worktree ") {
             #[cfg(unix)]
             let path = {
@@ -199,7 +212,24 @@ async fn registrations(repo: &Path) -> Result<Vec<Registration>, String> {
             row.head = Some(String::from_utf8_lossy(head).into_owned());
         }
     }
-    Ok(rows)
+    rows
+}
+
+async fn registrations(repo: &Path) -> Result<Vec<Registration>, String> {
+    if !WORKTREE_LIST_Z_UNSUPPORTED.load(Ordering::Relaxed) {
+        match git_output(repo, &["worktree", "list", "--porcelain", "-z"]).await {
+            Ok(raw) => return Ok(parse_registrations(&raw, true)),
+            Err(first_err) => {
+                if let Ok(raw) = git_output(repo, &["worktree", "list", "--porcelain"]).await {
+                    WORKTREE_LIST_Z_UNSUPPORTED.store(true, Ordering::Relaxed);
+                    return Ok(parse_registrations(&raw, false));
+                }
+                return Err(first_err);
+            }
+        }
+    }
+    let raw = git_output(repo, &["worktree", "list", "--porcelain"]).await?;
+    Ok(parse_registrations(&raw, false))
 }
 
 async fn common_dir(repo: &Path) -> Result<PathBuf, String> {
@@ -787,6 +817,69 @@ mod tests {
             "worktree-change\n"
         );
         assert!(git_sync(&wt, &["status", "--porcelain"]).is_empty());
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn parse_registrations_matches_between_nul_and_newline_porcelain() {
+        let nul_raw = concat!(
+            "worktree /Users/test/工作区 my repo\0",
+            "HEAD 1111111111111111111111111111111111111111\0",
+            "branch refs/heads/main\0",
+            "\0",
+            "worktree /Users/test/工作区 my repo/.multicc-worktrees/s1\0",
+            "HEAD 2222222222222222222222222222222222222222\0",
+            "detached\0",
+            "\0",
+        )
+        .as_bytes();
+        let lf_raw = concat!(
+            "worktree /Users/test/工作区 my repo\n",
+            "HEAD 1111111111111111111111111111111111111111\n",
+            "branch refs/heads/main\n",
+            "\n",
+            "worktree /Users/test/工作区 my repo/.multicc-worktrees/s1\n",
+            "HEAD 2222222222222222222222222222222222222222\n",
+            "detached\n",
+            "\n",
+        )
+        .as_bytes();
+        let crlf_raw = String::from_utf8_lossy(lf_raw).replace('\n', "\r\n");
+
+        let from_nul = parse_registrations(nul_raw, true);
+        let from_lf = parse_registrations(lf_raw, false);
+        let from_crlf = parse_registrations(crlf_raw.as_bytes(), false);
+
+        assert_eq!(from_nul.len(), 2);
+        assert_eq!(from_nul, from_lf);
+        assert_eq!(from_nul, from_crlf);
+        assert_eq!(
+            from_nul[0].path,
+            PathBuf::from("/Users/test/工作区 my repo")
+        );
+        assert_eq!(from_nul[0].branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(from_nul[1].branch, None);
+        assert_eq!(
+            from_nul[1].head.as_deref(),
+            Some("2222222222222222222222222222222222222222")
+        );
+    }
+
+    #[tokio::test]
+    async fn registrations_fallback_matches_live_worktree_list() {
+        let repo = init_repo("porcelain-compat");
+        let wt = create_worktree(&repo, "compat1", "main").await.unwrap();
+
+        let live = registrations(&repo).await.unwrap();
+        let plain_raw = git_output(&repo, &["worktree", "list", "--porcelain"])
+            .await
+            .unwrap();
+        let from_plain = parse_registrations(&plain_raw, false);
+
+        assert_eq!(live, from_plain);
+        assert!(live.iter().any(|entry| entry.path == wt
+            && entry.branch.as_deref() == Some("refs/heads/multicc/compat1")));
 
         let _ = std::fs::remove_dir_all(&repo);
     }
