@@ -29,32 +29,188 @@ struct KeySpec {
 }
 
 const KEY_TABLE: &[KeySpec] = &[
-    KeySpec { name: "Enter", key: "Enter", code: "Enter", vk: 13, text: Some("\r") },
-    KeySpec { name: "Tab", key: "Tab", code: "Tab", vk: 9, text: Some("\t") },
-    KeySpec { name: "Escape", key: "Escape", code: "Escape", vk: 27, text: None },
-    KeySpec { name: "Backspace", key: "Backspace", code: "Backspace", vk: 8, text: None },
-    KeySpec { name: "Delete", key: "Delete", code: "Delete", vk: 46, text: None },
-    KeySpec { name: "ArrowUp", key: "ArrowUp", code: "ArrowUp", vk: 38, text: None },
-    KeySpec { name: "ArrowDown", key: "ArrowDown", code: "ArrowDown", vk: 40, text: None },
-    KeySpec { name: "ArrowLeft", key: "ArrowLeft", code: "ArrowLeft", vk: 37, text: None },
-    KeySpec { name: "ArrowRight", key: "ArrowRight", code: "ArrowRight", vk: 39, text: None },
-    KeySpec { name: "Home", key: "Home", code: "Home", vk: 36, text: None },
-    KeySpec { name: "End", key: "End", code: "End", vk: 35, text: None },
-    KeySpec { name: "PageUp", key: "PageUp", code: "PageUp", vk: 33, text: None },
-    KeySpec { name: "PageDown", key: "PageDown", code: "PageDown", vk: 34, text: None },
-    KeySpec { name: "Space", key: " ", code: "Space", vk: 32, text: Some(" ") },
-    KeySpec { name: "F1", key: "F1", code: "F1", vk: 112, text: None },
-    KeySpec { name: "F2", key: "F2", code: "F2", vk: 113, text: None },
-    KeySpec { name: "F3", key: "F3", code: "F3", vk: 114, text: None },
-    KeySpec { name: "F4", key: "F4", code: "F4", vk: 115, text: None },
-    KeySpec { name: "F5", key: "F5", code: "F5", vk: 116, text: None },
-    KeySpec { name: "F6", key: "F6", code: "F6", vk: 117, text: None },
-    KeySpec { name: "F7", key: "F7", code: "F7", vk: 118, text: None },
-    KeySpec { name: "F8", key: "F8", code: "F8", vk: 119, text: None },
-    KeySpec { name: "F9", key: "F9", code: "F9", vk: 120, text: None },
-    KeySpec { name: "F10", key: "F10", code: "F10", vk: 121, text: None },
-    KeySpec { name: "F11", key: "F11", code: "F11", vk: 122, text: None },
-    KeySpec { name: "F12", key: "F12", code: "F12", vk: 123, text: None },
+    KeySpec {
+        name: "Enter",
+        key: "Enter",
+        code: "Enter",
+        vk: 13,
+        text: Some("\r"),
+    },
+    KeySpec {
+        name: "Tab",
+        key: "Tab",
+        code: "Tab",
+        vk: 9,
+        text: Some("\t"),
+    },
+    KeySpec {
+        name: "Escape",
+        key: "Escape",
+        code: "Escape",
+        vk: 27,
+        text: None,
+    },
+    KeySpec {
+        name: "Backspace",
+        key: "Backspace",
+        code: "Backspace",
+        vk: 8,
+        text: None,
+    },
+    KeySpec {
+        name: "Delete",
+        key: "Delete",
+        code: "Delete",
+        vk: 46,
+        text: None,
+    },
+    KeySpec {
+        name: "ArrowUp",
+        key: "ArrowUp",
+        code: "ArrowUp",
+        vk: 38,
+        text: None,
+    },
+    KeySpec {
+        name: "ArrowDown",
+        key: "ArrowDown",
+        code: "ArrowDown",
+        vk: 40,
+        text: None,
+    },
+    KeySpec {
+        name: "ArrowLeft",
+        key: "ArrowLeft",
+        code: "ArrowLeft",
+        vk: 37,
+        text: None,
+    },
+    KeySpec {
+        name: "ArrowRight",
+        key: "ArrowRight",
+        code: "ArrowRight",
+        vk: 39,
+        text: None,
+    },
+    KeySpec {
+        name: "Home",
+        key: "Home",
+        code: "Home",
+        vk: 36,
+        text: None,
+    },
+    KeySpec {
+        name: "End",
+        key: "End",
+        code: "End",
+        vk: 35,
+        text: None,
+    },
+    KeySpec {
+        name: "PageUp",
+        key: "PageUp",
+        code: "PageUp",
+        vk: 33,
+        text: None,
+    },
+    KeySpec {
+        name: "PageDown",
+        key: "PageDown",
+        code: "PageDown",
+        vk: 34,
+        text: None,
+    },
+    KeySpec {
+        name: "Space",
+        key: " ",
+        code: "Space",
+        vk: 32,
+        text: Some(" "),
+    },
+    KeySpec {
+        name: "F1",
+        key: "F1",
+        code: "F1",
+        vk: 112,
+        text: None,
+    },
+    KeySpec {
+        name: "F2",
+        key: "F2",
+        code: "F2",
+        vk: 113,
+        text: None,
+    },
+    KeySpec {
+        name: "F3",
+        key: "F3",
+        code: "F3",
+        vk: 114,
+        text: None,
+    },
+    KeySpec {
+        name: "F4",
+        key: "F4",
+        code: "F4",
+        vk: 115,
+        text: None,
+    },
+    KeySpec {
+        name: "F5",
+        key: "F5",
+        code: "F5",
+        vk: 116,
+        text: None,
+    },
+    KeySpec {
+        name: "F6",
+        key: "F6",
+        code: "F6",
+        vk: 117,
+        text: None,
+    },
+    KeySpec {
+        name: "F7",
+        key: "F7",
+        code: "F7",
+        vk: 118,
+        text: None,
+    },
+    KeySpec {
+        name: "F8",
+        key: "F8",
+        code: "F8",
+        vk: 119,
+        text: None,
+    },
+    KeySpec {
+        name: "F9",
+        key: "F9",
+        code: "F9",
+        vk: 120,
+        text: None,
+    },
+    KeySpec {
+        name: "F10",
+        key: "F10",
+        code: "F10",
+        vk: 121,
+        text: None,
+    },
+    KeySpec {
+        name: "F11",
+        key: "F11",
+        code: "F11",
+        vk: 122,
+        text: None,
+    },
+    KeySpec {
+        name: "F12",
+        key: "F12",
+        code: "F12",
+        vk: 123,
+        text: None,
+    },
 ];
 
 fn lookup_named(raw: &str) -> Option<&'static KeySpec> {
@@ -63,11 +219,7 @@ fn lookup_named(raw: &str) -> Option<&'static KeySpec> {
     }
     let mut chars = raw.chars();
     let first = chars.next()?;
-    let title = format!(
-        "{}{}",
-        first.to_uppercase(),
-        chars.as_str().to_lowercase()
-    );
+    let title = format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase());
     KEY_TABLE.iter().find(|s| s.name == title)
 }
 
@@ -89,11 +241,19 @@ pub fn parse_chord(input: &str) -> MbResult<Chord> {
 pub fn parse_chord_for_platform(input: &str, is_macos: bool) -> MbResult<Chord> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err(MbError::usage("press needs a key name (e.g. Enter, Meta+a)"));
+        return Err(MbError::usage(
+            "press needs a key name (e.g. Enter, Meta+a)",
+        ));
     }
-    let parts: Vec<&str> = trimmed.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = trimmed
+        .split('+')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     if parts.is_empty() {
-        return Err(MbError::usage("press needs a key name (e.g. Enter, Meta+a)"));
+        return Err(MbError::usage(
+            "press needs a key name (e.g. Enter, Meta+a)",
+        ));
     }
 
     let mut modifiers = 0u32;
@@ -107,7 +267,11 @@ pub fn parse_chord_for_platform(input: &str, is_macos: bool) -> MbResult<Chord> 
             "metaorcontrol" | "cmdorctrl" | "commandorcontrol" => {
                 modifiers |= if is_macos { MOD_META } else { MOD_CTRL };
             }
-            _ => return Err(MbError::usage(format!("unknown modifier \"{m}\" in \"{input}\""))),
+            _ => {
+                return Err(MbError::usage(format!(
+                    "unknown modifier \"{m}\" in \"{input}\""
+                )))
+            }
         }
     }
 
@@ -174,7 +338,9 @@ pub fn parse_chord_for_platform(input: &str, is_macos: bool) -> MbResult<Chord> 
         });
     }
 
-    Err(MbError::usage(format!("unknown key \"{key_part}\" in \"{input}\"")))
+    Err(MbError::usage(format!(
+        "unknown key \"{key_part}\" in \"{input}\""
+    )))
 }
 
 pub fn key_event_params(chord: &Chord, event_type: &str) -> Value {
@@ -183,7 +349,10 @@ pub fn key_event_params(chord: &Chord, event_type: &str) -> Value {
     map.insert("modifiers".into(), json!(chord.modifiers));
     map.insert("key".into(), json!(chord.key));
     map.insert("code".into(), json!(chord.code));
-    map.insert("windowsVirtualKeyCode".into(), json!(chord.virtual_key_code));
+    map.insert(
+        "windowsVirtualKeyCode".into(),
+        json!(chord.virtual_key_code),
+    );
     map.insert("nativeVirtualKeyCode".into(), json!(chord.virtual_key_code));
     if event_type == "keyDown" || event_type == "char" {
         if let Some(ref t) = chord.text {

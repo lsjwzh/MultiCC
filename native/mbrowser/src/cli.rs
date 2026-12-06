@@ -120,7 +120,10 @@ pub struct ParsedArgs {
 
 impl ParsedArgs {
     pub fn flag_bool(&self, key: &str) -> bool {
-        self.flags.get(key).and_then(Value::as_bool).unwrap_or(false)
+        self.flags
+            .get(key)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
     }
 
     pub fn flag_str(&self, key: &str) -> Option<&str> {
@@ -263,7 +266,9 @@ pub fn command_args(command: &str, rest: &[String]) -> Value {
             json!({ "ref": on(0), "text": text })
         }
         "press" => json!({ "key": on(0) }),
-        "select" => json!({ "ref": on(0), "value": rest.get(1..).map(|s| s.join(" ")).unwrap_or_default() }),
+        "select" => {
+            json!({ "ref": on(0), "value": rest.get(1..).map(|s| s.join(" ")).unwrap_or_default() })
+        }
         "hover" => json!({ "ref": on(0) }),
         "scroll" => {
             if let Some(first) = on(0) {
@@ -367,7 +372,9 @@ fn assert_profile_exists(name: &str) -> MbResult<()> {
     if !isolation::is_iso_ref(name) && !lifecycle::profile_exists(name) {
         return Err(MbError::new(
             "not_created",
-            format!("profile {name} does not exist; create it with `mbrowser start {name} --create`"),
+            format!(
+                "profile {name} does not exist; create it with `mbrowser start {name} --create`"
+            ),
         ));
     }
     Ok(())
@@ -440,7 +447,9 @@ async fn dispatch_command(cmd: &str, parsed: &ParsedArgs) -> MbResult<Value> {
         return match cmd {
             "doctor" => lifecycle::doctor().await,
             "profiles" => lifecycle::profiles().await,
-            "envs" => iso_commands::envs_command(parsed.positional.get(1).map(String::as_str)).await,
+            "envs" => {
+                iso_commands::envs_command(parsed.positional.get(1).map(String::as_str)).await
+            }
             "route" => {
                 let target = parsed
                     .positional
@@ -539,7 +548,10 @@ async fn dispatch_command(cmd: &str, parsed: &ParsedArgs) -> MbResult<Value> {
     }
 
     if !PAGE_COMMANDS.contains(&cmd) {
-        return Err(MbError::new("unknown_command", format!("unknown command {cmd}")));
+        return Err(MbError::new(
+            "unknown_command",
+            format!("unknown command {cmd}"),
+        ));
     }
 
     let rest = if parsed.positional.len() > 1 {

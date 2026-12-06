@@ -17,7 +17,10 @@ pub fn to_cookie_param(cookie: &Value) -> Option<Value> {
     let value = obj.get("value").and_then(Value::as_str).unwrap_or("");
     let path = obj.get("path").and_then(Value::as_str).unwrap_or("/");
     let secure = obj.get("secure").and_then(Value::as_bool).unwrap_or(false);
-    let http_only = obj.get("httpOnly").and_then(Value::as_bool).unwrap_or(false);
+    let http_only = obj
+        .get("httpOnly")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let mut out = Map::new();
     out.insert("name".into(), json!(name));
@@ -36,7 +39,13 @@ pub fn to_cookie_param(cookie: &Value) -> Option<Value> {
         }
     }
 
-    for key in ["sameSite", "priority", "sourceScheme", "sourcePort", "partitionKey"] {
+    for key in [
+        "sameSite",
+        "priority",
+        "sourceScheme",
+        "sourcePort",
+        "partitionKey",
+    ] {
         if let Some(v) = obj.get(key) {
             if !v.is_null() {
                 out.insert(key.into(), v.clone());
@@ -52,7 +61,12 @@ pub async fn export_main_cookies() -> MbResult<Vec<Value>> {
     let endpoint = gateway::main_endpoint(&env, None, None).await?;
     let client = CdpClient::connect(&endpoint, gateway::APPROVAL_TIMEOUT_MS).await?;
     let res = client
-        .send("Storage.getCookies", json!({}), None, gateway::APPROVAL_TIMEOUT_MS)
+        .send(
+            "Storage.getCookies",
+            json!({}),
+            None,
+            gateway::APPROVAL_TIMEOUT_MS,
+        )
         .await;
     client.close();
     let val = res?;
@@ -72,14 +86,24 @@ pub async fn import_cookies(client: &CdpClient, raw_cookies: &[Value]) -> Value 
 
     for chunk in params.chunks(CHUNK_SIZE) {
         let res = client
-            .send("Storage.setCookies", json!({ "cookies": chunk }), None, 30_000)
+            .send(
+                "Storage.setCookies",
+                json!({ "cookies": chunk }),
+                None,
+                30_000,
+            )
             .await;
         if res.is_ok() {
             imported += chunk.len();
         } else {
             for single in chunk {
                 let single_res = client
-                    .send("Storage.setCookies", json!({ "cookies": [single] }), None, 10_000)
+                    .send(
+                        "Storage.setCookies",
+                        json!({ "cookies": [single] }),
+                        None,
+                        10_000,
+                    )
                     .await;
                 if single_res.is_ok() {
                     imported += 1;

@@ -54,8 +54,8 @@ pub fn normalize_url(input: &str) -> MbResult<String> {
         return Ok(trimmed.to_string());
     }
     static DOMAIN_RE: OnceLock<Regex> = OnceLock::new();
-    let domain_re = DOMAIN_RE
-        .get_or_init(|| Regex::new(r"(?i)^[\w.-]+\.[a-z]{2,}(:\d+)?([/?#]|$)").unwrap());
+    let domain_re =
+        DOMAIN_RE.get_or_init(|| Regex::new(r"(?i)^[\w.-]+\.[a-z]{2,}(:\d+)?([/?#]|$)").unwrap());
     if domain_re.is_match(trimmed) {
         return Ok(format!("https://{trimmed}"));
     }
@@ -172,7 +172,11 @@ async fn call_on_node(
             .unwrap_or("JS exception");
         return Err(MbError::new("js_error", msg));
     }
-    Ok(res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null))
+    Ok(res
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .cloned()
+        .unwrap_or(Value::Null))
 }
 
 #[derive(Debug, Clone)]
@@ -356,7 +360,9 @@ fn num_arg(args: &Value, key: &str) -> Option<f64> {
 }
 
 fn usize_arg(args: &Value, key: &str) -> Option<usize> {
-    num_arg(args, key).filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as usize)
+    num_arg(args, key)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| n as usize)
 }
 
 pub async fn dispatch(
@@ -412,7 +418,10 @@ pub async fn dispatch(
         }
         _ => {
             let session = session.ok_or_else(|| {
-                MbError::new("no_tab", format!("command {command} requires an active tab"))
+                MbError::new(
+                    "no_tab",
+                    format!("command {command} requires an active tab"),
+                )
             })?;
             dispatch_page(daemon, session, owner, command, args).await
         }
@@ -430,7 +439,10 @@ async fn dispatch_page(
         "snapshot" => {
             let (title, url) = page_info_synced(daemon, session).await;
             let (main_nodes, frames) = session.collect_frames().await?;
-            let interactive = args.get("interactive").and_then(Value::as_bool).unwrap_or(false);
+            let interactive = args
+                .get("interactive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let max_chars = usize_arg(args, "maxChars");
             let tab_short = short_id(&session.target_id).to_string();
             let out = snapshot::render_snapshot(
@@ -470,14 +482,21 @@ async fn dispatch_page(
                 .ok_or_else(|| MbError::usage("open needs a URL"))?;
             let url = normalize_url(raw_url)?;
             let new_tab = args.get("newTab").and_then(Value::as_bool).unwrap_or(false);
-            let new_window = args.get("newWindow").and_then(Value::as_bool).unwrap_or(false);
+            let new_window = args
+                .get("newWindow")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if new_tab || new_window {
                 let (tid, new_sess) = daemon.create_tab(owner, &url, new_window).await?;
                 let _ = wait_for_load(&new_sess, 15_000).await;
                 let (title, final_url) = page_info_synced(daemon, &new_sess).await;
                 let kind = if new_window { "window" } else { "tab" };
                 let sid = short_id(&tid);
-                let title_disp = if title.is_empty() { "(untitled)" } else { &title };
+                let title_disp = if title.is_empty() {
+                    "(untitled)"
+                } else {
+                    &title
+                };
                 return Ok(json!({
                     "text": format!("open {url} in a new background {kind} {sid} — {title_disp}"),
                     "targetId": tid,
@@ -502,7 +521,11 @@ async fn dispatch_page(
             if !after_url.is_empty() && after_url != url {
                 text.push_str(&format!(" (redirected to {after_url})"));
             }
-            let title_disp = if title.is_empty() { "(untitled)" } else { &title };
+            let title_disp = if title.is_empty() {
+                "(untitled)"
+            } else {
+                &title
+            };
             text.push_str(&format!(" — {title_disp}"));
             Ok(json!({
                 "text": text,
@@ -512,7 +535,10 @@ async fn dispatch_page(
             }))
         }
         "click" => {
-            let ref_id = args.get("ref").and_then(Value::as_str).filter(|s| !s.is_empty());
+            let ref_id = args
+                .get("ref")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
             let xy = match (num_arg(args, "x"), num_arg(args, "y")) {
                 (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
                 _ => None,
@@ -545,7 +571,8 @@ async fn dispatch_page(
                     call_on_node(session, entry.backend_dom_node_id, js, vec![], true).await?;
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     let (_, after_url) = page_info_synced(daemon, session).await;
-                    let mut text = format!("click {rid}: no visible box, used the js-click fallback");
+                    let mut text =
+                        format!("click {rid}: no visible box, used the js-click fallback");
                     if !after_url.is_empty() && after_url != before_url {
                         text.push_str(&format!(" — {after_url}"));
                     }
@@ -558,11 +585,7 @@ async fn dispatch_page(
             } else {
                 let (x, y) = xy.unwrap();
                 (
-                    ClickPoint {
-                        x,
-                        y,
-                        source: "xy",
-                    },
+                    ClickPoint { x, y, source: "xy" },
                     format!("click --xy {},{}", x.round() as i64, y.round() as i64),
                 )
             };
@@ -776,7 +799,9 @@ async fn dispatch_page(
                 .await;
             let pt = clickable_point(session, entry.backend_dom_node_id)
                 .await
-                .ok_or_else(|| MbError::new("not_visible", format!("{ref_id} has no visible box")))?;
+                .ok_or_else(|| {
+                    MbError::new("not_visible", format!("{ref_id} has no visible box"))
+                })?;
             session
                 .send(
                     "Input.dispatchMouseEvent",
@@ -802,11 +827,17 @@ async fn dispatch_page(
                 "right" => (px, 0.0),
                 _ => (0.0, px),
             };
-            let (x, y) = if let Some(rid) = args.get("ref").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let (x, y) = if let Some(rid) = args
+                .get("ref")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 let entry = session.resolve_ref(rid).await?;
                 let pt = clickable_point(session, entry.backend_dom_node_id)
                     .await
-                    .ok_or_else(|| MbError::new("not_visible", format!("{rid} has no visible box")))?;
+                    .ok_or_else(|| {
+                        MbError::new("not_visible", format!("{rid} has no visible box"))
+                    })?;
                 (pt.x, pt.y)
             } else {
                 let (vw, vh, _, _) = viewport_metrics(session).await;
@@ -851,7 +882,13 @@ async fn dispatch_page(
                 .and_then(|v| v.get("result").and_then(|r| r.get("value")).cloned());
             let pos_str = pos
                 .as_ref()
-                .and_then(|p| Some(format!("{},{}", p.get("x")?.as_i64()?, p.get("y")?.as_i64()?)))
+                .and_then(|p| {
+                    Some(format!(
+                        "{},{}",
+                        p.get("x")?.as_i64()?,
+                        p.get("y")?.as_i64()?
+                    ))
+                })
                 .unwrap_or_else(|| "unknown".to_string());
             Ok(json!({
                 "text": format!("scroll ok (deltaX={dx}, deltaY={dy}); scroll={pos_str}"),
@@ -883,9 +920,7 @@ async fn dispatch_page(
                 let abs = if p.is_absolute() {
                     p.to_path_buf()
                 } else {
-                    std::env::current_dir()
-                        .unwrap_or_default()
-                        .join(p)
+                    std::env::current_dir().unwrap_or_default().join(p)
                 };
                 if !abs.is_file() {
                     return Err(MbError::usage(format!("file not found: {f}")));
@@ -927,7 +962,11 @@ async fn dispatch_page(
             }))
         }
         "screenshot" => {
-            let out_path = if let Some(out) = args.get("out").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let out_path = if let Some(out) = args
+                .get("out")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 let p = Path::new(out);
                 if p.is_absolute() {
                     p.to_path_buf()
@@ -943,11 +982,17 @@ async fn dispatch_page(
 
             let mut params = json!({ "format": "png" });
             let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
-            if let Some(rid) = args.get("ref").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(rid) = args
+                .get("ref")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 let entry = session.resolve_ref(rid).await?;
                 let (x, y, w, h) = rect_of(session, entry.backend_dom_node_id)
                     .await
-                    .ok_or_else(|| MbError::new("not_visible", format!("{rid} has no visible box")))?;
+                    .ok_or_else(|| {
+                        MbError::new("not_visible", format!("{rid} has no visible box"))
+                    })?;
                 params["clip"] = json!({
                     "x": x,
                     "y": y,
@@ -964,8 +1009,14 @@ async fn dispatch_page(
                 let cs = metrics
                     .get("cssContentSize")
                     .or_else(|| metrics.get("contentSize"));
-                let w = cs.and_then(|c| c.get("width")).and_then(Value::as_f64).unwrap_or(1440.0);
-                let h = cs.and_then(|c| c.get("height")).and_then(Value::as_f64).unwrap_or(900.0);
+                let w = cs
+                    .and_then(|c| c.get("width"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1440.0);
+                let h = cs
+                    .and_then(|c| c.get("height"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(900.0);
                 params["clip"] = json!({
                     "x": 0,
                     "y": 0,
@@ -983,10 +1034,17 @@ async fn dispatch_page(
                 .get("data")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| MbError::new("screenshot_failed", "Page.captureScreenshot returned no image data"))?;
+                .ok_or_else(|| {
+                    MbError::new(
+                        "screenshot_failed",
+                        "Page.captureScreenshot returned no image data",
+                    )
+                })?;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64)
-                .map_err(|e| MbError::new("screenshot_failed", format!("decode png base64: {e}")))?;
+                .map_err(|e| {
+                    MbError::new("screenshot_failed", format!("decode png base64: {e}"))
+                })?;
             if let Some(parent) = out_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -1001,7 +1059,11 @@ async fn dispatch_page(
         }
         "text" => {
             let max_chars = usize_arg(args, "maxChars").unwrap_or(8000);
-            let full = if let Some(rid) = args.get("ref").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let full = if let Some(rid) = args
+                .get("ref")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 let entry = session.resolve_ref(rid).await?;
                 let val = call_on_node(
                     session,
@@ -1041,10 +1103,7 @@ async fn dispatch_page(
             let total_chars = full.chars().count();
             let (text, truncated) = if total_chars > max_chars {
                 let head: String = full.chars().take(max_chars).collect();
-                (
-                    format!("{head}\n[...TRUNCATED at {max_chars} chars]"),
-                    true,
-                )
+                (format!("{head}\n[...TRUNCATED at {max_chars} chars]"), true)
             } else {
                 (full, false)
             };
@@ -1122,13 +1181,20 @@ async fn dispatch_page(
             let timeout_s = num_arg(args, "timeout").unwrap_or(15.0);
             let timeout_ms = (timeout_s.max(0.1) * 1000.0) as u64;
             let ms = num_arg(args, "ms").map(|v| v.max(0.0) as u64);
-            let want_text = args.get("text").and_then(Value::as_str).filter(|s| !s.is_empty());
-            let want_sel = args.get("selector").and_then(Value::as_str).filter(|s| !s.is_empty());
+            let want_text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let want_sel = args
+                .get("selector")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
             let want_load = args.get("load").and_then(Value::as_bool).unwrap_or(false);
             let want_idle = args.get("idle").and_then(Value::as_bool).unwrap_or(false);
             let quiet_ms = num_arg(args, "quietMs").unwrap_or(500.0).max(50.0) as u64;
 
-            if ms.is_none() && want_text.is_none() && want_sel.is_none() && !want_load && !want_idle {
+            if ms.is_none() && want_text.is_none() && want_sel.is_none() && !want_load && !want_idle
+            {
                 return Err(MbError::usage(
                     "wait needs at least one condition (--text, --selector, --load, --idle, or --ms)",
                 ));
@@ -1193,7 +1259,11 @@ async fn dispatch_page(
                         )
                         .await
                         .ok()
-                        .and_then(|v| v.get("result").and_then(|r| r.get("value")).and_then(Value::as_bool))
+                        .and_then(|v| {
+                            v.get("result")
+                                .and_then(|r| r.get("value"))
+                                .and_then(Value::as_bool)
+                        })
                         .unwrap_or(false);
                     if !ok {
                         all_ok = false;
@@ -1213,7 +1283,11 @@ async fn dispatch_page(
                             )
                             .await
                             .ok()
-                            .and_then(|v| v.get("result").and_then(|r| r.get("value")).and_then(Value::as_bool))
+                            .and_then(|v| {
+                                v.get("result")
+                                    .and_then(|r| r.get("value"))
+                                    .and_then(Value::as_bool)
+                            })
                             .unwrap_or(false);
                         if !ok {
                             all_ok = false;
@@ -1270,7 +1344,10 @@ async fn dispatch_page(
             let hist = session
                 .send("Page.getNavigationHistory", json!({}), 10_000)
                 .await?;
-            let idx = hist.get("currentIndex").and_then(Value::as_i64).unwrap_or(0);
+            let idx = hist
+                .get("currentIndex")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             let entries = hist
                 .get("entries")
                 .and_then(Value::as_array)
@@ -1296,7 +1373,11 @@ async fn dispatch_page(
                 .await?;
             let _ = wait_for_load(session, 15_000).await;
             let (title, url) = page_info_synced(daemon, session).await;
-            let title_disp = if title.is_empty() { "(untitled)" } else { &title };
+            let title_disp = if title.is_empty() {
+                "(untitled)"
+            } else {
+                &title
+            };
             Ok(json!({
                 "text": format!("{command} ok — {title_disp} {url}"),
                 "url": url,
@@ -1310,7 +1391,11 @@ async fn dispatch_page(
                 .await?;
             let loaded = wait_for_load(session, 30_000).await;
             let (title, url) = page_info_synced(daemon, session).await;
-            let title_disp = if title.is_empty() { "(untitled)" } else { &title };
+            let title_disp = if title.is_empty() {
+                "(untitled)"
+            } else {
+                &title
+            };
             let status = if loaded { "ok" } else { "timed out" };
             Ok(json!({
                 "text": format!("reload {status} — {title_disp} {url}"),
@@ -1326,7 +1411,10 @@ async fn dispatch_page(
                 .unwrap_or("accept");
             let prompt_text = args.get("text").and_then(Value::as_str);
             let Some(info) = session.dialog() else {
-                return Err(MbError::new("no_dialog", "no JavaScript dialog is currently open"));
+                return Err(MbError::new(
+                    "no_dialog",
+                    "no JavaScript dialog is currently open",
+                ));
             };
             let accept = decision != "dismiss";
             let mut params = json!({ "accept": accept });
@@ -1337,7 +1425,11 @@ async fn dispatch_page(
                 .send("Page.handleJavaScriptDialog", params, 10_000)
                 .await?;
             session.clear_dialog();
-            let with_text = if prompt_text.is_some() { " with text" } else { "" };
+            let with_text = if prompt_text.is_some() {
+                " with text"
+            } else {
+                ""
+            };
             Ok(json!({
                 "text": format!("dialog {decision}{with_text} — {}: {}", info.dialog_type, info.message),
                 "type": info.dialog_type,

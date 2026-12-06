@@ -297,9 +297,7 @@ fn is_safe_relative_path(rel: &str) -> bool {
     let path = Path::new(rel);
     !rel.is_empty()
         && !path.is_absolute()
-        && path
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
+        && path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 fn write_converted_skill(
@@ -551,7 +549,8 @@ fn perform_sync(package_root: &Path, home_dir: &Path, dry_run: bool) -> SyncSnap
         }
     }
 
-    let reverse_import_count = import_provider_skills(home_dir, &shared_dir, dry_run, &mut warnings);
+    let reverse_import_count =
+        import_provider_skills(home_dir, &shared_dir, dry_run, &mut warnings);
     let skill_names = list_shared_skills(&shared_dir);
 
     let mut providers = Vec::with_capacity(TARGETS.len());
@@ -957,7 +956,8 @@ mod tests {
         fs::create_dir_all(src.join("bin")).expect("create bin");
         fs::create_dir_all(src.join("scripts")).expect("create scripts");
         fs::write(src.join("bin/cli-tool"), "echo cli").expect("write bin/cli-tool");
-        fs::write(src.join("scripts/run.sh"), "#!/bin/sh\necho ok\n").expect("write scripts/run.sh");
+        fs::write(src.join("scripts/run.sh"), "#!/bin/sh\necho ok\n")
+            .expect("write scripts/run.sh");
         fs::write(src.join("scripts/data.txt"), "not a script\n").expect("write scripts/data.txt");
 
         #[cfg(unix)]
@@ -1038,8 +1038,7 @@ mod tests {
             None,
         );
         fs::create_dir_all(claude_custom.join("references")).expect("create references");
-        fs::write(claude_custom.join("references/guide.md"), "guide content")
-            .expect("write guide");
+        fs::write(claude_custom.join("references/guide.md"), "guide content").expect("write guide");
 
         let snap = perform_sync(&pkg, &home, false);
         assert_eq!(snap.reverse_import_count, 1);
@@ -1054,8 +1053,7 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let claude_meta =
-                fs::symlink_metadata(&claude_custom).expect("stat claude symlink");
+            let claude_meta = fs::symlink_metadata(&claude_custom).expect("stat claude symlink");
             assert!(
                 claude_meta.file_type().is_symlink(),
                 "original claude dir should be replaced by symlink"

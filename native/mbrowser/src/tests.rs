@@ -3,8 +3,8 @@ use crate::chrome;
 use crate::cli::{camel, command_args, parse_args, LIFECYCLE_COMMANDS, USAGE};
 use crate::gateway;
 use crate::isolation::{
-    daemon_name, host_of, is_isolation_plugin, parse_iso_ref, profile_sites, route_target,
-    site_of, IsoEnvironment, SiteStat,
+    daemon_name, host_of, is_isolation_plugin, parse_iso_ref, profile_sites, route_target, site_of,
+    IsoEnvironment, SiteStat,
 };
 use crate::keys::{key_event_params, parse_chord_for_platform, MOD_CTRL, MOD_META, MOD_SHIFT};
 use crate::paths as P;
@@ -100,7 +100,10 @@ fn cli_usage_layout_and_command_disjointness() {
         "  attach NAME --cdp-url http://127.0.0.1:PORT",
         "  stop [NAME|--all] [--keep-chrome]",
     ] {
-        assert!(USAGE.lines().any(|l| l == line), "missing USAGE line: {line}");
+        assert!(
+            USAGE.lines().any(|l| l == line),
+            "missing USAGE line: {line}"
+        );
     }
 }
 
@@ -132,7 +135,10 @@ fn snapshot_rendering_refs_frames_and_truncation() {
     }
 
     assert_eq!(role_of(&json!({ "role": { "value": "button" } })), "button");
-    assert_eq!(name_of(&json!({ "name": { "value": "  Hi\n  there " } })), "Hi there");
+    assert_eq!(
+        name_of(&json!({ "name": { "value": "  Hi\n  there " } })),
+        "Hi there"
+    );
     assert_eq!(node_value(&json!({ "value": { "value": 42 } })), "42");
     let pm = property_map(&json!({
         "properties": [{ "name": "checked", "value": { "value": "true" } }]
@@ -178,13 +184,17 @@ fn snapshot_rendering_refs_frames_and_truncation() {
             header: true,
         },
     );
-    assert!(out.text.starts_with("page: Demo — https://example.com  [tab abcd1234]"));
+    assert!(out
+        .text
+        .starts_with("page: Demo — https://example.com  [tab abcd1234]"));
     assert!(out.text.contains("heading \"Title\" [level=2]"));
     assert!(out.text.contains("button \"Save\" [e1]"));
     assert!(out.text.contains("button \"Save\" [e2]"));
     assert!(out.text.contains("text \"Hello World\""));
     assert!(out.text.contains("link \"Inside\" [e3]"));
-    assert!(out.text.contains("iframe \"ads\" (cross-origin, not expanded)"));
+    assert!(out
+        .text
+        .contains("iframe \"ads\" (cross-origin, not expanded)"));
     assert_eq!(out.refs["e1"].nth, 0);
     assert_eq!(out.refs["e2"].nth, 1);
     assert_eq!(out.refs["e3"].backend_dom_node_id, 99);
@@ -250,12 +260,18 @@ fn paths_validation_and_urls() {
     assert!(!P::validate_name("a/b"));
     assert!(!P::validate_name(&"a".repeat(65)));
 
-    assert_eq!(domain_from_url("https://User:Pass@Sub.Example.COM/p?q=1"), Some("sub.example.com".into()));
+    assert_eq!(
+        domain_from_url("https://User:Pass@Sub.Example.COM/p?q=1"),
+        Some("sub.example.com".into())
+    );
     assert_eq!(domain_from_url("about:blank"), None);
     assert_eq!(domain_from_url("javascript:alert(1)"), None);
 
     assert_eq!(normalize_url("example.com").unwrap(), "https://example.com");
-    assert_eq!(normalize_url("localhost:3000").unwrap(), "http://localhost:3000");
+    assert_eq!(
+        normalize_url("localhost:3000").unwrap(),
+        "http://localhost:3000"
+    );
     assert_eq!(normalize_url("about:blank").unwrap(), "about:blank");
 }
 
@@ -291,7 +307,10 @@ fn isolation_sites_routing_and_sqlite() {
     assert_eq!(site_of("seller-us.tiktok.com"), "tiktok.com");
     assert_eq!(site_of("foo.bar.co.uk"), "bar.co.uk");
     assert_eq!(site_of("127.0.0.1"), "127.0.0.1");
-    assert_eq!(host_of("https://Shop.Example.COM/a").unwrap(), "shop.example.com");
+    assert_eq!(
+        host_of("https://Shop.Example.COM/a").unwrap(),
+        "shop.example.com"
+    );
     assert!(host_of("about:blank").is_err());
 
     let r1 = parse_iso_ref("iso:shop-1").unwrap();
@@ -302,7 +321,9 @@ fn isolation_sites_routing_and_sqlite() {
     assert!(parse_iso_ref("iso:a/b/c").is_err());
     assert!(daemon_name("chrome-proxy-launcher", "shop").starts_with("iso-"));
 
-    assert!(is_isolation_plugin(&json!({ "commands": ["list", "launch", "browser-read"] })));
+    assert!(is_isolation_plugin(
+        &json!({ "commands": ["list", "launch", "browser-read"] })
+    ));
     assert!(!is_isolation_plugin(&json!({ "commands": ["list"] })));
 
     // Test real SQLite History + Cookies immutable read
@@ -311,14 +332,16 @@ fn isolation_sites_routing_and_sqlite() {
     fs::create_dir_all(&def_dir).unwrap();
     {
         let h = Connection::open(def_dir.join("History")).unwrap();
-        h.execute("CREATE TABLE urls (url TEXT, visit_count INTEGER)", []).unwrap();
+        h.execute("CREATE TABLE urls (url TEXT, visit_count INTEGER)", [])
+            .unwrap();
         h.execute(
             "INSERT INTO urls VALUES ('https://seller-us.tiktok.com/home', 5), ('https://ads.tiktok.com/x', 2)",
             [],
         )
         .unwrap();
         let c = Connection::open(def_dir.join("Cookies")).unwrap();
-        c.execute("CREATE TABLE cookies (host_key TEXT)", []).unwrap();
+        c.execute("CREATE TABLE cookies (host_key TEXT)", [])
+            .unwrap();
         c.execute(
             "INSERT INTO cookies VALUES ('.tiktok.com'), ('.doubleclick.net')",
             [],
@@ -405,7 +428,12 @@ fn seed_cookie_filtering_and_chrome_args() {
     assert_eq!(args.last().map(String::as_str), Some("about:blank"));
 
     let mut env = HashMap::new();
-    env.insert("MULTICC_GATEWAY_BIN".into(), "/opt/multicc/bin/multicc-gateway".into());
+    env.insert(
+        "MULTICC_GATEWAY_BIN".into(),
+        "/opt/multicc/bin/multicc-gateway".into(),
+    );
     let cands = gateway::binary_candidates(&env);
-    assert!(cands.iter().any(|p| p == std::path::Path::new("/opt/multicc/bin/multicc-cdpd")));
+    assert!(cands
+        .iter()
+        .any(|p| p == std::path::Path::new("/opt/multicc/bin/multicc-cdpd")));
 }

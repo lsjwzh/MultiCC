@@ -168,15 +168,17 @@ pub fn inspect_config_dir(dir: &Path) -> Value {
         .ok()
         .flatten()
         .unwrap_or(Value::Null);
-    let user = ["email", "nickName", "nickname", "userName", "username", "name"]
-        .into_iter()
-        .find_map(|k| {
-            user_state[k]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(str::to_owned);
+    let user = [
+        "email", "nickName", "nickname", "userName", "username", "name",
+    ]
+    .into_iter()
+    .find_map(|k| {
+        user_state[k]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+    .map(str::to_owned);
     json!({
         "loggedIn": has_storage || has_security,
         "user": user,

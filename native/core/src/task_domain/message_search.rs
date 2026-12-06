@@ -249,9 +249,11 @@ fn delete_session_markers(db: &Connection, id: &str) -> rusqlite::Result<usize> 
 fn read_tail_state(db: &Connection, id: &str) -> Result<Option<TailState>, String> {
     let key = format!("{TAIL_MARKER}{id}");
     let raw: Option<String> = db
-        .query_row("SELECT value FROM search_meta WHERE key = ?", [&key], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT value FROM search_meta WHERE key = ?",
+            [&key],
+            |row| row.get(0),
+        )
         .optional()
         .map_err(error)?;
     let Some(raw) = raw else {
@@ -628,8 +630,7 @@ fn scan_jsonl_into_stage(
                     if ring.len() > LAG_LINES {
                         ring.pop_front();
                     }
-                    if let Err(err) =
-                        stage_message(&mut insert, &value, mtime, &mut ord, &mut seen)
+                    if let Err(err) = stage_message(&mut insert, &value, mtime, &mut ord, &mut seen)
                     {
                         return Err(error(err));
                     }
@@ -1117,7 +1118,10 @@ mod tests {
     }
 
     fn jsonl_line(id: &str, role: &str, content: &str, ts: i64) -> String {
-        format!("{}\n", json!({"id": id, "role": role, "content": content, "ts": ts}))
+        format!(
+            "{}\n",
+            json!({"id": id, "role": role, "content": content, "ts": ts})
+        )
     }
 
     #[test]
@@ -1128,7 +1132,12 @@ mod tests {
             format!(
                 "{}{}",
                 jsonl_line("m1", "user", "排查网关连接池耗尽的问题", 1_700_000_001_000),
-                jsonl_line("m2", "assistant", "已定位到 RedisPool 泄漏", 1_700_000_002_000)
+                jsonl_line(
+                    "m2",
+                    "assistant",
+                    "已定位到 RedisPool 泄漏",
+                    1_700_000_002_000
+                )
             ),
         )
         .unwrap();
@@ -1176,9 +1185,19 @@ mod tests {
         let path = root.transcript("s-inc");
         let initial = [
             jsonl_line("m1", "user", "第一轮讨论数据库索引策略", 1_700_000_001_000),
-            jsonl_line("m2", "assistant", "建议使用复合索引加速查询", 1_700_000_002_000),
+            jsonl_line(
+                "m2",
+                "assistant",
+                "建议使用复合索引加速查询",
+                1_700_000_002_000,
+            ),
             jsonl_line("m3", "user", "第二轮排查消息队列积压", 1_700_000_003_000),
-            jsonl_line("m4", "assistant", "增加消费者并发度可以缓解积压", 1_700_000_004_000),
+            jsonl_line(
+                "m4",
+                "assistant",
+                "增加消费者并发度可以缓解积压",
+                1_700_000_004_000,
+            ),
             jsonl_line("m5", "user", "第三轮核对缓存失效时间", 1_700_000_005_000),
         ]
         .concat();
@@ -1207,8 +1226,13 @@ mod tests {
         {
             let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
             file.write_all(
-                jsonl_line("m6", "assistant", "补充布隆过滤器防止缓存穿透", 1_700_000_006_000)
-                    .as_bytes(),
+                jsonl_line(
+                    "m6",
+                    "assistant",
+                    "补充布隆过滤器防止缓存穿透",
+                    1_700_000_006_000,
+                )
+                .as_bytes(),
             )
             .unwrap();
             file.write_all(
@@ -1270,12 +1294,32 @@ mod tests {
 
         // Rewrite prefix in place (changes bytes before resume offset -> falls back to full scan).
         let rewritten = [
-            jsonl_line("m1", "user", "彻底重写首行改成全新的量子加密协议讨论", 1_700_000_010_000),
-            jsonl_line("m2", "assistant", "建议使用复合索引加速查询", 1_700_000_002_000),
+            jsonl_line(
+                "m1",
+                "user",
+                "彻底重写首行改成全新的量子加密协议讨论",
+                1_700_000_010_000,
+            ),
+            jsonl_line(
+                "m2",
+                "assistant",
+                "建议使用复合索引加速查询",
+                1_700_000_002_000,
+            ),
             jsonl_line("m3", "user", "第二轮排查消息队列积压", 1_700_000_003_000),
-            jsonl_line("m4", "assistant", "增加消费者并发度可以缓解积压", 1_700_000_004_000),
+            jsonl_line(
+                "m4",
+                "assistant",
+                "增加消费者并发度可以缓解积压",
+                1_700_000_004_000,
+            ),
             jsonl_line("m5", "user", "第三轮核对缓存失效时间", 1_700_000_005_000),
-            jsonl_line("m6", "assistant", "补充布隆过滤器防止缓存穿透", 1_700_000_006_000),
+            jsonl_line(
+                "m6",
+                "assistant",
+                "补充布隆过滤器防止缓存穿透",
+                1_700_000_006_000,
+            ),
         ]
         .concat();
         fs::write(&path, &rewritten).unwrap();
@@ -1310,7 +1354,12 @@ mod tests {
         assert_eq!(new_present.as_array().unwrap().len(), 1);
 
         // Truncate file to 1 line -> falls back to full scan and removes pruned tail chunks.
-        let truncated = jsonl_line("m1", "user", "截断后只剩一条关于微服务熔断的记录", 1_700_000_020_000);
+        let truncated = jsonl_line(
+            "m1",
+            "user",
+            "截断后只剩一条关于微服务熔断的记录",
+            1_700_000_020_000,
+        );
         fs::write(&path, &truncated).unwrap();
         let mut db = open(root.path()).unwrap();
         let after_truncate = sync_file(&mut db, "s-inc", "d1", &path, None).unwrap();
@@ -1353,7 +1402,12 @@ mod tests {
         .unwrap();
         fs::write(
             root.transcript("s2"),
-            jsonl_line("m2", "assistant", "支付回调签名校验已支持 SHA256", 1_700_000_002_000),
+            jsonl_line(
+                "m2",
+                "assistant",
+                "支付回调签名校验已支持 SHA256",
+                1_700_000_002_000,
+            ),
         )
         .unwrap();
         assert!(sync_session(root.path(), "s1", "d1").unwrap());
@@ -1362,7 +1416,12 @@ mod tests {
         // Write s3 without syncing it yet.
         fs::write(
             root.transcript("s3"),
-            jsonl_line("m3", "user", "新增支付回调签名校验告警通知", 1_700_000_003_000),
+            jsonl_line(
+                "m3",
+                "user",
+                "新增支付回调签名校验告警通知",
+                1_700_000_003_000,
+            ),
         )
         .unwrap();
 

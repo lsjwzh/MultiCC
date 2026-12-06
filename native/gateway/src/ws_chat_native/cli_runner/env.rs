@@ -599,29 +599,52 @@ mod tests {
         });
         fs::write(dir.join("providers.json"), providers.to_string()).unwrap();
 
-        let rec_dsh = js::from_serde(&json!({"id": "s-dsh", "cli": "dsh", "provider": "prov-anth"}));
-        let dsh = prepare_vendor_provider_for_candidate(&dir, &dir, "dsh", &rec_dsh, "prov-anth", None)
-            .unwrap()
-            .expect("dsh plan");
-        assert!(dsh.env.iter().any(|(k, v)| k == "DEEPSEEK_API_KEY" && v == "sk-anth-secret-1234"));
+        let rec_dsh =
+            js::from_serde(&json!({"id": "s-dsh", "cli": "dsh", "provider": "prov-anth"}));
+        let dsh =
+            prepare_vendor_provider_for_candidate(&dir, &dir, "dsh", &rec_dsh, "prov-anth", None)
+                .unwrap()
+                .expect("dsh plan");
+        assert!(dsh
+            .env
+            .iter()
+            .any(|(k, v)| k == "DEEPSEEK_API_KEY" && v == "sk-anth-secret-1234"));
         assert!(dsh.redactions.iter().any(|s| s == "sk-anth-secret-1234"));
 
-        let rec_kimi = js::from_serde(&json!({"id": "s-kimi", "cli": "kimi", "provider": "prov-oai"}));
-        let kimi = prepare_vendor_provider_for_candidate(&dir, &dir, "kimi", &rec_kimi, "prov-oai", None)
-            .unwrap()
-            .expect("kimi plan");
-        assert!(kimi.env.iter().any(|(k, v)| k == "KIMI_API_KEY" && v == "sk-oai-secret-5678"));
+        let rec_kimi =
+            js::from_serde(&json!({"id": "s-kimi", "cli": "kimi", "provider": "prov-oai"}));
+        let kimi =
+            prepare_vendor_provider_for_candidate(&dir, &dir, "kimi", &rec_kimi, "prov-oai", None)
+                .unwrap()
+                .expect("kimi plan");
+        assert!(kimi
+            .env
+            .iter()
+            .any(|(k, v)| k == "KIMI_API_KEY" && v == "sk-oai-secret-5678"));
 
-        let rec_grok = js::from_serde(&json!({"id": "s-grok", "cli": "grok", "provider": "prov-anth"}));
-        let grok = prepare_vendor_provider_for_candidate(&dir, &dir, "grok", &rec_grok, "prov-anth", None)
-            .unwrap()
-            .expect("grok plan");
-        assert!(grok.env.iter().any(|(k, v)| k == "MULTICC_GROK_API_KEY" && v == "sk-anth-secret-1234"));
+        let rec_grok =
+            js::from_serde(&json!({"id": "s-grok", "cli": "grok", "provider": "prov-anth"}));
+        let grok =
+            prepare_vendor_provider_for_candidate(&dir, &dir, "grok", &rec_grok, "prov-anth", None)
+                .unwrap()
+                .expect("grok plan");
+        assert!(grok
+            .env
+            .iter()
+            .any(|(k, v)| k == "MULTICC_GROK_API_KEY" && v == "sk-anth-secret-1234"));
 
-        let rec_oc = js::from_serde(&json!({"id": "s-oc", "cli": "opencode", "provider": "prov-anth"}));
-        let oc = prepare_vendor_provider_for_candidate(&dir, &dir, "opencode", &rec_oc, "prov-anth", None)
-            .unwrap()
-            .expect("opencode plan");
+        let rec_oc =
+            js::from_serde(&json!({"id": "s-oc", "cli": "opencode", "provider": "prov-anth"}));
+        let oc = prepare_vendor_provider_for_candidate(
+            &dir,
+            &dir,
+            "opencode",
+            &rec_oc,
+            "prov-anth",
+            None,
+        )
+        .unwrap()
+        .expect("opencode plan");
         let oc_cfg = oc
             .env
             .iter()
@@ -632,10 +655,12 @@ mod tests {
         assert!(oc_cfg.contains("sk-anth-secret-1234"));
         assert!(oc.redactions.iter().any(|s| s == "sk-anth-secret-1234"));
 
-        let rec_zc = js::from_serde(&json!({"id": "s-zc", "cli": "zcode", "provider": "prov-anth"}));
-        let zc = prepare_vendor_provider_for_candidate(&dir, &dir, "zcode", &rec_zc, "prov-anth", None)
-            .unwrap()
-            .expect("zcode plan");
+        let rec_zc =
+            js::from_serde(&json!({"id": "s-zc", "cli": "zcode", "provider": "prov-anth"}));
+        let zc =
+            prepare_vendor_provider_for_candidate(&dir, &dir, "zcode", &rec_zc, "prov-anth", None)
+                .unwrap()
+                .expect("zcode plan");
         let zc_home = zc
             .env
             .iter()
@@ -656,7 +681,8 @@ mod tests {
             multicc_core::random_id::random_uuid_v4().unwrap()
         ));
         fs::create_dir_all(&home).unwrap();
-        let oauth = multicc_core::codebuddy_accounts::create_oauth_account(&home, "工作号").unwrap();
+        let oauth =
+            multicc_core::codebuddy_accounts::create_oauth_account(&home, "工作号").unwrap();
         let oauth_id = oauth["id"].as_str().unwrap();
         let key_acct = multicc_core::codebuddy_accounts::create_api_key_account(
             &home,

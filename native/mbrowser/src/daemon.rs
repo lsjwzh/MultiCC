@@ -141,7 +141,11 @@ impl Daemon {
         if let Some(parent) = self.log_path.parent() {
             let _ = P::ensure_dir(parent, 0o700);
         }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.log_path) {
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
+        {
             let _ = writeln!(f, "[{ts}] {line}");
         }
     }
@@ -180,7 +184,10 @@ impl Daemon {
                             if P::process_alive(pid as u32) {
                                 return Err(MbError::new(
                                     "daemon_running",
-                                    format!("daemon for {} is already running (pid {pid})", self.profile),
+                                    format!(
+                                        "daemon for {} is already running (pid {pid})",
+                                        self.profile
+                                    ),
                                 ));
                             }
                         }
@@ -311,7 +318,10 @@ impl Daemon {
 
     fn notify(&self, owner: &str, message: String) {
         let mut g = self.inner.lock().unwrap();
-        g.notices.entry(owner.to_string()).or_default().push(message);
+        g.notices
+            .entry(owner.to_string())
+            .or_default()
+            .push(message);
     }
 
     fn take_notices(&self, owner: &str) -> Vec<String> {
@@ -341,7 +351,11 @@ impl Daemon {
     fn current_tab(&self, owner: &str) -> Option<String> {
         let g = self.inner.lock().unwrap();
         let cur = g.owners.get(owner)?.current.as_ref()?;
-        if g.targets.get(cur).map(|t| t.target_type == "page").unwrap_or(false) {
+        if g.targets
+            .get(cur)
+            .map(|t| t.target_type == "page")
+            .unwrap_or(false)
+        {
             Some(cur.clone())
         } else {
             None
@@ -410,10 +424,7 @@ impl Daemon {
             .find_target(selector)
             .ok_or_else(|| MbError::new("no_target", format!("no tab matching {selector}")))?;
         let tab_owner = self.owner_of(&target.id);
-        let foreign = tab_owner
-            .as_deref()
-            .map(|o| o != owner)
-            .unwrap_or(false);
+        let foreign = tab_owner.as_deref().map(|o| o != owner).unwrap_or(false);
         {
             let mut g = self.inner.lock().unwrap();
             let os = g.owners.entry(owner.to_string()).or_default();
@@ -497,8 +508,9 @@ impl Daemon {
                 .ok_or_else(|| MbError::new("no_target", format!("no tab matching {sel}")))?
                 .id
         } else {
-            self.current_tab(owner)
-                .ok_or_else(|| MbError::new("no_target", "this session has no current tab to close"))?
+            self.current_tab(owner).ok_or_else(|| {
+                MbError::new("no_target", "this session has no current tab to close")
+            })?
         };
 
         let tab_owner = self.owner_of(&target_id);
@@ -584,11 +596,30 @@ impl Daemon {
                 let Some(info) = params.get("targetInfo") else {
                     return;
                 };
-                let tid = info.get("targetId").and_then(Value::as_str).unwrap_or("").to_string();
-                let ttype = info.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-                let title = info.get("title").and_then(Value::as_str).unwrap_or("").to_string();
-                let url = info.get("url").and_then(Value::as_str).unwrap_or("").to_string();
-                let opener = info.get("openerId").and_then(Value::as_str).map(str::to_string);
+                let tid = info
+                    .get("targetId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let ttype = info
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let title = info
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let url = info
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let opener = info
+                    .get("openerId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 if tid.is_empty() {
                     return;
                 }
@@ -637,10 +668,13 @@ impl Daemon {
                     return;
                 }
                 let mut g = daemon.inner.lock().unwrap();
-                let entry = g.targets.entry(tid.to_string()).or_insert_with(|| TargetInfo {
-                    id: tid.to_string(),
-                    ..Default::default()
-                });
+                let entry = g
+                    .targets
+                    .entry(tid.to_string())
+                    .or_insert_with(|| TargetInfo {
+                        id: tid.to_string(),
+                        ..Default::default()
+                    });
                 if let Some(t) = info.get("type").and_then(Value::as_str) {
                     entry.target_type = t.to_string();
                 }
@@ -684,7 +718,10 @@ impl Daemon {
         {
             let daemon = self.clone();
             client.on("Target.detachedFromTarget", move |params, _| {
-                let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
+                let sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 if sid.is_empty() {
                     return;
                 }
@@ -709,7 +746,12 @@ impl Daemon {
         }));
 
         client
-            .send("Target.setDiscoverTargets", json!({ "discover": true }), None, 10_000)
+            .send(
+                "Target.setDiscoverTargets",
+                json!({ "discover": true }),
+                None,
+                10_000,
+            )
             .await?;
         let targets_res = client
             .send("Target.getTargets", json!({}), None, 10_000)
@@ -719,7 +761,11 @@ impl Daemon {
             g.targets.clear();
             if let Some(arr) = targets_res.get("targetInfos").and_then(Value::as_array) {
                 for info in arr {
-                    let tid = info.get("targetId").and_then(Value::as_str).unwrap_or("").to_string();
+                    let tid = info
+                        .get("targetId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     if tid.is_empty() {
                         continue;
                     }
@@ -727,10 +773,25 @@ impl Daemon {
                         tid.clone(),
                         TargetInfo {
                             id: tid,
-                            target_type: info.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
-                            title: info.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
-                            url: info.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
-                            opener_id: info.get("openerId").and_then(Value::as_str).map(str::to_string),
+                            target_type: info
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            title: info
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            url: info
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            opener_id: info
+                                .get("openerId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
                         },
                     );
                 }
@@ -748,8 +809,13 @@ impl Daemon {
         let info = main_chrome::ensure_main(None, true, main_chrome::LAUNCH_TIMEOUT_MS).await?;
         let env = P::env_map();
         let lane = format!("mbrowser-{}", self.profile);
-        let endpoint = gateway::main_endpoint(&env, Some(&lane), Some(gateway::MAIN_LANE_TTL_S as f64)).await?;
-        self.log(&format!("connecting main via {}", gateway::redact(&endpoint)));
+        let endpoint =
+            gateway::main_endpoint(&env, Some(&lane), Some(gateway::MAIN_LANE_TTL_S as f64))
+                .await?;
+        self.log(&format!(
+            "connecting main via {}",
+            gateway::redact(&endpoint)
+        ));
         let client = CdpClient::connect(&endpoint, gateway::APPROVAL_TIMEOUT_MS).await?;
         {
             let mut g = self.inner.lock().unwrap();
@@ -768,14 +834,22 @@ impl Daemon {
         let (cdp_url, via_gateway) = {
             let g = self.inner.lock().unwrap();
             (
-                g.cdp_url.clone().ok_or_else(|| MbError::new("attach", "missing cdpUrl"))?,
+                g.cdp_url
+                    .clone()
+                    .ok_or_else(|| MbError::new("attach", "missing cdpUrl"))?,
                 g.gateway_attach,
             )
         };
         let ws_url = if via_gateway {
             let env = P::env_map();
             let lane = format!("mbrowser-{}", self.profile);
-            gateway::browser_endpoint(&env, &cdp_url, Some(&lane), Some(gateway::MAIN_LANE_TTL_S as f64)).await?
+            gateway::browser_endpoint(
+                &env,
+                &cdp_url,
+                Some(&lane),
+                Some(gateway::MAIN_LANE_TTL_S as f64),
+            )
+            .await?
         } else if cdp_url.starts_with("ws://") || cdp_url.starts_with("wss://") {
             cdp_url.clone()
         } else {
@@ -842,7 +916,10 @@ impl Daemon {
                                     g.headed = h;
                                 }
                             }
-                            self.log(&format!("reused running Chrome pid={holder_pid} port={}", ap.port));
+                            self.log(&format!(
+                                "reused running Chrome pid={holder_pid} port={}",
+                                ap.port
+                            ));
                             return self.wire_cdp(client).await;
                         }
                     }
@@ -911,54 +988,56 @@ impl Daemon {
         trigger: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MbResult<()>> + Send + 'a>> {
         Box::pin(async move {
-        let _guard = self.lifecycle_lock.lock().await;
-        let now = now_ms();
-        {
-            let mut g = self.inner.lock().unwrap();
-            if g.phase == "ready" && g.cdp.as_ref().map(|c| !c.is_closed()).unwrap_or(false) {
-                return Ok(());
-            }
-            g.failures.retain(|t| now.saturating_sub(*t) <= FAILURE_WINDOW_MS);
-            if g.failures.len() >= MAX_FAILURES {
-                g.phase = "chrome-down".to_string();
-                return Err(MbError::new(
+            let _guard = self.lifecycle_lock.lock().await;
+            let now = now_ms();
+            {
+                let mut g = self.inner.lock().unwrap();
+                if g.phase == "ready" && g.cdp.as_ref().map(|c| !c.is_closed()).unwrap_or(false) {
+                    return Ok(());
+                }
+                g.failures
+                    .retain(|t| now.saturating_sub(*t) <= FAILURE_WINDOW_MS);
+                if g.failures.len() >= MAX_FAILURES {
+                    g.phase = "chrome-down".to_string();
+                    return Err(MbError::new(
                     "chrome_down",
                     format!("Chrome crashed {MAX_FAILURES} times within 10 minutes; refusing to relaunch"),
                 ));
-            }
-            g.phase = "relaunching".to_string();
-        }
-        self.log(&format!("relaunching Chrome ({trigger})"));
-        let mut last_err = None;
-        for (attempt, &delay) in BACKOFF_MS.iter().enumerate() {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-            }
-            match self.launch_managed(&json!({})).await {
-                Ok(()) => {
-                    let mut g = self.inner.lock().unwrap();
-                    g.restarts += 1;
-                    return Ok(());
                 }
-                Err(e) => {
-                    self.log(&format!("relaunch attempt {} failed: {e}", attempt + 1));
-                    let mut g = self.inner.lock().unwrap();
-                    g.failures.push(now_ms());
-                    last_err = Some(e);
+                g.phase = "relaunching".to_string();
+            }
+            self.log(&format!("relaunching Chrome ({trigger})"));
+            let mut last_err = None;
+            for (attempt, &delay) in BACKOFF_MS.iter().enumerate() {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                match self.launch_managed(&json!({})).await {
+                    Ok(()) => {
+                        let mut g = self.inner.lock().unwrap();
+                        g.restarts += 1;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        self.log(&format!("relaunch attempt {} failed: {e}", attempt + 1));
+                        let mut g = self.inner.lock().unwrap();
+                        g.failures.push(now_ms());
+                        last_err = Some(e);
+                    }
                 }
             }
-        }
-        let mut g = self.inner.lock().unwrap();
-        g.phase = "chrome-down".to_string();
-        Err(last_err.unwrap_or_else(|| MbError::new("chrome_down", "failed to relaunch Chrome")))
+            let mut g = self.inner.lock().unwrap();
+            g.phase = "chrome-down".to_string();
+            Err(last_err
+                .unwrap_or_else(|| MbError::new("chrome_down", "failed to relaunch Chrome")))
         })
     }
 
     async fn ensure_ready(self: &Arc<Self>) -> MbResult<()> {
         let (is_ready, kind, attach_only, gw_attach) = {
             let g = self.inner.lock().unwrap();
-            let ready = g.phase == "ready"
-                && g.cdp.as_ref().map(|c| !c.is_closed()).unwrap_or(false);
+            let ready =
+                g.phase == "ready" && g.cdp.as_ref().map(|c| !c.is_closed()).unwrap_or(false);
             (ready, g.kind.clone(), g.attach_only, g.gateway_attach)
         };
         if is_ready {
@@ -1017,7 +1096,10 @@ impl Daemon {
                 if let Some(obj) = desc.as_object_mut() {
                     obj.insert("config".into(), cfg.unwrap_or(Value::Null));
                     obj.insert("tabs".into(), Value::Array(tabs));
-                    obj.insert("current".into(), current.map(Value::String).unwrap_or(Value::Null));
+                    obj.insert(
+                        "current".into(),
+                        current.map(Value::String).unwrap_or(Value::Null),
+                    );
                     obj.insert("snapshotRefs".into(), json!(snap_refs));
                 }
                 Ok(desc)
@@ -1032,7 +1114,8 @@ impl Daemon {
                 {
                     keep_chrome = true;
                 }
-                self.keep_chrome_on_exit.store(keep_chrome, Ordering::SeqCst);
+                self.keep_chrome_on_exit
+                    .store(keep_chrome, Ordering::SeqCst);
                 let d = self.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1089,7 +1172,12 @@ impl Daemon {
                     g.pages.clear();
                     g.targets.clear();
                     g.headed = want_headed;
-                    (g.chrome_pid.take(), g.port.take(), g.user_data_dir.clone(), old_cdp)
+                    (
+                        g.chrome_pid.take(),
+                        g.port.take(),
+                        g.user_data_dir.clone(),
+                        old_cdp,
+                    )
                 };
                 if let Some(c) = old_cdp {
                     c.close();
@@ -1113,7 +1201,9 @@ impl Daemon {
             }
             "import-cookies" => {
                 if self.inner.lock().unwrap().kind != "managed" {
-                    return Err(MbError::usage("import-cookies only applies to managed profiles"));
+                    return Err(MbError::usage(
+                        "import-cookies only applies to managed profiles",
+                    ));
                 }
                 self.ensure_ready().await?;
                 let cdp = self
@@ -1149,9 +1239,9 @@ impl Daemon {
                     }
                     None
                 } else if let Some(sel) = explicit_tab {
-                    let target = self
-                        .find_target(sel)
-                        .ok_or_else(|| MbError::new("no_target", format!("no tab matching {sel}")))?;
+                    let target = self.find_target(sel).ok_or_else(|| {
+                        MbError::new("no_target", format!("no tab matching {sel}"))
+                    })?;
                     let to = self.owner_of(&target.id);
                     if to.as_deref() != Some(owner) {
                         foreign = true;
@@ -1196,7 +1286,10 @@ impl Daemon {
                     if let Some(obj) = result.as_object_mut() {
                         obj.insert("notice".into(), json!(notices.join("; ")));
                         if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                            obj.insert("text".into(), json!(format!("{}\n{t}", notices.join("\n"))));
+                            obj.insert(
+                                "text".into(),
+                                json!(format!("{}\n{t}", notices.join("\n"))),
+                            );
                         }
                     }
                 }
@@ -1291,7 +1384,10 @@ pub async fn run_daemon(profile: &str) -> i32 {
             return 1;
         }
     };
-    daemon.log(&format!("daemon start pid={} version={VERSION}", std::process::id()));
+    daemon.log(&format!(
+        "daemon start pid={} version={VERSION}",
+        std::process::id()
+    ));
 
     if let Err(e) = daemon.acquire_lock() {
         daemon.log(&format!("boot failed: {}: {}", e.code, e.message));
@@ -1343,7 +1439,10 @@ pub async fn run_daemon(profile: &str) -> i32 {
                 } else {
                     "managed".to_string()
                 };
-                g.headed = options.get("headed").and_then(Value::as_bool).unwrap_or(false);
+                g.headed = options
+                    .get("headed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             }
 
             if attach_only {
@@ -1381,7 +1480,10 @@ pub async fn run_daemon(profile: &str) -> i32 {
                 l
             }
             Err(e) => {
-                daemon.log(&format!("boot failed: ipc: bind {}: {e}", daemon.socket_path.display()));
+                daemon.log(&format!(
+                    "boot failed: ipc: bind {}: {e}",
+                    daemon.socket_path.display()
+                ));
                 daemon.cleanup(true).await;
                 return 1;
             }
@@ -1406,7 +1508,10 @@ pub async fn run_daemon(profile: &str) -> i32 {
                 g.cdp.clone()
             };
             if let Some(c) = cdp {
-                if c.send("Browser.getVersion", json!({}), None, 5000).await.is_err() {
+                if c.send("Browser.getVersion", json!({}), None, 5000)
+                    .await
+                    .is_err()
+                {
                     health_daemon.on_chrome_lost("health check failed").await;
                 }
             }
@@ -1426,7 +1531,9 @@ pub async fn run_daemon(profile: &str) -> i32 {
                 _ = async { if let Some(ref mut s) = sigterm { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
                 _ = async { if let Some(ref mut s) = sigint { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
             }
-            sig_daemon.keep_chrome_on_exit.store(false, Ordering::SeqCst);
+            sig_daemon
+                .keep_chrome_on_exit
+                .store(false, Ordering::SeqCst);
             sig_daemon.shutdown_tx.notify_waiters();
         });
     }

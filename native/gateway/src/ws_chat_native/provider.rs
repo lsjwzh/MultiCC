@@ -1681,14 +1681,11 @@ pub(super) fn is_legacy_claude_official(root: &Path, id: &str) -> bool {
     if id == "claude-official" {
         return true;
     }
-    stored_catalog(root)
-        .ok()
-        .flatten()
-        .is_some_and(|rows| {
-            rows.iter()
-                .find(|row| row["id"] == id && row["appType"] == "claude")
-                .is_some_and(|row| provider_catalog::is_official(row).unwrap_or(false))
-        })
+    stored_catalog(root).ok().flatten().is_some_and(|rows| {
+        rows.iter()
+            .find(|row| row["id"] == id && row["appType"] == "claude")
+            .is_some_and(|row| provider_catalog::is_official(row).unwrap_or(false))
+    })
 }
 
 fn lookup_claude_provider(
@@ -1743,7 +1740,9 @@ async fn refresh_expired_claude_candidates(
             let acct = acct_id.to_owned();
             let needs_refresh = tokio::task::spawn_blocking(move || {
                 matches!(
-                    read_claude_official_token_sync(&home, &acct).err().as_deref(),
+                    read_claude_official_token_sync(&home, &acct)
+                        .err()
+                        .as_deref(),
                     Some("access_token_expired")
                 )
             })
@@ -2251,8 +2250,7 @@ fn choose(
         });
         let key = format!("claude:{id}");
         let entry = entries.get("entries").and_then(|entries| entries.get(&key));
-        let facts =
-            json!({"entry":entry.map(js::to_serde),"model":resolved_model,"now":auth_runtime::now_ms()});
+        let facts = json!({"entry":entry.map(js::to_serde),"model":resolved_model,"now":auth_runtime::now_ms()});
         let limit: Value =
             serde_json::from_str(&auto_provider_policy::limit_state(&facts.to_string())?)
                 .map_err(|_| "provider_limit_unavailable")?;
@@ -3372,8 +3370,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        claude_provider.subagent =
-            Provider::load_claude_subagent(&dir, &dir, &claude_record).await;
+        claude_provider.subagent = Provider::load_claude_subagent(&dir, &dir, &claude_record).await;
         assert_eq!(
             claude_provider.subagent.as_ref().map(|s| s.model.as_str()),
             Some("glm-sub-opus")
@@ -3938,9 +3935,13 @@ mod tests {
 
         // 1) Legacy empty-env claude-official and default auto-heal to native CLI route (Ok(None)).
         for legacy_id in ["claude-official", "default"] {
-            let rec = js::from_serde(&json!({"cli": "claude", "provider": legacy_id, "model": "sonnet"}));
+            let rec =
+                js::from_serde(&json!({"cli": "claude", "provider": legacy_id, "model": "sonnet"}));
             assert!(
-                Provider::load_fixed(&dir, &dir, &rec).await.unwrap().is_none(),
+                Provider::load_fixed(&dir, &dir, &rec)
+                    .await
+                    .unwrap()
+                    .is_none(),
                 "{legacy_id} should resolve cleanly to native CLI route"
             );
             assert!(is_legacy_claude_official(&dir, legacy_id));
@@ -3974,7 +3975,8 @@ mod tests {
             .iter()
             .any(|s| s.to_string_lossy() == "oauth-token-work"));
 
-        let personal_rec = js::from_serde(&json!({"cli": "claude", "provider": personal, "model": "sonnet"}));
+        let personal_rec =
+            js::from_serde(&json!({"cli": "claude", "provider": personal, "model": "sonnet"}));
         let personal_loaded = Provider::load_fixed(&dir, &dir, &personal_rec)
             .await
             .unwrap()
@@ -3991,7 +3993,9 @@ mod tests {
         );
 
         // 4) Non-existent named Claude account must fail instead of falling back to global CLI login.
-        let missing_rec = js::from_serde(&json!({"cli": "claude", "provider": "claude-official-0000000000000000"}));
+        let missing_rec = js::from_serde(
+            &json!({"cli": "claude", "provider": "claude-official-0000000000000000"}),
+        );
         assert_eq!(
             Provider::load_fixed(&dir, &dir, &missing_rec)
                 .await

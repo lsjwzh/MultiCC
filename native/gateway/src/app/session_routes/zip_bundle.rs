@@ -628,8 +628,7 @@ pub(super) fn rehydrate_zip_payload(
                 let mut next_files = Vec::new();
                 for file in files {
                     if let Some(zip_ref) = file.get("zipRef").and_then(Value::as_str) {
-                        if assert_safe_entry_name(zip_ref).is_ok()
-                            && zip_ref.starts_with("skills/")
+                        if assert_safe_entry_name(zip_ref).is_ok() && zip_ref.starts_with("skills/")
                         {
                             if let Some(data) = entries.get(zip_ref) {
                                 consumed_skill_entries.insert(zip_ref.to_owned());
@@ -832,11 +831,13 @@ fn is_safe_asset_leaf(raw_name: &str) -> bool {
     {
         return false;
     }
-    if raw_name.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+    if raw_name
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
         return false;
     }
-    handoff_env::safe_relative(&json!(raw_name))
-        .is_some_and(|rel| !rel.is_empty() && rel != ".")
+    handoff_env::safe_relative(&json!(raw_name)).is_some_and(|rel| !rel.is_empty() && rel != ".")
 }
 
 /// Extract assets safely into `dest_dir` (rejecting path traversal and
@@ -1005,9 +1006,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
 
 fn resolve_base_branch(worktree: &Path, hint: Option<&str>) -> Option<String> {
     if let Some(base) = hint.map(str::trim).filter(|s| !s.is_empty()) {
-        if run_git(worktree, &["rev-parse", "--verify", base])
-            .is_ok_and(|o| o.status.success())
-        {
+        if run_git(worktree, &["rev-parse", "--verify", base]).is_ok_and(|o| o.status.success()) {
             return Some(base.to_owned());
         }
     }
@@ -1057,8 +1056,11 @@ pub(super) fn try_create_git_bundle(
         .map(str::trim)
         .filter(|b| {
             !b.is_empty()
-                && run_git(worktree, &["rev-parse", "--verify", &format!("refs/heads/{b}")])
-                    .is_ok_and(|o| o.status.success())
+                && run_git(
+                    worktree,
+                    &["rev-parse", "--verify", &format!("refs/heads/{b}")],
+                )
+                .is_ok_and(|o| o.status.success())
         })
         .unwrap_or("HEAD");
     let range = format!("{base}..{tip}");
@@ -1082,12 +1084,14 @@ pub(super) fn try_create_git_bundle(
     }
     let nonce = multicc_core::random_id::random_uuid_v4()
         .unwrap_or_else(|_| format!("{}", crate::app::now_ms()));
-    let tmp_guard = TempFileGuard(
-        std::env::temp_dir().join(format!("multicc-handoff-git-{nonce}.bundle")),
-    );
+    let tmp_guard =
+        TempFileGuard(std::env::temp_dir().join(format!("multicc-handoff-git-{nonce}.bundle")));
     let tmp_str = tmp_guard.0.to_string_lossy().into_owned();
     let exclude_base = format!("^{base}");
-    let created = run_git(worktree, &["bundle", "create", &tmp_str, tip, &exclude_base]);
+    let created = run_git(
+        worktree,
+        &["bundle", "create", &tmp_str, tip, &exclude_base],
+    );
     let Ok(out) = created else {
         return (None, "git bundle create failed".to_owned());
     };
@@ -1243,9 +1247,8 @@ pub(super) fn restore_git_bundle(
             }
         })
         .collect();
-    let tmp_guard = TempFileGuard(
-        std::env::temp_dir().join(format!("multicc-import-{safe_nonce}.bundle")),
-    );
+    let tmp_guard =
+        TempFileGuard(std::env::temp_dir().join(format!("multicc-import-{safe_nonce}.bundle")));
     if let Err(err) = fs::write(&tmp_guard.0, bundle_bytes) {
         return GitRestoreOutcome {
             restored: false,
@@ -1735,8 +1738,8 @@ async fn handle_import_zip(app: &Arc<App>, ctx: &RequestCtx, body: Body) -> Resp
         );
     }
 
-    let extracted =
-        tokio::task::spawn_blocking(move || -> Result<(Value, HashMap<String, Vec<u8>>), String> {
+    let extracted = tokio::task::spawn_blocking(
+        move || -> Result<(Value, HashMap<String, Vec<u8>>), String> {
             let entries = read_zip(&zip_bytes, ZipOptions::default())?;
             let mut by_name = HashMap::with_capacity(entries.len());
             for entry in entries {
@@ -1752,8 +1755,9 @@ async fn handle_import_zip(app: &Arc<App>, ctx: &RequestCtx, body: Body) -> Resp
                 return Err("bundle.json must contain a JSON object".to_string());
             }
             Ok((parsed, by_name))
-        })
-        .await;
+        },
+    )
+    .await;
 
     let (mut merged, zip_entries) = match extracted {
         Ok(Ok((Value::Object(map), entries))) => (map, entries),
@@ -1983,9 +1987,11 @@ mod tests {
         assert!(fs::read_to_string(dst_root.0.join("_cli/claude/TIPS.md"))
             .unwrap()
             .contains("cli tips"));
-        assert!(fs::read_to_string(dst_root.0.join("dir2/_shared/MEMORY.md"))
-            .unwrap()
-            .contains("shared note"));
+        assert!(
+            fs::read_to_string(dst_root.0.join("dir2/_shared/MEMORY.md"))
+                .unwrap()
+                .contains("shared note")
+        );
         assert_eq!(
             fs::read_to_string(dst_session_dir.join("task-GOAL.md")).unwrap(),
             "task goal"
@@ -2067,10 +2073,8 @@ mod tests {
         let img_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
         fs::write(&img_path, img_bytes).unwrap();
 
-        let zip_entries: HashMap<String, Vec<u8>> = HashMap::from([(
-            "assets/000-shot.png".to_owned(),
-            img_bytes.to_vec(),
-        )]);
+        let zip_entries: HashMap<String, Vec<u8>> =
+            HashMap::from([("assets/000-shot.png".to_owned(), img_bytes.to_vec())]);
         let mut payload = json!({
             "assets": {
                 "files": [
@@ -2152,8 +2156,7 @@ mod tests {
         git_ok(&src_repo, &["add", "feature.txt"]);
         git_ok(&src_repo, &["commit", "-m", "add feature"]);
 
-        let (exported, note) =
-            try_create_git_bundle(&src_repo, Some("feat/handoff"), Some("main"));
+        let (exported, note) = try_create_git_bundle(&src_repo, Some("feat/handoff"), Some("main"));
         let exported = exported.unwrap_or_else(|| panic!("expected git bundle, note={note}"));
         assert!(!exported.is_empty());
 
@@ -2205,7 +2208,11 @@ mod tests {
             None,
             Some(&dst_repo),
         );
-        assert!(clean.restored, "expected restore success, got {:?}", clean.note);
+        assert!(
+            clean.restored,
+            "expected restore success, got {:?}",
+            clean.note
+        );
         assert!(clean.git_ref.is_some());
         assert_eq!(clean.git_branch.as_deref(), Some("main"));
         assert_eq!(

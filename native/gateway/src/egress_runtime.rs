@@ -645,7 +645,10 @@ esac
             serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
         let expected_gw = parsed["gatewayBin"].as_str().unwrap().to_string();
         let expected_plugins = plugins_dir.to_string_lossy().into_owned();
-        assert_eq!(parsed["pluginsDir"].as_str(), Some(expected_plugins.as_str()));
+        assert_eq!(
+            parsed["pluginsDir"].as_str(),
+            Some(expected_plugins.as_str())
+        );
 
         let out = std::process::Command::new("/bin/sh")
             .args([

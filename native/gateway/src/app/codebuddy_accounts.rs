@@ -153,7 +153,8 @@ pub async fn handle(
         Route::Login => {
             let id = id_param(&ctx.path);
             let target = (!id.is_empty() && id != "local").then_some(id);
-            let spec = blocking(move || store::login_env_for_account(&home, target.as_deref())).await;
+            let spec =
+                blocking(move || store::login_env_for_account(&home, target.as_deref())).await;
             let (label, login_env) = match spec {
                 Ok(pair) => pair,
                 Err(err) => return express::json(ctx, 400, &json!({ "error": err }), &[]),
@@ -195,16 +196,13 @@ pub async fn handle(
             if !exists {
                 return express::json(ctx, 404, &json!({ "error": "账号不存在" }), &[]);
             }
-            let released = match super::session_routes::release_cli_account_references(
-                app,
-                "codebuddy",
-                &id,
-            )
-            .await
-            {
-                Ok(count) => count,
-                Err(err) => return express::error(ctx, 500, &err),
-            };
+            let released =
+                match super::session_routes::release_cli_account_references(app, "codebuddy", &id)
+                    .await
+                {
+                    Ok(count) => count,
+                    Err(err) => return express::error(ctx, 500, &err),
+                };
             match blocking(move || {
                 store::delete_account(&home, &id)?;
                 let mut snap = store::list_snapshot(&home);

@@ -468,7 +468,10 @@ pub(crate) fn scan_workspace_snapshot(
                     continue;
                 }
                 if let Ok(meta) = entry.metadata() {
-                    snapshot.insert(PathBuf::from(&rel_path), (meta.len(), metadata_mtime_ms(&meta)));
+                    snapshot.insert(
+                        PathBuf::from(&rel_path),
+                        (meta.len(), metadata_mtime_ms(&meta)),
+                    );
                 }
             }
         }
@@ -1098,7 +1101,10 @@ mod tests {
         assert_eq!(split, vec!["*.rs", "src/**/*.{ts,tsx}", "./Cargo.toml"]);
 
         // Default pattern fallback when omitted
-        assert_eq!(extract_glob_patterns(&json!({"type": "file-change"})), vec!["**/*"]);
+        assert_eq!(
+            extract_glob_patterns(&json!({"type": "file-change"})),
+            vec!["**/*"]
+        );
         assert_eq!(
             extract_glob_patterns(&json!({"type": "file-change", "glob": "*.rs,*.toml"})),
             vec!["*.rs", "*.toml"]
@@ -1158,7 +1164,14 @@ mod tests {
 
         // First scan establishes baseline only — never fires
         assert_eq!(
-            tracker.observe_snapshot(key.clone(), root.clone(), patterns.clone(), base.clone(), 3_000, 10_000),
+            tracker.observe_snapshot(
+                key.clone(),
+                root.clone(),
+                patterns.clone(),
+                base.clone(),
+                3_000,
+                10_000
+            ),
             None
         );
 
@@ -1166,7 +1179,14 @@ mod tests {
         let mut s1 = base.clone();
         s1.insert(PathBuf::from("src/a.rs"), (25, 11_000));
         assert_eq!(
-            tracker.observe_snapshot(key.clone(), root.clone(), patterns.clone(), s1.clone(), 3_000, 11_000),
+            tracker.observe_snapshot(
+                key.clone(),
+                root.clone(),
+                patterns.clone(),
+                s1.clone(),
+                3_000,
+                11_000
+            ),
             None
         );
 
@@ -1174,25 +1194,53 @@ mod tests {
         let mut s2 = s1.clone();
         s2.insert(PathBuf::from("src/b.rs"), (5, 13_000));
         assert_eq!(
-            tracker.observe_snapshot(key.clone(), root.clone(), patterns.clone(), s2.clone(), 3_000, 13_000),
+            tracker.observe_snapshot(
+                key.clone(),
+                root.clone(),
+                patterns.clone(),
+                s2.clone(),
+                3_000,
+                13_000
+            ),
             None
         );
 
         // Quiet scan at t=15_000 (2s < 3s debounce) — still waiting
         assert_eq!(
-            tracker.observe_snapshot(key.clone(), root.clone(), patterns.clone(), s2.clone(), 3_000, 15_000),
+            tracker.observe_snapshot(
+                key.clone(),
+                root.clone(),
+                patterns.clone(),
+                s2.clone(),
+                3_000,
+                15_000
+            ),
             None
         );
 
         // Quiet scan at t=16_000 (3s >= 3s debounce) — fires with both accumulated files
         assert_eq!(
-            tracker.observe_snapshot(key.clone(), root.clone(), patterns.clone(), s2.clone(), 3_000, 16_000),
+            tracker.observe_snapshot(
+                key.clone(),
+                root.clone(),
+                patterns.clone(),
+                s2.clone(),
+                3_000,
+                16_000
+            ),
             Some(vec!["src/a.rs".to_string(), "src/b.rs".to_string()])
         );
 
         // Subsequent quiet scan — does not fire again
         assert_eq!(
-            tracker.observe_snapshot(key.clone(), root.clone(), patterns.clone(), s2, 3_000, 20_000),
+            tracker.observe_snapshot(
+                key.clone(),
+                root.clone(),
+                patterns.clone(),
+                s2,
+                3_000,
+                20_000
+            ),
             None
         );
 
@@ -1239,7 +1287,10 @@ mod tests {
             "c.rs".to_string(),
             "d.rs".to_string(),
         ];
-        assert_eq!(format_file_change_reason(&many), "file:a.rs,b.rs,c.rs,...(+1)");
+        assert_eq!(
+            format_file_change_reason(&many),
+            "file:a.rs,b.rs,c.rs,...(+1)"
+        );
 
         let templated = json!({"prompt": "Review {{file}} among {{files}}"});
         assert_eq!(

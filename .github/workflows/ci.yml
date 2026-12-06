@@ -42,6 +42,8 @@ jobs:
       - name: Configure Rust module
         run: echo "MULTICC_RUST_PREBUILT_DIR=${{ runner.temp }}/multicc-rust-prebuilt" >> "$GITHUB_ENV"
       - name: Run deterministic, architecture, and repository governance suites
+        env:
+          MULTICC_GATEWAY_BIN: ${{ runner.temp }}/multicc-rust-prebuilt/linux-x64/multicc-gateway
         run: npm run test:deterministic
       - name: Validate API schemas, golden payloads, and compatibility
         run: npm run test:contracts

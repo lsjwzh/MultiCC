@@ -361,7 +361,13 @@ pub async fn main_endpoint(
     ttl_seconds: Option<f64>,
 ) -> MbResult<String> {
     let base = base_endpoint(env).await?;
-    Ok(endpoint_url(&base, Some("default"), None, lane, ttl_seconds))
+    Ok(endpoint_url(
+        &base,
+        Some("default"),
+        None,
+        lane,
+        ttl_seconds,
+    ))
 }
 
 pub async fn browser_endpoint(

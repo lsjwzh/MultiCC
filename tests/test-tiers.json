@@ -1059,6 +1059,16 @@
       ]
     },
     {
+      "path": "tests/test-air-console-workbench.js",
+      "tier": "flow",
+      "lane": "deterministic"
+    },
+    {
+      "path": "tests/test-air-directory-workbench.js",
+      "tier": "flow",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-air-employee-picker.js",
       "tier": "core",
       "lane": "deterministic",

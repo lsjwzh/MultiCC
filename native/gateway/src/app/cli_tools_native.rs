@@ -828,9 +828,9 @@ async fn handle_install_or_upgrade(
         .unwrap_or_default()
     };
 
-    let effective_version = requested_version.as_deref().or_else(|| {
-        (target == "claude").then_some(claude_lane::SUPPORTED_CLI_VERSION)
-    });
+    let effective_version = requested_version
+        .as_deref()
+        .or_else(|| (target == "claude").then_some(claude_lane::SUPPORTED_CLI_VERSION));
 
     let sep = std::path::MAIN_SEPARATOR.to_string();
     let native = state.request(

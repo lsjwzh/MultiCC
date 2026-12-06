@@ -510,7 +510,10 @@ async fn no_node_multi_account_clis_codebuddy_key_accounts_vendor_byok_and_gemin
         assert_eq!(json_body(patched, 200).await["cliAccounts"][cli], acct_id);
 
         let deleted = gateway
-            .admin(Method::DELETE, &format!("/api/cli-accounts/{cli}/{acct_id}"))
+            .admin(
+                Method::DELETE,
+                &format!("/api/cli-accounts/{cli}/{acct_id}"),
+            )
             .send()
             .await
             .unwrap();
@@ -581,7 +584,10 @@ async fn no_node_multi_account_clis_codebuddy_key_accounts_vendor_byok_and_gemin
         .send()
         .await
         .unwrap();
-    assert_eq!(json_body(cb_login, 200).await["sessionId"], "codebuddy-login");
+    assert_eq!(
+        json_body(cb_login, 200).await["sessionId"],
+        "codebuddy-login"
+    );
 
     // Deleting the bound codebuddy account releases the session reference cleanly.
     let cb_del = gateway

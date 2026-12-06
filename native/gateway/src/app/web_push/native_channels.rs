@@ -86,10 +86,7 @@ pub(super) fn load_active_fcm_devices(root: &Path) -> Result<Vec<Value>, ()> {
     }
 }
 
-pub(super) fn prune_fcm_devices(
-    root: &Path,
-    stale: &[(String, String, String)],
-) -> io::Result<()> {
+pub(super) fn prune_fcm_devices(root: &Path, stale: &[(String, String, String)]) -> io::Result<()> {
     if stale.is_empty() {
         return Ok(());
     }
@@ -107,9 +104,9 @@ pub(super) fn prune_fcm_devices(
             let id = row["id"].as_str().unwrap_or_default();
             let binding = row["binding"].as_str().unwrap_or_default();
             let token = row["token"].as_str().unwrap_or_default();
-            !stale
-                .iter()
-                .any(|(s_id, s_binding, s_token)| s_id == id && s_binding == binding && s_token == token)
+            !stale.iter().any(|(s_id, s_binding, s_token)| {
+                s_id == id && s_binding == binding && s_token == token
+            })
         })
         .collect();
     if next.len() != before {
@@ -342,7 +339,8 @@ pub(crate) async fn fcm_test(app: &App, ctx: &RequestCtx, body: &Value) -> Respo
                 token.to_owned(),
             )];
             let prune_root = app.data_root.clone();
-            let _ = tokio::task::spawn_blocking(move || prune_fcm_devices(&prune_root, &stale)).await;
+            let _ =
+                tokio::task::spawn_blocking(move || prune_fcm_devices(&prune_root, &stale)).await;
             express::json(
                 ctx,
                 502,

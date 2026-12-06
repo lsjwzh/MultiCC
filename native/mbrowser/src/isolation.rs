@@ -14,8 +14,8 @@ use url::Url;
 
 const SECOND_LEVEL: &[&str] = &[
     "co.uk", "org.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "com.hk", "com.tw",
-    "co.jp", "ne.jp", "or.jp", "co.kr", "com.au", "net.au", "co.nz", "com.sg", "com.my",
-    "com.in", "com.br", "com.mx", "com.tr", "co.za", "co.id", "com.vn", "com.ph",
+    "co.jp", "ne.jp", "or.jp", "co.kr", "com.au", "net.au", "co.nz", "com.sg", "com.my", "com.in",
+    "com.br", "com.mx", "com.tr", "co.za", "co.id", "com.vn", "com.ph",
 ];
 
 fn id_re() -> &'static Regex {
@@ -42,7 +42,12 @@ pub fn parse_iso_ref(raw: &str) -> MbResult<IsoRef> {
         return Err(MbError::usage("isolation ref needs an id: iso:<id>"));
     }
     if let Some((plug, prof)) = rest.split_once('/') {
-        if plug.is_empty() || prof.is_empty() || prof.contains('/') || !id_re().is_match(plug) || !id_re().is_match(prof) {
+        if plug.is_empty()
+            || prof.is_empty()
+            || prof.contains('/')
+            || !id_re().is_match(plug)
+            || !id_re().is_match(prof)
+        {
             return Err(MbError::usage(format!("invalid isolation ref: {raw}")));
         }
         return Ok(IsoRef {
@@ -97,7 +102,14 @@ pub fn host_of(target: &str) -> MbResult<String> {
         return Err(MbError::usage("domain or URL is required"));
     }
     let lowered = trimmed.to_lowercase();
-    for bad in ["about:", "file:", "data:", "javascript:", "chrome:", "chrome-extension:"] {
+    for bad in [
+        "about:",
+        "file:",
+        "data:",
+        "javascript:",
+        "chrome:",
+        "chrome-extension:",
+    ] {
         if lowered.starts_with(bad) {
             return Err(MbError::usage(format!(
                 "unsupported scheme in target: {target}"
@@ -148,7 +160,9 @@ fn open_immutable_ro(file: &Path) -> Result<Connection, rusqlite::Error> {
         .unwrap_or_else(|_| format!("file:{}?immutable=1", file.display()));
     Connection::open_with_flags(
         url,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
 }
 
@@ -156,7 +170,12 @@ fn extract_host_from_rest(rest: &str) -> String {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let no_user = authority.rsplit('@').next().unwrap_or(authority);
     if no_user.starts_with('[') {
-        no_user.split(']').next().unwrap_or(no_user).trim_start_matches('[').to_string()
+        no_user
+            .split(']')
+            .next()
+            .unwrap_or(no_user)
+            .trim_start_matches('[')
+            .to_string()
     } else {
         no_user.split(':').next().unwrap_or(no_user).to_string()
     }
@@ -314,11 +333,7 @@ pub async fn fetch_plugins() -> MbResult<Vec<Value>> {
     Ok(list.into_iter().filter(is_isolation_plugin).collect())
 }
 
-pub async fn run_plugin(
-    plugin_id: &str,
-    command: &str,
-    input: Option<Value>,
-) -> MbResult<Value> {
+pub async fn run_plugin(plugin_id: &str, command: &str, input: Option<Value>) -> MbResult<Value> {
     let encoded: String = url::form_urlencoded::byte_serialize(plugin_id.as_bytes()).collect();
     let url = format!("{}/api/plugins/{encoded}/run", base_url());
     let client = reqwest::Client::builder()
@@ -330,17 +345,12 @@ pub async fn run_plugin(
         Some(v) => json!({ "command": command, "input": v }),
         None => json!({ "command": command }),
     };
-    let resp = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            MbError::new(
-                "multicc_unavailable",
-                format!("cannot reach MultiCC at {}: {e}", base_url()),
-            )
-        })?;
+    let resp = client.post(&url).json(&body).send().await.map_err(|e| {
+        MbError::new(
+            "multicc_unavailable",
+            format!("cannot reach MultiCC at {}: {e}", base_url()),
+        )
+    })?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     let data: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
@@ -352,7 +362,10 @@ pub async fn run_plugin(
             .unwrap_or(&text);
         return Err(MbError::new(
             "plugin_error",
-            format!("plugin {plugin_id} {command} failed (HTTP {}): {msg}", status.as_u16()),
+            format!(
+                "plugin {plugin_id} {command} failed (HTTP {}): {msg}",
+                status.as_u16()
+            ),
         ));
     }
     if let Some(err) = data.get("error").and_then(Value::as_str) {
@@ -374,7 +387,10 @@ pub struct ControlInfo {
 }
 
 pub async fn control_of(profile: &Value, user_data_dir: &Path) -> ControlInfo {
-    let running = profile.get("running").and_then(Value::as_bool).unwrap_or(false);
+    let running = profile
+        .get("running")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if !running {
         return ControlInfo {
             control: "stopped".to_string(),
@@ -469,7 +485,8 @@ fn build_source_revision(profile: &Value, list_output: &Value) -> Value {
             .get("subscriptions")
             .and_then(Value::as_array)
             .and_then(|arr| {
-                arr.iter().find(|s| s.get("id").and_then(Value::as_str) == Some(sid))
+                arr.iter()
+                    .find(|s| s.get("id").and_then(Value::as_str) == Some(sid))
             })
             .map(|s| {
                 json!({
@@ -546,7 +563,10 @@ pub async fn list_environments() -> MbResult<Vec<IsoEnvironment>> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let running = prof.get("running").and_then(Value::as_bool).unwrap_or(false);
+            let running = prof
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let pid = prof.get("pid").and_then(Value::as_u64).map(|p| p as u32);
 
             let user_data_dir = prof
@@ -687,10 +707,7 @@ pub fn route_target(
             choice: Some(c.env_ref.clone()),
             kind: "isolation".to_string(),
             control: Some(c.control.clone()),
-            reason: format!(
-                "only {} ({}) has used {}",
-                c.env_ref, c.account, site
-            ),
+            reason: format!("only {} ({}) has used {}", c.env_ref, c.account, site),
             candidates,
         })
     } else if candidates.len() > 1 {

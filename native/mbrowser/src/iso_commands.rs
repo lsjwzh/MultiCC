@@ -247,15 +247,18 @@ async fn ensure_attach_daemon(entry: &IsoEnvironment) -> MbResult<String> {
             true,
         ),
         "cdp" => {
-            let port = entry.port.ok_or_else(|| {
-                MbError::new("iso_unavailable", "cdp environment missing port")
-            })?;
+            let port = entry
+                .port
+                .ok_or_else(|| MbError::new("iso_unavailable", "cdp environment missing port"))?;
             (format!("http://127.0.0.1:{port}"), false)
         }
         _ => {
             return Err(MbError::new(
                 "iso_unavailable",
-                format!("environment {} cannot attach (control={})", entry.env_ref, entry.control),
+                format!(
+                    "environment {} cannot attach (control={})",
+                    entry.env_ref, entry.control
+                ),
             ))
         }
     };
@@ -309,7 +312,12 @@ fn load_read_state(dname: &str) -> ReadBridgeState {
     let origins = v
         .get("origins")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default();
     let pages = v
         .get("pages")
@@ -360,28 +368,35 @@ fn validate_strict_https_url(raw: &str) -> MbResult<(String, String)> {
             format!("read-only isolation bridge only accepts clean https:// URLs without port/query/hash/userinfo: {raw}"),
         ));
     }
-    let host = parsed.host_str().ok_or_else(|| {
-        MbError::new("iso_url_rejected", format!("URL missing host: {raw}"))
-    })?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| MbError::new("iso_url_rejected", format!("URL missing host: {raw}")))?;
     Ok((parsed.to_string(), format!("https://{host}")))
 }
 
-async fn call_read_bridge(entry: &IsoEnvironment, mut payload: Map<String, Value>) -> MbResult<Value> {
+async fn call_read_bridge(
+    entry: &IsoEnvironment,
+    mut payload: Map<String, Value>,
+) -> MbResult<Value> {
     payload.insert("protocol".into(), json!("multicc-browser-read-v1"));
     payload.insert("requestId".into(), json!(P::uuid_v4()));
     payload.insert("profileId".into(), json!(entry.id));
     if let Some(ref rev) = entry.source_revision {
         payload.insert("sourceRevision".into(), rev.clone());
     }
-    let resp = isolation::run_plugin(&entry.plugin_id, "browser-read", Some(Value::Object(payload)))
-        .await
-        .map_err(|e| {
-            if e.code == "plugin_error" {
-                MbError::new("iso_read_failed", e.message)
-            } else {
-                e
-            }
-        })?;
+    let resp = isolation::run_plugin(
+        &entry.plugin_id,
+        "browser-read",
+        Some(Value::Object(payload)),
+    )
+    .await
+    .map_err(|e| {
+        if e.code == "plugin_error" {
+            MbError::new("iso_read_failed", e.message)
+        } else {
+            e
+        }
+    })?;
     if resp.get("available") == Some(&Value::Bool(false)) {
         let reason = resp.get("reason").and_then(Value::as_str).unwrap_or("");
         if reason == "session_upgrade_required" {
@@ -395,10 +410,7 @@ async fn call_read_bridge(entry: &IsoEnvironment, mut payload: Map<String, Value
         }
         return Err(MbError::new(
             "iso_unavailable",
-            format!(
-                "{} read bridge unavailable ({reason})",
-                entry.env_ref
-            ),
+            format!("{} read bridge unavailable ({reason})", entry.env_ref),
         ));
     }
     Ok(resp)
@@ -473,7 +485,11 @@ async fn run_read_only_command(
                 state.current = Some(target_id.clone());
             }
             save_read_state(&dname, &state);
-            let title_disp = if title.is_empty() { "(untitled)" } else { &title };
+            let title_disp = if title.is_empty() {
+                "(untitled)"
+            } else {
+                &title
+            };
             Ok(json!({
                 "text": format!("open {clean_url} ({}, read-only environment) — {title_disp}", entry.env_ref),
                 "targetId": target_id,
@@ -529,8 +545,16 @@ async fn run_read_only_command(
                 .map(|p| {
                     let tid = p.get("targetId").and_then(Value::as_str).unwrap_or("");
                     let short = &tid[..tid.len().min(8)];
-                    let mark = if state.current.as_deref() == Some(tid) { "*" } else { " " };
-                    let title = p.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("(untitled)");
+                    let mark = if state.current.as_deref() == Some(tid) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let title = p
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("(untitled)");
                     let url = p.get("url").and_then(Value::as_str).unwrap_or("");
                     format!("{short} {mark} {title} — {url}")
                 })
@@ -547,7 +571,9 @@ async fn run_read_only_command(
                 state
                     .pages
                     .keys()
-                    .find(|k| *k == sel || k.starts_with(sel) || k.to_lowercase().starts_with(&lower))
+                    .find(|k| {
+                        *k == sel || k.starts_with(sel) || k.to_lowercase().starts_with(&lower)
+                    })
                     .cloned()
                     .unwrap_or_else(|| sel.to_string())
             } else {
@@ -573,7 +599,10 @@ async fn run_read_only_command(
             let out = call_read_bridge(entry, req).await?;
             let max_chars = args
                 .get("maxChars")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
                 .unwrap_or(20_000) as usize;
             let page_obj = out.get("page").unwrap_or(&out);
             let raw_text = page_obj
@@ -595,15 +624,16 @@ async fn run_read_only_command(
             let total_chars = raw_text.chars().count();
             let (body, truncated) = if total_chars > max_chars {
                 let head: String = raw_text.chars().take(max_chars).collect();
-                (
-                    format!("{head}\n[...TRUNCATED at {max_chars} chars]"),
-                    true,
-                )
+                (format!("{head}\n[...TRUNCATED at {max_chars} chars]"), true)
             } else {
                 (raw_text.to_string(), false)
             };
             let text = if command == "snapshot" {
-                let title_disp = if title.is_empty() { "(untitled)" } else { title };
+                let title_disp = if title.is_empty() {
+                    "(untitled)"
+                } else {
+                    title
+                };
                 format!(
                     "page: {title_disp} — {url}  [{}, read-only: page text, no element refs]\n{body}",
                     entry.env_ref
