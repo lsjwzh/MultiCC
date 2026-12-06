@@ -124,8 +124,21 @@
     if (!entry.version) return t('airCliUpdateCheckFailed');
     // 箭头只属于「真的有新版」: 已是最新时也把 latest 写出来会读成一条升级预告。
     if (entry.updateAvailable && entry.latest) return `v${entry.version} → v${entry.latest}`;
+    const compat = entry.protocolCompat;
+    if (compat && compat.status === 'ahead' && compat.cliVersion) {
+      return `v${entry.version} · ${t('airCliUpdateAheadStatus', { version: compat.cliVersion })}`;
+    }
     if (!entry.updateSource) return `v${entry.version} · ${t('airCliUpdateUnknownSource')}`;
     return `v${entry.version} · ${t('airCliUpdateCurrent')}`;
+  }
+
+  // Rust 原生复刻协议（如 Claude Agent SDK）的兼容基线说明：本机 CLI 就是聊天与
+  // 终端实际派生的二进制，点升级/对齐会直接把它切到协议验证过的版本。
+  function compatLine(compat) {
+    if (!compat || !compat.cliVersion) return null;
+    const label = `${compat.engine || 'Claude Agent SDK'}${compat.sdkVersion ? ` v${compat.sdkVersion}` : ''}`;
+    const key = compat.status === 'ahead' ? 'airCliUpdateCompatAhead' : 'airCliUpdateCompat';
+    return t(key, { engine: label, cliVersion: compat.cliVersion });
   }
 
   // 随 MultiCC 走的引擎（服务端 bundled 列）的说明行。它不是一条可升级的车道：
@@ -147,16 +160,28 @@
   // 服务端回 manual 文案，原样写进副标题。
   function rowMode(entry) {
     if (!entry.available) return 'install';
-    return entry.updateAvailable ? 'upgrade' : null;
+    if (entry.updateAvailable) return 'upgrade';
+    if (entry.protocolCompat && entry.protocolCompat.status === 'ahead' && entry.protocolCompat.cliVersion) {
+      return 'align';
+    }
+    return null;
   }
 
   function buildRow(cli, entry) {
     const mode = rowMode(entry);
-    const row = node('div', `cli-update-row${entry.updateAvailable ? ' is-update' : (mode === 'install' ? ' is-missing' : ' is-current')}`);
+    const stateClass = entry.updateAvailable
+      ? ' is-update'
+      : (mode === 'install' ? ' is-missing' : (mode === 'align' ? ' is-ahead' : ' is-current'));
+    const row = node('div', `cli-update-row${stateClass}`);
     const name = node('span', 'cli-update-name');
     name.append(node('strong', null, cliLabel(cli)));
     const status = node('small', 'cli-update-versions', statusLine(entry));
     name.append(status);
+    const compatText = compatLine(entry.protocolCompat);
+    if (compatText) {
+      const ahead = entry.protocolCompat && entry.protocolCompat.status === 'ahead';
+      name.append(node('small', `cli-update-compat${ahead ? ' is-ahead' : ''}`, compatText));
+    }
     for (const engine of entry.bundled || []) {
       name.append(node('small', 'cli-update-bundled', bundledLine(engine)));
     }
@@ -174,8 +199,12 @@
       row.append(unpin);
     }
     if (!mode) return { row, status, button: null, mode };
-    const button = node('button', mode === 'install' ? 'secondary' : 'primary',
-      t(mode === 'install' ? 'airCliUpdateInstall' : 'airCliUpdateUpgrade'));
+    const buttonText = mode === 'install'
+      ? t('airCliUpdateInstall')
+      : (mode === 'align'
+        ? t('airCliUpdateAlign', { version: entry.protocolCompat.cliVersion })
+        : t('airCliUpdateUpgrade'));
+    const button = node('button', mode === 'upgrade' ? 'primary' : 'secondary', buttonText);
     button.type = 'button';
     row.append(button);
     return { row, status, button, mode };
@@ -332,25 +361,39 @@
     const live = inFlight.get(cli);
     if (live && live.phase === 'running') return;
     const install = mode === 'install';
+    const align = mode === 'align';
     const labels = install
       ? { running: 'airCliUpdateInstalling', done: 'airCliUpdateInstallDone', failed: 'airCliUpdateInstallFailed' }
       : { running: 'airCliUpdateUpgrading', done: 'airCliUpdateDone', failed: 'airCliUpdateFailed' };
     const name = cliLabel(cli);
     const entry = ((lastState && lastState.versions) || {})[cli] || {};
-    // 安装一个还没有的 CLI 不影响任何现有会话，点了就装，不再多问一次；升级会
+    const targetVersion = (entry.protocolCompat && entry.protocolCompat.cliVersion) || null;
+    // 安装一个还没有的 CLI 不影响任何现有会话，点了就装，不再多问一次；升级/对齐会
     // 换掉正在用的二进制，所以仍要确认。
     if (!install) {
       const inUse = Number(entry.inUseCount) || 0;
-      const question = inUse > 0
-        ? t('airCliUpdateConfirmBusy', { cli: name, count: inUse })
-        : t('airCliUpdateConfirm', { cli: name });
+      let question;
+      if (align && targetVersion) {
+        question = inUse > 0
+          ? t('airCliUpdateAlignConfirmBusy', { cli: name, count: inUse, version: targetVersion })
+          : t('airCliUpdateAlignConfirm', { cli: name, version: targetVersion });
+      } else if (targetVersion) {
+        question = inUse > 0
+          ? t('airCliUpdateConfirmBusyVersion', { cli: name, count: inUse, version: targetVersion })
+          : t('airCliUpdateConfirmVersion', { cli: name, version: targetVersion });
+      } else {
+        question = inUse > 0
+          ? t('airCliUpdateConfirmBusy', { cli: name, count: inUse })
+          : t('airCliUpdateConfirm', { cli: name });
+      }
       if (root.confirm && !root.confirm(question)) return;
     }
 
     button.disabled = true;
     let started;
     try {
-      started = await raw(`/api/cli/${encodeURIComponent(cli)}/${install ? 'install' : 'upgrade'}`, {});
+      const payload = targetVersion ? { version: targetVersion } : {};
+      started = await raw(`/api/cli/${encodeURIComponent(cli)}/${install ? 'install' : 'upgrade'}`, payload);
     } catch (error) {
       button.disabled = false;
       inFlight.delete(cli);

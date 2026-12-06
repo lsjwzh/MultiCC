@@ -13,6 +13,8 @@ use std::collections::HashMap;
 
 /// SDK version whose observable behaviour this kernel reproduces.
 pub const SDK_VERSION: &str = "0.3.332";
+/// Claude Code CLI version verified against [`SDK_VERSION`] (see `docs/claude-lane-protocol.md`).
+pub const SUPPORTED_CLI_VERSION: &str = "2.1.332";
 /// `CLAUDE_AGENT_SDK_CLIENT_APP` is set by `src/chat/claude-sdk-config.js` today.
 pub const CLIENT_APP: &str = "multicc-claude-exp/1.0";
 /// Matcher callback id MultiCC registers for `UserPromptSubmit`.

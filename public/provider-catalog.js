@@ -156,7 +156,7 @@
       update: { package: '@anthropic-ai/claude-code', command: 'npm install -g @anthropic-ai/claude-code' },
       lanes: {
         chat: [
-          { id: 'claude', engine: 'Claude Agent SDK', bundled: true },
+          { id: 'claude', engine: 'Claude Agent SDK' },
         ],
         terminal: [{ id: 'claude', mark: 'C', engine: 'claude' }],
       },

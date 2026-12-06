@@ -21,6 +21,7 @@ use axum::body::Body;
 use axum::http::{Method, Response};
 use chrono::{SecondsFormat, Utc};
 use futures_util::future::join_all;
+use multicc_core::claude_lane;
 use multicc_core::cli_capability;
 use multicc_core::cli_switch::SUPPORTED_CHAT_CLIS;
 use multicc_core::cli_tools_runtime::{official_specs, Runtime};
@@ -546,9 +547,12 @@ async fn collect_versions(app: &App, state: &CliToolsState, force: bool) -> Valu
         }
     };
 
-    // Standalone `--no-node` mode has no bundled Node Claude Agent SDK binary;
-    // claude upgrades directly against npm `@anthropic-ai/claude-code`.
-    let baseline = Value::Null;
+    // Pure-Rust Claude lane reproduces `@anthropic-ai/claude-agent-sdk` wire
+    // protocol (`SDK_VERSION`) verified against `SUPPORTED_CLI_VERSION`. Keep
+    // the local `claude` CLI aligned to this baseline instead of racing ahead
+    // to unverified npm releases.
+    let baseline = Value::String(claude_lane::SUPPORTED_CLI_VERSION.to_owned());
+    let protocol_compat = claude_protocol_compat();
     let upstream = {
         let plan = state.request(
             "latestPlan",
@@ -595,12 +599,23 @@ async fn collect_versions(app: &App, state: &CliToolsState, force: bool) -> Valu
             "local": local,
             "upstream": upstream,
             "baseline": baseline,
+            "protocolCompat": protocol_compat,
             "active": active,
             "pins": pins,
             "realPaths": real_paths,
             "sep": sep,
         }),
     )
+}
+
+fn claude_protocol_compat() -> Value {
+    json!({
+        "claude": {
+            "engine": "Claude Agent SDK",
+            "sdkVersion": claude_lane::SDK_VERSION,
+            "cliVersion": claude_lane::SUPPORTED_CLI_VERSION,
+        }
+    })
 }
 
 // ── Install & upgrade ───────────────────────────────────────────────────────
@@ -737,15 +752,11 @@ async fn handle_install_or_upgrade(
     let Some(requested) = decode_uri_component(raw_cli) else {
         return express::error(ctx, 400, "Failed to decode param");
     };
-    let requested_version = if upgrade {
-        match validate_requested_version(body) {
-            Ok(v) => v,
-            Err(message) => {
-                return express::json(ctx, 400, &json!({ "ok": false, "error": message }), &[]);
-            }
+    let requested_version = match validate_requested_version(body) {
+        Ok(v) => v,
+        Err(message) => {
+            return express::json(ctx, 400, &json!({ "ok": false, "error": message }), &[]);
         }
-    } else {
-        None
     };
 
     let kind = if upgrade { "upgrade" } else { "install" };
@@ -817,6 +828,10 @@ async fn handle_install_or_upgrade(
         .unwrap_or_default()
     };
 
+    let effective_version = requested_version.as_deref().or_else(|| {
+        (target == "claude").then_some(claude_lane::SUPPORTED_CLI_VERSION)
+    });
+
     let sep = std::path::MAIN_SEPARATOR.to_string();
     let native = state.request(
         "nativeUpgrade",
@@ -825,6 +840,7 @@ async fn handle_install_or_upgrade(
             "real": real_str,
             "target": target,
             "sep": sep,
+            "version": effective_version,
         }),
     );
     let spec_command = plan["command"].as_str().unwrap_or_default().to_owned();
@@ -854,10 +870,11 @@ async fn handle_install_or_upgrade(
             "at": now_iso(),
             "nativeUpgrade": native,
             "brewOwner": brew_owner,
+            "expectedVersion": effective_version,
         }),
     );
     let base_command = launched["command"].as_str().unwrap_or_default().to_owned();
-    let exec_command = apply_npm_version(&base_command, requested_version.as_deref());
+    let exec_command = apply_npm_version(&base_command, effective_version);
     let timeout_ms = launched["timeoutMs"]
         .as_u64()
         .unwrap_or(DEFAULT_JOB_TIMEOUT_MS);

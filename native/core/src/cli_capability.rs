@@ -27,7 +27,7 @@
 //!
 //!   ```text
 //!   家族     场景      车道        大字      小字
-//!   claude   chat      claude      Claude    Claude Agent SDK  （bundled）
+//!   claude   chat      claude      Claude    Claude Agent SDK
 //!            terminal  claude      Claude    claude
 //!   codex    chat      codex       Codex     Codex App Server
 //!            terminal  codex       Codex     codex
@@ -35,19 +35,19 @@
 //!            terminal  opencode    OpenCode  opencode
 //!   ```
 //!
-//!   Claude's chat lane is the resident Agent SDK and Codex's is the resident
-//!   `codex app-server`; the old `claude -p` and `codex exec` one-shot chat
-//!   lanes were deleted, so each terminal keeps its own executable and chat
+//!   Claude's chat lane drives the local `claude` binary over the Rust-native
+//!   Agent SDK stdio protocol (`claude_lane.rs`), and Codex's drives the
+//!   resident `codex app-server`; the old `claude -p` and `codex exec` one-shot
+//!   chat lanes were deleted, so each terminal keeps its own executable and chat
 //!   speaks the same id. claude-exp and codex-exp no longer exist as lanes —
 //!   they are accepted **aliases** of `claude` / `codex` ([`ALIASES`]), so
 //!   persisted sessions keep resolving while no picker offers them again.
 //!   ACP families write ` acp` on their chat lane: the same executable is driven
 //!   by the ACP bridge in chat and runs itself in a terminal.
 //!
-//!   The `update` artifact is a **family** fact, never a lane one: both of
-//!   codex's lanes run the same binary behind the same install script, and the
-//!   Claude Agent SDK has no artifact of its own at all (its engine is a library
-//!   MultiCC requires), so it is marked `bundled` instead.
+//!   The `update` artifact is a **family** fact, never a lane one: both
+//!   `claude` and `codex` run the family's local CLI binary in chat and
+//!   terminal, behind the same install/upgrade command.
 //!
 //! The server reads one frozen snapshot of all of this ([`catalog`]) through
 //! `src/cli/cli-capability.js`. The web (`public/provider-catalog.js`) and the
@@ -269,15 +269,15 @@ pub const CLIS: &[Family] = &[
             "npm install -g @anthropic-ai/claude-code",
         ),
         lanes: Some(&[
-            // Chat runs the resident Agent SDK; terminal runs the `claude`
-            // executable. One id, two kinds — the old `claude -p` chat lane is
-            // gone and `claude-exp` is now only an alias of this id.
+            // Chat runs the resident Rust Agent SDK protocol over the local
+            // `claude` binary; terminal runs `claude` interactively. One id,
+            // two kinds — the old `claude -p` chat lane is gone and
+            // `claude-exp` is now only an alias of this id.
             (
                 "chat",
                 &[Lane {
                     id: "claude",
                     engine: Some("Claude Agent SDK"),
-                    bundled: true,
                     ..LANE
                 }],
             ),
@@ -1112,11 +1112,8 @@ mod tests {
         assert!(display["qoder"].get("engine").is_none());
         assert_eq!(value["laneFamily"]["claude"], "claude");
         assert!(value["laneFamily"].get("claude-exp").is_none());
-        assert_eq!(value["bundled"]["claude"], true);
-        assert_eq!(
-            value["bundledEngines"]["claude"],
-            json!([{ "lane": "claude", "engine": "Claude Agent SDK", "kind": "chat" }])
-        );
+        assert_eq!(value["bundled"]["claude"], false);
+        assert!(value["bundledEngines"].get("claude").is_none());
         assert_eq!(value["updates"]["zcode"]["auto"], false);
         assert!(value["npmPackages"].get("qoder").is_none());
         assert_eq!(

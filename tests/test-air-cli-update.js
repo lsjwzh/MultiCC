@@ -145,7 +145,8 @@ function createFetch(routes) {
   const fetchImpl = async (url, options) => {
     const path = String(url);
     const method = (options && options.method) || 'GET';
-    calls.push({ path, method });
+    const bodyText = options && typeof options.body === 'string' ? options.body : null;
+    calls.push({ path, method, body: bodyText ? JSON.parse(bodyText) : null });
     const handler = routes[`${method} ${path}`] || routes[path];
     if (!handler) throw new Error(`unexpected fetch: ${method} ${path}`);
     const result = typeof handler === 'function' ? handler(calls.length) : handler;
@@ -563,4 +564,83 @@ test('派生路径被 *_CMD 钉住时升级前就提示，「改用新版」确�
   assert.match(accepted.asked[0], /CODEX_CMD/);
   assert.ok(fetchImpl.called('POST', '/api/cli/codex/unpin'));
   assert.ok(fetchImpl.called('GET', '/api/cli/versions?refresh=1'));
+});
+
+test('Rust 复刻协议基线：落后时提示兼容版本并升级到指定基线，超前时提供对齐按钮且不亮红点', async () => {
+  const compat = (status) => ({
+    engine: 'Claude Agent SDK',
+    sdkVersion: '0.3.332',
+    cliVersion: '2.1.332',
+    status,
+  });
+
+  // 1. 本机 2.1.325 < 2.1.332：亮红点，显示 2.1.325 → 2.1.332 与协议说明，确认后带 version: 2.1.332 发起升级
+  const behindFetch = createFetch({
+    '/api/cli/versions': versionsBody({
+      claude: entry({
+        version: '2.1.325', latest: '2.1.332', updateAvailable: true, updateSource: 'multiCC',
+        bundled: [], protocolCompat: compat('behind'),
+      }),
+    }, 1),
+    'POST /api/cli/claude/upgrade': { status: 202, body: { ok: true, jobId: 'job_compat_1', cli: 'claude' } },
+    '/api/cli/install-status/job_compat_1': {
+      ok: true, body: { ok: true, job: { id: 'job_compat_1', cli: 'claude', status: 'done', logTail: 'ok' } },
+    },
+    '/api/cli/versions?refresh=1': versionsBody({
+      claude: entry({
+        version: '2.1.332', latest: '2.1.332', updateAvailable: false, updateSource: 'multiCC',
+        bundled: [], protocolCompat: compat('matched'),
+      }),
+    }, 0),
+  });
+  const behindCtx = buildContext({ fetchImpl: behindFetch, confirmResult: true });
+  await settle();
+  assert.equal(behindCtx.registry['cli-update-badge'].textContent, '1');
+  openPopover(behindCtx.registry);
+  const behindRow = rowTexts(behindCtx.registry)[0];
+  assert.match(behindRow, /v2\.1\.325 → v2\.1\.332/);
+  assert.match(behindRow, /Claude Agent SDK v0\.3\.332/);
+  assert.match(behindRow, /v2\.1\.332/);
+  assert.doesNotMatch(behindRow, /不会改动它/);
+  rowButtons(behindCtx.registry)[0].onclick();
+  await settle();
+  assert.match(behindCtx.asked[0], /2\.1\.332/);
+  const upgradeCall = behindFetch.calls.find(c => c.method === 'POST' && c.path === '/api/cli/claude/upgrade');
+  assert.deepEqual(upgradeCall && upgradeCall.body, { version: '2.1.332' });
+
+  // 2. 本机 2.1.337 > 2.1.332：不亮红点，显示超前提示并提供「对齐 v2.1.332」次按钮
+  const aheadFetch = createFetch({
+    '/api/cli/versions': versionsBody({
+      claude: entry({
+        version: '2.1.337', latest: '2.1.332', updateAvailable: false, updateSource: 'multiCC',
+        bundled: [], protocolCompat: compat('ahead'),
+      }),
+    }, 0),
+    'POST /api/cli/claude/upgrade': { status: 202, body: { ok: true, jobId: 'job_align_1', cli: 'claude' } },
+    '/api/cli/install-status/job_align_1': {
+      ok: true, body: { ok: true, job: { id: 'job_align_1', cli: 'claude', status: 'done', logTail: 'aligned' } },
+    },
+    '/api/cli/versions?refresh=1': versionsBody({
+      claude: entry({
+        version: '2.1.332', latest: '2.1.332', updateAvailable: false, updateSource: 'multiCC',
+        bundled: [], protocolCompat: compat('matched'),
+      }),
+    }, 0),
+  });
+  const aheadCtx = buildContext({ fetchImpl: aheadFetch, confirmResult: true });
+  await settle();
+  assert.equal(aheadCtx.registry['cli-update-badge'].hidden, true, '超前不亮红点');
+  openPopover(aheadCtx.registry);
+  const aheadRow = rowTexts(aheadCtx.registry)[0];
+  assert.match(aheadRow, /v2\.1\.337/);
+  assert.match(aheadRow, /2\.1\.332/);
+  assert.match(aheadRow, /Claude Agent SDK v0\.3\.332/);
+  const alignButtons = aheadCtx.registry['cli-update-rows'].descendants().filter(node => node.tagName === 'BUTTON');
+  assert.equal(alignButtons.length, 1);
+  assert.match(alignButtons[0].textContent, /2\.1\.332/);
+  alignButtons[0].onclick();
+  await settle();
+  assert.match(aheadCtx.asked[0], /2\.1\.332/);
+  const alignCall = aheadFetch.calls.find(c => c.method === 'POST' && c.path === '/api/cli/claude/upgrade');
+  assert.deepEqual(alignCall && alignCall.body, { version: '2.1.332' });
 });

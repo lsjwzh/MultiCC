@@ -203,10 +203,9 @@ void main() {
     expect(cliFamiliesFor('nowhere'), isEmpty);
   });
 
-  test('the upgrade unit is the family, and a bundled engine says so', () {
+  test('the upgrade unit is the family, and claude runs the local CLI directly', () {
     // 「CLI 更新」列出的是 CLI 制品，而制品是家族的：按 codex 或 codex-exp 问，答的
-    // 是同一条命令；claude 的 chat 引擎（Agent SDK）随 MultiCC 走，装不到它，但同一
-    // id 的终端制品仍归家族升级。
+    // 是同一条命令；纯 Rust 下 claude chat 也直接驱动本机 `claude` 二进制，不再内置。
     expect(cliUpdateOf('codex-exp')!.command, cliUpdateOf('codex')!.command);
     expect(cliUpdateOf('claude-exp')!.package, '@anthropic-ai/claude-code');
     expect(cliUpdateOf('claude-exp')!.auto, isTrue);
@@ -215,14 +214,11 @@ void main() {
     expect(cliUpdateOf('mystery-cli'), isNull);
     expect(cliUpdateOf('gemini')!.package, '@google/gemini-cli');
     expect(cliUpdateSpecs().keys.toSet(), kCliFamilies.keys.toSet());
-    expect(cliIsBundled('claude-exp'), isTrue);
-    expect(cliIsBundled('claude'), isTrue);
-    expect(cliHasOwnArtifact('claude'), isTrue, reason: 'claude 还有终端制品');
+    expect(cliIsBundled('claude-exp'), isFalse);
+    expect(cliIsBundled('claude'), isFalse);
+    expect(cliHasOwnArtifact('claude'), isTrue);
     expect(cliIsBundled('mystery-cli'), isFalse);
-    final bundled = cliBundledEnginesOf('claude');
-    expect(bundled.single.lane, 'claude');
-    expect(bundled.single.engine, 'Claude Agent SDK');
-    expect(bundled.single.kind, 'chat');
+    expect(cliBundledEnginesOf('claude'), isEmpty);
     expect(cliBundledEnginesOf('codex'), isEmpty);
     expect(cliBundledEnginesOf('mystery-cli'), isEmpty);
     // 一条车道是不是 bundled，逐场景问都答同一个值（它挂在车道上，不是场景上）。
