@@ -96,10 +96,17 @@ fn cmd_env(cli: &str) -> Option<&'static str> {
 pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
-fn native_upgrade(cmd: &str, real: &str, target: &str, sep: &str) -> Option<String> {
+fn native_upgrade(
+    cmd: &str,
+    real: &str,
+    target: &str,
+    sep: &str,
+    version: Option<&str>,
+) -> Option<String> {
     if cmd.is_empty() {
         return None;
     }
+    let version = version.map(str::trim).filter(|v| !v.is_empty());
     let (sub, markers) = match target {
         "claude" => (
             "update",
@@ -118,7 +125,14 @@ fn native_upgrade(cmd: &str, real: &str, target: &str, sep: &str) -> Option<Stri
             let marker = v.replace('/', sep);
             real.contains(&marker) || cmd.contains(&marker)
         })
-        .then(|| format!("{} {}", shell_quote(cmd), sub))
+        .then(|| {
+            if target == "claude" {
+                if let Some(ver) = version {
+                    return format!("{} install --force {}", shell_quote(cmd), shell_quote(ver));
+                }
+            }
+            format!("{} {}", shell_quote(cmd), sub)
+        })
 }
 fn hint(log: &str) -> Value {
     let value = if TLS.is_match(log) {
@@ -563,6 +577,7 @@ impl Runtime {
                 &text(input, "real"),
                 &text(input, "target"),
                 input["sep"].as_str().unwrap_or("/"),
+                input["version"].as_str(),
             )
             .map(Value::from)
             .unwrap_or(Value::Null),
@@ -666,6 +681,26 @@ impl Runtime {
                         .collect(),
                 );
             }
+            if let Some(compat) = input["protocolCompat"][&family].as_object() {
+                let mut meta = compat.clone();
+                let compat_target = normalized_version(
+                    compat
+                        .get("cliVersion")
+                        .filter(|v| truthy(v))
+                        .unwrap_or(&published),
+                );
+                let status = if truthy(&current) && truthy(&compat_target) {
+                    match compare(&current, &compat_target) {
+                        c if c < 0 => "behind",
+                        c if c > 0 => "ahead",
+                        _ => "matched",
+                    }
+                } else {
+                    "unknown"
+                };
+                meta.insert("status".into(), Value::String(status.into()));
+                entry["protocolCompat"] = Value::Object(meta);
+            }
             entry["latest"] = published;
             entry["updateAvailable"] = Value::Bool(update);
             entry["updateSource"] = if bundled_rule {
@@ -683,8 +718,14 @@ impl Runtime {
             let real = text(&input["realPaths"], &value);
             entry["pinned"] = if value.is_empty()
                 || (!cmd.is_empty() && value != cmd)
-                || native_upgrade(&value, &real, &family, input["sep"].as_str().unwrap_or("/"))
-                    .is_some()
+                || native_upgrade(
+                    &value,
+                    &real,
+                    &family,
+                    input["sep"].as_str().unwrap_or("/"),
+                    None,
+                )
+                .is_some()
             {
                 Value::Null
             } else {
@@ -725,12 +766,15 @@ impl Runtime {
             .as_ref()
             .map(|v| present(&v[&target]["version"]))
             .unwrap_or(Value::Null);
-        let expected = self
-            .latest
-            .value
-            .as_ref()
-            .map(|v| present(&v["latest"][&target]))
-            .unwrap_or(Value::Null);
+        let expected = if truthy(&input["expectedVersion"]) {
+            present(&input["expectedVersion"])
+        } else {
+            self.latest
+                .value
+                .as_ref()
+                .map(|v| present(&v["latest"][&target]))
+                .unwrap_or(Value::Null)
+        };
         let data = json!({"id":input["id"],"cli":cli,"status":"running","command":command,"target":self.target_key(&cli),"startedAt":input["at"],"endedAt":null,"exitCode":null,"error":null,"errorCode":null,"pinnedEnv":null,"hint":null,"registry":registry});
         // Finished history is bounded; active mutex ownership is never evicted.
         while self.jobs.len() >= JOB_CAP {
@@ -789,7 +833,7 @@ impl Runtime {
             job.data["status"] = json!("done");
             let verify = truthy(&job.before)
                 && truthy(&job.expected)
-                && compare(&job.before, &job.expected) < 0;
+                && compare(&job.before, &job.expected) != 0;
             self.invalidate();
             json!({"verify":verify,"cli":cli})
         } else {
@@ -919,11 +963,18 @@ mod tests {
     fn native_commands_quote_every_path_byte_instead_of_expanding_shell_syntax() {
         let path = "/home/a'$(touch /tmp/no)`date`/.local/bin/claude";
         assert_eq!(
-            native_upgrade(path, path, "claude", "/"),
+            native_upgrade(path, path, "claude", "/", None),
             Some("'/home/a'\\''$(touch /tmp/no)`date`/.local/bin/claude' update".into())
         );
         assert_eq!(
-            native_upgrade("/opt/bin/claude", "/opt/bin/claude", "claude", "/"),
+            native_upgrade(path, path, "claude", "/", Some("2.1.332")),
+            Some(
+                "'/home/a'\\''$(touch /tmp/no)`date`/.local/bin/claude' install --force '2.1.332'"
+                    .into()
+            )
+        );
+        assert_eq!(
+            native_upgrade("/opt/bin/claude", "/opt/bin/claude", "claude", "/", None),
             None
         );
     }
@@ -1037,5 +1088,83 @@ mod tests {
             "1.2.3-beta"
         );
         assert_eq!(compare(&json!("1.2.3-beta"), &json!("1.2.3")), -1);
+    }
+
+    #[test]
+    fn protocol_compat_tracks_behind_matched_ahead_and_align_verify() {
+        let mut rt = Runtime::new(json!({
+            "supported":["claude"],
+            "specs":{"claude":{"auto":true,"command":"npm install -g @anthropic-ai/claude-code"}},
+            "npmPackages":{"claude":"@anthropic-ai/claude-code"},
+            "catalog":[
+                {"id":"claude","canonical":"claude","family":"claude","terminal":true,"bundled":false,"engines":[]}
+            ]
+        }));
+        let compat = json!({
+            "claude": {
+                "engine": "Claude Agent SDK",
+                "sdkVersion": "0.3.332",
+                "cliVersion": "2.1.332"
+            }
+        });
+        let run_versions = |rt: &mut Runtime, version: Option<&str>| {
+            let local_entry = match version {
+                Some(v) => json!({"cmd":"/usr/local/bin/claude","available":true,"version":v,"error":null,"bundled":[]}),
+                None => json!({"cmd":null,"available":false,"version":null,"error":null,"bundled":[]}),
+            };
+            rt.data_request(
+                "versions",
+                &json!({
+                    "local": {"cached":false,"at":10.0,"versions":{"claude":local_entry}},
+                    "upstream": {"cached":false,"at":10.0,"latest":{"claude":null},"registry":{"claude":null}},
+                    "baseline": "2.1.332",
+                    "protocolCompat": compat,
+                    "active": [],
+                    "pins": {},
+                    "realPaths": {},
+                    "sep": "/"
+                }),
+            )
+        };
+
+        let behind = run_versions(&mut rt, Some("2.1.325"));
+        assert_eq!(behind["response"]["body"]["updateCount"], 1);
+        assert_eq!(behind["response"]["body"]["versions"]["claude"]["latest"], "2.1.332");
+        assert_eq!(behind["response"]["body"]["versions"]["claude"]["updateAvailable"], true);
+        assert_eq!(behind["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"], "behind");
+        assert_eq!(behind["response"]["body"]["versions"]["claude"]["protocolCompat"]["sdkVersion"], "0.3.332");
+
+        let matched = run_versions(&mut rt, Some("2.1.332"));
+        assert_eq!(matched["response"]["body"]["updateCount"], 0);
+        assert_eq!(matched["response"]["body"]["versions"]["claude"]["updateAvailable"], false);
+        assert_eq!(matched["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"], "matched");
+
+        let ahead = run_versions(&mut rt, Some("2.1.337"));
+        assert_eq!(ahead["response"]["body"]["updateCount"], 0);
+        assert_eq!(ahead["response"]["body"]["versions"]["claude"]["updateAvailable"], false);
+        assert_eq!(ahead["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"], "ahead");
+
+        let missing = run_versions(&mut rt, None);
+        assert_eq!(missing["response"]["body"]["updateCount"], 0);
+        assert_eq!(missing["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"], "unknown");
+
+        // Aligning from ahead (2.1.337 -> 2.1.332) must trigger post-install verification.
+        rt.local = Cache {
+            at: 10.0,
+            value: Some(json!({"claude": {"version": "2.1.337"}})),
+        };
+        rt.data_request(
+            "launch",
+            &json!({"id":"align-1","cli":"claude","at":"start","expectedVersion":"2.1.332"}),
+        );
+        rt.data_request(
+            "jobEvent",
+            &json!({"id":"align-1","kind":"exit","code":0,"at":"end"}),
+        );
+        let refresh = rt.data_request(
+            "jobRefresh",
+            &json!({"id":"align-1","availability":{"claude":{"available":true}}}),
+        );
+        assert_eq!(refresh["verify"], true);
     }
 }

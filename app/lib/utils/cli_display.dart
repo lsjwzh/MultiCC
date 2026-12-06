@@ -171,7 +171,7 @@ class CliLaneView {
 /// claude / codex（终端里那行大字就是命令名，不再另起 "Claude Code"）。
 ///
 /// 家族      场景       车道        大字       小字
-///   claude    chat      claude      Claude     Claude Agent SDK  （bundled）
+///   claude    chat      claude      Claude     Claude Agent SDK
 ///             terminal  claude      Claude     claude
 ///   codex     chat      codex       Codex      Codex App Server
 ///             terminal  codex       Codex      codex
@@ -197,7 +197,7 @@ const Map<String, CliFamily> kCliFamilies = <String, CliFamily>{
   'claude': CliFamily('Claude', AppColors.claude,
       update: CliUpdate(package: '@anthropic-ai/claude-code', command: 'npm install -g @anthropic-ai/claude-code'),
       lanes: <String, List<CliLane>>{
-        'chat': <CliLane>[CliLane('claude', engine: 'Claude Agent SDK', bundled: true)],
+        'chat': <CliLane>[CliLane('claude', engine: 'Claude Agent SDK')],
         'terminal': <CliLane>[CliLane('claude', mark: 'C', engine: 'claude')],
       }),
   'codex': CliFamily('Codex', AppColors.codex,

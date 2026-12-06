@@ -858,8 +858,10 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // 按本树实测 11304/736154 登记到这一格。
     // +5 双语键（runConfigOfficialGlobalSmart / runConfigPresetOfficial*）：官方预设「全局智能」文案，
     // 重跑 scripts/generate-i18n.js 实测 11314/737006。
-    maxLines: 11314,
-    maxBytes: 737006,
+    // +8 双语键（airCliUpdateCompat*/AheadStatus/Align*/Confirm*Version）：纯 Rust 复刻
+    // Claude Agent SDK 协议基线提示与版本对齐操作，重跑 scripts/generate-i18n.js 实测 11330/738701。
+    maxLines: 11330,
+    maxBytes: 738701,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });

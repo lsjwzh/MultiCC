@@ -44,8 +44,15 @@ class _MachineCliScreenState extends State<MachineCliScreen> {
     }
   }
 
-  Future<void> _install(String cli, bool upgrade) async {
-    final action = upgrade ? t('airCliUpdateUpgrade') : t('airCliUpdateInstall');
+  Future<void> _install(
+    String cli,
+    bool upgrade, {
+    String? targetVersion,
+    bool align = false,
+  }) async {
+    final action = align && targetVersion != null
+        ? t('airCliUpdateAlign', {'version': targetVersion})
+        : (upgrade ? t('airCliUpdateUpgrade') : t('airCliUpdateInstall'));
     final approved = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -79,6 +86,7 @@ class _MachineCliScreenState extends State<MachineCliScreen> {
       final started = await _service.request(
         '/api/cli/$cli/${upgrade ? 'upgrade' : 'install'}',
         method: 'POST',
+        body: targetVersion != null ? {'version': targetVersion} : null,
       );
       final jobId = started['jobId'] ?? started['job']?['id'];
       if (jobId == null) {
@@ -127,32 +135,7 @@ class _MachineCliScreenState extends State<MachineCliScreen> {
             icon: const Icon(Icons.refresh),
           ),
         ),
-        for (final entry in _versions.entries)
-          ListTile(
-            title: Text(entry.key),
-            subtitle: Text(
-              entry.value['available'] == true
-                  ? '${entry.value['version'] ?? t('airMachinesCliUnknownVersion')}'
-                  : t('airCliUpdateNotInstalled'),
-            ),
-            trailing:
-                entry.value['available'] != true ||
-                    entry.value['updateAvailable'] == true
-                ? TextButton(
-                    onPressed: _busy
-                        ? null
-                        : () => _install(
-                            entry.key,
-                            entry.value['available'] == true,
-                          ),
-                    child: Text(
-                      entry.value['available'] == true
-                          ? t('airCliUpdateUpgrade')
-                          : t('airCliUpdateInstall'),
-                    ),
-                  )
-                : null,
-          ),
+        for (final entry in _versions.entries) _buildCliTile(entry),
         if (_busy) const LinearProgressIndicator(),
         if (_receipt.isNotEmpty)
           Padding(
@@ -163,6 +146,65 @@ class _MachineCliScreenState extends State<MachineCliScreen> {
       ],
     ),
   );
+
+  Widget _buildCliTile(MapEntry<String, dynamic> entry) {
+    final value = entry.value is Map
+        ? Map<String, dynamic>.from(entry.value as Map)
+        : const <String, dynamic>{};
+    final available = value['available'] == true;
+    final updateAvailable = value['updateAvailable'] == true;
+    final version = value['version']?.toString();
+    final latest = value['latest']?.toString();
+    final compat = value['protocolCompat'] is Map
+        ? Map<String, dynamic>.from(value['protocolCompat'] as Map)
+        : null;
+    final compatCli = compat?['cliVersion']?.toString();
+    final compatAhead = compat?['status'] == 'ahead' && compatCli != null;
+    final statusLine = !available
+        ? t('airCliUpdateNotInstalled')
+        : (updateAvailable && version != null && latest != null)
+        ? 'v$version → v$latest'
+        : (compatAhead && version != null)
+        ? 'v$version · ${t('airCliUpdateAheadStatus', {'version': compatCli})}'
+        : (version ?? t('airMachinesCliUnknownVersion'));
+    String? compatLine;
+    if (compat != null && compatCli != null) {
+      final engine = (compat['engine'] ?? 'Claude Agent SDK').toString();
+      final sdkVer = compat['sdkVersion']?.toString();
+      final label = sdkVer != null && sdkVer.isNotEmpty
+          ? '$engine v$sdkVer'
+          : engine;
+      compatLine = t(
+        compatAhead ? 'airCliUpdateCompatAhead' : 'airCliUpdateCompat',
+        {'engine': label, 'cliVersion': compatCli},
+      );
+    }
+    final showAction = !available || updateAvailable || compatAhead;
+    final actionText = !available
+        ? t('airCliUpdateInstall')
+        : compatAhead
+        ? t('airCliUpdateAlign', {'version': compatCli})
+        : t('airCliUpdateUpgrade');
+    return ListTile(
+      title: Text(entry.key),
+      subtitle: Text(
+        compatLine != null ? '$statusLine\n$compatLine' : statusLine,
+      ),
+      trailing: showAction
+          ? TextButton(
+              onPressed: _busy
+                  ? null
+                  : () => _install(
+                      entry.key,
+                      available,
+                      targetVersion: compatCli,
+                      align: compatAhead,
+                    ),
+              child: Text(actionText),
+            )
+          : null,
+    );
+  }
 }
 
 class MachineHostScreen extends StatefulWidget {
