@@ -373,14 +373,17 @@
   body.air-dir-workbench .directory-task-row .task-row-open {
     grid-template-columns: 16px minmax(0, 1fr) auto;
     gap: 8px;
+    min-height: 49px;
     padding: 7px 10px 7px 12px;
   }
   body.air-dir-workbench .directory-task-row strong {
     font-size: 12.5px;
-    line-height: 1.35;
+    line-height: 18px;
   }
   body.air-dir-workbench .directory-task-row .task-meta {
     margin-top: 1px;
+    min-height: 16px;
+    line-height: 16px;
     font-size: 10.5px;
   }
   body.air-dir-workbench .directory-task-row time {

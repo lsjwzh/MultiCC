@@ -17,8 +17,10 @@
   const $ = id => doc.getElementById(id);
   const DESKTOP_QUERY = '(min-width: 761px)';
   const COLS_KEY = 'multicc.air.dirCols';
+  const PAGE_SIZE_KEY = 'multicc.air.dirPageSize';
   const MAX_BACKEND_PAGE_SIZE = 50;
-  const DEFAULT_ROW_HEIGHT = 50;
+  const WORKBENCH_ROW_HEIGHT = 50;
+  const HEIGHT_HYSTERESIS_PX = 18;
   const STAT_STATUS_BY_TONE = [
     ['green', 'running'],
     ['amber', 'needs'],
@@ -45,6 +47,8 @@
   let syncing = false;
   let currentCols = '2';
   let pageSizeTimer = null;
+  let lastSizedH = 0;
+  let lastSizedCols = 0;
 
   try {
     const saved = root.localStorage?.getItem(COLS_KEY);
@@ -180,18 +184,9 @@
     const availH = list.clientHeight || 0;
     if (availH < 120) return defaultSize;
     const cols = effectiveCols();
-    const samples = [];
-    for (const row of list.querySelectorAll('.directory-task-row')) {
-      if (typeof row.getBoundingClientRect !== 'function') break;
-      const h = row.getBoundingClientRect().height;
-      if (h >= 36 && h <= 96) samples.push(h);
-      if (samples.length >= 6) break;
-    }
-    let rowH = DEFAULT_ROW_HEIGHT;
-    if (samples.length) {
-      samples.sort((a, b) => a - b);
-      rowH = samples[Math.floor((samples.length - 1) / 2)];
-    }
+    // 工作台下常规任务行高由 CSS 锁定为稳定的 ~50px；不按当前屏随机样本动态采样，
+    // 避免单条任务的 badge/摘要高度差导致行数在 N / N±1 间反复跳变闪烁。
+    const rowH = WORKBENCH_ROW_HEIGHT;
     const usableH = Math.max(rowH * 4, availH - 8);
     const rows = Math.max(4, Math.floor(usableH / rowH));
     const maxAligned = Math.max(cols, Math.floor(MAX_BACKEND_PAGE_SIZE / cols) * cols);
@@ -199,17 +194,28 @@
     return Math.max(minAligned, Math.min(maxAligned, rows * cols));
   }
 
-  function syncPageSize(immediate = false) {
+  function syncPageSize(immediate = false, force = false) {
     const pager = root.MultiCCAirTaskPager;
     if (!pager || typeof pager.setPageSize !== 'function') return;
     if (pageSizeTimer) { root.clearTimeout?.(pageSizeTimer); pageSizeTimer = null; }
     const apply = () => {
       pageSizeTimer = null;
+      const list = $('directory-task-list');
+      const availH = list?.clientHeight || 0;
+      const cols = effectiveCols();
+      if (!force && lastSizedH > 0 && lastSizedCols === cols && Math.abs(availH - lastSizedH) < HEIGHT_HYSTERESIS_PX) {
+        return;
+      }
       const target = computeDynamicPageSize();
+      if (availH >= 120) {
+        lastSizedH = availH;
+        lastSizedCols = cols;
+        try { root.localStorage?.setItem(PAGE_SIZE_KEY, String(target)); } catch (_) { /* ignore */ }
+      }
       pager.setPageSize(target, { notify: true });
     };
     if (immediate || typeof root.setTimeout !== 'function') apply();
-    else pageSizeTimer = root.setTimeout(apply, 100);
+    else pageSizeTimer = root.setTimeout(apply, 140);
   }
 
   function applyCols(cols, triggerResize = false) {
@@ -222,7 +228,7 @@
         btn.setAttribute('aria-pressed', String(btn.dataset.cols === currentCols));
       }
     }
-    if (triggerResize && active) syncPageSize(true);
+    if (triggerResize && active) syncPageSize(true, true);
   }
 
   function setGitOpen(open) {
@@ -370,6 +376,8 @@
   function unmountWorkbench() {
     setGitOpen(false);
     if (pageSizeTimer) { root.clearTimeout?.(pageSizeTimer); pageSizeTimer = null; }
+    lastSizedH = 0;
+    lastSizedCols = 0;
     const pager = root.MultiCCAirTaskPager;
     if (pager && typeof pager.setPageSize === 'function') {
       pager.setPageSize(pager.PAGE_SIZE || 20, { notify: true });
@@ -451,9 +459,9 @@
       }).observe(stats, { childList: true });
     }
     if (list) {
+      // 列表内容更新时仅包裹行尾操作按钮，绝不重算 pageSize（避免任务状态刷新引发底行跳动）
       new root.MutationObserver(() => {
         wrapRowActions();
-        if (active) syncPageSize(false);
       }).observe(list, { childList: true });
       if (typeof root.ResizeObserver === 'function') {
         new root.ResizeObserver(() => {

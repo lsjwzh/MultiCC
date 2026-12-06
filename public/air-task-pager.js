@@ -14,10 +14,16 @@
   const translate = (key, params) => (typeof root.t === 'function' ? root.t(key, params) : key);
   const DEFAULT_PAGE_SIZE = 20;
   const MAX_PAGE_SIZE = 50;
+  const PAGE_SIZE_KEY = 'multicc.air.dirPageSize';
   // 页面唯一那条手机断点（air.css 里所有 ≤760px 的档都写这个数）：桌面档的面板高度
   // 由 CSS 给（min(560px, 65vh)），这里只补手机那一档，两边不能各写一个数。
   const MOBILE_QUERY = '(max-width: 760px)';
   let pageSize = DEFAULT_PAGE_SIZE;
+  try {
+    const mobile = typeof root.matchMedia === 'function' ? root.matchMedia(MOBILE_QUERY).matches : true;
+    const saved = !mobile ? Number(root.localStorage?.getItem(PAGE_SIZE_KEY)) : 0;
+    if (saved >= 1 && saved <= MAX_PAGE_SIZE) pageSize = Math.floor(saved);
+  } catch (_) { /* ignore storage errors */ }
   let page = 1;
   let pages = 1;
   let onChange = null;

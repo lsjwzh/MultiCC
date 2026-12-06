@@ -312,7 +312,7 @@ test('air-directory-workbench mounts on desktop directory home and restores clea
   assert.equal(els.countEl.parentElement, els.headingActions, 'count restored to heading');
 });
 
-test('dynamic page size adapts to list height and column count, and resets on mobile', () => {
+test('dynamic page size adapts to list height and column count, avoids jitter, and resets on mobile', () => {
   const { doc, els } = makeMiniDom();
   els.list.clientHeight = 620;
   els.row.getBoundingClientRect = () => ({ height: 50 });
@@ -325,7 +325,7 @@ test('dynamic page size adapts to list height and column count, and resets on mo
     document: doc,
     innerWidth: 1440,
     t: k => k,
-    matchMedia: () => ({ matches: desktop }),
+    matchMedia: q => ({ matches: q.includes('max-width') ? !desktop : desktop }),
     localStorage: {
       getItem: k => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
@@ -345,12 +345,20 @@ test('dynamic page size adapts to list height and column count, and resets on mo
 
   // 默认 2 列：floor((620 - 8) / 50) = 12 行 × 2 列 = 24 条/页
   assert.equal(win.MultiCCAirTaskPager.pageSize(), 24);
+  assert.equal(storage.get('multicc.air.dirPageSize'), '24');
   assert.ok(notified >= 1);
 
-  // 切到 3 列：12 行 × 3 列 = 36 条/页（整除 3，不缺角）
+  // 小幅抖动（±10px < 18px 滞回阈值）绝不触发重算或跳行闪烁
+  const beforeJitter = notified;
+  els.list.clientHeight = 606; // 若无滞回会从 12 行掉到 11 行
+  win.MultiCCAirDirectoryWorkbench.syncPageSize(true);
+  assert.equal(win.MultiCCAirTaskPager.pageSize(), 24, 'small height jitter must not flip row count');
+  assert.equal(notified, beforeJitter);
+
+  // 切到 3 列：强制重算 → floor((606 - 8) / 50) = 11 行 × 3 列 = 33 条/页（整除 3，不缺角）
   const colSwitch = doc.getElementById('directory-col-switch');
   colSwitch.querySelectorAll('button[data-cols]').find(b => b.dataset.cols === '3').dispatch('click');
-  assert.equal(win.MultiCCAirTaskPager.pageSize(), 36);
+  assert.equal(win.MultiCCAirTaskPager.pageSize(), 33);
 
   // 超高外接屏：上限不超过后端 50，且 3 列对齐到 48（16 × 3）
   els.list.clientHeight = 1400;
@@ -365,4 +373,39 @@ test('dynamic page size adapts to list height and column count, and resets on mo
   desktop = false;
   for (const fn of winListeners.get('resize') || []) fn();
   assert.equal(win.MultiCCAirTaskPager.pageSize(), 20);
+});
+
+test('air-sync keeps previous cached rows while fetching a resized limit on the same page', async () => {
+  const airSync = require(path.join(root, 'public/air-sync.js'));
+  const resolvers = [];
+  const tasks24 = Array.from({ length: 24 }, (_, i) => ({ id: `t${i + 1}`, dirId: 'd1', status: 'active' }));
+  const tasks36 = Array.from({ length: 36 }, (_, i) => ({ id: `t${i + 1}`, dirId: 'd1', status: 'active' }));
+
+  const client = airSync.create({
+    request: url => new Promise(resolve => resolvers.push({ url, resolve })),
+    Socket: null,
+  });
+
+  // 首次 sync
+  const syncP = client.sync();
+  resolvers.shift().resolve({ cursor: 'g1:1', tasks: tasks24.slice(0, 10), directories: [{ id: 'd1' }] });
+  await syncP;
+
+  // 拉取 limit=24
+  client.page('directory', { dirId: 'd1', status: 'all', page: 1, limit: 24 });
+  assert.equal(resolvers.length, 1);
+  resolvers.shift().resolve({ ok: true, cursor: 'g1:1', page: 1, pages: 4, total: 96, tasks: tasks24 });
+  await new Promise(r => setImmediate(r));
+
+  // 同一页切 limit=36：请求在途时不应闪回空列表或 loading=true
+  const duringResize = client.page('directory', { dirId: 'd1', status: 'all', page: 1, limit: 36 });
+  assert.equal(duringResize.loading, false);
+  assert.equal(duringResize.tasks.length, 24);
+
+  // 新页响应到达后原子更新为 36 条
+  resolvers.shift().resolve({ ok: true, cursor: 'g1:1', page: 1, pages: 3, total: 96, tasks: tasks36 });
+  await new Promise(r => setImmediate(r));
+  const afterResize = client.page('directory', { dirId: 'd1', status: 'all', page: 1, limit: 36 });
+  assert.equal(afterResize.tasks.length, 36);
+  client.close();
 });
