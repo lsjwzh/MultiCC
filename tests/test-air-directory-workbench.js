@@ -1,0 +1,312 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const root = path.resolve(__dirname, '..');
+const read = file => fs.readFileSync(path.join(root, file), 'utf8');
+
+test('air.html wires air-directory-workbench assets in the right order', () => {
+  const html = read('public/air.html');
+  assert.match(html, /href="air-directory-workbench\.css"/);
+  assert.match(html, /src="air-directory-workbench\.js"/);
+  assert.ok(
+    html.indexOf('href="air-mobile.css"') < html.indexOf('href="air-directory-workbench.css"'),
+    'workbench stylesheet must follow air-mobile.css'
+  );
+  assert.ok(
+    html.indexOf('src="air-quick-fold.js"') < html.indexOf('src="air-directory-workbench.js"'),
+    'workbench script must load after air-quick-fold.js so #quick-task-expand already exists'
+  );
+});
+
+test('air-directory-workbench.css respects paint budget and desktop scoping', () => {
+  const css = read('public/air-directory-workbench.css');
+  const codeOnly = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.equal(/backdrop-filter\s*:/i.test(codeOnly), false, 'must not introduce backdrop-filter');
+  assert.equal(/@keyframes\s+/i.test(codeOnly), false, 'must not introduce keyframes');
+  assert.equal(/^\s*animation\s*:/m.test(codeOnly), false, 'must not introduce always-on animations');
+  assert.match(css, /@media \(min-width: 761px\)/);
+  assert.match(css, /body\.air-dir-workbench #task-header:not\(\.is-chat-header\)/);
+  assert.match(css, /body\.air-dir-workbench #directory-task-list\[data-wb-cols="3"\]/);
+  assert.match(css, /body\.air-dir-workbench:has\(\.task-notify-deck:not\(\[hidden\]\)\)/);
+});
+
+// 轻量 DOM 沙箱：验证节点搬动、归位、列数切换、Git 浮层与行操作打包。
+function makeMiniDom() {
+  const byId = new Map();
+  const listeners = new Map();
+
+  class FakeClassList {
+    constructor(el) { this.el = el; this.set = new Set(); }
+    add(...cls) { cls.forEach(c => this.set.add(c)); }
+    remove(...cls) { cls.forEach(c => this.set.delete(c)); }
+    contains(c) { return this.set.has(c); }
+    toggle(c, force) {
+      if (force === undefined) {
+        if (this.set.has(c)) { this.set.delete(c); return false; }
+        this.set.add(c); return true;
+      }
+      if (force) { this.set.add(c); return true; }
+      this.set.delete(c); return false;
+    }
+  }
+
+  class FakeElement {
+    constructor(tag, id = '', className = '') {
+      this.tagName = tag.toUpperCase();
+      this._id = '';
+      this.children = [];
+      this.parentElement = null;
+      this.hidden = false;
+      this.value = '';
+      this.title = '';
+      this.textContent = '';
+      this.dataset = {};
+      this.attributes = new Map();
+      this.events = new Map();
+      this.scrollTop = 0;
+      this.classList = new FakeClassList(this);
+      if (id) this.id = id;
+      if (className) this.className = className;
+    }
+    get id() { return this._id; }
+    set id(val) {
+      if (this._id) byId.delete(this._id);
+      this._id = val;
+      if (val) byId.set(val, this);
+    }
+    get className() { return [...this.classList.set].join(' '); }
+    set className(val) {
+      this.classList.set = new Set(String(val || '').split(/\s+/).filter(Boolean));
+    }
+    get firstChild() { return this.children[0] || null; }
+    get firstElementChild() { return this.children[0] || null; }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    addEventListener(type, fn) {
+      if (!this.events.has(type)) this.events.set(type, []);
+      this.events.get(type).push(fn);
+    }
+    dispatch(type, event = {}) {
+      event.target = event.target || this;
+      event.stopPropagation = event.stopPropagation || (() => {});
+      for (const fn of this.events.get(type) || []) fn(event);
+    }
+    _detach(child) {
+      if (child.parentElement) {
+        const arr = child.parentElement.children;
+        const idx = arr.indexOf(child);
+        if (idx >= 0) arr.splice(idx, 1);
+      }
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        this._detach(n);
+        this.children.push(n);
+        n.parentElement = this;
+      }
+    }
+    insertBefore(node, ref) {
+      this._detach(node);
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, node);
+      else this.children.push(node);
+      node.parentElement = this;
+    }
+    before(...nodes) {
+      if (!this.parentElement) return;
+      for (const n of nodes) this.parentElement.insertBefore(n, this);
+    }
+    contains(other) {
+      if (other === this) return true;
+      return this.children.some(c => c.contains(other));
+    }
+    _match(sel) {
+      if (sel.startsWith('#')) return this.id === sel.slice(1);
+      if (sel.startsWith('.')) return this.classList.contains(sel.slice(1));
+      if (sel === 'button[data-cols]') return this.tagName === 'BUTTON' && 'cols' in this.dataset;
+      if (sel === 'small') return this.tagName === 'SMALL';
+      return false;
+    }
+    querySelectorAll(sel) {
+      // 支持简单的父子组合如 `#a > .b` 或 `#a .b`
+      const parts = sel.split(/\s*>\s*|\s+/).filter(Boolean);
+      const out = [];
+      const walk = node => {
+        for (const c of node.children) {
+          if (parts.length === 1) {
+            if (c._match(parts[0])) out.push(c);
+          } else if (parts.length === 2) {
+            if (c._match(parts[1]) && node._match(parts[0])) out.push(c);
+          }
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  const rootEl = new FakeElement('html');
+  rootEl.lang = 'zh-CN';
+  const body = new FakeElement('body');
+  rootEl.append(body);
+
+  const header = new FakeElement('header', 'task-header');
+  const taskState = new FakeElement('button', 'task-state');
+  taskState.textContent = '/tmp/my-project';
+  const taskTools = new FakeElement('div', 'task-tools', 'task-tools');
+  header.append(taskState, taskTools);
+
+  const layout = new FakeElement('section', 'task-layout');
+  const empty = new FakeElement('div', 'empty');
+  const toolbar = new FakeElement('div', '', 'directory-toolbar');
+  const memo = new FakeElement('button', 'directory-memo');
+  const delBtn = new FakeElement('button', 'directory-delete');
+  toolbar.append(memo, delBtn);
+
+  const stats = new FakeElement('div', 'directory-stats');
+  const statRun = new FakeElement('button', '', 'directory-stat green');
+  const statAll = new FakeElement('button', '', 'directory-stat purple');
+  const statAllSmall = new FakeElement('small');
+  statAllSmall.textContent = '10 个已归档 · 2 个 WT';
+  statAll.append(statAllSmall);
+  stats.append(statRun, statAll);
+
+  const panel = new FakeElement('section', 'directory-task-panel', 'directory-task-panel');
+  const panelHead = new FakeElement('div', 'directory-task-panel-head', 'directory-task-panel-head');
+  const realHeading = new FakeElement('div', 'directory-task-real-heading', 'section-heading');
+  const headingActions = new FakeElement('div', '', 'directory-task-heading-actions');
+  const sortEl = new FakeElement('div', 'directory-task-sort');
+  const countEl = new FakeElement('span', 'directory-overview-count');
+  headingActions.append(sortEl, countEl);
+  realHeading.append(headingActions);
+  const controls = new FakeElement('div', 'directory-task-controls');
+  const statusSelect = new FakeElement('select', 'directory-task-status');
+  statusSelect.value = 'all';
+  controls.append(statusSelect);
+  panelHead.append(realHeading, controls);
+
+  const list = new FakeElement('div', 'directory-task-list');
+  const row = new FakeElement('div', '', 'directory-task-row');
+  const rowOpen = new FakeElement('button', '', 'task-row-open');
+  const rowDel = new FakeElement('button', '', 'task-delete');
+  row.append(rowOpen, rowDel);
+  list.append(row);
+  panel.append(panelHead, list);
+
+  const git = new FakeElement('section', 'directory-git');
+  const gitHead = new FakeElement('div', '', 'section-heading');
+  const gitBrief = new FakeElement('div', 'directory-git-brief');
+  const gitChip = new FakeElement('span', '', 'directory-git-chip warn');
+  gitChip.textContent = '↑ 2 个提交未推送';
+  gitBrief.append(gitChip);
+  const wtSummary = new FakeElement('span', 'directory-worktree-summary');
+  wtSummary.textContent = '3 个活跃';
+  git.append(gitHead, gitBrief, wtSummary);
+
+  const form = new FakeElement('form', 'quick-task-form', 'is-folded');
+  const expand = new FakeElement('button', 'quick-task-expand');
+  const aux = new FakeElement('div', '', 'mc-composer__aux');
+  const input = new FakeElement('textarea', 'quick-task-input');
+  form.append(expand, aux, input);
+
+  const slot = new FakeElement('div', 'quick-task-slot');
+  empty.append(toolbar, stats, panel, git, form);
+  layout.append(empty);
+  body.append(header, layout, slot);
+
+  const doc = {
+    readyState: 'complete',
+    documentElement: rootEl,
+    body,
+    getElementById: id => byId.get(id) || null,
+    createElement: tag => new FakeElement(tag),
+    querySelector: sel => body.querySelector(sel),
+    querySelectorAll: sel => body.querySelectorAll(sel),
+    addEventListener: (t, fn) => {
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    },
+    dispatchDoc: (t, ev) => {
+      for (const fn of listeners.get(t) || []) fn(ev);
+    },
+  };
+
+  return { doc, els: { header, taskTools, layout, empty, toolbar, memo, delBtn, stats, statRun, statAll, panel, panelHead, headingActions, sortEl, countEl, controls, statusSelect, list, row, rowOpen, rowDel, git, form, expand, input, slot } };
+}
+
+test('air-directory-workbench mounts on desktop directory home and restores cleanly when leaving', () => {
+  const { doc, els } = makeMiniDom();
+  const storage = new Map();
+  let desktop = true;
+  const winListeners = new Map();
+  const win = {
+    document: doc,
+    t: k => ({ airNewTask: '新任务', airCodeAndWorktrees: '代码与 Worktree', close: '关闭', airGitCollapse: '收起' }[k] || k),
+    matchMedia: () => ({ matches: desktop }),
+    localStorage: {
+      getItem: k => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+    },
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; }
+      observe() {}
+    },
+    requestAnimationFrame: fn => fn(),
+    addEventListener: (t, fn) => {
+      if (!winListeners.has(t)) winListeners.set(t, []);
+      winListeners.get(t).push(fn);
+    },
+  };
+
+  vm.runInNewContext(read('public/air-directory-workbench.js'), { window: win, document: doc });
+
+  // 1. 桌面目录页自动挂载工作台
+  assert.equal(doc.body.classList.contains('air-dir-workbench'), true);
+  assert.equal(els.toolbar.parentElement, els.header, 'toolbar should reparent into #task-header');
+  assert.equal(els.stats.parentElement, els.panelHead, '#directory-stats should reparent into panel head');
+  assert.equal(els.sortEl.parentElement, els.controls, 'sort switch moves into controls row');
+  assert.equal(els.countEl.parentElement, els.controls, 'count moves into controls row');
+  assert.equal(els.statAll.classList.contains('is-active'), true, 'active stat tab matches status select');
+  assert.equal(els.statRun.classList.contains('is-active'), false);
+  assert.match(els.statAll.title, /10 个已归档/);
+
+  // 2. 行尾按钮被包进 .wb-row-actions
+  const actionBox = els.row.querySelector('.wb-row-actions');
+  assert.ok(actionBox, 'row actions wrapper created');
+  assert.equal(els.rowDel.parentElement, actionBox);
+
+  // 3. Git 胶囊同步文本并可切换浮层开关
+  const gitPill = doc.getElementById('directory-git-pill');
+  assert.ok(gitPill);
+  assert.equal(gitPill.hidden, false);
+  assert.match(gitPill.textContent, /2 个提交未推送/);
+  assert.match(gitPill.textContent, /3 WT/);
+  assert.equal(gitPill.classList.contains('is-warn'), true);
+  gitPill.dispatch('click');
+  assert.equal(els.git.classList.contains('is-wb-open'), true);
+  doc.dispatchDoc('keydown', { key: 'Escape' });
+  assert.equal(els.git.classList.contains('is-wb-open'), false);
+
+  // 4. 列数切换生效并持久化
+  const colSwitch = doc.getElementById('directory-col-switch');
+  const col3 = colSwitch.querySelectorAll('button[data-cols]').find(b => b.dataset.cols === '3');
+  col3.dispatch('click');
+  assert.equal(els.list.dataset.wbCols, '3');
+  assert.equal(storage.get('multicc.air.dirCols'), '3');
+
+  // 5. 切窄屏（≤760px）或离开目录页时原样归位
+  desktop = false;
+  for (const fn of winListeners.get('resize') || []) fn();
+  assert.equal(doc.body.classList.contains('air-dir-workbench'), false);
+  assert.equal(els.toolbar.parentElement, els.empty, 'toolbar restored to #empty');
+  assert.equal(els.stats.parentElement, els.empty, 'stats restored to #empty');
+  assert.equal(els.sortEl.parentElement, els.headingActions, 'sort restored to heading');
+  assert.equal(els.countEl.parentElement, els.headingActions, 'count restored to heading');
+});

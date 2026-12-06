@@ -1,0 +1,566 @@
+/* ── 目录首页工作台布局（方案 B，桌面 ≥761px）──────────────────────────────
+ * 仅在 body.air-dir-workbench（桌面端目录首页且未打开任务聊天浮层）下生效；
+ * 移动端（≤760px）、控制台、聊天浮层、定时任务、设置中心均不受影响。
+ *
+ * 严格遵守画面预算（tests/test-air-paint-budget.js）：
+ *   · 不使用 backdrop-filter；
+ *   · 不使用常驻 @keyframes / animation。
+ */
+
+@media (min-width: 761px) {
+  /* ── 1. 合并式单行顶栏（#task-header + .directory-toolbar 合一）────────── */
+  body.air-dir-workbench #task-header:not(.is-chat-header) {
+    min-height: 50px;
+    padding: 9px 20px 8px;
+    gap: 10px;
+  }
+  body.air-dir-workbench #task-header:not(.is-chat-header):has(#task-pins:not([hidden])) {
+    min-height: 60px;
+    padding-top: 25px;
+    padding-bottom: 7px;
+  }
+  body.air-dir-workbench #task-pins .pin-tab {
+    height: 22px;
+    padding: 0 5px 0 9px;
+    border-radius: 0 0 10px 10px;
+  }
+  body.air-dir-workbench #task-pins .pin-title {
+    font-size: 11px;
+  }
+
+  body.air-dir-workbench #task-header:not(.is-chat-header) .breadcrumb {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+  body.air-dir-workbench #task-header:not(.is-chat-header) #task-breadcrumb {
+    flex: 0 0 auto;
+    margin: 0;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  body.air-dir-workbench #task-header:not(.is-chat-header) #task-title {
+    flex: 0 0 auto;
+    max-width: min(26vw, 280px);
+    overflow: hidden;
+    font-size: 18px;
+    line-height: 1.25;
+    letter-spacing: -.35px;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  body.air-dir-workbench #task-header:not(.is-chat-header) #task-state {
+    flex: 1 1 60px;
+    min-width: 0;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    color: var(--faint);
+    font-size: 11.5px;
+    line-height: 1.3;
+  }
+
+  /* 移入页头右侧的目录工具条 */
+  body.air-dir-workbench #task-header .directory-toolbar {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin: 0;
+  }
+  body.air-dir-workbench #task-header .directory-toolbar .directory-mode {
+    padding: 2px;
+    border-radius: 9px;
+  }
+  body.air-dir-workbench #task-header .directory-toolbar .directory-mode button {
+    min-height: 24px;
+    padding: 0 10px;
+    border-radius: 7px;
+    font-size: 11.5px;
+  }
+  body.air-dir-workbench #task-header .directory-toolbar > button {
+    min-height: 28px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 9px;
+    font-size: 11.5px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  body.air-dir-workbench #task-header #directory-memo {
+    margin-left: 2px;
+  }
+  /* 删除工作区为低频危险入口：在合并顶栏里收成紧凑图标，保留完整 title/aria-label */
+  body.air-dir-workbench #task-header #directory-delete {
+    width: 28px;
+    padding: 0;
+    gap: 0;
+    justify-content: center;
+  }
+  body.air-dir-workbench #task-header #directory-delete > [data-i18n] {
+    display: none;
+  }
+  /* Git 状态胶囊 */
+  .wb-git-pill {
+    flex-shrink: 0;
+    color: #47607a;
+  }
+  .wb-git-pill.is-warn {
+    border-color: #f0dcbc;
+    background: #fdf6ea;
+    color: #9a6b1f;
+  }
+  .wb-git-pill.is-warn:hover {
+    border-color: #e4c184;
+    background: #fbe9cf;
+  }
+  .wb-git-pill.is-open {
+    border-color: #9ec8f5;
+    background: var(--blue-soft);
+    color: var(--accent-strong);
+  }
+  body.air-dir-workbench #task-header .task-tools {
+    gap: 5px;
+  }
+  body.air-dir-workbench #task-header .task-tools > #refresh {
+    min-height: 28px;
+    height: 28px;
+    width: 28px;
+    padding: 0;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 中等桌面宽度（≤1260px）优先保标题与工具条不溢出 */
+  @media (max-width: 1260px) {
+    body.air-dir-workbench #task-header:not(.is-chat-header) #task-breadcrumb,
+    body.air-dir-workbench #task-header:not(.is-chat-header) #task-state {
+      display: none;
+    }
+  }
+  @media (max-width: 1020px) {
+    body.air-dir-workbench #task-header #directory-artifacts > [data-i18n],
+    body.air-dir-workbench #task-header #directory-schedules > [data-i18n] {
+      display: none;
+    }
+    body.air-dir-workbench #task-header #directory-artifacts,
+    body.air-dir-workbench #task-header #directory-schedules {
+      width: 28px;
+      padding: 0;
+      gap: 0;
+      justify-content: center;
+    }
+  }
+
+  /* ── 2. 全高工作台容器（#empty 贴满剩余视口）──────────────────────────── */
+  body.air-dir-workbench #empty:not(.is-terminal-mode) {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 10px 20px 12px;
+  }
+  body.air-dir-workbench #empty:not(.is-terminal-mode) > :first-child {
+    margin-top: 0;
+  }
+  body.air-dir-workbench #empty.is-terminal-mode {
+    display: block;
+    overflow: auto;
+    padding: 14px 20px 24px;
+  }
+  body.air-dir-workbench #empty.is-terminal-mode > :first-child {
+    margin-top: 0;
+  }
+
+  /* ── 3. 任务面板自动撑满剩余高度 + 统计即 Tab 筛选栏 ──────────────────── */
+  body.air-dir-workbench #empty .directory-task-panel,
+  body.air-dir-workbench #empty .directory-task-panel.is-paged {
+    flex: 1 1 auto;
+    min-height: 0;
+    height: auto;
+    margin-bottom: 0;
+    border-radius: 16px;
+  }
+  body.air-dir-workbench #directory-task-real-heading {
+    display: none;
+  }
+  body.air-dir-workbench #directory-task-panel-head {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 7px 12px;
+    border-bottom: 1px solid var(--hairline);
+    background: #fff;
+  }
+
+  /* 原 #directory-stats 移入表头左侧，渲染成紧凑筛选 Tab 条 */
+  body.air-dir-workbench #directory-task-panel-head > #directory-stats {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 3px;
+    margin: 0;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  body.air-dir-workbench #directory-task-panel-head > #directory-stats::-webkit-scrollbar {
+    display: none;
+  }
+  body.air-dir-workbench #directory-stats .directory-stat {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 29px;
+    height: 29px;
+    padding: 0 7px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    box-shadow: none;
+    text-align: left;
+  }
+  body.air-dir-workbench #directory-stats .directory-stat::before {
+    width: 7px;
+    height: 7px;
+    margin: 0;
+    border-radius: 50%;
+    flex: 0 0 auto;
+  }
+  body.air-dir-workbench #directory-stats .directory-stat span {
+    font-size: 12px;
+    color: #556b82;
+    font-weight: 500;
+  }
+  body.air-dir-workbench #directory-stats .directory-stat strong {
+    margin: 0;
+    padding: 0 6px;
+    height: 18px;
+    line-height: 18px;
+    border-radius: 999px;
+    background: rgba(35, 50, 73, .07);
+    color: #36506b;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  body.air-dir-workbench #directory-stats .directory-stat small {
+    display: none;
+  }
+  body.air-dir-workbench #directory-stats .directory-stat:hover {
+    background: #f2f7fd;
+    border-color: transparent;
+  }
+  body.air-dir-workbench #directory-stats .directory-stat.is-active {
+    background: var(--blue-soft);
+    border-color: #c5dffb;
+  }
+  body.air-dir-workbench #directory-stats .directory-stat.is-active span {
+    color: var(--accent-strong);
+    font-weight: 650;
+  }
+  body.air-dir-workbench #directory-stats .directory-stat.is-active strong {
+    background: #fff;
+    color: var(--accent-strong);
+  }
+
+  /* 搜索、下拉筛选、列数、排序、数量合并在表头右侧同一行 */
+  body.air-dir-workbench #directory-task-controls {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+    flex: 1 1 320px;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+  body.air-dir-workbench #directory-task-search {
+    flex: 1 1 120px;
+    min-width: 96px;
+    max-width: 220px;
+    height: 29px;
+    padding: 0 9px;
+    border-radius: 8px;
+    font-size: 12px;
+  }
+  body.air-dir-workbench #directory-task-status {
+    flex: 0 0 auto;
+    width: auto;
+    max-width: 96px;
+    height: 29px;
+    padding: 0 6px;
+    border-radius: 8px;
+    font-size: 11.5px;
+  }
+  body.air-dir-workbench #directory-task-scope {
+    flex: 0 0 auto;
+    width: auto;
+    max-width: 112px;
+    height: 29px;
+    padding: 0 6px;
+    border-radius: 8px;
+    font-size: 11.5px;
+  }
+  body.air-dir-workbench #directory-col-switch {
+    flex: 0 0 auto;
+  }
+  body.air-dir-workbench #directory-task-sort {
+    flex: 0 0 auto;
+  }
+  body.air-dir-workbench #directory-overview-count {
+    flex: 0 0 auto;
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  /* ── 4. 紧凑任务列表 + 1/2/3 列切换 + hover 浮显行操作 ────────────────── */
+  body.air-dir-workbench #directory-task-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-bottom: 54px;
+  }
+  body.air-dir-workbench #directory-task-list[data-wb-cols="1"] {
+    grid-template-columns: 1fr;
+  }
+  body.air-dir-workbench #directory-task-list[data-wb-cols="1"] .directory-task-row {
+    border-right: 0;
+  }
+  body.air-dir-workbench #directory-task-list[data-wb-cols="3"] {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  body.air-dir-workbench #directory-task-list[data-wb-cols="3"] .directory-task-row:nth-child(2n) {
+    border-right: 1px solid var(--hairline);
+  }
+  body.air-dir-workbench #directory-task-list[data-wb-cols="3"] .directory-task-row:nth-child(3n) {
+    border-right: 0;
+  }
+  body.air-dir-workbench #directory-task-list[data-wb-cols="3"] .directory-task-row.ring-running {
+    border-right-color: transparent;
+  }
+  @media (max-width: 1080px) {
+    body.air-dir-workbench #directory-task-list[data-wb-cols="3"] {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    body.air-dir-workbench #directory-task-list[data-wb-cols="3"] .directory-task-row:nth-child(3n) {
+      border-right: 1px solid var(--hairline);
+    }
+    body.air-dir-workbench #directory-task-list[data-wb-cols="3"] .directory-task-row:nth-child(2n) {
+      border-right: 0;
+    }
+  }
+
+  body.air-dir-workbench .directory-task-row {
+    position: relative;
+  }
+  body.air-dir-workbench .directory-task-row .task-row-open {
+    grid-template-columns: 16px minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: 7px 10px 7px 12px;
+  }
+  body.air-dir-workbench .directory-task-row strong {
+    font-size: 12.5px;
+    line-height: 1.35;
+  }
+  body.air-dir-workbench .directory-task-row .task-meta {
+    margin-top: 1px;
+    font-size: 10.5px;
+  }
+  body.air-dir-workbench .directory-task-row time {
+    font-size: 10px;
+  }
+
+  /* 行尾操作按钮：默认隐藏不挤占标题空间，hover/focus-within 原位浮现零跳动 */
+  body.air-dir-workbench .wb-row-actions {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 4px 2px 10px;
+    border-radius: 8px;
+    background: linear-gradient(90deg, rgba(242, 248, 254, 0) 0%, #f2f8fe 14%, #f2f8fe 100%);
+    opacity: 0;
+    pointer-events: none;
+  }
+  body.air-dir-workbench .directory-task-row:hover .wb-row-actions,
+  body.air-dir-workbench .directory-task-row:focus-within .wb-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  body.air-dir-workbench .wb-row-actions .task-todo,
+  body.air-dir-workbench .wb-row-actions .task-ignore,
+  body.air-dir-workbench .wb-row-actions .task-delete {
+    margin: 0;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 7px;
+    font-size: 11px;
+    line-height: 1;
+  }
+  body.air-dir-workbench .directory-task-pager {
+    padding: 5px 16px;
+  }
+  body.air-dir-workbench .directory-task-pager button {
+    min-height: 26px;
+    padding: 3px 11px;
+    font-size: 11.5px;
+  }
+
+  /* ── 5. Git & Worktree 收进右上角浮层（默认不占垂直空间）───────────────── */
+  body.air-dir-workbench #empty > #directory-git:not(.is-wb-open) {
+    display: none;
+  }
+  body.air-dir-workbench #empty > #directory-git.is-wb-open {
+    position: fixed;
+    top: 64px;
+    right: 20px;
+    z-index: 40;
+    width: min(460px, calc(100vw - 96px));
+    max-height: min(68vh, 560px);
+    overflow-y: auto;
+    margin: 0;
+    border-radius: 16px;
+    box-shadow: var(--shadow-2);
+  }
+  body.air-dir-workbench #empty > #directory-git.is-wb-open #directory-git-body[hidden] {
+    display: block !important;
+  }
+  body.air-dir-workbench #empty > #directory-git.is-wb-open #directory-git-toggle {
+    display: none;
+  }
+  .wb-git-close {
+    min-width: 26px;
+    min-height: 26px;
+    height: 26px;
+    padding: 0 7px;
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    display: none;
+  }
+  body.air-dir-workbench #empty > #directory-git.is-wb-open .wb-git-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* ── 6. 右下角不遮挡的新建任务浮球 + 原位展开完整输入框 ───────────────── */
+  body.air-dir-workbench #empty > #quick-task-form.is-folded,
+  body.air-dir-workbench #empty > #quick-task-form.wb-minimized {
+    position: fixed;
+    right: 22px;
+    bottom: 16px;
+    z-index: 25;
+    width: auto;
+    margin: 0;
+    border: 1px solid var(--accent);
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    box-shadow: 0 8px 22px rgba(22, 120, 232, .28);
+  }
+  body.air-dir-workbench #empty > #quick-task-form.is-folded:hover,
+  body.air-dir-workbench #empty > #quick-task-form.wb-minimized:hover {
+    background: var(--accent-strong);
+    border-color: var(--accent-strong);
+  }
+  /* 有右下角通知牌堆弹出时自动往上让位，零重叠 */
+  body.air-dir-workbench:has(.task-notify-deck:not([hidden])) #empty > #quick-task-form.is-folded,
+  body.air-dir-workbench:has(.task-notify-deck:not([hidden])) #empty > #quick-task-form.wb-minimized {
+    bottom: 88px;
+  }
+  body.air-dir-workbench #empty > #quick-task-form.wb-minimized > :not(#quick-task-expand) {
+    display: none;
+  }
+  body.air-dir-workbench #empty > #quick-task-form.wb-minimized > #quick-task-expand {
+    display: flex;
+  }
+  body.air-dir-workbench #empty > #quick-task-form.is-folded #quick-task-expand,
+  body.air-dir-workbench #empty > #quick-task-form.wb-minimized #quick-task-expand {
+    min-height: 36px;
+    padding: 0 16px;
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 650;
+    background: transparent;
+  }
+  body.air-dir-workbench #empty > #quick-task-form.is-folded #quick-task-expand::after,
+  body.air-dir-workbench #empty > #quick-task-form.wb-minimized #quick-task-expand::after,
+  body.air-dir-workbench #empty > #quick-task-form.is-folded #quick-task-expand-hint,
+  body.air-dir-workbench #empty > #quick-task-form.wb-minimized #quick-task-expand-hint {
+    display: none;
+  }
+  .wb-fab-label {
+    display: none;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  body.air-dir-workbench #empty > #quick-task-form.is-folded .wb-fab-label,
+  body.air-dir-workbench #empty > #quick-task-form.wb-minimized .wb-fab-label {
+    display: inline-flex;
+  }
+
+  /* 展开态：右下角浮出完整新建任务卡 */
+  body.air-dir-workbench #empty > #quick-task-form:not(.is-folded):not(.wb-minimized) {
+    position: fixed;
+    right: 22px;
+    bottom: 16px;
+    z-index: 35;
+    width: min(620px, calc(100vw - 110px));
+    margin: 0;
+    border-radius: 18px;
+    box-shadow: var(--shadow-3);
+  }
+  .wb-composer-close {
+    display: none;
+    margin-left: auto;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 8px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: #f6f9fd;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .wb-composer-close:hover {
+    color: var(--text);
+    background: var(--blue-soft);
+  }
+  body.air-dir-workbench #empty > #quick-task-form:not(.is-folded):not(.wb-minimized) .wb-composer-close {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+}
+
+/* 非工作台（含移动端）隐藏工作台专属辅助元素 */
+body:not(.air-dir-workbench) #directory-git-pill,
+body:not(.air-dir-workbench) #directory-col-switch,
+body:not(.air-dir-workbench) .wb-fab-label,
+body:not(.air-dir-workbench) .wb-composer-close,
+body:not(.air-dir-workbench) .wb-git-close {
+  display: none !important;
+}
+body:not(.air-dir-workbench) .wb-row-actions {
+  display: contents;
+}
