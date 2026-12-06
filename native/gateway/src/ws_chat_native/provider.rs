@@ -2245,7 +2245,7 @@ fn choose(
             .as_ref()
             .map(|p| p.name.clone())
             .unwrap_or_else(|| config["name"].as_str().unwrap_or(id).to_owned());
-        let is_official = provider_opt.as_ref().map_or(true, |p| {
+        let is_official = provider_opt.as_ref().is_none_or(|p| {
             p.provider["isOfficial"] == true || p.provider["builtinOfficial"] == true
         });
         let key = format!("claude:{id}");
@@ -4026,9 +4026,16 @@ mod tests {
             first.claude_official_token.as_deref(),
             Some("oauth-token-work")
         );
-        let second = choose(&dir, &dir, &auto_record, &sel, None, &[work.clone()])
-            .unwrap()
-            .expect("failover to second official account");
+        let second = choose(
+            &dir,
+            &dir,
+            &auto_record,
+            &sel,
+            None,
+            std::slice::from_ref(&work),
+        )
+        .unwrap()
+        .expect("failover to second official account");
         assert_eq!(second.id, personal);
         assert_eq!(
             second.claude_official_token.as_deref(),

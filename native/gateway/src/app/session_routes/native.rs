@@ -3555,7 +3555,7 @@ pub(super) async fn export_bundle_full(
         ));
     }
 
-    let opts = super::zip_bundle::parse_export_options(query);
+    let mut opts = super::zip_bundle::parse_export_options(query);
     let all_messages: Vec<Value> = owner::read_history(app, id)
         .await
         .unwrap_or_default()
@@ -3615,16 +3615,9 @@ pub(super) async fn export_bundle_full(
     let exported_at_inner = exported_at.clone();
     let include_context = opts.include_context;
     let include_git = opts.include_git;
-    let env_scopes: Vec<String> = if include_context {
-        opts.scopes
-    } else {
-        opts.scopes
-            .into_iter()
-            .filter(|scope| scope != "session")
-            .collect()
-    };
-    let skills_mode = opts.skills_mode;
-    let explicit_skills = opts.explicit_skills;
+    if !include_context {
+        opts.scopes.retain(|scope| scope != "session");
+    }
 
     let session_meta = json!({
         "id": session["id"],
@@ -3656,7 +3649,7 @@ pub(super) async fn export_bundle_full(
             &session_id_owned,
             &cli_inner,
             task_id.as_deref(),
-            &env_scopes,
+            &opts.scopes,
             &limits,
         );
         let memory_files = memory_scopes
@@ -3692,8 +3685,7 @@ pub(super) async fn export_bundle_full(
             &project_roots,
             &memory_scopes,
             &all_messages_val,
-            &skills_mode,
-            &explicit_skills,
+            &opts,
             &limits,
         );
 

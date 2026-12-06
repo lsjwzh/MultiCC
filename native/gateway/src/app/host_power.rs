@@ -663,33 +663,6 @@ fn lid_install_error(stderr: &str) -> (&'static str, &'static str) {
     }
 }
 
-#[cfg(test)]
-mod install_tests {
-    use super::lid_install_error;
-
-    #[test]
-    fn distinguishes_authorization_from_privileged_command_failure() {
-        for (stderr, code) in [
-            ("User canceled. (-128)", "power_authorization_cancelled"),
-            (
-                "authorization denied (-60005)",
-                "power_authorization_failed",
-            ),
-            (
-                "launchctl bootstrap failed\nmulticc-powerd-failed:helper (1)",
-                "power_helper_install_failed",
-            ),
-            (
-                "multicc-powerd-failed:intent (1)",
-                "power_intent_write_failed",
-            ),
-            ("multicc-powerd-failed:pmset (1)", "power_pmset_failed"),
-        ] {
-            assert_eq!(lid_install_error(stderr).0, code);
-        }
-    }
-}
-
 enum Failure {
     Reply(u16, Value),
     Domain(&'static str, &'static str),
@@ -774,4 +747,31 @@ pub(super) async fn handle(
             &[],
         ),
     })
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::lid_install_error;
+
+    #[test]
+    fn distinguishes_authorization_from_privileged_command_failure() {
+        for (stderr, code) in [
+            ("User canceled. (-128)", "power_authorization_cancelled"),
+            (
+                "authorization denied (-60005)",
+                "power_authorization_failed",
+            ),
+            (
+                "launchctl bootstrap failed\nmulticc-powerd-failed:helper (1)",
+                "power_helper_install_failed",
+            ),
+            (
+                "multicc-powerd-failed:intent (1)",
+                "power_intent_write_failed",
+            ),
+            ("multicc-powerd-failed:pmset (1)", "power_pmset_failed"),
+        ] {
+            assert_eq!(lid_install_error(stderr).0, code);
+        }
+    }
 }

@@ -325,17 +325,17 @@ pub(super) fn collect_referenced_skills(
     project_roots: &[PathBuf],
     memory_scopes: &Value,
     messages: &Value,
-    skills_mode: &str,
-    explicit_skills: &[String],
+    options: &ExportOptions,
     limits: &handoff_env::Limits,
 ) -> Vec<Value> {
+    let skills_mode = options.skills_mode.as_str();
     if skills_mode == "none" {
         return Vec::new();
     }
     let bundled = BundledSkills::new(package_root.join("skills"));
     let installed = skills::installed(home_dir, project_roots, &bundled);
     let names: Vec<String> = if skills_mode == "explicit" {
-        explicit_skills.to_vec()
+        options.explicit_skills.clone()
     } else {
         let corpus = handoff_env::corpus(memory_scopes, messages, limits);
         let detected = handoff_env::detect(&corpus, &installed);
@@ -346,7 +346,7 @@ pub(super) fn collect_referenced_skills(
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
         if skills_mode != "auto" {
-            for name in explicit_skills {
+            for name in &options.explicit_skills {
                 set.insert(name.clone());
             }
         }
@@ -2028,8 +2028,7 @@ mod tests {
             &[],
             &json!({}),
             &messages,
-            "auto",
-            &[],
+            &parse_export_options(&json!({"skillsMode": "auto"})),
             &limits,
         );
         assert_eq!(skills_collected.len(), 2);
