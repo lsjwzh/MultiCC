@@ -2625,6 +2625,125 @@ async fn native_task_shell_executes_agy_and_persists_conversation_id() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_agy_error_persists_streamed_assistant_output_and_reports_error_status() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut gateway = Gateway::start_native();
+    let fake_bin_dir = gateway.state.join("fake-agy-err-bin");
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+    let fake_agy = fake_bin_dir.join("agy");
+    std::fs::write(
+        &fake_agy,
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = \"--help\" ]; then\n\
+             exit 1\n\
+           fi\n\
+         done\n\
+         printf '{\"event\":\"init\",\"conversation_id\":\"conv_agy_err_1\",\"init\":{\"model\":\"gemini-4-neon\"}}\\n'\n\
+         printf '{\"event\":\"step_update\",\"conversation_id\":\"conv_agy_err_1\",\"step_update\":{\"step_index\":1,\"step_type\":\"agent_response\",\"state\":\"RUNNING\",\"text_delta\":\"before tool \"}}\\n'\n\
+         printf '{\"event\":\"step_update\",\"conversation_id\":\"conv_agy_err_1\",\"step_update\":{\"step_index\":2,\"step_type\":\"tool\",\"state\":\"RUNNING\",\"tool_name\":\"read_file\",\"tool_info\":{\"name\":\"read_file\",\"parameters\":{\"Path\":\"/tmp/a.txt\"}}}}\\n'\n\
+         printf '{\"event\":\"step_update\",\"conversation_id\":\"conv_agy_err_1\",\"step_update\":{\"step_index\":3,\"step_type\":\"agent_response\",\"state\":\"RUNNING\",\"text_delta\":\"after tool partial output\"}}\\n'\n\
+         printf '{\"event\":\"result\",\"conversation_id\":\"conv_agy_err_1\",\"result\":{\"status\":\"ERROR\",\"error\":\"upstream 503 overloaded\"}}\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    mutate_native_records(&gateway, |rows| {
+        let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+        bound["cli"] = Value::from("agy");
+        bound["cliSessionId"] = Value::Null;
+    });
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
+    gateway.restart_native_with_path(&path_env);
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+
+    let (status, accepted) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/task-shells/shell-bound/messages",
+        serde_json::json!({"clientMsgId":"agy-err-1","text":"trigger error after output"}),
+    );
+    assert_eq!(status, 200, "delivery should be accepted: {accepted}");
+
+    let mut saw_assistant_meta = false;
+    loop {
+        let Message::Text(raw) = next_data(&mut socket).await else {
+            continue;
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "chat_msg_meta" && frame["role"] == "assistant" {
+            saw_assistant_meta = true;
+        }
+        if frame["type"] == "stream_end" {
+            break;
+        }
+    }
+    assert!(
+        saw_assistant_meta,
+        "failed turn with streamed output must persist assistant message and emit chat_msg_meta"
+    );
+
+    // 1. Verify persisted chat_history contains both pre-tool and post-tool text + tool call.
+    let history_raw =
+        std::fs::read_to_string(gateway.state.join("chat_history/bound.json")).unwrap();
+    let assistant_rows: Vec<Value> = history_raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["role"] == "assistant")
+        .collect();
+    let last_assistant = assistant_rows
+        .last()
+        .expect("assistant message must be persisted on error");
+    let text = last_assistant["content"].as_str().unwrap_or("");
+    assert!(
+        text.contains("before tool ") && text.contains("after tool partial output"),
+        "expected both pre-tool and post-tool text to be persisted, got: {last_assistant:#}"
+    );
+    assert_eq!(last_assistant["partial"], true);
+    assert_eq!(last_assistant["error"], true);
+    assert!(
+        last_assistant["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty()),
+        "expected streamed tool calls to be persisted, got: {last_assistant:#}"
+    );
+
+    // 2. Verify sessions.json taskState records consistent error state.
+    let saved = std::fs::read_to_string(gateway.state.join("sessions.json")).unwrap();
+    let parsed: Value = serde_json::from_str(&saved).unwrap();
+    let bound = parsed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bound")
+        .unwrap();
+    assert_eq!(bound["taskState"]["classifyState"], "E");
+    assert_eq!(bound["taskState"]["runState"], "error");
+
+    // 3. Verify GET /api/air/tasks/:id includes execution.status == "error".
+    let task_id = accepted["taskId"].as_str().unwrap();
+    let (detail_status, detail_body) = native_shell_request(
+        &gateway,
+        "GET",
+        &format!("/api/air/tasks/{task_id}"),
+        Value::Null,
+    );
+    assert_eq!(detail_status, 200, "air task detail failed: {detail_body}");
+    assert_eq!(
+        detail_body["execution"]["status"], "error",
+        "air task detail must expose execution.status=error: {detail_body:#}"
+    );
+    assert_eq!(detail_body["task"]["runState"], "error");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_task_shell_executes_qoder_kimi_commandcode_and_pi() {
     use std::os::unix::fs::PermissionsExt;
 

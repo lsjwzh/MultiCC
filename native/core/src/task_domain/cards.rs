@@ -155,9 +155,36 @@ pub(crate) fn healed_error_run_state(t: &Value, facts: &Value) -> Option<Value> 
     }
 }
 
+pub(crate) fn newer_error_run_state(t: &Value, facts: &Value) -> Option<Value> {
+    if text(&t["runState"]) == "error" {
+        return None;
+    }
+    let executor = executor_session(t);
+    if executor.is_empty() {
+        return None;
+    }
+    let fact = &facts[&executor];
+    if text(&fact["runState"]) != "error" {
+        return None;
+    }
+    if text(&t["runState"]).is_empty() {
+        return Some(json!("error"));
+    }
+    let fact_at = positive_finite_f64(&fact["runStateAt"])?;
+    let claimed = board::claimed_at(t);
+    if claimed == 0.0 || fact_at > claimed {
+        Some(json!("error"))
+    } else {
+        None
+    }
+}
+
 pub fn run_state(t: &Value, facts: &Value, now: f64) -> Value {
     if let Some(healed) = healed_error_run_state(t, facts) {
         return healed;
+    }
+    if let Some(err) = newer_error_run_state(t, facts) {
+        return err;
     }
     if run_state_deadline(t).is_none_or(|deadline| now <= deadline) {
         return t["runState"].clone();
@@ -552,6 +579,42 @@ mod tests {
                 3000.0
             ),
             json!("waiting")
+        );
+    }
+
+    #[test]
+    fn newer_error_fact_overrides_stale_non_error_board_run_state() {
+        let running_task = json!({
+            "id": "t-stale-run",
+            "chatSessionId": "s1",
+            "runState": "running",
+            "runStateAt": 1000
+        });
+        assert_eq!(
+            run_state(
+                &running_task,
+                &json!({"s1": {"runState": "error", "runStateAt": 1500}}),
+                1005.0
+            ),
+            json!("error")
+        );
+        // Older error fact does not override a newer running turn.
+        assert_eq!(
+            run_state(
+                &running_task,
+                &json!({"s1": {"runState": "error", "runStateAt": 900}}),
+                1005.0
+            ),
+            json!("running")
+        );
+        // Missing board runState inherits executor error even without runStateAt.
+        let unstamped = json!({
+            "id": "t-empty",
+            "chatSessionId": "s1"
+        });
+        assert_eq!(
+            run_state(&unstamped, &json!({"s1": {"runState": "error"}}), 2000.0),
+            json!("error")
         );
     }
 }

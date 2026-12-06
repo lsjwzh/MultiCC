@@ -507,6 +507,9 @@ async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<
                         if ts.get("runState").and_then(Value::as_str) == Some("error") {
                             ts.insert("runState".into(), json!("idle"));
                         }
+                        if ts.get("classifyState").and_then(Value::as_str) == Some("E") {
+                            ts.insert("classifyState".into(), Value::Null);
+                        }
                     }
                 }
                 if record["kind"] == "chat" {
@@ -528,6 +531,9 @@ async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<
                 ts.insert("apiError".into(), Value::Null);
                 if ts.get("runState").and_then(Value::as_str) == Some("error") {
                     ts.insert("runState".into(), json!("idle"));
+                }
+                if ts.get("classifyState").and_then(Value::as_str) == Some("E") {
+                    ts.insert("classifyState".into(), Value::Null);
                 }
             }
         }

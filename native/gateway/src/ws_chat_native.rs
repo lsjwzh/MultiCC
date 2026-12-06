@@ -3615,12 +3615,14 @@ async fn observe(host: &Host, id: &str, session: &Mutex<Session>, turn_id: &str,
                 return;
             }
             let mut saw_output = false;
+            let mut saw_text = false;
             for block in blocks.iter() {
                 match block["type"].as_str() {
                     Some("text") => {
                         let chunk = block["text"].as_str().unwrap_or("");
                         if !chunk.is_empty() {
                             saw_output = true;
+                            saw_text = true;
                         }
                         append_text(&mut turn.content, chunk)
                     }
@@ -3659,7 +3661,12 @@ async fn observe(host: &Host, id: &str, session: &Mutex<Session>, turn_id: &str,
             if saw_output {
                 turn.error = None;
             }
-            turn.delta.clear();
+            if !saw_text && !turn.delta.is_empty() {
+                let delta = std::mem::take(&mut turn.delta);
+                append_text(&mut turn.content, &delta);
+            } else {
+                turn.delta.clear();
+            }
             blocks.retain(|block| block["type"] != "text");
             if !turn.content.is_empty() {
                 blocks.insert(0, json!({"type":"text","text":turn.content}));
@@ -3839,6 +3846,24 @@ async fn finish(
                         store::display_name(&store::cli(&state.stored.record))
                     )
                 });
+            if let Err(save_error) = save_assistant(
+                host,
+                id,
+                &mut state,
+                &mut turn,
+                content.clone(),
+                AssistantEnd::Failed,
+                (&V::Undefined, &V::Undefined),
+            )
+            .await
+            {
+                durable = false;
+                host.publish(
+                    id,
+                    error_frame("chat_result_not_durable", &save_error),
+                    false,
+                );
+            }
             if turn.task.is_some() {
                 let safe = api_contract::sanitize(
                     &V::from(detail.as_str()),
@@ -3869,6 +3894,24 @@ async fn finish(
             "failed"
         }
         Outcome::Failed(error) => {
+            if let Err(save_error) = save_assistant(
+                host,
+                id,
+                &mut state,
+                &mut turn,
+                content.clone(),
+                AssistantEnd::Failed,
+                (&V::Undefined, &V::Undefined),
+            )
+            .await
+            {
+                durable = false;
+                host.publish(
+                    id,
+                    error_frame("chat_result_not_durable", &save_error),
+                    false,
+                );
+            }
             api_error = frames::provider_failure(host, id, &turn, &error, None, fence);
             "failed"
         }
@@ -4426,6 +4469,7 @@ enum AssistantEnd<'a> {
     Completed(&'a V, &'a V),
     WaitingForUser,
     Cancelled,
+    Failed,
 }
 
 async fn save_assistant(
@@ -4486,6 +4530,20 @@ async fn save_assistant(
         quota_guard::set(&mut row, "partial", V::Bool(true));
         if matches!(end, AssistantEnd::Cancelled) {
             quota_guard::set(&mut row, "cancelled", V::Bool(true));
+        }
+        if matches!(end, AssistantEnd::Failed) {
+            quota_guard::set(&mut row, "error", V::Bool(true));
+            quota_guard::set(&mut row, "modelAttribution", turn.route.model_attribution());
+            if turn.timeline.is_some() {
+                quota_guard::set(
+                    &mut row,
+                    "durationMs",
+                    V::Number(turn.start.elapsed().as_millis() as f64),
+                );
+                if let Some(timeline) = turn.timeline_frame() {
+                    quota_guard::set(&mut row, "timeline", timeline);
+                }
+            }
         }
     }
     quota_guard::set(&mut row, "ts", V::Number(auth_runtime::now_ms()));

@@ -1405,8 +1405,21 @@ fn detail(store: &mut TaskStore, inputs: &Inputs, q: &Value) -> Result<Value> {
         &admission,
         inputs.provider_name(record),
     );
+    let exec_status = text(&task_dto["runState"]);
+    let exec_status = if exec_status.is_empty() {
+        "idle"
+    } else {
+        exec_status
+    };
+    let execution = json!({
+        "sessionId": sid,
+        "status": exec_status,
+        "busy": matches!(exec_status, "starting" | "running" | "queued"),
+        "pending": exec_status == "waiting" || truth(&record["taskState"]["pendingUserInput"]),
+        "goalState": record["taskState"]["goalState"],
+    });
     Ok(json!({
-        "ok":true,"task":task_dto,"readOnly":readonly,"sessionId":sid,"sourceSessionId":source_sid,
+        "ok":true,"task":task_dto,"execution":execution,"readOnly":readonly,"sessionId":sid,"sourceSessionId":source_sid,
         "resource":card["resource"],"configuration":runtime(record,false,inputs.provider_name(record)),"roleBindings":roles,
         "messageScope":{"sessionIds":sessions,"snapshotIds":snapshots,"streaming":[]},
     }))

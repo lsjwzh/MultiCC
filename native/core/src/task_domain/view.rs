@@ -67,6 +67,8 @@ pub fn apply(b: &Value, v: &Value, host: Host) -> Value {
                 state
             } else if let Some(healed) = cards::healed_error_run_state(t, facts) {
                 healed
+            } else if let Some(err) = cards::newer_error_run_state(t, facts) {
+                err
             } else if [
                 "queued",
                 "running",
