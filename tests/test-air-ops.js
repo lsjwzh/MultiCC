@@ -851,6 +851,68 @@ test('the module stays inert on a page without the ops region', async () => {
   assert.deepEqual(fetchImpl.calls, [], 'no requests must be made without the markup');
 });
 
+test('Mac power settings expose password setup locally and show the local address remotely', async () => {
+  const source = fs.readFileSync(path.join(ROOT, 'public/air-global.js'), 'utf8');
+  for (const canEdit of [true, false]) {
+    const host = new FakeNode('main');
+    const document = {
+      getElementById: id => host.descendants().find(node => node.id === id) || null,
+      createElement(tag) {
+        const node = new FakeNode(tag);
+        node.setAttribute = () => {};
+        node.focus = () => { this.activeElement = node; };
+        return node;
+      },
+    };
+    const window = { document, addEventListener() {}, dispatchEvent() {} };
+    vm.runInNewContext(source, { window, t, CustomEvent: class {} });
+    const { MultiCCAirGlobal: global } = window;
+    const requests = [];
+    let set = false;
+    await global.render(host, { async api(route, body, method) {
+      requests.push({ route, body, method });
+      if (route === '/api/system/agent-install') return { ok: false };
+      if (route === '/api/settings/power/unlock-password' && method === 'POST') {
+        set = true;
+        return { ok: true, set, authorization: { state: 'authorized' } };
+      }
+      assert.equal(route, '/api/settings/power');
+      return { available: true, enabled: false, unlockPassword: { available: true, enabled: false, set, canEdit } };
+    } });
+    const get = id => document.getElementById(`air-global-${id}`);
+    const button = get('unlock-change');
+    const form = get('unlock-block');
+    const input = get('unlock-password');
+    assert.equal(form.hidden, true);
+    assert.equal(button.hidden, !canEdit);
+    if (!canEdit) {
+      assert.match(get('unlock-status').textContent, /127\.0\.0\.1:3000\/air\?view=global/);
+      get('power-toggle').checked = true;
+      get('power-toggle').onchange();
+      assert.equal(form.hidden, true);
+      assert.equal(requests.length, 2);
+      continue;
+    }
+
+    assert.equal(button.textContent, t('airGlobalUnlockSet'));
+    // Older Safari does not provide Element.checkVisibility().
+    get('power-card').getClientRects = () => [{}];
+    global.prepareSetup('lid');
+    assert.equal(document.activeElement, input);
+    get('unlock-cancel').onclick();
+    button.onclick();
+    assert.equal(form.hidden, false);
+    assert.equal(document.activeElement, input);
+    input.value = 'test-password';
+    get('unlock-save').onclick();
+    await settle();
+    assert.equal(input.value, '');
+    assert.equal(form.hidden, true);
+    assert.equal(button.textContent, t('airGlobalUnlockChange'));
+    assert.deepEqual(requests.filter(call => call.method === 'POST').map(call => call.route), ['/api/settings/power/unlock-password']);
+  }
+});
+
 // ── Timers ─────────────────────────────────────────────────────────────────
 test('the version row re-checks hourly and skips hidden tabs', async () => {
   const fetchImpl = scriptedFetch({

@@ -133,6 +133,7 @@
     pwInput.type = 'password';
     pwInput.id = 'air-global-unlock-password';
     pwInput.placeholder = t('airGlobalUnlockPlaceholder');
+    pwInput.setAttribute('aria-label', pwInput.placeholder);
     pwInput.autocomplete = 'off';
     pwInput.onkeydown = (event) => { if (event.key === 'Enter') void saveUnlockPassword(); };
     const saveBtn = make('button', t('airGlobalUnlockSave'));
@@ -147,6 +148,7 @@
     authorizeBtn.onclick = () => { void authorizeUnlockPassword(); };
     const unlockStatus = make('span', '', 'air-global-status');
     unlockStatus.id = 'air-global-unlock-status';
+    unlockStatus.setAttribute('role', 'status');
     const unlockRow = make('div', null, 'air-global-foot');
     const cancel = make('button', t('airGlobalUnlockCancel'));
     cancel.type = 'button';
@@ -155,9 +157,11 @@
     unlockRow.append(pwInput, saveBtn, cancel);
     unlockBlock.append(unlockRow);
     authorizeBtn.hidden = true;
-    const change = make('button', t('airGlobalUnlockChange'));
+    const change = make('button');
     change.type = 'button';
     change.id = 'air-global-unlock-change';
+    change.hidden = true;
+    change.setAttribute('aria-controls', unlockBlock.id);
     change.onclick = () => requestPassword('change');
     const forget = make('button', t('airGlobalUnlockForget'));
     forget.type = 'button';
@@ -293,27 +297,37 @@
   function paintUnlock(value) {
     const toggle = el('air-global-unlock-toggle');
     const required = !!powerState?.enabled;
+    const available = value?.available && !value.error;
+    const local = value?.canEdit === true;
+    const block = el('air-global-unlock-block');
     toggle.checked = !!value?.enabled;
-    toggle.disabled = powerBusy || !value?.available || !!value.error || required;
+    toggle.disabled = powerBusy || !available || required;
     const status = el('air-global-unlock-status');
-    if (!pendingPowerAction) {
+    if (!pendingPowerAction || !local) {
+      let message = 'airGlobalUnlockOff';
+      if (value?.error) message = 'airGlobalUnlockUnreadable';
+      else if (available && !value.set) message = local ? 'airGlobalUnlockNotStored' : 'airGlobalUnlockLocal';
+      else if (required) message = 'airGlobalUnlockIncluded';
+      else if (value?.enabled) message = 'airGlobalUnlockSaved';
       status.className = 'air-global-status' + (value?.error ? ' err' : value?.enabled ? ' ok' : '');
-      status.textContent = t(value?.error ? 'airGlobalUnlockUnreadable' : required && !value?.set ? 'airGlobalUnlockNeedPassword' : required ? 'airGlobalUnlockIncluded' : value?.enabled ? 'airGlobalUnlockSaved' : 'airGlobalUnlockOff');
-      el('air-global-unlock-block').hidden = true;
+      status.textContent = t(message);
+      block.hidden = true;
     }
     if (value?.authorization) paintAuthorization(value.authorization);
-    const local = value?.canEdit !== false;
-    el('air-global-unlock-change').hidden = !local || (!value?.set && !required);
+    const change = el('air-global-unlock-change');
+    change.textContent = t(value?.set ? 'airGlobalUnlockChange' : 'airGlobalUnlockSet');
+    change.hidden = !local || !available || !block.hidden;
     el('air-global-unlock-forget').hidden = !local || !value?.set || required || !!value?.enabled;
   }
 
   function requestPassword(action) {
-    if (powerState?.unlockPassword?.canEdit === false) {
+    if (powerState?.unlockPassword?.canEdit !== true) {
       el('air-global-unlock-status').textContent = t('airGlobalUnlockLocal');
       return;
     }
     pendingPowerAction = action;
     el('air-global-unlock-block').hidden = false;
+    el('air-global-unlock-change').hidden = true;
     el('air-global-unlock-authorize').hidden = !powerState?.unlockPassword?.set;
     el('air-global-unlock-status').textContent = t('airGlobalUnlockNeedPassword');
     el('air-global-unlock-password').focus();
@@ -451,7 +465,7 @@
   });
 
   root.MultiCCAirGlobal = Object.freeze({ render, refresh: () => load(), prepareSetup: action => {
-    if (el('air-global-power-card')?.checkVisibility() && powerState) beginPowerSetup(action);
+    if (el('air-global-power-card')?.getClientRects().length && powerState) beginPowerSetup(action);
     else setupFromShortcut = action;
   } });
 })(typeof window !== 'undefined' ? window : null);
