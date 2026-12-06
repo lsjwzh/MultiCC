@@ -225,6 +225,7 @@ void main() {
     VoiceComposerController.debugDictationBuilder = null;
     VoiceComposerController.debugClipBuilder = null;
     VoiceComposerController.debugReadinessProbe = null;
+    VoiceComposerController.resetReadinessCache();
   });
 
   testWidgets('会话页输入条：点麦克风 → 实时浮层 → 提交，文本按换行接进草稿', (
@@ -384,5 +385,60 @@ void main() {
       tester.widget<TextField>(find.byType(TextField)).controller!.text,
       '草稿： 整段识别结果',
     );
+  });
+
+  testWidgets('debugReadinessProbe 绕过全局就绪缓存，保证不同控制器间测试隔离', (
+    tester,
+  ) async {
+    final settings = await _settings();
+    var probes = 0;
+    VoiceComposerController.debugDictationBuilder = (s) =>
+        _FakeDictation(settings: s);
+    VoiceComposerController.debugClipBuilder = () => _FakeClip();
+    VoiceComposerController.debugReadinessProbe = (_) async {
+      probes++;
+      return {'ready': true};
+    };
+
+    final targetA = TextEditingController();
+    final ctrlA = VoiceComposerController(settings: settings, target: targetA);
+    final targetB = TextEditingController();
+    final ctrlB = VoiceComposerController(settings: settings, target: targetB);
+    addTearDown(() {
+      ctrlA.dispose();
+      ctrlB.dispose();
+      targetA.dispose();
+      targetB.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => Column(
+              children: [
+                TextButton(
+                  onPressed: () => ctrlA.toggleMic(ctx),
+                  child: const Text('a'),
+                ),
+                TextButton(
+                  onPressed: () => ctrlB.toggleMic(ctx),
+                  child: const Text('b'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('a'));
+    await _drain(tester);
+    expect(probes, 1);
+
+    // 同一控制器二次进入走实例缓存；新建控制器在 debugReadinessProbe 下仍会重新探测。
+    await tester.tap(find.text('b'));
+    await _drain(tester);
+    expect(probes, 2);
   });
 }

@@ -257,6 +257,12 @@ impl VoiceNativeRuntime {
     }
 
     pub async fn reconcile_on_boot(&self, records: &SessionRecords) {
+        let local_asr = Arc::clone(&self.local_asr);
+        let settings = Arc::clone(&self.settings);
+        let asr_installer = Arc::clone(&self.asr_installer);
+        tokio::task::spawn_blocking(move || {
+            local_asr.warmup_blocking(&settings, &asr_installer);
+        });
         if gateway_service::is_global_gateway_enabled(records) {
             let _ = gateway_service::ensure_voice_router(records, &self.router_cwd);
             let _ = self.supervisor.reconcile_global(records).await;

@@ -28,6 +28,9 @@ pub const SENSE_VOICE_MODEL_FILE: &str = "model.int8.onnx";
 pub const SENSE_VOICE_TOKENS_FILE: &str = "tokens.txt";
 pub const LOCAL_ASR_SAMPLE_RATE: u32 = 16_000;
 const MODEL_DISPLAY_NAME: &str = "sense-voice-small-int8";
+const TRIM_FRAME_MS: usize = 20;
+const TRIM_PAD_MS: usize = 100;
+const TRIM_MIN_VOICED_MS: usize = 160;
 
 // ── sherpa-onnx C API v1.13.4 exact ABI structs ─────────────────────────────
 //
@@ -543,89 +546,29 @@ impl LocalAsrEngine {
         }
     }
 
-    /// Transcribe raw 16-bit signed little-endian mono PCM audio synchronously.
-    /// Call from `tokio::task::spawn_blocking` on async runtimes.
-    pub fn transcribe_pcm16_blocking(
-        &self,
-        pcm16: &[u8],
-        sample_rate: u32,
-        settings: &VoiceSettingsStore,
-        asr_installer: &AsrInstaller,
-    ) -> Result<LocalTranscribeResult, String> {
-        let t0 = Instant::now();
-        if self.is_disabled(settings) {
-            return Err("本地离线 ASR 已禁用（ASR_LOCAL=off）".to_string());
-        }
-        let model_dir = self.model_dir(settings, asr_installer);
-        let (model_path, tokens_path) = self.sense_voice_paths(&model_dir);
-        if !is_nonempty_file(&model_path) || !is_nonempty_file(&tokens_path) {
-            return Err(format!(
-                "本地 SenseVoice 模型文件不完整（目录: {}）",
-                model_dir.display()
-            ));
-        }
-
-        let language = settings
+    fn effective_language(&self, settings: &VoiceSettingsStore) -> String {
+        settings
             .effective_env("ASR_LOCAL_LANGUAGE")
-            .unwrap_or_else(|| "auto".to_string());
-        let num_threads = settings
+            .unwrap_or_else(|| "auto".to_string())
+    }
+
+    fn effective_num_threads(&self, settings: &VoiceSettingsStore) -> i32 {
+        settings
             .effective_env("ASR_LOCAL_THREADS")
             .and_then(|v| v.parse::<i32>().ok())
             .filter(|n| (1..=16).contains(n))
-            .unwrap_or(2);
-
-        self.transcribe_pcm16_with_paths(
-            pcm16,
-            sample_rate,
-            &model_path,
-            &tokens_path,
-            &language,
-            num_threads,
-            t0,
-        )
+            .unwrap_or(2)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn transcribe_pcm16_with_paths(
+    fn ensure_recognizer_loaded(
         &self,
-        pcm16: &[u8],
-        sample_rate: u32,
+        api: &SherpaApi,
+        guard: &mut Option<LoadedRecognizer>,
         model_path: &Path,
         tokens_path: &Path,
         language: &str,
         num_threads: i32,
-        t0: Instant,
-    ) -> Result<LocalTranscribeResult, String> {
-        let rate = if sample_rate == 0 {
-            LOCAL_ASR_SAMPLE_RATE
-        } else {
-            sample_rate
-        };
-        let samples = pcm16_le_to_f32(pcm16);
-        let audio_sec = samples.len() as f64 / rate as f64;
-        if samples.is_empty() {
-            return Ok(LocalTranscribeResult {
-                text: String::new(),
-                infer_ms: 0,
-                decode_ms: 0,
-                total_ms: t0.elapsed().as_millis() as u64,
-                audio_sec: 0.0,
-            });
-        }
-
-        let api = match self.get_or_load_api() {
-            Ok(api) => api,
-            Err(err) => {
-                self.record_error(Some(err.clone()));
-                return Err(err);
-            }
-        };
-
-        let mut guard = self
-            .recognizer
-            .lock()
-            .map_err(|_| "本地 ASR 锁状态异常".to_string())?;
-
+    ) -> Result<(), String> {
         let needs_create = match guard.as_ref() {
             Some(rec) => {
                 rec.model_path != model_path
@@ -657,6 +600,147 @@ impl LocalAsrEngine {
             });
             self.record_error(None);
         }
+        Ok(())
+    }
+
+    /// Eagerly load the `sherpa-onnx` native library and initialize the
+    /// SenseVoice recognizer if local ASR is available. Intended to run on a
+    /// blocking thread during gateway boot so the first dictation avoids the
+    /// ~500ms cold model load. Never panics or fails boot if anything is missing.
+    pub fn warmup_blocking(
+        &self,
+        settings: &VoiceSettingsStore,
+        asr_installer: &AsrInstaller,
+    ) -> bool {
+        if !self.is_available(settings, asr_installer) {
+            return false;
+        }
+        let model_dir = self.model_dir(settings, asr_installer);
+        let (model_path, tokens_path) = self.sense_voice_paths(&model_dir);
+        if !is_nonempty_file(&model_path) || !is_nonempty_file(&tokens_path) {
+            return false;
+        }
+        let language = self.effective_language(settings);
+        let num_threads = self.effective_num_threads(settings);
+
+        let api = match self.get_or_load_api() {
+            Ok(api) => api,
+            Err(err) => {
+                eprintln!("[multicc/local-asr] Warmup skipped (library load failed): {err}");
+                self.record_error(Some(err));
+                return false;
+            }
+        };
+
+        let mut guard = match self.recognizer.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                eprintln!("[multicc/local-asr] Warmup skipped: recognizer mutex poisoned");
+                return false;
+            }
+        };
+
+        if let Err(err) = self.ensure_recognizer_loaded(
+            api,
+            &mut guard,
+            &model_path,
+            &tokens_path,
+            &language,
+            num_threads,
+        ) {
+            eprintln!("[multicc/local-asr] Warmup skipped (recognizer init failed): {err}");
+            self.record_error(Some(err));
+            return false;
+        }
+        true
+    }
+
+    /// Transcribe raw 16-bit signed little-endian mono PCM audio synchronously.
+    /// Call from `tokio::task::spawn_blocking` on async runtimes.
+    pub fn transcribe_pcm16_blocking(
+        &self,
+        pcm16: &[u8],
+        sample_rate: u32,
+        settings: &VoiceSettingsStore,
+        asr_installer: &AsrInstaller,
+    ) -> Result<LocalTranscribeResult, String> {
+        let t0 = Instant::now();
+        if self.is_disabled(settings) {
+            return Err("本地离线 ASR 已禁用（ASR_LOCAL=off）".to_string());
+        }
+        let model_dir = self.model_dir(settings, asr_installer);
+        let (model_path, tokens_path) = self.sense_voice_paths(&model_dir);
+        if !is_nonempty_file(&model_path) || !is_nonempty_file(&tokens_path) {
+            return Err(format!(
+                "本地 SenseVoice 模型文件不完整（目录: {}）",
+                model_dir.display()
+            ));
+        }
+
+        let language = self.effective_language(settings);
+        let num_threads = self.effective_num_threads(settings);
+
+        self.transcribe_pcm16_with_paths(
+            pcm16,
+            sample_rate,
+            &model_path,
+            &tokens_path,
+            &language,
+            num_threads,
+            t0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transcribe_pcm16_with_paths(
+        &self,
+        pcm16: &[u8],
+        sample_rate: u32,
+        model_path: &Path,
+        tokens_path: &Path,
+        language: &str,
+        num_threads: i32,
+        t0: Instant,
+    ) -> Result<LocalTranscribeResult, String> {
+        let rate = if sample_rate == 0 {
+            LOCAL_ASR_SAMPLE_RATE
+        } else {
+            sample_rate
+        };
+        let trimmed = trim_pcm16_silence(pcm16, rate);
+        let samples = pcm16_le_to_f32(trimmed);
+        let audio_sec = samples.len() as f64 / rate as f64;
+        if samples.is_empty() {
+            return Ok(LocalTranscribeResult {
+                text: String::new(),
+                infer_ms: 0,
+                decode_ms: 0,
+                total_ms: t0.elapsed().as_millis() as u64,
+                audio_sec: 0.0,
+            });
+        }
+
+        let api = match self.get_or_load_api() {
+            Ok(api) => api,
+            Err(err) => {
+                self.record_error(Some(err.clone()));
+                return Err(err);
+            }
+        };
+
+        let mut guard = self
+            .recognizer
+            .lock()
+            .map_err(|_| "本地 ASR 锁状态异常".to_string())?;
+
+        self.ensure_recognizer_loaded(
+            api,
+            &mut guard,
+            model_path,
+            tokens_path,
+            language,
+            num_threads,
+        )?;
 
         let rec = guard
             .as_ref()
@@ -800,6 +884,85 @@ fn is_nonempty_file(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false)
+}
+
+fn pcm16_frame_is_voiced(frame: &[u8]) -> bool {
+    let (pairs, _) = frame.as_chunks::<2>();
+    if pairs.is_empty() {
+        return false;
+    }
+    let mut sum_sq: u64 = 0;
+    let mut peak: i32 = 0;
+    for pair in pairs {
+        let abs = (i16::from_le_bytes([pair[0], pair[1]]) as i32).abs();
+        if abs > peak {
+            peak = abs;
+        }
+        sum_sq = sum_sq.saturating_add((abs as u64) * (abs as u64));
+    }
+    let rms = ((sum_sq / pairs.len() as u64) as f64).sqrt();
+    rms >= 140.0 || (peak >= 450 && rms >= 75.0)
+}
+
+/// Scan 16-bit signed little-endian mono PCM in 20ms windows, trimming excess
+/// leading/trailing silence (preserving ~100ms padding on both edges) and
+/// rejecting segments with fewer than 160ms of total voiced audio so transient
+/// breath/click noises cannot trigger SenseVoice phantom hallucinations.
+///
+/// Returns `(trimmed_slice, voiced_ms)`. When rejected or silent, `trimmed_slice`
+/// is empty.
+pub fn trim_pcm16_silence_with_stats(pcm: &[u8], sample_rate: u32) -> (&[u8], u64) {
+    let rate = if sample_rate == 0 {
+        LOCAL_ASR_SAMPLE_RATE
+    } else {
+        sample_rate
+    };
+    let aligned_len = pcm.len() & !1;
+    if aligned_len < 2 {
+        return (&[], 0);
+    }
+    let aligned = &pcm[..aligned_len];
+    let frame_samples = ((rate as usize) * TRIM_FRAME_MS / 1000).max(1);
+    let frame_bytes = frame_samples * 2;
+    let pad_frames = TRIM_PAD_MS / TRIM_FRAME_MS;
+    let min_voiced_samples = ((rate as usize) * TRIM_MIN_VOICED_MS / 1000).max(1);
+
+    let mut first_voiced: Option<usize> = None;
+    let mut last_voiced: usize = 0;
+    let mut voiced_samples: usize = 0;
+    let mut total_frames: usize = 0;
+
+    for (idx, frame) in aligned.chunks(frame_bytes).enumerate() {
+        total_frames = idx + 1;
+        if pcm16_frame_is_voiced(frame) {
+            if first_voiced.is_none() {
+                first_voiced = Some(idx);
+            }
+            last_voiced = idx;
+            voiced_samples += frame.len() / 2;
+        }
+    }
+
+    let voiced_ms = (voiced_samples as u64) * 1000 / (rate as u64);
+    let Some(first) = first_voiced else {
+        return (&[], 0);
+    };
+    if voiced_samples < min_voiced_samples {
+        return (&[], voiced_ms);
+    }
+
+    let start_frame = first.saturating_sub(pad_frames);
+    let end_frame_exclusive = (last_voiced + 1 + pad_frames).min(total_frames);
+    let start_byte = (start_frame * frame_bytes).min(aligned.len());
+    let end_byte = (end_frame_exclusive * frame_bytes).min(aligned.len());
+    (&aligned[start_byte..end_byte], voiced_ms)
+}
+
+/// Pure-Rust PCM16 speech-edge trimmer. Scans 20ms windows using RMS/peak
+/// energy, trims excess leading and trailing silence (~100ms padding kept on
+/// each side), and returns an empty slice when total voiced duration is <160ms.
+pub fn trim_pcm16_silence(pcm: &[u8], sample_rate: u32) -> &[u8] {
+    trim_pcm16_silence_with_stats(pcm, sample_rate).0
 }
 
 fn pcm16_le_to_f32(pcm16: &[u8]) -> Vec<f32> {
@@ -1174,6 +1337,83 @@ mod tests {
         assert_eq!(i16::from_le_bytes([pcm[2], pcm[3]]), -2000);
     }
 
+    fn make_pcm16_tone(sample_rate: u32, duration_ms: usize, amplitude: i16) -> Vec<u8> {
+        let count = (sample_rate as usize) * duration_ms / 1000;
+        let mut out = Vec::with_capacity(count * 2);
+        let freq = 440.0_f64;
+        for i in 0..count {
+            let t = i as f64 / sample_rate as f64;
+            let val = ((2.0 * std::f64::consts::PI * freq * t).sin() * (amplitude as f64))
+                .round()
+                .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        out
+    }
+
+    fn make_pcm16_silence(sample_rate: u32, duration_ms: usize) -> Vec<u8> {
+        vec![0u8; ((sample_rate as usize) * duration_ms / 1000) * 2]
+    }
+
+    #[test]
+    fn trim_pcm16_silence_handles_silence_clicks_and_speech() {
+        let rate = 16_000;
+        let bytes_per_ms = (rate as usize / 1000) * 2; // 32 bytes/ms
+
+        // Empty and pure silence return empty.
+        assert!(trim_pcm16_silence(&[], rate).is_empty());
+        let pure_silence = make_pcm16_silence(rate, 1000);
+        assert!(trim_pcm16_silence(&pure_silence, rate).is_empty());
+
+        // Short click/breath (< 160ms voiced) is rejected cleanly.
+        let mut short_click = make_pcm16_silence(rate, 300);
+        short_click.extend_from_slice(&make_pcm16_tone(rate, 100, 2000));
+        short_click.extend_from_slice(&make_pcm16_silence(rate, 300));
+        let (trimmed_click, voiced_ms) = trim_pcm16_silence_with_stats(&short_click, rate);
+        assert!(trimmed_click.is_empty());
+        assert_eq!(voiced_ms, 100);
+
+        // Isolated single-sample electrical spike inside silence is ignored.
+        let mut spike = make_pcm16_silence(rate, 500);
+        let mid = (spike.len() / 2) & !1;
+        spike[mid..mid + 2].copy_from_slice(&2000i16.to_le_bytes());
+        assert!(trim_pcm16_silence(&spike, rate).is_empty());
+
+        // Speech surrounded by 500ms leading + 500ms trailing silence trims to
+        // ~100ms leading pad + 400ms speech + ~100ms trailing pad = 600ms.
+        let mut speech = make_pcm16_silence(rate, 500);
+        speech.extend_from_slice(&make_pcm16_tone(rate, 400, 2000));
+        speech.extend_from_slice(&make_pcm16_silence(rate, 500));
+        let (trimmed, voiced_ms) = trim_pcm16_silence_with_stats(&speech, rate);
+        assert_eq!(voiced_ms, 400);
+        assert_eq!(trimmed.len(), 600 * bytes_per_ms);
+        // Trimming is idempotent on already-trimmed slices.
+        assert_eq!(trim_pcm16_silence(trimmed, rate).len(), trimmed.len());
+
+        // Speech with no surrounding silence keeps full voiced audio (even with odd trailing byte).
+        let mut bare = make_pcm16_tone(rate, 200, 1500);
+        bare.push(0x7f); // odd byte
+        let trimmed_bare = trim_pcm16_silence(&bare, rate);
+        assert_eq!(trimmed_bare.len(), 200 * bytes_per_ms);
+    }
+
+    #[test]
+    fn warmup_blocking_returns_false_gracefully_when_unavailable() {
+        let tmp = std::env::temp_dir().join(format!(
+            "multicc-local-asr-warmup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let engine = LocalAsrEngine::new(&tmp, &tmp);
+        let settings = VoiceSettingsStore::new(&tmp, &tmp);
+        let installer = AsrInstaller::new(&tmp);
+        // When model files are absent, warmup returns false without error or panic.
+        assert!(!engine.warmup_blocking(&settings, &installer));
+        let status = engine.status_json(&settings, &installer);
+        assert_eq!(status["loaded"], json!(false));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn sense_voice_loads_and_decodes_when_installed() {
         let home = std::env::var_os("HOME")
@@ -1188,10 +1428,22 @@ mod tests {
             // Skip cleanly on CI machines without local SenseVoice models / dylib.
             return;
         }
+        let settings = VoiceSettingsStore::new(&pkg, &home);
+        let installer = AsrInstaller::new(&home);
+        if engine.is_available(&settings, &installer) {
+            assert!(engine.warmup_blocking(&settings, &installer));
+            // Second warmup call should be an immediate idempotent no-op.
+            assert!(engine.warmup_blocking(&settings, &installer));
+            assert_eq!(
+                engine.status_json(&settings, &installer)["loaded"],
+                json!(true)
+            );
+        }
+
         let (model_path, tokens_path) = engine.sense_voice_paths(&model_dir);
-        // 0.5s of quiet PCM16 audio @ 16kHz
-        let silence = vec![0u8; 16_000];
-        let res = engine
+        // Pure silence is trimmed to empty and short-circuited without hallucination.
+        let silence = make_pcm16_silence(16_000, 500);
+        let silent_res = engine
             .transcribe_pcm16_with_paths(
                 &silence,
                 16_000,
@@ -1201,7 +1453,23 @@ mod tests {
                 2,
                 Instant::now(),
             )
-            .expect("SenseVoice decodes silence cleanly");
+            .expect("SenseVoice short-circuits silence cleanly");
+        assert!(silent_res.text.is_empty());
+        assert_eq!(silent_res.audio_sec, 0.0);
+
+        // 0.5s of voiced synthetic PCM16 audio @ 16kHz exercises ONNX decoding.
+        let tone = make_pcm16_tone(16_000, 500, 2000);
+        let res = engine
+            .transcribe_pcm16_with_paths(
+                &tone,
+                16_000,
+                &model_path,
+                &tokens_path,
+                "auto",
+                2,
+                Instant::now(),
+            )
+            .expect("SenseVoice decodes voiced audio cleanly");
         assert!(res.audio_sec > 0.49 && res.audio_sec < 0.51);
     }
 }

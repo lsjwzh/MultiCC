@@ -37,6 +37,7 @@ class VoiceComposerController extends ChangeNotifier {
        _clip = (buildClip ?? debugClipBuilder ?? _defaultClip)() {
     // 输入框被清空（用户全删）就不再算作听写来源。
     _target.addListener(_onTargetChanged);
+    _warmReadiness();
   }
 
   static VoiceDictationService _defaultDictation(SettingsService settings) =>
@@ -82,7 +83,15 @@ class VoiceComposerController extends ChangeNotifier {
   bool get _live => _host != null && _host!.mounted;
 
   /// 宿主每次 build 都调：跟上当前会话的设置（切会话后设置会换）。
-  void syncSettings(SettingsService settings) => _settings = settings;
+  void syncSettings(SettingsService settings) {
+    final changed =
+        _settings.host != settings.host || _settings.token != settings.token;
+    _settings = settings;
+    if (changed) {
+      _confirmedReady = false;
+    }
+    _warmReadiness();
+  }
 
   bool get isRecording => _clip.isRecording;
   bool get isTranscribing => _clip.isTranscribing;
@@ -126,25 +135,106 @@ class VoiceComposerController extends ChangeNotifier {
     await _startDictation(context);
   }
 
-  /// 已确认能用就不再问；确认过一次就记住，省掉之后每次点麦克风的往返。
+  /// 全局已确认就绪缓存（按 `${host}|${token}` 区分）；任意页面确认过一次后，
+  /// 切页或重建控制器时点麦克风直接 0ms 放行，不再重复等待 `/api/voice/readiness`。
+  static final Map<String, bool> _globalConfirmedReady = <String, bool>{};
+
+  /// 同一个 `${host}|${token}` 正在进行的就绪探测：多处页面共享同一次请求，
+  /// 避免重复打服务端；用户提前点麦克风时直接复用这条在途请求。
+  static final Map<String, Future<Map<String, dynamic>?>> _inFlightReadiness =
+      <String, Future<Map<String, dynamic>?>>{};
+
+  static String _readinessKey(SettingsService s) => '${s.host}|${s.token}';
+
+  /// 清空全局语音就绪缓存（仅测试使用）。
+  @visibleForTesting
+  static void resetReadinessCache() {
+    _globalConfirmedReady.clear();
+    _inFlightReadiness.clear();
+  }
+
+  /// 实例级确认标记（当 [debugReadinessProbe] 被测试注入时使用，保持测试隔离）。
   bool _confirmedReady = false;
+
+  /// 记录当前控制器已经做过后台预热的 `${host}|${token}`，避免每次 build 重复发请求。
+  String? _warmAttemptedKey;
+
+  void _warmReadiness() {
+    if (debugReadinessProbe != null) return;
+    if (_settings.host.trim().isEmpty) return;
+    final key = _readinessKey(_settings);
+    if (_warmAttemptedKey == key) return;
+    _warmAttemptedKey = key;
+    if (_globalConfirmedReady[key] == true ||
+        _inFlightReadiness.containsKey(key)) {
+      return;
+    }
+    unawaited(_startCachedProbe(_settings, key));
+  }
+
+  static Future<Map<String, dynamic>?> _startCachedProbe(
+    SettingsService settings,
+    String key,
+  ) {
+    final existing = _inFlightReadiness[key];
+    if (existing != null) return existing;
+    final future = () async {
+      try {
+        final r = await _defaultProbe(settings);
+        if (r['ready'] == true) {
+          _globalConfirmedReady[key] = true;
+        }
+        return r;
+      } catch (_) {
+        return null;
+      }
+    }();
+    _inFlightReadiness[key] = future;
+    future.whenComplete(() {
+      if (identical(_inFlightReadiness[key], future)) {
+        _inFlightReadiness.remove(key);
+      }
+    });
+    return future;
+  }
 
   /// 先问服务端语音能不能用：本地模型没装、也没配云端时，直接弹安装面板，
   /// 别让用户先说完一整段再收到一句 `STT failed: 503`。问不到（老服务端、
   /// 网络抖）就照常开始，让识别通道自己报错。
   Future<bool> _voiceReady(BuildContext context) async {
-    if (_confirmedReady) return true;
-    Map<String, dynamic>? r;
-    try {
-      r = await (debugReadinessProbe ?? _defaultProbe)(_settings);
-    } catch (_) {
+    final testProbe = debugReadinessProbe;
+    if (testProbe != null) {
+      if (_confirmedReady) return true;
+      Map<String, dynamic>? r;
+      try {
+        r = await testProbe(_settings);
+      } catch (_) {
+        return true;
+      }
+      if (r['ready'] != false) {
+        _confirmedReady = r['ready'] == true;
+        return true;
+      }
+      if (context.mounted) {
+        await showVoiceSetupSheet(context, _settings, readiness: r);
+      }
+      return false;
+    }
+
+    final key = _readinessKey(_settings);
+    if (_confirmedReady || _globalConfirmedReady[key] == true) {
+      _confirmedReady = true;
       return true;
     }
+    final r = await _startCachedProbe(_settings, key);
+    if (r == null) return true;
     if (r['ready'] != false) {
       _confirmedReady = r['ready'] == true;
       return true;
     }
-    if (context.mounted) await showVoiceSetupSheet(context, _settings, readiness: r);
+    if (context.mounted) {
+      await showVoiceSetupSheet(context, _settings, readiness: r);
+    }
     return false;
   }
 
@@ -158,6 +248,7 @@ class VoiceComposerController extends ChangeNotifier {
 
   void _offerSetup(BuildContext context, [Map<String, dynamic>? readiness]) {
     _confirmedReady = false;
+    _globalConfirmedReady.remove(_readinessKey(_settings));
     showVoiceSetupSheet(context, _settings, readiness: readiness);
   }
 
@@ -170,6 +261,7 @@ class VoiceComposerController extends ChangeNotifier {
     final ok = await _dictation!.start();
     if (!context.mounted) return;
     if (!ok) {
+      if (_legacyFallbackArmed) return;
       // /ws/voice 或麦克风不可用：回退旧的整段上传流程。
       _dictation?.removeListener(_onDictationChanged);
       _dictation = null;

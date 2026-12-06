@@ -61,40 +61,90 @@ class VoiceMic {
   const VoiceMic({required this.frames, required this.close});
 }
 
-/// 按服务端要求的采样率开麦；权限被拒时返回 null。
+/// 按采样率开麦；权限被拒时返回 null。
 typedef VoiceMicOpener = Future<VoiceMic?> Function(int sampleRate);
 
+/// 单声道 PCM16LE 线性重采样。
+///
+/// 开麦默认按 16kHz 并行启动；如果服务端 `ready` 要求的采样率不是 16kHz（例如
+/// OpenAI Realtime 的 24kHz），就在客户端直接重采样，避免停麦重启带来的卡顿与丢字。
+Uint8List resamplePcm16Le(Uint8List input, int fromRate, int toRate) {
+  if (fromRate <= 0 || toRate <= 0 || fromRate == toRate || input.length < 2) {
+    return input;
+  }
+  final inSamples = input.length ~/ 2;
+  if (inSamples == 0) return Uint8List(0);
+  final outSamples = ((inSamples * toRate) / fromRate).round();
+  if (outSamples <= 0) return Uint8List(0);
+
+  final inData = ByteData.sublistView(input);
+  final out = Uint8List(outSamples * 2);
+  final outData = ByteData.sublistView(out);
+  final ratio = fromRate / toRate;
+
+  for (var i = 0; i < outSamples; i++) {
+    final srcPos = i * ratio;
+    var idx0 = srcPos.floor();
+    if (idx0 >= inSamples) idx0 = inSamples - 1;
+    final idx1 = idx0 + 1 < inSamples ? idx0 + 1 : inSamples - 1;
+    final frac = srcPos - idx0;
+    final s0 = inData.getInt16(idx0 * 2, Endian.little);
+    final s1 = inData.getInt16(idx1 * 2, Endian.little);
+    final sample = (s0 + (s1 - s0) * frac).round().clamp(-32768, 32767);
+    outData.setInt16(i * 2, sample, Endian.little);
+  }
+  return out;
+}
+
 VoiceMicOpener _recorderMicOpener(AudioRecorder recorder) {
+  var permissionGranted = false;
   return (sampleRate) async {
-    if (!await recorder.hasPermission()) return null;
-    final stream = await recorder.startStream(
-      RecordConfig(
-        encoder: AudioEncoder.pcm16bits,
-        numChannels: 1,
-        // 直接按服务端 ready 给的采样率开麦，省掉一次重采样。
-        sampleRate: sampleRate,
-        autoGain: true,
-        echoCancel: true,
-        noiseSuppress: true,
-      ),
-    );
-    return VoiceMic(
-      frames: stream,
-      close: () async {
-        try {
-          await recorder.stop();
-        } catch (_) {}
-      },
-    );
+    if (!permissionGranted) {
+      if (!await recorder.hasPermission()) return null;
+      permissionGranted = true;
+    }
+    try {
+      final stream = await recorder.startStream(
+        RecordConfig(
+          encoder: AudioEncoder.pcm16bits,
+          numChannels: 1,
+          // 默认按 16kHz 开麦（匹配本地 SenseVoice / 火山 / FunASR / Whisper）；
+          // 若服务端 ready 要求其他采样率，发送前在客户端线性重采样。
+          sampleRate: sampleRate,
+          autoGain: true,
+          echoCancel: true,
+          noiseSuppress: true,
+        ),
+      );
+      return VoiceMic(
+        frames: stream,
+        close: () async {
+          try {
+            await recorder.stop();
+          } catch (_) {}
+        },
+      );
+    } catch (_) {
+      // 权限被系统撤回或底层开麦异常时清掉缓存，下次重新检查权限。
+      permissionGranted = false;
+      rethrow;
+    }
   };
 }
 
 class VoiceDictationService extends ChangeNotifier {
+  /// 默认开麦采样率（本地 SenseVoice / 火山 / FunASR / Whisper 都是 16kHz）。
+  static const int defaultMicSampleRate = 16000;
+
+  /// 等待服务端 `ready` 期间的最大预缓冲字节数：5 秒 × 16kHz × 2B = 160,000B。
+  static const int maxPreBufferBytes = 160000;
+
   final SettingsService settings;
-  final WsTicketConnectionGate _auth;
+  late final WsTicketConnectionGate _auth;
   final WebSocketChannel Function(Uri) _connect;
-  final VoiceMicOpener _openMic;
+  late final VoiceMicOpener _openMic;
   final http.Client _http;
+  final bool _ownsHttpClient;
   final AudioRecorder? _ownedRecorder;
 
   /// final 变动到发起润色之间的去抖，和 web 的 250ms 一致。
@@ -103,10 +153,16 @@ class VoiceDictationService extends ChangeNotifier {
   /// 点发送后，最多再等这么久让服务端把最后一段落成 final。
   final Duration finalGrace;
 
+  /// 点发送时如果服务端 `ready` 还没到，最多等这么久让预缓冲刷完再发 stop。
+  final Duration readyGrace;
+
+  /// 一轮听写正常结束后，`/ws/voice` 空闲保活的时长；超时自动关闭。
+  final Duration idleKeepAlive;
+
   /// 点发送后，最多再等这么久让在途的润色收敛。
   final Duration refineGrace;
 
-  /// 轮询上面两个宽限期的粒度。
+  /// 轮询宽限期的粒度。
   final Duration pollInterval;
 
   /// 是否在听写过程中自动调用 /api/voice/refine 润色。
@@ -124,14 +180,20 @@ class VoiceDictationService extends ChangeNotifier {
     http.Client? httpClient,
     this.refineDebounce = const Duration(milliseconds: 250),
     this.finalGrace = const Duration(milliseconds: 2500),
+    this.readyGrace = const Duration(seconds: 2),
+    this.idleKeepAlive = const Duration(seconds: 90),
     this.refineGrace = const Duration(seconds: 3),
     this.pollInterval = const Duration(milliseconds: 80),
     this.autoRefine = false,
-  }) : _auth = WsTicketConnectionGate(wsTicketClient ?? WsTicketClient()),
-       _connect = channelFactory ?? WebSocketChannel.connect,
+  }) : _connect = channelFactory ?? WebSocketChannel.connect,
        _ownedRecorder = micOpener == null ? AudioRecorder() : null,
-       _openMic = micOpener ?? _recorderMicOpener(AudioRecorder()),
-       _http = httpClient ?? http.Client();
+       _http = httpClient ?? http.Client(),
+       _ownsHttpClient = httpClient == null {
+    _openMic = micOpener ?? _recorderMicOpener(_ownedRecorder!);
+    _auth = WsTicketConnectionGate(
+      wsTicketClient ?? WsTicketClient(httpClient: _http),
+    );
+  }
 
   VoiceDictationState _state = VoiceDictationState.idle;
   VoiceDictationState get state => _state;
@@ -163,14 +225,33 @@ class VoiceDictationService extends ChangeNotifier {
 
   bool get hasText => _rawFinal.trim().isNotEmpty || _rawPartial.trim().isNotEmpty;
 
+  @visibleForTesting
+  bool get hasWarmChannel => _channel != null;
+
   /// 每次 start/cancel 都换代。所有异步回调都先比对代号，避免上一轮迟到的
   /// ticket、麦克风帧或 WS 消息污染新一轮（和 web HUD 的 generation 守卫同构）。
   int _generation = 0;
 
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _wsSub;
+  String? _channelHost;
+  String? _channelToken;
+  Timer? _idleCloseTimer;
+
   VoiceMic? _mic;
   StreamSubscription<Uint8List>? _micSub;
+
+  // 当前这一轮听写的并行握手与预缓冲状态。
+  bool _wsReady = false;
+  int _serverSampleRate = defaultMicSampleRate;
+  bool _turnDone = false;
+  bool _reusedChannelThisTurn = false;
+  bool _reconnectedThisTurn = false;
+  String _turnProvider = 'auto';
+  final List<Uint8List> _preBuffer = <Uint8List>[];
+  int _preBufferBytes = 0;
+  Completer<bool>? _readyCompleter;
+  Completer<void>? _doneCompleter;
 
   Timer? _refineTimer;
   int _refineSeq = 0;
@@ -180,60 +261,26 @@ class VoiceDictationService extends ChangeNotifier {
 
   /// 开麦并开始流式识别。返回是否真的进入了识别状态；false 时调用方应回退到
   /// 旧的整段上传流程。
+  ///
+  /// 开麦（默认 16kHz）与 `/ws/voice` 建连/复用并行执行：麦克风就绪后立刻切到
+  /// [VoiceDictationState.listening] 并把 PCM16 帧暂存进 [_preBuffer]，等服务端
+  /// `ready` 一到立刻刷出并无缝切换到直发，消除「准备聆听」卡顿。
   Future<bool> start({String provider = 'auto'}) async {
     if (isBusy) return false;
+    _idleCloseTimer?.cancel();
+    _idleCloseTimer = null;
+
     final generation = ++_generation;
     _resetTranscript();
+    _resetTurnState(provider: provider);
     _setState(VoiceDictationState.starting);
 
-    final Uri authorized;
-    try {
-      final attempt = _auth.begin(
-        socketUri: buildMulticcWebSocketUri(
-          host: settings.host,
-          path: MulticcWsPath.voice,
-        ),
-        ticketEndpoint: Uri.parse(settings.buildHttpUrl('/api/auth/ws-ticket')),
-        accessToken: settings.token,
-      );
-      authorized = await attempt.authorizedUri;
-      if (!attempt.isCurrent || generation != _generation) return false;
-    } catch (_) {
-      if (generation == _generation) _fail(VoiceDictationError.connect);
-      return false;
-    }
-
-    final WebSocketChannel channel;
-    try {
-      channel = _connect(authorized);
-    } catch (_) {
-      if (generation == _generation) _fail(VoiceDictationError.connect);
-      return false;
-    }
-    if (generation != _generation) {
-      _closeChannel(channel);
-      return false;
-    }
-    _channel = channel;
-    _wsSub = channel.stream.listen(
-      (data) => _onMessage(generation, data),
-      onError: (_) => _onTransportGone(generation, failed: true),
-      onDone: () => _onTransportGone(generation, failed: false),
-      cancelOnError: true,
-    );
-    try {
-      channel.sink.add(
-        jsonEncode({
-          'type': 'start',
-          'provider': provider,
-          'lang': settings.lang,
-        }),
-      );
-    } catch (_) {
-      if (generation == _generation) _fail(VoiceDictationError.connect);
-      return false;
-    }
-    return true;
+    final micFuture = _openMicForTurn(generation);
+    final wsFuture = _setupWsForTurn(generation, provider: provider);
+    final results = await Future.wait<bool>([micFuture, wsFuture]);
+    if (generation != _generation) return false;
+    if (!results[0] || !results[1]) return false;
+    return _state != VoiceDictationState.failed;
   }
 
   /// 停采、催服务端出最后一段 final，返回该发出去的文本（默认就是原始转写）。
@@ -245,17 +292,44 @@ class VoiceDictationService extends ChangeNotifier {
     }
     _setState(VoiceDictationState.finalizing);
     await _stopMic();
-    try {
-      _channel?.sink.add(jsonEncode({'type': 'stop'}));
-    } catch (_) {}
+    if (generation != _generation) return _snapshot();
 
-    // 用户松手时最后半句往往还在上游，等一小会儿它落成 final 再取文本。
+    // 若用户在服务端 `ready` 到达前就点了提交，先等一小会儿让预缓冲刷出去再发 stop。
+    if (!_wsReady) {
+      await _waitForReady(generation);
+      if (generation != _generation || _state == VoiceDictationState.failed) {
+        return _snapshot();
+      }
+    }
+
+    if (_wsReady && _channel != null) {
+      try {
+        _channel!.sink.add(jsonEncode({'type': 'stop'}));
+      } catch (_) {}
+    }
+
+    // 用户松手时最后半句往往还在上游，等一小会儿它落成 final / done 再取文本。
     final before = _rawFinal;
-    final deadline = DateTime.now().add(finalGrace);
-    while (DateTime.now().isBefore(deadline)) {
-      await Future<void>.delayed(pollInterval);
-      if (generation != _generation) return _snapshot();
-      if (_rawFinal != before) break;
+    if (!_turnDone && _wsReady && _channel != null) {
+      final deadline = DateTime.now().add(finalGrace);
+      while (!_turnDone && DateTime.now().isBefore(deadline)) {
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) break;
+        final step = remaining < pollInterval ? remaining : pollInterval;
+        final doneFuture = _doneCompleter?.future;
+        if (doneFuture != null) {
+          await Future.any<void>([
+            doneFuture,
+            Future<void>.delayed(step),
+          ]);
+        } else {
+          await Future<void>.delayed(step);
+        }
+        if (generation != _generation || _state == VoiceDictationState.failed) {
+          return _snapshot();
+        }
+        if (_turnDone || _rawFinal != before) break;
+      }
     }
 
     // 去抖还没到点就立刻跑一次；已经在跑就等它，超时按现有结果发。
@@ -272,10 +346,18 @@ class VoiceDictationService extends ChangeNotifier {
         } catch (_) {}
       }
     }
-    if (generation != _generation) return _snapshot();
+    if (generation != _generation || _state == VoiceDictationState.failed) {
+      return _snapshot();
+    }
 
     final result = _snapshot();
-    _teardown();
+    final canKeepWarm =
+        _wsReady && _channel != null && (_turnDone || _rawFinal != before);
+    if (canKeepWarm) {
+      _parkChannelForReuse();
+    } else {
+      _teardown();
+    }
     _setState(VoiceDictationState.done);
     return result;
   }
@@ -319,14 +401,208 @@ class VoiceDictationService extends ChangeNotifier {
     _generation++;
     _teardown();
     _ownedRecorder?.dispose();
-    _http.close();
+    if (_ownsHttpClient) {
+      _http.close();
+    }
     super.dispose();
+  }
+
+  // ── 并行开麦与 WS 建连 / 复用 ─────────────────────────────────────────────
+
+  Future<bool> _openMicForTurn(int generation) async {
+    VoiceMic? mic;
+    try {
+      mic = await _openMic(defaultMicSampleRate);
+    } catch (_) {
+      mic = null;
+    }
+    if (generation != _generation ||
+        _state == VoiceDictationState.failed ||
+        _state == VoiceDictationState.idle ||
+        _state == VoiceDictationState.done ||
+        _state == VoiceDictationState.finalizing) {
+      await mic?.close();
+      return false;
+    }
+    if (mic == null) {
+      _fail(VoiceDictationError.microphone);
+      return false;
+    }
+    _mic = mic;
+    _micSub = mic.frames.listen(
+      (chunk) => _onMicChunk(generation, chunk),
+      onError: (_) {},
+    );
+    if (_state == VoiceDictationState.starting) {
+      _setState(VoiceDictationState.listening);
+    }
+    return true;
+  }
+
+  Future<bool> _setupWsForTurn(
+    int generation, {
+    required String provider,
+  }) async {
+    final host = settings.host;
+    final token = settings.token;
+    final existing = _channel;
+    if (existing != null && _channelHost == host && _channelToken == token) {
+      _reusedChannelThisTurn = true;
+      _reconnectedThisTurn = false;
+      try {
+        existing.sink.add(
+          jsonEncode({
+            'type': 'start',
+            'provider': provider,
+            'lang': settings.lang,
+          }),
+        );
+        return true;
+      } catch (_) {
+        // 保活通道已失效：清掉旧连接，透明重连一次。
+        _closeChannelOnly();
+        _reusedChannelThisTurn = false;
+        _reconnectedThisTurn = true;
+        return _connectFreshWs(generation, provider: provider);
+      }
+    }
+    if (existing != null) {
+      _closeChannelOnly();
+    }
+    _reusedChannelThisTurn = false;
+    _reconnectedThisTurn = false;
+    return _connectFreshWs(generation, provider: provider);
+  }
+
+  Future<bool> _connectFreshWs(
+    int generation, {
+    required String provider,
+  }) async {
+    final host = settings.host;
+    final token = settings.token;
+    final Uri authorized;
+    try {
+      final attempt = _auth.begin(
+        socketUri: buildMulticcWebSocketUri(
+          host: host,
+          path: MulticcWsPath.voice,
+        ),
+        ticketEndpoint: Uri.parse(settings.buildHttpUrl('/api/auth/ws-ticket')),
+        accessToken: token,
+      );
+      authorized = await attempt.authorizedUri;
+      if (!attempt.isCurrent ||
+          generation != _generation ||
+          _state == VoiceDictationState.failed) {
+        return false;
+      }
+    } catch (_) {
+      if (generation == _generation && _state != VoiceDictationState.failed) {
+        _fail(VoiceDictationError.connect);
+      }
+      return false;
+    }
+
+    final WebSocketChannel channel;
+    try {
+      channel = _connect(authorized);
+    } catch (_) {
+      if (generation == _generation && _state != VoiceDictationState.failed) {
+        _fail(VoiceDictationError.connect);
+      }
+      return false;
+    }
+    if (generation != _generation || _state == VoiceDictationState.failed) {
+      _closeChannel(channel);
+      return false;
+    }
+    _channel = channel;
+    _channelHost = host;
+    _channelToken = token;
+    _wsSub = channel.stream.listen(
+      (data) => _onChannelMessage(channel, data),
+      onError: (_) => _onChannelGone(channel, failed: true),
+      onDone: () => _onChannelGone(channel, failed: false),
+      cancelOnError: true,
+    );
+    try {
+      channel.sink.add(
+        jsonEncode({
+          'type': 'start',
+          'provider': provider,
+          'lang': settings.lang,
+        }),
+      );
+    } catch (_) {
+      if (generation == _generation && _state != VoiceDictationState.failed) {
+        _fail(VoiceDictationError.connect);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  void _onMicChunk(int generation, Uint8List chunk) {
+    if (generation != _generation || chunk.isEmpty) return;
+    if (_wsReady) {
+      _sendPcmChunk(chunk);
+      return;
+    }
+    // 服务端 ready 尚未到达：先写入预缓冲（上限 5s = 160,000B），防止内存无限增长。
+    _preBuffer.add(chunk);
+    _preBufferBytes += chunk.length;
+    while (_preBufferBytes > maxPreBufferBytes && _preBuffer.length > 1) {
+      final dropped = _preBuffer.removeAt(0);
+      _preBufferBytes -= dropped.length;
+    }
+    if (_preBufferBytes > maxPreBufferBytes && _preBuffer.length == 1) {
+      final only = _preBuffer.first;
+      // 保持 PCM16LE 的 2 字节对齐。
+      final excess = (only.length - maxPreBufferBytes + 1) & ~1;
+      if (excess > 0 && excess < only.length) {
+        _preBuffer[0] = Uint8List.sublistView(only, excess);
+        _preBufferBytes = _preBuffer[0].length;
+      }
+    }
+  }
+
+  void _sendPcmChunk(Uint8List chunk) {
+    final channel = _channel;
+    if (channel == null || chunk.isEmpty) return;
+    final payload = _serverSampleRate == defaultMicSampleRate
+        ? chunk
+        : resamplePcm16Le(chunk, defaultMicSampleRate, _serverSampleRate);
+    if (payload.isEmpty) return;
+    try {
+      channel.sink.add(payload);
+    } catch (_) {}
+  }
+
+  Future<bool> _waitForReady(int generation) async {
+    if (_wsReady) return true;
+    final completer = _readyCompleter;
+    if (completer == null) return false;
+    try {
+      final ok = await completer.future.timeout(
+        readyGrace,
+        onTimeout: () => false,
+      );
+      return ok && generation == _generation && _wsReady;
+    } catch (_) {
+      return false;
+    }
   }
 
   // ── WS 消息 ───────────────────────────────────────────────────────────────
 
-  void _onMessage(int generation, dynamic data) {
-    if (generation != _generation || data is! String) return;
+  void _onChannelMessage(WebSocketChannel channel, dynamic data) {
+    if (!identical(channel, _channel) || data is! String) return;
+    if (_state == VoiceDictationState.idle ||
+        _state == VoiceDictationState.done ||
+        _state == VoiceDictationState.failed) {
+      return;
+    }
+    final generation = _generation;
     Map<String, dynamic> msg;
     try {
       final decoded = jsonDecode(data);
@@ -361,6 +637,8 @@ class VoiceDictationService extends ChangeNotifier {
           _rawPartial = '';
           notifyListeners();
         }
+        _turnDone = true;
+        _completeDone();
         break;
       case 'error':
         _fail(
@@ -372,43 +650,60 @@ class VoiceDictationService extends ChangeNotifier {
     }
   }
 
-  Future<void> _onReady(int generation, Map<String, dynamic> msg) async {
+  void _onReady(int generation, Map<String, dynamic> msg) {
+    if (generation != _generation) return;
     final rate = msg['sampleRate'];
-    final sampleRate = rate is int ? rate : int.tryParse('$rate') ?? 16000;
-    VoiceMic? mic;
-    try {
-      mic = await _openMic(sampleRate);
-    } catch (_) {
-      mic = null;
+    final parsed = rate is int ? rate : int.tryParse('$rate');
+    _serverSampleRate = (parsed != null && parsed > 0)
+        ? parsed
+        : defaultMicSampleRate;
+    _wsReady = true;
+    if (_preBuffer.isNotEmpty) {
+      final pending = List<Uint8List>.of(_preBuffer);
+      _preBuffer.clear();
+      _preBufferBytes = 0;
+      for (final chunk in pending) {
+        if (generation != _generation) return;
+        _sendPcmChunk(chunk);
+      }
     }
-    if (generation != _generation) {
-      await mic?.close();
-      return;
-    }
-    if (mic == null) {
-      _fail(VoiceDictationError.microphone);
-      return;
-    }
-    _mic = mic;
-    _micSub = mic.frames.listen(
-      (chunk) {
-        if (generation != _generation || chunk.isEmpty) return;
-        try {
-          _channel?.sink.add(chunk);
-        } catch (_) {}
-      },
-      onError: (_) {},
-    );
-    if (_state == VoiceDictationState.starting) {
+    _completeReady(true);
+    if (_state == VoiceDictationState.starting && _mic != null) {
       _setState(VoiceDictationState.listening);
     }
   }
 
-  void _onTransportGone(int generation, {required bool failed}) {
-    if (generation != _generation) return;
-    // commit() 里 socket 正常关闭是预期路径，别把它报成故障。
-    if (_state == VoiceDictationState.starting ||
-        (_state == VoiceDictationState.listening && failed)) {
+  void _onChannelGone(WebSocketChannel channel, {required bool failed}) {
+    if (!identical(channel, _channel)) return;
+    _closeChannelOnly();
+
+    // 空闲保活期间服务端断开：静默回收，下一轮重新建连。
+    if (_state == VoiceDictationState.idle ||
+        _state == VoiceDictationState.done ||
+        _state == VoiceDictationState.failed) {
+      return;
+    }
+
+    // 还没收到 ready：如果是复用保活连接时遇到半开/已关 socket，透明重连一次。
+    if (!_wsReady) {
+      if (_reusedChannelThisTurn && !_reconnectedThisTurn) {
+        _reusedChannelThisTurn = false;
+        _reconnectedThisTurn = true;
+        unawaited(_connectFreshWs(_generation, provider: _turnProvider));
+        return;
+      }
+      _fail(VoiceDictationError.connect);
+      return;
+    }
+
+    // commit() 期间 socket 正常关闭是预期路径，立即唤醒等待不再空等 finalGrace。
+    if (_state == VoiceDictationState.finalizing) {
+      _turnDone = true;
+      _completeDone();
+      return;
+    }
+
+    if (_state == VoiceDictationState.listening && failed) {
       _fail(VoiceDictationError.connect);
     }
   }
@@ -481,6 +776,35 @@ class VoiceDictationService extends ChangeNotifier {
     _refineInFlight = null;
   }
 
+  void _resetTurnState({required String provider}) {
+    _completeReady(false);
+    _completeDone();
+    _wsReady = false;
+    _serverSampleRate = defaultMicSampleRate;
+    _turnDone = false;
+    _reusedChannelThisTurn = false;
+    _reconnectedThisTurn = false;
+    _turnProvider = provider;
+    _preBuffer.clear();
+    _preBufferBytes = 0;
+    _readyCompleter = Completer<bool>();
+    _doneCompleter = Completer<void>();
+  }
+
+  void _completeReady(bool ok) {
+    final c = _readyCompleter;
+    if (c != null && !c.isCompleted) {
+      c.complete(ok);
+    }
+  }
+
+  void _completeDone() {
+    final c = _doneCompleter;
+    if (c != null && !c.isCompleted) {
+      c.complete();
+    }
+  }
+
   void _setState(VoiceDictationState next) {
     if (_state == next) return;
     _state = next;
@@ -505,20 +829,58 @@ class VoiceDictationService extends ChangeNotifier {
     await mic?.close();
   }
 
-  void _teardown() {
+  void _parkChannelForReuse() {
     _refineTimer?.cancel();
     _refineTimer = null;
     _auth.invalidate();
+    _preBuffer.clear();
+    _preBufferBytes = 0;
+    _completeReady(false);
+    _completeDone();
+    _wsReady = false;
+    _turnDone = false;
+    _reusedChannelThisTurn = false;
+    _reconnectedThisTurn = false;
     final sub = _micSub;
     final mic = _mic;
     _micSub = null;
     _mic = null;
     sub?.cancel();
     mic?.close();
+    _idleCloseTimer?.cancel();
+    _idleCloseTimer = Timer(idleKeepAlive, _closeChannelOnly);
+  }
+
+  void _teardown() {
+    _refineTimer?.cancel();
+    _refineTimer = null;
+    _auth.invalidate();
+    _preBuffer.clear();
+    _preBufferBytes = 0;
+    _completeReady(false);
+    _completeDone();
+    _wsReady = false;
+    _turnDone = false;
+    _reusedChannelThisTurn = false;
+    _reconnectedThisTurn = false;
+    final sub = _micSub;
+    final mic = _mic;
+    _micSub = null;
+    _mic = null;
+    sub?.cancel();
+    mic?.close();
+    _closeChannelOnly();
+  }
+
+  void _closeChannelOnly() {
+    _idleCloseTimer?.cancel();
+    _idleCloseTimer = null;
     final wsSub = _wsSub;
     final channel = _channel;
     _wsSub = null;
     _channel = null;
+    _channelHost = null;
+    _channelToken = null;
     wsSub?.cancel();
     _closeChannel(channel);
   }
