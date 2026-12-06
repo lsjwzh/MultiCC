@@ -47,16 +47,85 @@ pub fn claims_ws(path: &str) -> bool {
     trimmed.eq_ignore_ascii_case("/ws/voice")
 }
 
-fn env_non_empty(keys: &[&str]) -> Option<String> {
+fn config_non_empty(app: &App, keys: &[&str]) -> Option<String> {
     for key in keys {
-        if let Ok(value) = std::env::var(key) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
+        if let Some(value) = app.voice_native.settings.effective_env(key) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn multipart_boundary(content_type: &str) -> Option<String> {
+    for part in content_type.split(';').skip(1) {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("boundary=")
+            .or_else(|| trimmed.strip_prefix("BOUNDARY="))
+        {
+            let cleaned = rest.trim().trim_matches('"');
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
             }
         }
     }
     None
+}
+
+/// Inject missing form fields (`model`, optional `language`, `prompt`) before
+/// the closing `--<boundary>--` marker of a `multipart/form-data` payload.
+fn enrich_whisper_multipart(
+    content_type: &str,
+    body: &[u8],
+    model: &str,
+    language: Option<&str>,
+    prompt: Option<&str>,
+) -> Vec<u8> {
+    let Some(boundary) = multipart_boundary(content_type) else {
+        return body.to_vec();
+    };
+    let closing = format!("--{boundary}--");
+    let Some(pos) = body
+        .windows(closing.len())
+        .rposition(|window| window == closing.as_bytes())
+    else {
+        return body.to_vec();
+    };
+    let head = &body[..pos];
+    let has_field = |name: &str| {
+        let needle = format!("name=\"{name}\"");
+        head.windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    };
+    let mut extras = Vec::new();
+    let mut append_field = |name: &str, value: &str| {
+        if !value.is_empty() && !has_field(name) {
+            extras.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+    };
+    append_field("model", model);
+    if let Some(lang) = language {
+        append_field("language", lang);
+    }
+    if let Some(prompt_text) = prompt {
+        append_field("prompt", prompt_text);
+    }
+    if extras.is_empty() {
+        return body.to_vec();
+    }
+    let mut out = Vec::with_capacity(body.len() + extras.len() + 2);
+    out.extend_from_slice(head);
+    if !head.ends_with(b"\r\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(&extras);
+    out.extend_from_slice(&body[pos..]);
+    out
 }
 
 async fn authorize_http(app: &App, ctx: &RequestCtx, peer: SocketAddr) -> Option<Response<Body>> {
@@ -98,20 +167,29 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
         return refusal;
     }
 
-    let Some(api_key) = env_non_empty(&["WHISPER_API_KEY", "OPENROUTER_API_KEY"]) else {
+    let Some(api_key) = config_non_empty(&app, &["WHISPER_API_KEY", "OPENROUTER_API_KEY"]) else {
+        let readiness = multicc_core::voice_routes::readiness_body(
+            &app.voice_native.readiness_facts(),
+        )
+        .unwrap_or_else(|| json!({"ready": false, "engine": Value::Null, "reason": "missing", "cloudConfigured": false}));
         return express::json(
             &ctx,
             503,
             &json!({
                 "error": "语音识别未就绪（缺少 WHISPER_API_KEY）",
-                "code": "VOICE_NOT_READY",
+                "code": multicc_core::voice_routes::NOT_READY,
+                "readiness": readiness,
             }),
             &[],
         );
     };
 
-    let base_url = env_non_empty(&["WHISPER_BASE_URL"])
+    let base_url = config_non_empty(&app, &["WHISPER_BASE_URL"])
         .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
+    let model =
+        config_non_empty(&app, &["WHISPER_MODEL"]).unwrap_or_else(|| "whisper-1".to_owned());
+    let language = config_non_empty(&app, &["WHISPER_LANGUAGE"]);
+    let prompt = config_non_empty(&app, &["WHISPER_PROMPT"]);
     let endpoint = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
 
     let content_type = parts
@@ -161,11 +239,19 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
         }
     };
 
+    let payload = enrich_whisper_multipart(
+        &content_type,
+        &collected,
+        &model,
+        language.as_deref(),
+        prompt.as_deref(),
+    );
+
     let upstream = match client
         .post(&endpoint)
         .header("Authorization", format!("Bearer {api_key}"))
         .header("Content-Type", content_type)
-        .body(collected)
+        .body(payload)
         .send()
         .await
     {
@@ -276,7 +362,7 @@ pub async fn handle_ws(
             Some(ws_chat::config()),
         )
         .await;
-        serve_voice_session(ws).await;
+        serve_voice_session(Arc::clone(&app), ws).await;
     });
 
     builder
@@ -285,7 +371,7 @@ pub async fn handle_ws(
         .expect("voice websocket upgrade")
 }
 
-async fn serve_voice_session<S>(mut client_ws: WebSocketStream<S>)
+async fn serve_voice_session<S>(app: Arc<App>, mut client_ws: WebSocketStream<S>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -311,14 +397,14 @@ where
                             .get("provider")
                             .and_then(Value::as_str)
                             .map(str::to_owned)
-                            .or_else(|| env_non_empty(&["ASR_PROVIDER"]))
+                            .or_else(|| config_non_empty(&app, &["ASR_PROVIDER"]))
                             .unwrap_or_else(|| "funasr".to_owned());
                         let lang = parsed
                             .get("lang")
                             .and_then(Value::as_str)
                             .unwrap_or("zh")
                             .to_owned();
-                        if !run_stream_turn(&mut client_ws, &provider, &lang).await {
+                        if !run_stream_turn(&app, &mut client_ws, &provider, &lang).await {
                             return;
                         }
                     }
@@ -337,12 +423,18 @@ where
     }
 }
 
-async fn run_stream_turn<S>(client_ws: &mut WebSocketStream<S>, provider: &str, lang: &str) -> bool
+async fn run_stream_turn<S>(
+    app: &App,
+    client_ws: &mut WebSocketStream<S>,
+    provider: &str,
+    lang: &str,
+) -> bool
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let ws_url = env_non_empty(&["FUNASR_WS_URL", "ASR_WS_URL"])
+    let ws_url = config_non_empty(app, &["FUNASR_WS_URL", "ASR_WS_URL"])
         .unwrap_or_else(|| "ws://127.0.0.1:10095".to_owned());
+    let mode = config_non_empty(app, &["FUNASR_MODE"]).unwrap_or_else(|| "2pass".to_owned());
 
     let connected = tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
@@ -353,9 +445,10 @@ where
     let (mut upstream_ws, _) = match connected {
         Ok(Ok(pair)) => pair,
         Ok(Err(error)) => {
+            let msg = format!("语音上游连接失败 ({ws_url}): {error}");
             let _ = client_ws
                 .send(Message::Text(
-                    json!({"type": "error", "error": format!("语音上游连接失败: {error}")})
+                    json!({"type": "error", "code": "asr_upstream_unreachable", "message": msg, "error": msg})
                         .to_string()
                         .into(),
                 ))
@@ -363,9 +456,10 @@ where
             return true;
         }
         Err(_) => {
+            let msg = format!("语音上游连接超时 ({ws_url})");
             let _ = client_ws
                 .send(Message::Text(
-                    json!({"type": "error", "error": "语音上游连接超时"})
+                    json!({"type": "error", "code": "asr_upstream_timeout", "message": msg, "error": msg})
                         .to_string()
                         .into(),
                 ))
@@ -376,7 +470,7 @@ where
 
     // 发送标准 FunASR 启动控制帧
     let start_cfg = json!({
-        "mode": "2pass",
+        "mode": mode,
         "chunk_size": [5, 10, 5],
         "wav_name": "multicc-voice",
         "is_speaking": true,
@@ -389,9 +483,10 @@ where
         .await
         .is_err()
     {
+        let msg = "语音上游初始化失败";
         let _ = client_ws
             .send(Message::Text(
-                json!({"type": "error", "error": "语音上游初始化失败"})
+                json!({"type": "error", "code": "asr_init_failed", "message": msg, "error": msg})
                     .to_string()
                     .into(),
             ))
@@ -401,7 +496,7 @@ where
 
     if client_ws
         .send(Message::Text(
-            json!({"type": "ready", "provider": provider})
+            json!({"type": "ready", "provider": provider, "sampleRate": 16000})
                 .to_string()
                 .into(),
         ))
@@ -438,9 +533,10 @@ where
                 match client_frame {
                     Some(Ok(Message::Binary(pcm))) => {
                         if !stopping && upstream_ws.send(Message::Binary(pcm)).await.is_err() {
+                            let msg = "语音上游写入失败";
                             let _ = client_ws
                                 .send(Message::Text(
-                                    json!({"type": "error", "error": "语音上游写入失败"})
+                                    json!({"type": "error", "code": "asr_write_failed", "message": msg, "error": msg})
                                         .to_string()
                                         .into(),
                                 ))
@@ -570,5 +666,40 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrich_whisper_multipart_injects_missing_fields_without_duplicating() {
+        let ct = "multipart/form-data; boundary=----TestBoundary";
+        let raw = concat!(
+            "------TestBoundary\r\n",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"a.webm\"\r\n",
+            "Content-Type: audio/webm\r\n\r\n",
+            "FAKEAUDIO\r\n",
+            "------TestBoundary--\r\n"
+        );
+        let enriched = enrich_whisper_multipart(
+            ct,
+            raw.as_bytes(),
+            "whisper-large-v3-turbo",
+            Some("zh"),
+            Some("MultiCC"),
+        );
+        let text = String::from_utf8(enriched).unwrap();
+        assert!(text.contains("name=\"model\"\r\n\r\nwhisper-large-v3-turbo\r\n"));
+        assert!(text.contains("name=\"language\"\r\n\r\nzh\r\n"));
+        assert!(text.contains("name=\"prompt\"\r\n\r\nMultiCC\r\n"));
+        assert!(text.ends_with("------TestBoundary--\r\n"));
+
+        // Does not duplicate `model` if already present.
+        let again = enrich_whisper_multipart(ct, text.as_bytes(), "whisper-1", Some("en"), None);
+        let again_text = String::from_utf8(again).unwrap();
+        assert_eq!(again_text.matches("name=\"model\"").count(), 1);
+        assert_eq!(again_text.matches("name=\"language\"").count(), 1);
     }
 }

@@ -1,0 +1,411 @@
+//! Pure-Rust voice configuration (.env + in-memory overlay), readiness facts,
+//! and local word/example stores (`voice_examples.json`, `whisper_vocab.json`,
+//! `voice_hotwords_rejected.json`).
+
+use std::collections::{BTreeMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+use multicc_core::dotenv;
+use multicc_core::js::serde::js_string;
+use multicc_core::js::string::{js_trim, JsString};
+use multicc_core::provider_store;
+use multicc_core::state_file;
+use multicc_core::voice_routes::SETTINGS_FACT_KEYS;
+use multicc_core::voice_words;
+use serde_json::{json, Map, Value};
+
+use super::asr_installer::AsrInstaller;
+
+const MAX_VOICE_EXAMPLES: usize = 100;
+
+#[derive(Debug, Clone)]
+pub struct QwenAudioConfig {
+    pub api_key: String,
+    pub model: String,
+    pub voice: String,
+    pub base_url: Option<String>,
+}
+
+pub struct VoiceSettingsStore {
+    env_file: PathBuf,
+    data_root: PathBuf,
+    /// Process-local runtime overrides applied by `POST /api/settings/voice`.
+    /// `Some(v)` overrides with value `v`; `None` means explicitly cleared.
+    overlay: RwLock<BTreeMap<String, Option<String>>>,
+}
+
+impl VoiceSettingsStore {
+    pub fn new(package_root: &Path, data_root: &Path) -> Self {
+        Self {
+            env_file: dotenv::config_path(package_root),
+            data_root: data_root.to_path_buf(),
+            overlay: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn read_dotenv_map(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let Ok(text) = std::fs::read_to_string(&self.env_file) else {
+            return out;
+        };
+        for line in text.lines() {
+            if let Some((key, value)) = dotenv::parse_line(line) {
+                out.insert(key.to_string(), value.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn effective_env(&self, key: &str) -> Option<String> {
+        if let Ok(overlay) = self.overlay.read() {
+            if let Some(entry) = overlay.get(key) {
+                return entry
+                    .as_ref()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
+            }
+        }
+        let file_map = self.read_dotenv_map();
+        if let Some(value) = file_map.get(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn qwen_config(&self) -> QwenAudioConfig {
+        let api_key = self
+            .effective_env("QWEN_AUDIO_DASHSCOPE_API_KEY")
+            .or_else(|| self.effective_env("DASHSCOPE_API_KEY"))
+            .unwrap_or_default();
+        let model = self
+            .effective_env("QWEN_AUDIO_REALTIME_MODEL")
+            .unwrap_or_else(|| "qwen-audio-3.0-realtime-plus".to_string());
+        let voice = self
+            .effective_env("QWEN_AUDIO_REALTIME_VOICE")
+            .unwrap_or_else(|| "longanqian".to_string());
+        let base_url = self.effective_env("QWEN_AUDIO_REALTIME_BASE_URL");
+        QwenAudioConfig {
+            api_key,
+            model,
+            voice,
+            base_url,
+        }
+    }
+
+    fn streaming_status(&self, asr_installer: &AsrInstaller) -> Value {
+        let openai_ready = self.effective_env("OPENAI_REALTIME_API_KEY").is_some();
+        let volcano_ready = self.effective_env("VOLC_ASR_APP_ID").is_some()
+            && self.effective_env("VOLC_ASR_ACCESS_TOKEN").is_some();
+        let funasr_url = self.effective_env("FUNASR_WS_URL").unwrap_or_default();
+        let funasr_ready = !funasr_url.is_empty();
+        let download = asr_installer.status();
+        let models_present = asr_installer.models_present();
+        json!({
+            "local": {
+                "ready": false,
+                "modelsPresent": models_present,
+                "reason": "纯 Rust 网关暂未内置本地离线推理，请使用 Qwen 实时语音或云端 ASR",
+                "download": download,
+            },
+            "openai": {
+                "ready": openai_ready,
+            },
+            "volcano": {
+                "ready": volcano_ready,
+            },
+            "funasr": {
+                "ready": funasr_ready,
+            },
+        })
+    }
+
+    fn tts_status(&self) -> Value {
+        let openai_ready = self.effective_env("OPENAI_TTS_API_KEY").is_some()
+            || self.effective_env("OPENAI_API_KEY").is_some();
+        let volcano_ready = self.effective_env("VOLC_TTS_APP_ID").is_some()
+            && self.effective_env("VOLC_TTS_ACCESS_TOKEN").is_some();
+        json!({
+            "edge": { "ready": false, "reason": "纯 Rust 网关暂未内置 /ws/tts" },
+            "openai": { "ready": openai_ready },
+            "volcano": { "ready": volcano_ready },
+        })
+    }
+
+    pub fn readiness_facts(&self, asr_installer: &AsrInstaller) -> Value {
+        let streaming = self.streaming_status(asr_installer);
+        let download = asr_installer.status();
+        let whisper_key = self.effective_env("WHISPER_API_KEY").unwrap_or_default();
+        let openrouter_key = self.effective_env("OPENROUTER_API_KEY").unwrap_or_default();
+        json!({
+            "localAvailable": false,
+            "cloudKeys": {
+                "whisper": !whisper_key.is_empty(),
+                "openrouter": !openrouter_key.is_empty(),
+            },
+            "streaming": streaming,
+            "download": download,
+        })
+    }
+
+    pub fn settings_facts(&self, asr_installer: &AsrInstaller, qwen_runtime: Value) -> Value {
+        let file_map = self.read_dotenv_map();
+        let overlay = self
+            .overlay
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+
+        let mut env_obj = Map::new();
+        let mut runtime_obj = Map::new();
+
+        for key in SETTINGS_FACT_KEYS {
+            if let Some(entry) = overlay.get(*key) {
+                if let Some(value) = entry {
+                    if !value.is_empty() {
+                        env_obj.insert((*key).to_string(), Value::String(value.clone()));
+                        runtime_obj.insert((*key).to_string(), Value::String(value.clone()));
+                    }
+                }
+                continue;
+            }
+            if let Some(value) = file_map.get(*key) {
+                env_obj.insert((*key).to_string(), Value::String(value.clone()));
+            }
+            if let Ok(value) = std::env::var(key) {
+                runtime_obj.insert((*key).to_string(), Value::String(value));
+            }
+        }
+
+        let asr_status = self.streaming_status(asr_installer);
+        let tts_status = self.tts_status();
+        json!({
+            "env": env_obj,
+            "runtime": runtime_obj,
+            "asrStatus": asr_status,
+            "ttsStatus": tts_status,
+            "qwenRuntime": qwen_runtime,
+        })
+    }
+
+    /// Persist voice settings updates to `.env` and update the in-memory overlay.
+    /// Returns `Ok(qwen_changed)` indicating whether Qwen Audio config changed.
+    pub fn apply_settings(&self, updates: &Map<String, Value>) -> io::Result<bool> {
+        let mut entries: Vec<(String, Option<String>)> = Vec::with_capacity(updates.len());
+        let mut qwen_changed = false;
+        for (key, value) in updates {
+            if key.starts_with("QWEN_AUDIO_") || key == "DASHSCOPE_API_KEY" {
+                qwen_changed = true;
+            }
+            let next = match value {
+                Value::Null => None,
+                Value::String(s) => {
+                    let trimmed = js_trim(s);
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                other => {
+                    let text = js_string(other);
+                    let trimmed = js_trim(&text);
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+            };
+            entries.push((key.clone(), next));
+        }
+
+        persist_env_optional(&self.env_file, &entries)?;
+
+        if let Ok(mut overlay) = self.overlay.write() {
+            for (key, value) in entries {
+                overlay.insert(key, value);
+            }
+        }
+        Ok(qwen_changed)
+    }
+
+    // ── voice words / feedback / vocab / hotwords ───────────────────────────
+
+    fn examples_path(&self) -> PathBuf {
+        self.data_root.join("voice_examples.json")
+    }
+
+    fn vocab_path(&self) -> PathBuf {
+        self.data_root.join("whisper_vocab.json")
+    }
+
+    fn rejected_hotwords_path(&self) -> PathBuf {
+        self.data_root.join("voice_hotwords_rejected.json")
+    }
+
+    fn read_string_array(path: &Path) -> Vec<String> {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Vec::new();
+        };
+        serde_json::from_slice::<Vec<Value>>(&bytes)
+            .ok()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn record_feedback(&self, payload: &Value) -> io::Result<()> {
+        let raw = payload
+            .get("raw")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let refined = payload
+            .get("refined")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let user_final = payload
+            .get("userFinal")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if raw.is_empty() || user_final.is_empty() {
+            return Ok(());
+        }
+        let path = self.examples_path();
+        let mut examples: Vec<Value> = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let id = voice_words::example_id(&JsString::from_rust_str(&raw));
+        examples.retain(|item| item.get("id").and_then(Value::as_str) != Some(id.as_str()));
+        examples.push(json!({
+            "id": id,
+            "raw": raw,
+            "refined": refined,
+            "userFinal": user_final,
+            "ts": crate::app::now_ms(),
+        }));
+        if examples.len() > MAX_VOICE_EXAMPLES {
+            let drain = examples.len() - MAX_VOICE_EXAMPLES;
+            examples.drain(0..drain);
+        }
+        state_file::write_json_atomic(&path, &Value::Array(examples))
+    }
+
+    pub fn vocab_get(&self) -> Value {
+        let vocab = Self::read_string_array(&self.vocab_path());
+        json!({ "vocab": vocab })
+    }
+
+    pub fn vocab_delete(&self, target_lower: &str) -> io::Result<Value> {
+        let path = self.vocab_path();
+        let mut vocab = Self::read_string_array(&path);
+        vocab.retain(|item| {
+            JsString::from_rust_str(item)
+                .to_lowercase()
+                .to_string_lossy()
+                != target_lower
+        });
+        let remaining = vocab.len();
+        state_file::write_json_atomic(
+            &path,
+            &Value::Array(vocab.into_iter().map(Value::String).collect()),
+        )?;
+        Ok(json!({ "remaining": remaining }))
+    }
+
+    pub fn hotwords_get(&self) -> Value {
+        let rejected = Self::read_string_array(&self.rejected_hotwords_path());
+        json!({
+            "present": true,
+            "enabled": true,
+            "snapshot": {
+                "terms": [],
+                "aliases": {},
+                "rejected": rejected,
+            }
+        })
+    }
+
+    pub fn hotwords_reject(&self, term: Option<&str>, alias: Option<&str>) -> io::Result<Value> {
+        let target = term
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+        let Some(target) = target else {
+            return Ok(json!({ "present": true, "accepted": false }));
+        };
+        let path = self.rejected_hotwords_path();
+        let mut list = Self::read_string_array(&path);
+        let lower = target.to_ascii_lowercase();
+        if !list.iter().any(|item| item.to_ascii_lowercase() == lower) {
+            list.push(target.to_string());
+            state_file::write_json_atomic(
+                &path,
+                &Value::Array(list.into_iter().map(Value::String).collect()),
+            )?;
+        }
+        Ok(json!({ "present": true, "accepted": true }))
+    }
+}
+
+/// Persist `.env` updates atomically under the shared provider_store lock.
+/// `Some(value)` updates or appends `KEY=value`; `None` removes the key line.
+fn persist_env_optional(file: &Path, entries: &[(String, Option<String>)]) -> io::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let _guard = provider_store::lock(file).map_err(io::Error::other)?;
+    let current = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut lines = Vec::new();
+    let mut handled: HashSet<&str> = HashSet::new();
+    for line in current.lines().filter(|l| !js_trim(l).is_empty()) {
+        if let Some((key, value)) = dotenv::parse_line(line)
+            .and_then(|(name, _)| entries.iter().find(|(k, _)| k.as_str() == name))
+        {
+            handled.insert(key.as_str());
+            if let Some(val) = value {
+                lines.push(format!("{key}={val}"));
+            }
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    for (key, value) in entries {
+        if !handled.contains(key.as_str()) {
+            if let Some(val) = value {
+                lines.push(format!("{key}={val}"));
+            }
+        }
+    }
+    let body = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+    state_file::write_text_atomic(file, &body, state_file::FILE_MODE, state_file::DIR_MODE)
+}

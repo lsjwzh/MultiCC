@@ -107,6 +107,7 @@ mod update_start;
 mod update_status;
 pub mod uploads;
 pub mod voice_gateway;
+pub mod voice_native;
 pub mod voice_routes;
 pub mod voice_runtime;
 pub(crate) mod web_push;
@@ -907,6 +908,9 @@ pub struct App {
     /// routes await one host round trip instead. refine / confirm /
     /// progress-summary only enqueue auxiliary work and are not serialized.
     pub voice_routes: tokio::sync::Mutex<()>,
+    /// Pure-Rust voice subsystem (settings, ASR downloader, Qwen Audio runtime
+    /// installer/supervisor, launch registry, and `/voice-gateway/web` proxy).
+    pub voice_native: Arc<voice_native::VoiceNativeRuntime>,
     /// The observation cache the retired Node route wrote, plus the
     /// process-local single-flight table and the system-proxy slot. `Arc` lets
     /// the leader query outlive the HTTP request that started it.
@@ -975,6 +979,12 @@ impl App {
         let data_root = Self::data_root_from_env(&package_root);
         let home_dir = user_home();
         let subscriptions = Arc::new(account_subscription::Shared::new(&data_root));
+        let voice_native = Arc::new(voice_native::VoiceNativeRuntime::new(
+            &package_root,
+            &data_root,
+            &home_dir,
+            policy.port,
+        ));
         Self {
             public_dir: package_root.join("public"),
             data_root,
@@ -1054,6 +1064,7 @@ impl App {
             voice_gateway_write: tokio::sync::Mutex::new(()),
             voice_runtime_write: tokio::sync::Mutex::new(()),
             voice_routes: tokio::sync::Mutex::new(()),
+            voice_native,
             account_subscription: subscriptions,
             outbound: crate::outbound::Outbound::from_process(),
             package_root,

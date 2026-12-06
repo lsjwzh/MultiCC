@@ -48,6 +48,14 @@ fn main() {
             .expect("tokio runtime");
         std::process::exit(runtime.block_on(multicc_gateway::acp_bridge::serve(&args[1..])));
     }
+    if args.first().map(String::as_str) == Some("voice-acp-agent") {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        std::process::exit(runtime.block_on(multicc_gateway::voice_acp_agent::serve(&args[1..])));
+    }
     #[cfg(unix)]
     if args.first().map(String::as_str) == Some("agy-stream-guard") {
         std::process::exit(multicc_gateway::agy_resident::watch(args.get(1)));

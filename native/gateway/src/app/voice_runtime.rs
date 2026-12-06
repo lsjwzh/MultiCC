@@ -285,7 +285,31 @@ fn success(ctx: &RequestCtx, versioned: bool, payload: Map<String, Value>) -> Re
 // ── global control plane ───────────────────────────────────────────────────
 
 /// `GET|HEAD /api[/v1]/voice-gateway`.
-async fn global_get(ctx: &RequestCtx, versioned: bool, host: u16) -> Response<Body> {
+async fn global_get(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    versioned: bool,
+    host: u16,
+) -> Response<Body> {
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        let answer = app.voice_native.global_get(&records);
+        let (Some(gateway), Some(legacy), Some(base_url)) = (
+            answer.get("gateway"),
+            answer.get("legacy"),
+            answer.get("baseUrl").and_then(Value::as_str),
+        ) else {
+            return unavailable(ctx);
+        };
+        let mut payload = Map::new();
+        payload.insert("ok".into(), Value::Bool(true));
+        payload.insert("gateway".into(), gateway.clone());
+        payload.insert("legacy".into(), legacy.clone());
+        payload.insert("baseUrl".into(), Value::String(base_url.to_string()));
+        return success(ctx, versioned, payload);
+    }
     let answer = match host_port::call(host, HOST_PATH, &json!({ "op": "globalGet" })).await {
         Ok(value) => value,
         Err(_) => return unavailable(ctx),
@@ -319,6 +343,33 @@ async fn global_put(
     }
     let payload = rules::global_put_payload(body);
     let _serialized = app.voice_runtime_write.lock().await;
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        let options = rules::put_options(body);
+        let auto_install = rules::auto_install_flag(body);
+        return match app
+            .voice_native
+            .global_put(records, &options, auto_install, reqwest::Client::new())
+            .await
+        {
+            Ok((created, gateway)) => {
+                let mut resp = Map::new();
+                resp.insert("ok".into(), Value::Bool(true));
+                resp.insert("created".into(), Value::Bool(created));
+                resp.insert("gateway".into(), gateway);
+                send_success(
+                    ctx,
+                    versioned,
+                    if created { 201 } else { 200 },
+                    resp,
+                    NO_STORE,
+                )
+            }
+            Err(code) => send_failure(ctx, versioned, &code),
+        };
+    }
     let answer = match host_port::call(host, HOST_PATH, &payload).await {
         Ok(value) => value,
         Err(_) => return unavailable(ctx),
@@ -358,6 +409,20 @@ async fn global_remove(
     host: u16,
 ) -> Response<Body> {
     let _serialized = app.voice_runtime_write.lock().await;
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        return match app.voice_native.global_remove(&records).await {
+            Ok(()) => {
+                let mut payload = Map::new();
+                payload.insert("ok".into(), Value::Bool(true));
+                payload.insert("removed".into(), Value::Bool(true));
+                send_success(ctx, versioned, 200, payload, &[])
+            }
+            Err(code) => send_failure(ctx, versioned, &code),
+        };
+    }
     let answer = match host_port::call(host, HOST_PATH, &json!({ "op": "globalRemove" })).await {
         Ok(value) => value,
         Err(_) => return unavailable(ctx),
@@ -376,7 +441,25 @@ async fn global_remove(
 }
 
 /// `GET|HEAD /api[/v1]/voice-gateway/runtime`.
-async fn global_runtime(ctx: &RequestCtx, versioned: bool, host: u16) -> Response<Body> {
+async fn global_runtime(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    versioned: bool,
+    host: u16,
+) -> Response<Body> {
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        let status = app.voice_native.global_runtime(&records).await;
+        let Some(runtime) = rules::without_url(&status) else {
+            return unavailable(ctx);
+        };
+        let mut payload = Map::new();
+        payload.insert("ok".into(), Value::Bool(true));
+        payload.insert("runtime".into(), runtime);
+        return success(ctx, versioned, payload);
+    }
     let answer = match host_port::call(host, HOST_PATH, &json!({ "op": "globalRuntime" })).await {
         Ok(value) => value,
         Err(_) => return unavailable(ctx),
@@ -407,6 +490,19 @@ async fn global_restart(
     host: u16,
 ) -> Response<Body> {
     let _serialized = app.voice_runtime_write.lock().await;
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        let status = app.voice_native.global_restart(&records).await;
+        let Some(runtime) = rules::without_url(&status) else {
+            return unavailable(ctx);
+        };
+        let mut payload = Map::new();
+        payload.insert("ok".into(), Value::Bool(true));
+        payload.insert("runtime".into(), runtime);
+        return success(ctx, versioned, payload);
+    }
     let answer = match host_port::call(host, HOST_PATH, &json!({ "op": "globalRestart" })).await {
         Ok(value) => value,
         Err(_) => return unavailable(ctx),
@@ -442,6 +538,32 @@ async fn launch(
     host: u16,
 ) -> Response<Body> {
     let _serialized = app.voice_runtime_write.lock().await;
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        let source = body.get("sourceSessionId").and_then(Value::as_str);
+        let (launch_obj, _target_session_id, status) =
+            match app.voice_native.launch_begin(&records, source).await {
+                Ok(triple) => triple,
+                Err(code) => return send_failure(ctx, versioned, &code),
+            };
+        let launch_id = launch_obj.get("id").and_then(Value::as_str).unwrap_or("");
+        let url = rules::launch_url(status.get("url"), launch_id);
+        let Some(url) = url else {
+            app.voice_native.launch_revoke(launch_id);
+            let code = rules::launch_failure_code(Some(&status));
+            return send_failure(ctx, versioned, &code);
+        };
+        let loopback = rules::loopback_only(ctx.headers.get("host"));
+        let Some(launch_map) = launch_obj.as_object() else {
+            return unavailable(ctx);
+        };
+        let Value::Object(payload) = rules::launch_response(launch_map, &url, loopback) else {
+            return unavailable(ctx);
+        };
+        return send_success(ctx, versioned, 200, payload, NO_STORE);
+    }
     let begin = rules::launch_begin_payload(body);
     let answer = match host_port::call(host, HOST_PATH, &begin).await {
         Ok(value) => value,
@@ -481,11 +603,26 @@ async fn launch(
 
 /// `GET|HEAD /api[/v1]/voice-gateway/launch/:launchId`.
 async fn launch_resolve(
+    app: &Arc<App>,
     ctx: &RequestCtx,
     versioned: bool,
     launch_id: &str,
     host: u16,
 ) -> Response<Body> {
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        return match app.voice_native.launch_resolve(&records, launch_id) {
+            Ok(context) => {
+                let mut payload = Map::new();
+                payload.insert("ok".into(), Value::Bool(true));
+                payload.insert("context".into(), context);
+                success(ctx, versioned, payload)
+            }
+            Err(code) => send_failure(ctx, versioned, &code),
+        };
+    }
     let answer = match host_port::call(
         host,
         HOST_PATH,
@@ -514,7 +651,19 @@ async fn launch_resolve(
 // ── runtime installer and Fleet projections ────────────────────────────────
 
 /// `GET|HEAD /api[/v1]/voice-runtime`.
-async fn runtime_get(ctx: &RequestCtx, versioned: bool, host: u16) -> Response<Body> {
+async fn runtime_get(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    versioned: bool,
+    host: u16,
+) -> Response<Body> {
+    if !app.node_enabled {
+        let runtime = app.voice_native.qwen_runtime_status();
+        let mut payload = Map::new();
+        payload.insert("ok".into(), Value::Bool(true));
+        payload.insert("runtime".into(), runtime);
+        return success(ctx, versioned, payload);
+    }
     let answer = match host_port::call(host, HOST_PATH, &json!({ "op": "runtimeGet" })).await {
         Ok(value) => value,
         Err(_) => return unavailable(ctx),
@@ -542,6 +691,22 @@ async fn runtime_install(
     host: u16,
 ) -> Response<Body> {
     let _serialized = app.voice_runtime_write.lock().await;
+    if !app.node_enabled {
+        let records = app.session_records().ok();
+        let (installed, runtime) = app
+            .voice_native
+            .start_qwen_install(reqwest::Client::new(), records);
+        let mut payload = Map::new();
+        payload.insert("ok".into(), Value::Bool(true));
+        payload.insert("runtime".into(), runtime);
+        return send_success(
+            ctx,
+            versioned,
+            if installed { 200 } else { 202 },
+            payload,
+            NO_STORE,
+        );
+    }
     let answer = match host_port::call(host, HOST_PATH, &json!({ "op": "runtimeInstall" })).await {
         Ok(value) => value,
         Err(_) => return unavailable(ctx),
@@ -589,7 +754,26 @@ fn fleet_runtime_value(projects_global: bool, status: &Value, id: &str) -> Optio
 
 /// `GET|HEAD /api[/v1]/directories/:id/voice-gateway/runtime`: once the global
 /// gateway exists the legacy per-Fleet endpoint reports that one child.
-async fn fleet_runtime(ctx: &RequestCtx, versioned: bool, id: &str, host: u16) -> Response<Body> {
+async fn fleet_runtime(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    versioned: bool,
+    id: &str,
+    host: u16,
+) -> Response<Body> {
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        let (projects_global, status) = app.voice_native.fleet_runtime(&records, id).await;
+        let Some(runtime) = fleet_runtime_value(projects_global, &status, id) else {
+            return unavailable(ctx);
+        };
+        let mut payload = Map::new();
+        payload.insert("ok".into(), Value::Bool(true));
+        payload.insert("runtime".into(), runtime);
+        return success(ctx, versioned, payload);
+    }
     let answer =
         match host_port::call(host, HOST_PATH, &json!({ "op": "fleetRuntime", "id": id })).await {
             Ok(value) => value,
@@ -622,6 +806,19 @@ async fn fleet_restart(
     host: u16,
 ) -> Response<Body> {
     let _serialized = app.voice_runtime_write.lock().await;
+    if !app.node_enabled {
+        let Ok(records) = app.session_records() else {
+            return unavailable(ctx);
+        };
+        let (projects_global, status) = app.voice_native.fleet_restart(&records, id).await;
+        let Some(runtime) = fleet_runtime_value(projects_global, &status, id) else {
+            return unavailable(ctx);
+        };
+        let mut payload = Map::new();
+        payload.insert("ok".into(), Value::Bool(true));
+        payload.insert("runtime".into(), runtime);
+        return success(ctx, versioned, payload);
+    }
     let answer =
         match host_port::call(host, HOST_PATH, &json!({ "op": "fleetRestart", "id": id })).await {
             Ok(value) => value,
@@ -659,10 +856,10 @@ pub async fn handle(
     // `:launchId` / `:id` went through decodeURIComponent; a malformed escape
     // made Express answer 400 before the handler ran.
     match route {
-        Route::GlobalGet { versioned } => global_get(ctx, versioned, host).await,
+        Route::GlobalGet { versioned } => global_get(app, ctx, versioned, host).await,
         Route::GlobalPut { versioned } => global_put(app, ctx, versioned, body, host).await,
         Route::GlobalRemove { versioned } => global_remove(app, ctx, versioned, host).await,
-        Route::GlobalRuntime { versioned } => global_runtime(ctx, versioned, host).await,
+        Route::GlobalRuntime { versioned } => global_runtime(app, ctx, versioned, host).await,
         Route::GlobalRestart { versioned } => global_restart(app, ctx, versioned, host).await,
         Route::Launch { versioned } => launch(app, ctx, versioned, body, host).await,
         Route::LaunchResolve { versioned } => {
@@ -670,18 +867,18 @@ pub async fn handle(
                 return express::error(ctx, 400, "Failed to decode param");
             };
             match super::download::decode_uri_component(raw) {
-                Some(id) => launch_resolve(ctx, versioned, &id, host).await,
+                Some(id) => launch_resolve(app, ctx, versioned, &id, host).await,
                 None => express::error(ctx, 400, "Failed to decode param"),
             }
         }
-        Route::RuntimeGet { versioned } => runtime_get(ctx, versioned, host).await,
+        Route::RuntimeGet { versioned } => runtime_get(app, ctx, versioned, host).await,
         Route::RuntimeInstall { versioned } => runtime_install(app, ctx, versioned, host).await,
         Route::FleetRuntime { versioned } => {
             let Some(raw) = raw_directory_id(&ctx.path) else {
                 return express::error(ctx, 400, "Failed to decode param");
             };
             match super::download::decode_uri_component(raw) {
-                Some(id) => fleet_runtime(ctx, versioned, &id, host).await,
+                Some(id) => fleet_runtime(app, ctx, versioned, &id, host).await,
                 None => express::error(ctx, 400, "Failed to decode param"),
             }
         }

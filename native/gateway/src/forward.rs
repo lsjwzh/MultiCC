@@ -396,6 +396,13 @@ async fn dispatch(
     }
     if !app.node_enabled
         && app.auth.has_local()
+        && crate::app::voice_native::proxy::claims(request.uri().path())
+    {
+        let (peer, _) = upstream.addresses();
+        return crate::app::voice_native::proxy::handle(app, request, peer).await;
+    }
+    if !app.node_enabled
+        && app.auth.has_local()
         && crate::ws_voice::claims_ws(request.uri().path())
         && is_websocket_upgrade(request.headers())
     {
