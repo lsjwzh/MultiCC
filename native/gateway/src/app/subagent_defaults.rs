@@ -22,7 +22,9 @@ use multicc_core::js::serde::js_string_or_empty;
 use multicc_core::js::string::js_trim;
 use multicc_core::provider_defaults_store::ProviderDefaultsStore;
 use multicc_core::subagent_defaults;
-use multicc_core::{js, provider_routing, provider_store, provider_writes, session_create_record};
+use multicc_core::{
+    js, provider_catalog, provider_routing, provider_store, provider_writes, session_create_record,
+};
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
@@ -123,9 +125,11 @@ fn provider_rows(root: &Path) -> Result<Vec<Value>, String> {
 
 fn codex_row_official(id: &str, row: Option<&Value>) -> bool {
     id == "codex-official"
+        || provider_catalog::is_official_provider_id("codex", Some(&json!(id)))
         || id.starts_with("codex-native:")
         || row.is_some_and(|p| {
             p["isOfficial"] == true
+                || p["builtinOfficial"] == true
                 || p["authMode"].as_str() == Some("oauth")
                 || p["settingsConfig"]["authMode"].as_str() == Some("oauth")
         })
@@ -163,9 +167,27 @@ fn codex_row_proxyable(rows: &[Value], id: &str, depth: usize) -> bool {
 
 fn native_provider_facts(
     root: &Path,
+    home: &Path,
     family: &str,
     provider_id: &str,
 ) -> Result<(bool, bool, bool), String> {
+    for kind in ["claude", "codex"] {
+        if provider_id != format!("{kind}-official")
+            && provider_catalog::is_official_provider_id(kind, Some(&json!(provider_id)))
+        {
+            if family != kind {
+                return Ok((false, false, false));
+            }
+            let exists = provider_catalog::lookup(root, home, family, provider_id)
+                .map(|row| row.is_some())
+                .map_err(|()| "provider lookup failed".to_owned())?;
+            return Ok(if family == "codex" {
+                (exists, exists, exists)
+            } else {
+                (exists, false, false)
+            });
+        }
+    }
     let rows = provider_rows(root)?;
     let valid = provider_id == format!("{family}-official")
         || provider_id == format!("{family}-native:default")
@@ -328,10 +350,11 @@ pub async fn sync(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) -> 
     if let (Some(family), false) = (family, raw_provider.is_empty()) {
         if !app.node_enabled {
             let root = app.data_root.clone();
+            let home = app.home_dir.clone();
             let family = family.to_owned();
             let provider_id = raw_provider.clone();
             match tokio::task::spawn_blocking(move || {
-                native_provider_facts(&root, &family, &provider_id)
+                native_provider_facts(&root, &home, &family, &provider_id)
             })
             .await
             {

@@ -147,7 +147,7 @@ pub(super) async fn initial_frames(
             .ok()
             .flatten()
     } else if store::is_claude(&record) && provider_id.is_some() {
-        Provider::load_fixed(&app.data_root, &record)
+        Provider::load_fixed(&app.data_root, &app.home_dir, &record)
             .await
             .ok()
             .flatten()
@@ -170,7 +170,9 @@ pub(super) async fn initial_frames(
         .or_else(|| {
             provider_id
                 .as_deref()
-                .and_then(|id| super::provider::resolve_provider_name(&app.data_root, id))
+                .and_then(|id| {
+                    super::provider::resolve_provider_name_in(&app.data_root, &app.home_dir, id)
+                })
                 .map(Value::String)
         })
         .or_else(|| {

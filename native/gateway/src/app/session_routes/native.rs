@@ -170,16 +170,18 @@ fn provider_rows(root: &Path) -> Result<Vec<Value>, String> {
 
 fn provider_exists(root: &Path, home: &Path, raw_cli: &str, id: &str) -> Result<bool, String> {
     let cli = create_rules::provider_family(raw_cli);
-    // Named Codex accounts are resolved from the same directory as the picker.
-    if id != "codex-official"
-        && provider_catalog::is_official_provider_id("codex", Some(&json!(id)))
-    {
-        if cli != "codex" {
-            return Ok(false);
+    // Named Claude/Codex accounts are resolved from the same official-accounts directory as the picker.
+    for kind in ["claude", "codex"] {
+        if id != format!("{kind}-official")
+            && provider_catalog::is_official_provider_id(kind, Some(&json!(id)))
+        {
+            if cli != kind {
+                return Ok(false);
+            }
+            return provider_catalog::lookup(root, home, cli, id)
+                .map(|account| account.is_some())
+                .map_err(|_| "provider lookup failed".into());
         }
-        return provider_catalog::lookup(root, home, cli, id)
-            .map(|account| account.is_some())
-            .map_err(|_| "provider lookup failed".into());
     }
     let rows = provider_rows(root)?;
     Ok(id == format!("{cli}-official")

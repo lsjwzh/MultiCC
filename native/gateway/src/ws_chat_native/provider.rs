@@ -48,6 +48,7 @@ pub(super) struct SubagentTarget {
     pub provider: Value,
     pub env: Value,
     pub codex_credential: Option<Value>,
+    pub claude_official_token: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +69,9 @@ pub(super) struct Provider {
     provider: Value,
     env: Value,
     codex_credential: Option<Value>,
+    claude_official_token: Option<String>,
+    #[cfg(test)]
+    official_base_url: Option<String>,
     pub subagent: Option<Box<SubagentTarget>>,
     protocol: &'static str,
     data_root: std::path::PathBuf,
@@ -87,7 +91,8 @@ impl Provider {
     pub(super) fn resident_contract(&self) -> Value {
         json!({"id":self.id,"model":self.model,"effort":self.effort,
             "workflow":self.claude_workflow,"revision":self.revision,
-            "protocol":self.protocol,"provider":self.provider,"env":self.env})
+            "protocol":self.protocol,"provider":self.provider,"env":self.env,
+            "claudeOfficialToken":self.claude_official_token})
     }
     /// Resolve the CLI transport from the selected provider before creating a
     /// local inference proxy. The credential stays in the client relay.
@@ -118,7 +123,7 @@ impl Provider {
     }
 
     pub async fn load(
-        app: &crate::app::App,
+        app: &Arc<crate::app::App>,
         record: &V,
         prompt: Option<&str>,
     ) -> Result<Option<Self>, String> {
@@ -126,19 +131,13 @@ impl Provider {
     }
 
     pub async fn load_with_attempted(
-        app: &crate::app::App,
+        app: &Arc<crate::app::App>,
         record: &V,
         prompt: Option<&str>,
         attempted: &[String],
     ) -> Result<Option<Self>, String> {
         if super::store::is_codex(record) {
-            return Self::load_codex_with_attempted(
-                &app.data_root,
-                &app.home_dir,
-                record,
-                attempted,
-            )
-            .await;
+            return Self::load_codex_for_app(app, record, attempted).await;
         }
         if !super::store::is_claude(record) {
             return Self::load_vendor_with_attempted(
@@ -150,11 +149,13 @@ impl Provider {
             .await;
         }
         let root = &app.data_root;
+        let home = &app.home_dir;
         let effective_selection = match selection(record)? {
             Some(sel) => Some(sel),
             None if super::optional_text(record, "provider").is_none() => {
                 // 未显式锁定 provider 时，自动检查全局自动 Provider 策略
                 let root_owned = root.to_owned();
+                let home_owned = home.to_owned();
                 let record_json = js::to_serde(record);
                 tokio::task::spawn_blocking(move || {
                     let defaults =
@@ -168,7 +169,7 @@ impl Provider {
                     if !cfg.enabled {
                         return None;
                     }
-                    let list = catalog(&root_owned).ok()?;
+                    let list = provider_catalog::list(&root_owned, &home_owned, "claude").ok()?;
                     let presets = std::fs::read(root_owned.join("run-config-presets.json"))
                         .ok()
                         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -186,12 +187,13 @@ impl Provider {
             if !attempted.is_empty() {
                 return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
             }
-            let mut loaded = Self::load_fixed(root, record).await?;
+            let mut loaded = Self::load_fixed_for_app(app, record).await?;
             if let Some(provider) = loaded.as_mut() {
-                provider.subagent = Self::load_claude_subagent(root, record).await;
+                provider.subagent = Self::load_claude_subagent(root, home, record).await;
             }
             return Ok(loaded);
         };
+        refresh_expired_claude_candidates(app, &sel, attempted).await;
         let mut record_json = js::to_serde(record);
         let external_verdict = if attempted.is_empty() {
             if let Some(prompt) = prompt {
@@ -207,21 +209,22 @@ impl Provider {
             None
         };
         let root_owned = root.to_owned();
+        let home_owned = home.to_owned();
         let attempted_owned = attempted.to_vec();
         let mut loaded = tokio::task::spawn_blocking(move || {
             choose(
                 &root_owned,
+                &home_owned,
                 &record_json,
                 &sel,
                 external_verdict,
                 &attempted_owned,
             )
-            .map(Some)
         })
         .await
         .map_err(|error| error.to_string())??;
         if let Some(provider) = loaded.as_mut() {
-            provider.subagent = Self::load_claude_subagent(root, record).await;
+            provider.subagent = Self::load_claude_subagent(root, home, record).await;
         }
         Ok(loaded)
     }
@@ -355,6 +358,9 @@ impl Provider {
             provider: Value::Null,
             env: Value::Null,
             codex_credential: None,
+            claude_official_token: None,
+            #[cfg(test)]
+            official_base_url: None,
             subagent: None,
             protocol: "vendor",
             data_root: root.to_path_buf(),
@@ -375,6 +381,9 @@ impl Provider {
             provider: Value::Null,
             env: Value::Null,
             codex_credential: None,
+            claude_official_token: None,
+            #[cfg(test)]
+            official_base_url: None,
             subagent: None,
             protocol: "vendor",
             data_root: root.to_path_buf(),
@@ -593,32 +602,109 @@ impl Provider {
         Some((id.to_owned(), model))
     }
 
-    pub async fn load_fixed(root: &Path, record: &V) -> Result<Option<Self>, String> {
+    async fn load_fixed_for_app(
+        app: &Arc<crate::app::App>,
+        record: &V,
+    ) -> Result<Option<Self>, String> {
+        match Self::load_fixed(&app.data_root, &app.home_dir, record).await {
+            Ok(loaded) => Ok(loaded),
+            Err(err)
+                if matches!(
+                    err.as_str(),
+                    "access_token_expired" | "access_token_missing" | "credential_unreadable"
+                ) =>
+            {
+                let Some(id) =
+                    super::optional_text(record, "provider").filter(|id| id != "_default_")
+                else {
+                    return Err(err);
+                };
+                let root = app.data_root.clone();
+                let home = app.home_dir.clone();
+                let acct_id = tokio::task::spawn_blocking(move || {
+                    let stored = stored_catalog(&root).ok().flatten().unwrap_or_default();
+                    let row = lookup_claude_provider(&root, &home, &stored, &id).ok()??;
+                    claude_official_account_id(&row, &id)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(acct_id) = acct_id {
+                    let _ = crate::app::account_routes::refresh_account(
+                        app,
+                        multicc_core::official_accounts::Vendor::Claude,
+                        &acct_id,
+                        true,
+                    )
+                    .await;
+                    return Self::load_fixed(&app.data_root, &app.home_dir, record).await;
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn load_fixed(root: &Path, home: &Path, record: &V) -> Result<Option<Self>, String> {
         let Some(id) = super::optional_text(record, "provider").filter(|id| id != "_default_")
         else {
             return Ok(None);
         };
         let root = root.to_owned();
+        let home = home.to_owned();
         let model = super::optional_text(record, "model");
         tokio::task::spawn_blocking(move || {
-            let list = match catalog(&root) {
-                Ok(list) => list,
-                Err(err) if err == "provider_not_found" && id == "claude-official" => {
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
+            let stored = stored_catalog(&root)?;
+            let list = stored.as_deref().unwrap_or_default();
+            let Some(provider) = lookup_claude_provider(&root, &home, list, &id)? else {
+                return Err("provider_not_found".into());
             };
-            let provider = match lookup(&list, &id) {
-                Ok(provider) => provider.clone(),
-                Err(err) if err == "provider_not_found" && id == "claude-official" => {
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
-            };
-            Self::configured(provider, id, model, &root).map(Some)
+            Self::configured_claude(provider, id, model, &home, &root)
         })
         .await
         .map_err(|error| error.to_string())?
+    }
+
+    fn configured_claude(
+        provider: Value,
+        id: String,
+        model: Option<String>,
+        home: &Path,
+        data_root: &Path,
+    ) -> Result<Option<Self>, String> {
+        if is_official_claude_record(&provider) {
+            let Some(account_id) = claude_official_account_id(&provider, &id) else {
+                return Ok(None);
+            };
+            let token = read_claude_official_token_sync(home, &account_id)?;
+            let name = provider["name"].as_str().unwrap_or(&id).to_owned();
+            let revision =
+                provider_attempt_identity::provider_revision(&JsString::from_rust_str(&format!(
+                    "claude:anthropic:{id}:official:{account_id}:{}",
+                    model.as_deref().unwrap_or("")
+                )));
+            return Ok(Some(Self {
+                id,
+                name,
+                model,
+                effort: None,
+                claude_workflow: None,
+                revision,
+                provider,
+                env: json!({}),
+                codex_credential: None,
+                claude_official_token: Some(token),
+                #[cfg(test)]
+                official_base_url: None,
+                subagent: None,
+                protocol: "claude",
+                data_root: data_root.to_path_buf(),
+                vendor_env: Vec::new(),
+                vendor_redactions: Vec::new(),
+                smart_route: None,
+            }));
+        }
+        Self::configured(provider, id, model, data_root).map(Some)
     }
 
     fn configured(
@@ -699,6 +785,9 @@ impl Provider {
             provider,
             env,
             codex_credential: None,
+            claude_official_token: None,
+            #[cfg(test)]
+            official_base_url: None,
             subagent: None,
             protocol: "claude",
             data_root: data_root.to_path_buf(),
@@ -706,6 +795,73 @@ impl Provider {
             vendor_redactions: Vec::new(),
             smart_route: None,
         })
+    }
+
+    async fn load_codex_for_app(
+        app: &Arc<crate::app::App>,
+        record: &V,
+        attempted: &[String],
+    ) -> Result<Option<Self>, String> {
+        match Self::load_codex_with_attempted(&app.data_root, &app.home_dir, record, attempted)
+            .await
+        {
+            Ok(loaded) => Ok(loaded),
+            Err(err) if err == "access_token_expired" => {
+                let root = app.data_root.clone();
+                let home = app.home_dir.clone();
+                let fixed_id =
+                    super::optional_text(record, "provider").filter(|id| id != "_default_");
+                let record_json = js::to_serde(record);
+                let attempted_owned = attempted.to_vec();
+                let acct_id = tokio::task::spawn_blocking(move || {
+                    let stored = stored_catalog(&root).ok().flatten().unwrap_or_default();
+                    let target_id = fixed_id
+                        .filter(|id| !attempted_owned.iter().any(|seen| seen == id))
+                        .or_else(|| {
+                            record_json["providerSelection"]["candidates"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter(|row| {
+                                    row["enabled"] != false
+                                        && row["cli"]
+                                            .as_str()
+                                            .is_some_and(|c| matches!(c, "codex" | "codex-exp"))
+                                })
+                                .filter_map(|row| row["providerId"].as_str().map(str::trim))
+                                .find(|id| {
+                                    !id.is_empty()
+                                        && *id != "codex-official"
+                                        && !attempted_owned.iter().any(|seen| seen == id)
+                                })
+                                .map(str::to_owned)
+                        })?;
+                    let row = lookup_codex_provider(&root, &home, &stored, &target_id).ok()??;
+                    codex_official_account_id(&row, &target_id)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(acct_id) = acct_id {
+                    let _ = crate::app::account_routes::refresh_account(
+                        app,
+                        multicc_core::official_accounts::Vendor::Codex,
+                        &acct_id,
+                        true,
+                    )
+                    .await;
+                    return Self::load_codex_with_attempted(
+                        &app.data_root,
+                        &app.home_dir,
+                        record,
+                        attempted,
+                    )
+                    .await;
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn load_codex(root: &Path, home: &Path, record: &V) -> Result<Option<Self>, String> {
@@ -877,6 +1033,9 @@ impl Provider {
             provider,
             env: Value::Null,
             codex_credential,
+            claude_official_token: None,
+            #[cfg(test)]
+            official_base_url: None,
             subagent: None,
             protocol: "codex",
             data_root: data_root.to_path_buf(),
@@ -886,13 +1045,26 @@ impl Provider {
         })
     }
 
-    async fn load_claude_subagent(root: &Path, record: &V) -> Option<Box<SubagentTarget>> {
+    async fn load_claude_subagent(
+        root: &Path,
+        home: &Path,
+        record: &V,
+    ) -> Option<Box<SubagentTarget>> {
         let (sub_id, sub_model) = subagent_spec(record)?;
         let root = root.to_owned();
+        let home = home.to_owned();
         tokio::task::spawn_blocking(move || {
-            let list = catalog(&root).ok()?;
-            let row = lookup(&list, &sub_id).ok()?.clone();
-            let configured = Self::configured(row, sub_id, Some(sub_model.clone()), &root).ok()?;
+            let stored = stored_catalog(&root).ok()?;
+            let row = lookup_claude_provider(
+                &root,
+                &home,
+                stored.as_deref().unwrap_or_default(),
+                &sub_id,
+            )
+            .ok()??;
+            let configured =
+                Self::configured_claude(row, sub_id, Some(sub_model.clone()), &home, &root)
+                    .ok()??;
             let resolved_model = resolve_claude_subagent_model(&configured.env, &sub_model);
             Some(Box::new(SubagentTarget {
                 id: configured.id,
@@ -901,6 +1073,7 @@ impl Provider {
                 provider: configured.provider,
                 env: configured.env,
                 codex_credential: None,
+                claude_official_token: configured.claude_official_token,
             }))
         })
         .await
@@ -931,6 +1104,7 @@ impl Provider {
                 provider: configured.provider,
                 env: Value::Null,
                 codex_credential: configured.codex_credential,
+                claude_official_token: None,
             }))
         })
         .await
@@ -1040,6 +1214,7 @@ impl Provider {
             &self.provider,
             &self.env,
             self.codex_credential.as_ref(),
+            self.claude_official_token.as_deref(),
             &mut out,
         );
         if let Some(sub) = self.subagent.as_ref() {
@@ -1047,6 +1222,7 @@ impl Provider {
                 &sub.provider,
                 &sub.env,
                 sub.codex_credential.as_ref(),
+                sub.claude_official_token.as_deref(),
                 &mut out,
             );
         }
@@ -1111,6 +1287,7 @@ fn collect_provider_secrets(
     provider: &Value,
     env: &Value,
     codex_credential: Option<&Value>,
+    claude_official_token: Option<&str>,
     out: &mut Vec<JsString>,
 ) {
     let config = &provider["settingsConfig"];
@@ -1126,6 +1303,7 @@ fn collect_provider_secrets(
         ]
         .into_iter()
         .filter_map(Value::as_str)
+        .chain(claude_official_token)
         .filter(|secret| !secret.is_empty())
         .map(JsString::from_rust_str),
     );
@@ -1441,6 +1619,156 @@ fn catalog(root: &Path) -> Result<Vec<Value>, String> {
     stored_catalog(root)?.ok_or_else(|| "provider_not_found".into())
 }
 
+fn is_official_claude_record(provider: &Value) -> bool {
+    provider["builtinOfficial"] == true || provider_catalog::is_official(provider).unwrap_or(false)
+}
+
+fn official_account_id_from_record(kind: &str, provider: &Value, id: &str) -> Option<String> {
+    let cfg = match provider.get("settingsConfig") {
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).unwrap_or(Value::Null),
+        Some(v) => v.clone(),
+        None => Value::Null,
+    };
+    if let Some(acct) = cfg["officialAccount"]["id"]
+        .as_str()
+        .filter(|acct| multicc_core::official_accounts::valid_id(acct))
+    {
+        return Some(acct.to_owned());
+    }
+    let prefix = format!("{kind}-official-");
+    id.strip_prefix(&prefix)
+        .filter(|acct| multicc_core::official_accounts::valid_id(acct))
+        .map(str::to_owned)
+}
+
+fn claude_official_account_id(provider: &Value, id: &str) -> Option<String> {
+    official_account_id_from_record("claude", provider, id)
+}
+
+fn codex_official_account_id(provider: &Value, id: &str) -> Option<String> {
+    official_account_id_from_record("codex", provider, id)
+}
+
+fn read_claude_official_token_sync(home: &Path, account_id: &str) -> Result<String, String> {
+    let file = multicc_core::account_subscription::claude_account_file(home, account_id);
+    let data = multicc_core::official_accounts::credential(&file, "readJson", None, false, None)
+        .unwrap_or(Value::Null);
+    let stored = multicc_core::provider_credentials::stored(&data);
+    let usable = multicc_core::provider_credentials::run(&json!({
+        "operation": "usable",
+        "stored": stored,
+        "now": auth_runtime::now_ms(),
+        "margin": 0,
+    }))
+    .map_err(|_| "provider_credential_unavailable".to_owned())?;
+    usable["token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            usable["reason"]
+                .as_str()
+                .unwrap_or("provider_credential_unavailable")
+                .to_owned()
+        })
+}
+
+fn claude_official_base_url() -> Option<String> {
+    std::env::var("CLAUDE_OFFICIAL_BASE_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn is_legacy_claude_official(root: &Path, id: &str) -> bool {
+    if id == "claude-official" {
+        return true;
+    }
+    stored_catalog(root)
+        .ok()
+        .flatten()
+        .is_some_and(|rows| {
+            rows.iter()
+                .find(|row| row["id"] == id && row["appType"] == "claude")
+                .is_some_and(|row| provider_catalog::is_official(row).unwrap_or(false))
+        })
+}
+
+fn lookup_claude_provider(
+    root: &Path,
+    home: &Path,
+    stored: &[Value],
+    id: &str,
+) -> Result<Option<Value>, String> {
+    if id == "claude-official"
+        || provider_catalog::is_official_provider_id("claude", Some(&json!(id)))
+    {
+        return provider_catalog::lookup(root, home, "claude", id)
+            .map_err(|()| "provider_lookup_failed".into());
+    }
+    let Some(row) = stored
+        .iter()
+        .find(|provider| provider["id"] == id && provider["appType"] == "claude")
+    else {
+        return Ok(None);
+    };
+    if provider_catalog::is_official(row).unwrap_or(false) {
+        return provider_catalog::lookup(root, home, "claude", id)
+            .map_err(|()| "provider_lookup_failed".into());
+    }
+    Ok(Some(row.clone()))
+}
+
+async fn refresh_expired_claude_candidates(
+    app: &Arc<crate::app::App>,
+    selection: &Value,
+    attempted: &[String],
+) {
+    let Some(rows) = selection["candidates"].as_array() else {
+        return;
+    };
+    let mut to_refresh = Vec::new();
+    for row in rows {
+        if row["enabled"] == false {
+            continue;
+        }
+        let Some(id) = row["providerId"].as_str() else {
+            continue;
+        };
+        if attempted.iter().any(|seen| seen == id) {
+            continue;
+        }
+        if let Some(acct_id) = id
+            .strip_prefix("claude-official-")
+            .filter(|acct| multicc_core::official_accounts::valid_id(acct))
+        {
+            let home = app.home_dir.clone();
+            let acct = acct_id.to_owned();
+            let needs_refresh = tokio::task::spawn_blocking(move || {
+                matches!(
+                    read_claude_official_token_sync(&home, &acct).err().as_deref(),
+                    Some("access_token_expired")
+                )
+            })
+            .await
+            .unwrap_or(false);
+            if needs_refresh && !to_refresh.iter().any(|existing| existing == acct_id) {
+                to_refresh.push(acct_id.to_owned());
+            }
+        }
+    }
+    for acct_id in to_refresh {
+        let _ = crate::app::account_routes::refresh_account(
+            app,
+            multicc_core::official_accounts::Vendor::Claude,
+            &acct_id,
+            true,
+        )
+        .await;
+    }
+}
+
 fn lookup_codex_provider(
     root: &Path,
     home: &Path,
@@ -1506,6 +1834,25 @@ pub(crate) fn provider_names(
     arc
 }
 
+pub(crate) fn provider_names_with_home(
+    root: &Path,
+    home: &Path,
+) -> std::sync::Arc<std::collections::HashMap<String, String>> {
+    let mut names = (*provider_names(root)).clone();
+    if let Ok(rows) = provider_catalog::list(root, home, "") {
+        for item in rows {
+            if let (Some(id), Some(name)) = (
+                item["id"].as_str().filter(|s| !s.is_empty()),
+                item["name"].as_str().filter(|s| !s.is_empty()),
+            ) {
+                names.insert(id.to_owned(), name.to_owned());
+            }
+        }
+    }
+    std::sync::Arc::new(names)
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_provider_name(root: &Path, id: &str) -> Option<String> {
     if id.is_empty() || id == "_default_" {
         return None;
@@ -1513,10 +1860,20 @@ pub(crate) fn resolve_provider_name(root: &Path, id: &str) -> Option<String> {
     provider_names(root).get(id).cloned()
 }
 
-fn lookup<'a>(list: &'a [Value], id: &str) -> Result<&'a Value, String> {
-    list.iter()
-        .find(|provider| provider["id"] == id && provider["appType"] == "claude")
-        .ok_or_else(|| "provider_not_found".into())
+pub(crate) fn resolve_provider_name_in(root: &Path, home: &Path, id: &str) -> Option<String> {
+    if id.is_empty() || id == "_default_" {
+        return None;
+    }
+    if provider_catalog::is_official_provider_id("claude", Some(&json!(id)))
+        || provider_catalog::is_official_provider_id("codex", Some(&json!(id)))
+    {
+        if let Ok(Some(row)) = provider_catalog::lookup(root, home, "", id) {
+            if let Some(name) = row["name"].as_str().filter(|s| !s.is_empty()) {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    provider_names(root).get(id).cloned()
 }
 
 pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
@@ -1696,6 +2053,7 @@ async fn prepare_smart_verdict(
         multicc_core::smart_routing::SmartPreference::parse(routing["preference"].as_str());
     let allow_auto_effort = routing["allowAutoEffort"] != false;
     let root_for_health = root.to_path_buf();
+    let home_for_health = app.home_dir.clone();
     let selection_for_aux = selection.clone();
     let (health_notes, candidate_catalog) = tokio::task::spawn_blocking(move || {
         let now = auth_runtime::now_ms();
@@ -1720,54 +2078,74 @@ async fn prepare_smart_verdict(
         }
         let notes = multicc_core::route_health::active_context_notes(Some(&root_for_health), now);
         let mut smart_cands = Vec::new();
-        if let Ok(list) = catalog(&root_for_health) {
-            if let Some(rows) = selection_for_aux["candidates"].as_array() {
-                for (idx, row) in rows.iter().enumerate() {
-                    if row["enabled"] == false {
-                        continue;
-                    }
-                    let Some(id) = row["providerId"].as_str() else {
-                        continue;
-                    };
-                    let Ok(provider) = lookup(&list, id).and_then(|config| {
-                        Provider::configured(
-                            config.clone(),
-                            id.to_owned(),
-                            row["model"].as_str().map(ToOwned::to_owned),
-                            &root_for_health,
-                        )
-                    }) else {
-                        continue;
-                    };
-                    let key = format!("claude:{id}");
-                    let entry = snap_json.get("entries").and_then(|m| m.get(&key)).cloned();
-                    let route_health_sig = multicc_core::route_health::evaluate_route(
-                        Some(&root_for_health),
-                        "claude",
-                        id,
-                        provider.model.as_deref(),
-                        now,
-                    );
-                    smart_cands.push(multicc_core::smart_routing::SmartCandidateInput {
-                        index: idx,
-                        cli: "claude".to_string(),
-                        provider_id: id.to_string(),
-                        provider_name: provider.name.clone(),
-                        enabled: true,
-                        model: provider.model.clone(),
-                        model_options: collect_provider_models(&provider),
-                        auto_model: row["autoModel"] == true,
-                        effort: row["effort"].as_str().map(ToOwned::to_owned),
-                        priority: row["priority"].as_i64().unwrap_or(idx as i64 + 1),
-                        is_official: provider.provider["isOfficial"] == true,
-                        cli_available: true,
-                        limit_entry: entry,
-                        guard_blocked_reason: None,
-                        in_flight_turns: 0,
-                        claude_workflow: row["claudeWorkflow"].as_bool(),
-                        route_health: Some(route_health_sig),
-                    });
+        let list = stored_catalog(&root_for_health)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if let Some(rows) = selection_for_aux["candidates"].as_array() {
+            for (idx, row) in rows.iter().enumerate() {
+                if row["enabled"] == false {
+                    continue;
                 }
+                let Some(id) = row["providerId"].as_str() else {
+                    continue;
+                };
+                let Ok(Some(config)) =
+                    lookup_claude_provider(&root_for_health, &home_for_health, &list, id)
+                else {
+                    continue;
+                };
+                let configured = Provider::configured_claude(
+                    config.clone(),
+                    id.to_owned(),
+                    row["model"].as_str().map(ToOwned::to_owned),
+                    &home_for_health,
+                    &root_for_health,
+                );
+                let (provider_name, model, model_options, is_official) = match configured {
+                    Ok(Some(provider)) => (
+                        provider.name.clone(),
+                        provider.model.clone(),
+                        collect_provider_models(&provider),
+                        provider.provider["isOfficial"] == true
+                            || provider.provider["builtinOfficial"] == true,
+                    ),
+                    Ok(None) => (
+                        config["name"].as_str().unwrap_or(id).to_owned(),
+                        row["model"].as_str().map(ToOwned::to_owned),
+                        Vec::new(),
+                        true,
+                    ),
+                    Err(_) => continue,
+                };
+                let key = format!("claude:{id}");
+                let entry = snap_json.get("entries").and_then(|m| m.get(&key)).cloned();
+                let route_health_sig = multicc_core::route_health::evaluate_route(
+                    Some(&root_for_health),
+                    "claude",
+                    id,
+                    model.as_deref(),
+                    now,
+                );
+                smart_cands.push(multicc_core::smart_routing::SmartCandidateInput {
+                    index: idx,
+                    cli: "claude".to_string(),
+                    provider_id: id.to_string(),
+                    provider_name,
+                    enabled: true,
+                    model,
+                    model_options,
+                    auto_model: row["autoModel"] == true,
+                    effort: row["effort"].as_str().map(ToOwned::to_owned),
+                    priority: row["priority"].as_i64().unwrap_or(idx as i64 + 1),
+                    is_official,
+                    cli_available: true,
+                    limit_entry: entry,
+                    guard_blocked_reason: None,
+                    in_flight_turns: 0,
+                    claude_workflow: row["claudeWorkflow"].as_bool(),
+                    route_health: Some(route_health_sig),
+                });
             }
         }
         let specs = multicc_core::smart_routing::build_aux_candidate_specs(
@@ -1800,12 +2178,13 @@ async fn prepare_smart_verdict(
 
 fn choose(
     root: &Path,
+    home: &Path,
     record: &Value,
     selection: &Value,
     external_verdict: Option<multicc_core::smart_routing::ExternalVerdict>,
     attempted: &[String],
-) -> Result<Provider, String> {
-    let list = catalog(root)?;
+) -> Result<Option<Provider>, String> {
+    let list = stored_catalog(root)?.unwrap_or_default();
     let limits_file = root.join("provider-limit-cache.db");
     let entries = if limits_file
         .try_exists()
@@ -1815,7 +2194,9 @@ fn choose(
     } else {
         V::Null
     };
-    let mut providers = Vec::new();
+    let mut providers: Vec<Option<Provider>> = Vec::new();
+    let mut provider_names_list: Vec<String> = Vec::new();
+    let mut provider_official_flags: Vec<bool> = Vec::new();
     let mut candidates = Vec::new();
     for (index, row) in selection["candidates"]
         .as_array()
@@ -1827,47 +2208,64 @@ fn choose(
             continue;
         }
         let id = row["providerId"].as_str().expect("normalized provider id");
-        let Ok(mut provider) = lookup(&list, id).and_then(|config| {
-            Provider::configured(
-                config.clone(),
-                id.to_owned(),
-                row["model"].as_str().map(ToOwned::to_owned),
-                root,
-            )
-        }) else {
+        let Ok(Some(config)) = lookup_claude_provider(root, home, &list, id) else {
             continue;
         };
-        provider.claude_workflow = row["claudeWorkflow"]
-            .as_bool()
-            .or((row["effort"] == "ultracode").then_some(true));
-        provider.effort = (if row["effort"] == "ultracode" {
-            multicc_core::cli_capability::legacy_claude_effort(
-                provider.model.as_deref().unwrap_or(""),
-            )
+        let Ok(mut provider_opt) = Provider::configured_claude(
+            config.clone(),
+            id.to_owned(),
+            row["model"].as_str().map(ToOwned::to_owned),
+            home,
+            root,
+        ) else {
+            continue;
+        };
+        let resolved_model = if let Some(provider) = provider_opt.as_mut() {
+            provider.claude_workflow = row["claudeWorkflow"]
+                .as_bool()
+                .or((row["effort"] == "ultracode").then_some(true));
+            provider.effort = (if row["effort"] == "ultracode" {
+                multicc_core::cli_capability::legacy_claude_effort(
+                    provider.model.as_deref().unwrap_or(""),
+                )
+            } else {
+                row["effort"].as_str()
+            })
+            .filter(|level| {
+                multicc_core::cli_capability::supports_effort(
+                    "claude",
+                    provider.model.as_deref().unwrap_or(""),
+                    level,
+                )
+            })
+            .map(str::to_owned);
+            provider.model.clone()
         } else {
-            row["effort"].as_str()
-        })
-        .filter(|level| {
-            multicc_core::cli_capability::supports_effort(
-                "claude",
-                provider.model.as_deref().unwrap_or(""),
-                level,
-            )
-        })
-        .map(str::to_owned);
+            row["model"].as_str().map(ToOwned::to_owned)
+        };
+        let display_name = provider_opt
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| config["name"].as_str().unwrap_or(id).to_owned());
+        let is_official = provider_opt.as_ref().map_or(true, |p| {
+            p.provider["isOfficial"] == true || p.provider["builtinOfficial"] == true
+        });
         let key = format!("claude:{id}");
         let entry = entries.get("entries").and_then(|entries| entries.get(&key));
-        let facts = json!({"entry":entry.map(js::to_serde),"model":provider.model,"now":auth_runtime::now_ms()});
+        let facts =
+            json!({"entry":entry.map(js::to_serde),"model":resolved_model,"now":auth_runtime::now_ms()});
         let limit: Value =
             serde_json::from_str(&auto_provider_policy::limit_state(&facts.to_string())?)
                 .map_err(|_| "provider_limit_unavailable")?;
         let mut candidate = row.clone();
         candidate["index"] = json!(index);
-        candidate["model"] = json!(provider.model);
+        candidate["model"] = json!(resolved_model);
         candidate["limitState"] = limit["state"].clone();
         candidate["limitReason"] = limit["reason"].clone();
         candidate["usedPercent"] = limit["usedPercent"].clone();
-        providers.push(provider);
+        providers.push(provider_opt);
+        provider_names_list.push(display_name);
+        provider_official_flags.push(is_official);
         candidates.push(candidate);
     }
     let smart = selection["routing"]["provider"] == "smart"
@@ -1933,30 +2331,32 @@ fn choose(
                                         .into_iter()
                                         .nth(pos)
                                         .ok_or_else(|| "provider_selection_failed".to_string())?;
-                                    if let Some(m) =
-                                        record["autoProviderLastRoute"]["model"].as_str()
-                                    {
-                                        if !m.is_empty() {
-                                            reused.model = Some(m.to_string());
+                                    if let Some(reused) = reused.as_mut() {
+                                        if let Some(m) =
+                                            record["autoProviderLastRoute"]["model"].as_str()
+                                        {
+                                            if !m.is_empty() {
+                                                reused.model = Some(m.to_string());
+                                            }
                                         }
+                                        reused.smart_route = Some(SmartRouteMeta {
+                                            tier: None,
+                                            preferred_tier: None,
+                                            routing: json!({
+                                                "source": "smart_cached",
+                                                "evaluatorSource": "cache",
+                                                "evaluatorModel": null,
+                                                "tier": null,
+                                                "tierLabel": null,
+                                                "evalReason": null,
+                                                "fallbackReason": null,
+                                                "reasonCode": null,
+                                                "prevProviderName": null,
+                                                "latencyMs": null,
+                                                "cacheLocked": true,
+                                            }),
+                                        });
                                     }
-                                    reused.smart_route = Some(SmartRouteMeta {
-                                        tier: None,
-                                        preferred_tier: None,
-                                        routing: json!({
-                                            "source": "smart_cached",
-                                            "evaluatorSource": "cache",
-                                            "evaluatorModel": null,
-                                            "tier": null,
-                                            "tierLabel": null,
-                                            "evalReason": null,
-                                            "fallbackReason": null,
-                                            "reasonCode": null,
-                                            "prevProviderName": null,
-                                            "latencyMs": null,
-                                            "cacheLocked": true,
-                                        }),
-                                    });
                                     return Ok(reused);
                                 }
                             }
@@ -1988,22 +2388,21 @@ fn choose(
                 );
                 let models: Vec<String> = providers
                     .get(idx)
+                    .and_then(|p| p.as_ref())
                     .map(collect_provider_models)
                     .unwrap_or_default();
                 multicc_core::smart_routing::SmartCandidateInput {
                     index: idx,
                     cli: "claude".to_string(),
                     provider_id: id.clone(),
-                    provider_name: providers.get(idx).map(|p| p.name.clone()).unwrap_or(id),
+                    provider_name: provider_names_list.get(idx).cloned().unwrap_or(id),
                     enabled: true,
                     model: model_opt,
                     model_options: models,
                     auto_model: c["autoModel"] == true,
                     effort: c["effort"].as_str().map(ToOwned::to_owned),
                     priority: c["priority"].as_i64().unwrap_or(idx as i64 + 1),
-                    is_official: providers
-                        .get(idx)
-                        .is_some_and(|p| p.provider["isOfficial"] == true),
+                    is_official: provider_official_flags.get(idx).copied().unwrap_or(false),
                     cli_available: true,
                     limit_entry: entry,
                     guard_blocked_reason: (c["limitState"] == "exhausted")
@@ -2058,48 +2457,50 @@ fn choose(
             .into_iter()
             .nth(picked.candidate_index)
             .ok_or_else(|| "provider_selection_failed".to_string())?;
-        if let Some(model) = picked.model {
-            provider.model = Some(model);
-        }
-        if let Some(effort) = picked.effort {
-            provider.effort = Some(effort);
-        }
-        let tier_str = result.demand.tier.as_str().to_owned();
-        let effective_eval_model = matches!(result.demand.source.as_str(), "aux" | "hybrid")
-            .then_some(evaluator_model)
-            .flatten();
-        let mut routing = json!({
-            "source": "smart",
-            "evaluatorSource": result.demand.source,
-            "evaluatorModel": effective_eval_model,
-            "tier": tier_str,
-            "tierLabel": result.demand.tier.zh_label(),
-            "evalReason": result.demand.reason,
-            "fallbackReason": result.demand.fallback_reason,
-            "reasonCode": null,
-            "prevProviderName": null,
-            "latencyMs": result.demand.latency_ms,
-            "cacheLocked": false,
-            "reasonSummary": result.reason_summary,
-        });
-        if let Some((tier_index, tier_count, code)) = jev_meta {
-            if let Some(obj) = routing.as_object_mut() {
-                if let Some(idx) = tier_index {
-                    obj.insert("tierIndex".into(), json!(idx));
-                }
-                if let Some(cnt) = tier_count {
-                    obj.insert("tierCount".into(), json!(cnt));
-                }
-                if let Some(code) = code {
-                    obj.insert("code".into(), json!(code));
+        if let Some(provider) = provider.as_mut() {
+            if let Some(model) = picked.model {
+                provider.model = Some(model);
+            }
+            if let Some(effort) = picked.effort {
+                provider.effort = Some(effort);
+            }
+            let tier_str = result.demand.tier.as_str().to_owned();
+            let effective_eval_model = matches!(result.demand.source.as_str(), "aux" | "hybrid")
+                .then_some(evaluator_model)
+                .flatten();
+            let mut routing = json!({
+                "source": "smart",
+                "evaluatorSource": result.demand.source,
+                "evaluatorModel": effective_eval_model,
+                "tier": tier_str,
+                "tierLabel": result.demand.tier.zh_label(),
+                "evalReason": result.demand.reason,
+                "fallbackReason": result.demand.fallback_reason,
+                "reasonCode": null,
+                "prevProviderName": null,
+                "latencyMs": result.demand.latency_ms,
+                "cacheLocked": false,
+                "reasonSummary": result.reason_summary,
+            });
+            if let Some((tier_index, tier_count, code)) = jev_meta {
+                if let Some(obj) = routing.as_object_mut() {
+                    if let Some(idx) = tier_index {
+                        obj.insert("tierIndex".into(), json!(idx));
+                    }
+                    if let Some(cnt) = tier_count {
+                        obj.insert("tierCount".into(), json!(cnt));
+                    }
+                    if let Some(code) = code {
+                        obj.insert("code".into(), json!(code));
+                    }
                 }
             }
+            provider.smart_route = Some(SmartRouteMeta {
+                tier: Some(tier_str.clone()),
+                preferred_tier: Some(tier_str),
+                routing,
+            });
         }
-        provider.smart_route = Some(SmartRouteMeta {
-            tier: Some(tier_str.clone()),
-            preferred_tier: Some(tier_str),
-            routing,
-        });
         return Ok(provider);
     }
     let args = json!({"candidates":candidates,"attempted":attempted,"stickyProviderId":sticky,
@@ -2209,6 +2610,7 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
     let mut selected_provider_id = state.provider.id.clone();
     let mut selected_provider_name = state.provider.name.clone();
     let mut selected_codex_credential = state.provider.codex_credential.as_ref();
+    let mut selected_claude_official_token = state.provider.claude_official_token.as_deref();
     let mut role = "main".to_owned();
     let mut agent_role = String::new();
     let mut route_name = "main".to_owned();
@@ -2237,6 +2639,7 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
                     selected_provider = &sub.provider;
                     selected_provider_id = sub.id.clone();
                     selected_provider_name = sub.name.clone();
+                    selected_claude_official_token = sub.claude_official_token.as_deref();
                     role = "sub".to_owned();
                     agent_role = "default".to_owned();
                     route_name = "default".to_owned();
@@ -2277,9 +2680,25 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         .iter()
         .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value)))
         .collect::<std::collections::BTreeMap<_, _>>();
-    let planned = match plan::prepare(json!({"route":route,"provider":selected_provider,
-        "body":raw,"headers":headers,"method":head.method.as_str(),"codexCredential":selected_codex_credential}))
-    {
+    let mut plan_input = json!({"route":route,"provider":selected_provider,
+        "body":raw,"headers":headers,"method":head.method.as_str(),"codexCredential":selected_codex_credential});
+    if let Some(token) = selected_claude_official_token {
+        plan_input["officialViaProxy"] = json!(true);
+        plan_input["officialProviderId"] = json!(selected_provider_id);
+        plan_input["officialToken"] = json!(token);
+        #[cfg(test)]
+        let base_override = state
+            .provider
+            .official_base_url
+            .clone()
+            .or_else(claude_official_base_url);
+        #[cfg(not(test))]
+        let base_override = claude_official_base_url();
+        if let Some(base) = base_override {
+            plan_input["officialBaseUrl"] = json!(base);
+        }
+    }
+    let planned = match plan::prepare(plan_input) {
         Ok(plan) => plan,
         Err(error) => return upstream_error(error),
     };
@@ -2950,11 +3369,12 @@ mod tests {
             "model": "claude-main-model",
             "subagent": { "providerId": "claude-sub", "model": "opus" }
         }));
-        let mut claude_provider = Provider::load_fixed(&dir, &claude_record)
+        let mut claude_provider = Provider::load_fixed(&dir, &dir, &claude_record)
             .await
             .unwrap()
             .unwrap();
-        claude_provider.subagent = Provider::load_claude_subagent(&dir, &claude_record).await;
+        claude_provider.subagent =
+            Provider::load_claude_subagent(&dir, &dir, &claude_record).await;
         assert_eq!(
             claude_provider.subagent.as_ref().map(|s| s.model.as_str()),
             Some("glm-sub-opus")
@@ -3077,7 +3497,10 @@ mod tests {
             "cli": "claude",
             "provider": "deepseek-flash"
         }));
-        let provider = Provider::load_fixed(&dir, &record).await.unwrap().unwrap();
+        let provider = Provider::load_fixed(&dir, &dir, &record)
+            .await
+            .unwrap()
+            .unwrap();
         let mut launch = LaunchInput::default();
         launch.env.insert(
             "ANTHROPIC_DEFAULT_HAIKU_MODEL".into(),
@@ -3159,7 +3582,10 @@ mod tests {
             "cli": "claude",
             "provider": "zhipu-glm"
         }));
-        let provider = Provider::load_fixed(&dir, &record).await.unwrap().unwrap();
+        let provider = Provider::load_fixed(&dir, &dir, &record)
+            .await
+            .unwrap()
+            .unwrap();
         let mut launch = LaunchInput::default();
         let proxy = provider.open(&mut launch, "sess-400").await.unwrap();
         let fault_flag = proxy.fault_recorded_flag();
@@ -3279,22 +3705,27 @@ mod tests {
         let normalized_sel = selection(&js::from_serde(&record)).unwrap().unwrap();
 
         // First attempt respects sticky 24h cache -> prov-a
-        let first = choose(&dir, &record, &normalized_sel, None, &[]).unwrap();
+        let first = choose(&dir, &dir, &record, &normalized_sel, None, &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(first.id, "prov-a");
 
         // Second attempt excludes prov-a -> switches to prov-b despite 24h sticky cache
         let second = choose(
+            &dir,
             &dir,
             &record,
             &normalized_sel,
             None,
             &["prov-a".to_string()],
         )
+        .unwrap()
         .unwrap();
         assert_eq!(second.id, "prov-b");
 
         // Exhausted pool returns AUTO_PROVIDER_POOL_EXHAUSTED
         let exhausted = choose(
+            &dir,
             &dir,
             &record,
             &normalized_sel,
@@ -3454,6 +3885,320 @@ mod tests {
             should_preempt_cross_cli(&dir, &record).as_deref(),
             Some("claude")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn load_claude_resolves_named_official_accounts_and_heals_legacy_records() {
+        let dir =
+            std::env::temp_dir().join(random_id::prefixed_id("multicc-claude-account").unwrap());
+        let work_id = "0123456789abcdef";
+        let personal_id = "fedcba9876543210";
+        for (id, label) in [(work_id, "work"), (personal_id, "personal")] {
+            let file = multicc_core::account_subscription::claude_account_file(&dir, id);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(
+                file,
+                json!({
+                    "label": label,
+                    "access_token": format!("oauth-token-{label}"),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let work = format!("claude-official-{work_id}");
+        let personal = format!("claude-official-{personal_id}");
+
+        // Reproduce legacy providers.json containing empty-env official records alongside real BYOK.
+        std::fs::write(
+            dir.join("providers.json"),
+            json!({
+                "providers": [
+                    {"id": "claude-official", "appType": "claude", "name": "Claude Official", "settingsConfig": {"env": {}}},
+                    {"id": "default", "appType": "claude", "name": "default", "settingsConfig": {"env": {}}},
+                    {"id": work, "appType": "claude", "settingsConfig": {"env": {}}},
+                    {
+                        "id": "byok-real",
+                        "appType": "claude",
+                        "name": "Real BYOK",
+                        "settingsConfig": {
+                            "env": {
+                                "ANTHROPIC_BASE_URL": "https://example.invalid/anthropic",
+                                "ANTHROPIC_AUTH_TOKEN": "sk-byok-real",
+                                "ANTHROPIC_MODEL": "claude-sonnet-4-5"
+                            }
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1) Legacy empty-env claude-official and default auto-heal to native CLI route (Ok(None)).
+        for legacy_id in ["claude-official", "default"] {
+            let rec = js::from_serde(&json!({"cli": "claude", "provider": legacy_id, "model": "sonnet"}));
+            assert!(
+                Provider::load_fixed(&dir, &dir, &rec).await.unwrap().is_none(),
+                "{legacy_id} should resolve cleanly to native CLI route"
+            );
+            assert!(is_legacy_claude_official(&dir, legacy_id));
+        }
+
+        // 2) Real BYOK provider stays intact and is not misclassified as legacy official.
+        let byok_rec = js::from_serde(&json!({"cli": "claude", "provider": "byok-real"}));
+        let byok = Provider::load_fixed(&dir, &dir, &byok_rec)
+            .await
+            .unwrap()
+            .expect("byok provider");
+        assert_eq!(byok.id, "byok-real");
+        assert!(byok.claude_official_token.is_none());
+        assert!(!is_legacy_claude_official(&dir, "byok-real"));
+
+        // 3) Named Claude accounts resolve both when shadowed by stale providers.json row and when absent from providers.json.
+        let work_rec = js::from_serde(&json!({"cli": "claude", "provider": work, "model": "opus"}));
+        let work_loaded = Provider::load_fixed(&dir, &dir, &work_rec)
+            .await
+            .unwrap()
+            .expect("work official account");
+        assert_eq!(work_loaded.id, work);
+        assert_eq!(work_loaded.name, "Claude 账号 · work");
+        assert_eq!(work_loaded.model.as_deref(), Some("opus"));
+        assert_eq!(
+            work_loaded.claude_official_token.as_deref(),
+            Some("oauth-token-work")
+        );
+        assert!(work_loaded
+            .secrets()
+            .iter()
+            .any(|s| s.to_string_lossy() == "oauth-token-work"));
+
+        let personal_rec = js::from_serde(&json!({"cli": "claude", "provider": personal, "model": "sonnet"}));
+        let personal_loaded = Provider::load_fixed(&dir, &dir, &personal_rec)
+            .await
+            .unwrap()
+            .expect("personal official account");
+        assert_eq!(personal_loaded.id, personal);
+        assert_eq!(personal_loaded.name, "Claude 账号 · personal");
+        assert_eq!(
+            personal_loaded.claude_official_token.as_deref(),
+            Some("oauth-token-personal")
+        );
+        assert_eq!(
+            resolve_provider_name_in(&dir, &dir, &personal).as_deref(),
+            Some("Claude 账号 · personal")
+        );
+
+        // 4) Non-existent named Claude account must fail instead of falling back to global CLI login.
+        let missing_rec = js::from_serde(&json!({"cli": "claude", "provider": "claude-official-0000000000000000"}));
+        assert_eq!(
+            Provider::load_fixed(&dir, &dir, &missing_rec)
+                .await
+                .err()
+                .as_deref(),
+            Some("provider_not_found")
+        );
+
+        // 5) Auto pool can route and fail over between two named Claude official accounts.
+        let auto_record = json!({
+            "id": "sess-auto-official",
+            "cli": "claude",
+            "providerSelection": {
+                "version": 1,
+                "mode": "auto",
+                "candidates": [
+                    {"providerId": work, "cli": "claude", "model": "sonnet", "priority": 1},
+                    {"providerId": personal, "cli": "claude", "model": "haiku", "priority": 2}
+                ]
+            }
+        });
+        let sel = selection(&js::from_serde(&auto_record)).unwrap().unwrap();
+        let first = choose(&dir, &dir, &auto_record, &sel, None, &[])
+            .unwrap()
+            .expect("first official account");
+        assert_eq!(first.id, work);
+        assert_eq!(
+            first.claude_official_token.as_deref(),
+            Some("oauth-token-work")
+        );
+        let second = choose(&dir, &dir, &auto_record, &sel, None, &[work.clone()])
+            .unwrap()
+            .expect("failover to second official account");
+        assert_eq!(second.id, personal);
+        assert_eq!(
+            second.claude_official_token.as_deref(),
+            Some("oauth-token-personal")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_official_proxies_isolate_concurrent_named_accounts_and_subagent() {
+        use axum::{extract::State as AxumState, http::HeaderMap, routing::post};
+        use std::sync::Mutex;
+
+        type CallLog = Arc<Mutex<Vec<(String, String, Option<String>, Value)>>>;
+
+        async fn upstream_handler(
+            AxumState(log): AxumState<CallLog>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let beta = headers
+                .get("anthropic-beta")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let api_key = headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            log.lock().unwrap().push((auth, beta, api_key, parsed));
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                json!({"id": "msg_ok", "type": "message"}).to_string(),
+            )
+                .into_response()
+        }
+
+        let log: CallLog = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = Router::new()
+            .route("/v1/messages", post(upstream_handler))
+            .with_state(Arc::clone(&log));
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let dir = std::env::temp_dir()
+            .join(random_id::prefixed_id("multicc-claude-official-proxy").unwrap());
+        let id_a = "1111111111111111";
+        let id_b = "2222222222222222";
+        for (id, label) in [(id_a, "acct-a"), (id_b, "acct-b")] {
+            let file = multicc_core::account_subscription::claude_account_file(&dir, id);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(
+                file,
+                json!({"label": label, "access_token": format!("secret-oauth-{label}")})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        let prov_a = format!("claude-official-{id_a}");
+        let prov_b = format!("claude-official-{id_b}");
+
+        let rec_a = js::from_serde(&json!({
+            "id": "sess-a",
+            "cli": "claude",
+            "provider": prov_a,
+            "model": "sonnet",
+            "subagent": {"providerId": prov_b, "model": "haiku"}
+        }));
+        let rec_b = js::from_serde(&json!({
+            "id": "sess-b",
+            "cli": "claude",
+            "provider": prov_b,
+            "model": "opus"
+        }));
+
+        let mut loaded_a = Provider::load_fixed(&dir, &dir, &rec_a)
+            .await
+            .unwrap()
+            .expect("account A");
+        loaded_a.subagent = Provider::load_claude_subagent(&dir, &dir, &rec_a).await;
+        loaded_a.official_base_url = Some(format!("http://{addr}"));
+        let mut loaded_b = Provider::load_fixed(&dir, &dir, &rec_b)
+            .await
+            .unwrap()
+            .expect("account B");
+        loaded_b.official_base_url = Some(format!("http://{addr}"));
+
+        let mut launch_a = LaunchInput::default();
+        let mut launch_b = LaunchInput::default();
+        let _proxy_a = loaded_a.open(&mut launch_a, "sess-a").await.unwrap();
+        let _proxy_b = loaded_b.open(&mut launch_b, "sess-b").await.unwrap();
+
+        // Child processes never receive real OAuth tokens.
+        assert_eq!(launch_a.env["CLAUDE_CODE_OAUTH_TOKEN"], json!(""));
+        assert_eq!(launch_b.env["CLAUDE_CODE_OAUTH_TOKEN"], json!(""));
+        assert_ne!(
+            launch_a.env["ANTHROPIC_BASE_URL"],
+            launch_b.env["ANTHROPIC_BASE_URL"]
+        );
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url_a = launch_a.env["ANTHROPIC_BASE_URL"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cap_a = launch_a.env["ANTHROPIC_AUTH_TOKEN"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let url_b = launch_b.env["ANTHROPIC_BASE_URL"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cap_b = launch_b.env["ANTHROPIC_AUTH_TOKEN"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Send main A, subagent A->B, and main B requests concurrently against the isolated proxies.
+        let r_a = client
+            .post(format!("{url_a}/v1/messages"))
+            .header("authorization", format!("Bearer {cap_a}"))
+            .json(&json!({"model": "claude-sonnet-4-6", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_a.status(), 200);
+
+        let r_sub = client
+            .post(format!("{url_a}/v1/messages"))
+            .header("authorization", format!("Bearer {cap_a}"))
+            .json(&json!({"model": format!("cpr:{prov_b}:haiku"), "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_sub.status(), 200);
+
+        let r_b = client
+            .post(format!("{url_b}/v1/messages"))
+            .header("authorization", format!("Bearer {cap_b}"))
+            .json(&json!({"model": "claude-opus-4-6", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_b.status(), 200);
+
+        let calls = log.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, "Bearer secret-oauth-acct-a");
+        assert!(calls[0].1.contains("oauth-2025-04-20"));
+        assert!(calls[0].2.is_none());
+        assert_eq!(calls[0].3["model"], "claude-sonnet-4-6");
+
+        assert_eq!(calls[1].0, "Bearer secret-oauth-acct-b");
+        assert!(calls[1].1.contains("oauth-2025-04-20"));
+        assert!(calls[1].2.is_none());
+        assert_eq!(calls[1].3["model"], "haiku");
+
+        assert_eq!(calls[2].0, "Bearer secret-oauth-acct-b");
+        assert!(calls[2].1.contains("oauth-2025-04-20"));
+        assert!(calls[2].2.is_none());
+        assert_eq!(calls[2].3["model"], "claude-opus-4-6");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
