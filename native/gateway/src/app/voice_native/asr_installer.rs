@@ -45,6 +45,10 @@ impl AsrInstaller {
         }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn models_present(&self) -> bool {
         ARTIFACTS.iter().all(|artifact| {
             let path = self.root.join(artifact.relative());

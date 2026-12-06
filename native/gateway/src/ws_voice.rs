@@ -1,6 +1,6 @@
 //! 无 Node 模式下的语音识别入口：
-//! - `POST /api/voice/stt`：multipart 音频转发至 Whisper 兼容转写接口
-//! - `WS /ws/voice`：双向桥接前端语音流与上游 ASR 服务（支持 OpenAI Realtime / Volcano BigASR / FunASR）
+//! - `POST /api/voice/stt`：优先使用本地离线 SenseVoice（sherpa-onnx），失败或未就绪时回退至云端 Whisper
+//! - `WS /ws/voice`：支持本地离线 SenseVoice（兜底/默认），以及云端 OpenAI Realtime / Volcano BigASR / FunASR / Whisper
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -170,6 +170,78 @@ async fn authorize_http(app: &App, ctx: &RequestCtx, peer: SocketAddr) -> Option
     app.gate(ctx, &peer.ip().to_string(), &snapshot).await
 }
 
+/// Extract uploaded audio payload from a `multipart/form-data` request body
+/// (falls back to the raw body when `content_type` is not multipart).
+fn extract_multipart_audio_bytes(content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let Some(boundary) = multipart_boundary(content_type) else {
+        return (!body.is_empty()).then(|| body.to_vec());
+    };
+    let delim = format!("--{boundary}");
+    let delim_bytes = delim.as_bytes();
+    let mut pos = 0usize;
+    let mut fallback_part: Option<Vec<u8>> = None;
+
+    while let Some(rel) = body[pos..]
+        .windows(delim_bytes.len())
+        .position(|w| w == delim_bytes)
+    {
+        let part_start = pos + rel + delim_bytes.len();
+        if part_start + 2 > body.len() {
+            break;
+        }
+        // Closing `--` boundary
+        if &body[part_start..part_start + 2] == b"--" {
+            break;
+        }
+        let header_start = if body[part_start..].starts_with(b"\r\n") {
+            part_start + 2
+        } else if body[part_start..].starts_with(b"\n") {
+            part_start + 1
+        } else {
+            part_start
+        };
+        let next_delim = body[header_start..]
+            .windows(delim_bytes.len())
+            .position(|w| w == delim_bytes)
+            .map(|p| header_start + p)
+            .unwrap_or(body.len());
+
+        let part = &body[header_start..next_delim];
+        let sep_info = part
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| (p, 4usize))
+            .or_else(|| {
+                part.windows(2)
+                    .position(|w| w == b"\n\n")
+                    .map(|p| (p, 2usize))
+            });
+
+        if let Some((hdr_end, sep_len)) = sep_info {
+            let headers = String::from_utf8_lossy(&part[..hdr_end]).to_ascii_lowercase();
+            let mut data = &part[hdr_end + sep_len..];
+            if let Some(stripped) = data.strip_suffix(b"\r\n") {
+                data = stripped;
+            } else if let Some(stripped) = data.strip_suffix(b"\n") {
+                data = stripped;
+            }
+            if !data.is_empty() {
+                if headers.contains("name=\"file\"")
+                    || headers.contains("name=\"audio\"")
+                    || headers.contains("filename=")
+                {
+                    return Some(data.to_vec());
+                }
+                if fallback_part.is_none() && headers.contains("content-type: audio/") {
+                    fallback_part = Some(data.to_vec());
+                }
+            }
+        }
+        pos = next_delim;
+    }
+    fallback_part
+}
+
 pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr) -> Response<Body> {
     let (parts, body) = request.into_parts();
     let ctx = RequestCtx::new(&parts);
@@ -178,7 +250,13 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
         return refusal;
     }
 
-    let Some(api_key) = config_non_empty(&app, &["WHISPER_API_KEY", "OPENROUTER_API_KEY"]) else {
+    // Fast-fail before reading up to 25 MB of audio when neither local nor cloud ASR is ready.
+    let local_ready = app
+        .voice_native
+        .local_asr
+        .is_available(&app.voice_native.settings, &app.voice_native.asr_installer);
+    let cloud_api_key = config_non_empty(&app, &["WHISPER_API_KEY", "OPENROUTER_API_KEY"]);
+    if !local_ready && cloud_api_key.is_none() {
         let readiness = multicc_core::voice_routes::readiness_body(
             &app.voice_native.readiness_facts(),
         )
@@ -187,21 +265,13 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
             &ctx,
             503,
             &json!({
-                "error": "语音识别未就绪（缺少 WHISPER_API_KEY）",
+                "error": "本地 ASR 未就绪，且 WHISPER_API_KEY 或 OPENROUTER_API_KEY 未设置",
                 "code": multicc_core::voice_routes::NOT_READY,
                 "readiness": readiness,
             }),
             &[],
         );
-    };
-
-    let base_url = config_non_empty(&app, &["WHISPER_BASE_URL"])
-        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
-    let model =
-        config_non_empty(&app, &["WHISPER_MODEL"]).unwrap_or_else(|| "whisper-1".to_owned());
-    let language = config_non_empty(&app, &["WHISPER_LANGUAGE"]);
-    let prompt = config_non_empty(&app, &["WHISPER_PROMPT"]);
-    let endpoint = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
+    }
 
     let content_type = parts
         .headers
@@ -233,6 +303,66 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
             &[],
         );
     }
+
+    // 1. Prefer in-process local offline SenseVoice ASR when installed and enabled.
+    if local_ready {
+        if let Some(audio_bytes) = extract_multipart_audio_bytes(&content_type, &collected) {
+            let local_asr = Arc::clone(&app.voice_native.local_asr);
+            let settings = Arc::clone(&app.voice_native.settings);
+            let installer = Arc::clone(&app.voice_native.asr_installer);
+            let local_res = tokio::task::spawn_blocking(move || {
+                local_asr.transcribe_audio_bytes_blocking(&audio_bytes, &settings, &installer)
+            })
+            .await;
+            match local_res {
+                Ok(Ok(res)) => {
+                    return express::json(
+                        &ctx,
+                        200,
+                        &json!({
+                            "text": res.text,
+                            "duration_ms": res.total_ms,
+                            "engine": "local",
+                        }),
+                        &[],
+                    );
+                }
+                Ok(Err(err)) => {
+                    eprintln!("[multicc/stt] Local ASR failed, falling back to cloud: {err}");
+                }
+                Err(join_err) => {
+                    eprintln!("[multicc/stt] Local ASR task join error: {join_err}");
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to cloud Whisper-compatible endpoint when configured.
+    let Some(api_key) = cloud_api_key else {
+        let readiness = multicc_core::voice_routes::readiness_body(
+            &app.voice_native.readiness_facts(),
+        )
+        .unwrap_or_else(|| json!({"ready": false, "engine": Value::Null, "reason": "missing", "cloudConfigured": false}));
+        return express::json(
+            &ctx,
+            503,
+            &json!({
+                "error": "本地 ASR 未就绪，且 WHISPER_API_KEY 或 OPENROUTER_API_KEY 未设置",
+                "code": multicc_core::voice_routes::NOT_READY,
+                "readiness": readiness,
+            }),
+            &[],
+        );
+    };
+
+    let t0 = std::time::Instant::now();
+    let base_url = config_non_empty(&app, &["WHISPER_BASE_URL"])
+        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
+    let model =
+        config_non_empty(&app, &["WHISPER_MODEL"]).unwrap_or_else(|| "whisper-1".to_owned());
+    let language = config_non_empty(&app, &["WHISPER_LANGUAGE"]);
+    let prompt = config_non_empty(&app, &["WHISPER_PROMPT"]);
+    let endpoint = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
 
     let client = match build_whisper_http_client(&app, &endpoint).await {
         Ok(client) => client,
@@ -301,7 +431,16 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
         .and_then(|val| val.get("text").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or(text_body);
 
-    express::json(&ctx, 200, &json!({ "text": transcript }), &[])
+    express::json(
+        &ctx,
+        200,
+        &json!({
+            "text": transcript,
+            "duration_ms": t0.elapsed().as_millis() as u64,
+            "engine": "cloud",
+        }),
+        &[],
+    )
 }
 
 fn is_loopback_url(raw: &str) -> bool {
@@ -399,6 +538,7 @@ pub async fn handle_ws(
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AsrProvider {
+    Local,
     OpenAi,
     Volcano,
     FunAsr,
@@ -406,12 +546,15 @@ enum AsrProvider {
 }
 
 fn select_auto_provider(
+    has_local: bool,
     has_openai: bool,
     has_volcano: bool,
     has_funasr: bool,
     has_whisper: bool,
 ) -> Option<AsrProvider> {
-    if has_openai {
+    if has_local {
+        Some(AsrProvider::Local)
+    } else if has_openai {
         Some(AsrProvider::OpenAi)
     } else if has_volcano {
         Some(AsrProvider::Volcano)
@@ -428,11 +571,21 @@ fn resolve_asr_provider(
     app: &App,
     requested: &str,
 ) -> Result<AsrProvider, (&'static str, &'static str)> {
+    let has_local = app
+        .voice_native
+        .local_asr
+        .is_available(&app.voice_native.settings, &app.voice_native.asr_installer);
     match requested.trim().to_ascii_lowercase().as_str() {
-        "local" => Err((
-            "local_asr_unavailable",
-            "纯 Rust 网关暂未内置本地离线 ASR，请配置云端识别（Whisper / OpenAI Realtime / 火山引擎 / FunASR）或使用 Qwen 实时语音",
-        )),
+        "local" => {
+            if has_local {
+                Ok(AsrProvider::Local)
+            } else {
+                Err((
+                    "local_asr_unavailable",
+                    "本地离线 ASR 未就绪（模型文件未下载或未找到 sherpa-onnx 原生库）",
+                ))
+            }
+        }
         "openai" => Ok(AsrProvider::OpenAi),
         "volcano" => Ok(AsrProvider::Volcano),
         "funasr" => Ok(AsrProvider::FunAsr),
@@ -444,14 +597,15 @@ fn resolve_asr_provider(
             let has_funasr = config_non_empty(app, &["FUNASR_WS_URL", "ASR_WS_URL"]).is_some();
             let has_whisper =
                 config_non_empty(app, &["WHISPER_API_KEY", "OPENROUTER_API_KEY"]).is_some();
-            select_auto_provider(has_openai, has_volcano, has_funasr, has_whisper).ok_or((
-                "voice_not_ready",
-                "语音识别未就绪：本地模型未安装，也没有配置云端识别（请配置 Whisper / OpenAI Realtime / 火山引擎 / FunASR 或使用 Qwen 实时语音）",
-            ))
+            select_auto_provider(has_local, has_openai, has_volcano, has_funasr, has_whisper)
+                .ok_or((
+                    "voice_not_ready",
+                    "语音识别未就绪：本地模型未安装，也没有配置云端识别（请下载离线模型或配置 Whisper / OpenAI Realtime / 火山引擎 / FunASR）",
+                ))
         }
         _ => Err((
             "asr_provider_unsupported",
-            "不支持的语音识别提供方，可选：auto / whisper / openai / volcano / funasr",
+            "不支持的语音识别提供方，可选：auto / local / whisper / openai / volcano / funasr",
         )),
     }
 }
@@ -736,6 +890,7 @@ where
                             }
                         };
                         let keep_going = match provider {
+                            AsrProvider::Local => run_local_turn(&app, &mut client_ws).await,
                             AsrProvider::OpenAi => {
                                 run_openai_turn(&app, &mut client_ws, &lang).await
                             }
@@ -1925,29 +2080,410 @@ where
     }
 }
 
+const LOCAL_WS_SAMPLE_RATE: u32 = 16_000;
+const LOCAL_WS_PARTIAL_INTERVAL_MS: u64 = 700;
+const LOCAL_WS_MIN_NEW_BYTES: usize = 9_600; // 0.3s @ 16kHz 16-bit mono
+const LOCAL_WS_PAUSE_MS: u64 = 450;
+const LOCAL_WS_MAX_SEGMENT_BYTES: usize = 28 * 32_000; // 28s safety cap (< SenseVoice 30s window)
+
+fn join_transcript_segments(base: &str, addition: &str) -> String {
+    let left = base.trim();
+    let right = addition.trim();
+    if left.is_empty() {
+        return right.to_owned();
+    }
+    if right.is_empty() {
+        return left.to_owned();
+    }
+    let needs_space = left
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && right
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+    if needs_space {
+        format!("{left} {right}")
+    } else {
+        format!("{left}{right}")
+    }
+}
+
+async fn transcribe_pcm_local(app: &App, pcm: Vec<u8>) -> Result<String, String> {
+    if pcm.len() < 3200 || !pcm16_has_speech(&pcm) {
+        return Ok(String::new());
+    }
+    let local_asr = Arc::clone(&app.voice_native.local_asr);
+    let settings = Arc::clone(&app.voice_native.settings);
+    let installer = Arc::clone(&app.voice_native.asr_installer);
+    tokio::task::spawn_blocking(move || {
+        local_asr
+            .transcribe_pcm16_blocking(&pcm, LOCAL_WS_SAMPLE_RATE, &settings, &installer)
+            .map(|r| r.text)
+    })
+    .await
+    .map_err(|e| format!("本地 ASR 线程异常: {e}"))?
+}
+
+/// In-process local offline SenseVoice ASR over WebSocket:
+/// streams 16kHz PCM16, emits ~700ms live `partial` updates while speaking,
+/// commits segments on 450ms silence pauses (`final`), and flushes immediately
+/// on `stop` (~50-100ms latency, zero network hop).
+async fn run_local_turn<S>(app: &App, client_ws: &mut WebSocketStream<S>) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    if !app
+        .voice_native
+        .local_asr
+        .is_available(&app.voice_native.settings, &app.voice_native.asr_installer)
+    {
+        return send_ws_error(
+            client_ws,
+            "local_asr_unavailable",
+            "本地离线 ASR 未就绪（模型文件未下载或未找到 sherpa-onnx 原生库）",
+        )
+        .await;
+    }
+
+    if client_ws
+        .send(Message::Text(
+            json!({"type": "ready", "provider": "local", "sampleRate": LOCAL_WS_SAMPLE_RATE})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+
+    let mut pending_byte: Option<u8> = None;
+    let mut segment_buf: Vec<u8> = Vec::new();
+    let mut segment_has_speech = false;
+    let mut last_partial_len: usize = 0;
+    let mut committed_text = String::new();
+    let mut current_partial = String::new();
+    let mut silent_ms: u64 = 0;
+    let mut speech_since_pause = false;
+
+    type LocalTask = (usize, bool, tokio::task::JoinHandle<Result<String, String>>);
+    let mut inflight: Option<LocalTask> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(150));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_dispatch_at = tokio::time::Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                if let Some((snap_len, is_commit, ref handle)) = inflight {
+                    if handle.is_finished() {
+                        let (_, _, handle) = inflight.take().unwrap();
+                        match handle.await {
+                            Ok(Ok(text)) => {
+                                if is_commit {
+                                    if !text.is_empty() {
+                                        committed_text = join_transcript_segments(&committed_text, &text);
+                                        current_partial.clear();
+                                        if client_ws
+                                            .send(Message::Text(
+                                                json!({"type": "final", "text": committed_text})
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                } else {
+                                    last_partial_len = snap_len;
+                                    if !text.is_empty() {
+                                        current_partial = text;
+                                        let combined =
+                                            join_transcript_segments(&committed_text, &current_partial);
+                                        if client_ws
+                                            .send(Message::Text(
+                                                json!({"type": "partial", "text": combined})
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                eprintln!("[multicc/ws-voice] Local ASR error: {err}");
+                                if committed_text.is_empty() && current_partial.is_empty() {
+                                    return send_ws_error(client_ws, "local_asr_error", &err).await;
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+
+                if inflight.is_none() && segment_has_speech && !segment_buf.is_empty() {
+                    let force_commit = segment_buf.len() >= LOCAL_WS_MAX_SEGMENT_BYTES;
+                    let pause_commit = speech_since_pause && silent_ms >= LOCAL_WS_PAUSE_MS;
+                    let new_bytes = segment_buf.len().saturating_sub(last_partial_len);
+                    let periodic_partial = new_bytes >= LOCAL_WS_MIN_NEW_BYTES
+                        && last_dispatch_at.elapsed()
+                            >= Duration::from_millis(LOCAL_WS_PARTIAL_INTERVAL_MS);
+
+                    if pause_commit || force_commit {
+                        let snap = std::mem::take(&mut segment_buf);
+                        let snap_len = snap.len();
+                        segment_has_speech = false;
+                        speech_since_pause = false;
+                        silent_ms = 0;
+                        last_partial_len = 0;
+                        last_dispatch_at = tokio::time::Instant::now();
+                        let local_asr = Arc::clone(&app.voice_native.local_asr);
+                        let settings = Arc::clone(&app.voice_native.settings);
+                        let installer = Arc::clone(&app.voice_native.asr_installer);
+                        let task = tokio::task::spawn_blocking(move || {
+                            if snap.len() < 3200 || !pcm16_has_speech(&snap) {
+                                return Ok(String::new());
+                            }
+                            local_asr
+                                .transcribe_pcm16_blocking(
+                                    &snap,
+                                    LOCAL_WS_SAMPLE_RATE,
+                                    &settings,
+                                    &installer,
+                                )
+                                .map(|r| r.text)
+                        });
+                        inflight = Some((snap_len, true, task));
+                    } else if periodic_partial {
+                        let snap = segment_buf.clone();
+                        let snap_len = snap.len();
+                        last_dispatch_at = tokio::time::Instant::now();
+                        let local_asr = Arc::clone(&app.voice_native.local_asr);
+                        let settings = Arc::clone(&app.voice_native.settings);
+                        let installer = Arc::clone(&app.voice_native.asr_installer);
+                        let task = tokio::task::spawn_blocking(move || {
+                            if snap.len() < 3200 || !pcm16_has_speech(&snap) {
+                                return Ok(String::new());
+                            }
+                            local_asr
+                                .transcribe_pcm16_blocking(
+                                    &snap,
+                                    LOCAL_WS_SAMPLE_RATE,
+                                    &settings,
+                                    &installer,
+                                )
+                                .map(|r| r.text)
+                        });
+                        inflight = Some((snap_len, false, task));
+                    }
+                }
+            }
+            frame = client_ws.next() => {
+                match frame {
+                    Some(Ok(Message::Binary(raw))) => {
+                        let aligned = align_pcm16(&mut pending_byte, &raw);
+                        if !aligned.is_empty() {
+                            let chunk_ms = (aligned.len() as u64) * 1000
+                                / ((LOCAL_WS_SAMPLE_RATE as u64) * 2);
+                            if pcm16_has_speech(&aligned) {
+                                segment_has_speech = true;
+                                speech_since_pause = true;
+                                silent_ms = 0;
+                            } else if segment_has_speech {
+                                silent_ms = silent_ms.saturating_add(chunk_ms.max(20));
+                            }
+                            if segment_has_speech
+                                && segment_buf.len().saturating_add(aligned.len())
+                                    <= LOCAL_WS_MAX_SEGMENT_BYTES + 64_000
+                            {
+                                segment_buf.extend_from_slice(&aligned);
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                            match parsed.get("type").and_then(Value::as_str) {
+                                Some("stop") => {
+                                    // Await inflight commit so we don't lose an earlier pause segment.
+                                    if let Some((snap_len, is_commit, handle)) = inflight.take() {
+                                        if is_commit {
+                                            if let Ok(Ok(t)) = handle.await {
+                                                if !t.is_empty() {
+                                                    committed_text =
+                                                        join_transcript_segments(&committed_text, &t);
+                                                }
+                                            }
+                                        } else if snap_len == segment_buf.len() {
+                                            if let Ok(Ok(t)) = handle.await {
+                                                last_partial_len = snap_len;
+                                                if !t.is_empty() {
+                                                    current_partial = t;
+                                                }
+                                            }
+                                        } else {
+                                            handle.abort();
+                                        }
+                                    }
+
+                                    if segment_has_speech
+                                        && segment_buf.len() > last_partial_len
+                                        && segment_buf.len() >= 3200
+                                    {
+                                        match transcribe_pcm_local(app, segment_buf).await {
+                                            Ok(t) => {
+                                                if !t.is_empty() {
+                                                    committed_text =
+                                                        join_transcript_segments(&committed_text, &t);
+                                                    current_partial.clear();
+                                                }
+                                            }
+                                            Err(err)
+                                                if committed_text.is_empty()
+                                                    && current_partial.is_empty() =>
+                                            {
+                                                return send_ws_error(
+                                                    client_ws,
+                                                    "local_asr_error",
+                                                    &err,
+                                                )
+                                                .await;
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    } else if !current_partial.is_empty() {
+                                        committed_text = join_transcript_segments(
+                                            &committed_text,
+                                            &current_partial,
+                                        );
+                                        current_partial.clear();
+                                    }
+
+                                    if !committed_text.is_empty() {
+                                        let _ = client_ws
+                                            .send(Message::Text(
+                                                json!({"type": "final", "text": committed_text})
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await;
+                                    }
+                                    let _ = client_ws
+                                        .send(Message::Text(
+                                            json!({"type": "done", "text": committed_text})
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                    return true;
+                                }
+                                Some("cancel") => {
+                                    if let Some((_, _, handle)) = inflight.take() {
+                                        handle.abort();
+                                    }
+                                    let _ = client_ws
+                                        .send(Message::Text(
+                                            json!({"type": "done", "text": "", "cancelled": true})
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                    return true;
+                                }
+                                Some("ping") => {
+                                    let _ = client_ws
+                                        .send(Message::Text(
+                                            json!({"type": "pong"}).to_string().into(),
+                                        ))
+                                        .await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = client_ws.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        if let Some((_, _, handle)) = inflight.take() {
+                            handle.abort();
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn auto_provider_selection_prefers_openai_then_volcano_then_funasr_then_whisper() {
+    fn auto_provider_selection_prefers_local_then_cloud() {
         assert_eq!(
-            select_auto_provider(true, true, true, true),
+            select_auto_provider(true, true, true, true, true),
+            Some(AsrProvider::Local)
+        );
+        assert_eq!(
+            select_auto_provider(false, true, true, true, true),
             Some(AsrProvider::OpenAi)
         );
         assert_eq!(
-            select_auto_provider(false, true, true, true),
+            select_auto_provider(false, false, true, true, true),
             Some(AsrProvider::Volcano)
         );
         assert_eq!(
-            select_auto_provider(false, false, true, true),
+            select_auto_provider(false, false, false, true, true),
             Some(AsrProvider::FunAsr)
         );
         assert_eq!(
-            select_auto_provider(false, false, false, true),
+            select_auto_provider(false, false, false, false, true),
             Some(AsrProvider::Whisper)
         );
-        assert_eq!(select_auto_provider(false, false, false, false), None);
+        assert_eq!(
+            select_auto_provider(false, false, false, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_multipart_audio_bytes_finds_file_part() {
+        let ct = "multipart/form-data; boundary=----MultiPartTest";
+        let body = concat!(
+            "------MultiPartTest\r\n",
+            "Content-Disposition: form-data; name=\"model\"\r\n\r\n",
+            "whisper-1\r\n",
+            "------MultiPartTest\r\n",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n",
+            "Content-Type: audio/wav\r\n\r\n",
+            "RIFFDATA\r\n",
+            "------MultiPartTest--\r\n"
+        );
+        assert_eq!(
+            extract_multipart_audio_bytes(ct, body.as_bytes()).as_deref(),
+            Some(b"RIFFDATA".as_slice())
+        );
+        assert_eq!(
+            extract_multipart_audio_bytes("audio/wav", b"RAW").as_deref(),
+            Some(b"RAW".as_slice())
+        );
+    }
+
+    #[test]
+    fn join_transcript_segments_handles_cjk_and_ascii() {
+        assert_eq!(join_transcript_segments("你好", "世界"), "你好世界");
+        assert_eq!(join_transcript_segments("hello", "world"), "hello world");
+        assert_eq!(join_transcript_segments("", "测试"), "测试");
     }
 
     #[test]
