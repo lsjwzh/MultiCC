@@ -15,7 +15,7 @@ use multicc_core::{
     claude_lane::LaunchInput,
     exact_secret::{normalize_secrets, redact_fragments, Secrets, StreamRedactor},
     js::{self, buffer::Utf8Decoder, JsString, JsValue as V},
-    provider_attempt_identity, provider_limit_store, provider_store, random_id,
+    provider_attempt_identity, provider_catalog, provider_limit_store, provider_store, random_id,
 };
 use multicc_cpr::{plan, transport::Exchange};
 use serde_json::{json, Value};
@@ -753,28 +753,13 @@ impl Provider {
         let attempted_owned = attempted.to_vec();
         let mut loaded = tokio::task::spawn_blocking(move || {
             let is_attempted = |id: &str| attempted_owned.iter().any(|seen| seen == id);
-            let list = match catalog(&root) {
-                Ok(list) => list,
-                Err(err)
-                    if err == "provider_not_found"
-                        && ((fixed_id.as_deref() == Some("codex-official")
-                            && !is_attempted("codex-official"))
-                            || auto_candidates
-                                .iter()
-                                .any(|(id, _)| id == "codex-official" && !is_attempted(id))) =>
-                {
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
-            };
+            let stored = stored_catalog(&root)?;
+            let list = stored.as_deref().unwrap_or_default();
             if let Some(id) = fixed_id.as_deref() {
                 if !is_attempted(id) {
-                    if let Some(provider) = list
-                        .iter()
-                        .find(|provider| provider["id"] == id && provider["appType"] == "codex")
-                    {
+                    if let Some(provider) = lookup_codex_provider(&root, &home, list, id)? {
                         return Self::configured_codex(
-                            provider.clone(),
+                            provider,
                             id.to_owned(),
                             model,
                             &home,
@@ -785,7 +770,7 @@ impl Provider {
                     if id == "codex-official" {
                         return Ok(None);
                     }
-                } else if auto_candidates.is_empty() {
+                } else if auto_candidates.is_empty() && stored.is_some() {
                     return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
                 }
             }
@@ -796,12 +781,9 @@ impl Provider {
                 if cand_id == "codex-official" {
                     return Ok(None);
                 }
-                if let Some(provider) = list
-                    .iter()
-                    .find(|provider| provider["id"] == *cand_id && provider["appType"] == "codex")
-                {
+                if let Some(provider) = lookup_codex_provider(&root, &home, list, cand_id)? {
                     return Self::configured_codex(
-                        provider.clone(),
+                        provider,
                         cand_id.clone(),
                         cand_model.clone().or(model),
                         &home,
@@ -810,7 +792,7 @@ impl Provider {
                     .map(Some);
                 }
             }
-            if !attempted_owned.is_empty() {
+            if stored.is_some() && !attempted_owned.is_empty() {
                 Err("AUTO_PROVIDER_POOL_EXHAUSTED".into())
             } else {
                 Err("provider_not_found".into())
@@ -935,11 +917,10 @@ impl Provider {
         let root = root.to_owned();
         let home = home.to_owned();
         tokio::task::spawn_blocking(move || {
-            let list = catalog(&root).ok()?;
-            let row = list
-                .iter()
-                .find(|provider| provider["id"] == sub_id && provider["appType"] == "codex")?
-                .clone();
+            let stored = stored_catalog(&root).ok()?;
+            let row =
+                lookup_codex_provider(&root, &home, stored.as_deref().unwrap_or_default(), &sub_id)
+                    .ok()??;
             let configured =
                 Self::configured_codex(row, sub_id, Some(sub_model.clone()), &home, &root).ok()?;
             let resolved_model = configured.model.unwrap_or(sub_model);
@@ -1444,13 +1425,38 @@ pub(super) fn should_preempt_cross_cli(root: &Path, record: &V) -> Option<String
         .map(|cand| cand.lane)
 }
 
+fn stored_catalog(root: &Path) -> Result<Option<Vec<Value>>, String> {
+    provider_store::read(&root.join("providers.json"))?
+        .map(|value| {
+            value
+                .as_array()
+                .or_else(|| value["providers"].as_array())
+                .cloned()
+                .ok_or_else(|| "PROVIDER_STORE_INVALID_SCHEMA".into())
+        })
+        .transpose()
+}
+
 fn catalog(root: &Path) -> Result<Vec<Value>, String> {
-    let value = provider_store::read(&root.join("providers.json"))?.ok_or("provider_not_found")?;
-    value
-        .as_array()
-        .or_else(|| value["providers"].as_array())
-        .cloned()
-        .ok_or_else(|| "PROVIDER_STORE_INVALID_SCHEMA".into())
+    stored_catalog(root)?.ok_or_else(|| "provider_not_found".into())
+}
+
+fn lookup_codex_provider(
+    root: &Path,
+    home: &Path,
+    stored: &[Value],
+    id: &str,
+) -> Result<Option<Value>, String> {
+    if id != "codex-official"
+        && provider_catalog::is_official_provider_id("codex", Some(&json!(id)))
+    {
+        return provider_catalog::lookup(root, home, "codex", id)
+            .map_err(|()| "provider_lookup_failed".into());
+    }
+    Ok(stored
+        .iter()
+        .find(|provider| provider["id"] == id && provider["appType"] == "codex")
+        .cloned())
 }
 
 struct ProviderNameCache {
@@ -2721,6 +2727,76 @@ mod tests {
             Some("同 Codex 终端")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn load_codex_resolves_named_official_accounts_without_stored_providers() {
+        let dir =
+            std::env::temp_dir().join(random_id::prefixed_id("multicc-codex-account").unwrap());
+        let main_id = "0123456789abcdef";
+        let sub_id = "fedcba9876543210";
+        for (id, label) in [(main_id, "main"), (sub_id, "worker")] {
+            let auth_file = multicc_core::account_subscription::codex_auth_file(&dir, id);
+            let account_dir = auth_file.parent().unwrap();
+            std::fs::create_dir_all(account_dir).unwrap();
+            std::fs::write(
+                account_dir.join("account.json"),
+                json!({"label": label}).to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                auth_file,
+                json!({"tokens": {
+                    "access_token": format!("fixture-token-{label}"),
+                    "account_id": format!("fixture-account-{label}")
+                }})
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let main = format!("codex-official-{main_id}");
+        let worker = format!("codex-official-{sub_id}");
+        let fixed = js::from_serde(&json!({
+            "cli": "codex",
+            "provider": main,
+            "model": "gpt-6.2-sol",
+            "subagent": {"providerId": worker, "model": "gpt-6.2-sol"}
+        }));
+        let loaded = Provider::load_codex(&dir, &dir, &fixed)
+            .await
+            .unwrap()
+            .expect("named official Codex account");
+        assert_eq!(loaded.id, main);
+        assert_eq!(loaded.name, "Codex 账号 · main");
+        let credential = loaded.codex_credential.as_ref().unwrap();
+        assert_eq!(credential["accessToken"], "fixture-token-main");
+        assert_eq!(credential["accountId"], "fixture-account-main");
+        let subagent = loaded.subagent.as_ref().unwrap();
+        assert_eq!(subagent.id, worker);
+        let credential = subagent.codex_credential.as_ref().unwrap();
+        assert_eq!(credential["accessToken"], "fixture-token-worker");
+        assert_eq!(credential["accountId"], "fixture-account-worker");
+
+        let auto = js::from_serde(&json!({
+            "cli": "codex",
+            "providerSelection": {"mode": "auto", "candidates": [
+                {"providerId": "codex-official-0000000000000000", "cli": "codex"},
+                {"providerId": main, "model": "gpt-6.2-sol", "cli": "codex"}
+            ]}
+        }));
+        let loaded = Provider::load_codex(&dir, &dir, &auto)
+            .await
+            .unwrap()
+            .expect("existing Auto Provider candidate");
+        assert_eq!(loaded.id, main);
+        assert_eq!(loaded.model.as_deref(), Some("gpt-6.2-sol"));
+
+        let alias = js::from_serde(&json!({"cli": "codex", "provider": "codex-official"}));
+        assert!(Provider::load_codex(&dir, &dir, &alias)
+            .await
+            .unwrap()
+            .is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

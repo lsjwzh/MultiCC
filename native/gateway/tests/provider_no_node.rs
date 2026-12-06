@@ -4,7 +4,7 @@ mod common;
 use std::{
     fs,
     net::TcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -25,7 +25,7 @@ struct Gateway {
 }
 
 impl Gateway {
-    async fn start() -> Self {
+    async fn start(seed: impl FnOnce(&Path)) -> Self {
         let root = std::env::temp_dir().join(format!(
             "multicc-provider-no-node-{}",
             multicc_core::random_id::random_uuid_v4().expect("test ID"),
@@ -39,6 +39,7 @@ impl Gateway {
             r#"{"providers":[],"version":77}"#,
         )
         .unwrap();
+        seed(&root);
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -93,7 +94,7 @@ impl Gateway {
                     gateway.log()
                 );
             }
-            match gateway.request(Method::GET, "/healthz").send().await {
+            match gateway.request(Method::GET, "/readyz").send().await {
                 Ok(response) if response.status().is_success() => return gateway,
                 Ok(response) => last = format!("HTTP {}", response.status()),
                 Err(error) => last = error.to_string(),
@@ -135,7 +136,7 @@ async fn json_body(response: Response, status: u16) -> Value {
 
 #[tokio::test]
 async fn no_node_persists_provider_and_checks_scoped_relay_lifecycle() {
-    let gateway = Gateway::start().await;
+    let gateway = Gateway::start(|_| {}).await;
     let config = json!({"appType":"claude","name":"Fixture","model":"fixture-model",
         "baseUrl":"http://127.0.0.1:9","authToken":PROVIDER_KEY});
     let send_create = |request: RequestBuilder| {
@@ -228,4 +229,88 @@ async fn no_node_persists_provider_and_checks_scoped_relay_lifecycle() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn no_node_session_routes_accept_named_codex_account() {
+    const CODEX_ACCOUNT: &str = "0123456789abcdef";
+    let gateway = Gateway::start(|root| {
+        let codex = root
+            .join("home/.multicc/official-accounts/codex")
+            .join(CODEX_ACCOUNT);
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(codex.join("account.json"), r#"{"label":"main"}"#).unwrap();
+        fs::write(
+            codex.join("auth.json"),
+            r#"{"tokens":{"access_token":"fixture-codex-oauth"}}"#,
+        )
+        .unwrap();
+        let repo = root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::write(
+            root.join("data/directories.json"),
+            json!([{"id":"fixture","name":"Fixture","path":repo,"baseBranch":"main"}]).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("data/sessions.json"),
+            json!([
+                {"id":"codex-session","kind":"chat","cli":"codex","provider":"codex-official"},
+                {"id":"claude-session","kind":"chat","cli":"claude","provider":"claude-official"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    let provider = format!("codex-official-{CODEX_ACCOUNT}");
+    let catalog = gateway
+        .admin(Method::GET, "/api/providers?cli=codex&poll=1")
+        .send()
+        .await
+        .unwrap();
+    assert!(json_body(catalog, 200).await["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == provider));
+
+    let saved = gateway
+        .admin(Method::PATCH, "/api/sessions/codex-session")
+        .json(&json!({"provider":provider,"model":"gpt-6.2-sol","effort":"xhigh"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_body(saved, 200).await["provider"], provider);
+
+    for (path, invalid) in [
+        (
+            "/api/sessions/codex-session",
+            "codex-official-0000000000000000",
+        ),
+        ("/api/sessions/claude-session", provider.as_str()),
+    ] {
+        let rejected = gateway
+            .admin(Method::PATCH, path)
+            .json(&json!({"provider":invalid}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json_body(rejected, 400).await["error"], "invalid provider");
+    }
+
+    let created = gateway
+        .admin(Method::POST, "/api/directories/fixture/sessions")
+        .json(&json!({"kind":"chat","cli":"codex","provider":provider,"model":"gpt-6.2-sol"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_body(created, 200).await["provider"], provider);
+
+    let store = fs::read_to_string(gateway.root.join("data/providers.json")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&store).unwrap()["providers"],
+        json!([])
+    );
 }
