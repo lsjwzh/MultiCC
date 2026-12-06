@@ -2131,6 +2131,7 @@ mod tests {
         git_ok(&src_repo, &["init", "-b", "main"]);
         git_ok(&src_repo, &["config", "user.email", "test@example.com"]);
         git_ok(&src_repo, &["config", "user.name", "Test User"]);
+        git_ok(&src_repo, &["config", "core.autocrlf", "false"]);
         fs::write(src_repo.join("base.txt"), "base\n").unwrap();
         git_ok(&src_repo, &["add", "base.txt"]);
         git_ok(&src_repo, &["commit", "-m", "initial"]);
@@ -2146,6 +2147,7 @@ mod tests {
         );
         git_ok(&dst_repo, &["config", "user.email", "test@example.com"]);
         git_ok(&dst_repo, &["config", "user.name", "Test User"]);
+        git_ok(&dst_repo, &["config", "core.autocrlf", "false"]);
         // Remove local-path origin so remote comparison doesn't block local clone.
         git_ok(&dst_repo, &["remote", "remove", "origin"]);
 

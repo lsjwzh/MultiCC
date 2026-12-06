@@ -869,7 +869,19 @@ mod tests {
     #[tokio::test]
     async fn registrations_fallback_matches_live_worktree_list() {
         let repo = init_repo("porcelain-compat");
-        let wt = create_worktree(&repo, "compat1", "main").await.unwrap();
+        let relative = format!("{WORKTREE_SUBDIR}/compat1");
+        git_sync(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "multicc/compat1",
+                &relative,
+                "main",
+            ],
+        );
+        let wt = repo.join(relative).canonicalize().unwrap();
 
         let live = registrations(&repo).await.unwrap();
         let plain_raw = git_output(&repo, &["worktree", "list", "--porcelain"])
@@ -878,8 +890,10 @@ mod tests {
         let from_plain = parse_registrations(&plain_raw, false);
 
         assert_eq!(live, from_plain);
-        assert!(live.iter().any(|entry| entry.path == wt
-            && entry.branch.as_deref() == Some("refs/heads/multicc/compat1")));
+        assert!(live.iter().any(|entry| {
+            entry.branch.as_deref() == Some("refs/heads/multicc/compat1")
+                && entry.path.canonicalize().is_ok_and(|path| path == wt)
+        }));
 
         let _ = std::fs::remove_dir_all(&repo);
     }

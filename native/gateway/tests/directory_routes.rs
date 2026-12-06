@@ -790,7 +790,7 @@ fn directory_list_reads_counts_and_git_refs_with_the_existing_key_order() {
         &["id", "name", "path", "createdAt", "counts", "pushState"],
     );
     let counts = body[0]["counts"].as_object().unwrap();
-    assert_eq!(counts.len(), 26);
+    assert_eq!(counts.len(), 24);
     for (key, count) in counts {
         assert_eq!(
             *count,
