@@ -657,6 +657,8 @@ impl QwenAudioSupervisor {
     }
 
     async fn terminate_key(&self, key: &str, intentional: bool) {
+        // The pid is only signalled on unix.
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let pid = {
             let mut guard = self.slots.lock().await;
             if let Some(slot) = guard.get_mut(key) {
