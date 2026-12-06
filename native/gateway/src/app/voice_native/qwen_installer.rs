@@ -531,19 +531,17 @@ async fn download_archive(
 }
 
 fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && executable_mode(&meta))
+}
+
+#[cfg(unix)]
+fn executable_mode(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+/// Windows decides executability by extension; a regular file is runnable.
+#[cfg(not(unix))]
+fn executable_mode(_meta: &fs::Metadata) -> bool {
+    true
 }

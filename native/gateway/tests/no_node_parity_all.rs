@@ -75,6 +75,12 @@ fn spawn_no_node(dir: &Path) -> GatewayGuard {
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", dir)
+        // Workspace readiness initialises a repository and commits: runners
+        // have no global Git identity, so name one for every platform.
+        .env("GIT_AUTHOR_NAME", "parity")
+        .env("GIT_AUTHOR_EMAIL", "parity@example.com")
+        .env("GIT_COMMITTER_NAME", "parity")
+        .env("GIT_COMMITTER_EMAIL", "parity@example.com")
         .env("MULTICC_GATEWAY_BIN", GATEWAY_BIN)
         .env("MULTICC_RESTART_EXACT_PORT", "1")
         .env("MULTICC_LAN_DISCOVERY", "0")
@@ -233,12 +239,32 @@ fn all_newly_implemented_no_node_parity_routes_respond_natively() {
     // 7. Create a real chat session, test Task-Shell advanced routes + ZIP bundle round-trip!
     let (status, dirs) = http_json(gw.port, "GET", "/api/directories", None);
     assert_eq!(status, 200, "directories failed: {dirs}");
-    let dir_id = dirs
+    // A fresh gateway registers its working directory only when that
+    // directory is ready; register it explicitly when the list is empty.
+    let existing = dirs
         .as_array()
         .and_then(|arr| arr.first())
         .and_then(|d| d["id"].as_str())
-        .expect("default directory id")
-        .to_string();
+        .map(str::to_owned);
+    let dir_id = match existing {
+        Some(id) => id,
+        None => {
+            let (status, created) = http_json(
+                gw.port,
+                "POST",
+                "/api/directories",
+                Some(&serde_json::json!({"name": "Parity", "path": gw.dir})),
+            );
+            assert!(
+                status == 200 || status == 201,
+                "directory registration failed: {created}"
+            );
+            created["id"]
+                .as_str()
+                .expect("registered directory id")
+                .to_string()
+        }
+    };
 
     let (status, created) = http_json(
         gw.port,
