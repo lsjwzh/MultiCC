@@ -1,0 +1,513 @@
+/* ── 控制台工作台布局（桌面 ≥761px）─────────────────────────────────────────
+ * 与目录首页工作台（air-directory-workbench.css）保持同一视觉语言：
+ *   · 合并单行顶栏（#task-header + .console-home-top 合一）；
+ *   · 桌面端隐藏重复的独立「等我处理」卡片墙（列表顶栏第一个筛选 Tab 即是等我处理）；
+ *   · 「按任务」与「按目录」均全高撑满剩余视口、内部滚动；
+ *   · 任务列表支持 1 / 2 / 3 列切换，行高紧凑、操作按钮 hover 原位浮显；
+ *   · 目录视图支持紧凑卡片 / 表格列表切换。
+ *
+ * 严格遵守画面预算（tests/test-air-paint-budget.js）：
+ *   · 零 backdrop-filter；
+ *   · 零常驻关键帧或 animation。
+ */
+
+@media (min-width: 761px) {
+  /* ── 1. 合并式单行顶栏 ──────────────────────────────────────────────── */
+  body.air-console-workbench #task-header:not(.is-chat-header) {
+    min-height: 50px;
+    padding: 9px 20px 8px;
+    gap: 10px;
+  }
+  body.air-console-workbench #task-header:not(.is-chat-header):has(#task-pins:not([hidden])) {
+    min-height: 60px;
+    padding-top: 25px;
+    padding-bottom: 7px;
+  }
+  body.air-console-workbench #task-pins .pin-tab {
+    height: 22px;
+    padding: 0 5px 0 9px;
+    border-radius: 0 0 10px 10px;
+  }
+  body.air-console-workbench #task-pins .pin-title {
+    font-size: 11px;
+  }
+  body.air-console-workbench #task-header:not(.is-chat-header) .breadcrumb {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex: 0 0 auto;
+    min-width: 0;
+  }
+  body.air-console-workbench #task-header:not(.is-chat-header) #task-breadcrumb {
+    margin: 0;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  body.air-console-workbench #task-header:not(.is-chat-header) #task-title {
+    font-size: 18px;
+    line-height: 1.25;
+    letter-spacing: -.35px;
+    white-space: nowrap;
+  }
+  body.air-console-workbench #task-header:not(.is-chat-header) #task-state {
+    display: none;
+  }
+
+  /* 移入页头的 .console-home-top：按任务/按目录 + 搜索 + 添加目录 */
+  body.air-console-workbench #task-header .console-home-top {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+  }
+  body.air-console-workbench #task-header .console-view-switch {
+    padding: 2px;
+    border-radius: 9px;
+    margin: 0;
+  }
+  body.air-console-workbench #task-header .console-view-switch button {
+    min-height: 24px;
+    padding: 0 10px;
+    border-radius: 7px;
+    font-size: 11.5px;
+  }
+  body.air-console-workbench #task-header #console-home-search {
+    flex: 1 1 180px;
+    min-width: 120px;
+    max-width: 380px;
+    height: 29px;
+    padding: 0 10px;
+    border-radius: 8px;
+    font-size: 12px;
+  }
+  body.air-console-workbench #task-header .console-home-actions {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  body.air-console-workbench #task-header #console-home-new-directory {
+    min-height: 28px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 9px;
+    font-size: 11.5px;
+  }
+  /* 右下角悬浮蓝色「＋ 新任务」胶囊，与目录页统一位置与手感 */
+  body.air-console-workbench #console-home-new-task {
+    position: fixed;
+    right: 22px;
+    bottom: 16px;
+    z-index: 25;
+    min-height: 36px;
+    height: 36px;
+    padding: 0 16px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 650;
+    box-shadow: 0 8px 22px rgba(22, 120, 232, .28);
+  }
+  body.air-console-workbench #console-home-new-task::before {
+    content: "＋ ";
+  }
+  body.air-console-workbench:has(.task-notify-deck:not([hidden])) #console-home-new-task {
+    bottom: 88px;
+  }
+  body.air-console-workbench #task-header .task-tools {
+    gap: 5px;
+  }
+  body.air-console-workbench #task-header .task-tools > #archive-inactive {
+    min-height: 28px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 9px;
+    font-size: 11.5px;
+  }
+  body.air-console-workbench #task-header .task-tools > #refresh {
+    min-height: 28px;
+    height: 28px;
+    width: 28px;
+    padding: 0;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  @media (max-width: 1120px) {
+    body.air-console-workbench #task-header:not(.is-chat-header) #task-breadcrumb {
+      display: none;
+    }
+  }
+
+  /* ── 2. 全高视口容器 ────────────────────────────────────────────────── */
+  body.air-console-workbench #console-center {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 10px 20px 12px;
+  }
+  body.air-console-workbench #console-content,
+  body.air-console-workbench #console-home,
+  body.air-console-workbench .console-flow {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  /* 桌面控制台去掉重复的单独「等我处理」大卡墙（列表顶栏第一个筛选 Tab 即是等我处理） */
+  body.air-console-workbench .console-priority {
+    display: none;
+  }
+
+  /* ── 3. 按任务视图：单行紧凑表头 + 全高多列任务列表 ─────────────────── */
+  body.air-console-workbench #console-task-panel {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 0;
+    gap: 0;
+    border-radius: 16px;
+    overflow: hidden;
+  }
+  body.air-console-workbench .wb-console-head {
+    flex: 0 0 auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    padding: 7px 12px;
+    border-bottom: 1px solid var(--hairline);
+    background: #fff;
+  }
+  body.air-console-workbench #console-task-filters {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 2px;
+    flex: 1 1 450px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  body.air-console-workbench #console-task-filters::-webkit-scrollbar {
+    display: none;
+  }
+  body.air-console-workbench #console-task-filters button {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    min-height: 28px;
+    height: 28px;
+    padding: 0 6px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: #556b82;
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  body.air-console-workbench #console-task-filters button::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #5b9be6;
+    flex: 0 0 auto;
+  }
+  body.air-console-workbench #console-task-filters button[data-filter="running"]::before { background: #43b88a; }
+  body.air-console-workbench #console-task-filters button[data-filter="needs"]::before { background: #e3b341; }
+  body.air-console-workbench #console-task-filters button[data-filter="todo"]::before { background: #d97706; }
+  body.air-console-workbench #console-task-filters button[data-filter="error"]::before { background: #da3633; }
+  body.air-console-workbench #console-task-filters button[data-filter="today"]::before { background: #4d9bea; }
+  body.air-console-workbench #console-task-filters button[data-filter="all"]::before { background: #8f82df; }
+
+  body.air-console-workbench #console-task-filters button b {
+    margin-left: 1px;
+    padding: 0 5px;
+    height: 17px;
+    line-height: 17px;
+    border-radius: 999px;
+    background: rgba(35, 50, 73, .07);
+    color: #36506b;
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+  body.air-console-workbench #console-task-filters button:hover {
+    background: #f2f7fd;
+    border-color: transparent;
+  }
+  body.air-console-workbench #console-task-filters button[aria-pressed="true"] {
+    background: var(--blue-soft);
+    border-color: #c5dffb;
+    color: var(--accent-strong);
+    font-weight: 650;
+  }
+  body.air-console-workbench #console-task-filters button[aria-pressed="true"] b {
+    background: #fff;
+    color: var(--accent-strong);
+  }
+
+  body.air-console-workbench #console-task-panel .admin-task-controls {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+    flex: 0 0 auto;
+    margin: 0 0 0 auto;
+  }
+  body.air-console-workbench #console-task-panel .admin-task-controls select {
+    height: 28px;
+    padding: 0 5px;
+    border-radius: 8px;
+    font-size: 11px;
+    max-width: 84px;
+    flex: 0 1 auto;
+  }
+  body.air-console-workbench #console-col-switch,
+  body.air-console-workbench #console-task-sort {
+    flex: 0 0 auto;
+  }
+  body.air-console-workbench #console-col-switch button,
+  body.air-console-workbench #console-task-sort button {
+    white-space: nowrap;
+    flex-shrink: 0;
+    padding: 3px 7px;
+    font-size: 10.5px;
+  }
+  body.air-console-workbench #console-task-panel .admin-task-controls .admin-panel-note {
+    margin-left: 2px;
+    font-size: 11px;
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+
+  /* 内部滚动区：包含 #console-task-list 与 #console-task-more（保证 IntersectionObserver 正常工作） */
+  body.air-console-workbench .wb-console-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 52px;
+  }
+  body.air-console-workbench #console-task-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-content: start;
+  }
+  body.air-console-workbench #console-task-list[data-wb-cols="1"] {
+    grid-template-columns: 1fr;
+  }
+  body.air-console-workbench #console-task-list[data-wb-cols="3"] {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  @media (max-width: 1080px) {
+    body.air-console-workbench #console-task-list[data-wb-cols="3"] {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  body.air-console-workbench #console-task-list .admin-recent-row {
+    position: relative;
+    border-right: 1px solid var(--hairline);
+    border-bottom: 1px solid var(--hairline);
+  }
+  body.air-console-workbench #console-task-list[data-wb-cols="2"] .admin-recent-row:nth-child(2n),
+  body.air-console-workbench #console-task-list[data-wb-cols="1"] .admin-recent-row {
+    border-right: 0;
+  }
+  body.air-console-workbench #console-task-list[data-wb-cols="3"] .admin-recent-row:nth-child(3n) {
+    border-right: 0;
+  }
+  @media (max-width: 1080px) {
+    body.air-console-workbench #console-task-list[data-wb-cols="3"] .admin-recent-row:nth-child(3n) {
+      border-right: 1px solid var(--hairline);
+    }
+    body.air-console-workbench #console-task-list[data-wb-cols="3"] .admin-recent-row:nth-child(2n) {
+      border-right: 0;
+    }
+  }
+  body.air-console-workbench #console-task-list .admin-recent-row.ring-running {
+    border-right-color: transparent;
+    border-bottom-color: transparent;
+  }
+  body.air-console-workbench #console-task-list .admin-recent-row .task-row-open {
+    min-height: 49px;
+    padding: 7px 10px 7px 12px;
+    gap: 8px;
+  }
+  body.air-console-workbench #console-task-list .admin-recent-row strong {
+    font-size: 12.5px;
+    line-height: 18px;
+  }
+  body.air-console-workbench #console-task-list .admin-recent-row small {
+    margin-top: 1px;
+    min-height: 16px;
+    line-height: 16px;
+    font-size: 10.5px;
+  }
+  body.air-console-workbench #console-task-list .admin-recent-row time {
+    font-size: 10px;
+  }
+  body.air-console-workbench #console-task-list .admin-empty {
+    grid-column: 1 / -1;
+    padding: 32px;
+    text-align: center;
+  }
+  body.air-console-workbench #console-task-more {
+    margin: 12px auto 6px;
+    min-height: 30px;
+    padding: 4px 16px;
+    font-size: 12px;
+  }
+
+  /* 行尾操作按钮 hover 原位浮现，与目录页一致 */
+  body.air-console-workbench #console-task-list .wb-row-actions {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 4px 2px 10px;
+    border-radius: 8px;
+    background: linear-gradient(90deg, rgba(242, 248, 254, 0) 0%, #f2f8fe 14%, #f2f8fe 100%);
+    opacity: 0;
+    pointer-events: none;
+  }
+  body.air-console-workbench #console-task-list .admin-recent-row:hover .wb-row-actions,
+  body.air-console-workbench #console-task-list .admin-recent-row:focus-within .wb-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  body.air-console-workbench #console-task-list .wb-row-actions button {
+    margin: 0;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 7px;
+    font-size: 11px;
+    line-height: 1;
+  }
+
+  /* ── 4. 按目录视图：全高撑满 + 紧凑卡片 / 列表切换 ───────────────────── */
+  body.air-console-workbench .console-directories {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    margin: 0;
+    border-radius: 16px;
+    overflow: hidden;
+  }
+  body.air-console-workbench .console-directories > .admin-panel-head {
+    flex: 0 0 auto;
+    margin: 0;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--hairline);
+    background: #fff;
+  }
+  body.air-console-workbench .console-directories > .admin-panel-head h3 {
+    margin: 0;
+    font-size: 13.5px;
+  }
+  body.air-console-workbench #console-directory-grid {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    margin: 0;
+    padding: 12px 14px 56px;
+    grid-template-columns: repeat(auto-fill, minmax(255px, 1fr));
+    gap: 10px;
+    align-content: start;
+  }
+  body.air-console-workbench #console-directory-grid .directory-card {
+    padding: 11px 13px;
+    gap: 6px;
+    border-radius: 13px;
+  }
+  body.air-console-workbench #console-directory-grid strong {
+    margin-bottom: 3px;
+    font-size: 13.5px;
+    line-height: 1.3;
+  }
+  body.air-console-workbench #console-directory-grid small {
+    font-size: 11px;
+    line-height: 1.35;
+  }
+  body.air-console-workbench #console-directory-grid small + small {
+    margin-top: 3px;
+  }
+  body.air-console-workbench #console-directory-grid .directory-card-foot {
+    padding-top: 5px;
+    margin-top: 2px;
+  }
+
+  /* 目录列表模式（1 行 1 个项目，高效扫览） */
+  body.air-console-workbench #console-directory-grid[data-wb-dir-layout="table"] {
+    grid-template-columns: 1fr;
+    gap: 0;
+    padding: 0 0 56px;
+  }
+  body.air-console-workbench #console-directory-grid[data-wb-dir-layout="table"] .directory-card {
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 14px;
+    border: 0;
+    border-bottom: 1px solid var(--hairline);
+    border-radius: 0;
+  }
+  body.air-console-workbench #console-directory-grid[data-wb-dir-layout="table"] .directory-card > button {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: nowrap;
+  }
+  body.air-console-workbench #console-directory-grid[data-wb-dir-layout="table"] .directory-card > button > strong {
+    flex: 0 0 180px;
+    margin: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  body.air-console-workbench #console-directory-grid[data-wb-dir-layout="table"] .directory-card > button > small {
+    margin: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  body.air-console-workbench #console-directory-grid[data-wb-dir-layout="table"] .directory-card > button > small:nth-child(2) {
+    flex: 1 1 180px;
+    min-width: 80px;
+    color: var(--faint);
+  }
+  body.air-console-workbench #console-directory-grid[data-wb-dir-layout="table"] .directory-card-foot {
+    flex: 0 0 auto;
+    border-top: 0;
+    padding-top: 0;
+    margin-top: 0;
+    gap: 8px;
+  }
+}
+
+body:not(.air-console-workbench) #console-col-switch,
+body:not(.air-console-workbench) #console-dir-layout-switch {
+  display: none !important;
+}
+body:not(.air-console-workbench) .wb-console-head,
+body:not(.air-console-workbench) .wb-console-scroll,
+body:not(.air-console-workbench) #console-task-list .wb-row-actions {
+  display: contents;
+}
