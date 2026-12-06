@@ -17,6 +17,8 @@
   const $ = id => doc.getElementById(id);
   const DESKTOP_QUERY = '(min-width: 761px)';
   const COLS_KEY = 'multicc.air.dirCols';
+  const MAX_BACKEND_PAGE_SIZE = 50;
+  const DEFAULT_ROW_HEIGHT = 50;
   const STAT_STATUS_BY_TONE = [
     ['green', 'running'],
     ['amber', 'needs'],
@@ -42,6 +44,7 @@
   let composerClose = null;
   let syncing = false;
   let currentCols = '2';
+  let pageSizeTimer = null;
 
   try {
     const saved = root.localStorage?.getItem(COLS_KEY);
@@ -109,7 +112,7 @@
         btn.type = 'button';
         btn.dataset.cols = val;
         btn.textContent = text;
-        btn.addEventListener('click', () => applyCols(val));
+        btn.addEventListener('click', () => applyCols(val, true));
         colSwitch.append(btn);
       }
     }
@@ -160,7 +163,56 @@
     }
   }
 
-  function applyCols(cols) {
+  function effectiveCols() {
+    const n = currentCols === '1' ? 1 : currentCols === '3' ? 3 : 2;
+    if (n === 3 && typeof root.innerWidth === 'number' && root.innerWidth > 0 && root.innerWidth <= 1080) {
+      return 2;
+    }
+    return n;
+  }
+
+  function computeDynamicPageSize() {
+    const pager = root.MultiCCAirTaskPager;
+    const defaultSize = pager?.PAGE_SIZE || 20;
+    if (!active) return defaultSize;
+    const list = $('directory-task-list');
+    if (!list) return defaultSize;
+    const availH = list.clientHeight || 0;
+    if (availH < 120) return defaultSize;
+    const cols = effectiveCols();
+    const samples = [];
+    for (const row of list.querySelectorAll('.directory-task-row')) {
+      if (typeof row.getBoundingClientRect !== 'function') break;
+      const h = row.getBoundingClientRect().height;
+      if (h >= 36 && h <= 96) samples.push(h);
+      if (samples.length >= 6) break;
+    }
+    let rowH = DEFAULT_ROW_HEIGHT;
+    if (samples.length) {
+      samples.sort((a, b) => a - b);
+      rowH = samples[Math.floor((samples.length - 1) / 2)];
+    }
+    const usableH = Math.max(rowH * 4, availH - 8);
+    const rows = Math.max(4, Math.floor(usableH / rowH));
+    const maxAligned = Math.max(cols, Math.floor(MAX_BACKEND_PAGE_SIZE / cols) * cols);
+    const minAligned = Math.max(cols * 4, Math.ceil(12 / cols) * cols);
+    return Math.max(minAligned, Math.min(maxAligned, rows * cols));
+  }
+
+  function syncPageSize(immediate = false) {
+    const pager = root.MultiCCAirTaskPager;
+    if (!pager || typeof pager.setPageSize !== 'function') return;
+    if (pageSizeTimer) { root.clearTimeout?.(pageSizeTimer); pageSizeTimer = null; }
+    const apply = () => {
+      pageSizeTimer = null;
+      const target = computeDynamicPageSize();
+      pager.setPageSize(target, { notify: true });
+    };
+    if (immediate || typeof root.setTimeout !== 'function') apply();
+    else pageSizeTimer = root.setTimeout(apply, 100);
+  }
+
+  function applyCols(cols, triggerResize = false) {
     currentCols = cols === '1' || cols === '3' ? cols : '2';
     try { root.localStorage?.setItem(COLS_KEY, currentCols); } catch (_) { /* ignore */ }
     const list = $('directory-task-list');
@@ -170,6 +222,7 @@
         btn.setAttribute('aria-pressed', String(btn.dataset.cols === currentCols));
       }
     }
+    if (triggerResize && active) syncPageSize(true);
   }
 
   function setGitOpen(open) {
@@ -311,10 +364,16 @@
     syncPathTooltip();
     wrapRowActions();
     refreshFabLabel();
+    syncPageSize(false);
   }
 
   function unmountWorkbench() {
     setGitOpen(false);
+    if (pageSizeTimer) { root.clearTimeout?.(pageSizeTimer); pageSizeTimer = null; }
+    const pager = root.MultiCCAirTaskPager;
+    if (pager && typeof pager.setPageSize === 'function') {
+      pager.setPageSize(pager.PAGE_SIZE || 20, { notify: true });
+    }
     const empty = $('empty');
     const toolbar = doc.querySelector('.directory-toolbar');
     const stats = $('directory-stats');
@@ -394,7 +453,13 @@
     if (list) {
       new root.MutationObserver(() => {
         wrapRowActions();
+        if (active) syncPageSize(false);
       }).observe(list, { childList: true });
+      if (typeof root.ResizeObserver === 'function') {
+        new root.ResizeObserver(() => {
+          if (active) syncPageSize(false);
+        }).observe(list);
+      }
     }
     if (statusSelect) {
       statusSelect.addEventListener('change', syncStatTabs);
@@ -454,9 +519,14 @@
       }
     });
 
-    root.addEventListener('resize', scheduleSync);
+    root.addEventListener('resize', () => {
+      scheduleSync();
+      if (active) syncPageSize(false);
+    });
     sync();
   }
+
+  root.MultiCCAirDirectoryWorkbench = { computeDynamicPageSize, syncPageSize };
 
   if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', init, { once: true });
   else init();

@@ -69,6 +69,7 @@ function makeMiniDom() {
       this.attributes = new Map();
       this.events = new Map();
       this.scrollTop = 0;
+      this.style = { minHeight: '', getPropertyValue: () => '', setProperty() {}, removeProperty() {} };
       this.classList = new FakeClassList(this);
       if (id) this.id = id;
       if (className) this.className = className;
@@ -309,4 +310,59 @@ test('air-directory-workbench mounts on desktop directory home and restores clea
   assert.equal(els.stats.parentElement, els.empty, 'stats restored to #empty');
   assert.equal(els.sortEl.parentElement, els.headingActions, 'sort restored to heading');
   assert.equal(els.countEl.parentElement, els.headingActions, 'count restored to heading');
+});
+
+test('dynamic page size adapts to list height and column count, and resets on mobile', () => {
+  const { doc, els } = makeMiniDom();
+  els.list.clientHeight = 620;
+  els.row.getBoundingClientRect = () => ({ height: 50 });
+
+  const storage = new Map();
+  let desktop = true;
+  let notified = 0;
+  const winListeners = new Map();
+  const win = {
+    document: doc,
+    innerWidth: 1440,
+    t: k => k,
+    matchMedia: () => ({ matches: desktop }),
+    localStorage: {
+      getItem: k => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+    },
+    MutationObserver: class { observe() {} },
+    requestAnimationFrame: fn => fn(),
+    addEventListener: (t, fn) => {
+      if (!winListeners.has(t)) winListeners.set(t, []);
+      winListeners.get(t).push(fn);
+    },
+  };
+
+  // 先加载真实 air-task-pager.js，再加载 air-directory-workbench.js
+  vm.runInNewContext(read('public/air-task-pager.js'), { window: win, document: doc });
+  win.MultiCCAirTaskPager.bind(() => { notified++; });
+  vm.runInNewContext(read('public/air-directory-workbench.js'), { window: win, document: doc });
+
+  // 默认 2 列：floor((620 - 8) / 50) = 12 行 × 2 列 = 24 条/页
+  assert.equal(win.MultiCCAirTaskPager.pageSize(), 24);
+  assert.ok(notified >= 1);
+
+  // 切到 3 列：12 行 × 3 列 = 36 条/页（整除 3，不缺角）
+  const colSwitch = doc.getElementById('directory-col-switch');
+  colSwitch.querySelectorAll('button[data-cols]').find(b => b.dataset.cols === '3').dispatch('click');
+  assert.equal(win.MultiCCAirTaskPager.pageSize(), 36);
+
+  // 超高外接屏：上限不超过后端 50，且 3 列对齐到 48（16 × 3）
+  els.list.clientHeight = 1400;
+  win.MultiCCAirDirectoryWorkbench.syncPageSize(true);
+  assert.equal(win.MultiCCAirTaskPager.pageSize(), 48);
+
+  // 切到 1 列：floor((1400 - 8) / 50) = 27 条/页
+  colSwitch.querySelectorAll('button[data-cols]').find(b => b.dataset.cols === '1').dispatch('click');
+  assert.equal(win.MultiCCAirTaskPager.pageSize(), 27);
+
+  // 回到手机端时恢复默认每页 20 条
+  desktop = false;
+  for (const fn of winListeners.get('resize') || []) fn();
+  assert.equal(win.MultiCCAirTaskPager.pageSize(), 20);
 });

@@ -12,10 +12,12 @@
   const document = root.document;
   const el = id => document.getElementById(id);
   const translate = (key, params) => (typeof root.t === 'function' ? root.t(key, params) : key);
-  const PAGE_SIZE = 20;
+  const DEFAULT_PAGE_SIZE = 20;
+  const MAX_PAGE_SIZE = 50;
   // 页面唯一那条手机断点（air.css 里所有 ≤760px 的档都写这个数）：桌面档的面板高度
   // 由 CSS 给（min(560px, 65vh)），这里只补手机那一档，两边不能各写一个数。
   const MOBILE_QUERY = '(max-width: 760px)';
+  let pageSize = DEFAULT_PAGE_SIZE;
   let page = 1;
   let pages = 1;
   let onChange = null;
@@ -54,10 +56,20 @@
 
   function view(rows) {
     const list = rows || [];
-    pages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
+    pages = Math.max(1, Math.ceil(list.length / pageSize));
     page = Math.min(Math.max(1, page), pages);
-    const start = (page - 1) * PAGE_SIZE;
-    return { items: list.slice(start, start + PAGE_SIZE), page, pages, total: list.length };
+    const start = (page - 1) * pageSize;
+    return { items: list.slice(start, start + pageSize), page, pages, total: list.length };
+  }
+
+  function setPageSize(next, options = {}) {
+    const clamped = Math.max(1, Math.min(MAX_PAGE_SIZE, Math.floor(Number(next) || DEFAULT_PAGE_SIZE)));
+    if (clamped === pageSize) return false;
+    const firstIndex = (page - 1) * pageSize;
+    pageSize = clamped;
+    page = Math.max(1, Math.floor(firstIndex / pageSize) + 1);
+    if (options.notify !== false && onChange) onChange();
+    return true;
   }
 
   function paint(rows, remote) {
@@ -118,7 +130,10 @@
   scheduleMeasure();
 
   root.MultiCCAirTaskPager = {
-    PAGE_SIZE, reset, view, paint, measure, currentPage: () => page,
+    PAGE_SIZE: DEFAULT_PAGE_SIZE,
+    pageSize: () => pageSize,
+    setPageSize,
+    reset, view, paint, measure, currentPage: () => page,
     bind: handler => { onChange = handler; },
   };
 })(typeof window !== 'undefined' ? window : null);
