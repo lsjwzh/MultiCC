@@ -46,6 +46,55 @@ function markerOf(text) {
 
 function handleUser(message) {
   const text = (message.message?.content || []).map(block => block.text || '').join('');
+  if (scenario === 'burst-stream' || scenario === 'burst-then-hang') {
+    const count = Number(process.env.FAKE_CLAUDE_BURST_COUNT || 1500);
+    let sent = 0;
+    const pump = () => {
+      while (sent < count) {
+        const ok = process.stdout.write(`${JSON.stringify({
+          type: 'stream_event',
+          event: { type: 'content_block_delta', delta: { type: 'text_delta', text: `c${sent};` } },
+        })}\n`);
+        sent += 1;
+        if (!ok) {
+          process.stdout.once('drain', pump);
+          return;
+        }
+      }
+      if (scenario === 'burst-stream') {
+        emit({ type: 'assistant', session_id: sessionId,
+          message: { role: 'assistant', content: [{ type: 'text', text: `burst:${count}` }] } });
+        result(`burst:${count}`, { usage: { input_tokens: 4, output_tokens: 4 } });
+      }
+    };
+    pump();
+    return;
+  }
+  if (scenario === 'idle-burst-between-turns') {
+    emit({ type: 'assistant', session_id: sessionId,
+      message: { role: 'assistant', content: [{ type: 'text', text: `echo:${text}` }] } });
+    result(`echo:${text}`, { usage: { input_tokens: 2, output_tokens: 2 } });
+    if (text === 'first') {
+      const count = Number(process.env.FAKE_CLAUDE_BURST_COUNT || 1500);
+      let sent = 0;
+      const pump = () => {
+        while (sent < count) {
+          const ok = process.stdout.write(`${JSON.stringify({
+            type: 'system',
+            subtype: 'idle_noise',
+            seq: sent,
+          })}\n`);
+          sent += 1;
+          if (!ok) {
+            process.stdout.once('drain', pump);
+            return;
+          }
+        }
+      };
+      pump();
+    }
+    return;
+  }
   if (scenario === 'held-attributed') {
     if (text === 'UNANSWERED') {
       emit({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'partial answer' }] } });

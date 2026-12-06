@@ -6,6 +6,7 @@ use crate::{
     js::JsString,
     redaction,
 };
+use std::collections::{HashMap, HashSet};
 
 const MAX_DEPTH: usize = 1000;
 type ScrubResult<V, T> = Result<T, <V as ScrubValue>::Error>;
@@ -31,6 +32,10 @@ pub trait ScrubValue: Copy {
     fn delete_property(self, name: &JsString) -> ScrubResult<Self, ()>;
     fn define_value(self, name: &JsString, value: Self) -> ScrubResult<Self, ()>;
     fn entries(self) -> ScrubResult<Self, Vec<(JsString, Self)>>;
+    /// Optional stable handle identity for O(1) cycle/sharing tracking.
+    fn identity(self) -> Option<usize> {
+        None
+    }
 }
 
 fn key(text: &str) -> JsString {
@@ -85,48 +90,102 @@ fn entries<V: ScrubValue>(anchor: V) -> ScrubResult<V, Vec<(JsString, V)>> {
     anchor.entries()
 }
 
-/// `WeakMap.prototype.get` for the identity maps below.
-fn lookup<V: ScrubValue>(seen: &[(V, V)], value: V) -> ScrubResult<V, Option<V>> {
-    for (original, mapped) in seen {
-        if original.equals(value)? {
-            return Ok(Some(*mapped));
-        }
-    }
-    Ok(None)
+/// Identity map supporting O(1) lookup for handle-backed values and linear
+/// fallback for live JS values without stable integer identities.
+struct SeenMap<V> {
+    by_id: HashMap<usize, V>,
+    fallback: Vec<(V, V)>,
 }
 
-fn mapping_contains<V: ScrubValue>(seen: &[V], value: V) -> ScrubResult<V, bool> {
-    for entry in seen {
-        if entry.equals(value)? {
-            return Ok(true);
+impl<V: ScrubValue> SeenMap<V> {
+    fn new() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            fallback: Vec::new(),
         }
     }
-    Ok(false)
-}
 
-/// `seen.set(value, mapped)`, replacing an existing entry.
-fn set_mapping<V: ScrubValue>(seen: &mut Vec<(V, V)>, value: V, mapped: V) -> ScrubResult<V, ()> {
-    for entry in seen.iter_mut() {
-        if entry.0.equals(value)? {
-            entry.1 = mapped;
+    fn get(&self, value: V) -> ScrubResult<V, Option<V>> {
+        if let Some(id) = value.identity() {
+            return Ok(self.by_id.get(&id).copied());
+        }
+        for (original, mapped) in &self.fallback {
+            if original.equals(value)? {
+                return Ok(Some(*mapped));
+            }
+        }
+        Ok(None)
+    }
+
+    fn insert(&mut self, value: V, mapped: V) {
+        if let Some(id) = value.identity() {
+            self.by_id.insert(id, mapped);
+        } else {
+            self.fallback.push((value, mapped));
+        }
+    }
+
+    fn set(&mut self, value: V, mapped: V) -> ScrubResult<V, ()> {
+        if let Some(id) = value.identity() {
+            self.by_id.insert(id, mapped);
             return Ok(());
         }
+        for entry in &mut self.fallback {
+            if entry.0.equals(value)? {
+                entry.1 = mapped;
+                return Ok(());
+            }
+        }
+        self.fallback.push((value, mapped));
+        Ok(())
     }
-    seen.push((value, mapped));
-    Ok(())
+}
+
+struct SeenSet<V> {
+    by_id: HashSet<usize>,
+    fallback: Vec<V>,
+}
+
+impl<V: ScrubValue> SeenSet<V> {
+    fn new() -> Self {
+        Self {
+            by_id: HashSet::new(),
+            fallback: Vec::new(),
+        }
+    }
+
+    fn contains(&self, value: V) -> ScrubResult<V, bool> {
+        if let Some(id) = value.identity() {
+            return Ok(self.by_id.contains(&id));
+        }
+        for entry in &self.fallback {
+            if entry.equals(value)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn insert(&mut self, value: V) {
+        if let Some(id) = value.identity() {
+            self.by_id.insert(id);
+        } else {
+            self.fallback.push(value);
+        }
+    }
 }
 
 /// `cloneStructuredValue(value)`: always a fresh structure, shared nodes and
 /// cycles preserved through `seen`.
 fn clone_structured<V: ScrubValue>(
     value: V,
-    seen: &mut Vec<(V, V)>,
+    seen: &mut SeenMap<V>,
     depth: usize,
 ) -> ScrubResult<V, V> {
     if value.nullish()? || !object_like(value)? {
         return Ok(value);
     }
-    if let Some(mapped) = lookup(seen, value)? {
+    if let Some(mapped) = seen.get(value)? {
         return Ok(mapped);
     }
     if depth > MAX_DEPTH {
@@ -137,7 +196,7 @@ fn clone_structured<V: ScrubValue>(
     } else {
         new_object(value)?
     };
-    seen.push((value, output));
+    seen.insert(value, output);
     for (name, item) in entries(value)? {
         let cloned = clone_structured(item, seen, depth + 1)?;
         define_value(output, &name, cloned)?;
@@ -153,6 +212,22 @@ pub fn route_redact<V: ScrubValue>(
     seen: &mut Vec<(V, V)>,
     depth: usize,
 ) -> ScrubResult<V, V> {
+    let mut map = SeenMap::new();
+    for &(orig, mapped) in seen.iter() {
+        map.insert(orig, mapped);
+    }
+    let result = route_redact_seen(value, &mut map, depth)?;
+    if !map.fallback.is_empty() {
+        *seen = map.fallback;
+    }
+    Ok(result)
+}
+
+fn route_redact_seen<V: ScrubValue>(
+    value: V,
+    seen: &mut SeenMap<V>,
+    depth: usize,
+) -> ScrubResult<V, V> {
     if is_string(value)? {
         let text = value.string()?.expect("string value");
         let redacted = redaction::redact_route_capability(&text);
@@ -165,7 +240,7 @@ pub fn route_redact<V: ScrubValue>(
     if value.nullish()? || !object_like(value)? {
         return Ok(value);
     }
-    if let Some(mapped) = lookup(seen, value)? {
+    if let Some(mapped) = seen.get(value)? {
         return Ok(mapped);
     }
     if depth > MAX_DEPTH {
@@ -176,12 +251,12 @@ pub fn route_redact<V: ScrubValue>(
     } else {
         new_object(value)?
     };
-    seen.push((value, output));
+    seen.insert(value, output);
     let mut changed = false;
     for (name, item) in entries(value)? {
         let redacted_key = redaction::redact_route_capability(&name);
         let output_key = collision_safe_key(output, &redacted_key)?;
-        let output_value = route_redact(item, seen, depth + 1)?;
+        let output_value = route_redact_seen(item, seen, depth + 1)?;
         define_value(output, &output_key, output_value)?;
         if output_key != name || !output_value.equals(item)? {
             changed = true;
@@ -190,7 +265,7 @@ pub fn route_redact<V: ScrubValue>(
     if changed {
         Ok(output)
     } else {
-        set_mapping(seen, value, value)?;
+        seen.set(value, value)?;
         Ok(value)
     }
 }
@@ -279,7 +354,7 @@ fn collect_model_controlled<V: ScrubValue>(
     descriptors: &mut Vec<Descriptor<V>>,
     depth: usize,
 ) -> ScrubResult<V, ()> {
-    let mut seen = Vec::new();
+    let mut seen = SeenSet::new();
     collect_model_controlled_inner(node, parent, slot, descriptors, &mut seen, depth)
 }
 
@@ -288,7 +363,7 @@ fn collect_model_controlled_inner<V: ScrubValue>(
     parent: V,
     slot: Slot,
     descriptors: &mut Vec<Descriptor<V>>,
-    seen: &mut Vec<V>,
+    seen: &mut SeenSet<V>,
     depth: usize,
 ) -> ScrubResult<V, ()> {
     if is_string(node)? {
@@ -297,13 +372,13 @@ fn collect_model_controlled_inner<V: ScrubValue>(
     if node.nullish()? || !object_like(node)? {
         return Ok(());
     }
-    if mapping_contains(seen, node)? {
+    if seen.contains(node)? {
         return Ok(());
     }
     if depth > MAX_DEPTH {
         return Err(too_deep(node));
     }
-    seen.push(node);
+    seen.insert(node);
     if is_array(node)? {
         for index in 0..array_length(node)? {
             let item = get_element(node, index)?;
@@ -597,11 +672,22 @@ fn rename_key<V: ScrubValue>(descriptor: &Descriptor<V>) -> ScrubResult<V, ()> {
 /// `scrubProviderSemanticStructure(event, secrets)`.
 pub fn scrub_semantic_structure<V: ScrubValue>(event: V, secrets: &Secrets) -> ScrubResult<V, V> {
     if event.nullish()? || !object_like(event)? {
-        return route_redact(event, &mut Vec::new(), 0);
+        return route_redact_seen(event, &mut SeenMap::new(), 0);
     }
-    let output = clone_structured(event, &mut Vec::new(), 0)?;
+    if secrets.is_empty() {
+        return route_redact_seen(event, &mut SeenMap::new(), 0);
+    }
+    let ty = get_property(event, &key("type"))?.string()?;
+    let needs_semantic = is_type(ty.as_ref(), "assistant")
+        || is_type(ty.as_ref(), "user")
+        || is_type(ty.as_ref(), "tool_start")
+        || is_type(ty.as_ref(), "tool_update")
+        || is_type(ty.as_ref(), "tool_result");
+    if !needs_semantic {
+        return route_redact_seen(event, &mut SeenMap::new(), 0);
+    }
+    let output = clone_structured(event, &mut SeenMap::new(), 0)?;
     let mut descriptors = Vec::new();
-    let ty = get_property(output, &key("type"))?.string()?;
     if is_type(ty.as_ref(), "assistant") || is_type(ty.as_ref(), "user") {
         let message = get_property(output, &key("message"))?;
         if !message.nullish()? {
@@ -630,5 +716,5 @@ pub fn scrub_semantic_structure<V: ScrubValue>(event: V, secrets: &Secrets) -> S
         )?;
     }
     let changed = apply_semantic_redactions(&mut descriptors, secrets)?;
-    route_redact(if changed { output } else { event }, &mut Vec::new(), 0)
+    route_redact_seen(if changed { output } else { event }, &mut SeenMap::new(), 0)
 }

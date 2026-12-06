@@ -51,6 +51,54 @@ pub enum Event {
     },
 }
 
+#[derive(Debug)]
+pub(crate) enum ChannelEvent {
+    Message {
+        raw: String,
+        parsed: Value,
+    },
+    Error(String),
+    HookCallback {
+        request_id: String,
+        input: Value,
+    },
+    ControlCancel {
+        request_id: String,
+    },
+    Exit {
+        code: Option<i32>,
+        signal: Option<String>,
+        stderr_tail: String,
+    },
+}
+
+impl ChannelEvent {
+    fn into_event(self) -> Event {
+        match self {
+            ChannelEvent::Message { raw, .. } => Event::Message(raw),
+            ChannelEvent::Error(err) => Event::Error(err),
+            ChannelEvent::HookCallback { request_id, input } => {
+                Event::HookCallback { request_id, input }
+            }
+            ChannelEvent::ControlCancel { request_id } => Event::ControlCancel { request_id },
+            ChannelEvent::Exit {
+                code,
+                signal,
+                stderr_tail,
+            } => Event::Exit {
+                code,
+                signal,
+                stderr_tail,
+            },
+        }
+    }
+}
+
+enum EventSink {
+    Callback(Box<dyn Fn(Event) + Send + Sync>),
+    Channel(mpsc::Sender<ChannelEvent>),
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StartInput {
@@ -83,7 +131,7 @@ enum InitState {
 }
 
 struct Inner {
-    callback: Box<dyn Fn(Event) + Send + Sync>,
+    sink: EventSink,
     state: Mutex<LaneState>,
     pending: Mutex<HashMap<String, (PendingKind, oneshot::Sender<ControlResponse>)>>,
     writer: Mutex<Option<mpsc::UnboundedSender<WriteCmd>>>,
@@ -93,19 +141,67 @@ struct Inner {
     stderr: Arc<Mutex<String>>,
     alive: AtomicBool,
     protocol_failed: AtomicBool,
+    protocol_failed_notify: Notify,
     pid: AtomicI32,
     control_timeout_ms: AtomicU64,
 }
 
 impl Inner {
+    async fn emit_async(&self, event: ChannelEvent) {
+        match &self.sink {
+            EventSink::Callback(callback) => (callback)(event.into_event()),
+            EventSink::Channel(sender) => {
+                if self.protocol_failed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let failed = self.protocol_failed_notify.notified();
+                tokio::pin!(failed);
+                // Re-check after registering the waiter so a concurrent
+                // fail_protocol notification cannot be missed.
+                if self.protocol_failed.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut failed => {}
+                    _ = sender.send(event) => {}
+                }
+            }
+        }
+    }
+
+    fn emit_terminal_sync(&self, event: ChannelEvent) {
+        match &self.sink {
+            EventSink::Callback(callback) => (callback)(event.into_event()),
+            EventSink::Channel(sender) => {
+                if let Err(mpsc::error::TrySendError::Full(event)) = sender.try_send(event) {
+                    let sender = sender.clone();
+                    tokio::spawn(async move {
+                        let _ = sender.send(event).await;
+                    });
+                }
+            }
+        }
+    }
+
+    async fn emit_terminal_async(&self, event: ChannelEvent) {
+        match &self.sink {
+            EventSink::Callback(callback) => (callback)(event.into_event()),
+            EventSink::Channel(sender) => {
+                let _ = sender.send(event).await;
+            }
+        }
+    }
+
     // 协议失效只有一个终态；后续缓冲帧不得再成为成功结果。
     fn fail_protocol(&self, reason: &str) {
         if self.protocol_failed.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.protocol_failed_notify.notify_waiters();
         self.fail_pending(reason);
         self.fail_init(reason);
-        (self.callback)(Event::Error(reason.to_string()));
+        self.emit_terminal_sync(ChannelEvent::Error(reason.to_string()));
         if let Some(sender) = self.kill.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = sender.send(Some("SIGKILL".into()));
         }
@@ -231,11 +327,11 @@ impl Inner {
             .request_id()
     }
 
-    fn handle_line(self: &Arc<Self>, line: &str) {
+    async fn handle_line(self: &Arc<Self>, line: &str) {
         if self.protocol_failed.load(Ordering::SeqCst) {
             return;
         }
-        let classified = match claude_lane::classify_line(line) {
+        let (classified, parsed) = match claude_lane::classify_line_parsed(line) {
             Ok(classified) => classified,
             Err(message) => {
                 self.fail_protocol(&message);
@@ -274,13 +370,15 @@ impl Inner {
                 }
             }
             Classified::HookCallback(hook) => {
-                (self.callback)(Event::HookCallback {
+                self.emit_async(ChannelEvent::HookCallback {
                     request_id: hook.request_id,
                     input: hook.input,
-                });
+                })
+                .await;
             }
             Classified::ControlCancel { request_id } => {
-                (self.callback)(Event::ControlCancel { request_id });
+                self.emit_async(ChannelEvent::ControlCancel { request_id })
+                    .await;
             }
             Classified::UnknownControlRequest {
                 request_id,
@@ -296,8 +394,11 @@ impl Inner {
                 }
             }
             Classified::Stream(text) => {
-                // Delivered verbatim: one JSON.parse on the JS side.
-                (self.callback)(Event::Message(text));
+                self.emit_async(ChannelEvent::Message {
+                    raw: text,
+                    parsed: parsed.unwrap_or(Value::Null),
+                })
+                .await;
             }
         }
     }
@@ -309,10 +410,10 @@ pub struct ClaudeProcess {
 }
 
 impl ClaudeProcess {
-    pub fn new(callback: impl Fn(Event) + Send + Sync + 'static) -> Self {
+    fn from_sink(sink: EventSink) -> Self {
         Self {
             inner: Arc::new(Inner {
-                callback: Box::new(callback),
+                sink,
                 state: Mutex::new(LaneState::new(claude_lane::random_prefix())),
                 pending: Mutex::new(HashMap::new()),
                 writer: Mutex::new(None),
@@ -322,11 +423,24 @@ impl ClaudeProcess {
                 stderr: Arc::new(Mutex::new(String::new())),
                 alive: AtomicBool::new(false),
                 protocol_failed: AtomicBool::new(false),
+                protocol_failed_notify: Notify::new(),
                 pid: AtomicI32::new(0),
                 control_timeout_ms: AtomicU64::new(10_000),
             }),
             started: AtomicBool::new(false),
         }
+    }
+
+    pub fn new(callback: impl Fn(Event) + Send + Sync + 'static) -> Self {
+        Self::from_sink(EventSink::Callback(Box::new(callback)))
+    }
+
+    /// Backpressured channel-backed constructor for native Rust turn hosts.
+    /// When the consumer falls behind, `reader_loop` awaits channel capacity
+    /// instead of dropping frames or failing the turn.
+    pub(crate) fn with_channel(capacity: usize) -> (Self, mpsc::Receiver<ChannelEvent>) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        (Self::from_sink(EventSink::Channel(tx)), rx)
     }
 
     pub fn pid(&self) -> i32 {
@@ -671,7 +785,7 @@ async fn reader_loop(mut stdout: ChildStdout, inner: Arc<Inner>) {
             Ok(0) => break,
             Ok(read) => {
                 for line in framer.push(&buffer[..read]) {
-                    inner.handle_line(&line);
+                    inner.handle_line(&line).await;
                     if inner.protocol_failed.load(Ordering::SeqCst) {
                         return;
                     }
@@ -684,7 +798,7 @@ async fn reader_loop(mut stdout: ChildStdout, inner: Arc<Inner>) {
         }
     }
     if let Some(tail) = framer.finish() {
-        inner.handle_line(&tail);
+        inner.handle_line(&tail).await;
     }
 }
 
@@ -788,11 +902,13 @@ async fn supervise(
     };
     inner.fail_pending("Claude Code process exited");
     inner.fail_init("Claude Code process exited");
-    (inner.callback)(Event::Exit {
-        code,
-        signal,
-        stderr_tail: tail,
-    });
+    inner
+        .emit_terminal_async(ChannelEvent::Exit {
+            code,
+            signal,
+            stderr_tail: tail,
+        })
+        .await;
 }
 
 #[cfg(unix)]
