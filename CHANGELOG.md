@@ -7,7 +7,8 @@ All notable changes to MultiCC are documented in this file.
 - Fix the iOS over-the-air install: the Rust gateway dropped the real bundle identifier (`com.multicc.multiccApp`) because its check only accepted lowercase letters, so the install page answered `installable: false` and the manifest was a 404. The check is case-insensitive again, as the retired implementation was (`9493df72f`).
 - Voice runs without a Node child: the gateway service, the ASR and Qwen installers, the supervisor and the voice proxy are native, with `voice_no_node` coverage (`c64fb3a91`).
 - More host services are native: CLI tools, host operations, the iOS UDID flow, maintenance, plugins, provider relay, quota, session zip bundles, skill sync, the advanced task shell, tunnel settings, LAN discovery, text-to-speech and router tools (`fd52eb7cf`).
-- The Android and iOS apps stay at **2.50.6 (build 210)**; this release has no `app/` changes.
+- Voice dictation is reworked across the Rust voice service, the browser voice stream and the app: local ASR handling, the voice composer and the WebSocket ticket service (`b43aa1600`, `83f768a59`).
+- Upgrade the Flutter mobile app to **2.50.7 (build 211)** with the voice dictation and composer changes; the official APK and the iOS OTA build follow this release.
 
 ## v2.26.11 - Windows launcher fix, v2.26.10 reissued (2026-12-05)
 
