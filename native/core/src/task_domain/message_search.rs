@@ -713,8 +713,8 @@ fn stage_transcript(
     let now = now_epoch_ms();
     let file_size = metadata.len();
     let (dev, ino) = file_dev_ino(metadata);
-    let can_resume = tail_opt.and_then(|tail| {
-        if tail.off > 0
+    let can_resume = tail_opt.filter(|tail| {
+        tail.off > 0
             && file_size >= tail.off
             && tail.ord >= 0
             && tail.dir == dir
@@ -723,11 +723,6 @@ fn stage_transcript(
             && tail.full_at > 0
             && now.saturating_sub(tail.full_at) < FULL_RECHECK_MS
             && window_digest(&mut file, tail.off).ok().as_deref() == Some(tail.win.as_str())
-        {
-            Some(tail)
-        } else {
-            None
-        }
     });
 
     if let Some(tail) = can_resume {

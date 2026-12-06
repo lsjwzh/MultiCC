@@ -1,6 +1,6 @@
 # mbrowser 命令参考
 
-`mbrowser` 是 MultiCC 自带的原生 Rust 浏览器执行层（通过 `multicc-gateway mbrowser` 运行，无需 Node.js 或 Python，macOS 11+ / Linux / Windows 可用）。默认 profile `main` 是用户的日常 Chrome，经 MultiCC 的 CDP 网关操作；需要隔离时它也能自己启一台专用 Chrome。不需要 Python、不需要第三方 CLI。
+`mbrowser` 是 MultiCC 自带的原生 Rust 浏览器执行层，通过 `multicc-gateway mbrowser` 运行。macOS 11+ 和 Linux 支持通过本机守护进程操作 Chrome，包括默认的 `main` profile 和专用 Chrome。Windows 提供环境查询及隔离插件支持的只读操作。
 
 入口：`<skill_dir>/bin/mbrowser`（`<skill_dir>` 通常是 `~/.agents/skills/multicc-browser`）。本文用 `MB=<skill_dir>/bin/mbrowser` 简写。
 
@@ -8,7 +8,7 @@
 
 - **`main`（默认）= 用户的日常 Chrome**。只经 MultiCC 的 CDP 网关 `multicc-cdpd` 连接（`ws://127.0.0.1:<port>/cdp/<token>?activePort=default&lane=mbrowser-main`）：网关对这台 Chrome 只保留一条已授权的连接，Chrome 144+ 的“允许远程调试？”弹窗由网关用辅助功能自动点「允许」（点不掉才请用户点一次），守护进程重启、技能升级、别的会话都复用它；网关还给每个调用方独立的浏览器级会话，抢同一个标签返回 `cdp-target-busy`。主浏览器**绝不直连**（直连就是第二个弹窗）。
   - 它的远程调试是 `chrome://inspect/#remote-debugging` 里的开关（Chrome 136 起默认 profile 只能这样开），Chrome 把它记在 `Local State` 的 `devtools.remote_debugging.user-enabled`，重启后仍生效。
-  - 主浏览器没在运行时，mbrowser 用主 profile **在后台**启动它（macOS `open -g -a "Google Chrome"`，Linux/Windows 直接起 `chrome`，都不带任何参数），等它打开调试端口后经网关连接。正在运行却没开调试时报 `main_not_debuggable`，绝不重启用户的浏览器。
+  - 主浏览器没在运行时，mbrowser 用主 profile **在后台**启动它（macOS `open -g -a "Google Chrome"`，Linux 直接起 `chrome`，都不带任何参数），等它打开调试端口后经网关连接。正在运行却没开调试时报 `main_not_debuggable`，绝不重启用户的浏览器。
   - mbrowser 永远不关闭、不重启、不激活主浏览器：`stop main` 只停守护进程，`set-mode`/`--headed`/`--headless` 对 main 一律拒绝；主浏览器被用户关掉后，守护进程不会自己把它重新打开，等下一条命令才会（后台）启动。
   - 网关二进制按这个顺序找：`$MULTICC_CDP_BIN` → `$MULTICC_GATEWAY_BIN` / 当前可执行文件同目录 → `$MULTICC_RUST_ADDON` 同目录 → `PATH`；网关已在运行时直接走它的 socket，不需要二进制。
 - **每个 profile 一个常驻守护进程**：detached 后台进程，CLI 退出、MultiCC 重启都不影响它；它负责启动并持有专用 Chrome、保持唯一一条 CDP WebSocket、维护元素引用表、Chrome 死掉自动拉起。

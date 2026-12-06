@@ -437,8 +437,8 @@ impl PageSession {
             (entry, stale)
         };
 
-        if !need_re_resolve {
-            if self
+        if !need_re_resolve
+            && self
                 .send(
                     "DOM.resolveNode",
                     json!({ "backendNodeId": entry.backend_dom_node_id }),
@@ -446,9 +446,8 @@ impl PageSession {
                 )
                 .await
                 .is_ok()
-            {
-                return Ok(entry);
-            }
+        {
+            return Ok(entry);
         }
 
         let params = match &entry.frame_id {

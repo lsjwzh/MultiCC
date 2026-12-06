@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use crate::actions;
 use crate::cdp::{self, CdpClient};
 use crate::chrome as CH;
@@ -6,10 +7,14 @@ use crate::gateway;
 use crate::main_chrome;
 use crate::page_session::PageSession;
 use crate::paths as P;
+#[cfg(unix)]
 use crate::seed;
 use crate::version::VERSION;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+#[cfg(unix)]
+use serde_json::Map;
+use serde_json::{json, Value};
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -17,6 +22,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const HEALTH_INTERVAL_MS: u64 = 15_000;
@@ -324,6 +330,7 @@ impl Daemon {
             .push(message);
     }
 
+    #[cfg(unix)]
     fn take_notices(&self, owner: &str) -> Vec<String> {
         let mut g = self.inner.lock().unwrap();
         g.notices.remove(owner).unwrap_or_default()
@@ -415,7 +422,7 @@ impl Daemon {
                 }),
             ));
         }
-        items.sort_by(|a, b| b.0.cmp(&a.0));
+        items.sort_by_key(|item| Reverse(item.0));
         items.into_iter().map(|(_, v)| v).collect()
     }
 
@@ -575,6 +582,7 @@ impl Daemon {
         }))
     }
 
+    #[cfg(unix)]
     fn get_or_create_page_session(&self, target_id: &str) -> MbResult<Arc<PageSession>> {
         let mut g = self.inner.lock().unwrap();
         let cdp = g
@@ -1033,6 +1041,7 @@ impl Daemon {
         })
     }
 
+    #[cfg(unix)]
     async fn ensure_ready(self: &Arc<Self>) -> MbResult<()> {
         let (is_ready, kind, attach_only, gw_attach) = {
             let g = self.inner.lock().unwrap();
@@ -1062,6 +1071,7 @@ impl Daemon {
         self.relaunch("lazy (next command)").await
     }
 
+    #[cfg(unix)]
     async fn handle_request(self: &Arc<Self>, req: Value) -> MbResult<Value> {
         let cmd = req
             .get("cmd")

@@ -267,7 +267,7 @@ pub async fn start(name: &str, args: StartArgs, url: Option<&str>) -> MbResult<V
         let ping = client::ensure_daemon(name, &opts).await?;
         let status = client::call(name, "status", json!({}), None, None, Some(&opts), None).await?;
         return Ok(json!({
-            "text": format!("started main (everyday Chrome via multicc-cdpd)"),
+            "text": "started main (everyday Chrome via multicc-cdpd)",
             "ping": ping,
             "status": status,
             "restarted": Value::Null,

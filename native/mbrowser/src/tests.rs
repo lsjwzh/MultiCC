@@ -376,12 +376,22 @@ fn isolation_sites_routing_and_sqlite() {
     assert!(env1.public_json().get("sourceRevision").is_none());
 
     // tiktok.com hits visits > 0 -> routes to iso:shop
-    let rd = route_target("https://seller-us.tiktok.com", &[env1.clone()], "main").unwrap();
+    let rd = route_target(
+        "https://seller-us.tiktok.com",
+        std::slice::from_ref(&env1),
+        "main",
+    )
+    .unwrap();
     assert_eq!(rd.kind, "isolation");
     assert_eq!(rd.choice.as_deref(), Some("iso:shop"));
 
     // doubleclick.net has only ad cookie while profile has real visits -> falls back to main
-    let rd_ad = route_target("https://doubleclick.net", &[env1.clone()], "main").unwrap();
+    let rd_ad = route_target(
+        "https://doubleclick.net",
+        std::slice::from_ref(&env1),
+        "main",
+    )
+    .unwrap();
     assert_eq!(rd_ad.kind, "fallback");
     assert_eq!(rd_ad.choice.as_deref(), Some("main"));
 

@@ -171,7 +171,7 @@ fn filter_candidates(entries: &[SiteEntry]) -> Vec<SiteEntry> {
         .filter(|e| profile_available(&e.profile))
         .cloned()
         .collect();
-    out.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at));
+    out.sort_by_key(|entry| std::cmp::Reverse(entry.last_used_at));
     out
 }
 
@@ -222,7 +222,7 @@ fn upsert(
             last_used_at: now,
         });
     }
-    list.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at));
+    list.sort_by_key(|entry| std::cmp::Reverse(entry.last_used_at));
     let out = filter_candidates(list);
     let val = serde_json::to_value(&map)
         .map_err(|e| MbError::new("io", format!("serialize registry: {e}")))?;

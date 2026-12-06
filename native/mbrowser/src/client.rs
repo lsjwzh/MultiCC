@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 
@@ -107,6 +108,8 @@ pub async fn shutdown_once(name: &str, keep_chrome: bool) -> MbResult<Value> {
 }
 
 pub async fn wait_for_socket_gone(socket_path: &Path, timeout_ms: u64) -> bool {
+    #[cfg(not(unix))]
+    let _ = socket_path;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
         #[cfg(unix)]
