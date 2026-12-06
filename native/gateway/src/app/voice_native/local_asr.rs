@@ -245,6 +245,8 @@ type FnAcceptWaveformOffline = unsafe extern "C" fn(*const c_void, i32, *const f
 type FnDecodeOfflineStream = unsafe extern "C" fn(*const c_void, *const c_void);
 type FnGetOfflineStreamResultAsJson = unsafe extern "C" fn(*const c_void) -> *const c_char;
 type FnDestroyOfflineStreamResultJson = unsafe extern "C" fn(*const c_char);
+// Only the unix loader reads the library version string.
+#[cfg_attr(not(unix), allow(dead_code))]
 type FnGetVersionStr = unsafe extern "C" fn() -> *const c_char;
 
 struct SherpaApi {
