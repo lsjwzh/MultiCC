@@ -13,6 +13,7 @@ use express::RequestCtx;
 
 mod business;
 mod delivery;
+pub(crate) mod fcm_transport;
 pub(crate) mod native_channels;
 
 const PUBLIC: &str = "VAPID_PUBLIC_KEY";
@@ -217,6 +218,7 @@ pub async fn health(app: &super::App, ctx: &RequestCtx) -> Response<Body> {
 pub(super) struct PushDelivery {
     business: business::Business,
     health: std::sync::Mutex<DeliveryHealth>,
+    pub(super) fcm: fcm_transport::FcmTransport,
 }
 
 #[derive(Default)]

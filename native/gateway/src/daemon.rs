@@ -53,6 +53,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         multicc_core::dotenv::config_path(&options.cwd)
     };
     let dotenv_keys = load_dotenv(&env_file);
+    prepare_windows_path();
     crate::egress_runtime::publish_host_runtime_manifest_default();
     let restart_exact_port = crate::init_restart_generation(&App::package_root(&options));
     let mut policy = match resolve_network_policy(&current_env()) {
@@ -124,6 +125,14 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     // One router for every client connection; the per-connection upstream
     // handle is attached to each request by `serve_connection`.
     let app = Arc::new(App::from_env(&options, &policy));
+    if !options.node_enabled() {
+        let data_root = app.data_root.clone();
+        let package_root = app.package_root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::app::runtime_security::secure_runtime_data(&data_root, &package_root);
+        })
+        .await;
+    }
     // §8.1: `--no-node` has no child to own the access token, shutdown flag,
     // revision or WS-ticket table, so this process owns them itself. A missing
     // or unrepresentable token installs nothing: the auth-gated routes keep
@@ -290,6 +299,8 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         .map(|rt| tokio::spawn(rt.clone().run(app.clone())));
     let classify_scan_worker = (!options.node_enabled())
         .then(|| crate::app::turn_classify::start_periodic_scan(app.clone()));
+    let message_search_worker = (!options.node_enabled())
+        .then(|| crate::app::message_search_worker::start(app.clone()));
     let cron_worker = if options.node_enabled() {
         None
     } else {
@@ -311,6 +322,8 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             records,
         )))
     };
+    let trigger_worker = (!options.node_enabled())
+        .then(|| tokio::spawn(crate::app::trigger_scheduler::run_trigger_loop(Arc::clone(&app))));
     let account_worker =
         (!options.node_enabled()).then(|| crate::app::account_routes::start_refresh(&app));
     let orphan_worker = (!options.node_enabled()).then(|| {
@@ -349,6 +362,8 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             Arc::clone(&app),
         ))
     });
+    let pricing_worker = (!options.node_enabled() && !options.ephemeral_loopback)
+        .then(|| crate::app::quota_routes::start_pricing(&app));
     let lan_discovery_handle = if !options.node_enabled() && !options.ephemeral_loopback {
         crate::lan_discovery::start_with_host(Arc::clone(&app), &policy.host, port).await
     } else {
@@ -356,6 +371,14 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     };
     if !options.node_enabled() && !options.ephemeral_loopback {
         crate::app::cli_tools_native::start_update_watch(Arc::clone(&app), app.cli_tools.clone());
+        let app_agent = Arc::clone(&app);
+        tokio::spawn(async move {
+            let _ = crate::app::host_ops_routes::ensure_agent_on_start(&app_agent).await;
+        });
+        tokio::spawn(crate::app::cdpd_provisioner::ensure_on_start(
+            app.package_root.clone(),
+            app.home_dir.clone(),
+        ));
         if let Ok(records) = app.session_records() {
             let voice_native = Arc::clone(&app.voice_native);
             tokio::spawn(async move {
@@ -562,6 +585,10 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         worker.abort();
         let _ = worker.await;
     }
+    if let Some(worker) = message_search_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
     if let Some(worker) = aux_worker {
         worker.abort();
         let _ = worker.await;
@@ -575,6 +602,10 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         let _ = worker.await;
     }
     if let Some(worker) = cron_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    if let Some(worker) = trigger_worker {
         worker.abort();
         let _ = worker.await;
     }
@@ -622,6 +653,10 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         worker.abort();
         let _ = worker.await;
     }
+    if let Some(worker) = pricing_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
     if let Some(handle) = lan_discovery_handle {
         handle.stop().await;
     }
@@ -662,6 +697,57 @@ fn load_dotenv(path: &Path) -> Vec<String> {
         .map(|(key, _)| key)
         .collect()
 }
+
+#[cfg(windows)]
+fn prepare_windows_path() {
+    let local_app_data = std::env::var("LOCALAPPDATA").ok().filter(|v| !v.is_empty());
+    let mut git_install_paths = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(root) = std::env::var(var) {
+            if !root.is_empty() {
+                git_install_paths.push(format!("{root}\\Git"));
+            }
+        }
+    }
+    if let Some(local) = local_app_data.as_deref() {
+        git_install_paths.push(format!("{local}\\Programs\\Git"));
+    }
+    let input = serde_json::json!({
+        "localAppData": local_app_data,
+        "gitInstallPaths": git_install_paths,
+    })
+    .to_string();
+    let Ok(raw) = multicc_core::windows_tools::scan(&input) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let Some(dirs) = parsed.get("pathDirs").and_then(serde_json::Value::as_array) else {
+        return;
+    };
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&current_path).collect();
+    let mut changed = false;
+    for dir in dirs.iter().filter_map(serde_json::Value::as_str) {
+        let candidate = std::path::PathBuf::from(dir);
+        if !entries
+            .iter()
+            .any(|existing| existing.to_string_lossy().eq_ignore_ascii_case(dir))
+        {
+            entries.push(candidate);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(joined) = std::env::join_paths(entries) {
+            std::env::set_var("PATH", joined);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn prepare_windows_path() {}
 
 fn current_env() -> Map<String, Value> {
     std::env::vars()

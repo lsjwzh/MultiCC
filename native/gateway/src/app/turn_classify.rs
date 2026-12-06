@@ -469,7 +469,6 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let system_prompt = build_system_prompt(prior_goal.as_deref());
     let anchor_id = trigger
         .anchor_message_id
         .clone()
@@ -491,6 +490,48 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         });
+    let search_user = history_ctx
+        .latest_user_text
+        .clone()
+        .or_else(|| history_ctx.first_user_text.clone())
+        .unwrap_or_default();
+    let search_reply = history_ctx
+        .latest_assistant_text
+        .clone()
+        .or_else(|| trigger.latest_reply.clone())
+        .unwrap_or_default();
+    let related_tasks = if !search_user.is_empty() || !search_reply.is_empty() {
+        let root = app.data_root.clone();
+        let sid = session_id.clone();
+        let exclude: Vec<String> = task_id.iter().cloned().collect();
+        tokio::task::spawn_blocking(move || {
+            let Ok(board_val) = task_native::read_board(&root) else {
+                return Vec::new();
+            };
+            task_board_classify::related_tasks_for_turn(
+                &root,
+                &board_val,
+                &sid,
+                &search_user,
+                &search_reply,
+                &exclude,
+            )
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut system_prompt = build_system_prompt(prior_goal.as_deref());
+    if let Some(related_section) = task_board_classify::format_related_tasks_section(&related_tasks)
+    {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&related_section);
+    }
+    let related_task_ids: Vec<&str> = related_tasks
+        .iter()
+        .map(|cand| cand.task_id.as_str())
+        .collect();
     let Ok(job_id) = random_uuid_v4() else {
         if let Some(deferral) = trigger.push_deferral.as_ref() {
             fire_fallback_push(&app, &session_id, trigger.turn_id.as_deref(), deferral);
@@ -550,6 +591,7 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
             "source": trigger.source,
             "turnId": trigger.turn_id,
             "taskId": task_id,
+            "relatedTaskIds": related_task_ids,
             "anchorMessageId": anchor_id,
             "maxTokens": CLASSIFY_MAX_TOKENS,
         },
@@ -745,6 +787,28 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
             .await;
             if emitted.iter().any(|kind| kind == "task.achieved") {
                 super::memory_auto::enqueue_employee_distill(Arc::clone(&app), session_id.clone());
+                if let Some(tid) = committed.next_task_state["taskId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    let app_for_task = Arc::clone(&app);
+                    let sid = session_id.clone();
+                    let tid = tid.to_owned();
+                    let title = committed.next_task_state["goal"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    tokio::spawn(async move {
+                        let _ = super::memory_auto::enqueue_task_memory_distill(
+                            &app_for_task,
+                            &sid,
+                            &tid,
+                            &title,
+                        )
+                        .await;
+                    });
+                }
             }
         }
         app.native_chat.publish(

@@ -23,22 +23,6 @@ const CHANNEL_TARGETS_TIMEOUT: Duration = Duration::from_secs(3);
 
 // ── FCM devices (`fcm-tokens.json`) ─────────────────────────────────────────
 
-fn fcm_project_id() -> Option<String> {
-    std::env::var("FCM_PROJECT_ID")
-        .ok()
-        .or_else(|| std::env::var("FIREBASE_PROJECT_ID").ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
-
-fn fcm_credentials_configured() -> bool {
-    fcm_project_id().is_some()
-        && std::env::var("FCM_SERVICE_ACCOUNT_JSON")
-            .ok()
-            .or_else(|| std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok())
-            .is_some_and(|s| !s.trim().is_empty())
-}
-
 enum FcmStoreState {
     Loaded(Vec<Value>),
     Unreadable,
@@ -94,9 +78,49 @@ pub(crate) fn fcm_active_count(root: &Path) -> usize {
     }
 }
 
+pub(super) fn load_active_fcm_devices(root: &Path) -> Result<Vec<Value>, ()> {
+    let file = root.join("fcm-tokens.json");
+    match read_fcm_store(&file) {
+        FcmStoreState::Loaded(devices) => Ok(active_fcm_devices(&devices, now_ms())),
+        FcmStoreState::Unreadable => Err(()),
+    }
+}
+
+pub(super) fn prune_fcm_devices(
+    root: &Path,
+    stale: &[(String, String, String)],
+) -> io::Result<()> {
+    if stale.is_empty() {
+        return Ok(());
+    }
+    let file = root.join("fcm-tokens.json");
+    let _lock = provider_store::lock(&file).map_err(io::Error::other)?;
+    let FcmStoreState::Loaded(existing) = read_fcm_store(&file) else {
+        return Err(io::Error::other("fcm store unreadable"));
+    };
+    let before = existing.len();
+    // Only remove exact (id, binding, token) tuples so a concurrent token
+    // refresh registered while sends were in flight is preserved.
+    let next: Vec<Value> = existing
+        .into_iter()
+        .filter(|row| {
+            let id = row["id"].as_str().unwrap_or_default();
+            let binding = row["binding"].as_str().unwrap_or_default();
+            let token = row["token"].as_str().unwrap_or_default();
+            !stale
+                .iter()
+                .any(|(s_id, s_binding, s_token)| s_id == id && s_binding == binding && s_token == token)
+        })
+        .collect();
+    if next.len() != before {
+        state_file::write_json_atomic(&file, &json!({"version": 1, "devices": next}))?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn fcm_status(app: &App, ctx: &RequestCtx) -> Response<Body> {
     let file = app.data_root.join("fcm-tokens.json");
-    let configured = fcm_credentials_configured();
+    let configured = app.push_delivery.fcm.is_configured();
     let result = tokio::task::spawn_blocking(move || match read_fcm_store(&file) {
         FcmStoreState::Loaded(devices) => {
             (true, active_fcm_devices(&devices, now_ms()).len() as i64)
@@ -119,7 +143,7 @@ pub(crate) async fn fcm_register(app: &App, ctx: &RequestCtx, body: &Value) -> R
     if dto::invalid_fcm_register(body) {
         return express::json(ctx, 400, &dto::invalid_fcm_device_reply(), &[]);
     }
-    let configured_project = fcm_project_id();
+    let configured_project = app.push_delivery.fcm.project_id().map(str::to_owned);
     if let (Some(expected), Some(given)) = (
         configured_project.as_deref(),
         body.get("projectId").and_then(Value::as_str),
@@ -245,20 +269,17 @@ pub(crate) async fn fcm_test(app: &App, ctx: &RequestCtx, body: &Value) -> Respo
     if dto::invalid_fcm_id(body) {
         return express::json(ctx, 400, &dto::invalid_fcm_test_body(), &[]);
     }
-    let file = app.data_root.join("fcm-tokens.json");
+    let root = app.data_root.clone();
     let target_id = body["id"].as_str().unwrap_or_default().to_owned();
-    let loaded = tokio::task::spawn_blocking(move || match read_fcm_store(&file) {
-        FcmStoreState::Loaded(devices) => {
-            let active = active_fcm_devices(&devices, now_ms());
-            Ok(active.iter().any(|row| row["id"] == target_id))
-        }
-        FcmStoreState::Unreadable => Err(()),
+    let loaded = tokio::task::spawn_blocking(move || {
+        let active = load_active_fcm_devices(&root)?;
+        Ok::<Option<Value>, ()>(active.into_iter().find(|row| row["id"] == target_id))
     })
     .await;
     let Ok(storage_result) = loaded else {
         return express::json(ctx, 500, &json!({"error": "push request failed"}), &[]);
     };
-    let Ok(found) = storage_result else {
+    let Ok(device) = storage_result else {
         return express::json(
             ctx,
             502,
@@ -266,7 +287,7 @@ pub(crate) async fn fcm_test(app: &App, ctx: &RequestCtx, body: &Value) -> Respo
             &[],
         );
     };
-    if !fcm_credentials_configured() {
+    if !app.push_delivery.fcm.is_configured() {
         return express::json(
             ctx,
             502,
@@ -280,7 +301,7 @@ pub(crate) async fn fcm_test(app: &App, ctx: &RequestCtx, body: &Value) -> Respo
             &[],
         );
     }
-    if !found {
+    let Some(device) = device else {
         return express::json(
             ctx,
             502,
@@ -293,19 +314,72 @@ pub(crate) async fn fcm_test(app: &App, ctx: &RequestCtx, body: &Value) -> Respo
             }),
             &[],
         );
+    };
+    let event_id = random_uuid_v4().unwrap_or_else(|_| format!("{:x}", now_ms()));
+    let test_payload = json!({
+        "title": "MultiCC",
+        "body": "FCM test",
+        "sessionId": "",
+    });
+    let data = super::delivery::build_fcm_data(&device, &test_payload, None, &event_id);
+    let token = device["token"].as_str().unwrap_or_default();
+    let result = app.push_delivery.fcm.send(token, &data).await;
+    match result.status {
+        super::fcm_transport::FcmSendStatus::Accepted => express::json(
+            ctx,
+            200,
+            &json!({
+                "ok": true,
+                "accepted": 1,
+                "failed": 0,
+            }),
+            &[],
+        ),
+        super::fcm_transport::FcmSendStatus::Unregistered => {
+            let stale = vec![(
+                device["id"].as_str().unwrap_or_default().to_owned(),
+                device["binding"].as_str().unwrap_or_default().to_owned(),
+                token.to_owned(),
+            )];
+            let prune_root = app.data_root.clone();
+            let _ = tokio::task::spawn_blocking(move || prune_fcm_devices(&prune_root, &stale)).await;
+            express::json(
+                ctx,
+                502,
+                &json!({
+                    "ok": false,
+                    "accepted": 0,
+                    "failed": 1,
+                    "code": result.status.code(),
+                }),
+                &[],
+            )
+        }
+        super::fcm_transport::FcmSendStatus::NotConfigured => express::json(
+            ctx,
+            502,
+            &json!({
+                "ok": false,
+                "accepted": 0,
+                "failed": 0,
+                "code": "fcm_transport_unavailable",
+                "error": "Direct FCM transport is not configured",
+            }),
+            &[],
+        ),
+        super::fcm_transport::FcmSendStatus::Rejected
+        | super::fcm_transport::FcmSendStatus::Unavailable => express::json(
+            ctx,
+            502,
+            &json!({
+                "ok": false,
+                "accepted": 0,
+                "failed": 1,
+                "code": result.status.code(),
+            }),
+            &[],
+        ),
     }
-    express::json(
-        ctx,
-        502,
-        &json!({
-            "ok": false,
-            "accepted": 0,
-            "failed": 1,
-            "code": "fcm_transport_unavailable",
-            "error": "Direct FCM transport is not configured in standalone mode",
-        }),
-        &[],
-    )
 }
 
 // ── Channel subscriptions (`channel-subscriptions.json`) ────────────────────

@@ -4061,6 +4061,28 @@ async fn finish(
                         Arc::clone(app),
                         id.to_owned(),
                     );
+                    if let Some(tid) = next_task_state["taskId"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        let app_for_task = Arc::clone(app);
+                        let sid = id.to_owned();
+                        let tid = tid.to_owned();
+                        let title = next_task_state["goal"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        tokio::spawn(async move {
+                            let _ = crate::app::memory_auto::enqueue_task_memory_distill(
+                                &app_for_task,
+                                &sid,
+                                &tid,
+                                &title,
+                            )
+                            .await;
+                        });
+                    }
                 }
             }
             Err(error) => {
@@ -4188,6 +4210,17 @@ async fn finish(
     } else {
         false
     };
+    if d_newly_completed && !is_system_session {
+        let app_for_review = Arc::clone(app);
+        let sid_for_review = id.to_owned();
+        tokio::spawn(async move {
+            let _ = crate::app::memory_auto::maybe_enqueue_memory_review(
+                &app_for_review,
+                &sid_for_review,
+            )
+            .await;
+        });
+    }
     // Kick off asynchronous Aux goal/phase/goalState classification on settled
     // chat turns (`D`, or `W` when no goal has been extracted yet).
     let will_spawn_classify = durable
@@ -4231,6 +4264,9 @@ async fn finish(
                 }),
             },
         );
+    }
+    if durable && !is_system_session {
+        crate::app::message_search_worker::notify_session_updated(app, id);
     }
     if should_push_d && !defer_d_push {
         crate::app::web_push::turn_notification_with(
