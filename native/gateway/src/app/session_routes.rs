@@ -66,10 +66,14 @@ use crate::app::session_admin::guard_public_path;
 use crate::cli_bin::{self, TerminalCommand, TerminalOptions};
 
 mod native;
+mod zip_bundle;
 use crate::app::App;
 use crate::host_port;
 pub(crate) use native::{
     check_directory_removal, destroy_for_directory, destroy_task_session, retry_directory_cleanup,
+};
+pub use zip_bundle::{
+    claim_standalone, handle_standalone, handle_standalone_request, StandaloneRoute,
 };
 
 /// The host port the Node child serves (`src/routes/session-routes-host.js`).

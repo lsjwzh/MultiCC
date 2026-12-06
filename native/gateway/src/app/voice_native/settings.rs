@@ -128,12 +128,20 @@ impl VoiceSettingsStore {
     }
 
     fn tts_status(&self) -> Value {
+        let edge_cmd = detect_edge_tts_command(self.effective_env("EDGE_TTS_CMD").as_deref());
+        let edge = match edge_cmd {
+            Some(command) => json!({ "ready": true, "command": command }),
+            None => json!({
+                "ready": false,
+                "reason": "未检测到 edge-tts（请安装 pip install edge-tts 或在设置中切换云端 TTS）",
+            }),
+        };
         let openai_ready = self.effective_env("OPENAI_TTS_API_KEY").is_some()
             || self.effective_env("OPENAI_API_KEY").is_some();
         let volcano_ready = self.effective_env("VOLC_TTS_APP_ID").is_some()
             && self.effective_env("VOLC_TTS_ACCESS_TOKEN").is_some();
         json!({
-            "edge": { "ready": false, "reason": "纯 Rust 网关暂未内置 /ws/tts" },
+            "edge": edge,
             "openai": { "ready": openai_ready },
             "volcano": { "ready": volcano_ready },
         })
@@ -408,4 +416,84 @@ fn persist_env_optional(file: &Path, entries: &[(String, Option<String>)]) -> io
         format!("{}\n", lines.join("\n"))
     };
     state_file::write_text_atomic(file, &body, state_file::FILE_MODE, state_file::DIR_MODE)
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let candidate = Path::new(name);
+    if candidate.components().count() > 1 {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join(name);
+        if full.is_file() {
+            return Some(full);
+        }
+        #[cfg(windows)]
+        {
+            let with_exe = dir.join(format!("{name}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
+        }
+    }
+    None
+}
+
+fn detect_edge_tts_command(cmd_override: Option<&str>) -> Option<String> {
+    if let Some(cmd) = cmd_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = find_on_path(cmd) {
+            return Some(found.to_string_lossy().into_owned());
+        }
+    }
+    if let Some(found) = find_on_path("edge-tts") {
+        return Some(found.to_string_lossy().into_owned());
+    }
+    let mut fallback_dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        fallback_dirs.push(home.join(".local/bin"));
+        if let Ok(entries) = std::fs::read_dir(home.join("Library/Python")) {
+            for entry in entries.flatten() {
+                fallback_dirs.push(entry.path().join("bin"));
+            }
+        }
+    }
+    for dir in fallback_dirs {
+        let bin = dir.join(if cfg!(windows) {
+            "edge-tts.exe"
+        } else {
+            "edge-tts"
+        });
+        if bin.is_file() {
+            return Some(bin.to_string_lossy().into_owned());
+        }
+    }
+    let python_candidates: &[&str] = if cfg!(windows) {
+        &["python", "python3"]
+    } else {
+        &["python3", "python"]
+    };
+    for py in python_candidates {
+        let Some(py_path) = find_on_path(py) else {
+            continue;
+        };
+        let ok = std::process::Command::new(&py_path)
+            .args(["-c", "import edge_tts"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if ok {
+            return Some(format!("{} -m edge_tts", py_path.display()));
+        }
+    }
+    None
 }

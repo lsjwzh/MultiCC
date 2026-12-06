@@ -22,6 +22,7 @@ pub(crate) mod aux_runtime;
 pub(crate) mod aux_transport;
 pub mod claude_models;
 pub mod cli_switch;
+pub mod cli_tools_native;
 mod cron_calendar;
 mod cron_create;
 pub(crate) mod cron_list;
@@ -46,7 +47,9 @@ pub mod host_ops_routes;
 mod host_power;
 pub mod host_read;
 mod host_system;
+pub mod ios_udid_native;
 pub(crate) mod maintenance;
+pub(crate) mod maintenance_extra;
 pub(crate) mod memory_auto;
 mod message_page;
 pub mod model_catalogs;
@@ -82,6 +85,7 @@ pub(crate) mod session_merge;
 pub mod session_routes;
 pub mod share_entry;
 mod share_machine_routes;
+pub mod skill_sync_native;
 pub(crate) use share_machine_routes::{
     claim_proxy as claims_machine_proxy, handle_proxy as handle_machine_proxy,
 };
@@ -99,7 +103,7 @@ pub mod task_routes;
 pub mod task_shell;
 pub mod token_usage_by_role;
 pub mod token_usage_global;
-mod tunnel_settings;
+pub mod tunnel_settings;
 pub(crate) mod turn_classify;
 pub mod turn_ledger;
 pub(crate) mod unattended_runtime;
@@ -309,6 +313,7 @@ pub enum Route {
     VoiceGateway(voice_gateway::Route),
     Voice(voice_routes::Route),
     VoiceRuntime(voice_runtime::Route),
+    CliTools(cli_tools_native::Route),
 }
 
 /// Every cluster whose routes can share one path with another cluster, in the
@@ -911,6 +916,8 @@ pub struct App {
     /// Pure-Rust voice subsystem (settings, ASR downloader, Qwen Audio runtime
     /// installer/supervisor, launch registry, and `/voice-gateway/web` proxy).
     pub voice_native: Arc<voice_native::VoiceNativeRuntime>,
+    /// Pure-Rust CLI version/install/upgrade state & job table.
+    pub cli_tools: cli_tools_native::CliToolsState,
     /// The observation cache the retired Node route wrote, plus the
     /// process-local single-flight table and the system-proxy slot. `Arc` lets
     /// the leader query outlive the HTTP request that started it.
@@ -1065,6 +1072,7 @@ impl App {
             voice_runtime_write: tokio::sync::Mutex::new(()),
             voice_routes: tokio::sync::Mutex::new(()),
             voice_native,
+            cli_tools: cli_tools_native::CliToolsState::new(),
             account_subscription: subscriptions,
             outbound: crate::outbound::Outbound::from_process(),
             package_root,
@@ -1475,6 +1483,13 @@ pub async fn handle(
         }
         Route::Plugins(plugins::Route::Recheck) if !app.node_enabled => {
             return plugins::recheck_native(&app, &ctx, &body, &peer).await
+        }
+        Route::Plugins(plugins::Route::ChannelTargets) if !app.node_enabled => {
+            return plugins::targets_native(&app, &ctx).await
+        }
+        Route::CliTools(route) => {
+            return cli_tools_native::handle_with_state(&app, &app.cli_tools, route, &ctx, &body)
+                .await;
         }
         Route::Plugins(plugins::Route::Management(op)) => {
             return plugins::handle_management(&app, op, &ctx, &body, &peer).await;

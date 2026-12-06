@@ -563,6 +563,7 @@ async fn answer(
         Route::ArkQuotaGet => ark_quota(app, ctx).await,
         Route::KimiQuotaGet if !app.node_enabled => kimi_native_quota(app, ctx).await,
         Route::KimiQuotaGet => kimi_quota(ctx, host).await,
+        Route::AliyunQuotaGet if !app.node_enabled => aliyun_native_quota(app, ctx).await,
         Route::AliyunQuotaGet => aliyun_quota(ctx, host).await,
 
         Route::QoderCookiesGet if app.node_enabled => {
@@ -582,10 +583,15 @@ async fn answer(
             Ok(None) => express::json(ctx, 404, &ok_error("no saved cookies"), &[]),
             Err(_) => express::error(ctx, 500, "qoder cookie store read failed"),
         },
+        Route::OpenCodeLoginPost if !app.node_enabled => native_login(app, ctx, "opencode").await,
         Route::OpenCodeLoginPost => login(ctx, host, "opencode", "opencode.login").await,
+        Route::QoderLoginPost if !app.node_enabled => native_login(app, ctx, "qoder").await,
         Route::QoderLoginPost => login(ctx, host, "qoder", "qoder.login").await,
+        Route::KimiLoginPost if !app.node_enabled => native_login(app, ctx, "kimi").await,
         Route::KimiLoginPost => login(ctx, host, "kimi", "kimi.login").await,
+        Route::ClaudeLoginPost if !app.node_enabled => native_login(app, ctx, "claude").await,
         Route::ClaudeLoginPost => login(ctx, host, "claude", "claude.login").await,
+        Route::AliyunLoginPost if !app.node_enabled => native_login(app, ctx, "aliyun").await,
         Route::AliyunLoginPost => login(ctx, host, "aliyun", "aliyun.login").await,
         Route::ArkLoginPost if app.node_enabled => {
             let value = match call_value(ctx, host, payload("ark.login", vec![])).await {
@@ -645,7 +651,7 @@ async fn answer(
         }
         Route::BarsRefreshPost => {
             let input = bar_input(ctx, body);
-            if !bar_kind_valid(&input.kind) {
+            if !bar_kind_valid(&input.kind) && !(!app.node_enabled && input.kind == "aliyun") {
                 return express::json(
                     ctx,
                     400,
@@ -798,6 +804,17 @@ async fn kimi_quota(ctx: &RequestCtx, host: u16) -> Response<Body> {
     let status = status_of(&result);
     let bar = render_bar("kimi", Some(&result), &json!({ "cached": cached }));
     with_bar(ctx, kimi_http(&status), &result, bar)
+}
+
+async fn aliyun_native_quota(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
+    let result = native::aliyun(app).await;
+    let status = status_of(&result);
+    express::json(ctx, aliyun_http(&status), &result, &[])
+}
+
+async fn native_login(app: &Arc<App>, ctx: &RequestCtx, kind: &str) -> Response<Body> {
+    let (status, body) = native::open_login(app, kind).await;
+    express::json(ctx, status, &body, &[])
 }
 
 async fn aliyun_quota(ctx: &RequestCtx, host: u16) -> Response<Body> {
@@ -1051,6 +1068,32 @@ async fn refresh_bar(
             .cloned()
             .unwrap_or_else(|| fixed("unavailable", "codex quota refresh failed"));
         let bar = render_bar("codex", Some(&result), &json!({}));
+        return Ok(Refresh::Ok {
+            result,
+            bar,
+            missing: false,
+        });
+    }
+    if input.kind == "aliyun" && !app.node_enabled {
+        let result = native::aliyun(app).await;
+        let rendered = render_bar("aliyun", Some(&result), &json!({}));
+        let bar = if rendered.is_object() {
+            rendered
+        } else if result["status"] == "ok" {
+            json!({
+                "text": "阿里云：已获取",
+                "color": "#58a6ff",
+                "title": "阿里云百炼余量",
+                "action": Value::Null,
+            })
+        } else {
+            json!({
+                "text": "阿里云：需登录",
+                "color": "#d29922",
+                "title": result["error"].as_str().unwrap_or("需要登录阿里云百炼控制台后查询余量"),
+                "action": "login",
+            })
+        };
         return Ok(Refresh::Ok {
             result,
             bar,

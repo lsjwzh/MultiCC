@@ -44,6 +44,9 @@ use crate::app::session_admin::guard_public_path;
 use crate::app::App;
 use crate::host_port;
 
+#[path = "task_shell_advanced.rs"]
+mod advanced;
+
 /// The compatibility port mounted by `native/addon/src/task_shell_owner.rs`.
 const HOST_PATH: &str = "/api/__host/task-shell";
 
@@ -533,6 +536,27 @@ async fn call(
             ) => Some(
                 crate::ws_chat_native::lifecycle::shell_read(backend.app, payload.clone()).await,
             ),
+            Some(
+                "separation-latest"
+                | "separation-decide"
+                | "attribution-list"
+                | "attribution-accept"
+                | "attribution-dismiss"
+                | "attribution-defer"
+                | "attribution-undo"
+                | "task-operations-list"
+                | "task-operations-preview"
+                | "task-operations-apply"
+                | "task-operations-get"
+                | "task-operations-cancel"
+                | "task-operations-undo"
+                | "independent-request"
+                | "independent-list"
+                | "independent-get"
+                | "independent-apply"
+                | "independent-cancel"
+                | "independent-retry",
+            ) => Some(advanced::handle(backend.app, payload.clone()).await),
             _ => None,
         };
         if let Some(result) = result {
