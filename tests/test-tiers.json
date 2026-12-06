@@ -1025,6 +1025,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/voice_dictation_service_test.dart",
+      "tier": "other",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/voice_setup_panel_test.dart",
       "tier": "flow",
       "lane": "flutter"
