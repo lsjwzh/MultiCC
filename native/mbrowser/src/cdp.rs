@@ -149,10 +149,7 @@ impl CdpClient {
         let id = self.inner.next_listener_id.fetch_add(1, Ordering::SeqCst);
         let arc: EventHandler = Arc::new(handler);
         if let Ok(mut guard) = self.inner.listeners.lock() {
-            guard
-                .entry(method.to_string())
-                .or_default()
-                .push((id, arc));
+            guard.entry(method.to_string()).or_default().push((id, arc));
         }
         (method.to_string(), id)
     }
@@ -292,7 +289,10 @@ fn handle_incoming(inner: &Inner, msg: Value) {
             .listeners
             .lock()
             .ok()
-            .and_then(|g| g.get(method).map(|v| v.iter().map(|(_, h)| h.clone()).collect()))
+            .and_then(|g| {
+                g.get(method)
+                    .map(|v| v.iter().map(|(_, h)| h.clone()).collect())
+            })
             .unwrap_or_default();
         for h in handlers {
             h(params.clone(), sid.clone());
@@ -314,9 +314,9 @@ fn finish_closed(inner: &Inner, reason: String) {
         .map(|mut g| g.drain().collect())
         .unwrap_or_default();
     for (_id, (method, tx)) in pending {
-        let err = refusal.clone().unwrap_or_else(|| {
-            MbError::new("cdp_closed", format!("{method} abandoned: {reason}"))
-        });
+        let err = refusal
+            .clone()
+            .unwrap_or_else(|| MbError::new("cdp_closed", format!("{method} abandoned: {reason}")));
         let _ = tx.send(Err(err));
     }
     let cb = inner.on_close.lock().ok().and_then(|mut g| g.take());

@@ -1108,8 +1108,12 @@ mod tests {
         });
         let run_versions = |rt: &mut Runtime, version: Option<&str>| {
             let local_entry = match version {
-                Some(v) => json!({"cmd":"/usr/local/bin/claude","available":true,"version":v,"error":null,"bundled":[]}),
-                None => json!({"cmd":null,"available":false,"version":null,"error":null,"bundled":[]}),
+                Some(v) => {
+                    json!({"cmd":"/usr/local/bin/claude","available":true,"version":v,"error":null,"bundled":[]})
+                }
+                None => {
+                    json!({"cmd":null,"available":false,"version":null,"error":null,"bundled":[]})
+                }
             };
             rt.data_request(
                 "versions",
@@ -1128,24 +1132,51 @@ mod tests {
 
         let behind = run_versions(&mut rt, Some("2.1.325"));
         assert_eq!(behind["response"]["body"]["updateCount"], 1);
-        assert_eq!(behind["response"]["body"]["versions"]["claude"]["latest"], "2.1.332");
-        assert_eq!(behind["response"]["body"]["versions"]["claude"]["updateAvailable"], true);
-        assert_eq!(behind["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"], "behind");
-        assert_eq!(behind["response"]["body"]["versions"]["claude"]["protocolCompat"]["sdkVersion"], "0.3.332");
+        assert_eq!(
+            behind["response"]["body"]["versions"]["claude"]["latest"],
+            "2.1.332"
+        );
+        assert_eq!(
+            behind["response"]["body"]["versions"]["claude"]["updateAvailable"],
+            true
+        );
+        assert_eq!(
+            behind["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"],
+            "behind"
+        );
+        assert_eq!(
+            behind["response"]["body"]["versions"]["claude"]["protocolCompat"]["sdkVersion"],
+            "0.3.332"
+        );
 
         let matched = run_versions(&mut rt, Some("2.1.332"));
         assert_eq!(matched["response"]["body"]["updateCount"], 0);
-        assert_eq!(matched["response"]["body"]["versions"]["claude"]["updateAvailable"], false);
-        assert_eq!(matched["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"], "matched");
+        assert_eq!(
+            matched["response"]["body"]["versions"]["claude"]["updateAvailable"],
+            false
+        );
+        assert_eq!(
+            matched["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"],
+            "matched"
+        );
 
         let ahead = run_versions(&mut rt, Some("2.1.337"));
         assert_eq!(ahead["response"]["body"]["updateCount"], 0);
-        assert_eq!(ahead["response"]["body"]["versions"]["claude"]["updateAvailable"], false);
-        assert_eq!(ahead["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"], "ahead");
+        assert_eq!(
+            ahead["response"]["body"]["versions"]["claude"]["updateAvailable"],
+            false
+        );
+        assert_eq!(
+            ahead["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"],
+            "ahead"
+        );
 
         let missing = run_versions(&mut rt, None);
         assert_eq!(missing["response"]["body"]["updateCount"], 0);
-        assert_eq!(missing["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"], "unknown");
+        assert_eq!(
+            missing["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"],
+            "unknown"
+        );
 
         // Aligning from ahead (2.1.337 -> 2.1.332) must trigger post-install verification.
         rt.local = Cache {

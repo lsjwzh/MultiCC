@@ -2050,9 +2050,7 @@ async fn prepare_turn(
         TurnRunner::Claude(_) => {
             provider::Provider::load(app, &state.stored.record, Some(prompt)).await
         }
-        TurnRunner::Codex(_) => {
-            provider::Provider::load(app, &state.stored.record, None).await
-        }
+        TurnRunner::Codex(_) => provider::Provider::load(app, &state.stored.record, None).await,
         TurnRunner::Cli(_) => {
             provider::Provider::load_vendor(&app.data_root, &app.home_dir, &state.stored.record)
                 .await
@@ -4095,9 +4093,7 @@ async fn finish(
                         Arc::clone(app),
                         id.to_owned(),
                     );
-                    if let Some(tid) = next_task_state["taskId"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
+                    if let Some(tid) = next_task_state["taskId"].as_str().filter(|s| !s.is_empty())
                     {
                         let app_for_task = Arc::clone(app);
                         let sid = id.to_owned();

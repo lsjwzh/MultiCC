@@ -90,7 +90,11 @@ pub fn main_executable() -> Option<String> {
             .map(PathBuf::from)
             .collect();
         for r in roots {
-            let p = r.join("Google").join("Chrome").join("Application").join("chrome.exe");
+            let p = r
+                .join("Google")
+                .join("Chrome")
+                .join("Application")
+                .join("chrome.exe");
             if p.is_file() {
                 return Some(p.to_string_lossy().into_owned());
             }
@@ -132,7 +136,11 @@ pub async fn inspect(dir_override: Option<&Path>) -> MainInspection {
             .output()
             .ok();
         let found = out
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("chrome.exe"))
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .to_lowercase()
+                    .contains("chrome.exe")
+            })
             .unwrap_or(false);
         (None, found)
     } else {
@@ -211,7 +219,9 @@ pub async fn ensure_main(
     if before.running {
         return Err(MbError::new(
             "main_not_debuggable",
-            format!("the everyday Chrome is running without remote debugging enabled. {ENABLE_HINT}"),
+            format!(
+                "the everyday Chrome is running without remote debugging enabled. {ENABLE_HINT}"
+            ),
         ));
     }
     if !allow_launch {
@@ -234,7 +244,9 @@ pub async fn ensure_main(
     if now.running {
         return Err(MbError::new(
             "main_not_debuggable",
-            format!("launched the everyday Chrome, but remote debugging is not enabled. {ENABLE_HINT}"),
+            format!(
+                "launched the everyday Chrome, but remote debugging is not enabled. {ENABLE_HINT}"
+            ),
         ));
     }
     Err(MbError::new(

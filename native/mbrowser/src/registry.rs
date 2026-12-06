@@ -31,7 +31,14 @@ pub fn domain_from_url(input: &str) -> Option<String> {
         return None;
     }
     let lowered = trimmed.to_lowercase();
-    for bad in ["about:", "file:", "data:", "javascript:", "chrome:", "chrome-extension:"] {
+    for bad in [
+        "about:",
+        "file:",
+        "data:",
+        "javascript:",
+        "chrome:",
+        "chrome-extension:",
+    ] {
         if lowered.starts_with(bad) {
             return None;
         }
@@ -59,7 +66,11 @@ pub fn profile_available(name: &str) -> bool {
     if let Ok(cfg_path) = P::config_path(name) {
         if let Some(cfg) = P::read_json(&cfg_path) {
             if cfg.get("attachOnly").and_then(Value::as_bool) == Some(true)
-                && cfg.get("cdpUrl").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false)
+                && cfg
+                    .get("cdpUrl")
+                    .and_then(Value::as_str)
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
             {
                 return true;
             }
@@ -83,7 +94,10 @@ fn read_registry_strict(path: &Path) -> MbResult<RegistryMap> {
         Ok(raw) => serde_json::from_str::<RegistryMap>(&raw).map_err(|e| {
             MbError::new(
                 "registry_unreadable",
-                format!("{} is not valid JSON ({e}); leaving it untouched", path.display()),
+                format!(
+                    "{} is not valid JSON ({e}); leaving it untouched",
+                    path.display()
+                ),
             )
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
@@ -173,11 +187,8 @@ pub fn record_use(domain: Option<&str>, profile: &str) {
 
 pub fn tag_site(profile: &str, domain_input: &str, label: Option<&str>) -> MbResult<Value> {
     P::require_name(profile)?;
-    let domain = domain_from_url(domain_input).ok_or_else(|| {
-        MbError::usage(format!(
-            "invalid domain or URL: {domain_input}"
-        ))
-    })?;
+    let domain = domain_from_url(domain_input)
+        .ok_or_else(|| MbError::usage(format!("invalid domain or URL: {domain_input}")))?;
     let candidates = upsert(&domain, profile, label, true)?;
     Ok(json!({
         "text": format!("已登记 {profile} → {domain}"),

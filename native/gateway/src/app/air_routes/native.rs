@@ -81,8 +81,10 @@ impl Inputs {
             directories,
             store,
         )?;
-        inputs.provider_names =
-            crate::ws_chat_native::provider::provider_names_with_home(&app.data_root, &app.home_dir);
+        inputs.provider_names = crate::ws_chat_native::provider::provider_names_with_home(
+            &app.data_root,
+            &app.home_dir,
+        );
         Ok(inputs)
     }
 

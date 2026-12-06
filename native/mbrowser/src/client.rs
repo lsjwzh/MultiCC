@@ -24,11 +24,7 @@ fn next_req_id() -> u64 {
         .unwrap_or(1)
 }
 
-pub async fn request_once(
-    socket_path: &Path,
-    payload: &Value,
-    timeout_ms: u64,
-) -> MbResult<Value> {
+pub async fn request_once(socket_path: &Path, payload: &Value, timeout_ms: u64) -> MbResult<Value> {
     let path_str = socket_path.to_string_lossy().into_owned();
     let fut = async {
         #[cfg(unix)]
@@ -68,7 +64,10 @@ pub async fn request_once(
         #[cfg(not(unix))]
         {
             let _ = (payload, path_str);
-            Err(MbError::new("ipc", "Unix socket IPC unavailable on this platform"))
+            Err(MbError::new(
+                "ipc",
+                "Unix socket IPC unavailable on this platform",
+            ))
         }
     };
     timeout(Duration::from_millis(timeout_ms), fut)
@@ -76,7 +75,10 @@ pub async fn request_once(
         .map_err(|_| {
             MbError::new(
                 "timeout",
-                format!("no answer from {} within {timeout_ms}ms", socket_path.display()),
+                format!(
+                    "no answer from {} within {timeout_ms}ms",
+                    socket_path.display()
+                ),
             )
         })?
 }
@@ -174,10 +176,7 @@ pub fn startup_failure_from_log(name: &str) -> MbError {
         if let Some(cap) = boot_re.captures(line) {
             let code = cap.get(1).map(|m| m.as_str()).unwrap_or("daemon_died");
             let msg = cap.get(2).map(|m| m.as_str()).unwrap_or("startup failed");
-            return MbError::new(
-                code,
-                format!("{msg} (daemon log: {})", log.display()),
-            );
+            return MbError::new(code, format!("{msg} (daemon log: {})", log.display()));
         }
     }
     MbError::new(

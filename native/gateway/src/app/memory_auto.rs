@@ -496,7 +496,19 @@ pub(crate) fn memory_similarity(left: &str, right: &str) -> f64 {
             c.is_whitespace()
                 || matches!(
                     c,
-                    ',' | '，' | '。' | '；' | ';' | ':' | '：' | '、' | '（' | '）' | '(' | ')' | '[' | ']'
+                    ',' | '，'
+                        | '。'
+                        | '；'
+                        | ';'
+                        | ':'
+                        | '：'
+                        | '、'
+                        | '（'
+                        | '）'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
                 )
         })
         .filter(|part| !part.is_empty())
@@ -850,7 +862,8 @@ pub(crate) fn build_history_distill_job(
     if matches!(record["type"].as_str(), Some("aux" | "gateway")) {
         return None;
     }
-    let transcript = format_transcript(messages, MAX_DISTILL_MSG_CHARS, MAX_TRANSCRIPT_CHARS, vault);
+    let transcript =
+        format_transcript(messages, MAX_DISTILL_MSG_CHARS, MAX_TRANSCRIPT_CHARS, vault);
     if transcript.chars().count() < MIN_DISTILL_TRANSCRIPT_CHARS {
         return None;
     }
@@ -884,7 +897,8 @@ pub async fn enqueue_history_distill(
         return false;
     }
     let vault = app.auth.local_vault();
-    let Some(job) = build_history_distill_job(session_id, &record, messages, reason, vault.as_deref())
+    let Some(job) =
+        build_history_distill_job(session_id, &record, messages, reason, vault.as_deref())
     else {
         return false;
     };
@@ -899,8 +913,11 @@ pub async fn enqueue_history_distill(
 
 /// Track per-session completed turns and enqueue a periodic `memory_review` job when due.
 pub async fn maybe_enqueue_memory_review(app: &Arc<App>, session_id: &str) -> bool {
-    let interval =
-        resolve_review_interval(std::env::var("MULTICC_MEMORY_REVIEW_INTERVAL").ok().as_deref());
+    let interval = resolve_review_interval(
+        std::env::var("MULTICC_MEMORY_REVIEW_INTERVAL")
+            .ok()
+            .as_deref(),
+    );
     if interval == 0 {
         return false;
     }
@@ -1248,11 +1265,7 @@ async fn persist_session_memory_entries(
         return false;
     };
 
-    let Some((merged, total_len)) = merged_out
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take())
-    else {
+    let Some((merged, total_len)) = merged_out.lock().ok().and_then(|mut slot| slot.take()) else {
         return false;
     };
 
@@ -1342,7 +1355,9 @@ pub(crate) async fn on_aux_job_finished(
                 return;
             };
             let interval = resolve_review_interval(
-                std::env::var("MULTICC_MEMORY_REVIEW_INTERVAL").ok().as_deref(),
+                std::env::var("MULTICC_MEMORY_REVIEW_INTERVAL")
+                    .ok()
+                    .as_deref(),
             );
             if !committed {
                 REVIEW_GATE
@@ -1604,8 +1619,14 @@ mod tests {
 
     #[test]
     fn memory_review_gate_enforces_turn_threshold_cooldown_and_retry() {
-        assert_eq!(resolve_review_interval(None), DEFAULT_MEMORY_REVIEW_INTERVAL);
-        assert_eq!(resolve_review_interval(Some("")), DEFAULT_MEMORY_REVIEW_INTERVAL);
+        assert_eq!(
+            resolve_review_interval(None),
+            DEFAULT_MEMORY_REVIEW_INTERVAL
+        );
+        assert_eq!(
+            resolve_review_interval(Some("")),
+            DEFAULT_MEMORY_REVIEW_INTERVAL
+        );
         assert_eq!(resolve_review_interval(Some("0")), 0);
         assert_eq!(resolve_review_interval(Some("5")), 5);
 

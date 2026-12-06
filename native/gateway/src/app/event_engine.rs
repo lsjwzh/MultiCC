@@ -2338,9 +2338,8 @@ pub(crate) async fn fire_background_session_trigger(
                 .map(js::to_serde)
                 .and_then(|v| v.as_array().cloned())
                 .and_then(|list| {
-                    list.into_iter().find(|item| {
-                        item.get("id").and_then(Value::as_str) == Some(tid.as_str())
-                    })
+                    list.into_iter()
+                        .find(|item| item.get("id").and_then(Value::as_str) == Some(tid.as_str()))
                 })
         })
     })

@@ -17,7 +17,10 @@ pub struct BrowserCandidate {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    #[serde(rename = "minimumSystemVersion", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "minimumSystemVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub minimum_system_version: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub archs: Vec<String>,
@@ -30,7 +33,10 @@ pub struct BrowserCandidate {
 
 pub fn os_version() -> Option<String> {
     if cfg!(target_os = "macos") {
-        let out = Command::new("sw_vers").arg("-productVersion").output().ok()?;
+        let out = Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()?;
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !s.is_empty() {
@@ -53,7 +59,11 @@ pub fn macos_tier(version: Option<&str>) -> &'static str {
     let Some(v) = version else {
         return "unknown";
     };
-    let major: u32 = v.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let major: u32 = v
+        .split('.')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     if major == 0 {
         "unknown"
     } else if major < 11 {
@@ -161,9 +171,7 @@ pub fn inspect_macos_bundle(
     if let (Some(cur), Some(min_v)) = (os_ver, min_sys.as_deref()) {
         if compare_versions(cur, min_v) == std::cmp::Ordering::Less {
             compatible = false;
-            reason = Some(format!(
-                "requires macOS {min_v}+ (this Mac is {cur})"
-            ));
+            reason = Some(format!("requires macOS {min_v}+ (this Mac is {cur})"));
         }
     }
 
@@ -322,7 +330,11 @@ pub fn choose_browser(explicit: Option<&str>) -> MbResult<BrowserCandidate> {
     let override_path = explicit
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| std::env::var("MBROWSER_CHROME").ok().filter(|s| !s.is_empty()));
+        .or_else(|| {
+            std::env::var("MBROWSER_CHROME")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
 
     if let Some(raw) = override_path {
         let p = PathBuf::from(&raw);
@@ -508,7 +520,9 @@ pub fn resolve_mock_keychain(
     if !requested && has_marker {
         return Ok((
             true,
-            Some("profile was created with --mock-keychain; keeping --use-mock-keychain".to_string()),
+            Some(
+                "profile was created with --mock-keychain; keeping --use-mock-keychain".to_string(),
+            ),
         ));
     }
     Ok((requested, None))

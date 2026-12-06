@@ -1,8 +1,6 @@
 use super::{read_optional, Args, Layout, Result};
 use multicc_core::{
-    dotenv,
-    network_policy::resolve_network_policy,
-    restart_process::ProcessObserver,
+    dotenv, network_policy::resolve_network_policy, restart_process::ProcessObserver,
 };
 use serde_json::{json, Map, Value};
 use std::{

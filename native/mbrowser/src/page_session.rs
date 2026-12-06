@@ -110,7 +110,12 @@ impl PageSession {
             .get("sessionId")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| MbError::new("attach_failed", "Target.attachToTarget returned no sessionId"))?
+            .ok_or_else(|| {
+                MbError::new(
+                    "attach_failed",
+                    "Target.attachToTarget returned no sessionId",
+                )
+            })?
             .to_string();
 
         self.on_attached(&sid).await?;
@@ -123,47 +128,69 @@ impl PageSession {
             let sid_match = sid.to_string();
             let state = self.state.clone();
             let cdp_clone = self.cdp.clone();
-            listeners.push(self.cdp.on("Page.javascriptDialogOpening", move |params, ev_sid| {
-                if ev_sid.as_deref() != Some(sid_match.as_str()) {
-                    return;
-                }
-                let dtype = params.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-                let info = DialogInfo {
-                    dialog_type: dtype.clone(),
-                    message: params.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
-                    url: params.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
-                    default_prompt: params.get("defaultPrompt").and_then(Value::as_str).unwrap_or("").to_string(),
-                };
-                if let Ok(mut s) = state.lock() {
-                    s.dialog = Some(info);
-                }
-                if dtype == "beforeunload" {
-                    let c = cdp_clone.clone();
-                    let sid_bg = sid_match.clone();
-                    tokio::spawn(async move {
-                        let _ = c
-                            .send(
-                                "Page.handleJavaScriptDialog",
-                                json!({ "accept": true }),
-                                Some(&sid_bg),
-                                5000,
-                            )
-                            .await;
-                    });
-                }
-            }));
+            listeners.push(
+                self.cdp
+                    .on("Page.javascriptDialogOpening", move |params, ev_sid| {
+                        if ev_sid.as_deref() != Some(sid_match.as_str()) {
+                            return;
+                        }
+                        let dtype = params
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let info = DialogInfo {
+                            dialog_type: dtype.clone(),
+                            message: params
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            url: params
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            default_prompt: params
+                                .get("defaultPrompt")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        };
+                        if let Ok(mut s) = state.lock() {
+                            s.dialog = Some(info);
+                        }
+                        if dtype == "beforeunload" {
+                            let c = cdp_clone.clone();
+                            let sid_bg = sid_match.clone();
+                            tokio::spawn(async move {
+                                let _ = c
+                                    .send(
+                                        "Page.handleJavaScriptDialog",
+                                        json!({ "accept": true }),
+                                        Some(&sid_bg),
+                                        5000,
+                                    )
+                                    .await;
+                            });
+                        }
+                    }),
+            );
         }
         {
             let sid_match = sid.to_string();
             let state = self.state.clone();
-            listeners.push(self.cdp.on("Page.javascriptDialogClosed", move |_params, ev_sid| {
-                if ev_sid.as_deref() != Some(sid_match.as_str()) {
-                    return;
-                }
-                if let Ok(mut s) = state.lock() {
-                    s.dialog = None;
-                }
-            }));
+            listeners.push(
+                self.cdp
+                    .on("Page.javascriptDialogClosed", move |_params, ev_sid| {
+                        if ev_sid.as_deref() != Some(sid_match.as_str()) {
+                            return;
+                        }
+                        if let Ok(mut s) = state.lock() {
+                            s.dialog = None;
+                        }
+                    }),
+            );
         }
         {
             let sid_match = sid.to_string();
@@ -203,7 +230,12 @@ impl PageSession {
         for domain in ["Page", "Runtime", "DOM"] {
             let _ = self
                 .cdp
-                .send(&format!("{domain}.enable"), json!({}), Some(sid), ATTACH_TIMEOUT_MS)
+                .send(
+                    &format!("{domain}.enable"),
+                    json!({}),
+                    Some(sid),
+                    ATTACH_TIMEOUT_MS,
+                )
                 .await;
             if let Ok(mut s) = self.state.lock() {
                 s.enabled_domains.insert(domain.to_string());
@@ -265,7 +297,11 @@ impl PageSession {
 
     pub async fn send(&self, method: &str, params: Value, timeout_ms: u64) -> MbResult<Value> {
         let sid = self.ensure_attached().await?;
-        match self.cdp.send(method, params.clone(), Some(&sid), timeout_ms).await {
+        match self
+            .cdp
+            .send(method, params.clone(), Some(&sid), timeout_ms)
+            .await
+        {
             Ok(v) => Ok(v),
             Err(e) if cdp::is_session_gone(&e.message) => {
                 self.detach();
@@ -288,7 +324,11 @@ impl PageSession {
             )
             .await;
         if let Ok(v) = res {
-            if let Some(obj) = v.get("result").and_then(|r| r.get("value")).and_then(Value::as_object) {
+            if let Some(obj) = v
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(Value::as_object)
+            {
                 let title = obj
                     .get("title")
                     .and_then(Value::as_str)
@@ -469,9 +509,21 @@ impl PageSession {
 fn collect_child_frames(node: &Value, out: &mut Vec<(String, String, String)>, include_self: bool) {
     if include_self {
         if let Some(f) = node.get("frame") {
-            let fid = f.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-            let name = f.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            let url = f.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+            let fid = f
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let name = f
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let url = f
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             if !fid.is_empty() {
                 out.push((fid, name, url));
             }

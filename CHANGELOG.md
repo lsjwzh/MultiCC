@@ -2,6 +2,15 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.0 - Air workbenches, native browser tooling, and runtime reliability (2026-12-07)
+
+- Add desktop workbench layouts for the Air console and workspace home, including a resizable task list that adjusts page size to the available space and keeps the current rows visible while loading.
+- Ship the Rust `mbrowser` in the gateway across macOS, Windows, and Linux. The existing browser CLI keeps its isolation profiles and read-only access to supported browser environments.
+- Expand native account and CLI management with CodeBuddy account selection, Claude Code compatibility and version alignment, and better handling of official accounts in Claude and Codex subagent defaults.
+- Improve task and session recovery, including active-run reconciliation and task status reporting. Extend the Rust implementations of message search, session bundle import and export, memory maintenance, skill sync, scheduled triggers, and push delivery.
+- Improve desktop and standalone startup and restart, including the handling of pinned ports, and clarify the macOS unlock setup message on Web and mobile.
+- Upgrade Android and iOS to **2.50.8 (build 212)** with updated CLI controls, run settings, and task error labels.
+
 ## v2.26.12 - Native voice and host services without Node, iOS OTA install fix (2026-12-06)
 
 - Fix the iOS over-the-air install: the Rust gateway dropped the real bundle identifier (`com.multicc.multiccApp`) because its check only accepted lowercase letters, so the install page answered `installable: false` and the manifest was a 404. The check is case-insensitive again, as the retired implementation was (`9493df72f`).

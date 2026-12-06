@@ -201,7 +201,10 @@ fn format_prop_val(v: &Value) -> String {
 fn format_line(role: &str, name: &str, ref_id: Option<&str>, node: &Value) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !name.is_empty() {
-        parts.push(format!("{role} {}", quote_json(&truncate_chars(name, MAX_TEXT_CHARS))));
+        parts.push(format!(
+            "{role} {}",
+            quote_json(&truncate_chars(name, MAX_TEXT_CHARS))
+        ));
     } else {
         parts.push(role.to_string());
     }
@@ -217,7 +220,10 @@ fn format_line(role: &str, name: &str, ref_id: Option<&str>, node: &Value) -> St
     if VALUE_ROLES.contains(&role) {
         let val = node_value(node);
         if !val.is_empty() {
-            parts.push(format!("value={}", quote_json(&truncate_chars(&val, MAX_TEXT_CHARS))));
+            parts.push(format!(
+                "value={}",
+                quote_json(&truncate_chars(&val, MAX_TEXT_CHARS))
+            ));
         }
     }
     for key in ["checked", "pressed", "expanded", "selected"] {
@@ -331,7 +337,10 @@ impl Builder {
         }
         let role = role_of(node);
         let name = name_of(node);
-        let ignored = node.get("ignored").and_then(Value::as_bool).unwrap_or(false);
+        let ignored = node
+            .get("ignored")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         if ignored || DROP_ROLES.contains(&role.as_str()) {
             self.render_children(node, depth, &name, by_id, visited);
@@ -342,7 +351,10 @@ impl Builder {
             if !name.is_empty() {
                 self.lines.push(RenderedLine {
                     depth,
-                    text: format!("text {}", quote_json(&truncate_chars(&name, MAX_TEXT_CHARS))),
+                    text: format!(
+                        "text {}",
+                        quote_json(&truncate_chars(&name, MAX_TEXT_CHARS))
+                    ),
                     has_ref: false,
                 });
             }
@@ -424,7 +436,10 @@ impl Builder {
                 continue;
             };
             let crole = role_of(child);
-            let cignored = child.get("ignored").and_then(Value::as_bool).unwrap_or(false);
+            let cignored = child
+                .get("ignored")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if !cignored && TEXT_ROLES.contains(&crole.as_str()) {
                 let cname = name_of(child);
                 if !cname.is_empty() {

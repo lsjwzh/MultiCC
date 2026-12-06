@@ -777,7 +777,10 @@ mod tests {
             Some((_, Ok(true)))
         ));
         assert!(!shared.exists(), "managed retired shared skill removed");
-        assert!(!converted.exists(), "converted cache for retired skill removed");
+        assert!(
+            !converted.exists(),
+            "converted cache for retired skill removed"
+        );
         #[cfg(unix)]
         {
             assert!(
@@ -911,7 +914,11 @@ mod tests {
                 .mode();
             assert_eq!(bin_mode & 0o777, 0o755, "bin/* should be 0o755");
             assert_eq!(sh_mode & 0o777, 0o755, "#! scripts/* should be 0o755");
-            assert_eq!(data_mode & 0o111, 0, "non-shebang data file should stay non-exec");
+            assert_eq!(
+                data_mode & 0o111,
+                0,
+                "non-shebang data file should stay non-exec"
+            );
         }
     }
 }

@@ -349,6 +349,7 @@ async fn broadcast_web_push(app: &App, payload: &Value) -> io::Result<Counts> {
 }
 
 pub(super) async fn broadcast(app: &App, payload: &Value) -> io::Result<Counts> {
-    let (web_result, ()) = tokio::join!(broadcast_web_push(app, payload), dispatch_fcm(app, payload));
+    let (web_result, ()) =
+        tokio::join!(broadcast_web_push(app, payload), dispatch_fcm(app, payload));
     web_result
 }

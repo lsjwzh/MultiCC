@@ -214,8 +214,12 @@ pub fn write_json(path: &Path, value: &Value) -> MbResult<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp, path)
-        .map_err(|e| MbError::new("io", format!("rename {} -> {}: {e}", tmp.display(), path.display())))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        MbError::new(
+            "io",
+            format!("rename {} -> {}: {e}", tmp.display(), path.display()),
+        )
+    })?;
     Ok(())
 }
 

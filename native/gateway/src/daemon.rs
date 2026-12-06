@@ -299,8 +299,8 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         .map(|rt| tokio::spawn(rt.clone().run(app.clone())));
     let classify_scan_worker = (!options.node_enabled())
         .then(|| crate::app::turn_classify::start_periodic_scan(app.clone()));
-    let message_search_worker = (!options.node_enabled())
-        .then(|| crate::app::message_search_worker::start(app.clone()));
+    let message_search_worker =
+        (!options.node_enabled()).then(|| crate::app::message_search_worker::start(app.clone()));
     let cron_worker = if options.node_enabled() {
         None
     } else {
@@ -322,8 +322,11 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             records,
         )))
     };
-    let trigger_worker = (!options.node_enabled())
-        .then(|| tokio::spawn(crate::app::trigger_scheduler::run_trigger_loop(Arc::clone(&app))));
+    let trigger_worker = (!options.node_enabled()).then(|| {
+        tokio::spawn(crate::app::trigger_scheduler::run_trigger_loop(Arc::clone(
+            &app,
+        )))
+    });
     let account_worker =
         (!options.node_enabled()).then(|| crate::app::account_routes::start_refresh(&app));
     let orphan_worker = (!options.node_enabled()).then(|| {

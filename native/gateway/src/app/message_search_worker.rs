@@ -52,7 +52,10 @@ pub fn is_warming(data_root: &Path) -> bool {
     registry()
         .lock()
         .ok()
-        .and_then(|map| map.get(data_root).map(|s| s.warming.load(Ordering::Acquire)))
+        .and_then(|map| {
+            map.get(data_root)
+                .map(|s| s.warming.load(Ordering::Acquire))
+        })
         .unwrap_or(false)
 }
 

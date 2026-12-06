@@ -1155,7 +1155,10 @@ pub fn reference_app_type_for_cli(cli: Option<&str>) -> Option<&'static str> {
 /// its own pool must not be compared with the one being deleted. Provider ids
 /// are globally unique, which is what makes the exact-id match below sufficient.
 pub fn reference_cli_spans_pools(cli: Option<&str>) -> bool {
-    matches!(cli, Some("opencode") | Some("zcode") | Some("kimi") | Some("grok"))
+    matches!(
+        cli,
+        Some("opencode") | Some("zcode") | Some("kimi") | Some("grok")
+    )
 }
 
 /// Whether the deletion target names a managed pool at all. A blank or unknown

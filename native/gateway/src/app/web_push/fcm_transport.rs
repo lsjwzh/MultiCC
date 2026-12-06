@@ -343,11 +343,7 @@ impl FcmTransport {
     }
 
     /// Send a data-only FCM v1 message to `token`.
-    pub(crate) async fn send(
-        &self,
-        token: &str,
-        data: &BTreeMap<String, String>,
-    ) -> FcmSendResult {
+    pub(crate) async fn send(&self, token: &str, data: &BTreeMap<String, String>) -> FcmSendResult {
         let Some(creds) = self.creds() else {
             return FcmSendResult::not_configured();
         };
@@ -401,36 +397,19 @@ mod tests {
     use super::*;
     use ring::signature::{KeyPair, UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
 
-    // Throwaway 2048-bit RSA PKCS#8 private key generated strictly for unit tests.
-    const TEST_PKCS8_PEM: &str = "\
------BEGIN PRIVATE KEY-----
-MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCY4zzNA2PYPbtY
-cfHeY8zKMQNHc3gtEQ79yvgbY/2Jw02lngOKXiizi5rRXnFqaqAz+kaoDxUqp1oh
-YWjYEDDeLGlGuGByxSas2HYYbi1EC0aQ17bk7o4rJW2ymYMzfITO4Xh5N/NbzQM+
-p4/2C42Ei1Lj6kxkLOLAEztCXgsf9kHy43xrex94K6UMCMnf5I+xQZKVAnhbHVqS
-+LF5mSGR4764f64Ow5Z3ff3Geam2nLMZwf55fh8NsqFQfP2JSlAl0mimDZbXyZxt
-xmTj/qvUXArQAEKXi/yLnDcDK6j5BLB+GQE/YdQdQw7fm1R/u7HmFIadNF7fPbzJ
-a7X9FbDbAgMBAAECggEALgIkJ+XfRBG/sSwJB02tMSNywyvCfH1nr4RHCacbgzuc
-wDw/AIK5aN6YJm1vYADaWQn1/Vkcm4tlGiqALJUiv5lJzRhrHd6qdtVlJJDzWkiy
-YaAoz9fiPKW0z0xXKUVNihxb7s6hk3ysf0xZjEeJvNtYhHHbr0G6suaWrLA0VNeF
-bBr13C5HtIlWVbQVkDjtJBEsnbFrmXwTIPxgxFoIgi9OjTMPb2UcQ1/sAyJebIa+
-YgQRsNM2MXTLhkgycNy9mIsAv6xFGnQljBDFQfAUAMHVD+I0t0jBkMrSMeUvx1Es
-YenEk0G0AmnAB67y08a1LgUohRD40DWmXScRTOvmsQKBgQDO7IIAQoOXNrBtkEKb
-uallWlw6GxPm66fLgHIIdZ+nVtMN3OXrdic3/6twPvebEe9Vd20LveXrZnH6Txf7
-deC1P2dChAbLHf3Gyqw7h+8YKq/WfHxolT5bt2g9LP3S/rQC+2iywNHKlRRjQBMS
-JjeAI3lpxkgp4iUsH1Bas4c1XwKBgQC9JeRul/lF6kqOBgKgbM/0j8Wjd0iOv+qH
-0MYIq/uYV60sX3yfsubu2yV0LYXTx0STcOwl49kd3Q57tvfpRPt/x8BCAY/v2pgy
-yCuQaj59JNVG3bAvWVS0W3rjXwbYzQ2SpyLC/k/5sb+ulw5rEqY3dk106/vI+eWS
-DlK5p7oaBQKBgCyfekV+EoyogZGPG54jgrFVtC/fqQISbcQH9g929jALHEaQDZEi
-kMCVxS3WlmT9kCRZNc3jbNK/6/Jz3hMfT48mlikU+bYRyKl3CX9pCBmpEvRpMhcH
-oEP9IGCY9D/tJ3rBJsntpRBP5+6jYbl3Pl7Gx6cU2HkXyLZkJlr4/j53AoGAOPgf
-vDujxa4SdIJU6jK708I12c1EmlItdmioLNZ3+eN2ciX0aDk/GvQAbOSFKUscWXgq
-eCMPMtJw2Uw7kRPI2Cy2uGq2Cp0BOFJX5LBLT+/3GNgOh8RVIdlnwvHNIyFnlCMo
-8igcuG0T+abfndpJG+1S2QN2m4rA3WPZALgG8m0CgYBV9fvvKFaqQ+0rPii0FygV
-8kHooe4Pkm00lUMOJ/d7eSCWdRbwZkB/PH8n6ZH2RJLJzR3wxC+p8JRJ3ClzzD2P
-jqrSeAkS8RPnxWyipwpmOZw9q7ryOOvE/DkEZRvTRhualpvET8Lohw7uWtpnsmUq
-T8RUvtlL4fV+kpFYu1GDxA==
------END PRIVATE KEY-----";
+    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+    use std::sync::OnceLock;
+
+    fn test_pkcs8_pem() -> &'static str {
+        static KEY: OnceLock<String> = OnceLock::new();
+        KEY.get_or_init(|| {
+            rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048)
+                .expect("generate an ephemeral RSA test key")
+                .to_pkcs8_pem(LineEnding::LF)
+                .expect("encode the test key as PKCS#8")
+                .to_string()
+        })
+    }
 
     #[test]
     fn validates_project_id_and_credentials_json() {
@@ -446,7 +425,7 @@ T8RUvtlL4fV+kpFYu1GDxA==
             "type": "service_account",
             "project_id": "multicc-prod-01",
             "client_email": "fcm@multicc-prod-01.iam.gserviceaccount.com",
-            "private_key": TEST_PKCS8_PEM,
+            "private_key": test_pkcs8_pem(),
         })
         .to_string();
         let creds = parse_credentials_json(&good_json).expect("valid credentials");
@@ -460,7 +439,7 @@ T8RUvtlL4fV+kpFYu1GDxA==
             "type": "authorized_user",
             "project_id": "multicc-prod-01",
             "client_email": "fcm@multicc-prod-01.iam.gserviceaccount.com",
-            "private_key": TEST_PKCS8_PEM,
+            "private_key": test_pkcs8_pem(),
         })
         .to_string();
         assert!(parse_credentials_json(&wrong_type).is_err());
@@ -469,7 +448,7 @@ T8RUvtlL4fV+kpFYu1GDxA==
             "type": "service_account",
             "project_id": "../evil",
             "client_email": "fcm@multicc-prod-01.iam.gserviceaccount.com",
-            "private_key": TEST_PKCS8_PEM,
+            "private_key": test_pkcs8_pem(),
         })
         .to_string();
         assert!(parse_credentials_json(&bad_project).is_err());
@@ -478,7 +457,7 @@ T8RUvtlL4fV+kpFYu1GDxA==
             "type": "service_account",
             "project_id": "multicc-prod-01",
             "client_email": "   ",
-            "private_key": TEST_PKCS8_PEM,
+            "private_key": test_pkcs8_pem(),
         })
         .to_string();
         assert!(parse_credentials_json(&empty_email).is_err());
@@ -487,7 +466,7 @@ T8RUvtlL4fV+kpFYu1GDxA==
             "type": "service_account",
             "project_id": "multicc-prod-01",
             "client_email": "fcm@multicc-prod-01.iam.gserviceaccount.com",
-            "private_key": "-----BEGIN PRIVATE KEY-----\nnotvalid\n-----END PRIVATE KEY-----",
+            "private_key": "-----BEGIN INVALID-----\nnotvalid\n-----END INVALID-----",
         })
         .to_string();
         assert!(parse_credentials_json(&bad_pem).is_err());
@@ -499,7 +478,7 @@ T8RUvtlL4fV+kpFYu1GDxA==
             "type": "service_account",
             "project_id": "multicc-prod-01",
             "client_email": "fcm@multicc-prod-01.iam.gserviceaccount.com",
-            "private_key": TEST_PKCS8_PEM,
+            "private_key": test_pkcs8_pem(),
         })
         .to_string();
         let creds = parse_credentials_json(&good_json).expect("credentials");

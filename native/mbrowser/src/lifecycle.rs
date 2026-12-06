@@ -77,13 +77,20 @@ pub async fn profiles() -> MbResult<Value> {
         let attach_only = ping
             .as_ref()
             .and_then(|p| p.get("attachOnly").and_then(Value::as_bool))
-            .or_else(|| cfg.as_ref().and_then(|c| c.get("attachOnly").and_then(Value::as_bool)))
+            .or_else(|| {
+                cfg.as_ref()
+                    .and_then(|c| c.get("attachOnly").and_then(Value::as_bool))
+            })
             .unwrap_or(false);
         let is_main = name == main_chrome::MAIN_NAME;
         let chrome_pid = ping
             .as_ref()
             .and_then(|p| p.get("chromePid").and_then(Value::as_u64))
-            .or_else(|| state.as_ref().and_then(|s| s.get("chromePid").and_then(Value::as_u64)))
+            .or_else(|| {
+                state
+                    .as_ref()
+                    .and_then(|s| s.get("chromePid").and_then(Value::as_u64))
+            })
             .map(|p| p as u32);
         let chrome_alive = chrome_pid.map(P::process_alive).unwrap_or(false);
         let live_headed = !is_main
@@ -92,7 +99,11 @@ pub async fn profiles() -> MbResult<Value> {
             && ping
                 .as_ref()
                 .and_then(|p| p.get("headed").and_then(Value::as_bool))
-                .or_else(|| state.as_ref().and_then(|s| s.get("headed").and_then(Value::as_bool)))
+                .or_else(|| {
+                    state
+                        .as_ref()
+                        .and_then(|s| s.get("headed").and_then(Value::as_bool))
+                })
                 .unwrap_or(false);
 
         if live_headed {
@@ -182,7 +193,10 @@ pub async fn doctor() -> MbResult<Value> {
         ),
         format!(
             "gateway (multicc-cdpd): running={} socket={}",
-            gw_info.get("running").and_then(Value::as_bool).unwrap_or(false),
+            gw_info
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             gw_info.get("socket").and_then(Value::as_str).unwrap_or("")
         ),
     ];
@@ -236,7 +250,11 @@ pub async fn start(name: &str, args: StartArgs, url: Option<&str>) -> MbResult<V
     P::require_name(name)?;
 
     if name == main_chrome::MAIN_NAME {
-        if args.headed || args.headless || args.browser.is_some() || args.mock_keychain || args.blank
+        if args.headed
+            || args.headless
+            || args.browser.is_some()
+            || args.mock_keychain
+            || args.blank
         {
             return Err(MbError::usage(
                 "main profile uses the user's everyday Chrome and rejects --headed/--headless/--browser/--mock-keychain/--blank",
@@ -265,7 +283,9 @@ pub async fn start(name: &str, args: StartArgs, url: Option<&str>) -> MbResult<V
     if !exists && !args.create {
         return Err(MbError::new(
             "not_created",
-            format!("profile {name} does not exist; create it with `mbrowser start {name} --create`"),
+            format!(
+                "profile {name} does not exist; create it with `mbrowser start {name} --create`"
+            ),
         ));
     }
 
@@ -359,7 +379,11 @@ pub async fn start(name: &str, args: StartArgs, url: Option<&str>) -> MbResult<V
     }
 
     let status = client::call(name, "status", json!({}), None, None, Some(&opts), None).await?;
-    let mode = if status.get("headed").and_then(Value::as_bool).unwrap_or(false) {
+    let mode = if status
+        .get("headed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         "headed"
     } else {
         "headless"
@@ -376,7 +400,9 @@ pub async fn start(name: &str, args: StartArgs, url: Option<&str>) -> MbResult<V
 
 pub async fn login(name: &str, mut args: StartArgs, url: Option<&str>) -> MbResult<Value> {
     if isolation::is_iso_ref(name) {
-        return Err(MbError::usage("login is not used for isolation environments"));
+        return Err(MbError::usage(
+            "login is not used for isolation environments",
+        ));
     }
     P::require_name(name)?;
     if name != main_chrome::MAIN_NAME {
@@ -385,7 +411,16 @@ pub async fn login(name: &str, mut args: StartArgs, url: Option<&str>) -> MbResu
     }
     let started = start(name, args, None).await?;
     let opened = if let Some(u) = url.filter(|s| !s.is_empty()) {
-        client::call(name, "open", json!({ "url": u, "newTab": true }), None, None, None, None).await?
+        client::call(
+            name,
+            "open",
+            json!({ "url": u, "newTab": true }),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?
     } else {
         Value::Null
     };
@@ -408,15 +443,17 @@ pub async fn login(name: &str, mut args: StartArgs, url: Option<&str>) -> MbResu
 
 pub async fn attach(name: &str, cdp_url: Option<&str>) -> MbResult<Value> {
     if isolation::is_iso_ref(name) {
-        return Err(MbError::usage("attach is not used for isolation environments"));
+        return Err(MbError::usage(
+            "attach is not used for isolation environments",
+        ));
     }
     P::require_name(name)?;
     let raw = cdp_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| MbError::usage("attach needs --cdp-url http://127.0.0.1:PORT"))?;
-    let parsed = Url::parse(raw)
-        .map_err(|_| MbError::usage(format!("invalid --cdp-url: {raw}")))?;
+    let parsed =
+        Url::parse(raw).map_err(|_| MbError::usage(format!("invalid --cdp-url: {raw}")))?;
     let host = parsed.host_str().unwrap_or("");
     if !matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
         return Err(MbError::usage(format!(
@@ -431,7 +468,10 @@ pub async fn attach(name: &str, cdp_url: Option<&str>) -> MbResult<Value> {
             .and_then(Value::as_str)
             .map(str::to_string);
         let same_url = old_url.as_deref() == Some(raw);
-        let was_attach = running.get("attachOnly").and_then(Value::as_bool).unwrap_or(false);
+        let was_attach = running
+            .get("attachOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if !same_url || !was_attach {
             let _ = client::shutdown_once(name, was_attach).await;
             if let Ok(sock) = P::socket_path(name) {
@@ -532,8 +572,14 @@ async fn stop_one(name: &str, keep_chrome_flag: bool) -> MbResult<bool> {
 
     if !keep_chrome {
         if let Some(st) = P::read_json(&state_path) {
-            let attach_only = st.get("attachOnly").and_then(Value::as_bool).unwrap_or(false);
-            let pid = st.get("chromePid").and_then(Value::as_u64).map(|p| p as u32);
+            let attach_only = st
+                .get("attachOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pid = st
+                .get("chromePid")
+                .and_then(Value::as_u64)
+                .map(|p| p as u32);
             if !attach_only && pid.map(P::process_alive).unwrap_or(false) {
                 let dir = st
                     .get("userDataDir")

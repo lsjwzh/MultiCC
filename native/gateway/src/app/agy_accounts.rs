@@ -224,9 +224,7 @@ fn home_dir(app: &App) -> Option<PathBuf> {
     std::env::var_os("MULTICC_AGY_ACCOUNTS_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            (!app.home_dir.as_os_str().is_empty()).then(|| app.home_dir.clone())
-        })
+        .or_else(|| (!app.home_dir.as_os_str().is_empty()).then(|| app.home_dir.clone()))
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|value| !value.is_empty())

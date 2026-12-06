@@ -276,7 +276,11 @@ mod tests {
         assert_eq!(mode(&detached_nested), 0o700);
         assert_eq!(mode(&transcript), 0o600);
         assert_eq!(mode(&detached_log), 0o600);
-        assert_eq!(mode(&outside), 0o644, "symlink target must remain untouched");
+        assert_eq!(
+            mode(&outside),
+            0o644,
+            "symlink target must remain untouched"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

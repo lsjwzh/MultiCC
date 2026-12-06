@@ -189,46 +189,50 @@ fn provider_exists(root: &Path, home: &Path, raw_cli: &str, id: &str) -> Result<
         return Ok(true);
     }
     let rows = provider_rows(root)?;
-    Ok((matches!(cli, "claude" | "codex") && id == format!("{cli}-official"))
-        || id == format!("{cli}-native:default")
-        || (create_rules::is_vendor_native_line(id) && id.starts_with(&format!("{cli}-native:")))
-        || rows.iter().any(|row| {
-            if row["id"] != id {
-                return false;
-            }
-            if row["appType"] == cli
-                || row["appType"].is_null()
-                || row["compatibleClis"]
-                    .as_array()
-                    .is_some_and(|clis| clis.iter().any(|c| c == raw_cli || c == cli))
-            {
-                return true;
-            }
-            let Ok(summary) = multicc_core::provider_catalog_snapshot::summarize(home, row) else {
-                return false;
-            };
-            let facts = multicc_core::provider_registry::ProviderCliFacts {
-                app_type: row["appType"].as_str().map(str::to_owned),
-                virtual_truthy: row["virtual"].is_object() || summary["isVirtual"] == true,
-                api_format: summary["apiFormat"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned),
-                protocol: summary["protocol"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned),
-                base_url_truthy: summary["baseUrl"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty()),
-                has_token_truthy: summary["hasToken"] == true,
-            };
-            multicc_core::provider_registry::provider_supports_cli(Some(&facts), Some(cli))
-                || multicc_core::provider_registry::provider_supports_cli(
-                    Some(&facts),
-                    Some(raw_cli),
-                )
-        }))
+    Ok(
+        (matches!(cli, "claude" | "codex") && id == format!("{cli}-official"))
+            || id == format!("{cli}-native:default")
+            || (create_rules::is_vendor_native_line(id)
+                && id.starts_with(&format!("{cli}-native:")))
+            || rows.iter().any(|row| {
+                if row["id"] != id {
+                    return false;
+                }
+                if row["appType"] == cli
+                    || row["appType"].is_null()
+                    || row["compatibleClis"]
+                        .as_array()
+                        .is_some_and(|clis| clis.iter().any(|c| c == raw_cli || c == cli))
+                {
+                    return true;
+                }
+                let Ok(summary) = multicc_core::provider_catalog_snapshot::summarize(home, row)
+                else {
+                    return false;
+                };
+                let facts = multicc_core::provider_registry::ProviderCliFacts {
+                    app_type: row["appType"].as_str().map(str::to_owned),
+                    virtual_truthy: row["virtual"].is_object() || summary["isVirtual"] == true,
+                    api_format: summary["apiFormat"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned),
+                    protocol: summary["protocol"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned),
+                    base_url_truthy: summary["baseUrl"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    has_token_truthy: summary["hasToken"] == true,
+                };
+                multicc_core::provider_registry::provider_supports_cli(Some(&facts), Some(cli))
+                    || multicc_core::provider_registry::provider_supports_cli(
+                        Some(&facts),
+                        Some(raw_cli),
+                    )
+            }),
+    )
 }
 
 fn apply_profile(root: &Path, home: &Path, record: &mut Value, body: &Value) -> Result<(), String> {
@@ -3709,9 +3713,8 @@ pub(super) async fn export_bundle_full(
         // 5) Context dependencies (repo remote, branch, CLAUDE.md / AGENTS.md).
         let repo_remote =
             super::zip_bundle::read_repo_remote(dir_path.as_deref().or(worktree_path.as_deref()));
-        let project_docs = super::zip_bundle::read_project_docs(
-            worktree_path.as_deref().or(dir_path.as_deref()),
-        );
+        let project_docs =
+            super::zip_bundle::read_project_docs(worktree_path.as_deref().or(dir_path.as_deref()));
         let context_deps = json!({
             "dirName": dir_name,
             "dirPath": dir_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -4046,16 +4049,14 @@ pub(super) async fn import_bundle_with_zip(
 
         // 1) Multi-scope memory restore (machine / cli / shared / project / task).
         let mut memory_scopes_report = match payload.get("memoryScopes") {
-            Some(scopes) if scopes.is_object() => {
-                super::zip_bundle::restore_memory_scopes_to_disk(
-                    scopes,
-                    &mem_base,
-                    dir_id_opt.as_deref(),
-                    session_mem_dir.as_deref(),
-                    cli,
-                    &provenance,
-                )
-            }
+            Some(scopes) if scopes.is_object() => super::zip_bundle::restore_memory_scopes_to_disk(
+                scopes,
+                &mem_base,
+                dir_id_opt.as_deref(),
+                session_mem_dir.as_deref(),
+                cli,
+                &provenance,
+            ),
             _ => json!({}),
         };
 
@@ -4097,7 +4098,8 @@ pub(super) async fn import_bundle_with_zip(
                                 item.get("name").and_then(Value::as_str),
                                 item.get("content").and_then(Value::as_str),
                             ) {
-                                raw_memory.insert(name.to_owned(), Value::String(content.to_owned()));
+                                raw_memory
+                                    .insert(name.to_owned(), Value::String(content.to_owned()));
                             }
                         }
                     }

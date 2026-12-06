@@ -525,7 +525,10 @@ mod tests {
             PathBuf::from("/Users/alice/.multicc/cdpd/cdpd.log")
         );
         if cfg!(windows) {
-            assert_eq!(default.socket, PathBuf::from(r"\\.\pipe\multicc-cdpd-alice"));
+            assert_eq!(
+                default.socket,
+                PathBuf::from(r"\\.\pipe\multicc-cdpd-alice")
+            );
         } else {
             assert_eq!(
                 default.socket,
@@ -536,7 +539,10 @@ mod tests {
         let custom_dir = resolve_paths_from(home, Some("/var/tmp/my-cdpd"), None, Some("alice"));
         assert_eq!(custom_dir.dir, PathBuf::from("/var/tmp/my-cdpd"));
         if !cfg!(windows) {
-            assert_eq!(custom_dir.socket, PathBuf::from("/var/tmp/my-cdpd/cdp.sock"));
+            assert_eq!(
+                custom_dir.socket,
+                PathBuf::from("/var/tmp/my-cdpd/cdp.sock")
+            );
         }
 
         let custom_sock = resolve_paths_from(

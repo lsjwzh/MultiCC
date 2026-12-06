@@ -13,8 +13,7 @@ use std::sync::Arc;
 use multicc_core::{
     js::JsString,
     random_id::random_uuid_v4,
-    search as board_search, search_tokens,
-    task_board_classification_prompt as prompt,
+    search as board_search, search_tokens, task_board_classification_prompt as prompt,
     task_domain::{board, classification, clean, message_search, normalize, num, text, truth},
 };
 use serde_json::{json, Value};
@@ -63,7 +62,11 @@ pub(crate) fn spawn_classify(app: Arc<App>, trigger: BoardClassifyTrigger) {
 }
 
 pub(crate) fn attribution_query_text(user_text: &str, reply_text: &str) -> String {
-    let user: String = user_text.trim().chars().take(RETRIEVAL_USER_CHARS).collect();
+    let user: String = user_text
+        .trim()
+        .chars()
+        .take(RETRIEVAL_USER_CHARS)
+        .collect();
     let reply: String = reply_text
         .trim()
         .chars()
@@ -165,9 +168,7 @@ fn session_task_map(board_val: &Value) -> HashMap<String, (&str, &Value)> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                by_session
-                    .entry(sid.to_owned())
-                    .or_insert((task_id, task));
+                by_session.entry(sid.to_owned()).or_insert((task_id, task));
             }
         }
     }
@@ -315,7 +316,12 @@ pub(crate) fn related_tasks_for_turn(
         msg_exclusions.insert(cand.task_id.clone());
     }
     let msg_hits = message_hits_for_turn(root, board_val, session_id, user_text, reply_text, None);
-    let extra = message_related_tasks(board_val, &msg_hits, &msg_exclusions, RETRIEVAL_MESSAGE_LIMIT);
+    let extra = message_related_tasks(
+        board_val,
+        &msg_hits,
+        &msg_exclusions,
+        RETRIEVAL_MESSAGE_LIMIT,
+    );
     candidates.extend(extra);
     candidates
 }
@@ -390,7 +396,8 @@ fn build_board_list(board_val: &Value, related: &[RelatedTaskCandidate]) -> prom
         .collect();
     recent.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
 
-    let mut tasks = Vec::with_capacity(recent.len().min(BOARD_CLASSIFY_RECENT_TASKS) + related.len());
+    let mut tasks =
+        Vec::with_capacity(recent.len().min(BOARD_CLASSIFY_RECENT_TASKS) + related.len());
     let mut included = HashSet::new();
     for (id, task, _) in recent.into_iter().take(BOARD_CLASSIFY_RECENT_TASKS) {
         included.insert(id.as_str());
