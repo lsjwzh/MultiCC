@@ -942,7 +942,10 @@ mod tests {
                 "acquiredAt": 1000
             });
             tasks
-                .run(&json!({"op":"set","kind":"workspace:lease","id":ws,"body":lease.to_string()}).to_string())
+                .run(
+                    &json!({"op":"set","kind":"workspace:lease","id":ws,"body":lease.to_string()})
+                        .to_string(),
+                )
                 .expect("set lease");
             tasks
                 .run(&json!({"op":"set","kind":"workspace:operation","id":op_id,"body":lease.to_string()}).to_string())
@@ -1017,16 +1020,21 @@ mod tests {
 
         let tasks = shell::task_store(&root).expect("reopen task store");
         assert_eq!(
-            tasks.delivery_record("workspace:lease", "ws_dead_legacy").unwrap()["state"],
+            tasks
+                .delivery_record("workspace:lease", "ws_dead_legacy")
+                .unwrap()["state"],
             "released"
         );
         assert_eq!(
-            tasks.writer_lease_list(&json!({"workspaceId":"ws_dead_legacy"})).unwrap()["writers"]
-                ["writer-1"]["state"],
+            tasks
+                .writer_lease_list(&json!({"workspaceId":"ws_dead_legacy"}))
+                .unwrap()["writers"]["writer-1"]["state"],
             "released"
         );
         assert_eq!(
-            tasks.delivery_record("workspace:lease", "ws_reserved_orphan").unwrap()["state"],
+            tasks
+                .delivery_record("workspace:lease", "ws_reserved_orphan")
+                .unwrap()["state"],
             "released"
         );
         assert_eq!(
@@ -1034,11 +1042,15 @@ mod tests {
             "running"
         );
         assert_eq!(
-            tasks.delivery_record("workspace:lease", "ws_null_pid").unwrap()["state"],
+            tasks
+                .delivery_record("workspace:lease", "ws_null_pid")
+                .unwrap()["state"],
             "running"
         );
         assert_eq!(
-            tasks.delivery_record("workspace:lease", "ws_fenced_sess").unwrap()["state"],
+            tasks
+                .delivery_record("workspace:lease", "ws_fenced_sess")
+                .unwrap()["state"],
             "running"
         );
 

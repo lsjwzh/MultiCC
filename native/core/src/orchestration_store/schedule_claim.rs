@@ -726,7 +726,10 @@ mod tests {
         }
     }
 
-    fn open_store_with_pending(label: &str, initial_unattended: serde_json::Value) -> (TempDb, Store) {
+    fn open_store_with_pending(
+        label: &str,
+        initial_unattended: serde_json::Value,
+    ) -> (TempDb, Store) {
         let tmp = TempDb::new(label);
         let mut store = Store::open(
             tmp.path.to_str().unwrap(),
@@ -853,7 +856,10 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert!(deferred.is_null(), "active unattended retry should defer FIFO");
+        assert!(
+            deferred.is_null(),
+            "active unattended retry should defer FIFO"
+        );
 
         let picked = store
             .request(

@@ -201,8 +201,7 @@ impl Launch {
         let flag = "--config";
         if let Some(proxy) = &self.proxy {
             materialize_subagent_agents(&proxy.home, proxy.subagent_model.as_deref())?;
-            let active_provider =
-                resolve_proxy_model_provider(&proxy.home, self.thread.as_deref());
+            let active_provider = resolve_proxy_model_provider(&proxy.home, self.thread.as_deref());
             for setting in proxy_config_settings(
                 &proxy.endpoint,
                 proxy.subagent_model.is_some(),
