@@ -4215,6 +4215,8 @@
   "airGlobalUnlockIncluded": "已随「关盖运行」开启；关闭关盖运行后恢复你原来的选择",
   "airGlobalUnlockOff": "已关闭",
   "airGlobalUnlockLocal": "请在目标 Mac 的浏览器打开 MultiCC 本机地址（默认 http://127.0.0.1:3000/air?view=global），设置解锁密码。",
+  "airGlobalUnlockLocalTitle": "设置或更新解锁密码时，必须在目标 Mac 的浏览器打开本机地址",
+  "airGlobalUnlockLocalDefault": "默认地址 http://127.0.0.1:3000/air?view=global",
   "airGlobalUnlockSet": "设置解锁密码",
   "airGlobalUnlockChange": "更新密码",
   "airGlobalUnlockForget": "删除保存的密码",

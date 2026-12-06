@@ -853,7 +853,7 @@ test('the module stays inert on a page without the ops region', async () => {
 
 test('Mac power settings expose password setup locally and show the local address remotely', async () => {
   const source = fs.readFileSync(path.join(ROOT, 'public/air-global.js'), 'utf8');
-  for (const canEdit of [true, false]) {
+  for (const { canEdit, port } of [{ canEdit: true }, { canEdit: false, port: 4312 }, { canEdit: false }]) {
     const host = new FakeNode('main');
     const document = {
       getElementById: id => host.descendants().find(node => node.id === id) || null,
@@ -872,6 +872,10 @@ test('Mac power settings expose password setup locally and show the local addres
     await global.render(host, { async api(route, body, method) {
       requests.push({ route, body, method });
       if (route === '/api/system/agent-install') return { ok: false };
+      if (route === '/api/server-info') {
+        if (!port) throw new Error('listener details unavailable');
+        return { port };
+      }
       if (route === '/api/settings/power/unlock-password' && method === 'POST') {
         set = true;
         return { ok: true, set, authorization: { state: 'authorized' } };
@@ -883,14 +887,19 @@ test('Mac power settings expose password setup locally and show the local addres
     const button = get('unlock-change');
     const form = get('unlock-block');
     const input = get('unlock-password');
+    const localSetup = get('local-setup');
     assert.equal(form.hidden, true);
     assert.equal(button.hidden, !canEdit);
+    assert.equal(localSetup.hidden, canEdit);
     if (!canEdit) {
-      assert.match(get('unlock-status').textContent, /127\.0\.0\.1:3000\/air\?view=global/);
+      const children = get('power-card').descendants();
+      assert.ok(children.indexOf(localSetup) < children.indexOf(get('power-toggle')));
+      assert.equal(get('local-address').textContent, port ? `http://127.0.0.1:${port}/air?view=global` : t('airGlobalUnlockLocalDefault'));
       get('power-toggle').checked = true;
       get('power-toggle').onchange();
       assert.equal(form.hidden, true);
-      assert.equal(requests.length, 2);
+      assert.equal(document.activeElement, localSetup);
+      assert.equal(requests.length, 3);
       continue;
     }
 

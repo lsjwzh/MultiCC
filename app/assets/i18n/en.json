@@ -4214,6 +4214,8 @@
   "airGlobalUnlockIncluded": "Included with lid mode; your previous choice resumes when lid mode is off",
   "airGlobalUnlockOff": "Disabled",
   "airGlobalUnlockLocal": "On the target Mac, open the local MultiCC address in a browser (default: http://127.0.0.1:3000/air?view=global) and set its unlock password.",
+  "airGlobalUnlockLocalTitle": "To set or update the unlock password, open the local address in a browser on the target Mac",
+  "airGlobalUnlockLocalDefault": "Default address http://127.0.0.1:3000/air?view=global",
   "airGlobalUnlockSet": "Set unlock password",
   "airGlobalUnlockChange": "Update password",
   "airGlobalUnlockForget": "Delete saved password",
