@@ -1,5 +1,5 @@
 //! RFC 8291 payload encryption and RFC 8292 VAPID for browser subscriptions.
-use std::{io, path::Path, time::Duration};
+use std::{collections::BTreeMap, io, path::Path, time::Duration};
 
 use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
@@ -180,20 +180,8 @@ fn prune(file: &Path, stale: &[Value]) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) async fn broadcast(app: &App, payload: &Value) -> io::Result<Counts> {
-    let file = app.data_root.join("push_subscriptions.json");
-    let read_path = file.clone();
-    let rows = tokio::task::spawn_blocking(move || subscriptions(&read_path))
-        .await
-        .map_err(io::Error::other)??;
-    if rows.is_empty() {
-        return Ok(Counts::default());
-    }
-    let key = tokio::task::spawn_blocking(key_pair)
-        .await
-        .map_err(io::Error::other)??;
-    let bytes = serde_json::to_vec(payload)?;
-    let english = match payload["type"]
+fn translated_english_payload(payload: &Value) -> Option<Value> {
+    match payload["type"]
         .as_str()
         .filter(|_| payload["locale"] == "zh")
     {
@@ -211,9 +199,114 @@ pub(super) async fn broadcast(app: &App, payload: &Value) -> io::Result<Counts> 
                 "MultiCC #{}: {label}",
                 payload["sessionId"].as_str().unwrap_or_default()
             ));
-            Some(serde_json::to_vec(&translated)?)
+            Some(translated)
         }
         _ => None,
+    }
+}
+
+/// Build the string-valued FCM v1 `data` map matching legacy `src/push/fcm-devices.js`.
+pub(super) fn build_fcm_data(
+    device: &Value,
+    payload: &Value,
+    english_payload: Option<&Value>,
+    event_id: &str,
+) -> BTreeMap<String, String> {
+    let resolved = if device["locale"] == "en" {
+        english_payload.unwrap_or(payload)
+    } else {
+        payload
+    };
+    let binding = device["binding"].as_str().unwrap_or_default().to_owned();
+    let session_id: String = resolved["sessionId"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(160)
+        .collect();
+    let title_raw = resolved["title"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("MultiCC");
+    let title: String = title_raw.chars().take(120).collect();
+    let body: String = resolved["body"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(600)
+        .collect();
+    let mut data = BTreeMap::new();
+    data.insert("binding".into(), binding);
+    data.insert("eventId".into(), event_id.to_owned());
+    data.insert("sessionId".into(), session_id);
+    data.insert("title".into(), title);
+    data.insert("body".into(), body);
+    data
+}
+
+/// Dispatch `payload` to all active registered FCM devices when
+/// `MULTICC_FCM_CREDENTIALS` is configured, pruning any `UNREGISTERED` tokens.
+pub(super) async fn dispatch_fcm(app: &App, payload: &Value) {
+    if !app.push_delivery.fcm.is_configured() {
+        return;
+    }
+    let root = app.data_root.clone();
+    let devices = match tokio::task::spawn_blocking(move || {
+        super::native_channels::load_active_fcm_devices(&root)
+    })
+    .await
+    {
+        Ok(Ok(devices)) if !devices.is_empty() => devices,
+        _ => return,
+    };
+    let english = translated_english_payload(payload);
+    let event_id = multicc_core::random_id::random_uuid_v4()
+        .unwrap_or_else(|_| format!("{:x}", crate::app::now_ms()));
+    let english_ref = english.as_ref();
+    let event_id_ref = event_id.as_str();
+    let sends = stream::iter(devices.into_iter().map(|device| async move {
+        let data = build_fcm_data(&device, payload, english_ref, event_id_ref);
+        let token = device["token"].as_str().unwrap_or_default().to_owned();
+        let res = app.push_delivery.fcm.send(&token, &data).await;
+        (device, token, res)
+    }))
+    .buffer_unordered(5);
+    tokio::pin!(sends);
+    let mut stale: Vec<(String, String, String)> = Vec::new();
+    while let Some((device, token, res)) = sends.next().await {
+        if res.status == super::fcm_transport::FcmSendStatus::Unregistered {
+            stale.push((
+                device["id"].as_str().unwrap_or_default().to_owned(),
+                device["binding"].as_str().unwrap_or_default().to_owned(),
+                token,
+            ));
+        }
+    }
+    if !stale.is_empty() {
+        let prune_root = app.data_root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            super::native_channels::prune_fcm_devices(&prune_root, &stale)
+        })
+        .await;
+    }
+}
+
+async fn broadcast_web_push(app: &App, payload: &Value) -> io::Result<Counts> {
+    let file = app.data_root.join("push_subscriptions.json");
+    let read_path = file.clone();
+    let rows = tokio::task::spawn_blocking(move || subscriptions(&read_path))
+        .await
+        .map_err(io::Error::other)??;
+    if rows.is_empty() {
+        return Ok(Counts::default());
+    }
+    let key = tokio::task::spawn_blocking(key_pair)
+        .await
+        .map_err(io::Error::other)??;
+    let bytes = serde_json::to_vec(payload)?;
+    let english = match translated_english_payload(payload) {
+        Some(translated) => Some(serde_json::to_vec(&translated)?),
+        None => None,
     };
     let mut counts = Counts {
         subscriber_count: rows.len(),
@@ -253,4 +346,9 @@ pub(super) async fn broadcast(app: &App, payload: &Value) -> io::Result<Counts> 
         counts.remaining_subscriber_count = counts.subscriber_count;
     }
     Ok(counts)
+}
+
+pub(super) async fn broadcast(app: &App, payload: &Value) -> io::Result<Counts> {
+    let (web_result, ()) = tokio::join!(broadcast_web_push(app, payload), dispatch_fcm(app, payload));
+    web_result
 }

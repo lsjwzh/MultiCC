@@ -492,10 +492,27 @@ pub(super) async fn clear(
     message: &V,
 ) {
     let host = &app.native_chat;
-    if message.get("preserveHistory") == Some(&V::Bool(true)) {
-        let app = Arc::clone(app);
+    let preserve_history = message.get("preserveHistory") == Some(&V::Bool(true));
+    let messages_before_clear = {
+        let history_dir = app.data_root.join("chat_history");
+        let session_id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            Source::read(&history_dir, session_id).ok().map(|source| {
+                source
+                    .visible()
+                    .map(|(_, row)| js::to_serde(row))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    };
+    if preserve_history {
+        let app_rot = Arc::clone(app);
         let session = id.to_owned();
-        let result = tokio::spawn(async move { rotation::rotate(&app, &session).await })
+        let result = tokio::spawn(async move { rotation::rotate(&app_rot, &session).await })
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
@@ -508,6 +525,18 @@ pub(super) async fn clear(
                     "native context rotation failed",
                 ),
             );
+        } else if !messages_before_clear.is_empty() {
+            let app_for_distill = Arc::clone(app);
+            let sid = id.to_owned();
+            tokio::spawn(async move {
+                let _ = crate::app::memory_auto::enqueue_history_distill(
+                    &app_for_distill,
+                    &sid,
+                    &messages_before_clear,
+                    "rotate",
+                )
+                .await;
+            });
         }
         return;
     }
@@ -545,5 +574,17 @@ pub(super) async fn clear(
             HistoryError::MessageMissing => unreachable!(),
         };
         host.send(connection, error_frame(code, &detail));
+    } else if !messages_before_clear.is_empty() {
+        let app_for_distill = Arc::clone(app);
+        let sid = id.to_owned();
+        tokio::spawn(async move {
+            let _ = crate::app::memory_auto::enqueue_history_distill(
+                &app_for_distill,
+                &sid,
+                &messages_before_clear,
+                "clear",
+            )
+            .await;
+        });
     }
 }

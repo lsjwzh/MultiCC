@@ -20,7 +20,6 @@ use multicc_core::events;
 use multicc_core::js::{self, serde::truthy, string::utf16_prefix, JsString};
 use multicc_core::quota_guard;
 use multicc_core::random_id::random_uuid_v4;
-use multicc_core::recurring::{self, Expression};
 use multicc_core::session_records;
 use multicc_core::state_file;
 use multicc_core::task_store::TaskStore;
@@ -274,18 +273,7 @@ pub(crate) fn generate_identity() -> Result<Identity, String> {
 
 /// Validate a 5-field (or 6-field with leading seconds) cron expression.
 pub(crate) fn validate_cron_expression(expression: &str) -> bool {
-    let parts: Vec<&str> = expression
-        .split(js::is_js_whitespace_char)
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    match parts.len() {
-        5 => Expression::parse(expression).is_some(),
-        6 => {
-            recurring::field(parts[0], 0, 59).is_some()
-                && Expression::parse(&parts[1..].join(" ")).is_some()
-        }
-        _ => false,
-    }
+    super::trigger_scheduler::CronExpr::parse(expression).is_some()
 }
 
 /// Validate channel actions on a rule against resident channel plugins.
@@ -2296,7 +2284,123 @@ pub(crate) fn dispatch_post_turn(app: &Arc<App>, session_id: String, lineage_kin
     });
 }
 
+pub(crate) fn render_trigger_prompt(trigger: &Value, changed_files: Option<&[String]>) -> String {
+    let base = trigger
+        .get("prompt")
+        .or_else(|| trigger.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TRIGGER_PROMPT);
+    let Some(files) = changed_files.filter(|list| !list.is_empty()) else {
+        return base.to_string();
+    };
+    const MAX_LISTED_FILES: usize = 20;
+    let listed = if files.len() > MAX_LISTED_FILES {
+        format!(
+            "{} (+{} more)",
+            files[..MAX_LISTED_FILES].join(", "),
+            files.len() - MAX_LISTED_FILES
+        )
+    } else {
+        files.join(", ")
+    };
+    let first = files.first().map(String::as_str).unwrap_or("");
+    if base.contains("{{files}}") || base.contains("{{file}}") {
+        base.replace("{{files}}", &listed)
+            .replace("{{file}}", first)
+    } else {
+        format!("{base}\n\n[文件变更] {listed}")
+    }
+}
+
+/// Re-verify that a session trigger still exists and is enabled, enforce
+/// `cooldownMs` against both in-memory state and persisted `lastFiredAt`,
+/// and fire it through the shared session-trigger execution path.
+pub(crate) async fn fire_background_session_trigger(
+    app: &Arc<App>,
+    session_id: &str,
+    trigger_id: &str,
+    reason: &str,
+    changed_files: Option<&[String]>,
+) -> bool {
+    let Ok(records) = app.session_records() else {
+        return false;
+    };
+    let sid = session_id.to_string();
+    let tid = trigger_id.to_string();
+    let live_trigger = match tokio::task::spawn_blocking(move || {
+        records.read(|tables| {
+            tables
+                .sessions
+                .get(&JsString::from(sid.as_str()))
+                .and_then(|row| row.get("triggers"))
+                .map(js::to_serde)
+                .and_then(|v| v.as_array().cloned())
+                .and_then(|list| {
+                    list.into_iter().find(|item| {
+                        item.get("id").and_then(Value::as_str) == Some(tid.as_str())
+                    })
+                })
+        })
+    })
+    .await
+    {
+        Ok(Ok(Some(trigger))) => trigger,
+        _ => return false,
+    };
+
+    if !truthy(live_trigger.get("enabled").unwrap_or(&Value::Null)) {
+        return false;
+    }
+
+    let now = now_ms();
+    let cooldown_ms = live_trigger
+        .get("cooldownMs")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let persisted_last = live_trigger
+        .get("lastFiredAt")
+        .or_else(|| live_trigger.get("lastTriggeredAt"))
+        .and_then(Value::as_i64);
+    let trigger_type = live_trigger
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("trigger");
+    let cooldown_key = format!("{trigger_type}:{trigger_id}:{session_id}");
+    {
+        let mut state = app.event_engine.state.lock().unwrap();
+        if cooldown_ms > 0 {
+            let last_ts = match (state.last_fired.get(&cooldown_key).copied(), persisted_last) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(last) = last_ts {
+                if now.saturating_sub(last) < cooldown_ms {
+                    return false;
+                }
+            }
+        }
+        state.last_fired.insert(cooldown_key, now);
+    }
+
+    fire_session_trigger_with_files(app, session_id, &live_trigger, reason, changed_files).await;
+    true
+}
+
 async fn fire_session_trigger(app: &Arc<App>, session_id: &str, trigger: &Value, reason: &str) {
+    fire_session_trigger_with_files(app, session_id, trigger, reason, None).await;
+}
+
+async fn fire_session_trigger_with_files(
+    app: &Arc<App>,
+    session_id: &str,
+    trigger: &Value,
+    reason: &str,
+    changed_files: Option<&[String]>,
+) {
     let tid = trigger
         .get("id")
         .and_then(Value::as_str)
@@ -2304,16 +2408,11 @@ async fn fire_session_trigger(app: &Arc<App>, session_id: &str, trigger: &Value,
     let at = now_ms();
     stamp_session_trigger_last_fired(app, session_id, tid, at).await;
 
-    let prompt = trigger
-        .get("prompt")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_TRIGGER_PROMPT);
+    let prompt = render_trigger_prompt(trigger, changed_files);
     let client_msg_id = format!("trigger:{tid}:{reason}:{at}");
 
     let started = Instant::now();
-    let result = inject_prompt_into_session(app, session_id, prompt, client_msg_id).await;
+    let result = inject_prompt_into_session(app, session_id, &prompt, client_msg_id).await;
     let duration_ms = started.elapsed().as_millis() as u64;
     let (ok, error) = match result {
         Ok(()) => (true, None),
@@ -2335,7 +2434,12 @@ async fn fire_session_trigger(app: &Arc<App>, session_id: &str, trigger: &Value,
         let sid = session_id.to_string();
         let root = app.data_root.clone();
         let stream = app.workspace_stream.clone();
-        let label = multicc_core::event_routes::trigger_label(trigger);
+        let label = format!(
+            "{} · {}",
+            multicc_core::event_routes::trigger_label(trigger),
+            reason
+        );
+        let reason_owned = reason.to_string();
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(Some(dir)) = records.read(|tables| {
                 tables
@@ -2354,6 +2458,7 @@ async fn fire_session_trigger(app: &Arc<App>, session_id: &str, trigger: &Value,
                             "type": "trigger_fired",
                             "sessionId": sid,
                             "label": label,
+                            "reason": reason_owned,
                             "ts": now_ms(),
                         }),
                     );
@@ -2416,6 +2521,8 @@ mod tests {
         assert!(validate_cron_expression("0 9 * * *"));
         assert!(validate_cron_expression("*/5 * * * *"));
         assert!(validate_cron_expression("30 0 9 * * *"));
+        assert!(validate_cron_expression("0 9 * * 0"));
+        assert!(validate_cron_expression("0 9 * * 7"));
         assert!(!validate_cron_expression("nope"));
         assert!(!validate_cron_expression("99 9 * * *"));
         assert!(!validate_cron_expression("* * *"));

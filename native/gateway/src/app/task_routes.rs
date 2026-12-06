@@ -814,11 +814,12 @@ async fn answer(
                 }
             } else {
                 let root = app.data_root.clone();
+                let warming = super::message_search_worker::is_warming(&root);
                 let opened = tokio::task::spawn_blocking(move || {
                     multicc_core::task_domain::message_search::open(&root).map(drop)
                 })
                 .await;
-                json!({"unavailable":!matches!(opened, Ok(Ok(()))),"warming":false})
+                json!({"unavailable":!matches!(opened, Ok(Ok(()))),"warming":warming})
             };
             if scope.get("unavailable") == Some(&Value::Bool(true)) {
                 return express::json(
@@ -869,12 +870,21 @@ async fn answer(
                 }
             } else {
                 let app = app.clone();
+                let skip_refresh = super::message_search_worker::is_warmed(&app.data_root);
                 match tokio::task::spawn_blocking(move || {
                     let root = &app.data_root;
                     let board = native::read_board(root).unwrap_or(Value::Null);
-                    let (records, _) = native::records(&app)?;
-                    multicc_core::task_domain::message_search::search(
-                        root, &board, &records, &request,
+                    let records = if skip_refresh {
+                        Vec::new()
+                    } else {
+                        native::records(&app)?.0
+                    };
+                    multicc_core::task_domain::message_search::search_with_options(
+                        root,
+                        &board,
+                        &records,
+                        &request,
+                        skip_refresh,
                     )
                 })
                 .await

@@ -6,13 +6,16 @@
 //! result with `multicc_core::task_domain::classification::classify` (which
 //! protects `titleSource == "manual"`), syncs any rewritten title to
 //! `task-shells.sqlite` and `session_records`, and refreshes Air.
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use multicc_core::{
     js::JsString,
     random_id::random_uuid_v4,
+    search as board_search, search_tokens,
     task_board_classification_prompt as prompt,
-    task_domain::{board, classification, clean, normalize, num, text, truth},
+    task_domain::{board, classification, clean, message_search, normalize, num, text, truth},
 };
 use serde_json::{json, Value};
 
@@ -23,6 +26,21 @@ const BOARD_CLASSIFY_MAX_TOKENS: u64 = 512;
 const BOARD_CLASSIFY_MAX_ATTEMPTS: f64 = 2.0;
 const BOARD_CLASSIFY_RECENT_TASKS: usize = 30;
 const NO_REPLY_PLACEHOLDER: &str = "（尚无助手回复，仅根据用户提交的任务信息归类）";
+const RETRIEVAL_USER_CHARS: usize = 400;
+const RETRIEVAL_REPLY_CHARS: usize = 400;
+const MESSAGE_HIT_LIMIT: usize = 12;
+const RETRIEVAL_BOARD_LIMIT: usize = 5;
+const RETRIEVAL_MESSAGE_LIMIT: usize = 3;
+const RETRIEVAL_RELATIVE_FLOOR: f64 = 0.35;
+const RETRIEVAL_SNIPPET_CHARS: usize = 90;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RelatedTaskCandidate {
+    pub task_id: String,
+    pub task_name: String,
+    pub score: f64,
+    pub snippet: String,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct BoardClassifyTrigger {
@@ -44,7 +62,310 @@ pub(crate) fn spawn_classify(app: Arc<App>, trigger: BoardClassifyTrigger) {
     });
 }
 
-fn build_board_list(board_val: &Value) -> prompt::BoardList {
+pub(crate) fn attribution_query_text(user_text: &str, reply_text: &str) -> String {
+    let user: String = user_text.trim().chars().take(RETRIEVAL_USER_CHARS).collect();
+    let reply: String = reply_text
+        .trim()
+        .chars()
+        .take(RETRIEVAL_REPLY_CHARS)
+        .collect();
+    match (user.is_empty(), reply.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => user,
+        (true, false) => reply,
+        (false, false) => format!("{user}\n{reply}"),
+    }
+}
+
+fn has_strong_query_term(query: &str) -> bool {
+    let lower = query.to_lowercase();
+    search_tokens::board_query_terms(&lower)
+        .iter()
+        .any(|(_, weight)| *weight >= 1.0)
+}
+
+fn collapse_snippet(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(RETRIEVAL_SNIPPET_CHARS)
+        .collect()
+}
+
+/// Fail-open historical message FTS lookup for a turn, matching legacy
+/// `messageHitsForTurn` in `src/classify/state-machine.js`.
+///
+/// Excludes `session_id` (self-retrieval is not evidence) and uses
+/// `skip_refresh = true` so classification never blocks on a full-corpus rescan.
+pub(crate) fn message_hits_for_turn(
+    root: &Path,
+    board_val: &Value,
+    session_id: &str,
+    user_text: &str,
+    reply_text: &str,
+    ref_ids: Option<&[String]>,
+) -> Vec<Value> {
+    let query = attribution_query_text(user_text, reply_text);
+    if query.is_empty() || !has_strong_query_term(&query) {
+        return Vec::new();
+    }
+    if !root.join("search-index.sqlite").exists() {
+        return Vec::new();
+    }
+    let mut request = json!({
+        "query": query,
+        "limit": MESSAGE_HIT_LIMIT,
+        "kinds": ["user", "assistant"],
+    });
+    let sid = session_id.trim();
+    if !sid.is_empty() {
+        request["excludeRefIds"] = json!([sid]);
+    }
+    if let Some(refs) = ref_ids.filter(|ids| !ids.is_empty()) {
+        request["refIds"] = json!(refs);
+    }
+    match message_search::search_with_options(root, board_val, &[], &request, true) {
+        Ok(Value::Array(hits)) => hits,
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            eprintln!("[multicc-gateway] message_search_failed ({sid}): {err}");
+            Vec::new()
+        }
+    }
+}
+
+fn session_task_map(board_val: &Value) -> HashMap<String, (&str, &Value)> {
+    let deleted: HashSet<&str> = board_val["deletedTaskIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut ranked: Vec<(&str, &Value, f64)> = board_val["tasks"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(id, task)| {
+            task.is_object()
+                && !deleted.contains(id.as_str())
+                && !truth(&task["mergedInto"])
+                && !truth(&task["deleting"])
+                && task["status"] != "archived"
+        })
+        .map(|(id, task)| (id.as_str(), task, board::last(task)))
+        .collect();
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+
+    let mut by_session = HashMap::new();
+    for (task_id, task, _) in ranked {
+        for reference in task["refs"].as_array().into_iter().flatten() {
+            if let Some(sid) = reference["sessionId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                by_session
+                    .entry(sid.to_owned())
+                    .or_insert((task_id, task));
+            }
+        }
+    }
+    by_session
+}
+
+fn message_related_tasks(
+    board_val: &Value,
+    hits: &[Value],
+    exclusions: &HashSet<String>,
+    limit: usize,
+) -> Vec<RelatedTaskCandidate> {
+    if hits.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let by_session = session_task_map(board_val);
+    let mut by_task: HashMap<String, RelatedTaskCandidate> = HashMap::new();
+    for hit in hits {
+        let Some(sid) = hit["sessionId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(&(task_id, task)) = by_session.get(sid) else {
+            continue;
+        };
+        let score = hit["score"].as_f64().unwrap_or(0.0);
+        if !score.is_finite() || score < 0.0 {
+            continue;
+        }
+        if by_task
+            .get(task_id)
+            .is_some_and(|existing| existing.score >= score)
+        {
+            continue;
+        }
+        let snippet_raw = hit["snippet"]["text"]
+            .as_str()
+            .or_else(|| hit["text"].as_str())
+            .unwrap_or("");
+        by_task.insert(
+            task_id.to_owned(),
+            RelatedTaskCandidate {
+                task_id: task_id.to_owned(),
+                task_name: clean(&task["title"], 60),
+                score,
+                snippet: collapse_snippet(snippet_raw),
+            },
+        );
+    }
+    if by_task.is_empty() {
+        return Vec::new();
+    }
+    // Measure the relative relevance floor before exclusions so dropping the
+    // strongest hit cannot lower the bar for weak coincidences. On tiny corpora
+    // SQLite FTS5 clamps IDF to ~1e-6 (which rounds to 0.0), so allow score == 0
+    // when all matched hits have top == 0.
+    let top = by_task
+        .values()
+        .map(|cand| cand.score)
+        .fold(0.0_f64, f64::max);
+    let floor = if top > 0.0 {
+        top * RETRIEVAL_RELATIVE_FLOOR
+    } else {
+        0.0
+    };
+    let mut out: Vec<RelatedTaskCandidate> = by_task
+        .into_values()
+        .filter(|cand| !exclusions.contains(&cand.task_id) && cand.score >= floor)
+        .collect();
+    out.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    out.truncate(limit);
+    out
+}
+
+/// Fail-open retrieval of historical tasks related to a turn across both the
+/// task board corpus and the full-text message index.
+pub(crate) fn related_tasks_for_turn(
+    root: &Path,
+    board_val: &Value,
+    session_id: &str,
+    user_text: &str,
+    reply_text: &str,
+    exclude_task_ids: &[String],
+) -> Vec<RelatedTaskCandidate> {
+    let query = attribution_query_text(user_text, reply_text);
+    if board_val.is_null() || query.is_empty() || !has_strong_query_term(&query) {
+        return Vec::new();
+    }
+    let exclusions: HashSet<String> = exclude_task_ids
+        .iter()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .collect();
+
+    let board_hits = board_search::search_board(
+        board_val,
+        &json!({
+            "query": query,
+            "limit": (RETRIEVAL_BOARD_LIMIT * 3 + exclusions.len()) as u64,
+        }),
+    )
+    .ok()
+    .and_then(|v| v.as_array().cloned())
+    .unwrap_or_default();
+
+    let board_top = board_hits
+        .first()
+        .and_then(|hit| hit["score"].as_f64())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(0.0);
+    let mut candidates = Vec::new();
+    if board_top > 0.0 {
+        let floor = board_top * RETRIEVAL_RELATIVE_FLOOR;
+        for hit in &board_hits {
+            let task_id = text(&hit["taskId"]).trim();
+            if task_id.is_empty() || exclusions.contains(task_id) {
+                continue;
+            }
+            let score = hit["score"].as_f64().unwrap_or(0.0);
+            if !score.is_finite() || score < floor {
+                continue;
+            }
+            let snippet_raw = hit["snippet"]["text"].as_str().unwrap_or("");
+            candidates.push(RelatedTaskCandidate {
+                task_id: task_id.to_owned(),
+                task_name: clean(&hit["title"], 60),
+                score,
+                snippet: collapse_snippet(snippet_raw),
+            });
+            if candidates.len() >= RETRIEVAL_BOARD_LIMIT {
+                break;
+            }
+        }
+    }
+
+    let mut msg_exclusions = exclusions;
+    for cand in &candidates {
+        msg_exclusions.insert(cand.task_id.clone());
+    }
+    let msg_hits = message_hits_for_turn(root, board_val, session_id, user_text, reply_text, None);
+    let extra = message_related_tasks(board_val, &msg_hits, &msg_exclusions, RETRIEVAL_MESSAGE_LIMIT);
+    candidates.extend(extra);
+    candidates
+}
+
+pub(crate) fn format_related_tasks_section(related: &[RelatedTaskCandidate]) -> Option<String> {
+    if related.is_empty() {
+        return None;
+    }
+    let lines = related
+        .iter()
+        .map(|task| {
+            let name = if task.task_name.is_empty() {
+                "（名称待提取）"
+            } else {
+                task.task_name.as_str()
+            };
+            if task.snippet.is_empty() {
+                format!("- {}: {name}", task.task_id)
+            } else {
+                format!("- {}: {name}（{}）", task.task_id, task.snippet)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "内容相关历史任务（按最新一轮内容从整个任务板和全部历史对话里检索出来的历史任务；括号里是命中的原文片段，只说明内容相关，不证明是同一个任务）：\n{lines}"
+    ))
+}
+
+fn format_board_task_line(board_val: &Value, id: &str, task: &Value) -> JsString {
+    let mod_name = board_val["modules"][text(&task["moduleId"])]["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("?");
+    let title = text(&task["title"]);
+    let areas = task["areas"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    JsString::from_rust_str(&format!("{id} | {mod_name} | {title} | {areas}"))
+}
+
+fn build_board_list(board_val: &Value, related: &[RelatedTaskCandidate]) -> prompt::BoardList {
     let mut modules = Vec::new();
     if let Some(map) = board_val["modules"].as_object() {
         for module in map.values() {
@@ -69,26 +390,21 @@ fn build_board_list(board_val: &Value) -> prompt::BoardList {
         .collect();
     recent.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
 
-    let mut tasks = Vec::with_capacity(recent.len().min(BOARD_CLASSIFY_RECENT_TASKS));
+    let mut tasks = Vec::with_capacity(recent.len().min(BOARD_CLASSIFY_RECENT_TASKS) + related.len());
+    let mut included = HashSet::new();
     for (id, task, _) in recent.into_iter().take(BOARD_CLASSIFY_RECENT_TASKS) {
-        let mod_name = board_val["modules"][text(&task["moduleId"])]["name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("?");
-        let title = text(&task["title"]);
-        let areas = task["areas"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .take(3)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        let line = format!("{id} | {mod_name} | {title} | {areas}");
-        tasks.push(JsString::from_rust_str(&line));
+        included.insert(id.as_str());
+        tasks.push(format_board_task_line(board_val, id, task));
+    }
+    for cand in related {
+        if included.contains(cand.task_id.as_str()) {
+            continue;
+        }
+        let task = &board_val["tasks"][&cand.task_id];
+        if task.is_object() && task["status"] != "archived" {
+            included.insert(cand.task_id.as_str());
+            tasks.push(format_board_task_line(board_val, &cand.task_id, task));
+        }
     }
 
     prompt::BoardList { modules, tasks }
@@ -100,8 +416,9 @@ fn build_targeted_prompt(
     session_label: &str,
     user_text: &str,
     reply_text: &str,
+    related: &[RelatedTaskCandidate],
 ) -> String {
-    let list = build_board_list(board_val);
+    let list = build_board_list(board_val, related);
     let effective_reply = if reply_text.trim().is_empty() {
         NO_REPLY_PLACEHOLDER
     } else {
@@ -120,6 +437,10 @@ fn build_targeted_prompt(
             reply: JsString::from_rust_str(effective_reply),
         },
     );
+    if let Some(related_section) = format_related_tasks_section(related) {
+        rendered.push_str("\n\n");
+        rendered.push_str(&related_section);
+    }
     rendered.push_str("\n\n【本次要求】\n这是用户已确认创建的任务，占位任务 id 为 ");
     rendered.push_str(task_id);
     rendered.push_str("。\n必须输出恰好一个任务并保留 id \"");
@@ -179,12 +500,22 @@ fn prepare_classification(
         if user_text.trim().is_empty() {
             return Ok(None);
         }
+        let exclude_ids = vec![resolved_id.clone()];
+        let related = related_tasks_for_turn(
+            root,
+            &board_val,
+            &trigger.session_id,
+            &user_text,
+            &trigger.reply_text,
+            &exclude_ids,
+        );
         let user_prompt = build_targeted_prompt(
             &board_val,
             &resolved_id,
             session_label,
             &user_text,
             &trigger.reply_text,
+            &related,
         );
 
         let Some(task) = board_val
@@ -531,4 +862,143 @@ async fn run_board_classify_inner(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "multicc-board-classify-{label}-{}",
+                random_uuid_v4().unwrap()
+            ));
+            std::fs::create_dir_all(path.join("chat_history")).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn message_hits_for_turn_is_fail_open_when_index_missing() {
+        let root = TempRoot::new("missing-idx");
+        let hits = message_hits_for_turn(
+            root.path(),
+            &json!({"tasks": {}}),
+            "s-cur",
+            "排查支付风控灰度开关",
+            "",
+            None,
+        );
+        assert!(hits.is_empty());
+        assert!(!root.path().join("search-index.sqlite").exists());
+    }
+
+    #[test]
+    fn related_tasks_surfaces_historical_task_from_message_fts_and_excludes_self() {
+        let root = TempRoot::new("fts-related");
+        let history = root.path().join("chat_history");
+        std::fs::write(
+            history.join("s-old.json"),
+            format!(
+                "{}\n",
+                json!({
+                    "id": "m-old",
+                    "role": "assistant",
+                    "content": "已经完成支付风控灰度开关策略的数据库迁移和回滚脚本",
+                    "ts": 1_700_000_001_000_i64
+                })
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            history.join("s-cur.json"),
+            format!(
+                "{}\n",
+                json!({
+                    "id": "m-cur",
+                    "role": "user",
+                    "content": "继续调整支付风控灰度开关策略的默认阈值",
+                    "ts": 1_700_000_100_000_i64
+                })
+            ),
+        )
+        .unwrap();
+
+        let sessions = vec![
+            json!({"id": "s-old", "dirId": "d1"}),
+            json!({"id": "s-cur", "dirId": "d1"}),
+        ];
+        assert_eq!(message_search::sync_all(root.path(), &sessions).unwrap(), 2);
+
+        // `tsk_old` has a generic title and no matching excerpt, so only
+        // full-text message search can surface it.
+        let board_val = json!({
+            "modules": {"m1": {"id": "m1", "name": "服务端"}},
+            "tasks": {
+                "tsk_old": {
+                    "id": "tsk_old",
+                    "title": "历史常规改造",
+                    "moduleId": "m1",
+                    "status": "active",
+                    "updatedAt": 1_700_000_001_000.0,
+                    "refs": [{"sessionId": "s-old", "excerpt": "常规改动"}]
+                },
+                "tsk_cur": {
+                    "id": "tsk_cur",
+                    "title": "待命名任务",
+                    "status": "active",
+                    "updatedAt": 1_700_000_100_000.0,
+                    "refs": [{"sessionId": "s-cur", "excerpt": ""}]
+                }
+            }
+        });
+
+        let hits = message_hits_for_turn(
+            root.path(),
+            &board_val,
+            "s-cur",
+            "继续调整支付风控灰度开关策略的默认阈值",
+            "",
+            None,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["sessionId"], "s-old");
+
+        let related = related_tasks_for_turn(
+            root.path(),
+            &board_val,
+            "s-cur",
+            "继续调整支付风控灰度开关策略的默认阈值",
+            "",
+            &["tsk_cur".to_owned()],
+        );
+        assert_eq!(related.len(), 1);
+        assert_eq!(related[0].task_id, "tsk_old");
+        assert!(related[0].snippet.contains("支付风控灰度开关"));
+
+        let prompt = build_targeted_prompt(
+            &board_val,
+            "tsk_cur",
+            "当前会话",
+            "继续调整支付风控灰度开关策略的默认阈值",
+            "",
+            &related,
+        );
+        assert!(prompt.contains("内容相关历史任务"));
+        assert!(prompt.contains("tsk_old"));
+    }
 }

@@ -214,10 +214,12 @@ impl Runtime {
                                 biased;
                                 change = cancellations.changed() => {
                                     if change.is_err() {
+                                        super::memory_auto::on_aux_job_cancelled(&task);
                                         return None;
                                     }
                                     let key = id.clone();
                                     if matches!(runtime.with_db(move |db| db.result(&key)).await, Ok(Some(_))) {
+                                        super::memory_auto::on_aux_job_cancelled(&task);
                                         return None;
                                     }
                                 }
@@ -245,6 +247,23 @@ impl Runtime {
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     };
+                    if matches!(
+                        task["type"].as_str(),
+                        Some("memory_review" | "memory_distill")
+                    ) {
+                        let app_for_mem = app.clone();
+                        let task_for_mem = task.clone();
+                        let outcome_for_mem = result.clone();
+                        tokio::spawn(async move {
+                            super::memory_auto::on_aux_job_finished(
+                                app_for_mem,
+                                task_for_mem,
+                                outcome_for_mem,
+                                committed,
+                            )
+                            .await;
+                        });
+                    }
                     if committed && self.events.receiver_count() > 0 {
                         let key=id.clone();
                         if let Ok((Some(answer),status))=self.with_db(move|db|Ok((db.result(&key)?,db.status()?))).await{
