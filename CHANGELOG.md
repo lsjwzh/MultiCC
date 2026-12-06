@@ -8,6 +8,8 @@ All notable changes to MultiCC are documented in this file.
 - Ship the Rust `mbrowser` in the gateway across macOS, Windows, and Linux. Local Chrome control is available on macOS and Linux. Windows supports commands such as environment discovery and read-only access through the isolation plugin API.
 - Expand native account and CLI management with CodeBuddy account selection, Claude Code compatibility and version alignment, and better handling of official accounts in Claude and Codex subagent defaults.
 - Improve task and session recovery, including active-run reconciliation and task status reporting. Extend the Rust implementations of message search, session bundle import and export, memory maintenance, skill sync, scheduled triggers, and push delivery.
+- Recover abandoned workspace writer leases left after an upgrade once their owner processes have exited. Resume older Codex threads using the provider recorded in their rollout, and use the current unattended setting when claiming scheduled tasks.
+- Restore worktree listing on Git versions older than 2.36 by using the porcelain output supported by those versions.
 - Improve desktop and standalone startup and restart, including the handling of pinned ports, and clarify the macOS unlock setup message on Web and mobile.
 - Upgrade Android and iOS to **2.50.8 (build 212)** with updated CLI controls, run settings, and task error labels.
 
