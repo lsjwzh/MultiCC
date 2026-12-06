@@ -467,7 +467,6 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
       return AgyModelsService.options(_effectiveAgyAccountId);
     }
     if (_pickedCli == SessionCli.dsh) return kDshModelOptions;
-    if (_pickedCli == SessionCli.gemini) return kGeminiModelOptions;
     if (_pickedCli == SessionCli.commandcode) {
       return CommandCodeModelsService.options();
     }
@@ -1219,8 +1218,6 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
                         ? 'WorkBuddy 模型或档位 ID'
                         : _pickedCli == SessionCli.dsh
                         ? 'DeepSeek 模型 ID'
-                        : _pickedCli == SessionCli.gemini
-                        ? 'Gemini 模型 ID'
                         : _pickedCli == SessionCli.agy
                         ? 'Antigravity 模型 ID'
                         : _pickedCli == SessionCli.grok

@@ -11,11 +11,9 @@ import 'package:multicc_app/widgets/run_config/run_config_lanes.dart';
 // 的一致性由 tests/test-cli-display-parity.js 在 node 侧锁；这个文件守 App 自己的两条
 // 规矩：未知 id 不冒充别的产品，以及每个枚举档位都能在这张表里查到。
 void main() {
-  test('Antigravity and Gemini are both available in automatic routing', () {
+  test('Antigravity is available in automatic routing', () {
     expect(kAutoLanes, contains('agy'));
-    expect(kAutoLanes, contains('gemini'));
     expect(kLaneProtocols['agy'], containsAll(['anthropic', 'openai_responses']));
-    expect(kLaneProtocols['gemini'], containsAll(['anthropic', 'openai_responses']));
   });
 
   test('every SessionCli tier resolves through the shared display table', () {
@@ -74,7 +72,6 @@ void main() {
     expect(cliProviderless('pi'), isTrue);
     expect(cliOffersIn('pi', 'chat'), isTrue);
     expect(cliOffersIn('pi', 'terminal'), isTrue);
-    expect(cliDisplayName('gemini'), 'Gemini');
     expect(cliDisplayName('grok'), 'Grok');
   });
 
@@ -85,9 +82,8 @@ void main() {
     expect(cliEngine('claude-exp'), 'Claude Agent SDK', reason: '退役 id 折叠到 claude');
     expect(cliEngine('codex-exp'), 'Codex App Server');
     expect(cliEngine('codex'), 'Codex App Server');
-    // ACP 三家的 chat 小字是桥的形态，终端仍是原生命令。
+    // ACP 两家的 chat 小字是桥的形态，终端仍是原生命令。
     expect(cliEngine('opencode'), 'opencode acp');
-    expect(cliEngine('gemini'), 'gemini acp');
     expect(cliEngine('grok'), 'grok acp');
     expect(cliEngine('mystery-cli'), 'mystery-cli');
     expect(cliEngine(null), '');
@@ -125,10 +121,6 @@ void main() {
     expect(cliReplacedBy('codex'), isNull);
     expect(cliDeprecated('codex-exp'), isFalse);
     expect(cliReplacedBy('codex-exp'), isNull);
-    expect(cliDeprecated('gemini'), isFalse);
-    expect(cliReplacedBy('gemini'), isNull);
-    expect(cliOffersIn('gemini', 'chat'), isTrue);
-    expect(cliOffersIn('gemini', 'terminal'), isTrue);
     expect(cliOffersIn('agy', 'chat'), isTrue);
     expect(cliOffersIn('agy', 'terminal'), isTrue);
     for (final id in kCliDisplays.keys.where((id) => id != 'codex')) {
@@ -146,7 +138,7 @@ void main() {
         .map((e) => e.key)
         .toList()
       ..sort();
-    expect(providerless, ['agy', 'codebuddy', 'commandcode', 'gemini', 'pi', 'qoder']);
+    expect(providerless, ['agy', 'codebuddy', 'commandcode', 'pi', 'qoder']);
   });
 
   test('a lane answers its family name, and the family table is the only structure', () {
@@ -180,7 +172,7 @@ void main() {
     }
     // ACP 三家：同一个 id，两种场景的小字不同（chat 是桥，terminal 是原生命令），
     // 所以它们必须逐场景写衍生，而不能靠「没写 lanes」那条默认规则。
-    for (final id in <String>['opencode', 'gemini', 'grok']) {
+    for (final id in <String>['opencode', 'grok']) {
       expect(cliLanesOf(id, 'chat').single.engine, '$id acp');
       expect(cliLanesOf(id, 'terminal').single.engine, id);
       expect(cliLanesOf(id, 'chat').single.label, cliFamilyName(id));
@@ -212,7 +204,6 @@ void main() {
     expect(cliUpdateOf('zcode')!.auto, isFalse);
     expect(cliUpdateOf('zcode')!.manual, isNotEmpty);
     expect(cliUpdateOf('mystery-cli'), isNull);
-    expect(cliUpdateOf('gemini')!.package, '@google/gemini-cli');
     expect(cliUpdateSpecs().keys.toSet(), kCliFamilies.keys.toSet());
     expect(cliIsBundled('claude-exp'), isFalse);
     expect(cliIsBundled('claude'), isFalse);

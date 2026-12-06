@@ -183,17 +183,51 @@ fn provider_exists(root: &Path, home: &Path, raw_cli: &str, id: &str) -> Result<
                 .map_err(|_| "provider lookup failed".into());
         }
     }
+    if multicc_core::provider_registry::NativeProviderLine::parse(id)
+        .is_some_and(|line| line.cli() == cli)
+    {
+        return Ok(true);
+    }
     let rows = provider_rows(root)?;
-    Ok(id == format!("{cli}-official")
+    Ok((matches!(cli, "claude" | "codex") && id == format!("{cli}-official"))
         || id == format!("{cli}-native:default")
         || (create_rules::is_vendor_native_line(id) && id.starts_with(&format!("{cli}-native:")))
         || rows.iter().any(|row| {
-            row["id"] == id
-                && (row["appType"] == cli
-                    || row["appType"].is_null()
-                    || row["compatibleClis"]
-                        .as_array()
-                        .is_some_and(|clis| clis.iter().any(|c| c == raw_cli || c == cli)))
+            if row["id"] != id {
+                return false;
+            }
+            if row["appType"] == cli
+                || row["appType"].is_null()
+                || row["compatibleClis"]
+                    .as_array()
+                    .is_some_and(|clis| clis.iter().any(|c| c == raw_cli || c == cli))
+            {
+                return true;
+            }
+            let Ok(summary) = multicc_core::provider_catalog_snapshot::summarize(home, row) else {
+                return false;
+            };
+            let facts = multicc_core::provider_registry::ProviderCliFacts {
+                app_type: row["appType"].as_str().map(str::to_owned),
+                virtual_truthy: row["virtual"].is_object() || summary["isVirtual"] == true,
+                api_format: summary["apiFormat"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned),
+                protocol: summary["protocol"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned),
+                base_url_truthy: summary["baseUrl"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                has_token_truthy: summary["hasToken"] == true,
+            };
+            multicc_core::provider_registry::provider_supports_cli(Some(&facts), Some(cli))
+                || multicc_core::provider_registry::provider_supports_cli(
+                    Some(&facts),
+                    Some(raw_cli),
+                )
         }))
 }
 
@@ -382,10 +416,11 @@ fn apply_preferences(home: &Path, record: &mut Value, body: &Value) -> Result<()
                     .ok_or_else(|| fail(400, "invalid CLI account"))?;
                 let known = match cli.as_str() {
                     "agy" => multicc_core::agy_accounts::has_account(home, id),
+                    "codebuddy" => multicc_core::codebuddy_accounts::has_account(home, id),
                     "commandcode" | "opencode" => {
                         multicc_core::account_subscription::valid_account(id)
-                            && home
-                                .join(".multicc/cli-keys")
+                            && multicc_core::account_subscription::official_root(home)
+                                .join("cli-keys")
                                 .join(cli)
                                 .join(format!("{id}.json"))
                                 .is_file()
@@ -398,7 +433,10 @@ fn apply_preferences(home: &Path, record: &mut Value, body: &Value) -> Result<()
                 existing.insert(cli.clone(), account.clone());
             }
         }
-        if record["cli"] == "agy" && record["cliAccounts"]["agy"] != json!(existing.get("agy")) {
+        if (record["cli"] == "agy" && record["cliAccounts"]["agy"] != json!(existing.get("agy")))
+            || (record["cli"] == "codebuddy"
+                && record["cliAccounts"]["codebuddy"] != json!(existing.get("codebuddy")))
+        {
             record["cliSessionId"] = Value::Null;
             record
                 .as_object_mut()
@@ -1899,6 +1937,7 @@ pub(crate) async fn destroy_for_directory(
 fn login_terminal_spec(cli: &str) -> Result<(&'static str, &'static str), String> {
     Ok(match cli {
         "commandcode" => ("commandcode-login", "Command Code 官方账号登录"),
+        "codebuddy" => ("codebuddy-login", "WorkBuddy 登录"),
         "claude" => ("claude-auth-login", "Claude 登录"),
         "codex" => ("codex-login", "Codex 登录"),
         _ => return Err("unknown login terminal".into()),
@@ -2010,8 +2049,23 @@ pub(crate) async fn login_terminal_stop_ids(app: &App, cli: &str) -> Result<Vec<
 
 pub(super) async fn open_login_terminal(app: &App, cli: &str) -> Result<Value, String> {
     let (flow, label) = login_terminal_spec(cli)?;
-    let (record, reused) = login_record(app, cli, flow, label, None).await?;
+    let (record, reused) = login_record(app, cli, flow, label, None, None).await?;
     Ok(json!({"ok":true,"sessionId":record["id"],"reused":reused}))
+}
+
+pub(super) async fn open_codebuddy_login_terminal(
+    app: &App,
+    label: &str,
+    login_env: Option<Value>,
+) -> Result<Value, String> {
+    let (record, reused) =
+        login_record(app, "codebuddy", "codebuddy-login", label, None, login_env).await?;
+    Ok(json!({
+        "ok": true,
+        "sessionId": record["id"],
+        "reused": reused,
+        "url": format!("/?id={}", text(&record["id"])),
+    }))
 }
 
 async fn vendor_terminal(app: &App, id: &str) -> Result<Value, String> {
@@ -2033,6 +2087,7 @@ async fn vendor_terminal(app: &App, id: &str) -> Result<Value, String> {
         &format!("{cli}-login"),
         &format!("{} 登录", family.name),
         Some(text(&record["dirId"])),
+        None,
     )
     .await?;
     terminal["url"] = json!(format!("/?id={}", text(&terminal["id"])));
@@ -2045,6 +2100,7 @@ async fn login_record(
     flow: &str,
     label: &str,
     dir_id: Option<&str>,
+    login_env: Option<Value>,
 ) -> Result<(Value, bool), String> {
     let flow = flow.to_owned();
     let cli = cli.to_owned();
@@ -2079,16 +2135,23 @@ async fn login_record(
             for old in ids.iter().filter(|id| *id != &key) {
                 tables.sessions.remove(old);
             }
+            let expected_env = login_env.clone().unwrap_or(Value::Null);
             if let Some(record) = existing.filter(|row| {
-                row["dirId"] == directory && row["cwd"] == json!(cwd) && row["provider"].is_null()
+                row["dirId"] == directory
+                    && row["cwd"] == json!(cwd)
+                    && row["provider"].is_null()
+                    && row.get("loginEnv").cloned().unwrap_or(Value::Null) == expected_env
             }) {
                 return Ok((record, true));
             }
             let now = iso_timestamp_now();
-            let record = json!({"id":flow,"dirId":directory,"cli":cli,"kind":"terminal","label":label,
+            let mut record = json!({"id":flow,"dirId":directory,"cli":cli,"kind":"terminal","label":label,
                 "loginFlow":flow,"cwd":cwd,"cliSessionId":null,"provider":null,"streaming":false,
                 "worktreePath":null,"branch":null,"createdAt":now,"lastWorkAt":now,"workspaceState":"awake",
                 "autoCommit":false,"autoContinue":true});
+            if let Some(env_map) = login_env.filter(|v| v.is_object()) {
+                record["loginEnv"] = env_map;
+            }
             tables.sessions.insert(js::from_serde(&record))?;
             Ok((record, false))
         })

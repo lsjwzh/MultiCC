@@ -121,7 +121,9 @@ fn planned_record(app: &App, task: &Value, dir: &Value) -> Result<Value> {
     let row = record
         .as_object_mut()
         .ok_or_else(|| "invalid task runtime".to_owned())?;
-    if row.get("provider").is_none_or(|value| !truth(value)) {
+    if row.get("provider").is_none_or(|value| !truth(value))
+        && matches!(cli, "claude" | "claude-exp" | "codex" | "codex-exp")
+    {
         if let Some(family) = provider_registry::app_type_for_cli(cli) {
             let defaults =
                 ProviderDefaultsStore::open(app.data_root.join("provider-defaults.json"));
@@ -143,7 +145,7 @@ fn planned_record(app: &App, task: &Value, dir: &Value) -> Result<Value> {
     }
     let defaults = json!({
         "id":id,"dirId":dir["id"],"kind":"chat","cliSessionId":null,"label":task["title"],
-        "autoCommit":true,"streaming":true,"autoContinue":true,"createdAt":at,
+        "autoCommit":true,"streaming":cli_capability::is_resident(cli),"autoContinue":true,"createdAt":at,
         "workspaceState":"planned","workspaceBaseCommit":null,"lastWorkAt":at,
         "worktreePath":path.join(".multicc-worktrees").join(id),
         "branch":format!("multicc/{id}"),"workspaceOwnerSessionId":null,
@@ -290,6 +292,7 @@ pub(super) fn create(
         "subagent",
         "rolePrompt",
         "rolePresetId",
+        "cliAccounts",
     ];
     let mut runtime = Value::Object(
         runtime_keys

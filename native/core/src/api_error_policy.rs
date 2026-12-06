@@ -47,7 +47,7 @@ pub const API_ERROR_SIGNATURES: [&str; 6] = [
     "The system is busy",
 ];
 
-const TRUSTED_TEXT_SOURCES: [&str; 21] = [
+const TRUSTED_TEXT_SOURCES: [&str; 20] = [
     "anthropic_event",
     "claude_result",
     "claude-exp_event",
@@ -64,7 +64,6 @@ const TRUSTED_TEXT_SOURCES: [&str; 21] = [
     "kimi_event",
     "codebuddy_result",
     "dsh_event",
-    "gemini_event",
     "grok_event",
     "agy_event",
     "commandcode_event",
@@ -230,7 +229,7 @@ const MAX_TRAILING_ENVELOPE_CHAIN: usize = 8;
 // are exported to JS from here, so the pattern text exists once.
 // ---------------------------------------------------------------------------
 
-pub const ERROR_ONLY_PREFIX_SOURCE: &str = r"^(?:api\s*error|failed to authenticate|error:|codex\s*(?:exec\s*|exp\s*)?(?:error|出错)|claude\s*(?:error|出错)|opencode\s*(?:error|出错)|qoder\s*(?:error|出错)|zcode\s*(?:error|出错)|kimi\s*(?:error|出错)|codebuddy\s*(?:error|出错)|dsh\s*(?:error|出错)|gemini\s*(?:error|出错)|grok\s*(?:error|出错)|pi\s*(?:error|出错)|stream disconnected|connection (?:closed|reset|refused)|request (?:failed|timed out)|request rejected\s*\(\s*[45]\d\d\s*\)|rate limit|overloaded|internal server error|service unavailable|timeout|timed out|\[error\]|exceeded retry limit|response stalled)";
+pub const ERROR_ONLY_PREFIX_SOURCE: &str = r"^(?:api\s*error|failed to authenticate|error:|codex\s*(?:exec\s*|exp\s*)?(?:error|出错)|claude\s*(?:error|出错)|opencode\s*(?:error|出错)|qoder\s*(?:error|出错)|zcode\s*(?:error|出错)|kimi\s*(?:error|出错)|codebuddy\s*(?:error|出错)|dsh\s*(?:error|出错)|grok\s*(?:error|出错)|pi\s*(?:error|出错)|stream disconnected|connection (?:closed|reset|refused)|request (?:failed|timed out)|request rejected\s*\(\s*[45]\d\d\s*\)|rate limit|overloaded|internal server error|service unavailable|timeout|timed out|\[error\]|exceeded retry limit|response stalled)";
 
 pub const TRAILING_ERROR_ENVELOPE_SOURCE: &str = r#"(?:^|[\n。：:；;.!?()（)）」』”’"])\s*(failed to authenticate\b[^\n]{0,80}?api\s*error\s*:|api\s*error\s*:)[^\n。！？]{0,400}\s*$"#;
 
@@ -954,7 +953,6 @@ fn envelope_source(provider: &Option<JsValue>) -> &'static str {
         "kimi" => "kimi_event",
         "codebuddy" => "codebuddy_result",
         "dsh" => "dsh_event",
-        "gemini" => "gemini_event",
         "grok" => "grok_event",
         "agy" => "agy_event",
         "commandcode" => "commandcode_event",

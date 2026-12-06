@@ -219,12 +219,20 @@ pub fn options_share(path: &str) -> Option<String> {
 }
 
 /// The machine's home. Everything under `~/.multicc/official-accounts/agy` is
-/// addressed relative to it, so a missing `HOME` cannot be served at all.
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
+/// addressed relative to it; honors `MULTICC_AGY_ACCOUNTS_HOME` then `app.home_dir`.
+fn home_dir(app: &App) -> Option<PathBuf> {
+    std::env::var_os("MULTICC_AGY_ACCOUNTS_HOME")
         .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
         .map(PathBuf::from)
+        .or_else(|| {
+            (!app.home_dir.as_os_str().is_empty()).then(|| app.home_dir.clone())
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+                .map(PathBuf::from)
+        })
 }
 
 /// `/api/agy/accounts/:id` → `id`. Only called for the two routes whose shape
@@ -445,7 +453,7 @@ pub async fn handle(
     body: &Value,
     host: u16,
 ) -> Response<Body> {
-    let Some(home) = home_dir() else {
+    let Some(home) = home_dir(app) else {
         return express::json(
             ctx,
             500,

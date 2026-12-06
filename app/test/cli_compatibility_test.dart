@@ -175,8 +175,6 @@ void main() {
       expect(SessionCli.codex.displayName, 'Codex');
       expect(SessionCli.codex.isDeprecatedLane, isFalse);
       expect(SessionCli.codex.replacedByLane, isNull);
-      expect(SessionCli.gemini.isDeprecatedLane, isFalse);
-      expect(SessionCli.gemini.replacedByLane, isNull);
       expect(SessionCli.agy.isDeprecatedLane, isFalse);
       for (final cli in SessionCli.values) {
         expect(cli.isDeprecatedLane, isFalse, reason: '${cli.name} is not on the way out');
@@ -201,25 +199,15 @@ void main() {
       expect(SessionCli.qoder.effortFieldLabel, 'Reasoning Effort');
       expect(SessionCli.qoder.effortOptions, contains('xhigh'));
 
-      // Both ACP lanes have their own model lists and no effort knob. Grok
-      // also supports the MultiCC provider pool; Gemini owns its credentials.
-      expect(SessionCli.gemini.supportsProvider, isFalse);
+      // Grok ACP lane has its own model list, no effort knob, and supports the MultiCC provider pool.
       expect(SessionCli.grok.supportsProvider, isTrue);
-      for (final cli in [SessionCli.gemini, SessionCli.grok]) {
-        expect(cli.supportsSubagent, isFalse);
-        expect(cli.supportsEffort, isFalse);
-        expect(cli.effortOptions, isEmpty);
-      }
-      expect(tryParseCli('gemini'), SessionCli.gemini);
-      expect(SessionCli.gemini.displayName, 'Gemini');
-      expect(SessionCli.gemini.name, 'gemini');
+      expect(SessionCli.grok.supportsSubagent, isFalse);
+      expect(SessionCli.grok.supportsEffort, isFalse);
+      expect(SessionCli.grok.effortOptions, isEmpty);
       expect(tryParseCli('grok'), SessionCli.grok);
       expect(SessionCli.grok.displayName, 'Grok');
       expect(SessionCli.grok.name, 'grok');
-      expect(kGeminiModelOptions.map((e) => e.key), contains('gemini-2.5-pro'));
       expect(kGrokModelOptions.map((e) => e.key), containsAll(['grok-4.6', 'grok-4.5']));
-      expect(modelShortNameForCli(SessionCli.gemini, 'gemini-2.5-flash'),
-        'gemini-2.5-flash');
       expect(modelShortNameForCli(SessionCli.grok, ''), '默认（跟随 Grok 配置）');
     });
 

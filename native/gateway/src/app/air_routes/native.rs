@@ -120,6 +120,9 @@ impl Inputs {
             return json!(name);
         }
         if !raw_id.is_empty() {
+            if let Some(line) = multicc_core::provider_registry::NativeProviderLine::parse(raw_id) {
+                return json!(line.name());
+            }
             if let Some(name) = self.provider_names.get(raw_id) {
                 return json!(name);
             }
@@ -479,6 +482,7 @@ fn project(
             "providerSelection":r["providerSelection"],"model":r["model"],
             "claudeWorkflow":r["claudeWorkflow"],"preferSubtasks":r["preferSubtasks"],
             "effort":r["effort"],"subagent":r["subagent"],
+            "cliAccounts":r["cliAccounts"],
         })
     });
     let known = visible

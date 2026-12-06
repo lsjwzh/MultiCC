@@ -70,10 +70,9 @@ pub fn native_provider_line(
 
 /// Lanes that own a vendor catalog, so their native line id `<cli>-native:<id>`
 /// is structural. Mirrors `VENDOR_NATIVE_CLIS` in `src/providers/native-vendor.js`.
-pub const VENDOR_NATIVE_CLIS: [&str; 8] = [
+pub const VENDOR_NATIVE_CLIS: [&str; 7] = [
     "qoder",
     "codebuddy",
-    "gemini",
     "pi",
     "commandcode",
     "dsh",
@@ -1147,7 +1146,7 @@ pub fn catalog_body(facts: &Value) -> Value {
 pub fn reference_app_type_for_cli(cli: Option<&str>) -> Option<&'static str> {
     match cli {
         Some("codex") | Some("codex-exp") => Some("codex"),
-        Some("claude") | Some("claude-exp") | Some("opencode") => Some("claude"),
+        Some("claude") | Some("claude-exp") | Some("opencode") | Some("dsh") => Some("claude"),
         _ => None,
     }
 }
@@ -1156,7 +1155,7 @@ pub fn reference_app_type_for_cli(cli: Option<&str>) -> Option<&'static str> {
 /// its own pool must not be compared with the one being deleted. Provider ids
 /// are globally unique, which is what makes the exact-id match below sufficient.
 pub fn reference_cli_spans_pools(cli: Option<&str>) -> bool {
-    matches!(cli, Some("opencode") | Some("zcode"))
+    matches!(cli, Some("opencode") | Some("zcode") | Some("kimi") | Some("grok"))
 }
 
 /// Whether the deletion target names a managed pool at all. A blank or unknown
@@ -1907,7 +1906,6 @@ mod tests {
             vec![
                 "qoder",
                 "codebuddy",
-                "gemini",
                 "pi",
                 "commandcode",
                 "dsh",

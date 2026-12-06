@@ -253,7 +253,6 @@ pub fn sessions(input: &V, source: bool) -> V {
                     "kimi",
                     "codebuddy",
                     "dsh",
-                    "gemini",
                     "grok",
                     "commandcode",
                     "pi",

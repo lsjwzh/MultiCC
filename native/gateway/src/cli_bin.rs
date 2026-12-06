@@ -433,11 +433,6 @@ fn terminal_binary(cli: &str, explicit: Option<&OsStr>) -> Result<OsString, Stri
             &["COMMAND_CODE_CMD"],
             &[".local/bin", ".npm-global/bin"],
         ),
-        "gemini" => (
-            "gemini",
-            &["GEMINI_CMD"],
-            &[".local/bin", ".npm-global/bin"],
-        ),
         "grok" => ("grok", &["GROK_CMD"], &[".local/bin", ".npm-global/bin"]),
         "pi" => ("pi", &["PI_CMD"], &[".local/bin", ".npm-global/bin"]),
         _ => return Err(format!("未注册终端 CLI：{cli}")),
@@ -554,7 +549,7 @@ pub fn terminal_command(options: TerminalOptions<'_>) -> Result<TerminalCommand,
             push_option(&mut args, "--model", model.map(OsStr::new));
             push_option(&mut args, "--resume", sid.map(OsStr::new));
         }
-        "gemini" | "grok" => {
+        "grok" => {
             push_option(&mut args, "-m", model.map(OsStr::new));
             push_option(&mut args, "--resume", sid.map(OsStr::new));
         }

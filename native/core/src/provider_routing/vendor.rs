@@ -185,8 +185,7 @@ pub fn build(
                 json!(format!("{namespace}/{selected}"))
             };
             if !stored_base.is_empty() {
-                let mut options =
-                    json!({"baseURL":if anthropic{sdk_base(base)}else{stored_base.into()}});
+                let mut options = json!({"baseURL":if anthropic{sdk_base(base)}else{nonempty(base, stored_base).into()}});
                 if anthropic && truthy(&env["ANTHROPIC_AUTH_TOKEN"]) {
                     options["authToken"] = env["ANTHROPIC_AUTH_TOKEN"].clone();
                 } else {
@@ -196,7 +195,7 @@ pub fn build(
                         if anthropic {
                             key
                         } else {
-                            strval(&cfg["auth"]["OPENAI_API_KEY"])
+                            nonempty(key, strval(&cfg["auth"]["OPENAI_API_KEY"]))
                         },
                     );
                 }

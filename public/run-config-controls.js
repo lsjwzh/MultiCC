@@ -373,8 +373,8 @@
     return { syncSummary, clearSummary };
   }
 
-  // ── 会话账户行（Command Code / OpenCode API Key 账户 + Antigravity HOME 隔离账号）──
-  const ACCOUNT_CLIS = Object.freeze(['commandcode', 'opencode', 'agy']);
+  // ── 会话账户行（Command Code / OpenCode API Key 账户 + Antigravity / WorkBuddy 隔离账号）──
+  const ACCOUNT_CLIS = Object.freeze(['commandcode', 'opencode', 'agy', 'codebuddy']);
   const OPENCODE_ACCOUNT_LINES = Object.freeze(['opencode', 'opencode-go', 'opencodego']);
   const ACCOUNT_ADD_VALUE = '__add_account__';
   const AGY_ID_RE = /^[a-f0-9]{16}$/;
@@ -421,6 +421,9 @@
     }
     let agyMeta = null; // { active, local }
     let agyLoading = false;
+    let codebuddyMeta = null; // { active, local }
+    let codebuddyLoading = false;
+    let codebuddyLoginNotice = '';
 
     const field = el(doc, 'div', 'rc-field rc-account-field');
     field.append(el(doc, 'span', null, tt('runConfigAccountLabel', '账户')));
@@ -493,14 +496,37 @@
       return list;
     }
 
+    function applyCodebuddyPayload(result) {
+      const list = Array.isArray(result && result.accounts)
+        ? result.accounts.filter(item => item && AGY_ID_RE.test(String(item.id || '')))
+        : [];
+      codebuddyMeta = {
+        active: (result && result.active) || null,
+        local: (result && result.local) || null,
+      };
+      accountLists.set('codebuddy', list);
+      return list;
+    }
+
     function title(account, cli = lane()) {
       const fallback = cli === 'agy'
         ? tt('airOfficialAcctAgyAccount', '反重力账号 {id}', { id: String(account.id).slice(0, 6) })
-        : tt('runConfigAccountUnnamed', '账户 {id}', { id: String(account.id).slice(0, 6) });
+        : cli === 'codebuddy'
+          ? `WorkBuddy 账号 ${String(account.id).slice(0, 6)}`
+          : tt('runConfigAccountUnnamed', '账户 {id}', { id: String(account.id).slice(0, 6) });
       const name = account.label || fallback;
       if (cli === 'agy') {
         const suffix = account.loggedIn
           ? (account.email || tt('airOfficialAcctSignedIn', '已登录'))
+          : tt('airOfficialAcctSignedOut', '未登录');
+        return `${name} · ${suffix}`;
+      }
+      if (cli === 'codebuddy') {
+        if (account.authType === 'api_key') {
+          return [name, account.keyHint || 'API Key'].filter(Boolean).join(' · ');
+        }
+        const suffix = account.loggedIn
+          ? (account.user || tt('airOfficialAcctSignedIn', '已登录'))
           : tt('airOfficialAcctSignedOut', '未登录');
         return `${name} · ${suffix}`;
       }
@@ -528,6 +554,19 @@
         });
         return;
       }
+      if (cli === 'codebuddy') {
+        if (codebuddyLoading) return;
+        codebuddyLoading = true;
+        if (!accountLists.has('codebuddy')) accountLists.set('codebuddy', null);
+        request('/api/codebuddy/accounts', undefined, 'GET').then(
+          result => { applyCodebuddyPayload(result); },
+          cause => { accountLists.set('codebuddy', cause instanceof Error ? cause : new Error(String(cause))); },
+        ).then(() => {
+          codebuddyLoading = false;
+          if ((!isAlive || isAlive()) && lane() === 'codebuddy') { render(); onChanged(); }
+        });
+        return;
+      }
       accountLists.set(cli, null);
       request(`/api/cli-accounts/${encodeURIComponent(cli)}`, undefined, 'GET').then(
         result => { accountLists.set(cli, Array.isArray(result.accounts) ? result.accounts : []); },
@@ -550,6 +589,18 @@
     }
 
     function defaultOptionLabel(cli, known) {
+      if (cli === 'codebuddy') {
+        const activeId = codebuddyMeta && codebuddyMeta.active;
+        if (activeId) {
+          const activeAccount = known.find(item => item.id === activeId);
+          const activeName = activeAccount
+            ? (activeAccount.label || activeAccount.user || activeId.slice(0, 6))
+            : activeId.slice(0, 6);
+          return `跟随全局默认（${activeName}）`;
+        }
+        const localUser = codebuddyMeta && codebuddyMeta.local && codebuddyMeta.local.loggedIn && codebuddyMeta.local.user;
+        return localUser ? `本机 WorkBuddy 登录（${localUser}）` : '本机 WorkBuddy 登录（默认）';
+      }
       if (cli !== 'agy') return tt('runConfigAccountLocal', '本机 CLI 登录（默认）');
       const activeId = agyMeta && agyMeta.active;
       if (activeId) {
@@ -597,12 +648,17 @@
       const account = picked();
       show(remove, !!account);
       show(keyInput, cli !== 'agy');
-      show(importBtn, cli === 'agy');
+      keyInput.placeholder = cli === 'codebuddy'
+        ? 'API Key（留空则创建独立 OAuth 登录账号）'
+        : tt('runConfigAccountKey', 'API Key');
+      show(importBtn, cli === 'agy' || cli === 'codebuddy');
       saveBtn.textContent = cli === 'agy'
         ? tt('airOfficialAcctAgyCreate', '新建账号')
-        : tt('runConfigAccountSave', '保存账户');
+        : cli === 'codebuddy'
+          ? '新建／保存账号'
+          : tt('runConfigAccountSave', '保存账户');
 
-      show(loginRow, cli === 'commandcode' || cli === 'agy');
+      show(loginRow, cli === 'commandcode' || cli === 'agy' || cli === 'codebuddy');
       if (cli === 'commandcode') {
         show(loginBtn, true);
         if (commandcodeLogin === undefined) refreshCommandcodeLogin();
@@ -653,6 +709,30 @@
                 ? `本机已登录：${agyMeta.local.email || 'Antigravity'}`
                 : tt('airOfficialAcctAgyNoLocal', '本机还没有 agy 登录');
         }
+      } else if (cli === 'codebuddy') {
+        loginRefresh.disabled = codebuddyLoading;
+        loginRefresh.textContent = tt('runConfigAccountRefresh', '刷新登录状态');
+        const isApiKey = !!(account && account.authType === 'api_key');
+        show(loginBtn, !isApiKey);
+        if (account) {
+          loginBtn.textContent = account.loggedIn ? '重新登录此账号' : '打开登录终端（/login）';
+          loginStatus.textContent = codebuddyLoading
+            ? tt('runConfigAccountLoading', '加载中…')
+            : isApiKey
+              ? `API Key 账户：${account.label || account.id.slice(0, 6)}${account.keyHint ? `（${account.keyHint}）` : ''}`
+              : account.loggedIn
+                ? `已登录（独立隔离目录）：${account.user || account.label || account.id.slice(0, 6)}`
+                : '该账号尚未登录，点击「打开登录终端」后执行 /login 完成独立授权。';
+        } else {
+          loginBtn.textContent = (codebuddyMeta && codebuddyMeta.local && codebuddyMeta.local.loggedIn)
+            ? '查看／重登本机账号' : '登录本机 WorkBuddy';
+          loginStatus.textContent = codebuddyLoading
+            ? tt('runConfigAccountLoading', '加载中…')
+            : codebuddyMeta && codebuddyMeta.local && codebuddyMeta.local.loggedIn
+              ? `本机已登录：${codebuddyMeta.local.user || 'WorkBuddy'}`
+              : '本机 ~/.codebuddy 尚未检测到登录状态。';
+        }
+        if (codebuddyLoginNotice) loginStatus.textContent = codebuddyLoginNotice;
       }
 
       note.textContent = list instanceof Error
@@ -661,7 +741,9 @@
           ? tt('runConfigAccountVanished', '之前选的账户已不存在，保存后改用本机 CLI 登录。')
           : cli === 'agy'
             ? '每个反重力账号使用独立 HOME（~/.gemini）隔离；此处选择仅作用于当前会话，留空则跟随全局默认。'
-            : cli === 'opencode'
+            : cli === 'codebuddy'
+              ? '每个 WorkBuddy 账号使用独立 CODEBUDDY_CONFIG_DIR 目录隔离（也可填 API Key）；支持多账号并行对话互不串号。'
+              : cli === 'opencode'
               ? tt('runConfigAccountHintOpencode', '添加时填 opencode.ai 的 API Key，Zen 与 Go 共用；只用于这个会话，不改本机配置。')
               : tt('runConfigAccountHintCommandcode', '官方账号通过登录按钮授权，选择“本机 CLI 登录”并保存后使用；影响所有复用本机登录的会话。添加 API Key 账户只用于所选会话。');
       fixedStatus.textContent = account
@@ -674,6 +756,7 @@
       accountTouched.add(cli);
       if (accountVanished === cli) accountVanished = '';
       if (cli === 'commandcode') commandcodeLoginNotice = '';
+      if (cli === 'codebuddy') codebuddyLoginNotice = '';
       show(loginLink, false);
       render();
       onChanged();
@@ -682,11 +765,33 @@
     loginRefresh.onclick = () => {
       const cli = lane();
       if (cli === 'agy') { loadAccounts('agy', true); render(); }
+      else if (cli === 'codebuddy') { codebuddyLoginNotice = ''; loadAccounts('codebuddy', true); render(); }
       else { refreshCommandcodeLogin(); render(); }
     };
     loginBtn.onclick = () => {
       const cli = lane();
       if (cli === 'agy') return;
+      if (cli === 'codebuddy') {
+        const account = picked();
+        const targetId = account ? account.id : 'local';
+        const win = scope();
+        const popup = win && typeof win.open === 'function' ? win.open('about:blank', '_blank') : null;
+        if (popup) popup.opener = null;
+        loginBtn.disabled = true;
+        request(`/api/codebuddy/accounts/${encodeURIComponent(targetId)}/login`, {}).then(result => {
+          const url = result.url || `/?id=${encodeURIComponent(result.sessionId)}`;
+          loginLink.href = url;
+          show(loginLink, true);
+          if (popup) popup.location.replace((win && win.MultiCCMachineScope?.navigation(url)) || url);
+          codebuddyLoginNotice = '在隔离登录终端执行 /login 完成授权，完成后点「刷新登录状态」。';
+          if (lane() === 'codebuddy') render();
+        }, cause => {
+          if (popup) popup.close();
+          codebuddyLoginNotice = cause.message;
+          if (lane() === 'codebuddy') render();
+        }).then(() => { loginBtn.disabled = false; });
+        return;
+      }
       const win = scope();
       const popup = win && typeof win.open === 'function' ? win.open('about:blank', '_blank') : null;
       if (popup) popup.opener = null;
@@ -741,6 +846,28 @@
           .then(() => { saveBtn.disabled = importBtn.disabled = false; });
         return;
       }
+      if (cli === 'codebuddy') {
+        saveBtn.disabled = importBtn.disabled = true;
+        const payload = { label: nameInput.value };
+        const apiKey = keyInput.value.trim();
+        if (apiKey) payload.apiKey = apiKey;
+        request('/api/codebuddy/accounts', payload).then(result => {
+          const list = applyCodebuddyPayload(result);
+          const created = result.account || list[list.length - 1] || null;
+          nameInput.value = '';
+          keyInput.value = '';
+          show(form, false);
+          if (lane() === 'codebuddy' && created) {
+            setPick('codebuddy', created.id);
+            if (created.authType !== 'api_key') {
+              codebuddyLoginNotice = '独立账号已创建，点击「打开登录终端（/login）」完成授权。';
+              render();
+            }
+          }
+        }, cause => { note.textContent = cause.message; })
+          .then(() => { saveBtn.disabled = importBtn.disabled = false; });
+        return;
+      }
       const apiKey = keyInput.value.trim();
       if (!apiKey) {
         note.textContent = tt('runConfigAccountKeyRequired', '先填 API Key。');
@@ -759,7 +886,21 @@
         .then(() => { saveBtn.disabled = false; });
     };
     importBtn.onclick = () => {
-      if (lane() !== 'agy') return;
+      const cli = lane();
+      if (cli !== 'agy' && cli !== 'codebuddy') return;
+      if (cli === 'codebuddy') {
+        saveBtn.disabled = importBtn.disabled = true;
+        request('/api/codebuddy/accounts/import', { label: nameInput.value }).then(result => {
+          const list = applyCodebuddyPayload(result);
+          const created = result.account || list[list.length - 1] || null;
+          nameInput.value = '';
+          keyInput.value = '';
+          show(form, false);
+          if (lane() === 'codebuddy' && created) setPick('codebuddy', created.id);
+        }, cause => { note.textContent = cause.message; })
+          .then(() => { saveBtn.disabled = importBtn.disabled = false; });
+        return;
+      }
       const before = new Set((Array.isArray(accountLists.get('agy')) ? accountLists.get('agy') : []).map(item => item.id));
       saveBtn.disabled = importBtn.disabled = true;
       request('/api/agy/accounts/import', { label: nameInput.value }).then(result => {
@@ -789,10 +930,14 @@
       remove.disabled = true;
       const deleteUrl = cli === 'agy'
         ? `/api/agy/accounts/${encodeURIComponent(account.id)}`
-        : `/api/cli-accounts/${encodeURIComponent(cli)}/${encodeURIComponent(account.id)}`;
+        : cli === 'codebuddy'
+          ? `/api/codebuddy/accounts/${encodeURIComponent(account.id)}`
+          : `/api/cli-accounts/${encodeURIComponent(cli)}/${encodeURIComponent(account.id)}`;
       request(deleteUrl, undefined, 'DELETE').then(result => {
         if (cli === 'agy' && result && Array.isArray(result.accounts)) {
           applyAgyPayload(result);
+        } else if (cli === 'codebuddy' && result && Array.isArray(result.accounts)) {
+          applyCodebuddyPayload(result);
         } else {
           const list = accountLists.get(cli);
           accountLists.set(cli, (Array.isArray(list) ? list : []).filter(item => item.id !== account.id));

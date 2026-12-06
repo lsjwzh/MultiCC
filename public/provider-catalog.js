@@ -208,14 +208,6 @@
       mark: 'D',
       update: { package: '@deepseek-ai/dsh', command: 'npm install -g @deepseek-ai/dsh' },
     },
-    gemini: {
-      name: 'Gemini',
-      colour: '#4285f4',
-      mark: 'G',
-      providerless: true,
-      update: { package: '@google/gemini-cli', command: 'npm install -g @google/gemini-cli' },
-      lanes: { chat: [{ id: 'gemini', engine: 'gemini acp' }], terminal: [{ id: 'gemini' }] },
-    },
     pi: {
       name: 'Pi',
       colour: '#8b5cf6',
