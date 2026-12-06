@@ -96,9 +96,8 @@ impl HistoryVersion {
         let history_root = root.join("chat_history");
         let generation = chat_history_index_db::mutation_generation();
         let dir = chat_history_index_db::path_stamp(&history_root);
-        let index = chat_history_index_db::path_stamp(&chat_history_index_db::index_path(
-            &history_root,
-        ));
+        let index =
+            chat_history_index_db::path_stamp(&chat_history_index_db::index_path(&history_root));
         let wal = chat_history_index_db::path_stamp(&history_root.join("index.sqlite-wal"));
         let mut session_ids: Vec<String> = sessions
             .iter()

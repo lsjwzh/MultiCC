@@ -5,7 +5,7 @@ description: 当用户需要 browser-use、网页交互或登录时，用 MultiC
 
 # MultiCC 浏览器操控（mbrowser）
 
-`mbrowser` 是 MultiCC 自带的原生 Rust 浏览器执行器（由 `multicc-gateway mbrowser` 提供，无需 Node.js）。它有三种浏览器来源，**默认是第一种**：
+`mbrowser` 是 MultiCC 自带的原生 Rust 浏览器执行器，由 `multicc-gateway mbrowser` 提供。默认使用 `main` profile。
 
 | profile | 是什么 | 怎么连 |
 |---|---|---|
@@ -13,6 +13,8 @@ description: 当用户需要 browser-use、网页交互或登录时，用 MultiC
 | 专用 profile（`-p NAME`） | mbrowser 自己启动的 Chrome（独立目录） | 自己的调试端口，不弹授权 |
 | `attach` 的外部 profile | 别人用调试端口启动的 Chrome | 登记的 `--cdp-url` |
 | 隔离环境（`-p iso:<id>`） | MultiCC 浏览器隔离插件里的一个身份：独立 profile + 独立出口 IP + 通常一个登录账号 | 见下文「隔离环境优先」 |
+
+macOS 和 Linux 支持通过本机守护进程操作 Chrome。Windows 可运行环境查询及隔离插件提供的只读操作，本机 Chrome 的前三种连接方式需要 Unix socket。
 
 普通公开网页的只读资料仍优先用搜索/抓取；需要 JS 渲染、登录或点击时才进浏览器。
 

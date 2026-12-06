@@ -687,7 +687,8 @@ impl LastMessageTsCache {
             return None;
         };
         if current_stamp.0 == 0 {
-            self.entries.insert(session_id.to_owned(), (current_stamp, None));
+            self.entries
+                .insert(session_id.to_owned(), (current_stamp, None));
             return None;
         }
         if let Some((cached_stamp, cached_ts)) = self.entries.get(session_id) {

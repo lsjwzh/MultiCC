@@ -14,16 +14,18 @@ use tokio_tungstenite::tungstenite::Message;
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 type EventHandler = Arc<dyn Fn(Value, Option<String>) + Send + Sync>;
+type CloseHandler = Box<dyn FnOnce(String) + Send>;
+type PendingRequest = (String, oneshot::Sender<MbResult<Value>>);
 
 struct Inner {
     tx: mpsc::UnboundedSender<Message>,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, (String, oneshot::Sender<MbResult<Value>>)>>,
+    pending: Mutex<HashMap<u64, PendingRequest>>,
     listeners: Mutex<HashMap<String, Vec<(u64, EventHandler)>>>,
     next_listener_id: AtomicU64,
     closed: AtomicBool,
     close_reason: Mutex<Option<String>>,
-    on_close: Mutex<Option<Box<dyn FnOnce(String) + Send>>>,
+    on_close: Mutex<Option<CloseHandler>>,
 }
 
 #[derive(Clone)]
@@ -308,12 +310,12 @@ fn finish_closed(inner: &Inner, reason: String) {
         *g = Some(reason.clone());
     }
     let refusal = gateway::refusal_from_close(&reason);
-    let pending: Vec<(u64, (String, oneshot::Sender<MbResult<Value>>))> = inner
+    let pending: Vec<PendingRequest> = inner
         .pending
         .lock()
-        .map(|mut g| g.drain().collect())
+        .map(|mut g| g.drain().map(|(_, request)| request).collect())
         .unwrap_or_default();
-    for (_id, (method, tx)) in pending {
+    for (method, tx) in pending {
         let err = refusal
             .clone()
             .unwrap_or_else(|| MbError::new("cdp_closed", format!("{method} abandoned: {reason}")));

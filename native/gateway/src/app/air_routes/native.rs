@@ -1460,7 +1460,8 @@ fn detail(store: &mut TaskStore, inputs: &Inputs, q: &Value) -> Result<Value> {
     let mut persisted_last: f64 = 0.0;
     for session_val in &sessions {
         if let Some(session_str) = session_val.as_str() {
-            if let Some(ts) = detail_cache.last_message_ts(history_root, session_str, &mut detail_db)
+            if let Some(ts) =
+                detail_cache.last_message_ts(history_root, session_str, &mut detail_db)
             {
                 persisted_last = persisted_last.max(ts);
             }
@@ -1596,7 +1597,8 @@ mod tests {
             json!({"id": "sess_a", "dirId": "dir_1", "kind": "chat", "cli": "claude"}),
             json!({"id": "sess_b", "dirId": "dir_1", "kind": "chat", "cli": "claude"}),
         ];
-        let directories = vec![json!({"id": "dir_1", "name": "repo", "path": dir.to_string_lossy()})];
+        let directories =
+            vec![json!({"id": "dir_1", "name": "repo", "path": dir.to_string_lossy()})];
 
         // Seed sess_a with user + assistant(error) + system message ending at 3500,
         // while task_board refs[].ts is still 1000 (no Aux classification).
@@ -1616,16 +1618,23 @@ mod tests {
         .unwrap();
 
         let mut store = shared::store(&dir).unwrap();
-        let inputs = Inputs::from_snapshot(&dir, board, sessions.clone(), directories, &mut store)
-            .unwrap();
+        let inputs =
+            Inputs::from_snapshot(&dir, board, sessions.clone(), directories, &mut store).unwrap();
         let lists = sources::AirLists {
             pins: vec![],
             todos: vec![],
             ignores: vec![],
         };
         let mut ts_cache = LastMessageTsCache::default();
-        let (snap1, _) = project(&history_root, &mut ts_cache, &mut store, &inputs, &lists, 4000.0)
-            .unwrap();
+        let (snap1, _) = project(
+            &history_root,
+            &mut ts_cache,
+            &mut store,
+            &inputs,
+            &lists,
+            4000.0,
+        )
+        .unwrap();
         let tasks1 = snap1["tasks"].as_array().unwrap();
         assert_eq!(tasks1[0]["id"], "tsk_a");
         assert_eq!(tasks1[0]["lastMessageAt"], json!(3500.0));
@@ -1643,10 +1652,20 @@ mod tests {
         )
         .unwrap();
         let after = sources::HistoryVersion::capture(&dir, &sessions);
-        assert_ne!(before, after, "transcript mutation must invalidate Air Version");
+        assert_ne!(
+            before, after,
+            "transcript mutation must invalidate Air Version"
+        );
 
-        let (snap2, _) = project(&history_root, &mut ts_cache, &mut store, &inputs, &lists, 5000.0)
-            .unwrap();
+        let (snap2, _) = project(
+            &history_root,
+            &mut ts_cache,
+            &mut store,
+            &inputs,
+            &lists,
+            5000.0,
+        )
+        .unwrap();
         let tasks2 = snap2["tasks"].as_array().unwrap();
         assert_eq!(tasks2[0]["id"], "tsk_b");
         assert_eq!(tasks2[0]["lastMessageAt"], json!(4200.0));
