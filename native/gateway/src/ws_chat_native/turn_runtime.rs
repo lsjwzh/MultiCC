@@ -18,6 +18,7 @@ use multicc_core::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     ops::ControlFlow,
     path::Path,
     time::{Duration, Instant},
@@ -482,10 +483,12 @@ pub(super) async fn recover(app: &App) -> Result<Vec<(String, Value)>, String> {
     })
     .await?;
     let mut recovered = Vec::new();
+    let mut fenced_sessions = HashSet::new();
     for (id, record, writer, resident) in writers {
         if let Some(resident) = &resident {
             if let Err(error) = stop_orphan_resident(app, resident).await {
                 eprintln!("[multicc-gateway] resident writer recovery ({id}): {error}");
+                fenced_sessions.insert(id);
                 continue;
             }
         }
@@ -495,6 +498,7 @@ pub(super) async fn recover(app: &App) -> Result<Vec<(String, Value)>, String> {
                 Ok(None) => (),
                 Err(error) => {
                     eprintln!("[multicc-gateway] native chat writer recovery ({id}): {error}");
+                    fenced_sessions.insert(id);
                     continue;
                 }
             }
@@ -512,13 +516,173 @@ pub(super) async fn recover(app: &App) -> Result<Vec<(String, Value)>, String> {
             if still_present {
                 if let Err(error) = clear_orphan_resident(app, &id, &record, resident).await {
                     eprintln!("[multicc-gateway] resident writer cleanup ({id}): {error}");
+                    fenced_sessions.insert(id);
                 }
             } else if let Some(guard) = store::optional_text(resident, "guardTurnId") {
                 remove_guard(app, &guard).await;
             }
         }
     }
+    let root = app.data_root.clone();
+    if let Err(error) =
+        shell::blocking(move || reclaim_orphan_workspace_leases(&root, &fenced_sessions)).await
+    {
+        eprintln!("[multicc-gateway] orphan workspace lease reclaim failed: {error}");
+    }
     Ok(recovered)
+}
+
+fn parse_valid_pid(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .filter(|&pid| pid > 1)
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
+/// Reclaim active `workspace:lease` records left behind by a prior host (for
+/// example a pre-upgrade Node.js `stream` writer or a crash before
+/// `nativeWriter` persistence) whose process/process-group is provably gone.
+/// Never weakens writer fencing: any live PID, null-PID active writer,
+/// unrecovered session, or employee fence keeps the workspace pinned.
+fn reclaim_orphan_workspace_leases(
+    root: &Path,
+    fenced_sessions: &HashSet<String>,
+) -> Result<usize, String> {
+    let mut tasks = shell::task_store(root)?;
+    let raw = tasks.run(&json!({"op":"list","kind":"workspace:lease"}).to_string())?;
+    let leases: Vec<Value> = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let mut reclaimed = 0usize;
+    for lease in leases {
+        let state = lease["state"].as_str().unwrap_or("");
+        if !matches!(
+            state,
+            "reserved" | "materializing" | "starting" | "running" | "parked" | "uncertain"
+        ) {
+            continue;
+        }
+        let workspace_id = lease["workspaceId"].as_str().unwrap_or("");
+        let lease_id = lease["id"].as_str().unwrap_or("");
+        let epoch = lease["epoch"].as_str().unwrap_or("");
+        let session_id = lease["sessionId"].as_str().unwrap_or("");
+        if workspace_id.is_empty()
+            || lease_id.is_empty()
+            || epoch.is_empty()
+            || session_id.is_empty()
+            || fenced_sessions.contains(session_id)
+        {
+            continue;
+        }
+        if !tasks
+            .delivery_record("task-employee:session-fence", session_id)?
+            .is_null()
+            || !tasks
+                .delivery_record("task-employee:workspace-fence", workspace_id)?
+                .is_null()
+        {
+            continue;
+        }
+        if !lease["pid"].is_null() {
+            let Some(pid) = parse_valid_pid(&lease["pid"]) else {
+                continue;
+            };
+            if writer_group::process_or_group_alive(pid) {
+                continue;
+            }
+        }
+        let registry = tasks.writer_lease_list(&json!({"workspaceId": workspace_id}))?;
+        let mut to_release: Vec<(String, String)> = Vec::new();
+        let mut blocked = false;
+        if !registry.is_null() {
+            let Some(writers) = registry["writers"].as_object() else {
+                continue;
+            };
+            let same_lease = registry["leaseId"] == lease["id"]
+                && registry["generation"] == lease["generation"]
+                && registry["sessionId"] == lease["sessionId"];
+            for (writer_id, item) in writers {
+                match item["state"].as_str() {
+                    Some("released") => {}
+                    Some("active") => {
+                        if !same_lease {
+                            blocked = true;
+                            break;
+                        }
+                        let Some(pid) = parse_valid_pid(&item["pid"]) else {
+                            blocked = true;
+                            break;
+                        };
+                        if writer_group::process_or_group_alive(pid) {
+                            blocked = true;
+                            break;
+                        }
+                        let Some(kind) = item["kind"].as_str() else {
+                            blocked = true;
+                            break;
+                        };
+                        to_release.push((writer_id.clone(), kind.to_owned()));
+                    }
+                    _ => {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if blocked {
+            continue;
+        }
+        if to_release.is_empty()
+            && lease["pid"].is_null()
+            && !matches!(state, "reserved" | "materializing")
+        {
+            continue;
+        }
+        let mut release_failed = false;
+        for (writer_id, writer_kind) in &to_release {
+            if let Err(error) = tasks.writer_lease_release(&json!({
+                "workspaceId": workspace_id,
+                "leaseId": lease_id,
+                "sessionId": session_id,
+                "epoch": epoch,
+                "generation": lease["generation"],
+                "writerId": writer_id,
+                "writerKind": writer_kind,
+            })) {
+                eprintln!(
+                    "[multicc-gateway] orphan writer lease release failed ({workspace_id}/{writer_id}): {error}"
+                );
+                release_failed = true;
+                break;
+            }
+        }
+        if release_failed {
+            continue;
+        }
+        match tasks.workspace_transition(&json!({
+            "workspaceId": workspace_id,
+            "leaseId": lease_id,
+            "epoch": epoch,
+            "state": "released",
+            "now": shell::now(),
+            "fields": {
+                "materializing": false,
+                "reason": "reclaimed_orphan_lease_on_boot"
+            }
+        })) {
+            Ok(_) => {
+                reclaimed += 1;
+                eprintln!(
+                    "[multicc-gateway] reclaimed orphan workspace lease {workspace_id} (session {session_id}, state {state})"
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "[multicc-gateway] orphan workspace lease release failed ({workspace_id}): {error}"
+                );
+            }
+        }
+    }
+    Ok(reclaimed)
 }
 
 pub(super) async fn codex_event(
@@ -735,6 +899,149 @@ mod tests {
             .await
             .expect("grace release check"));
         releaser.await.expect("releaser join");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reclaim_orphan_workspace_leases_reaps_dead_legacy_and_keeps_live_or_null_fenced() {
+        let nonce = multicc_core::random_id::random_uuid_v4().expect("nonce");
+        let root = std::env::temp_dir().join(format!("multicc-orphan-lease-{nonce}"));
+        std::fs::create_dir_all(&root).expect("create root");
+        let mut tasks = shell::task_store(&root).expect("open task store");
+
+        // Spawn and reap a short-lived child to get a guaranteed-dead PID.
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("spawn short-lived child");
+        let dead_pid = child.id();
+        let _ = child.wait();
+        let live_pid = std::process::id();
+
+        let put_lease = |tasks: &mut multicc_core::task_store::TaskStore,
+                         ws: &str,
+                         sess: &str,
+                         state: &str,
+                         pid: Value,
+                         writer: Option<(Value, &str)>| {
+            let lease_id = format!("lease-{ws}");
+            let op_id = format!("op-{ws}");
+            let lease = json!({
+                "id": lease_id,
+                "workspaceId": ws,
+                "sessionId": sess,
+                "requestId": format!("req-{ws}"),
+                "operationId": op_id,
+                "epoch": "old-epoch",
+                "state": state,
+                "generation": 1,
+                "pid": pid,
+                "materializing": false,
+                "acquiredAt": 1000
+            });
+            tasks
+                .run(&json!({"op":"set","kind":"workspace:lease","id":ws,"body":lease.to_string()}).to_string())
+                .expect("set lease");
+            tasks
+                .run(&json!({"op":"set","kind":"workspace:operation","id":op_id,"body":lease.to_string()}).to_string())
+                .expect("set operation");
+            if let Some((wpid, kind)) = writer {
+                let reg = json!({
+                    "leaseId": lease_id,
+                    "epoch": "old-epoch",
+                    "generation": 1,
+                    "sessionId": sess,
+                    "writers": {
+                        "writer-1": { "state": "active", "kind": kind, "pid": wpid }
+                    }
+                });
+                tasks
+                    .run(&json!({"op":"set","kind":"workspace:writer-leases","id":ws,"body":reg.to_string()}).to_string())
+                    .expect("set writer-leases");
+            }
+        };
+
+        // 1. Dead legacy Node.js "stream" writer -> must be reclaimed.
+        put_lease(
+            &mut tasks,
+            "ws_dead_legacy",
+            "sess-dead",
+            "running",
+            json!(dead_pid),
+            Some((json!(dead_pid), "stream")),
+        );
+        // 2. Orphan "reserved" lease with no writer -> must be reclaimed.
+        put_lease(
+            &mut tasks,
+            "ws_reserved_orphan",
+            "sess-reserved",
+            "reserved",
+            Value::Null,
+            None,
+        );
+        // 3. Live PID writer -> must stay fenced.
+        put_lease(
+            &mut tasks,
+            "ws_live",
+            "sess-live",
+            "running",
+            json!(live_pid),
+            Some((json!(live_pid), "session")),
+        );
+        // 4. Active writer with null PID (remote / unannotated) -> must stay fenced.
+        put_lease(
+            &mut tasks,
+            "ws_null_pid",
+            "sess-null",
+            "running",
+            Value::Null,
+            Some((Value::Null, "session")),
+        );
+        // 5. Dead PID but session is in fenced_sessions -> must stay fenced.
+        put_lease(
+            &mut tasks,
+            "ws_fenced_sess",
+            "sess-fenced",
+            "running",
+            json!(dead_pid),
+            Some((json!(dead_pid), "session")),
+        );
+        drop(tasks);
+
+        let mut fenced = HashSet::new();
+        fenced.insert("sess-fenced".to_owned());
+        let reclaimed = reclaim_orphan_workspace_leases(&root, &fenced).expect("reclaim");
+        assert_eq!(reclaimed, 2);
+
+        let tasks = shell::task_store(&root).expect("reopen task store");
+        assert_eq!(
+            tasks.delivery_record("workspace:lease", "ws_dead_legacy").unwrap()["state"],
+            "released"
+        );
+        assert_eq!(
+            tasks.writer_lease_list(&json!({"workspaceId":"ws_dead_legacy"})).unwrap()["writers"]
+                ["writer-1"]["state"],
+            "released"
+        );
+        assert_eq!(
+            tasks.delivery_record("workspace:lease", "ws_reserved_orphan").unwrap()["state"],
+            "released"
+        );
+        assert_eq!(
+            tasks.delivery_record("workspace:lease", "ws_live").unwrap()["state"],
+            "running"
+        );
+        assert_eq!(
+            tasks.delivery_record("workspace:lease", "ws_null_pid").unwrap()["state"],
+            "running"
+        );
+        assert_eq!(
+            tasks.delivery_record("workspace:lease", "ws_fenced_sess").unwrap()["state"],
+            "running"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

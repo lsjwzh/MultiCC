@@ -218,13 +218,42 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
             .as_str()
             .ok_or("invalid pending question")?,
     )?;
-    let category = record::parse(
+    let mut category = record::parse(
         snapshot["categoryJson"]
             .as_str()
             .ok_or("invalid schedule category")?,
     )?;
-    if truthy(&field(&category, "unattended")) {
-        return Ok(Value::Null);
+    // Keep `category.unattended` aligned with the caller's fresh session-record
+    // snapshot so stopping/starting unattended mode takes effect on existing
+    // `orchestration_session_work_state` rows before `select()` evaluates them.
+    if let Some(latest_unattended) = input
+        .get("initial")
+        .and_then(|initial| initial.get("category"))
+        .and_then(|cat| cat.as_object())
+        .and_then(|cat| cat.get("unattended"))
+    {
+        let next_unattended = crate::js::from_serde(latest_unattended);
+        if matches!(category, V::Object(_)) && field(&category, "unattended") != next_unattended {
+            put(&mut category, "unattended", next_unattended)?;
+            let next_category_json = record::encode(&category)?;
+            let expected_version = snapshot["version"].as_u64().unwrap_or(0);
+            session_work_state::write_in_transaction(
+                &tx,
+                session,
+                expected_version,
+                &session_work_state::EncodedState {
+                    pending_question_json: snapshot["pendingQuestionJson"]
+                        .as_str()
+                        .unwrap_or("null")
+                        .to_owned(),
+                    active_turn_json: snapshot["activeTurnJson"]
+                        .as_str()
+                        .unwrap_or("null")
+                        .to_owned(),
+                    category_json: next_category_json,
+                },
+            )?;
+        }
     }
     let mut queue = queue_rows(&tx, session, &schedule)?;
     // Neither expired transport leases nor work with unknown launch state
@@ -661,5 +690,194 @@ fn lease_matches(item: &V, token: Option<&str>, at: f64) -> bool {
         // Older imported leases may have neither an expiry nor a token.
         (V::Undefined | V::Null, None) => until.is_nullish(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Store;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDb {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "multicc-schedule-claim-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("orchestration.sqlite");
+            Self { dir, path }
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn open_store_with_pending(label: &str, initial_unattended: serde_json::Value) -> (TempDb, Store) {
+        let tmp = TempDb::new(label);
+        let mut store = Store::open(
+            tmp.path.to_str().unwrap(),
+            None,
+            1,
+            crate::orchestration_retention::RetentionPolicy::default(),
+        )
+        .unwrap();
+        let entry = json!({
+            "id": "e1",
+            "sessionId": "s1",
+            "state": "pending",
+            "sequence": 1,
+            "attempts": 0,
+            "availableAt": 50,
+            "directRun": true,
+            "payload": {
+                "type": "session.work",
+                "source": "task-shell",
+                "taskId": "t1",
+                "message": "continue task",
+                "options": {
+                    "taskId": "t1",
+                    "nativeShellWork": true
+                }
+            }
+        });
+        let category = json!({
+            "classifyState": "D",
+            "unattended": initial_unattended
+        });
+        let conn = store.connection.as_mut().unwrap();
+        let tx = conn.transaction().unwrap();
+        super::write_record_json(
+            &tx,
+            "outbox",
+            "e1",
+            &super::super::record::encode(&crate::js::from_serde(&entry)).unwrap(),
+        )
+        .unwrap();
+        super::write_record_json(
+            &tx,
+            "sessionSchedules",
+            "s1",
+            &json!({"sessionId":"s1","state":"idle","active":null,"classifyState":"D"}).to_string(),
+        )
+        .unwrap();
+        super::session_work_state::initialize_in_transaction(
+            &tx,
+            "s1",
+            &super::session_work_state::EncodedState {
+                pending_question_json: "null".into(),
+                active_turn_json: "null".into(),
+                category_json: super::super::record::encode(&crate::js::from_serde(&category))
+                    .unwrap(),
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        (tmp, store)
+    }
+
+    #[test]
+    fn claim_chat_allows_active_unattended_session_via_select_queued() {
+        let (_tmp, mut store) = open_store_with_pending(
+            "active-unattended",
+            json!({"status": "active", "deadlineAt": 9_999_999}),
+        );
+        let picked = store
+            .request(
+                "scheduleClaimChat",
+                &json!({
+                    "sessionId": "s1",
+                    "taskId": "t1",
+                    "workerId": "w1",
+                    "at": 100
+                }),
+            )
+            .unwrap();
+        assert_eq!(picked["entryId"], "e1");
+    }
+
+    #[test]
+    fn claim_chat_syncs_stopped_unattended_from_initial_category() {
+        // Stale row in DB has unattended active with a pending retryAt on E
+        // (so unattended holds back ordinary FIFO while active). Passing fresh
+        // `stopped` in `initial.category.unattended` must sync the row and
+        // immediately allow ordinary FIFO claiming.
+        let (_tmp, mut store) = open_store_with_pending(
+            "sync-stopped",
+            json!({"status": "active", "deadlineAt": 9_999_999, "retryAt": 9_999_999}),
+        );
+        {
+            let conn = store.connection.as_mut().unwrap();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let stale_cat = json!({
+                "classifyState": "E",
+                "unattended": {"status": "active", "deadlineAt": 9_999_999, "retryAt": 9_999_999}
+            });
+            super::session_work_state::write_in_transaction(
+                &tx,
+                "s1",
+                1,
+                &super::session_work_state::EncodedState {
+                    pending_question_json: "null".into(),
+                    active_turn_json: "null".into(),
+                    category_json: super::super::record::encode(&crate::js::from_serde(&stale_cat))
+                        .unwrap(),
+                },
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let deferred = store
+            .request(
+                "scheduleClaimChat",
+                &json!({
+                    "sessionId": "s1",
+                    "taskId": "t1",
+                    "workerId": "w1",
+                    "at": 100
+                }),
+            )
+            .unwrap();
+        assert!(deferred.is_null(), "active unattended retry should defer FIFO");
+
+        let picked = store
+            .request(
+                "scheduleClaimChat",
+                &json!({
+                    "sessionId": "s1",
+                    "taskId": "t1",
+                    "workerId": "w1",
+                    "at": 100,
+                    "initial": {
+                        "pendingQuestion": null,
+                        "category": {
+                            "classifyState": "E",
+                            "unattended": {"status": "stopped"}
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(picked["entryId"], "e1");
+        let conn = store.connection.as_ref().unwrap();
+        let snap = super::session_work_state::snapshot_encoded(conn, "s1").unwrap();
+        let cat: serde_json::Value =
+            serde_json::from_str(snap["categoryJson"].as_str().unwrap()).unwrap();
+        assert_eq!(cat["unattended"]["status"], "stopped");
     }
 }

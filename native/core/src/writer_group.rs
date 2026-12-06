@@ -275,6 +275,29 @@ pub fn alive(_pgid: u32) -> bool {
     false
 }
 
+/// Checks whether either the process `pid` itself or the process group `pid`
+/// still exists. Returns `true` conservatively on platforms where PID liveness
+/// cannot be probed via `kill(2)`.
+#[cfg(unix)]
+pub fn process_or_group_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let Ok(target) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    let proc_alive = unsafe {
+        libc::kill(target, 0) == 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    };
+    proc_alive || alive(pid)
+}
+
+#[cfg(not(unix))]
+pub fn process_or_group_alive(_pid: u32) -> bool {
+    true
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

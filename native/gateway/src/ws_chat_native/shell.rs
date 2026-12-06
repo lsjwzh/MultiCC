@@ -1014,13 +1014,23 @@ async fn claim(
         task.to_owned(),
         worker.to_owned(),
     );
+    let owner = app.session_records()?;
     let scheduler = app.orchestration.clone();
     blocking(move || {
         let current_task = task_store(&root)?.chat_task_for_session(&id)?;
         if current_task["id"] != task {
             return Ok(None);
         }
-        let facts = super::question::read(&root, &id, &record)?;
+        let mut facts = super::question::read(&root, &id, &record)?;
+        // Overlay fresh `unattended` state from session records so HTTP stop/clear/start
+        // updates are visible to `scheduleClaimChat` even when `orchestration_session_work_state`
+        // already has an older row.
+        let fresh_unattended = store::records(&owner)
+            .ok()
+            .and_then(|all| store::lookup(&all, &id).and_then(|r| r.get("unattended")).cloned())
+            .or_else(|| record.get("unattended").cloned())
+            .unwrap_or(V::Null);
+        quota_guard::set(&mut facts.category, "unattended", fresh_unattended);
         let picked = scheduler.request_blocking(
             "scheduleClaimChat",
             &json!({

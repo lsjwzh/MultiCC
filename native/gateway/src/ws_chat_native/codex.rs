@@ -201,7 +201,13 @@ impl Launch {
         let flag = "--config";
         if let Some(proxy) = &self.proxy {
             materialize_subagent_agents(&proxy.home, proxy.subagent_model.as_deref())?;
-            for setting in proxy_config_settings(&proxy.endpoint, proxy.subagent_model.is_some()) {
+            let active_provider =
+                resolve_proxy_model_provider(&proxy.home, self.thread.as_deref());
+            for setting in proxy_config_settings(
+                &proxy.endpoint,
+                proxy.subagent_model.is_some(),
+                active_provider,
+            ) {
                 command.arg(flag).arg(setting);
             }
             command
@@ -241,22 +247,82 @@ impl Launch {
     }
 }
 
+const PROXY_PROVIDERS: &[&str] = &[
+    "multicc_native",
+    "custom",
+    "multicc_official_relay",
+    "multicc_relay",
+    "multicc_sync",
+];
+
+fn find_thread_rollout(dir: &Path, suffix: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_thread_rollout(&path, suffix, depth - 1) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.ends_with(suffix))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Newer Codex CLI rejects `thread/resume` when the thread's recorded
+/// `model_provider` differs from the active `model_provider` (even if the
+/// legacy provider is configured in `[model_providers.*]`). Detect legacy
+/// MultiCC provider IDs from the rollout header so pre-`--no-node` threads
+/// resume seamlessly through the same local proxy.
+fn resolve_proxy_model_provider(home: &Path, thread: Option<&str>) -> &'static str {
+    let Some(thread_id) = thread.filter(|id| valid_thread(id)) else {
+        return "multicc_native";
+    };
+    let suffix = format!("{thread_id}.jsonl");
+    let Some(rollout) = find_thread_rollout(&home.join("sessions"), &suffix, 5) else {
+        return "multicc_native";
+    };
+    let Ok(file) = fs::File::open(rollout) else {
+        return "multicc_native";
+    };
+    let mut line = String::new();
+    if std::io::BufRead::read_line(&mut std::io::BufReader::new(file), &mut line).is_err() {
+        return "multicc_native";
+    }
+    let Ok(meta) = serde_json::from_str::<Value>(&line) else {
+        return "multicc_native";
+    };
+    let Some(provider) = meta["payload"]["model_provider"].as_str() else {
+        return "multicc_native";
+    };
+    PROXY_PROVIDERS
+        .iter()
+        .copied()
+        .find(|id| *id == provider)
+        .unwrap_or("multicc_native")
+}
+
 /// Bind `multicc_native` and legacy rollout provider IDs (`custom`,
 /// `multicc_official_relay`, `multicc_relay`, `multicc_sync`) to the same
 /// local provider proxy so existing Codex threads created before `--no-node`
 /// can resume without losing context.
-fn proxy_config_settings(endpoint: &str, with_subagent: bool) -> Vec<String> {
-    const PROVIDERS: &[&str] = &[
-        "multicc_native",
-        "custom",
-        "multicc_official_relay",
-        "multicc_relay",
-        "multicc_sync",
-    ];
-    let mut settings = Vec::with_capacity(8 + PROVIDERS.len() * 5);
-    settings.push("model_provider=\"multicc_native\"".to_owned());
+fn proxy_config_settings(
+    endpoint: &str,
+    with_subagent: bool,
+    active_provider: &str,
+) -> Vec<String> {
+    let mut settings = Vec::with_capacity(8 + PROXY_PROVIDERS.len() * 5);
+    settings.push(format!("model_provider={}", json!(active_provider)));
     let base_url = json!(endpoint);
-    for id in PROVIDERS {
+    for id in PROXY_PROVIDERS {
         settings.push(format!("model_providers.{id}.name=\"MultiCC\""));
         settings.push(format!("model_providers.{id}.base_url={base_url}"));
         settings.push(format!("model_providers.{id}.wire_api=\"responses\""));
@@ -963,7 +1029,7 @@ mod tests {
 
     #[test]
     fn proxy_config_registers_native_and_legacy_rollout_providers() {
-        let settings = proxy_config_settings("http://127.0.0.1:43210", false);
+        let settings = proxy_config_settings("http://127.0.0.1:43210", false, "multicc_native");
         assert!(settings.contains(&"model_provider=\"multicc_native\"".to_owned()));
         for id in [
             "multicc_native",
@@ -979,7 +1045,8 @@ mod tests {
         }
         assert!(!settings.iter().any(|s| s.contains("cpr_subagent")));
 
-        let sub_settings = proxy_config_settings("http://127.0.0.1:43210", true);
+        let sub_settings = proxy_config_settings("http://127.0.0.1:43210", true, "custom");
+        assert!(sub_settings.contains(&"model_provider=\"custom\"".to_owned()));
         assert!(sub_settings.contains(&"features.multi_agent=true".to_owned()));
         assert!(sub_settings.contains(
             &"model_providers.cpr_subagent.base_url=\"http://127.0.0.1:43210/sub\"".to_owned()
@@ -999,6 +1066,24 @@ mod tests {
         }
         materialize_subagent_agents(&tmp, None).unwrap();
         assert!(!tmp.join("agents/default.toml").exists());
+
+        // Legacy rollout header switches active model_provider to match thread.
+        let rollout_dir = tmp.join("sessions/2026/12/06");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        std::fs::write(
+            rollout_dir.join("rollout-2026-12-06T21-32-57-thread-legacy-1.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-legacy-1\",\"model_provider\":\"custom\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_proxy_model_provider(&tmp, Some("thread-legacy-1")),
+            "custom"
+        );
+        assert_eq!(
+            resolve_proxy_model_provider(&tmp, Some("thread-unknown")),
+            "multicc_native"
+        );
+        assert_eq!(resolve_proxy_model_provider(&tmp, None), "multicc_native");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
