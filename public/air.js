@@ -596,10 +596,10 @@
       dirId: directoryId || '', status: active.status,
       query: searchResult ? '' : active.query,
       ids: window.MultiCCAirSync?.searchIds(searchResult), sort: directoryTaskSort, visits: taskVisitedAt,
-      page: window.MultiCCAirTaskPager?.currentPage() || 1,
+      page: window.MultiCCAirTaskPager?.currentPage() || 1, limit: window.MultiCCAirTaskPager?.pageSize?.() || 20,
     });
     if (remote && !remote.loading) filtered = remote.tasks;
-    const visible = remote?.loading ? filtered.slice((remote.page - 1) * 20, remote.page * 20) : filtered;
+    const visible = remote?.loading ? filtered.slice((remote.page - 1) * (window.MultiCCAirTaskPager?.pageSize?.() || 20), remote.page * (window.MultiCCAirTaskPager?.pageSize?.() || 20)) : filtered;
     const rows = window.MultiCCAirTaskPager?.paint(visible, remote) || visible;
     $('directory-task-heading').textContent = t('airDirAllTasks');
     $('directory-overview-count').textContent = t('airDirCountOfTotal', { shown: remote?.total ?? filtered.length, total: (counts?.total ?? tasks.length) });

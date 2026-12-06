@@ -331,7 +331,11 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding-bottom: 54px;
+    padding-bottom: 6px;
+  }
+  /* 无分页条时底部多留 52px，避免右下角悬浮「＋ 新任务」按钮挡住最后一行 */
+  body.air-dir-workbench .directory-task-panel:has(> #directory-task-pager[hidden]) > #directory-task-list {
+    padding-bottom: 52px;
   }
   body.air-dir-workbench #directory-task-list[data-wb-cols="1"] {
     grid-template-columns: 1fr;
