@@ -2,6 +2,13 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.5 - Plain-language turn progress explainer and cross-platform release gate (2026-12-07)
+
+- Fix a Windows-only `unused_variables` clippy error in `workspace_permit.rs` tests so the full Linux/macOS/Windows `rust-kernels` release gate passes. The `v2.27.3` and `v2.27.4` tags were created but did not publish.
+- Ship the on-demand plain-language turn progress explainer ("说人话") via `POST /api/sessions/:id/explain-progress`, with a draggable, collapsible floating overlay in both Web chat and the Flutter app and deterministic fallback when no Aux helper model is configured.
+- Classify `app/test/turn_progress_card_test.dart` in `tests/test-tiers.json`, clean up `rustfmt`/`clippy` across the turn-progress and chat gateway modules, and restore full release gates after the one-time `v2.27.2` hotfix.
+- Upgrade the Android and iOS app version to **2.50.13 (build 217)**.
+
 ## v2.27.4 - Plain-language turn progress explainer and Rust lint cleanup (2026-12-07)
 
 - Fix `rustfmt` formatting across the turn-progress / chat gateway modules and resolve a `clippy::collapsible-match` warning in `live_trace.rs` so the full cross-platform `rust-kernels` release gate passes. The `v2.27.3` tag was created but its release did not publish.
