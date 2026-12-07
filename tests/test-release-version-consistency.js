@@ -172,6 +172,9 @@ test('CI and release workflows guard against runaway hangs and duplicate Cargo r
 
   const ci = read('.github/workflows/ci.yml');
   assert.match(ci, /Swatinem\/rust-cache@v2/);
+  assert.match(ci, /push:\s*\n\s*branches:\s*\[main\]/);
+  assert.match(ci, /concurrency:\s*\n\s*group:\s*ci-/);
+  assert.match(ci, /cancel-in-progress:\s*\$\{\{\s*github\.event_name != 'workflow_dispatch'\s*\}\}/);
 
   const desktop = read('.github/workflows/desktop-release.yml');
   assert.match(desktop, /artifact_id:\s+macos-arm64/);
