@@ -2,6 +2,13 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.8 - Chat provider failover and installer improvements (2026-12-07)
+
+- Recover from retryable provider failures, including CodeBuddy quota and connection errors, when the provider echoes an error before producing a reply or running a tool.
+- Remove live bubbles from failed attempts when Web and Flutter chat switch providers, preserving replies already saved to the conversation.
+- Add `--help` to the PowerShell installer and verify the Developer ID signature and notarization of each signed macOS disk image before publishing it.
+- Upgrade Android and iOS to **2.50.16 (build 220)**.
+
 ## v2.27.7 - Turn progress explanations and Windows worktree fixes (2026-12-07)
 
 - Open a plain-language explanation of live or historical turn progress in Web and Flutter chat. The explanation appears in a movable overlay and can be generated from the available trace when no auxiliary model is configured.

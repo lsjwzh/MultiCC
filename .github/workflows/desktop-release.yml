@@ -157,7 +157,7 @@ jobs:
             if [ -n "${MAC_CSC_LINK:-}" ]; then
               export CSC_LINK="$MAC_CSC_LINK"
               export CSC_KEY_PASSWORD="${MAC_CSC_KEY_PASSWORD:-}"
-              identity_args+=(--config.mac.identity="Developer ID Application")
+              identity_args+=(--config.mac.identity="Developer ID Application" --config.dmg.sign=true)
               if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
                 signing_status="signed (Developer ID) + notarized"
               else
@@ -223,6 +223,20 @@ jobs:
             # on the bash 3.2 that macOS runners may still use.
             npx electron-builder --publish never "${target_args[@]}" ${identity_args[@]+"${identity_args[@]}"}
             echo "::endgroup::"
+
+            if [ "${{ matrix.platform }}" = macos ] && [ -n "${CSC_LINK:-}" ]; then
+              version="$(node -p 'require("./package.json").version')"
+              dmg="dist/multicc-desktop-$version-macos-$arch.dmg"
+              codesign --verify --strict --verbose=2 "$dmg"
+              if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+                echo "::group::notarize and staple the disk image ($arch)"
+                xcrun notarytool submit "$dmg" --wait --timeout 15m \
+                  --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID"
+                xcrun stapler staple "$dmg"
+                xcrun stapler validate "$dmg"
+                echo "::endgroup::"
+              fi
+            fi
 
             echo "::group::packaged app carries the Rust backend ($arch)"
             case "${{ matrix.platform }}" in
