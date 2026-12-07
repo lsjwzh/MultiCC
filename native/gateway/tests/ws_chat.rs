@@ -4853,7 +4853,6 @@ async fn codebuddy_synthetic_429_assistant_frame_triggers_cross_cli_failover_to_
     let mut saw_cli_switched = false;
     let mut saw_switched_route = false;
     let mut saw_claude_result = false;
-    let mut saw_fake_error_assistant = false;
     for _ in 0..80 {
         let raw = match next(&mut socket).await {
             Message::Text(text) => text,
@@ -4871,7 +4870,14 @@ async fn codebuddy_synthetic_429_assistant_frame_triggers_cross_cli_failover_to_
                 })
                 .unwrap_or_default();
             if text.contains("429 额度已用尽") {
-                saw_fake_error_assistant = true;
+                assert_eq!(
+                    frame["attemptNo"], 1,
+                    "echoed 429 frame must remain scoped to failed attempt 1"
+                );
+                assert!(
+                    !saw_switched_route,
+                    "echoed 429 frame must not arrive after routePhase=switched"
+                );
             }
         }
         if frame["type"] == "cli_switched" {
@@ -4894,10 +4900,6 @@ async fn codebuddy_synthetic_429_assistant_frame_triggers_cross_cli_failover_to_
             break;
         }
     }
-    assert!(
-        !saw_fake_error_assistant,
-        "WorkBuddy 429 error echo must not be published as an assistant message bubble"
-    );
     assert!(
         saw_cli_switched,
         "expected cli_switched frame to claude; gateway log:\n{}",
@@ -5028,5 +5030,81 @@ async fn codebuddy_real_partial_output_before_429_preserves_replay_fence() {
         saw_unsafe_replay,
         "expected unsafe_replay_boundary after real partial output; gateway log:\n{}",
         gateway.log()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codebuddy_fixed_mode_429_echo_emits_none_replay_fence_without_persisting_error_bubble() {
+    let mut gateway = Gateway::start_native();
+    let fake_bin_dir = gateway.state.join("fake-codebuddy-fixed-bin");
+    write_fake_codebuddy_script(&fake_bin_dir, false);
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
+    let codebuddy_bin = fake_bin_dir.join("codebuddy").display().to_string();
+
+    gateway.stop_native();
+    mutate_native_records(&gateway, |rows| {
+        let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+        bound["cli"] = Value::from("codebuddy");
+        bound["cliSessionId"] = Value::Null;
+        bound["provider"] = Value::Null;
+        bound["model"] = Value::from("deepseek-v4.1-flash");
+        bound["providerSelection"] = Value::Null;
+    });
+    gateway.restart_native_with_env(&path_env, &[("CODEBUDDY_CMD", codebuddy_bin.as_str())]);
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"cb-429-fixed-1","text":"电脑清理改成 每3小时一次吧"}"#,
+    )
+    .await;
+
+    let mut saw_error_result_none_fence = false;
+    let mut saw_failed_route_none_fence = false;
+    let mut saw_billing_policy = false;
+    for _ in 0..60 {
+        let raw = match next(&mut socket).await {
+            Message::Text(text) => text,
+            _ => continue,
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "result" && frame["is_error"] == Value::Bool(true) {
+            assert_eq!(frame["replayFence"], "none");
+            saw_error_result_none_fence = true;
+        }
+        if frame["type"] == "provider_route_event" && frame["routePhase"] == "failed" {
+            assert_eq!(frame["replayFence"], "none");
+            saw_failed_route_none_fence = true;
+        }
+        if frame["type"] == "api_error_policy" {
+            assert_eq!(frame["category"], "billing_quota");
+            assert_ne!(frame["reason"], "unsafe_replay_boundary");
+            saw_billing_policy = true;
+        }
+        if frame["type"] == "stream_end" {
+            break;
+        }
+    }
+    assert!(
+        saw_error_result_none_fence,
+        "expected error result with replayFence=none"
+    );
+    assert!(
+        saw_failed_route_none_fence,
+        "expected failed provider_route_event with replayFence=none"
+    );
+    assert!(
+        saw_billing_policy,
+        "expected billing_quota api_error_policy without unsafe_replay_boundary"
+    );
+
+    let history = fs::read_to_string(gateway.state.join("chat_history/bound.json")).unwrap();
+    assert!(
+        !history.contains("429 额度已用尽"),
+        "chat history must not persist pure echoed error as partial assistant message:\n{history}"
     );
 }

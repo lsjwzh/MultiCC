@@ -730,30 +730,31 @@ where
         let Some(frame) = parsed else {
             continue;
         };
-        let decoded = decoder.decode_frame(frame);
-        let mut waiting = false;
-        let mut emit_error = None;
-        for event in decoded.events {
-            match emit(event).await {
-                Ok(ControlFlow::Continue(())) => {}
-                Ok(ControlFlow::Break(())) => {
-                    waiting = true;
-                    break;
+        match decoder.decode_frame(frame) {
+            Ok(events) => {
+                let mut waiting = false;
+                let mut emit_error = None;
+                for event in events {
+                    match emit(event).await {
+                        Ok(ControlFlow::Continue(())) => {}
+                        Ok(ControlFlow::Break(())) => {
+                            waiting = true;
+                            break;
+                        }
+                        Err(error) => {
+                            emit_error = Some(error);
+                            break;
+                        }
+                    }
                 }
-                Err(error) => {
-                    emit_error = Some(error);
-                    break;
+                if let Some(error) = emit_error {
+                    break Outcome::Failed(error);
+                }
+                if waiting {
+                    break Outcome::WaitingForUser;
                 }
             }
-        }
-        if let Some(error) = emit_error {
-            break Outcome::Failed(error);
-        }
-        if waiting {
-            break Outcome::WaitingForUser;
-        }
-        if let Some(terminal) = decoded.outcome {
-            break terminal;
+            Err(outcome) => break outcome,
         }
     };
 
@@ -783,19 +784,7 @@ where
             plain_diagnostic.as_str()
         };
         let had_stdout_error = decoder.has_last_error();
-        let (eof_events, eof_outcome) = decoder.finish_on_eof(exit_code, diag);
-        let mut eof_emit_error = None;
-        for event in eof_events {
-            if let Err(error) = emit(event).await {
-                eof_emit_error = Some(error);
-                break;
-            }
-        }
-        outcome = if let Some(error) = eof_emit_error {
-            Outcome::Failed(error)
-        } else {
-            eof_outcome
-        };
+        outcome = decoder.finish_on_eof(exit_code, diag);
         if is_opencode
             && !had_stdout_error
             && diag.trim().is_empty()
@@ -862,17 +851,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::super::codex::Event;
-    use super::decode::{Decoded, Decoder, Protocol};
+    use super::decode::{Decoder, Protocol};
     use multicc_core::chat_turn_host::Outcome;
     use serde_json::json;
 
-    fn ok_events(res: Decoded) -> Vec<Event> {
-        assert!(res.outcome.is_none(), "expected non-terminal events");
-        res.events
+    fn ok_events(res: Result<Vec<Event>, Outcome>) -> Vec<Event> {
+        res.ok().expect("expected non-terminal events")
     }
 
-    fn terminal(res: Decoded) -> Outcome {
-        res.outcome.expect("expected terminal outcome")
+    fn terminal(res: Result<Vec<Event>, Outcome>) -> Outcome {
+        res.err().expect("expected terminal outcome")
     }
 
     #[test]
@@ -948,9 +936,8 @@ mod tests {
             .iter()
             .any(|e| matches!(e, Event::Thread(id) if id == "sess_1234567890")));
         assert!(matches!(
-            z.decode_frame(json!({"type":"step_finish","part":{"reason":"stop"}}))
-                .outcome,
-            Some(Outcome::Result(_))
+            z.decode_frame(json!({"type":"step_finish","part":{"reason":"stop"}})),
+            Err(Outcome::Result(_))
         ));
 
         // qoder
@@ -959,8 +946,8 @@ mod tests {
             ok_events(q.decode_frame(json!({"type":"system","subtype":"init","session_id":"q-1"})));
         assert!(matches!(init.first(), Some(Event::Thread(id)) if id == "q-1"));
         assert!(matches!(
-            q.decode_frame(json!({"type":"result","subtype":"success","is_error":false,"result":"done"})).outcome,
-            Some(Outcome::Result(v)) if v["result"] == "done"
+            q.decode_frame(json!({"type":"result","subtype":"success","is_error":false,"result":"done"})),
+            Err(Outcome::Result(v)) if v["result"] == "done"
         ));
 
         // kimi
@@ -971,15 +958,15 @@ mod tests {
         assert!(matches!(meta.first(), Some(Event::Thread(id)) if id == "k-1"));
         let msg = ok_events(k.decode_frame(json!({"role":"assistant","content":"answer"})));
         assert_eq!(msg.len(), 1);
-        assert!(matches!(k.finish_on_eof(Some(0), "").1, Outcome::Result(_)));
+        assert!(matches!(k.finish_on_eof(Some(0), ""), Outcome::Result(_)));
 
         // dsh
         let mut dsh = Decoder::new("dsh", Protocol::Dsh);
         let st = ok_events(dsh.decode_frame(json!({"type":"session_started","sessionId":"d-1"})));
         assert!(matches!(st.first(), Some(Event::Thread(id)) if id == "d-1"));
         assert!(matches!(
-            dsh.decode_frame(json!({"type":"complete"})).outcome,
-            Some(Outcome::Result(_))
+            dsh.decode_frame(json!({"type":"complete"})),
+            Err(Outcome::Result(_))
         ));
 
         // commandcode
@@ -988,8 +975,8 @@ mod tests {
             ok_events(cc.decode_frame(json!({"event":{"type":"run_start","sessionId":"cc-1"}})));
         assert!(matches!(rs.first(), Some(Event::Thread(id)) if id == "cc-1"));
         assert!(matches!(
-            cc.decode_frame(json!({"type":"result","subtype":"success","stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":3}})).outcome,
-            Some(Outcome::Result(v)) if v["usage"]["total_tokens"] == 5
+            cc.decode_frame(json!({"type":"result","subtype":"success","stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":3}})),
+            Err(Outcome::Result(v)) if v["usage"]["total_tokens"] == 5
         ));
 
         // pi
@@ -997,108 +984,9 @@ mod tests {
         let ps = ok_events(pi.decode_frame(json!({"type":"session","id":"pi-1"})));
         assert!(matches!(ps.first(), Some(Event::Thread(id)) if id == "pi-1"));
         assert!(matches!(
-            pi.decode_frame(json!({"type":"agent_end","willRetry":false,"messages":[{"role":"assistant","stopReason":"end_turn","usage":{"input":1,"output":2}}]})).outcome,
-            Some(Outcome::Result(v)) if v["usage"]["total_tokens"] == 3
+            pi.decode_frame(json!({"type":"agent_end","willRetry":false,"messages":[{"role":"assistant","stopReason":"end_turn","usage":{"input":1,"output":2}}]})),
+            Err(Outcome::Result(v)) if v["usage"]["total_tokens"] == 3
         ));
-    }
-
-    #[test]
-    fn codebuddy_suppresses_synthetic_api_error_assistant_frame_before_error_result() {
-        let mut d = Decoder::new("codebuddy", Protocol::Codebuddy);
-        let init = ok_events(d.decode_frame(
-            json!({"type":"system","subtype":"init","session_id":"01a25007-761d-76d6-9098-0c1dfa8b7b07"}),
-        ));
-        assert!(matches!(init.first(), Some(Event::Thread(_))));
-
-        // CodeBuddy emits 429 quota error as a plain assistant frame with no
-        // `_messageId` and zero usage right before the terminal `result` error.
-        let synthetic = ok_events(d.decode_frame(json!({
-            "type": "assistant",
-            "uuid": "01a25026-5b59-78ac-8023-a5e1601bd6c9",
-            "session_id": "01a25007-761d-76d6-9098-0c1dfa8b7b07",
-            "message": {
-                "id": "01a25026-5b59-78ac-8023-a5e1601bd6c9",
-                "role": "assistant",
-                "model": "deepseek-v4.1-flash",
-                "content": [{
-                    "type": "text",
-                    "text": "429 额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage"
-                }],
-                "usage": {"input_tokens": 0, "output_tokens": 0}
-            }
-        })));
-        assert!(
-            synthetic.is_empty(),
-            "synthetic pre-output error candidate should be held until result confirms"
-        );
-
-        let res = d.decode_frame(json!({
-            "type": "result",
-            "subtype": "error_during_execution",
-            "is_error": true,
-            "errors": ["429 额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage"],
-            "errors_info": [{"code": 14018, "status": 429, "details": "429 额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage"}]
-        }));
-        assert!(
-            res.events.is_empty(),
-            "synthetic error assistant frame must not be emitted on error result"
-        );
-        match res.outcome {
-            Some(Outcome::Result(frame)) => {
-                assert_eq!(frame["is_error"], true);
-                assert!(frame["errors"][0]
-                    .as_str()
-                    .unwrap()
-                    .contains("429 额度已用尽"));
-            }
-            _ => panic!("expected error Result outcome"),
-        }
-    }
-
-    #[test]
-    fn codebuddy_flushes_buffered_zero_usage_assistant_frame_on_success_result() {
-        let mut d = Decoder::new("codebuddy", Protocol::Codebuddy);
-        let held = ok_events(d.decode_frame(json!({
-            "type": "assistant",
-            "message": {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "已将定时任务改为每 3 小时一次。"}],
-                "usage": {"input_tokens": 0, "output_tokens": 0}
-            }
-        })));
-        assert!(held.is_empty());
-
-        let res = d.decode_frame(json!({
-            "type": "result",
-            "subtype": "success",
-            "is_error": false,
-            "result": "已将定时任务改为每 3 小时一次。"
-        }));
-        assert_eq!(
-            res.events.len(),
-            1,
-            "legitimate assistant frame must be flushed on success result"
-        );
-        assert!(matches!(res.outcome, Some(Outcome::Result(v)) if v["is_error"] == false));
-    }
-
-    #[test]
-    fn codebuddy_emits_real_llm_message_immediately_when_message_id_present() {
-        let mut d = Decoder::new("codebuddy", Protocol::Codebuddy);
-        let emitted = ok_events(d.decode_frame(json!({
-            "type": "assistant",
-            "_messageId": "llm-msg-1",
-            "message": {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "好的，开始处理。"}],
-                "usage": {"input_tokens": 0, "output_tokens": 0}
-            }
-        })));
-        assert_eq!(
-            emitted.len(),
-            1,
-            "real LLM assistant frame with _messageId should stream immediately"
-        );
     }
 
     #[test]

@@ -2655,3 +2655,123 @@ test('system init 先同步 cliAccounts.agy 再切 CLI，且 agyDefaultChanged �
     else global.MultiCCChatRateLimit = prevRateLimit;
   }
 });
+
+test('failover routePhase=switched 丢弃上一失败 attempt 的未落盘临时气泡，新 attempt 干净渲染', () => {
+  const fixture = controllerFixture();
+  const generation = fixture.controller.beginGeneration();
+  const baseRoute = {
+    version: 1,
+    providerRouteScope: 'attempt',
+    runtimeEpoch: 'epoch-1',
+    turnId: 'turn-cb-1',
+    decisionId: 'turn-cb-1',
+  };
+
+  fixture.controller.handleEvent({
+    type: 'system',
+    subtype: 'init',
+    session_id: 's-cb',
+    cli: 'codebuddy',
+    is_streaming: true,
+    providerRouteProtocolVersion: 1,
+  }, generation);
+  fixture.controller.handleEvent({
+    ...baseRoute,
+    type: 'provider_route_event',
+    routePhase: 'selected',
+    routeAttemptId: 'att-1',
+    routeGeneration: 1,
+    attemptNo: 1,
+    providerId: 'codebuddy-native:codebuddy',
+    providerName: 'WorkBuddy',
+    providerRevision: 'rev-1',
+    model: 'deepseek-v4.1-flash',
+    replayFence: 'none',
+  }, generation);
+  fixture.controller.handleEvent({
+    ...baseRoute,
+    type: 'assistant',
+    routeAttemptId: 'att-1',
+    routeGeneration: 1,
+    attemptNo: 1,
+    providerId: 'codebuddy-native:codebuddy',
+    providerRevision: 'rev-1',
+    message: { content: [{ type: 'text', text: '429 额度已用尽，请购买加量包' }] },
+  }, generation);
+
+  const attempt1Bubble = fixture.state.currentMsgEl;
+  assert.ok(attempt1Bubble, 'attempt 1 opened a live bubble');
+  fixture.messages.appendChild(attempt1Bubble);
+  assert.equal(fixture.state.currentTextContent, '429 额度已用尽，请购买加量包');
+
+  // Failover switches to attempt 2: uncommitted attempt 1 bubble must be discarded.
+  fixture.controller.handleEvent({
+    ...baseRoute,
+    type: 'provider_route_event',
+    routePhase: 'switched',
+    routeAttemptId: 'att-2',
+    routeGeneration: 2,
+    attemptNo: 2,
+    providerId: 'good-prov',
+    providerName: 'Claude Backup',
+    providerRevision: 'rev-2',
+    model: 'claude-sonnet',
+    replayFence: 'none',
+  }, generation);
+
+  assert.equal(fixture.state.currentMsgEl, null);
+  assert.equal(fixture.state.currentTextContent, '');
+  assert.ok(!fixture.messages.children.includes(attempt1Bubble), 'attempt 1 error echo bubble must be removed from DOM');
+
+  // Attempt 2 renders cleanly in a fresh bubble.
+  fixture.controller.handleEvent({
+    ...baseRoute,
+    type: 'assistant',
+    routeAttemptId: 'att-2',
+    routeGeneration: 2,
+    attemptNo: 2,
+    providerId: 'good-prov',
+    providerRevision: 'rev-2',
+    message: { content: [{ type: 'text', text: '已改成每 3 小时清理一次。' }] },
+  }, generation);
+  assert.ok(fixture.state.currentMsgEl);
+  assert.equal(fixture.state.currentTextContent, '已改成每 3 小时清理一次。');
+});
+
+test('终局错误 result 带 replayFence=none 时丢弃未落盘错误回显气泡，visible_output 时保留真实部分输出', () => {
+  // 1) replayFence=none -> discard echoed error bubble
+  const f1 = controllerFixture();
+  const g1 = f1.controller.beginGeneration();
+  f1.controller.handleEvent({
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: '429 额度已用尽' }] },
+  }, g1);
+  const echoBubble = f1.state.currentMsgEl;
+  assert.ok(echoBubble);
+  f1.messages.appendChild(echoBubble);
+  f1.controller.handleEvent({
+    type: 'result',
+    is_error: true,
+    replayFence: 'none',
+    errors: ['429 额度已用尽'],
+  }, g1);
+  assert.ok(!f1.messages.children.includes(echoBubble), 'echoed error bubble must be removed on replayFence=none');
+
+  // 2) replayFence=visible_output -> keep real partial bubble
+  const f2 = controllerFixture();
+  const g2 = f2.controller.beginGeneration();
+  f2.controller.handleEvent({
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: '先检查一下定时任务配置。' }] },
+  }, g2);
+  const partialBubble = f2.state.currentMsgEl;
+  assert.ok(partialBubble);
+  f2.messages.appendChild(partialBubble);
+  f2.controller.handleEvent({
+    type: 'result',
+    is_error: true,
+    replayFence: 'visible_output',
+    errors: ['429 额度已用尽'],
+  }, g2);
+  assert.ok(f2.messages.children.includes(partialBubble), 'real partial output bubble must be kept on replayFence=visible_output');
+});
