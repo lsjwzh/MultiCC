@@ -1948,9 +1948,8 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     if (pendingConfiguration.update(pending)) notifyListeners();
   }
 
-  /// ChatService has already run ProviderRouteGate before emitting these
-  /// events. Auto policy events are only plans; only a physical attempt route
-  /// event is allowed to establish the displayed actual provider.
+  /// ChatService runs ProviderRouteGate first; only physical route events set
+  /// the displayed actual provider.
   @visibleForTesting
   void applyProviderRoutingEvent(String type, Map<dynamic, dynamic> source) {
     if (type == 'provider_auto_route') {
@@ -1958,6 +1957,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
       return;
     }
     if (type != 'provider_route_event') return;
+    _folder.onProviderRouteEvent(source);
     _applyActualProviderRoute(source);
     notifyListeners();
   }

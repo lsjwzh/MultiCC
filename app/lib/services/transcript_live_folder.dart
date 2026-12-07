@@ -472,6 +472,11 @@ class TranscriptLiveFolder {
   /// current bubble. Role-token bookkeeping stays with the host (it feeds
   /// provider-level bars); call this BEFORE [finishStreaming].
   void attachResultUsage(Map<String, dynamic> msg) {
+    if (msg['is_error'] == true &&
+        msg['replayFence']?.toString().toLowerCase() == 'none') {
+      discardCurrentAttempt();
+      return;
+    }
     if (currentMsg == null) return;
     // Reasoning cannot outlive the turn: close an open Thinking span so its
     // measured duration reaches the wall-clock trajectory.
@@ -521,6 +526,42 @@ class TranscriptLiveFolder {
       _clearFinishedReplayGuard();
     }
     _emit();
+  }
+
+  /// Discards the uncommitted live assistant bubble of a failed attempt when
+  /// the turn switches routes (`routePhase == 'switched'`) or fails with zero
+  /// durable output (`replayFence == 'none'`). Persisted messages are untouched.
+  bool discardCurrentAttempt() {
+    final current = currentMsg;
+    if (current == null) {
+      activeTools.clear();
+      return false;
+    }
+    final committed = current.id != null && current.id!.isNotEmpty;
+    if (!committed) {
+      messages.remove(current);
+      if (identical(lastAssistantMsg, current)) {
+        lastAssistantMsg = messages
+            .where((m) => m.role == MessageRole.assistant)
+            .lastOrNull;
+      }
+    }
+    currentMsg = null;
+    activeTools.clear();
+    _clearFinishedReplayGuard();
+    return !committed;
+  }
+
+  /// Handles `provider_route_event` lifecycle transitions for the live bubble.
+  bool onProviderRouteEvent(Map<dynamic, dynamic> source) {
+    final phase = (source['routePhase'] ?? source['phase'])
+        ?.toString()
+        .toLowerCase();
+    final fence = source['replayFence']?.toString().toLowerCase();
+    if (phase == 'switched' || (phase == 'failed' && fence == 'none')) {
+      return discardCurrentAttempt();
+    }
+    return false;
   }
 
   void finishStreaming() {

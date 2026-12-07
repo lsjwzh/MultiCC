@@ -1255,6 +1255,124 @@ pub fn is_known_harmless_stderr_line(value: &JsValue) -> bool {
     any_match(regexes, &text)
 }
 
+fn normalize_error_echo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_ws = false;
+    for ch in text.trim().chars() {
+        let mapped = match ch {
+            '：' => ':',
+            '（' => '(',
+            '）' => ')',
+            c if c.is_whitespace() => {
+                if !in_ws {
+                    out.push(' ');
+                    in_ws = true;
+                }
+                continue;
+            }
+            c => c,
+        };
+        in_ws = false;
+        out.push(mapped);
+    }
+    out
+}
+
+fn leading_http_error_status(text: &str) -> Option<u16> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 4 || !bytes[..3].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let status = text[..3].parse::<u16>().ok()?;
+    if !(400..=599).contains(&status) {
+        return None;
+    }
+    text[3..]
+        .starts_with(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | '-' | '/'))
+        .then_some(status)
+}
+
+fn is_trivial_error_affix(affix: &str) -> bool {
+    let trimmed = affix.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Allow only pure punctuation or a parenthesized/bracketed ID suffix such as "(req/sess)".
+    let stripped = trimmed
+        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ':' | '-' | '.' | ',' | ';'));
+    if stripped.is_empty() {
+        return true;
+    }
+    (trimmed.starts_with('(') && trimmed.ends_with(')')
+        || trimmed.starts_with('[') && trimmed.ends_with(']'))
+        && !stripped.contains(char::is_whitespace)
+}
+
+/// Returns `true` when `output` observed before any tool execution on a failed
+/// attempt is purely an echoed upstream error rather than real assistant prose.
+///
+/// Any CLI that surfaces upstream errors (e.g. HTTP 429 quota exhausted, 502
+/// TLS/gateway failures, `API Error: ...` envelopes, or JSON error payloads) as
+/// ordinary assistant text before returning a failed turn outcome is detected
+/// uniformly here instead of relying on per-CLI stream heuristics.
+pub fn is_pure_error_echo(provider: &str, output: &str, explicit_error: Option<&str>) -> bool {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm_out = normalize_error_echo(trimmed);
+    if let Some(err) = explicit_error.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_err = normalize_error_echo(err);
+        if !norm_err.is_empty() {
+            if norm_out == norm_err {
+                return true;
+            }
+            // Output is a prefix/suffix slice of the explicit error itself
+            // (e.g. `explicit_error` wrapped the echoed text with "API Error: "
+            // or a trailing exit-code line): 100% of `output` comes from the error.
+            if norm_out.len() < norm_err.len()
+                && norm_out.len() >= 12
+                && (norm_err.starts_with(norm_out.as_str())
+                    || norm_err.ends_with(norm_out.as_str()))
+            {
+                return true;
+            }
+            // Output wraps `explicit_error` only with a trivial ID/punctuation
+            // suffix (never arbitrary prose prefix before the error).
+            if let Some(suffix) = norm_out.strip_prefix(norm_err.as_str()) {
+                if is_trivial_error_affix(suffix) {
+                    return true;
+                }
+            }
+        }
+    }
+    let envelope = detect_error_envelope(&JsValue::from(provider), &JsValue::from(trimmed));
+    if matches!(envelope, JsValue::Object(_))
+        && envelope.get("body").is_none_or(|body| {
+            body.is_nullish()
+                || matches!(body, JsValue::String(s) if s.to_string_lossy().trim().is_empty())
+        })
+    {
+        return true;
+    }
+    if trimmed.len() <= 600 && !trimmed.contains('\n') {
+        if let Some(status) = leading_http_error_status(trimmed) {
+            let after_status = trimmed[3..].trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '：' | '-' | '/')
+            });
+            let after_val = JsValue::from(after_status);
+            let has_fault_phrase = text_fallback_category(&after_val) != "unknown"
+                || explicit_error
+                    .and_then(|err| envelope_http_status(&JsValue::from(err)))
+                    .is_some_and(|err_status| err_status as u16 == status);
+            if has_fault_phrase {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Category selection.
 // ---------------------------------------------------------------------------
@@ -2706,6 +2824,45 @@ mod tests {
                 ),
             ])
         );
+    }
+
+    #[test]
+    fn pure_error_echo_distinguishes_echoed_upstream_errors_from_real_prose() {
+        let cb_429 = "429 额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage  (req/sess)";
+        let cb_429_ascii = "429 额度已用尽，请访问以下链接，购买加量包以获取更多额度: https://www.codebuddy.cn/profile/usage (req/sess)";
+        assert!(is_pure_error_echo("codebuddy", cb_429, Some(cb_429_ascii)));
+        assert!(is_pure_error_echo("codebuddy", cb_429, None));
+
+        let cb_502 = "502 安全连接建立失败：可能被防火墙或代理拦截了 HTTPS 流量（Client network socket disconnected before secure TLS connection was established）";
+        assert!(is_pure_error_echo("codebuddy", cb_502, None));
+
+        assert!(is_pure_error_echo(
+            "claude",
+            "API Error: 529 Overloaded",
+            Some("code 1")
+        ));
+
+        // Real assistant prose — even when followed by a trailing API error — must never be treated as pure echo.
+        assert!(!is_pure_error_echo(
+            "codebuddy",
+            "先检查一下定时任务配置。",
+            Some(cb_429)
+        ));
+        assert!(!is_pure_error_echo(
+            "codebuddy",
+            &format!("先检查一下定时任务配置。{cb_429}"),
+            Some(cb_429)
+        ));
+        assert!(!is_pure_error_echo(
+            "codebuddy",
+            &format!("先检查一下定时任务配置。\n{cb_429}"),
+            Some(cb_429)
+        ));
+        assert!(!is_pure_error_echo(
+            "claude",
+            "404 items found in the folder",
+            Some("stream ended unexpectedly")
+        ));
     }
 
     #[test]

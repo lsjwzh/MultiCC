@@ -344,4 +344,65 @@ void main() {
     });
     expect(thinking.endedAt, isNotNull);
   });
+
+  test('provider_route_event switched discards uncommitted failed attempt bubble', () {
+    final f = folder(cli: SessionCli.codebuddy);
+    f.assistantSnapshot({
+      'content': [
+        {'type': 'text', 'text': '429 额度已用尽，请购买加量包'},
+      ],
+    });
+    expect(f.messages, hasLength(1));
+    expect(f.currentMsg, isNotNull);
+
+    final discarded = f.onProviderRouteEvent({
+      'type': 'provider_route_event',
+      'routePhase': 'switched',
+      'replayFence': 'none',
+    });
+    expect(discarded, isTrue);
+    expect(f.messages, isEmpty);
+    expect(f.currentMsg, isNull);
+
+    // Attempt 2 opens a clean bubble.
+    f.assistantSnapshot({
+      'content': [
+        {'type': 'text', 'text': '已改为每 3 小时清理一次。'},
+      ],
+    });
+    expect(f.messages, hasLength(1));
+    expect(f.messages.single.content, '已改为每 3 小时清理一次。');
+  });
+
+  test('error result with replayFence=none discards error echo bubble while visible_output keeps real partial text', () {
+    final f1 = folder(cli: SessionCli.codebuddy);
+    f1.assistantSnapshot({
+      'content': [
+        {'type': 'text', 'text': '429 额度已用尽'},
+      ],
+    });
+    expect(f1.messages, hasLength(1));
+    f1.attachResultUsage({
+      'type': 'result',
+      'is_error': true,
+      'replayFence': 'none',
+    });
+    f1.finishStreaming();
+    expect(f1.messages, isEmpty);
+
+    final f2 = folder(cli: SessionCli.codebuddy);
+    f2.assistantSnapshot({
+      'content': [
+        {'type': 'text', 'text': '先检查一下定时任务配置。'},
+      ],
+    });
+    f2.attachResultUsage({
+      'type': 'result',
+      'is_error': true,
+      'replayFence': 'visible_output',
+    });
+    f2.finishStreaming();
+    expect(f2.messages, hasLength(1));
+    expect(f2.messages.single.content, '先检查一下定时任务配置。');
+  });
 }

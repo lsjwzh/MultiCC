@@ -2667,7 +2667,7 @@ async fn run_turn(
                 }
             };
 
-            let attempt_result = if let Some(relay) = current_relay.take() {
+            let mut attempt_result = if let Some(relay) = current_relay.take() {
                 let started_flag = Arc::clone(&writer_started_once);
                 let attempt_id_for_remote = attempt_id.clone();
                 let record_for_remote = active_record.clone();
@@ -2805,7 +2805,7 @@ async fn run_turn(
             if parked_resident.is_some() || !attempt_result.writer_stopped {
                 break Ok(attempt_result);
             }
-            let (is_failure, failure_detail, failure_code, explicit_result_error) = {
+            let (is_failure, mut failure_detail, failure_code, explicit_result_error) = {
                 let state = session.lock().await;
                 let observed_err = state
                     .active
@@ -2843,31 +2843,38 @@ async fn run_turn(
                             explicit_errors,
                         )
                     }
-                    chat_turn_host::Outcome::Failed(error) => (true, error.clone(), None, None),
+                    chat_turn_host::Outcome::Failed(error) => {
+                        (true, error.clone(), None, Some(error.clone()))
+                    }
                 }
             };
             if !is_failure {
                 break Ok(attempt_result);
             }
 
-            let (fence, cancelled_by_user, active_cli, active_provider_id, active_provider_name, active_model, elapsed_ms) = {
+            let (fence, cancelled_by_user, active_cli, active_provider_id, active_provider_name, active_model, elapsed_ms, discarded_echo) = {
                 let mut state = session.lock().await;
                 let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) else {
                     break Ok(attempt_result);
                 };
-                // Defense in depth: some CLIs (e.g. WorkBuddy / CodeBuddy) echo a
-                // pre-output API error as a regular `assistant` text message right
-                // before emitting `result` with `is_error: true` and the identical
-                // string in `errors`. If zero tools ran and the entire observed text
-                // is an exact match for `result.errors`, it is an error echo rather
-                // than real assistant output and must not lock the replay fence.
-                if active.tools.is_empty() {
-                    if let Some(ref err_text) = explicit_result_error {
-                        let combined = format!("{}{}", active.content, active.delta);
-                        if !combined.trim().is_empty() && combined.trim() == err_text.trim() {
-                            active.content.clear();
-                            active.delta.clear();
-                        }
+                let cli_val = property(&active.route.scope, "cli");
+                let cli_canonical = multicc_core::cli_capability::name_of(
+                    &js::js_to_string(&cli_val).to_string_lossy(),
+                );
+                // Any CLI that echoes a pre-output upstream error as regular
+                // assistant text before failing must not lock the replay fence
+                // or pollute the transcript with a fake partial bubble.
+                let mut discarded_echo = None;
+                if active.tools.is_empty() && (!active.content.is_empty() || !active.delta.is_empty()) {
+                    let combined = format!("{}{}", active.content, active.delta);
+                    if multicc_core::api_error_policy::is_pure_error_echo(
+                        &cli_canonical,
+                        &combined,
+                        explicit_result_error.as_deref(),
+                    ) {
+                        active.content.clear();
+                        active.delta.clear();
+                        discarded_echo = Some(combined.trim().to_owned());
                     }
                 }
                 let fence = if !active.tools.is_empty() {
@@ -2880,7 +2887,7 @@ async fn run_turn(
                 (
                     fence,
                     active.cancel.is_none(),
-                    property(&active.route.scope, "cli"),
+                    cli_val,
                     store::text(&active.route.scope, "providerId"),
                     js::js_to_string(&active.route.provider_name).to_string_lossy(),
                     match &active.route.model {
@@ -2891,8 +2898,23 @@ async fn run_turn(
                         _ => None,
                     },
                     active.start.elapsed().as_millis() as f64,
+                    discarded_echo,
                 )
             };
+            if let Some(echo) = discarded_echo {
+                // Drop the failed attempt's echoed error frame from the live
+                // replay buffer so reconnecting clients never see a ghost bubble.
+                host.hub.clear_replay(id);
+                if failure_detail.trim().is_empty()
+                    || failure_detail.contains("exited with code")
+                    || failure_detail.contains("exited before completing the turn")
+                {
+                    failure_detail = echo.clone();
+                    if let chat_turn_host::Outcome::Failed(err) = &mut attempt_result.outcome {
+                        *err = echo;
+                    }
+                }
+            }
             if cancelled_by_user {
                 break Ok(attempt_result);
             }
@@ -4038,6 +4060,7 @@ async fn finish(
                             event["subtype"].as_str().map_or(V::Undefined, V::from),
                         ),
                         ("is_error", V::Bool(true)),
+                        ("replayFence", V::from(fence)),
                         ("errors", V::Array(vec![V::String(safe)])),
                     ])),
                     false,

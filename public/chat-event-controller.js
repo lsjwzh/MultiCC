@@ -523,6 +523,9 @@
       state.contextTrace = message.contextTrace && typeof message.contextTrace === 'object'
         ? message.contextTrace
         : null;
+      if (message.is_error === true && message.replayFence === 'none') {
+        discardAttemptBubble();
+      }
       const resultBubble = state.currentMsgEl;
       // finishStreaming() clears the tool-card registry, so snapshot the
       // measured spans first — the trajectory strip is the turn's tool timing
@@ -675,6 +678,10 @@
       debugEvent(message);
       switch (message.type) {
         case 'provider_route_event':
+          if (message.routePhase === 'switched'
+              || (message.routePhase === 'failed' && message.replayFence === 'none')) {
+            discardAttemptBubble();
+          }
           if (message.providerId) state.activeProviderId = message.providerId;
           if (message.providerName) state.activeProviderName = displayProviderName(message.providerName);
           applyProviderRouteModel(message);
@@ -1596,6 +1603,20 @@
       }
       return ownText(content).trim() !== '';
     }
+    function discardAttemptBubble() {
+      const bubble = state.currentMsgEl;
+      // 已落库或已被认领的气泡绝不删除；只丢弃本轮尚未落盘的失败 attempt 临时气泡
+      // （如上游 CLI 在失败切线前把 429/502 文本当普通 assistant 帧吐出）。
+      if (bubble && !bubble.dataset?.msgId && !bubble.dataset?.clientMsgId) {
+        bubble.remove();
+      }
+      state.currentMsgEl = null;
+      state.currentTextContent = '';
+      state.currentToolCards = new Map();
+      state.hasTurnProgress = false;
+      state.liveStreamUsage = null;
+    }
+
     function dropEmptyTurnBubble() {
       const bubble = state.currentMsgEl;
       if (!bubble) return;
