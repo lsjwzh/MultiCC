@@ -1403,6 +1403,11 @@
       ]
     },
     {
+      "path": "tests/test-chat-turn-progress.js",
+      "tier": "flow",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-chat-usage-readout.js",
       "tier": "other",
       "lane": "deterministic",
