@@ -331,12 +331,10 @@ impl Host {
         let env = process_env();
         let platform = target_platform();
         let profile = profile_for(&platform, &home_dir(&env), &env);
-        let mut host = Self::new(profile, default_exec(), call);
+        let host = Self::new(profile, default_exec(), call);
         #[cfg(target_os = "macos")]
-        {
-            if host.is_mac {
-                host.native_logical_size = Some(mac_display::main_display_logical_size);
-            }
+        if host.is_mac {
+            return host.with_native_logical_size(mac_display::main_display_logical_size);
         }
         host
     }
