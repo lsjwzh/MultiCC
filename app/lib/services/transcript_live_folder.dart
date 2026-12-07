@@ -372,10 +372,50 @@ class TranscriptLiveFolder {
     if (changed) _emit();
   }
 
+  bool _handleMetaDelta(Map delta) {
+    final dType = delta['type']?.toString() ?? '';
+    if (dType == 'turn_progress') {
+      final parsed = TurnProgress.fromJson(delta['progress']);
+      if (parsed == null) return true;
+      ensureAssistantMsg();
+      currentMsg!.turnProgress = parsed;
+      _emit();
+      return true;
+    }
+    if (dType == 'cli_reasoning') {
+      final text = delta['text']?.toString() ?? '';
+      if (text.isEmpty) return true;
+      ensureAssistantMsg();
+      final rid = (delta['id']?.toString().isNotEmpty ?? false)
+          ? delta['id'].toString()
+          : 'cli-reasoning';
+      final isSnapshot = delta['snapshot'] == true;
+      final existing = toolCallById(currentMsg!, rid);
+      if (existing == null) {
+        currentMsg!.toolCalls.add(
+          ToolCall(
+            id: rid,
+            name: 'Thinking',
+            inputJson: jsonEncode({'text': text}),
+            startedAt: DateTime.now().millisecondsSinceEpoch,
+          ),
+        );
+      } else {
+        final nextText = isSnapshot
+            ? text
+            : '${existing.parsedInput?['text']?.toString() ?? ''}$text';
+        existing.inputJson = jsonEncode({'text': nextText});
+      }
+      _emit();
+      return true;
+    }
+    return false;
+  }
+
   void partDelta(Map<String, dynamic> message) {
-    if (_cliOf().isClaudeFamily) return;
     final delta = message['delta'];
-    if (delta is! Map) return;
+    if (delta is! Map || _handleMetaDelta(delta)) return;
+    if (_cliOf().isClaudeFamily) return;
     final dType = delta['type']?.toString() ?? '';
 
     if (dType == 'text') {
@@ -486,6 +526,9 @@ class TranscriptLiveFolder {
   void finishStreaming() {
     if (currentMsg != null) {
       currentMsg!.isStreaming = false;
+      if (currentMsg!.content.trim().isNotEmpty) {
+        currentMsg!.turnProgress = null;
+      }
       for (final tc in currentMsg!.toolCalls) {
         tc.isDone = true;
       }

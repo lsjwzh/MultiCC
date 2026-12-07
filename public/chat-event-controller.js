@@ -54,6 +54,8 @@
     assistant: true,
     user: true,
     result: true,
+    reasoning: true,
+    turn_progress: true,
     api_error_policy: true,
     provider_token_stats: true,
     rate_limit_event: true,
@@ -766,7 +768,9 @@
           applyAssistantProviderModel(message);
           finalizeAssistantMsg(message.message);
           break;
-      case 'part_delta': handlePartDelta(message); break;
+        case 'reasoning': handleReasoningFrame(message); break;
+        case 'turn_progress': handleTurnProgress(message); break;
+        case 'part_delta': handlePartDelta(message); break;
         case 'provider_transport_metrics': host.tokenRate?.noteTransportMetrics(message); break;
         case 'user':
           if (message.tool_use_result || message.message?.content) handleToolResult(message);
@@ -1152,8 +1156,15 @@
       const content = bubble?.querySelector?.('.msg-content');
       if (!content) return;
       content.classList.add('streaming-dot');
+      historyView.refreshToolSummary?.(content);
       liveUi.ensureStreamTail?.(bubble);
       attachLiveRouteAttribution(bubble);
+      const existingProgress = content.querySelector?.('.turn-progress-live')?._multiccProgress;
+      if (existingProgress) {
+        state.hasTurnProgress = true;
+        const tailText = formatTurnProgressTail(existingProgress);
+        if (tailText) liveUi.setStreamStatus?.(bubble, 'tool', tailText, tailText);
+      }
       const tools = state.currentToolCards ? Array.from(state.currentToolCards.values()) : [];
       let activeTool = null;
       const extractSteps = global.MultiCCChatHistoryView?.extractLatestStepsFromTools;
@@ -1192,6 +1203,7 @@
       switch (event.type) {
         case 'message_start':
           state.isStreaming = true;
+          state.hasTurnProgress = false;
           state.lastFinishedText = '';
           state.lastFinishedToolIds = null;
           liveUi.hideThinking();
@@ -1336,10 +1348,65 @@
       return String(pick == null ? '' : pick).replace(/\s+/g, ' ').trim();
     }
 
+    function formatTurnProgressTail(progress) {
+      const helper = global.MultiCCChatTurnProgress?.formatTailFromProgress;
+      if (typeof helper === 'function') return helper(progress);
+      if (!progress || typeof progress !== 'object') return '';
+      const parts = [progress.stageLabel, progress.activeSummary].filter(Boolean);
+      const joined = parts.join(' · ');
+      return joined.length > 120 ? joined.slice(0, 119) + '…' : joined;
+    }
+
+    function handleTurnProgress(message) {
+      if (!message || typeof message !== 'object') return;
+      if (!state.currentMsgEl) state.currentMsgEl = createAssistantBubble();
+      liveUi.hideThinking?.();
+      const contentEl = state.currentMsgEl.querySelector?.('.msg-content');
+      if (!contentEl) return;
+      state.hasTurnProgress = true;
+      historyView.renderTurnProgress?.(contentEl, message);
+      historyView.refreshToolSummary?.(contentEl);
+      const tailText = formatTurnProgressTail(message);
+      if (tailText) {
+        liveUi.setStreamStatus?.(state.currentMsgEl, 'tool', tailText, tailText);
+      }
+      host.maybeScrollToBottom?.();
+    }
+
+    function handleReasoningFrame(message) {
+      const text = typeof message?.text === 'string' ? message.text : '';
+      if (!text) return;
+      if (!state.currentMsgEl) state.currentMsgEl = createAssistantBubble();
+      liveUi.hideThinking?.();
+      const rid = String(message.id || 'cli-reasoning');
+      let tool = state.currentToolCards.get(`id:${rid}`);
+      if (!tool) {
+        const card = historyView.createToolCard('Thinking', rid);
+        tool = { card, inputJson: '{}', name: 'Thinking', id: rid, reasoning: '', startedAt: Date.now() };
+        state.currentToolCards.set(`id:${rid}`, tool);
+        historyView.appendToolCard(state.currentMsgEl.querySelector('.msg-content'), card);
+      }
+      const prevLen = (tool.reasoning || '').length;
+      if (message.snapshot === true) {
+        const delta = text.length > prevLen && text.startsWith(tool.reasoning || '')
+          ? text.slice(prevLen)
+          : text;
+        if (delta) host.tokenRate?.noteChunk(delta);
+        tool.reasoning = text;
+      } else {
+        host.tokenRate?.noteChunk(text);
+        tool.reasoning = (tool.reasoning || '') + text;
+      }
+      tool.inputJson = JSON.stringify({ text: tool.reasoning });
+      updateToolInput(tool);
+      host.maybeScrollToBottom?.();
+    }
+
     // 主流程最近一次工具调用 → 底部状态行（没有后台任务时显示）。摘要字段与工具卡片
     // 标题（chat-history-view updateToolInput）取同一组，所以两处念的是同一句话。
     // Thinking 是推理过程不是动作，不覆盖上一条工具。
     function noteToolActivity(tool, targetBubble) {
+      if (state.hasTurnProgress) return;
       const bubble = targetBubble || state.currentMsgEl;
       if (!tool || tool.name === 'Thinking' || !bubble) return;
       let parsed = {};
@@ -1435,7 +1502,10 @@
     function settleThinkingCards() {
       const at = Date.now();
       for (const tool of state.currentToolCards.values()) {
-        if (tool && tool.name === 'Thinking' && tool.startedAt && !tool.endedAt) tool.endedAt = at;
+        if (tool && tool.name === 'Thinking' && tool.startedAt && !tool.endedAt) {
+          tool.endedAt = at;
+          historyView.addToolResult?.(tool, '', false);
+        }
       }
     }
 
@@ -1497,7 +1567,7 @@
     // 合法的**，所以绝不能只看文本为空就删。
     const DECORATIVE_ONLY = [
       'msg-usage', 'msg-model-attribution', 'msg-model-attribution-row',
-      'msg-stream-tail', 'msg-timing',
+      'msg-stream-tail', 'msg-timing', 'turn-progress-live',
     ];
     // 容器自身的直接文本（不含子元素的）。浏览器走文本节点，诊断 harness 的假 DOM
     // 只有 children + _text 两样，所以两种形态都要认 —— 否则守卫在 harness 里走的是
@@ -1544,21 +1614,26 @@
       state.liveStreamUsage = null;
       dropEmptyTurnBubble();
       if (state.currentMsgEl) {
+        settleThinkingCards();
         // 底部状态行（点 · 进度 · 归属）只属于生成中；归属由 result 挂回时间行。
         liveUi.removeStreamTail?.(state.currentMsgEl);
         state.currentMsgEl.querySelector('.streaming-dot')?.classList.remove('streaming-dot');
         const msgContent = state.currentMsgEl.querySelector('.msg-content');
         msgContent?.classList.remove('streaming-dot');
-        // 正文已落定时收起临时步骤进度面板，避免已完成对话显得冗余；纯工具无正文气泡则保留。
-        if (String(state.currentTextContent || '').trim()) {
+        historyView.refreshToolSummary?.(msgContent);
+        const hasFinalText = !!String(state.currentTextContent || '').trim();
+        // 正文已落定时收起临时步骤进度与实时过程面板，避免已完成对话显得冗余；纯工具无正文气泡则保留摘要。
+        if (hasFinalText) {
           historyView.removeStepsProgress?.(msgContent);
         }
+        historyView.settleTurnProgress?.(msgContent, hasFinalText);
         try { host.renderCurrentText?.(true); }
         catch (error) {
           host.warn?.('Failed to render final assistant text');
           host.debug?.('event', 'render final failed [redacted]');
         }
       }
+      state.hasTurnProgress = false;
       // Remember what the finalized bubble shows so a late/replayed snapshot of
       // this same text can be recognized as a duplicate instead of opening a
       // second bubble (cleared when the next turn starts streaming).

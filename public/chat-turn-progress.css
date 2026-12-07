@@ -1,0 +1,193 @@
+/* ── Live turn execution progress card (chat-turn-progress.js) ── */
+.turn-progress-live {
+  margin: 8px 0 6px;
+  padding: 9px 11px;
+  border: 1px solid var(--chat-line);
+  border-radius: 9px;
+  background: var(--chat-panel-subtle, rgba(127, 150, 180, 0.05));
+  font-size: 12.5px;
+  line-height: 1.48;
+}
+
+.turn-progress-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 6px;
+}
+
+.turn-progress-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 7px;
+  background: var(--chat-blue, #1267b5);
+  animation: tp-pulse 1.5s infinite ease-in-out;
+}
+
+.turn-progress-live.phase-output .turn-progress-dot {
+  background: var(--chat-success, #1e8a55);
+}
+
+.turn-progress-live.has-errors .turn-progress-dot {
+  background: var(--chat-danger, #b64e43);
+}
+
+.turn-progress-live.is-settled .turn-progress-dot {
+  animation: none;
+  background: var(--chat-success, #1e8a55);
+}
+
+.turn-progress-live.is-settled.has-errors .turn-progress-dot {
+  background: var(--chat-danger, #b64e43);
+}
+
+.turn-progress-stage {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--chat-text);
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.turn-progress-meta {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  color: var(--chat-muted);
+  white-space: nowrap;
+}
+
+.turn-progress-meta.has-errors {
+  color: var(--chat-danger, #b64e43);
+}
+
+.turn-progress-thought {
+  margin: 0 0 7px;
+  padding: 4px 8px;
+  border-left: 2px solid var(--chat-line);
+  color: var(--chat-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.turn-progress-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 210px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.turn-progress-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2.5px 4px;
+  border-radius: 5px;
+  min-width: 0;
+}
+
+.turn-progress-row.status-running {
+  background: rgba(18, 103, 181, 0.08);
+}
+
+.turn-progress-row.status-failed {
+  background: rgba(182, 78, 67, 0.08);
+}
+
+.turn-progress-icon {
+  flex: 0 0 14px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--chat-muted);
+}
+
+.turn-progress-row.status-running .turn-progress-icon {
+  color: var(--chat-blue, #1267b5);
+}
+
+.turn-progress-row.status-done .turn-progress-icon {
+  color: var(--chat-success, #1e8a55);
+}
+
+.turn-progress-row.status-failed .turn-progress-icon {
+  color: var(--chat-danger, #b64e43);
+}
+
+.turn-progress-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 7px;
+}
+
+.turn-progress-title {
+  color: var(--chat-text);
+  word-break: break-word;
+}
+
+.turn-progress-row.status-running .turn-progress-title {
+  font-weight: 600;
+}
+
+.turn-progress-row.is-group .turn-progress-title {
+  color: var(--chat-muted);
+}
+
+.turn-progress-detail {
+  font-size: 11.5px;
+  color: var(--chat-muted);
+  word-break: break-word;
+}
+
+.turn-progress-outcome {
+  font-size: 11.5px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(127, 150, 180, 0.14);
+  color: var(--chat-muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.turn-progress-row.status-done.cat-verify .turn-progress-outcome,
+.turn-progress-row.status-done.cat-git .turn-progress-outcome {
+  background: rgba(30, 138, 85, 0.12);
+  color: var(--chat-success, #1e8a55);
+}
+
+.turn-progress-row.status-failed .turn-progress-outcome {
+  background: rgba(182, 78, 67, 0.14);
+  color: var(--chat-danger, #b64e43);
+}
+
+.turn-progress-dur {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--chat-muted);
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+@keyframes tp-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.86); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .turn-progress-dot { animation: none; }
+}

@@ -233,6 +233,7 @@ struct Active {
     observed_roles: usage::ObservedRoles,
     error: Option<String>,
     timeline: Option<multicc_core::turn_progress::timeline::Timeline>,
+    live_trace: multicc_core::turn_progress::live_trace::LiveTrace,
     unverified_stop: bool,
     unverified_recovery: Option<UnverifiedRecovery>,
 }
@@ -2293,6 +2294,7 @@ async fn prepare_turn(
         error: None,
         timeline: (!claude)
             .then(|| multicc_core::turn_progress::timeline::Timeline::new(auth_runtime::now_ms())),
+        live_trace: multicc_core::turn_progress::live_trace::LiveTrace::new(turn_id.clone()),
         unverified_stop: false,
         unverified_recovery: None,
     });
@@ -3603,10 +3605,17 @@ async fn observe(host: &Host, id: &str, session: &Mutex<Session>, turn_id: &str,
     else {
         return;
     };
+    let now = auth_runtime::now_ms();
     if let Some(timeline) = &mut turn.timeline {
-        let now = auth_runtime::now_ms();
         timeline.observe_claude_assistant_blocks(&event, now);
         timeline.observe_claude_json(&event, now);
+    }
+    let live_progress = turn.live_trace.observe(&event, now);
+    if event["type"].as_str() == Some("command_output") {
+        if let Some(progress) = live_progress {
+            host.publish(id, turn.attempt_frame(value(progress)), false);
+        }
+        return;
     }
     match event["type"].as_str() {
         Some("system") if event["subtype"] == "init" => return,
@@ -3699,10 +3708,57 @@ async fn observe(host: &Host, id: &str, session: &Mutex<Session>, turn_id: &str,
                 progress.text_delta(turn_id, &turn.delta[previous..]);
             }
         }
+        Some("user") => {
+            if let Some(blocks) = event["message"]["content"].as_array() {
+                for block in blocks {
+                    if block["type"].as_str() != Some("tool_result") {
+                        continue;
+                    }
+                    let Some(tool_id) = block["tool_use_id"].as_str().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    if let Some(existing) = turn
+                        .tools
+                        .iter_mut()
+                        .find(|entry| entry["id"].as_str() == Some(tool_id))
+                    {
+                        existing["endedAt"] = json!(now);
+                        existing["is_error"] = Value::Bool(block["is_error"] == true);
+                        let text = match &block["content"] {
+                            Value::String(s) => s.clone(),
+                            Value::Array(items) => items
+                                .iter()
+                                .filter_map(|item| item["text"].as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            other if !other.is_null() => other.to_string(),
+                            _ => String::new(),
+                        };
+                        let mut preview = text;
+                        if preview.len() > 2048 {
+                            let mut end = 2048;
+                            while !preview.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            preview.truncate(end);
+                        }
+                        if existing.get("result").is_none()
+                            && preview.len() <= MAX_OUTPUT_BYTES.saturating_sub(turn.tools_bytes)
+                        {
+                            turn.tools_bytes += preview.len();
+                            existing["result"] = Value::String(preview);
+                        }
+                    }
+                }
+            }
+        }
         Some(_) => {}
         None => return,
     }
     host.publish(id, turn.attempt_frame(value(event)), true);
+    if let Some(progress) = live_progress {
+        host.publish(id, turn.attempt_frame(value(progress)), false);
+    }
 }
 
 fn append_text(text: &mut String, extra: &str) {

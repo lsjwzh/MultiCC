@@ -672,9 +672,51 @@ impl Decoder {
                 text_frame(&item["text"])
             }
             "item/started" if item["type"] == "commandExecution" => command_frame(item),
+            "item/commandExecution/outputDelta" => {
+                let delta = params["delta"].as_str().unwrap_or("");
+                let item_id = params["itemId"].as_str().unwrap_or("");
+                if delta.is_empty() || item_id.is_empty() {
+                    return Ok(None);
+                }
+                json!({
+                    "type": "command_output",
+                    "tool_use_id": item_id,
+                    "delta": delta,
+                })
+            }
             "item/completed" if item["type"] == "commandExecution" => {
                 command_result(item, "aggregatedOutput", "exitCode")
             }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let delta = params["delta"].as_str().unwrap_or("");
+                if delta.is_empty() {
+                    return Ok(None);
+                }
+                json!({
+                    "type": "reasoning",
+                    "id": params["itemId"].as_str().unwrap_or("codex_reasoning"),
+                    "text": delta,
+                    "snapshot": false,
+                })
+            }
+            "item/completed" if item["type"] == "reasoning" => {
+                let text = reasoning_item_text(item);
+                if text.is_empty() {
+                    return Ok(None);
+                }
+                json!({
+                    "type": "reasoning",
+                    "id": item["id"].as_str().unwrap_or("codex_reasoning"),
+                    "text": text,
+                    "snapshot": true,
+                })
+            }
+            "item/started" if item["type"] == "fileChange" => file_change_frame(item),
+            "item/completed" if item["type"] == "fileChange" => file_change_result(item),
+            "item/started" if item["type"] == "mcpToolCall" => mcp_tool_frame(item),
+            "item/completed" if item["type"] == "mcpToolCall" => mcp_tool_result(item),
+            "item/started" if item["type"] == "webSearch" => web_search_frame(item),
+            "item/completed" if item["type"] == "webSearch" => web_search_result(item),
             "item/started" | "item/updated" | "item/completed"
                 if matches!(item["type"].as_str(), Some("todo_list" | "todoList")) =>
             {
@@ -865,6 +907,125 @@ fn command_result(item: &Value, output: &str, exit: &str) -> Value {
     json!({"type":"user","message":{"content":[{
         "type":"tool_result","tool_use_id":item["id"],"content":item[output],
         "is_error":item["status"]=="failed" || item[exit].as_i64().is_some_and(|code| code != 0)
+    }]}})
+}
+
+fn reasoning_item_text(item: &Value) -> String {
+    if let Some(summary) = item.get("summary").and_then(Value::as_array) {
+        let joined = summary
+            .iter()
+            .filter_map(|part| {
+                part.as_str()
+                    .or_else(|| part.get("text").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !joined.trim().is_empty() {
+            return joined;
+        }
+    }
+    item.get("text")
+        .or_else(|| item.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn file_change_paths(item: &Value) -> Vec<String> {
+    item.get("changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|change| {
+            change
+                .get("path")
+                .or_else(|| change.get("filePath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .collect()
+}
+
+fn file_change_frame(item: &Value) -> Value {
+    let paths = file_change_paths(item);
+    let first = paths.first().cloned().unwrap_or_default();
+    json!({"type":"assistant","message":{"content":[{
+        "type":"tool_use","id":item["id"],"name":"Edit",
+        "input":{"file_path":first,"files":paths}
+    }]}})
+}
+
+fn file_change_result(item: &Value) -> Value {
+    let failed = matches!(item["status"].as_str(), Some("failed" | "declined"));
+    let paths = file_change_paths(item);
+    let summary = if failed {
+        item.get("error")
+            .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str)))
+            .unwrap_or("file change failed")
+            .to_owned()
+    } else if paths.is_empty() {
+        "updated".to_owned()
+    } else {
+        format!("updated {} file(s): {}", paths.len(), paths.join(", "))
+    };
+    json!({"type":"user","message":{"content":[{
+        "type":"tool_result","tool_use_id":item["id"],"content":summary,"is_error":failed
+    }]}})
+}
+
+fn mcp_tool_frame(item: &Value) -> Value {
+    let server = item["server"].as_str().unwrap_or("mcp");
+    let tool = item["tool"].as_str().unwrap_or("call");
+    let input = item
+        .get("arguments")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    json!({"type":"assistant","message":{"content":[{
+        "type":"tool_use","id":item["id"],"name":format!("mcp__{server}__{tool}"),"input":input
+    }]}})
+}
+
+fn mcp_tool_result(item: &Value) -> Value {
+    let failed = item["status"] == "failed" || !item["error"].is_null();
+    let content = if failed {
+        item.get("error")
+            .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str)))
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| item["error"].to_string())
+    } else if let Some(result) = item.get("result") {
+        if let Some(s) = result.as_str() {
+            s.to_owned()
+        } else {
+            result.to_string()
+        }
+    } else {
+        "ok".to_owned()
+    };
+    json!({"type":"user","message":{"content":[{
+        "type":"tool_result","tool_use_id":item["id"],"content":content,"is_error":failed
+    }]}})
+}
+
+fn web_search_frame(item: &Value) -> Value {
+    let query = item
+        .get("query")
+        .or_else(|| item.get("action").and_then(|a| a.get("query")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    json!({"type":"assistant","message":{"content":[{
+        "type":"tool_use","id":item["id"],"name":"WebSearch","input":{"query":query}
+    }]}})
+}
+
+fn web_search_result(item: &Value) -> Value {
+    let failed = item["status"] == "failed";
+    json!({"type":"user","message":{"content":[{
+        "type":"tool_result","tool_use_id":item["id"],
+        "content": if failed { "web search failed" } else { "search completed" },
+        "is_error": failed
     }]}})
 }
 
@@ -1084,5 +1245,79 @@ mod tests {
         );
         assert_eq!(resolve_proxy_model_provider(&tmp, None), "multicc_native");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_server_reasoning_file_change_mcp_and_command_output_translate() {
+        let mut decoder = Decoder::default();
+        assert!(decoder
+            .decode(json!({"method": "turn/started", "params": {"turn": {"id": "turn_7"}}}))
+            .ok()
+            .unwrap()
+            .is_none());
+
+        let Event::Frame(reason) = decoder
+            .decode(json!({
+                "method": "item/reasoning/summaryTextDelta",
+                "params": {"turnId": "turn_7", "itemId": "r_1", "delta": "Checking build logs"}
+            }))
+            .ok()
+            .unwrap()
+            .expect("reasoning delta frame")
+        else {
+            panic!("expected reasoning frame");
+        };
+        assert_eq!(reason["type"], "reasoning");
+        assert_eq!(reason["text"], "Checking build logs");
+
+        let Event::Frame(cmd_out) = decoder
+            .decode(json!({
+                "method": "item/commandExecution/outputDelta",
+                "params": {"turnId": "turn_7", "itemId": "cmd_1", "delta": "running 12 tests\n"}
+            }))
+            .ok()
+            .unwrap()
+            .expect("command output delta frame")
+        else {
+            panic!("expected command_output frame");
+        };
+        assert_eq!(cmd_out["type"], "command_output");
+        assert_eq!(cmd_out["tool_use_id"], "cmd_1");
+
+        let Event::Frame(fc) = decoder
+            .decode(json!({
+                "method": "item/started",
+                "params": {
+                    "turnId": "turn_7",
+                    "item": {"id": "fc_1", "type": "fileChange", "changes": [{"path": "src/main.rs"}]}
+                }
+            }))
+            .ok()
+            .unwrap()
+            .expect("fileChange start")
+        else {
+            panic!("expected fileChange tool_use");
+        };
+        assert_eq!(fc["message"]["content"][0]["name"], "Edit");
+        assert_eq!(fc["message"]["content"][0]["input"]["file_path"], "src/main.rs");
+
+        let Event::Frame(mcp) = decoder
+            .decode(json!({
+                "method": "item/started",
+                "params": {
+                    "turnId": "turn_7",
+                    "item": {"id": "mcp_1", "type": "mcpToolCall", "server": "multicc_router", "tool": "dispatch_task", "arguments": {"target": "release"}}
+                }
+            }))
+            .ok()
+            .unwrap()
+            .expect("mcp start")
+        else {
+            panic!("expected mcp tool_use");
+        };
+        assert_eq!(
+            mcp["message"]["content"][0]["name"],
+            "mcp__multicc_router__dispatch_task"
+        );
     }
 }

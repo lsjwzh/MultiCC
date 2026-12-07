@@ -14,6 +14,9 @@
   const FMT = (typeof window !== 'undefined' && window.MultiCCFormat)
     || (typeof globalThis !== 'undefined' && globalThis.MultiCCFormat)
     || (typeof require === 'function' ? require('./shared/format.js') : null);
+  const TURN_PROGRESS = (typeof window !== 'undefined' && window.MultiCCChatTurnProgress)
+    || (typeof globalThis !== 'undefined' && globalThis.MultiCCChatTurnProgress)
+    || (typeof require === 'function' ? require('./chat-turn-progress.js') : null);
   const TOOL_ICONS = Object.freeze({
     Bash: '>', run_command: '>',
     Read: '📄', read_file: '📄',
@@ -518,13 +521,36 @@
     function updateToolSummary(stack) {
       if (!stack || !stack.classList.contains('tool-stack')) return;
       const cards = Array.from(stack.querySelectorAll('.tool-card'));
-      const running = cards.some(card => card.classList.contains('tool-running'));
+      const streamingTurn = !!(stack.parentNode && stack.parentNode.classList
+        && stack.parentNode.classList.contains('streaming-dot'));
+      const running = streamingTurn || cards.some(card => card.classList.contains('tool-running'));
       const failed = cards.some(card => card.dataset.toolError === '1');
       const statusKey = running ? 'workProgressRunning' : failed ? 'workProgressIssue' : 'workProgressChecked';
       const fallback = running ? 'AI 正在处理' : failed ? '处理时遇到问题' : '处理步骤已完成';
       const label = translate ? translate(statusKey) : fallback;
       const count = translate ? translate('technicalDetailsCount', { n: cards.length }) : '技术详情 · ' + cards.length;
       stack.querySelector('.tool-stack-summary').textContent = label + ' · ' + count;
+    }
+
+    function refreshToolSummary(contentEl) {
+      if (!contentEl) return;
+      const stack = directChildByClass(contentEl, 'tool-stack');
+      if (stack) updateToolSummary(stack);
+    }
+
+    function renderTurnProgress(contentEl, progress, options) {
+      if (!TURN_PROGRESS || typeof TURN_PROGRESS.renderTurnProgress !== 'function') return null;
+      return TURN_PROGRESS.renderTurnProgress(document, contentEl, progress, options);
+    }
+
+    function settleTurnProgress(contentEl, hasFinalText) {
+      if (!TURN_PROGRESS || typeof TURN_PROGRESS.settleTurnProgress !== 'function') return;
+      TURN_PROGRESS.settleTurnProgress(document, contentEl, hasFinalText);
+    }
+
+    function removeTurnProgress(contentEl) {
+      if (!TURN_PROGRESS || typeof TURN_PROGRESS.removeTurnProgress !== 'function') return;
+      TURN_PROGRESS.removeTurnProgress(contentEl);
     }
 
     function appendToolCard(contentEl, card) {
@@ -927,10 +953,13 @@
       const node = document.createElement('div');
       node.className = 'msg assistant';
       const contentEl = document.createElement('div');
-      contentEl.className = 'msg-content';
+      contentEl.className = message.streaming ? 'msg-content streaming-dot' : 'msg-content';
       if (message.content) renderMarkdownInto(contentEl, message.content, true);
       const tools = Array.isArray(message.tools) ? message.tools : [];
       for (const tool of tools) hydrateTool(tool, contentEl);
+      if (message.streaming && message.turnProgress) {
+        renderTurnProgress(contentEl, message.turnProgress);
+      }
       if (message.streaming || !asText(message.content).trim()) {
         const steps = extractLatestStepsFromTools(tools);
         if (steps) renderStepsProgress(contentEl, steps);
@@ -1551,12 +1580,16 @@
       nextVisibleId,
       pendingAnswerAnchor,
       prependMessages,
+      refreshToolSummary,
       removeById,
       removeStepsProgress,
+      removeTurnProgress,
       renderCurrentText,
       renderMessage,
       renderStepsProgress,
       renderToolTrajectory,
+      renderTurnProgress,
+      settleTurnProgress,
       tagLatestMessage,
       updateToolInput,
       visibleIds,

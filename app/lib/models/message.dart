@@ -5,6 +5,8 @@ import 'package:flutter/material.dart' show Color;
 import '../utils/cli_display.dart';
 import 'role_tokens.dart';
 import 'tool_input_view.dart';
+import 'turn_progress.dart';
+export 'turn_progress.dart';
 
 enum MessageRole { user, assistant, system }
 
@@ -366,6 +368,9 @@ class ChatMessage {
   /// the trajectory strip. null for legacy history.
   TurnTimeline? timeline;
 
+  /// Live structured execution progress pushed during an active turn.
+  TurnProgress? turnProgress;
+
   /// Client-generated correlation id carried through the durable FIFO. Unlike
   /// [id] this exists before persistence, so delayed chat_msg_meta events can
   /// tag the exact optimistic bubble instead of whichever user bubble is last.
@@ -422,6 +427,7 @@ class ChatMessage {
     this.id,
     this.durationMs,
     this.timeline,
+    this.turnProgress,
     this.clientMsgId,
     this.taskId,
     this.taskName,
@@ -462,6 +468,7 @@ class ChatMessage {
           : null,
       durationMs = (json['durationMs'] as num?)?.toInt(),
       timeline = TurnTimeline.fromJson(json['timeline']),
+      turnProgress = TurnProgress.fromJson(json['turnProgress']),
       clientMsgId = (json['clientMsgId']?.toString().isNotEmpty ?? false)
           ? json['clientMsgId'].toString()
           : null,
