@@ -23,6 +23,7 @@ import '../utils/user_message_media.dart';
 import '../screens/remote_screen_screen.dart';
 import 'image_annotate_screen.dart';
 import 'tool_card.dart';
+import 'turn_explain_overlay.dart';
 import 'turn_progress_card.dart';
 
 /// Resolve a markdown link href and open it externally.
@@ -801,6 +802,7 @@ class _AssistantBubble extends StatelessWidget {
                     TurnProgressCard(
                       progress: message.turnProgress!,
                       settled: !message.isStreaming,
+                      messageId: message.id,
                     ),
                   if (hasTools)
                     _BasicToolSummary(
@@ -809,6 +811,7 @@ class _AssistantBubble extends StatelessWidget {
                       timeline: message.timeline,
                       showTrajectory: !advancedMode,
                       isStreaming: message.isStreaming,
+                      messageId: message.id,
                     ),
                   if (hasTools &&
                       message.isStreaming &&
@@ -1107,12 +1110,14 @@ class _BasicToolSummary extends StatefulWidget {
     this.timeline,
     this.showTrajectory = true,
     this.isStreaming = false,
+    this.messageId,
   });
   final List<ToolCall> toolCalls;
   final int? durationMs;
   final TurnTimeline? timeline;
   final bool showTrajectory;
   final bool isStreaming;
+  final String? messageId;
 
   @override
   State<_BasicToolSummary> createState() => _BasicToolSummaryState();
@@ -1206,6 +1211,13 @@ class _BasicToolSummaryState extends State<_BasicToolSummary> {
               padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
               child: Column(
                 children: [
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: TurnExplainButton(messageId: widget.messageId),
+                    ),
+                  ),
                   ToolCallGroup(toolCalls: widget.toolCalls),
                   if (widget.showTrajectory)
                     ToolTrajectory(

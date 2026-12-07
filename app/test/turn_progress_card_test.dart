@@ -4,6 +4,7 @@ import 'package:multicc_app/i18n.dart';
 import 'package:multicc_app/models/message.dart';
 import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/widgets/message_bubble.dart';
+import 'package:multicc_app/widgets/turn_progress_card.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -80,6 +81,91 @@ void main() {
         find.byKey(const ValueKey('live-running-tool-row')),
         findsNothing,
       );
+      expect(find.text('说人话'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'tapping 说人话 opens draggable and collapsible floating overlay',
+    (tester) async {
+      final progress = TurnProgress.fromJson({
+        'phase': 'verify',
+        'stageLabel': '正在执行验证',
+        'totalTools': 3,
+        'completedTools': 2,
+        'runningTools': 1,
+        'failedTools': 0,
+        'thought': '正在验证发布脚本',
+        'entries': [
+          {
+            'id': 't1',
+            'kind': 'tool',
+            'category': 'verify',
+            'toolName': 'Bash',
+            'title': '运行 Rust 测试',
+            'outcome': '12 passed',
+            'status': 'done',
+            'count': 1,
+          },
+        ],
+      })!;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: TurnProgressCard(
+                progress: progress,
+                explainFetcher: ({required sessionId, messageId}) async => {
+                  'ok': true,
+                  'source': 'aux',
+                  'model': 'gpt-4o-mini',
+                  'isStreaming': true,
+                  'headline': '正在验证发布前单测',
+                  'doing': '刚跑完核心单测，正在检查工作区状态。',
+                  'verified': ['Rust 单元测试 12 项通过'],
+                  'next': '准备提交发布',
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const ValueKey('turn-explain-btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('turn-explain-pop')), findsOneWidget);
+      expect(find.text('正在验证发布前单测'), findsWidgets);
+      expect(find.text('Rust 单元测试 12 项通过'), findsOneWidget);
+
+      // Drag the header handle.
+      final before = tester.getTopLeft(
+        find.byKey(const ValueKey('turn-explain-pop')),
+      );
+      await tester.drag(
+        find.byKey(const ValueKey('turn-explain-drag-handle')),
+        const Offset(-40, 35),
+      );
+      await tester.pump();
+      final after = tester.getTopLeft(
+        find.byKey(const ValueKey('turn-explain-pop')),
+      );
+      expect(after.dy, greaterThan(before.dy));
+
+      // Collapse hides body; expand brings it back.
+      await tester.tap(find.byKey(const ValueKey('turn-explain-collapse')));
+      await tester.pump();
+      expect(find.text('Rust 单元测试 12 项通过'), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('turn-explain-collapse')));
+      await tester.pump();
+      expect(find.text('Rust 单元测试 12 项通过'), findsOneWidget);
+
+      // Close dismisses overlay.
+      await tester.tap(find.byKey(const ValueKey('turn-explain-close')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('turn-explain-pop')), findsNothing);
     },
   );
 }

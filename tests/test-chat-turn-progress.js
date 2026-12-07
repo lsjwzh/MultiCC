@@ -39,7 +39,12 @@ function makeNode(tag, documentRef) {
       add(...names) { for (const n of names) classes.add(n); },
       remove(...names) { for (const n of names) classes.delete(n); },
       contains(name) { return classes.has(name); },
-      toggle(name) { if (classes.has(name)) classes.delete(name); else classes.add(name); },
+      toggle(name, force) {
+        if (force === true) classes.add(name);
+        else if (force === false) classes.delete(name);
+        else if (classes.has(name)) classes.delete(name);
+        else classes.add(name);
+      },
     },
     appendChild(child) {
       if (child.parentNode && child.parentNode !== node) child.remove();
@@ -238,4 +243,94 @@ test('tool-stack summary stays running during streaming-dot even between tool ca
     /^处理步骤已完成 · 技术详情/,
     'tool-stack transitions to done once turn finishes',
   );
+});
+
+test('turn-explain floating popup supports Aux fetch, collapse, drag and close', async () => {
+  const turnExplain = require('../public/chat-turn-explain.js');
+  const listeners = new Map();
+  const doc = makeDoc();
+  doc.body = doc.createElement('body');
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = origCreate(tag);
+    el.addEventListener = (type, fn) => {
+      if (!listeners.has(el)) listeners.set(el, {});
+      listeners.get(el)[type] = fn;
+    };
+    el.getBoundingClientRect = () => ({
+      left: parseFloat(el.style.left) || 100,
+      top: parseFloat(el.style.top) || 80,
+      right: (parseFloat(el.style.left) || 100) + 390,
+      bottom: (parseFloat(el.style.top) || 80) + 220,
+    });
+    el.offsetWidth = 390;
+    el.offsetHeight = 200;
+    return el;
+  };
+
+  const requests = [];
+  const fakeStorage = new Map();
+  const ctrl = turnExplain.createTurnExplainController({
+    window: { innerWidth: 1200, innerHeight: 800, location: { search: '?session=demo-s1' } },
+    document: doc,
+    storage: {
+      getItem: k => fakeStorage.get(k) || null,
+      setItem: (k, v) => fakeStorage.set(k, v),
+    },
+    fetch: async (url, init) => {
+      requests.push({ url, body: JSON.parse(init.body) });
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            source: 'aux',
+            model: 'gpt-4o-mini',
+            generatedAt: 1796612855000,
+            isStreaming: true,
+            totalTools: 8,
+            headline: '正在验证接口并准备发版',
+            doing: '刚才跑完了核心单测，正在查询发版会话状态。',
+            verified: ['Rust 单测 14 项通过', '工作区干净无冲突'],
+            next: '向自动发版会话派发紧急发版命令',
+          };
+        },
+      };
+    },
+  });
+
+  await ctrl.open({ messageId: 'm-1' });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/sessions/demo-s1/explain-progress');
+  assert.equal(requests[0].body.messageId, 'm-1');
+
+  const pop = ctrl.getElement();
+  assert.ok(pop);
+  assert.equal(pop.querySelector('.turn-explain-headline').textContent, '正在验证接口并准备发版');
+  assert.equal(pop.querySelectorAll('.turn-explain-verified-dot').length, 2);
+
+  // Collapse & expand
+  ctrl.setCollapsed(true);
+  assert.equal(ctrl.isCollapsed(), true);
+  assert.ok(pop.classList.contains('is-collapsed'));
+  ctrl.setCollapsed(false);
+  assert.equal(ctrl.isCollapsed(), false);
+
+  // Drag header moves popup and saves position
+  const header = pop.querySelector('.turn-explain-header');
+  const hEvents = listeners.get(header);
+  assert.ok(hEvents?.pointerdown);
+  const startLeft = parseFloat(pop.style.left);
+  const startTop = parseFloat(pop.style.top);
+  hEvents.pointerdown({ pointerId: 1, button: 0, clientX: 200, clientY: 100, target: header });
+  hEvents.pointermove({ pointerId: 1, clientX: 150, clientY: 140 });
+  hEvents.pointerup({ pointerId: 1 });
+  assert.equal(parseFloat(pop.style.left), startLeft - 50);
+  assert.equal(parseFloat(pop.style.top), startTop + 40);
+  assert.ok(fakeStorage.has('multicc:turn-explain-pos'));
+
+  // Close removes element
+  ctrl.close();
+  assert.equal(ctrl.isOpen(), false);
 });

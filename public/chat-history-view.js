@@ -513,6 +513,27 @@
         const summary = document.createElement('summary');
         summary.className = 'tool-stack-summary';
         stack.appendChild(summary);
+        const explainApi = (typeof window !== 'undefined' && window.MultiCCChatTurnExplain)
+          || (typeof globalThis !== 'undefined' && globalThis.MultiCCChatTurnExplain)
+          || null;
+        if (explainApi && typeof explainApi.createTriggerButton === 'function') {
+          const bar = document.createElement('div');
+          bar.className = 'tool-stack-explain-bar';
+          const btn = explainApi.createTriggerButton(document, {
+            getMessageId: () => {
+              let cur = contentEl;
+              while (cur) {
+                if (cur.dataset?.msgId) return cur.dataset.msgId;
+                cur = cur.parentNode || null;
+              }
+              return '';
+            },
+          });
+          if (btn) {
+            bar.appendChild(btn);
+            stack.appendChild(bar);
+          }
+        }
         contentEl.appendChild(stack);
       }
       return stack;

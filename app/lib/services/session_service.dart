@@ -1490,4 +1490,32 @@ class SessionService {
       Map<String, dynamic>.from(jsonDecode(res.body) as Map),
     );
   }
+
+  /// On-demand plain-language progress explanation ("说人话").
+  Future<Map<String, dynamic>> explainProgress(
+    String sessionId, {
+    String? messageId,
+    Map<String, dynamic>? progress,
+  }) async {
+    final payload = <String, dynamic>{};
+    if (messageId != null && messageId.trim().isNotEmpty) {
+      payload['messageId'] = messageId.trim();
+    }
+    if (progress != null) {
+      payload['progress'] = progress;
+    }
+    final res = await http
+        .post(
+          Uri.parse(
+            _url('/api/sessions/${Uri.encodeComponent(sessionId)}/explain-progress'),
+          ),
+          headers: _headers,
+          body: jsonEncode(payload),
+        )
+        .timeout(const Duration(seconds: 25));
+    if (res.statusCode >= 400) {
+      throw Exception(_tryParseError(res.body) ?? '${res.statusCode}');
+    }
+    return Map<String, dynamic>.from(jsonDecode(res.body) as Map);
+  }
 }

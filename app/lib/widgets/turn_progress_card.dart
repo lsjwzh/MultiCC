@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../models/turn_progress.dart';
 import '../utils/format.dart';
+import 'turn_explain_overlay.dart';
 
 /// Live execution progress card shown inside an active assistant bubble while
 /// any CLI is working through tools and reasoning steps.
@@ -9,10 +10,14 @@ class TurnProgressCard extends StatelessWidget {
     super.key,
     required this.progress,
     this.settled = false,
+    this.messageId,
+    this.explainFetcher,
   });
 
   final TurnProgress progress;
   final bool settled;
+  final String? messageId;
+  final TurnExplainFetcher? explainFetcher;
 
   Color _dotColor() {
     if (progress.failedTools > 0) return const Color(0xFFb64e43);
@@ -86,6 +91,11 @@ class TurnProgressCard extends StatelessWidget {
                     ),
                   ),
                 ),
+              const SizedBox(width: 6),
+              TurnExplainButton(
+                messageId: messageId,
+                fetcher: explainFetcher,
+              ),
             ],
           ),
           if (progress.thought.isNotEmpty)
