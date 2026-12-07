@@ -13,16 +13,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # v2.27.2 is the one-time expedited workspace admission hotfix.
   core-tests:
     uses: ./.github/workflows/core-tests.yml
-    if: github.ref != 'refs/tags/v2.27.2'
     permissions:
       contents: read
 
   clean-install:
     uses: ./.github/workflows/clean-install.yml
-    if: github.ref != 'refs/tags/v2.27.2'
     permissions:
       contents: read
 
@@ -169,7 +166,6 @@ jobs:
           flutter pub get --enforce-lockfile
 
       - name: Test optional Android FCM failure boundaries
-        if: github.ref != 'refs/tags/v2.27.2'
         working-directory: app/android
         run: ./gradlew :app:testDebugUnitTest
 
@@ -237,10 +233,6 @@ jobs:
   publish-apk:
     name: 门禁通过后追加官方 APK
     needs: [core-tests, clean-install, android-apk]
-    if: >-
-      ${{ !cancelled() && needs.android-apk.result == 'success' &&
-      (github.ref == 'refs/tags/v2.27.2' ||
-      (needs.core-tests.result == 'success' && needs.clean-install.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 65
     permissions:

@@ -980,6 +980,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/turn_progress_card_test.dart",
+      "tier": "flow",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/unattended_composer_test.dart",
       "tier": "other",
       "lane": "flutter"
