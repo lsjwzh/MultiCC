@@ -273,10 +273,23 @@ async fn collect_and_report(
     let session = record.is_some();
     if let Some(record) = record {
         app.host_doctors.step(id, "session_info");
-        facts["session"] =
-            json!({"cli":record["cli"],"type":record["type"],"model":record["model"]});
-        app.host_doctors.step(id, "chat_tail");
+        facts["session"] = json!({
+            "cli": record["cli"],
+            "kind": record["kind"],
+            "type": record["type"],
+            "model": record["model"],
+            "workspaceState": record["workspaceState"],
+        });
         let session_id = input["sessionId"].as_str().unwrap_or_default().to_owned();
+        app.host_doctors.step(id, "workspace_state");
+        let ws_root = app.data_root.clone();
+        let ws_session = session_id.clone();
+        let ws_record = record.clone();
+        facts["workspace"] =
+            tokio::task::spawn_blocking(move || workspace_facts(&ws_root, &ws_session, &ws_record))
+                .await
+                .map_err(|_| "could not inspect workspace state")?;
+        app.host_doctors.step(id, "chat_tail");
         let root = app.data_root.clone();
         facts["transcript"] =
             tokio::task::spawn_blocking(move || transcript_facts(&root, &session_id))
@@ -427,6 +440,74 @@ fn issue(run: &Value, home: &Path) -> Value {
         .append_pair("body", &url_body)
         .append_pair("labels", "session-doctor");
     json!({"repo":repo,"title":title,"body":body,"url":url.as_str(),"truncated":truncated})
+}
+
+fn workspace_facts(root: &Path, id: &str, record: &Value) -> Value {
+    let declared = record["worktreePath"].as_str().unwrap_or_default();
+    if declared.is_empty() {
+        return json!({
+            "workspaceState": record["workspaceState"],
+            "worktreeConfigured": false,
+        });
+    }
+    let declared_path = Path::new(declared);
+    let worktree_exists = declared_path.is_dir();
+    let canonical = declared_path
+        .canonicalize()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned());
+    let db = root.join("task-shells.sqlite");
+    let store = db
+        .to_str()
+        .and_then(|path| multicc_core::task_store::TaskStore::open(path).ok());
+    let Some(store) = store else {
+        return json!({
+            "workspaceState": record["workspaceState"],
+            "worktreeConfigured": true,
+            "worktreeExists": worktree_exists,
+            "storeAvailable": false,
+        });
+    };
+    let binding = store
+        .delivery_record("workspace:binding", id)
+        .unwrap_or(Value::Null);
+    let workspace_id = binding["workspaceId"].as_str().unwrap_or_default();
+    let ws = if workspace_id.is_empty() {
+        Value::Null
+    } else {
+        store
+            .delivery_record("workspace:record", workspace_id)
+            .unwrap_or(Value::Null)
+    };
+    let lease = if workspace_id.is_empty() {
+        Value::Null
+    } else {
+        store
+            .delivery_record("workspace:lease", workspace_id)
+            .unwrap_or(Value::Null)
+    };
+    let recorded_path = ws["path"].as_str();
+    let path_matches_canonical = canonical
+        .as_deref()
+        .zip(recorded_path)
+        .map(|(canon, rec)| canon == rec);
+    let path_matches_case_insensitive = canonical
+        .as_deref()
+        .zip(recorded_path)
+        .map(|(canon, rec)| canon.eq_ignore_ascii_case(rec));
+    json!({
+        "workspaceState": record["workspaceState"],
+        "worktreeConfigured": true,
+        "worktreeExists": worktree_exists,
+        "storeAvailable": true,
+        "bindingExists": !binding.is_null(),
+        "recordExists": !ws.is_null(),
+        "residency": ws["residency"],
+        "dirMatches": !ws.is_null() && ws["dirId"] == record["dirId"],
+        "pathMatchesCanonical": path_matches_canonical,
+        "pathMatchesCaseInsensitive": path_matches_case_insensitive,
+        "leaseState": lease["state"],
+    })
 }
 
 fn transcript_facts(root: &Path, id: &str) -> Value {

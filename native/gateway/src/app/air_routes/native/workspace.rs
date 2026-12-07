@@ -126,6 +126,31 @@ pub(super) fn queue_idle(root: &Path, session: &str) -> Result<()> {
     Ok(())
 }
 
+fn canonical_workspace_path(raw: &str) -> String {
+    let mut current = PathBuf::from(raw);
+    let mut tail = Vec::new();
+    while !current.exists() {
+        let Some(name) = current.file_name() else {
+            return raw.to_owned();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return raw.to_owned();
+        };
+        if parent == current {
+            return raw.to_owned();
+        }
+        current = parent.to_path_buf();
+    }
+    let Ok(mut resolved) = std::fs::canonicalize(&current) else {
+        return raw.to_owned();
+    };
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved.to_string_lossy().into_owned()
+}
+
 pub(super) fn reserve(
     store: &mut TaskStore,
     record: &Value,
@@ -133,7 +158,8 @@ pub(super) fn reserve(
     phase: &str,
 ) -> Result<Value> {
     let session = text(&record["id"]);
-    let path = text(&record["worktreePath"]);
+    let raw_path = text(&record["worktreePath"]);
+    let path = canonical_workspace_path(raw_path);
     let request = format!("air-workspace:{phase}:{session}");
     creation::transaction(store, |store| {
         let binding = creation::get(store, "workspace:binding", session)?;
@@ -142,7 +168,7 @@ pub(super) fn reserve(
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| format!("ws_{}", &identity[..32]));
-        let workspace = creation::get(store, "workspace:record", &id)?;
+        let mut workspace = creation::get(store, "workspace:record", &id)?;
         if workspace.is_null() && binding.is_null() {
             let residency = match text(&record["workspaceState"]) {
                 "planned" => "planned",
@@ -158,16 +184,28 @@ pub(super) fn reserve(
                 "path":path,"dirId":record["dirId"],"branch":record["branch"],"baseRef":base,
                 "residency":residency,"version":1,"pins":[],"createdAt":shared::now()}),
             )?;
-        } else if workspace["ownerId"] != session
-            || workspace["dirId"] != record["dirId"]
-            || workspace["branch"] != record["branch"]
-            || workspace["path"] != path
-        {
-            return Err(Failure::new(
-                409,
-                "workspace_identity_conflict",
-                "工作区归属已变更",
-            ));
+        } else {
+            let recorded_path = text(&workspace["path"]);
+            let same_path = recorded_path == path
+                || recorded_path == raw_path
+                || canonical_workspace_path(recorded_path) == path;
+            if workspace["ownerId"] != session
+                || workspace["dirId"] != record["dirId"]
+                || workspace["branch"] != record["branch"]
+                || !same_path
+            {
+                return Err(Failure::new(
+                    409,
+                    "workspace_identity_conflict",
+                    "工作区归属已变更",
+                ));
+            }
+            if recorded_path != path {
+                workspace["path"] = json!(path);
+                workspace["version"] =
+                    json!(workspace["version"].as_u64().unwrap_or(0).saturating_add(1));
+                creation::set(store, "workspace:record", &id, &workspace)?;
+            }
         }
         if binding.is_null() {
             creation::set(

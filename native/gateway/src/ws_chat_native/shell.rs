@@ -394,7 +394,24 @@ pub(super) fn workspace_request(
     if cwd != expected || !cwd.is_dir() {
         return Err("workspace_admission_required".into());
     }
-    Ok(json!({"sessionId":id,"dirId":js::to_serde(record)["dirId"],"path":cwd}))
+    let directory = read_directory(owner, record).unwrap_or(Value::Null);
+    let owner_id =
+        store::optional_text(record, "workspaceOwnerSessionId").unwrap_or_else(|| id.to_owned());
+    let branch =
+        store::optional_text(record, "branch").unwrap_or_else(|| format!("multicc/{owner_id}"));
+    let base_ref = directory["baseBranch"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or("main");
+    Ok(json!({
+        "sessionId": id,
+        "ownerId": owner_id,
+        "dirId": js::to_serde(record)["dirId"],
+        "path": cwd,
+        "branch": branch,
+        "baseRef": base_ref,
+        "now": now(),
+    }))
 }
 
 fn optional_base_commit(record: &V) -> Result<Option<String>, String> {
@@ -518,7 +535,7 @@ pub(super) async fn submit(
         let workspace = workspace_request(&owner, &id, &record, &cwd)?;
         let mut tasks = task_store(&submit_root)?;
         if workspace["repo"].is_null() {
-            tasks.resident_chat_workspace(&workspace)?;
+            tasks.ensure_resident_chat_workspace(&workspace)?;
         }
         let board = multicc_core::task_domain::repository::read_board_snapshot(
             &submit_root.join("task_board.json"),
