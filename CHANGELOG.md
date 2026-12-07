@@ -2,6 +2,13 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.7 - Turn progress explanations and Windows worktree fixes (2026-12-07)
+
+- Open a plain-language explanation of live or historical turn progress in Web and Flutter chat. The explanation appears in a movable overlay and can be generated from the available trace when no auxiliary model is configured.
+- Fix Windows worktree lookup and relocation by normalizing paths reported by Git and passing compatible paths to Git commands.
+- Run the standard release gates for this version and include the updated turn-progress test classification.
+- Upgrade Android and iOS to **2.50.15 (build 219)**.
+
 ## v2.27.6 - Plain-language turn progress explainer and Windows worktree relocation fix (2026-12-07)
 
 - Fix Windows worktree registration matching (`WORKTREE_NOT_REGISTERED`) by canonicalizing `git worktree list` paths in the gateway and stripping the Windows `\\?\` verbatim prefix before handing paths to Git in `worktree_sync` and `directory_migration`. The `v2.27.3`, `v2.27.4`, and `v2.27.5` tags were created while resolving full release gate regressions and did not publish.
