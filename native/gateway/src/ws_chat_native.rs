@@ -2805,7 +2805,7 @@ async fn run_turn(
             if parked_resident.is_some() || !attempt_result.writer_stopped {
                 break Ok(attempt_result);
             }
-            let (is_failure, failure_detail, failure_code) = {
+            let (is_failure, failure_detail, failure_code, explicit_result_error) = {
                 let state = session.lock().await;
                 let observed_err = state
                     .active
@@ -2816,21 +2816,23 @@ async fn run_turn(
                     chat_turn_host::Outcome::Result(event)
                         if chat_turn_host::completed_result(event) && observed_err.is_none() =>
                     {
-                        (false, String::new(), None)
+                        (false, String::new(), None, None)
                     }
                     chat_turn_host::Outcome::WaitingForUser
-                    | chat_turn_host::Outcome::Cancelled => (false, String::new(), None),
+                    | chat_turn_host::Outcome::Cancelled => (false, String::new(), None, None),
                     chat_turn_host::Outcome::Result(event) => {
-                        let detail = observed_err
-                            .or_else(|| {
-                                event["errors"].as_array().map(|errors| {
-                                    errors
-                                        .iter()
-                                        .filter_map(Value::as_str)
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                })
+                        let explicit_errors = event["errors"]
+                            .as_array()
+                            .map(|errors| {
+                                errors
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
                             })
+                            .filter(|s| !s.trim().is_empty());
+                        let detail = observed_err
+                            .or_else(|| explicit_errors.clone())
                             .filter(|s| !s.is_empty())
                             .or_else(|| event["result"].as_str().map(ToOwned::to_owned))
                             .unwrap_or_default();
@@ -2838,9 +2840,10 @@ async fn run_turn(
                             true,
                             detail,
                             event["subtype"].as_str().map(ToOwned::to_owned),
+                            explicit_errors,
                         )
                     }
-                    chat_turn_host::Outcome::Failed(error) => (true, error.clone(), None),
+                    chat_turn_host::Outcome::Failed(error) => (true, error.clone(), None, None),
                 }
             };
             if !is_failure {
@@ -2848,10 +2851,25 @@ async fn run_turn(
             }
 
             let (fence, cancelled_by_user, active_cli, active_provider_id, active_provider_name, active_model, elapsed_ms) = {
-                let state = session.lock().await;
-                let Some(active) = state.active.as_ref().filter(|a| a.id == turn_id) else {
+                let mut state = session.lock().await;
+                let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) else {
                     break Ok(attempt_result);
                 };
+                // Defense in depth: some CLIs (e.g. WorkBuddy / CodeBuddy) echo a
+                // pre-output API error as a regular `assistant` text message right
+                // before emitting `result` with `is_error: true` and the identical
+                // string in `errors`. If zero tools ran and the entire observed text
+                // is an exact match for `result.errors`, it is an error echo rather
+                // than real assistant output and must not lock the replay fence.
+                if active.tools.is_empty() {
+                    if let Some(ref err_text) = explicit_result_error {
+                        let combined = format!("{}{}", active.content, active.delta);
+                        if !combined.trim().is_empty() && combined.trim() == err_text.trim() {
+                            active.content.clear();
+                            active.delta.clear();
+                        }
+                    }
+                }
                 let fence = if !active.tools.is_empty() {
                     "tool_intent"
                 } else if !active.content.is_empty() || !active.delta.is_empty() {

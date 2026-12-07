@@ -4751,3 +4751,282 @@ async fn opencode_log_watchdog_capacity_error_triggers_cross_cli_failover_to_cla
     assert_eq!(bound["cli"], "claude");
     assert_eq!(bound["providerSelection"]["mode"], "auto");
 }
+
+#[cfg(unix)]
+fn write_fake_codebuddy_script(fake_bin_dir: &Path, emit_real_prefix: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(fake_bin_dir).unwrap();
+    let real_prefix = if emit_real_prefix {
+        r#"printf '{"type":"assistant","uuid":"cb-real-1","_messageId":"llm-real-1","session_id":"01a25007-761d-76d6-9098-0c1dfa8b7b07","message":{"id":"llm-real-1","role":"assistant","model":"deepseek-v4.1-flash","content":[{"type":"text","text":"先检查一下定时任务配置。"}],"usage":{"input_tokens":12,"output_tokens":8}}}\n'"#
+    } else {
+        ""
+    };
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf 'codebuddy 2.0.0\n'
+  exit 0
+fi
+printf '{{"type":"system","subtype":"init","session_id":"01a25007-761d-76d6-9098-0c1dfa8b7b07"}}\n'
+{real_prefix}
+printf '{{"type":"assistant","uuid":"01a25026-5b59-78ac-8023-a5e1601bd6c9","session_id":"01a25007-761d-76d6-9098-0c1dfa8b7b07","message":{{"id":"01a25026-5b59-78ac-8023-a5e1601bd6c9","role":"assistant","model":"deepseek-v4.1-flash","content":[{{"type":"text","text":"429 额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage  (01a250265a2b7a0f9da50f59327d1335/01a25007-761d-76d6-9098-0c1dfa8b7b07)"}}],"usage":{{"input_tokens":0,"output_tokens":0}}}}}}\n'
+printf '{{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["429 额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage  (01a250265a2b7a0f9da50f59327d1335/01a25007-761d-76d6-9098-0c1dfa8b7b07)"],"errors_info":[{{"code":14018,"status":429,"details":"429 额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage  (01a250265a2b7a0f9da50f59327d1335/01a25007-761d-76d6-9098-0c1dfa8b7b07)"}}]}}\n'
+exit 1
+"#
+    );
+    let path = fake_bin_dir.join("codebuddy");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codebuddy_synthetic_429_assistant_frame_triggers_cross_cli_failover_to_claude() {
+    let mut gateway = Gateway::start_native();
+    let fake_bin_dir = gateway.state.join("fake-codebuddy-failover-bin");
+    write_fake_codebuddy_script(&fake_bin_dir, false);
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
+    let codebuddy_bin = fake_bin_dir.join("codebuddy").display().to_string();
+
+    gateway.stop_native();
+    mutate_native_records(&gateway, |rows| {
+        let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+        bound["cli"] = Value::from("codebuddy");
+        bound["cliSessionId"] = Value::Null;
+        bound["provider"] = Value::Null;
+        bound["model"] = Value::from("deepseek-v4.1-flash");
+        bound["providerSelection"] = serde_json::json!({
+            "version": 1,
+            "mode": "auto",
+            "cliSwitch": "failover",
+            "maxAttempts": 3,
+            "candidates": [
+                {
+                    "providerId": "codebuddy-native:codebuddy",
+                    "model": "deepseek-v4.1-flash",
+                    "cli": "codebuddy",
+                    "priority": 1,
+                    "enabled": true
+                },
+                {
+                    "providerId": "good-prov",
+                    "model": "good-model",
+                    "cli": "claude",
+                    "priority": 2,
+                    "enabled": true
+                }
+            ]
+        });
+    });
+    fs::write(
+        gateway.state.join("providers.json"),
+        serde_json::json!([
+            {
+                "id": "good-prov",
+                "name": "Good Claude Backup",
+                "appType": "claude",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "http://127.0.0.1:1/good",
+                        "ANTHROPIC_AUTH_TOKEN": "sk-good",
+                        "ANTHROPIC_MODEL": "good-model"
+                    }
+                }
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    gateway.restart_native_with_env(&path_env, &[("CODEBUDDY_CMD", codebuddy_bin.as_str())]);
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"cb-429-failover-1","text":"电脑清理改成 每3小时一次吧"}"#,
+    )
+    .await;
+
+    let mut saw_cli_switched = false;
+    let mut saw_switched_route = false;
+    let mut saw_claude_result = false;
+    let mut saw_fake_error_assistant = false;
+    for _ in 0..80 {
+        let raw = match next(&mut socket).await {
+            Message::Text(text) => text,
+            _ => continue,
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "assistant" {
+            let text = frame["message"]["content"]
+                .as_array()
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            if text.contains("429 额度已用尽") {
+                saw_fake_error_assistant = true;
+            }
+        }
+        if frame["type"] == "cli_switched" {
+            assert_eq!(frame["cli"], "claude");
+            saw_cli_switched = true;
+        }
+        if frame["type"] == "provider_route_event" && frame["routePhase"] == "switched" {
+            assert_eq!(frame["cli"], "claude");
+            assert_eq!(frame["providerId"], "good-prov");
+            assert_eq!(frame["attemptNo"], 2);
+            assert_eq!(frame["reasonCode"], "failover_billing_quota");
+            saw_switched_route = true;
+        }
+        if frame["type"] == "result" && frame["is_error"] != Value::Bool(true) {
+            assert_eq!(frame["cli"], "claude");
+            assert_eq!(frame["providerId"], "good-prov");
+            saw_claude_result = true;
+        }
+        if frame["type"] == "stream_end" {
+            break;
+        }
+    }
+    assert!(
+        !saw_fake_error_assistant,
+        "WorkBuddy 429 error echo must not be published as an assistant message bubble"
+    );
+    assert!(
+        saw_cli_switched,
+        "expected cli_switched frame to claude; gateway log:\n{}",
+        gateway.log()
+    );
+    assert!(
+        saw_switched_route,
+        "expected cross-CLI failover route event to good-prov; gateway log:\n{}",
+        gateway.log()
+    );
+    assert!(
+        saw_claude_result,
+        "expected succeeded result on Claude backup after WorkBuddy 429; gateway log:\n{}",
+        gateway.log()
+    );
+
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.state.join("sessions.json")).unwrap())
+            .unwrap();
+    let bound = saved["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bound")
+        .unwrap();
+    assert_eq!(bound["cli"], "claude");
+
+    let history = fs::read_to_string(gateway.state.join("chat_history/bound.json")).unwrap();
+    assert!(
+        !history.contains("429 额度已用尽"),
+        "chat history must not persist WorkBuddy 429 error echo as an assistant message:\n{history}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codebuddy_real_partial_output_before_429_preserves_replay_fence() {
+    let mut gateway = Gateway::start_native();
+    let fake_bin_dir = gateway.state.join("fake-codebuddy-partial-bin");
+    write_fake_codebuddy_script(&fake_bin_dir, true);
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
+    let codebuddy_bin = fake_bin_dir.join("codebuddy").display().to_string();
+
+    gateway.stop_native();
+    mutate_native_records(&gateway, |rows| {
+        let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+        bound["cli"] = Value::from("codebuddy");
+        bound["cliSessionId"] = Value::Null;
+        bound["provider"] = Value::Null;
+        bound["model"] = Value::from("deepseek-v4.1-flash");
+        bound["providerSelection"] = serde_json::json!({
+            "version": 1,
+            "mode": "auto",
+            "cliSwitch": "failover",
+            "maxAttempts": 3,
+            "candidates": [
+                {
+                    "providerId": "codebuddy-native:codebuddy",
+                    "model": "deepseek-v4.1-flash",
+                    "cli": "codebuddy",
+                    "priority": 1,
+                    "enabled": true
+                },
+                {
+                    "providerId": "good-prov",
+                    "model": "good-model",
+                    "cli": "claude",
+                    "priority": 2,
+                    "enabled": true
+                }
+            ]
+        });
+    });
+    fs::write(
+        gateway.state.join("providers.json"),
+        serde_json::json!([
+            {
+                "id": "good-prov",
+                "name": "Good Claude Backup",
+                "appType": "claude",
+                "settingsConfig": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "http://127.0.0.1:1/good",
+                        "ANTHROPIC_AUTH_TOKEN": "sk-good",
+                        "ANTHROPIC_MODEL": "good-model"
+                    }
+                }
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    gateway.restart_native_with_env(&path_env, &[("CODEBUDDY_CMD", codebuddy_bin.as_str())]);
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"cb-429-partial-1","text":"电脑清理改成 每3小时一次吧"}"#,
+    )
+    .await;
+
+    let mut saw_switched_route = false;
+    let mut saw_unsafe_replay = false;
+    for _ in 0..60 {
+        let raw = match next(&mut socket).await {
+            Message::Text(text) => text,
+            _ => continue,
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "provider_route_event" && frame["routePhase"] == "switched" {
+            saw_switched_route = true;
+        }
+        if frame["type"] == "api_error_policy" && frame["reason"] == "unsafe_replay_boundary" {
+            saw_unsafe_replay = true;
+        }
+        if frame["type"] == "stream_end" {
+            break;
+        }
+    }
+    assert!(
+        !saw_switched_route,
+        "must not replay after real assistant output was already emitted"
+    );
+    assert!(
+        saw_unsafe_replay,
+        "expected unsafe_replay_boundary after real partial output; gateway log:\n{}",
+        gateway.log()
+    );
+}

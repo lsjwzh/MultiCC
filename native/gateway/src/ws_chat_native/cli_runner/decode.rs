@@ -3,7 +3,8 @@
 //! and `chat_turn_host::Outcome` frames consumed by `ws_chat_native`.
 use super::super::codex::Event;
 use multicc_core::{
-    agy_stream::AgyStreamDecoder, chat_turn_host::Outcome, zcode_app_server::is_zcode_session_id,
+    agy_stream::AgyStreamDecoder, api_error_policy, chat_turn_host::Outcome, js::JsValue,
+    zcode_app_server::is_zcode_session_id,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -38,6 +39,34 @@ impl Protocol {
     }
 }
 
+pub(super) struct Decoded {
+    pub events: Vec<Event>,
+    pub outcome: Option<Outcome>,
+}
+
+impl Decoded {
+    fn events(events: Vec<Event>) -> Self {
+        Self {
+            events,
+            outcome: None,
+        }
+    }
+
+    fn terminal(events: Vec<Event>, outcome: Outcome) -> Self {
+        Self {
+            events,
+            outcome: Some(outcome),
+        }
+    }
+
+    fn from_result(res: Result<Vec<Event>, Outcome>) -> Self {
+        match res {
+            Ok(events) => Self::events(events),
+            Err(outcome) => Self::terminal(Vec::new(), outcome),
+        }
+    }
+}
+
 pub(super) struct Decoder {
     protocol: Protocol,
     cli: String,
@@ -51,6 +80,12 @@ pub(super) struct Decoder {
     saw_output: bool,
     sequence: u64,
     last_error: Option<String>,
+    /// CodeBuddy emits upstream API failures (e.g. 429 quota exhausted, 502 TLS
+    /// failure) as a plain `type: "assistant"` text frame right before the
+    /// terminal `type: "result"` (`is_error: true`) frame without setting
+    /// `isApiErrorMessage`. Hold a single pre-output synthetic-error candidate
+    /// until the next frame proves whether it is real output or an error echo.
+    pending_codebuddy_assistant: Option<Value>,
 }
 
 impl Decoder {
@@ -68,6 +103,7 @@ impl Decoder {
             saw_output: false,
             sequence: 0,
             last_error: None,
+            pending_codebuddy_assistant: None,
         }
     }
 
@@ -79,25 +115,50 @@ impl Decoder {
         self.last_error.is_some()
     }
 
-    pub(super) fn decode_frame(&mut self, frame: Value) -> Result<Vec<Event>, Outcome> {
+    pub(super) fn decode_frame(&mut self, frame: Value) -> Decoded {
         match self.protocol {
-            Protocol::Agy => self.decode_agy(frame),
-            Protocol::Acp => self.decode_acp(frame),
-            Protocol::Zcode => self.decode_zcode(frame),
+            Protocol::Agy => Decoded::from_result(self.decode_agy(frame)),
+            Protocol::Acp => Decoded::from_result(self.decode_acp(frame)),
+            Protocol::Zcode => Decoded::from_result(self.decode_zcode(frame)),
             Protocol::Qoder | Protocol::Codebuddy => self.decode_result_stream(frame),
-            Protocol::Kimi => self.decode_kimi(frame),
-            Protocol::Dsh => self.decode_dsh(frame),
-            Protocol::CommandCode => self.decode_command_code(frame),
-            Protocol::Pi => self.decode_pi(frame),
+            Protocol::Kimi => Decoded::from_result(self.decode_kimi(frame)),
+            Protocol::Dsh => Decoded::from_result(self.decode_dsh(frame)),
+            Protocol::CommandCode => Decoded::from_result(self.decode_command_code(frame)),
+            Protocol::Pi => Decoded::from_result(self.decode_pi(frame)),
         }
     }
 
-    pub(super) fn finish_on_eof(&mut self, exit_code: Option<i32>, diagnostic: &str) -> Outcome {
+    pub(super) fn finish_on_eof(
+        &mut self,
+        exit_code: Option<i32>,
+        diagnostic: &str,
+    ) -> (Vec<Event>, Outcome) {
         if let Some(error) = self.last_error.take() {
-            return Outcome::Failed(error);
+            self.pending_codebuddy_assistant = None;
+            return (Vec::new(), Outcome::Failed(error));
+        }
+        let trimmed = diagnostic.trim();
+        if let Some(pending) = self.pending_codebuddy_assistant.take() {
+            if exit_code == Some(0) && trimmed.is_empty() {
+                self.saw_output = true;
+                return (
+                    vec![Event::Frame(pending)],
+                    completion_outcome(self.usage.take(), self.cost.take()),
+                );
+            }
+            if let Some(mut msg) = assistant_text_only(&pending) {
+                if !trimmed.is_empty() && !msg.contains(trimmed) {
+                    msg.push('\n');
+                    msg.push_str(trimmed);
+                }
+                return (Vec::new(), Outcome::Failed(msg));
+            }
         }
         if exit_code == Some(0) && self.saw_output {
-            return completion_outcome(self.usage.take(), self.cost.take());
+            return (
+                Vec::new(),
+                completion_outcome(self.usage.take(), self.cost.take()),
+            );
         }
         let mut msg = match exit_code {
             Some(code) => format!(
@@ -106,12 +167,11 @@ impl Decoder {
             ),
             None => format!("{} exited before completing the turn", self.cli),
         };
-        let trimmed = diagnostic.trim();
         if !trimmed.is_empty() {
             msg.push('\n');
             msg.push_str(trimmed);
         }
-        Outcome::Failed(msg)
+        (Vec::new(), Outcome::Failed(msg))
     }
 
     fn emit_session_id(&mut self, id: &str, out: &mut Vec<Event>) {
@@ -485,14 +545,14 @@ impl Decoder {
         self.translate_adapter_events(items)
     }
 
-    fn decode_result_stream(&mut self, mut frame: Value) -> Result<Vec<Event>, Outcome> {
+    fn decode_result_stream(&mut self, mut frame: Value) -> Decoded {
         let mut out = Vec::new();
         let kind = frame["type"].as_str().unwrap_or("").to_owned();
         if kind == "system" && frame["subtype"] == "init" {
             if let Some(sid) = frame["session_id"].as_str() {
                 self.emit_session_id(sid, &mut out);
             }
-            return Ok(out);
+            return Decoded::events(out);
         }
         if kind == "result" {
             // Ignore subagent/child result frames if parent_tool_use_id is present.
@@ -501,10 +561,17 @@ impl Decoder {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty())
             {
-                return Ok(out);
+                return Decoded::events(out);
             }
-            if frame["is_error"] == true || frame["subtype"] == "error" {
-                let message = extract_result_stream_error(&frame, self.protocol == Protocol::Qoder);
+            let is_error_result = frame["is_error"] == true
+                || matches!(
+                    frame["subtype"].as_str(),
+                    Some("error" | "error_during_execution")
+                );
+            if is_error_result {
+                let pending = self.pending_codebuddy_assistant.take();
+                let message = extract_result_stream_error(&frame, self.protocol == Protocol::Qoder)
+                    .or_else(|| pending.as_ref().and_then(assistant_text_only));
                 if let Some(msg) = message {
                     if frame.get("errors").is_none() {
                         frame["errors"] = json!([msg]);
@@ -513,8 +580,11 @@ impl Decoder {
                         frame["result"] = json!(msg);
                     }
                 }
+            } else if let Some(pending) = self.pending_codebuddy_assistant.take() {
+                self.saw_output = true;
+                out.push(Event::Frame(pending));
             }
-            return Err(Outcome::Result(frame));
+            return Decoded::terminal(out, Outcome::Result(frame));
         }
         if self.protocol == Protocol::Qoder
             && kind == "assistant"
@@ -529,10 +599,27 @@ impl Decoder {
             }
         }
         if matches!(kind.as_str(), "assistant" | "stream_event" | "user") {
-            self.saw_output = true;
+            let is_explicit_api_error = kind == "assistant"
+                && (frame["is_api_error_message"] == true || frame["isApiErrorMessage"] == true);
+            if self.protocol == Protocol::Codebuddy
+                && !self.saw_output
+                && self.pending_codebuddy_assistant.is_none()
+                && !is_explicit_api_error
+                && is_codebuddy_synthetic_error_candidate(&frame)
+            {
+                self.pending_codebuddy_assistant = Some(frame);
+                return Decoded::events(out);
+            }
+            if let Some(pending) = self.pending_codebuddy_assistant.take() {
+                self.saw_output = true;
+                out.push(Event::Frame(pending));
+            }
+            if !is_explicit_api_error {
+                self.saw_output = true;
+            }
             out.push(Event::Frame(frame));
         }
-        Ok(out)
+        Decoded::events(out)
     }
 
     fn decode_kimi(&mut self, frame: Value) -> Result<Vec<Event>, Outcome> {
@@ -1027,6 +1114,85 @@ fn zcode_usage(part: Option<&Map<String, Value>>) -> Value {
         "cache_read_input_tokens": cache.and_then(|c| c.get("read")).and_then(Value::as_u64).unwrap_or(0),
         "cache_creation_input_tokens": cache.and_then(|c| c.get("write")).and_then(Value::as_u64).unwrap_or(0),
     })
+}
+
+fn assistant_text_only(frame: &Value) -> Option<String> {
+    let blocks = frame["message"]["content"].as_array()?;
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut joined = String::new();
+    for block in blocks {
+        if block["type"].as_str() != Some("text") {
+            return None;
+        }
+        if let Some(text) = block["text"].as_str() {
+            joined.push_str(text);
+        }
+    }
+    if joined.trim().is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn starts_with_http_error_status(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 4 || !bytes[..3].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let Ok(code) = text[..3].parse::<u16>() else {
+        return false;
+    };
+    if !(400..=599).contains(&code) {
+        return false;
+    }
+    let rest = &text[3..];
+    rest.starts_with(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | '-' | '/'))
+}
+
+fn looks_like_bare_error_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if starts_with_http_error_status(trimmed) {
+        return true;
+    }
+    let envelope = api_error_policy::detect_error_envelope(
+        &JsValue::from("codebuddy"),
+        &JsValue::from(trimmed),
+    );
+    matches!(envelope, JsValue::Object(_))
+        && envelope.get("body").is_none_or(|body| {
+            body.is_nullish()
+                || matches!(body, JsValue::String(s) if s.to_string_lossy().trim().is_empty())
+        })
+}
+
+fn is_codebuddy_synthetic_error_candidate(frame: &Value) -> bool {
+    if frame["type"].as_str() != Some("assistant") {
+        return false;
+    }
+    let Some(text) = assistant_text_only(frame) else {
+        return false;
+    };
+    let has_llm_message_id = frame["_messageId"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+        || frame["_meta"]["codebuddy.ai/llmMessageId"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty());
+    let zero_usage = frame["message"]["usage"]["input_tokens"]
+        .as_u64()
+        .unwrap_or(0)
+        == 0
+        && frame["message"]["usage"]["output_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            == 0;
+    (!has_llm_message_id && zero_usage) || looks_like_bare_error_text(&text)
 }
 
 fn extract_result_stream_error(frame: &Value, is_qoder: bool) -> Option<String> {
