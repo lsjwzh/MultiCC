@@ -150,14 +150,16 @@
       if (following) body.scrollTop = body.scrollHeight;
     }
 
-    async function diagnose({ autofix = false } = {}) {
+    async function diagnose({ autofix = false, note = '' } = {}) {
       const id = options.getSessionName();
       if (!id) { options.addSystemMsg(tr('doctorNoSession')); return { ok: false }; }
       if (running) return { ok: false, reason: 'running' };
       running = true;
       try {
+        const trimmedNote = typeof note === 'string' ? note.trim().slice(0, 1000) : '';
+        const payload = trimmedNote ? { autofix, note: trimmedNote } : { autofix };
         const res = await fetchImpl(options.withToken(`/api/sessions/${encodeURIComponent(id)}/doctor`), {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ autofix }),
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
         });
         const started = await res.json().catch(() => ({}));
         if (!res.ok || !started.runId) {
@@ -225,15 +227,22 @@
       return button;
     }
 
-    const onClick = event => {
+    const onClick = (event, note = '') => {
       options.closeMoreMenu?.();
-      return diagnose({ autofix: !!(event.shiftKey || event.altKey) });
+      return diagnose({ autofix: !!(event.shiftKey || event.altKey), note });
     };
     const btn = doc.getElementById('doctor-btn');
     if (btn) btn.addEventListener('click', onClick);
 
+    function extractElementNote(el, button) {
+      if (!el) return '';
+      const raw = typeof el.textContent === 'string' ? el.textContent : '';
+      const label = button && typeof button.textContent === 'string' ? button.textContent : '';
+      return (label ? raw.replace(label, '') : raw).trim().slice(0, 1000);
+    }
+
     // Attach a one-tap "diagnose" button to an abnormal-output element.
-    function offer(el) {
+    function offer(el, explicitNote = '') {
       if (!el || typeof el.appendChild !== 'function' || el.querySelector?.('.doctor-offer')) return null;
       const button = doc.createElement('button');
       button.type = 'button';
@@ -241,7 +250,14 @@
       button.textContent = tr('doctorOffer');
       button.title = tr('doctorOfferTitle');
       button.style.cssText = 'margin-left:8px;padding:2px 10px;border:1px solid currentColor;border-radius:6px;background:transparent;color:inherit;font-size:12px;cursor:pointer';
-      button.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); onClick(event); });
+      button.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        const note = (typeof explicitNote === 'string' && explicitNote.trim())
+          ? explicitNote.trim()
+          : extractElementNote(el, button);
+        onClick(event, note);
+      });
       el.appendChild(button);
       return button;
     }

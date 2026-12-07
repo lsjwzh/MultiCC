@@ -26,6 +26,22 @@ fn budget(input: &Value, key: &str) -> Result<usize> {
         .ok_or_else(|| "positive workspace budgets required".into())
 }
 
+fn same_physical_path(existing: &str, target: &str) -> bool {
+    if existing == target {
+        return true;
+    }
+    if existing.is_empty() || target.is_empty() {
+        return false;
+    }
+    match (
+        std::fs::canonicalize(existing),
+        std::fs::canonicalize(target),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 impl TaskStore {
     /// Commit the current run while retaining its live session writer and
     /// workspace lease. Unlike stopped finalization, this does NOT create a
@@ -219,9 +235,163 @@ impl TaskStore {
         Ok(workspace)
     }
 
+    /// Ensure an existing awake chat workspace is admitted and aligned in
+    /// `task-shells.sqlite` (equivalent to the legacy Node `identify()` path).
+    /// Covers upgrades from pre-admission stores, `hibernated` vs `awake`
+    /// residency drift, and macOS case/symlink path differences against
+    /// `std::fs::canonicalize()`, while refusing to mutate fenced, active, or
+    /// foreign-owned workspaces.
+    pub fn ensure_resident_chat_workspace(&mut self, input: &Value) -> Result<Value> {
+        if let Ok(workspace) = self.resident_chat_workspace(input) {
+            return Ok(workspace);
+        }
+        self.atomic(|store| store.ensure_resident_chat_workspace_in_tx(input))
+    }
+
+    fn workspace_is_quiescent(&mut self, session: &str, workspace_id: &str) -> Result<bool> {
+        if !self.get("task-employee:session-fence", session)?.is_null()
+            || !self
+                .get("task-employee:workspace-fence", workspace_id)?
+                .is_null()
+        {
+            return Ok(false);
+        }
+        if active(&self.get(LEASE, workspace_id)?) {
+            return Ok(false);
+        }
+        match self.ensure_no_writer_leases(workspace_id) {
+            Ok(()) => Ok(true),
+            Err(code) if code == "workspace_writer_active" => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn ensure_resident_chat_workspace_in_tx(&mut self, input: &Value) -> Result<Value> {
+        if let Ok(workspace) = self.resident_chat_workspace(input) {
+            return Ok(workspace);
+        }
+        let session = text(&input["sessionId"]);
+        let dir_id = text(&input["dirId"]);
+        let path = text(&input["path"]);
+        if session.is_empty() || dir_id.is_empty() || path.is_empty() {
+            return Err("workspace_admission_required".into());
+        }
+        if !self.get("task-employee:session-fence", session)?.is_null() {
+            return Err("workspace_busy".into());
+        }
+        let owner_id = {
+            let raw = text(&input["ownerId"]);
+            if raw.is_empty() {
+                session
+            } else {
+                raw
+            }
+        };
+        let branch = {
+            let raw = text(&input["branch"]);
+            if raw.is_empty() {
+                format!("multicc/{owner_id}")
+            } else {
+                raw.to_owned()
+            }
+        };
+        let base_ref = {
+            let raw = text(&input["baseRef"]);
+            if raw.is_empty() {
+                "main"
+            } else {
+                raw
+            }
+        };
+        let now_ms = input["now"].as_i64().unwrap_or(0);
+
+        let binding = self.get("workspace:binding", session)?;
+        let bound_id = text(&binding["workspaceId"]).to_owned();
+        if !bound_id.is_empty() {
+            let mut bound = self.get(RECORD, &bound_id)?;
+            if !bound.is_null() {
+                if bound["ownerId"] != owner_id {
+                    return Err("workspace_admission_required".into());
+                }
+                if bound["dirId"] == dir_id {
+                    let old_path = text(&bound["path"]).to_owned();
+                    let matches_target = same_physical_path(&old_path, path)
+                        || (!branch.is_empty() && bound["branch"] == branch);
+                    if !matches_target {
+                        return Err("workspace_admission_required".into());
+                    }
+                    if !self.workspace_is_quiescent(session, &bound_id)? {
+                        return Err("workspace_busy".into());
+                    }
+                    bound["path"] = json!(path);
+                    bound["residency"] = json!("resident");
+                    bound["version"] =
+                        json!(bound["version"].as_u64().unwrap_or(0).saturating_add(1));
+                    self.put(RECORD, &bound_id, &bound)?;
+                    if binding["sessionId"] != session {
+                        self.put(
+                            "workspace:binding",
+                            session,
+                            &json!({"sessionId":session,"workspaceId":bound_id}),
+                        )?;
+                    }
+                    return Ok(bound);
+                }
+                // Legitimate directory move: only re-point when the previous workspace is quiescent.
+                if !self.workspace_is_quiescent(session, &bound_id)? {
+                    return Err("workspace_busy".into());
+                }
+            }
+        }
+
+        let hash = format!("{:x}", Sha256::digest(path.as_bytes()));
+        let id = format!("ws_{}", &hash[..32]);
+        let mut existing = self.get(RECORD, &id)?;
+        let workspace = if existing.is_null() {
+            let created = json!({
+                "id": id,
+                "ownerId": owner_id,
+                "dirId": dir_id,
+                "path": path,
+                "branch": branch,
+                "baseRef": base_ref,
+                "residency": "resident",
+                "version": 1,
+                "pins": ["legacy_resident_retained"],
+                "createdAt": now_ms,
+            });
+            self.put(RECORD, &id, &created)?;
+            created
+        } else {
+            if existing["ownerId"] != owner_id
+                || existing["dirId"] != dir_id
+                || !same_physical_path(text(&existing["path"]), path)
+            {
+                return Err("workspace_admission_required".into());
+            }
+            if existing["residency"] != "resident" || existing["path"] != path {
+                if !self.workspace_is_quiescent(session, &id)? {
+                    return Err("workspace_busy".into());
+                }
+                existing["path"] = json!(path);
+                existing["residency"] = json!("resident");
+                existing["version"] =
+                    json!(existing["version"].as_u64().unwrap_or(0).saturating_add(1));
+                self.put(RECORD, &id, &existing)?;
+            }
+            existing
+        };
+        self.put(
+            "workspace:binding",
+            session,
+            &json!({"sessionId":session,"workspaceId":id}),
+        )?;
+        Ok(workspace)
+    }
+
     pub fn acquire_chat_writer(&mut self, input: &Value) -> Result<Value> {
         self.atomic(|store| {
-            let workspace = store.resident_chat_workspace(input)?;
+            let workspace = store.ensure_resident_chat_workspace_in_tx(input)?;
             let mut request = input.clone();
             request["workspaceId"] = workspace["id"].clone();
             let lease = store.workspace_acquire(&request)?;
@@ -811,5 +981,160 @@ mod tests {
                 .unwrap_err(),
             "workspace_lease_stale"
         );
+    }
+
+    #[test]
+    fn ensure_resident_chat_workspace_admits_missing_and_heals_residency_and_case_drift() {
+        let mut store = TaskStore::open(":memory:").unwrap();
+
+        // 1. Legacy/upgraded session missing workspace:binding and workspace:record.
+        let admitted = store
+            .ensure_resident_chat_workspace(&json!({
+                "sessionId": "task-legacy",
+                "ownerId": "task-legacy",
+                "dirId": "dir-1",
+                "path": "/Users/demo/Project/.multicc-worktrees/task-legacy",
+                "branch": "multicc/task-legacy",
+                "baseRef": "main",
+                "now": 1000,
+            }))
+            .unwrap();
+        assert_eq!(admitted["residency"], "resident");
+        assert_eq!(admitted["ownerId"], "task-legacy");
+        assert_eq!(
+            store.get("workspace:binding", "task-legacy").unwrap()["workspaceId"],
+            admitted["id"]
+        );
+
+        // 2. Hibernated record whose worktree is awake on disk heals to resident in place,
+        //    preserving the existing workspaceId.
+        let ws_id = admitted["id"].as_str().unwrap().to_owned();
+        let mut drifted = admitted.clone();
+        drifted["residency"] = json!("hibernated");
+        drifted["path"] = json!("/Users/demo/project/.multicc-worktrees/task-legacy");
+        store.put(RECORD, &ws_id, &drifted).unwrap();
+
+        let healed = store
+            .ensure_resident_chat_workspace(&json!({
+                "sessionId": "task-legacy",
+                "ownerId": "task-legacy",
+                "dirId": "dir-1",
+                "path": "/Users/demo/Project/.multicc-worktrees/task-legacy",
+                "branch": "multicc/task-legacy",
+                "baseRef": "main",
+                "now": 2000,
+            }))
+            .unwrap();
+        assert_eq!(healed["id"], ws_id);
+        assert_eq!(healed["residency"], "resident");
+        assert_eq!(
+            healed["path"],
+            "/Users/demo/Project/.multicc-worktrees/task-legacy"
+        );
+        assert!(healed["version"].as_u64().unwrap() > drifted["version"].as_u64().unwrap());
+
+        // 3. Real symlink / case drift on the filesystem aligns without losing workspaceId.
+        let temp_root = std::env::temp_dir().join(format!(
+            "multicc-ws-permit-test-{}",
+            random_id::random_uuid_v4().unwrap()
+        ));
+        let real_dir = temp_root.join("MyProject");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let canonical = std::fs::canonicalize(&real_dir).unwrap();
+        let link_dir = temp_root.join("alias_project");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        #[cfg(not(unix))]
+        let link_dir = real_dir.clone();
+
+        store
+            .put(
+                RECORD,
+                "ws_symlink_legacy",
+                &json!({
+                    "id": "ws_symlink_legacy",
+                    "ownerId": "task-link",
+                    "dirId": "dir-2",
+                    "path": link_dir.to_string_lossy(),
+                    "branch": "multicc/task-link",
+                    "baseRef": "main",
+                    "residency": "resident",
+                    "version": 1,
+                    "pins": [],
+                    "createdAt": 1000,
+                }),
+            )
+            .unwrap();
+        store
+            .put(
+                "workspace:binding",
+                "task-link",
+                &json!({"sessionId": "task-link", "workspaceId": "ws_symlink_legacy"}),
+            )
+            .unwrap();
+
+        let aligned = store
+            .ensure_resident_chat_workspace(&json!({
+                "sessionId": "task-link",
+                "ownerId": "task-link",
+                "dirId": "dir-2",
+                "path": canonical.to_string_lossy(),
+                "branch": "multicc/other-branch",
+                "baseRef": "main",
+                "now": 3000,
+            }))
+            .unwrap();
+        assert_eq!(aligned["id"], "ws_symlink_legacy");
+        assert_eq!(aligned["path"], canonical.to_string_lossy().as_ref());
+
+        // 4. Active lease blocks mutation (fail closed with workspace_busy).
+        let mut active_drifted = aligned.clone();
+        active_drifted["residency"] = json!("hibernated");
+        store
+            .put(RECORD, "ws_symlink_legacy", &active_drifted)
+            .unwrap();
+        store
+            .put(
+                LEASE,
+                "ws_symlink_legacy",
+                &json!({
+                    "id": "lease-1",
+                    "workspaceId": "ws_symlink_legacy",
+                    "sessionId": "task-link",
+                    "state": "running",
+                    "epoch": "e1",
+                    "generation": 1
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .ensure_resident_chat_workspace(&json!({
+                    "sessionId": "task-link",
+                    "ownerId": "task-link",
+                    "dirId": "dir-2",
+                    "path": canonical.to_string_lossy(),
+                    "branch": "multicc/task-link",
+                    "now": 4000,
+                }))
+                .unwrap_err(),
+            "workspace_busy"
+        );
+
+        // 5. Foreign owner cannot hijack another session's workspace record.
+        assert_eq!(
+            store
+                .ensure_resident_chat_workspace(&json!({
+                    "sessionId": "task-foreign",
+                    "ownerId": "task-foreign",
+                    "dirId": "dir-1",
+                    "path": "/Users/demo/Project/.multicc-worktrees/task-legacy",
+                    "branch": "multicc/task-foreign",
+                    "now": 5000,
+                }))
+                .unwrap_err(),
+            "workspace_admission_required"
+        );
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }
