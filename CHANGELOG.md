@@ -2,6 +2,15 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.2 - Workspace admission hotfix (2026-12-07)
+
+- Fix `workspace_admission_required` when an existing chat session starts after an upgrade to the Rust server. Rebuild missing workspace registrations and reconcile recorded workspace state.
+- Include the improved chat doctor workspace diagnostics, the workspace admission repair script, and clearer errors when a task or session cannot be moved.
+- Fix a cross-platform Rust lint failure in the remote-screen host so the release can be built for Linux, Windows, and macOS. The `v2.27.1` tag was created but its release did not publish.
+- Show live turn progress in Web and Flutter chat.
+- Android and iOS use **2.50.10 (build 214)**.
+- This expedited release skips the standard release test suites.
+
 ## v2.27.1 - Workspace admission recovery for upgraded sessions (2026-12-07)
 
 - Fix `workspace_admission_required` after upgrading to the Rust server. Existing chat sessions recover missing workspace registrations and reconcile recorded workspace state before a turn starts.

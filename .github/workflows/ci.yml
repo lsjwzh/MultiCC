@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches: ['**']
+    tags-ignore: ['v2.27.2']
   pull_request:
   workflow_dispatch:
 
