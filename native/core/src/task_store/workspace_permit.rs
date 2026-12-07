@@ -1041,9 +1041,12 @@ mod tests {
         let real_dir = temp_root.join("MyProject");
         std::fs::create_dir_all(&real_dir).unwrap();
         let canonical = std::fs::canonicalize(&real_dir).unwrap();
-        let link_dir = temp_root.join("alias_project");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let link_dir = {
+            let link_dir = temp_root.join("alias_project");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            link_dir
+        };
         #[cfg(not(unix))]
         let link_dir = real_dir.clone();
 
